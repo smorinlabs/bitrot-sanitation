@@ -1,0 +1,251 @@
+# PROJECTS — `brot` (`smorinlabs/bitrot-sanitation`)
+
+Milestone plan for `brot`, derived from `docs/design.md`. Requirement IDs refer to `docs/requirements.md`, and design sections refer to `docs/design.md`. The order follows decision Q27.A: harness hooks (P04) before safe delete (P05).
+
+| Glyph | Meaning |
+|---|---|
+| `[?]` | Idea |
+| `[ ]` | Scoped, not started |
+| `[~]` | In progress |
+| `[x]` | Completed |
+| `[-]` | Decided not to do |
+| `[>]` | Proceeded to successor |
+
+Rules for every project:
+- Tests come first: each `TS` task lands, failing, before the `T` tasks that make it pass.
+- Each project ships as a minor version, tagged on `main` after merge.
+
+---
+
+## [ ] Project P01: Scaffold from the blueprint (v0.1.0)
+**Goal/Requirement**: An empty but conformant workspace that builds `brot` as one binary with SQLite bundled, following the `rs-launch-blueprint` `v0.2.0` decisions cited by NFR-4.
+- Requirements: NFR-1, NFR-1a, NFR-3 (global flags), NFR-4, NFR-STO-5 (`Dirs` value).
+- Design: §1.1, §12.1 global flags, §13 paths, §14 catalog skeleton, §16.
+
+**Out of Scope**
+- Any domain behavior, schema, or command beyond `--help` and `--version`.
+
+### Tests & Tasks
+- [ ] [P01-TS01] `tests/workspace_edges.rs` asserts the three-package edge set (facade → core, cli; cli → core; core → nothing) and core's dependency allow-list (R02)
+- [ ] [P01-TS02] `assert_cmd` tests: bare `brot` prints help to stdout and exits 0; `brot --version` prints `brot <semver>`; `brot --version -o json` prints `{"version","commit","built"}`; an unknown command exits 2 with the error envelope under `--json` (R7.9, R4.6, R7.8)
+- [ ] [P01-TS03] `insta` snapshot of top-level `--help` (R33)
+- [ ] [P01-TS04] `ErrorCode` row test pins `BROT000`–`BROT902` and their exit codes (§14)
+- [ ] [P01-TS05] A traceability check fails if any `FR-`/`NFR-` ID in `docs/requirements.md` is missing from `docs/design.md` §17
+- [ ] [P01-T01] Root-package workspace: `bitrot-sanitation` (facade, `[[bin]] name = "brot"`), `crates/core`, `crates/cli`; `[workspace.lints]` with `unsafe_code = "forbid"`; `rust-version = "1.96"`, edition 2024
+- [ ] [P01-T02] Dependencies at the versions in design §16: `clap`, `clap_complete`, `thiserror`, `anyhow`, `signal-hook`, `serde`, `serde_json`, `etcetera`, `tracing`, `tracing-subscriber`, `rusqlite` 0.41.1 (`bundled`), `rusqlite_migration` 2.7.0; choose and pin `toml`, `shell-words`, `jiff`
+- [ ] [P01-T03] `deny.toml` bans (R02), `.config/nextest.toml` (R32), `justfile` (`just all` = fmt, lint, typecheck, test), `Makefile` `check` target for toolchain prerequisites
+- [ ] [P01-T04] CI: ubuntu and macOS legs, `msrv-floor` job, `cargo deny`; proves V7 (`bundled` builds on both)
+- [ ] [P01-T05] `Dirs` value (R57) and the R67 boundary in `main` (signals, broken pipe, envelope)
+- [ ] [P01-T06] `.claude/settings.json` `companyAnnouncements` entry (global rule), confirmed with the owner first
+- [ ] Regression Test Status
+
+### Deliverable
+```bash
+$ brot --version
+brot 0.1.0
+$ brot --version -o json
+{"version":"0.1.0","commit":"<sha>","built":"<rfc3339>"}
+```
+
+### Automated Verification
+- `make check` and `just all` pass on macOS and Linux CI
+- `cargo deny --all-features check bans` passes
+- `cargo tree -i tokio -e normal` finds nothing (R05)
+
+### Manual Verification
+- `otool -L target/release/brot` (macOS) shows no `libsqlite3` dylib
+
+---
+
+## [ ] Project P02: Core registry (v0.2.0)
+**Goal/Requirement**: Durable objects, registrations, sessions, blockers, notes, and the append-only action log in SQLite, with migrations, concurrency settings, and the `ObjectType` seam.
+- Requirements: FR-OBJ-1, 2, 3, 4, 4a, 4b, 5, 5a, 5b, 6, 7, 7a, 7b, 8, 10, 11, 12 (manual record), 13 (D-7 base), 13a; FR-SES-1, 2, 3 (storage); FR-HOOK-5, 5b; FR-STAT-4; FR-CLOUD-1 (record only); NFR-STO-1, 2, 3, 5, 6.
+- Design: §2, §3, §4, §5, §6.1, §10.2, §12.1 (object, blocker, session register/list/view).
+
+**Out of Scope**
+- Blocker evaluation (P03), hooks (P04), clean (P05), cloud check commands (P06).
+
+### Tests & Tasks
+- [ ] [P02-TS01] `assert_store_contract` against `InMemoryStore` and `SqliteStore`: idempotent register on (type, locator), trust derivation, `needs_validation` rules, append-only trigger refuses UPDATE and DELETE (§3.6)
+- [ ] [P02-TS02] `proptest`: locator canonicalization is idempotent for `file`, `directory`, `branch`, `pr`, `cloud`, `custom` (contract C1)
+- [ ] [P02-TS03] Migration test: a fresh database reaches `user_version` N; the backup file exists before the step runs; two racing processes write one backup and both succeed; a database newer than the binary exits 5 with `BROT501` (§4)
+- [ ] [P02-TS04] Concurrency test (`slow`): 16 processes × 200 registrations, no lost writes (§5)
+- [ ] [P02-TS05] Context resolution table test: flag → `BROT_SESSION` → harness variables; TTY gives `human`, no TTY gives `unattributed` (§10.2, FR-HOOK-5)
+- [ ] [P02-TS06] `insta` snapshots of the JSON output of `object list`, `object view`, `blocker list` (FR-STAT-4)
+- [ ] [P02-T01] Schema migration 1: all tables, triggers, and indexes in design §3.2–§3.3; `meta.machine_id`
+- [ ] [P02-T02] `Store` port, `InMemoryStore` fake, `SqliteStore` with connection pragmas and `BEGIN IMMEDIATE` writes
+- [ ] [P02-T03] `ObjectType` trait, `TypeRegistry`, `register_builtin_types`; `canonicalize` and `locate` for every built-in type
+- [ ] [P02-T04] `derive_status` and writer-side status maintenance (§3.5)
+- [ ] [P02-T05] Commands: `object register|list|view|update|note|link|validate|mark-cleaned` (manual record), `blocker add|list|resolve`, `session list|view`, with `-o json`
+- [ ] Regression Test Status
+
+### Deliverable
+```bash
+$ brot object register ~/tmp/out.csv --type file
+obj_1  file  /Users/s/tmp/out.csv  active  (human)
+$ brot object register ~/tmp/out.csv --type file   # idempotent
+obj_1  file  /Users/s/tmp/out.csv  active  (human, 2 registrations)
+```
+
+### Automated Verification
+- `just all` passes; the store contract suite passes for both stores
+- The migration fixture snapshot of `sqlite_schema` matches
+
+### Manual Verification
+- Kill `brot` mid-write (`kill -9` during a large import); the next run opens cleanly and the action log has no partial rows
+- In each of the four harnesses, run `test -t 0 && echo tty || echo no-tty` from the agent's shell tool, and record whether stdin is a TTY (design §18 V9)
+
+---
+
+## [ ] Project P03: Status, blockers, doctor (v0.3.0)
+**Goal/Requirement**: Blocker evaluation, the D-21 related-object scope, liveness, `doctor` reconciliation, export, import, and prune.
+- Requirements: FR-OBJ-4d, 5c, 7 (evaluation), 7d, 13 (D-21); FR-SES-4, 5, 7; FR-HOOK-2 (checks), 18 (`--discover`); FR-STAT-1, 2, 3, 5, 8, 9, 10; NFR-STO-4, 7; NFR-2.
+- Design: §6.2 `evaluate`, §7, §8, §10.4, §12.1 (`blocker evaluate`, `doctor`, `session adopt`, `db`).
+
+**Out of Scope**
+- Session-start triggers and FYI (P04), cleaning (P05).
+
+### Tests & Tasks
+- [ ] [P03-TS01] Scope tests on the §7 worked example (A, B, S, F): default scopes {1}, {1,2}, {2}, {3} plus the hint; missing link falls back to D-7; cycles terminate; `proptest` equivalence of both stores' scope walks
+- [ ] [P03-TS02] `doctor` report-only writes exactly one action row and no other change (FR-STAT-9); `--fix` writes the corrections
+- [ ] [P03-TS03] Evaluation contract (C3, C8): port failure gives `unknown`, never satisfies a blocker; types evaluate only declared conditions
+- [ ] [P03-TS04] Liveness: PID gone plus stale transcript gives `presumed-dead`; objects become `orphaned`; `session adopt` clears it
+- [ ] [P03-TS05] `db export` then `db import` round-trips; `db prune --dry-run` lists only `cleaned`/`gone` rows past the date; prune exports first
+- [ ] [P03-T01] `evaluate` for `path-absent`, `branch-merged`, `pr-merged-or-closed` (via `GhCli`), `object-cleaned`
+- [ ] [P03-T02] D-21 recursive scope query and fork hint; FR-SES-5 cleanup state
+- [ ] [P03-T03] Liveness checks and `orphaned` flag; `object adopt`, `session adopt`, `session link` (human only)
+- [ ] [P03-T04] `doctor` with `--fix`, `--discover`, and scope flags; the `--all` network warning
+- [ ] [P03-T05] `blocker evaluate`; `evaluate.triggers` config, with `scheduled` reserved
+- [ ] [P03-T06] `db export|import|prune`
+- [ ] Regression Test Status
+
+### Deliverable
+```bash
+$ brot blocker list --mine
+blk_7  agent    "wait for design review"        open
+blk_3  checked  pr-merged-or-closed github.com/o/x/pull/12  open · as of 09:14
+$ brot doctor
+obj_4  stored=blocked  computed=ready  (blk_3 satisfied: PR merged)  fix recommended
+1 change; run 'brot doctor --fix' to apply
+```
+
+### Automated Verification
+- `just all` passes; scope and doctor suites pass
+
+### Manual Verification
+- On a real repo: register a branch, merge its PR, run `brot doctor`, and confirm the PR blocker reports satisfied
+
+---
+
+## [ ] Project P04: Harness hooks (v0.4.0)
+**Goal/Requirement**: Automatic, fail-open registration and session tracking through `brot hook <harness> <event>` for Claude Code, Codex, OpenCode, and Muse.
+- Requirements: FR-OBJ-5d, 9, 9a; FR-SES-3 (links), 6; FR-HOOK-1, 2 (PID capture), 3, 4, 5a, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19; FR-STAT-6, 7.
+- Design: §5, §10, §15.
+
+**Out of Scope**
+- Writing any harness config (FR-HOOK-17). The hook declarations themselves ship in T4.
+
+### Tests & Tasks
+- [ ] [P04-TS01] Capture real payload fixtures for all four harnesses; Muse via `muse plugins hook test` (FR-HOOK-10, V4)
+- [ ] [P04-TS02] Adapter fixture tests: every fixture parses to the expected `HookEvent`; every output snapshot is harness-correct JSON (`insta`)
+- [ ] [P04-TS03] Recognizer table tests for every FR-OBJ-9 rule, including chained commands and the FR-OBJ-9a exclusion list
+- [ ] [P04-TS04] Fail-open tests: malformed JSON, unknown event (`pre-tool`), locked database, schema-behind database, injected panic all exit 0 and log to `hook.log`
+- [ ] [P04-TS05] Latency benchmark (`slow`): `post-tool-use` p95 < 100 ms, `session-end` < 1 s, over 200 runs (V1)
+- [ ] [P04-TS06] Same-process `continues` rule: links on matching PID and start time; no link when either is missing; the harness PID resolves through an intermediate shell or stays NULL (V2, V8)
+- [ ] [P04-TS07] Session-start FYI lists only scope objects and blockers cleared since `last_fyi_at` (FR-STAT-7)
+- [ ] [P04-T01] `brot hook` entry point, event model, and the four adapters
+- [ ] [P04-T02] Recognizers and hook-source registration with `needs_validation`
+- [ ] [P04-T03] Session start and end, subagent and compaction handling, PID capture, FR-HOOK-3 inferred links
+- [ ] [P04-T04] Session-start context render and detached background evaluation (FR-STAT-6)
+- [ ] [P04-T05] `doctor` sections for hook presence and trust, last event seen, and attribution per harness (FR-HOOK-5a, 9; V5, V6)
+- [ ] [P04-T06] Document the hook contract for T4: event names, the OpenCode `BROT_SESSION=opencode:<id> ` prefix, plugin-version discovery
+- [ ] Regression Test Status
+
+### Deliverable
+```bash
+$ echo '<PostToolUse payload: git worktree add ../x-fix>' | brot hook claude-code post-tool-use; echo $?
+0
+$ brot object list --session claude-code:7f3e...
+obj_9  worktree  /Users/s/c/x-fix  active  auto-detected; verify before cleanup
+```
+
+### Automated Verification
+- `just all` passes; the latency benchmark is within budget on the macOS CI leg
+
+### Manual Verification
+- Install the T4 plugin in each harness, create a worktree from an agent, and confirm `brot doctor` shows the hook firing and the object registered
+
+---
+
+## [ ] Project P05: Safe delete for local and git-remote types (v0.5.0)
+**Goal/Requirement**: The full sanity-pass and clean pipeline for files, directories, worktrees, local and remote branches, and PRs, with quarantine, trash, and hard modes.
+- Requirements: FR-OBJ-4c, 7c; FR-DEL-1 to FR-DEL-14 (including 3a); NFR-2 (git-remote cleanup).
+- Design: §6.2, §6.3, §9, §13 (deny list, modes).
+
+**Out of Scope**
+- Cloud deletion (OOS-4); worktree archive mode and a stored cleanup policy (T4 C-2, C-4; see design §15).
+
+### Tests & Tasks
+- [ ] [P05-TS01] `assert_object_type_contract` (C1–C8) for every built-in type against recording fakes
+- [ ] [P05-TS02] The same contract suite against real `SystemFs`/`GitCli` in temporary repos (`slow`)
+- [ ] [P05-TS03] Sanity pass: an escaping symlink refuses a recursive delete; `/`, `$HOME`, a primary repo root, the data dir, and every default prefix refuse even with `--force` and `--force-agent`; a linked worktree is not a repo root; `deny.unprotect` in user config removes one exact entry, and the same key in project config is rejected with `BROT203`
+- [ ] [P05-TS04] Stale stored status refuses with `BROT502` and is corrected (FR-OBJ-4c); `needs_validation` and open blockers refuse with `BROT503`
+- [ ] [P05-TS05] Quarantine: same-volume rename, cross-volume copy-verify-delete, restore refuses an occupied path, purge honors retention
+- [ ] [P05-TS06] Remote branch: backup ref created, leased delete refuses when the remote head moved (`BROT507`), using a local bare remote
+- [ ] [P05-TS07] Override gate: `--force` without a TTY exits 4; `--force-agent` without `--reason` exits 2; every override is logged and marked in `object list`
+- [ ] [P05-TS08] `--dry-run` output equals the executed plan and has no side effects (C5)
+- [ ] [P05-T01] `check`, `plan_clean`, `execute` for `file`, `directory`, `worktree`, `branch` (local and remote), `pr`
+- [ ] [P05-T02] Sanity-pass stage and deny-list merge rules (§9, §13)
+- [ ] [P05-T03] `object clean` pipeline, TTY confirmation, overrides, per-item results (R6.3)
+- [ ] [P05-T04] Delete modes, `object restore`, `quarantine list|purge`; `trash` on macOS only
+- [ ] Regression Test Status
+
+### Deliverable
+```bash
+$ brot object clean obj_9 --dry-run
+plan for obj_9 (worktree /Users/s/c/x-fix):
+  git worktree remove /Users/s/c/x-fix
+  git worktree prune
+checks: clean tree ✓  commits on remote ✓  blockers resolved ✓  deny list ✓
+$ brot object clean obj_9
+obj_9  cleaned
+```
+
+### Automated Verification
+- `just all` passes; contract suites pass on fakes and on real adapters
+
+### Manual Verification
+- Clean a real merged worktree and branch from an agent session with no TTY; confirm no prompt, correct log entries, and a working `refs/brot/backup/<id>`
+
+---
+
+## [ ] Project P06: Cloud resources and check commands (v0.6.0)
+**Goal/Requirement**: Cloud objects with printed delete commands and optional user-supplied check commands, under the FR-CLOUD-7 safety rules.
+- Requirements: FR-CLOUD-1 to FR-CLOUD-7; FR-OBJ-12 (with check); NFR-2a.
+- Design: §11.
+
+**Out of Scope**
+- Built-in provider checks and executing cloud deletes (OOS-4, Q-EXT).
+
+### Tests & Tasks
+- [ ] [P06-TS01] Only `human` trust can set or change a check command; others exit 4 with `BROT402`
+- [ ] [P06-TS02] Check command runs as argv with no shell, honors the timeout, and maps exit 0, 1, other, and timeout to exists, gone, unknown, unknown
+- [ ] [P06-TS03] No hook code path can reach `CommandPort` (FR-CLOUD-7d)
+- [ ] [P06-TS04] `object clean` on a cloud object prints `delete_command` and executes nothing
+- [ ] [P06-T01] Cloud registration flags (`--provider`, `--account`, `--region`, `--resource-type`, `--resource-id`, `--delete-command`, `--check-command`)
+- [ ] [P06-T02] `cloud-gone` condition, `doctor` and `mark-cleaned` integration, `check-run` logging
+- [ ] Regression Test Status
+
+### Deliverable
+```bash
+$ brot object clean obj_12
+obj_12 is a cloud resource; brot does not delete it. Run:
+  gcloud run services delete api --project my-proj --region us-central1
+then: brot object mark-cleaned obj_12
+```
+
+### Automated Verification
+- `just all` passes
+
+### Manual Verification
+- Register a real throwaway cloud resource with a check command, delete it by hand, and confirm `mark-cleaned` verifies it is gone

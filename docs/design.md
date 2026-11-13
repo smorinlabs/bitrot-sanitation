@@ -1,0 +1,965 @@
+# `brot` design (T3b)
+
+| Field | Value |
+|---|---|
+| Status | **Draft for review (2026-11-12).** Design only: no Rust code, no scaffold (Q22.A). |
+| Inputs | `docs/requirements.md` (Final, amended by D-20, D-21, D-22), `docs/research/*.md`, `smorinlabs/rs-launch-blueprint` tag `v0.2.0` (merge commit `4deb25c8`), CLI Design Standard v1.4.14 via the `cli-standards` skill, T7 §10 (plugin-pattern research), T4 requirements draft 3 (companion skill). |
+| Milestones | `PROJECTS.md` (P01–P06). Every requirement maps to a section and a milestone in §17. |
+| Conformance | `CONFORMANCE.md` (seeded by `cli-standards` plan mode). |
+
+This document says **how** `brot` meets `docs/requirements.md`. It never restates a requirement; it cites the ID. Where it departs from a blueprint decision cited by NFR-4, the departure and its reason are in §16.
+
+---
+
+## 0. Design decisions taken in this phase
+
+| ID | Question | Decision | Where |
+|---|---|---|---|
+| Q22.A | What does this session produce? | Design and milestone plan only, through one PR. | — |
+| D-20 (Q23.A) | How are object types made extensible? | One internal `ObjectType` trait that every built-in type implements, plus a contract test suite. The external loading method stays deferred (OOS-5). | §6 |
+| D-21 (Q24.A) | Which objects does a session see by default? | Its own, plus those of its `continues` chain backward and its `spawned` subagents downward. A fork sees only its own, plus one hint line. | §7 |
+| Q25.A | Which crate accesses SQLite? | `rusqlite` **0.41.1** with `bundled`, plus `rusqlite_migration` **2.7.0**. | §3, §4 |
+| D-22 (Q26.A) | Which command surface? | Noun-verb canonical commands per CLI Design Standard R1.1. Requirement rows keep their IDs and text; §12.2 maps each spelling to its canonical path. | §12 |
+| Q27.A | Milestone order? | Hooks (P04) before safe delete (P05). | `PROJECTS.md` |
+
+Why `rusqlite` (Q25.A), for the record:
+- It is synchronous, which R05 requires. R05's operative check is that no `tokio` appears in the default dependency tree.
+- It bundles SQLite through its `bundled` feature (NFR-1a). The rusqlite README says `bundled` "uses a bundled version of SQLite".
+- It adds no ORM layer.
+- `sqlx` was rejected: its README calls it "Truly Asynchronous" and says users "must choose a runtime feature", which fails R05.
+- `diesel` was rejected for its build cost, and because its query builder does not express the recursive scope query in §7.
+
+The `rusqlite` version is pinned to 0.41.1, not 0.42.0. `rusqlite_migration` 2.7.0 requires `rusqlite ^0.41.0` (crates.io dependency data, read 2026-11-12). `rusqlite` 0.41.1 declares rust-version 1.89, which is under the blueprint MSRV floor of 1.96. Move to 0.42 when `rusqlite_migration` accepts it.
+
+---
+
+## 1. Architecture and module boundaries
+
+### 1.1 Workspace (R02, minus the web package)
+
+| Package | Directory | Role | May depend on |
+|---|---|---|---|
+| `bitrot-sanitation` | repo root | The facade and composition root, holding `[[bin]] name = "brot"` and every **production adapter**: `SqliteStore`, `SystemFs`, `GitCli`, `GhCli`, `SystemProcess`, `MacTrash`, `SystemClock`. It is the only place adapters are constructed (R01 F002). | `core`, `cli`, adapter crates (`rusqlite`, `trash`, …) |
+| `bitrot-sanitation-core` | `crates/core/` | The domain: models, ports (traits), services, the `ObjectType` trait and the built-in types, hook payload normalization and recognizers, the sanity pass, the scope rules, and the `ErrorCode`/`Exit` catalog. It holds the shipped fakes (`InMemoryStore`, `FakeFs`, `FakeGit`, …) and the contract-test functions. | `serde`, `serde_json` (hook payloads are JSON values), `thiserror`, `shell-words`, `jiff` only. This allow-list is enforced by R02's `tests/workspace_edges.rs` and the `cargo-deny` bans. |
+| `bitrot-sanitation-cli` | `crates/cli/` | The front end: `clap` derive grammar, rendering (`table`, `json`, `jsonl`, `name`), TTY detection, confirmation prompts, exit mapping. | `core` only |
+
+The core never names `rusqlite`, `clap`, or a process API. A built-in type that runs `git` does so through the `GitPort` trait. That split is what lets the D-20 contract suite (§6.3) and the store contract suite (§3.6) run against fakes and real adapters alike.
+
+### 1.2 Ports (R01 pattern: dyn-compatible `Send + Sync` traits, no `async fn`)
+
+| Port | Production adapter | Used for | Network? |
+|---|---|---|---|
+| `Store` | `SqliteStore` (facade) | All persistence (§3) | no |
+| `FsPort` | `SystemFs` | `lstat`, `realpath`, `read_link`, rename, copy, remove, volume ID (`st_dev`) | no |
+| `GitPort` | `GitCli`: spawns the user's `git` with `-C <repo>` and argument vectors, never a shell | Repo detection, worktree state, merge and reachability checks, `fetch`, leased push-delete, backup refs | only `fetch` and `push` (NFR-2b) |
+| `ForgePort` | `GhCli`: spawns `gh` | PR state, `gh pr close` | yes, on explicit commands and configured triggers only (NFR-2) |
+| `CommandPort` | `SystemProcess` | User-supplied cloud check commands (FR-CLOUD-6/7), liveness probes (`ps`) | depends on the user's command |
+| `TrashPort` | `MacTrash` (`trash` crate, macOS target only) | `trash` delete mode (FR-DEL-12) | no |
+| `Clock`, `EnvPort` | `SystemClock`, `SystemEnv` | Timestamps; session and TTY detection (§10.2) | no |
+
+Spawning `git` rather than linking `libgit2` keeps the binary to one bundled C library (SQLite). It also uses the user's own git config, credentials, and remote helpers, the same way FR-CLOUD-2 treats provider CLIs.
+
+### 1.3 Request flow
+
+Every command follows the same path:
+1. `main` (facade) builds the adapters.
+2. `cli::run(args, services, stdout, stderr)` parses arguments and resolves the calling context (§10.2).
+3. A core service runs.
+4. Rendering happens.
+5. `main` returns an `ExitCode`.
+
+The library writes to no process stream and installs no signal handler (R67 layering).
+
+---
+
+## 2. Domain model
+
+| Concept | Identity | Notes |
+|---|---|---|
+| Object | `obj_<n>` (SQLite rowid); unique on (`type`, `locator_key`) (FR-OBJ-8) | Exports are told apart by `machine_id` (FR-HOOK-5b), so rowids need not be globally unique. |
+| Registration | `reg_<n>` | One per (session, object, registration event). Trust is a property of the registration (FR-OBJ-5, 5a, 10). |
+| Blocker | `blk_<n>` | Kind `checked` or `agent` (FR-OBJ-7a). |
+| Session | `ses_<n>`; unique on (`harness`, `harness_session_id`) | Harness IDs are shown alongside. |
+| Action | `act_<n>` | Append-only (FR-OBJ-11). |
+
+**Locators (FR-OBJ-2).** Each `ObjectType` owns its canonicalization (§6.1). `locator_key` is the canonical form, serialized as one string; `locator_json` holds its fields.
+
+| Type | Canonical locator | Example `locator_key` |
+|---|---|---|
+| `file`, `directory` | Absolute path, with the parent `realpath`-resolved and the final component kept as given (so a symlink is registered as the link, not its target) | `file:/Users/s/tmp/out.csv` |
+| `worktree` | `realpath` of the worktree root, plus the common git dir of its primary repo | `worktree:/Users/s/c/x-fix?repo=/Users/s/c/x/.git` |
+| `branch` | Primary repo common dir + full ref; a remote branch adds the remote name and the remote URL | `branch:/Users/s/c/x/.git#refs/heads/fix` · `branch:/Users/s/c/x/.git#refs/heads/fix@origin=https://github.com/o/x.git` |
+| `pr` | `https://<host>/<owner>/<repo>/pull/<n>`, lowercased host, no trailing parts | `pr:https://github.com/o/x/pull/12` |
+| `cloud` | provider / account-or-project / region / resource type / resource ID (FR-CLOUD-1) | `cloud:gcp/my-proj/us-central1/run.service/api` |
+| `custom` | subtype + caller-supplied exact string | `custom:fly-volume/vol_123` |
+
+**Status (FR-OBJ-4).** One stored status, plus the `orphaned` and `needs_validation` flags. Transitions:
+
+```
+            register                     blockers all resolved
+ (new) ─────────────► active ◄──────────────────────────────► blocked
+                        │  ▲                                     │
+          type checks   │  │ check fails / new blocker          │
+          pass (doctor) ▼  │                                     │
+                      ready ─── clean ──► cleaning ──┬──► cleaned   (hard, trash, worktree/branch/PR ops)
+                                                     └──► quarantined ──purge──► cleaned
+                                                                     └─restore─► active
+ any status ──(object found missing by doctor/clean)──► gone
+ any status ──(object validate --keep)──────────────► keep   (never cleanable until updated)
+```
+
+`cleaning` is written in its own transaction before any effect runs. A crash therefore leaves `cleaning` behind, and `brot doctor` reports and repairs it (§8.3). `status_checked_at` and `status_reason` are written with every status change (FR-OBJ-4b).
+
+---
+
+## 3. SQLite schema
+
+### 3.1 Connection setup (every process, every connection)
+
+| Statement | Why | Source |
+|---|---|---|
+| `PRAGMA journal_mode = WAL` | Readers do not block writers (NFR-STO-2). The mode persists in the file, so it is set once at create time and re-asserted cheaply. | sqlite.org/wal.html: "readers do not block writers and a writer does not block readers" |
+| `PRAGMA busy_timeout = 5000` | Waits up to 5 s for a lock instead of failing at once. Hook processes override it to 250 ms (§5). | sqlite.org/pragma.html#pragma_busy_timeout |
+| `PRAGMA foreign_keys = ON` | Enforces the references below. It is set before any transaction on every connection. | sqlite.org/foreignkeys.html: enforcement "must be enabled separately for each database connection"; pragma.html: it "is a no-op within a transaction" |
+| `PRAGMA synchronous = FULL` | FR-SES-6 asks for durable writes. `NORMAL` is the common WAL pairing, but a commit under it "might roll back following a power loss or system crash". `FULL` adds one WAL sync per commit; the P04 latency benchmark (V1) measures what that costs on the hook path. | sqlite.org/pragma.html#pragma_synchronous |
+
+WAL requires every process to be on the same host (sqlite.org/wal.html: "All processes using a database must be on the same host computer"). That is consistent with NFR-STO-1 and OOS-7/OOS-11. `brot doctor` warns if `brot.db` sits on a network filesystem.
+
+### 3.2 Tables
+
+All timestamps are UTC RFC 3339 text with milliseconds (`2026-11-12T09:14:03.120Z`), produced by `jiff`. That format sorts lexicographically and reads directly in exports.
+
+```sql
+CREATE TABLE meta (                 -- one row per key
+  key   TEXT PRIMARY KEY,           -- 'machine_id' (UUIDv4, FR-HOOK-5b), 'created_at', 'created_by_version', 'prune_in_progress'
+  value TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE sessions (
+  id                  INTEGER PRIMARY KEY,
+  harness             TEXT NOT NULL CHECK (harness IN ('claude-code','codex','opencode','muse','other')),
+  harness_session_id  TEXT NOT NULL,
+  start_cwd           TEXT,
+  start_source        TEXT CHECK (start_source IN ('startup','resume','clear','compact','fork','subagent','unknown')),
+  transcript_path     TEXT,                         -- FR-SES-2, captured once
+  harness_pid         INTEGER,                      -- hook parent PID at SessionStart (FR-HOOK-2)
+  harness_pid_started TEXT,                         -- process start time, guards against PID reuse
+  liveness            TEXT NOT NULL DEFAULT 'active' CHECK (liveness IN ('active','ended','presumed-dead')),
+  liveness_checked_at TEXT,
+  end_reason          TEXT,
+  started_at          TEXT NOT NULL,
+  ended_at            TEXT,
+  last_event_at       TEXT,
+  last_fyi_at         TEXT,                         -- FR-STAT-7 "since the session last saw them"
+  UNIQUE (harness, harness_session_id)
+) STRICT;
+
+CREATE TABLE session_links (        -- FR-SES-3; direction is always src -> dst
+  src         INTEGER NOT NULL REFERENCES sessions(id),
+  dst         INTEGER NOT NULL REFERENCES sessions(id),
+  kind        TEXT NOT NULL CHECK (kind IN ('continues','forked_from','spawned')),
+  -- continues:   src = newer session, dst = the session it continues
+  -- forked_from: src = fork,          dst = parent
+  -- spawned:     src = parent,        dst = subagent
+  link_source TEXT NOT NULL CHECK (link_source IN ('hook','inferred','human')),
+  rule        TEXT NOT NULL,        -- e.g. 'payload.parent_session_id', 'same-process-clear', 'codex.session_meta.forked_from_id'
+  created_at  TEXT NOT NULL,
+  PRIMARY KEY (src, dst, kind),
+  CHECK (src <> dst)
+) STRICT;
+
+CREATE TABLE objects (
+  id                 INTEGER PRIMARY KEY,
+  type               TEXT NOT NULL,                 -- ObjectType key (§6)
+  subtype            TEXT,                          -- custom types
+  locator_key        TEXT NOT NULL,
+  locator_json       TEXT NOT NULL,
+  status             TEXT NOT NULL CHECK (status IN ('active','blocked','ready','cleaning','quarantined','cleaned','gone','keep')),
+  orphaned           INTEGER NOT NULL DEFAULT 0 CHECK (orphaned IN (0,1)),
+  needs_validation   INTEGER NOT NULL DEFAULT 0 CHECK (needs_validation IN (0,1)),
+  status_checked_at  TEXT NOT NULL,
+  status_reason      TEXT NOT NULL,
+  delete_command     TEXT,                          -- cloud: argv JSON, printed never run (FR-CLOUD-3)
+  check_command      TEXT,                          -- cloud: argv JSON (FR-CLOUD-6/7)
+  check_timeout_ms   INTEGER,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL,
+  UNIQUE (type, locator_key)                        -- FR-OBJ-8 idempotency
+) STRICT;
+
+CREATE TABLE registrations (        -- FR-OBJ-5, 10
+  id          INTEGER PRIMARY KEY,
+  object_id   INTEGER NOT NULL REFERENCES objects(id),
+  session_id  INTEGER REFERENCES sessions(id),     -- NULL for human / unattributed
+  source      TEXT NOT NULL CHECK (source IN ('human','agent-requested','agent','hook','unattributed')),
+  origin      TEXT NOT NULL,                       -- hook event name + recognizer rule, or argv
+  created_at  TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE notes (                -- FR-OBJ-3
+  id INTEGER PRIMARY KEY, object_id INTEGER NOT NULL REFERENCES objects(id),
+  session_id INTEGER REFERENCES sessions(id), body TEXT NOT NULL, created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE object_links (         -- FR-OBJ-6 depends_on
+  src INTEGER NOT NULL REFERENCES objects(id), dst INTEGER NOT NULL REFERENCES objects(id),
+  kind TEXT NOT NULL CHECK (kind = 'depends_on'), created_at TEXT NOT NULL,
+  PRIMARY KEY (src, dst, kind), CHECK (src <> dst)
+) STRICT;
+
+CREATE TABLE blockers (             -- FR-OBJ-6 blocked_by, FR-OBJ-7*
+  id                  INTEGER PRIMARY KEY,
+  object_id           INTEGER NOT NULL REFERENCES objects(id),
+  kind                TEXT NOT NULL CHECK (kind IN ('checked','agent')),
+  condition           TEXT,          -- checked: 'pr-merged-or-closed','path-absent','branch-merged','object-cleaned','cloud-gone'
+  reference           TEXT,          -- exact reference; required for checked, optional for agent
+  text                TEXT,          -- agent: free-text condition
+  state               TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open','satisfied','resolved')),
+  -- satisfied = brot evaluated the condition true; resolved = marked by `blocker resolve`
+  last_result         TEXT CHECK (last_result IN ('true','false','unknown')),
+  last_evaluated_at   TEXT,          -- FR-STAT-8
+  created_by_session  INTEGER REFERENCES sessions(id),
+  resolved_by_session INTEGER REFERENCES sessions(id),
+  resolved_note       TEXT,
+  created_at TEXT NOT NULL, resolved_at TEXT,
+  CHECK (kind = 'agent' OR (condition IS NOT NULL AND reference IS NOT NULL))
+) STRICT;
+
+CREATE TABLE quarantine_items (     -- FR-DEL-11, 14
+  id INTEGER PRIMARY KEY, object_id INTEGER NOT NULL REFERENCES objects(id),
+  original_path TEXT NOT NULL, quarantine_path TEXT NOT NULL,
+  method TEXT NOT NULL CHECK (method IN ('rename','copy-verify-delete')),
+  state TEXT NOT NULL CHECK (state IN ('held','restored','purged')),
+  moved_at TEXT NOT NULL, closed_at TEXT
+) STRICT;
+
+CREATE TABLE hook_events (          -- FR-HOOK-9 "last event seen"; T4 DEP-13
+  id INTEGER PRIMARY KEY, session_id INTEGER REFERENCES sessions(id),
+  harness TEXT NOT NULL, event TEXT NOT NULL, outcome TEXT NOT NULL CHECK (outcome IN ('ok','ignored','error')),
+  plugin_version TEXT, received_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE action_log (           -- FR-OBJ-11, append-only
+  id           INTEGER PRIMARY KEY,
+  ts           TEXT NOT NULL,
+  action       TEXT NOT NULL CHECK (action IN (
+                 'register','update','link','note','blocker-add','blocker-resolve','blocker-evaluate',
+                 'validate','clean','clean-manual','restore','purge','adopt','override',
+                 'check-run','doctor','doctor-fix','import','prune')),
+  object_id    INTEGER REFERENCES objects(id),
+  session_id   INTEGER REFERENCES sessions(id),
+  harness      TEXT,
+  trust        TEXT NOT NULL,
+  hostname     TEXT NOT NULL,
+  machine_id   TEXT NOT NULL,
+  os_user      TEXT NOT NULL,
+  brot_version TEXT NOT NULL,
+  detail       TEXT NOT NULL DEFAULT '{}'           -- JSON: reason, override flags, check exit code, etc.
+) STRICT;
+
+CREATE TRIGGER action_log_no_update BEFORE UPDATE ON action_log
+  BEGIN SELECT RAISE(ABORT, 'action_log is append-only'); END;
+CREATE TRIGGER action_log_no_delete BEFORE DELETE ON action_log
+  WHEN (SELECT value FROM meta WHERE key = 'prune_in_progress') IS NULL
+  BEGIN SELECT RAISE(ABORT, 'action_log is append-only'); END;
+```
+
+The action-list extension beyond FR-OBJ-11's ten names covers other requirements that must be logged:
+- `validate` (FR-OBJ-5b);
+- `blocker-evaluate`, for evaluations that change state (FR-STAT-8);
+- `override` (FR-DEL-9);
+- `check-run` (FR-CLOUD-7f);
+- `doctor` (FR-STAT-9);
+- `purge` (FR-DEL-11);
+- `import`, `prune` (NFR-STO-4/7).
+
+FR-OBJ-11's ten names are a subset, unchanged.
+
+### 3.3 Indexes
+
+`registrations(object_id)`, `action_log(session_id, object_id)`, `action_log(object_id, ts)`, `blockers(object_id, state)`, `session_links(src, kind)`, `objects(status)`.
+
+### 3.4 Trust is derived, never stored twice
+
+An object's trust is `max(registrations.source)` under the order `human > agent-requested > agent > hook > unattributed` (FR-OBJ-5a). `needs_validation` is set when every registration is `hook` or `unattributed`, or when an `unattributed` registration is the only non-hook one (FR-HOOK-5). It is cleared by `object validate` or by an explicit `agent`/`human` registration (FR-OBJ-5b). Both effects are written in the same transaction as the registration.
+
+### 3.5 Writers keep status current (FR-OBJ-4a)
+
+Each service method that records a fact recomputes the affected objects' status with one pure function, `derive_status(facts) -> (status, reason)` in core. It writes the result in the same transaction. `brot doctor` and `brot object clean` call the same function with fresh facts (§8.3, §9). One function means stored and recomputed status cannot drift by construction. Only their inputs can differ, and that difference is exactly what `doctor` reports.
+
+### 3.6 Store contract tests
+
+`assert_store_contract(make: impl Fn() -> S)` in core runs every `Store` behavior against both `InMemoryStore` (the shipped fake, R01 F013) and `SqliteStore` on a temporary file. The suite includes:
+- the D-21 scope walk (§7);
+- idempotent registration;
+- the append-only refusal;
+- trust derivation.
+
+A `proptest` (R33) generates random session-link graphs and asserts that both stores return identical scopes.
+
+---
+
+## 4. Migrations (NFR-STO-3)
+
+- **Mechanism.** `rusqlite_migration::Migrations` with a `const` list of `M::up(...)` SQL steps embedded in the binary. The schema version is SQLite's `PRAGMA user_version`, which `rusqlite_migration` manages. Steps are forward-only: no `down` SQL is shipped.
+- **Transactions.** `Migrations::to_latest` applies pending steps inside one `rusqlite` transaction and sets `user_version` before committing. The source shows `let tx = conn.transaction()?` … `set_user_version(&tx, target_version)?`, at `rusqlite_migration/src/lib.rs`, read 2026-11-12. That transaction is deferred, so `brot` does not rely on it for mutual exclusion; the lock file below provides it.
+- **Sequence.** Any command except `brot hook …` and a report-only `brot doctor` (FR-STAT-9 writes nothing) runs this sequence when `pending_migrations(conn) > 0`:
+  1. Take an exclusive advisory lock on `<data>/brot/migrate.lock` with `std::fs::File::lock` (safe std API, stable since Rust 1.89).
+  2. Re-read `pending_migrations`. If it is now 0, another process migrated, so unlock and continue.
+  3. Back up with `VACUUM INTO '<data>/brot/backups/brot-v<from>-<ts>-<pid>.db'`. SQLite documents that the output "is a consistent snapshot of the original database" and that the target must not already hold content. The PID in the name keeps names unique. `VACUUM` cannot run inside a transaction, which is why the backup comes before `to_latest`, under the file lock instead.
+  4. Run `to_latest`, then unlock.
+
+  If the backup fails, the migration does not run, and `brot` exits 1 with `BROT104`. `brot doctor` without `--fix` reports "schema behind (v N → v M)"; `brot doctor --fix` migrates.
+- **Hooks never migrate.** A migration plus backup cannot fit FR-HOOK-6/7. A hook that finds a pending migration, or cannot take the lock without waiting (`File::try_lock`), records nothing. It logs `schema-behind` and exits 0 (fail-open, FR-HOOK-8). The next session-start context tells the agent to run `brot doctor --fix`.
+- **Newer file, older binary.** If `user_version` is ahead of the binary's list, every command refuses with `BROT501` (exit 5). The hook path fails open. Downgrades are never attempted.
+- **Tests.** Each migration ships with a fixture database at the previous version, plus an `insta` snapshot of the resulting `sqlite_schema`. A race test starts two migrating processes and asserts that exactly one backup is written and both succeed.
+
+---
+
+## 5. Concurrency model (NFR-STO-2)
+
+- **Short write transactions.** Every write uses `BEGIN IMMEDIATE`, which "causes the database connection to start a new write transaction immediately" (sqlite.org/lang_transaction.html). Lock contention therefore surfaces at `BEGIN`, where `busy_timeout` applies. A deferred transaction that reads first and then writes can instead fail mid-transaction. The same page says that when another connection "is already in the process of modifying the database, then upgrading to a write transaction is not possible and the write statement will fail with SQLITE_BUSY".
+- **No network or process I/O inside a transaction.** Services gather facts first (git, `gh`, filesystem, check commands), then open a short transaction to record them. The status re-check inside `object clean` (§9) follows the same rule: evaluate, then write.
+- **Hook budget.** A hook process sets `busy_timeout = 250` ms. If the lock is not obtained in time, the event goes to the fail-open log and the hook exits 0 (FR-HOOK-8). A contended write lost from a hook is acceptable, because hooks are an aid (FR-OBJ-5d) and `doctor --discover` reconciles (FR-STAT-3).
+- **Background evaluation (FR-STAT-6).** The session-start hook first writes the cached FYI. It then spawns `brot blocker evaluate --session <id> --trigger session-start` detached, using `std::process::Command` with `process_group(0)` (a safe Unix API, so it complies with R06 `unsafe_code = "forbid"`) and null stdio. The child is an ordinary short-transaction writer.
+- **Test.** An integration test (`slow` class, R32 M5) runs 16 processes that each register 200 objects concurrently. It asserts no lost writes and no `SQLITE_BUSY` surfaced as an error outside hook mode.
+
+---
+
+## 6. `ObjectType` trait and contract tests (D-20)
+
+### 6.1 The trait
+
+```rust
+// crates/core/src/types/mod.rs  (signatures are the design; bodies are P02/P05 work)
+pub trait ObjectType: Send + Sync {
+    /// Stable type key stored in `objects.type`: "file", "worktree", "branch", ...
+    fn key(&self) -> &'static str;
+
+    /// list/locate, part 1: raw user or hook input -> canonical exact locator (FR-OBJ-2).
+    /// Pure apart from local, non-network reads (realpath, git rev-parse).
+    fn canonicalize(&self, raw: &RawLocator, ports: &Ports) -> Result<Locator, TypeError>;
+
+    /// list/locate, part 2: does the thing exist now? Exists | Gone | Unknown(reason).
+    fn locate(&self, loc: &Locator, ports: &Ports) -> Result<Existence, TypeError>;
+
+    /// list/locate, part 3: unregistered candidates near registered objects (FR-STAT-3).
+    /// Default: none.
+    fn discover(&self, near: &[Locator], ports: &Ports) -> Result<Vec<Locator>, TypeError> { Ok(vec![]) }
+
+    /// check (state): the type-specific clean gate (FR-DEL-4). Pass, or Refuse(reasons).
+    fn check(&self, obj: &ObjectView, ports: &Ports) -> Result<TypeCheck, TypeError>;
+
+    /// check (blockers): checked-blocker conditions this type evaluates (FR-OBJ-7).
+    fn conditions(&self) -> &'static [ConditionKind] { &[] }
+    fn evaluate(&self, cond: &Condition, ports: &Ports) -> Tri; // True | False | Unknown — never Err
+
+    /// sanity-pass contribution + clean: the exact effects a clean would perform,
+    /// and the filesystem roots those effects may touch (FR-DEL-1).
+    fn plan_clean(&self, obj: &ObjectView, mode: DeleteMode, ports: &Ports) -> Result<CleanPlan, TypeError>;
+
+    /// clean: execute an approved plan. Must perform only the plan's effects.
+    fn execute(&self, plan: &ApprovedPlan, ports: &Ports) -> Result<CleanOutcome, TypeError>;
+}
+```
+
+The verbs map to D-20's list as follows:
+- "list/locate" is `canonicalize`, `locate`, and `discover`;
+- "check" is `check`, `conditions`, and `evaluate`;
+- "sanity-pass contributions" is `CleanPlan.roots` and `CleanPlan.effects`;
+- "delete/clean" is `plan_clean` plus `execute`.
+
+`Ports` bundles the port trait objects from §1.2. Network-capable ports are reachable only from `evaluate`, `check`, `plan_clean`, and `execute`.
+
+**Registration bus (the T7 §10 shape).** The composition root calls `register_builtin_types(&mut TypeRegistry)`. Every built-in type goes through it, and nothing else knows the concrete types. A future external loading method only has to feed the same `TypeRegistry`. Which method, among `brot-<type>` binaries on `PATH`, compiled-in Cargo features, or WASM components, is **deferred** (OOS-5; Q-EXT records "seam decided (D-20); loading method deferred").
+
+### 6.2 Built-in types
+
+| Type | `check` (FR-DEL-4) | `evaluate` conditions | `plan_clean` effects |
+|---|---|---|---|
+| `file`, `directory` | Sanity pass only | `path-absent` | `Quarantine` / `Trash` / `Unlink` of the path set, per mode (FR-DEL-10–13) |
+| `worktree` | `git status --porcelain=v2` is empty (no uncommitted or untracked changes), and every commit on the worktree's HEAD is reachable from some remote-tracking ref (`git branch -r --contains` / `git rev-list HEAD --not --remotes` is empty) | `path-absent` | `GitWorktreeRemove` (`git worktree remove <path>`, never `--force`), then `GitWorktreePrune` |
+| `branch` (local) | Merged into its base (`git merge-base --is-ancestor`), or its head commit exists on a remote (`git branch -r --contains <sha>`) | `branch-merged` | `GitUpdateRef refs/brot/backup/<obj-id> <sha>`, then `git branch -d` |
+| `branch` (remote) | Head fetched and recorded; lease target equals the recorded SHA | `branch-merged` | `GitFetch`, `GitUpdateRef refs/brot/backup/<obj-id> <sha>`, `GitPushDeleteLeased` (FR-DEL-7 command verbatim) |
+| `pr` | None (closing is reversible) | `pr-merged-or-closed` | Open: `GhPrClose`. Merged or closed: `MarkOnly` |
+| `cloud` | None | `cloud-gone` (runs the check command, if one is registered) | `PrintCommand` only (FR-CLOUD-3) |
+| `custom` | None; always needs a human or `--force-agent` unless a check command exists | — | `MarkOnly` (a recorded clean) |
+| any | — | `object-cleaned` (evaluated by core from the store, not by a type) | — |
+
+The local-branch backup ref is a design addition: it costs one `update-ref` and makes a local branch restorable the same way FR-DEL-7 makes a remote one. File and directory modes (quarantine, trash, hard) apply only to `file` and `directory`, as D-4 scopes them. A worktree is recoverable because its check demands a clean tree and remote-reachable commits. T4 conflict C-4 asks for more (§15).
+
+### 6.3 Contract test suite
+
+`pub fn assert_object_type_contract<T: ObjectType>(label: &str, make: impl Fn() -> T, fixtures: &TypeFixtures)` lives in core and is called once per built-in type from `crates/core/tests/object_types.rs`. It runs against recording fakes (`FakeFs`, `FakeGit`, `FakeForge`, `FakeCommand`). Each fake logs every call and panics on any call not in the test's allow-list.
+
+| # | Property every implementation must hold |
+|---|---|
+| C1 | `canonicalize` is deterministic and idempotent: `canonicalize(canonicalize(x)) == canonicalize(x)`. Property-tested (`proptest`) over generated paths and URLs. |
+| C2 | `canonicalize` and `locate` make no network call (the fake forge and `git fetch`/`push` panic). This supports FR-HOOK-7. |
+| C3 | `evaluate` never returns `Err`. A port failure becomes `Unknown`, and `Unknown` never satisfies a blocker. |
+| C4 | Every path an `execute` touches is inside `plan.roots`, and every effect executed is in `plan.effects`, in order. The recording fakes check this. |
+| C5 | `plan_clean` is pure with respect to mutation: running it twice yields equal plans and records no mutating fake call. `--dry-run` prints exactly that plan (FR-DEL-5). |
+| C6 | `check` returning `Refuse` stops `object clean` unless an override is present, and the deny list stops it even then. This is asserted through the core clean service with each type plugged in. |
+| C7 | After a successful `execute`, `locate` returns `Gone` (or `Unknown` for `cloud` and `custom`). |
+| C8 | A type that declares a condition in `conditions()` evaluates it, and never evaluates one it did not declare. |
+
+Real-adapter coverage: the same suite runs a second time for `file`, `directory`, `worktree`, and local `branch` against `SystemFs` and `GitCli` in temporary directories (`slow` class). Remote-branch and PR cases run against a local bare repository and a stub `gh` on `PATH` (`live` class only for real GitHub).
+
+---
+
+## 7. Related-object scope (D-21)
+
+**Rule.** A session's default related objects are:
+- the objects with an action-log entry from the session itself;
+- the same for every session reachable by following `continues` edges (to earlier sessions) and `spawned` edges (to subagents), recursively and in any mix;
+- `forked_from` edges are never followed.
+
+```sql
+WITH RECURSIVE scope(sid) AS (
+  SELECT :session_id
+  UNION                                   -- UNION, not UNION ALL: terminates on cycles
+  SELECT l.dst FROM session_links AS l JOIN scope AS s ON l.src = s.sid
+  WHERE l.kind IN ('continues', 'spawned')
+)
+SELECT DISTINCT a.object_id
+FROM action_log AS a
+WHERE a.session_id IN (SELECT sid FROM scope) AND a.object_id IS NOT NULL;
+```
+
+SQLite documents that "a recursive common table expression can be used to write a query that walks a tree or graph" (sqlite.org/lang_with.html). Edge direction follows §3.2: for both followed kinds, `src → dst` points from the scoping session toward the sessions whose objects it inherits.
+
+**Fork hint.** When the calling session has a `forked_from` edge, `brot` runs the same query from the parent. It prints one line for objects in the parent's scope that are not in the fork's own scope:
+
+```
+3 objects in parent session ses_41 (claude-code 7f3e…); use --session ses_41
+```
+
+The hint is also a `hints[]` entry in `--json` output.
+
+**Worked example.**
+1. Session A registers `obj_1`.
+2. `/clear` creates B, linked `B continues A`.
+3. B spawns subagent S, linked `B spawned S`, and S registers `obj_2`.
+4. B is forked into F, linked `F forked_from B`, and F registers `obj_3`.
+
+Default scopes: A sees {1}. B sees {1, 2}. S sees {2}. F sees {3}, plus the hint "2 objects in parent session B".
+
+**Missing links never guess.** Links come only from:
+- an explicit payload field (`link_source=hook`);
+- an FR-HOOK-3 reading of the harness's own session files (`inferred`);
+- the same-process rule in §10.3 (`inferred`);
+- `brot session link` from a human TTY (`human`).
+
+No cwd or time correlation is used. When no link exists, the walk returns only the session itself, which is exactly D-7. Output marks objects that are in scope only through an `inferred` link: `(via inferred link: codex.session_meta.forked_from_id)`.
+
+**Users of the scope.**
+- `object list` and `blocker list --mine` (FR-STAT-1, FR-OBJ-7d) use it by default.
+- The session-start FYI (FR-STAT-7) uses it.
+- `doctor` without flags (FR-STAT-10) uses it.
+- The session cleanup state (FR-SES-5) is `clean`, `outstanding`, or `blocked`, computed over the same set.
+- `--all` and `--session <id>` keep their meaning. `--session <id>` applies the same D-21 walk from `<id>`.
+- With no calling session, the default is all objects (FR-OBJ-13a).
+
+---
+
+## 8. Status, blockers, and `doctor` (FR-STAT)
+
+### 8.1 Reads never evaluate
+
+`object list` (the old `status`) and `object list --status blocked` (the old `blocked`) read stored rows only (FR-STAT-5). Every row shows its freshness: `blocked · as of 09:14`.
+
+### 8.2 Evaluation triggers (FR-STAT-5, 6)
+
+The configuration key is `evaluate.triggers`, an array that defaults to `["on-demand", "session-start"]`. Recognized values are `on-demand`, `session-start`, and the reserved `scheduled`. `scheduled` parses and is rejected with "not available in v1", so OOS-6 fits the same configuration.
+
+`brot blocker evaluate` evaluates every open `checked` blocker in scope through the owning type's `evaluate`. It writes `last_result`, `last_evaluated_at`, and the state change, plus a `blocker-evaluate` action when the state changes (FR-STAT-8).
+
+### 8.3 `doctor` (FR-STAT-3, 9, 10; FR-HOOK-5a, 9; NFR-STO-3)
+
+1. **Compute in memory.** For each object in scope: re-evaluate blockers, check session liveness (§10.4), run `locate`, and call `derive_status`.
+2. **Report.** For each object: stored status, computed status, what changed and why, and whether a fix is recommended.
+3. **Write only with `--fix`.** A report-only run appends exactly one `doctor` action and writes nothing else (FR-STAT-9). It never migrates: a schema-behind database is reported, and `--fix` migrates (§4).
+4. **Sections beyond objects:**
+   - attribution per harness, which checks whether recent agent-shell registrations arrived `unattributed` (FR-HOOK-5a, T4 DG-06);
+   - hooks per harness: installed, trusted or approved, and last event seen, from `hook_events` and harness config (FR-HOOK-9; how trust is read per harness is in §10.5);
+   - objects stuck in `cleaning`;
+   - `--discover` candidates (FR-STAT-3);
+   - the database on a network filesystem (§3.1).
+5. **Network warning.** `--all` prints "evaluating N checked blockers; this makes network calls" before running (FR-STAT-10).
+
+---
+
+## 9. Safe deletion pipeline (FR-DEL)
+
+`brot object clean <id>… [--mode M] [--dry-run] [--force | --force-agent --reason R] [--yes]` runs these stages for each object. Per R6.3, it continues past a failed object and exits 1 if any failed:
+
+| # | Stage | Fails with |
+|---|---|---|
+| 1 | **Resolve.** The ID must be a registered object (FR-DEL-6). | `BROT301`, exit 3 |
+| 2 | **Fresh status (FR-OBJ-4c).** Re-evaluate the object's blockers (network allowed), call `locate`, and recompute `needs_validation`, then `derive_status`. If the result differs from the stored status, write the correction and refuse. | `BROT502`, exit 5 |
+| 3 | **Cleanable?** No unresolved blocker (FR-OBJ-7c), not `needs_validation` (FR-OBJ-5b), not `keep`. | `BROT503`, exit 5 |
+| 4 | **Type check.** `ObjectType::check` (FR-DEL-4). | `BROT504`, exit 5 (overridable) |
+| 5 | **Plan.** `plan_clean` produces `effects` and `roots`. | — |
+| 6 | **Sanity pass**, detailed in the list below. | Deny list: `BROT505`, exit 5 (not overridable). Sanity: `BROT506`, exit 5 (overridable). |
+| 7 | **Override gate (FR-DEL-9).** `--force` only from a human at a TTY. `--force-agent` requires `--reason`. Both clear stages 4 and 6b only, never 6c. Each override appends an `override` action with the session, trust, and reason, and `object list` shows a `! overridden` marker. | `BROT201`, exit 2 for a bad flag combination |
+| 8 | **Confirm (R8.1).** Whenever stdin is a TTY: a stderr prompt listing the plan, skipped by `--yes`. `--no-input` without `--yes` fails. With no TTY there is no prompt, which is the agent case in FR-DEL-8 and D-3. If a harness ever gives an agent shell a TTY (V9), the T4 skill passes `--yes`, which supplies consent and overrides nothing. | `BROT205`, exit 2 |
+| 9 | **Dry run** stops here and prints the plan with no side effects (FR-DEL-5, R8.6). | — |
+| 10 | **Execute.** Write `cleaning` (own transaction); re-`lstat` every path immediately before acting, refusing if anything changed since stage 6; `execute`; then write the final status, any `quarantine_items` row, and the `clean` action in one transaction. | `BROT101`, exit 1 |
+
+Stage 6, the sanity pass (FR-DEL-1–3a), works over the whole effect set:
+1. **Expand the path set.** Expand every root to its full path set by walking without following symlinks (`lstat`). This is the "full resolved set" that `--dry-run` prints.
+2. **Check symlinks.** For every symlink in the set, resolve its target. A target outside the root's tree is flagged. A recursive delete containing a flagged link refuses.
+3. **Apply the deny list** to the root's `realpath` and to every path in the set:
+   - exact entries: `/`, `$HOME`;
+   - every primary repo root, meaning any directory in the set whose `.git` is a directory;
+   - prefix entries;
+   - `brot`'s data dir, except that `restore` and `purge` may touch `quarantine/` entries recorded as `held`.
+
+   No flag or environment variable overrides the deny list (FR-DEL-3, D-15). FR-DEL-3 says that to delete a protected path, "a human first edits the deny list in config". So the effective list is the built-in default list, plus every `deny.paths`/`deny.prefixes` entry from every layer, minus the exact entries named in `deny.unprotect` in the **user or system** config file. A project config can only add (§13).
+
+   `deny.unprotect` takes exact paths only, never a prefix or a pattern. That makes unprotecting a cloned repo root a deliberate, one-path edit, for example `unprotect = ["/Users/s/c/old-clone"]` to clean an agent's clone. `brot` never writes config, so an agent can make that edit only by writing the file outside `brot`, which D-5 already accepts as possible.
+
+**Modes (FR-DEL-10–14).** For `file` and `directory`, the mode is resolved in this order: `--mode` flag, then the per-type config key, then the global config key, then the default `quarantine`.
+
+- **`quarantine`**
+  - Target: `<data>/brot/quarantine/<obj-id>/<n>/<basename>`.
+  - Same volume (compared by `st_dev`): one `rename(2)`.
+  - Different volume: copy, verify (size + SHA-256 of every file), then delete (FR-DEL-14).
+  - Retention defaults to 14 days. `brot quarantine purge` removes `held` items older than the retention window; nothing expires on its own.
+  - `brot object restore <id>` renames the item back and refuses if the original path is occupied (FR-DEL-11).
+- **`trash`:** the `trash` crate (5.3.0; the README says "The library supports Windows, macOS, …"), compiled only for `target_os = "macos"`. Choosing it on Linux is `BROT203`, exit 2 (FR-DEL-12).
+- **`hard`:** `unlink` or recursive remove of the sanity-passed set (FR-DEL-13).
+
+---
+
+## 10. Hook integration
+
+### 10.1 Entry point and event model (FR-HOOK-1)
+
+`brot hook <harness> <event>` reads at most 1 MiB of JSON from stdin. It normalizes the payload into one `HookEvent` enum, handles it, and writes harness-correct JSON (or nothing) to stdout.
+
+`HookEvent` variants: `SessionStart{source}`, `SessionEnd{reason}`, `ToolUsed{tool, input, output, failed}`, `SubagentStart{child}`, `SubagentStop{child}`, `Compacted`, `ExecutionEnded{reason}` (OpenCode), `Unknown{name}`.
+
+Per-harness adapters live in `core::hook::{claude_code, codex, opencode, muse}`. Each is a pure `fn parse(event: &str, payload: &Value) -> HookEvent` plus a `fn render(out: &HookOutput) -> Option<Value>`. They are fixture-tested from captured payloads (FR-HOOK-10).
+
+**Fail-open (FR-HOOK-8).** Every path through `brot hook` exits 0, including:
+- a parse error;
+- an unknown event;
+- a locked database;
+- a schema-behind database;
+- a panic, which is caught by `catch_unwind` at the hook boundary.
+
+Failures are appended to `$XDG_STATE_HOME/brot/hook.log` and recorded in `hook_events` with `outcome=error` when the database is reachable. Unknown event names, including a future `pre-tool` from T4's HC-07a, are `outcome=ignored` and produce no output. `brot` therefore never breaks a hook declaration it does not yet handle (see §15, C-1).
+
+**Budgets.** Measured by a `slow`-class benchmark test on every milestone that touches hooks:
+
+| Path | Budget | Work allowed |
+|---|---|---|
+| `PostToolUse` / `execute.after` | < 100 ms p95 (FR-HOOK-7) | Parse, recognizers, at most one `git rev-parse` / `realpath`, one `BEGIN IMMEDIATE` transaction. No network. |
+| `SessionEnd` | < 1 s (FR-HOOK-6) | One transaction; no process spawn. |
+| `SessionStart` | < 1 s, so it stays inside the shortest end budget as well | One transaction, one `ps` for the PID start time, a context render from stored rows, one detached spawn (§5). |
+
+### 10.2 Calling context (FR-HOOK-5, D-14)
+
+`ContextResolver` in core resolves the session in this order: `--session` flag → `BROT_SESSION` → `CLAUDE_CODE_SESSION_ID` → `CODEX_THREAD_ID` → `MUSE_SESSION_ID`. The harness is taken from whichever source matched. A `--session` or `BROT_SESSION` value can be a `ses_<n>` ID or `<harness>:<harness-session-id>`.
+
+When none is set:
+- stdin is a TTY → actor `human`;
+- otherwise → `unattributed`.
+
+`--as-human` is accepted only with a TTY on stdin. `--on-behalf-of user` sets `agent-requested`. A session ID that resolves to no known session is registered on first use as `start_source=unknown`, so explicit registration never fails on a missed `SessionStart`. Inside `brot hook`, the payload's session ID is authoritative and the environment is ignored.
+
+### 10.3 Per-harness mapping (FR-HOOK-11–19, gap table §5.2)
+
+| Harness | Events `brot hook` handles (FR-HOOK-19) | Session-link sources | Context out |
+|---|---|---|---|
+| Claude Code | `session-start`, `session-end`, `post-tool-use`, `post-tool-use-failure`, `subagent-start`, `subagent-stop`, `post-compact` | `spawned`: subagent events (`session_id` = parent, `agent_id` = child). `continues` on `/clear`: same-process rule (below). Fork: FR-HOOK-3 transcript read, best-effort. | `hookSpecificOutput.additionalContext` |
+| Codex | same names | `spawned`: subagent events. Fork: rollout `session_meta.forked_from_id` (JSON key ❓, FR-HOOK-3). | `additionalContext`; the FYI stays under its ~2,500-token cap by truncating to counts plus the first 10 items |
+| OpenCode | `session-created`, `session-forked`, `execution-ended`, `session-deleted`, `tool-after` (sent by the T4 plugin from V2 events) | `spawned` / `forked_from`: `parentID` on `session.created` / `session.forked` (FR-HOOK-11) | Plugin calls `session.hook("context")` with `brot`'s rendered text |
+| Muse | same as Claude Code | `spawned`: `parent_session_id` ❓; fork/resume: `previous_session_stream` ❓ (FR-HOOK-3, 10) | `additionalContext` |
+
+- **Same-process `continues` rule (Claude Code, Codex).** `/clear` produces `SessionEnd reason=clear` for the old ID, then `SessionStart source=clear` for a new ID, from the same harness process. If the new session's `harness_pid` and `harness_pid_started` match a session that ended with reason `clear` in that same process, `brot` records `continues` with `link_source=inferred, rule=same-process-clear`. Two identical facts about one process are an exact reference, not a time-based guess. If either fact is missing, no link is made. That `/clear` gives a new ID with this event order is documented in `research/claude-code.md`; Codex's order is ❓ and is verified in P04 before the rule is enabled for Codex.
+- **Recognizers (FR-OBJ-9, 9a).** These are pure functions in `core::recognize`. They tokenize the Bash command with `shell-words` and split on `&&`, `;` and `|`. They match `git worktree add`, `git branch <new>`, `git checkout -b`, `git switch -c`, and `gh pr create` (taking the PR URL from stdout). File writes come from the harness's file-write tool input path; only paths outside any git work tree and outside the exclusion list are kept. "New file, not an edit" is decided from the tool response where the harness reports it (Claude Code `Write` response field ❓, verified in P04). Otherwise the recognizer registers nothing (no guessing). Cloud create commands come from configurable patterns (`recognize.cloud`), with none built in for v1. Every match registers with `source=hook`, `needs_validation`, and `origin=<event>:<rule>`.
+- **OpenCode attribution (FR-HOOK-4).** The T4 plugin's `execute.before` hook prefixes the shell command with `BROT_SESSION=opencode:<sessionID> `. `brot` defines that exact format; T4 implements it.
+
+### 10.4 Liveness (FR-HOOK-2, FR-SES-4, FR-OBJ-4d)
+
+At `SessionStart`, `brot` records the harness PID and its start time from `ps -o lstart= -p <pid>`. The harness PID is the hook process's parent (`std::os::unix::process::parent_id`, safe). If that parent is a shell (`ps -o comm=` is `sh`, `bash`, `zsh`, or `dash`), `brot` steps up one more level with `ps -o ppid=`. That the parent chain reaches the harness is **inferred, not documented**, for every harness (V8). If the resolved process is not a known harness binary, `harness_pid` stays NULL. Liveness then uses only transcript staleness and the native session lists, and the same-process rule (§10.3) never fires. `brot doctor` reports that per harness.
+
+A session is `presumed-dead` when all of these hold:
+- the PID is gone, or its start time differs;
+- the transcript mtime is older than `liveness.stale-after` (default 6 h);
+- the harness-native list, where one exists, does not list it:
+  - Muse: `muse sessions --json`;
+  - OpenCode: `session_v2` in its DB, read-only.
+
+Liveness is checked by `doctor`, by `object clean`, and by `session list`. Hooks never check it. Presumed-dead sessions mark their related objects `orphaned`. Nothing is auto-cleaned or reassigned. `object adopt` / `session adopt` append `adopt` actions (FR-SES-7).
+
+### 10.5 Hook presence and trust (FR-HOOK-9, 17)
+
+`brot` never writes harness config. `doctor` reads it:
+- **Claude Code:** the plugin list via `claude plugin list --json` (❓, verified in P04), falling back to reading the plugin cache.
+- **Codex:** `~/.codex/config.toml` `[hooks.state.*]` trusted hashes.
+- **Muse:** `muse plugins` approval state.
+- **OpenCode:** whether the plugin file is present.
+
+"Firing" means a `hook_events` row within the last 24 h for that harness.
+
+---
+
+## 11. Cloud resources (FR-CLOUD)
+
+- **Storage.** Cloud objects store their identifiers (§2), plus `delete_command` and an optional `check_command`, both as argv JSON arrays.
+- **Who may set a check command.** Only a `human`-trust call may set or change `check_command` (FR-CLOUD-7a). Any other trust level gets `BROT402`, exit 4 (authorization required, R6.1).
+- **How it runs.** `CommandPort` runs the check command as an argument vector: no shell, null stdin, a timeout (default 30 s), and output captured to the action log only.
+  - Exit 0 means the resource exists.
+  - Exit 1 means it is gone.
+  - Anything else, or a timeout, means unknown.
+  - Every run appends `check-run`.
+  - It never runs inside a hook: it is not in the hook code path, and a test asserts that.
+- **Clean and mark-cleaned.** `object clean` prints `delete_command` (to stdout as the result) and never executes it. `object mark-cleaned` runs the check command first when one exists (FR-CLOUD-5, 6, FR-OBJ-12).
+- **Built-in provider checks (FR-CLOUD-4).** These can arrive later as new `ObjectType` implementations or new `evaluate` conditions without a schema change, because `objects.type`, `blockers.condition`, and `delete_command` are open text columns.
+
+---
+
+## 12. CLI interface (the `cli-standards` plan-mode spec)
+
+Per the `cli-standards` skill (plan mode), this section is the interface spec, and `CONFORMANCE.md` is the seeded conformance note.
+
+| | |
+|---|---|
+| Standard | CLI Design Standard v1.4.14 (`~/c/cli-standards/cli-design-standard.md`) |
+| Profile | Standard (noun-verb, R1.1). Appendix A does not apply: more than 7 commands over several resources. |
+| Tier | `standard` (a team tool; private repo). The publishable delta (R9.14 fixtures) is listed in `CONFORMANCE.md`. |
+
+### 12.1 Command tree
+
+| Command | Purpose | Requirement |
+|---|---|---|
+| `brot object register <locator> --type T` | Register or merge an object (idempotent) | FR-OBJ-1, 2, 5, 8, 10 |
+| `brot object list` | Outstanding objects in scope, grouped by status (`--status`, `--type`, `--all`, `--session`) | FR-STAT-1, 2, FR-OBJ-13 |
+| `brot object view <id>` | One object: registrations, trust, blockers, links, notes, history | FR-OBJ-3, 11 |
+| `brot object update <id> [--status keep]` | Change fields; `keep` pins an object | FR-OBJ-4 |
+| `brot object note <id> --text T` | Append a note | FR-OBJ-3 |
+| `brot object link <id> --depends-on <id>` | Add a dependency | FR-OBJ-6 |
+| `brot object validate <id> [--keep]` | Clear `needs_validation` | FR-OBJ-5b |
+| `brot object adopt <id>` | Adopt one object | FR-SES-7 |
+| `brot object clean <id>…` | The safe delete pipeline (§9) | FR-DEL-* |
+| `brot object mark-cleaned <id> [--note]` | Record a clean done outside `brot` | FR-OBJ-12 |
+| `brot object restore <id>` | Restore from quarantine | FR-DEL-11 |
+| `brot blocker add <obj-id> (--condition C --ref R \| --text T [--ref R])` | Add a checked or agent blocker | FR-OBJ-6, 7, 7a |
+| `brot blocker list [--mine]` | Unresolved blockers; `agent` kind first | FR-OBJ-7d |
+| `brot blocker resolve <id> [--note]` | Mark resolved | FR-OBJ-7b |
+| `brot blocker evaluate` | Evaluate checked blockers in scope (also the detached session-start child) | FR-STAT-5, 6, 8 |
+| `brot session list` / `view <id>` | Sessions with liveness and cleanup state | FR-SES-1–5 |
+| `brot session adopt <id>` | Adopt every related object of a dead session | FR-SES-7 |
+| `brot session link <src> --continues\|--forked-from\|--spawned <dst>` | Human-only manual link | FR-SES-3 |
+| `brot quarantine list` / `purge [--older-than D]` | Quarantine area | FR-DEL-11 |
+| `brot db export [--output-file P]` / `import --file P` / `prune --cleaned-before D` | Backup and pruning | NFR-STO-4, 7 |
+| `brot doctor [--fix] [--discover] [scope flags]` | Recompute and reconcile; the R9.10 diagnostics command | FR-STAT-3, 9, 10 |
+| `brot hook <harness> <event>` | Harness entry point; hidden from the top-level command list, documented in `brot help hook` | FR-HOOK-1 |
+| `brot config view [--show-origin]` / `validate` | R5.7, R5.8 | NFR-3 |
+| `brot completion <shell>` | `clap_complete` (R60) | NFR-4 |
+
+Global flags (R4.1, R4.4, R4.5): `-h/--help`, `-V/--version` (`-o json` gives `{"version","commit","built"}`, T4 DEP-08), `-v/--verbose` (repeatable), `-q/--quiet`, `--debug`, `--config <path>`, `-o/--output table|json|jsonl|name`, `--json`, `--no-input`, `--session <id>`, `--as-human`, `--on-behalf-of user`. Command-local safety flags are `--dry-run`, `-f/--force`, `--force-agent`, `--reason`, `-y/--yes`, and `--mode`.
+
+The machine formats `json`, `jsonl`, and `name` are stable within a major version (R7.2, FR-STAT-4). The JSON schemas are `insta` snapshots, so a change shows up in review.
+
+### 12.1a Command-local flags
+
+Every flag is long-form kebab-case (R3.3). Short letters are only the reserved ones (R3.4). No boolean defaults to true, so no `--no-` negation is needed (R3.6). Repeatable flags take one value per use (R3.7).
+
+| Command | Flag | Type / default | Notes |
+|---|---|---|---|
+| `object register` | `--type` | `file\|directory\|worktree\|branch\|pr\|cloud\|custom`, required | — |
+| | `--subtype` | string | `custom` only |
+| | `--repo`, `--remote` | path, name | `branch`; the remote URL is read from git |
+| | `--note` | string | Appends a note in the same action |
+| | `--blocked-by-pr`, `--blocked-by-path`, `--blocked-by-object` | exact reference, repeatable | Shorthand for `blocker add` |
+| | `--provider`, `--account`, `--region`, `--resource-type`, `--resource-id`, `--delete-command`, `--check-command`, `--check-timeout` | cloud fields (P06) | Command flags take argv as a JSON array string, never a shell string |
+| `object list` | `--status`, `--type` | enum, repeatable | — |
+| | `--all`, `--session <id>` | scope (FR-OBJ-13) | Mutually exclusive |
+| | `--sort-by` | `id\|status\|updated` (default `id`) | R7.11 |
+| `object update` | `--status keep\|active` | enum | Other statuses are set only by `brot` |
+| `object validate` | `--keep` | bool | — |
+| `object clean` | `--mode` | `quarantine\|trash\|hard` | Defaults from config (§13) |
+| | `--dry-run`, `-y/--yes`, `-f/--force`, `--force-agent`, `--reason <text>`, `--fail-fast` | bool / string | §9 stages 7–9; R6.3 |
+| `object mark-cleaned` | `--note` | string | — |
+| `blocker add` | `--condition`, `--ref`, `--text` | §12.1 | `--condition` with `--ref` gives a checked blocker; `--text` gives an agent blocker |
+| `blocker list` | `--mine`, `--all`, `--session <id>` | scope | — |
+| `blocker resolve` | `--note` | string | — |
+| `blocker evaluate` | `--session <id>`, `--all`, `--trigger <name>` | scope / enum | `--trigger` is set by the session-start child |
+| `doctor` | `--fix`, `--discover`, `--object <id>`, `--session <id>`, `--type <t>`, `--all` | FR-STAT-10 | — |
+| `quarantine purge` | `--older-than <dur>`, `--dry-run`, `-y/--yes` | default = retention | — |
+| `db export` | `--output-file <path>` | `-` = stdout (R3.2) | — |
+| `db import` | `--file <path>` | `-` = stdin (R3.9) | — |
+| `db prune` | `--cleaned-before <date>`, `--dry-run`, `-y/--yes` | required date | Exports first (NFR-STO-7) |
+| `config view` | `--show-origin` | bool | R5.7 |
+
+### 12.2 Requirement spellings → canonical commands (D-22)
+
+| Spelling in `docs/requirements.md` | Canonical command |
+|---|---|
+| `brot status` | `brot object list` |
+| `brot blocked` | `brot object list --status blocked` |
+| `brot blockers --mine` | `brot blocker list --mine` |
+| `brot blocker resolve` | `brot blocker resolve` (unchanged) |
+| `brot clean` | `brot object clean` |
+| `brot mark-cleaned` | `brot object mark-cleaned` |
+| `brot validate` | `brot object validate` |
+| `brot adopt <object-id or session-id>` | `brot object adopt` / `brot session adopt` |
+| `brot restore` | `brot object restore` |
+| `brot purge` | `brot quarantine purge` |
+| `brot export` / `brot import` | `brot db export` / `brot db import` |
+| `brot prune` | `brot db prune` |
+| `brot doctor`, `brot hook <harness> <event>` | unchanged |
+
+### 12.3 Domain verbs (R2.1)
+
+R2.1 allows a domain verb when no core verb fits. Each verb below is either industry-established or justified here; the one SHOULD waiver is listed in `CONFORMANCE.md`.
+
+| Verb | Why not a core verb |
+|---|---|
+| `register` | `create` would imply `brot` makes the thing; `brot` records an existing thing. |
+| `clean` | **Waived R2.1** in favor of `delete`. Cleaning a PR closes it, cleaning a cloud object prints a command, and cleaning a file may quarantine it. `delete` would misdescribe three of the seven types. |
+| `mark-cleaned`, `validate`, `adopt`, `resolve`, `evaluate`, `note`, `link` | Domain actions with no core equivalent. |
+| `restore`, `purge`, `prune`, `export`, `import` | Established verbs (R2.1 names `export`/`import`). |
+
+---
+
+## 13. Configuration and paths (NFR-STO-5, R5.1–R5.4, R57)
+
+| Item | Location |
+|---|---|
+| Database | `$XDG_DATA_HOME/brot/brot.db` (default `~/.local/share/brot/brot.db`); `BROT_DB` overrides |
+| Quarantine, migration backups | `$XDG_DATA_HOME/brot/quarantine/`, `…/brot/backups/` |
+| User config | `$XDG_CONFIG_HOME/brot/brot_config.toml` |
+| System config | each `$XDG_CONFIG_DIRS/brot/brot_config.toml` |
+| Project config | nearest `.brot/brot_config.toml` walking up from cwd, stopping at the repository root (R5.2) |
+| Hook log, crash record | `$XDG_STATE_HOME/brot/hook.log`, `…/brot/crash.jsonl` (R67's crash-record slot, now located by R57's state dir) |
+
+Paths are resolved by one `Dirs` value built once with `etcetera` 0.11.0 `choose_base_strategy()` (R57). On macOS this still gives the XDG paths above, as NFR-STO-5 requires.
+
+**Precedence (R5.1)**, highest first: flags, then environment, then project config, then user config, then system config, then built-in defaults.
+
+Environment variables are a curated set (R5.4): `BROT_DB`, `BROT_CONFIG`, `BROT_SESSION`, `BROT_OUTPUT`, `BROT_LOG_LEVEL`.
+
+**Safety rules on merging** (documented per R5.1's "different merge strategy" allowance):
+- `deny.paths` and `deny.prefixes` arrays **concatenate** across every layer, on top of the built-in list. Only the user and system config files may set `deny.unprotect`, which removes exact entries (FR-DEL-3's "a human first edits the deny list in config"). It is never read from project config, flags, or the environment.
+- A project config file may not set `delete.mode = "hard"` or change `evaluate.triggers`. A cloned repository cannot weaken deletion or cause network calls. Such keys in a project file are `BROT203`, exit 2.
+- A project config **may** set `delete.mode` to `quarantine` or `trash`, per type. This is T4 C-3 (a project-level default mode), met by R5.1's mandatory project layer rather than by a requirement change.
+
+```toml
+# ~/.config/brot/brot_config.toml — every key with its default
+[delete]
+mode = "quarantine"                 # quarantine | trash | hard
+quarantine-retention = "14d"
+[delete.mode-by-type]               # e.g. directory = "trash"
+[deny]
+paths = []                          # added to the built-in list
+prefixes = []
+unprotect = []                      # user/system config only: exact paths removed from the list
+[evaluate]
+triggers = ["on-demand", "session-start"]
+[recognize]
+file-exclude-prefixes = []          # added to FR-OBJ-9a defaults
+cloud = []                          # [{ pattern = ["gcloud","run","deploy"], type = "run.service" }]
+[liveness]
+stale-after = "6h"
+```
+
+---
+
+## 14. Errors, exit codes, logging (R67, R58, R6.1, R7.8)
+
+- **Catalog.** `ErrorCode` is a `#[non_exhaustive]` enum in core with `const fn as_str()` returning `BROT` plus three digits. It is append-only and pinned by a row test (R67). The hundreds digit equals the exit code for 1xx–5xx.
+- **Exit codes:** `0`, `1`, `2`, `3`, `4`, `5`, `130`, `143` (R6.1).
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `BROT000` | 1 | Unexpected (crash record written) |
+| `BROT101` | 1 | I/O failure during an effect |
+| `BROT102` | 1 | Network or transport failure (`git fetch`/`push`, `gh`) |
+| `BROT103` | 1 | External tool failed (`git`, `gh`, check command) |
+| `BROT104` | 1 | Config unreadable, or migration backup failed |
+| `BROT201` | 2 | Usage or parse error |
+| `BROT202` | 2 | Config does not parse |
+| `BROT203` | 2 | Config value invalid or not allowed at that layer |
+| `BROT205` | 2 | Consent needed but prompting unavailable (`--no-input`, no TTY) |
+| `BROT301` | 3 | Object, session, or blocker not found |
+| `BROT401` | 4 | `gh` not authenticated |
+| `BROT402` | 4 | Trust level not allowed for this action (check command, `--as-human`, `--force` without TTY) |
+| `BROT501` | 5 | Database schema newer than this binary |
+| `BROT502` | 5 | Stored status was stale; corrected, clean refused (FR-OBJ-4c) |
+| `BROT503` | 5 | Not cleanable: blockers, `needs_validation`, or `keep` |
+| `BROT504` | 5 | Type check refused (overridable) |
+| `BROT505` | 5 | Deny list (never overridable) |
+| `BROT506` | 5 | Sanity pass refused (overridable) |
+| `BROT507` | 5 | Remote branch moved (lease failed) or restore target occupied |
+| `BROT901` / `BROT902` | 130 / 143 | SIGINT / SIGTERM (`signal-hook`) |
+
+- **Envelope (R7.8).** Under a machine format, the error goes to stderr as `{"error":{"code":"BROT503","message":"…","hint":"run 'brot blocker list --mine'"}}`. stdout stays empty on error.
+- **Crates (R67).** `thiserror` in core; `anyhow` only in the facade binary.
+- **Logging (R58).** `tracing` 0.1.44 with `tracing-subscriber` 0.3.23 (`env-filter`), to stderr, on one `-v`/`-q`/`--debug` ladder. In `brot hook` mode, stderr output is suppressed (harnesses may surface it) and a plain append-only file writer to `hook.log` is installed instead. R58 leaves the file-sink slot to R59, which is not cited, so this is a recorded addition (§16).
+
+---
+
+## 15. Interface impacts on T4 (`smorinlabs/bitrot-sanitation-skill`)
+
+T4 is owned by its own session and is not edited here. These are the points its design must take from this document:
+
+| T4 item | Impact |
+|---|---|
+| DEP-01 session register | Covered by `brot hook <h> session-start` (payload) and the auto-create in §10.2. No separate command is needed. |
+| DEP-02, DEP-08 | `--json`/`-o json` everywhere, the exit table in §14, and `brot --version -o json`. |
+| DEP-03 hook entry point | `brot hook <harness> <event>`, with event names per §10.3. Plugin version: the payload's plugin-root variable (`CLAUDE_PLUGIN_ROOT`, `PLUGIN_ROOT`, `MUSE_PLUGIN_ROOT`) is read to locate the manifest and stored in `hook_events.plugin_version`. |
+| DEP-13 | `hook_events` table; `brot session view <id>` shows events received. |
+| HC-07a / conflict C-1 (pre-tool pass-through) | **Compatible without a requirement change.** `brot hook <h> pre-tool` is accepted as an `ignored` event (§10.1). Shipping that hook declaration is T4's call. FR-HOOK-16 still holds, because `brot` installs nothing and acts on nothing pre-tool. |
+| C-3 project-level default mode | **Met** through R5.1's project layer (§13). |
+| C-2 stored cleanup policy, C-4 worktree archive and local-branch backup modes | **Not adopted.** They reopen D-3 and D-4, which this phase does not do. Partial seams already exist: local-branch backup refs (§6.2), and config layering a policy key could join. Reopening either is an owner decision for a later phase. |
+| OpenCode env injection | Exact prefix format `BROT_SESSION=opencode:<sessionID> ` (§10.3). |
+| Command spellings | Use §12.2's canonical paths. |
+
+---
+
+## 16. Blueprint conformance and departures (NFR-4, pin `v0.2.0`)
+
+| Decision | How `brot` follows it | Departure and reason |
+|---|---|---|
+| R02 workspace | Facade at root, `crates/core`, `crates/cli`; `tests/workspace_edges.rs`; `cargo-deny` bans | No `crates/web` (NFR-4 says "without the web package") |
+| R01 ports (via R02/R32) | Dyn-compatible sync ports, shipped fakes, generic contract functions (§1.2, §3.6, §6.3) | — |
+| R05 sync | No async anywhere; `rusqlite` is blocking; background work is a detached child process, not a thread pool | — |
+| R60 `clap` derive | `clap` 4.6.6 (`derive`, `env`, `wrap_help`), `clap_complete` 4.6.9, in `crates/cli` only | — |
+| R67 errors | §14; `BROT` prefix in place of `RSLB` | Prefix only (a template placeholder). `BROT402` maps a non-auth *trust* refusal to exit 4, the "authorization required" class. |
+| R57 XDG | `etcetera` 0.11.0, one `Dirs` value | Namespace segment `brot` |
+| R58 tracing | stderr subscriber, one ladder | **Addition:** a hook-mode file sink, because FR-HOOK-8 requires a local failure log. R59 (file sink) is not cited by NFR-4. |
+| R32 tests | `cargo-nextest` 0.9.146, `assert_cmd` 2.2.2, `predicates` 3.1.4, `mod slow` / `mod live` classes | — |
+| R33 property/snapshot | `proptest` 1.11.0, `insta` 1.48.0 (help, JSON schemas, `sqlite_schema`, hook outputs) | — |
+| R06 (not cited, binding as template policy) | `unsafe_code = "forbid"`; liveness and detaching use safe std APIs (§5, §10.4) | — |
+| Not covered by the blueprint | `rusqlite` 0.41.1 + `rusqlite_migration` 2.7.0 (Q25.A); `trash` 5.3.0 (macOS); `shell-words`; `jiff`; `toml` | Exact versions for the last three are chosen at P01 and pinned in `Cargo.lock` |
+
+---
+
+## 17. Traceability (all 99 FR/NFR rows)
+
+Milestones: **P01** scaffold · **P02** core registry · **P03** status, blockers, doctor · **P04** harness hooks · **P05** safe delete · **P06** cloud checks. Where two are listed, the first delivers the requirement and the second extends it.
+
+| ID | Design § | Milestone |
+|---|---|---|
+| FR-OBJ-1 | §2, §6.2 | P02 |
+| FR-OBJ-2 | §2, §6.1 | P02 |
+| FR-OBJ-3 | §3.2 `notes`, §12 | P02 |
+| FR-OBJ-4 | §2, §3.2 | P02 |
+| FR-OBJ-4a | §3.5 | P02 |
+| FR-OBJ-4b | §2, §8.1 | P02 |
+| FR-OBJ-4c | §9 stage 2 | P05 |
+| FR-OBJ-4d | §10.4 | P03 |
+| FR-OBJ-5 | §3.2 `registrations` | P02 |
+| FR-OBJ-5a | §3.4 | P02 |
+| FR-OBJ-5b | §3.4, §12 `validate` | P02 |
+| FR-OBJ-5c | §8.1, §12 | P03 |
+| FR-OBJ-5d | §5, §10.1 | P04 |
+| FR-OBJ-6 | §3.2 `object_links`, `blockers` | P02 |
+| FR-OBJ-7 | §3.2, §6.2 | P02, P03 (evaluation) |
+| FR-OBJ-7a | §3.2 `blockers` | P02 |
+| FR-OBJ-7b | §12 `blocker resolve` | P02 |
+| FR-OBJ-7c | §9 stage 3 | P05 |
+| FR-OBJ-7d | §7, §12 | P03 |
+| FR-OBJ-8 | §2, §3.2 `UNIQUE` | P02 |
+| FR-OBJ-9 | §10.3 recognizers | P04 |
+| FR-OBJ-9a | §10.3, §13 | P04 |
+| FR-OBJ-10 | §3.2 `registrations` | P02 |
+| FR-OBJ-11 | §3.2 `action_log` | P02 |
+| FR-OBJ-12 | §11, §12 | P02, P06 (check command) |
+| FR-OBJ-13 | §7 | P02 (D-7 base), P03 (D-21 walk) |
+| FR-OBJ-13a | §7 | P02 |
+| FR-SES-1 | §3.2 `sessions` | P02 |
+| FR-SES-2 | §3.2 `transcript_path` | P02 |
+| FR-SES-3 | §3.2 `session_links`, §10.3 | P02, P04 |
+| FR-SES-4 | §10.4 | P03 |
+| FR-SES-5 | §7 | P03 |
+| FR-SES-6 | §3.1, §10.1 | P04 |
+| FR-SES-7 | §10.4, §12 | P03 |
+| FR-HOOK-1 | §10.1 | P04 |
+| FR-HOOK-2 | §10.4 | P03 (checks), P04 (PID capture) |
+| FR-HOOK-3 | §10.3 | P04 |
+| FR-HOOK-4 | §10.3 | P04 |
+| FR-HOOK-5 | §10.2 | P02 |
+| FR-HOOK-5a | §8.3 | P04 |
+| FR-HOOK-5b | §3.2 `meta.machine_id` | P02 |
+| FR-HOOK-6 | §10.1 budgets | P04 |
+| FR-HOOK-7 | §5, §10.1 | P04 |
+| FR-HOOK-8 | §10.1 | P04 |
+| FR-HOOK-9 | §8.3, §10.5 | P04 |
+| FR-HOOK-10 | §10.1 fixtures | P04 |
+| FR-HOOK-11 | §10.3 | P04 |
+| FR-HOOK-12 | §10.3 | P04 |
+| FR-HOOK-13 | §10.3 | P04 |
+| FR-HOOK-14 | §10.3 (accepted gap; FYI at start) | P04 |
+| FR-HOOK-15 | §10.4 (accepted gap; liveness) | P04 |
+| FR-HOOK-16 | §10.1, §15 | P04 |
+| FR-HOOK-17 | §10.5 | P04 |
+| FR-HOOK-18 | §8.3 `--discover`, §10.1 | P03, P04 |
+| FR-HOOK-19 | §10.3 | P04 |
+| FR-STAT-1 | §8.1, §12 | P03 |
+| FR-STAT-2 | §8.1 | P03 |
+| FR-STAT-3 | §6.1 `discover`, §8.3 | P03 |
+| FR-STAT-4 | §12.1 | P02 (every command as built) |
+| FR-STAT-5 | §8.2 | P03 |
+| FR-STAT-6 | §5, §8.2 | P04 |
+| FR-STAT-7 | §7, §3.2 `last_fyi_at` | P04 |
+| FR-STAT-8 | §8.2 | P03 |
+| FR-STAT-9 | §8.3 | P03 |
+| FR-STAT-10 | §8.3 | P03 |
+| FR-DEL-1 | §9 stage 6 | P05 |
+| FR-DEL-2 | §9 stage 6 | P05 |
+| FR-DEL-3 | §9, §13 | P05 |
+| FR-DEL-3a | §9, §13 | P05 |
+| FR-DEL-4 | §6.2 | P05 |
+| FR-DEL-5 | §9 stage 9, §6.3 C5 | P05 |
+| FR-DEL-6 | §9 stage 1 | P05 |
+| FR-DEL-7 | §6.2 remote branch | P05 |
+| FR-DEL-8 | §9 stage 8 | P05 |
+| FR-DEL-9 | §9 stage 7 | P05 |
+| FR-DEL-10 | §9 modes, §13 | P05 |
+| FR-DEL-11 | §9, §3.2 `quarantine_items` | P05 |
+| FR-DEL-12 | §9 `trash` | P05 |
+| FR-DEL-13 | §9 `hard` | P05 |
+| FR-DEL-14 | §9 `quarantine` | P05 |
+| FR-CLOUD-1 | §2, §11 | P02 (record), P06 |
+| FR-CLOUD-2 | §11 | P06 |
+| FR-CLOUD-3 | §6.2, §11 | P06 |
+| FR-CLOUD-4 | §11 | P06 |
+| FR-CLOUD-5 | §11 | P06 |
+| FR-CLOUD-6 | §11 | P06 |
+| FR-CLOUD-7 | §11 | P06 |
+| NFR-STO-1 | §3.1 | P02 |
+| NFR-STO-2 | §3.1, §5 | P02 |
+| NFR-STO-3 | §4 | P02 |
+| NFR-STO-4 | §12 `db export/import` | P03 |
+| NFR-STO-5 | §13 | P01 (`Dirs`), P02 |
+| NFR-STO-6 | §3.2 (no automatic prune) | P02 |
+| NFR-STO-7 | §12 `db prune`, §3.2 trigger | P03 |
+| NFR-1 | §1.1 | P01 |
+| NFR-1a | §0, §16 | P01 (`bundled` build check), P02 |
+| NFR-2 | §1.2, §5 | P03, P05 (enforced by C2 and hook tests) |
+| NFR-3 | §12, §13, §14, `CONFORMANCE.md` | P01 (global flags), every milestone |
+| NFR-4 | §16 | P01 |
+
+Row count check: 27 FR-OBJ + 7 FR-SES + 21 FR-HOOK + 10 FR-STAT + 15 FR-DEL + 7 FR-CLOUD + 7 NFR-STO + 5 NFR = 99. P01's automated verification runs a check that every `FR-`/`NFR-` ID in `docs/requirements.md` appears in this table.
+
+---
+
+## 18. Risks and verification owed
+
+| # | Risk or unverified fact | Where it is closed |
+|---|---|---|
+| V1 | Hook p95 under 100 ms with a fresh process, SQLite open, and one `git rev-parse` | P04 benchmark test; fallback: drop the `git rev-parse` and canonicalize lazily at `doctor` |
+| V2 | Codex `/clear` event order and the same-PID fact (same-process rule) | P04, before enabling the rule for Codex |
+| V3 | Claude Code `Write` response distinguishes create from edit | P04; if not, the file recognizer stays off for Claude Code (registers nothing) |
+| V4 | Muse payload fields (FR-HOOK-10) | P04 first task: capture fixtures with `muse plugins hook test` |
+| V5 | `CODEX_THREAD_ID` and `MUSE_SESSION_ID` reach the agent shell | P04 `doctor` attribution check + manual verification |
+| V6 | `claude plugin list --json` exists for trust reporting | P04; fallback: plugin cache read |
+| V7 | `rusqlite` 0.41.1 builds `bundled` on macOS arm64 and Linux x86_64 at MSRV 1.96 | P01 CI |
+| V8 | The hook's parent (or grandparent, through a shell) is the harness process, for every harness. The same-process `continues` rule and PID liveness depend on it. | P04 test per harness. Fallback: `harness_pid` NULL, no same-process links, liveness from transcript and native lists only (§10.4); `doctor` reports it |
+| V9 | Whether any harness gives its agent shell a TTY on stdin. D-14 trust (`human` vs `unattributed`) and the R8.1 prompt both depend on it. | P02 manual check in all four harnesses. If one does, attribution must come from its session variable (FR-HOOK-5), and the skill passes `--yes` |
