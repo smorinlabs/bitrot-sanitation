@@ -17,7 +17,7 @@ Rules for every project:
 
 ---
 
-## [~] Project P01: Scaffold from the blueprint (v0.1.0)
+## [x] Project P01: Scaffold from the blueprint (v0.1.0)
 **Goal/Requirement**: An empty but conformant workspace that builds `brot` as one binary with SQLite bundled, following the `rs-launch-blueprint` `v0.2.0` decisions cited by NFR-4.
 - Requirements: NFR-1, NFR-1a, NFR-3 (global flags), NFR-4, NFR-STO-5 (`Dirs` value).
 - Design: §1.1, §12.1 global flags, §13 paths, §14 catalog skeleton, §16.
@@ -34,10 +34,10 @@ Rules for every project:
 - [x] [P01-T01] Root-package workspace: `bitrot-sanitation` (facade, `[[bin]] name = "brot"`), `crates/core`, `crates/cli`; `[workspace.lints]` with `unsafe_code = "forbid"`; `rust-version = "1.96"`, edition 2024
 - [x] [P01-T02] Dependencies at the versions in design §16: `clap`, `clap_complete`, `thiserror`, `anyhow`, `signal-hook`, `serde`, `serde_json`, `etcetera`, `tracing`, `tracing-subscriber`, `rusqlite` 0.41.1 (`bundled`), `rusqlite_migration` 2.7.0; choose and pin `toml`, `shell-words`, `jiff`
 - [x] [P01-T03] `deny.toml` bans (R02), `.config/nextest.toml` (R32), `justfile` (`just all` = fmt, lint, typecheck, test), `Makefile` `check` target for toolchain prerequisites
-- [~] [P01-T04] CI: ubuntu and macOS legs, `msrv-floor` job, `cargo deny`; proves V7 (`bundled` builds on both)
+- [x] [P01-T04] CI: ubuntu and macOS legs, `msrv-floor` job, `cargo deny`; proves V7 (`bundled` builds on both)
 - [x] [P01-T05] `Dirs` value (R57) and the R67 boundary in `main` (signals, broken pipe, envelope)
 - [x] [P01-T06] `.claude/settings.json` `companyAnnouncements` entry (global rule), confirmed with the owner first
-- [ ] Regression Test Status
+- [x] Regression Test Status (CI green on ubuntu, macOS, and msrv-floor 1.96 for PR #4)
 
 ### Deliverable
 ```bash
