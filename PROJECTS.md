@@ -186,6 +186,10 @@ obj_9  worktree  /Users/s/c/x-fix  active  auto-detected; verify before cleanup
 - Cloud deletion (OOS-4); worktree archive mode and a stored cleanup policy (T4 C-2, C-4; see design §15).
 
 ### Tests & Tasks
+- [ ] [P05-T00] Gate, run before any other P05 task: two independent reviews of the design §9 clean-pipeline fixes made in commit `95c9592` (PR #3). The fixes cover the stage-10a claim and `BROT508`, `pending` quarantine rows with `doctor --fix` recovery, cross-volume restore, read-only `--dry-run`, and the worktree checks (`--untracked-files=all`, no `git worktree prune`, `--force` only after an override). None of these fixes has been reviewed since PR #3 merged.
+      1. Codex (astra) adversarial review of §9 against `main`.
+      2. Claude (Fable) review of §9 against `main`.
+      Fix every verified finding in `docs/design.md` and in the P05 tests below before P05-T01 starts. Both reviews must report no open blocker.
 - [ ] [P05-TS01] `assert_object_type_contract` (C1–C8) for every built-in type against recording fakes
 - [ ] [P05-TS02] The same contract suite against real `SystemFs`/`GitCli` in temporary repos (`slow`)
 - [ ] [P05-TS03] Sanity pass: an escaping symlink refuses a recursive delete; `/`, `$HOME`, a primary repo root, the data dir, and every default prefix refuse even with `--force` and `--force-agent`; a linked worktree is not a repo root; `deny.unprotect` in user config removes one exact entry, and the same key in project config is rejected with `BROT203`
