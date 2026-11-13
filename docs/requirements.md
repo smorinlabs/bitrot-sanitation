@@ -51,6 +51,7 @@ Agents lose track of what they created (files, worktrees, branches, PRs, cloud r
 | D-15 | Q15: can `--force` override the deny list? | **The deny list is absolute.** No flag overrides it. An agent can still go around `brot` with raw commands (D-5), but `brot` itself refuses. A new flag `--force-agent` lets an agent, with no TTY, override type-check and sanity-pass refusals. It does not override the deny list. Confirmed by read-back (Q17.A). | 2026-11-12 |
 | D-16 | Q16: who installs hooks? | **The T4 plugins ship the hooks**, and each calls `brot hook <harness> <event>`. `brot` never edits harness config files. `brot doctor` checks that hooks are present and trusted. | 2026-11-12 |
 | D-17 | Batch review: accept the rows drafted from the brief and the research? | **Confirmed as written.** Every row previously marked Proposed is now Confirmed (D-17). This includes FR-DEL-3a, FR-DEL-4, FR-DEL-6, FR-DEL-14, FR-HOOK-2, FR-HOOK-8, FR-HOOK-19, and FR-CLOUD-7. | 2026-11-12 |
+| D-18 | Q20: how should `brot` use `smorinlabs/rs-launch-blueprint`? | **As the stack reference, not as a template.** The blueprint has no Rust code yet. Its P02 research decisions guide the design phase, which scaffolds `brot` by hand and researches SQLite access separately, because the blueprint does not cover it. `brot` thereby becomes the first real test of those proposals (blueprint P03). | 2026-11-12 |
 | D-4 | Q-AUTH part 2: how are local files deleted? | **Configurable.** Three modes: `brot` quarantine (with `brot restore` and `brot purge`), macOS Trash (available on macOS only), and hard delete. | 2026-11-12 |
 
 ---
@@ -233,6 +234,7 @@ Versions checked on 2026-11-12: Claude Code 2.1.322, Codex CLI 0.167.2, OpenCode
 | NFR-1a | Shipped as a single self-contained binary with SQLite bundled. | Confirmed (D-17) |
 | NFR-2 | Makes no network calls except blocker checks and cloud operations, and only when they are explicitly invoked. | Confirmed (D-17) |
 | NFR-3 | Follows the org CLI Design Standard (`cli-standards` skill) for exit codes, flags, and config paths. | Confirmed (D-17) |
+| NFR-4 | Stack choices follow the `smorinlabs/rs-launch-blueprint` P02 research decisions, pinned to a commit: R60 (`clap` derive), R05 (synchronous library and CLI, no async runtime), R67 (error and exit-code contract), R57 (`etcetera` XDG paths), R58 (`tracing`), R32 and R33 (test stack), and R02 (workspace layout, without the web package). Pin: `research/p02-execution` @ `27dc3395` until P02 merges to `main`, then the merge commit. SQLite access, which the blueprint does not cover, is chosen in the design phase within NFR-1a. Where `brot` departs from a decision, the design records why. | Decided (D-18) |
 
 ## 11. Open questions
 
