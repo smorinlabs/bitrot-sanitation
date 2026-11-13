@@ -837,7 +837,7 @@ T4 is owned by its own session and is not edited here. These are the points its 
 | R02 workspace | Facade at root, `crates/core`, `crates/cli`; `tests/workspace_edges.rs`; `cargo-deny` bans | No `crates/web` (NFR-4 says "without the web package") |
 | R01 ports (via R02/R32) | Dyn-compatible sync ports, shipped fakes, generic contract functions (§1.2, §3.6, §6.3) | — |
 | R05 sync | No async anywhere; `rusqlite` is blocking; background work is a detached child process, not a thread pool | — |
-| R60 `clap` derive | `clap` 4.6.6 (`derive`, `env`, `wrap_help`), `clap_complete` 4.6.9, in `crates/cli` only | — |
+| R60 `clap` derive | `clap` 4.6.6 (`derive`, `env`, `wrap_help`), `clap_complete` 4.6.9, in `crates/cli` only; `disable_version_flag` with a plain `-V/--version` global | `--version -o json` emits `{"version","commit","built"}` instead of R60's `{"version","target","rustc"}`, because T4 DEP-08 consumes this shape (§12.1). Bare `brot` prints help to stdout and exits 0 (R7.9); R60 leaves that open. |
 | R67 errors | §14; `BROT` prefix in place of `RSLB` | Prefix only (a template placeholder). `BROT402` maps a non-auth *trust* refusal to exit 4, the "authorization required" class. |
 | R57 XDG | `etcetera` 0.11.0, one `Dirs` value | Namespace segment `brot` |
 | R58 tracing | stderr subscriber, one ladder | **Addition:** a hook-mode file sink, because FR-HOOK-8 requires a local failure log. R59 (file sink) is not cited by NFR-4. |

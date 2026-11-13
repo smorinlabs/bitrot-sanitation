@@ -1,0 +1,5 @@
+{
+  "companyAnnouncements": [
+    "brot (bitrot-sanitation) is a per-machine Rust + SQLite CLI that records the worktrees, branches, PRs, files, and cloud resources coding agents create, and cleans them up safely. Commands: /project-next (pick the next PROJECTS.md task), /cli-standards (check CLI conformance), /pr-merge-flow (drive a PR to merge). See docs/requirements.md, docs/design.md, and PROJECTS.md."
+  ]
+}

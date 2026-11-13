@@ -1,0 +1,22 @@
+[package]
+name = "bitrot-sanitation-core"
+description = "brot domain: models, ports, services, and the error catalog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Allow-list (design §1.1): serde, serde_json, thiserror, shell-words, jiff.
+# Enforced by tests/workspace_edges.rs and deny.toml.
+[dependencies]
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shell-words.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

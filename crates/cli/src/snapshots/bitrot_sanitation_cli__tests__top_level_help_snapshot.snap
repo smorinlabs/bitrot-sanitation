@@ -1,0 +1,22 @@
+---
+source: crates/cli/src/lib.rs
+expression: "Cli::command().term_width(100).render_help().to_string()"
+---
+Track what coding agents create on this machine, and clean it up safely.
+
+Usage: brot [OPTIONS]
+
+Options:
+  -V, --version              Print version (`-o json` for version, commit, and build time)
+  -v, --verbose...           More diagnostic output on stderr (repeatable)
+  -q, --quiet                Only errors on stderr
+      --debug                Full diagnostic output on stderr
+      --config <PATH>        Use this config file in place of the user config [env: BROT_CONFIG]
+  -o, --output <OUTPUT>      Output format [env: BROT_OUTPUT] [default: table] [possible values:
+                             table, json, jsonl, name]
+      --json                 Shorthand for `--output json`
+      --no-input             Never prompt; fail where consent would be needed
+      --session <ID>         Act as this brot session [env: BROT_SESSION]
+      --as-human             Record this action as a human's, not an agent's
+      --on-behalf-of <USER>  Record the user this action is on behalf of
+  -h, --help                 Print help (see more with '--help')
