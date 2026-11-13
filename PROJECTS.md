@@ -190,14 +190,17 @@ obj_9  worktree  /Users/s/c/x-fix  active  auto-detected; verify before cleanup
 - [ ] [P05-TS02] The same contract suite against real `SystemFs`/`GitCli` in temporary repos (`slow`)
 - [ ] [P05-TS03] Sanity pass: an escaping symlink refuses a recursive delete; `/`, `$HOME`, a primary repo root, the data dir, and every default prefix refuse even with `--force` and `--force-agent`; a linked worktree is not a repo root; `deny.unprotect` in user config removes one exact entry, and the same key in project config is rejected with `BROT203`
 - [ ] [P05-TS04] Stale stored status refuses with `BROT502` and is corrected (FR-OBJ-4c); `needs_validation` and open blockers refuse with `BROT503`
-- [ ] [P05-TS05] Quarantine: same-volume rename, cross-volume copy-verify-delete, restore refuses an occupied path, purge honors retention
+- [ ] [P05-TS05] Quarantine: same-volume rename, cross-volume copy-verify-delete, restore of both (cross-volume restore copies, verifies, then removes the quarantine copy), restore refuses an occupied path, purge honors retention
 - [ ] [P05-TS06] Remote branch: backup ref created, leased delete refuses when the remote head moved (`BROT507`), using a local bare remote
 - [ ] [P05-TS07] Override gate: `--force` without a TTY exits 4; `--force-agent` without `--reason` exits 2; every override is logged and marked in `object list`
-- [ ] [P05-TS08] `--dry-run` output equals the executed plan and has no side effects (C5)
+- [ ] [P05-TS08] `--dry-run` output equals the executed plan and has no side effects (C5): with a stale stored status and with `--force-agent`, the database file is byte-identical afterwards
+- [ ] [P05-TS09] Claim race: a blocker added after stage 3 makes stage 10a refuse with `BROT508`; `blocker add`, `object validate --keep`, and a second `object clean` against a `cleaning` object refuse with `BROT508`
+- [ ] [P05-TS10] Crash recovery: kill the process after the claim, after a same-volume rename, and mid copy-verify-delete; `doctor --fix` reaches `abandoned`, `held`, or report-only respectively, and loses no data
+- [ ] [P05-TS11] Worktree: with `status.showUntrackedFiles=no` set, an untracked file still refuses (`BROT504`); ignored files appear in the plan; no other worktree's metadata changes; a `--force` override passes `--force` to `git worktree remove`
 - [ ] [P05-T01] `check`, `plan_clean`, `execute` for `file`, `directory`, `worktree`, `branch` (local and remote), `pr`
 - [ ] [P05-T02] Sanity-pass stage and deny-list merge rules (§9, §13)
-- [ ] [P05-T03] `object clean` pipeline, TTY confirmation, overrides, per-item results (R6.3)
-- [ ] [P05-T04] Delete modes, `object restore`, `quarantine list|purge`; `trash` on macOS only
+- [ ] [P05-T03] `object clean` pipeline, stage-10 claim and `BROT508`, TTY confirmation, overrides, per-item results (R6.3)
+- [ ] [P05-T04] Delete modes, `object restore` (both methods), `quarantine list|purge`, `doctor --fix` recovery for `cleaning`; `trash` on macOS only
 - [ ] Regression Test Status
 
 ### Deliverable
@@ -205,7 +208,6 @@ obj_9  worktree  /Users/s/c/x-fix  active  auto-detected; verify before cleanup
 $ brot object clean obj_9 --dry-run
 plan for obj_9 (worktree /Users/s/c/x-fix):
   git worktree remove /Users/s/c/x-fix
-  git worktree prune
 checks: clean tree ✓  commits on remote ✓  blockers resolved ✓  deny list ✓
 $ brot object clean obj_9
 obj_9  cleaned

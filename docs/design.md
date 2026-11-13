@@ -108,7 +108,7 @@ The library writes to no process stream and installs no signal handler (R67 laye
  any status ──(object validate --keep)──────────────► keep   (never cleanable until updated)
 ```
 
-`cleaning` is written in its own transaction before any effect runs. A crash therefore leaves `cleaning` behind, and `brot doctor` reports and repairs it (§8.3). `status_checked_at` and `status_reason` are written with every status change (FR-OBJ-4b).
+`cleaning` is written by the stage-10 claim transaction (§9), before any effect runs. While an object is `cleaning`, writes that could change its plan refuse with `BROT508`. A crash therefore leaves `cleaning` behind; `brot doctor` reports it, and `doctor --fix` resolves it by the recovery rules in §8.3. `status_checked_at` and `status_reason` are written with every status change (FR-OBJ-4b).
 
 ---
 
@@ -229,8 +229,9 @@ CREATE TABLE quarantine_items (     -- FR-DEL-11, 14
   id INTEGER PRIMARY KEY, object_id INTEGER NOT NULL REFERENCES objects(id),
   original_path TEXT NOT NULL, quarantine_path TEXT NOT NULL,
   method TEXT NOT NULL CHECK (method IN ('rename','copy-verify-delete')),
-  state TEXT NOT NULL CHECK (state IN ('held','restored','purged')),
-  moved_at TEXT NOT NULL, closed_at TEXT
+  state TEXT NOT NULL CHECK (state IN ('pending','held','abandoned','restored','purged')),
+  created_at TEXT NOT NULL,         -- the stage-10 claim; the row exists before the move (§9)
+  moved_at TEXT, closed_at TEXT
 ) STRICT;
 
 CREATE TABLE hook_events (          -- FR-HOOK-9 "last event seen"; T4 DEP-13
@@ -378,7 +379,7 @@ The verbs map to D-20's list as follows:
 | Type | `check` (FR-DEL-4) | `evaluate` conditions | `plan_clean` effects |
 |---|---|---|---|
 | `file`, `directory` | Sanity pass only | `path-absent` | `Quarantine` / `Trash` / `Unlink` of the path set, per mode (FR-DEL-10–13) |
-| `worktree` | `git status --porcelain=v2` is empty (no uncommitted or untracked changes), and every commit on the worktree's HEAD is reachable from some remote-tracking ref (`git branch -r --contains` / `git rev-list HEAD --not --remotes` is empty) | `path-absent` | `GitWorktreeRemove` (`git worktree remove <path>`, never `--force`), then `GitWorktreePrune` |
+| `worktree` | `git status --porcelain=v2 --untracked-files=all --ignore-submodules=none` is empty (no uncommitted or untracked changes). The explicit flags override a user's `status.showUntrackedFiles=no`, which would otherwise hide untracked files. Every commit on the worktree's HEAD is reachable from some remote-tracking ref (`git rev-list HEAD --not --remotes` is empty) | `path-absent` | `GitWorktreeRemove` (`git worktree remove <path>`). `--force` is added only when the stage-7 override gate cleared a stage-4 refusal for this object. No `git worktree prune`: it acts on every worktree in the repository, and `remove` already deletes the target's administrative entry (FR-DEL-6). |
 | `branch` (local) | Merged into its base (`git merge-base --is-ancestor`), or its head commit exists on a remote (`git branch -r --contains <sha>`) | `branch-merged` | `GitUpdateRef refs/brot/backup/<obj-id> <sha>`, then `git branch -d` |
 | `branch` (remote) | Head fetched and recorded; lease target equals the recorded SHA | `branch-merged` | `GitFetch`, `GitUpdateRef refs/brot/backup/<obj-id> <sha>`, `GitPushDeleteLeased` (FR-DEL-7 command verbatim) |
 | `pr` | None (closing is reversible) | `pr-merged-or-closed` | Open: `GhPrClose`. Merged or closed: `MarkOnly` |
@@ -386,7 +387,7 @@ The verbs map to D-20's list as follows:
 | `custom` | None; always needs a human or `--force-agent` unless a check command exists | — | `MarkOnly` (a recorded clean) |
 | any | — | `object-cleaned` (evaluated by core from the store, not by a type) | — |
 
-The local-branch backup ref is a design addition: it costs one `update-ref` and makes a local branch restorable the same way FR-DEL-7 makes a remote one. File and directory modes (quarantine, trash, hard) apply only to `file` and `directory`, as D-4 scopes them. A worktree is recoverable because its check demands a clean tree and remote-reachable commits. T4 conflict C-4 asks for more (§15).
+The local-branch backup ref is a design addition: it costs one `update-ref` and makes a local branch restorable the same way FR-DEL-7 makes a remote one. File and directory modes (quarantine, trash, hard) apply only to `file` and `directory`, as D-4 scopes them. A worktree is recoverable because its check demands a clean tree and remote-reachable commits. Ignored files are the exception: `git worktree remove` deletes them without refusing, so `plan_clean` lists them (`git status --porcelain=v2 --ignored`) in the printed plan, and the deny list and sanity pass see them. T4 conflict C-4 asks for more (§15).
 
 ### 6.3 Contract test suite
 
@@ -482,7 +483,11 @@ The configuration key is `evaluate.triggers`, an array that defaults to `["on-de
 4. **Sections beyond objects:**
    - attribution per harness, which checks whether recent agent-shell registrations arrived `unattributed` (FR-HOOK-5a, T4 DG-06);
    - hooks per harness: installed, trusted or approved, and last event seen, from `hook_events` and harness config (FR-HOOK-9; how trust is read per harness is in §10.5);
-   - objects stuck in `cleaning`;
+   - objects stuck in `cleaning`. `--fix` recovers them from the claim records, never by guessing:
+     - no `pending` quarantine row (hard, trash, git, and PR effects): run `locate`; if the object is gone, write `cleaned`, otherwise write its derived status;
+     - a `pending` row with the original present and the destination absent: the move never happened; mark the row `abandoned` and write the derived status;
+     - original absent and destination present: the move completed; verify the destination (SHA-256 for `copy-verify-delete`), then mark the row `held` and the object `quarantined`;
+     - both present (an interrupted copy or delete): report both paths and change nothing; a human decides;
    - `--discover` candidates (FR-STAT-3);
    - the database on a network filesystem (§3.1).
 5. **Network warning.** `--all` prints "evaluating N checked blockers; this makes network calls" before running (FR-STAT-10).
@@ -495,16 +500,18 @@ The configuration key is `evaluate.triggers`, an array that defaults to `["on-de
 
 | # | Stage | Fails with |
 |---|---|---|
-| 1 | **Resolve.** The ID must be a registered object (FR-DEL-6). | `BROT301`, exit 3 |
-| 2 | **Fresh status (FR-OBJ-4c).** Re-evaluate the object's blockers (network allowed), call `locate`, and recompute `needs_validation`, then `derive_status`. If the result differs from the stored status, write the correction and refuse. | `BROT502`, exit 5 |
+| 1 | **Resolve.** The ID must be a registered object (FR-DEL-6) that is not already `cleaning`. | `BROT301`, exit 3; already `cleaning`: `BROT508`, exit 5 |
+| 2 | **Fresh status (FR-OBJ-4c).** Re-evaluate the object's blockers (network allowed), call `locate`, and recompute `needs_validation`, then `derive_status`. If the result differs from the stored status, write the correction and refuse. Under `--dry-run` the correction is reported, not written. | `BROT502`, exit 5 |
 | 3 | **Cleanable?** No unresolved blocker (FR-OBJ-7c), not `needs_validation` (FR-OBJ-5b), not `keep`. | `BROT503`, exit 5 |
 | 4 | **Type check.** `ObjectType::check` (FR-DEL-4). | `BROT504`, exit 5 (overridable) |
 | 5 | **Plan.** `plan_clean` produces `effects` and `roots`. | — |
 | 6 | **Sanity pass**, detailed in the list below. | Deny list: `BROT505`, exit 5 (not overridable). Sanity: `BROT506`, exit 5 (overridable). |
-| 7 | **Override gate (FR-DEL-9).** `--force` only from a human at a TTY. `--force-agent` requires `--reason`. Both clear stages 4 and 6b only, never 6c. Each override appends an `override` action with the session, trust, and reason, and `object list` shows a `! overridden` marker. | `BROT201`, exit 2 for a bad flag combination |
+| 7 | **Override gate (FR-DEL-9).** `--force` only from a human at a TTY. `--force-agent` requires `--reason`. Both clear stages 4 and 6b only, never 6c. An override is recorded in the plan here and persisted in stage 10a as an `override` action with the session, trust, and reason; `object list` then shows a `! overridden` marker. An override that cleared stage 4 also selects the effect variant that needs it (for a worktree, `git worktree remove --force`); the deny list (6c) is never affected. | `BROT201`, exit 2 for a bad flag combination |
 | 8 | **Confirm (R8.1).** Whenever stdin is a TTY: a stderr prompt listing the plan, skipped by `--yes`. `--no-input` without `--yes` fails. With no TTY there is no prompt, which is the agent case in FR-DEL-8 and D-3. If a harness ever gives an agent shell a TTY (V9), the T4 skill passes `--yes`, which supplies consent and overrides nothing. | `BROT205`, exit 2 |
-| 9 | **Dry run** stops here and prints the plan with no side effects (FR-DEL-5, R8.6). | — |
-| 10 | **Execute.** Write `cleaning` (own transaction); re-`lstat` every path immediately before acting, refusing if anything changed since stage 6; `execute`; then write the final status, any `quarantine_items` row, and the `clean` action in one transaction. | `BROT101`, exit 1 |
+| 9 | **Dry run** stops here and prints the plan with no side effects (FR-DEL-5, R8.6). Every earlier stage is read-only under `--dry-run`: stage 2 reports without correcting, and stage 7 persists nothing. Blocker check commands still run, as they do for `blocker eval`. | — |
+| 10 | **Claim, then execute.** (a) **Claim**, in one `BEGIN IMMEDIATE` transaction: re-read the stage-3 facts (stored status, unresolved blockers, `needs_validation`, `keep`) and refuse if any changed since stage 3. Otherwise write `cleaning`, any `override` action, and, for quarantine, a `quarantine_items` row in state `pending` holding both paths and the method. (b) Re-`lstat` every path, refusing if anything changed since stage 6; a refusal returns the object to its derived status and marks the row `abandoned`. (c) `execute`. (d) In one transaction: the final status, the row to `held` with `moved_at`, and the `clean` action. | Claim: `BROT508`, exit 5. Effect: `BROT101`, exit 1 |
+
+**The `cleaning` claim.** `BEGIN IMMEDIATE` serializes writers but does not revalidate what an earlier transaction read, so stage 10a re-reads the facts that stage 3 approved. From the claim until stage 10d, any write that could make the object uncleanable or change its plan refuses with `BROT508`: `blocker add`, `object validate`, `object update`, and a second `object clean`. A crash leaves the claim in place for `doctor --fix` (§8.3).
 
 Stage 6, the sanity pass (FR-DEL-1–3a), works over the whole effect set:
 1. **Expand the path set.** Expand every root to its full path set by walking without following symlinks (`lstat`). This is the "full resolved set" that `--dry-run` prints.
@@ -526,7 +533,7 @@ Stage 6, the sanity pass (FR-DEL-1–3a), works over the whole effect set:
   - Same volume (compared by `st_dev`): one `rename(2)`.
   - Different volume: copy, verify (size + SHA-256 of every file), then delete (FR-DEL-14).
   - Retention defaults to 14 days. `brot quarantine purge` removes `held` items older than the retention window; nothing expires on its own.
-  - `brot object restore <id>` renames the item back and refuses if the original path is occupied (FR-DEL-11).
+  - `brot object restore <id>` refuses if the original path is occupied (`BROT507`, FR-DEL-11), then reverses the recorded method. A `rename` item is renamed back. A `copy-verify-delete` item lives on another volume, where `rename(2)` fails with `EXDEV`, so restore copies it to a temporary sibling of the original path, verifies size + SHA-256, re-checks that the original path is still free, renames the sibling into place, and only then deletes the quarantine copy.
 - **`trash`:** the `trash` crate (5.3.0; the README says "The library supports Windows, macOS, …"), compiled only for `target_os = "macos"`. Choosing it on Linux is `BROT203`, exit 2 (FR-DEL-12).
 - **`hard`:** `unlink` or recursive remove of the sanity-passed set (FR-DEL-13).
 
@@ -790,12 +797,13 @@ stale-after = "6h"
 | `BROT401` | 4 | `gh` not authenticated |
 | `BROT402` | 4 | Trust level not allowed for this action (check command, `--as-human`, `--force` without TTY) |
 | `BROT501` | 5 | Database schema newer than this binary |
-| `BROT502` | 5 | Stored status was stale; corrected, clean refused (FR-OBJ-4c) |
+| `BROT502` | 5 | Stored status was stale; corrected (only reported under `--dry-run`), clean refused (FR-OBJ-4c) |
 | `BROT503` | 5 | Not cleanable: blockers, `needs_validation`, or `keep` |
 | `BROT504` | 5 | Type check refused (overridable) |
 | `BROT505` | 5 | Deny list (never overridable) |
 | `BROT506` | 5 | Sanity pass refused (overridable) |
 | `BROT507` | 5 | Remote branch moved (lease failed) or restore target occupied |
+| `BROT508` | 5 | Object is being cleaned, or its cleanability changed between check and claim (§9 stage 10a) |
 | `BROT901` / `BROT902` | 130 / 143 | SIGINT / SIGTERM (`signal-hook`) |
 
 - **Envelope (R7.8).** Under a machine format, the error goes to stderr as `{"error":{"code":"BROT503","message":"…","hint":"run 'brot blocker list --mine'"}}`. stdout stays empty on error.
@@ -922,7 +930,7 @@ Milestones: **P01** scaffold · **P02** core registry · **P03** status, blocker
 | FR-DEL-8 | §9 stage 8 | P05 |
 | FR-DEL-9 | §9 stage 7 | P05 |
 | FR-DEL-10 | §9 modes, §13 | P05 |
-| FR-DEL-11 | §9, §3.2 `quarantine_items` | P05 |
+| FR-DEL-11 | §9, §3.2 `quarantine_items`, §8.3 recovery | P05 |
 | FR-DEL-12 | §9 `trash` | P05 |
 | FR-DEL-13 | §9 `hard` | P05 |
 | FR-DEL-14 | §9 `quarantine` | P05 |
