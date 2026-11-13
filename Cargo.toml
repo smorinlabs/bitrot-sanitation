@@ -1,0 +1,89 @@
+[package]
+name = "bitrot-sanitation"
+description = "brot: a per-machine registry and safe cleanup tool for objects coding agents create"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+autobins = false
+build = "build.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "brot"
+path = "src/main.rs"
+
+[dependencies]
+bitrot-sanitation-core = { path = "crates/core", version = "0.1.0" }
+bitrot-sanitation-cli = { path = "crates/cli", version = "0.1.0" }
+anyhow.workspace = true
+etcetera.workspace = true
+jiff.workspace = true
+rusqlite.workspace = true
+rusqlite_migration.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+signal-hook.workspace = true
+
+[build-dependencies]
+jiff.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+[workspace]
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+
+[workspace.dependencies]
+# Blueprint-pinned (design §16)
+anyhow = "1.0.104"
+assert_cmd = "2.2.2"
+clap = { version = "4.6.6", features = ["derive", "env", "wrap_help"] }
+clap_complete = "4.6.9"
+etcetera = "0.11.0"
+insta = "1.48.0"
+predicates = "3.1.4"
+proptest = "1.11.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.151"
+signal-hook = { version = "0.4.4", default-features = false }
+thiserror = "2.0.20"
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# Not covered by the blueprint (Q25.A, design §16)
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+rusqlite_migration = "2.7.0"
+# Chosen at P01 (P01-T02)
+jiff = "0.2.43"
+shell-words = "1.1.1"
+toml = "1.2.1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+unnecessary_safety_comment = "deny"
+disallowed_types = "deny"
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"

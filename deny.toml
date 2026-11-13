@@ -1,0 +1,15 @@
+# cargo-deny bans (R02, F008). Run: cargo deny --all-features check bans
+# `wrappers` must list every direct dependent of a banned crate.
+[bans]
+multiple-versions = "warn"
+deny = [
+  # Argument parsing belongs to the CLI layer only.
+  { crate = "clap", wrappers = ["bitrot-sanitation-cli", "clap_complete"], reason = "argument parsing belongs to crates/cli (design §1.1)" },
+  # SQLite belongs to the facade's SqliteStore adapter only.
+  { crate = "rusqlite", wrappers = ["bitrot-sanitation", "rusqlite_migration"], reason = "persistence adapters live in the facade (design §1.1)" },
+  # anyhow is for the binary boundary only (R67).
+  { crate = "anyhow", wrappers = ["bitrot-sanitation"], reason = "anyhow only in the binary (R67)" },
+  # brot is synchronous (R05): no async executor anywhere in the tree.
+  { crate = "tokio", reason = "brot is synchronous (R05)" },
+  { crate = "async-std", reason = "brot is synchronous (R05)" },
+]

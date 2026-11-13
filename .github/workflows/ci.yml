@@ -1,0 +1,54 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-nextest@0.9.146,cargo-deny@0.20.2
+      - run: make check
+      - run: just fmt-check lint typecheck deny no-tokio
+      - run: just test --profile ci
+      # V7: SQLite is compiled in, not linked from the system.
+      - name: release binary links no system SQLite
+        run: |
+          just release
+          if [ "$RUNNER_OS" = "macOS" ]; then links=$(otool -L target/release/brot); else links=$(ldd target/release/brot); fi
+          echo "$links"
+          if echo "$links" | grep -q libsqlite3; then echo "brot links a system libsqlite3 (V7)"; exit 1; fi
+          ./target/release/brot --version
+
+  msrv-floor:
+    name: msrv-floor (1.96)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets --locked

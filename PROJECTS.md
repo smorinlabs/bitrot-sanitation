@@ -17,7 +17,7 @@ Rules for every project:
 
 ---
 
-## [ ] Project P01: Scaffold from the blueprint (v0.1.0)
+## [~] Project P01: Scaffold from the blueprint (v0.1.0)
 **Goal/Requirement**: An empty but conformant workspace that builds `brot` as one binary with SQLite bundled, following the `rs-launch-blueprint` `v0.2.0` decisions cited by NFR-4.
 - Requirements: NFR-1, NFR-1a, NFR-3 (global flags), NFR-4, NFR-STO-5 (`Dirs` value).
 - Design: §1.1, §12.1 global flags, §13 paths, §14 catalog skeleton, §16.
@@ -26,16 +26,16 @@ Rules for every project:
 - Any domain behavior, schema, or command beyond `--help` and `--version`.
 
 ### Tests & Tasks
-- [ ] [P01-TS01] `tests/workspace_edges.rs` asserts the three-package edge set (facade → core, cli; cli → core; core → nothing) and core's dependency allow-list (R02)
-- [ ] [P01-TS02] `assert_cmd` tests: bare `brot` prints help to stdout and exits 0; `brot --version` prints `brot <semver>`; `brot --version -o json` prints `{"version","commit","built"}`; an unknown command exits 2 with the error envelope under `--json` (R7.9, R4.6, R7.8)
-- [ ] [P01-TS03] `insta` snapshot of top-level `--help` (R33)
-- [ ] [P01-TS04] `ErrorCode` row test pins `BROT000`–`BROT902` and their exit codes (§14)
-- [ ] [P01-TS05] A traceability check fails if any `FR-`/`NFR-` ID in `docs/requirements.md` is missing from `docs/design.md` §17
-- [ ] [P01-T01] Root-package workspace: `bitrot-sanitation` (facade, `[[bin]] name = "brot"`), `crates/core`, `crates/cli`; `[workspace.lints]` with `unsafe_code = "forbid"`; `rust-version = "1.96"`, edition 2024
-- [ ] [P01-T02] Dependencies at the versions in design §16: `clap`, `clap_complete`, `thiserror`, `anyhow`, `signal-hook`, `serde`, `serde_json`, `etcetera`, `tracing`, `tracing-subscriber`, `rusqlite` 0.41.1 (`bundled`), `rusqlite_migration` 2.7.0; choose and pin `toml`, `shell-words`, `jiff`
-- [ ] [P01-T03] `deny.toml` bans (R02), `.config/nextest.toml` (R32), `justfile` (`just all` = fmt, lint, typecheck, test), `Makefile` `check` target for toolchain prerequisites
-- [ ] [P01-T04] CI: ubuntu and macOS legs, `msrv-floor` job, `cargo deny`; proves V7 (`bundled` builds on both)
-- [ ] [P01-T05] `Dirs` value (R57) and the R67 boundary in `main` (signals, broken pipe, envelope)
+- [x] [P01-TS01] `tests/workspace_edges.rs` asserts the three-package edge set (facade → core, cli; cli → core; core → nothing) and core's dependency allow-list (R02)
+- [x] [P01-TS02] `assert_cmd` tests: bare `brot` prints help to stdout and exits 0; `brot --version` prints `brot <semver>`; `brot --version -o json` prints `{"version","commit","built"}`; an unknown command exits 2 with the error envelope under `--json` (R7.9, R4.6, R7.8)
+- [x] [P01-TS03] `insta` snapshot of top-level `--help` (R33)
+- [x] [P01-TS04] `ErrorCode` row test pins `BROT000`–`BROT902` and their exit codes (§14)
+- [x] [P01-TS05] A traceability check fails if any `FR-`/`NFR-` ID in `docs/requirements.md` is missing from `docs/design.md` §17
+- [x] [P01-T01] Root-package workspace: `bitrot-sanitation` (facade, `[[bin]] name = "brot"`), `crates/core`, `crates/cli`; `[workspace.lints]` with `unsafe_code = "forbid"`; `rust-version = "1.96"`, edition 2024
+- [x] [P01-T02] Dependencies at the versions in design §16: `clap`, `clap_complete`, `thiserror`, `anyhow`, `signal-hook`, `serde`, `serde_json`, `etcetera`, `tracing`, `tracing-subscriber`, `rusqlite` 0.41.1 (`bundled`), `rusqlite_migration` 2.7.0; choose and pin `toml`, `shell-words`, `jiff`
+- [x] [P01-T03] `deny.toml` bans (R02), `.config/nextest.toml` (R32), `justfile` (`just all` = fmt, lint, typecheck, test), `Makefile` `check` target for toolchain prerequisites
+- [~] [P01-T04] CI: ubuntu and macOS legs, `msrv-floor` job, `cargo deny`; proves V7 (`bundled` builds on both)
+- [x] [P01-T05] `Dirs` value (R57) and the R67 boundary in `main` (signals, broken pipe, envelope)
 - [ ] [P01-T06] `.claude/settings.json` `companyAnnouncements` entry (global rule), confirmed with the owner first
 - [ ] Regression Test Status
 
