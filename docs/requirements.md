@@ -2,8 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | **Final — requirements complete (2026-11-12)** |
-| Phase | Requirements only. No milestones, no implementation. |
+| Status | **Final — requirements complete (2026-11-12); amended by design (D-20, D-21, D-22)** |
+| Phase | Requirements. The design (`design.md`) and milestones (`../PROJECTS.md`) build on this file; no implementation yet. |
 | Repo | `smorinlabs/bitrot-sanitation` (not created; needs approval). Crate `bitrot-sanitation`, binary `brot`. |
 | Companion | `smorinlabs/bitrot-sanitation-skill` (T4) consumes §5 (hooks) and §3–§7 (commands). |
 | Evidence | Per-harness research reports with per-claim citations: `research/claude-code.md`, `research/codex.md`, `research/opencode.md`, `research/muse.md`. |
@@ -53,6 +53,9 @@ Agents lose track of what they created (files, worktrees, branches, PRs, cloud r
 | D-17 | Batch review: accept the rows drafted from the brief and the research? | **Confirmed as written.** Every row previously marked Proposed is now Confirmed (D-17). This includes FR-DEL-3a, FR-DEL-4, FR-DEL-6, FR-DEL-14, FR-HOOK-2, FR-HOOK-8, FR-HOOK-19, and FR-CLOUD-7. | 2026-11-12 |
 | D-18 | Q20: how should `brot` use `smorinlabs/rs-launch-blueprint`? | **As the stack reference, not as a template.** The blueprint has no Rust code yet. Its P02 research decisions guide the design phase, which scaffolds `brot` by hand and researches SQLite access separately, because the blueprint does not cover it. `brot` thereby becomes the first real test of those proposals (blueprint P03). | 2026-11-12 |
 | D-19 | PR #1 review (Copilot, 9 findings): fix internal contradictions? | **Fixed in place.** Branch locators carry the full ref and remote (FR-OBJ-2); only real OpenCode lifecycle termination ends a session (FR-HOOK-12); OpenCode's attribution-only `execute.before` is allowed (FR-HOOK-19); report-only `doctor` writes nothing (FR-STAT-9); linked worktrees are not repo roots and quarantine purge/restore is permitted (FR-DEL-3a); remote branch deletes are leased and backed up (FR-DEL-4, FR-DEL-7); network scope covers configured triggers and git-remote cleanup (NFR-2). | 2026-11-12 |
+| D-20 | Q23 (part of Q-EXT): how are object types made extensible? | **Internal trait now; loading method deferred.** One `ObjectType` trait carries the type-specific behavior (list/locate, check of state and blockers, sanity-pass contributions, delete/clean). Every built-in type implements it, and a contract test suite runs against every implementation. Choosing between external `brot-<type>` binaries on `PATH`, compiled-in Cargo features, or WASM components is deferred (OOS-5). | 2026-11-12 |
+| D-21 | Q24 (Q-CHAIN): should session links widen the default object scope? | **Follow `continues` backward and `spawned` downward; forks get a hint.** A session's default related objects are its own, plus those of every earlier session on its `continues` chain, plus those of its `spawned` subagents, recursively. A `forked_from` session does not inherit its parent's objects; it prints one hint line instead (for example `3 objects in parent session <id>; use --session`). A missing link falls back to D-7 (own objects only) and is never guessed. `--all` and `--session <id>` keep their meaning. Amends FR-OBJ-13; FR-SES-5 uses the same scope. | 2026-11-12 |
+| D-22 | Q26 (design phase): which command surface satisfies NFR-3? | **Noun-verb canonical commands** (CLI Design Standard R1.1), for example `brot object clean`, `brot blocker list --mine`. Command spellings in the FR rows below are kept as written and map to canonical commands through the table in `design.md` §12.2. Requirement IDs and behavior are unchanged. | 2026-11-12 |
 | D-4 | Q-AUTH part 2: how are local files deleted? | **Configurable.** Three modes: `brot` quarantine (with `brot restore` and `brot purge`), macOS Trash (available on macOS only), and hard delete. | 2026-11-12 |
 
 ---
@@ -86,7 +89,7 @@ Agents lose track of what they created (files, worktrees, branches, PRs, cloud r
 | FR-OBJ-10 | An object can be registered by several sessions, from one or more harnesses. Each registration is kept as its own record. Registering an existing (type, locator) adds a registration and never creates a duplicate object (FR-OBJ-8). | Decided (D-7) |
 | FR-OBJ-11 | Object history is an append-only action log. Each entry records: action (`register`, `update`, `link`, `note`, `blocker-add`, `blocker-resolve`, `clean`, `clean-manual`, `restore`, `adopt`), object, session ID, harness, machine hostname, OS user, timestamp (UTC), and `brot` version. | Decided (D-7) |
 | FR-OBJ-12 | `brot mark-cleaned <id> [--note …]` records that an object was cleaned outside `brot` (`clean-manual`). It verifies the object is actually gone where that can be checked, and records the result either way. | Decided (D-7) |
-| FR-OBJ-13 | A session's **related objects** are those with at least one action-log entry from that session. By default `status`, `blockers`, and the session-start FYI show only the calling session's related objects. `--all` and `--session <id>` widen or change the scope. | Decided (D-7) |
+| FR-OBJ-13 | A session's **related objects** are those with at least one action-log entry from that session, **plus** those of every session reached by following its `continues` links backward and its `spawned` links downward, recursively (D-21). `forked_from` links are not followed; a fork shows one hint line naming the parent session and its object count. A missing link means only the session's own objects (D-7); `brot` never guesses a link. By default `status`, `blockers`, and the session-start FYI show only the calling session's related objects. `--all` and `--session <id>` widen or change the scope; `--session <id>` applies the same rule from `<id>`. | Decided (D-7, amended by D-21) |
 | FR-OBJ-13a | With no calling session (a human at a plain terminal), the default scope is all objects on the machine. | Confirmed (D-17) |
 
 ## 4. Session registry (FR-SES)
@@ -97,7 +100,7 @@ Agents lose track of what they created (files, worktrees, branches, PRs, cloud r
 | FR-SES-2 | Each session records its on-disk transcript/session location, captured once at registration (the table in §5.3 lists per-harness paths). No later lookup is needed. | Confirmed (D-17) |
 | FR-SES-3 | Sessions link to each other: `continues` (resume/clear/compact chain), `forked_from`, and `spawned` (parent → subagent). | Confirmed (D-17) |
 | FR-SES-4 | Each session has a liveness state: `active`, `ended` (end hook seen), or `presumed-dead` (no end hook and the process/liveness check failed). | Confirmed (D-17) |
-| FR-SES-5 | Each session has a cleanup state, computed over its related objects (FR-OBJ-13): `clean` (none outstanding), `outstanding`, or `blocked`. | Confirmed (D-17) |
+| FR-SES-5 | Each session has a cleanup state, computed over its related objects (FR-OBJ-13, including the D-21 scope): `clean` (none outstanding), `outstanding`, or `blocked`. | Confirmed (D-17); scope per D-21 |
 | FR-SES-6 | Session records survive crashes. Registration writes durably at `SessionStart` before any other work. | Confirmed (D-17) |
 | FR-SES-7 | `brot adopt <object-id or session-id>` lets a live session take on objects, typically a dead session's orphaned objects. Adoption adds an `adopt` action, which makes the objects related to the adopting session (FR-OBJ-13). | Decided (D-8) |
 
@@ -241,8 +244,8 @@ Versions checked on 2026-11-12: Claude Code 2.1.322, Codex CLI 0.167.2, OpenCode
 
 | ID | Question | Status |
 |---|---|---|
-| Q-EXT | Extensibility of object types through callbacks or plugins. T7 (`simonw/llm` plugin pattern research) will inform this. | **Open — deferred by brief** |
-| Q-CHAIN | D-7 scopes "related objects" by session ID. After `/clear` or a fork, the new ID has no actions on the earlier objects. Should `continues` / `forked_from` links (FR-SES-3) widen the default scope? Left for the design phase; `--session <id>` covers it manually. | Open |
+| Q-EXT | Extensibility of object types through callbacks or plugins. T7 (`simonw/llm` plugin pattern research) informed this. | **Seam decided (D-20); loading method deferred** (OOS-5) |
+| Q-CHAIN | D-7 scopes "related objects" by session ID. After `/clear` or a fork, the new ID has no actions on the earlier objects. Should `continues` / `forked_from` links (FR-SES-3) widen the default scope? | **Resolved (D-21):** `continues` and `spawned` widen it; `forked_from` does not (hint line instead). See FR-OBJ-13. |
 
 ## 12. Out of scope (v1)
 
@@ -251,10 +254,10 @@ Confirmed by the user in D-12 (2026-11-12).
 | ID | Out of scope | Note |
 |---|---|---|
 | OOS-1 | The agent-facing plugin and skill | Task T4. |
-| OOS-2 | Milestones and implementation design | Next phase. |
+| OOS-2 | Milestones and implementation design | Done in the design phase: `design.md` and `../PROJECTS.md`. |
 | OOS-3 | A pre-tool guard hook that blocks raw deletes | D-5. May be added later. |
 | OOS-4 | `brot` deleting cloud resources | D-2. `brot` prints the command instead. |
-| OOS-5 | Pluggable object types and providers | Q-EXT, informed by T7. |
+| OOS-5 | Pluggable object types and providers | The internal `ObjectType` trait and its contract tests are in scope (D-20). Loading types from outside the binary (external binaries, Cargo features, or WASM) stays out of scope for v1. |
 | OOS-6 | A background daemon or scheduled job | D-6. Triggers must still fit the same config (FR-STAT-5). |
 | OOS-7 | Syncing the registry across machines | Explicitly excluded. `brot` is per-machine. Export/import moves data between machines but does not sync. |
 | OOS-8 | Remote and cloud agent sessions (for example claude.ai/code web sessions, Codex cloud tasks) | `brot` is for a machine the user works on directly. A remote VM used like a local machine (for example an AWS host you SSH into and run agents on) is in scope, because `brot` simply runs there as its own machine. |
