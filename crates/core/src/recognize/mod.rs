@@ -207,12 +207,16 @@ pub(crate) fn recognize_counted(
     (out, st.steps)
 }
 
-/// The one PR URL `stdout` prints on a line of its own, if exactly one
-/// distinct URL is printed and `gh` did not say the PR already exists.
+/// The PR URL on the last non-empty line of `stdout`, if no other
+/// distinct PR URL is printed and `gh` did not say the PR already exists.
+/// `gh pr create` is the line's last command and prints its URL last, so a
+/// URL another command printed earlier is never on that line.
 fn single_pr_url(stdout: &str) -> Option<String> {
     if stdout.to_ascii_lowercase().contains("already exists") {
         return None;
     }
+    let last = stdout.lines().map(str::trim).rfind(|l| !l.is_empty())?;
+    crate::types::canonical_pr_url(last).ok()?;
     let mut found: Option<(String, String)> = None;
     for line in stdout.lines().map(str::trim) {
         if line.is_empty() || line.chars().any(char::is_whitespace) {
@@ -402,6 +406,7 @@ impl State<'_> {
                     self.pr_creates += 1;
                     self.pr_blocked |= quiet
                         || !self.last
+                        || cmd.stdout_redirected
                         || argv[3..]
                             .iter()
                             .flatten()
@@ -420,8 +425,16 @@ impl State<'_> {
             }
             "cd" | "pushd" => Effect::Cd(self.cd(name, &argv[1..])),
             "exit" | "return" | "logout" => {
-                // Nothing after it on the line runs.
-                self.stopped = true;
+                // Nothing after it on the line runs. A literal non-zero
+                // status would have failed the line, which then registers
+                // nothing, so on a recognized line that `exit` did not run
+                // (`cmd || exit 1`).
+                let status = argv
+                    .get(1)
+                    .map(|a| a.as_deref().and_then(|a| a.parse::<i64>().ok()));
+                if !matches!(status, Some(Some(n)) if n % 256 != 0) {
+                    self.stopped = true;
+                }
                 Effect::Neutral
             }
             n if MOVES_CWD.contains(&n) => Effect::Unknown,

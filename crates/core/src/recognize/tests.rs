@@ -1733,7 +1733,7 @@ fn text_the_shell_does_not_run_registers_nothing() {
         // (b) nothing after `exit`, `return` or `logout` runs.
         "echo done; exit 0; git branch main",
         "exit\ngit branch main",
-        "return 1; git branch main",
+        "return 0; git branch main",
         "logout; git branch main",
         // (c) an unquoted heredoc joins a line ending in `\` with the next,
         // so the body does not end at the first delimiter line.
@@ -1797,4 +1797,96 @@ fn oversized_commands_are_not_scanned() {
     let cmd = format!("{}git branch x", "cd a && ".repeat(8000));
     assert!(cmd.len() < MAX_COMMAND_BYTES);
     assert!(run(&cmd).is_empty());
+}
+
+// ---------------------------------------------------------------- second review
+
+/// N2: an `exit` with a literal non-zero status that ran would have made
+/// the line fail, and a failed line registers nothing; so on a line that
+/// succeeded it did not run, and recognition goes on.
+#[test]
+fn a_guard_exit_with_a_non_zero_status_does_not_stop_recognition() {
+    check_rows(&[
+        (
+            "git fetch origin || exit 1\ngit branch t1",
+            &["git-branch branch:refs/heads/t1 cwd=/r/demo"],
+        ),
+        (
+            "git fetch -q || exit 1; git worktree add -b t4 /abs/t4-wt",
+            &[
+                "git-worktree-add worktree:/abs/t4-wt cwd=/r/demo",
+                "git-worktree-add-branch branch:refs/heads/t4 cwd=/r/demo repo=/abs/t4-wt",
+            ],
+        ),
+        (
+            "test -d x || return 2; git branch t2",
+            &["git-branch branch:refs/heads/t2 cwd=/r/demo"],
+        ),
+    ]);
+    check_none(&[
+        "echo done; exit 0; git branch main",
+        "exit; git branch main",
+        "exit 00; git branch main",
+        "exit 256; git branch main",
+        "exit $CODE; git branch main",
+        "exit foo; git branch main",
+        "return; git branch main",
+        "logout 0; git branch main",
+        "true || exit 0; git branch main",
+    ]);
+}
+
+/// Residual of R5: the URL must be `gh pr create`'s own output.
+#[test]
+fn gh_pr_create_needs_its_own_url_on_the_last_line() {
+    let seven = "https://github.com/o/x/pull/7";
+    for (cmd, stdout) in [
+        // Its stdout went elsewhere: the URL came from another command.
+        (
+            "gh pr view 7 --json url -q .url; gh pr create --fill >/dev/null",
+            seven,
+        ),
+        (
+            "gh pr view 7 --json url -q .url; gh pr create --fill > out",
+            seven,
+        ),
+        (
+            "gh pr view 7 --json url -q .url; gh pr create --fill >> out",
+            seven,
+        ),
+        (
+            "gh pr view 7 --json url -q .url; gh pr create --fill &>/dev/null",
+            seven,
+        ),
+        (
+            "gh pr view 7 --json url -q .url; gh pr create --fill 1>/dev/null",
+            seven,
+        ),
+        (
+            "gh pr view 7 --json url -q .url; gh pr create --fill >&2",
+            seven,
+        ),
+        (
+            "gh pr view 7 --json url -q .url; gh pr create --fill 1>&2",
+            seven,
+        ),
+        // Not on the last non-empty line: something printed after it.
+        (
+            "gh pr create --fill",
+            "https://github.com/o/x/pull/7\ndone\n",
+        ),
+    ] {
+        assert!(gh(cmd, Some(stdout)).is_empty(), "{cmd:?}");
+    }
+    let want = [format!("gh-pr-create pr:{PR_URL} cwd=/r/demo")];
+    assert_eq!(
+        gh(
+            "git push && gh pr create --fill",
+            Some(&format!("{PR_URL}\n\n"))
+        ),
+        want
+    );
+    assert_eq!(gh("gh pr create --fill 2>/dev/null", Some(PR_URL)), want);
+    assert_eq!(gh("gh pr create --fill 2>&1", Some(PR_URL)), want);
+    assert_eq!(gh("gh pr create --fill < body.md", Some(PR_URL)), want);
 }

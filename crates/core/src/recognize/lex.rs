@@ -45,6 +45,9 @@ pub(crate) struct SimpleCommand {
     pub(crate) words: Vec<Word>,
     /// It holds a construct the scanner does not model (a subshell).
     pub(crate) opaque: bool,
+    /// One of its redirections sends standard output elsewhere (`>`,
+    /// `>>`, `>|`, `&>`, `>&`, or any of them on fd 1).
+    pub(crate) stdout_redirected: bool,
 }
 
 /// A whole command line: each simple command with the operator after it.
@@ -272,6 +275,7 @@ impl Scanner {
                     }
                     Some('>') => {
                         self.end_word()?;
+                        self.cmd.stdout_redirected = true;
                         self.i += 2;
                         if self.peek(0) == Some('>') {
                             self.i += 1;
@@ -378,12 +382,20 @@ impl Scanner {
 
     fn redirect(&mut self, c: char) -> Option<()> {
         // A word of digits right before the operator is a file descriptor.
+        let mut fd = None;
         if self.word.started
             && !self.word.quoted
             && !self.word.unresolvable
             && self.word.raw.chars().all(|d| d.is_ascii_digit())
         {
-            self.word = RawWord::default();
+            fd = Some(std::mem::take(&mut self.word).raw);
+        }
+        if c == '>'
+            && fd
+                .as_deref()
+                .is_none_or(|f| f.parse::<u64>().ok() == Some(1))
+        {
+            self.cmd.stdout_redirected = true;
         }
         self.end_word()?;
         let next = self.peek(1);
