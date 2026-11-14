@@ -8,7 +8,9 @@ use serde_json::json;
 
 use super::{ObjectSummary, Services, summary, usage};
 use crate::context::Caller;
-use crate::dbio::{Dump, FORMAT, FORMAT_VERSION, KeepReason, PRUNE_IN_PROGRESS, prune_plan};
+use crate::dbio::{
+    Dump, FORMAT, FORMAT_VERSION, KeepReason, PRUNE_IN_PROGRESS, object_rows, prune_plan,
+};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{Action, ActionId, ObjectId, format_ts};
 use crate::ports::DumpFiles;
@@ -203,6 +205,7 @@ impl Services<'_> {
         if req.dry_run || plan.prune.is_empty() {
             return Ok(report);
         }
+        let exported = snapshot.tables.clone();
         let bytes = self.dump_from(snapshot, machine_id).to_json();
         let path = files.save_backup(&bytes).map_err(|e| {
             BrotError::new(
@@ -211,13 +214,17 @@ impl Services<'_> {
             )
         })?;
         let export = path.display().to_string();
-        report.objects = store::write(self.store, |tx| {
-            let now_plan = prune_plan(&tx.snapshot()?.tables, &cutoff);
-            let ids: Vec<ObjectId> = now_plan
+        let (objects, changed) = store::write(self.store, |tx| {
+            let current = tx.snapshot()?.tables;
+            let still = prune_plan(&current, &cutoff).prune;
+            // Delete only what the export holds exactly: an object that
+            // changed since, or that no longer qualifies, is spared.
+            let (ids, changed): (Vec<ObjectId>, Vec<ObjectId>) = plan
                 .prune
-                .into_iter()
-                .filter(|id| plan.prune.contains(id))
-                .collect();
+                .iter()
+                .copied()
+                .filter(|id| still.contains(id))
+                .partition(|id| object_rows(&exported, *id) == object_rows(&current, *id));
             let objects = summaries(tx, &ids)?;
             let now = self.now();
             let actor = self.actor(tx, caller, &now)?;
@@ -230,8 +237,14 @@ impl Services<'_> {
                 &now,
             )?;
             tx.prune_objects(&ids)?;
-            Ok(objects)
+            Ok((objects, changed))
         })?;
+        report.objects = objects;
+        report.kept.extend(changed.into_iter().map(|id| KeptView {
+            id,
+            reason: KeepReason::ChangedDuringPrune,
+        }));
+        report.kept.sort_by_key(|k| k.id);
         report.export = Some(export);
         Ok(report)
     }
@@ -548,6 +561,63 @@ mod tests {
         );
         assert_eq!(snap(&store), before);
         assert!(files.backups.lock().expect("lock").is_empty());
+    }
+
+    /// Adds a note to `target` while the export is being saved.
+    struct NoteDuringExport<'a> {
+        svc: Services<'a>,
+        target: ObjectId,
+        inner: FakeDumpFiles,
+    }
+
+    impl DumpFiles for NoteDuringExport<'_> {
+        fn read(&self, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path)
+        }
+        fn write(&self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+            self.inner.write(path, bytes)
+        }
+        fn save_backup(&self, bytes: &[u8]) -> std::io::Result<PathBuf> {
+            self.svc
+                .object_note(&agent(), self.target, "late note")
+                .expect("note");
+            self.inner.save_backup(bytes)
+        }
+    }
+
+    #[test]
+    fn an_object_that_changes_after_the_export_is_spared() {
+        let w = World::new();
+        let store = InMemoryStore::new();
+        let (a, b, _) = seeded(&w, &store);
+        let files = NoteDuringExport {
+            svc: w.svc(&store),
+            target: a,
+            inner: FakeDumpFiles::default(),
+        };
+        let req = PruneRequest {
+            cutoff: after(),
+            dry_run: false,
+            yes: true,
+        };
+        let r = w
+            .svc(&store)
+            .db_prune(&agent(), &req, &files)
+            .expect("prune");
+        assert_eq!(r.objects.iter().map(|o| o.id).collect::<Vec<_>>(), [b]);
+        assert_eq!(
+            r.kept,
+            [KeptView {
+                id: a,
+                reason: KeepReason::ChangedDuringPrune
+            }]
+        );
+        read(&store, |s| {
+            assert!(s.object(a)?.is_some(), "a's late note is in no export");
+            assert!(s.object(b)?.is_none());
+            Ok(())
+        })
+        .expect("read");
     }
 
     #[test]

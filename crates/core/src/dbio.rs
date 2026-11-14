@@ -172,6 +172,9 @@ pub enum KeepReason {
     BlockerReference,
     /// It has a `pending` or `held` quarantine item.
     Quarantined,
+    /// Its rows changed between the export and the delete, so the export
+    /// would not hold what the delete removes.
+    ChangedDuringPrune,
 }
 
 /// What `db prune` would delete.
@@ -265,6 +268,30 @@ pub fn prune_plan(tables: &Tables, cutoff: &str) -> PrunePlan {
         prune: set.into_iter().map(ObjectId).collect(),
         kept,
     }
+}
+
+/// Every row that belongs to object `id`: its own row and the rows that
+/// refer to it. `db prune` compares these between the export and the
+/// delete.
+#[must_use]
+pub fn object_rows(tables: &Tables, id: crate::model::ObjectId) -> Vec<(&'static str, Row)> {
+    let mut out = Vec::new();
+    for table in TABLES {
+        let cols: &[&str] = match table {
+            "objects" => &["id"],
+            "object_links" => &["src", "dst"],
+            "registrations" | "notes" | "blockers" | "quarantine_items" | "action_log" => {
+                &["object_id"]
+            }
+            _ => continue,
+        };
+        for r in tables.get(table).map_or(&[][..], Vec::as_slice) {
+            if cols.iter().any(|c| int(r, c) == Some(id.0)) {
+                out.push((table, r.clone()));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
