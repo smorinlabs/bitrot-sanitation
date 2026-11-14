@@ -164,3 +164,26 @@ fn stdin_is_null_and_output_is_captured_and_bounded() {
     assert!(run.truncated);
     assert_eq!(run.stderr, "to-stderr\n");
 }
+
+/// Review F16: a group kill that fails (the `kill` program exits non-zero)
+/// is not taken as success: the run ends `kill-failed`, which is unknown,
+/// within a bounded wait.
+#[test]
+fn a_failed_group_kill_is_unknown_and_bounded() {
+    let dir = support::temp_dir("cmd-killfail");
+    let p = stub(&dir, "slow", "sleep 30");
+    let bad_kill = stub(&dir, "kill", "exit 1");
+    let runner = SystemProcess::default().with_kill_programs(vec![bad_kill.into()]);
+    let start = Instant::now();
+    let run = runner.run(&argv(&[&p]), Duration::from_millis(300));
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(
+        matches!(run.exit, CommandExit::KillFailed(_)),
+        "{:?}",
+        run.exit
+    );
+    assert!(matches!(
+        existence(&run, Duration::from_millis(300)),
+        Existence::Unknown(_)
+    ));
+}

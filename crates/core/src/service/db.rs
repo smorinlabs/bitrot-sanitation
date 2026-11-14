@@ -107,6 +107,24 @@ impl Services<'_> {
     /// failure.
     pub fn db_import(&self, caller: &Caller, dump: &Dump) -> Result<ImportReport, BrotError> {
         crate::dbio::check_ids(&dump.tables)?;
+        // A caller that may not set a delete command may not import one
+        // either (design §11; P06 review F9).
+        let carries_delete = dump
+            .tables
+            .get("objects")
+            .into_iter()
+            .flatten()
+            .any(|r| r.get("delete_command").is_some_and(|v| !v.is_null()));
+        if carries_delete && !caller.source.is_explicit() {
+            return Err(BrotError::new(
+                ErrorCode::TrustRefused,
+                format!(
+                    "a {} caller cannot import delete commands; an agent or a human must",
+                    caller.source
+                ),
+            )
+            .with_hint("run the import from an agent session or a terminal"));
+        }
         let mut tables = dump.tables.clone();
         let rows: BTreeMap<String, usize> = tables
             .iter()
@@ -450,6 +468,47 @@ mod tests {
         assert_eq!(last.id, Some(report.action));
     }
 
+    /// Review F9: a caller that may not set a delete command (hook,
+    /// unattributed) may not import one either: `BROT402`, nothing loaded.
+    #[test]
+    fn importing_delete_commands_needs_an_explicit_caller() {
+        let w = World::new();
+        let from = InMemoryStore::new();
+        let (_, _, c) = seeded(&w, &from);
+        crate::store::write(&from, |tx| {
+            tx.set_commands(
+                c,
+                &crate::model::ObjectCommands {
+                    delete_command: Some(r#"["gcloud","delete","x"]"#.to_owned()),
+                    ..crate::model::ObjectCommands::default()
+                },
+                "2026-11-12T09:00:00.000Z",
+            )
+        })
+        .expect("seed");
+        let dump = w.svc(&from).db_export().expect("export");
+        for source in [Source::Unattributed, Source::Hook] {
+            let to = InMemoryStore::new();
+            let caller = Caller {
+                session: None,
+                source,
+            };
+            let e = w.svc(&to).db_import(&caller, &dump).expect_err("refused");
+            assert_eq!(e.code, ErrorCode::TrustRefused, "{source:?}");
+            assert!(snap(&to).is_empty(), "nothing loads");
+        }
+        let plain = w
+            .svc(&InMemoryStore::new())
+            .db_export()
+            .expect("empty export");
+        let to = InMemoryStore::new();
+        w.svc(&to)
+            .db_import(&unattributed(), &plain)
+            .expect("no delete command: any caller may import");
+        let to = InMemoryStore::new();
+        w.svc(&to).db_import(&agent(), &dump).expect("an agent may");
+    }
+
     /// P06: an imported check command never runs on this machine until a
     /// human sets it here (FR-CLOUD-7a): import drops it, says so in the
     /// report and the `import` action, and keeps the delete command.
@@ -460,7 +519,7 @@ mod tests {
         let (a, _, c) = seeded(&w, &from);
         let commands = crate::model::ObjectCommands {
             delete_command: Some(r#"["gcloud","run","services","delete","api"]"#.to_owned()),
-            check_command: Some(r#"["gcloud","run","services","describe","api"]"#.to_owned()),
+            check_command: Some(r#"["/Users/you/bin/check-api-gone","api"]"#.to_owned()),
             check_timeout_ms: Some(5000),
         };
         crate::store::write(&from, |tx| {
@@ -490,7 +549,7 @@ mod tests {
         assert_eq!(detail["check_commands_dropped"][0]["object"], c.to_string());
         assert_eq!(
             detail["check_commands_dropped"][0]["check_command"],
-            serde_json::json!(["gcloud", "run", "services", "describe", "api"]),
+            serde_json::json!(["/Users/you/bin/check-api-gone", "api"]),
             "the dropped command is kept in the log for a human to re-set"
         );
     }

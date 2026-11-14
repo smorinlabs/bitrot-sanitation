@@ -286,6 +286,20 @@ impl Services<'_> {
         req: &RegisterRequest,
         update: &CommandsUpdate,
     ) -> Result<Registered, BrotError> {
+        // A cloud object needs a delete command, which only an explicit
+        // caller may set: refuse the rest at once, whatever the flags
+        // (P06 review F10).
+        if req.type_key == "cloud" && !caller.source.is_explicit() {
+            return Err(BrotError::new(
+                ErrorCode::TrustRefused,
+                format!(
+                    "a {} caller cannot register a cloud object: it needs a delete command, \
+                     which only an agent or a human may set",
+                    caller.source
+                ),
+            )
+            .with_hint("register it from an agent session or a terminal"));
+        }
         require_command_trust(caller, update)?;
         if let Some(argv) = &update.check_command {
             crate::cloud::require_absolute_program(argv)?;

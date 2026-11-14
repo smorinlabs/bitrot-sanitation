@@ -11,7 +11,7 @@ use crate::fakes::{FakeCommand, FakeForge, FakeFs, FakeGit, FakeLiveness, FixedC
 use crate::model::{Action, BlockerState, ConditionKind, Harness, ObjectId, Source, Status};
 use crate::ports::{CommandExit, Ports};
 use crate::service::{
-    BlockerSpec, Checks, DatabaseCheck, DoctorRequest, HostFacts, NO_CHECKS, REFRESH_SKIPS_CHECKS,
+    BlockerSpec, Checks, DatabaseCheck, DoctorRequest, HostFacts, REFRESH_SKIPS_CHECKS,
     RegisterRequest, SchemaCheck, SchemaState, Scope, Services, Verified,
 };
 use crate::store::{self, InMemoryStore};
@@ -590,7 +590,9 @@ fn clean_prints_the_delete_command_and_runs_nothing() {
     );
     assert_eq!(c.then, format!("brot object mark-cleaned {id}"));
     assert!(!c.executed);
-    assert!(w.command.calls().is_empty(), "nothing ran");
+    // `object_clean` is handed no port at all; what can be checked is that
+    // no run was recorded and nothing else was written either.
+    assert!(w.check_runs(id).is_empty(), "no check-run");
     assert_eq!(w.actions(), before, "nothing was written");
     assert_eq!(w.status(id), Status::Active);
 
@@ -604,7 +606,6 @@ fn clean_prints_the_delete_command_and_runs_nothing() {
         w.svc().object_clean(id).unwrap_err().code,
         ErrorCode::NotCleanable
     );
-    let _ = NO_CHECKS;
 }
 
 /// P06 review F2: a check command's program must be an absolute path, so
@@ -807,4 +808,48 @@ fn a_notice_names_the_check_command_and_its_setter_before_it_runs() {
         .unwrap();
     let last = w.notices.lock().unwrap().last().cloned().unwrap();
     assert!(last.ends_with("(set by: not recorded)"), "{last}");
+}
+
+/// Review F9 (first question): a cloud object with no delete command (one
+/// registered before P06) is refused by `object clean` with `BROT503`,
+/// whose hint says how to set one.
+#[test]
+fn clean_refuses_a_cloud_object_without_a_delete_command() {
+    let w = World::new();
+    let id = w.cloud(API, None);
+    store::write(&w.store, |tx| {
+        tx.set_commands(
+            id,
+            &crate::model::ObjectCommands::default(),
+            "2026-11-12T10:00:00.000Z",
+        )
+    })
+    .unwrap();
+    let e = w.svc().object_clean(id).unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotCleanable);
+    assert!(e.message.contains("no delete command"), "{e:?}");
+    assert!(e.hint.unwrap().contains("--delete-command"));
+}
+
+/// Review F10: a caller that may not set a delete command (unattributed,
+/// hook) cannot register a cloud object at all, and is told so with one
+/// `BROT402`, with or without `--delete-command`.
+#[test]
+fn an_unattributed_caller_gets_one_clear_refusal_for_a_cloud_object() {
+    let w = World::new();
+    for source in [Source::Unattributed, Source::Hook] {
+        let caller = Caller {
+            session: None,
+            source,
+        };
+        for u in [CommandsUpdate::default(), update(true, None, None)] {
+            let e = w
+                .svc()
+                .register_with(&caller, &cloud_req(API), &u)
+                .unwrap_err();
+            assert_eq!(e.code, ErrorCode::TrustRefused, "{source:?} {u:?}");
+            assert!(e.message.contains("cloud object"), "{e:?}");
+        }
+    }
+    assert_eq!((w.objects(), w.actions()), (0, 0));
 }

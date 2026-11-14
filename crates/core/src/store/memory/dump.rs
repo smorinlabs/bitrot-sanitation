@@ -599,6 +599,7 @@ pub(super) fn import_tables(s: &mut State, tables: &Tables) -> StoreResult<()> {
 }
 
 fn import_all(s: &mut State, tables: &Tables) -> StoreResult<()> {
+    crate::dbio::check_command_columns(tables)?;
     if let Some(name) = tables.keys().find(|n| !TABLES.contains(&n.as_str())) {
         return Err(constraint(format!("no such table: {name}")));
     }

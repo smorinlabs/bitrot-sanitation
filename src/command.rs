@@ -30,10 +30,23 @@ use crate::adapters::Cancel;
 const DRAIN_GRACE: Duration = Duration::from_millis(200);
 
 /// The production check-command runner.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SystemProcess {
     cancel: Option<Cancel>,
+    kill_programs: Vec<std::path::PathBuf>,
 }
+
+impl Default for SystemProcess {
+    fn default() -> Self {
+        Self {
+            cancel: None,
+            kill_programs: vec!["/bin/kill".into(), "/usr/bin/kill".into()],
+        }
+    }
+}
+
+/// How long to wait for the child to be reaped after SIGKILL.
+const REAP_WAIT: Duration = Duration::from_secs(2);
 
 impl std::fmt::Debug for SystemProcess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -49,7 +62,16 @@ impl SystemProcess {
     pub fn with_cancel(cancel: Cancel) -> Self {
         Self {
             cancel: Some(cancel),
+            ..Self::default()
         }
+    }
+
+    /// Use these `kill` programs, in order, for the process-group kill
+    /// (tests use a failing one).
+    #[must_use]
+    pub fn with_kill_programs(mut self, programs: Vec<std::path::PathBuf>) -> Self {
+        self.kill_programs = programs;
+        self
     }
 
     fn cancelled(&self) -> bool {
@@ -96,24 +118,37 @@ fn take(sink: &Sink) -> (String, bool) {
 
 /// SIGKILL the process group `pgid` leads, through the system `kill`
 /// (`unsafe_code` is forbidden, so `kill(2)` cannot be called directly).
+/// Whether a `kill` program ran and exited 0 (P06 review F16).
 #[cfg(unix)]
-fn kill_group(pgid: u32) {
+fn kill_group(pgid: u32, programs: &[std::path::PathBuf]) -> bool {
     let target = format!("-{pgid}");
-    for program in ["/bin/kill", "/usr/bin/kill"] {
-        let status = Command::new(program)
+    programs.iter().any(|program| {
+        Command::new(program)
             .args(["-KILL", "--", &target])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
-        if status.is_ok() {
-            return;
-        }
-    }
+            .status()
+            .is_ok_and(|s| s.success())
+    })
 }
 
 #[cfg(not(unix))]
-fn kill_group(_pgid: u32) {}
+fn kill_group(_pgid: u32, _programs: &[std::path::PathBuf]) -> bool {
+    false
+}
+
+/// Wait at most [`REAP_WAIT`] for the killed child; whether it was reaped.
+fn reap(child: &mut std::process::Child) -> bool {
+    let until = Instant::now() + REAP_WAIT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+            _ => return false,
+        }
+    }
+}
 
 #[cfg(unix)]
 fn signal_of(status: std::process::ExitStatus) -> Option<i32> {
@@ -190,10 +225,21 @@ impl CommandPort for SystemProcess {
                 None
             };
             if let Some(exit) = stop {
-                kill_group(child.id());
+                let group = kill_group(child.id(), &self.kill_programs);
                 let _ = child.kill();
-                let _ = child.wait();
-                break exit;
+                let reaped = reap(&mut child);
+                // An interrupt stays an interrupt: it must abort the
+                // operation whatever the kill did.
+                break if exit == CommandExit::Interrupted || (group && reaped) {
+                    exit
+                } else if group {
+                    CommandExit::KillFailed("it was not reaped within 2 s of SIGKILL".to_owned())
+                } else {
+                    CommandExit::KillFailed(
+                        "its process group could not be killed (the kill program failed)"
+                            .to_owned(),
+                    )
+                };
             }
             std::thread::sleep(Duration::from_millis(10));
         };

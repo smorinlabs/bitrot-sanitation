@@ -59,6 +59,46 @@ pub const ID_TABLES: [&str; 6] = [
 /// it, so at least one more ID can always be assigned.
 pub const MAX_ID: i64 = 1 << 53;
 
+/// Refuse an import row whose `delete_command` or `check_command` is not
+/// null or the JSON text of an argument vector, or whose
+/// `check_timeout_ms` is not null or a positive integer (P06 review F15).
+/// Both stores call it, so they agree.
+///
+/// # Errors
+/// `BROT201` naming the column.
+pub fn check_command_columns(tables: &Tables) -> Result<(), BrotError> {
+    let bad = |what: String| {
+        BrotError::new(
+            ErrorCode::Usage,
+            format!("the import file's rows do not fit the schema: {what}"),
+        )
+    };
+    for row in tables.get("objects").into_iter().flatten() {
+        for col in ["delete_command", "check_command"] {
+            match row.get(col) {
+                None | Some(Value::Null) => {}
+                Some(Value::String(t)) if crate::cloud::stored_argv(t).is_some() => {}
+                Some(v) => {
+                    return Err(bad(format!(
+                        "objects.{col}: {v} is not an argument vector (JSON text of a \
+                         non-empty array of strings) or null"
+                    )));
+                }
+            }
+        }
+        match row.get("check_timeout_ms") {
+            None | Some(Value::Null) => {}
+            Some(v) if v.as_i64().is_some_and(|ms| ms > 0) => {}
+            Some(v) => {
+                return Err(bad(format!(
+                    "objects.check_timeout_ms: {v} is not a positive integer or null"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuse an import whose row IDs or ID floors are above [`MAX_ID`], or
 /// whose `id_floor.*` rows are malformed: past that bound every later
 /// insert into the table would fail.

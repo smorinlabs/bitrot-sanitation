@@ -329,7 +329,10 @@ pub struct CommandArgs {
     #[arg(long, value_name = "JSON")]
     pub delete_command: Option<String>,
     /// Cloud only, human only: a command that checks it, as a JSON array of
-    /// strings, run without a shell; exit 0 means it exists, 1 that it is gone
+    /// strings whose program is an absolute path, run without a shell; exit 0
+    /// means it exists, 1 that it is gone (wrap the provider tool in a script
+    /// that exits 1 only when the resource is confirmed absent: most tools
+    /// also exit 1 for an expired login)
     #[arg(long, value_name = "JSON")]
     pub check_command: Option<String>,
     /// Human only: kill the check command after this long (default 30s,

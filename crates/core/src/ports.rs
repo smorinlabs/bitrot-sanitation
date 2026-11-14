@@ -362,6 +362,9 @@ pub enum CommandExit {
     Interrupted,
     /// It could not be started (for example, no such program).
     NotStarted(String),
+    /// It ran past its timeout, and killing its process group failed or it
+    /// did not exit within a bounded wait after SIGKILL (P06 review F16).
+    KillFailed(String),
     /// brot refused to start it, for this reason (its program is not an
     /// absolute path: P06 review F2).
     Refused(String),

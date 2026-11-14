@@ -69,7 +69,14 @@ const FORBIDDEN: &[&str] = &[
     "object_mark_cleaned",
     "blocker_refresh",
     "blocker_evaluate",
+    "CheckCommand",
+    "stored_argv",
 ];
+
+/// Also forbidden, except in the two facade files that legitimately name
+/// it (`src/hook.rs` returns an `ExitCode`, `src/refresh.rs` spawns the
+/// refresh child): nothing else on the hook path may start a process.
+const NO_PROCESS: &str = "std::process";
 
 /// Whether `text` holds `name` as a whole identifier (so `SystemProcess`
 /// does not match the liveness adapter `SystemProcesses`).
@@ -115,6 +122,12 @@ fn hook_modules_never_name_the_command_port() {
                 f.display()
             );
         }
+        let facade = f.ends_with("src/hook.rs") || f.ends_with("src/refresh.rs");
+        assert!(
+            facade || !names(&text, NO_PROCESS),
+            "{} names `{NO_PROCESS}`: only the refresh spawn may start a process on the hook path",
+            f.display()
+        );
     }
 }
 

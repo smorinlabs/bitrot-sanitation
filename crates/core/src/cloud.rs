@@ -30,10 +30,16 @@ fn usage(message: String) -> BrotError {
 /// element (the program) is not blank, or for a NUL byte, which no
 /// argument can carry.
 pub fn parse_argv(flag: &str, text: &str) -> Result<Vec<String>, BrotError> {
+    let example = if flag == "--check-command" {
+        // Never a raw provider call: most exit 1 for an expired login too,
+        // and 1 means gone (design §11).
+        r#"'["/Users/you/bin/check-api-gone"]' (a script that exits 1 only when the resource is confirmed absent)"#
+    } else {
+        r#"'["gcloud","run","services","delete","api","--project","my-proj","--region","us-central1"]'"#
+    };
     let bad = |why: &str| {
         usage(format!("{flag}: {why}")).with_hint(format!(
-            "give the argument vector as a JSON array of strings, for example \
-             {flag} '[\"gcloud\",\"run\",\"services\",\"describe\",\"api\"]'"
+            "give the argument vector as a JSON array of strings, for example {flag} {example}"
         ))
     };
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(text) else {
@@ -226,6 +232,9 @@ pub fn existence(run: &CommandRun, timeout: Duration) -> Existence {
             Existence::Unknown(format!("the check command could not start: {why}"))
         }
         CommandExit::Refused(why) => Existence::Unknown(format!("{why}, so it was not run")),
+        CommandExit::KillFailed(why) => {
+            Existence::Unknown(format!("the check command timed out and {why}"))
+        }
     }
 }
 
@@ -243,6 +252,7 @@ pub fn run_detail(argv: &[String], run: &CommandRun, found: &Existence, purpose:
         CommandExit::Interrupted => (json!("interrupted"), None),
         CommandExit::NotStarted(why) => (json!("not-started"), Some(why.clone())),
         CommandExit::Refused(why) => (json!("refused"), Some(why.clone())),
+        CommandExit::KillFailed(why) => (json!("kill-failed"), Some(why.clone())),
     };
     let mut detail = json!({
         "argv": argv,
@@ -313,15 +323,11 @@ mod tests {
     #[test]
     fn argv_is_a_json_array_never_a_shell_string() {
         assert_eq!(
-            parse_argv(
-                "--check-command",
-                r#"["gcloud","run","services","describe","a b;c"]"#
-            )
-            .unwrap(),
-            vec!["gcloud", "run", "services", "describe", "a b;c"]
+            parse_argv("--check-command", r#"["/opt/bin/check-api-gone","a b;c"]"#).unwrap(),
+            vec!["/opt/bin/check-api-gone", "a b;c"]
         );
         for bad in [
-            "gcloud run services describe api",
+            "/opt/bin/check-api-gone api",
             "[]",
             r#"[""]"#,
             r#"["  "]"#,
@@ -332,6 +338,20 @@ mod tests {
             let e = parse_argv("--check-command", bad).unwrap_err();
             assert_eq!(e.code, ErrorCode::Usage, "{bad}");
         }
+    }
+
+    /// Review F18: each flag's hint shows its own kind of command, and the
+    /// check-command hint is never a raw provider call.
+    #[test]
+    fn each_hint_shows_its_own_kind_of_command() {
+        let d = parse_argv("--delete-command", "x").unwrap_err();
+        assert!(d.hint.as_deref().unwrap().contains("\"delete\""), "{d:?}");
+        let c = parse_argv("--check-command", "x").unwrap_err();
+        let hint = c.hint.unwrap();
+        assert!(
+            hint.contains("check-api-gone") && !hint.contains("gcloud"),
+            "{hint}"
+        );
     }
 
     #[test]

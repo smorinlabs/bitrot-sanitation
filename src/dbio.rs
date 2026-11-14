@@ -177,6 +177,7 @@ pub(crate) fn snapshot(conn: &Connection) -> StoreResult<Snapshot> {
 }
 
 pub(crate) fn import_tables(conn: &Connection, tables: &Tables) -> StoreResult<()> {
+    bitrot_sanitation_core::dbio::check_command_columns(tables)?;
     if let Some(name) = tables.keys().find(|n| !TABLES.contains(&n.as_str())) {
         return Err(bad_row(format!("no such table: {name}")));
     }
