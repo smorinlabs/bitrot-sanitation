@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::io::{Read, Write};
 
 use bitrot_sanitation_core::dbio::{
-    ID_FLOOR_PREFIX, ID_TABLES, PRUNE_IN_PROGRESS, Row, Snapshot, TABLES, Tables, id_floor,
+    ID_FLOOR_PREFIX, ID_TABLES, MAX_ID, PRUNE_IN_PROGRESS, Row, Snapshot, TABLES, Tables, id_floor,
 };
 use bitrot_sanitation_core::model::ObjectId;
 use bitrot_sanitation_core::ports::DumpFiles;
@@ -61,30 +61,60 @@ fn to_json(v: ValueRef<'_>) -> StoreResult<Value> {
     })
 }
 
+/// An import row that does not fit the schema: `BROT201`, like a bad
+/// header.
+fn bad_row(message: impl std::fmt::Display) -> BrotError {
+    BrotError::new(
+        ErrorCode::Usage,
+        format!("the import file's rows do not fit the schema: {message}"),
+    )
+}
+
+/// A failed insert: a constraint or type violation is the file's fault
+/// (`BROT201`); anything else is a database failure (`BROT101`).
+fn insert_error(e: &rusqlite::Error) -> BrotError {
+    match e.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::ConstraintViolation | rusqlite::ErrorCode::TypeMismatch) => {
+            bad_row(e)
+        }
+        _ => db_error(e),
+    }
+}
+
+/// Every column is `INTEGER` or `TEXT`, so a number must be an integer.
 fn to_sql(table: &str, col: &str, v: &Value) -> StoreResult<SqlValue> {
     Ok(match v {
         Value::Null => SqlValue::Null,
         Value::String(s) => SqlValue::Text(s.clone()),
-        Value::Number(n) => match (n.as_i64(), n.as_f64()) {
-            (Some(i), _) => SqlValue::Integer(i),
-            (None, Some(f)) => SqlValue::Real(f),
-            _ => return Err(io_error(format!("{table}.{col}: number out of range"))),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => SqlValue::Integer(i),
+            None => return Err(bad_row(format!("{table}.{col}: {n} is not an integer"))),
         },
         _ => {
-            return Err(io_error(format!(
-                "{table}.{col}: expected text, a number, or null"
+            return Err(bad_row(format!(
+                "{table}.{col}: expected text, an integer, or null"
             )));
         }
     })
 }
 
-/// The SQL expression for the next ID in `table` (one of [`ID_TABLES`]):
-/// above both the highest row and the table's floor.
-pub(crate) fn next_id_sql(table: &str) -> String {
-    format!(
-        "(SELECT max(coalesce((SELECT max(id) FROM \"{table}\"), 0), \
-         coalesce((SELECT CAST(value AS INTEGER) FROM meta WHERE key = '{ID_FLOOR_PREFIX}{table}'), 0)) + 1)"
-    )
+/// The next ID in `table` (one of [`ID_TABLES`]): above both the highest
+/// row and the table's floor, and at most [`MAX_ID`].
+pub(crate) fn next_id(conn: &Connection, table: &str) -> StoreResult<i64> {
+    let top: i64 = conn
+        .prepare_cached(&format!(
+            "SELECT max(coalesce((SELECT max(id) FROM \"{table}\"), 0), \
+             coalesce((SELECT CAST(value AS INTEGER) FROM meta WHERE key = '{ID_FLOOR_PREFIX}{table}'), 0))"
+        ))
+        .and_then(|mut s| s.query_row([], |r| r.get(0)))
+        .map_err(|e| db_error(&e))?;
+    if top >= MAX_ID {
+        return Err(io_error(format!(
+            "{table} IDs are exhausted: the next one would exceed 2^53"
+        ))
+        .with_hint("export, then import into a new database"));
+    }
+    Ok(top + 1)
 }
 
 /// Raise `table`'s floor to at least `floor`.
@@ -144,7 +174,7 @@ pub(crate) fn snapshot(conn: &Connection) -> StoreResult<Snapshot> {
 
 pub(crate) fn import_tables(conn: &Connection, tables: &Tables) -> StoreResult<()> {
     if let Some(name) = tables.keys().find(|n| !TABLES.contains(&n.as_str())) {
-        return Err(io_error(format!("no such table: {name}")));
+        return Err(bad_row(format!("no such table: {name}")));
     }
     for table in TABLES {
         let Some(rows) = tables.get(table).filter(|r| !r.is_empty()) else {
@@ -153,7 +183,7 @@ pub(crate) fn import_tables(conn: &Connection, tables: &Tables) -> StoreResult<(
         if table == "meta" {
             for row in rows {
                 let (t, floor) = id_floor(row)
-                    .ok_or_else(|| io_error("only id_floor.* meta rows are imported"))?;
+                    .ok_or_else(|| bad_row("only id_floor.* meta rows are imported"))?;
                 raise_floor(conn, t, floor)?;
             }
             continue;
@@ -161,7 +191,7 @@ pub(crate) fn import_tables(conn: &Connection, tables: &Tables) -> StoreResult<(
         let known = columns(conn, table)?;
         for row in rows {
             if let Some(bad) = row.keys().find(|k| !known.contains(k)) {
-                return Err(io_error(format!("table {table} has no column named {bad}")));
+                return Err(bad_row(format!("table {table} has no column named {bad}")));
             }
             let cols: Vec<&String> = row.keys().collect();
             let list = cols
@@ -181,21 +211,24 @@ pub(crate) fn import_tables(conn: &Connection, tables: &Tables) -> StoreResult<(
                 "INSERT INTO \"{table}\" ({list}) VALUES ({marks})"
             ))
             .and_then(|mut s| s.execute(rusqlite::params_from_iter(values)))
-            .map_err(|e| db_error(&e))?;
+            .map_err(|e| insert_error(&e))?;
         }
     }
     Ok(())
 }
 
-/// Children first, so foreign keys hold at every step.
+/// One statement per table for the whole delete set, children first so
+/// foreign keys hold at every step. `?1` is the IDs as a JSON array; SQLite
+/// builds the `IN` list once, so each statement is one pass over its table.
 const PRUNE_SQL: [&str; 7] = [
-    "DELETE FROM action_log WHERE object_id = ?1",
-    "DELETE FROM registrations WHERE object_id = ?1",
-    "DELETE FROM notes WHERE object_id = ?1",
-    "DELETE FROM object_links WHERE src = ?1 OR dst = ?1",
-    "DELETE FROM blockers WHERE object_id = ?1",
-    "DELETE FROM quarantine_items WHERE object_id = ?1",
-    "DELETE FROM objects WHERE id = ?1",
+    "DELETE FROM action_log WHERE object_id IN (SELECT value FROM json_each(?1))",
+    "DELETE FROM registrations WHERE object_id IN (SELECT value FROM json_each(?1))",
+    "DELETE FROM notes WHERE object_id IN (SELECT value FROM json_each(?1))",
+    "DELETE FROM object_links WHERE src IN (SELECT value FROM json_each(?1)) \
+     OR dst IN (SELECT value FROM json_each(?1))",
+    "DELETE FROM blockers WHERE object_id IN (SELECT value FROM json_each(?1))",
+    "DELETE FROM quarantine_items WHERE object_id IN (SELECT value FROM json_each(?1))",
+    "DELETE FROM objects WHERE id IN (SELECT value FROM json_each(?1))",
 ];
 
 pub(crate) fn prune_objects(conn: &Connection, ids: &[ObjectId]) -> StoreResult<()> {
@@ -221,16 +254,17 @@ pub(crate) fn prune_objects(conn: &Connection, ids: &[ObjectId]) -> StoreResult<
             .map_err(|e| db_error(&e))?;
         raise_floor(conn, table, top)?;
     }
-    let deleted = ids.iter().try_for_each(|id| {
-        PRUNE_SQL.iter().try_for_each(|sql| {
-            conn.prepare_cached(sql)
-                .and_then(|mut s| s.execute([id.0]))
-                .map(drop)
-                .map_err(|e| db_error(&e))
-        })
+    let list = Value::from(ids.iter().map(|i| i.0).collect::<Vec<_>>()).to_string();
+    let deleted = PRUNE_SQL.iter().try_for_each(|sql| {
+        conn.prepare_cached(sql)
+            .and_then(|mut s| s.execute([&list]))
+            .map(drop)
+            .map_err(|e| db_error(&e))
     });
-    // Remove the key on every path; the transaction's rollback would also
-    // discard it, since it is never committed on its own.
+    // Clear the key before returning, also after a failed delete. The key
+    // is never committed on its own either way: this runs inside the
+    // caller's write transaction, which rolls back, key included, if
+    // anything here or after it fails.
     let cleared = set_key(false);
     deleted.and(cleared)
 }
@@ -250,6 +284,12 @@ impl ExportFiles {
             backups: db.map(|d| d.parent().unwrap_or(Path::new(".")).join("backups")),
         }
     }
+}
+
+/// Sync a directory, so a file just created or renamed in it survives a
+/// crash (the file's own `sync_all` does not cover its directory entry).
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
 }
 
 impl DumpFiles for ExportFiles {
@@ -278,7 +318,8 @@ impl DumpFiles for ExportFiles {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(bytes)?;
             f.sync_all()?;
-            std::fs::rename(&tmp, path)
+            std::fs::rename(&tmp, path)?;
+            sync_dir(dir)
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -300,6 +341,7 @@ impl DumpFiles for ExportFiles {
             .open(&path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        sync_dir(dir)?;
         Ok(path)
     }
 }

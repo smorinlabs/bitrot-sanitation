@@ -113,7 +113,11 @@ fn import_refuses_unknown_columns_without_running_their_sql() {
     let row = serde_json::json!({ "id\") VALUES (1); DROP TABLE objects; --": 1 });
     tables.insert("objects".to_owned(), vec![row.as_object().unwrap().clone()]);
     let e = store::write(&to, |tx| tx.import_tables(&tables)).unwrap_err();
-    assert_eq!(e.code, ErrorCode::Io);
+    assert_eq!(
+        e.code,
+        ErrorCode::Usage,
+        "a bad file is a usage error, like a bad header"
+    );
     assert!(e.message.contains("no column"), "{}", e.message);
     assert!(store::read(&to, |r| r.objects(None)).unwrap().is_empty());
     let mut meta = Tables::new();
@@ -278,4 +282,148 @@ fn import_carries_the_floors_and_accepts_an_export_without_them() {
         )
         .unwrap();
     assert_eq!(floor, "2");
+}
+
+mod slow {
+    use std::time::Duration;
+
+    use rusqlite::{Connection, TransactionBehavior};
+
+    const N: i64 = 3000;
+
+    /// `N` cleaned objects with a registration, a note, two actions, and a
+    /// link to the previous one: the whole chain is prunable together.
+    fn seed(db: &std::path::Path) {
+        let mut conn = Connection::open(db).unwrap();
+        let tx = conn.transaction().unwrap();
+        let ts = "2026-10-01T00:00:00.000Z";
+        tx.execute(
+            "INSERT INTO sessions (id, harness, harness_session_id, start_source, started_at) \
+             VALUES (1, 'claude-code', 'bench', 'startup', ?1)",
+            [ts],
+        )
+        .unwrap();
+        for k in 1..=N {
+            tx.execute(
+                "INSERT INTO objects (id, type, locator_key, locator_json, status, \
+                 status_checked_at, status_reason, created_at, updated_at) \
+                 VALUES (?1, 'file', ?2, '{}', 'cleaned', ?3, 'marked cleaned', ?3, ?3)",
+                rusqlite::params![k, format!("/w/f{k}"), ts],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO registrations (object_id, session_id, source, origin, created_at) \
+                 VALUES (?1, 1, 'agent', 'argv:x', ?2)",
+                rusqlite::params![k, ts],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO notes (object_id, session_id, body, created_at) VALUES (?1, 1, 'n', ?2)",
+                rusqlite::params![k, ts],
+            )
+            .unwrap();
+            if k > 1 {
+                tx.execute(
+                    "INSERT INTO object_links (src, dst, kind, created_at) \
+                     VALUES (?1, ?2, 'depends_on', ?3)",
+                    rusqlite::params![k, k - 1, ts],
+                )
+                .unwrap();
+            }
+            for action in ["register", "clean-manual"] {
+                tx.execute(
+                    "INSERT INTO action_log (ts, action, object_id, session_id, harness, trust, \
+                     hostname, machine_id, os_user, brot_version) \
+                     VALUES (?1, ?2, ?3, 1, 'claude-code', 'agent', 'h', 'm', 'u', '0.3.0')",
+                    rusqlite::params![ts, action, k],
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    /// R1: a prune of thousands of objects finishes, and the write lock is
+    /// free afterwards (no timing assertion; the linear-work test in core
+    /// guards the algorithm).
+    #[test]
+    #[ignore = "slow: run with `just test-slow`"]
+    fn prune_of_thousands_finishes_and_frees_the_lock() {
+        let dir = super::support::temp_dir("prune-slow");
+        let db = dir.join("brot.db");
+        drop(bitrot_sanitation::sqlite::SqliteStore::open(&db).unwrap());
+        seed(&db);
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_brot"));
+        for key in super::support::SESSION_ENV {
+            cmd.env_remove(key);
+        }
+        let started = std::time::Instant::now();
+        let out = cmd
+            .args([
+                "db",
+                "prune",
+                "--cleaned-before",
+                "2999-01-01",
+                "--yes",
+                "-o",
+                "name",
+            ])
+            .current_dir(&dir)
+            .env("BROT_DB", &db)
+            .env("CLAUDE_CODE_SESSION_ID", "bench")
+            .envs(super::support::config_env())
+            .env_remove("BROT_CONFIG")
+            .env_remove("BROT_OUTPUT")
+            .output()
+            .unwrap();
+        eprintln!("pruned {N} objects in {:?}", started.elapsed());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let pruned = String::from_utf8(out.stdout).unwrap().lines().count();
+        assert_eq!(pruned as i64, N);
+        let mut conn = Connection::open(&db).unwrap();
+        conn.busy_timeout(Duration::ZERO).unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .expect("the write lock is free after the prune");
+        let left: i64 = tx
+            .query_row("SELECT count(*) FROM objects", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+}
+
+#[test]
+fn an_exhausted_id_space_fails_clearly() {
+    let db = support::fresh_db("floor-max");
+    let store = SqliteStore::open(&db).unwrap();
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO meta (key, value) VALUES ('id_floor.objects', '9007199254740992')",
+            [],
+        )
+        .unwrap();
+    let e = store::write(&store, |tx| {
+        tx.insert_object(&bitrot_sanitation_core::model::NewObject {
+            type_key: "file".to_owned(),
+            subtype: None,
+            locator_key: "/w/x".to_owned(),
+            locator_json: "{}".to_owned(),
+            status: bitrot_sanitation_core::model::Status::Active,
+            needs_validation: false,
+            status_reason: "registered".to_owned(),
+            now: "2026-11-14T00:00:00.000Z".to_owned(),
+        })
+    })
+    .unwrap_err();
+    assert!(!e.message.contains("datatype mismatch"), "{}", e.message);
+    assert!(
+        e.message.contains("objects") && e.message.contains("exhausted"),
+        "{}",
+        e.message
+    );
 }

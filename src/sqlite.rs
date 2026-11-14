@@ -287,10 +287,19 @@ pub enum Unmigrated {
 impl SqliteStore {
     /// Open an existing database without creating, converting, or
     /// migrating anything: the report-only `doctor` path (FR-STAT-9,
-    /// design §4). No directory or file is created, the journal mode is
-    /// left as it is, and `migrate.lock` is never taken. A schema behind
-    /// this binary is returned as [`Unmigrated::Behind`] and the
-    /// connection is closed at once, so nothing reads it with newer code.
+    /// design §4). No directory is created, the journal mode is left as it
+    /// is, and `migrate.lock` is never taken. The connection is read-write,
+    /// because report-only `doctor` still appends its one `doctor` entry; a
+    /// schema behind this binary is returned as [`Unmigrated::Behind`] and
+    /// the connection is closed at once, so nothing reads it with newer
+    /// code.
+    ///
+    /// Side files: SQLite may create `<db>-wal` and `<db>-shm` while a WAL
+    /// database is open; when none existed beforehand they are removed again
+    /// when the store closes. When either existed beforehand (another
+    /// process has the database open, or left them behind), the WAL is made
+    /// persistent, so closing removes neither (a missing one may then be
+    /// created and left in place).
     ///
     /// # Errors
     /// `BROT501` for a newer schema; `BROT101` for database failures.
@@ -299,7 +308,7 @@ impl SqliteStore {
         busy: Duration,
         cancelled: Cancelled,
     ) -> Result<Unmigrated, BrotError> {
-        match fs::symlink_metadata(path) {
+        match fs::metadata(path) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Unmigrated::Missing),
             Err(e) => {
@@ -309,11 +318,34 @@ impl SqliteStore {
                 ));
             }
         }
-        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | rusqlite::OpenFlags::SQLITE_OPEN_URI;
-        let mut conn = Connection::open_with_flags(path, flags).map_err(|e| db_error(&e))?;
-        set_busy_handler(&mut conn, busy, &cancelled).map_err(|e| db_error(&e))?;
+        let side_existed = ["-wal", "-shm"].iter().any(|s| {
+            let mut p = path.as_os_str().to_owned();
+            p.push(s);
+            fs::symlink_metadata(Path::new(&p)).is_ok()
+        });
+        let open = |flags: rusqlite::OpenFlags| -> Result<Connection, BrotError> {
+            let mut conn = Connection::open_with_flags(
+                path,
+                flags
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+            )
+            .map_err(|e| db_error(&e))?;
+            set_busy_handler(&mut conn, busy, &cancelled).map_err(|e| db_error(&e))?;
+            if side_existed {
+                let mut persist: std::ffi::c_int = 1;
+                conn.file_control(
+                    Some(rusqlite::MAIN_DB),
+                    rusqlite::FileControl::PersistWal(&mut persist),
+                )
+                .map_err(|e| db_error_at("persist_wal", &e))?;
+            }
+            Ok(conn)
+        };
+        // Read-write even for the version check: a read-only connection to
+        // a WAL database still creates `-wal` and `-shm` but cannot remove
+        // them on close, so it would leave files behind.
+        let mut conn = open(rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let found = user_version(&conn)?;
         let latest = i64::try_from(latest_version()).unwrap_or(i64::MAX);
         if found > latest {
@@ -671,7 +703,7 @@ impl StoreRead for Db<'_> {
     fn session_links(&self, session: SessionId) -> StoreResult<Vec<SessionLinkRow>> {
         self.all(
             "SELECT src, dst, kind, link_source, rule FROM session_links \
-             WHERE src = ?1 OR dst = ?1 ORDER BY created_at, src, dst",
+             WHERE src = ?1 OR dst = ?1 ORDER BY created_at, src, dst, kind",
             [session.0],
             |r| {
                 Ok(SessionLinkRow {
@@ -719,7 +751,7 @@ impl StoreTx for Db<'_> {
                 "INSERT INTO objects (id, type, subtype, locator_key, locator_json, status, \
              needs_validation, status_checked_at, status_reason, created_at, updated_at) \
              VALUES ({id}, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7, ?7)",
-                id = crate::dbio::next_id_sql("objects")
+                id = crate::dbio::next_id(self.conn, "objects")?
             ),
             params![
                 o.type_key,
@@ -767,7 +799,7 @@ impl StoreTx for Db<'_> {
             &format!(
                 "INSERT INTO registrations (id, object_id, session_id, source, origin, created_at) \
              VALUES ({id}, ?1, ?2, ?3, ?4, ?5)",
-                id = crate::dbio::next_id_sql("registrations")
+                id = crate::dbio::next_id(self.conn, "registrations")?
             ),
             params![object.0, session.map(|s| s.0), source.as_str(), origin, now],
         )
@@ -785,7 +817,7 @@ impl StoreTx for Db<'_> {
             &format!(
                 "INSERT INTO sessions (id, harness, harness_session_id, start_source, started_at) \
              VALUES ({id}, ?1, ?2, ?3, ?4)",
-                id = crate::dbio::next_id_sql("sessions")
+                id = crate::dbio::next_id(self.conn, "sessions")?
             ),
             params![
                 harness.as_str(),
@@ -801,7 +833,7 @@ impl StoreTx for Db<'_> {
         self.exec(
             &format!(
                 "INSERT INTO notes (id, object_id, session_id, body, created_at) VALUES ({id}, ?1, ?2, ?3, ?4)",
-                id = crate::dbio::next_id_sql("notes")
+                id = crate::dbio::next_id(self.conn, "notes")?
             ),
             params![
                 n.object_id.0,
@@ -833,7 +865,7 @@ impl StoreTx for Db<'_> {
             &format!(
                 "INSERT INTO blockers (id, object_id, kind, condition, reference, text, \
              created_by_session, created_at) VALUES ({id}, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                id = crate::dbio::next_id_sql("blockers")
+                id = crate::dbio::next_id(self.conn, "blockers")?
             ),
             params![
                 object.0,
@@ -892,7 +924,7 @@ impl StoreTx for Db<'_> {
                 "INSERT INTO action_log (id, ts, action, object_id, session_id, harness, trust, \
              hostname, machine_id, os_user, brot_version, detail) \
              VALUES ({id}, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                id = crate::dbio::next_id_sql("action_log")
+                id = crate::dbio::next_id(self.conn, "action_log")?
             ),
             params![
                 a.ts,

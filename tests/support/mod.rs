@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub fn temp_dir(label: &str) -> PathBuf {
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+    let dir = sandbox().join(format!(
         "{label}-{}-{n}-{}",
         std::process::id(),
         jiff::Timestamp::now().as_nanosecond()
@@ -51,4 +51,23 @@ pub fn config_env() -> [(&'static str, PathBuf); 2] {
         ("XDG_CONFIG_HOME", empty.join("home")),
         ("XDG_CONFIG_DIRS", empty.join("dirs")),
     ]
+}
+
+/// The parent of every test directory: `CARGO_TARGET_TMPDIR/sandbox`,
+/// holding an empty `.git` directory. `CARGO_TARGET_TMPDIR` lies inside this
+/// checkout, so without that marker the project-config walk (design §13)
+/// from a test directory would climb to the checkout's root and read its
+/// `.brot/brot_config.toml`, if one existed. git ignores an empty `.git`.
+fn sandbox() -> PathBuf {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("sandbox");
+    std::fs::create_dir_all(root.join(".git")).expect("create sandbox");
+    root
+}
+
+/// A working directory for binary tests that need none of their own; its
+/// project-config walk ends inside the sandbox.
+pub fn isolated_cwd() -> PathBuf {
+    let dir = sandbox().join("cwd");
+    std::fs::create_dir_all(&dir).expect("create cwd");
+    std::fs::canonicalize(&dir).expect("canonicalize cwd")
 }

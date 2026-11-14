@@ -95,6 +95,7 @@ fn a_newer_schema_is_refused_with_brot501() {
         .env("BROT_DB", &db)
         .envs(support::config_env())
         .env_remove("BROT_CONFIG")
+        .current_dir(support::isolated_cwd())
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(5));
@@ -120,6 +121,7 @@ fn racing_migrators_write_one_backup_and_both_succeed() {
                 .env("BROT_DB", &db)
                 .envs(support::config_env())
                 .env_remove("BROT_CONFIG")
+                .current_dir(support::isolated_cwd())
                 .output()
         };
         let (a, b) = std::thread::scope(|s| {
@@ -199,4 +201,113 @@ fn the_unmigrated_open_never_creates_or_migrates() {
         .unwrap();
     let e = open(&db).unwrap_err();
     assert_eq!(e.code, ErrorCode::SchemaTooNew);
+    assert_eq!(
+        side_files(&db),
+        Vec::<String>::new(),
+        "no side file is left behind"
+    );
+}
+
+/// The `-wal` and `-shm` files beside `db` that exist now.
+fn side_files(db: &std::path::Path) -> Vec<String> {
+    ["-wal", "-shm"]
+        .into_iter()
+        .filter(|s| {
+            let mut p = db.as_os_str().to_owned();
+            p.push(s);
+            std::path::Path::new(&p).exists()
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A dangling symlink at the database path reads as "no database".
+#[cfg(unix)]
+#[test]
+fn the_unmigrated_open_treats_a_dangling_symlink_as_missing() {
+    use bitrot_sanitation::sqlite::{Cancelled, Unmigrated};
+    let never: Cancelled = std::sync::Arc::new(|| false);
+    let dir = support::temp_dir("unmigrated-link");
+    let db = dir.join("brot.db");
+    std::os::unix::fs::symlink(dir.join("nowhere.db"), &db).unwrap();
+    let got = SqliteStore::open_unmigrated(&db, std::time::Duration::from_millis(100), never);
+    assert!(matches!(got, Ok(Unmigrated::Missing)), "{:?}", got.err());
+    assert!(!dir.join("nowhere.db").exists());
+}
+
+/// Side files that exist before the report-only open are never removed,
+/// whether the schema is current or behind. (With none beforehand they may
+/// appear while the store is open and are gone after it closes.)
+#[test]
+fn the_unmigrated_open_never_removes_existing_side_files() {
+    use bitrot_sanitation::sqlite::{Cancelled, Unmigrated};
+    use bitrot_sanitation_core::store::{self, Store};
+    let never: Cancelled = std::sync::Arc::new(|| false);
+    for behind in [false, true] {
+        let db = support::fresh_db("unmigrated-side");
+        drop(SqliteStore::open(&db).unwrap());
+        if behind {
+            Connection::open(&db)
+                .unwrap()
+                .execute_batch("PRAGMA user_version = 1;")
+                .unwrap();
+        }
+        assert_eq!(side_files(&db), Vec::<String>::new());
+        // Another process keeps the database open, so its side files exist.
+        let other = Connection::open(&db).unwrap();
+        other.execute_batch("SELECT count(*) FROM meta;").unwrap();
+        let before = side_files(&db);
+        assert_eq!(before, ["-wal", "-shm"], "the other connection made them");
+        match SqliteStore::open_unmigrated(
+            &db,
+            std::time::Duration::from_millis(100),
+            std::sync::Arc::clone(&never),
+        )
+        .unwrap()
+        {
+            Unmigrated::Current(s) => {
+                assert!(!behind);
+                store::read(&s as &dyn Store, |r| r.machine_id()).unwrap();
+                drop(s);
+            }
+            Unmigrated::Behind(_) => assert!(behind),
+            Unmigrated::Missing => panic!("the database exists"),
+        }
+        assert_eq!(
+            side_files(&db),
+            before,
+            "behind={behind}: none removed while shared"
+        );
+        // The other process exits without cleaning up (as after a crash):
+        // persist its WAL so the files outlive it, then open again.
+        let mut persist: std::ffi::c_int = 1;
+        other
+            .file_control(
+                Some(rusqlite::MAIN_DB),
+                rusqlite::FileControl::PersistWal(&mut persist),
+            )
+            .unwrap();
+        drop(other);
+        assert_eq!(
+            side_files(&db),
+            ["-wal", "-shm"],
+            "left behind by the other process"
+        );
+        match SqliteStore::open_unmigrated(
+            &db,
+            std::time::Duration::from_millis(100),
+            std::sync::Arc::clone(&never),
+        )
+        .unwrap()
+        {
+            Unmigrated::Current(s) => drop(s),
+            Unmigrated::Behind(_) => {}
+            Unmigrated::Missing => panic!("the database exists"),
+        }
+        assert_eq!(
+            side_files(&db),
+            ["-wal", "-shm"],
+            "behind={behind}: leftovers kept"
+        );
+    }
 }

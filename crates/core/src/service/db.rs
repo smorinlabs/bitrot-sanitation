@@ -9,7 +9,7 @@ use serde_json::json;
 use super::{ObjectSummary, Services, summary, usage};
 use crate::context::Caller;
 use crate::dbio::{
-    Dump, FORMAT, FORMAT_VERSION, KeepReason, PRUNE_IN_PROGRESS, object_rows, prune_plan,
+    Dump, FORMAT, FORMAT_VERSION, KeepReason, PRUNE_IN_PROGRESS, delete_plan, prune_plan,
 };
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{Action, ActionId, ObjectId, format_ts};
@@ -103,6 +103,7 @@ impl Services<'_> {
     /// `BROT201` for a schema mismatch or a non-empty database; storage
     /// failure.
     pub fn db_import(&self, caller: &Caller, dump: &Dump) -> Result<ImportReport, BrotError> {
+        crate::dbio::check_ids(&dump.tables)?;
         let mut tables = dump.tables.clone();
         let rows: BTreeMap<String, usize> = tables
             .iter()
@@ -221,17 +222,12 @@ impl Services<'_> {
             )
         })?;
         let export = path.display().to_string();
-        let (objects, changed) = store::write(self.store, |tx| {
+        let (objects, spared) = store::write(self.store, |tx| {
             let current = tx.snapshot()?.tables;
-            let still = prune_plan(&current, &cutoff).prune;
-            // Delete only what the export holds exactly: an object that
-            // changed since, or that no longer qualifies, is spared.
-            let (ids, changed): (Vec<ObjectId>, Vec<ObjectId>) = plan
-                .prune
-                .iter()
-                .copied()
-                .filter(|id| still.contains(id))
-                .partition(|id| object_rows(&exported, *id) == object_rows(&current, *id));
+            // Delete only what the export holds exactly, closed against the
+            // keep rules: an object spared here keeps what it points at.
+            let final_plan = delete_plan(&exported, &current, &plan.prune, &cutoff, &mut 0);
+            let ids = final_plan.prune;
             let objects = summaries(tx, &ids)?;
             let now = self.now();
             let actor = self.actor(tx, caller, &now)?;
@@ -244,13 +240,14 @@ impl Services<'_> {
                 &now,
             )?;
             tx.prune_objects(&ids)?;
-            Ok((objects, changed))
+            Ok((objects, final_plan.kept))
         })?;
         report.objects = objects;
-        report.kept.extend(changed.into_iter().map(|id| KeptView {
-            id,
-            reason: KeepReason::ChangedDuringPrune,
-        }));
+        report.kept.extend(
+            spared
+                .into_iter()
+                .map(|(id, reason)| KeptView { id, reason }),
+        );
         report.kept.sort_by_key(|k| k.id);
         report.export = Some(export);
         Ok(report)
@@ -425,6 +422,35 @@ mod tests {
         assert_eq!(e.code, ErrorCode::Usage);
         assert!(e.message.contains("not empty"), "{}", e.message);
         assert_eq!(snap(&to), before);
+    }
+
+    #[test]
+    fn import_refuses_ids_and_floors_above_two_to_the_53() {
+        let w = World::new();
+        let from = InMemoryStore::new();
+        seeded(&w, &from);
+        let dump = w.svc(&from).db_export().expect("export");
+        let too_big = serde_json::json!(9_223_372_036_854_775_807_i64);
+
+        let mut floor = dump.clone();
+        floor.tables.get_mut("meta").expect("meta").push(
+            serde_json::json!({ "key": "id_floor.objects", "value": too_big.to_string() })
+                .as_object()
+                .expect("row")
+                .clone(),
+        );
+        let mut id = dump.clone();
+        id.tables.get_mut("objects").expect("objects")[0].insert(
+            "id".to_owned(),
+            serde_json::json!(9_007_199_254_740_993_i64),
+        );
+        for (bad, what) in [(floor, "id_floor.objects"), (id, "objects.id")] {
+            let to = InMemoryStore::new();
+            let e = w.svc(&to).db_import(&agent(), &bad).expect_err("refused");
+            assert_eq!(e.code, ErrorCode::Usage, "{e:?}");
+            assert!(e.message.contains(what), "{}", e.message);
+            assert!(snap(&to).is_empty());
+        }
     }
 
     #[test]
@@ -650,6 +676,50 @@ mod tests {
         read(&store, |s| {
             assert!(s.object(a)?.is_some(), "a's late note is in no export");
             assert!(s.object(b)?.is_none());
+            Ok(())
+        })
+        .expect("read");
+    }
+
+    #[test]
+    fn an_object_spared_at_delete_time_keeps_what_it_depends_on() {
+        let w = World::new();
+        let store = InMemoryStore::new();
+        let (a, b, _) = seeded(&w, &store);
+        w.svc(&store)
+            .object_link(&agent(), b, a)
+            .expect("b depends on a");
+        let files = NoteDuringExport {
+            svc: w.svc(&store),
+            target: b,
+            inner: FakeDumpFiles::default(),
+        };
+        let req = PruneRequest {
+            cutoff: after(),
+            dry_run: false,
+            yes: true,
+        };
+        let r = w
+            .svc(&store)
+            .db_prune(&agent(), &req, &files)
+            .expect("prune");
+        assert!(r.objects.is_empty(), "{:?}", r.objects);
+        assert_eq!(
+            r.kept,
+            [
+                KeptView {
+                    id: a,
+                    reason: KeepReason::DependedOn
+                },
+                KeptView {
+                    id: b,
+                    reason: KeepReason::ChangedDuringPrune
+                }
+            ]
+        );
+        read(&store, |s| {
+            assert!(s.object(a)?.is_some() && s.object(b)?.is_some());
+            assert_eq!(s.object_links(b)?.len(), 1, "b still depends on a");
             Ok(())
         })
         .expect("read");
