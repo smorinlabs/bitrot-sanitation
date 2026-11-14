@@ -1523,4 +1523,54 @@ mod tests {
         assert!(blockers.is_empty());
         assert_eq!(w.object(id).status, Status::Cleaning);
     }
+
+    #[test]
+    fn a_hook_revival_of_a_gone_object_needs_validation_again() {
+        let w = World::new();
+        let id = w.register(Source::Human).id;
+        seed_status(&w, id, Status::Gone);
+        assert!(!w.object(id).needs_validation);
+        let o = w.register(Source::Hook);
+        assert_eq!(o.status, Status::Active);
+        assert!(o.needs_validation);
+    }
+
+    #[test]
+    fn unpinning_an_object_with_open_blockers_derives_blocked() {
+        let w = World::new();
+        let human = caller(Source::Human);
+        let id = w.register(Source::Human).id;
+        w.svc()
+            .blocker_add(
+                &human,
+                id,
+                &BlockerSpec::Agent {
+                    text: "wait".to_owned(),
+                    reference: None,
+                },
+                Path::new("/Users/s"),
+            )
+            .unwrap();
+        let o = w.svc().object_update(&human, id, Status::Keep).unwrap();
+        assert_eq!(o.status, Status::Keep);
+        let o = w.svc().object_update(&human, id, Status::Active).unwrap();
+        assert_eq!(o.status, Status::Blocked);
+        assert_eq!(o.status_reason, "1 open blocker");
+    }
+
+    #[test]
+    fn mark_cleaned_finding_the_object_present_stamps_the_check() {
+        let w = World::new();
+        let before = w.register(Source::Human);
+        let e = w
+            .svc()
+            .object_mark_cleaned(&caller(Source::Human), before.id, None)
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotCleanable);
+        let after = w.object(before.id);
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.status_reason, before.status_reason);
+        assert!(after.status_checked_at > before.status_checked_at);
+        assert_eq!(after.status_checked_at, after.updated_at);
+    }
 }
