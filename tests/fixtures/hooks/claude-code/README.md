@@ -11,7 +11,7 @@ The owner's login lives in the macOS keychain under the default config. `CLAUDE_
 ```bash
 cd <scratch>/claude/repo          # throwaway git repo: one commit with existing.txt = "seed"
 claude -p --no-session-persistence \
-  --setting-sources project \      # no user/local settings, so no owner hooks and no enabled plugins
+  --setting-sources project \      # no user/local settings: no owner hooks, no owner-enabled plugins
   --settings <scratch>/claude-settings.json \   # only the capture hooks below
   --strict-mcp-config --model haiku \
   --allowedTools "Bash(git worktree add:*)" "Bash(false)" "Bash(env:*)" Write Read Task \
@@ -19,6 +19,8 @@ claude -p --no-session-persistence \
 ```
 
 The environment was cleaned of the parent session's `CLAUDE*` variables first (the capture ran from inside another Claude Code session).
+
+The run's `system` init message (in the `--output-format json` result) listed `mcp_servers: []` and five plugins, all `@builtin` (`cc-plugin-agents-md`, `cc-plugin-telemetry`, `cc-plugin-privacy`, `cc-plugin-plugin-authoring`, `cc-plugin-easel`). None of the owner's installed plugins loaded. Whether the builtin plugins register hooks of their own was not checked.
 
 `claude-settings.json` declared one `command` hook per event, with an empty `matcher`, for: `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PostToolUse`, `PostToolUseFailure`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, `Stop`. The hook command was a capture script that copies stdin, argv and a filtered environment to the scratch directory and prints nothing.
 
@@ -55,6 +57,7 @@ The worktree path is inside the repo (`wt/x-fix`) rather than `../x-fix`, to kee
 
 ## Side effects on the owner's state
 
-The config checksums (settings, plugin lists, and the `hooks`/`mcpServers`/`projects` keys of `~/.claude.json`) were unchanged after the run. Despite `--no-session-persistence`, these files were written under `~/.claude`:
-- `~/.claude/projects/-private-tmp-…-claude-repo/<session>/subagents/agent-<id>.meta.json` (one subagent metadata file);
-- a model-catalog cache file and one `plugins/store/*.json` file.
+The config checksums (settings, plugin lists, and the `hooks`/`mcpServers`/`projects` keys of `~/.claude.json`) were unchanged after the run. Despite `--no-session-persistence`, these were created or written under `~/.claude` during the run window:
+- `~/.claude/projects/-private-tmp-…-claude-repo/<session>/subagents/agent-<id>.meta.json` (one subagent metadata file, in a new project directory);
+- `~/.claude/session-env/<session>/` (a new empty directory);
+- `~/.claude/cache/model-catalog/<id>.json` and `~/.claude/plugins/store/cc-plugin-agents-md_builtin-<hash>.json` (caches).

@@ -39,6 +39,8 @@ muse exec --reasoning-effort low --max-model-steps 20 --user-input-auto-resolve 
 
 A second, free run with `--provider echo` (no model, no tools) is in `echo-provider/`. It shows `model: "unknown"` and the same session-event shapes.
 
+`echo-provider/SessionStart.resume.json` and `SessionEnd.resume.json` come from a third free run that resumed an earlier echo session headlessly: `muse exec --provider echo --session-id <existing session> …` with the same scratch `XDG_DATA_HOME`. It produced `SessionStart` with `source: "resume"` and the **same** `session_id`.
+
 ## Files
 
 | File | Event | Notes |
@@ -54,7 +56,7 @@ A second, free run with `--provider echo` (no model, no tools) is in `echo-provi
 | `SubagentStart.delegated.json`, `SubagentStop.delegated.json` | subagent | **`session_id` equals `child_session_id` (the child)**; `subagent_id` is a UUID. The parent ID is only in the hook's environment, `MUSE_SESSION_ID` (see the `.env.json`) |
 | `PostToolUse.bash-ls.json`, `PostToolUse.submit-result.json`, `PermissionRequest.submit-result.json` | inside the subagent | `session_id` is the child |
 | `PostToolBatch.main.json`, `.subagent.json`, `.reminder.json` | `PostToolBatch` | The subagent batch carries `agent_id`, `agent_type: "workflow-subagent"` |
-| `SubagentStart.reminder-*.json`, `SubagentStop.reminder-*.json`, `*.submit-reminder-decision.json` | subagent | Muse's built-in reminder observers (`skill-`, `todo-`, `goal-`, `verify-reminder`) fire subagent and tool hooks on every turn, with their own child `session_id`. In the echo run, 3 `SubagentStart` produced 12–15 `SubagentStop` (one per observer round) |
+| `SubagentStart.reminder-*.json`, `SubagentStop.reminder-*.json`, `*.submit-reminder-decision.json` | subagent | Muse's built-in reminder observers (`skill-`, `todo-`, `goal-`, `verify-reminder`) fire subagent and tool hooks on every turn, with their own child `session_id`. In the real run, 7 `SubagentStart` matched 7 `SubagentStop`. In the echo-provider runs, 3 `SubagentStart` produced 12 and 15 `SubagentStop` |
 | `Stop.json` | `Stop` | Fired twice in the real run |
 | `SessionEnd.json` | `SessionEnd` | `reason: "other"` |
 
@@ -63,7 +65,7 @@ A second, free run with `--provider echo` (no model, no tools) is in `echo-provi
 | Event / case | Reason |
 |---|---|
 | `PreCompact`, `PostCompact` | No compaction in a short run; the echo provider ignores the `--context-compaction-*-threshold` flags. |
-| `SessionStart source=resume/fork/clear`, `SessionFork` | `muse resume` and fork are interactive (TUI picker); `muse exec` has no resume flag. |
+| `SessionStart source=fork/clear`, `SessionFork` | Fork and `/clear` are interactive (TUI). Resume was captured headlessly through `muse exec --session-id` (see above). |
 | `StopFailure`, `Notification`, `Interrupt` | Not triggered by a successful headless run. |
 | Plugin-delivered real payloads | Approving a plugin writes `trust.json` under `XDG_CONFIG_HOME`, so the plugin route needed an isolated config dir, which has no login. Real payloads were captured through `-c hooks=…` instead; plugin hooks are expected to get the same stdin plus the plugin variables above (unverified). |
 

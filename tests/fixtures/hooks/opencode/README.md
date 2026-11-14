@@ -43,13 +43,30 @@ opencode run --standalone --archived --format json -m cerebras/gpt-oss-120b "<pr
 | `tool.execute.*.shell-ls-subagent.json` | tool hook | Tool call inside the child: `sessionID` is the child, `agent: "general"` |
 | `shell.create.before.json` | shell hook | `{command, cwd, timeout, shell, env}`, with **no `sessionID`**. `env` was reduced to its variable **names** (the real object holds the full process environment, including credentials) |
 
+## Fork probe (`fork/`)
+
+A second, fully isolated pair of runs used a free model and no login, with the data directory in scratch as well:
+
+```bash
+XDG_DATA_HOME=<scratch>/oc-xdg-data XDG_STATE_HOME=<scratch>/oc-xdg-state OPENCODE_CONFIG_DIR=<scratch>/oc-config \
+OPENCODE_DB=<scratch>/oc-xdg-data/opencode.db OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_CLAUDE_CODE=1 \
+opencode run --standalone --format json -m opencode/big-pickle "Reply with the single word: ok"
+#   then, with the same environment:
+opencode run --standalone --format json -m opencode/big-pickle --session <id from the first run> --fork "Reply with the single word: forked"
+```
+
+- `fork/session.hook.fork.json`: `ctx.session.hook("fork")` received only `{sessionID}`, and that ID is the **new** (forked) session.
+- No `session.forked` event reached the subscription.
+- In the database, `session_v2` holds the link: the new row has `fork_session_id` = the original session and an empty `parent_id`.
+- This pair wrote nothing under the owner's `~/.local/share/opencode`.
+
 ## Not captured, and why
 
 | Event / case | Reason |
 |---|---|
-| Root `session.created` | Under `opencode run --standalone` the root session is created before the plugin's event subscription starts. The first root-session event received has `durable.seq: 3`. A long-lived service may behave differently (unverified). |
-| `session.forked`, `session.hook("fork")` | `opencode run --fork` needs an existing session; not run, to keep runs few. |
-| `session.deleted`, `session.execution.interrupted` | Not produced by a normal headless exit. |
+| Root `session.created` | Observed in both `opencode run --standalone` runs (the main run and the fork probe): the root session's `session.created` (`durable.seq: 0`) was not delivered; the first root-session event received had `durable.seq: 2`. The likely cause is that the session is created before the plugin's event subscription starts. A long-lived service may behave differently (unverified). |
+| `session.forked` event | Not delivered in the fork probe (see `fork/` below), for the same apparent reason as the root `session.created`. |
+| `session.deleted`, `session.execution.interrupted` | Not produced by a normal headless exit (observed in all three runs). |
 | `session.compaction.*` | No compaction in a short run. |
 
 ## Side effects on the owner's state
@@ -58,3 +75,5 @@ Config checksums unchanged. OpenCode still wrote under `~/.local/share/opencode`
 - `snapshot/c2183f0f2609a752a59cef6819570bcb662d34e1/` (a git snapshot store of the throwaway repo);
 - `shell/c2183f0f2609a752a59cef6819570bcb662d34e1/sh_*.out` (four shell output files);
 - `log/opencode.log` (appended).
+
+Earlier, one `opencode models` call (to list model names) ran without `--standalone`. It listed providers that the scratch config does not define, so it most likely went through the owner's already-running background service (`opencode serve --service`, started before this capture). The real `~/.local/share/opencode/opencode.db` was written at that moment; the service may have written it on its own. The service was left running as found.

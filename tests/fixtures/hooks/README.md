@@ -27,7 +27,7 @@ Each harness directory has its own README with the harness version, the isolated
 | Claude Code `agent_id` (17 hex characters) | `a` + 16 digits |
 | Transcript text: `prompt`, `last_assistant_message`, OpenCode reasoning, text and inbox text | `REDACTED` |
 
-Tool inputs and tool outputs were kept, because they are synthetic (`git worktree add`, `false`, `notes.txt`) and the recognizers need them.
+Tool inputs and tool outputs were kept, except that a key named `prompt` is redacted wherever it appears (this includes Claude Code's `Agent` `tool_input.prompt` and `tool_response.prompt`). They were kept because they are synthetic (`git worktree add`, `false`, `notes.txt`) and the recognizers need them.
 Commit hashes, tool-use IDs, OpenCode `msg_`/`evt_` IDs, and the OpenCode `projectID` (the throwaway repo's root commit) were kept.
 
 ## Codex
