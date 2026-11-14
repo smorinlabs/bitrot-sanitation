@@ -16,7 +16,7 @@ use crate::ports::{EvalPorts, ForgePort};
 use crate::store::{self, StoreRead, StoreTx};
 use crate::types::{
     BranchMergedRef, Condition, RawLocator, Tri, branch_merged_reference, condition_owner,
-    evaluate_declared,
+    evaluate_declared, is_legacy_branch_merged,
 };
 
 /// Whether blockers on an object in `status` are evaluated: not on a
@@ -60,6 +60,23 @@ pub(super) fn evaluation_candidates(
                 && b.kind == BlockerKind::Checked
                 && ids.contains(&b.object_id)
         })
+        .collect())
+}
+
+/// Open or satisfied `branch-merged` blockers on `objects` whose
+/// reference is the raw `--ref` text v0.2.1 stored (review E5). They can
+/// never be evaluated; `doctor` lists them as a note.
+pub fn legacy_branch_blockers(
+    r: &dyn StoreRead,
+    objects: &[ObjectRow],
+) -> Result<Vec<BlockerView>, BrotError> {
+    Ok(evaluation_candidates(r, objects)?
+        .into_iter()
+        .filter(|b| {
+            b.condition == Some(ConditionKind::BranchMerged)
+                && b.reference.as_deref().is_some_and(is_legacy_branch_merged)
+        })
+        .map(BlockerView::from)
         .collect())
 }
 
@@ -250,7 +267,13 @@ impl Services<'_> {
         };
         let owner = condition_owner(kind)?;
         Some(match self.types.get(owner) {
-            Ok(t) => evaluate_declared(t, &Condition { kind, reference }, ports),
+            Ok(t) => match evaluate_declared(t, &Condition { kind, reference }, ports) {
+                // Name the object in the v0.2.1 replacement command (E5).
+                Tri::Unknown(why) if kind == ConditionKind::BranchMerged => {
+                    Tri::Unknown(why.replace("<object>", &b.object_id.to_string()))
+                }
+                other => other,
+            },
             Err(e) => Tri::Unknown(e.message),
         })
     }
@@ -796,5 +819,57 @@ mod tests {
         let again = w.svc().blocker_resolve(&human(), b, Some("again")).unwrap();
         assert_eq!(again, v, "resolving a resolved blocker changes nothing");
         assert_eq!(actions(Action::BlockerResolve), 1);
+    }
+
+    /// Review E5: a v0.2.1 `branch-merged` blocker is listed for doctor and
+    /// evaluates `unknown` with instructions naming its object.
+    #[test]
+    fn v021_branch_blockers_are_listed_and_explained() {
+        use crate::model::{BlockerKind, NewBlocker};
+        let w = World::new();
+        let a = w.object();
+        let current = w.block(a, ConditionKind::PathAbsent, FILE);
+        let legacy = store::write(&w.store, |tx| {
+            tx.insert_blocker(
+                a,
+                &NewBlocker {
+                    kind: BlockerKind::Checked,
+                    condition: Some(ConditionKind::BranchMerged),
+                    reference: Some("feature".to_owned()),
+                    text: None,
+                },
+                None,
+                "2026-11-12T09:00:00.000Z",
+            )
+        })
+        .unwrap();
+        let listed = store::read(&w.store, |r| {
+            let objects = r.objects(None)?;
+            super::legacy_branch_blockers(r, &objects)
+        })
+        .unwrap();
+        assert_eq!(
+            listed.iter().map(|b| b.id).collect::<Vec<_>>(),
+            vec![legacy]
+        );
+        let out = w.evaluate(&human(), Scope::All);
+        let e = out.iter().find(|e| e.blocker.id == legacy).unwrap();
+        assert_eq!(e.result, "unknown");
+        assert_eq!(
+            e.reason.as_deref(),
+            Some(
+                "written by an older brot; add it again with `brot blocker add obj_1 \
+                 --condition branch-merged --ref feature --base <base>` and resolve this one"
+            )
+        );
+        assert!(out.iter().any(|e| e.blocker.id == current));
+        // A resolved one is no longer listed.
+        w.svc().blocker_resolve(&human(), legacy, None).unwrap();
+        let listed = store::read(&w.store, |r| {
+            let objects = r.objects(None)?;
+            super::legacy_branch_blockers(r, &objects)
+        })
+        .unwrap();
+        assert!(listed.is_empty());
     }
 }

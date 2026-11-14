@@ -424,9 +424,23 @@ pub fn branch_merged_reference(
     .to_text())
 }
 
+/// Whether a stored `branch-merged` reference is the raw `--ref` text
+/// v0.2.1 wrote (review E5): no ` into <base> in <repo>` structure, so it
+/// names no repository or base and can never be evaluated.
+#[must_use]
+pub fn is_legacy_branch_merged(reference: &str) -> bool {
+    !reference.is_empty() && !reference.contains(char::is_whitespace)
+}
+
 /// Evaluate `branch-merged` with local git only (design §6.2).
 fn branch_merged(reference: &str, ports: &EvalPorts<'_>) -> Tri {
     let Some(r) = BranchMergedRef::parse(reference) else {
+        if is_legacy_branch_merged(reference) {
+            return Tri::Unknown(format!(
+                "written by an older brot; add it again with `brot blocker add <object> \
+                 --condition branch-merged --ref {reference} --base <base>` and resolve this one"
+            ));
+        }
         return Tri::Unknown(format!("malformed branch-merged reference '{reference}'"));
     };
     let (git, repo) = (ports.local.git, Path::new(&r.repo));

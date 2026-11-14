@@ -1238,6 +1238,39 @@ mod evaluate {
         assert!(matches!(eval_feat(&git, &fs, "b0", true), Tri::Unknown(_)));
     }
 
+    /// Review E5: v0.2.1 stored the raw `--ref` text; it is recognized
+    /// and explained instead of reported as malformed forever.
+    #[test]
+    fn a_v021_branch_merged_reference_says_how_to_replace_it() {
+        let (fs, git) = merge_world();
+        let got = eval(
+            "branch",
+            ConditionKind::BranchMerged,
+            "feature",
+            &fs,
+            &git,
+            &FakeForge::new(),
+        );
+        assert_eq!(
+            got,
+            Tri::Unknown(
+                "written by an older brot; add it again with `brot blocker add <object> \
+                 --condition branch-merged --ref feature --base <base>` and resolve this one"
+                    .to_owned()
+            )
+        );
+        assert!(is_legacy_branch_merged("feature"));
+        assert!(is_legacy_branch_merged("refs/heads/feature"));
+        let current = tipped_ref("refs/heads/feat", "refs/heads/main", "ab12", false);
+        assert!(!is_legacy_branch_merged(&current));
+        assert!(!is_legacy_branch_merged(&merged_ref(
+            "refs/heads/feat",
+            "refs/heads/main"
+        )));
+        // Anything else that does not parse is still malformed, not legacy.
+        assert!(!is_legacy_branch_merged("refs/heads/a into b in /r"));
+    }
+
     /// A reference without a recorded tip keeps the plain ancestry rule.
     #[test]
     fn branch_merged_without_a_tip_uses_ancestry() {
