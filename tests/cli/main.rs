@@ -272,3 +272,125 @@ fn removed_cwd_fails_instead_of_resolving_against_root() {
         .success()
         .stdout(starts_with("brot "));
 }
+
+/// SIGINT and SIGTERM while waiting (R67, design §14): see
+/// `signals::*` below.
+#[cfg(unix)]
+mod signals {
+    use std::path::Path;
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::support;
+
+    fn spawn(db: &Path, cwd: &Path, args: &[&str]) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_brot"))
+            .args(args)
+            .current_dir(cwd)
+            .env("BROT_DB", db)
+            .env_remove("BROT_OUTPUT")
+            .env_remove("BROT_SESSION")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn brot")
+    }
+
+    fn send(child: &Child, signal: &str) {
+        let ok = Command::new("kill")
+            .args([signal, &child.id().to_string()])
+            .status()
+            .expect("run kill")
+            .success();
+        assert!(ok, "kill {signal} failed");
+    }
+
+    /// Wait up to `limit` for `child`; kill it and panic on timeout.
+    fn wait(child: &mut Child, limit: Duration) -> (ExitStatus, Duration) {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                return (status, start.elapsed());
+            }
+            if start.elapsed() > limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("brot did not exit within {limit:?} of the signal");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_for(cond: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !cond() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "brot never got ready"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn object_count(db: &Path) -> i64 {
+        let conn = rusqlite::Connection::open(db).expect("open the database");
+        conn.query_row("SELECT count(*) FROM objects", [], |r| r.get(0))
+            .expect("count objects")
+    }
+
+    /// SIGINT while another process holds `migrate.lock` stops the wait
+    /// and exits 130, migrating and writing nothing.
+    #[test]
+    fn sigint_interrupts_the_migrate_lock_wait() {
+        let dir = support::temp_dir("sig-lock");
+        let db = dir.join("brot.db");
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        let lock = std::fs::File::create(dir.join("migrate.lock")).unwrap();
+        lock.lock().unwrap();
+        let mut child = spawn(
+            &db,
+            &dir,
+            &["object", "register", "notes.txt", "--type", "file"],
+        );
+        wait_for(|| db.exists());
+        std::thread::sleep(Duration::from_millis(300));
+        send(&child, "-INT");
+        let (status, _) = wait(&mut child, Duration::from_secs(3));
+        assert_eq!(status.code(), Some(130), "{status:?}");
+        drop(lock);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 0, "the migration must not have run");
+    }
+
+    /// SIGTERM while another connection holds the write lock stops the
+    /// busy wait well before `busy_timeout` and exits 143 with nothing
+    /// written.
+    #[test]
+    fn sigterm_interrupts_the_busy_wait() {
+        let dir = support::temp_dir("sig-busy");
+        let db = dir.join("brot.db");
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        bitrot_sanitation::sqlite::SqliteStore::open(&db).unwrap();
+        let holder = rusqlite::Connection::open(&db).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut child = spawn(
+            &db,
+            &dir,
+            &["object", "register", "notes.txt", "--type", "file"],
+        );
+        std::thread::sleep(Duration::from_millis(700));
+        send(&child, "-TERM");
+        let (status, elapsed) = wait(&mut child, Duration::from_secs(10));
+        assert_eq!(status.code(), Some(143), "{status:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the busy wait ran on for {elapsed:?} after SIGTERM"
+        );
+        holder.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(object_count(&db), 0);
+    }
+}
