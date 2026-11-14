@@ -201,6 +201,8 @@ Claude Code and Muse export these variables to plugin hooks; Codex documents `PL
 
 **Unknown, not "not declared".** When a hook command, a `command` array element or an OpenCode string literal outside a logging call names `brot` as a word (a run of letters, digits, `_`, `-` and `.` that is exactly `brot`) and the rule above does not match, `doctor` reports the harness as `unknown` with the reason "a brot command is present but not in a form brot can check", unless a declaration is found elsewhere. Examples: `sudo brot hook …`, `sh -c 'brot hook …'`, `env -u X brot hook …`, `command -v brot`, a heredoc body or redirection target naming brot, and `const BIN = "brot"; spawn(BIN, ["hook", "opencode", e])`. Declare the hook in one of the matching forms to get a definite answer. A string that is only logged counts for nothing.
 
+**Known limits of the rule.** The rule reads text; it does not run or fully parse it. These read as `declared` although brot may never run: a shell function named `brot` defined in the same command (`brot() { :; }; brot hook claude-code x`), a `then` that follows a command other than `if` (`true; then brot hook claude-code x`), and an OpenCode string outside a logging call that is never run (`throw new Error("brot hook opencode failed")`). These read as `unknown` although brot does run: `$(brot hook …)`, `` `brot hook …` `` (backticks), and a `case` arm (`case $e in x) brot hook claude-code x;; esac`). An OpenCode plugin that never spells `"brot"` as a string literal (it builds the name, or reads it from a variable or file) reads as `not-declared`.
+
 Where brot looks:
 
 | Harness | Declaration | Consent |
