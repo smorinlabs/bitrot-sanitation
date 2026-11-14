@@ -6,6 +6,7 @@
 
 pub mod commands;
 mod db;
+mod doctor;
 pub mod render;
 
 use std::ffi::OsString;
@@ -119,6 +120,28 @@ pub struct CallEnv {
 pub type ConfigLoader =
     dyn Fn(Option<&std::path::Path>, Option<&std::path::Path>) -> Result<Config, BrotError>;
 
+/// What the report-only `doctor` open finds (design §4). That open never
+/// creates, converts, or migrates the database.
+pub enum UnmigratedStore {
+    /// The schema is at this binary's version.
+    Current(Arc<dyn Store>),
+    /// The schema is behind, at this version.
+    Behind(i64),
+    /// There is no database file.
+    Missing,
+}
+
+/// Where the database is, for `doctor` (design §3.1, §4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseFacts {
+    /// The database file.
+    pub path: String,
+    /// The filesystem type it sits on, when it could be told.
+    pub filesystem: Option<String>,
+    /// The schema version this binary migrates to.
+    pub latest: i64,
+}
+
 /// Everything `run` needs from the composition root (design §1.3).
 pub struct Runtime<'a> {
     /// Build facts.
@@ -150,6 +173,11 @@ pub struct Runtime<'a> {
     pub dump_files: &'a dyn bitrot_sanitation_core::ports::DumpFiles,
     /// Session liveness facts (design §10.4).
     pub liveness: &'a dyn LivenessPort,
+    /// Opens the store for a report-only `doctor`: no create, no WAL
+    /// conversion, no migration (FR-STAT-9, design §4).
+    pub open_unmigrated: &'a dyn Fn() -> Result<UnmigratedStore, BrotError>,
+    /// Where the database is and its filesystem.
+    pub database_facts: &'a dyn Fn() -> DatabaseFacts,
 }
 
 /// Global flags (design §12.1; R4.1, R4.4, R4.5).
@@ -362,6 +390,10 @@ where
     })
     .map_err(fail)?;
     let config = (rt.load_config)(g.config.as_deref(), rt.env.cwd.as_deref()).map_err(fail)?;
+    if let Command::Doctor(a) = &command {
+        let report = doctor::run(a, rt, &caller, &config, g.quiet).map_err(fail)?;
+        return render::render(&report, format, out).map_err(CliError::Stdout);
+    }
     let store = (rt.open_store)().map_err(fail)?;
     let svc = Services {
         store: store.as_ref(),

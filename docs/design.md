@@ -515,6 +515,17 @@ As built (P03): the scope is `blocker list`'s (`--mine`, the default, or `--all`
    - the database on a network filesystem (§3.1).
 5. **Network warning.** `--all` prints "evaluating N checked blockers; this makes network calls" before running (FR-STAT-10).
 
+As built (P03):
+- **Status rules.** `compute_status` in `service/doctor.rs` wraps `derive_status`. Only `active`, `blocked`, and `ready` objects become `gone` when `locate` says gone. `keep`, `quarantined`, `cleaning`, and `cleaned` never do; a missing `keep` object stays `keep` with a note. A `locate` result of unknown (or a `locate` error, an unknown type, a malformed locator) never changes a status. A `cleaned` or `gone` object found present again gets a note; registering it again revives it. The computed status is never `ready`, because type checks arrive with clean (P05).
+- **Report-only writes.** The one `doctor` action names the caller's session only when it is already stored: a first-seen harness session is not created and a `presumed-dead` one is not revived. An unknown `ses_<n>` is `BROT301`.
+- **The open.** A report-only run opens the database with `SqliteStore::open_unmigrated`: no directory or file is created, the journal mode is not converted, `migrate.lock` is not taken, and nothing migrates. A missing file or a schema behind is reported and the run writes nothing at all, not even the `doctor` action, and checks no objects: rows in an older schema are not read with newer code. `--fix` takes the normal open, which migrates or creates, and reports `schema migrated (vN → vM)`.
+- **`--fix`.** One transaction writes the liveness of every judged session and the `orphaned` flag (machine-wide, as `session list` does, so that no orphan is missed), then the evaluation results with a `blocker-evaluate` action per state change, as `blocker evaluate` does, then each status, after re-checking it against the stored row. It appends one `doctor-fix` action per changed object and one `doctor` action for the run. Blockers are evaluated once; the report and the write use the same results.
+- **Scope.** `--object` checks one object whatever the session scope and conflicts with `--all`; `--type` is repeatable and filters the scope. Every status is checked, so finished objects are covered. The network warning goes to stderr (dropped by `-q`) when the scope is the whole machine (`--all`, or no calling session, FR-OBJ-13a), evaluation is enabled, and N > 0.
+- **Triggers.** Without `on-demand` in `evaluate.triggers`, `doctor` does not evaluate and says so; stored blocker states are used, and the rest of the report runs. `blocker evaluate` refuses with `BROT203`.
+- **`--discover`.** Repositories are the `repo` fields of the worktree and branch objects in scope. Candidates are linked worktrees (not the primary checkout) and local branches, except the branch the primary checkout has out and the local twin of `refs/remotes/origin/HEAD`, minus anything registered in any status. Each carries the `brot object register` command; nothing is registered.
+- **Network filesystem.** The type comes from the mount table (`/proc/self/mounts`, else `/sbin/mount`); a type that cannot be read gives no warning.
+- **Not yet.** Objects stuck in `cleaning` are listed, and `--fix` leaves them, saying that recovery arrives with clean (P05). The per-harness hook and attribution sections are an extension point on `DoctorReport` (P04).
+
 ---
 
 ## 9. Safe deletion pipeline (FR-DEL)

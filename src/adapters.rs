@@ -395,3 +395,138 @@ impl LivenessPort for SystemLiveness {
         }
     }
 }
+
+/// The type of the filesystem holding `path`, or of its nearest existing
+/// ancestor (design §3.1: `doctor` warns about a network filesystem), from
+/// the mount table: `/proc/self/mounts` on Linux, `/sbin/mount` elsewhere.
+/// `None` when it cannot be told; that is never an error.
+#[must_use]
+pub fn filesystem_type(path: &Path) -> Option<String> {
+    let mut dir = path;
+    let existing = loop {
+        if let Ok(real) = std::fs::canonicalize(dir) {
+            break real;
+        }
+        dir = dir.parent()?;
+    };
+    let mounts = match std::fs::read_to_string("/proc/self/mounts") {
+        Ok(text) => parse_proc_mounts(&text),
+        Err(_) => {
+            let out = Command::new("/sbin/mount")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            parse_bsd_mount(&String::from_utf8_lossy(&out.stdout))
+        }
+    };
+    mounts
+        .into_iter()
+        .filter(|(mount, _)| existing.starts_with(mount))
+        .max_by_key(|(mount, _)| mount.components().count())
+        .map(|(_, fstype)| fstype)
+}
+
+/// `(mount point, type)` from `/proc/self/mounts` lines
+/// (`device mountpoint type options 0 0`, with `\040`-style escapes).
+fn parse_proc_mounts(text: &str) -> Vec<(PathBuf, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let (_, mount, fstype) = (fields.next()?, fields.next()?, fields.next()?);
+            Some((PathBuf::from(unescape_octal(mount)), fstype.to_owned()))
+        })
+        .collect()
+}
+
+fn unescape_octal(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('\\') {
+        out.push_str(&rest[..i]);
+        let code = rest
+            .get(i + 1..i + 4)
+            .and_then(|d| u8::from_str_radix(d, 8).ok());
+        match code {
+            Some(b) => {
+                out.push(char::from(b));
+                rest = &rest[i + 4..];
+            }
+            None => {
+                out.push('\\');
+                rest = &rest[i + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `(mount point, type)` from BSD/macOS `mount` lines
+/// (`device on /mount/point (type, option, …)`).
+fn parse_bsd_mount(text: &str) -> Vec<(PathBuf, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once(" on ")?;
+            let open = rest.rfind(" (")?;
+            let (mount, opts) = (&rest[..open], &rest[open + 2..]);
+            let fstype = opts.split([',', ')']).next()?.trim();
+            (!fstype.is_empty()).then(|| (PathBuf::from(mount), fstype.to_owned()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn porcelain_lists_linked_worktrees_only() {
+        let text = "worktree /r/x\0HEAD abc\0branch refs/heads/main\0\0\
+                    worktree /r/x fix\0HEAD def\0branch refs/heads/fix\0\0\
+                    worktree /r/bare\0bare\0\0";
+        assert_eq!(
+            linked_worktrees_from_porcelain(text),
+            vec![PathBuf::from("/r/x fix")]
+        );
+        assert!(linked_worktrees_from_porcelain("").is_empty());
+    }
+
+    #[test]
+    fn mount_tables_parse() {
+        let bsd = "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n\
+                   //sam@nas/share on /Volumes/My Share (smbfs, nodev, nosuid, mounted by sam)\n\
+                   map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)\n";
+        assert_eq!(
+            parse_bsd_mount(bsd),
+            vec![
+                (PathBuf::from("/"), "apfs".to_owned()),
+                (PathBuf::from("/Volumes/My Share"), "smbfs".to_owned()),
+                (
+                    PathBuf::from("/System/Volumes/Data/home"),
+                    "autofs".to_owned()
+                ),
+            ]
+        );
+        let proc = "/dev/sda1 / ext4 rw 0 0\nnas:/x /mnt/my\\040nfs nfs4 rw 0 0\n";
+        assert_eq!(
+            parse_proc_mounts(proc),
+            vec![
+                (PathBuf::from("/"), "ext4".to_owned()),
+                (PathBuf::from("/mnt/my nfs"), "nfs4".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_local_temp_dir_is_on_a_known_local_filesystem() {
+        let dir = std::env::temp_dir().join("brot-not-there").join("brot.db");
+        let t = filesystem_type(&dir).expect("the mount table is readable");
+        assert!(
+            !bitrot_sanitation_core::service::is_network_filesystem(&t),
+            "{t}"
+        );
+    }
+}

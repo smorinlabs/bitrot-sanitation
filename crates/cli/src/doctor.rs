@@ -1,0 +1,270 @@
+//! `brot doctor` (design §8.3, §12.1; FR-STAT-3, 9, 10).
+//!
+//! Dispatched before the store is opened, because a report-only run must
+//! not open it the way every other command does: that open creates,
+//! converts, and migrates the database (design §4).
+
+use std::io::{self, Write};
+
+use bitrot_sanitation_core::BrotError;
+use bitrot_sanitation_core::config::{Config, Trigger};
+use bitrot_sanitation_core::context::Caller;
+use bitrot_sanitation_core::ports::Ports;
+use bitrot_sanitation_core::service::{
+    DatabaseCheck, DoctorReport, DoctorRequest, ObjectCheck, SchemaCheck, SchemaState, Scope,
+    Services,
+};
+use bitrot_sanitation_core::store::Store;
+use serde_json::{Value, json};
+
+use crate::commands::DoctorArgs;
+use crate::render::{Rendered, json_line};
+use crate::{Runtime, UnmigratedStore};
+
+/// Open the store the way `a` needs, run the doctor service, and return
+/// the report.
+pub(crate) fn run(
+    a: &DoctorArgs,
+    rt: &Runtime<'_>,
+    caller: &Caller,
+    config: &Config,
+    quiet: bool,
+) -> Result<Rendered, BrotError> {
+    let facts = (rt.database_facts)();
+    let latest = facts.latest;
+    let (store, schema): (Option<std::sync::Arc<dyn Store>>, SchemaCheck) = {
+        let found = (rt.open_unmigrated)()?;
+        let check = |found, state| SchemaCheck {
+            found,
+            latest,
+            state,
+        };
+        let (version, state) = match &found {
+            UnmigratedStore::Current(_) => (latest, SchemaState::Current),
+            UnmigratedStore::Behind(v) => (*v, SchemaState::Behind),
+            UnmigratedStore::Missing => (0, SchemaState::Missing),
+        };
+        match (found, a.fix) {
+            (UnmigratedStore::Current(s), false) => (Some(s), check(version, state)),
+            (_, false) => (None, check(version, state)),
+            // `--fix` opens the normal way, which migrates (or creates).
+            (found, true) => {
+                drop(found);
+                let state = if state == SchemaState::Current {
+                    state
+                } else {
+                    SchemaState::Migrated
+                };
+                (Some((rt.open_store)()?), check(version, state))
+            }
+        }
+    };
+    let database = DatabaseCheck::new(facts.path, facts.filesystem, schema);
+    let Some(store) = store else {
+        return Ok(Rendered::Doctor(Box::new(DoctorReport::unchecked(
+            database,
+        ))));
+    };
+    let svc = Services {
+        store: store.as_ref(),
+        types: rt.types,
+        ports: Ports {
+            fs: rt.fs,
+            git: rt.git,
+        },
+        clock: rt.clock,
+        host: rt.host,
+    };
+    let warn = |line: &str| {
+        if !quiet {
+            (rt.warn)(line);
+        }
+    };
+    let report = svc.doctor(
+        caller,
+        &DoctorRequest {
+            scope: if a.all { Scope::All } else { Scope::Caller },
+            object: a.object,
+            types: a.type_.iter().map(|t| t.type_key().to_owned()).collect(),
+            fix: a.fix,
+            discover: a.discover,
+            evaluate: config.triggers_on(Trigger::OnDemand),
+            stale_after: config.liveness.stale_after.duration,
+            forge: rt.forge,
+            liveness: rt.liveness,
+            warn: &warn,
+            database,
+        },
+    )?;
+    Ok(Rendered::Doctor(Box::new(report)))
+}
+
+fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+/// `(blk_3 satisfied: true)`: the facts behind a change, compactly.
+fn why(o: &ObjectCheck) -> Vec<String> {
+    let mut parts: Vec<String> = o
+        .blockers
+        .iter()
+        .filter(|b| b.computed != b.stored)
+        .map(|b| {
+            let condition = b.condition.map(|c| c.to_string()).unwrap_or_default();
+            format!("{} {}: {condition} {}", b.id, b.computed, b.result)
+        })
+        .collect();
+    if o.computed != o.stored && parts.is_empty() {
+        parts.push(o.computed_reason.clone());
+    }
+    if o.computed_orphaned != o.stored_orphaned {
+        parts.push("orphaned: no active session has it".to_owned());
+    }
+    parts
+}
+
+fn object_line(o: &ObjectCheck, fix: bool) -> String {
+    let mut line = format!("{}  stored={}  computed={}", o.id, o.stored, o.computed);
+    let parts = why(o);
+    if !parts.is_empty() {
+        line.push_str(&format!("  ({})", parts.join("; ")));
+    }
+    line.push_str(match (o.fix_recommended, fix && o.fixed) {
+        (_, true) => "  fixed",
+        (true, false) => "  fix recommended",
+        (false, false) => "  ok",
+    });
+    line
+}
+
+fn schema_line(d: &DatabaseCheck) -> Option<String> {
+    let s = d.schema;
+    match s.state {
+        SchemaState::Current => None,
+        SchemaState::Behind => Some(format!(
+            "schema behind (v{} → v{}); objects were not checked; run 'brot doctor --fix' to migrate",
+            s.found, s.latest
+        )),
+        SchemaState::Missing => Some(format!(
+            "no database at {} yet (v0 → v{}); run 'brot doctor --fix' to create it",
+            d.path, s.latest
+        )),
+        SchemaState::Migrated => Some(format!("schema migrated (v{} → v{})", s.found, s.latest)),
+    }
+}
+
+/// The table form.
+pub(crate) fn table(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
+    if d.database.network {
+        writeln!(
+            out,
+            "warning: {} is on a network filesystem ({}); SQLite needs every process on one host",
+            d.database.path,
+            d.database.filesystem.as_deref().unwrap_or("unknown")
+        )?;
+    }
+    if let Some(line) = schema_line(&d.database) {
+        writeln!(out, "{line}")?;
+    }
+    if !d.checked {
+        return Ok(());
+    }
+    if let Some(why) = &d.evaluation.skipped {
+        writeln!(out, "blocker evaluation skipped: {why}")?;
+    }
+    if d.objects.is_empty() {
+        writeln!(out, "no objects in scope")?;
+    }
+    for o in &d.objects {
+        writeln!(out, "{}", object_line(o, d.fix))?;
+        for n in &o.notes {
+            writeln!(out, "  note: {n}")?;
+        }
+    }
+    for s in d.sessions.iter().filter(|s| s.computed != s.stored) {
+        writeln!(
+            out,
+            "{}  liveness {} → {}  ({})  {}",
+            s.session,
+            s.stored,
+            s.computed,
+            s.reason,
+            if d.fix { "fixed" } else { "fix recommended" }
+        )?;
+    }
+    if !d.cleaning.objects.is_empty() {
+        let ids: Vec<String> = d.cleaning.objects.iter().map(ToString::to_string).collect();
+        writeln!(
+            out,
+            "{} stuck in cleaning ({}); {}",
+            plural(ids.len(), "object"),
+            ids.join(", "),
+            d.cleaning.recovery
+        )?;
+    }
+    if let Some(disc) = &d.discover {
+        if disc.candidates.is_empty() {
+            writeln!(out, "discover: no unregistered candidates found")?;
+        } else {
+            writeln!(out, "discover: candidates (not registered):")?;
+        }
+        for c in &disc.candidates {
+            writeln!(out, "  {}  {}  {}", c.type_key, c.locator, c.register)?;
+        }
+        for e in &disc.errors {
+            writeln!(out, "  could not list {e}")?;
+        }
+    }
+    match (d.changes, d.fix) {
+        (0, _) => writeln!(out, "no changes"),
+        (n, false) => writeln!(
+            out,
+            "{}; run 'brot doctor --fix' to apply",
+            plural(n, "change")
+        ),
+        (n, true) => writeln!(out, "{} applied", plural(n, "change")),
+    }
+}
+
+/// The `name` form: objects with a recommended (or applied) fix.
+pub(crate) fn names(d: &DoctorReport) -> Vec<String> {
+    d.objects
+        .iter()
+        .filter(|o| o.fix_recommended)
+        .map(|o| o.id.to_string())
+        .collect()
+}
+
+fn with_kind(kind: &str, v: &impl serde::Serialize) -> Value {
+    let mut v = json!(v);
+    if let Some(map) = v.as_object_mut() {
+        map.insert("kind".to_owned(), json!(kind));
+    }
+    v
+}
+
+/// The `jsonl` form: one line per object, session, and candidate, each
+/// with a `kind`, then one `summary` line with the other sections.
+pub(crate) fn jsonl(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
+    for o in &d.objects {
+        json_line(out, &with_kind("object", o))?;
+    }
+    for s in &d.sessions {
+        json_line(out, &with_kind("session", s))?;
+    }
+    if let Some(disc) = &d.discover {
+        for c in &disc.candidates {
+            json_line(out, &with_kind("candidate", c))?;
+        }
+    }
+    let mut summary = json!(d);
+    if let Some(map) = summary.as_object_mut() {
+        map.remove("objects");
+        map.remove("sessions");
+        if let Some(disc) = map.get_mut("discover").and_then(Value::as_object_mut) {
+            disc.remove("candidates");
+        }
+        map.insert("kind".to_owned(), json!("summary"));
+    }
+    json_line(out, &summary)
+}

@@ -273,6 +273,66 @@ impl SqliteStore {
     }
 }
 
+/// What [`SqliteStore::open_unmigrated`] found.
+#[derive(Debug)]
+pub enum Unmigrated {
+    /// The schema is at [`latest_version`]; the store is ready.
+    Current(SqliteStore),
+    /// The schema is behind, at this version (0: an empty file).
+    Behind(i64),
+    /// No file at the path.
+    Missing,
+}
+
+impl SqliteStore {
+    /// Open an existing database without creating, converting, or
+    /// migrating anything: the report-only `doctor` path (FR-STAT-9,
+    /// design §4). No directory or file is created, the journal mode is
+    /// left as it is, and `migrate.lock` is never taken. A schema behind
+    /// this binary is returned as [`Unmigrated::Behind`] and the
+    /// connection is closed at once, so nothing reads it with newer code.
+    ///
+    /// # Errors
+    /// `BROT501` for a newer schema; `BROT101` for database failures.
+    pub fn open_unmigrated(
+        path: &Path,
+        busy: Duration,
+        cancelled: Cancelled,
+    ) -> Result<Unmigrated, BrotError> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Unmigrated::Missing),
+            Err(e) => {
+                return Err(BrotError::new(
+                    ErrorCode::Io,
+                    format!("{}: {e}", path.display()),
+                ));
+            }
+        }
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+        let mut conn = Connection::open_with_flags(path, flags).map_err(|e| db_error(&e))?;
+        set_busy_handler(&mut conn, busy, &cancelled).map_err(|e| db_error(&e))?;
+        let found = user_version(&conn)?;
+        let latest = i64::try_from(latest_version()).unwrap_or(i64::MAX);
+        if found > latest {
+            return Err(too_new(found));
+        }
+        if found < latest {
+            return Ok(Unmigrated::Behind(found));
+        }
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| db_error_at("foreign_keys", &e))?;
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(|e| db_error_at("synchronous", &e))?;
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
+        Ok(Unmigrated::Current(Self {
+            conn: Mutex::new(conn),
+        }))
+    }
+}
+
 impl Store for SqliteStore {
     fn read(&self, f: &mut dyn FnMut(&dyn StoreRead) -> StoreResult<()>) -> StoreResult<()> {
         let mut conn = self.conn.lock().expect("sqlite store lock");

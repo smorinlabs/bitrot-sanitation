@@ -753,16 +753,6 @@ fn object_check(
         changes.push("orphaned: no active session has it in scope".to_owned());
     }
     let mut notes: Vec<String> = note.into_iter().collect();
-    if let Existence::Unknown(why) = &g.existence
-        && matches!(
-            o.status,
-            Status::Active | Status::Blocked | Status::Ready | Status::Keep
-        )
-    {
-        notes.push(format!(
-            "existence unknown ({why}); the status is not changed for it"
-        ));
-    }
     if o.status == Status::Keep
         && let Some(b) = evaluated.iter().find(|b| b.computed != b.stored)
     {
