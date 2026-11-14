@@ -9,8 +9,24 @@ fn brot() -> Command {
     let mut cmd = cargo_bin_cmd!("brot");
     cmd.timeout(Duration::from_secs(10))
         .env_remove("BROT_OUTPUT");
+    without_session_env(&mut cmd);
     cmd
 }
+
+/// Clear the variables that pick the caller's session (design §10.2), so
+/// tests do not depend on the runner's environment.
+fn without_session_env(cmd: &mut Command) {
+    for key in SESSION_ENV {
+        cmd.env_remove(key);
+    }
+}
+
+const SESSION_ENV: [&str; 4] = [
+    "BROT_SESSION",
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "MUSE_SESSION_ID",
+];
 
 #[test]
 fn bare_invocation_prints_help_to_stdout() {
@@ -217,6 +233,7 @@ fn brot_in_removed_dir(dir: &std::path::Path, db: &std::path::Path, args: &[&str
         .arg("unused")
         .args(args)
         .env("BROT_BIN", env!("CARGO_BIN_EXE_brot"));
+    without_session_env(&mut cmd);
     cmd
 }
 
@@ -284,12 +301,14 @@ mod signals {
     use super::support;
 
     fn spawn(db: &Path, cwd: &Path, args: &[&str]) -> Child {
-        Command::new(env!("CARGO_BIN_EXE_brot"))
-            .args(args)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_brot"));
+        for key in super::SESSION_ENV {
+            cmd.env_remove(key);
+        }
+        cmd.args(args)
             .current_dir(cwd)
             .env("BROT_DB", db)
             .env_remove("BROT_OUTPUT")
-            .env_remove("BROT_SESSION")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -382,6 +401,10 @@ mod signals {
             &dir,
             &["object", "register", "notes.txt", "--type", "file"],
         );
+        // No cheap readiness condition: the database, `-wal`, and `-shm`
+        // files already exist, and the blocked child leaves no trace on
+        // disk. 700 ms is ample for the handlers to install and the busy
+        // wait to start, and well under the 5 s busy timeout.
         std::thread::sleep(Duration::from_millis(700));
         send(&child, "-TERM");
         let (status, elapsed) = wait(&mut child, Duration::from_secs(10));
