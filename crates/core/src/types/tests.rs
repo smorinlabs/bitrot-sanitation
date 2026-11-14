@@ -1259,7 +1259,10 @@ mod evaluate {
     #[test]
     fn branch_merged_recorded_work_must_reach_the_base() {
         let missing = Tri::FalseBecause(
-            "the commits recorded when the blocker was added (x1) are not in refs/heads/main"
+            "the commits recorded when the blocker was added (x1) are not in refs/heads/main: \
+             they were rewritten (amend, squash, rebase with edits) or never merged; if the \
+             work was merged in another form, resolve this blocker by hand (`brot blocker \
+             resolve <blocker>`) or replace it with a pr-merged-or-closed blocker"
                 .to_owned(),
         );
         // Unmerged work.

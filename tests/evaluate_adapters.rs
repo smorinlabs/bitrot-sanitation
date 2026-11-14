@@ -561,4 +561,27 @@ mod real_git {
         let got = r.eval(&reference);
         assert!(is_unknown(&got), "pulled: {got:?}");
     }
+
+    /// Review N3 (accepted limit): work amended after the blocker was added
+    /// and then merged stays false, with a reason that says what to do.
+    #[test]
+    fn n3_amended_then_merged_work_stays_false_with_advice() {
+        let r = Repo::new("n3");
+        r.git(&["switch", "-q", "-c", "feat"]);
+        r.commit("x1");
+        r.on("main");
+        let reference = r.reference();
+        r.on("feat");
+        std::fs::write(r.dir.join("x1.txt"), "x1, edited").unwrap();
+        r.git(&["commit", "-q", "-a", "--amend", "--no-edit"]);
+        r.on("main");
+        r.commit("m1");
+        r.git(&["merge", "-q", "--no-ff", "--no-edit", "feat"]);
+        let got = r.eval(&reference);
+        assert!(
+            matches!(&got, Tri::FalseBecause(why)
+                if why.contains("rewritten") && why.contains("brot blocker resolve")),
+            "{got:?}"
+        );
+    }
 }

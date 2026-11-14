@@ -479,6 +479,11 @@ pub fn is_legacy_branch_merged(reference: &str) -> bool {
         && BranchMergedRef::parse(reference).is_none()
 }
 
+/// What to do when merged work cannot be recognized. `<blocker>` is
+/// replaced with the blocker's ID by the evaluating service.
+const RESOLVE_ADVICE: &str = "if the work was merged in another form, resolve this blocker by \
+     hand (`brot blocker resolve <blocker>`) or replace it with a pr-merged-or-closed blocker";
+
 /// Evaluate `branch-merged` with local git only (design §6.2).
 fn branch_merged(reference: &str, ports: &EvalPorts<'_>) -> Tri {
     let Some(r) = BranchMergedRef::parse(reference) else {
@@ -598,8 +603,12 @@ fn recorded_work_merged(
     };
     match in_base {
         Ok(true) => Tri::True,
+        // Accepted limit (review N3): rewritten work stays false; the
+        // current tip is never accepted instead, since a reset onto another
+        // merged branch would then satisfy the blocker.
         Ok(false) => Tri::FalseBecause(format!(
-            "the commits recorded when the blocker was added ({}) are not in {}",
+            "the commits recorded when the blocker was added ({}) are not in {}: they were \
+             rewritten (amend, squash, rebase with edits) or never merged; {RESOLVE_ADVICE}",
             recorded.get(..12).unwrap_or(recorded),
             r.base
         )),

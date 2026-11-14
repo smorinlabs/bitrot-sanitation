@@ -19,6 +19,12 @@ use crate::types::{
     evaluate_declared, is_legacy_branch_merged,
 };
 
+/// `why` with the `<object>` and `<blocker>` placeholders filled in.
+fn name_ids(why: &str, b: &BlockerRow) -> String {
+    why.replace("<object>", &b.object_id.to_string())
+        .replace("<blocker>", &b.id.to_string())
+}
+
 /// Whether blockers on an object in `status` are evaluated: not on a
 /// finished object (as `blocker list` hides them) nor on one a clean has
 /// claimed (design §9).
@@ -299,9 +305,12 @@ impl Services<'_> {
         let owner = condition_owner(kind)?;
         Some(match self.types.get(owner) {
             Ok(t) => match evaluate_declared(t, &Condition { kind, reference }, ports) {
-                // Name the object in the v0.2.1 replacement command (E5).
+                // Name the object and blocker in the advice (E5, N3).
                 Tri::Unknown(why) if kind == ConditionKind::BranchMerged => {
-                    Tri::Unknown(why.replace("<object>", &b.object_id.to_string()))
+                    Tri::Unknown(name_ids(&why, b))
+                }
+                Tri::FalseBecause(why) if kind == ConditionKind::BranchMerged => {
+                    Tri::FalseBecause(name_ids(&why, b))
                 }
                 other => other,
             },
@@ -1052,5 +1061,22 @@ mod tests {
             store::read(&w.store, |r| r.actions(None)).unwrap().len(),
             before
         );
+    }
+
+    /// Review N3: the branch-merged advice names the blocker to resolve.
+    #[test]
+    fn branch_merged_advice_names_the_blocker() {
+        let w = World::new();
+        let a = w.object();
+        w.git.tip("refs/heads/feat", "x1");
+        let b = w.block(a, ConditionKind::BranchMerged, "feat");
+        w.git.tip("refs/heads/feat", "sha-refs/heads/main");
+        let out = w.evaluate(&human(), Scope::All);
+        let why = out[0].reason.clone().unwrap_or_default();
+        assert!(
+            why.contains(&format!("`brot blocker resolve {b}`")),
+            "{why}"
+        );
+        assert!(!why.contains("<blocker>"), "{why}");
     }
 }
