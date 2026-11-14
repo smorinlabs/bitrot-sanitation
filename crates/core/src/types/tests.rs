@@ -1,12 +1,21 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use proptest::prelude::*;
 
 use super::*;
 use crate::fakes::{FakeFs, FakeGit, FakeRepo};
+use crate::ports::FsPort;
 
 fn world() -> (FakeFs, FakeGit) {
-    let fs = FakeFs::new();
+    world_on(FakeFs::new())
+}
+
+/// [`world`] on a case-insensitive, case-preserving filesystem.
+fn ci_world() -> (FakeFs, FakeGit) {
+    world_on(FakeFs::case_insensitive())
+}
+
+fn world_on(fs: FakeFs) -> (FakeFs, FakeGit) {
     fs.dir("/w/real")
         .file("/w/real/f.txt")
         .symlink("/w/link", "/w/real")
@@ -37,7 +46,19 @@ fn world() -> (FakeFs, FakeGit) {
 }
 
 fn canon(key: &str, raw: &RawLocator) -> Result<Locator, BrotError> {
-    let (fs, git) = world();
+    canon_in(world, key, raw)
+}
+
+fn canon_ci(key: &str, raw: &RawLocator) -> Result<Locator, BrotError> {
+    canon_in(ci_world, key, raw)
+}
+
+fn canon_in(
+    make: fn() -> (FakeFs, FakeGit),
+    key: &str,
+    raw: &RawLocator,
+) -> Result<Locator, BrotError> {
+    let (fs, git) = make();
     let ports = Ports { fs: &fs, git: &git };
     builtin_registry().get(key)?.canonicalize(raw, &ports)
 }
@@ -68,6 +89,15 @@ fn reraw(loc: &Locator) -> RawLocator {
 
 /// Contract C1: deterministic and idempotent.
 fn assert_idempotent(key: &str, raw: &RawLocator) -> Result<(), TestCaseError> {
+    assert_idempotent_in(world, key, raw)
+}
+
+fn assert_idempotent_in(
+    make: fn() -> (FakeFs, FakeGit),
+    key: &str,
+    raw: &RawLocator,
+) -> Result<(), TestCaseError> {
+    let canon = |key: &str, raw: &RawLocator| canon_in(make, key, raw);
     let Ok(first) = canon(key, raw) else {
         return Ok(());
     };
@@ -94,6 +124,9 @@ fn segment() -> impl Strategy<Value = String> {
         Just("x-fix".to_owned()),
         Just("wt".to_owned()),
         Just("sub".to_owned()),
+        Just("F.TXT".to_owned()),
+        Just("Real".to_owned()),
+        Just("LINK".to_owned()),
         "[a-z é]{1,6}",
     ]
 }
@@ -122,6 +155,40 @@ proptest! {
     fn path_types_are_idempotent(input in path_input(), dir in any::<bool>()) {
         let key = if dir { "directory" } else { "file" };
         assert_idempotent(key, &RawLocator::new(input, "/w"))?;
+    }
+
+    /// P02-TS02 (contract C1) for `file` and `directory` on a
+    /// case-insensitive volume, and FR-OBJ-8: a case variant of an existing
+    /// path canonicalizes to the same locator as its stored spelling.
+    #[test]
+    fn path_types_fold_case_on_case_insensitive_volumes(
+        input in path_input(),
+        dir in any::<bool>(),
+        flips in any::<u64>(),
+    ) {
+        let key = if dir { "directory" } else { "file" };
+        let raw = RawLocator::new(input.clone(), "/w");
+        assert_idempotent_in(ci_world, key, &raw)?;
+        let Ok(first) = canon_ci(key, &raw) else {
+            return Ok(());
+        };
+        let (fs, _) = ci_world();
+        if fs.lstat(Path::new(&field(&first, "path"))).ok().flatten().is_none() {
+            return Ok(());
+        }
+        let flipped: String = input
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if flips >> (i % 64) & 1 == 1 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let variant = canon_ci(key, &RawLocator::new(flipped.clone(), "/w"));
+        prop_assert_eq!(variant.ok(), Some(first), "{} vs {}", input, flipped);
     }
 
     /// P02-TS02 (contract C1) for `worktree`.
@@ -222,6 +289,55 @@ fn path_keeps_a_final_symlink_and_resolves_parents() {
         canon("file", &RawLocator::new("", "/w")).unwrap_err().code,
         ErrorCode::Usage
     );
+}
+
+#[test]
+fn final_component_takes_its_stored_case() {
+    let key = |k: &str, input: &str| canon_ci(k, &RawLocator::new(input, "/w")).unwrap().key;
+    assert_eq!(key("file", "real/F.TXT"), "file:/w/real/f.txt");
+    assert_eq!(key("file", "/W/REAL/F.Txt"), "file:/w/real/f.txt");
+    assert_eq!(key("file", "/w/FLINK"), "file:/w/flink");
+    assert_eq!(key("file", "LINK/F.TXT"), "file:/w/real/f.txt");
+    assert_eq!(key("directory", "/w/REAL/"), "directory:/w/real");
+    assert_eq!(key("file", "/w/REAL/New.txt"), "file:/w/real/New.txt");
+
+    // Case-sensitive: `F.TXT` is another, missing file and keeps its case.
+    assert_eq!(
+        canon("file", &RawLocator::new("/w/real/F.TXT", "/"))
+            .unwrap()
+            .key,
+        "file:/w/real/F.TXT"
+    );
+
+    // Two stored entries match: the volume tells them apart, so the typed
+    // name is kept.
+    let fs = FakeFs::case_insensitive();
+    fs.file("/d/a.txt").file("/d/A.txt");
+    let git = FakeGit::new();
+    let ports = Ports { fs: &fs, git: &git };
+    let file = |input: &str| {
+        builtin_registry()
+            .get("file")
+            .unwrap()
+            .canonicalize(&RawLocator::new(input, "/"), &ports)
+            .unwrap()
+            .key
+    };
+    assert_eq!(file("/d/A.txt"), "file:/d/A.txt");
+    assert_eq!(file("/d/a.TXT"), "file:/d/a.TXT");
+}
+
+#[test]
+fn unreadable_parent_keeps_the_typed_name() {
+    let (fs, git) = ci_world();
+    fs.unreadable("/w/real");
+    let ports = Ports { fs: &fs, git: &git };
+    let loc = builtin_registry()
+        .get("file")
+        .unwrap()
+        .canonicalize(&RawLocator::new("/w/real/F.TXT", "/"), &ports)
+        .unwrap();
+    assert_eq!(loc.key, "file:/w/real/F.TXT");
 }
 
 #[test]

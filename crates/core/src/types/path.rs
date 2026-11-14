@@ -1,12 +1,15 @@
 //! `file` and `directory` (design §2, §6.2).
 //!
 //! Canonical form: an absolute path whose parent is `realpath`-resolved and
-//! whose final component is kept as given, so a symlink is registered as the
-//! link, not its target. A parent that does not exist yet is resolved up to
+//! whose final component is not followed, so a symlink is registered as the
+//! link, not its target. An existing final component takes the spelling its
+//! directory stores (FR-OBJ-8 on case-insensitive volumes, where `realpath`
+//! already does this for the parents); a missing one is kept as given. A
+//! parent that does not exist yet is resolved up to
 //! its deepest existing ancestor and the rest is kept lexically, so a path
 //! can be registered before it is created or after it is gone.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -88,11 +91,43 @@ pub(crate) fn canonical_path(p: &Path, fs: &dyn FsPort) -> io::Result<PathBuf> {
         .collect();
     match cleaned.components().next_back() {
         Some(Component::Normal(name)) => {
-            let parent = cleaned.parent().unwrap_or(Path::new("/"));
-            Ok(resolve_fixpoint(parent, fs)?.join(name))
+            let parent = resolve_fixpoint(cleaned.parent().unwrap_or(Path::new("/")), fs)?;
+            let name = stored_name(&parent, name, fs)?;
+            Ok(parent.join(name))
         }
         _ => resolve_fixpoint(&cleaned, fs),
     }
+}
+
+/// The spelling `parent` stores for its entry `name`. When `name` exists
+/// but is not an exact entry, the volume matched it case-insensitively, and
+/// the one entry equal to it ignoring case is the stored spelling. With no
+/// such single entry, when `name` is missing, or when `parent` cannot be
+/// listed for lack of permission, `name` is kept as given.
+fn stored_name(parent: &Path, name: &OsStr, fs: &dyn FsPort) -> io::Result<OsString> {
+    if fs.lstat(&parent.join(name))?.is_none() {
+        return Ok(name.to_owned());
+    }
+    // A `--x` parent can be traversed but not listed; keep the typed name
+    // so the path still registers.
+    let entries = match fs.dir_entries(parent) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(name.to_owned()),
+        Err(e) => return Err(e),
+    };
+    if entries.iter().any(|e| e == name) {
+        return Ok(name.to_owned());
+    }
+    let Some(lower) = name.to_str().map(str::to_lowercase) else {
+        return Ok(name.to_owned());
+    };
+    let mut matches = entries
+        .into_iter()
+        .filter(|e| e.to_str().is_some_and(|e| e.to_lowercase() == lower));
+    Ok(match (matches.next(), matches.next()) {
+        (Some(stored), None) => stored,
+        _ => name.to_owned(),
+    })
 }
 
 /// Repeat [`resolve_existing`] until the result stops changing. A lexical
