@@ -181,7 +181,10 @@ fn the_hook_returns_before_a_slow_refresh_finishes() {
     let context = v["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap();
-    assert!(context.contains("blk_1 on obj_1 pr"), "{context}");
+    assert!(
+        context.contains("- blk_1 pr-merged-or-closed ") && context.contains(" · on obj_1 pr "),
+        "{context}"
+    );
     assert!(context.contains("satisfied"), "{context}");
     env.wait_for_refresh();
 }

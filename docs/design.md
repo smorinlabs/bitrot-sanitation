@@ -611,12 +611,12 @@ As built (P04-T04), the session-start context (FR-STAT-7, FR-OBJ-5c), in `core::
   ```
   brot: blockers on this session's related objects (details: brot blocker list --mine)
   Cleared since this session last saw them (1):
-  - blk_1 on obj_1 file /w/report.txt (auto-detected; verify before cleanup): path-absent /w/lockfile · satisfied 2026-11-12 09:00Z
+  - blk_1 path-absent /w/lockfile · satisfied 2026-11-12 09:00Z · on obj_1 file /w/report.txt (auto-detected; verify before cleanup)
   Still-open agent blockers (1):
-  - blk_2 on obj_1 file /w/report.txt (auto-detected; verify before cleanup): "wait for design review"
+  - blk_2 "wait for design review" · open · on obj_1 file /w/report.txt (auto-detected; verify before cleanup)
   ```
-  An object with `needs_validation` carries the FR-OBJ-5c label. Validation work is not listed on its own: FR-STAT-7 names only the two lists.
-- **Bound.** At most 10 items per list, then `- … and N more; run 'brot blocker list --mine'` (the Codex row of §10.3). Each line is cut at 200 characters and control characters become spaces, so the text is at most 25 lines and 5,025 characters (`fyi::MAX_CHARS`). The text holds IDs, types, locators, conditions, references and agent blocker text, all stored rows; it never holds file contents.
+  Each item reads: the blocker ID, its condition and reference or its quoted text, its state (with the clear time for a cleared one), then the object ID, type and locator, then the FR-OBJ-5c label when the object has `needs_validation`. As built (P04 review C1): a line over 200 characters shortens the locator in the middle first, keeping its start and end (down to 24 characters), then the blocker's text or reference at its end; the IDs, the state, the type and the label are always kept. Validation work is not listed on its own: FR-STAT-7 names only the two lists.
+- **Bound.** At most 10 items per list, then `- … and N more; run 'brot blocker list --mine'` (the Codex row of §10.3). Each line is at most 200 characters. Control characters, the line and paragraph separators U+2028 and U+2029, and the bidirectional controls (U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069) become spaces. The text is at most 25 lines, 5,025 characters (`fyi::MAX_CHARS`) and 4,096 bytes (`fyi::MAX_BYTES`, inside Codex's ~2,500-token cap even for text that tokenizes badly): when the bytes would exceed it, fewer items are shown per list and the rest are counted (as built, P04 review X3). The text holds IDs, types, locators, conditions, references and agent blocker text, all stored rows; it never holds file contents.
 - **Known limit.** A blocker evaluation takes its write time before its transaction begins. A session start that commits inside that window stamps a later `last_fyi_at`, and that clear is not reported to that session.
 
 **Fail-open (FR-HOOK-8).** Every path through `brot hook` exits 0, including:

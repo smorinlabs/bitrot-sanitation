@@ -144,12 +144,12 @@ The text lists only the starting session's related objects (design §7) and hold
 ```
 brot: blockers on this session's related objects (details: brot blocker list --mine)
 Cleared since this session last saw them (1):
-- blk_1 on obj_1 file /w/report.txt (auto-detected; verify before cleanup): path-absent /w/lockfile · satisfied 2026-11-12 09:00Z
+- blk_1 path-absent /w/lockfile · satisfied 2026-11-12 09:00Z · on obj_1 file /w/report.txt (auto-detected; verify before cleanup)
 Still-open agent blockers (1):
-- blk_2 on obj_1 file /w/report.txt (auto-detected; verify before cleanup): "wait for design review"
+- blk_2 "wait for design review" · open · on obj_1 file /w/report.txt (auto-detected; verify before cleanup)
 ```
 
-The text is at most 25 lines and 5,025 characters: at most 10 items per list, each line cut at 200 characters. Its wording is not a stable interface; a plugin passes it through and does not parse it.
+The text is at most 25 lines, 5,025 characters and 4,096 bytes: at most 10 items per list (fewer when the bytes would exceed 4,096; the rest are counted), each line at most 200 characters (a long locator is shortened in the middle, then a long blocker text at its end; the state and the label are always kept). Control characters, U+2028, U+2029 and bidirectional controls in stored text become spaces. Its wording is not a stable interface; a plugin passes it through and does not parse it.
 
 ## 5. Guarantees
 

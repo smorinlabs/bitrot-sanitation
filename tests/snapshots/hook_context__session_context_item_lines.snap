@@ -1,0 +1,9 @@
+---
+source: tests/hook_context.rs
+expression: text
+---
+brot: blockers on this session's related objects (details: brot blocker list --mine)
+Still-open agent blockers (3):
+- blk_1 "wait for design review" · open · on obj_1 file /w/a.txt
+- blk_2 "merge PR 12 first" · open · on obj_2 worktree /Users/sam/src/bitrot-sanitation-worktrees/p04-revie…tart-lines?repo=/Users/sam/src/bitrot-sanitation/.git (auto-detected; verify before cleanup)
+- blk_3 "ask the owner before removing" · open · on obj_3 file /w/auto-detected.txt (auto-detected; verify before cleanup)
