@@ -244,7 +244,7 @@ obj_4  stored=blocked  computed=ready  (blk_3 satisfied: PR merged)  fix recomme
       - `doctor` hook sections: a hook is declared only when `brot` is at a command position (comments, mentions and look-alikes do not count); a cap or an unparseable file gives `unknown`; mixed consent is shown as mixed; an unattributed registration is blamed on a harness only when it is the only one with events.
 - [x] Regression Test Status
       516 tests pass (`just all`), plus `just test-slow` (the latency benchmark included) and `just msrv`; CI green on macOS, Ubuntu and the MSRV floor. Both reviewers verified the fixes against their own reproductions.
-      Known limits: when a failing command is masked (for example `… 2>&1 | tail`) and the line exits 0, an object that already existed can be registered (it needs validation, like every hook registration); brot does not know whether Claude Code reports the directory before or after a command (see P04-TS01); table output of object locators is not yet stripped of terminal control characters (the doctor table is).
+      Known limits: when a failing command is masked (for example `… 2>&1 | tail`) and the line exits 0, an object that already existed can be registered (it needs validation, like every hook registration); brot does not know whether Claude Code reports the directory before or after a command (see P04-TS01). (Table output of stored values is stripped of terminal control characters since v0.4.1, P08-T04.)
       Open, owner steps only: the captures listed under P04-TS01, and the Manual Verification below. The milestone's code is complete and released as v0.4.0.
 
 ### Deliverable
