@@ -597,6 +597,8 @@ no checked blockers to evaluate in scope
       - a `.incoming` directory left by a killed copy, with a truncated file in it, is never treated as an item
       - the transaction that writes `source_delete_started_at` runs with `PRAGMA fullfsync = ON`
       - extended attributes that the operating system manages are recorded for both platforms (V14)
+      - an item whose files carry a `com.apple.provenance` value other than the one the system gives brot's own files is transferred: the name is left out of the manifest, not compared in T6, and listed in the `clean` action (macOS)
+      - an attribute that is not on the named list and that the destination does not hold still stops the transfer
       - a signal before T9 abandons and exits 130 / 143; after T9 the transfer finishes first
       - `hard` on another volume deletes in the beside-item area, and no transfer runs
       - `object restore` and `quarantine purge` refuse a row with an unfinished transfer (`BROT509`) until `doctor --fix` has settled it
@@ -610,7 +612,7 @@ no checked blockers to evaluate in scope
       - the publish is refused (`BROT507`) and the process is killed at each step of the abandon: the row ends `held`, never `restored`, and the occupant is untouched
       - an item with a nested directory, a hard-link group, a mode-0500 directory and a `uchg` file is restored across volumes and its central copy is fully deleted: the row is `restored` with no `source_left_path`
       - a restore from a beside-item area, after a refused transfer, is one same-volume rename
-- [ ] [P05-T01] `check`, `plan_clean`, `execute` for `file`, `directory`, `worktree`, `branch` (local and remote), `pr`, per design §6.2. Starts with the spikes: the exclusive rename through `rustix` on Linux and macOS (V10), the copy stage's primitives (V13), and a safe call for ACLs (V15)
+- [ ] [P05-T01] `check`, `plan_clean`, `execute` for `file`, `directory`, `worktree`, `branch` (local and remote), `pr`, per design §6.2. Starts with the spikes: the exclusive rename through `rustix` on Linux and macOS (V10), the copy stage's primitives (V13), the extended attributes the operating system manages itself (V14), and a safe call for ACLs (V15)
 - [ ] [P05-T02] Sanity-pass stage and deny-list merge rules (§9 stage 6, §13)
 - [ ] [P05-T03] `object clean` pipeline, the stage-10 claim group and `BROT508`, TTY confirmation, overrides, per-item results (R6.3)
 - [ ] [P05-T04] Delete modes, the same-volume `object restore`, `quarantine list|purge`, and `doctor --fix` recovery for `cleaning` objects and `held` rows; `trash` on macOS only
