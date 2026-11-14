@@ -18,6 +18,7 @@ Commands:
   link          Record that this object depends on another
   validate      Clear needs-validation
   mark-cleaned  Record a clean done outside brot, verifying it where possible
+  adopt         Take an object on as the calling session; clears orphaned
   help          Print this message or the help of the given subcommand(s)
 
 Options:
@@ -25,7 +26,7 @@ Options:
   -v, --verbose...           More diagnostic output on stderr (repeatable)
   -q, --quiet                Only errors on stderr
       --debug                Full diagnostic output on stderr
-      --config <PATH>        Use this config file in place of the user config [env: BROT_CONFIG]
+      --config <PATH>        Use this config file in place of the user config (or set BROT_CONFIG)
   -o, --output <OUTPUT>      Output format [env: BROT_OUTPUT] [default: table] [possible values:
                              table, json, jsonl, name]
       --json                 Shorthand for `--output json`

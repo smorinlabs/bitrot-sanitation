@@ -1,0 +1,808 @@
+//! The export file format and the pure parts of `db export|import|prune`
+//! (NFR-STO-4, 7; design §12.1).
+//!
+//! An export is one JSON document holding every table, row by row, as
+//! `column -> value` maps. Columns are kept generically rather than through
+//! the typed rows, so a column no service reads yet (for example
+//! `sessions.harness_pid`) still round-trips.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::{BrotError, ErrorCode};
+use crate::model::ObjectId;
+
+/// `format` in every export.
+pub const FORMAT: &str = "brot-export";
+
+/// `format_version` this binary writes and reads.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// Every table, parents before children (the import order).
+pub const TABLES: [&str; 11] = [
+    "meta",
+    "sessions",
+    "session_links",
+    "objects",
+    "registrations",
+    "notes",
+    "object_links",
+    "blockers",
+    "quarantine_items",
+    "hook_events",
+    "action_log",
+];
+
+/// The `meta` key whose presence lets the action-log delete trigger run
+/// (design §3.2). It is never exported or imported.
+pub const PRUNE_IN_PROGRESS: &str = "prune_in_progress";
+
+/// The `meta` key prefix for ID floors: `id_floor.<table>` holds the highest
+/// ID a prune removed from that table, and inserts assign IDs above it, so
+/// an ID is never assigned twice (design §3.2, as built P03).
+pub const ID_FLOOR_PREFIX: &str = "id_floor.";
+
+/// The tables whose IDs carry a floor.
+pub const ID_TABLES: [&str; 6] = [
+    "objects",
+    "blockers",
+    "sessions",
+    "registrations",
+    "notes",
+    "action_log",
+];
+
+/// The largest ID `brot` assigns: 2^53, the largest integer every JSON
+/// reader holds exactly. An import accepts row IDs and ID floors only below
+/// it, so at least one more ID can always be assigned.
+pub const MAX_ID: i64 = 1 << 53;
+
+/// Refuse an import whose row IDs or ID floors are above [`MAX_ID`], or
+/// whose `id_floor.*` rows are malformed: past that bound every later
+/// insert into the table would fail.
+///
+/// # Errors
+/// `BROT201` naming the table and column, or the floor key.
+pub fn check_ids(tables: &Tables) -> Result<(), BrotError> {
+    let bad = |what: String| {
+        BrotError::new(
+            ErrorCode::Usage,
+            format!("the import file's {what} is not an ID from 1 to 2^53 - 1"),
+        )
+        .with_hint("the export was edited or is damaged; use an unmodified export")
+    };
+    for (table, rows) in tables {
+        for r in rows {
+            if table == "meta" {
+                let Some(key) = text(r, "key").filter(|k| k.starts_with(ID_FLOOR_PREFIX)) else {
+                    continue;
+                };
+                match id_floor(r) {
+                    Some((_, floor)) if floor < MAX_ID => {}
+                    _ => return Err(bad(key.to_owned())),
+                }
+            } else if let Some(v) = r.get("id").filter(|v| !v.is_null())
+                && !v.as_i64().is_some_and(|i| (1..MAX_ID).contains(&i))
+            {
+                return Err(bad(format!("{table}.id {v}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The table an `id_floor.<table>` meta row names, and its floor; `None`
+/// for any other row or a malformed value.
+#[must_use]
+pub fn id_floor(row: &Row) -> Option<(&str, i64)> {
+    let table = row.get("key")?.as_str()?.strip_prefix(ID_FLOOR_PREFIX)?;
+    let floor = row.get("value")?.as_str()?.parse::<i64>().ok()?;
+    (ID_TABLES.contains(&table) && floor >= 0).then_some((table, floor))
+}
+
+/// One row: column name to value (integer, real, text, or null).
+pub type Row = serde_json::Map<String, Value>;
+
+/// Rows by table name.
+pub type Tables = BTreeMap<String, Vec<Row>>;
+
+/// What a store reads for an export: its schema version and every table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    /// The store's schema version (`PRAGMA user_version` for SQLite).
+    pub schema_version: i64,
+    /// The oldest schema version whose exported rows this store imports
+    /// unchanged (no migration since then changed a column).
+    pub rows_fit_from: i64,
+    /// Every table in [`TABLES`], rows in key order.
+    pub tables: Tables,
+}
+
+impl Snapshot {
+    /// Whether every table except `meta` is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tables
+            .iter()
+            .all(|(name, rows)| name == "meta" || rows.is_empty())
+    }
+}
+
+/// An export file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dump {
+    /// Always [`FORMAT`].
+    pub format: String,
+    /// Always [`FORMAT_VERSION`] for files this binary writes.
+    pub format_version: u32,
+    /// The schema version the rows follow.
+    pub schema_version: i64,
+    /// The `brot` that wrote it.
+    pub brot_version: String,
+    /// When it was written (RFC 3339 UTC).
+    pub exported_at: String,
+    /// The exporting database's machine ID (FR-HOOK-5b).
+    pub machine_id: String,
+    /// Every table.
+    pub tables: Tables,
+}
+
+impl Dump {
+    /// The file contents: pretty JSON and a final newline.
+    #[must_use]
+    pub fn to_json(&self) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec_pretty(self).unwrap_or_default();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    /// Parse an export and check its header.
+    ///
+    /// # Errors
+    /// `BROT201` when it is not a `brot` export of a known format version.
+    pub fn from_json(bytes: &[u8]) -> Result<Self, BrotError> {
+        let dump: Dump = serde_json::from_slice(bytes).map_err(|e| {
+            BrotError::new(
+                ErrorCode::Usage,
+                format!("the import file is not a brot export: {e}"),
+            )
+        })?;
+        if dump.format != FORMAT {
+            return Err(BrotError::new(
+                ErrorCode::Usage,
+                format!(
+                    "the import file's format is '{}', not '{FORMAT}'",
+                    dump.format
+                ),
+            ));
+        }
+        if dump.format_version != FORMAT_VERSION {
+            return Err(BrotError::new(
+                ErrorCode::Usage,
+                format!(
+                    "export format version {} is not supported (this brot reads {FORMAT_VERSION})",
+                    dump.format_version
+                ),
+            ));
+        }
+        if let Some(name) = dump.tables.keys().find(|n| !TABLES.contains(&n.as_str())) {
+            return Err(BrotError::new(
+                ErrorCode::Usage,
+                format!("the import file has an unknown table '{name}'"),
+            ));
+        }
+        Ok(dump)
+    }
+
+    /// Row counts by table.
+    #[must_use]
+    pub fn row_counts(&self) -> BTreeMap<String, usize> {
+        self.tables
+            .iter()
+            .map(|(k, v)| (k.clone(), v.len()))
+            .collect()
+    }
+}
+
+/// Parse `--cleaned-before`: a date (`2026-11-01`, midnight UTC) or an
+/// RFC 3339 timestamp.
+///
+/// # Errors
+/// `BROT201` for anything else.
+pub fn parse_cutoff(s: &str) -> Result<jiff::Timestamp, BrotError> {
+    let s = s.trim();
+    if let Ok(ts) = s.parse::<jiff::Timestamp>() {
+        return Ok(ts);
+    }
+    s.parse::<jiff::civil::Date>()
+        .ok()
+        .and_then(|d| d.to_zoned(jiff::tz::TimeZone::UTC).ok())
+        .map(|z| z.timestamp())
+        .ok_or_else(|| {
+            BrotError::new(
+                ErrorCode::Usage,
+                format!("'{s}' is not a date (YYYY-MM-DD) or an RFC 3339 timestamp"),
+            )
+        })
+}
+
+/// Why a `cleaned` or `gone` object past the cutoff is kept anyway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeepReason {
+    /// A surviving object `depends_on` it.
+    DependedOn,
+    /// An open `object-cleaned` blocker names it.
+    BlockerReference,
+    /// It has a `pending` or `held` quarantine item.
+    Quarantined,
+    /// Its rows changed between the export and the delete, so the export
+    /// would not hold what the delete removes.
+    ChangedDuringPrune,
+}
+
+/// What `db prune` would delete.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PrunePlan {
+    /// Objects to delete, with everything that hangs off them.
+    pub prune: Vec<crate::model::ObjectId>,
+    /// Objects that qualify by status and date but are kept, and why.
+    pub kept: Vec<(crate::model::ObjectId, KeepReason)>,
+}
+
+fn int(row: &Row, col: &str) -> Option<i64> {
+    row.get(col).and_then(Value::as_i64)
+}
+
+fn text<'r>(row: &'r Row, col: &str) -> Option<&'r str> {
+    row.get(col).and_then(Value::as_str)
+}
+
+/// Everything the keep rules read about objects, built in one pass over a
+/// snapshot so every rule is a map lookup.
+struct Index<'t> {
+    /// Object IDs in key order, with their status.
+    objects: Vec<(i64, Option<&'t str>)>,
+    /// Newest action-log timestamp per object.
+    last: HashMap<i64, &'t str>,
+    /// Objects with a `pending` or `held` quarantine item.
+    quarantined: HashSet<i64>,
+    /// `dst -> srcs` of `depends_on` links.
+    depended_on_by: HashMap<i64, Vec<i64>>,
+    /// `src -> dsts` of `depends_on` links.
+    depends_on: HashMap<i64, Vec<i64>>,
+    /// Target -> owners of open `object-cleaned` blockers naming it.
+    named_by: HashMap<i64, Vec<i64>>,
+    /// Owner -> targets its open `object-cleaned` blockers name.
+    names: HashMap<i64, Vec<i64>>,
+}
+
+fn rows_of<'t>(tables: &'t Tables, name: &str) -> &'t [Row] {
+    tables.get(name).map_or(&[][..], Vec::as_slice)
+}
+
+impl<'t> Index<'t> {
+    fn build(tables: &'t Tables, visits: &mut usize) -> Self {
+        let mut ix = Index {
+            objects: Vec::new(),
+            last: HashMap::new(),
+            quarantined: HashSet::new(),
+            depended_on_by: HashMap::new(),
+            depends_on: HashMap::new(),
+            named_by: HashMap::new(),
+            names: HashMap::new(),
+        };
+        for o in rows_of(tables, "objects") {
+            *visits += 1;
+            if let Some(id) = int(o, "id") {
+                ix.objects.push((id, text(o, "status")));
+            }
+        }
+        for a in rows_of(tables, "action_log") {
+            *visits += 1;
+            if let (Some(o), Some(ts)) = (int(a, "object_id"), text(a, "ts")) {
+                let e = ix.last.entry(o).or_insert(ts);
+                if ts > *e {
+                    *e = ts;
+                }
+            }
+        }
+        for q in rows_of(tables, "quarantine_items") {
+            *visits += 1;
+            if matches!(text(q, "state"), Some("pending" | "held"))
+                && let Some(o) = int(q, "object_id")
+            {
+                ix.quarantined.insert(o);
+            }
+        }
+        for l in rows_of(tables, "object_links") {
+            *visits += 1;
+            if let (Some(src), Some(dst)) = (int(l, "src"), int(l, "dst")) {
+                ix.depended_on_by.entry(dst).or_default().push(src);
+                ix.depends_on.entry(src).or_default().push(dst);
+            }
+        }
+        for b in rows_of(tables, "blockers") {
+            *visits += 1;
+            let target = text(b, "reference").and_then(|r| r.parse::<ObjectId>().ok());
+            if text(b, "condition") == Some("object-cleaned")
+                && text(b, "state") == Some("open")
+                && let (Some(target), Some(owner)) = (target, int(b, "object_id"))
+            {
+                ix.named_by.entry(target.0).or_default().push(owner);
+                ix.names.entry(owner).or_default().push(target.0);
+            }
+        }
+        ix
+    }
+
+    /// Why `id` must stay while only `set` goes, if it must.
+    fn held(&self, id: i64, set: &BTreeSet<i64>, visits: &mut usize) -> Option<KeepReason> {
+        let survives = |other: &i64| !set.contains(other);
+        let empty = Vec::new();
+        let by = self.depended_on_by.get(&id).unwrap_or(&empty);
+        *visits += by.len();
+        if by.iter().any(survives) {
+            return Some(KeepReason::DependedOn);
+        }
+        let by = self.named_by.get(&id).unwrap_or(&empty);
+        *visits += by.len();
+        by.iter()
+            .any(survives)
+            .then_some(KeepReason::BlockerReference)
+    }
+
+    /// Remove from `set` every object a surviving object still points at,
+    /// to a fixed point: an object removed survives, so what it points at
+    /// is checked again. Each object is checked once, plus once per
+    /// reference from an object that leaves the set.
+    fn close(
+        &self,
+        set: &mut BTreeSet<i64>,
+        kept: &mut Vec<(ObjectId, KeepReason)>,
+        visits: &mut usize,
+    ) {
+        let mut todo: Vec<i64> = set.iter().copied().collect();
+        while let Some(id) = todo.pop() {
+            *visits += 1;
+            if !set.contains(&id) {
+                continue;
+            }
+            let Some(why) = self.held(id, set, visits) else {
+                continue;
+            };
+            set.remove(&id);
+            kept.push((ObjectId(id), why));
+            for refs in [self.depends_on.get(&id), self.names.get(&id)]
+                .into_iter()
+                .flatten()
+            {
+                *visits += refs.len();
+                todo.extend(refs.iter().copied().filter(|r| set.contains(r)));
+            }
+        }
+    }
+}
+
+/// NFR-STO-7: an object qualifies when its status is `cleaned` or `gone`
+/// and its newest action-log entry is before `cutoff` (an object with no
+/// entry does not qualify). A qualifying object is kept when a surviving
+/// object depends on it, an open `object-cleaned` blocker names it, or it
+/// has a `pending` or `held` quarantine item.
+#[must_use]
+pub fn prune_plan(tables: &Tables, cutoff: &str) -> PrunePlan {
+    prune_plan_counted(tables, cutoff, &mut 0)
+}
+
+/// [`prune_plan`], counting the rows and references examined in `visits`.
+#[must_use]
+pub fn prune_plan_counted(tables: &Tables, cutoff: &str, visits: &mut usize) -> PrunePlan {
+    let ix = Index::build(tables, visits);
+    let mut kept = Vec::new();
+    let mut set = BTreeSet::new();
+    for &(id, status) in &ix.objects {
+        if !matches!(status, Some("cleaned" | "gone")) {
+            continue;
+        }
+        if !ix.last.get(&id).is_some_and(|ts| *ts < cutoff) {
+            continue;
+        }
+        if ix.quarantined.contains(&id) {
+            kept.push((ObjectId(id), KeepReason::Quarantined));
+        } else {
+            set.insert(id);
+        }
+    }
+    ix.close(&mut set, &mut kept, visits);
+    kept.sort_by_key(|k| k.0);
+    PrunePlan {
+        prune: set.into_iter().map(ObjectId).collect(),
+        kept,
+    }
+}
+
+/// The tables that hold an object's rows, and the columns that name it.
+const OBJECT_COLUMNS: [(&str, &[&str]); 7] = [
+    ("objects", &["id"]),
+    ("registrations", &["object_id"]),
+    ("notes", &["object_id"]),
+    ("object_links", &["src", "dst"]),
+    ("blockers", &["object_id"]),
+    ("quarantine_items", &["object_id"]),
+    ("action_log", &["object_id"]),
+];
+
+/// Every object's rows (its own row and every row that refers to it), in
+/// one pass over `tables`.
+fn rows_by_object<'t>(
+    tables: &'t Tables,
+    visits: &mut usize,
+) -> HashMap<i64, Vec<(&'static str, &'t Row)>> {
+    let mut out: HashMap<i64, Vec<(&'static str, &'t Row)>> = HashMap::new();
+    for (table, cols) in OBJECT_COLUMNS {
+        for r in rows_of(tables, table) {
+            *visits += 1;
+            let mut seen: [Option<i64>; 2] = [None, None];
+            for (slot, c) in cols.iter().enumerate() {
+                if let Some(id) = int(r, c)
+                    && !seen.contains(&Some(id))
+                {
+                    seen[slot] = Some(id);
+                    out.entry(id).or_default().push((table, r));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `db prune`'s delete-time plan: from the objects `planned` before the
+/// export, delete only those whose rows are unchanged in `current` (so the
+/// export holds everything deleted), then close that set against the keep
+/// rules in `current`, where surviving means "not in the final delete set".
+/// Every planned object ends in exactly one of `prune` and `kept`.
+/// `visits` counts the rows and references examined.
+#[must_use]
+pub fn delete_plan(
+    exported: &Tables,
+    current: &Tables,
+    planned: &[ObjectId],
+    cutoff: &str,
+    visits: &mut usize,
+) -> PrunePlan {
+    let before = rows_by_object(exported, visits);
+    let after = rows_by_object(current, visits);
+    let ix = Index::build(current, visits);
+    let mut kept = Vec::new();
+    let mut set = BTreeSet::new();
+    for id in planned {
+        *visits += 1;
+        let same = before.get(&id.0) == after.get(&id.0);
+        // Unchanged rows mean unchanged status, actions, and quarantine;
+        // the cutoff check is repeated only as a guard.
+        let qualifies = ix.last.get(&id.0).is_some_and(|ts| *ts < cutoff);
+        if same && qualifies && after.contains_key(&id.0) {
+            set.insert(id.0);
+        } else {
+            kept.push((*id, KeepReason::ChangedDuringPrune));
+        }
+    }
+    ix.close(&mut set, &mut kept, visits);
+    kept.sort_by_key(|k| k.0);
+    PrunePlan {
+        prune: set.into_iter().map(ObjectId).collect(),
+        kept,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cutoff_accepts_dates_and_timestamps() {
+        assert_eq!(
+            parse_cutoff("2026-11-01").unwrap().to_string(),
+            "2026-11-01T00:00:00Z"
+        );
+        assert_eq!(
+            parse_cutoff("2026-11-01T09:30:00Z").unwrap().to_string(),
+            "2026-11-01T09:30:00Z"
+        );
+        assert_eq!(
+            parse_cutoff("yesterday").unwrap_err().code,
+            ErrorCode::Usage
+        );
+    }
+
+    fn dump() -> Dump {
+        Dump {
+            format: FORMAT.to_owned(),
+            format_version: FORMAT_VERSION,
+            schema_version: 2,
+            brot_version: "0.3.0".to_owned(),
+            exported_at: "2026-11-14T00:00:00.000Z".to_owned(),
+            machine_id: "m".to_owned(),
+            tables: Tables::new(),
+        }
+    }
+
+    #[test]
+    fn json_round_trips_and_header_is_checked() {
+        let d = dump();
+        assert_eq!(Dump::from_json(&d.to_json()).unwrap(), d);
+        let mut bad = d.clone();
+        bad.format = "other".to_owned();
+        assert_eq!(
+            Dump::from_json(&bad.to_json()).unwrap_err().code,
+            ErrorCode::Usage
+        );
+        let mut bad = d.clone();
+        bad.format_version = 2;
+        assert_eq!(
+            Dump::from_json(&bad.to_json()).unwrap_err().code,
+            ErrorCode::Usage
+        );
+        let mut bad = d;
+        bad.tables.insert("users".to_owned(), Vec::new());
+        assert!(
+            Dump::from_json(&bad.to_json())
+                .unwrap_err()
+                .message
+                .contains("users")
+        );
+        assert_eq!(Dump::from_json(b"{}").unwrap_err().code, ErrorCode::Usage);
+    }
+
+    fn rows(v: Value) -> Vec<Row> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_object().unwrap().clone())
+            .collect()
+    }
+
+    fn obj(id: i64, status: &str) -> Value {
+        serde_json::json!({ "id": id, "status": status })
+    }
+
+    fn act(object: i64, ts: &str) -> Value {
+        serde_json::json!({ "object_id": object, "ts": ts })
+    }
+
+    fn plan_tables(extra: &[(&str, Value)]) -> Tables {
+        let mut t = Tables::new();
+        t.insert(
+            "objects".to_owned(),
+            rows(serde_json::json!([
+                obj(1, "cleaned"),
+                obj(2, "gone"),
+                obj(3, "active"),
+                obj(4, "cleaned"),
+                obj(5, "cleaned"),
+                obj(6, "quarantined")
+            ])),
+        );
+        t.insert(
+            "action_log".to_owned(),
+            rows(serde_json::json!([
+                act(1, "2026-10-01T00:00:00.000Z"),
+                act(2, "2026-10-02T00:00:00.000Z"),
+                act(3, "2026-10-01T00:00:00.000Z"),
+                act(4, "2026-10-01T00:00:00.000Z"),
+                act(4, "2026-11-20T00:00:00.000Z"),
+                act(6, "2026-10-01T00:00:00.000Z"),
+                { "object_id": null, "ts": "2026-10-01T00:00:00.000Z" }
+            ])),
+        );
+        for (name, v) in extra {
+            t.insert((*name).to_owned(), rows(v.clone()));
+        }
+        t
+    }
+
+    fn ids(v: &[crate::model::ObjectId]) -> Vec<i64> {
+        v.iter().map(|i| i.0).collect()
+    }
+
+    #[test]
+    fn plan_takes_only_cleaned_and_gone_whose_last_action_is_before_the_cutoff() {
+        let p = prune_plan(&plan_tables(&[]), "2026-11-01T00:00:00.000Z");
+        // 3 is active, 4's last action is after the cutoff, 5 has no
+        // action, 6 is quarantined.
+        assert_eq!(ids(&p.prune), [1, 2]);
+        assert!(p.kept.is_empty());
+        let p = prune_plan(&plan_tables(&[]), "2026-10-02T00:00:00.000Z");
+        assert_eq!(ids(&p.prune), [1], "the cutoff is exclusive");
+    }
+
+    #[test]
+    fn plan_keeps_objects_still_referenced_or_quarantined() {
+        let t = plan_tables(&[
+            (
+                "object_links",
+                serde_json::json!([
+                    { "src": 3, "dst": 1, "kind": "depends_on" },
+                    { "src": 2, "dst": 1, "kind": "depends_on" }
+                ]),
+            ),
+            (
+                "blockers",
+                serde_json::json!([
+                    { "id": 1, "object_id": 3, "condition": "object-cleaned", "reference": "obj_2", "state": "open" }
+                ]),
+            ),
+        ]);
+        let p = prune_plan(&t, "2026-11-01T00:00:00.000Z");
+        assert!(p.prune.is_empty(), "{p:?}");
+        assert_eq!(
+            p.kept,
+            [
+                (crate::model::ObjectId(1), KeepReason::DependedOn),
+                (crate::model::ObjectId(2), KeepReason::BlockerReference)
+            ]
+        );
+        // A satisfied blocker no longer holds its reference.
+        let t = plan_tables(&[(
+            "blockers",
+            serde_json::json!([
+                { "id": 1, "object_id": 3, "condition": "object-cleaned", "reference": "obj_2", "state": "satisfied" }
+            ]),
+        )]);
+        assert_eq!(
+            ids(&prune_plan(&t, "2026-11-01T00:00:00.000Z").prune),
+            [1, 2]
+        );
+    }
+
+    #[test]
+    fn a_link_between_two_pruned_objects_does_not_keep_either() {
+        let t = plan_tables(&[(
+            "object_links",
+            serde_json::json!([{ "src": 2, "dst": 1, "kind": "depends_on" }]),
+        )]);
+        assert_eq!(
+            ids(&prune_plan(&t, "2026-11-01T00:00:00.000Z").prune),
+            [1, 2]
+        );
+    }
+
+    #[test]
+    fn plan_never_prunes_an_object_with_a_pending_or_held_quarantine_item() {
+        for (state, kept) in [
+            ("pending", true),
+            ("held", true),
+            ("restored", false),
+            ("purged", false),
+            ("abandoned", false),
+        ] {
+            let t = plan_tables(&[(
+                "quarantine_items",
+                serde_json::json!([{ "id": 1, "object_id": 1, "state": state }]),
+            )]);
+            let p = prune_plan(&t, "2026-11-01T00:00:00.000Z");
+            if kept {
+                assert_eq!(ids(&p.prune), [2], "{state}");
+                assert_eq!(
+                    p.kept,
+                    [(crate::model::ObjectId(1), KeepReason::Quarantined)]
+                );
+            } else {
+                assert_eq!(ids(&p.prune), [1, 2], "{state}");
+            }
+        }
+    }
+
+    fn chain(n: i64) -> Tables {
+        // n cleaned objects, each with a note and an action; object k
+        // depends on k - 1, and every 10th has an open object-cleaned
+        // blocker naming the next one.
+        let mut objects = Vec::new();
+        let mut actions = Vec::new();
+        let mut notes = Vec::new();
+        let mut links = Vec::new();
+        let mut blockers = Vec::new();
+        for k in 1..=n {
+            objects.push(obj(k, "cleaned"));
+            actions.push(act(k, "2026-10-01T00:00:00.000Z"));
+            notes.push(serde_json::json!({ "id": k, "object_id": k, "body": "n" }));
+            if k > 1 {
+                links.push(serde_json::json!({ "src": k, "dst": k - 1, "kind": "depends_on" }));
+            }
+            if k % 10 == 0 && k < n {
+                blockers.push(serde_json::json!({
+                    "id": k, "object_id": k, "condition": "object-cleaned",
+                    "reference": format!("obj_{}", k + 1), "state": "open"
+                }));
+            }
+        }
+        let mut t = Tables::new();
+        for (name, v) in [
+            ("objects", objects),
+            ("action_log", actions),
+            ("notes", notes),
+            ("object_links", links),
+            ("blockers", blockers),
+        ] {
+            t.insert(name.to_owned(), rows(Value::Array(v)));
+        }
+        t
+    }
+
+    #[test]
+    fn plan_and_delete_plan_do_linear_work() {
+        let cost = |n: i64| {
+            let t = chain(n);
+            let mut visits = 0;
+            let plan = prune_plan_counted(&t, "2026-11-01T00:00:00.000Z", &mut visits);
+            assert_eq!(plan.prune.len() as i64, n, "the whole chain goes together");
+            let planned = plan.prune.clone();
+            let again = delete_plan(&t, &t, &planned, "2026-11-01T00:00:00.000Z", &mut visits);
+            assert_eq!(again.prune, planned);
+            visits
+        };
+        let (small, large) = (cost(400), cost(1600));
+        // Four times the rows may cost at most about four times the work.
+        assert!(
+            large <= small * 5,
+            "work grows faster than linearly: {small} visits for 400 objects, {large} for 1600"
+        );
+    }
+
+    #[test]
+    fn an_object_spared_at_delete_time_keeps_what_it_depends_on() {
+        // A and B are cleaned; B depends on A; B gains a note after the export.
+        let exported = plan_tables(&[(
+            "object_links",
+            serde_json::json!([{ "src": 2, "dst": 1, "kind": "depends_on" }]),
+        )]);
+        let mut current = exported.clone();
+        current.insert(
+            "notes".to_owned(),
+            rows(serde_json::json!([{ "id": 1, "object_id": 2, "body": "late" }])),
+        );
+        let planned = prune_plan(&exported, "2026-11-01T00:00:00.000Z").prune;
+        assert_eq!(ids(&planned), [1, 2]);
+        let mut visits = 0;
+        let p = delete_plan(
+            &exported,
+            &current,
+            &planned,
+            "2026-11-01T00:00:00.000Z",
+            &mut visits,
+        );
+        assert!(p.prune.is_empty(), "A must survive while B does: {p:?}");
+        assert_eq!(
+            p.kept,
+            [
+                (crate::model::ObjectId(1), KeepReason::DependedOn),
+                (crate::model::ObjectId(2), KeepReason::ChangedDuringPrune)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_object_that_stops_qualifying_is_reported_as_kept() {
+        let exported = plan_tables(&[]);
+        let mut current = exported.clone();
+        // Object 2 is registered again: active, with a new action.
+        current.get_mut("objects").unwrap()[1].insert("status".to_owned(), "active".into());
+        let planned = prune_plan(&exported, "2026-11-01T00:00:00.000Z").prune;
+        let mut visits = 0;
+        let p = delete_plan(
+            &exported,
+            &current,
+            &planned,
+            "2026-11-01T00:00:00.000Z",
+            &mut visits,
+        );
+        assert_eq!(ids(&p.prune), [1]);
+        assert_eq!(
+            p.kept,
+            [(crate::model::ObjectId(2), KeepReason::ChangedDuringPrune)]
+        );
+    }
+}

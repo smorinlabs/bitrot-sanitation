@@ -1,0 +1,761 @@
+//! Configuration: keys, defaults, layers, and the merge safety rules
+//! (design §13; R5.1–R5.4).
+//!
+//! The facade finds and parses the files; this module only sees each
+//! layer's already-parsed table (TOML read into a JSON value) and applies
+//! every rule: known keys, value checks, precedence, and which layer may set
+//! what. Adding a key means adding a field, its default, and one arm in the
+//! section's `apply` function.
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use crate::error::{BrotError, ErrorCode};
+
+/// Where a configuration table came from, lowest precedence first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Layer {
+    /// One of `$XDG_CONFIG_DIRS/brot/brot_config.toml`.
+    System,
+    /// `$XDG_CONFIG_HOME/brot/brot_config.toml`, or the file `--config` /
+    /// `BROT_CONFIG` names in its place.
+    User,
+    /// The nearest `.brot/brot_config.toml` inside the repository.
+    Project,
+}
+
+impl Layer {
+    /// The name used in messages.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Layer::System => "system",
+            Layer::User => "user",
+            Layer::Project => "project",
+        }
+    }
+}
+
+/// One parsed configuration file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerTable {
+    /// Which layer it is.
+    pub layer: Layer,
+    /// Its path, for messages and `config view --show-origin`.
+    pub origin: String,
+    /// The parsed document.
+    pub table: Value,
+}
+
+/// Evaluation triggers (FR-STAT-5; design §8.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    /// `brot doctor`, `brot blocker evaluate`, and the re-check inside clean.
+    OnDemand,
+    /// The detached child the session-start hook spawns (FR-STAT-6).
+    SessionStart,
+}
+
+impl Trigger {
+    /// The configuration spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Trigger::OnDemand => "on-demand",
+            Trigger::SessionStart => "session-start",
+        }
+    }
+}
+
+/// `delete.mode` values (design §9; effects arrive in P05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteMode {
+    /// Move into the quarantine area.
+    Quarantine,
+    /// Move to the platform trash.
+    Trash,
+    /// Delete outright.
+    Hard,
+}
+
+impl DeleteMode {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "quarantine" => Some(DeleteMode::Quarantine),
+            "trash" => Some(DeleteMode::Trash),
+            "hard" => Some(DeleteMode::Hard),
+            _ => None,
+        }
+    }
+}
+
+/// A duration key: the text as written and its length, days counted as
+/// 24 hours.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DurationValue {
+    /// As written, for example `14d`.
+    pub text: String,
+    /// The length.
+    pub duration: jiff::SignedDuration,
+}
+
+impl DurationValue {
+    fn parse(text: &str) -> Result<Self, String> {
+        let span: jiff::Span = text
+            .parse()
+            .map_err(|_| format!("'{text}' is not a duration (for example 6h or 14d)"))?;
+        let duration = span
+            .to_duration(jiff::SpanRelativeTo::days_are_24_hours())
+            .map_err(|_| format!("'{text}' is not a duration (for example 6h or 14d)"))?;
+        if duration.is_negative() {
+            return Err(format!("'{text}' is negative"));
+        }
+        Ok(Self {
+            text: text.to_owned(),
+            duration,
+        })
+    }
+
+    fn default_of(text: &str) -> Self {
+        Self::parse(text).unwrap_or(Self {
+            text: text.to_owned(),
+            duration: jiff::SignedDuration::ZERO,
+        })
+    }
+}
+
+/// `[evaluate]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvaluateConfig {
+    /// `evaluate.triggers`; default `["on-demand", "session-start"]`.
+    pub triggers: Vec<Trigger>,
+}
+
+/// `[delete]` (parsed now; its effects arrive in P05).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteConfig {
+    /// `delete.mode`; default `quarantine`.
+    pub mode: DeleteMode,
+    /// `delete.quarantine-retention`; default `14d`.
+    pub quarantine_retention: DurationValue,
+    /// `[delete.mode-by-type]`: type key to mode.
+    pub mode_by_type: BTreeMap<String, DeleteMode>,
+}
+
+/// `[deny]` (parsed now; its effects arrive in P05).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DenyConfig {
+    /// `deny.paths`, concatenated across layers.
+    pub paths: Vec<String>,
+    /// `deny.prefixes`, concatenated across layers.
+    pub prefixes: Vec<String>,
+    /// `deny.unprotect`, from user and system files only.
+    pub unprotect: Vec<String>,
+}
+
+/// One `recognize.cloud` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudRecognizer {
+    /// The argv prefix to match.
+    pub pattern: Vec<String>,
+    /// The cloud resource type it registers.
+    pub type_: String,
+}
+
+/// `[recognize]` (hook recognizers; effects arrive in P04/P06).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecognizeConfig {
+    /// `recognize.file-exclude-prefixes`.
+    pub file_exclude_prefixes: Vec<String>,
+    /// `recognize.cloud`.
+    pub cloud: Vec<CloudRecognizer>,
+}
+
+/// `[liveness]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LivenessConfig {
+    /// `liveness.stale-after`; default `6h`.
+    pub stale_after: DurationValue,
+}
+
+/// The effective configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// `[evaluate]`.
+    pub evaluate: EvaluateConfig,
+    /// `[delete]`.
+    pub delete: DeleteConfig,
+    /// `[deny]`.
+    pub deny: DenyConfig,
+    /// `[recognize]`.
+    pub recognize: RecognizeConfig,
+    /// `[liveness]`.
+    pub liveness: LivenessConfig,
+    /// For each key a file set, the file that set it last (highest
+    /// precedence). Keys left at their default are absent.
+    pub origins: BTreeMap<String, String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            evaluate: EvaluateConfig {
+                triggers: vec![Trigger::OnDemand, Trigger::SessionStart],
+            },
+            delete: DeleteConfig {
+                mode: DeleteMode::Quarantine,
+                quarantine_retention: DurationValue::default_of("14d"),
+                mode_by_type: BTreeMap::new(),
+            },
+            deny: DenyConfig::default(),
+            recognize: RecognizeConfig::default(),
+            liveness: LivenessConfig {
+                stale_after: DurationValue::default_of("6h"),
+            },
+            origins: BTreeMap::new(),
+        }
+    }
+}
+
+impl Config {
+    /// Whether `trigger` is enabled.
+    #[must_use]
+    pub fn triggers_on(&self, trigger: Trigger) -> bool {
+        self.evaluate.triggers.contains(&trigger)
+    }
+
+    /// Refuse `command`, which evaluates blockers through `trigger`, when
+    /// `evaluate.triggers` does not include it (FR-STAT-5).
+    ///
+    /// # Errors
+    /// `BROT203`, naming the key and the file that set it.
+    pub fn require_trigger(&self, trigger: Trigger, command: &str) -> Result<(), BrotError> {
+        if self.triggers_on(trigger) {
+            return Ok(());
+        }
+        let origin = self
+            .origins
+            .get("evaluate.triggers")
+            .map_or_else(|| "the configuration".to_owned(), Clone::clone);
+        Err(BrotError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "evaluate.triggers does not include '{}', so {command} does not evaluate",
+                trigger.as_str()
+            ),
+        )
+        .with_hint(format!(
+            "add \"{}\" to evaluate.triggers in {origin}",
+            trigger.as_str()
+        )))
+    }
+}
+
+/// Merge `layers` (any order; sorted by [`Layer`] here, stable within a
+/// layer, so pass system files least important first) over the defaults.
+///
+/// # Errors
+/// `BROT203` for an unknown key, a wrong type or value, `scheduled`, or a
+/// key the file's layer may not set.
+pub fn resolve(layers: &[LayerTable]) -> Result<Config, BrotError> {
+    let mut ordered: Vec<&LayerTable> = layers.iter().collect();
+    ordered.sort_by_key(|l| l.layer);
+    let mut config = Config::default();
+    for l in ordered {
+        apply_layer(&mut config, l)?;
+    }
+    Ok(config)
+}
+
+/// The file being applied, for messages and origins.
+struct Ctx<'a> {
+    layer: Layer,
+    origin: &'a str,
+}
+
+impl Ctx<'_> {
+    fn invalid(&self, key: &str, why: impl std::fmt::Display) -> BrotError {
+        BrotError::new(
+            ErrorCode::ConfigInvalid,
+            format!("{key} in {}: {why}", self.origin),
+        )
+        .with_hint("fix or remove the key in that file")
+    }
+
+    fn not_in_project(&self, key: &str, why: &str) -> Result<(), BrotError> {
+        if self.layer == Layer::Project {
+            return Err(BrotError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "{key} in {}: not allowed in a project config ({why})",
+                    self.origin
+                ),
+            )
+            .with_hint("set it in the user config instead, or remove it"));
+        }
+        Ok(())
+    }
+
+    fn table<'v>(
+        &self,
+        key: &str,
+        v: &'v Value,
+    ) -> Result<&'v serde_json::Map<String, Value>, BrotError> {
+        v.as_object()
+            .ok_or_else(|| self.invalid(key, "expected a table"))
+    }
+
+    fn string<'v>(&self, key: &str, v: &'v Value) -> Result<&'v str, BrotError> {
+        v.as_str()
+            .ok_or_else(|| self.invalid(key, "expected a string"))
+    }
+
+    fn strings(&self, key: &str, v: &Value) -> Result<Vec<String>, BrotError> {
+        v.as_array()
+            .ok_or_else(|| self.invalid(key, "expected an array of strings"))?
+            .iter()
+            .map(|s| {
+                s.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| self.invalid(key, "expected an array of strings"))
+            })
+            .collect()
+    }
+
+    fn duration(&self, key: &str, v: &Value) -> Result<DurationValue, BrotError> {
+        DurationValue::parse(self.string(key, v)?).map_err(|why| self.invalid(key, why))
+    }
+
+    fn mode(&self, key: &str, v: &Value) -> Result<DeleteMode, BrotError> {
+        let s = self.string(key, v)?;
+        let mode = DeleteMode::parse(s).ok_or_else(|| {
+            self.invalid(
+                key,
+                format!("'{s}' is not a delete mode (quarantine, trash, hard)"),
+            )
+        })?;
+        if mode == DeleteMode::Hard {
+            self.not_in_project(key, "a cloned repository may not weaken deletion")?;
+        }
+        Ok(mode)
+    }
+}
+
+fn apply_layer(config: &mut Config, l: &LayerTable) -> Result<(), BrotError> {
+    let cx = Ctx {
+        layer: l.layer,
+        origin: &l.origin,
+    };
+    let root = l.table.as_object().ok_or_else(|| {
+        BrotError::new(
+            ErrorCode::ConfigInvalid,
+            format!("{}: expected a table of sections", l.origin),
+        )
+    })?;
+    for (section, v) in root {
+        let table = cx.table(section, v)?;
+        match section.as_str() {
+            "evaluate" => apply_evaluate(config, &cx, table)?,
+            "delete" => apply_delete(config, &cx, table)?,
+            "deny" => apply_deny(config, &cx, table)?,
+            "recognize" => apply_recognize(config, &cx, table)?,
+            "liveness" => apply_liveness(config, &cx, table)?,
+            _ => return Err(cx.invalid(section, "unknown section")),
+        }
+    }
+    Ok(())
+}
+
+type Table = serde_json::Map<String, Value>;
+
+fn set_origin(config: &mut Config, cx: &Ctx<'_>, key: &str) {
+    config.origins.insert(key.to_owned(), cx.origin.to_owned());
+}
+
+fn apply_evaluate(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotError> {
+    for (k, v) in t {
+        let key = format!("evaluate.{k}");
+        match k.as_str() {
+            "triggers" => {
+                cx.not_in_project(&key, "a cloned repository may not cause network calls")?;
+                let mut triggers = Vec::new();
+                for name in cx.strings(&key, v)? {
+                    let t = match name.as_str() {
+                        "on-demand" => Trigger::OnDemand,
+                        "session-start" => Trigger::SessionStart,
+                        "scheduled" => {
+                            return Err(cx.invalid(&key, "'scheduled' is not available in v1"));
+                        }
+                        other => {
+                            return Err(cx.invalid(
+                                &key,
+                                format!(
+                                    "'{other}' is not a trigger (on-demand, session-start, scheduled)"
+                                ),
+                            ));
+                        }
+                    };
+                    if !triggers.contains(&t) {
+                        triggers.push(t);
+                    }
+                }
+                config.evaluate.triggers = triggers;
+            }
+            _ => return Err(cx.invalid(&key, "unknown key")),
+        }
+        set_origin(config, cx, &key);
+    }
+    Ok(())
+}
+
+fn apply_delete(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotError> {
+    for (k, v) in t {
+        let key = format!("delete.{k}");
+        match k.as_str() {
+            "mode" => config.delete.mode = cx.mode(&key, v)?,
+            "quarantine-retention" => {
+                cx.not_in_project(&key, "a cloned repository may not shorten retention")?;
+                config.delete.quarantine_retention = cx.duration(&key, v)?;
+            }
+            "mode-by-type" => {
+                for (type_key, mode) in cx.table(&key, v)? {
+                    let key = format!("{key}.{type_key}");
+                    config
+                        .delete
+                        .mode_by_type
+                        .insert(type_key.clone(), cx.mode(&key, mode)?);
+                    set_origin(config, cx, &key);
+                }
+                continue;
+            }
+            _ => return Err(cx.invalid(&key, "unknown key")),
+        }
+        set_origin(config, cx, &key);
+    }
+    Ok(())
+}
+
+fn apply_deny(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotError> {
+    for (k, v) in t {
+        let key = format!("deny.{k}");
+        match k.as_str() {
+            "paths" => config.deny.paths.extend(cx.strings(&key, v)?),
+            "prefixes" => config.deny.prefixes.extend(cx.strings(&key, v)?),
+            "unprotect" => {
+                cx.not_in_project(&key, "only a user or system config may unprotect a path")?;
+                config.deny.unprotect.extend(cx.strings(&key, v)?);
+            }
+            _ => return Err(cx.invalid(&key, "unknown key")),
+        }
+        set_origin(config, cx, &key);
+    }
+    Ok(())
+}
+
+fn apply_recognize(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotError> {
+    for (k, v) in t {
+        let key = format!("recognize.{k}");
+        match k.as_str() {
+            "file-exclude-prefixes" => {
+                config.recognize.file_exclude_prefixes = cx.strings(&key, v)?
+            }
+            "cloud" => {
+                let entries = v
+                    .as_array()
+                    .ok_or_else(|| cx.invalid(&key, "expected an array of tables"))?;
+                let mut cloud = Vec::new();
+                for entry in entries {
+                    let e = cx.table(&key, entry)?;
+                    let mut pattern = None;
+                    let mut type_ = None;
+                    for (field, fv) in e {
+                        let fkey = format!("{key}.{field}");
+                        match field.as_str() {
+                            "pattern" => pattern = Some(cx.strings(&fkey, fv)?),
+                            "type" => type_ = Some(cx.string(&fkey, fv)?.to_owned()),
+                            _ => return Err(cx.invalid(&fkey, "unknown key")),
+                        }
+                    }
+                    match (pattern, type_) {
+                        (Some(pattern), Some(type_)) if !pattern.is_empty() => {
+                            cloud.push(CloudRecognizer { pattern, type_ });
+                        }
+                        _ => {
+                            return Err(
+                                cx.invalid(&key, "each entry needs a non-empty pattern and a type")
+                            );
+                        }
+                    }
+                }
+                config.recognize.cloud = cloud;
+            }
+            _ => return Err(cx.invalid(&key, "unknown key")),
+        }
+        set_origin(config, cx, &key);
+    }
+    Ok(())
+}
+
+fn apply_liveness(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotError> {
+    for (k, v) in t {
+        let key = format!("liveness.{k}");
+        match k.as_str() {
+            "stale-after" => {
+                cx.not_in_project(&key, "a cloned repository may not mark sessions dead")?;
+                config.liveness.stale_after = cx.duration(&key, v)?;
+            }
+            _ => return Err(cx.invalid(&key, "unknown key")),
+        }
+        set_origin(config, cx, &key);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn layer(layer: Layer, origin: &str, table: Value) -> LayerTable {
+        LayerTable {
+            layer,
+            origin: origin.to_owned(),
+            table,
+        }
+    }
+
+    fn user(table: Value) -> LayerTable {
+        layer(Layer::User, "/u/brot_config.toml", table)
+    }
+
+    fn project(table: Value) -> LayerTable {
+        layer(Layer::Project, "/r/.brot/brot_config.toml", table)
+    }
+
+    fn invalid(layers: &[LayerTable]) -> BrotError {
+        let e = resolve(layers).expect_err("should be refused");
+        assert_eq!(e.code, ErrorCode::ConfigInvalid, "{e:?}");
+        e
+    }
+
+    #[test]
+    fn defaults_match_design_13() {
+        let c = resolve(&[]).unwrap();
+        assert_eq!(
+            c.evaluate.triggers,
+            vec![Trigger::OnDemand, Trigger::SessionStart]
+        );
+        assert!(c.triggers_on(Trigger::SessionStart));
+        assert_eq!(c.delete.mode, DeleteMode::Quarantine);
+        assert_eq!(c.delete.quarantine_retention.text, "14d");
+        assert_eq!(
+            c.delete.quarantine_retention.duration,
+            jiff::SignedDuration::from_hours(14 * 24)
+        );
+        assert_eq!(
+            c.liveness.stale_after.duration,
+            jiff::SignedDuration::from_hours(6)
+        );
+        assert!(c.origins.is_empty());
+    }
+
+    /// P03-T05: a command that evaluates on demand refuses, with
+    /// `BROT203` naming the key and the file that set it, when
+    /// `on-demand` is not configured.
+    #[test]
+    fn require_trigger_refuses_a_disabled_trigger() {
+        let on = resolve(&[]).unwrap();
+        assert!(
+            on.require_trigger(Trigger::OnDemand, "brot blocker evaluate")
+                .is_ok()
+        );
+        let off = resolve(&[user(
+            json!({ "evaluate": { "triggers": ["session-start"] } }),
+        )])
+        .unwrap();
+        let e = off
+            .require_trigger(Trigger::OnDemand, "brot blocker evaluate")
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::ConfigInvalid);
+        assert!(e.message.contains("evaluate.triggers"), "{}", e.message);
+        assert!(e.message.contains("on-demand"), "{}", e.message);
+        assert!(
+            e.hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("/u/brot_config.toml"),
+            "{e:?}"
+        );
+        let none = resolve(&[user(json!({ "evaluate": { "triggers": [] } }))]).unwrap();
+        assert!(none.require_trigger(Trigger::OnDemand, "x").is_err());
+    }
+
+    #[test]
+    fn the_design_example_parses_in_a_user_file() {
+        let c = resolve(&[user(json!({
+            "delete": {
+                "mode": "trash",
+                "quarantine-retention": "7d",
+                "mode-by-type": { "directory": "hard" }
+            },
+            "deny": { "paths": ["/a"], "prefixes": ["/b"], "unprotect": ["/c"] },
+            "evaluate": { "triggers": ["on-demand"] },
+            "recognize": {
+                "file-exclude-prefixes": ["/tmp/x"],
+                "cloud": [{ "pattern": ["gcloud", "run", "deploy"], "type": "run.service" }]
+            },
+            "liveness": { "stale-after": "2h" }
+        }))])
+        .unwrap();
+        assert_eq!(c.evaluate.triggers, vec![Trigger::OnDemand]);
+        assert!(!c.triggers_on(Trigger::SessionStart));
+        assert_eq!(c.delete.mode, DeleteMode::Trash);
+        assert_eq!(c.delete.mode_by_type["directory"], DeleteMode::Hard);
+        assert_eq!(c.deny.unprotect, vec!["/c".to_owned()]);
+        assert_eq!(c.recognize.cloud[0].type_, "run.service");
+        assert_eq!(c.recognize.cloud[0].pattern.len(), 3);
+        assert_eq!(c.liveness.stale_after.text, "2h");
+        assert_eq!(c.origins["evaluate.triggers"], "/u/brot_config.toml");
+    }
+
+    #[test]
+    fn scheduled_parses_and_is_rejected_as_not_available_in_v1() {
+        let e = invalid(&[user(
+            json!({ "evaluate": { "triggers": ["on-demand", "scheduled"] } }),
+        )]);
+        assert!(e.message.contains("not available in v1"), "{}", e.message);
+        assert!(e.message.contains("evaluate.triggers"), "{}", e.message);
+        assert!(e.message.contains("/u/brot_config.toml"), "{}", e.message);
+    }
+
+    #[test]
+    fn unknown_trigger_and_wrong_types_are_invalid() {
+        invalid(&[user(json!({ "evaluate": { "triggers": ["hourly"] } }))]);
+        invalid(&[user(json!({ "evaluate": { "triggers": "on-demand" } }))]);
+        invalid(&[user(json!({ "evaluate": "x" }))]);
+        invalid(&[user(json!({ "delete": { "mode": "shred" } }))]);
+        invalid(&[user(json!({ "liveness": { "stale-after": "soon" } }))]);
+        invalid(&[user(json!({ "liveness": { "stale-after": "-2h" } }))]);
+        invalid(&[user(json!({ "deny": { "paths": [1] } }))]);
+        invalid(&[user(
+            json!({ "recognize": { "cloud": [{ "pattern": ["x"] }] } }),
+        )]);
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected_naming_the_key() {
+        let e = invalid(&[user(json!({ "evaluate": { "trigger": ["on-demand"] } }))]);
+        assert!(e.message.contains("evaluate.trigger"), "{}", e.message);
+        let e = invalid(&[user(json!({ "colour": "blue" }))]);
+        assert!(e.message.contains("colour"), "{}", e.message);
+    }
+
+    #[test]
+    fn a_project_file_may_not_set_evaluate_triggers_even_to_the_default() {
+        let e = invalid(&[project(
+            json!({ "evaluate": { "triggers": ["on-demand", "session-start"] } }),
+        )]);
+        assert!(e.message.contains("project"), "{}", e.message);
+        assert!(
+            e.message.contains(".brot/brot_config.toml"),
+            "{}",
+            e.message
+        );
+    }
+
+    #[test]
+    fn a_project_file_may_not_weaken_deletion() {
+        invalid(&[project(json!({ "delete": { "mode": "hard" } }))]);
+        invalid(&[project(
+            json!({ "delete": { "mode-by-type": { "file": "hard" } } }),
+        )]);
+        invalid(&[project(json!({ "deny": { "unprotect": ["/x"] } }))]);
+        let c = resolve(&[project(json!({
+            "delete": { "mode": "trash", "mode-by-type": { "directory": "quarantine" } },
+            "deny": { "paths": ["/p"] }
+        }))])
+        .unwrap();
+        assert_eq!(c.delete.mode, DeleteMode::Trash);
+        assert_eq!(c.deny.paths, vec!["/p".to_owned()]);
+    }
+
+    #[test]
+    fn a_project_file_may_not_shorten_quarantine_retention() {
+        let e = invalid(&[project(
+            json!({ "delete": { "quarantine-retention": "1h" } }),
+        )]);
+        assert!(
+            e.message.contains("delete.quarantine-retention"),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("project"), "{}", e.message);
+        let c = resolve(&[user(json!({ "delete": { "quarantine-retention": "30d" } }))]).unwrap();
+        assert_eq!(c.delete.quarantine_retention.text, "30d");
+    }
+
+    #[test]
+    fn a_project_file_may_not_set_the_liveness_window() {
+        let e = invalid(&[project(json!({ "liveness": { "stale-after": "1m" } }))]);
+        assert!(e.message.contains("liveness.stale-after"), "{}", e.message);
+        assert!(e.message.contains("project"), "{}", e.message);
+    }
+
+    #[test]
+    fn precedence_is_project_over_user_over_system() {
+        let system = layer(
+            Layer::System,
+            "/etc/xdg/brot/brot_config.toml",
+            json!({ "delete": { "mode": "hard" }, "liveness": { "stale-after": "1h" } }),
+        );
+        let c = resolve(&[
+            project(json!({ "delete": { "mode": "trash" } })),
+            system,
+            user(
+                json!({ "delete": { "mode": "quarantine" }, "liveness": { "stale-after": "3h" } }),
+            ),
+        ])
+        .unwrap();
+        assert_eq!(c.delete.mode, DeleteMode::Trash);
+        assert_eq!(c.liveness.stale_after.text, "3h");
+        assert_eq!(c.origins["delete.mode"], "/r/.brot/brot_config.toml");
+        assert_eq!(c.origins["liveness.stale-after"], "/u/brot_config.toml");
+    }
+
+    #[test]
+    fn deny_lists_concatenate_across_layers() {
+        let c = resolve(&[
+            layer(
+                Layer::System,
+                "/s",
+                json!({ "deny": { "paths": ["/s"], "unprotect": ["/su"] } }),
+            ),
+            user(json!({ "deny": { "paths": ["/u"], "prefixes": ["/up"], "unprotect": ["/uu"] } })),
+            project(json!({ "deny": { "paths": ["/p"], "prefixes": ["/pp"] } })),
+        ])
+        .unwrap();
+        assert_eq!(c.deny.paths, ["/s", "/u", "/p"]);
+        assert_eq!(c.deny.prefixes, ["/up", "/pp"]);
+        assert_eq!(c.deny.unprotect, ["/su", "/uu"]);
+    }
+
+    #[test]
+    fn mode_by_type_merges_per_type() {
+        let c = resolve(&[
+            user(
+                json!({ "delete": { "mode-by-type": { "file": "trash", "directory": "trash" } } }),
+            ),
+            project(json!({ "delete": { "mode-by-type": { "directory": "quarantine" } } })),
+        ])
+        .unwrap();
+        assert_eq!(c.delete.mode_by_type["file"], DeleteMode::Trash);
+        assert_eq!(c.delete.mode_by_type["directory"], DeleteMode::Quarantine);
+    }
+
+    #[test]
+    fn a_non_table_document_is_invalid() {
+        invalid(&[user(json!([1, 2]))]);
+    }
+}

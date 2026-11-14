@@ -14,11 +14,16 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bitrot_sanitation::adapters::{GitCli, SystemClock, SystemFs, host_facts};
+use bitrot_sanitation::adapters::{
+    GhCli, GitCli, SystemClock, SystemFs, SystemLiveness, filesystem_type, host_facts,
+};
+use bitrot_sanitation::dbio::ExportFiles;
 use bitrot_sanitation::paths::Dirs;
-use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore};
-use bitrot_sanitation::{BUILD_INFO, crash, database_path, logging};
-use bitrot_sanitation_cli::{CallEnv, CliError, OutputFormat, Runtime, render_failure};
+use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore, Unmigrated, latest_version};
+use bitrot_sanitation::{BUILD_INFO, config, crash, database_path, logging};
+use bitrot_sanitation_cli::{
+    CallEnv, CliError, DatabaseFacts, OutputFormat, Runtime, UnmigratedStore, render_failure,
+};
 use bitrot_sanitation_core::service::HostFacts;
 use bitrot_sanitation_core::store::{Store, StoreRead, StoreResult, StoreTx};
 use bitrot_sanitation_core::types::{TypeRegistry, register_builtin_types};
@@ -109,9 +114,13 @@ fn fail(error: &BrotError, format: OutputFormat) -> ExitCode {
 /// The production adapters (design §1.1: constructed only here).
 struct Parts {
     env: CallEnv,
+    forge: GhCli,
     types: TypeRegistry,
     host: HostFacts,
     open: Box<dyn Fn() -> Result<Arc<dyn Store>, BrotError>>,
+    open_unmigrated: Box<dyn Fn() -> Result<UnmigratedStore, BrotError>>,
+    database_facts: Box<dyn Fn() -> DatabaseFacts>,
+    files: ExportFiles,
 }
 
 fn var(key: &str) -> Option<String> {
@@ -128,28 +137,85 @@ fn runtime_parts(signals: &Signals, committed: &Arc<AtomicBool>) -> Parts {
         muse_session_id: var("MUSE_SESSION_ID"),
         stdin_tty: io::stdin().is_terminal(),
         cwd: std::env::current_dir().ok(),
+        // `var_os`: a path need not be UTF-8; empty still means unset.
+        brot_config: std::env::var_os("BROT_CONFIG")
+            .filter(|v| !v.is_empty())
+            .map(Into::into),
     };
-    let (signals, committed) = (signals.clone(), Arc::clone(committed));
-    let open = Box::new(move || -> Result<Arc<dyn Store>, BrotError> {
+    let db_path = || -> Result<std::path::PathBuf, BrotError> {
         let dirs = Dirs::from_process_env().map_err(|e| {
             BrotError::new(ErrorCode::Io, format!("finding the home directory: {e}"))
         })?;
-        let path = database_path(&dirs, std::env::var_os("BROT_DB"));
-        let watch = signals.clone();
-        let cancelled = Arc::new(move || watch.pending().is_some());
-        let inner = SqliteStore::open_interruptible(&path, BUSY_TIMEOUT, cancelled)?;
-        Ok(Arc::new(Guarded {
-            inner: Arc::new(inner),
-            signals: signals.clone(),
-            committed: Arc::clone(&committed),
-        }))
+        Ok(database_path(&dirs, std::env::var_os("BROT_DB")))
+    };
+    let guard = {
+        let (signals, committed) = (signals.clone(), Arc::clone(committed));
+        move |inner: Arc<dyn Store>| -> Arc<dyn Store> {
+            Arc::new(Guarded {
+                inner,
+                signals: signals.clone(),
+                committed: Arc::clone(&committed),
+            })
+        }
+    };
+    let cancelled = {
+        let signals = signals.clone();
+        move || -> bitrot_sanitation::sqlite::Cancelled {
+            let watch = signals.clone();
+            Arc::new(move || watch.pending().is_some())
+        }
+    };
+    let open = {
+        let (guard, cancelled) = (guard.clone(), cancelled.clone());
+        Box::new(move || -> Result<Arc<dyn Store>, BrotError> {
+            let inner = SqliteStore::open_interruptible(&db_path()?, BUSY_TIMEOUT, cancelled())?;
+            Ok(guard(Arc::new(inner)))
+        })
+    };
+    let open_unmigrated = Box::new(move || -> Result<UnmigratedStore, BrotError> {
+        Ok(
+            match SqliteStore::open_unmigrated(&db_path()?, BUSY_TIMEOUT, cancelled())? {
+                Unmigrated::Current(s) => UnmigratedStore::Current(guard(Arc::new(s))),
+                Unmigrated::Behind(v) => UnmigratedStore::Behind(v),
+                Unmigrated::Missing => UnmigratedStore::Missing,
+            },
+        )
     });
+    let database_facts = Box::new(move || {
+        let path = db_path().unwrap_or_default();
+        DatabaseFacts {
+            path: path.display().to_string(),
+            filesystem: filesystem_type(&path),
+            latest: i64::try_from(latest_version()).unwrap_or(i64::MAX),
+        }
+    });
+    let db = Dirs::from_process_env()
+        .ok()
+        .map(|dirs| database_path(&dirs, std::env::var_os("BROT_DB")));
     Parts {
         env,
+        forge: GhCli::default().with_cancel({
+            let watch = signals.clone();
+            Arc::new(move || watch.pending().is_some())
+        }),
         types,
         host: host_facts(BUILD_INFO.version),
         open,
+        open_unmigrated,
+        database_facts,
+        files: ExportFiles::new(db.as_deref()),
     }
+}
+
+/// Load the configuration layers (design §13) from the process environment.
+fn load_config(
+    explicit: Option<&std::path::Path>,
+    cwd: Option<&std::path::Path>,
+) -> Result<bitrot_sanitation_core::config::Config, BrotError> {
+    let dirs = Dirs::from_process_env()
+        .map_err(|e| BrotError::new(ErrorCode::Io, format!("finding the home directory: {e}")))?;
+    let system = config::system_files(std::env::var_os("XDG_CONFIG_DIRS"));
+    config::load(&dirs, &system, explicit, cwd)
 }
 
 impl Parts {
@@ -164,6 +230,16 @@ impl Parts {
             host: &self.host,
             open_store: self.open.as_ref(),
             init_logging: &logging::init,
+            forge: &self.forge,
+            warn: &|w| {
+                // A broken stderr does not fail the command.
+                let _ = writeln!(io::stderr().lock(), "warning: {w}");
+            },
+            load_config: &load_config,
+            dump_files: &self.files,
+            liveness: &SystemLiveness,
+            open_unmigrated: self.open_unmigrated.as_ref(),
+            database_facts: self.database_facts.as_ref(),
         }
     }
 }

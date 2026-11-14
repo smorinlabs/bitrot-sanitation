@@ -11,18 +11,20 @@ mod path;
 mod pr;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use crate::error::{BrotError, ErrorCode};
 use crate::model::ConditionKind;
-use crate::ports::Ports;
+use crate::ports::{EvalPorts, Ports};
 
 pub use cloud::CloudType;
 pub use custom::CustomType;
-pub use git::{BranchType, WorktreeType};
-pub use path::PathType;
+pub use git::{
+    BranchMergedRef, BranchType, WorktreeType, branch_merged_reference, is_legacy_branch_merged,
+};
+pub use path::{PathType, containing_directory_missing, is_location_missing};
 pub use pr::{PrType, canonical_pr_url};
 
 /// Raw user or hook input for one locator.
@@ -30,8 +32,9 @@ pub use pr::{PrType, canonical_pr_url};
 pub struct RawLocator {
     /// The positional locator as given.
     pub input: String,
-    /// The caller's working directory, for relative paths.
-    pub cwd: PathBuf,
+    /// The caller's working directory, for relative paths; `None` when it
+    /// cannot be read (for example, it was deleted).
+    pub cwd: Option<PathBuf>,
     /// `--subtype` (custom).
     pub subtype: Option<String>,
     /// `--repo` (branch); defaults to `cwd`.
@@ -43,14 +46,35 @@ pub struct RawLocator {
 impl RawLocator {
     /// Raw input with no type-specific options.
     pub fn new(input: impl Into<String>, cwd: impl Into<PathBuf>) -> Self {
+        Self::with_cwd(input, Some(cwd.into()))
+    }
+
+    /// Raw input with no type-specific options and a working directory
+    /// that may be unreadable.
+    pub fn with_cwd(input: impl Into<String>, cwd: Option<PathBuf>) -> Self {
         Self {
             input: input.into(),
-            cwd: cwd.into(),
+            cwd,
             subtype: None,
             repo: None,
             remote: None,
         }
     }
+
+    /// The working directory, for resolving a relative path.
+    ///
+    /// # Errors
+    /// `BROT101` when it cannot be read.
+    pub fn require_cwd(&self) -> Result<&Path, BrotError> {
+        self.cwd.as_deref().ok_or_else(no_cwd)
+    }
+}
+
+/// `BROT101`: a relative path must be resolved, but the working directory
+/// cannot be read.
+fn no_cwd() -> BrotError {
+    BrotError::new(ErrorCode::Io, "the current directory cannot be read")
+        .with_hint("it may have been deleted; cd to an existing directory and retry")
 }
 
 /// A canonical, exact locator (FR-OBJ-2).
@@ -133,6 +157,68 @@ pub enum Existence {
     Unknown(String),
 }
 
+/// The result of evaluating a condition (design §6.1): never an error.
+/// A port failure is `Unknown` with its reason (contract C3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tri {
+    /// The condition holds.
+    True,
+    /// The condition does not hold.
+    False,
+    /// The condition does not hold, with a reason worth showing.
+    FalseBecause(String),
+    /// It could not be decided, with the reason.
+    Unknown(String),
+}
+
+impl Tri {
+    /// The stored `blockers.last_result` text.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Tri::True => "true",
+            Tri::False | Tri::FalseBecause(_) => "false",
+            Tri::Unknown(_) => "unknown",
+        }
+    }
+}
+
+/// A checked blocker's condition and its stored exact reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Condition<'a> {
+    /// The condition kind.
+    pub kind: ConditionKind,
+    /// The canonical reference stored with the blocker.
+    pub reference: &'a str,
+}
+
+/// The built-in type that evaluates `kind` (design §6.2); `None` for
+/// `object-cleaned`, which core evaluates from the store.
+#[must_use]
+pub const fn condition_owner(kind: ConditionKind) -> Option<&'static str> {
+    match kind {
+        ConditionKind::PathAbsent => Some("file"),
+        ConditionKind::BranchMerged => Some("branch"),
+        ConditionKind::PrMergedOrClosed => Some("pr"),
+        ConditionKind::CloudGone => Some("cloud"),
+        ConditionKind::ObjectCleaned => None,
+    }
+}
+
+/// Evaluate `cond` through `t`, but only when `t` declares it (contract
+/// C8): an undeclared condition is `Unknown` and touches no port.
+pub fn evaluate_declared(t: &dyn ObjectType, cond: &Condition<'_>, ports: &EvalPorts<'_>) -> Tri {
+    if t.conditions().contains(&cond.kind) {
+        t.evaluate(cond, ports)
+    } else {
+        not_declared(t.key(), cond.kind)
+    }
+}
+
+pub(crate) fn not_declared(key: &str, kind: ConditionKind) -> Tri {
+    Tri::Unknown(format!("type {key} does not evaluate {kind}"))
+}
+
 /// One object type (design §6.1).
 pub trait ObjectType: Send + Sync {
     /// The stable type key stored in `objects.type`.
@@ -155,6 +241,23 @@ pub trait ObjectType: Send + Sync {
     /// The checked-blocker conditions this type evaluates (FR-OBJ-7).
     fn conditions(&self) -> &'static [ConditionKind] {
         &[]
+    }
+
+    /// Evaluate a checked-blocker condition this type declares in
+    /// [`ObjectType::conditions`] (FR-OBJ-7). Never fails: a port failure is
+    /// [`Tri::Unknown`] (contract C3). A condition the type does not declare
+    /// is `Unknown` without any port call (contract C8).
+    fn evaluate(&self, cond: &Condition<'_>, _ports: &EvalPorts<'_>) -> Tri {
+        not_declared(self.key(), cond.kind)
+    }
+
+    /// Unregistered things of this type near the registered locators
+    /// `near` (FR-STAT-3), as canonical locators. Local reads only; the
+    /// caller drops the ones already registered. One result per item (or
+    /// per repository that cannot be listed), so a failure hides nothing
+    /// else. Default: none.
+    fn discover(&self, _near: &[Locator], _ports: &Ports<'_>) -> Vec<Result<Locator, BrotError>> {
+        Vec::new()
     }
 }
 

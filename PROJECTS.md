@@ -106,7 +106,7 @@ obj_1  file  /Users/s/tmp/out.csv  active  (human, 2 registrations)
 
 ---
 
-## [~] Project P07: P02 review fixes (v0.2.1)
+## [x] Project P07: P02 review fixes (v0.2.1)
 **Goal/Requirement**: Fix the defects a post-merge code review (`/code-review xhigh` on `main` at `7a4646d`) found in the P02 code, before P03 builds on it.
 - Every fix lands with a test that failed before it
 - Released as patch v0.2.1; no data migration needed (no v0.2.0 database exists in use)
@@ -118,9 +118,10 @@ obj_1  file  /Users/s/tmp/out.csv  active  (human, 2 registrations)
 - [x] [P07-T01] Refuse `INSERT OR REPLACE` onto existing `action_log` rows (migration 2, `action_log_no_replace`) — finding 1
 - [x] [P07-T02] `object validate` and unpin need an `agent` or `human` caller (`BROT402`) — finding 2
 - [x] [P07-T03] Strip userinfo from `scheme://` remote URLs before storing; leave scp-style addresses as is — finding 3
-- [x] [P07-T04] Fail with `BROT101` when the working directory cannot be read, instead of resolving against `/` — finding 4
-- [x] [P07-T05] An existing final path component takes its on-disk case, so `F.TXT` and `f.txt` are one object (owner decision Q1.A) — finding 5
-- [x] [P07-T06] A branch whose repository is deleted is `gone`, not a git error — finding 6
+- [x] [P07-T04] When the working directory cannot be read, fail with `BROT101` only where a relative path must be resolved (a relative locator, a relative or omitted `--repo`, a relative blocker `--ref`), instead of resolving against `/`; absolute paths, URLs and commands that need no cwd still work — finding 4
+- [x] [P07-T05] An existing final path component takes its on-disk spelling, found by inode, so `F.TXT` and `f.txt` (and, on APFS, `STRASSE.TXT` and `straße.txt`, or NFD and NFC spellings) are one object (owner decision Q1.A) — finding 5
+- [x] [P07-T06] A local branch whose repository is deleted is `gone`, not a git error; a remote branch is `unknown`, because it may still exist on the server — finding 6
+      Changed in v0.3.0 (P03-T08): a local branch whose repository directory is missing is `unknown` too, because a missing directory does not prove deletion (an unmounted volume looks the same). `object mark-cleaned` still finishes on it.
 - [x] [P07-T07] Pin only from `active`/`blocked`/`ready`, unpin only from `keep`; `validate --keep` follows the same rule; `cleaning` refuses with `BROT508` — finding 7
 - [x] [P07-T08] `brot object|blocker|session` without a subcommand is a usage error with the group's help — finding 8
 - [x] [P07-T09] A present remote-tracking ref still counts as exists; the `BROT503` refusal hints at `git fetch --prune <remote>` (owner decision Q2.A) — finding 9
@@ -131,7 +132,9 @@ obj_1  file  /Users/s/tmp/out.csv  active  (human, 2 registrations)
 - [x] [P07-T13] `status_checked_at` moves only on a status change or an existence check — finding 13
 - [x] [P07-T14] SIGINT/SIGTERM interrupt the lock and busy waits, abort before commit with 130/143, and never override a committed result — finding 14
 - [x] [P07-TS01] Each task above has a test shown failing before its fix
-- [ ] [P07-TS02] `make check`, `just all` and `just test-slow` pass on the integration branch; CI green
+- [x] [P07-T15] Independent review of the PR before merge (a fresh agent, given the diff only). It found 8 defects, all fixed with tests: a remote branch in a deleted clone is `unknown`, not `gone`; only commands that resolve a relative path fail from a deleted working directory; `object mark-cleaned` refuses a `keep` object (`BROT503`) and a `cleaning` one (`BROT508`); `status_checked_at` moves only when a check confirms the stored status; the final path component is matched by inode, which also covers Unicode folding and normalization; a path under an unsearchable parent still registers
+- [x] [P07-TS02] `make check`, `just all` and `just test-slow` pass on the integration branch; CI green
+      Known limits, recorded for later: a token in a remote URL's query string is still stored; a hard-linked file typed in a spelling that is not stored can still become two objects; a relative `BROT_DB` is untested when the working directory is deleted
 
 ### Deliverable
 ```bash
@@ -147,7 +150,7 @@ error[BROT201]: 'brot object' requires a subcommand
 
 ---
 
-## [ ] Project P03: Status, blockers, doctor (v0.3.0)
+## [x] Project P03: Status, blockers, doctor (v0.3.0)
 **Goal/Requirement**: Blocker evaluation, the D-21 related-object scope, liveness, `doctor` reconciliation, export, import, and prune.
 - Requirements: FR-OBJ-4d, 5c, 7 (evaluation), 7d, 13 (D-21); FR-SES-4, 5, 7; FR-HOOK-2 (checks), 18 (`--discover`); FR-STAT-1, 2, 3, 5, 8, 9, 10; NFR-STO-4, 7; NFR-2.
 - Design: §6.2 `evaluate`, §7, §8, §10.4, §12.1 (`blocker evaluate`, `doctor`, `session adopt`, `db`).
@@ -156,19 +159,34 @@ error[BROT201]: 'brot object' requires a subcommand
 - Session-start triggers and FYI (P04), cleaning (P05).
 
 ### Tests & Tasks
-- [ ] [P03-TS01] Scope tests on the §7 worked example (A, B, S, F): default scopes {1}, {1,2}, {2}, {3} plus the hint; missing link falls back to D-7; cycles terminate; `proptest` equivalence of both stores' scope walks
-- [ ] [P03-TS02] `doctor` report-only writes exactly one action row and no other change (FR-STAT-9); `--fix` writes the corrections
-- [ ] [P03-TS03] Evaluation contract (C3, C8): port failure gives `unknown`, never satisfies a blocker; types evaluate only declared conditions
-- [ ] [P03-TS04] Liveness: PID gone plus stale transcript gives `presumed-dead`; objects become `orphaned`; `session adopt` clears it
-- [ ] [P03-TS05] `db export` then `db import` round-trips; `db prune --dry-run` lists only `cleaned`/`gone` rows past the date; prune exports first
-- [ ] [P03-T01] `evaluate` for `path-absent`, `branch-merged`, `pr-merged-or-closed` (via `GhCli`), `object-cleaned`
-- [ ] [P03-T02] D-21 recursive scope query and fork hint; FR-SES-5 cleanup state
-- [ ] [P03-T03] Liveness checks and `orphaned` flag; `object adopt`, `session adopt`, `session link` (human only)
-- [ ] [P03-T04] `doctor` with `--fix`, `--discover`, and scope flags; the `--all` network warning. Existence reconciliation changes only `active`, `blocked` and `ready` objects to `gone`: `keep`, `quarantined`, `cleaning` and `cleaned` objects are never changed to `gone` (a missing one is reported), and a remote branch whose local clone is gone is `unknown`, not `gone`. A path object whose containing directory is missing (an unmounted volume) is `unknown`, not `gone` (round-2 review F-M12; being fixed in code separately) (design §2, §8.3; Codex review B13)
-- [ ] [P03-T05] `blocker evaluate`; `evaluate.triggers` config, with `scheduled` reserved
-- [ ] [P03-T06] `db export|import|prune`. `db prune` skips any object with a `clean_claims` row or a `pending` or `held` quarantine row (design §3.2 migration 3)
-- [ ] [P03-T07] Canonical blocker references (P07 review finding 15): `blocker add --condition branch-merged` stores the repository's common git dir, the full ref and the base, not the raw `--ref` text; `cloud-gone` validates its reference as a cloud locator. The evaluator needs these to know which repository and base to check (FR-OBJ-7 "exact reference")
-- [ ] Regression Test Status
+- [x] [P03-TS01] Scope tests on the §7 worked example (A, B, S, F): default scopes {1}, {1,2}, {2}, {3} plus the hint; missing link falls back to D-7; cycles terminate; `proptest` equivalence of both stores' scope walks
+- [x] [P03-TS02] `doctor` report-only writes exactly one action row and no other change (FR-STAT-9); `--fix` writes the corrections
+- [x] [P03-TS03] Evaluation contract (C3, C8): port failure gives `unknown`, never satisfies a blocker; types evaluate only declared conditions
+- [x] [P03-TS04] Liveness: PID gone plus stale transcript gives `presumed-dead`; objects become `orphaned`; `session adopt` clears it
+- [x] [P03-TS05] `db export` then `db import` round-trips; `db prune --dry-run` lists only `cleaned`/`gone` rows past the date; prune exports first
+- [x] [P03-T01] `evaluate` for `path-absent`, `branch-merged`, `pr-merged-or-closed` (via `GhCli`), `object-cleaned`
+      As built: `evaluate` returns true, false or unknown and never fails; a port failure, a missing or unauthenticated `gh`, and a `gh` call that runs past 30 seconds all give unknown. A `branch-merged` blocker stores the branch tip at add time and is not satisfied while the branch has no commits of its own. `open` and `satisfied` checked blockers are evaluated; false reopens a satisfied one; `blocker resolve` settles either. Known limit: a squash-merged or rebase-merged branch evaluates false (use a `pr-merged-or-closed` blocker for those). Verified against the real `gh` on 2026-11-14: a merged PR gave true, and an unauthenticated `gh` gave unknown with exit 0.
+- [x] [P03-T02] D-21 recursive scope query and fork hint; FR-SES-5 cleanup state
+- [x] [P03-T03] Liveness checks and `orphaned` flag; `object adopt`, `session adopt`, `session link` (human only)
+      As built: the scope walk ignores evaluation-type actions (`blocker-evaluate`, `doctor`, `doctor-fix`, `check-run`, `import`, `prune`); a `presumed-dead` session that acts again is `active` again; `blocker list` also lists objects that need validation (FR-OBJ-5c). Liveness for Muse and OpenCode sessions is not checked yet (their native session lists are unverified), so those sessions are never presumed dead; `liveness.stale-after` is fixed at 6 h.
+- [x] [P03-T04] `doctor` with `--fix`, `--discover`, and scope flags; the `--all` network warning
+      As built: report-only `doctor` opens the database without migrating or creating it and appends one `doctor` action; on a schema-behind or missing database it writes nothing and checks no objects. `--fix` writes one `doctor-fix` action per changed object. Only `active`, `blocked` and `ready` objects become `gone`; `keep`, `quarantined`, `cleaning` and `cleaned` never do, and unknown existence never changes a status. The computed status is never `ready` yet, because type checks arrive in P05, so the deliverable below prints `computed=active`. `--discover` lists unregistered linked worktrees and local branches of repositories that already have a registered worktree or branch in scope, and never registers anything. Objects stuck in `cleaning` are reported; their recovery is P05. The per-harness hook and attribution sections are P04.
+- [x] [P03-T05] `blocker evaluate`; `evaluate.triggers` config, with `scheduled` reserved
+      As built: without `on-demand` in `evaluate.triggers`, `blocker evaluate` refuses with `BROT203` and `doctor` skips evaluation and says so.
+- [x] [P03-T06] `db export|import|prune`
+      As built: the export is one JSON document with every table; import refuses a non-empty database and keeps the target's own machine identity; prune exports first, needs `--yes` and an agent or human caller, and skips objects with a `pending` or `held` quarantine row. IDs freed by a prune are never assigned again (`id_floor.*` keys in `meta`, no schema change). The layered config loader (design §13) is in, with `evaluate.triggers` and `liveness.stale-after` read; a project file may not set either.
+- [x] [P03-T07] Canonical blocker references (P07 review finding 15): `blocker add --condition branch-merged` stores the repository's common git dir, the full ref and the base, not the raw `--ref` text; `cloud-gone` validates its reference as a cloud locator. The evaluator needs these to know which repository and base to check (FR-OBJ-7 "exact reference")
+- [x] [P03-T08] Fixes from the independent review of the P03 pull request (two reviewers, given the diff only). Each has a test that failed first:
+      - A `branch-merged` blocker is satisfied only when the branch's work reached the base: the commits recorded when the blocker was added must be in the base (or have patch-equivalents there), and a branch that was empty when the blocker was added must have had its own commits merged by a merge commit. Moving the branch name onto the base no longer satisfies it. Known limit: work fast-forwarded into the base from a branch that was empty at add time stays unsatisfied; resolve it by hand or use a `pr-merged-or-closed` blocker.
+      - Absence is proven only inside an existing directory: when the containing directory (or, for a local branch, the repository) is missing, `locate` and `path-absent` give `unknown`, and `doctor` reports "location missing" without changing the status.
+      - Each evaluation result is stamped with the time its own check ran; network checks run first. The 30-second `gh` bound holds when a helper process keeps the pipes open, and SIGINT/SIGTERM stop an evaluation promptly with nothing written. Evaluation never creates or revives the caller's session.
+      - `db prune` does linear work (6,000 objects: 34 s before, 0.5 s after) and closes its delete set, so it never deletes an object that a surviving object depends on. Import refuses IDs and ID floors above 2^53. Report-only `doctor` never removes SQLite side files another process left.
+      - `doctor --discover` lists every candidate even when one is malformed, and prints register commands that work as printed. The fork hint survives a continued fork. Session object counts ignore objects a session only evaluated.
+      - A project config file may not set `delete.quarantine-retention`.
+      - Second round, found when the reviewers verified the fixes: patch equivalence can no longer prove a merge when the recorded work is a merge commit; a satisfied fresh-branch blocker stays satisfied when its branch is synced to the base (the result is `unknown`); amended or squashed work that was then merged stays unsatisfied, with advice to resolve by hand (known limit); a recorded commit that no longer exists gives `unknown` with a plain reason. Migration 3 adds indexes on `notes(object_id)`, `object_links(dst)` and `quarantine_items(object_id)`, so `db prune` stays fast when notes and links survive (24,000 objects: 55 s before, 2.6 s after). Report-only `doctor` leaves a schema-behind database file byte-identical.
+- [>] [P03-T09] Known limit, carried to P05 (the deletion design defines the volume identity it needs): after a parent directory is deleted (for example `rm -rf` of a temp directory), the objects inside read as `unknown` and stay in their status until `brot object mark-cleaned <id>`. Telling a deleted directory from an unmounted volume needs the volume identity recorded at registration, which the deletion design (P05) defines.
+- [x] Regression Test Status
+      307 tests pass (`just all`), plus `just test-slow` and `just msrv`; CI green on macOS, Ubuntu and the MSRV floor. Two independent reviewers verified every fix against their own reproductions and reported nothing above nit level on the final head.
 
 ### Deliverable
 ```bash
@@ -201,7 +219,7 @@ obj_4  stored=blocked  computed=ready  (blk_3 satisfied: PR merged)  fix recomme
 - [ ] [P04-TS02] Adapter fixture tests: every fixture parses to the expected `HookEvent`; every output snapshot is harness-correct JSON (`insta`)
 - [ ] [P04-TS03] Recognizer table tests for every FR-OBJ-9 rule, including chained commands and the FR-OBJ-9a exclusion list
 - [ ] [P04-TS04] Fail-open tests: malformed JSON, unknown event (`pre-tool`), locked database, schema-behind database, injected panic all exit 0 and log to `hook.log`
-- [ ] [P04-TS05] Latency benchmark (`slow`): `post-tool-use` p95 < 100 ms, `session-end` < 1 s, over 200 runs (V1). Include a file registered in a directory with 10,000 entries: since v0.2.1 a case mismatch on the final path component reads the whole parent directory (P07-T05)
+- [ ] [P04-TS05] Latency benchmark (`slow`): `post-tool-use` p95 < 100 ms, `session-end` < 1 s, over 200 runs (V1). Include a file registered in a directory with 10,000 entries: since v0.2.1 canonicalizing an existing final path component always reads the whole parent directory, whether or not its spelling matches (P07-T05; the v0.2.1 review measured 35 ms for 50,000 entries in a debug build)
 - [ ] [P04-TS06] Same-process `continues` rule: links on matching PID and start time; no link when either is missing; the harness PID resolves through an intermediate shell or stays NULL (V2, V8)
 - [ ] [P04-TS07] Session-start FYI lists only scope objects and blockers cleared since `last_fyi_at` (FR-STAT-7)
 - [ ] [P04-T01] `brot hook` entry point, event model, and the four adapters

@@ -3,10 +3,12 @@
 use std::path::PathBuf;
 
 use bitrot_sanitation_core::BrotError;
+use bitrot_sanitation_core::config::Trigger;
 use bitrot_sanitation_core::context::{Caller, SessionRef};
 use bitrot_sanitation_core::model::{BlockerId, ConditionKind, ObjectId, Status};
+use bitrot_sanitation_core::ports::LivenessPort;
 use bitrot_sanitation_core::service::{
-    BlockerSpec, ListQuery, RegisterRequest, Scope, Services, SortBy,
+    BlockerSpec, LinkKind, ListQuery, RegisterRequest, Scope, Services, SortBy,
 };
 use bitrot_sanitation_core::types::RawLocator;
 use clap::{Args, Subcommand, ValueEnum};
@@ -150,6 +152,39 @@ pub enum Command {
     /// List and inspect sessions
     #[command(subcommand)]
     Session(SessionCmd),
+    /// Export, import, and prune the database
+    #[command(subcommand)]
+    Db(DbCmd),
+    /// Recompute statuses from the facts and report what is stale (`--fix` writes)
+    Doctor(DoctorArgs),
+}
+
+/// `brot doctor` arguments (design §12.1a; FR-STAT-3, 9, 10).
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Write the corrections (and migrate a schema that is behind)
+    #[arg(long)]
+    pub fix: bool,
+    /// Also list unregistered worktrees and branches near registered objects
+    #[arg(long)]
+    pub discover: bool,
+    /// Only this object (obj_<n>)
+    #[arg(long, value_name = "ID", value_parser = object_id, conflicts_with = "all")]
+    pub object: Option<ObjectId>,
+    /// Only these types (repeatable)
+    #[arg(long = "type", value_enum)]
+    pub type_: Vec<TypeArg>,
+    /// Every object on the machine (network calls for every checked blocker)
+    #[arg(long)]
+    pub all: bool,
+}
+
+impl TypeArg {
+    /// The stored type key.
+    #[must_use]
+    pub fn type_key(self) -> &'static str {
+        self.key()
+    }
 }
 
 /// `brot object …`.
@@ -209,6 +244,12 @@ pub enum ObjectCmd {
         /// Note to record with it
         #[arg(long)]
         note: Option<String>,
+    },
+    /// Take an object on as the calling session; clears orphaned
+    Adopt {
+        /// Object ID (obj_<n>)
+        #[arg(value_parser = object_id)]
+        id: ObjectId,
     },
 }
 
@@ -283,9 +324,22 @@ pub enum BlockerCmd {
         /// Free-text condition brot lists but never evaluates
         #[arg(long)]
         text: Option<String>,
+        /// branch-merged: the branch it must be merged into (default: the
+        /// remote default branch git recorded, refs/remotes/origin/HEAD)
+        #[arg(long, value_name = "BRANCH", requires = "condition")]
+        base: Option<String>,
     },
     /// List unresolved blockers in scope, agent blockers first
     List {
+        /// Only the calling session's objects (the default)
+        #[arg(long, conflicts_with = "all")]
+        mine: bool,
+        /// Blockers on every object on the machine
+        #[arg(long)]
+        all: bool,
+    },
+    /// Evaluate open checked blockers in scope (network calls for PR blockers)
+    Evaluate {
         /// Only the calling session's objects (the default)
         #[arg(long, conflicts_with = "all")]
         mine: bool,
@@ -307,12 +361,65 @@ pub enum BlockerCmd {
 /// `brot session …`.
 #[derive(Debug, Subcommand)]
 pub enum SessionCmd {
-    /// List sessions
+    /// List sessions, checking liveness first
     List,
     /// Show one session (ses_<n> or <harness>:<id>)
     View {
         /// Session
         id: String,
+    },
+    /// Adopt every related object of another session, typically a dead one
+    Adopt {
+        /// Session (ses_<n> or <harness>:<id>)
+        id: String,
+    },
+    /// Link two sessions (human only, from a terminal)
+    Link(LinkArgs),
+}
+
+/// `brot session link` arguments.
+#[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("kind").required(true).args(["continues", "forked_from", "spawned"])))]
+pub struct LinkArgs {
+    /// The linking session (ses_<n> or <harness>:<id>)
+    pub src: String,
+    /// SRC continues this session
+    #[arg(long, value_name = "DST")]
+    pub continues: Option<String>,
+    /// SRC was forked from this session
+    #[arg(long, value_name = "DST")]
+    pub forked_from: Option<String>,
+    /// SRC spawned this session
+    #[arg(long, value_name = "DST")]
+    pub spawned: Option<String>,
+}
+
+/// `brot db …` (NFR-STO-4, 7).
+#[derive(Debug, Subcommand)]
+pub enum DbCmd {
+    /// Write every table to a JSON export
+    Export {
+        /// Where to write it (`-`: standard output)
+        #[arg(long, value_name = "PATH", default_value = "-")]
+        output_file: PathBuf,
+    },
+    /// Load an export into an empty database
+    Import {
+        /// The export to load (`-`: standard input)
+        #[arg(long, value_name = "PATH")]
+        file: PathBuf,
+    },
+    /// Delete cleaned and gone objects whose last action is before a date, after exporting
+    Prune {
+        /// Cutoff: YYYY-MM-DD (midnight UTC) or an RFC 3339 timestamp
+        #[arg(long, value_name = "DATE")]
+        cleaned_before: String,
+        /// List what would be deleted; write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Consent to delete
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -320,10 +427,18 @@ pub enum SessionCmd {
 pub struct Call<'a> {
     /// The resolved caller.
     pub caller: &'a Caller,
-    /// The working directory.
-    pub cwd: &'a std::path::Path,
+    /// The working directory; `None` when it cannot be read.
+    pub cwd: Option<&'a std::path::Path>,
     /// The registration origin (argv).
     pub origin: &'a str,
+    /// The forge, for evaluating commands only (NFR-2a).
+    pub forge: &'a dyn bitrot_sanitation_core::ports::ForgePort,
+    /// The effective configuration (design §13).
+    pub config: &'a bitrot_sanitation_core::config::Config,
+    /// Export and import files (`db`).
+    pub files: &'a dyn bitrot_sanitation_core::ports::DumpFiles,
+    /// Session liveness facts.
+    pub liveness: &'a dyn LivenessPort,
 }
 
 /// Run one command.
@@ -334,7 +449,7 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
     let caller = call.caller;
     Ok(match cmd {
         Command::Object(ObjectCmd::Register(a)) => {
-            let mut raw = RawLocator::new(a.locator, call.cwd);
+            let mut raw = RawLocator::with_cwd(a.locator, call.cwd.map(Into::into));
             raw.subtype = a.subtype;
             raw.repo = a.repo;
             raw.remote = a.remote;
@@ -342,6 +457,7 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                 refs.into_iter().map(move |reference| BlockerSpec::Checked {
                     condition,
                     reference,
+                    base: None,
                 })
             };
             let blockers = checked(ConditionKind::PrMergedOrClosed, a.blocked_by_pr)
@@ -359,19 +475,23 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                 },
             )?)
         }
-        Command::Object(ObjectCmd::List(a)) => Rendered::Objects(svc.object_list(
-            caller,
-            &ListQuery {
-                scope: if a.all { Scope::All } else { Scope::Caller },
-                statuses: a.status.into_iter().map(Into::into).collect(),
-                types: a.type_.iter().map(|t| t.key().to_owned()).collect(),
-                sort: match a.sort_by {
-                    SortArg::Id => SortBy::Id,
-                    SortArg::Status => SortBy::Status,
-                    SortArg::Updated => SortBy::Updated,
+        Command::Object(ObjectCmd::List(a)) => {
+            let scope = if a.all { Scope::All } else { Scope::Caller };
+            let objects = svc.object_list(
+                caller,
+                &ListQuery {
+                    scope,
+                    statuses: a.status.into_iter().map(Into::into).collect(),
+                    types: a.type_.iter().map(|t| t.key().to_owned()).collect(),
+                    sort: match a.sort_by {
+                        SortArg::Id => SortBy::Id,
+                        SortArg::Status => SortBy::Status,
+                        SortArg::Updated => SortBy::Updated,
+                    },
                 },
-            },
-        )?),
+            )?;
+            Rendered::with_hints(Rendered::Objects(objects), svc.scope_hints(caller, scope)?)
+        }
         Command::Object(ObjectCmd::View { id }) => {
             Rendered::ObjectDetail(Box::new(svc.object_view(id)?))
         }
@@ -399,11 +519,13 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             condition,
             reference,
             text,
+            base,
         }) => {
             let spec = match (condition, text) {
                 (Some(c), _) => BlockerSpec::Checked {
                     condition: c.into(),
                     reference: reference.unwrap_or_default(),
+                    base,
                 },
                 (None, Some(text)) => BlockerSpec::Agent { text, reference },
                 (None, None) => {
@@ -413,17 +535,66 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                     ));
                 }
             };
-            Rendered::Blocker(svc.blocker_add(caller, object, &spec, call.cwd)?)
+            let added = svc.blocker_add(caller, object, &spec, call.cwd)?;
+            let hints = bitrot_sanitation_core::service::blocker_hints(&added);
+            Rendered::BlockerAdded(added, hints)
         }
-        Command::Blocker(BlockerCmd::List { mine: _, all }) => Rendered::Blockers(
-            svc.blocker_list(caller, if all { Scope::All } else { Scope::Caller })?,
-        ),
+        Command::Blocker(BlockerCmd::List { mine: _, all }) => {
+            let scope = if all { Scope::All } else { Scope::Caller };
+            let blockers = Rendered::Blockers(svc.blocker_list(caller, scope)?);
+            let work = svc.validation_work(caller, scope)?;
+            let listing = if work.is_empty() {
+                blockers
+            } else {
+                Rendered::WithValidation(Box::new(blockers), work)
+            };
+            Rendered::with_hints(listing, svc.scope_hints(caller, scope)?)
+        }
+        Command::Blocker(BlockerCmd::Evaluate { mine: _, all }) => {
+            call.config
+                .require_trigger(Trigger::OnDemand, "brot blocker evaluate")?;
+            Rendered::Evaluations(svc.blocker_evaluate(
+                caller,
+                if all { Scope::All } else { Scope::Caller },
+                call.forge,
+            )?)
+        }
         Command::Blocker(BlockerCmd::Resolve { id, note }) => {
             Rendered::Blocker(svc.blocker_resolve(caller, id, note.as_deref())?)
         }
-        Command::Session(SessionCmd::List) => Rendered::Sessions(svc.session_list()?),
+        Command::Session(SessionCmd::List) => {
+            svc.liveness_apply(call.liveness, call.config.liveness.stale_after.duration)?;
+            Rendered::Sessions(svc.session_list()?)
+        }
         Command::Session(SessionCmd::View { id }) => {
             Rendered::SessionDetail(Box::new(svc.session_view(&SessionRef::parse(&id)?)?))
+        }
+        Command::Db(cmd) => crate::db::execute(cmd, svc, call)?,
+        Command::Doctor(_) => {
+            return Err(BrotError::new(
+                bitrot_sanitation_core::ErrorCode::Unexpected,
+                "doctor is dispatched before the store is opened",
+            ));
+        }
+        Command::Object(ObjectCmd::Adopt { id }) => Rendered::Object(svc.object_adopt(caller, id)?),
+        Command::Session(SessionCmd::Adopt { id }) => {
+            Rendered::Objects(svc.session_adopt(caller, &SessionRef::parse(&id)?)?.objects)
+        }
+        Command::Session(SessionCmd::Link(a)) => {
+            let (kind, dst) = match (a.continues, a.forked_from, a.spawned) {
+                (Some(d), _, _) => (LinkKind::Continues, d),
+                (None, Some(d), _) => (LinkKind::ForkedFrom, d),
+                (None, None, Some(d)) => (LinkKind::Spawned, d),
+                (None, None, None) => {
+                    return Err(BrotError::new(
+                        bitrot_sanitation_core::ErrorCode::Usage,
+                        "give --continues, --forked-from, or --spawned",
+                    ));
+                }
+            };
+            let src = SessionRef::parse(&a.src)?;
+            svc.session_link(caller, &src, kind, &SessionRef::parse(&dst)?)?;
+            Rendered::SessionDetail(Box::new(svc.session_view(&src)?))
         }
     })
 }

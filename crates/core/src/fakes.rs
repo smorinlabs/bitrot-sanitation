@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::ports::{Clock, FileKind, FsPort, GitPort};
+use crate::ports::{Clock, FileId, FileKind, ForgePort, FsPort, GitPort, PrState};
 
 fn not_found(path: &Path) -> io::Error {
     io::Error::new(
@@ -16,27 +16,66 @@ fn not_found(path: &Path) -> io::Error {
     )
 }
 
+fn denied(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{}: permission denied", path.display()),
+    )
+}
+
 #[derive(Debug, Clone)]
-enum Node {
+enum Kind {
     File,
     Dir,
     Symlink(PathBuf),
 }
 
-/// An in-memory filesystem: files, directories, and symlinks under `/`.
-#[derive(Debug, Default)]
-pub struct FakeFs {
-    nodes: Mutex<BTreeMap<PathBuf, Node>>,
-    case_insensitive: bool,
-    unreadable: Mutex<BTreeSet<PathBuf>>,
+/// One directory entry. Hard links are entries that share an `ino`.
+#[derive(Debug, Clone)]
+struct Node {
+    kind: Kind,
+    ino: u64,
 }
 
-/// Whether two entry names are the same name on a case-insensitive volume.
-fn same_folded(a: &OsStr, b: &OsStr) -> bool {
-    match (a.to_str(), b.to_str()) {
-        (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
-        _ => a == b,
+/// The fake's only device.
+const DEV: u64 = 1;
+/// The inode of `/`.
+const ROOT_INO: u64 = 1;
+
+#[derive(Debug)]
+struct Tree {
+    /// Entries keyed by their stored path.
+    nodes: BTreeMap<PathBuf, Node>,
+    next_ino: u64,
+}
+
+impl Default for Tree {
+    fn default() -> Self {
+        Self {
+            nodes: BTreeMap::new(),
+            next_ino: ROOT_INO + 1,
+        }
     }
+}
+
+/// An in-memory filesystem: files, directories, symlinks, and hard links
+/// under `/`, every entry with an inode on one device.
+#[derive(Debug, Default)]
+pub struct FakeFs {
+    tree: Mutex<Tree>,
+    case_insensitive: bool,
+    unreadable: Mutex<BTreeSet<PathBuf>>,
+    unsearchable: Mutex<BTreeSet<PathBuf>>,
+}
+
+/// The form a case-insensitive fake volume compares names in: lowercase,
+/// `ß` as `ss`, and the decomposed accents `e`/`E` + U+0301 composed. This
+/// is a small stand-in for APFS's case folding and normalization, enough
+/// for tests; it is not the real table.
+fn folded(name: &OsStr) -> Option<String> {
+    let s = name.to_str()?;
+    let composed = s.replace("e\u{301}", "é").replace("E\u{301}", "É");
+    Some(composed.to_lowercase().replace('ß', "ss"))
 }
 
 impl FakeFs {
@@ -47,7 +86,9 @@ impl FakeFs {
     }
 
     /// An empty filesystem that, like the macOS APFS default, matches names
-    /// case-insensitively and keeps the case they were created with.
+    /// ignoring case and normalization (see [`folded`] for the fake's rule)
+    /// and keeps the spelling they were created with. Two spellings of one
+    /// name cannot coexist in a directory.
     #[must_use]
     pub fn case_insensitive() -> Self {
         Self {
@@ -56,51 +97,106 @@ impl FakeFs {
         }
     }
 
-    /// The stored path and node for `path`, whose parent is already in its
-    /// stored spelling.
-    fn lookup(&self, nodes: &BTreeMap<PathBuf, Node>, path: &Path) -> Option<(PathBuf, Node)> {
-        if let Some(n) = nodes.get(path) {
-            return Some((path.to_path_buf(), n.clone()));
+    /// The stored path of the entry `name` in the stored directory
+    /// `parent`, and its node.
+    fn lookup(&self, tree: &Tree, parent: &Path, name: &OsStr) -> Option<(PathBuf, Node)> {
+        let exact = parent.join(name);
+        if let Some(n) = tree.nodes.get(&exact) {
+            return Some((exact, n.clone()));
         }
-        let (parent, name) = (path.parent()?, path.file_name()?);
         if !self.case_insensitive {
             return None;
         }
-        nodes
+        let want = folded(name)?;
+        tree.nodes
             .iter()
             .find(|(k, _)| {
-                k.parent() == Some(parent) && k.file_name().is_some_and(|n| same_folded(n, name))
+                k.parent() == Some(parent)
+                    && k.file_name().and_then(folded).is_some_and(|f| f == want)
             })
             .map(|(k, n)| (k.clone(), n.clone()))
     }
 
-    fn insert(&self, path: &Path, node: Node) {
-        let mut nodes = self.nodes.lock().expect("fake fs lock");
+    /// The stored spelling of `path`'s parent, found lexically (no symlink
+    /// is followed), creating missing directories when `create` is set.
+    fn stored_parent(&self, tree: &mut Tree, path: &Path, create: bool) -> Option<PathBuf> {
         let mut cur = PathBuf::from("/");
-        if let Some(parent) = path.parent() {
-            for c in parent.components().skip(1) {
-                cur.push(c);
-                nodes.entry(cur.clone()).or_insert(Node::Dir);
-            }
+        for c in path.parent()?.components().skip(1) {
+            let name = c.as_os_str();
+            cur = match self.lookup(tree, &cur, name) {
+                Some((stored, _)) => stored,
+                None if create => {
+                    let p = cur.join(name);
+                    let ino = tree.next_ino;
+                    tree.next_ino += 1;
+                    tree.nodes.insert(
+                        p.clone(),
+                        Node {
+                            kind: Kind::Dir,
+                            ino,
+                        },
+                    );
+                    p
+                }
+                None => return None,
+            };
         }
-        nodes.insert(path.to_path_buf(), node);
+        Some(cur)
+    }
+
+    fn insert(&self, path: &Path, kind: Kind, ino: Option<u64>) {
+        let mut tree = self.tree.lock().expect("fake fs lock");
+        let parent = self
+            .stored_parent(&mut tree, path, true)
+            .expect("absolute path");
+        let name = path.file_name().expect("a named entry");
+        let key = self
+            .lookup(&tree, &parent, name)
+            .map_or_else(|| parent.join(name), |(k, _)| k);
+        let ino = ino.unwrap_or_else(|| {
+            tree.next_ino += 1;
+            tree.next_ino - 1
+        });
+        tree.nodes.insert(key, Node { kind, ino });
     }
 
     /// Add a directory (and its missing parents).
     pub fn dir(&self, path: impl AsRef<Path>) -> &Self {
-        self.insert(path.as_ref(), Node::Dir);
+        self.insert(path.as_ref(), Kind::Dir, None);
         self
     }
 
     /// Add a file (and its missing parent directories).
     pub fn file(&self, path: impl AsRef<Path>) -> &Self {
-        self.insert(path.as_ref(), Node::File);
+        self.insert(path.as_ref(), Kind::File, None);
         self
     }
 
     /// Add a symlink at `link` pointing to the absolute `target`.
     pub fn symlink(&self, link: impl AsRef<Path>, target: impl AsRef<Path>) -> &Self {
-        self.insert(link.as_ref(), Node::Symlink(target.as_ref().to_path_buf()));
+        self.insert(
+            link.as_ref(),
+            Kind::Symlink(target.as_ref().to_path_buf()),
+            None,
+        );
+        self
+    }
+
+    /// Add a hard link at `link` to the existing entry `existing`.
+    ///
+    /// # Panics
+    /// `existing` is not an entry.
+    pub fn hard_link(&self, link: impl AsRef<Path>, existing: impl AsRef<Path>) -> &Self {
+        let node = {
+            let mut tree = self.tree.lock().expect("fake fs lock");
+            let existing = existing.as_ref();
+            let parent = self.stored_parent(&mut tree, existing, false);
+            parent
+                .and_then(|p| self.lookup(&tree, &p, existing.file_name()?))
+                .map(|(_, n)| n)
+                .expect("hard_link: no such entry")
+        };
+        self.insert(link.as_ref(), node.kind, Some(node.ino));
         self
     }
 
@@ -114,12 +210,35 @@ impl FakeFs {
         self
     }
 
-    /// Remove an entry.
-    pub fn remove(&self, path: impl AsRef<Path>) -> &Self {
-        self.nodes
+    /// Make the directory at `path` like a `chmod 000` one: it can be named,
+    /// but looking anything up in it or listing it fails with
+    /// `PermissionDenied`.
+    pub fn unsearchable(&self, path: impl AsRef<Path>) -> &Self {
+        self.unsearchable
             .lock()
             .expect("fake fs lock")
-            .remove(path.as_ref());
+            .insert(path.as_ref().to_path_buf());
+        self
+    }
+
+    fn is_unsearchable(&self, dir: &Path) -> bool {
+        self.unsearchable
+            .lock()
+            .expect("fake fs lock")
+            .contains(dir)
+    }
+
+    /// Remove the entry at `path`, found through any spelling the fake
+    /// accepts (no symlink is followed). Nothing beneath it is removed.
+    pub fn remove(&self, path: impl AsRef<Path>) -> &Self {
+        let path = path.as_ref();
+        let mut tree = self.tree.lock().expect("fake fs lock");
+        let found = self
+            .stored_parent(&mut tree, path, false)
+            .and_then(|p| self.lookup(&tree, &p, path.file_name()?));
+        if let Some((key, _)) = found {
+            tree.nodes.remove(&key);
+        }
         self
     }
 
@@ -127,7 +246,6 @@ impl FakeFs {
         if depth > 40 {
             return Err(io::Error::other("too many levels of symbolic links"));
         }
-        let nodes = self.nodes.lock().expect("fake fs lock").clone();
         let mut cur = PathBuf::from("/");
         for c in path.components() {
             match c {
@@ -136,18 +254,56 @@ impl FakeFs {
                     cur.pop();
                 }
                 Component::Normal(name) => {
-                    cur.push(name);
-                    match self.lookup(&nodes, &cur) {
+                    if self.is_unsearchable(&cur) {
+                        return Err(denied(path));
+                    }
+                    let found = {
+                        let tree = self.tree.lock().expect("fake fs lock");
+                        self.lookup(&tree, &cur, name)
+                    };
+                    match found {
                         None => return Err(not_found(path)),
-                        Some((_, Node::Symlink(target))) => {
+                        Some((
+                            _,
+                            Node {
+                                kind: Kind::Symlink(target),
+                                ..
+                            },
+                        )) => {
                             cur = self.resolve(&target, depth + 1)?;
                         }
-                        Some((stored, Node::File | Node::Dir)) => cur = stored,
+                        Some((stored, _)) => cur = stored,
                     }
                 }
             }
         }
         Ok(cur)
+    }
+
+    /// The node at `path` without following a final symlink.
+    fn node(&self, path: &Path) -> io::Result<Option<Node>> {
+        if path == Path::new("/") {
+            return Ok(Some(Node {
+                kind: Kind::Dir,
+                ino: ROOT_INO,
+            }));
+        }
+        let parent = match path.parent() {
+            Some(p) => match self.resolve(p, 0) {
+                Ok(p) => p,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            },
+            None => PathBuf::from("/"),
+        };
+        let Some(name) = path.file_name() else {
+            return self.node(&parent);
+        };
+        if self.is_unsearchable(&parent) {
+            return Err(denied(path));
+        }
+        let tree = self.tree.lock().expect("fake fs lock");
+        Ok(self.lookup(&tree, &parent, name).map(|(_, n)| n))
     }
 }
 
@@ -160,49 +316,47 @@ impl FsPort for FakeFs {
     }
 
     fn lstat(&self, path: &Path) -> io::Result<Option<FileKind>> {
-        if path == Path::new("/") {
-            return Ok(Some(FileKind::Dir));
-        }
-        let parent = match path.parent() {
-            Some(p) => match self.resolve(p, 0) {
-                Ok(p) => p,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e),
-            },
-            None => PathBuf::from("/"),
-        };
-        let Some(name) = path.file_name() else {
-            return Ok(Some(FileKind::Dir));
-        };
-        let nodes = self.nodes.lock().expect("fake fs lock");
-        Ok(self
-            .lookup(&nodes, &parent.join(name))
-            .map(|(_, n)| match n {
-                Node::File => FileKind::File,
-                Node::Dir => FileKind::Dir,
-                Node::Symlink(_) => FileKind::Symlink,
-            }))
+        Ok(self.node(path)?.map(|n| match n.kind {
+            Kind::File => FileKind::File,
+            Kind::Dir => FileKind::Dir,
+            Kind::Symlink(_) => FileKind::Symlink,
+        }))
     }
 
-    fn dir_entries(&self, dir: &Path) -> io::Result<Vec<OsString>> {
+    fn file_id(&self, path: &Path) -> io::Result<Option<FileId>> {
+        Ok(self.node(path)?.map(|n| FileId {
+            dev: DEV,
+            ino: n.ino,
+        }))
+    }
+
+    fn dir_entries(&self, dir: &Path) -> io::Result<Vec<(OsString, u64)>> {
         let dir = self.realpath(dir)?;
-        if self.unreadable.lock().expect("fake fs lock").contains(&dir) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{}: permission denied", dir.display()),
-            ));
+        if self.unreadable.lock().expect("fake fs lock").contains(&dir)
+            || self.is_unsearchable(&dir)
+        {
+            return Err(denied(&dir));
         }
-        let nodes = self.nodes.lock().expect("fake fs lock");
-        if dir != Path::new("/") && !matches!(nodes.get(&dir), Some(Node::Dir)) {
+        let tree = self.tree.lock().expect("fake fs lock");
+        if dir != Path::new("/")
+            && !matches!(
+                tree.nodes.get(&dir),
+                Some(Node {
+                    kind: Kind::Dir,
+                    ..
+                })
+            )
+        {
             return Err(io::Error::other(format!(
                 "{}: not a directory",
                 dir.display()
             )));
         }
-        Ok(nodes
-            .keys()
-            .filter(|k| k.parent() == Some(dir.as_path()))
-            .filter_map(|k| k.file_name().map(OsStr::to_os_string))
+        Ok(tree
+            .nodes
+            .iter()
+            .filter(|(k, _)| k.parent() == Some(dir.as_path()))
+            .filter_map(|(k, n)| Some((k.file_name()?.to_os_string(), n.ino)))
             .collect())
     }
 }
@@ -224,6 +378,14 @@ pub struct FakeRepo {
 #[derive(Debug, Default)]
 pub struct FakeGit {
     repos: Mutex<Vec<FakeRepo>>,
+    ancestry: Mutex<BTreeSet<(String, String)>>,
+    symbolic: Mutex<BTreeMap<String, String>>,
+    failing: Mutex<bool>,
+    tips: Mutex<BTreeMap<String, String>>,
+    equivalent: Mutex<BTreeSet<(String, String)>>,
+    merges: Mutex<BTreeSet<(String, String)>>,
+    gone: Mutex<BTreeSet<String>>,
+    first_parent: Mutex<BTreeMap<(String, String), Vec<String>>>,
 }
 
 impl FakeGit {
@@ -236,6 +398,95 @@ impl FakeGit {
     /// Add a repository.
     pub fn repo(&self, repo: FakeRepo) -> &Self {
         self.repos.lock().expect("fake git lock").push(repo);
+        self
+    }
+
+    /// Record that full ref `ancestor` is merged into full ref `descendant`
+    /// in every repository (both must still exist in the repository).
+    pub fn merged(&self, ancestor: &str, descendant: &str) -> &Self {
+        self.ancestry
+            .lock()
+            .expect("fake git lock")
+            .insert((ancestor.to_owned(), descendant.to_owned()));
+        self
+    }
+
+    /// Make symbolic ref `name` point to the full ref `target`.
+    pub fn symbolic(&self, name: &str, target: &str) -> &Self {
+        self.symbolic
+            .lock()
+            .expect("fake git lock")
+            .insert(name.to_owned(), target.to_owned());
+        self
+    }
+
+    /// Point the full ref `full_ref` at commit `sha` in every repository
+    /// (it must still exist in the repository). A ref without a tip set
+    /// here reads as `sha-<full_ref>`.
+    pub fn tip(&self, full_ref: &str, sha: &str) -> &Self {
+        self.tips
+            .lock()
+            .expect("fake git lock")
+            .insert(full_ref.to_owned(), sha.to_owned());
+        self
+    }
+
+    /// Record that every commit of `base..head` has a patch-equivalent in
+    /// `base` (a rebased copy was merged). Names are refs or commit SHAs.
+    pub fn patch_equivalent(&self, head: &str, base: &str) -> &Self {
+        self.equivalent
+            .lock()
+            .expect("fake git lock")
+            .insert((self.resolve(head), self.resolve(base)));
+        self
+    }
+
+    /// Make commit `sha` disappear, as after `git gc --prune=now`.
+    pub fn forget(&self, sha: &str) -> &Self {
+        self.gone
+            .lock()
+            .expect("fake git lock")
+            .insert(sha.to_owned());
+        self
+    }
+
+    /// Record that `base..head` holds a merge commit, which patch
+    /// equivalence cannot vouch for (review N1).
+    pub fn merge_commits_in(&self, head: &str, base: &str) -> &Self {
+        self.merges
+            .lock()
+            .expect("fake git lock")
+            .insert((self.resolve(head), self.resolve(base)));
+        self
+    }
+
+    /// Set what `rev-list --first-parent <exclude>..<include>` lists. Names
+    /// are refs or commit SHAs; unset pairs list nothing.
+    pub fn first_parent(&self, exclude: &str, include: &str, commits: &[&str]) -> &Self {
+        self.first_parent.lock().expect("fake git lock").insert(
+            (self.resolve(exclude), self.resolve(include)),
+            commits.iter().map(|c| (*c).to_owned()).collect(),
+        );
+        self
+    }
+
+    /// A ref's tip (`sha-<ref>` unless set with [`FakeGit::tip`]); any
+    /// other name is taken as a commit SHA.
+    fn resolve(&self, name: &str) -> String {
+        if !name.starts_with("refs/") {
+            return name.to_owned();
+        }
+        self.tips
+            .lock()
+            .expect("fake git lock")
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| format!("sha-{name}"))
+    }
+
+    /// Make every later merge and `rev-parse` query fail, like a broken `git`.
+    pub fn fail_merge_queries(&self) -> &Self {
+        *self.failing.lock().expect("fake git lock") = true;
         self
     }
 
@@ -284,6 +535,173 @@ impl GitPort for FakeGit {
         let r = self.find(repo).ok_or_else(|| not_a_repo(repo))?;
         Ok(r.refs.contains(full_ref))
     }
+
+    fn is_ancestor(&self, repo: &Path, ancestor: &str, descendant: &str) -> io::Result<bool> {
+        let r = self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        if *self.failing.lock().expect("fake git lock") {
+            return Err(io::Error::other("fatal: git failed"));
+        }
+        if let Some(missing) = [ancestor, descendant]
+            .into_iter()
+            .find(|x| x.starts_with("refs/") && !r.refs.contains(*x))
+        {
+            return Err(io::Error::other(format!(
+                "fatal: Not a valid object name {missing}"
+            )));
+        }
+        let (a, d) = (self.resolve(ancestor), self.resolve(descendant));
+        let ancestry = self.ancestry.lock().expect("fake git lock");
+        Ok(ancestor == descendant
+            || a == d
+            || ancestry.contains(&(ancestor.to_owned(), descendant.to_owned()))
+            || ancestry.contains(&(a, d)))
+    }
+
+    fn rev_parse(&self, repo: &Path, full_ref: &str) -> io::Result<Option<String>> {
+        let r = self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        if *self.failing.lock().expect("fake git lock") {
+            return Err(io::Error::other("fatal: git failed"));
+        }
+        Ok(r.refs.contains(full_ref).then(|| {
+            self.tips
+                .lock()
+                .expect("fake git lock")
+                .get(full_ref)
+                .cloned()
+                .unwrap_or_else(|| format!("sha-{full_ref}"))
+        }))
+    }
+
+    fn symbolic_ref(&self, repo: &Path, name: &str) -> io::Result<Option<String>> {
+        self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        Ok(self
+            .symbolic
+            .lock()
+            .expect("fake git lock")
+            .get(name)
+            .cloned())
+    }
+
+    fn linked_worktrees(&self, repo: &Path) -> io::Result<Vec<PathBuf>> {
+        let r = self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        Ok(r.worktrees.into_iter().skip(1).collect())
+    }
+
+    fn local_branches(&self, repo: &Path) -> io::Result<Vec<String>> {
+        let r = self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        Ok(r.refs
+            .into_iter()
+            .filter(|x| x.starts_with("refs/heads/"))
+            .collect())
+    }
+
+    fn commit_exists(&self, repo: &Path, sha: &str) -> io::Result<bool> {
+        self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        if *self.failing.lock().expect("fake git lock") {
+            return Err(io::Error::other("fatal: git failed"));
+        }
+        Ok(!self.gone.lock().expect("fake git lock").contains(sha))
+    }
+
+    fn patches_in_base(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool> {
+        if self.is_ancestor(repo, head, base)? {
+            return Ok(false);
+        }
+        let key = (self.resolve(head), self.resolve(base));
+        Ok(!self.merges.lock().expect("fake git lock").contains(&key)
+            && self
+                .equivalent
+                .lock()
+                .expect("fake git lock")
+                .contains(&key))
+    }
+
+    fn first_parent_commits(
+        &self,
+        repo: &Path,
+        exclude: &str,
+        include: &str,
+    ) -> io::Result<Vec<String>> {
+        self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        if *self.failing.lock().expect("fake git lock") {
+            return Err(io::Error::other("fatal: git failed"));
+        }
+        Ok(self
+            .first_parent
+            .lock()
+            .expect("fake git lock")
+            .get(&(self.resolve(exclude), self.resolve(include)))
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+/// An in-memory forge: PR states by canonical URL, with every call logged.
+#[derive(Debug, Default)]
+pub struct FakeForge {
+    states: Mutex<BTreeMap<String, PrState>>,
+    failing: Mutex<bool>,
+    calls: Mutex<Vec<String>>,
+    cancel_after: Mutex<Option<usize>>,
+}
+
+impl FakeForge {
+    /// Report a pending signal (`cancelled`) once `n` calls were made,
+    /// like SIGINT arriving during a slow `gh` call.
+    pub fn cancel_after(&self, n: usize) -> &Self {
+        *self.cancel_after.lock().expect("fake forge lock") = Some(n);
+        self
+    }
+
+    /// No PRs.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the state of the PR at `url`.
+    pub fn pr(&self, url: &str, state: PrState) -> &Self {
+        self.states
+            .lock()
+            .expect("fake forge lock")
+            .insert(url.to_owned(), state);
+        self
+    }
+
+    /// Make every later call fail, like `gh` without a login.
+    pub fn fail(&self) -> &Self {
+        *self.failing.lock().expect("fake forge lock") = true;
+        self
+    }
+
+    /// The URLs asked about, in order.
+    #[must_use]
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("fake forge lock").clone()
+    }
+}
+
+impl ForgePort for FakeForge {
+    fn pr_state(&self, url: &str) -> io::Result<PrState> {
+        self.calls
+            .lock()
+            .expect("fake forge lock")
+            .push(url.to_owned());
+        if *self.failing.lock().expect("fake forge lock") {
+            return Err(io::Error::other("gh: not logged in"));
+        }
+        self.states
+            .lock()
+            .expect("fake forge lock")
+            .get(url)
+            .copied()
+            .ok_or_else(|| io::Error::other(format!("no pull request found for {url}")))
+    }
+
+    fn cancelled(&self) -> bool {
+        let after = *self.cancel_after.lock().expect("fake forge lock");
+        after.is_some_and(|n| self.calls.lock().expect("fake forge lock").len() >= n)
+    }
 }
 
 /// A clock that returns a fixed instant, advanced by one millisecond per
@@ -317,5 +735,152 @@ impl Clock for FixedClock {
             .checked_add(jiff::SignedDuration::from_millis(1))
             .expect("fixed clock in range");
         now
+    }
+}
+
+/// In-memory [`crate::ports::DumpFiles`]: files by path, plus every backup
+/// saved, in order. `fail_backups` makes `save_backup` fail.
+#[derive(Debug, Default)]
+pub struct FakeDumpFiles {
+    /// Files by path (`-` is standard input).
+    pub files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
+    /// Backups saved by `save_backup`, in order.
+    pub backups: Mutex<Vec<Vec<u8>>>,
+    /// Whether `save_backup` fails.
+    pub fail_backups: std::sync::atomic::AtomicBool,
+}
+
+impl crate::ports::DumpFiles for FakeDumpFiles {
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.files
+            .lock()
+            .expect("fake files lock")
+            .get(path)
+            .cloned()
+            .ok_or_else(|| not_found(path))
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.files
+            .lock()
+            .expect("fake files lock")
+            .insert(path.to_path_buf(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn save_backup(&self, bytes: &[u8]) -> io::Result<PathBuf> {
+        if self.fail_backups.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("disk full"));
+        }
+        let mut backups = self.backups.lock().expect("fake backups lock");
+        backups.push(bytes.to_vec());
+        Ok(PathBuf::from(format!(
+            "/backups/export-{}.json",
+            backups.len()
+        )))
+    }
+}
+
+/// A scripted [`LivenessPort`](crate::ports::LivenessPort): processes,
+/// file modification times, and native session lists set by the test.
+#[derive(Debug, Default)]
+pub struct FakeLiveness {
+    processes: Mutex<BTreeMap<i64, String>>,
+    mtimes: Mutex<BTreeMap<PathBuf, jiff::Timestamp>>,
+    native: Mutex<BTreeMap<&'static str, BTreeSet<String>>>,
+    failing: Mutex<bool>,
+}
+
+impl FakeLiveness {
+    /// Nothing running, no files, no native lists.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Process `pid` is running and started at `started`.
+    pub fn process(&self, pid: i64, started: &str) -> &Self {
+        self.processes
+            .lock()
+            .expect("fake liveness lock")
+            .insert(pid, started.to_owned());
+        self
+    }
+
+    /// Process `pid` has exited.
+    pub fn kill(&self, pid: i64) -> &Self {
+        self.processes
+            .lock()
+            .expect("fake liveness lock")
+            .remove(&pid);
+        self
+    }
+
+    /// `path` exists and was last modified at `at`.
+    pub fn modified_at(&self, path: impl AsRef<Path>, at: jiff::Timestamp) -> &Self {
+        self.mtimes
+            .lock()
+            .expect("fake liveness lock")
+            .insert(path.as_ref().to_path_buf(), at);
+        self
+    }
+
+    /// `harness` has a native session list holding exactly `ids`.
+    pub fn native_list(&self, harness: crate::model::Harness, ids: &[&str]) -> &Self {
+        self.native.lock().expect("fake liveness lock").insert(
+            harness.as_str(),
+            ids.iter().map(|s| (*s).to_owned()).collect(),
+        );
+        self
+    }
+
+    /// Make every check fail.
+    pub fn fail(&self) -> &Self {
+        *self.failing.lock().expect("fake liveness lock") = true;
+        self
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if *self.failing.lock().expect("fake liveness lock") {
+            Err(io::Error::other("liveness check failed"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl crate::ports::LivenessPort for FakeLiveness {
+    fn process_started(&self, pid: i64) -> io::Result<Option<String>> {
+        self.check()?;
+        Ok(self
+            .processes
+            .lock()
+            .expect("fake liveness lock")
+            .get(&pid)
+            .cloned())
+    }
+
+    fn modified(&self, path: &Path) -> io::Result<Option<jiff::Timestamp>> {
+        self.check()?;
+        Ok(self
+            .mtimes
+            .lock()
+            .expect("fake liveness lock")
+            .get(path)
+            .copied())
+    }
+
+    fn natively_listed(
+        &self,
+        harness: crate::model::Harness,
+        harness_session_id: &str,
+    ) -> io::Result<Option<bool>> {
+        self.check()?;
+        Ok(self
+            .native
+            .lock()
+            .expect("fake liveness lock")
+            .get(harness.as_str())
+            .map(|ids| ids.contains(harness_session_id)))
     }
 }

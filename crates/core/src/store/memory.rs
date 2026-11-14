@@ -3,14 +3,18 @@
 //! A write runs against a copy of the state and replaces it only on `Ok`,
 //! which gives the same all-or-nothing behavior as a SQLite transaction.
 
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
-use super::{Store, StoreRead, StoreResult, StoreTx};
+mod dump;
+
+use super::{NON_SCOPING_ACTIONS, Store, StoreRead, StoreResult, StoreTx};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState, Harness, Liveness,
     NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
-    RegistrationRow, SessionId, SessionLinkRow, SessionRow, Source, StartSource, StatusUpdate,
+    RegistrationRow, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource,
+    StatusUpdate,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -24,10 +28,17 @@ struct State {
     object_links: Vec<ObjectLinkRow>,
     blockers: Vec<BlockerRow>,
     actions: Vec<ActionRow>,
+    /// `session_links.created_at`, by `(src, dst, kind)`; the row type does
+    /// not carry it.
+    link_times: std::collections::BTreeMap<(SessionId, SessionId, String), String>,
+    /// `id_floor.<table>` (see [`crate::dbio::ID_FLOOR_PREFIX`]).
+    floors: std::collections::BTreeMap<String, i64>,
 }
 
-fn next_id(len: usize) -> i64 {
-    i64::try_from(len).expect("row count fits i64") + 1
+/// The next key after the highest in use, as SQLite assigns a rowid; a
+/// prune or an import can leave gaps.
+fn next_id(ids: impl Iterator<Item = i64>) -> i64 {
+    ids.max().unwrap_or(0) + 1
 }
 
 fn constraint(message: impl Into<String>) -> BrotError {
@@ -36,7 +47,25 @@ fn constraint(message: impl Into<String>) -> BrotError {
 
 const FOREIGN_KEY: &str = "FOREIGN KEY constraint failed";
 
+/// The `session_links.kind` and `link_source` CHECKs (design §3.2).
+const LINK_KINDS: &[&str] = &["continues", "forked_from", "spawned"];
+const LINK_SOURCES: &[&str] = &["hook", "inferred", "human"];
+/// The link kinds the D-21 walk follows (design §7).
+const FOLLOWED_KINDS: &[&str] = &["continues", "spawned"];
+
 impl State {
+    /// When `link` was recorded.
+    fn link_time(&self, link: &SessionLinkRow) -> &str {
+        self.link_times
+            .get(&(link.src, link.dst, link.kind.clone()))
+            .map_or("", String::as_str)
+    }
+
+    /// `table`'s ID floor, if a prune or an import set one.
+    fn floor(&self, table: &str) -> Option<i64> {
+        self.floors.get(table).copied()
+    }
+
     /// The `REFERENCES objects(id)` check SQLite applies.
     fn require_object(&self, id: ObjectId) -> StoreResult<()> {
         if self.objects.iter().any(|o| o.id == id) {
@@ -44,6 +73,13 @@ impl State {
         } else {
             Err(constraint(FOREIGN_KEY))
         }
+    }
+
+    fn session_mut(&mut self, id: SessionId) -> StoreResult<&mut SessionRow> {
+        self.sessions
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| constraint(format!("no session {id}")))
     }
 
     /// The nullable `REFERENCES sessions(id)` check SQLite applies.
@@ -82,9 +118,11 @@ impl StoreRead for State {
             .iter()
             .filter(|o| {
                 session.is_none_or(|s| {
-                    self.actions
-                        .iter()
-                        .any(|a| a.session_id == Some(s) && a.object_id == Some(o.id))
+                    self.actions.iter().any(|a| {
+                        a.session_id == Some(s)
+                            && a.object_id == Some(o.id)
+                            && !super::NON_SCOPING_ACTIONS.contains(&a.action)
+                    })
                 })
             })
             .cloned()
@@ -161,10 +199,55 @@ impl StoreRead for State {
     }
 
     fn session_links(&self, session: SessionId) -> StoreResult<Vec<SessionLinkRow>> {
-        Ok(self
+        let mut links: Vec<SessionLinkRow> = self
             .session_links
             .iter()
             .filter(|l| l.src == session || l.dst == session)
+            .cloned()
+            .collect();
+        // SQLite's ORDER BY created_at, src, dst, kind.
+        links.sort_by(|a, b| {
+            (self.link_time(a), a.src, a.dst, &a.kind).cmp(&(
+                self.link_time(b),
+                b.src,
+                b.dst,
+                &b.kind,
+            ))
+        });
+        Ok(links)
+    }
+
+    fn snapshot(&self) -> StoreResult<crate::dbio::Snapshot> {
+        dump::snapshot(self)
+    }
+
+    fn related_sessions(&self, session: SessionId) -> StoreResult<Vec<SessionId>> {
+        // The visited set plays the part of the CTE's UNION: a session is
+        // expanded once, so cycles terminate.
+        let mut seen = BTreeSet::from([session]);
+        let mut todo = vec![session];
+        while let Some(s) = todo.pop() {
+            for l in &self.session_links {
+                if l.src == s && FOLLOWED_KINDS.contains(&l.kind.as_str()) && seen.insert(l.dst) {
+                    todo.push(l.dst);
+                }
+            }
+        }
+        Ok(seen.into_iter().collect())
+    }
+
+    fn related_objects(&self, session: SessionId) -> StoreResult<Vec<ObjectRow>> {
+        let scope: BTreeSet<SessionId> = self.related_sessions(session)?.into_iter().collect();
+        Ok(self
+            .objects
+            .iter()
+            .filter(|o| {
+                self.actions.iter().any(|a| {
+                    a.object_id == Some(o.id)
+                        && !NON_SCOPING_ACTIONS.contains(&a.action)
+                        && a.session_id.is_some_and(|s| scope.contains(&s))
+                })
+            })
             .cloned()
             .collect())
     }
@@ -180,7 +263,12 @@ impl StoreTx for State {
                 "UNIQUE constraint failed: objects.type, objects.locator_key",
             ));
         }
-        let id = ObjectId(next_id(self.objects.len()));
+        let id = ObjectId(next_id(
+            self.objects
+                .iter()
+                .map(|o| o.id.0)
+                .chain(self.floor("objects")),
+        ));
         self.objects.push(ObjectRow {
             id,
             type_key: o.type_key.clone(),
@@ -222,7 +310,12 @@ impl StoreTx for State {
     ) -> StoreResult<RegistrationId> {
         self.require_object(object)?;
         self.require_session(session)?;
-        let id = RegistrationId(next_id(self.registrations.len()));
+        let id = RegistrationId(next_id(
+            self.registrations
+                .iter()
+                .map(|r| r.id.0)
+                .chain(self.floor("registrations")),
+        ));
         self.registrations.push(RegistrationRow {
             id,
             object_id: object,
@@ -249,7 +342,12 @@ impl StoreTx for State {
                 "UNIQUE constraint failed: sessions.harness, sessions.harness_session_id",
             ));
         }
-        let id = SessionId(next_id(self.sessions.len()));
+        let id = SessionId(next_id(
+            self.sessions
+                .iter()
+                .map(|s| s.id.0)
+                .chain(self.floor("sessions")),
+        ));
         self.sessions.push(SessionRow {
             id,
             harness,
@@ -260,6 +358,9 @@ impl StoreTx for State {
             liveness: Liveness::Active,
             started_at: now.to_owned(),
             ended_at: None,
+            harness_pid: None,
+            harness_pid_started: None,
+            liveness_checked_at: None,
         });
         Ok(id)
     }
@@ -306,7 +407,12 @@ impl StoreTx for State {
                 "CHECK constraint failed: kind = 'agent' OR (condition IS NOT NULL AND reference IS NOT NULL)",
             ));
         }
-        let id = BlockerId(next_id(self.blockers.len()));
+        let id = BlockerId(next_id(
+            self.blockers
+                .iter()
+                .map(|b| b.id.0)
+                .chain(self.floor("blockers")),
+        ));
         self.blockers.push(BlockerRow {
             id,
             object_id: object,
@@ -346,16 +452,109 @@ impl StoreTx for State {
         Ok(())
     }
 
+    fn record_evaluation(
+        &mut self,
+        id: BlockerId,
+        result: &str,
+        state: BlockerState,
+        now: &str,
+    ) -> StoreResult<()> {
+        if !matches!(result, "true" | "false" | "unknown") {
+            return Err(constraint(
+                "CHECK constraint failed: last_result IN ('true','false','unknown')",
+            ));
+        }
+        let b = self
+            .blockers
+            .iter_mut()
+            .find(|b| b.id == id)
+            .ok_or_else(|| constraint(format!("no blocker {id}")))?;
+        b.state = state;
+        b.last_result = Some(result.to_owned());
+        b.last_evaluated_at = Some(now.to_owned());
+        Ok(())
+    }
+
     fn append_action(&mut self, action: &ActionRow) -> StoreResult<ActionId> {
         if let Some(o) = action.object_id {
             self.require_object(o)?;
         }
         self.require_session(action.session_id)?;
-        let id = ActionId(next_id(self.actions.len()));
+        let id = ActionId(next_id(
+            self.actions
+                .iter()
+                .filter_map(|a| a.id.map(|i| i.0))
+                .chain(self.floor("action_log")),
+        ));
         let mut row = action.clone();
         row.id = Some(id);
         self.actions.push(row);
         Ok(id)
+    }
+
+    fn import_tables(&mut self, tables: &crate::dbio::Tables) -> StoreResult<()> {
+        dump::import_tables(self, tables)
+    }
+
+    fn prune_objects(&mut self, ids: &[ObjectId]) -> StoreResult<()> {
+        dump::prune_objects(self, ids)
+    }
+
+    fn insert_session_link(&mut self, link: &SessionLinkRow, now: &str) -> StoreResult<bool> {
+        if !LINK_KINDS.contains(&link.kind.as_str()) {
+            return Err(constraint("CHECK constraint failed: kind"));
+        }
+        if !LINK_SOURCES.contains(&link.link_source.as_str()) {
+            return Err(constraint("CHECK constraint failed: link_source"));
+        }
+        if link.src == link.dst {
+            return Err(constraint("CHECK constraint failed: src <> dst"));
+        }
+        self.require_session(Some(link.src))?;
+        self.require_session(Some(link.dst))?;
+        if self
+            .session_links
+            .iter()
+            .any(|l| l.src == link.src && l.dst == link.dst && l.kind == link.kind)
+        {
+            return Ok(false);
+        }
+        self.session_links.push(link.clone());
+        self.link_times
+            .insert((link.src, link.dst, link.kind.clone()), now.to_owned());
+        Ok(true)
+    }
+
+    fn set_session_liveness(
+        &mut self,
+        id: SessionId,
+        liveness: Liveness,
+        checked_at: &str,
+    ) -> StoreResult<()> {
+        let s = self.session_mut(id)?;
+        s.liveness = liveness;
+        s.liveness_checked_at = Some(checked_at.to_owned());
+        Ok(())
+    }
+
+    fn set_session_process(&mut self, id: SessionId, process: &SessionProcess) -> StoreResult<()> {
+        let s = self.session_mut(id)?;
+        s.transcript_path.clone_from(&process.transcript_path);
+        s.harness_pid = process.harness_pid;
+        s.harness_pid_started
+            .clone_from(&process.harness_pid_started);
+        Ok(())
+    }
+
+    fn set_orphaned(&mut self, id: ObjectId, orphaned: bool, now: &str) -> StoreResult<()> {
+        let o = self
+            .objects
+            .iter_mut()
+            .find(|o| o.id == id)
+            .ok_or_else(|| constraint(format!("no object {id}")))?;
+        o.orphaned = orphaned;
+        o.updated_at = now.to_owned();
+        Ok(())
     }
 }
 

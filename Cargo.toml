@@ -16,8 +16,8 @@ name = "brot"
 path = "src/main.rs"
 
 [dependencies]
-bitrot-sanitation-core = { path = "crates/core", version = "0.2.1" }
-bitrot-sanitation-cli = { path = "crates/cli", version = "0.2.1" }
+bitrot-sanitation-core = { path = "crates/core", version = "0.3.0" }
+bitrot-sanitation-cli = { path = "crates/cli", version = "0.3.0" }
 anyhow.workspace = true
 etcetera.workspace = true
 gethostname.workspace = true
@@ -36,9 +36,12 @@ signal-hook.workspace = true
 jiff.workspace = true
 
 [dev-dependencies]
+# `trace`: the statement-text test in src/sqlite.rs (no extra crates).
+rusqlite = { workspace = true, features = ["trace"] }
 assert_cmd.workspace = true
 insta.workspace = true
 predicates.workspace = true
+proptest.workspace = true
 serde_json.workspace = true
 
 [lints]
@@ -48,7 +51,7 @@ workspace = true
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.96"
 
