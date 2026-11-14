@@ -509,6 +509,7 @@ pub(super) fn prune_objects(s: &mut State, ids: &[ObjectId]) -> StoreResult<()> 
     for (table, top) in tops {
         raise_floor(s, table, top.unwrap_or(0));
     }
+    let ids: std::collections::HashSet<ObjectId> = ids.iter().copied().collect();
     let gone = |o: &ObjectId| ids.contains(o);
     s.actions
         .retain(|a| !a.object_id.as_ref().is_some_and(gone));

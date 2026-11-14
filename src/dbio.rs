@@ -187,15 +187,18 @@ pub(crate) fn import_tables(conn: &Connection, tables: &Tables) -> StoreResult<(
     Ok(())
 }
 
-/// Children first, so foreign keys hold at every step.
+/// One statement per table for the whole delete set, children first so
+/// foreign keys hold at every step. `?1` is the IDs as a JSON array; SQLite
+/// builds the `IN` list once, so each statement is one pass over its table.
 const PRUNE_SQL: [&str; 7] = [
-    "DELETE FROM action_log WHERE object_id = ?1",
-    "DELETE FROM registrations WHERE object_id = ?1",
-    "DELETE FROM notes WHERE object_id = ?1",
-    "DELETE FROM object_links WHERE src = ?1 OR dst = ?1",
-    "DELETE FROM blockers WHERE object_id = ?1",
-    "DELETE FROM quarantine_items WHERE object_id = ?1",
-    "DELETE FROM objects WHERE id = ?1",
+    "DELETE FROM action_log WHERE object_id IN (SELECT value FROM json_each(?1))",
+    "DELETE FROM registrations WHERE object_id IN (SELECT value FROM json_each(?1))",
+    "DELETE FROM notes WHERE object_id IN (SELECT value FROM json_each(?1))",
+    "DELETE FROM object_links WHERE src IN (SELECT value FROM json_each(?1)) \
+     OR dst IN (SELECT value FROM json_each(?1))",
+    "DELETE FROM blockers WHERE object_id IN (SELECT value FROM json_each(?1))",
+    "DELETE FROM quarantine_items WHERE object_id IN (SELECT value FROM json_each(?1))",
+    "DELETE FROM objects WHERE id IN (SELECT value FROM json_each(?1))",
 ];
 
 pub(crate) fn prune_objects(conn: &Connection, ids: &[ObjectId]) -> StoreResult<()> {
@@ -221,16 +224,17 @@ pub(crate) fn prune_objects(conn: &Connection, ids: &[ObjectId]) -> StoreResult<
             .map_err(|e| db_error(&e))?;
         raise_floor(conn, table, top)?;
     }
-    let deleted = ids.iter().try_for_each(|id| {
-        PRUNE_SQL.iter().try_for_each(|sql| {
-            conn.prepare_cached(sql)
-                .and_then(|mut s| s.execute([id.0]))
-                .map(drop)
-                .map_err(|e| db_error(&e))
-        })
+    let list = Value::from(ids.iter().map(|i| i.0).collect::<Vec<_>>()).to_string();
+    let deleted = PRUNE_SQL.iter().try_for_each(|sql| {
+        conn.prepare_cached(sql)
+            .and_then(|mut s| s.execute([&list]))
+            .map(drop)
+            .map_err(|e| db_error(&e))
     });
-    // Remove the key on every path; the transaction's rollback would also
-    // discard it, since it is never committed on its own.
+    // Clear the key before returning, also after a failed delete. The key
+    // is never committed on its own either way: this runs inside the
+    // caller's write transaction, which rolls back, key included, if
+    // anything here or after it fails.
     let cleared = set_key(false);
     deleted.and(cleared)
 }
