@@ -2,7 +2,7 @@
 
 This file maps every finding of the three review rounds to its disposition in revision 3 of `docs/design.md`, and to the `PROJECTS.md` P05 test that would catch a violation. It replaces the round-1 and round-2 maps: several of their resolutions (worktree capture and repair, lock inheritance, URL normalization, the mount-root column, "quarantine never copies") were removed in revision 3.
 
-Sources. The six review reports and the three triage notes of 2026-11-14. The round-1 and round-2 reports and triages are in this folder. The round-3 reports (`2026-11-14-s9-codex-round3.md`, `2026-11-14-s9-claude-round3.md`), the round-3 triage and the prototype notes are held by the coordinator and are not yet copied here.
+Sources. The review reports and the triage notes of 2026-11-14. The reports and triages of rounds 1 to 3 and the prototype notes are in this folder. The round-4 reports (`2026-11-14-s9-codex-round4.md`, `2026-11-14-s9-claude-round4.md`) and the round-4 triage are held by the coordinator and are not yet copied here. The round-4 findings and their fixes are in the sections "Round 4" below.
 
 Labels. "Codex" is the first reviewer; "second reviewer" is the Claude reviewer (finding IDs `B`, `M`, `m`). Stage and step labels follow the design: stages 1–10, steps such as `6d` and `10c`; T1–T11 are the steps of the transfer and R1–R8 those of the restore across volumes (§9.5).
 
@@ -142,6 +142,69 @@ A disposition is one of:
 | M7 | major | A bind-mounted file passes the mount check | resolved: the test applies to every entry | §9 step 6c | TS03 |
 | m1–m11 | minor | Eleven items | resolved. m1 no longer applies (nothing is verified in a moved worktree). m2: `--no-write-fetch-head`. m3: step 2a says it covers `git remote set-url`. m5: a move back that fails for any reason has a row. m6: the phase markers replace the need to store the mode on the quarantine row. m7: a `quarantined` same-path object is not exempt. m8: the three limits are in §9.6. m9: `.brot-quarantine-<uid>/`. m10: §4, §14 `BROT301`, the P05 deliverable. m11: step 2a for a path expected to be absent | §9; §6.2; §4; §14 | TS04, TS05, TS06 |
 | — | outside the model | A directory created at a stale entry's path; credentials on argv; a replaced lock file; a copied database | listed in §9.6. Credentials no longer appear on argv: the remote is addressed by name | §9.6 | — |
+
+## Round 4, Codex (`2026-11-14-s9-codex-round4.md`)
+
+Round 4 reviewed `915b66c`. The owner chose "fix and confirm" on 2026-11-14: every finding below is fixed in the text, and each reviewer then checks only the fixes to its own findings.
+
+| # | Severity | Finding | Fix | Where | Test |
+|---|---|---|---|---|---|
+| B1 | blocker | T4 recorded a source entry's metadata only after reading it, so a write through an already-open descriptor between the read and the record passed T7 and T10 | The stability fields are taken before the entry is first read (T1), and before and after the read in T4; unless all are equal the transfer stops. T7 and T10 compare against that validated snapshot. R3 does the same. Equal snapshots are blind to a write in the same timestamp tick as the entry's last change, so an entry's mtime and ctime must be at least 3 seconds old before its first snapshot; brot waits up to 15 seconds per transfer | §9.5 rows T1, T4, T7, T10; "The stability snapshot"; "Fresh entries"; row R3; §9.6 | TS28, TS29 |
+| B2 | blocker | A repository that borrows objects through git alternates passes the checks; its backup ref does not keep the objects | One rule for the class, under the existing key `partial-clone`: a partial clone, a shallow clone, and a repository that borrows objects (`objects/info/alternates`, or `GIT_ALTERNATE_OBJECT_DIRECTORIES` set) refuse every clean that relies on a backup ref. Evaluated at stage 4 and at the step-10b repeat | §6.2 "Partial clones and other repositories that do not hold their own complete history"; the three type-table rows; "`GitCli` rules"; §9.2; §9.6; §9.7; §17 FR-DEL-7 | TS06, TS11, TS17 |
+
+## Round 4, second reviewer (`2026-11-14-s9-claude-round4.md`)
+
+| # | Severity | Finding | Fix | Where | Test |
+|---|---|---|---|---|---|
+| B1 | blocker | In a shallow clone the backup ref holds only the commits above the shallow boundary | The same one rule as Codex B2: a shallow repository (`git rev-parse --is-shallow-repository` prints `true`) refuses under `partial-clone`. The count of eight never-overridable keys is unchanged | §6.2 "Partial clones and other repositories …" | TS06, TS11, TS17 |
+| M1 | major | The closed list of five `--assume-lost` states contradicted the general rule; three stuck states were outside it, one with no recovery row | The rule is stated once: `--assume-lost` applies exactly when normal recovery, under the same lock, reports the object and changes nothing. The list now has nine states. The three that were missing: a git claim whose repository cannot be read (new row in "Other claims"); a restore past `restore_publish_started_at` whose staging directory cannot be found or is not the row's; a transfer past `source_delete_started_at` whose central copy is not the row's or whose central area is unavailable. The ninth comes from m2 | §8.3 "`brot doctor --fix --assume-lost`", "Other claims" | TS10, TS26; T15 |
+| M2 | major | A sweep can unlink `area.json` while another process starts a capture in the same `<machine_id>/` | A registry-wide advisory lock `<db-dir>/locks/areas.lock`: shared from opening or creating a `<machine_id>/` until the row records the area ID; exclusive, with `try_lock`, for the sweep that checks, unlinks the marker and removes the directory. The sweep condition counts `transfer_area_id` as well as `area_id`. An `<obj-id>/` is swept under that object's lock. Hooks take neither | §9.5 "The area-marker lock", "Empty directories"; §13 | TS15; T14 |
+| M3 | major | Under a cleared `submodules`, commits that exist only in a submodule's git directory are destroyed unseen | A new overridable key `BROT504:submodule-unpushed-commits`, raised beside `submodules` when `git -C <submodule> rev-list --all --not --remotes` prints a commit, at stage 4 and at the step-10b repeat. The plan lists the commits. It selects no `--force` of its own and is cleared together with `submodules` | §6.2 worktree row, "What the plan shows", dispositions table; §9.2; §9.6; §6.3 C9 | TS11, TS01; T11 |
+| M4 | major | `object restore` and `doctor --fix` ended a crashed `hard` clean in opposite ways | On a `cleaning` object, restore acts only on a `pending` row without `destroy_started_at`; with it, `BROT509`; every other case with the lock free, `BROT508`; both name `doctor --fix` | §9.4 `object restore` × `cleaning`; §9.5 "A crashed clean is also ended by `object restore`" | TS09, TS16 |
+| m1 | minor | Backup ref names carry no registry ID; after a kill, recovery can read another registry's ref as its own | Listed as a limit. No rule changed: closing it needs the registry ID in the ref name or the commit in the claim row, and neither is added here | §9.6 | — |
+| m2 | minor | Recovery releases a remote-branch claim while an outliving `git push` may still run | Not released until `effect_started_at` is older than the push's 120 s limit; the younger state is reported and is one of the nine `--assume-lost` states | §8.3 "Other claims"; §9.6 | TS10 |
+| m3 | minor | A `manifest.json` written by R2 survives an abandon or a kill | The next R2 uses it when its SHA-256 equals the row's `manifest_sha256`, and otherwise removes and rebuilds it | §9.5 row R2 | TS29 |
+| m4 | minor | One `source_left_path` cannot hold a transfer's and a later restore's remainder | No column added. The column holds the latest path; an earlier remainder stays reported as a brot-owned directory that no live row needs | §3.2; §9.5 "A source that cannot be fully deleted" | — |
+| m5 | minor | "Refused" and "abandon" for one failure; `BROT509` for a missing parent at R3 | `transfer-refused` means stopped in T1 or T2, `transfer-abandoned` means stopped in T3 to T9; the "Refusals" table says which rows give which. A missing parent at R3 is `BROT507` | §9.5 the stage's opening, "Refusals", row R3 | TS28, TS29 |
+| m6 | minor | The opposite power-loss case was not listed | The two directories the capture rename changed are flushed before `verified_at`; the opposite case (a lost commit, a surviving rename) is listed | §9.5 capture step 6; §9.6 "Power loss" | TS05 |
+| m7 | minor | Restore did not require the item to be present before writing `restore_started_at` | It does now; an `ENOENT` at the rename refuses with `BROT509` and clears the marker | §9.5 restore | TS05 |
+| m8 | minor | "Deletion sources" literally included a worktree's administrative entry | Stated: what git removes inside the repository is git footprint, not a deletion source | §9 stage 6 opening | — |
+| m9 | minor | `<db-dir>` was not defined from the resolved database path | It is taken from the path after `realpath`, final component followed; as built `migrate.lock` and `backups/` use the path as given, and P05 resolves it for them too | §9 "Identifiers"; §13 | TS15; T06 |
+| m10 | minor | TS13 and TS22 did not match the design | TS13: an ancestor replaced by a symlink is caught by capture step 1. TS22: the parenthesis names the `override` action and the `abandoned` row | `PROJECTS.md` | TS13, TS22 |
+| m11 | minor | A local branch's reflog was not listed | Listed | §9.6 | — |
+| m12 | minor | `trash` of a symlink was not verified or tested | Stated as not verified; a test added | §9.5 `trash` | TS19 |
+| m13 | minor | A failed commit of step 10d or of a release had no stated path | "A commit that fails": the state is the one a kill at that point leaves | §9.1 | TS14 |
+| m14 | minor | `--force` was still passed when the repeat of step 10b no longer found its refusal | brot drops `--force` then and runs the plain command | §6.2 "Worktree removal" item 2; §9.6 | TS25 |
+
+## Round 4, coordinator check
+
+| Finding | Fix | Where | Test |
+|---|---|---|---|
+| macOS sets `com.apple.provenance` itself and ignores writes, so an item created under another application could never pass T6 (open verification V14) | A short list of attributes, each given by name and starting with `com.apple.provenance`, is left out of the manifest and of the T6 comparison and recorded in the `clean` action. There is no general "could not set it" rule. The list grows only through the P05-T01 spike | §9.5 "Attributes the operating system manages", manifest table, "Verify (T6)", the stage's second rule; §9.6; §18 V14 | TS28; T01 |
+
+## Observations made for the round-4 fixes
+
+Run once on 2026-11-14 on macOS 27.2 (APFS) with Apple git 2.54.0, in scratch directories. Nothing was run on Linux.
+
+| Claim | Result |
+|---|---|
+| A snapshot before and after the read catches the reviewer's write | With a descriptor opened beforehand, a write after the read changed mtime and ctime; the snapshot taken before the read differed from the one taken after. Size was unchanged |
+| A shallow repository is detectable | `git rev-parse --is-shallow-repository` printed `true` in a `--depth 1` clone and `false` in a full clone |
+| A borrowing repository is detectable | `git clone --shared` wrote the donor's object directory into `objects/info/alternates`; a full clone and a `--reference --dissociate` clone had no such entry; the file is the common directory's, so a linked worktree sees the same one |
+| The submodule command prints nothing for a clean submodule | `git -C <submodule> rev-list --all --not --remotes` printed nothing right after `submodule update --init`, and printed the commit after a commit in the submodule. With the new gitlink committed in the superproject, the superproject's status was empty. The submodule's git directory was under the worktree's administrative entry |
+| `com.apple.provenance` | A new file carried it; writing another value returned exit 0 and the listed value did not change |
+
+Not tried: a filesystem with coarse timestamps (the rule for fresh entries); anything on Linux.
+
+## Choices made in the round-4 fixes
+
+- The first stability snapshot is taken in T1, not in T4. This also catches a `chmod` or attribute change between the manifest's read and the copy, which the reviewer's "before and after the read in T4" alone would not.
+- The margin for fresh entries is 3 seconds and the waiting bound 15 seconds per transfer. Every transfer waits about 3 seconds once, because the capture rename has just changed the root's ctime.
+- The one git rule also covers a local branch, as the fix brief says; before, a partial clone refused only remote-branch and worktree cleans.
+- The new submodule key is named `submodule-unpushed-commits`.
+- m2 adds a ninth `--assume-lost` state.
+- The T6 allowance for an attribute on the destination that brot did not write is kept beside the named list.
+- m1 and m4 are answered with text, not with a new column.
 
 ## Observations made for revision 3
 
