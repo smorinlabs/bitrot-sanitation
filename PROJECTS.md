@@ -279,8 +279,10 @@ obj_9  worktree  /Users/s/c/x-fix  active  auto-detected; verify before cleanup
       As built: hook commands are read with the recognizers' shell scanner (heredoc bodies and redirection targets are not commands); unquoted keywords, subshells and the listed wrappers' no-argument options count as command positions; a `brot` word the rule does not match gives `unknown`, and an OpenCode string inside a logging call's arguments counts for nothing (design §10.5, docs/hook-contract.md §8).
 - [x] [P08-T04] Table output replaces terminal control characters in every value that came from a database row or a file (object locators, notes, blocker text), as the `doctor` table already does
       As built: every `table` row of `render.rs` and of the `db` commands has each control character, a newline included, replaced by `?` before its line end; JSON and JSONL keep the exact values, `name` prints IDs only.
+- [x] [P08-T05] Review round on the four fixes above (independent review of the pull request; nothing medium or above)
+      As built: a tagged template inside a logging call (`` console.log(await $`brot hook opencode x`) ``) counts as a declaration, and one brot cannot tell is tagged gives `unknown`; a newline inside a `doctor` table value no longer starts a row (every doctor row goes through the shared row writer); a by-hand `brot blocker evaluate --trigger session-start` writes nothing to `hook.log` and creates no state directory (the hook marks the child it starts with `BROT_HOOK_REFRESH=1`, and an end-to-end test proves the marked child still logs); the detection rule's known limits are listed in design §10.5 and docs/hook-contract.md §8.
 - [x] Regression Test Status
-      524 tests pass (`just all`), plus `just test-slow` (the latency benchmark included) and `just msrv`. Each fix landed with a test that failed first.
+      526 tests pass (`just all`), plus `just test-slow` (4 tests, the latency benchmark included) and `just msrv`. Each fix landed with a test that failed first.
 
 ### Deliverable
 ```bash
