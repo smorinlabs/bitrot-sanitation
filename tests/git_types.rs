@@ -174,4 +174,10 @@ fn discover_lists_linked_worktrees_and_branches_with_real_git() {
         ],
         "main is checked out in the primary worktree"
     );
+
+    // Deleted without `git worktree remove`: git still lists it, but it
+    // is no candidate.
+    std::fs::remove_dir_all(&wt).unwrap();
+    assert_eq!(GitCli.linked_worktrees(&common).unwrap(), vec![wt.clone()]);
+    assert!(keys("worktree").is_empty());
 }

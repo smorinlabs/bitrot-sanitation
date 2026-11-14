@@ -99,6 +99,11 @@ impl ObjectType for WorktreeType {
                 .linked_worktrees(Path::new(&repo))
                 .map_err(|e| git_error(&format!("listing the worktrees of {repo}"), &e))?;
             for root in roots {
+                // git still lists a worktree deleted without `git worktree
+                // remove`; there is nothing there to register.
+                if ports.fs.lstat(&root).ok().flatten().is_none() {
+                    continue;
+                }
                 out.push(self.canonicalize(&RawLocator::new(utf8(&root)?, root.clone()), ports)?);
             }
         }

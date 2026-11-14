@@ -350,7 +350,8 @@ const fn existence_label(e: &Existence) -> &'static str {
 
 /// The caller as recorded, without the writes [`Services::actor`] makes
 /// (creating a first-seen session, reviving a presumed-dead one): a
-/// report-only run writes nothing but its one action (FR-STAT-9).
+/// report-only run writes nothing but its one action (FR-STAT-9), and
+/// `--fix` writes only what its report showed.
 fn observed_actor(r: &dyn StoreRead, caller: &Caller) -> Result<Actor, BrotError> {
     let session = match &caller.session {
         None => None,
@@ -398,7 +399,10 @@ impl Services<'_> {
     ///    (design §10.4), and `locate` for each object.
     /// 2. Compute each object's status with [`compute_status`] and report
     ///    what would change and why.
-    /// 3. Report-only: append one `doctor` action and nothing else. With
+    /// 3. The caller's session is resolved read-only in both modes: it is
+    ///    never created or revived, because `--session` is a scope flag
+    ///    here (FR-STAT-10). Report-only: append one `doctor` action and
+    ///    nothing else. With
     ///    `fix`: one transaction writes session liveness and `orphaned`, the
     ///    evaluation results (with a `blocker-evaluate` action per state
     ///    change, as `blocker evaluate` does), and the statuses, re-checking
@@ -517,7 +521,9 @@ impl Services<'_> {
             .collect();
         store::write(self.store, |tx| {
             super::liveness::apply_judged(tx, &report.sessions, &now)?;
-            let actor = self.actor(tx, caller, &now)?;
+            // Read-only here too: reviving or creating the caller's
+            // session would write facts the report did not show.
+            let actor = observed_actor(tx, caller)?;
             self.record_evaluations(tx, caller, &recorded, &mut Some(actor), &now)?;
             for (check, g) in report.objects.iter_mut().zip(&gathered) {
                 check.fixed = self.fix_one(tx, actor, check, g, &now)?;
@@ -1248,5 +1254,260 @@ mod tests {
             },
         );
         assert!(d.network);
+    }
+}
+
+#[cfg(test)]
+mod fix_tests {
+    use super::*;
+    use crate::fakes::{FakeForge, FakeFs, FakeGit, FakeLiveness, FakeRepo, FixedClock};
+    use crate::model::{Harness, Liveness, SessionProcess, Source, StatusUpdate};
+    use crate::ports::Ports;
+    use crate::service::{DEFAULT_STALE_AFTER, HostFacts, RegisterRequest};
+    use crate::store::InMemoryStore;
+    use crate::types::{RawLocator, TypeRegistry, builtin_registry};
+
+    struct W {
+        store: InMemoryStore,
+        types: TypeRegistry,
+        fs: FakeFs,
+        git: FakeGit,
+        clock: FixedClock,
+        host: HostFacts,
+        forge: FakeForge,
+        live: FakeLiveness,
+    }
+
+    impl W {
+        fn new() -> Self {
+            let fs = FakeFs::new();
+            fs.dir("/w");
+            Self {
+                store: InMemoryStore::new(),
+                types: builtin_registry(),
+                fs,
+                git: FakeGit::new(),
+                clock: FixedClock::default_start(),
+                host: HostFacts {
+                    hostname: "h".to_owned(),
+                    os_user: "u".to_owned(),
+                    brot_version: "0.3.0".to_owned(),
+                },
+                forge: FakeForge::new(),
+                live: FakeLiveness::new(),
+            }
+        }
+
+        fn svc(&self) -> Services<'_> {
+            Services {
+                store: &self.store,
+                types: &self.types,
+                ports: Ports {
+                    fs: &self.fs,
+                    git: &self.git,
+                },
+                clock: &self.clock,
+                host: &self.host,
+            }
+        }
+
+        fn register(&self, who: &Caller, path: &str) -> ObjectId {
+            self.fs.file(path);
+            self.svc()
+                .register(
+                    who,
+                    &RegisterRequest {
+                        type_key: "file".to_owned(),
+                        raw: RawLocator::new(path, "/w"),
+                        origin: "test".to_owned(),
+                        note: None,
+                        blockers: Vec::new(),
+                    },
+                )
+                .unwrap()
+                .object
+                .id
+        }
+
+        fn run(&self, who: &Caller, fix: bool) -> DoctorReport {
+            self.svc()
+                .doctor(
+                    who,
+                    &DoctorRequest {
+                        scope: Scope::All,
+                        object: None,
+                        types: Vec::new(),
+                        fix,
+                        discover: false,
+                        evaluate: true,
+                        stale_after: DEFAULT_STALE_AFTER,
+                        forge: &self.forge,
+                        liveness: &self.live,
+                        warn: &|_| {},
+                        database: DatabaseCheck::new(
+                            "/d",
+                            None,
+                            SchemaCheck {
+                                found: 2,
+                                latest: 2,
+                                state: SchemaState::Current,
+                            },
+                        ),
+                    },
+                )
+                .unwrap()
+        }
+
+        fn kill(&self, harness_id: &str) {
+            let id = store::read(&self.store, |r| {
+                r.session_by_harness(Harness::ClaudeCode, harness_id)
+            })
+            .unwrap()
+            .unwrap()
+            .id;
+            let path = format!("/w/{harness_id}.jsonl");
+            store::write(&self.store, |tx| {
+                tx.set_session_process(
+                    id,
+                    &SessionProcess {
+                        transcript_path: Some(path.clone()),
+                        harness_pid: Some(7),
+                        harness_pid_started: Some("then".to_owned()),
+                    },
+                )
+            })
+            .unwrap();
+            let stale = jiff::Timestamp::from_second(1_794_474_000 - 7 * 3600).unwrap();
+            self.live.modified_at(&path, stale);
+        }
+
+        fn liveness(&self, harness_id: &str) -> Liveness {
+            store::read(&self.store, |r| {
+                r.session_by_harness(Harness::ClaudeCode, harness_id)
+            })
+            .unwrap()
+            .unwrap()
+            .liveness
+        }
+    }
+
+    fn session(id: &str) -> Caller {
+        Caller {
+            session: Some(SessionRef::Harness(Harness::ClaudeCode, id.to_owned())),
+            source: Source::Agent,
+        }
+    }
+
+    /// `--fix` run from a session writes what it reported: it neither
+    /// revives the caller (dead this run or before) nor creates one.
+    #[test]
+    fn fix_from_a_session_writes_what_it_reports() {
+        let w = W::new();
+        let o = w.register(&session("me"), "/w/a");
+        w.kill("me");
+        let r = w.run(&session("me"), true);
+        assert_eq!(r.changes, 2, "the session and its orphan");
+        assert_eq!(w.liveness("me"), Liveness::PresumedDead);
+        let row = store::read(&w.store, |r| r.object(o)).unwrap().unwrap();
+        assert!(row.orphaned);
+        let again = w.run(&session("me"), true);
+        assert_eq!(again.changes, 0, "{:?} {:?}", again.sessions, again.objects);
+        assert_eq!(w.liveness("me"), Liveness::PresumedDead, "not revived");
+        assert!(
+            store::read(&w.store, |r| r.object(o))
+                .unwrap()
+                .unwrap()
+                .orphaned,
+            "still orphaned"
+        );
+        w.run(&session("first-seen"), true);
+        assert!(
+            store::read(&w.store, |r| r
+                .session_by_harness(Harness::ClaudeCode, "first-seen"))
+            .unwrap()
+            .is_none(),
+            "doctor creates no session"
+        );
+    }
+
+    /// The binding status rules, as `--fix` writes them.
+    #[test]
+    fn fix_applies_the_status_rules_for_every_status() {
+        let w = W::new();
+        let human = Caller {
+            session: None,
+            source: Source::Human,
+        };
+        let mut seeded = Vec::new();
+        for (i, status) in Status::ALL.iter().copied().enumerate() {
+            let missing = w.register(&human, &format!("/w/missing-{i}"));
+            let present = w.register(&human, &format!("/w/present-{i}"));
+            w.fs.remove(format!("/w/missing-{i}"));
+            store::write(&w.store, |tx| {
+                for id in [missing, present] {
+                    tx.set_status(
+                        id,
+                        &StatusUpdate {
+                            status,
+                            reason: "seeded".to_owned(),
+                            needs_validation: false,
+                            checked_at: "t".to_owned(),
+                            now: "t".to_owned(),
+                        },
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            seeded.push((status, missing, present));
+        }
+        w.run(&human, true);
+        for (status, missing, present) in seeded {
+            let get = |id| {
+                store::read(&w.store, |r| r.object(id))
+                    .unwrap()
+                    .unwrap()
+                    .status
+            };
+            let live = matches!(status, Status::Active | Status::Blocked | Status::Ready);
+            let after_missing = if live { Status::Gone } else { status };
+            assert_eq!(get(missing), after_missing, "{status}, missing");
+            let after_present = if status == Status::Blocked {
+                Status::Active
+            } else {
+                status
+            };
+            assert_eq!(get(present), after_present, "{status}, present");
+        }
+    }
+
+    /// A worktree directory deleted without `git worktree remove` is still
+    /// listed by git; it is skipped, and the other candidates remain.
+    #[test]
+    fn a_stale_worktree_entry_does_not_hide_the_others() {
+        let w = W::new();
+        w.fs.dir("/r/x/.git").dir("/r/x-b");
+        w.git.repo(FakeRepo {
+            common_dir: "/r/x/.git".into(),
+            worktrees: vec!["/r/x".into(), "/r/x-a".into(), "/r/x-b".into()],
+            remotes: std::collections::BTreeMap::new(),
+            refs: ["refs/heads/main".to_owned()].into(),
+        });
+        let wt = w
+            .types
+            .get("worktree")
+            .unwrap()
+            .canonicalize(&RawLocator::new("/r/x", "/r/x"), &w.svc().ports)
+            .unwrap();
+        let found = w
+            .types
+            .get("worktree")
+            .unwrap()
+            .discover(&[wt], &w.svc().ports)
+            .unwrap();
+        assert_eq!(
+            found.iter().map(|l| l.key.as_str()).collect::<Vec<_>>(),
+            vec!["worktree:/r/x-b?repo=/r/x/.git"]
+        );
     }
 }
