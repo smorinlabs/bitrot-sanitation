@@ -112,7 +112,10 @@ pub(crate) fn next_id(conn: &Connection, table: &str) -> StoreResult<i64> {
         return Err(io_error(format!(
             "{table} IDs are exhausted: the next one would exceed 2^53"
         ))
-        .with_hint("export, then import into a new database"));
+        .with_hint(
+            "no ID above 2^53 is ever assigned, and an export carries the floor; \
+             an ID this high means the database was edited or damaged",
+        ));
     }
     Ok(top + 1)
 }
@@ -168,6 +171,7 @@ pub(crate) fn snapshot(conn: &Connection) -> StoreResult<Snapshot> {
     }
     Ok(Snapshot {
         schema_version,
+        rows_fit_from: crate::sqlite::ROWS_FIT_FROM,
         tables,
     })
 }
@@ -288,8 +292,14 @@ impl ExportFiles {
 
 /// Sync a directory, so a file just created or renamed in it survives a
 /// crash (the file's own `sync_all` does not cover its directory entry).
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
+/// Best-effort: the file is already complete and in place when this runs,
+/// and a directory can be writable but not readable (mode 300), so a
+/// failure to open or sync it is ignored rather than reported as a failed
+/// export.
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
 }
 
 impl DumpFiles for ExportFiles {
@@ -319,7 +329,8 @@ impl DumpFiles for ExportFiles {
             f.write_all(bytes)?;
             f.sync_all()?;
             std::fs::rename(&tmp, path)?;
-            sync_dir(dir)
+            sync_dir(dir);
+            Ok(())
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -339,9 +350,14 @@ impl DumpFiles for ExportFiles {
             .write(true)
             .create_new(true)
             .open(&path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        sync_dir(dir)?;
+        // The prune is refused if this fails, so remove a partial export
+        // rather than leave a stray file behind.
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+        sync_dir(dir);
         Ok(path)
     }
 }

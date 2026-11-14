@@ -36,6 +36,8 @@ signal-hook.workspace = true
 jiff.workspace = true
 
 [dev-dependencies]
+# `trace`: the statement-text test in src/sqlite.rs (no extra crates).
+rusqlite = { workspace = true, features = ["trace"] }
 assert_cmd.workspace = true
 insta.workspace = true
 predicates.workspace = true

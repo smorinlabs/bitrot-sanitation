@@ -50,8 +50,12 @@ fn a_v1_database_upgrades_to_latest() {
     let db = support::fresh_db("v1");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
-    conn.execute_batch("DROP TRIGGER action_log_no_replace; PRAGMA user_version = 1;")
-        .unwrap();
+    conn.execute_batch(
+        "DROP TRIGGER action_log_no_replace; DROP INDEX notes_object_id; \
+         DROP INDEX object_links_dst; DROP INDEX quarantine_items_object_id; \
+         PRAGMA user_version = 1;",
+    )
+    .unwrap();
     drop(conn);
 
     drop(SqliteStore::open(&db).unwrap());
@@ -74,6 +78,54 @@ fn a_v1_database_upgrades_to_latest() {
             .to_str()
             .unwrap()
             .starts_with("brot-v1-")),
+        "{backups:?}"
+    );
+}
+
+/// A v2 database (as released before 0.3.0) gains migration 3's foreign-key
+/// indexes, with a v2 backup taken first.
+#[test]
+fn a_v2_database_upgrades_to_v3_with_a_backup() {
+    let db = support::fresh_db("v2");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS notes_object_id; DROP INDEX IF EXISTS object_links_dst; \
+         DROP INDEX IF EXISTS quarantine_items_object_id; PRAGMA user_version = 2;",
+    )
+    .unwrap();
+    drop(conn);
+
+    drop(SqliteStore::open(&db).unwrap());
+    assert_eq!(user_version(&db), 3);
+    let indexes: Vec<String> = {
+        let conn = Connection::open(&db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL ORDER BY name")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    for name in [
+        "notes_object_id",
+        "object_links_dst",
+        "quarantine_items_object_id",
+    ] {
+        assert!(
+            indexes.iter().any(|i| i == name),
+            "{name} missing from {indexes:?}"
+        );
+    }
+    let backups = support::files_in(&db.parent().unwrap().join("backups"));
+    assert!(
+        backups.iter().any(|b| b
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("brot-v2-")),
         "{backups:?}"
     );
 }
@@ -310,4 +362,85 @@ fn the_unmigrated_open_never_removes_existing_side_files() {
             "behind={behind}: leftovers kept"
         );
     }
+}
+
+/// A schema-behind database whose WAL still holds frames: the report-only
+/// open must not checkpoint them into the database file on close, so the
+/// file stays byte-identical (the WAL keeps them).
+#[test]
+fn the_unmigrated_open_does_not_checkpoint_on_close() {
+    use bitrot_sanitation::sqlite::{Cancelled, Unmigrated};
+    let never: Cancelled = std::sync::Arc::new(|| false);
+    let db = support::fresh_db("unmigrated-ckpt");
+    drop(SqliteStore::open(&db).unwrap());
+    // Another process writes and exits without checkpointing.
+    let other = Connection::open(&db).unwrap();
+    other
+        .set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+    other
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint = 0; \
+             INSERT INTO meta (key, value) VALUES ('note', 'in the wal'); \
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    drop(other);
+    let wal = {
+        let mut p = db.as_os_str().to_owned();
+        p.push("-wal");
+        std::path::PathBuf::from(p)
+    };
+    assert!(
+        std::fs::metadata(&wal).unwrap().len() > 0,
+        "the WAL holds frames"
+    );
+    let before = std::fs::read(&db).unwrap();
+    let got = SqliteStore::open_unmigrated(&db, std::time::Duration::from_millis(100), never);
+    assert!(matches!(got, Ok(Unmigrated::Behind(1))), "{:?}", got.err());
+    assert!(
+        std::fs::read(&db).unwrap() == before,
+        "brot.db is byte-identical"
+    );
+}
+
+/// When the database path is a symlink, side files beside the real database
+/// count as existing beforehand, and are kept.
+#[cfg(unix)]
+#[test]
+fn the_unmigrated_open_finds_side_files_through_a_symlink() {
+    use bitrot_sanitation::sqlite::{Cancelled, Unmigrated};
+    let never: Cancelled = std::sync::Arc::new(|| false);
+    let real = support::fresh_db("unmigrated-real");
+    drop(SqliteStore::open(&real).unwrap());
+    // Leftovers beside the real file, as a crashed process leaves them.
+    let other = Connection::open(&real).unwrap();
+    let mut persist: std::ffi::c_int = 1;
+    other
+        .file_control(
+            Some(rusqlite::MAIN_DB),
+            rusqlite::FileControl::PersistWal(&mut persist),
+        )
+        .unwrap();
+    other.execute_batch("SELECT count(*) FROM meta;").unwrap();
+    drop(other);
+    assert_eq!(side_files(&real), ["-wal", "-shm"]);
+    let link = support::temp_dir("unmigrated-link-dir").join("brot.db");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    match SqliteStore::open_unmigrated(&link, std::time::Duration::from_millis(100), never).unwrap()
+    {
+        Unmigrated::Current(s) => drop(s),
+        other => panic!(
+            "expected a current schema, got {}",
+            matches!(other, Unmigrated::Behind(_))
+        ),
+    }
+    assert_eq!(
+        side_files(&real),
+        ["-wal", "-shm"],
+        "leftovers beside the real file are kept"
+    );
 }

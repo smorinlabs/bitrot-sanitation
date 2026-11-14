@@ -397,3 +397,96 @@ fn an_import_row_that_breaks_the_schema_is_brot201() {
     let v: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(v["error"]["code"], "BROT201");
 }
+
+/// An export from an older schema whose rows still fit (v1, v2: migrations
+/// 2 and 3 add only a trigger and indexes) imports into the current one; a
+/// newer one is refused.
+#[test]
+fn an_older_export_imports_and_a_newer_one_is_refused() {
+    let s = Sandbox::new("db-versions");
+    s.seed("a", 1);
+    let export: Value = serde_json::from_slice(&s.ok("a", &["db", "export"])).unwrap();
+    assert_eq!(export["schema_version"], 3);
+    for (version, ok) in [(2, true), (1, true), (4, false)] {
+        let mut old = export.clone();
+        old["schema_version"] = Value::from(version);
+        let target = format!("v{version}");
+        let assert = s
+            .brot(&target)
+            .args(["db", "import", "--file", "-"])
+            .write_stdin(serde_json::to_vec(&old).unwrap())
+            .assert();
+        if ok {
+            assert.success();
+        } else {
+            assert.code(2);
+        }
+    }
+}
+
+/// Set `dir`'s mode, returning a guard that restores 0o755 when dropped so
+/// the temp tree stays removable.
+#[cfg(unix)]
+fn chmod(dir: &Path, mode: u32) -> impl Drop {
+    use std::os::unix::fs::PermissionsExt;
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    Restore(dir.to_path_buf())
+}
+
+/// The directory sync after an export is best-effort: a directory that can
+/// be written but not read (mode 300) still gets its export, and the
+/// command succeeds.
+#[cfg(unix)]
+#[test]
+fn export_into_an_unreadable_directory_succeeds() {
+    let s = Sandbox::new("db-dir300");
+    s.seed("a", 1);
+    let out = s.root.join("out");
+    std::fs::create_dir(&out).unwrap();
+    let file = out.join("e.json");
+    {
+        let _restore = chmod(&out, 0o300);
+        s.brot("a")
+            .args(["db", "export", "--output-file", file.to_str().unwrap()])
+            .assert()
+            .success();
+    }
+    let v: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(v["format"], "brot-export");
+}
+
+/// With `backups/` at mode 300 the pre-prune export is still written and
+/// the prune proceeds; no stray export is left by a refused prune.
+#[cfg(unix)]
+#[test]
+fn prune_with_an_unreadable_backups_directory_proceeds() {
+    let s = Sandbox::new("db-backups300");
+    s.seed("a", 1);
+    let backups_dir = s.db("a").with_file_name("backups");
+    {
+        let _restore = chmod(&backups_dir, 0o300);
+        let r = s.json(
+            "a",
+            &[
+                "db",
+                "prune",
+                "--cleaned-before",
+                "2999-01-01",
+                "--yes",
+                "--json",
+            ],
+        );
+        assert_eq!(ids(&r), ["obj_1"]);
+    }
+    assert_eq!(
+        backups(&s.db("a")).len(),
+        1,
+        "one export, used by the prune"
+    );
+}

@@ -79,7 +79,7 @@ fn snapshot_covers_exactly_the_schema_tables() {
         .unwrap();
     let snap = store::read(&store, |r| r.snapshot()).unwrap();
     assert_eq!(snap.tables.keys().cloned().collect::<Vec<_>>(), schema);
-    assert_eq!(snap.schema_version, 2);
+    assert_eq!(snap.schema_version, 3);
     let s = &snap.tables["sessions"][0];
     assert_eq!(s["harness_pid"], 4242);
     assert_eq!(snap.tables["objects"][1]["check_timeout_ms"], 30000);
@@ -291,8 +291,12 @@ mod slow {
 
     const N: i64 = 3000;
 
-    /// `N` cleaned objects with a registration, a note, two actions, and a
-    /// link to the previous one: the whole chain is prunable together.
+    /// The review's shape: `N` cleaned objects and `N` active survivors,
+    /// each with a registration, a note, and two actions; links within each
+    /// half; and on every survivor an open agent blocker and a purged
+    /// quarantine item. Every child table then holds rows that stay, so a
+    /// foreign-key check that scans a child table makes the delete
+    /// quadratic.
     fn seed(db: &std::path::Path) {
         let mut conn = Connection::open(db).unwrap();
         let tx = conn.transaction().unwrap();
@@ -303,12 +307,14 @@ mod slow {
             [ts],
         )
         .unwrap();
-        for k in 1..=N {
+        for k in 1..=2 * N {
+            let live = k > N;
+            let status = if live { "active" } else { "cleaned" };
             tx.execute(
                 "INSERT INTO objects (id, type, locator_key, locator_json, status, \
                  status_checked_at, status_reason, created_at, updated_at) \
-                 VALUES (?1, 'file', ?2, '{}', 'cleaned', ?3, 'marked cleaned', ?3, ?3)",
-                rusqlite::params![k, format!("/w/f{k}"), ts],
+                 VALUES (?1, 'file', ?2, '{}', ?3, ?4, 'r', ?4, ?4)",
+                rusqlite::params![k, format!("/w/f{k}"), status, ts],
             )
             .unwrap();
             tx.execute(
@@ -318,11 +324,12 @@ mod slow {
             )
             .unwrap();
             tx.execute(
-                "INSERT INTO notes (object_id, session_id, body, created_at) VALUES (?1, 1, 'n', ?2)",
+                "INSERT INTO notes (object_id, session_id, body, created_at) \
+                 VALUES (?1, 1, 'n', ?2)",
                 rusqlite::params![k, ts],
             )
             .unwrap();
-            if k > 1 {
+            if k > 1 && (k - 1 > N) == live {
                 tx.execute(
                     "INSERT INTO object_links (src, dst, kind, created_at) \
                      VALUES (?1, ?2, 'depends_on', ?3)",
@@ -336,6 +343,20 @@ mod slow {
                      hostname, machine_id, os_user, brot_version) \
                      VALUES (?1, ?2, ?3, 1, 'claude-code', 'agent', 'h', 'm', 'u', '0.3.0')",
                     rusqlite::params![ts, action, k],
+                )
+                .unwrap();
+            }
+            if live {
+                tx.execute(
+                    "INSERT INTO blockers (object_id, kind, text, state, created_at) \
+                     VALUES (?1, 'agent', 'wait', 'open', ?2)",
+                    rusqlite::params![k, ts],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO quarantine_items (object_id, original_path, quarantine_path, \
+                     method, state, created_at) VALUES (?1, '/o', '/q', 'rename', 'purged', ?2)",
+                    rusqlite::params![k, ts],
                 )
                 .unwrap();
             }
@@ -392,7 +413,7 @@ mod slow {
         let left: i64 = tx
             .query_row("SELECT count(*) FROM objects", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(left, 0);
+        assert_eq!(left, N, "every survivor stays");
     }
 }
 
@@ -421,9 +442,68 @@ fn an_exhausted_id_space_fails_clearly() {
     })
     .unwrap_err();
     assert!(!e.message.contains("datatype mismatch"), "{}", e.message);
+    let hint = e.hint.clone().unwrap_or_default();
+    assert!(
+        !hint.contains("import"),
+        "an export carries the floor, so re-importing cannot help: {hint}"
+    );
     assert!(
         e.message.contains("objects") && e.message.contains("exhausted"),
         "{}",
         e.message
     );
+}
+
+/// Prune deletes rows of `objects`; SQLite then checks every foreign key
+/// that points at `objects`, once per deleted row. Each such child column
+/// must be found by an index, or the check scans the child table and prune
+/// turns quadratic. This lists the columns from the schema itself, so a
+/// new child column without an index fails here.
+#[test]
+fn every_foreign_key_into_a_pruned_table_is_indexed() {
+    let db = support::fresh_db("fk-index");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    // Every table prune deletes rows from (src/dbio.rs PRUNE_SQL).
+    let pruned_parents = [
+        "action_log",
+        "registrations",
+        "notes",
+        "object_links",
+        "blockers",
+        "quarantine_items",
+        "objects",
+    ];
+    let mut checked = Vec::new();
+    for table in TABLES {
+        let mut stmt = conn
+            .prepare("SELECT \"table\", \"from\" FROM pragma_foreign_key_list(?1)")
+            .unwrap();
+        let fks: Vec<(String, String)> = stmt
+            .query_map([table], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (parent, col) in fks {
+            if !pruned_parents.contains(&parent.as_str()) {
+                continue;
+            }
+            let plan: String = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN SELECT 1 FROM {table} WHERE {col} = 1"
+                ))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("; ");
+            checked.push(format!("{table}.{col}: {plan}"));
+            assert!(
+                !plan.starts_with("SCAN"),
+                "{table}.{col} -> {parent} is checked by a scan: {plan}"
+            );
+        }
+    }
+    assert_eq!(checked.len(), 7, "{checked:#?}");
 }
