@@ -431,6 +431,7 @@ no checked blockers to evaluate in scope
       - an object registered under the roots between step 6e and step 10a makes the claim refuse with `BROT508` (set comparison)
       - each of these refuses with `BROT508` against a `cleaning` object: `blocker add`, `object validate`, `object validate --keep`, `object update --status keep|active`, `object mark-cleaned`, `object restore`, `object register` (with and without `--blocked-by-*`), a registration of a new path inside the object's roots, and a second `object clean`
       - the same registrations through `brot hook` record nothing, log to `hook.log` with `outcome=error`, and exit 0
+      - `object restore` on a crashed clean (lock free): a `pending` row without `destroy_started_at` whose item is in its attempt directory is moved back and the claim released; a `pending` row with `destroy_started_at` refuses with `BROT509`, and `doctor --fix` then finishes the deletion; a `cleaning` object with no `pending` row, or whose item is not in its attempt directory, refuses with `BROT508`; both refusals name `doctor --fix`
       - a same-path object that joined the claim group is `cleaning`: `object validate --keep` and `blocker add` on it refuse with `BROT508` after the claim
       - step 10d marks every other member of the claim group `cleaned` with the reason `cleaned with obj_<id>`; a release returns each member to its own prior status
 - [ ] [P05-TS10] Crash recovery by recorded phase (§8.3): kill the process at every marker boundary; `doctor --fix` reaches the table's row in each case and loses no data
@@ -507,7 +508,7 @@ no checked blockers to evaluate in scope
       - no git child holds the lock: with `core.fsmonitor=true` and a credential-cache helper configured, the lock is free as soon as brot exits, and no brot git call started a daemon
       - a `git` or `gh` call that exceeds its time limit is killed with its whole process group and reaped before the claim is released
       - a claim group is recovered through its leader: `doctor --fix` changes no member while the leader's lock is held
-- [ ] [P05-TS16] Status-by-command table: one table-driven test per cell of design §9.4, for every command and every stored status, asserting the result or the exact code, and that a refusal changes nothing
+- [ ] [P05-TS16] Status-by-command table: one table-driven test per cell of design §9.4, for every command and every stored status, asserting the result or the exact code, and that a refusal changes nothing; the `object restore` cell for `cleaning` has four cases (lock held; `pending` row without `destroy_started_at`; with it; every other case)
 - [ ] [P05-TS17] Local branch
       - brot plans at commit A, another process advances the branch to B before the `update-ref` transaction: the transaction fails, creates no backup ref, deletes nothing, and refuses with `BROT509` (real git, `slow`)
       - a branch checked out in any worktree, or named by another worktree's `rebase-merge/head-name`, `rebase-apply/head-name` or `BISECT_START`, refuses with `BROT504:checked-out`
