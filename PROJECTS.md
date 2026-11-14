@@ -195,7 +195,7 @@ obj_4  stored=blocked  computed=ready  (blk_3 satisfied: PR merged)  fix recomme
 
 ---
 
-## [ ] Project P04: Harness hooks (v0.4.0)
+## [~] Project P04: Harness hooks (v0.4.0)
 **Goal/Requirement**: Automatic, fail-open registration and session tracking through `brot hook <harness> <event>` for Claude Code, Codex, OpenCode, and Muse.
 - Requirements: FR-OBJ-5d, 9, 9a; FR-SES-3 (links), 6; FR-HOOK-1, 2 (PID capture), 3, 4, 5a, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19; FR-STAT-6, 7.
 - Design: §5, §10, §15.
@@ -204,7 +204,9 @@ obj_4  stored=blocked  computed=ready  (blk_3 satisfied: PR merged)  fix recomme
 - Writing any harness config (FR-HOOK-17). The hook declarations themselves ship in T4.
 
 ### Tests & Tasks
-- [ ] [P04-TS01] Capture real payload fixtures for all four harnesses; Muse via `muse plugins hook test` (FR-HOOK-10, V4)
+- [~] [P04-TS01] Capture real payload fixtures for all four harnesses; Muse via `muse plugins hook test` (FR-HOOK-10, V4)
+      Captured on 2026-11-14 into `tests/fixtures/hooks/` for Claude Code 2.1.325, Muse 1.4.20 and OpenCode 2.3.0, through throwaway settings; the owner's harness configuration was checksum-verified unchanged. Findings and 17 disagreements with design §10.3 are in `docs/research/p04-hook-payloads.md`. `muse plugins hook test` replays a fixture and captures nothing, so Muse was captured from a real headless run instead.
+      Still open, owner steps: Codex 0.169.0 (hooks run only once trusted, and its login cannot be isolated, so no payload was captured; the adapter is written from Codex's documentation until then); the interactive-only events (`/clear`, compaction, resume, fork) for every harness. Commands are in the research note and in `tests/fixtures/hooks/codex/README.md`.
 - [ ] [P04-TS02] Adapter fixture tests: every fixture parses to the expected `HookEvent`; every output snapshot is harness-correct JSON (`insta`)
 - [ ] [P04-TS03] Recognizer table tests for every FR-OBJ-9 rule, including chained commands and the FR-OBJ-9a exclusion list
 - [ ] [P04-TS04] Fail-open tests: malformed JSON, unknown event (`pre-tool`), locked database, schema-behind database, injected panic all exit 0 and log to `hook.log`
