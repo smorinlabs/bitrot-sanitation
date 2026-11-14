@@ -118,6 +118,11 @@ pub struct CommandCall<'a> {
     /// The user's home directory, for `~` and a bare `cd`; `None` makes
     /// both unresolvable.
     pub home: Option<&'a Path>,
+    /// `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR` or `GIT_NAMESPACE` is
+    /// set in the environment the command inherited, so git may act on
+    /// another repository than the one the directory names: no git object
+    /// is registered.
+    pub git_env: bool,
 }
 
 /// Everything one shell command was recognized as.
@@ -144,21 +149,36 @@ pub struct Recognized {
 /// still resolve.
 #[must_use]
 pub fn recognize_command(call: &CommandCall<'_>, cloud: &[CloudRecognizer]) -> Recognized {
+    recognize_counted(call, cloud).0
+}
+
+/// [`recognize_command`], and the number of path components the directory
+/// tracking visited (a test of its linear cost).
+pub(crate) fn recognize_counted(
+    call: &CommandCall<'_>,
+    cloud: &[CloudRecognizer],
+) -> (Recognized, usize) {
     let mut out = Recognized::default();
-    if call.failed {
-        return out;
+    if call.failed || call.command.len() > MAX_COMMAND_BYTES {
+        return (out, 0);
     }
     let Some(script) = lex::scan(call.command) else {
-        return out;
+        return (out, 0);
     };
+    if script.commands.len() > MAX_SIMPLE_COMMANDS {
+        return (out, 0);
+    }
     let mut st = State {
-        cwd: call.cwd.map(Path::to_path_buf),
-        home: call.home,
-        git_env: false,
+        // A relative directory names no fixed place (R3): unknown.
+        cwd: call.cwd.filter(|p| p.is_absolute()).map(Path::to_path_buf),
+        home: call.home.filter(|p| p.is_absolute()),
+        git_env: call.git_env,
         pr_creates: 0,
         pr_blocked: false,
         pr_at: None,
         stopped: false,
+        steps: 0,
+        last: false,
     };
     let cmds = &script.commands;
     let mut start = 0;
@@ -168,7 +188,7 @@ pub fn recognize_command(call: &CommandCall<'_>, cloud: &[CloudRecognizer]) -> R
         while end + 1 < cmds.len() && matches!(cmds[end].1, Some(Op::And | Op::Or | Op::Pipe)) {
             end += 1;
         }
-        st.and_or(&cmds[start..=end], cloud, &mut out);
+        st.and_or(&cmds[start..=end], end + 1 == cmds.len(), cloud, &mut out);
         start = end + 1;
     }
     if let (1, false, Some((at, cwd)), Some(stdout)) =
@@ -184,12 +204,15 @@ pub fn recognize_command(call: &CommandCall<'_>, cloud: &[CloudRecognizer]) -> R
             },
         );
     }
-    out
+    (out, st.steps)
 }
 
 /// The one PR URL `stdout` prints on a line of its own, if exactly one
-/// distinct URL is printed.
+/// distinct URL is printed and `gh` did not say the PR already exists.
 fn single_pr_url(stdout: &str) -> Option<String> {
+    if stdout.to_ascii_lowercase().contains("already exists") {
+        return None;
+    }
     let mut found: Option<(String, String)> = None;
     for line in stdout.lines().map(str::trim) {
         if line.is_empty() || line.chars().any(char::is_whitespace) {
@@ -206,6 +229,13 @@ fn single_pr_url(stdout: &str) -> Option<String> {
     }
     found.map(|(_, line)| line)
 }
+
+/// A command line longer than this (bytes) is not scanned: far above any
+/// real agent command, and it bounds a hook's work (design §10.1).
+pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
+
+/// A command line with more simple commands than this is not recognized.
+pub const MAX_SIMPLE_COMMANDS: usize = 256;
 
 /// Environment names that move git's repository.
 const GIT_ENV: &[&str] = &[
@@ -225,12 +255,25 @@ const KEYWORDS: &[&str] = &[
     "select", "function", "!", "time", "coproc", "[[", "]]",
 ];
 
+/// Where a `cd` goes. A relative target is applied to the current
+/// directory in place, so a chain of `cd`s costs linear work (R9).
+enum CdTo {
+    /// This absolute, normalized directory.
+    Absolute(PathBuf),
+    /// This relative target, resolved logically (`..` pops).
+    Logical(PathBuf),
+    /// This relative target, joined as is (`cd -P`).
+    Physical(PathBuf),
+    /// Somewhere unknown.
+    Unknown,
+}
+
 /// What one command does to the working directory.
 enum Effect {
     /// Nothing.
     Neutral,
-    /// `cd` to this directory, or to an unknown one.
-    Cd(Option<PathBuf>),
+    /// `cd` somewhere.
+    Cd(CdTo),
     /// It may move it.
     Unknown,
 }
@@ -246,12 +289,17 @@ struct State<'a> {
     pr_at: Option<(usize, Option<PathBuf>)>,
     /// A compound command started: nothing more registers.
     stopped: bool,
+    /// Path components visited by the directory tracking.
+    steps: usize,
+    /// The command being recognized is the line's last.
+    last: bool,
 }
 
 impl State<'_> {
     fn and_or(
         &mut self,
         list: &[(lex::SimpleCommand, Option<Op>)],
+        last_list: bool,
         cloud: &[CloudRecognizer],
         out: &mut Recognized,
     ) {
@@ -265,7 +313,9 @@ impl State<'_> {
                 end += 1;
             }
             let pipeline = end > start;
-            for (cmd, _) in &list[start..=end] {
+            for (k, (cmd, op)) in list.iter().enumerate().take(end + 1).skip(start) {
+                // Last on the line: nothing after it, and not backgrounded.
+                self.last = last_list && k + 1 == list.len() && matches!(op, None | Some(Op::Seq));
                 let effect = self.command(cmd, local.as_deref(), quiet, cloud, out);
                 match effect {
                     Effect::Neutral => {}
@@ -275,8 +325,8 @@ impl State<'_> {
                         local = None;
                         moved = true;
                     }
-                    Effect::Cd(dir) => {
-                        local = dir;
+                    Effect::Cd(to) => {
+                        local = self.apply_cd(local.take(), to);
                         moved = true;
                     }
                     Effect::Unknown => {
@@ -351,6 +401,7 @@ impl State<'_> {
                 {
                     self.pr_creates += 1;
                     self.pr_blocked |= quiet
+                        || !self.last
                         || argv[3..]
                             .iter()
                             .flatten()
@@ -367,7 +418,12 @@ impl State<'_> {
                     .any(|n| GIT_ENV.contains(&n));
                 Effect::Neutral
             }
-            "cd" | "pushd" => Effect::Cd(self.cd(name, &argv[1..], cwd)),
+            "cd" | "pushd" => Effect::Cd(self.cd(name, &argv[1..])),
+            "exit" | "return" | "logout" => {
+                // Nothing after it on the line runs.
+                self.stopped = true;
+                Effect::Neutral
+            }
             n if MOVES_CWD.contains(&n) => Effect::Unknown,
             _ => Effect::Neutral,
         }
@@ -385,35 +441,73 @@ impl State<'_> {
         Some(w.text.clone())
     }
 
-    /// Where `cd` / `pushd` with `args` goes from `cwd`.
-    fn cd(&self, name: &str, args: &[Option<String>], cwd: Option<&Path>) -> Option<PathBuf> {
+    /// Where `cd` / `pushd` with `args` goes.
+    fn cd(&mut self, name: &str, args: &[Option<String>]) -> CdTo {
         let mut physical = false;
         let mut positional = Vec::new();
         let mut options = true;
         for a in args {
-            let a = a.as_deref()?;
+            let Some(a) = a.as_deref() else {
+                return CdTo::Unknown;
+            };
             match a {
                 "--" if options => options = false,
                 "-P" if options => physical = true,
                 "-L" | "-e" | "-@" if options => {}
-                _ if options && a.starts_with('-') => return None,
+                _ if options && a.starts_with('-') => return CdTo::Unknown,
                 _ => positional.push(a),
             }
         }
         let target = match positional.as_slice() {
-            [] if name == "cd" => return self.home.map(Path::to_path_buf),
+            [] if name == "cd" => {
+                return self
+                    .home
+                    .map_or(CdTo::Unknown, |h| CdTo::Absolute(h.to_path_buf()));
+            }
             [t] if !t.starts_with('+') && !t.is_empty() => Path::new(*t),
-            _ => return None,
+            _ => return CdTo::Unknown,
         };
         if target.is_absolute() {
-            return Some(join_logical(Path::new("/"), target));
-        }
-        let base = cwd?;
-        Some(if physical {
-            base.join(target)
+            let mut dir = PathBuf::from("/");
+            self.walk(&mut dir, target);
+            CdTo::Absolute(dir)
+        } else if physical {
+            CdTo::Physical(target.to_path_buf())
         } else {
-            join_logical(base, target)
-        })
+            CdTo::Logical(target.to_path_buf())
+        }
+    }
+
+    /// The directory after `cd` to `to` from `from`.
+    fn apply_cd(&mut self, from: Option<PathBuf>, to: CdTo) -> Option<PathBuf> {
+        match (to, from) {
+            (CdTo::Absolute(dir), _) => Some(dir),
+            (CdTo::Logical(rel), Some(mut dir)) => {
+                self.walk(&mut dir, &rel);
+                Some(dir)
+            }
+            (CdTo::Physical(rel), Some(mut dir)) => {
+                self.steps += rel.components().count();
+                dir.push(rel);
+                Some(dir)
+            }
+            _ => None,
+        }
+    }
+
+    /// Apply `rel` to `dir` in place, with `.` and `..` resolved lexically,
+    /// as a shell's logical `cd` does: one step per component of `rel`.
+    fn walk(&mut self, dir: &mut PathBuf, rel: &Path) {
+        for c in rel.components() {
+            self.steps += 1;
+            match c {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    dir.pop();
+                }
+                other => dir.push(other),
+            }
+        }
     }
 }
 
@@ -436,6 +530,8 @@ pub fn recognize_file_write(path: &Path, cwd: Option<&Path>, change: Change) -> 
     if change != Change::Created || path.as_os_str().is_empty() {
         return None;
     }
+    // A relative base names no fixed place (R3).
+    let cwd = cwd.filter(|p| p.is_absolute());
     if !path.is_absolute() && cwd.is_none() {
         return None;
     }

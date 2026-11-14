@@ -82,6 +82,9 @@ pub struct HookHandler<'a> {
     pub event_name: &'a str,
     /// The user's home directory, for `~` and the FR-OBJ-9a exclusions.
     pub home: Option<&'a Path>,
+    /// The hook's environment redirects git (`GIT_DIR` and siblings): no
+    /// git object is registered (P04 review R8).
+    pub git_env: bool,
     /// Reads `[recognize]`; called only when a file write is a candidate.
     pub recognize: &'a RecognizeLoader<'a>,
     /// Reads whether the session-start trigger is on; called only at a
@@ -214,6 +217,7 @@ impl HookHandler<'_> {
                     stdout: output.as_deref(),
                     failed: *failed,
                     home: self.home,
+                    git_env: self.git_env,
                 };
                 recognize_command(&call, &[]).candidates
             }

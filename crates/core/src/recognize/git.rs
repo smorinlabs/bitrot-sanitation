@@ -87,13 +87,21 @@ fn under(dir: Option<&Path>, p: &str) -> Option<PathBuf> {
     }
 }
 
+/// git reads a new branch's name as a short name, even one that starts
+/// with `refs/` (`git checkout -b refs/heads/main` makes
+/// `refs/heads/refs/heads/main`), so the candidate is always the full ref
+/// under `refs/heads/` (R1).
+fn full_ref(name: &str) -> String {
+    format!("refs/heads/{name}")
+}
+
 fn branch_candidate(name: &str, dir: Option<&Path>, rule: Rule) -> Option<Candidate> {
     if name.is_empty() {
         return None;
     }
     Some(Candidate {
         type_key: "branch",
-        raw: RawLocator::with_cwd(name, Some(dir?.to_path_buf())),
+        raw: RawLocator::with_cwd(full_ref(name), Some(dir?.to_path_buf())),
         rule,
     })
 }
@@ -180,7 +188,7 @@ fn worktree_add(args: &[String], dir: Option<&Path>) -> Vec<Candidate> {
     if let Some(name) = new_branch.filter(|n| !n.is_empty()) {
         // The new worktree shares its repository's refs, so it names the
         // repository even when the starting directory is unknown.
-        let mut raw = RawLocator::with_cwd(name, dir.map(Path::to_path_buf));
+        let mut raw = RawLocator::with_cwd(full_ref(name), dir.map(Path::to_path_buf));
         raw.repo = Some(abs);
         out.push(Candidate {
             type_key: "branch",

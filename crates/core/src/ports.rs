@@ -74,6 +74,20 @@ pub trait GitPort: Send + Sync {
     /// `path` is not inside a work tree, or `git` failed.
     fn toplevel(&self, path: &Path) -> io::Result<PathBuf>;
 
+    /// The absolute git dir of the work tree containing `path`
+    /// (`git rev-parse --absolute-git-dir`): the common dir for a primary
+    /// checkout, `<common>/worktrees/<name>` for a linked worktree.
+    ///
+    /// # Errors
+    /// `path` is not inside a repository, or `git` failed. Unsupported by
+    /// default, which makes the recognizer reject the worktree.
+    fn git_dir(&self, path: &Path) -> io::Result<PathBuf> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("no git dir for {}", path.display()),
+        ))
+    }
+
     /// The configured URL of `remote` in the repository at `repo`.
     ///
     /// # Errors

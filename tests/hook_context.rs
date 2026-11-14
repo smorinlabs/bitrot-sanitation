@@ -168,6 +168,7 @@ impl World {
             },
             event_name: event,
             home: Some(Path::new("/Users/USER")),
+            git_env: false,
             recognize: &recognize,
             session_start_trigger: &trigger,
             refresh: &self.refresh,
