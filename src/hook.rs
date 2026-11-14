@@ -63,7 +63,7 @@ pub fn is_invocation(args: &[OsString]) -> bool {
 /// Run one hook. Always exits 0: everything, including log setup and the
 /// panic report, runs inside one outer `catch_unwind` whose result is
 /// discarded.
-#[must_use]
+#[must_use = "main must return this exit code"]
 pub fn run(args: &[OsString]) -> ExitCode {
     panic::set_hook(Box::new(|_| {}));
     let _ = panic::catch_unwind(AssertUnwindSafe(|| guarded(args)));
