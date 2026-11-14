@@ -1,0 +1,349 @@
+//! The hook dispatcher: the extension point later lanes implement, and
+//! [`handle`], which parses, dispatches, and records every event in
+//! `hook_events` (design §10.1; FR-HOOK-8, 9).
+//!
+//! A dispatcher works in three phases, so it never does process or network
+//! I/O inside a transaction (design §5):
+//!
+//! 1. [`HookDispatcher::gather`]: facts from ports, outside any transaction
+//!    (the harness PID and its start time, `git rev-parse`, `realpath`).
+//! 2. [`HookDispatcher::apply`]: inside the one `BEGIN IMMEDIATE`
+//!    transaction that also writes the `hook_events` row: sessions, links,
+//!    registrations. Returns the session the event belongs to and the
+//!    output to print.
+//! 3. [`HookDispatcher::after_commit`]: after the commit, never failing (the
+//!    detached background evaluation, FR-STAT-6).
+//!
+//! Later lanes extend this: session start and end, subagents, compaction
+//! and PID capture (P04-T03); recognizer registrations (P04-T02); the
+//! session-start context and background evaluation (P04-T04).
+//! [`RecordOnly`] is this lane's dispatcher.
+
+use super::event::{HookEvent, IgnoreReason, Parsed};
+use super::output::HookOutput;
+use super::{HookEnv, MAX_NAME, bounded, parse};
+use crate::model::{Harness, HookEventRow, HookOutcome, SessionId};
+use crate::store::{Store, StoreResult, StoreTx};
+
+/// What [`HookDispatcher::apply`] decided.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Applied {
+    /// The brot session the event belongs to, stored as
+    /// `hook_events.session_id`.
+    pub session: Option<SessionId>,
+    /// What to print on stdout.
+    pub output: HookOutput,
+}
+
+/// Handles parsed events. Every method must be fast (design §10.1 budgets)
+/// and must not write to any process stream.
+pub trait HookDispatcher {
+    /// What [`gather`](Self::gather) collects for [`apply`](Self::apply).
+    type Facts;
+
+    /// Collect facts through ports, before any transaction.
+    fn gather(&self, event: &HookEvent) -> Self::Facts;
+
+    /// Act on the event inside the recording transaction. An error rolls
+    /// the whole transaction back; `handle` then records the event as
+    /// `error` in a second transaction.
+    ///
+    /// # Errors
+    /// Any store or rule failure.
+    fn apply(
+        &self,
+        tx: &mut dyn StoreTx,
+        event: &HookEvent,
+        facts: &Self::Facts,
+        now: &str,
+    ) -> StoreResult<Applied>;
+
+    /// Run after the commit. Never fails and never blocks on the network.
+    fn after_commit(&self, _event: &HookEvent, _applied: &Applied) {}
+}
+
+/// This lane's dispatcher: records the event and does nothing else. The
+/// event's session is linked only when a session row already exists; none
+/// is ever created here.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RecordOnly;
+
+impl HookDispatcher for RecordOnly {
+    type Facts = ();
+
+    fn gather(&self, _event: &HookEvent) {}
+
+    fn apply(
+        &self,
+        tx: &mut dyn StoreTx,
+        event: &HookEvent,
+        (): &(),
+        _now: &str,
+    ) -> StoreResult<Applied> {
+        Ok(Applied {
+            session: tx
+                .session_by_harness(event.harness, &event.session)?
+                .map(|s| s.id),
+            output: HookOutput::Nothing,
+        })
+    }
+}
+
+/// One hook invocation's inputs.
+#[derive(Debug, Clone)]
+pub struct HookRequest<'a> {
+    /// The harness named on the command line.
+    pub harness: Harness,
+    /// The event named on the command line.
+    pub event: &'a str,
+    /// The stdin bytes read (at most [`super::MAX_PAYLOAD`] + 1).
+    pub payload: &'a [u8],
+    /// The environment view.
+    pub env: &'a HookEnv,
+    /// The plugin's version, when the facade could read it.
+    pub plugin_version: Option<String>,
+    /// When the event was received.
+    pub received_at: String,
+}
+
+/// What happened, for the facade to log and print.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookReport {
+    /// The outcome recorded (or that would have been).
+    pub outcome: HookOutcome,
+    /// Why it was ignored, when it was.
+    pub ignored: Option<IgnoreReason>,
+    /// Whether a `hook_events` row was committed.
+    pub recorded: bool,
+    /// What went wrong, for `hook.log`. Never payload or command text.
+    pub problem: Option<String>,
+    /// What to print.
+    pub output: HookOutput,
+}
+
+impl HookReport {
+    /// Whether this invocation earns a `hook.log` line: an error, an event
+    /// name `brot` does not handle, or an event that could not be recorded.
+    /// Content-filtered events (untracked tools, reminder observers) are
+    /// recorded as `ignored` without a log line.
+    #[must_use]
+    pub fn needs_log(&self) -> bool {
+        self.outcome == HookOutcome::Error
+            || self.ignored == Some(IgnoreReason::UnknownEvent)
+            || !self.recorded
+    }
+}
+
+/// Parse, dispatch, and record one event. Never fails: every failure is in
+/// the report. `store` is `None` when the facade found no usable database
+/// (missing, behind, locked at open); the event is then parsed and
+/// reported but not recorded.
+pub fn handle<D: HookDispatcher>(
+    store: Option<&dyn Store>,
+    dispatcher: &D,
+    req: &HookRequest<'_>,
+) -> HookReport {
+    let row = |outcome, session| HookEventRow {
+        id: None,
+        session_id: session,
+        harness: req.harness,
+        event: bounded(req.event, MAX_NAME),
+        outcome,
+        plugin_version: req.plugin_version.clone(),
+        received_at: req.received_at.clone(),
+    };
+    let mut report = HookReport {
+        outcome: HookOutcome::Ok,
+        ignored: None,
+        recorded: false,
+        problem: None,
+        output: HookOutput::Nothing,
+    };
+    let event = match parse(req.harness, req.event, req.payload, req.env) {
+        Err(e) => {
+            report.outcome = HookOutcome::Error;
+            report.problem = Some(e.message);
+            None
+        }
+        Ok(Parsed::Ignored(i)) => {
+            report.outcome = HookOutcome::Ignored;
+            report.ignored = Some(i.reason);
+            None
+        }
+        Ok(Parsed::Event(e)) => Some(e),
+    };
+    let Some(store) = store else {
+        return report;
+    };
+    let Some(event) = event else {
+        match crate::store::write(store, |tx| tx.insert_hook_event(&row(report.outcome, None))) {
+            Ok(_) => report.recorded = true,
+            Err(e) => report.problem = Some(not_recorded(report.problem.take(), &e.message)),
+        }
+        return report;
+    };
+
+    let facts = dispatcher.gather(&event);
+    let mut applied_ran = false;
+    let result = crate::store::write(store, |tx| {
+        applied_ran = true;
+        let applied = dispatcher.apply(tx, &event, &facts, &req.received_at)?;
+        tx.insert_hook_event(&row(HookOutcome::Ok, applied.session))?;
+        Ok(applied)
+    });
+    match result {
+        Ok(applied) => {
+            report.recorded = true;
+            dispatcher.after_commit(&event, &applied);
+            report.output = applied.output;
+        }
+        Err(e) if applied_ran => {
+            // The dispatcher (or the row) failed and rolled back; record the
+            // failure in a second short transaction.
+            report.outcome = HookOutcome::Error;
+            report.problem = Some(e.message);
+            if crate::store::write(store, |tx| {
+                tx.insert_hook_event(&row(HookOutcome::Error, None))
+            })
+            .is_ok()
+            {
+                report.recorded = true;
+            }
+        }
+        // The transaction never started (a lock held past the hook's busy
+        // wait): retrying would wait again, so the event goes to the log.
+        Err(e) => report.problem = Some(not_recorded(None, &e.message)),
+    }
+    report
+}
+
+fn not_recorded(earlier: Option<String>, why: &str) -> String {
+    match earlier {
+        Some(p) => format!("{p}; not recorded: {why}"),
+        None => format!("not recorded: {why}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::StartSource;
+    use crate::store::{InMemoryStore, read, write};
+
+    fn req<'a>(event: &'a str, payload: &'a [u8], env: &'a HookEnv) -> HookRequest<'a> {
+        HookRequest {
+            harness: Harness::ClaudeCode,
+            event,
+            payload,
+            env,
+            plugin_version: Some("0.4.0".to_owned()),
+            received_at: "2026-11-14T09:00:00.000Z".to_owned(),
+        }
+    }
+
+    const START: &[u8] = br#"{"session_id":"c-1","source":"startup"}"#;
+
+    #[test]
+    fn records_ok_ignored_and_error_rows() {
+        let store = InMemoryStore::new();
+        let env = HookEnv::default();
+        let ok = handle(
+            Some(&store),
+            &RecordOnly,
+            &req("session-start", START, &env),
+        );
+        let ign = handle(Some(&store), &RecordOnly, &req("pre-tool", b"x", &env));
+        let err = handle(Some(&store), &RecordOnly, &req("session-start", b"{", &env));
+        assert_eq!(
+            (ok.outcome, ok.recorded, ok.needs_log()),
+            (HookOutcome::Ok, true, false)
+        );
+        assert_eq!(
+            (ign.outcome, ign.recorded, ign.needs_log()),
+            (HookOutcome::Ignored, true, true)
+        );
+        assert_eq!(
+            (err.outcome, err.recorded, err.needs_log()),
+            (HookOutcome::Error, true, true)
+        );
+        let rows = read(&store, |r| r.hook_events()).unwrap();
+        let got: Vec<(&str, HookOutcome)> =
+            rows.iter().map(|r| (r.event.as_str(), r.outcome)).collect();
+        assert_eq!(
+            got,
+            [
+                ("session-start", HookOutcome::Ok),
+                ("pre-tool", HookOutcome::Ignored),
+                ("session-start", HookOutcome::Error)
+            ]
+        );
+        assert_eq!(rows[0].plugin_version.as_deref(), Some("0.4.0"));
+        assert!(
+            read(&store, |r| r.sessions()).unwrap().is_empty(),
+            "no session created"
+        );
+    }
+
+    #[test]
+    fn links_an_existing_session_only() {
+        let store = InMemoryStore::new();
+        let s = write(&store, |tx| {
+            tx.insert_session(Harness::ClaudeCode, "c-1", StartSource::Startup, "t")
+        })
+        .unwrap();
+        handle(
+            Some(&store),
+            &RecordOnly,
+            &req("session-start", START, &HookEnv::default()),
+        );
+        let rows = read(&store, |r| r.hook_events()).unwrap();
+        assert_eq!(rows[0].session_id, Some(s));
+    }
+
+    #[test]
+    fn without_a_store_nothing_is_recorded() {
+        let r = handle(
+            None,
+            &RecordOnly,
+            &req("session-start", START, &HookEnv::default()),
+        );
+        assert_eq!(
+            (r.outcome, r.recorded, r.needs_log()),
+            (HookOutcome::Ok, false, true)
+        );
+    }
+
+    struct Failing;
+    impl HookDispatcher for Failing {
+        type Facts = ();
+        fn gather(&self, _e: &HookEvent) {}
+        fn apply(
+            &self,
+            tx: &mut dyn StoreTx,
+            _e: &HookEvent,
+            (): &(),
+            now: &str,
+        ) -> StoreResult<Applied> {
+            tx.insert_session(Harness::ClaudeCode, "x", StartSource::Startup, now)?;
+            Err(crate::BrotError::new(crate::ErrorCode::Io, "boom"))
+        }
+    }
+
+    #[test]
+    fn a_failing_dispatcher_rolls_back_and_records_an_error() {
+        let store = InMemoryStore::new();
+        let r = handle(
+            Some(&store),
+            &Failing,
+            &req("session-start", START, &HookEnv::default()),
+        );
+        assert_eq!((r.outcome, r.recorded), (HookOutcome::Error, true));
+        assert!(
+            read(&store, |r| r.sessions()).unwrap().is_empty(),
+            "rolled back"
+        );
+        let rows = read(&store, |r| r.hook_events()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].outcome, HookOutcome::Error);
+    }
+}

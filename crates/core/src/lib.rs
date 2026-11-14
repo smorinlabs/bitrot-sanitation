@@ -8,6 +8,7 @@ pub mod context;
 pub mod dbio;
 pub mod error;
 pub mod fakes;
+pub mod hook;
 pub mod model;
 pub mod ports;
 pub mod service;

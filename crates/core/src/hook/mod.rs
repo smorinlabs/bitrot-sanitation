@@ -1,0 +1,75 @@
+//! `brot hook <harness> <event>` (design §10; FR-HOOK-1, 8, 10).
+//!
+//! - [`event`]: the harness-neutral model every adapter produces.
+//! - [`claude_code`], [`codex`], [`muse`], [`opencode`]: one pure adapter per
+//!   harness, from (event name, payload bytes, [`HookEnv`]) to [`Parsed`].
+//!   They do no I/O.
+//! - [`output`]: what the hook prints on stdout, per harness.
+//! - [`dispatch`]: the [`dispatch::HookDispatcher`] extension point and
+//!   [`dispatch::handle`], which records every event in `hook_events`.
+//!
+//! The process boundary (stdin cap, `hook.log`, opening the store, panics,
+//! the exit status) is the facade's (`src/hook.rs`).
+
+pub mod claude_code;
+pub mod codex;
+pub mod dispatch;
+pub mod event;
+mod json;
+pub mod muse;
+pub mod opencode;
+pub mod output;
+
+pub use event::{
+    EventKind, FileChange, HookEvent, IgnoreReason, Ignored, Parsed, ToolUse, WritePath,
+};
+
+use crate::error::BrotError;
+use crate::model::Harness;
+
+/// The most payload bytes a hook reads (design §10.1: 1 MiB).
+pub const MAX_PAYLOAD: usize = 1024 * 1024;
+
+/// The longest event name or end reason stored (`hook_events.event`).
+pub const MAX_NAME: usize = 64;
+
+/// The small view of the hook process's environment an adapter may read.
+/// Inside `brot hook` the payload's session ID is authoritative (§10.2);
+/// the one exception is Muse's parent session, which only the environment
+/// carries (D2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HookEnv {
+    /// `MUSE_SESSION_ID`: the root Muse session, also inside a subagent.
+    pub muse_session_id: Option<String>,
+}
+
+/// Parse one payload with the adapter for `harness`.
+///
+/// # Errors
+/// `BROT201` for a payload the adapter cannot read: invalid JSON, a missing
+/// session ID, or a missing field the event needs; also for `other`, which
+/// has no adapter.
+pub fn parse(
+    harness: Harness,
+    event: &str,
+    payload: &[u8],
+    env: &HookEnv,
+) -> Result<Parsed, BrotError> {
+    match harness {
+        Harness::ClaudeCode => claude_code::parse(event, payload),
+        Harness::Codex => codex::parse(event, payload),
+        Harness::Muse => muse::parse(event, payload, env),
+        Harness::OpenCode => opencode::parse(event, payload),
+        Harness::Other => Err(json::bad("the harness 'other' has no hook adapter")),
+    }
+}
+
+/// `s` cut to at most `max` bytes on a character boundary.
+#[must_use]
+pub fn bounded(s: &str, max: usize) -> String {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
