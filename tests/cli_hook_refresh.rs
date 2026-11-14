@@ -243,6 +243,7 @@ fn a_failed_refresh_logs_its_code_and_no_path() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("brot_config.toml"), "not = [valid").unwrap();
     env.cmd()
+        .env("BROT_HOOK_REFRESH", "1")
         .args([
             "blocker",
             "evaluate",
@@ -287,6 +288,7 @@ fn the_deadline_records_what_was_checked_and_stops_the_rest() {
     let t = Instant::now();
     let out = env
         .cmd()
+        .env("BROT_HOOK_REFRESH", "1")
         .env("BROT_REFRESH_TEST_DEADLINE_MS", "1000")
         .args([
             "blocker",
@@ -449,6 +451,7 @@ fn the_child_never_creates_a_database() {
     let missing = env.dir.join("gone/brot.db");
     let out = env
         .cmd()
+        .env("BROT_HOOK_REFRESH", "1")
         .env("BROT_DB", &missing)
         .args([
             "blocker",
@@ -549,6 +552,11 @@ fn by_hand_without_a_database_it_says_so_and_creates_none() {
     );
     assert!(!env.db.exists(), "no database created");
     assert!(!env.dir.join("data/brot").exists(), "no directory created");
+    // Not started by a hook: nothing in `hook.log`, no state directory.
+    assert!(
+        !env.dir.join("state").exists(),
+        "no state directory created"
+    );
 }
 
 fn walk(dir: &std::path::Path) -> Vec<PathBuf> {

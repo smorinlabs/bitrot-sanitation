@@ -66,9 +66,25 @@ pub fn log_failure(code: ErrorCode) {
     log_line(&format!("background refresh failed: {code}"));
 }
 
-/// Append one `WARN` line to `hook.log`, best-effort. `text` must hold no
-/// path or payload text.
+/// The variable the hook sets for the refresh child (`1`), so the child
+/// knows a hook started it. A run by hand does not have it and writes
+/// nothing to `hook.log`.
+pub const CHILD_MARKER: &str = "BROT_HOOK_REFRESH";
+
+/// Whether a hook started this process ([`CHILD_MARKER`] is `1`).
+#[must_use]
+pub fn started_by_hook() -> bool {
+    std::env::var_os(CHILD_MARKER).is_some_and(|v| v == "1")
+}
+
+/// Append one `WARN` line to `hook.log`, best-effort, when a hook started
+/// this process ([`started_by_hook`]); a run by hand writes nothing there
+/// and creates no state directory. `text` must hold no path or payload
+/// text.
 pub fn log_line(text: &str) {
+    if !started_by_hook() {
+        return;
+    }
     let Ok(dirs) = crate::paths::Dirs::from_process_env() else {
         return;
     };
@@ -164,7 +180,8 @@ fn child_env(cwd: Option<&Path>, config: Option<&Path>) -> Vec<(&'static str, Pa
 /// command would open (P08-T02): `BROT_DB`, which the hook always sets for
 /// its child, else the default `$XDG_DATA_HOME/brot/brot.db`, so a run by
 /// hand without `BROT_DB` evaluates the default database. When no file is
-/// there it logs that to `hook.log` (without the path), says so on stderr
+/// there it logs that to `hook.log` (without the path; only when a hook
+/// started it), says so on stderr
 /// (the child's is null), and the caller exits 0, as report-only `doctor`
 /// does for a missing database, without opening anything.
 #[must_use]
@@ -232,6 +249,7 @@ impl RefreshPort for SpawnRefresh {
         // not be set there (design §13).
         .current_dir("/")
         .env_remove("BROT_CONFIG")
+        .env(CHILD_MARKER, "1")
         .envs(child_env(
             std::env::current_dir().ok().as_deref(),
             self.config.as_deref(),
