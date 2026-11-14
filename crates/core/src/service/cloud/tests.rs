@@ -959,3 +959,58 @@ fn the_notice_for_an_unshowable_command_is_plain_ascii() {
         "{n}"
     );
 }
+
+/// Round 2, N6 (FR-HOOK-5): an unattributed caller re-registering an
+/// existing cloud object with no command flag is accepted, adding a
+/// registration with `needs_validation` as any unattributed registration;
+/// a new object, or any command flag, is still one `BROT402`.
+#[test]
+fn an_unattributed_re_registration_of_an_existing_cloud_object_is_accepted() {
+    let w = World::new();
+    let id = w.cloud(API, None);
+    for source in [Source::Unattributed, Source::Hook] {
+        let caller = Caller {
+            session: None,
+            source,
+        };
+        let r = w
+            .svc()
+            .register_with(&caller, &cloud_req(API), &CommandsUpdate::default())
+            .unwrap();
+        assert_eq!(r.object.id, id);
+        assert!(!r.created);
+        let e = w
+            .svc()
+            .register_with(&caller, &cloud_req(API), &update(true, None, None))
+            .unwrap_err();
+        assert_eq!(
+            e.code,
+            ErrorCode::TrustRefused,
+            "a command flag: {source:?}"
+        );
+    }
+    let o = w.svc().object_view(id).unwrap();
+    assert_eq!(o.summary.registrations, 3);
+    // A human-validated object stays valid (design §3.4: a later
+    // unattributed registration on a live object leaves the flag).
+    assert!(!o.summary.needs_validation);
+    let caller = Caller {
+        session: None,
+        source: Source::Unattributed,
+    };
+    let e = w
+        .svc()
+        .register_with(
+            &caller,
+            &cloud_req("gcp/p/r/t/new"),
+            &CommandsUpdate::default(),
+        )
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::TrustRefused, "a new object");
+    assert!(
+        store::read(&w.store, |r| r
+            .object_by_locator("cloud", "cloud:gcp/p/r/t/new"))
+        .unwrap()
+        .is_none()
+    );
+}

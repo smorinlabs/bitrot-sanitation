@@ -341,19 +341,24 @@ impl Services<'_> {
         req: &RegisterRequest,
         update: &CommandsUpdate,
     ) -> Result<Registered, BrotError> {
-        // A cloud object needs a delete command, which only an explicit
-        // caller may set: refuse the rest at once, whatever the flags
-        // (P06 review F10).
-        if req.type_key == "cloud" && !caller.source.is_explicit() {
-            return Err(BrotError::new(
+        // A new cloud object needs a delete command, which only an
+        // explicit caller may set: refuse such a caller one clear way
+        // (P06 review F10). Re-registering an existing object with no
+        // command flag stays open to it (FR-HOOK-5; round 2, N6).
+        let refused = || {
+            BrotError::new(
                 ErrorCode::TrustRefused,
                 format!(
-                    "a {} caller cannot register a cloud object: it needs a delete command, \
-                     which only an agent or a human may set",
+                    "a {} caller cannot register a new cloud object or set its commands: it \
+                     needs a delete command, which only an agent or a human may set",
                     caller.source
                 ),
             )
-            .with_hint("register it from an agent session or a terminal"));
+            .with_hint("register it from an agent session or a terminal")
+        };
+        let unattributed_cloud = req.type_key == "cloud" && !caller.source.is_explicit();
+        if unattributed_cloud && !update.is_empty() {
+            return Err(refused());
         }
         require_command_trust(caller, update)?;
         if let Some(argv) = &update.check_command {
@@ -371,6 +376,9 @@ impl Services<'_> {
         store::write(self.store, |tx| {
             let actor = self.actor(tx, caller, &now)?;
             let mut out = self.record_registration(tx, actor, &prepared, &now)?;
+            if out.created && unattributed_cloud {
+                return Err(refused());
+            }
             let id = out.object.id;
             if self.apply_commands(tx, actor, id, update, &now)? {
                 out.object = summary(tx, &require_object(tx, id)?)?;
