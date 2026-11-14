@@ -1564,3 +1564,48 @@ fn a_cancelled_doctor_prints_and_writes_nothing() {
     }
     assert_eq!(action_count(&h), n);
 }
+
+/// P08-T04: table output replaces every control character in a value from
+/// a database row (a newline too, so a value cannot forge a row); JSON and
+/// JSONL keep the exact value, escaped; `name` prints IDs only.
+#[test]
+fn table_output_replaces_control_characters_in_values() {
+    let h = Harness::new();
+    let path = "/Users/s/tmp/a\u{1b}[2Jb\u{7}c\rd\ne.csv";
+    h.fs.file(path);
+    let note = "see \u{1b}]0;pwned\u{7} this\r\nfake row";
+    h.ok(&[
+        "brot", "object", "register", path, "--type", "file", "--note", note,
+    ]);
+    h.ok(&[
+        "brot",
+        "blocker",
+        "add",
+        "obj_1",
+        "--text",
+        "wait\u{1b}[31m\nfor\rit",
+    ]);
+    let clean = |out: &str| {
+        assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
+    };
+    let list = h.ok(&["brot", "object", "list"]);
+    clean(&list);
+    assert_eq!(list.lines().count(), 1, "{list}");
+    assert!(list.contains("/Users/s/tmp/a?[2Jb?c?d?e.csv"), "{list}");
+    let view = h.ok(&["brot", "object", "view", "obj_1"]);
+    clean(&view);
+    assert!(view.contains("see ?]0;pwned? this??fake row"), "{view}");
+    assert!(view.contains("\"wait?[31m?for?it\""), "{view}");
+    assert!(!view.lines().any(|l| l.starts_with("fake row")), "{view}");
+    let blockers = h.ok(&["brot", "blocker", "list"]);
+    clean(&blockers);
+    assert_eq!(blockers.lines().count(), 1, "{blockers}");
+
+    let doc = json(&h.ok(&["brot", "object", "view", "obj_1", "--json"]));
+    assert_eq!(doc["object"]["locator"], path);
+    assert_eq!(doc["object"]["notes"][0]["body"], note);
+    let line = h.ok(&["brot", "object", "list", "-o", "jsonl"]);
+    assert_eq!(line.lines().count(), 1);
+    assert_eq!(json(&line)["locator"], path);
+    assert_eq!(h.ok(&["brot", "object", "list", "-o", "name"]), "obj_1\n");
+}

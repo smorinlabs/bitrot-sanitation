@@ -843,6 +843,8 @@ Global flags (R4.1, R4.4, R4.5): `-h/--help`, `-V/--version` (`-o json` gives `{
 
 The machine formats `json`, `jsonl`, and `name` are stable within a major version (R7.2, FR-STAT-4). The JSON schemas are `insta` snapshots, so a change shows up in review.
 
+The `table` format replaces every control character in a row by `?`, a newline included (P08-T04): its values (object locators, notes, blocker text and references, registration origins, session IDs, reasons) come from database rows and files, so none can move the cursor or forge a row. `json` and `jsonl` keep the exact values, escaped by the JSON encoder; `name` prints IDs only. The `doctor` table does the same, keeping its own line ends (§10.5).
+
 ### 12.1a Command-local flags
 
 Every flag is long-form kebab-case (R3.3). Short letters are only the reserved ones (R3.4). No boolean defaults to true, so no `--no-` negation is needed (R3.6). Repeatable flags take one value per use (R3.7).
