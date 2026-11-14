@@ -673,7 +673,7 @@ Per the `cli-standards` skill (plan mode), this section is the interface spec, a
 | `brot session adopt <id>` | Adopt every related object of a dead session | FR-SES-7 |
 | `brot session link <src> --continues\|--forked-from\|--spawned <dst>` | Human-only manual link | FR-SES-3 |
 | `brot quarantine list` / `purge [--older-than D]` | Quarantine area | FR-DEL-11 |
-| `brot db export [--output-file P]` / `import --file P` / `prune --cleaned-before D` | Backup and pruning | NFR-STO-4, 7 |
+| `brot db export [--output-file P]` / `import --file P` / `prune --cleaned-before D` | Backup and pruning. As built (P03): the export is one JSON document (`format = "brot-export"`, `format_version = 1`, `schema_version`, `brot_version`, `exported_at`, `machine_id`, and every table as rows of column → value, so a column no service reads yet still round-trips). `import` loads only into a database whose tables other than `meta` are empty and whose schema version matches; it keeps the target's `meta` and appends an `import` action. `prune` takes objects that are `cleaned` or `gone` with a newest action before the date (no action: not taken), except those a surviving object depends on, those an open `object-cleaned` blocker names, and those with a `pending` or `held` quarantine item. A real prune needs `--yes` (else `BROT205`) and an agent or human caller (else `BROT402`), saves a full export to `backups/brot-export-<ts>-<pid>.json` beside the database first, and deletes in one transaction that sets and clears `prune_in_progress` | NFR-STO-4, 7 |
 | `brot doctor [--fix] [--discover] [scope flags]` | Recompute and reconcile; the R9.10 diagnostics command | FR-STAT-3, 9, 10 |
 | `brot hook <harness> <event>` | Harness entry point; hidden from the top-level command list, documented in `brot help hook` | FR-HOOK-1 |
 | `brot config view [--show-origin]` / `validate` | R5.7, R5.8 | NFR-3 |
@@ -766,6 +766,12 @@ Environment variables are a curated set (R5.4): `BROT_DB`, `BROT_CONFIG`, `BROT_
 - `deny.paths` and `deny.prefixes` arrays **concatenate** across every layer, on top of the built-in list. Only the user and system config files may set `deny.unprotect`, which removes exact entries (FR-DEL-3's "a human first edits the deny list in config"). It is never read from project config, flags, or the environment.
 - A project config file may not set `delete.mode = "hard"` or change `evaluate.triggers`. A cloned repository cannot weaken deletion or cause network calls. Such keys in a project file are `BROT203`, exit 2.
 - A project config **may** set `delete.mode` to `quarantine` or `trash`, per type. This is T4 C-3 (a project-level default mode), met by R5.1's mandatory project layer rather than by a requirement change.
+
+As built (P03):
+- `--config` / `BROT_CONFIG` names a file read in place of the user config, at the user layer; it must exist (`BROT104`).
+- The project file is looked for only inside a repository: from cwd up to the nearest ancestor holding `.git` (a directory or a worktree's file). Outside a repository no project file is read.
+- An unknown section or key is `BROT203`, naming the key and the file; a file that does not parse is `BROT202`. A project file may not set `delete.mode-by-type.<type> = "hard"` either.
+- Every key in the example parses and merges now; only `evaluate.triggers` is read by a command in P03. The `delete.*`, `deny.*`, and `recognize.*` keys take effect in later milestones.
 
 ```toml
 # ~/.config/brot/brot_config.toml — every key with its default
