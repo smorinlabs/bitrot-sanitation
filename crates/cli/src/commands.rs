@@ -324,6 +324,8 @@ pub struct Call<'a> {
     pub cwd: &'a std::path::Path,
     /// The registration origin (argv).
     pub origin: &'a str,
+    /// The effective configuration (design §13).
+    pub config: &'a bitrot_sanitation_core::config::Config,
 }
 
 /// Run one command.

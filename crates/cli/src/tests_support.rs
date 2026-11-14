@@ -56,6 +56,7 @@ impl Harness {
             host: &self.host,
             open_store: &open,
             init_logging: &|_| {},
+            load_config: &|_, _| Ok(bitrot_sanitation_core::config::Config::default()),
         };
         let mut out = Vec::new();
         let result = crate::run(args.iter().copied(), &rt, &mut out);

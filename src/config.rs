@@ -1,0 +1,271 @@
+//! Finding and reading configuration files (design §13; R5.1–R5.3).
+//!
+//! This module only locates and parses files; every rule (known keys,
+//! precedence, what a layer may set) lives in
+//! [`bitrot_sanitation_core::config`].
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use bitrot_sanitation_core::config::{self, Config, Layer, LayerTable};
+use bitrot_sanitation_core::{BrotError, ErrorCode};
+
+use crate::paths::Dirs;
+
+/// The configuration file name in every directory.
+pub const FILE_NAME: &str = "brot_config.toml";
+
+/// The `$XDG_CONFIG_DIRS` entries' `brot/brot_config.toml`, most important
+/// first. Relative entries are ignored (the XDG spec requires absolute
+/// ones); unset or empty means `/etc/xdg`.
+#[must_use]
+pub fn system_files(xdg_config_dirs: Option<OsString>) -> Vec<PathBuf> {
+    let raw = xdg_config_dirs.filter(|v| !v.is_empty());
+    let dirs: Vec<PathBuf> = match &raw {
+        Some(v) => std::env::split_paths(v)
+            .filter(|p| p.is_absolute())
+            .collect(),
+        None => Vec::new(),
+    };
+    let dirs = if dirs.is_empty() {
+        vec![PathBuf::from("/etc/xdg")]
+    } else {
+        dirs
+    };
+    dirs.into_iter()
+        .map(|d| d.join(crate::paths::TOOL_NAME).join(FILE_NAME))
+        .collect()
+}
+
+/// The project file: the nearest `.brot/brot_config.toml` from `cwd` up to
+/// the repository root (the nearest ancestor holding `.git`). Outside a
+/// repository there is no project file.
+#[must_use]
+pub fn project_file(cwd: &Path) -> Option<PathBuf> {
+    let root = cwd.ancestors().find(|d| d.join(".git").exists())?;
+    cwd.ancestors()
+        .take_while(|d| d.starts_with(root))
+        .map(|d| d.join(".brot").join(FILE_NAME))
+        .find(|f| f.is_file())
+}
+
+/// Read every layer and resolve the effective configuration. `explicit`
+/// (`--config` / `BROT_CONFIG`) replaces the user file and must exist.
+///
+/// # Errors
+/// `BROT104` when a file cannot be read (or `explicit` is missing),
+/// `BROT202` when one does not parse, `BROT203` for invalid values.
+pub fn load(
+    dirs: &Dirs,
+    system: &[PathBuf],
+    explicit: Option<&Path>,
+    cwd: &Path,
+) -> Result<Config, BrotError> {
+    let mut layers = Vec::new();
+    // Least important system file first: `resolve` keeps order within a layer.
+    for path in system.iter().rev() {
+        layers.extend(read_layer(Layer::System, path, false)?);
+    }
+    match explicit.filter(|p| !p.as_os_str().is_empty()) {
+        Some(p) => layers.extend(read_layer(Layer::User, &cwd.join(p), true)?),
+        None => layers.extend(read_layer(Layer::User, &dirs.user_config(), false)?),
+    }
+    if let Some(p) = project_file(cwd) {
+        layers.extend(read_layer(Layer::Project, &p, false)?);
+    }
+    config::resolve(&layers)
+}
+
+fn read_layer(layer: Layer, path: &Path, required: bool) -> Result<Option<LayerTable>, BrotError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => return Ok(None),
+        Err(e) => {
+            return Err(BrotError::new(
+                ErrorCode::ConfigUnreadable,
+                format!("reading config {}: {e}", path.display()),
+            ));
+        }
+    };
+    let table: serde_json::Value = toml::from_str(&text).map_err(|e| {
+        BrotError::new(
+            ErrorCode::ConfigParse,
+            format!("config {} does not parse: {}", path.display(), e.message()),
+        )
+    })?;
+    Ok(Some(LayerTable {
+        layer,
+        origin: path.display().to_string(),
+        table,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use bitrot_sanitation_core::config::{DeleteMode, Trigger};
+
+    use super::*;
+
+    fn temp(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "brot-config-{label}-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::canonicalize(&dir).unwrap()
+    }
+
+    fn write(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    struct Fake(PathBuf);
+
+    impl etcetera::BaseStrategy for Fake {
+        fn home_dir(&self) -> &Path {
+            &self.0
+        }
+        fn config_dir(&self) -> PathBuf {
+            self.0.join("config")
+        }
+        fn data_dir(&self) -> PathBuf {
+            self.0.join("data")
+        }
+        fn cache_dir(&self) -> PathBuf {
+            self.0.join("cache")
+        }
+        fn state_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn runtime_dir(&self) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    fn dirs(root: &Path) -> Dirs {
+        Dirs::from_strategy(&Fake(root.to_path_buf()))
+    }
+
+    #[test]
+    fn system_files_follow_xdg_config_dirs_order() {
+        assert_eq!(
+            system_files(None),
+            vec![PathBuf::from("/etc/xdg/brot/brot_config.toml")]
+        );
+        assert_eq!(
+            system_files(Some("".into())),
+            vec![PathBuf::from("/etc/xdg/brot/brot_config.toml")]
+        );
+        assert_eq!(
+            system_files(Some("/a:relative:/b".into())),
+            vec![
+                PathBuf::from("/a/brot/brot_config.toml"),
+                PathBuf::from("/b/brot/brot_config.toml")
+            ]
+        );
+    }
+
+    #[test]
+    fn project_file_is_the_nearest_inside_the_repository() {
+        let root = temp("project");
+        let repo = root.join("repo");
+        let deep = repo.join("a/b");
+        fs::create_dir_all(&deep).unwrap();
+        // Outside a repository: none, even with a file in cwd.
+        write(&deep.join(".brot").join(FILE_NAME), "");
+        assert_eq!(project_file(&deep), None);
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        assert_eq!(
+            project_file(&deep),
+            Some(deep.join(".brot").join(FILE_NAME))
+        );
+        fs::remove_file(deep.join(".brot").join(FILE_NAME)).unwrap();
+        assert_eq!(project_file(&deep), None);
+        write(&repo.join(".brot").join(FILE_NAME), "");
+        assert_eq!(
+            project_file(&deep),
+            Some(repo.join(".brot").join(FILE_NAME))
+        );
+        // Above the repository root: never read.
+        fs::remove_file(repo.join(".brot").join(FILE_NAME)).unwrap();
+        write(&root.join(".brot").join(FILE_NAME), "");
+        assert_eq!(project_file(&deep), None);
+    }
+
+    #[test]
+    fn a_worktree_git_file_also_marks_the_root() {
+        let root = temp("worktree");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        write(&root.join(".git"), "gitdir: /elsewhere\n");
+        write(&root.join(".brot").join(FILE_NAME), "");
+        assert_eq!(
+            project_file(&root.join("sub")),
+            Some(root.join(".brot").join(FILE_NAME))
+        );
+    }
+
+    #[test]
+    fn layers_merge_with_project_highest() {
+        let root = temp("layers");
+        let d = dirs(&root);
+        let system = root.join("etc/brot").join(FILE_NAME);
+        write(&system, "[delete]\nmode = \"hard\"\n");
+        write(&d.user_config(), "[evaluate]\ntriggers = [\"on-demand\"]\n");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        write(
+            &repo.join(".brot").join(FILE_NAME),
+            "[delete]\nmode = \"trash\"\n",
+        );
+        let c = load(&d, std::slice::from_ref(&system), None, &repo).unwrap();
+        assert_eq!(c.evaluate.triggers, vec![Trigger::OnDemand]);
+        assert_eq!(c.delete.mode, DeleteMode::Trash);
+        assert_eq!(
+            c.origins["delete.mode"],
+            repo.join(".brot").join(FILE_NAME).display().to_string()
+        );
+    }
+
+    #[test]
+    fn missing_default_files_are_skipped() {
+        let root = temp("missing");
+        let c = load(&dirs(&root), &[root.join("nope.toml")], None, &root).unwrap();
+        assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn explicit_file_replaces_the_user_file_and_must_exist() {
+        let root = temp("explicit");
+        let d = dirs(&root);
+        write(&d.user_config(), "[liveness]\nstale-after = \"1h\"\n");
+        let explicit = root.join("other.toml");
+        write(&explicit, "[delete]\nmode = \"trash\"\n");
+        let c = load(&d, &[], Some(&explicit), &root).unwrap();
+        assert_eq!(c.delete.mode, DeleteMode::Trash);
+        assert_eq!(c.liveness.stale_after.text, "6h", "user file not read");
+        let e = load(&d, &[], Some(&root.join("absent.toml")), &root).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ConfigUnreadable);
+    }
+
+    #[test]
+    fn parse_failures_and_invalid_values_have_their_codes() {
+        let root = temp("codes");
+        let d = dirs(&root);
+        write(&d.user_config(), "[evaluate\n");
+        let e = load(&d, &[], None, &root).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ConfigParse);
+        assert!(e.message.contains(FILE_NAME), "{}", e.message);
+        write(&d.user_config(), "[evaluate]\ntriggers = [\"scheduled\"]\n");
+        let e = load(&d, &[], None, &root).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ConfigInvalid);
+        // A directory where the file should be cannot be read.
+        fs::remove_file(d.user_config()).unwrap();
+        fs::create_dir_all(d.user_config()).unwrap();
+        let e = load(&d, &[], None, &root).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ConfigUnreadable);
+    }
+}

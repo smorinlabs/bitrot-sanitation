@@ -12,6 +12,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use bitrot_sanitation_core::config::Config;
 use bitrot_sanitation_core::context::{self, ContextInputs};
 use bitrot_sanitation_core::ports::{Clock, FsPort, GitPort, Ports};
 use bitrot_sanitation_core::service::{HostFacts, Services, origin_from_argv};
@@ -110,6 +111,11 @@ pub struct CallEnv {
     pub cwd: Option<PathBuf>,
 }
 
+/// Loads the effective configuration (design §13): the `--config` /
+/// `BROT_CONFIG` file, if given, and the working directory.
+pub type ConfigLoader =
+    dyn Fn(Option<&std::path::Path>, &std::path::Path) -> Result<Config, BrotError>;
+
 /// Everything `run` needs from the composition root (design §1.3).
 pub struct Runtime<'a> {
     /// Build facts.
@@ -130,6 +136,9 @@ pub struct Runtime<'a> {
     pub open_store: &'a dyn Fn() -> Result<Arc<dyn Store>, BrotError>,
     /// Installs logging at the chosen level (`None`: no flag given).
     pub init_logging: &'a dyn Fn(Option<LogLevel>),
+    /// Loads the effective configuration (design §13) from the
+    /// `--config` / `BROT_CONFIG` file, if given, and the working directory.
+    pub load_config: &'a ConfigLoader,
 }
 
 /// Global flags (design §12.1; R4.1, R4.4, R4.5).
@@ -347,6 +356,7 @@ where
                 .with_hint("it may have been deleted; cd to an existing directory and retry"),
         )
     })?;
+    let config = (rt.load_config)(g.config.as_deref(), cwd).map_err(fail)?;
     let store = (rt.open_store)().map_err(fail)?;
     let svc = Services {
         store: store.as_ref(),
@@ -370,6 +380,7 @@ where
         caller: &caller,
         cwd,
         origin: &origin,
+        config: &config,
     };
     let result = commands::execute(command, &svc, &call).map_err(fail)?;
     render::render(&result, format, out).map_err(CliError::Stdout)

@@ -93,6 +93,8 @@ fn a_newer_schema_is_refused_with_brot501() {
     let out = Command::new(env!("CARGO_BIN_EXE_brot"))
         .args(["object", "list", "--json"])
         .env("BROT_DB", &db)
+        .envs(support::config_env())
+        .env_remove("BROT_CONFIG")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(5));
@@ -116,6 +118,8 @@ fn racing_migrators_write_one_backup_and_both_succeed() {
                 .env("GO", &go)
                 .env("BROT", env!("CARGO_BIN_EXE_brot"))
                 .env("BROT_DB", &db)
+                .envs(support::config_env())
+                .env_remove("BROT_CONFIG")
                 .output()
         };
         let (a, b) = std::thread::scope(|s| {

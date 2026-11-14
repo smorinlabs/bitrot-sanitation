@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bitrot_sanitation::adapters::{GitCli, SystemClock, SystemFs, host_facts};
 use bitrot_sanitation::paths::Dirs;
 use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore};
-use bitrot_sanitation::{BUILD_INFO, crash, database_path, logging};
+use bitrot_sanitation::{BUILD_INFO, config, crash, database_path, logging};
 use bitrot_sanitation_cli::{CallEnv, CliError, OutputFormat, Runtime, render_failure};
 use bitrot_sanitation_core::service::HostFacts;
 use bitrot_sanitation_core::store::{Store, StoreRead, StoreResult, StoreTx};
@@ -152,6 +152,17 @@ fn runtime_parts(signals: &Signals, committed: &Arc<AtomicBool>) -> Parts {
     }
 }
 
+/// Load the configuration layers (design §13) from the process environment.
+fn load_config(
+    explicit: Option<&std::path::Path>,
+    cwd: &std::path::Path,
+) -> Result<bitrot_sanitation_core::config::Config, BrotError> {
+    let dirs = Dirs::from_process_env()
+        .map_err(|e| BrotError::new(ErrorCode::Io, format!("finding the home directory: {e}")))?;
+    let system = config::system_files(std::env::var_os("XDG_CONFIG_DIRS"));
+    config::load(&dirs, &system, explicit, cwd)
+}
+
 impl Parts {
     fn runtime(&self) -> Runtime<'_> {
         Runtime {
@@ -164,6 +175,7 @@ impl Parts {
             host: &self.host,
             open_store: self.open.as_ref(),
             init_logging: &logging::init,
+            load_config: &load_config,
         }
     }
 }
