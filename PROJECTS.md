@@ -298,7 +298,7 @@ no checked blockers to evaluate in scope
 
 ---
 
-## [ ] Project P05: Safe delete for local and git-remote types (v0.5.0)
+## [~] Project P05: Safe delete for local and git-remote types (v0.5.0)
 **Goal/Requirement**: The full sanity-pass and clean pipeline for files, directories, worktrees, local branches and PRs, with quarantine, trash, and hard modes. For a remote branch, `object clean` prints the leased push for a person to run.
 - Requirements: FR-OBJ-4c, 7c; FR-DEL-1 to FR-DEL-14 (including 3a); NFR-2 (git-remote cleanup). Two parts are deferred by the owner's decision of 2026-11-14 and are departures in design §9.7: the cross-volume copy of FR-DEL-14 (project P10) and the delete of a remote branch of FR-DEL-7 (project P11).
 - Design: §2 (status rules), §3.2 (migration 4), §6.2, §6.3, §8.3 (recovery by phase markers, `--assume-lost`), §9 (with the §9.0 threat model and owner decisions), §12 (`--assume-lost`, `quarantine purge <id>`), §13 (deny list, mounts, modes, quarantine areas, project-config limits), §14 (`BROT509`), §18 (V10, V12, V13, V16).
@@ -314,7 +314,7 @@ no checked blockers to evaluate in scope
 - A volume identity recorded at registration (P03-T09): the design records none, so an object under a deleted parent directory reads as `unknown` until `brot object mark-cleaned <id>`.
 
 ### Tests & Tasks
-- [ ] [P05-T00] Gate, run before any other P05 task: two independent reviews of design §9 must report no open blocker inside the threat model.
+- [x] [P05-T00] Gate, run before any other P05 task: two independent reviews of design §9 must report no open blocker inside the threat model. Closed on 2026-11-14 by the owner's rule for the last confirmation pass: each part a reviewer did not confirm was deferred (projects P10, P11, P12) and P05 code starts on what remains.
       - Round 1 (2026-11-14, against `7a4646d`) **blocked**: Codex 13 blockers, 5 majors, 1 minor; second reviewer 9 blockers, 4 majors, 12 minors (`docs/reviews/2026-11-14-s9-codex.md`, `-s9-claude.md`, triage `-s9-triage.md`).
       - Round 2 (2026-11-14, against `43a8531`) **blocked**: Codex 11 blockers, 3 majors, 3 minors; second reviewer 4 blockers, 12 majors, 15 minors (`-s9-codex-round2.md`, `-s9-claude-round2.md`, triage `-s9-triage-round2.md`).
       - Round 3 (2026-11-14, against `be857af`, with the threat model stated) **blocked**: Codex 8 blockers, 2 majors, 1 minor group; second reviewer 6 blockers, 7 majors, 11 minors. Seven of Codex's eight blockers were in mechanisms that revision 2 had added.
