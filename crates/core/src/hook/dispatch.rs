@@ -46,6 +46,9 @@ pub struct Applied {
     /// Whether `after_commit` starts the detached background refresh of
     /// the session's checked blockers (FR-STAT-6).
     pub refresh: bool,
+    /// Work skipped without failing the event, for `hook.log` (an error
+    /// code and fixed text, never payload-derived).
+    pub skipped: Option<String>,
 }
 
 /// Handles parsed events. Every method must be fast (design §10.1 budgets)
@@ -99,6 +102,7 @@ impl HookDispatcher for RecordOnly {
                 .map(|s| s.id),
             output: HookOutput::Nothing,
             refresh: false,
+            skipped: None,
         })
     }
 }
@@ -137,7 +141,8 @@ pub struct HookReport {
 
 impl HookReport {
     /// Whether this invocation earns a `hook.log` line: an error, an event
-    /// name `brot` does not handle, or an event that could not be recorded.
+    /// name `brot` does not handle, an event that could not be recorded, or
+    /// work the dispatcher skipped.
     /// Content-filtered events (untracked tools, reminder observers) are
     /// recorded as `ignored` without a log line.
     #[must_use]
@@ -145,6 +150,7 @@ impl HookReport {
         self.outcome == HookOutcome::Error
             || self.ignored == Some(IgnoreReason::UnknownEvent)
             || !self.recorded
+            || self.problem.is_some()
     }
 }
 
@@ -209,6 +215,7 @@ pub fn handle<D: HookDispatcher>(
         Ok(applied) => {
             report.recorded = true;
             dispatcher.after_commit(&event, &applied);
+            report.problem = applied.skipped;
             report.output = applied.output;
         }
         Err(e) if applied_ran => {

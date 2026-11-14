@@ -1082,3 +1082,114 @@ fn a_subagent_event_naming_one_session_twice_links_nothing() {
     assert_eq!(w.sessions()[0].liveness, Liveness::Active);
     assert!(w.links().is_empty());
 }
+
+// ---- review fixes: reopened sessions (D2, D3) --------------------------------
+
+#[test]
+fn d2_a_session_reopened_and_cleared_again_is_continued_again() {
+    let w = World::new().under_claude();
+    clear_twice(&w, Harness::ClaudeCode);
+    start(&w, Harness::ClaudeCode, "A", "resume");
+    end(&w, Harness::ClaudeCode, "A", "clear");
+    start(&w, Harness::ClaudeCode, "D", "clear");
+    assert_eq!(
+        continues(&w),
+        [
+            tuple("B", "continues", "A", "inferred", "same-process-clear"),
+            tuple("D", "continues", "A", "inferred", "same-process-clear"),
+        ]
+    );
+}
+
+#[test]
+fn d2_a_session_resumed_in_a_new_process_is_continued_in_that_process() {
+    let w = World::new().under_claude();
+    clear_twice(&w, Harness::ClaudeCode);
+    w.procs.parent(31000).process(31000, 1, "claude");
+    w.live.process(31000, "Sat Nov 14 08:45:00 2026");
+    start(&w, Harness::ClaudeCode, "A", "resume");
+    end(&w, Harness::ClaudeCode, "A", "clear");
+    start(&w, Harness::ClaudeCode, "D", "clear");
+    assert_eq!(
+        continues(&w),
+        [
+            tuple("B", "continues", "A", "inferred", "same-process-clear"),
+            tuple("D", "continues", "A", "inferred", "same-process-clear"),
+        ]
+    );
+    assert_eq!(w.session(Harness::ClaudeCode, "D").harness_pid, Some(31000));
+}
+
+#[test]
+fn d3_an_ended_session_that_acts_is_active_again() {
+    let w = World::new().with_repo();
+    w.fixture(
+        Harness::ClaudeCode,
+        "session-start",
+        "claude-code/SessionStart.json",
+    );
+    w.fixture(
+        Harness::ClaudeCode,
+        "session-end",
+        "claude-code/SessionEnd.json",
+    );
+    w.fixture(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        "claude-code/PostToolUse.bash-worktree.json",
+    );
+    let s = w.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(s.liveness, Liveness::Active);
+    assert_eq!((s.end_reason, s.ended_at), (None, None));
+    assert_eq!(w.objects().len(), 2);
+
+    // An end for the session itself keeps it ended (and keeps the first end).
+    w.fixture(
+        Harness::ClaudeCode,
+        "session-end",
+        "claude-code/SessionEnd.json",
+    );
+    w.fixture(
+        Harness::ClaudeCode,
+        "session-end",
+        "claude-code/SessionEnd.json",
+    );
+    let s = w.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(s.liveness, Liveness::Ended);
+
+    // A subagent stop ends the child and does not reopen it; the parent,
+    // which the stop also names, is active again.
+    w.fixture(
+        Harness::ClaudeCode,
+        "subagent-stop",
+        "claude-code/SubagentStop.delegated.json",
+    );
+    w.fixture(
+        Harness::ClaudeCode,
+        "subagent-stop",
+        "claude-code/SubagentStop.delegated.json",
+    );
+    let child = w.session(Harness::ClaudeCode, CC_AGENT);
+    assert_eq!(child.liveness, Liveness::Ended);
+    assert_eq!(child.end_reason.as_deref(), Some("subagent-stop"));
+    assert_eq!(
+        w.session(Harness::ClaudeCode, CC_ID).liveness,
+        Liveness::Active
+    );
+
+    // Compaction from an ended session reopens it too.
+    w.fixture(
+        Harness::ClaudeCode,
+        "session-end",
+        "claude-code/SessionEnd.json",
+    );
+    w.fixture(
+        Harness::ClaudeCode,
+        "post-compact",
+        "claude-code/SessionStart.json",
+    );
+    assert_eq!(
+        w.session(Harness::ClaudeCode, CC_ID).liveness,
+        Liveness::Active
+    );
+}

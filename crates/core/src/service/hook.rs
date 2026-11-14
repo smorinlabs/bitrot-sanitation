@@ -262,17 +262,26 @@ impl HookHandler<'_> {
     }
 
     /// The session's row, created on first sight with `source`, revived
-    /// when presumed dead, and stamped with `last_event_at`.
+    /// when presumed dead, and stamped with `last_event_at`. A session that
+    /// acts is alive, so an `ended` one is reopened (`active`, end facts
+    /// cleared), except by the event that ends it (`keep_ended`: its own
+    /// `SessionEnd` or `SubagentStop`).
     fn touch(
         &self,
         tx: &mut dyn StoreTx,
         harness: Harness,
         id: &str,
         source: StartSource,
+        keep_ended: bool,
         now: &str,
     ) -> StoreResult<SessionRow> {
         let sid = match tx.session_by_harness(harness, id)? {
-            Some(s) => s.id,
+            Some(s) => {
+                if s.liveness == Liveness::Ended && !keep_ended {
+                    tx.set_session_end(s.id, None)?;
+                }
+                s.id
+            }
             None => tx.insert_session(harness, id, source, now)?,
         };
         super::liveness::revive(tx, sid, now)?;
@@ -312,10 +321,18 @@ impl HookHandler<'_> {
         harness: Harness,
         parent: &str,
         child: &str,
+        child_stopping: bool,
         now: &str,
     ) -> StoreResult<(SessionRow, SessionRow)> {
-        let p = self.touch(tx, harness, parent, StartSource::Unknown, now)?;
-        let c = self.touch(tx, harness, child, StartSource::Subagent, now)?;
+        let p = self.touch(tx, harness, parent, StartSource::Unknown, false, now)?;
+        let c = self.touch(
+            tx,
+            harness,
+            child,
+            StartSource::Subagent,
+            child_stopping,
+            now,
+        )?;
         if c.start_source == Some(StartSource::Unknown) {
             tx.set_session_start(c.id, StartSource::Subagent, c.start_cwd.as_deref())?;
         }
@@ -336,8 +353,9 @@ impl HookHandler<'_> {
     /// only: V2 (the `/clear` event order) is open for Codex, and Muse's
     /// `/clear` is not captured. The earlier session is the one in the
     /// same process (PID and start time both equal) that ended with
-    /// reason `clear` and that no session continues yet; with no such
-    /// session, or more than one, no link is made.
+    /// reason `clear` and that no session started since that end
+    /// continues yet; with no such session, or more than one, no link is
+    /// made.
     fn continued(
         tx: &mut dyn StoreTx,
         row: &SessionRow,
@@ -355,10 +373,19 @@ impl HookHandler<'_> {
             if !same {
                 continue;
             }
-            let continued = tx
-                .session_links(s.id)?
-                .iter()
-                .any(|l| l.kind == "continues" && l.dst == s.id);
+            // A session that already continues this one disqualifies it
+            // only if it started after this end: a session reopened (a
+            // resume keeps its ID) and cleared again is continued again.
+            let mut continued = false;
+            for l in tx.session_links(s.id)? {
+                if l.kind != "continues" || l.dst != s.id {
+                    continue;
+                }
+                let started = tx.session(l.src)?.map(|n| n.started_at);
+                if started.as_deref() >= s.ended_at.as_deref() {
+                    continued = true;
+                }
+            }
             if !continued {
                 earlier.push(s.id);
             }
@@ -395,7 +422,7 @@ impl HookHandler<'_> {
             _ => (None, None),
         };
         let h = event.harness;
-        let row = self.touch(tx, h, &event.session, source, now)?;
+        let row = self.touch(tx, h, &event.session, source, false, now)?;
         Self::started(tx, &row, source, event.cwd.as_deref())?;
         // Recorded at every start: a resume may run in a new process, and
         // an unknown process is NULL rather than the previous one.
@@ -452,8 +479,8 @@ impl HookHandler<'_> {
     ) -> StoreResult<SessionId> {
         let h = event.harness;
         let actor = match event.subagent.as_ref().filter(|c| **c != event.session) {
-            Some(child) => self.spawned(tx, h, &event.session, child, now)?.1,
-            None => self.touch(tx, h, &event.session, StartSource::Unknown, now)?,
+            Some(child) => self.spawned(tx, h, &event.session, child, false, now)?.1,
+            None => self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?,
         };
         let HookFacts::Tool { accepted } = facts else {
             return Ok(actor.id);
@@ -519,36 +546,47 @@ impl HookDispatcher for HookHandler<'_> {
         let h = event.harness;
         let mut output = HookOutput::Nothing;
         let mut refresh = false;
+        let mut skipped = None;
         let session = match &event.kind {
             EventKind::SessionStart { source, .. } => {
                 let sid = self.session_start(tx, event, *source, facts, now)?;
                 // The context is rendered after the links, so a `/clear`
                 // continuation already sees its inherited scope (§7).
-                let fyi = super::fyi::session_fyi(tx, sid)?;
-                // A clear written after this hook's start time but before
-                // its transaction is listed now; stamping the later time
-                // keeps it from being listed again.
-                let newest = fyi
-                    .cleared
-                    .iter()
-                    .filter_map(|i| i.cleared_at.as_deref())
-                    .max();
-                tx.set_last_fyi(sid, newest.filter(|t| *t > now).unwrap_or(now))?;
-                if let Some(text) = fyi.render() {
-                    output = HookOutput::SessionContext(text);
-                }
-                refresh = fyi.checked > 0
-                    && matches!(
-                        facts,
-                        HookFacts::Start {
-                            refresh_enabled: true,
-                            ..
+                // A context that cannot be rendered must not cost the
+                // session record (FR-SES-6): the context and its stamp are
+                // skipped, and the session writes commit.
+                match super::fyi::session_fyi(tx, sid) {
+                    Err(e) => {
+                        skipped =
+                            Some(format!("{}: the session-start context was skipped", e.code));
+                    }
+                    Ok(fyi) => {
+                        // A clear written after this hook's start time but before
+                        // its transaction is listed now; stamping the later time
+                        // keeps it from being listed again.
+                        let newest = fyi
+                            .cleared
+                            .iter()
+                            .filter_map(|i| i.cleared_at.as_deref())
+                            .max();
+                        tx.set_last_fyi(sid, newest.filter(|t| *t > now).unwrap_or(now))?;
+                        if let Some(text) = fyi.render() {
+                            output = HookOutput::SessionContext(text);
                         }
-                    );
+                        refresh = fyi.checked > 0
+                            && matches!(
+                                facts,
+                                HookFacts::Start {
+                                    refresh_enabled: true,
+                                    ..
+                                }
+                            );
+                    }
+                }
                 sid
             }
             EventKind::SessionEnd { reason } => {
-                let row = self.touch(tx, h, &event.session, StartSource::Unknown, now)?;
+                let row = self.touch(tx, h, &event.session, StartSource::Unknown, true, now)?;
                 if row.liveness != Liveness::Ended {
                     tx.set_session_end(
                         row.id,
@@ -562,14 +600,10 @@ impl HookDispatcher for HookHandler<'_> {
             }
             EventKind::ToolUsed { .. } => self.tool_used(tx, event, facts, now)?,
             EventKind::SubagentStart { child, .. } if *child != event.session => {
-                let (parent, child) = self.spawned(tx, h, &event.session, child, now)?;
-                if child.liveness == Liveness::Ended {
-                    tx.set_session_end(child.id, None)?;
-                }
-                parent.id
+                self.spawned(tx, h, &event.session, child, false, now)?.0.id
             }
             EventKind::SubagentStop { child } if *child != event.session => {
-                let (parent, child) = self.spawned(tx, h, &event.session, child, now)?;
+                let (parent, child) = self.spawned(tx, h, &event.session, child, true, now)?;
                 if child.liveness != Liveness::Ended {
                     tx.set_session_end(
                         child.id,
@@ -586,7 +620,7 @@ impl HookDispatcher for HookHandler<'_> {
             // a subagent event naming one session as both ends links
             // nothing.
             _ => {
-                self.touch(tx, h, &event.session, StartSource::Unknown, now)?
+                self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?
                     .id
             }
         };
@@ -594,6 +628,7 @@ impl HookDispatcher for HookHandler<'_> {
             session: Some(session),
             output,
             refresh,
+            skipped,
         })
     }
 
