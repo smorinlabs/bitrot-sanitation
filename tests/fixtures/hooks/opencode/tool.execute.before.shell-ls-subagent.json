@@ -1,0 +1,11 @@
+{
+  "tool": "shell",
+  "sessionID": "ses_FAKE2000000000000000000000",
+  "agent": "general",
+  "messageID": "msg_1d95c2567001gENtQdwMwrd3l2",
+  "id": "d7ef5dc73",
+  "input": {
+    "command": "ls",
+    "workdir": "/Users/USER/src/demo"
+  }
+}

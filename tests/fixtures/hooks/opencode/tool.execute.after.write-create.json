@@ -1,0 +1,21 @@
+{
+  "tool": "write",
+  "sessionID": "ses_FAKE1000000000000000000000",
+  "agent": "build",
+  "messageID": "msg_1d95c17f5001q0dOIO2svpfrOm",
+  "id": "ac19cbb27",
+  "input": {
+    "path": "notes.txt",
+    "content": "hello"
+  },
+  "status": "completed",
+  "result": {
+    "output": "Created file successfully: notes.txt",
+    "content": [
+      {
+        "type": "text",
+        "text": "Created file successfully: notes.txt"
+      }
+    ]
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "hook_event_name": "PostToolUse",
+  "tool_name": "write_file",
+  "tool_input": {
+    "content": "changed\n",
+    "path": "existing.txt"
+  },
+  "tool_use_id": "call_01a1d954c12476a38130dd4498daaeba",
+  "tool_response": {
+    "filePath": "/Users/USER/src/demo/existing.txt",
+    "structuredPatch": [
+      {
+        "oldStart": 1,
+        "oldLines": 1,
+        "newStart": 1,
+        "newLines": 1,
+        "lines": [
+          "-seed",
+          "+changed"
+        ]
+      }
+    ]
+  },
+  "session_id": "00000000-0000-7000-8000-000000000003",
+  "turn_id": "00000000-0000-7000-8000-000000000004",
+  "cwd": "/Users/USER/src/demo",
+  "transcript_path": null,
+  "model": "muse-spark-1.3-contributor",
+  "permission_mode": "default",
+  "model_provider": "meta"
+}

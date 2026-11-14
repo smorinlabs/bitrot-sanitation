@@ -1,0 +1,20 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "transcript_path": "/Users/USER/.claude/projects/-Users-USER-src-demo/00000000-0000-4000-8000-000000000001.jsonl",
+  "cwd": "/Users/USER/src/demo",
+  "prompt_id": "00000000-0000-4000-8000-000000000002",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUseFailure",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "false",
+    "description": "Run false command (expected to exit nonzero)"
+  },
+  "tool_use_id": "toolu_01LB1GiUSf7oFTmNuUts7CwL",
+  "error": "Exit code 1",
+  "is_interrupt": false,
+  "duration_ms": 10
+}

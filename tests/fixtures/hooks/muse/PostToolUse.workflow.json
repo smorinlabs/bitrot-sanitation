@@ -1,0 +1,17 @@
+{
+  "hook_event_name": "PostToolUse",
+  "tool_name": "workflow",
+  "tool_input": {
+    "name": "ls-subagent",
+    "script": "export default async function workflow(host) { const result = await host.agent({ input: \"Run the shell command: ls, and report the file names\" }); return { result }; }"
+  },
+  "tool_use_id": "call_01a1d954d09a745dad80922ace8cc57d",
+  "tool_response": "{\"status\":\"launched\",\"entryId\":\"ls-subagent\",\"hostApiVersion\":\"v1\",\"scriptBytes\":167,\"scriptHash\":\"sha256:f6f5a9748bceeccbb86bc61a4d5e9f27c9d30a0542d975c6f2a5bf4b942155e5\",\"scriptPath\":\"/Users/USER/scratch/xdg-data-muse3/muse/sessions/2026/11/14/00000000-0000-7000-8000-000000000003/workflows/scripts/00000000-0000-7000-8000-000000000008.js\",\"taskId\":\"00000000-0000-7000-8000-000000000008\",\"workflowRunId\":\"workflow-run-model-tool-call_01a1d954d09a745dad80922ace8cc57d\",\"workflowRunIdDescription\":\"Internal opaque control handle for Workflow calls only. Pass this exact value only as resumeFromRunId; never repeat it in user-facing prose.\",\"workId\":\"work.v1.workflow.sha256.f0e743c2ca76c88335c161e9f07357b5950799751ede0f0d9f3c604b357fe36c\",\"maxParallelAgents\":12,\"tokenBudget\":null,\"policy\":{\"id\":\"policy:standard\",\"caps\":\"caps:generated-js-workflow\",\"childLimit\":12},\"args\":{},\"message\":\"Workflow launched: the workflow runs in the background and its completion is delivered to this conversation. Do not call muse.workflow again while this owner is live. The persisted script lives at /Users/USER/scratch/xdg-data-muse3/muse/sessions/2026/11/14/00000000-0000-7000-8000-000000000003/workflows/scripts/00000000-0000-7000-8000-000000000008.js. To iterate after this owner ends (completion, failure, or reported recovery), edit that file and call muse.workflow again with {\\\"scriptPath\\\": \\\"/Users/USER/scratch/xdg-data-muse3/muse/sessions/2026/11/14/00000000-0000-7000-8000-000000000003/workflows/scripts/00000000-0000-7000-8000-000000000008.js\\\", \\\"resumeFromRunId\\\": \\\"workflow-run-model-tool-call_01a1d954d09a745dad80922ace8cc57d\\\"} instead of resending inline script; a resume re-executes the script from the top and reuses only the longest unchanged completed call prefix, so completed agent() calls before your first change replay from the journal instead of re-running. Runtime admission (policy, caps, duplicates) may still reject a resume. Do not poll for completion: the result is delivered automatically and wakes you even after you end the turn. To stop this run before it completes, call muse.work_stop with work_id = work.v1.workflow.sha256.f0e743c2ca76c88335c161e9f07357b5950799751ede0f0d9f3c604b357fe36c.\"}",
+  "session_id": "00000000-0000-7000-8000-000000000003",
+  "turn_id": "00000000-0000-7000-8000-000000000004",
+  "cwd": "/Users/USER/src/demo",
+  "transcript_path": null,
+  "model": "muse-spark-1.3-contributor",
+  "permission_mode": "default",
+  "model_provider": "meta"
+}

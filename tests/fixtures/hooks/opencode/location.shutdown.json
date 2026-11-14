@@ -1,0 +1,9 @@
+{
+  "id": "evt_1d95c2dca001MbQ5ABQA3s6L4c",
+  "created": 1794648059338,
+  "type": "location.shutdown",
+  "location": {
+    "directory": "/Users/USER/src/demo"
+  },
+  "data": {}
+}

@@ -1,0 +1,18 @@
+{
+  "id": "evt_1d95c13570011EK2f46AvP83JY",
+  "created": 1794648052567,
+  "type": "session.text.started",
+  "durable": {
+    "aggregateID": "ses_FAKE1000000000000000000000",
+    "seq": 11,
+    "version": 1
+  },
+  "location": {
+    "directory": "/Users/USER/src/demo"
+  },
+  "data": {
+    "sessionID": "ses_FAKE1000000000000000000000",
+    "assistantMessageID": "msg_1d95c0e70001wTuTx3xUdWm1dU",
+    "ordinal": 0
+  }
+}

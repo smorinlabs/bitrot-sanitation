@@ -1,0 +1,67 @@
+{
+  "ctxKeys": [
+    "app",
+    "location",
+    "options",
+    "agent",
+    "aisdk",
+    "command",
+    "credential",
+    "event",
+    "experimental",
+    "generate",
+    "model",
+    "provider",
+    "integration",
+    "mcp",
+    "permission",
+    "plugin",
+    "reference",
+    "rpc",
+    "skill",
+    "storage",
+    "tool",
+    "vcs",
+    "websearch",
+    "worktree",
+    "session",
+    "shell"
+  ],
+  "sessionKeys": [
+    "hook",
+    "list",
+    "create",
+    "get",
+    "remove",
+    "switchAgent",
+    "switchModel",
+    "prompt",
+    "generate",
+    "command",
+    "compact",
+    "synthetic",
+    "interrupt",
+    "update",
+    "move",
+    "wait",
+    "context",
+    "instructions"
+  ],
+  "toolKeys": [
+    "reload",
+    "list",
+    "transform",
+    "hook"
+  ],
+  "shellKeys": [
+    "hook"
+  ],
+  "location": {
+    "directory": "/Users/USER/src/demo",
+    "project": {
+      "id": "c2183f0f2609a752a59cef6819570bcb662d34e1",
+      "directory": "/Users/USER/src/demo",
+      "canonical": "/Users/USER/src/demo"
+    }
+  }
+}

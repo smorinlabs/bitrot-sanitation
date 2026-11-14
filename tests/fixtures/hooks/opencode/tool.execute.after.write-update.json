@@ -1,0 +1,21 @@
+{
+  "tool": "write",
+  "sessionID": "ses_FAKE1000000000000000000000",
+  "agent": "build",
+  "messageID": "msg_1d95c1ae3001ekTHHkOQT2lgpL",
+  "id": "30419e591",
+  "input": {
+    "path": "existing.txt",
+    "content": "changed"
+  },
+  "status": "completed",
+  "result": {
+    "output": "Wrote file successfully: existing.txt",
+    "content": [
+      {
+        "type": "text",
+        "text": "Wrote file successfully: existing.txt"
+      }
+    ]
+  }
+}

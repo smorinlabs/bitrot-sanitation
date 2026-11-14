@@ -1,0 +1,11 @@
+{
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "last_assistant_message": "REDACTED",
+  "session_id": "00000000-0000-7000-8000-000000000014",
+  "turn_id": "00000000-0000-7000-8000-000000000015",
+  "cwd": "/Users/USER/scratch/repo-muse",
+  "transcript_path": null,
+  "model": "unknown",
+  "permission_mode": "default"
+}
