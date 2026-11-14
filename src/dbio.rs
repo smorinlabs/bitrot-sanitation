@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use std::io::{Read, Write};
 
-use bitrot_sanitation_core::dbio::{PRUNE_IN_PROGRESS, Row, Snapshot, TABLES, Tables};
+use bitrot_sanitation_core::dbio::{
+    ID_FLOOR_PREFIX, ID_TABLES, PRUNE_IN_PROGRESS, Row, Snapshot, TABLES, Tables, id_floor,
+};
 use bitrot_sanitation_core::model::ObjectId;
 use bitrot_sanitation_core::ports::DumpFiles;
 use bitrot_sanitation_core::store::StoreResult;
@@ -76,6 +78,26 @@ fn to_sql(table: &str, col: &str, v: &Value) -> StoreResult<SqlValue> {
     })
 }
 
+/// The SQL expression for the next ID in `table` (one of [`ID_TABLES`]):
+/// above both the highest row and the table's floor.
+pub(crate) fn next_id_sql(table: &str) -> String {
+    format!(
+        "(SELECT max(coalesce((SELECT max(id) FROM \"{table}\"), 0), \
+         coalesce((SELECT CAST(value AS INTEGER) FROM meta WHERE key = '{ID_FLOOR_PREFIX}{table}'), 0)) + 1)"
+    )
+}
+
+/// Raise `table`'s floor to at least `floor`.
+fn raise_floor(conn: &Connection, table: &str, floor: i64) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE \
+         SET value = CAST(max(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT)",
+        rusqlite::params![format!("{ID_FLOOR_PREFIX}{table}"), floor.to_string()],
+    )
+    .map(drop)
+    .map_err(|e| db_error(&e))
+}
+
 pub(crate) fn snapshot(conn: &Connection) -> StoreResult<Snapshot> {
     if let Some(extra) = schema_tables(conn)?
         .into_iter()
@@ -129,7 +151,12 @@ pub(crate) fn import_tables(conn: &Connection, tables: &Tables) -> StoreResult<(
             continue;
         };
         if table == "meta" {
-            return Err(io_error("meta rows are never imported"));
+            for row in rows {
+                let (t, floor) = id_floor(row)
+                    .ok_or_else(|| io_error("only id_floor.* meta rows are imported"))?;
+                raise_floor(conn, t, floor)?;
+            }
+            continue;
         }
         let known = columns(conn, table)?;
         for row in rows {
@@ -183,6 +210,17 @@ pub(crate) fn prune_objects(conn: &Connection, ids: &[ObjectId]) -> StoreResult<
             .map_err(|e| db_error(&e))
     };
     set_key(true)?;
+    // Retire every ID in use before any row goes, so none is assigned again.
+    for table in ID_TABLES {
+        let top: i64 = conn
+            .query_row(
+                &format!("SELECT coalesce(max(id), 0) FROM \"{table}\""),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| db_error(&e))?;
+        raise_floor(conn, table, top)?;
+    }
     let deleted = ids.iter().try_for_each(|id| {
         PRUNE_SQL.iter().try_for_each(|sql| {
             conn.prepare_cached(sql)

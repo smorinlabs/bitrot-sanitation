@@ -11,7 +11,7 @@ use std::str::FromStr;
 use serde_json::{Value, json};
 
 use super::{State, constraint};
-use crate::dbio::{Row, Snapshot, TABLES, Tables};
+use crate::dbio::{ID_FLOOR_PREFIX, Row, Snapshot, TABLES, Tables, id_floor};
 use crate::error::BrotError;
 use crate::model::{
     ActionId, ActionRow, BlockerId, BlockerRow, NoteRow, ObjectId, ObjectLinkRow, ObjectRow,
@@ -35,10 +35,13 @@ fn opt<T: ToString>(v: Option<&T>) -> Value {
 
 pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
     let mut t = Tables::new();
-    t.insert(
-        "meta".to_owned(),
-        vec![row(json!({ "key": "machine_id", "value": s.machine_id }))],
-    );
+    let mut meta = vec![row(json!({ "key": "machine_id", "value": s.machine_id }))];
+    for (table, floor) in &s.floors {
+        meta.push(row(
+            json!({ "key": format!("{ID_FLOOR_PREFIX}{table}"), "value": floor.to_string() }),
+        ));
+    }
+    t.insert("meta".to_owned(), meta);
     t.insert(
         "sessions".to_owned(),
         s.sessions
@@ -239,7 +242,12 @@ fn unique(taken: bool, table: &str) -> StoreResult<()> {
 fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
     let c = Cols { table, row: r };
     match table {
-        "meta" => Err(constraint("meta rows are never imported")),
+        "meta" => {
+            let (t, floor) =
+                id_floor(r).ok_or_else(|| constraint("only id_floor.* meta rows are imported"))?;
+            raise_floor(s, t, floor);
+            Ok(())
+        }
         "sessions" => {
             c.check(&[
                 "id",
@@ -477,7 +485,30 @@ pub(super) fn import_tables(s: &mut State, tables: &Tables) -> StoreResult<()> {
     Ok(())
 }
 
+fn raise_floor(s: &mut State, table: &str, floor: i64) {
+    let f = s.floors.entry(table.to_owned()).or_insert(floor);
+    *f = (*f).max(floor);
+}
+
 pub(super) fn prune_objects(s: &mut State, ids: &[ObjectId]) -> StoreResult<()> {
+    // Retire every ID in use before any row goes, so none is assigned again.
+    // The fake keeps no note IDs, so notes have no floor here.
+    let tops = [
+        ("objects", s.objects.iter().map(|x| x.id.0).max()),
+        ("blockers", s.blockers.iter().map(|x| x.id.0).max()),
+        ("sessions", s.sessions.iter().map(|x| x.id.0).max()),
+        (
+            "registrations",
+            s.registrations.iter().map(|x| x.id.0).max(),
+        ),
+        (
+            "action_log",
+            s.actions.iter().filter_map(|x| x.id.map(|i| i.0)).max(),
+        ),
+    ];
+    for (table, top) in tops {
+        raise_floor(s, table, top.unwrap_or(0));
+    }
     let gone = |o: &ObjectId| ids.contains(o);
     s.actions
         .retain(|a| !a.object_id.as_ref().is_some_and(gone));

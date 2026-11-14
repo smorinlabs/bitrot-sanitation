@@ -38,6 +38,30 @@ pub const TABLES: [&str; 11] = [
 /// (design §3.2). It is never exported or imported.
 pub const PRUNE_IN_PROGRESS: &str = "prune_in_progress";
 
+/// The `meta` key prefix for ID floors: `id_floor.<table>` holds the highest
+/// ID a prune removed from that table, and inserts assign IDs above it, so
+/// an ID is never assigned twice (design §3.2, as built P03).
+pub const ID_FLOOR_PREFIX: &str = "id_floor.";
+
+/// The tables whose IDs carry a floor.
+pub const ID_TABLES: [&str; 6] = [
+    "objects",
+    "blockers",
+    "sessions",
+    "registrations",
+    "notes",
+    "action_log",
+];
+
+/// The table an `id_floor.<table>` meta row names, and its floor; `None`
+/// for any other row or a malformed value.
+#[must_use]
+pub fn id_floor(row: &Row) -> Option<(&str, i64)> {
+    let table = row.get("key")?.as_str()?.strip_prefix(ID_FLOOR_PREFIX)?;
+    let floor = row.get("value")?.as_str()?.parse::<i64>().ok()?;
+    (ID_TABLES.contains(&table) && floor >= 0).then_some((table, floor))
+}
+
 /// One row: column name to value (integer, real, text, or null).
 pub type Row = serde_json::Map<String, Value>;
 

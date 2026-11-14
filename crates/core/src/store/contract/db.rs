@@ -17,6 +17,7 @@ pub(super) fn run<S: Store>(make: &impl Fn() -> S) {
     import_is_all_or_nothing(&make(), &make());
     prune_removes_objects_and_their_rows(&make());
     prune_rolls_back_with_its_write(&make());
+    ids_freed_by_a_prune_are_never_assigned_again(&make());
 }
 
 /// Register a few objects with notes, links, blockers, and a session.
@@ -208,23 +209,86 @@ fn prune_removes_objects_and_their_rows(store: &dyn Store) {
     );
     // The append-only rule still holds outside a prune.
     assert!(write(store, |tx| tx.prune_objects(&[ObjectId(999)])).is_ok());
-    // IDs continue from the highest remaining row, as SQLite's rowid does.
-    write(store, |tx| tx.prune_objects(&[c])).expect("prune c");
+}
+
+/// The highest ID of every user-visible kind, from the typed reads.
+fn highest(store: &dyn Store) -> (i64, i64, i64, i64, i64) {
+    read(store, |r| {
+        let objects = r.objects(None)?;
+        let mut regs = 0;
+        for o in &objects {
+            for g in r.registrations(o.id)? {
+                regs = regs.max(g.id.0);
+            }
+        }
+        Ok((
+            objects.iter().map(|o| o.id.0).max().unwrap_or(0),
+            r.blockers(None)?.iter().map(|b| b.id.0).max().unwrap_or(0),
+            r.sessions()?.iter().map(|s| s.id.0).max().unwrap_or(0),
+            regs,
+            r.actions(None)?
+                .iter()
+                .filter_map(|a| a.id.map(|i| i.0))
+                .max()
+                .unwrap_or(0),
+        ))
+    })
+    .expect("highest IDs")
+}
+
+/// A new object with a blocker, a registration, and a new session, so every
+/// user-visible kind gets a fresh ID.
+fn add_one(store: &dyn Store, name: &str) -> (ObjectId, BlockerId) {
     let w = World::new();
-    let d = w
-        .services(store)
-        .register(&caller(Source::Human, None), &file("d"))
-        .expect("register d")
-        .object
+    let svc = w.services(store);
+    let who = caller(Source::Agent, Some(&format!("session-{name}")));
+    let id = svc.register(&who, &file(name)).expect("register").object.id;
+    let blk = svc
+        .blocker_add(
+            &who,
+            id,
+            &BlockerSpec::Agent {
+                text: "wait".to_owned(),
+                reference: None,
+            },
+            std::path::Path::new("/w"),
+        )
+        .expect("blocker")
         .id;
-    assert_eq!(d, ObjectId(b.0 + 1));
-    assert_eq!(
-        read(store, |r| r.blocker(BlockerId(1)))
-            .expect("blocker")
-            .map(|x| x.object_id),
-        None,
-        "blk_1 belonged to c"
+    (id, blk)
+}
+
+fn ids_freed_by_a_prune_are_never_assigned_again(store: &dyn Store) {
+    seed(store);
+    // The newest object holds the highest object, blocker, registration,
+    // session, and action IDs; pruning it frees all of them.
+    let (top, top_blk) = add_one(store, "top");
+    let before = highest(store);
+    write(store, |tx| tx.prune_objects(&[top])).expect("prune top");
+    let (next, next_blk) = add_one(store, "next");
+    assert!(
+        next.0 > top.0,
+        "object {next} reuses a pruned ID (<= {top})"
     );
+    assert!(
+        next_blk.0 > top_blk.0,
+        "blocker {next_blk} reuses {top_blk}"
+    );
+    let after = highest(store);
+    assert!(after.2 > before.2, "sessions: {after:?} vs {before:?}");
+    assert!(after.3 > before.3, "registrations: {after:?} vs {before:?}");
+    assert!(after.4 > before.4, "actions: {after:?} vs {before:?}");
+    // A second prune keeps the floor rising.
+    write(store, |tx| tx.prune_objects(&[next])).expect("prune next");
+    let (third, third_blk) = add_one(store, "third");
+    assert!(third.0 > next.0 && third_blk.0 > next_blk.0);
+    // The floors are in the export, under `id_floor.<table>`.
+    let meta = &read(store, |r| r.snapshot()).expect("snapshot").tables["meta"];
+    let floor = meta
+        .iter()
+        .find(|m| m.get("key").and_then(|k| k.as_str()) == Some("id_floor.objects"))
+        .and_then(|m| m.get("value").and_then(|v| v.as_str()).map(str::to_owned));
+    assert_eq!(floor, Some(next.0.to_string()));
 }
 
 fn prune_rolls_back_with_its_write(store: &dyn Store) {

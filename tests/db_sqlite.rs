@@ -120,7 +120,7 @@ fn import_refuses_unknown_columns_without_running_their_sql() {
     meta.insert(
         "meta".to_owned(),
         vec![
-            serde_json::json!({"key": "k", "value": "v"})
+            serde_json::json!({"key": "machine_id", "value": "v"})
                 .as_object()
                 .unwrap()
                 .clone(),
@@ -128,7 +128,7 @@ fn import_refuses_unknown_columns_without_running_their_sql() {
     );
     assert!(
         store::write(&to, |tx| tx.import_tables(&meta)).is_err(),
-        "meta is never imported"
+        "only id_floor.* meta keys are imported"
     );
 }
 
@@ -208,4 +208,74 @@ fn prune_removes_every_row_that_refers_to_the_object() {
         .query_row("SELECT count(*) FROM action_log", [], |r| r.get(0))
         .unwrap();
     assert_eq!(log, 1, "entries of other objects stay");
+}
+
+#[test]
+fn a_pruned_id_stays_retired_after_reopening() {
+    let (db, store) = seeded("floor-reopen");
+    // Object 2 and blocker 1 hold the highest IDs.
+    store::write(&store, |tx| tx.prune_objects(&[ObjectId(2)])).unwrap();
+    drop(store);
+    let store = SqliteStore::open(&db).unwrap();
+    let id = store::write(&store, |tx| {
+        tx.insert_object(&bitrot_sanitation_core::model::NewObject {
+            type_key: "file".to_owned(),
+            subtype: None,
+            locator_key: "/w/new".to_owned(),
+            locator_json: "{}".to_owned(),
+            status: bitrot_sanitation_core::model::Status::Active,
+            needs_validation: false,
+            status_reason: "registered".to_owned(),
+            now: "2026-11-14T00:00:00.000Z".to_owned(),
+        })
+    })
+    .unwrap();
+    assert_eq!(id, ObjectId(3), "obj_2 is never assigned again");
+    let blk = store::write(&store, |tx| {
+        tx.insert_blocker(
+            id,
+            &bitrot_sanitation_core::model::NewBlocker {
+                kind: bitrot_sanitation_core::model::BlockerKind::Agent,
+                condition: None,
+                reference: None,
+                text: Some("wait".to_owned()),
+            },
+            None,
+            "2026-11-14T00:00:00.000Z",
+        )
+    })
+    .unwrap();
+    assert_eq!(blk.0, 2, "blk_1 is never assigned again");
+}
+
+#[test]
+fn import_carries_the_floors_and_accepts_an_export_without_them() {
+    let (_, from) = seeded("floor-from");
+    store::write(&from, |tx| tx.prune_objects(&[ObjectId(2)])).unwrap();
+    let mut tables = store::read(&from, |r| r.snapshot()).unwrap().tables;
+    let floors: Vec<_> = tables["meta"]
+        .iter()
+        .filter(|m| m["key"].as_str().unwrap().starts_with("id_floor."))
+        .cloned()
+        .collect();
+    assert!(!floors.is_empty());
+    // An export that predates floors: no meta rows at all.
+    let mut old = tables.clone();
+    old.remove("meta");
+    let plain = SqliteStore::open(&support::fresh_db("floor-old")).unwrap();
+    store::write(&plain, |tx| tx.import_tables(&old)).unwrap();
+    // With the floors: the pruned ID stays retired in the new database.
+    tables.insert("meta".to_owned(), floors);
+    let to_db = support::fresh_db("floor-to");
+    let to = SqliteStore::open(&to_db).unwrap();
+    store::write(&to, |tx| tx.import_tables(&tables)).unwrap();
+    let floor: String = Connection::open(&to_db)
+        .unwrap()
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'id_floor.objects'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(floor, "2");
 }

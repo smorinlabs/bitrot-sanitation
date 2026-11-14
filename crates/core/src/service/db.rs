@@ -96,16 +96,23 @@ impl Services<'_> {
 
     /// `db import`: load an export into an empty database. The target keeps
     /// its own `meta` (machine ID, creation facts): an import moves records
-    /// between machines (OOS-7), not the database's identity.
+    /// between machines (OOS-7), not the database's identity. Only the
+    /// `id_floor.*` keys are imported; an export without them still loads.
     ///
     /// # Errors
     /// `BROT201` for a schema mismatch or a non-empty database; storage
     /// failure.
     pub fn db_import(&self, caller: &Caller, dump: &Dump) -> Result<ImportReport, BrotError> {
         let mut tables = dump.tables.clone();
-        tables.remove("meta");
-        let rows: BTreeMap<String, usize> =
-            tables.iter().map(|(k, v)| (k.clone(), v.len())).collect();
+        let rows: BTreeMap<String, usize> = tables
+            .iter()
+            .filter(|(k, _)| k.as_str() != "meta")
+            .map(|(k, v)| (k.clone(), v.len()))
+            .collect();
+        // Of `meta`, only the ID floors travel: the target keeps its identity.
+        if let Some(meta) = tables.get_mut("meta") {
+            meta.retain(|r| crate::dbio::id_floor(r).is_some());
+        }
         store::write(self.store, |tx| {
             let target = tx.snapshot()?;
             if dump.schema_version != target.schema_version {
@@ -505,6 +512,34 @@ mod tests {
             Ok(())
         })
         .expect("read");
+    }
+
+    #[test]
+    fn an_import_keeps_pruned_ids_retired() {
+        let w = World::new();
+        let from = InMemoryStore::new();
+        seeded(&w, &from);
+        // Make the highest object prunable too, then prune every cleaned one.
+        let top = register(&w.svc(&from), "top", false, &w);
+        w.svc(&from)
+            .object_mark_cleaned(&agent(), top, None)
+            .expect("clean");
+        let req = PruneRequest {
+            cutoff: after(),
+            dry_run: false,
+            yes: true,
+        };
+        w.svc(&from)
+            .db_prune(&agent(), &req, &FakeDumpFiles::default())
+            .expect("prune");
+        let dump = w.svc(&from).db_export().expect("export");
+        let to = InMemoryStore::new();
+        w.svc(&to).db_import(&agent(), &dump).expect("import");
+        let next = register(&w.svc(&to), "next", true, &w);
+        assert!(
+            next.0 > top.0,
+            "{next} reuses an ID pruned before the export"
+        );
     }
 
     #[test]
