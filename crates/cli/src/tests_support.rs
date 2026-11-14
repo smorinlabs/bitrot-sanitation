@@ -1609,3 +1609,36 @@ fn table_output_replaces_control_characters_in_values() {
     assert_eq!(json(&line)["locator"], path);
     assert_eq!(h.ok(&["brot", "object", "list", "-o", "name"]), "obj_1\n");
 }
+
+/// P08 review: a newline inside a doctor value (a plugin file's path, an
+/// install path) never starts a row; only doctor's own line ends do.
+#[test]
+fn doctor_table_newlines_in_values_forge_no_row() {
+    use bitrot_sanitation_core::harness_config::{Declaration, HookConfig, HookSource, Trust};
+    use bitrot_sanitation_core::model::Harness as H;
+    let h = doctor_scenario();
+    let before = h.ok(&["brot", "doctor"]).lines().count();
+    h.harness_config.set(
+        H::OpenCode,
+        HookConfig {
+            declaration: Declaration::Declared,
+            reason: None,
+            sources: vec![HookSource {
+                path: "/o/plugins/a\nFORGED  claude-code  declared, trusted.js".to_owned(),
+                plugin: None,
+                version: None,
+                events: Vec::new(),
+                trust: Trust::NotTrusted,
+                trust_reason: "x\nFORGED reason".to_owned(),
+            }],
+            read: Vec::new(),
+            plugin_files_read: 0,
+            hooks_disabled: Some("/c/a\r\nFORGED".to_owned()),
+        },
+    );
+    let out = h.ok(&["brot", "doctor"]);
+    assert!(!out.lines().any(|l| l.starts_with("FORGED")), "{out}");
+    assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
+    assert!(out.contains("a?FORGED"), "{out}");
+    assert!(out.lines().count() >= before, "{out}");
+}
