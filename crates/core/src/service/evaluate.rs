@@ -711,4 +711,40 @@ mod tests {
         assert_eq!(w.row(b).state, BlockerState::Resolved);
         assert_eq!(w.row(b).last_result, None);
     }
+
+    /// FR-OBJ-7b: `blocker resolve` settles a satisfied blocker for good;
+    /// resolving a resolved one changes nothing.
+    #[test]
+    fn resolving_a_satisfied_blocker_ends_its_evaluation() {
+        let w = World::new();
+        let a = w.object();
+        let b = w.block(a, ConditionKind::PathAbsent, "/r/x/src/later.rs");
+        w.evaluate(&human(), Scope::All);
+        assert_eq!(w.row(b).state, BlockerState::Satisfied);
+        let actions = |kind| {
+            store::read(&w.store, |r| r.actions(None))
+                .unwrap()
+                .iter()
+                .filter(|x| x.action == kind)
+                .count()
+        };
+        let agent = Caller {
+            session: Some(SessionRef::Harness(Harness::ClaudeCode, "s1".to_owned())),
+            source: Source::Agent,
+        };
+        let v = w.svc().blocker_resolve(&agent, b, Some("shipped")).unwrap();
+        assert_eq!(v.state, BlockerState::Resolved);
+        assert_eq!(v.resolved_note.as_deref(), Some("shipped"));
+        assert!(v.resolved_by_session.is_some());
+        assert!(v.resolved_at.is_some());
+        assert_eq!(actions(Action::BlockerResolve), 1);
+        // The path comes back: a resolved blocker is never re-evaluated.
+        w.fs.file("/r/x/src/later.rs");
+        assert!(w.evaluate(&human(), Scope::All).is_empty());
+        assert_eq!(w.row(b).state, BlockerState::Resolved);
+        assert_eq!(w.status(a).0, Status::Active);
+        let again = w.svc().blocker_resolve(&human(), b, Some("again")).unwrap();
+        assert_eq!(again, v, "resolving a resolved blocker changes nothing");
+        assert_eq!(actions(Action::BlockerResolve), 1);
+    }
 }

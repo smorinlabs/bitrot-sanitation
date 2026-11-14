@@ -1160,8 +1160,9 @@ impl Services<'_> {
         Ok(out)
     }
 
-    /// `blocker resolve` (FR-OBJ-7b). Resolving a blocker that is not open
-    /// changes nothing.
+    /// `blocker resolve` (FR-OBJ-7b). An open or `satisfied` blocker
+    /// becomes `resolved` and is never evaluated again; resolving a
+    /// resolved blocker changes nothing.
     ///
     /// # Errors
     /// `BROT301`; storage failure.
@@ -1176,7 +1177,7 @@ impl Services<'_> {
             let b = tx
                 .blocker(id)?
                 .ok_or_else(|| not_found(format!("blocker {id}")))?;
-            if b.state == BlockerState::Open {
+            if b.state != BlockerState::Resolved {
                 let actor = self.actor(tx, caller, &now)?;
                 tx.resolve_blocker(id, actor.session_id(), note, &now)?;
                 self.log(

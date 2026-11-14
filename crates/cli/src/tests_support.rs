@@ -435,11 +435,14 @@ fn blocker_evaluate_command() {
         "blk_1  obj_1  pr-merged-or-closed https://github.com/o/x/pull/12  false · open\n\
          blk_3  obj_1  path-absent /Users/s/tmp/out.csv  true\n"
     );
-    // `blocker resolve` acts on open blockers only, so blk_3 stays satisfied.
+    // Resolving works on the open blk_1 and the satisfied blk_3 alike
+    // (FR-OBJ-7b); resolved blockers are never evaluated.
     h.ok(&["brot", "blocker", "resolve", "blk_1"]);
+    let v = json(&h.ok(&["brot", "blocker", "resolve", "blk_3", "--json"]));
+    assert_eq!(v["blocker"]["state"], "resolved");
     assert_eq!(
-        h.ok(&["brot", "blocker", "evaluate", "-o", "name"]),
-        "blk_3\n",
+        h.ok(&["brot", "blocker", "evaluate"]),
+        "no checked blockers to evaluate in scope\n",
         "resolved blockers are never evaluated"
     );
     let forge_fails = scenario();
