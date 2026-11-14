@@ -207,14 +207,16 @@ obj_4  stored=blocked  computed=ready  (blk_3 satisfied: PR merged)  fix recomme
 - [~] [P04-TS01] Capture real payload fixtures for all four harnesses; Muse via `muse plugins hook test` (FR-HOOK-10, V4)
       Captured on 2026-11-14 into `tests/fixtures/hooks/` for Claude Code 2.1.325, Muse 1.4.20 and OpenCode 2.3.0, through throwaway settings; the owner's harness configuration was checksum-verified unchanged. Findings and 17 disagreements with design §10.3 are in `docs/research/p04-hook-payloads.md`. `muse plugins hook test` replays a fixture and captures nothing, so Muse was captured from a real headless run instead.
       Still open, owner steps: Codex 0.169.0 (hooks run only once trusted, and its login cannot be isolated, so no payload was captured; the adapter is written from Codex's documentation until then); the interactive-only events (`/clear`, compaction, resume, fork) for every harness. Commands are in the research note and in `tests/fixtures/hooks/codex/README.md`.
-- [ ] [P04-TS02] Adapter fixture tests: every fixture parses to the expected `HookEvent`; every output snapshot is harness-correct JSON (`insta`)
-- [ ] [P04-TS03] Recognizer table tests for every FR-OBJ-9 rule, including chained commands and the FR-OBJ-9a exclusion list
-- [ ] [P04-TS04] Fail-open tests: malformed JSON, unknown event (`pre-tool`), locked database, schema-behind database, injected panic all exit 0 and log to `hook.log`
+- [x] [P04-TS02] Adapter fixture tests: every fixture parses to the expected `HookEvent`; every output snapshot is harness-correct JSON (`insta`)
+- [x] [P04-TS03] Recognizer table tests for every FR-OBJ-9 rule, including chained commands and the FR-OBJ-9a exclusion list
+- [x] [P04-TS04] Fail-open tests: malformed JSON, unknown event (`pre-tool`), locked database, schema-behind database, injected panic all exit 0 and log to `hook.log`
 - [ ] [P04-TS05] Latency benchmark (`slow`): `post-tool-use` p95 < 100 ms, `session-end` < 1 s, over 200 runs (V1). Include a file registered in a directory with 10,000 entries: since v0.2.1 canonicalizing an existing final path component always reads the whole parent directory, whether or not its spelling matches (P07-T05; the v0.2.1 review measured 35 ms for 50,000 entries in a debug build)
 - [ ] [P04-TS06] Same-process `continues` rule: links on matching PID and start time; no link when either is missing; the harness PID resolves through an intermediate shell or stays NULL (V2, V8)
 - [ ] [P04-TS07] Session-start FYI lists only scope objects and blockers cleared since `last_fyi_at` (FR-STAT-7)
-- [ ] [P04-T01] `brot hook` entry point, event model, and the four adapters
-- [ ] [P04-T02] Recognizers and hook-source registration with `needs_validation`
+- [x] [P04-T01] `brot hook` entry point, event model, and the four adapters
+      As built: the event model and adapters are in `crates/core/src/hook/`; each adapter is a pure function from the event name, the payload and a one-variable view of the environment. The entry point always exits 0, prints nothing on stderr, logs to `hook.log`, never migrates or creates the database, and records every event in `hook_events`. The Codex adapter is written from Codex's documentation, not from captured payloads; its fixtures are in `tests/fixtures/hooks/codex/documented/`. The OpenCode plugin contract (event names and the `{"context": …}` output) is defined in design §10.3 for T4 to adopt.
+- [~] [P04-T02] Recognizers and hook-source registration with `needs_validation`
+      Done: the pure recognizers and the port filter in `crates/core/src/recognize/` (rule table in design §10.3). Left: the registration write through the hook dispatcher.
 - [ ] [P04-T03] Session start and end, subagent and compaction handling, PID capture, FR-HOOK-3 inferred links
 - [ ] [P04-T04] Session-start context render and detached background evaluation (FR-STAT-6)
 - [ ] [P04-T05] `doctor` sections for hook presence and trust, last event seen, and attribution per harness (FR-HOOK-5a, 9; V5, V6)
