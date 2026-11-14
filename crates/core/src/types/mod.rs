@@ -251,12 +251,11 @@ pub trait ObjectType: Send + Sync {
 
     /// Unregistered things of this type near the registered locators
     /// `near` (FR-STAT-3), as canonical locators. Local reads only; the
-    /// caller drops the ones already registered. Default: none.
-    ///
-    /// # Errors
-    /// A local tool or I/O failure.
-    fn discover(&self, _near: &[Locator], _ports: &Ports<'_>) -> Result<Vec<Locator>, BrotError> {
-        Ok(Vec::new())
+    /// caller drops the ones already registered. One result per item (or
+    /// per repository that cannot be listed), so a failure hides nothing
+    /// else. Default: none.
+    fn discover(&self, _near: &[Locator], _ports: &Ports<'_>) -> Vec<Result<Locator, BrotError>> {
+        Vec::new()
     }
 }
 

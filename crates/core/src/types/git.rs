@@ -35,7 +35,12 @@ fn common_dir(repo: &Path, ports: &Ports<'_>) -> Result<PathBuf, BrotError> {
 
 /// The distinct `repo` fields of `near` whose repository still exists, in
 /// order (FR-STAT-3: repositories where `brot` has registered objects).
-fn repos_of(near: &[Locator], ports: &Ports<'_>) -> Result<Vec<String>, BrotError> {
+/// A repository that cannot be checked is reported in `errors`.
+fn repos_of(
+    near: &[Locator],
+    ports: &Ports<'_>,
+    errors: &mut Vec<Result<Locator, BrotError>>,
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for repo in near.iter().filter_map(|l| l.fields.get("repo")) {
         if out.contains(repo) {
@@ -44,10 +49,13 @@ fn repos_of(near: &[Locator], ports: &Ports<'_>) -> Result<Vec<String>, BrotErro
         match ports.fs.lstat(Path::new(repo)) {
             Ok(Some(_)) => out.push(repo.clone()),
             Ok(None) => {}
-            Err(e) => return Err(io_error("checking the repository", &e)),
+            Err(e) => errors.push(Err(io_error(
+                &format!("checking the repository {repo}"),
+                &e,
+            ))),
         }
     }
-    Ok(out)
+    out
 }
 
 /// A git worktree: the `realpath` of its root plus its common git dir.
@@ -88,23 +96,38 @@ impl ObjectType for WorktreeType {
 
     /// The linked worktrees of every existing repository named by a
     /// locator in `near` (the primary checkout is never a candidate).
-    fn discover(&self, near: &[Locator], ports: &Ports<'_>) -> Result<Vec<Locator>, BrotError> {
+    fn discover(&self, near: &[Locator], ports: &Ports<'_>) -> Vec<Result<Locator, BrotError>> {
         let mut out = Vec::new();
-        for repo in repos_of(near, ports)? {
-            let roots = ports
-                .git
-                .linked_worktrees(Path::new(&repo))
-                .map_err(|e| git_error(&format!("listing the worktrees of {repo}"), &e))?;
+        for repo in repos_of(near, ports, &mut out) {
+            let roots = match ports.git.linked_worktrees(Path::new(&repo)) {
+                Ok(r) => r,
+                Err(e) => {
+                    out.push(Err(git_error(
+                        &format!("listing the worktrees of {repo}"),
+                        &e,
+                    )));
+                    continue;
+                }
+            };
             for root in roots {
                 // git still lists a worktree deleted without `git worktree
                 // remove`; there is nothing there to register.
                 if ports.fs.lstat(&root).ok().flatten().is_none() {
                     continue;
                 }
-                out.push(self.canonicalize(&RawLocator::new(utf8(&root)?, root.clone()), ports)?);
+                out.push(
+                    utf8(&root)
+                        .and_then(|r| self.canonicalize(&RawLocator::new(r, root.clone()), ports))
+                        .map_err(|e| {
+                            BrotError::new(
+                                e.code,
+                                format!("worktree {}: {}", root.display(), e.message),
+                            )
+                        }),
+                );
             }
         }
-        Ok(out)
+        out
     }
 
     fn evaluate(&self, cond: &Condition<'_>, ports: &EvalPorts<'_>) -> Tri {
@@ -243,37 +266,56 @@ impl ObjectType for BranchType {
     /// The local branches of every existing repository named by a locator
     /// in `near`, except the branch the primary checkout has out and the
     /// local twin of the remote default branch (`refs/remotes/origin/HEAD`).
-    fn discover(&self, near: &[Locator], ports: &Ports<'_>) -> Result<Vec<Locator>, BrotError> {
+    ///
+    /// The repository field is already canonical, so each branch's locator
+    /// is built from it and the listed full ref without spawning git per
+    /// branch; the ref goes through the same check as `canonicalize`.
+    fn discover(&self, near: &[Locator], ports: &Ports<'_>) -> Vec<Result<Locator, BrotError>> {
         let mut out = Vec::new();
-        for repo in repos_of(near, ports)? {
+        for repo in repos_of(near, ports, &mut out) {
             let dir = Path::new(&repo);
             let listing = |e: &io::Error| git_error(&format!("listing the branches of {repo}"), e);
             let mut skip = Vec::new();
-            if let Some(head) = ports
-                .git
-                .symbolic_ref(dir, "HEAD")
-                .map_err(|e| listing(&e))?
-            {
-                skip.push(head);
+            for name in ["HEAD", "refs/remotes/origin/HEAD"] {
+                match ports.git.symbolic_ref(dir, name) {
+                    Ok(Some(target)) => {
+                        skip.push(match target.strip_prefix("refs/remotes/origin/") {
+                            Some(b) => format!("refs/heads/{b}"),
+                            None => target,
+                        })
+                    }
+                    Ok(None) => {}
+                    Err(e) => out.push(Err(listing(&e))),
+                }
             }
-            if let Some(default) = ports
-                .git
-                .symbolic_ref(dir, "refs/remotes/origin/HEAD")
-                .map_err(|e| listing(&e))?
-                && let Some(name) = default.strip_prefix("refs/remotes/origin/")
-            {
-                skip.push(format!("refs/heads/{name}"));
-            }
-            for reference in ports.git.local_branches(dir).map_err(|e| listing(&e))? {
-                if skip.contains(&reference) {
+            let branches = match ports.git.local_branches(dir) {
+                Ok(b) => b,
+                Err(e) => {
+                    out.push(Err(listing(&e)));
                     continue;
                 }
-                let mut raw = RawLocator::with_cwd(reference, None);
-                raw.repo = Some(dir.to_path_buf());
-                out.push(self.canonicalize(&raw, ports)?);
+            };
+            for listed in branches {
+                if skip.contains(&listed) {
+                    continue;
+                }
+                out.push(
+                    full_ref(&listed)
+                        .map(|reference| {
+                            locator(
+                                "branch",
+                                None,
+                                &format!("{repo}#{reference}"),
+                                [("repo", repo.clone()), ("ref", reference)],
+                            )
+                        })
+                        .map_err(|e| {
+                            BrotError::new(e.code, format!("branch {listed}: {}", e.message))
+                        }),
+                );
             }
         }
-        Ok(out)
+        out
     }
 
     fn evaluate(&self, cond: &Condition<'_>, ports: &EvalPorts<'_>) -> Tri {

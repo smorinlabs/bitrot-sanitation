@@ -22,6 +22,8 @@ fn git(dir: &Path, args: &[&str]) {
         .args(args)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .expect("git runs");
     assert!(
@@ -160,9 +162,8 @@ fn discover_lists_linked_worktrees_and_branches_with_real_git() {
         reg.get(key)
             .unwrap()
             .discover(std::slice::from_ref(&near), &ports)
-            .unwrap()
             .into_iter()
-            .map(|l| l.key)
+            .map(|l| l.unwrap().key)
             .collect()
     };
     let c = common.display();
@@ -184,4 +185,53 @@ fn discover_lists_linked_worktrees_and_branches_with_real_git() {
     std::fs::remove_dir_all(&wt).unwrap();
     assert_eq!(GitCli.linked_worktrees(&common).unwrap(), vec![wt.clone()]);
     assert!(keys("worktree").is_empty());
+}
+
+mod slow {
+    use super::*;
+
+    /// D2: discovering 1,000 branches spawns no git per branch (it took
+    /// 10 s when each one was canonicalized).
+    #[test]
+    #[ignore = "slow: run with `just test-slow`"]
+    fn discovering_many_branches_is_fast() {
+        let root = support::temp_dir("git-many");
+        let repo = root.join("x");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let refs: String = (0..1000)
+            .map(|i| format!("create refs/heads/b{i:04} HEAD\n"))
+            .collect();
+        std::fs::write(root.join("refs.txt"), refs).unwrap();
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg("git update-ref --stdin < ../refs.txt")
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let reg = builtin_registry();
+        let ports = Ports {
+            fs: &SystemFs,
+            git: &GitCli,
+        };
+        let near = reg
+            .get("branch")
+            .unwrap()
+            .canonicalize(&RawLocator::new("main", &repo), &ports)
+            .unwrap();
+        let start = std::time::Instant::now();
+        let found = reg.get("branch").unwrap().discover(&[near], &ports);
+        let took = start.elapsed();
+        assert_eq!(found.len(), 1000);
+        assert!(found.iter().all(Result::is_ok));
+        assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+    }
 }

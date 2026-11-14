@@ -1150,7 +1150,7 @@ fn doctor_sessions_cleaning_and_discover_sections() {
          ses_1  liveness active → presumed-dead  (PID 4242 gone; transcript stale for 25200s)  fix recommended\n\
          1 object stuck in cleaning (obj_2); recovery of objects stuck in cleaning is not available yet (it arrives with clean, P05)\n\
          discover: candidates (not registered):\n\
-         \x20 branch  /Users/s/r/x/.git#refs/heads/fix  brot object register fix --type branch --repo /Users/s/r/x/.git\n\
+         \x20 branch  /Users/s/r/x/.git#refs/heads/fix  brot object register --type branch --repo /Users/s/r/x/.git -- refs/heads/fix\n\
          \x20 worktree  /Users/s/r/x-fix?repo=/Users/s/r/x/.git  brot object register /Users/s/r/x-fix --type worktree\n\
          2 changes; run 'brot doctor --fix' to apply\n"
     );
@@ -1173,4 +1173,52 @@ fn doctor_sessions_cleaning_and_discover_sections() {
         true
     );
     assert!(h.ok(&["brot", "doctor"]).ends_with("no changes\n"));
+}
+
+/// D2: every emitted register command, run as printed, registers exactly
+/// its candidate; branch names that look like refs or options included.
+#[test]
+fn discover_register_commands_register_exactly_their_candidates() {
+    use bitrot_sanitation_core::fakes::FakeRepo;
+    let mut h = Harness::new();
+    h.fs.dir("/Users/s/r/x/.git").dir("/Users/s/r/x-fix");
+    h.git.repo(FakeRepo {
+        common_dir: "/Users/s/r/x/.git".into(),
+        worktrees: vec!["/Users/s/r/x".into(), "/Users/s/r/x-fix".into()],
+        remotes: std::collections::BTreeMap::new(),
+        refs: [
+            "refs/heads/main",
+            "refs/heads/refs/heads/twin",
+            "refs/heads/refs/x",
+            "refs/heads/-dash",
+            "refs/heads/fix",
+        ]
+        .map(str::to_owned)
+        .into(),
+    });
+    h.git.symbolic("HEAD", "refs/heads/main");
+    h.env.cwd = Some("/Users/s/r/x".into());
+    h.ok(&["brot", "object", "register", ".", "--type", "worktree"]);
+    let v = json(&h.ok(&["brot", "doctor", "--discover", "--json"]));
+    let candidates = v["doctor"]["discover"]["candidates"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(candidates.len(), 5, "{candidates:#?}");
+    for c in &candidates {
+        let command = c["register"].as_str().unwrap();
+        assert!(
+            !command.contains(['\'', '"']),
+            "plain words only: {command}"
+        );
+        let args: Vec<&str> = command.split(' ').collect();
+        let registered = json(&h.ok(&[&args[..1], &["--json"], &args[1..]].concat()));
+        assert_eq!(
+            registered["object"]["locator"], c["locator"],
+            "{command} registered something else"
+        );
+        assert_eq!(registered["object"]["type"], c["type"]);
+    }
+    let v = json(&h.ok(&["brot", "doctor", "--discover", "--json"]));
+    assert_eq!(v["doctor"]["discover"]["candidates"], serde_json::json!([]));
 }

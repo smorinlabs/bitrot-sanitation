@@ -373,10 +373,12 @@ fn register_command(loc: &Locator) -> String {
     let q = |s: &str| shell_words::quote(s).into_owned();
     match loc.type_key {
         "worktree" => format!("brot object register {} --type worktree", q(field("path"))),
+        // The full ref after `--`: a name that looks like a ref or an
+        // option registers as itself.
         "branch" => format!(
-            "brot object register {} --type branch --repo {}",
-            q(field("ref").trim_start_matches("refs/heads/")),
-            q(field("repo"))
+            "brot object register --type branch --repo {} -- {}",
+            q(field("repo")),
+            q(field("ref"))
         ),
         other => format!("brot object register {} --type {other}", q(loc.display())),
     }
@@ -627,9 +629,11 @@ impl Services<'_> {
                 .cloned()
                 .collect();
             for key in self.types.keys() {
-                match self.types.get(key)?.discover(&group, &self.ports) {
-                    Ok(locs) => found.extend(locs),
-                    Err(e) => section.errors.push(format!("{repo}: {}", e.message)),
+                for item in self.types.get(key)?.discover(&group, &self.ports) {
+                    match item {
+                        Ok(loc) => found.push(loc),
+                        Err(e) => section.errors.push(format!("{repo}: {}", e.message)),
+                    }
                 }
             }
         }
@@ -1286,6 +1290,45 @@ mod tests {
     /// FR-STAT-3: worktrees and local branches near registered objects,
     /// minus registered ones, the primary checkout, and the checked-out and
     /// default branches; nothing is registered, even with `--fix`.
+    /// D2: one item that cannot be canonicalized is reported and the rest
+    /// of its type is still listed.
+    #[test]
+    fn one_bad_candidate_does_not_hide_the_others() {
+        let w = World::new();
+        w.fs.dir("/q/y/.git")
+            .dir("/q/y-ok")
+            .symlink("/q/y-bad", "/q/nowhere");
+        w.git.repo(FakeRepo {
+            common_dir: "/q/y/.git".into(),
+            worktrees: vec!["/q/y".into(), "/q/y-bad".into(), "/q/y-ok".into()],
+            remotes: std::collections::BTreeMap::new(),
+            refs: ["refs/heads/a\u{a0}b", "refs/heads/other"]
+                .map(str::to_owned)
+                .into(),
+        });
+        let o = w.register(&human(), "worktree", "/q/y");
+        let mut req = w.request(&|_| {});
+        req.object = Some(o);
+        req.discover = true;
+        let d = w.doctor(&human(), &req).discover.unwrap();
+        let got: Vec<&str> = d.candidates.iter().map(|c| c.locator.as_str()).collect();
+        assert_eq!(
+            got,
+            vec!["/q/y/.git#refs/heads/other", "/q/y-ok?repo=/q/y/.git"]
+        );
+        assert_eq!(d.errors.len(), 2, "{:?}", d.errors);
+        assert!(
+            d.errors.iter().any(|e| e.contains("/q/y-bad")),
+            "{:?}",
+            d.errors
+        );
+        assert!(
+            d.errors.iter().any(|e| e.contains("a\u{a0}b")),
+            "{:?}",
+            d.errors
+        );
+    }
+
     #[test]
     fn discover_lists_candidates_and_registers_nothing() {
         let w = World::new();
@@ -1325,7 +1368,7 @@ mod tests {
             );
             assert_eq!(
                 d.candidates[0].register,
-                "brot object register fix --type branch --repo /r/x/.git"
+                "brot object register --type branch --repo /r/x/.git -- refs/heads/fix"
             );
             assert_eq!(
                 d.candidates[1].register,
@@ -1613,6 +1656,8 @@ mod fix_tests {
             .get("worktree")
             .unwrap()
             .discover(&[wt], &w.svc().ports)
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(
             found.iter().map(|l| l.key.as_str()).collect::<Vec<_>>(),
