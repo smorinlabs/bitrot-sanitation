@@ -538,6 +538,7 @@ impl Services<'_> {
                 status,
                 reason,
                 needs_validation: needs_validation.unwrap_or(o.needs_validation),
+                checked_at: now.to_owned(),
                 now: now.to_owned(),
             },
         )?;
@@ -1240,6 +1241,7 @@ mod tests {
                     status,
                     reason: "seeded".to_owned(),
                     needs_validation: o.needs_validation,
+                    checked_at: "2026-11-12T08:00:00.000Z".to_owned(),
                     now: "2026-11-12T08:00:00.000Z".to_owned(),
                 },
             )
