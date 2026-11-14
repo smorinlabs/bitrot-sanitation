@@ -12,10 +12,12 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 use serde_json::json;
 
-use super::evaluate::{evaluation_candidates, next_state, object_cleaned};
+use super::evaluate::{
+    Timed, evaluation_candidates, legacy_branch_blockers, next_state, object_cleaned,
+};
 use super::{Actor, Scope, Services, SessionLiveness, not_found, require_object};
 use crate::context::{Caller, SessionRef};
-use crate::error::BrotError;
+use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     Action, BlockerId, BlockerRow, BlockerState, ConditionKind, ObjectId, ObjectRow, Status,
 };
@@ -238,8 +240,8 @@ pub struct CleaningSection {
 
 /// A `branch-merged` blocker written before P03 (review D5): its stored
 /// reference is the raw `--ref` text, without the repository and base, so
-/// it evaluates `unknown` forever. Detected by the simple rule that the
-/// reference has no ` into `.
+/// it evaluates `unknown` forever. Detected by the evaluation code's
+/// [`legacy_branch_blockers`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LegacyBlocker {
     /// `blk_<n>`.
@@ -252,27 +254,21 @@ pub struct LegacyBlocker {
     pub advice: String,
 }
 
-fn legacy_blockers(blockers: &[BlockerRow]) -> Vec<LegacyBlocker> {
-    blockers
-        .iter()
-        .filter(|b| {
-            b.kind == crate::model::BlockerKind::Checked
-                && b.condition == Some(ConditionKind::BranchMerged)
-                && b.state != BlockerState::Resolved
-        })
-        .filter_map(|b| {
-            let reference = b.reference.clone().unwrap_or_default();
-            (!reference.contains(" into ")).then(|| LegacyBlocker {
-                id: b.id,
-                object: b.object_id,
-                advice: format!(
-                    "written before P03 and never evaluated; resolve it with 'brot blocker \
-                     resolve {}' and add it again with 'brot blocker add {} --condition \
-                     branch-merged --ref <branch> --base <base>'",
-                    b.id, b.object_id
-                ),
-                reference,
-            })
+/// The report rows for the legacy blockers the evaluation code detects
+/// ([`legacy_branch_blockers`]): one detector for both.
+fn legacy_rows(found: Vec<super::BlockerView>) -> Vec<LegacyBlocker> {
+    found
+        .into_iter()
+        .map(|b| LegacyBlocker {
+            id: b.id,
+            object: b.object,
+            advice: format!(
+                "written before P03 and never evaluated; resolve it with 'brot blocker \
+                 resolve {}' and add it again with 'brot blocker add {} --condition \
+                 branch-merged --ref <branch> --base <base>'",
+                b.id, b.object
+            ),
+            reference: b.reference.unwrap_or_default(),
         })
         .collect()
 }
@@ -429,6 +425,10 @@ fn register_command(loc: &Locator) -> String {
     }
 }
 
+/// What doctor's evaluation gives: the summary, the report's results in
+/// blocker order, and the timed results `--fix` records.
+type DoctorEvaluation = (EvaluationCheck, Vec<(BlockerRow, Tri)>, Vec<Timed>);
+
 /// One object's gathered facts, kept for the `--fix` write.
 struct Gathered {
     row: ObjectRow,
@@ -468,7 +468,7 @@ impl Services<'_> {
         caller: &Caller,
         req: &DoctorRequest<'_>,
     ) -> Result<DoctorReport, BrotError> {
-        let (rows, blockers, whole_machine) = store::read(self.store, |r| {
+        let (rows, blockers, whole_machine, legacy) = store::read(self.store, |r| {
             if let Some(SessionRef::Id(id)) = &caller.session {
                 r.session(*id)?
                     .ok_or_else(|| not_found(format!("session {id}")))?;
@@ -488,10 +488,11 @@ impl Services<'_> {
                 .collect();
             let whole =
                 req.object.is_none() && Self::scope_session(r, caller, req.scope)?.is_none();
-            Ok((rows, blockers, whole))
+            let legacy = legacy_rows(legacy_branch_blockers(r, &rows)?);
+            Ok((rows, blockers, whole, legacy))
         })?;
 
-        let (evaluation, results) = self.doctor_evaluate(&rows, whole_machine, req)?;
+        let (evaluation, results, timed) = self.doctor_evaluate(&rows, whole_machine, req)?;
         let liveness = self.liveness_check(req.liveness, req.stale_after)?;
         let orphaned: BTreeSet<ObjectId> = liveness.orphaned.iter().copied().collect();
 
@@ -539,7 +540,7 @@ impl Services<'_> {
             sessions: liveness.sessions,
             cleaning,
             discover,
-            legacy_blockers: legacy_blockers(&blockers),
+            legacy_blockers: legacy,
             changes,
         };
         let detail = |report: &DoctorReport| {
@@ -563,16 +564,13 @@ impl Services<'_> {
             })?;
             return Ok(report);
         }
-        let recorded: Vec<(BlockerRow, Option<Tri>)> = results
-            .iter()
-            .map(|(b, t)| (b.clone(), Some(t.clone())))
-            .collect();
         store::write(self.store, |tx| {
             super::liveness::apply_judged(tx, &report.sessions, &now)?;
             // Read-only here too: reviving or creating the caller's
             // session would write facts the report did not show.
             let actor = observed_actor(tx, caller)?;
-            self.record_evaluations(tx, caller, &recorded, &mut Some(actor), &now)?;
+            // Each result with the time its own check ran (review E2).
+            self.record_timed(tx, actor, &timed, &now)?;
             for (check, g) in report.objects.iter_mut().zip(&gathered) {
                 check.fixed = self.fix_one(tx, actor, check, g, &now)?;
             }
@@ -583,14 +581,21 @@ impl Services<'_> {
     }
 
     /// Evaluate the checked blockers of `rows`, or skip it without the
-    /// `on-demand` trigger. `object-cleaned` is read from the store now, so
-    /// the report and `--fix` use one result.
+    /// `on-demand` trigger, through the shared [`Services::evaluate_timed`]
+    /// (network checks first, each result stamped with its own check
+    /// time). `object-cleaned` is read from the store now, so the report
+    /// and `--fix` use one result. Returns the report's results in blocker
+    /// order and the timed ones `--fix` records.
+    ///
+    /// # Errors
+    /// `BROT901` when a signal stopped the evaluation: a report from a
+    /// partial list is never shown or written. Storage failure.
     fn doctor_evaluate(
         &self,
         rows: &[ObjectRow],
         whole_machine: bool,
         req: &DoctorRequest<'_>,
-    ) -> Result<(EvaluationCheck, Vec<(BlockerRow, Tri)>), BrotError> {
+    ) -> Result<DoctorEvaluation, BrotError> {
         if !req.evaluate {
             return Ok((
                 EvaluationCheck {
@@ -603,6 +608,7 @@ impl Services<'_> {
                     ),
                 },
                 Vec::new(),
+                Vec::new(),
             ));
         }
         let candidates = store::read(self.store, |r| evaluation_candidates(r, rows))?;
@@ -613,21 +619,37 @@ impl Services<'_> {
                 if n == 1 { "" } else { "s" }
             ));
         }
-        let evaluated = self.evaluate_all(candidates, req.forge);
-        let results = store::read(self.store, |r| {
+        let evaluated = self.evaluate_timed(candidates, req.forge);
+        if req.forge.cancelled() {
+            return Err(BrotError::new(
+                ErrorCode::Interrupted,
+                "interrupted; nothing was written",
+            ));
+        }
+        let timed = store::read(self.store, |r| {
             evaluated
                 .iter()
-                .map(|(b, tri)| {
-                    Ok((
-                        b.clone(),
-                        match tri {
-                            Some(t) => t.clone(),
-                            None => object_cleaned(r, b.reference.as_deref())?,
+                .map(|t| {
+                    Ok(match &t.tri {
+                        Some(tri) => Timed {
+                            blocker: t.blocker.clone(),
+                            tri: Some(tri.clone()),
+                            at: t.at.clone(),
                         },
-                    ))
+                        None => Timed {
+                            at: self.now(),
+                            tri: Some(object_cleaned(r, t.blocker.reference.as_deref())?),
+                            blocker: t.blocker.clone(),
+                        },
+                    })
                 })
                 .collect::<Result<Vec<_>, BrotError>>()
         })?;
+        let mut results: Vec<(BlockerRow, Tri)> = timed
+            .iter()
+            .filter_map(|t| t.tri.clone().map(|tri| (t.blocker.clone(), tri)))
+            .collect();
+        results.sort_by_key(|(b, _)| b.id);
         Ok((
             EvaluationCheck {
                 ran: true,
@@ -635,6 +657,7 @@ impl Services<'_> {
                 skipped: None,
             },
             results,
+            timed,
         ))
     }
 
@@ -1201,6 +1224,98 @@ mod tests {
                 ),
             }]
         );
+    }
+
+    /// A forge whose call re-creates a path, like a file put back while a
+    /// slow `gh` call runs.
+    struct RecreatingForge<'a> {
+        fs: &'a FakeFs,
+        path: &'static str,
+    }
+
+    impl ForgePort for RecreatingForge<'_> {
+        fn pr_state(&self, _url: &str) -> std::io::Result<PrState> {
+            self.fs.file(self.path);
+            Ok(PrState::Merged)
+        }
+    }
+
+    /// Follow-up 2 (review E2 on the doctor path): `--fix` writes each
+    /// blocker's `last_evaluated_at` from the time its own check ran,
+    /// network checks first.
+    #[test]
+    fn each_result_carries_the_time_its_check_ran() {
+        let w = World::new();
+        let o = w.register(&human(), "file", "/r/x/a");
+        let blocker = |condition, reference: &str| {
+            w.svc()
+                .blocker_add(
+                    &human(),
+                    o,
+                    &BlockerSpec::Checked {
+                        condition,
+                        reference: reference.to_owned(),
+                        base: None,
+                    },
+                    Path::new("/r/x"),
+                )
+                .unwrap()
+                .id
+        };
+        let path = blocker(ConditionKind::PathAbsent, "/r/x/later");
+        let pr = blocker(ConditionKind::PrMergedOrClosed, PR);
+        let forge = RecreatingForge {
+            fs: &w.fs,
+            path: "/r/x/later",
+        };
+        let mut req = w.request(&|_| {});
+        req.fix = true;
+        req.forge = &forge;
+        let r = w.doctor(&human(), &req);
+        let result = |id| {
+            r.objects[0]
+                .blockers
+                .iter()
+                .find(|b| b.id == id)
+                .unwrap()
+                .result
+        };
+        assert_eq!((result(pr), result(path)), ("true", "false"));
+        let row = |id| store::read(&w.store, |r| r.blocker(id)).unwrap().unwrap();
+        let (p, q) = (row(pr).last_evaluated_at, row(path).last_evaluated_at);
+        assert!(p.is_some() && p < q, "{p:?} then {q:?}");
+        let doctor_ts = store::read(&w.store, |r| r.actions(None))
+            .unwrap()
+            .into_iter()
+            .rfind(|a| a.action == Action::Doctor)
+            .unwrap()
+            .ts;
+        assert!(
+            q.as_deref() < Some(doctor_ts.as_str()),
+            "stamped before the write"
+        );
+    }
+
+    /// Follow-up 3: a signal during evaluation stops doctor before any
+    /// report or write; the command then exits 130 or 143.
+    #[test]
+    fn a_cancelled_doctor_reports_and_writes_nothing() {
+        let w = World::new();
+        let o = w.register(&human(), "file", "/r/x/a");
+        w.block_on_pr(o);
+        w.block_on_pr(w.register(&human(), "file", "/r/x/b"));
+        w.forge.pr(PR, PrState::Merged);
+        w.forge.cancel_after(1);
+        let before = store::read(&w.store, |r| r.snapshot()).unwrap().tables;
+        for fix in [false, true] {
+            let mut req = w.request(&|_| {});
+            req.scope = Scope::All;
+            req.fix = fix;
+            let e = w.svc().doctor(&human(), &req).unwrap_err();
+            assert_eq!(e.code, crate::ErrorCode::Interrupted, "fix={fix}");
+        }
+        let after = store::read(&w.store, |r| r.snapshot()).unwrap().tables;
+        assert_eq!(before, after, "nothing written");
     }
 
     #[test]

@@ -1254,3 +1254,28 @@ fn an_unknown_last_check_is_shown_as_unknown() {
         "{list}"
     );
 }
+
+/// Follow-up 3: a signal during doctor's evaluation fails with BROT901
+/// (exit 130; 143 for SIGTERM, set by the facade), prints no report, and
+/// writes nothing.
+#[test]
+fn a_cancelled_doctor_prints_and_writes_nothing() {
+    let h = doctor_scenario();
+    h.forge.cancel_after(1);
+    let n = action_count(&h);
+    for args in [
+        &["brot", "doctor"][..],
+        &["brot", "doctor", "--fix"],
+        &["brot", "doctor", "--json"],
+    ] {
+        match h.run_with(args, &INFO) {
+            (Err(CliError::Failure { error, .. }), out) => {
+                assert_eq!(error.code.as_str(), "BROT901", "{args:?}");
+                assert_eq!(error.code.exit().code(), 130);
+                assert!(out.is_empty(), "{args:?} printed {out}");
+            }
+            other => panic!("{args:?}: {other:?}"),
+        }
+    }
+    assert_eq!(action_count(&h), n);
+}

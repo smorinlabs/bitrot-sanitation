@@ -612,9 +612,17 @@ pub struct FakeForge {
     states: Mutex<BTreeMap<String, PrState>>,
     failing: Mutex<bool>,
     calls: Mutex<Vec<String>>,
+    cancel_after: Mutex<Option<usize>>,
 }
 
 impl FakeForge {
+    /// Report a pending signal (`cancelled`) once `n` calls were made,
+    /// like SIGINT arriving during a slow `gh` call.
+    pub fn cancel_after(&self, n: usize) -> &Self {
+        *self.cancel_after.lock().expect("fake forge lock") = Some(n);
+        self
+    }
+
     /// No PRs.
     #[must_use]
     pub fn new() -> Self {
@@ -658,6 +666,11 @@ impl ForgePort for FakeForge {
             .get(url)
             .copied()
             .ok_or_else(|| io::Error::other(format!("no pull request found for {url}")))
+    }
+
+    fn cancelled(&self) -> bool {
+        let after = *self.cancel_after.lock().expect("fake forge lock");
+        after.is_some_and(|n| self.calls.lock().expect("fake forge lock").len() >= n)
     }
 }
 

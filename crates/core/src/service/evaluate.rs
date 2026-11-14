@@ -116,9 +116,9 @@ pub fn blocker_hints(b: &BlockerView) -> Vec<String> {
 
 /// One check's result and the time it ran (review E2).
 pub(super) struct Timed {
-    blocker: BlockerRow,
-    tri: Option<Tri>,
-    at: String,
+    pub(super) blocker: BlockerRow,
+    pub(super) tri: Option<Tri>,
+    pub(super) at: String,
 }
 
 /// One blocker evaluated by `blocker evaluate`.
@@ -221,55 +221,11 @@ impl Services<'_> {
         out
     }
 
-    /// Evaluate each candidate outside any transaction (NFR-2a: a
-    /// `pr-merged-or-closed` blocker makes a network call). `None` marks
-    /// `object-cleaned`, which is read from the store when recorded.
-    pub(super) fn evaluate_all(
-        &self,
-        candidates: Vec<BlockerRow>,
-        forge: &dyn ForgePort,
-    ) -> Vec<(BlockerRow, Option<Tri>)> {
-        let mut out: Vec<_> = self
-            .evaluate_timed(candidates, forge)
-            .into_iter()
-            .map(|t| (t.blocker, t.tri))
-            .collect();
-        // Callers (doctor) report in blocker order.
-        out.sort_by_key(|(b, _)| b.id);
-        out
-    }
-
     /// Store evaluation results inside the caller's write (FR-STAT-8):
-    /// each result and time, the state change, a `blocker-evaluate` action
-    /// per change, and the object's recomputed status (FR-OBJ-4a). `actor`
-    /// is resolved on the first change and reused.
-    pub(super) fn record_evaluations(
-        &self,
-        tx: &mut dyn StoreTx,
-        caller: &Caller,
-        results: &[(BlockerRow, Option<Tri>)],
-        actor: &mut Option<Actor>,
-        now: &str,
-    ) -> Result<Vec<BlockerEvaluation>, BrotError> {
-        // Never `Services::actor`: recording an evaluation must not revive
-        // or create a session (review E4).
-        let actor = match *actor {
-            Some(a) => a,
-            None => *actor.insert(super::doctor::observed_actor(tx, caller)?),
-        };
-        let timed: Vec<Timed> = results
-            .iter()
-            .map(|(b, tri)| Timed {
-                blocker: b.clone(),
-                tri: tri.clone(),
-                at: now.to_owned(),
-            })
-            .collect();
-        self.record_timed(tx, actor, &timed, now)
-    }
-
-    /// [`Services::record_evaluations`] with each result's own check time
-    /// as its `last_evaluated_at`; `object-cleaned`, read here, gets `now`.
+    /// each result with its own check time as its `last_evaluated_at`
+    /// (`object-cleaned`, read here, gets `now`), the state change, a
+    /// `blocker-evaluate` action per change, and the object's recomputed
+    /// status (FR-OBJ-4a).
     pub(super) fn record_timed(
         &self,
         tx: &mut dyn StoreTx,
