@@ -17,7 +17,19 @@
 //! Later lanes extend this: session start and end, subagents, compaction
 //! and PID capture (P04-T03); recognizer registrations (P04-T02); the
 //! session-start context and background evaluation (P04-T04).
-//! [`RecordOnly`] is this lane's dispatcher.
+//! [`RecordOnly`] is this lane's dispatcher. The lanes compose into one
+//! dispatcher whose `Facts` is a struct of each lane's facts, and whose
+//! `apply` runs each lane's in-transaction step in turn (sessions first, so
+//! registrations can name the session).
+//!
+//! **Do not call a [`crate::service::Services`] method from `apply`.** Each
+//! opens its own `store.write`, and the store is already inside this
+//! transaction: SQLite's connection mutex (and the fake's) would deadlock.
+//! As of P04-T01, `Services::register` canonicalizes through ports and then
+//! writes in its own transaction, and the session auto-create
+//! (`Services::actor`) is private. A lane that needs them splits them: the
+//! canonicalization goes in `gather`, and an in-transaction function that
+//! takes `&mut dyn StoreTx` goes in `apply`.
 
 use super::event::{HookEvent, IgnoreReason, Parsed};
 use super::output::HookOutput;

@@ -38,6 +38,9 @@ impl Env {
             .env_remove("BROT_CONFIG")
             .env_remove("BROT_LOG_LEVEL")
             .env_remove("BROT_HOOK_TEST_PANIC")
+            .env_remove("MUSE_PLUGIN_ROOT")
+            .env_remove("CLAUDE_PLUGIN_ROOT")
+            .env_remove("PLUGIN_ROOT")
             .envs(support::config_env());
         for key in support::SESSION_ENV {
             cmd.env_remove(key);
@@ -285,4 +288,44 @@ fn hook_is_hidden_from_the_command_list_and_documented_in_help() {
         text.contains("<HARNESS>") && text.contains("exits 0"),
         "{text}"
     );
+}
+
+#[test]
+fn the_plugin_version_is_read_from_the_manifest() {
+    let env = Env::new("hook-plugin").with_db();
+    let root = env.dir.join("plugin");
+    std::fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+    std::fs::write(
+        root.join(".claude-plugin/plugin.json"),
+        r#"{"name":"brot","version":"0.4.0"}"#,
+    )
+    .unwrap();
+    env.hook_with(
+        &["claude-code", "session-start"],
+        &fixture("claude-code/SessionStart.json"),
+        |c| {
+            c.env("CLAUDE_PLUGIN_ROOT", &root);
+        },
+    );
+    // Without a plugin root: no version.
+    env.hook(&["claude-code", "pre-tool"], b"{}");
+    let conn = Connection::open(&env.db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT plugin_version FROM hook_events ORDER BY id")
+        .unwrap();
+    let got: Vec<Option<String>> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(got, [Some("0.4.0".to_owned()), None]);
+}
+
+#[test]
+fn an_error_is_logged_even_at_the_error_level() {
+    let env = Env::new("hook-level").with_db();
+    env.hook_with(&["claude-code", "session-start"], b"{", |c| {
+        c.env("BROT_LOG_LEVEL", "error");
+    });
+    assert_eq!(env.log().len(), 1, "{:?}", env.log());
 }

@@ -5,11 +5,13 @@
 //! it was not acted on. Adapters normalize harness differences here, so no
 //! later lane needs to know which harness puts the parent where:
 //!
-//! - [`HookEvent::session`] is always the top-level (parent) session's
-//!   harness ID, and [`HookEvent::subagent`] the child, when the event came
-//!   from inside a subagent. Claude Code sends the parent in `session_id`;
-//!   Muse sends the child there and the parent only in `MUSE_SESSION_ID`
-//!   (P04-TS01 D2, D12).
+//! - [`HookEvent::session`] is the parent session's harness ID and
+//!   [`HookEvent::subagent`] the child, when the event came from inside a
+//!   subagent and the harness says which parent. Claude Code sends the
+//!   parent in `session_id`; Muse sends the child there and the parent only
+//!   in `MUSE_SESSION_ID` (P04-TS01 D2, D12). When the harness does not say
+//!   (OpenCode child tool events; Muse without `MUSE_SESSION_ID`),
+//!   `session` is the event's own session and `subagent` is `None`.
 //! - A tool use carries what the recognizers need and nothing else: the
 //!   command line, its working directory, whether it failed, and its output
 //!   for a shell; the path and what is known about creation for a file write.
@@ -35,7 +37,8 @@ pub enum Parsed {
 pub struct HookEvent {
     /// The harness that sent it.
     pub harness: Harness,
-    /// The top-level session's harness ID (the parent for subagent events).
+    /// The parent session's harness ID when the harness names it (always
+    /// for subagent start and stop); otherwise the event's own session.
     pub session: String,
     /// The child's harness ID when the event came from inside a subagent;
     /// `None` when it came from the session itself or the harness does not
@@ -176,8 +179,6 @@ pub enum IgnoreReason {
     /// A Muse subagent event without `MUSE_SESSION_ID`, so the parent is
     /// unknown (D2). No link is guessed.
     NoParentSession,
-    /// The event names no session (OpenCode `location.shutdown`).
-    NoSession,
 }
 
 impl Ignored {

@@ -33,7 +33,7 @@ use std::time::Duration;
 use bitrot_sanitation_core::hook::dispatch::{HookReport, HookRequest, RecordOnly, handle};
 use bitrot_sanitation_core::hook::output::render;
 use bitrot_sanitation_core::hook::{HookEnv, MAX_NAME, MAX_PAYLOAD, bounded};
-use bitrot_sanitation_core::model::{Harness, format_ts};
+use bitrot_sanitation_core::model::{Harness, HookOutcome, format_ts};
 use bitrot_sanitation_core::store::Store;
 
 use crate::paths::Dirs;
@@ -51,10 +51,17 @@ pub fn is_invocation(args: &[OsString]) -> bool {
         && !args.iter().skip(2).any(|a| a == "-h" || a == "--help")
 }
 
-/// Run one hook. Always exits 0.
+/// Run one hook. Always exits 0: everything, including log setup and the
+/// panic report, runs inside one outer `catch_unwind` whose result is
+/// discarded.
 #[must_use]
 pub fn run(args: &[OsString]) -> ExitCode {
     panic::set_hook(Box::new(|_| {}));
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| guarded(args)));
+    ExitCode::SUCCESS
+}
+
+fn guarded(args: &[OsString]) {
     let dirs = Dirs::from_process_env().ok();
     install_log(dirs.as_ref().map(Dirs::hook_log));
     let arg = |i: usize| args.get(i).map(|a| bounded(&a.to_string_lossy(), MAX_NAME));
@@ -82,7 +89,6 @@ pub fn run(args: &[OsString]) -> ExitCode {
             );
         }
     }
-    ExitCode::SUCCESS
 }
 
 fn body(harness: Option<&str>, event: Option<&str>, dirs: Option<&Dirs>) {
@@ -143,13 +149,14 @@ fn log_report(harness: Harness, event: &str, report: &HookReport, store_problem:
     if let Some(p) = store_problem {
         why.push(format!("not recorded: {p}"));
     }
-    tracing::warn!(
-        harness = harness.as_str(),
-        event,
-        outcome = report.outcome.as_str(),
-        "{}",
-        why.join("; ")
-    );
+    let why = why.join("; ");
+    let (harness, outcome) = (harness.as_str(), report.outcome.as_str());
+    // An error is logged at `error`, so `BROT_LOG_LEVEL=error` keeps it.
+    if report.outcome == HookOutcome::Error {
+        tracing::error!(harness, event, outcome, "{why}");
+    } else {
+        tracing::warn!(harness, event, outcome, "{why}");
+    }
 }
 
 fn ignore_label(r: &bitrot_sanitation_core::hook::IgnoreReason) -> String {

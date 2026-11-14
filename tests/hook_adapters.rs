@@ -382,7 +382,7 @@ fn codex_documented_fixtures() {
     assert_eq!(start.transcript, None, "transcript_path is nullable (docs)");
     assert!(matches!(
         tool(&c, "documented/PostToolUse.bash-worktree.json"),
-        ToolUse::Shell { failed: false, .. }
+        ToolUse::Shell { failed: true, .. }
     ));
     assert!(matches!(
         &event(&c, "documented/SubagentStart.json").kind,

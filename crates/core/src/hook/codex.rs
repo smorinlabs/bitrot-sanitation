@@ -11,8 +11,11 @@
 //!   `agent_type`.
 //! - `Bash`: `tool_input.command`. The `tool_response` shape is not
 //!   documented, so the output is taken from a string response or an
-//!   object's `stdout` / `output`, and an object's non-zero `exit_code`
-//!   marks the command failed.
+//!   object's `stdout` / `output`. The documentation does not say that
+//!   `PostToolUse` fires only for a zero exit (OpenCode's equivalent does
+//!   not, D10), so the command counts as failed unless the response gives
+//!   `exit_code: 0`: a recognizer then registers nothing from Codex until a
+//!   capture shows where the exit status is.
 //! - `apply_patch` is ignored: one patch can add, change, and delete several
 //!   files, and its response is undocumented, so no single file write can
 //!   be reported without guessing.
@@ -49,14 +52,13 @@ fn tool(v: &Value, failed: bool) -> Result<Result<ToolUse, IgnoreReason>, BrotEr
             .map(str::to_owned),
         None => None,
     };
-    let exit_failed = response
+    let exit = response
         .and_then(|r| r.get("exit_code"))
-        .and_then(Value::as_i64)
-        .is_some_and(|c| c != 0);
+        .and_then(Value::as_i64);
     Ok(Ok(ToolUse::Shell {
         command: required(v, "/tool_input/command")?.to_owned(),
         cwd: path_at(v, "/cwd"),
-        failed: failed || exit_failed,
+        failed: failed || exit != Some(0),
         output,
     }))
 }
