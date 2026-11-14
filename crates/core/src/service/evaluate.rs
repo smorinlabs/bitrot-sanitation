@@ -229,10 +229,14 @@ impl Services<'_> {
         candidates: Vec<BlockerRow>,
         forge: &dyn ForgePort,
     ) -> Vec<(BlockerRow, Option<Tri>)> {
-        self.evaluate_timed(candidates, forge)
+        let mut out: Vec<_> = self
+            .evaluate_timed(candidates, forge)
             .into_iter()
             .map(|t| (t.blocker, t.tri))
-            .collect()
+            .collect();
+        // Callers (doctor) report in blocker order.
+        out.sort_by_key(|(b, _)| b.id);
+        out
     }
 
     /// Store evaluation results inside the caller's write (FR-STAT-8):
@@ -247,9 +251,11 @@ impl Services<'_> {
         actor: &mut Option<Actor>,
         now: &str,
     ) -> Result<Vec<BlockerEvaluation>, BrotError> {
+        // Never `Services::actor`: recording an evaluation must not revive
+        // or create a session (review E4).
         let actor = match *actor {
             Some(a) => a,
-            None => *actor.insert(self.actor(tx, caller, now)?),
+            None => *actor.insert(super::doctor::observed_actor(tx, caller)?),
         };
         let timed: Vec<Timed> = results
             .iter()

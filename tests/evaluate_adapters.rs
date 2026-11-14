@@ -364,6 +364,19 @@ mod real_git {
         assert!(is_false(&got), "rebased empty branch: {got:?}");
     }
 
+    /// An empty branch moved back to an older base commit is not merged
+    /// work either.
+    #[test]
+    fn e1a_moving_an_empty_branch_backwards_does_not_satisfy() {
+        let r = Repo::new("e1back");
+        r.commit("m1");
+        r.git(&["branch", "feat"]);
+        let reference = r.reference();
+        r.git(&["branch", "-f", "feat", "main~1"]);
+        let got = r.eval(&reference);
+        assert!(is_false(&got), "moved back: {got:?}");
+    }
+
     /// Review E1 (b): moving a branch with unmerged work onto the base
     /// does not merge that work.
     #[test]

@@ -429,7 +429,9 @@ pub fn branch_merged_reference(
 /// names no repository or base and can never be evaluated.
 #[must_use]
 pub fn is_legacy_branch_merged(reference: &str) -> bool {
-    !reference.is_empty() && !reference.contains(char::is_whitespace)
+    !reference.trim().is_empty()
+        && !reference.contains(" into ")
+        && BranchMergedRef::parse(reference).is_none()
 }
 
 /// Evaluate `branch-merged` with local git only (design §6.2).
@@ -488,7 +490,8 @@ fn branch_merged(reference: &str, ports: &EvalPorts<'_>) -> Tri {
 /// E1): only its own later commits, brought into the base by a merge
 /// commit, satisfy it. The tip must have moved, must not be the base tip,
 /// and must not be one of the base's own first-parent commits since the
-/// recorded tip. Work fast-forwarded into the base is indistinguishable
+/// recorded tip, nor an ancestor of the recorded tip (a ref moved
+/// backwards). Work fast-forwarded into the base is indistinguishable
 /// from moving the branch onto the base, so it stays false.
 fn own_commits_merged(
     git: &dyn crate::ports::GitPort,
@@ -506,6 +509,12 @@ fn own_commits_merged(
     };
     if current == recorded || current == base {
         return not_yet();
+    }
+    // Moved back to (or onto something already under) the recorded tip.
+    match git.is_ancestor(repo, current, recorded) {
+        Ok(true) => return not_yet(),
+        Ok(false) => {}
+        Err(e) => return Tri::Unknown(format!("git merge-base: {e}")),
     }
     match git.first_parent_commits(repo, recorded, base) {
         Ok(chain) if chain.iter().any(|c| c == current) => not_yet(),

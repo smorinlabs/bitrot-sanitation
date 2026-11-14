@@ -1180,6 +1180,11 @@ mod evaluate {
             .merged("b0", "mg")
             .first_parent("b0", "mg", &["mg"]);
         assert_eq!(eval_feat(&git, &fs, "b0", true), Tri::True);
+        // feat moved back to an older main commit a9 (C is an ancestor of
+        // R): not its own work either.
+        let (fs, git) = sha_world("b0", "a9");
+        git.merged("a9", "b0");
+        assert_eq!(eval_feat(&git, &fs, "b0", true), no_own_commits());
         // Known limit: f1 fast-forwarded into main stays false.
         let (fs, git) = sha_world("f1", "f1");
         git.merged("b0", "f1").first_parent("b0", "f1", &["f1"]);
@@ -1261,6 +1266,10 @@ mod evaluate {
         );
         assert!(is_legacy_branch_merged("feature"));
         assert!(is_legacy_branch_merged("refs/heads/feature"));
+        assert!(
+            is_legacy_branch_merged("my feature"),
+            "any raw text without ` into `"
+        );
         let current = tipped_ref("refs/heads/feat", "refs/heads/main", "ab12", false);
         assert!(!is_legacy_branch_merged(&current));
         assert!(!is_legacy_branch_merged(&merged_ref(
