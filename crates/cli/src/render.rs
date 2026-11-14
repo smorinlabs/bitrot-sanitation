@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use bitrot_sanitation_core::model::Source;
 use bitrot_sanitation_core::service::{
     BlockerView, Hint, MarkCleaned, ObjectDetail, ObjectSummary, Registered, SessionDetail,
-    SessionSummary, Verified,
+    SessionSummary, ValidationItem, Verified,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -37,6 +37,8 @@ pub enum Rendered {
     SessionDetail(Box<SessionDetail>),
     /// A listing followed by hint lines; `hints[]` in JSON (design §7).
     Hinted(Box<Rendered>, Vec<Hint>),
+    /// `blocker list` followed by validation work (FR-OBJ-5c).
+    WithValidation(Box<Rendered>, Vec<ValidationItem>),
 }
 
 impl Rendered {
@@ -218,6 +220,12 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
             }
             Ok(())
         }
+        Rendered::WithValidation(inner, items) => {
+            table(inner, out)?;
+            items
+                .iter()
+                .try_for_each(|v| writeln!(out, "{}  {}", object_line(&v.object, true), v.label))
+        }
         Rendered::Hinted(inner, hints) => {
             table(inner, out)?;
             hints
@@ -238,7 +246,9 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Blockers(v) => v.iter().map(|b| b.id.to_string()).collect(),
         Rendered::Sessions(v) => v.iter().map(|s| s.id.to_string()).collect(),
         Rendered::SessionDetail(d) => vec![d.summary.id.to_string()],
-        Rendered::Hinted(inner, _) => return names(inner, out),
+        Rendered::Hinted(inner, _) | Rendered::WithValidation(inner, _) => {
+            return names(inner, out);
+        }
     };
     ids.iter().try_for_each(|i| writeln!(out, "{i}"))
 }
@@ -256,6 +266,13 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::Blockers(v) => json!({ "blockers": v }),
         Rendered::Sessions(v) => json!({ "sessions": v }),
         Rendered::SessionDetail(d) => json!({ "session": d }),
+        Rendered::WithValidation(inner, items) => {
+            let mut doc = json_document(inner);
+            if let Some(map) = doc.as_object_mut() {
+                map.insert("needs_validation".to_owned(), json!(items));
+            }
+            doc
+        }
         Rendered::Hinted(inner, hints) => {
             let mut doc = json_document(inner);
             if let Some(map) = doc.as_object_mut() {
@@ -280,6 +297,10 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
             Rendered::Blockers(v) => v.iter().try_for_each(|b| json_line(out, b)),
             Rendered::Sessions(v) => v.iter().try_for_each(|s| json_line(out, s)),
             Rendered::Hinted(inner, _) => render(inner, format, out),
+            Rendered::WithValidation(inner, items) => {
+                render(inner, format, out)?;
+                items.iter().try_for_each(|v| json_line(out, v))
+            }
             other => json_line(out, &json_document(other)),
         },
     }

@@ -533,3 +533,67 @@ fn liveness_orphans_adopt_and_link() {
         "BROT402"
     );
 }
+
+/// FR-OBJ-5c: `blocker list` also lists validation work, after the
+/// blockers, in table, json, and jsonl; `name` lists blockers only.
+#[test]
+fn blocker_list_shows_validation_work() {
+    let mut h = Harness::new();
+    h.env.stdin_tty = false;
+    h.fs.file("/Users/s/tmp/gone.csv");
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/out.csv",
+        "--type",
+        "file",
+    ]);
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/gone.csv",
+        "--type",
+        "file",
+    ]);
+    h.ok(&[
+        "brot",
+        "blocker",
+        "add",
+        "obj_1",
+        "--text",
+        "wait for the demo",
+    ]);
+    h.fs.remove("/Users/s/tmp/gone.csv");
+    h.ok(&["brot", "object", "mark-cleaned", "obj_2"]);
+
+    assert_eq!(
+        h.ok(&["brot", "blocker", "list", "--mine"]),
+        "blk_1  obj_1  agent  open  \"wait for the demo\"\n\
+         obj_1  file  /Users/s/tmp/out.csv  blocked · as of 09:00Z  \
+         (unattributed, needs validation)  auto-detected; verify before cleanup\n"
+    );
+    let v = json(&h.ok(&["brot", "blocker", "list", "--json"]));
+    assert_eq!(v["blockers"].as_array().unwrap().len(), 1);
+    let nv = v["needs_validation"].as_array().unwrap();
+    assert_eq!(nv.len(), 1, "cleaned objects are hidden");
+    assert_eq!(nv[0]["id"], "obj_1");
+    assert_eq!(nv[0]["kind"], "needs-validation");
+    assert_eq!(nv[0]["label"], "auto-detected; verify before cleanup");
+    let lines = h.ok(&["brot", "blocker", "list", "-o", "jsonl"]);
+    let lines: Vec<_> = lines.lines().map(json).collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["kind"], "agent");
+    assert_eq!(lines[1]["kind"], "needs-validation");
+    assert_eq!(h.ok(&["brot", "blocker", "list", "-o", "name"]), "blk_1\n");
+
+    h.env.stdin_tty = true;
+    h.ok(&["brot", "object", "validate", "obj_1"]);
+    assert_eq!(
+        h.ok(&["brot", "blocker", "list"]),
+        "blk_1  obj_1  agent  open  \"wait for the demo\"\n"
+    );
+    let v = json(&h.ok(&["brot", "blocker", "list", "--json"]));
+    assert!(v.get("needs_validation").is_none(), "no work, no key");
+}

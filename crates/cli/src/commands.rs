@@ -454,10 +454,14 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
         }
         Command::Blocker(BlockerCmd::List { mine: _, all }) => {
             let scope = if all { Scope::All } else { Scope::Caller };
-            Rendered::with_hints(
-                Rendered::Blockers(svc.blocker_list(caller, scope)?),
-                svc.scope_hints(caller, scope)?,
-            )
+            let blockers = Rendered::Blockers(svc.blocker_list(caller, scope)?);
+            let work = svc.validation_work(caller, scope)?;
+            let listing = if work.is_empty() {
+                blockers
+            } else {
+                Rendered::WithValidation(Box::new(blockers), work)
+            };
+            Rendered::with_hints(listing, svc.scope_hints(caller, scope)?)
         }
         Command::Blocker(BlockerCmd::Resolve { id, note }) => {
             Rendered::Blocker(svc.blocker_resolve(caller, id, note.as_deref())?)

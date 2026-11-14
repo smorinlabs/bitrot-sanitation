@@ -699,6 +699,12 @@ Per the `cli-standards` skill (plan mode), this section is the interface spec, a
 | `brot config view [--show-origin]` / `validate` | R5.7, R5.8 | NFR-3 |
 | `brot completion <shell>` | `clap_complete` (R60) | NFR-4 |
 
+As built (P03), FR-OBJ-5c: `blocker list` (default scope, `--mine`, `--session`, or `--all`) also lists validation work after the blockers. Validation work means objects in the same scope with `needs_validation` set, except `cleaned` or `gone` ones. Output by format:
+- table: one object line per object, followed by `auto-detected; verify before cleanup`;
+- `-o json`: a `needs_validation` array beside `blockers`, present only when non-empty; each entry is the object's fields plus `"kind": "needs-validation"` and `"label"`;
+- `jsonl`: the same entries as lines after the blocker lines, told apart by `kind`;
+- `name`: blocker IDs only.
+
 Global flags (R4.1, R4.4, R4.5): `-h/--help`, `-V/--version` (`-o json` gives `{"version","commit","built"}`, T4 DEP-08), `-v/--verbose` (repeatable), `-q/--quiet`, `--debug`, `--config <path>`, `-o/--output table|json|jsonl|name`, `--json`, `--no-input`, `--session <id>`, `--as-human`, `--on-behalf-of user`. Command-local safety flags are `--dry-run`, `-f/--force`, `--force-agent`, `--reason`, `-y/--yes`, and `--mode`.
 
 The machine formats `json`, `jsonl`, and `name` are stable within a major version (R7.2, FR-STAT-4). The JSON schemas are `insta` snapshots, so a change shows up in review.

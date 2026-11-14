@@ -32,6 +32,21 @@ pub struct Hint {
     pub objects: usize,
 }
 
+/// The label validation work carries (FR-OBJ-5c; design §10).
+pub const VALIDATION_LABEL: &str = "auto-detected; verify before cleanup";
+
+/// One object awaiting validation, as `blocker list` shows it (FR-OBJ-5c).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ValidationItem {
+    /// Always `needs-validation`, which tells these rows from blockers.
+    pub kind: &'static str,
+    /// The object.
+    #[serde(flatten)]
+    pub object: super::ObjectSummary,
+    /// [`VALIDATION_LABEL`].
+    pub label: &'static str,
+}
+
 /// A session's cleanup state over its related objects (FR-SES-5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -163,6 +178,31 @@ fn short(id: &str) -> String {
 }
 
 impl Services<'_> {
+    /// Validation work in scope (FR-OBJ-5c): objects with `needs_validation`
+    /// set, except `cleaned` and `gone` ones, ordered by ID.
+    ///
+    /// # Errors
+    /// Storage failure.
+    pub fn validation_work(
+        &self,
+        caller: &Caller,
+        scope: Scope,
+    ) -> Result<Vec<ValidationItem>, BrotError> {
+        store::read(self.store, |r| {
+            Self::scoped_objects(r, caller, scope)?
+                .iter()
+                .filter(|o| o.needs_validation && o.status.is_outstanding())
+                .map(|o| {
+                    Ok(ValidationItem {
+                        kind: "needs-validation",
+                        object: super::summary(r, o)?,
+                        label: VALIDATION_LABEL,
+                    })
+                })
+                .collect()
+        })
+    }
+
     /// The fork hint (design §7): for each `forked_from` parent of the
     /// scoping session, one hint counting the outstanding objects in the
     /// parent's scope that are not in the session's own. Empty for `--all`,
