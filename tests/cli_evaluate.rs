@@ -11,13 +11,6 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
 
-const SESSION_ENV: [&str; 4] = [
-    "BROT_SESSION",
-    "CLAUDE_CODE_SESSION_ID",
-    "CODEX_THREAD_ID",
-    "MUSE_SESSION_ID",
-];
-
 fn stub_gh(bin: &Path, state: &str) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(bin).expect("stub dir");
@@ -47,8 +40,10 @@ fn blocker_evaluate_uses_gh_from_path_and_records_the_result() {
             .env("BROT_DB", &db)
             .env("PATH", path_dir)
             .env("HOME", &dir)
-            .env_remove("BROT_OUTPUT");
-        for key in SESSION_ENV {
+            .env_remove("BROT_OUTPUT")
+            .env_remove("BROT_CONFIG")
+            .envs(support::config_env());
+        for key in support::SESSION_ENV {
             cmd.env_remove(key);
         }
         cmd.assert()
@@ -132,8 +127,10 @@ fn blocker_add_on_a_branch_already_in_its_base_warns_on_stderr() {
             .args(args)
             .env("BROT_DB", &db)
             .env("HOME", &dir)
-            .env_remove("BROT_OUTPUT");
-        for key in SESSION_ENV {
+            .env_remove("BROT_OUTPUT")
+            .env_remove("BROT_CONFIG")
+            .envs(support::config_env());
+        for key in support::SESSION_ENV {
             cmd.env_remove(key);
         }
         cmd.assert()

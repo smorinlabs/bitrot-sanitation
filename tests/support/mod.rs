@@ -32,3 +32,23 @@ pub fn files_in(dir: &std::path::Path) -> Vec<PathBuf> {
     v.sort();
     v
 }
+
+/// The variables that pick the caller's session (design §10.2); binary
+/// tests remove them so they do not depend on the runner's environment.
+pub const SESSION_ENV: [&str; 4] = [
+    "BROT_SESSION",
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "MUSE_SESSION_ID",
+];
+
+/// Point every configuration layer at an empty directory (design §13), so a
+/// test never reads the real `~/.config/brot` or `/etc/xdg`. Pass the pairs
+/// to `.envs(..)` and also remove `BROT_CONFIG`.
+pub fn config_env() -> [(&'static str, PathBuf); 2] {
+    let empty = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-config");
+    [
+        ("XDG_CONFIG_HOME", empty.join("home")),
+        ("XDG_CONFIG_DIRS", empty.join("dirs")),
+    ]
+}

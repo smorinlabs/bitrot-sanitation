@@ -6,8 +6,8 @@ use std::io::{self, Write};
 
 use bitrot_sanitation_core::model::Source;
 use bitrot_sanitation_core::service::{
-    BlockerEvaluation, BlockerView, Hint, MarkCleaned, ObjectDetail, ObjectSummary, Registered,
-    SessionDetail, SessionSummary, ValidationItem, Verified,
+    BlockerEvaluation, BlockerView, Hint, ImportReport, MarkCleaned, ObjectDetail, ObjectSummary,
+    PruneReport, Registered, SessionDetail, SessionSummary, ValidationItem, Verified,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -39,6 +39,14 @@ pub enum Rendered {
     Evaluations(Vec<BlockerEvaluation>),
     /// `blocker add`: the new blocker and its hints (also warned on stderr).
     BlockerAdded(BlockerView, Vec<String>),
+    /// `db export` to standard output: the export itself, in any format.
+    Export(Vec<u8>),
+    /// `db export --output-file`.
+    Exported(crate::db::ExportWritten),
+    /// `db import`.
+    Imported(ImportReport),
+    /// `db prune`.
+    Pruned(PruneReport),
     /// A listing followed by hint lines; `hints[]` in JSON (design §7).
     Hinted(Box<Rendered>, Vec<Hint>),
     /// `blocker list` followed by validation work (FR-OBJ-5c).
@@ -264,6 +272,10 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
             }
             Ok(())
         }
+        Rendered::Export(_)
+        | Rendered::Exported(_)
+        | Rendered::Imported(_)
+        | Rendered::Pruned(_) => crate::db::table(r, out),
         Rendered::WithValidation(inner, items) => {
             table(inner, out)?;
             items
@@ -291,6 +303,8 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Sessions(v) => v.iter().map(|s| s.id.to_string()).collect(),
         Rendered::SessionDetail(d) => vec![d.summary.id.to_string()],
         Rendered::Evaluations(v) => v.iter().map(|e| e.blocker.id.to_string()).collect(),
+        Rendered::Export(_) | Rendered::Exported(_) | Rendered::Imported(_) => Vec::new(),
+        Rendered::Pruned(p) => p.objects.iter().map(|o| o.id.to_string()).collect(),
         Rendered::Hinted(inner, _) | Rendered::WithValidation(inner, _) => {
             return names(inner, out);
         }
@@ -321,6 +335,10 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::Sessions(v) => json!({ "sessions": v }),
         Rendered::SessionDetail(d) => json!({ "session": d }),
         Rendered::Evaluations(v) => json!({ "evaluations": v }),
+        Rendered::Export(b) => serde_json::from_slice(b).unwrap_or_default(),
+        Rendered::Exported(e) => json!({ "export": e }),
+        Rendered::Imported(i) => json!({ "import": i }),
+        Rendered::Pruned(p) => json!({ "prune": p }),
         Rendered::WithValidation(inner, items) => {
             let mut doc = json_document(inner);
             if let Some(map) = doc.as_object_mut() {
@@ -343,6 +361,9 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
 /// # Errors
 /// Any error from writing to `out`.
 pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Result<()> {
+    if let Rendered::Export(bytes) = r {
+        return out.write_all(bytes);
+    }
     match format {
         OutputFormat::Table => table(r, out),
         OutputFormat::Name => names(r, out),

@@ -5,6 +5,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod commands;
+mod db;
 pub mod render;
 
 use std::ffi::OsString;
@@ -12,6 +13,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use bitrot_sanitation_core::config::Config;
 use bitrot_sanitation_core::context::{self, ContextInputs};
 use bitrot_sanitation_core::ports::{Clock, ForgePort, FsPort, GitPort, LivenessPort, Ports};
 use bitrot_sanitation_core::service::{HostFacts, Services, origin_from_argv};
@@ -111,6 +113,12 @@ pub struct CallEnv {
     pub cwd: Option<PathBuf>,
 }
 
+/// Loads the effective configuration (design §13): the `--config` /
+/// `BROT_CONFIG` file, if given, and the working directory (`None` when it
+/// cannot be read: then no project file is read).
+pub type ConfigLoader =
+    dyn Fn(Option<&std::path::Path>, Option<&std::path::Path>) -> Result<Config, BrotError>;
+
 /// Everything `run` needs from the composition root (design §1.3).
 pub struct Runtime<'a> {
     /// Build facts.
@@ -135,6 +143,11 @@ pub struct Runtime<'a> {
     pub forge: &'a dyn ForgePort,
     /// Writes one warning line to stderr (the library owns no stream).
     pub warn: &'a dyn Fn(&str),
+    /// Loads the effective configuration (design §13) from the
+    /// `--config` / `BROT_CONFIG` file, if given, and the working directory.
+    pub load_config: &'a ConfigLoader,
+    /// Export and import files (`db`).
+    pub dump_files: &'a dyn bitrot_sanitation_core::ports::DumpFiles,
     /// Session liveness facts (design §10.4).
     pub liveness: &'a dyn LivenessPort,
 }
@@ -348,6 +361,7 @@ where
         on_behalf_of: g.on_behalf_of.clone(),
     })
     .map_err(fail)?;
+    let config = (rt.load_config)(g.config.as_deref(), rt.env.cwd.as_deref()).map_err(fail)?;
     let store = (rt.open_store)().map_err(fail)?;
     let svc = Services {
         store: store.as_ref(),
@@ -372,6 +386,8 @@ where
         cwd: rt.env.cwd.as_deref(),
         origin: &origin,
         forge: rt.forge,
+        config: &config,
+        files: rt.dump_files,
         liveness: rt.liveness,
     };
     let result = commands::execute(command, &svc, &call).map_err(fail)?;

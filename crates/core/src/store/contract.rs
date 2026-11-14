@@ -8,6 +8,8 @@
 
 use std::path::PathBuf;
 
+mod db;
+
 use super::{Store, read, write};
 use crate::context::{Caller, SessionRef};
 use crate::error::ErrorCode;
@@ -93,6 +95,7 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     primitives_round_trip(&make());
     primitives_enforce_constraints(&make());
     status_checked_at_tracks_checks(&make());
+    db::run(&make);
     scope_walk_worked_example(&make());
     scope_walk_terminates_on_cycles(&make());
     session_primitives_round_trip(&make());

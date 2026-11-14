@@ -17,9 +17,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bitrot_sanitation::adapters::{
     GhCli, GitCli, SystemClock, SystemFs, SystemLiveness, host_facts,
 };
+use bitrot_sanitation::dbio::ExportFiles;
 use bitrot_sanitation::paths::Dirs;
 use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore};
-use bitrot_sanitation::{BUILD_INFO, crash, database_path, logging};
+use bitrot_sanitation::{BUILD_INFO, config, crash, database_path, logging};
 use bitrot_sanitation_cli::{CallEnv, CliError, OutputFormat, Runtime, render_failure};
 use bitrot_sanitation_core::service::HostFacts;
 use bitrot_sanitation_core::store::{Store, StoreRead, StoreResult, StoreTx};
@@ -115,6 +116,7 @@ struct Parts {
     types: TypeRegistry,
     host: HostFacts,
     open: Box<dyn Fn() -> Result<Arc<dyn Store>, BrotError>>,
+    files: ExportFiles,
 }
 
 fn var(key: &str) -> Option<String> {
@@ -147,13 +149,28 @@ fn runtime_parts(signals: &Signals, committed: &Arc<AtomicBool>) -> Parts {
             committed: Arc::clone(&committed),
         }))
     });
+    let db = Dirs::from_process_env()
+        .ok()
+        .map(|dirs| database_path(&dirs, std::env::var_os("BROT_DB")));
     Parts {
         env,
         forge: GhCli::default(),
         types,
         host: host_facts(BUILD_INFO.version),
         open,
+        files: ExportFiles::new(db.as_deref()),
     }
+}
+
+/// Load the configuration layers (design §13) from the process environment.
+fn load_config(
+    explicit: Option<&std::path::Path>,
+    cwd: Option<&std::path::Path>,
+) -> Result<bitrot_sanitation_core::config::Config, BrotError> {
+    let dirs = Dirs::from_process_env()
+        .map_err(|e| BrotError::new(ErrorCode::Io, format!("finding the home directory: {e}")))?;
+    let system = config::system_files(std::env::var_os("XDG_CONFIG_DIRS"));
+    config::load(&dirs, &system, explicit, cwd)
 }
 
 impl Parts {
@@ -173,6 +190,8 @@ impl Parts {
                 // A broken stderr does not fail the command.
                 let _ = writeln!(io::stderr().lock(), "warning: {w}");
             },
+            load_config: &load_config,
+            dump_files: &self.files,
             liveness: &SystemLiveness,
         }
     }

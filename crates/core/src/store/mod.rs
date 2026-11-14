@@ -13,6 +13,7 @@ pub mod contract;
 
 pub use memory::InMemoryStore;
 
+use crate::dbio::{Snapshot, Tables};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     Action, ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, Liveness,
@@ -131,6 +132,12 @@ pub trait StoreRead {
     /// Storage failure.
     fn session_links(&self, session: SessionId) -> StoreResult<Vec<SessionLinkRow>>;
 
+    /// Every table, row by row, for `db export` (NFR-STO-4).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn snapshot(&self) -> StoreResult<Snapshot>;
+
     /// The D-21 walk (design §7): `session` plus every session reached from
     /// it over `continues` and `spawned` links (`src` to `dst`), recursively;
     /// `forked_from` is never followed. Terminates on cycles. Ordered by ID.
@@ -148,8 +155,9 @@ pub trait StoreRead {
     fn related_objects(&self, session: SessionId) -> StoreResult<Vec<ObjectRow>>;
 }
 
-/// Writes, inside one write transaction. There is deliberately no way to
-/// change or remove an action-log entry (FR-OBJ-11).
+/// Writes, inside one write transaction. No primitive changes an
+/// action-log entry, and only [`StoreTx::prune_objects`] removes any
+/// (FR-OBJ-11, NFR-STO-7).
 pub trait StoreTx: StoreRead {
     /// Insert an object; fails if (type, locator) exists.
     ///
@@ -242,6 +250,23 @@ pub trait StoreTx: StoreRead {
     /// # Errors
     /// Storage failure.
     fn append_action(&mut self, action: &ActionRow) -> StoreResult<ActionId>;
+
+    /// Insert exported rows as they are, keeping their IDs, parents first
+    /// (`db import`). Tables absent from `tables` are skipped.
+    ///
+    /// # Errors
+    /// An unknown table or column, a constraint violation, or storage
+    /// failure.
+    fn import_tables(&mut self, tables: &Tables) -> StoreResult<()>;
+
+    /// Delete these objects and every row that refers to them, their
+    /// action-log entries included (`db prune`, NFR-STO-7). The only way to
+    /// remove an action-log entry; SQLite allows it by setting
+    /// `prune_in_progress` for the duration (design §3.2).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn prune_objects(&mut self, ids: &[ObjectId]) -> StoreResult<()>;
 
     /// Add a session link; `Ok(false)` when (src, dst, kind) already exists.
     ///

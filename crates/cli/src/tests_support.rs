@@ -20,6 +20,8 @@ pub struct Harness {
     pub env: CallEnv,
     pub forge: FakeForge,
     pub warnings: std::cell::RefCell<Vec<String>>,
+    pub files: bitrot_sanitation_core::fakes::FakeDumpFiles,
+    pub config: bitrot_sanitation_core::config::Config,
     pub live: FakeLiveness,
 }
 
@@ -45,6 +47,8 @@ impl Harness {
             },
             forge: FakeForge::new(),
             warnings: std::cell::RefCell::default(),
+            files: bitrot_sanitation_core::fakes::FakeDumpFiles::default(),
+            config: bitrot_sanitation_core::config::Config::default(),
             live: FakeLiveness::new(),
         }
     }
@@ -52,6 +56,9 @@ impl Harness {
     pub fn run_with(&self, args: &[&str], info: &BuildInfo) -> (Result<(), CliError>, String) {
         let store = Arc::clone(&self.store);
         let open = move || Ok(Arc::clone(&store) as Arc<dyn Store>);
+        let config = self.config.clone();
+        let load_config =
+            move |_: Option<&std::path::Path>, _: Option<&std::path::Path>| Ok(config.clone());
         let rt = Runtime {
             info,
             env: &self.env,
@@ -64,6 +71,8 @@ impl Harness {
             init_logging: &|_| {},
             forge: &self.forge,
             warn: &|w| self.warnings.borrow_mut().push(w.to_owned()),
+            load_config: &load_config,
+            dump_files: &self.files,
             liveness: &self.live,
         };
         let mut out = Vec::new();
@@ -808,4 +817,50 @@ fn blocker_list_shows_validation_work() {
     );
     let v = json(&h.ok(&["brot", "blocker", "list", "--json"]));
     assert!(v.get("needs_validation").is_none(), "no work, no key");
+}
+
+/// `session list` judges staleness by `liveness.stale-after` (design §13,
+/// §10.4): the transcript below is 7 h old, dead under the 6 h default and
+/// alive under 12 h.
+#[test]
+fn session_list_uses_the_configured_stale_after() {
+    use bitrot_sanitation_core::model::{SessionId, SessionProcess};
+    use bitrot_sanitation_core::store;
+
+    let mut h = Harness::new();
+    h.config =
+        bitrot_sanitation_core::config::resolve(&[bitrot_sanitation_core::config::LayerTable {
+            layer: bitrot_sanitation_core::config::Layer::User,
+            origin: "/u/brot_config.toml".to_owned(),
+            table: serde_json::json!({ "liveness": { "stale-after": "12h" } }),
+        }])
+        .unwrap();
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/out.csv",
+        "--type",
+        "file",
+        "--session",
+        "claude-code:slow",
+    ]);
+    store::write(h.store.as_ref(), |tx| {
+        tx.set_session_process(
+            SessionId(1),
+            &SessionProcess {
+                transcript_path: Some("/Users/s/.claude/t.jsonl".to_owned()),
+                harness_pid: Some(4242),
+                harness_pid_started: Some("Thu Nov 12 01:00:00 2026".to_owned()),
+            },
+        )
+    })
+    .unwrap();
+    h.live.modified_at(
+        "/Users/s/.claude/t.jsonl",
+        "2026-11-12T02:00:00Z".parse().unwrap(),
+    );
+    let out = h.ok(&["brot", "session", "list"]);
+    assert!(out.contains("  active  "), "{out}");
+    assert!(!out.contains("presumed-dead"), "{out}");
 }

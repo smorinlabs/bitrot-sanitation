@@ -624,6 +624,10 @@ impl StoreRead for Db<'_> {
         )
     }
 
+    fn snapshot(&self) -> StoreResult<bitrot_sanitation_core::dbio::Snapshot> {
+        crate::dbio::snapshot(self.conn)
+    }
+
     fn related_sessions(&self, session: SessionId) -> StoreResult<Vec<SessionId>> {
         self.all(
             &format!("{SCOPE_CTE} SELECT sid FROM scope ORDER BY sid"),
@@ -650,9 +654,12 @@ impl StoreRead for Db<'_> {
 impl StoreTx for Db<'_> {
     fn insert_object(&mut self, o: &NewObject) -> StoreResult<ObjectId> {
         self.insert(
-            "INSERT INTO objects (type, subtype, locator_key, locator_json, status, \
+            &format!(
+                "INSERT INTO objects (id, type, subtype, locator_key, locator_json, status, \
              needs_validation, status_checked_at, status_reason, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7, ?7)",
+             VALUES ({id}, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7, ?7)",
+                id = crate::dbio::next_id_sql("objects")
+            ),
             params![
                 o.type_key,
                 o.subtype,
@@ -696,8 +703,11 @@ impl StoreTx for Db<'_> {
         now: &str,
     ) -> StoreResult<RegistrationId> {
         self.insert(
-            "INSERT INTO registrations (object_id, session_id, source, origin, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            &format!(
+                "INSERT INTO registrations (id, object_id, session_id, source, origin, created_at) \
+             VALUES ({id}, ?1, ?2, ?3, ?4, ?5)",
+                id = crate::dbio::next_id_sql("registrations")
+            ),
             params![object.0, session.map(|s| s.0), source.as_str(), origin, now],
         )
         .map(RegistrationId)
@@ -711,8 +721,11 @@ impl StoreTx for Db<'_> {
         now: &str,
     ) -> StoreResult<SessionId> {
         self.insert(
-            "INSERT INTO sessions (harness, harness_session_id, start_source, started_at) \
-             VALUES (?1, ?2, ?3, ?4)",
+            &format!(
+                "INSERT INTO sessions (id, harness, harness_session_id, start_source, started_at) \
+             VALUES ({id}, ?1, ?2, ?3, ?4)",
+                id = crate::dbio::next_id_sql("sessions")
+            ),
             params![
                 harness.as_str(),
                 harness_session_id,
@@ -725,7 +738,10 @@ impl StoreTx for Db<'_> {
 
     fn insert_note(&mut self, n: &NoteRow) -> StoreResult<()> {
         self.exec(
-            "INSERT INTO notes (object_id, session_id, body, created_at) VALUES (?1, ?2, ?3, ?4)",
+            &format!(
+                "INSERT INTO notes (id, object_id, session_id, body, created_at) VALUES ({id}, ?1, ?2, ?3, ?4)",
+                id = crate::dbio::next_id_sql("notes")
+            ),
             params![
                 n.object_id.0,
                 n.session_id.map(|s| s.0),
@@ -753,8 +769,11 @@ impl StoreTx for Db<'_> {
         now: &str,
     ) -> StoreResult<BlockerId> {
         self.insert(
-            "INSERT INTO blockers (object_id, kind, condition, reference, text, \
-             created_by_session, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            &format!(
+                "INSERT INTO blockers (id, object_id, kind, condition, reference, text, \
+             created_by_session, created_at) VALUES ({id}, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                id = crate::dbio::next_id_sql("blockers")
+            ),
             params![
                 object.0,
                 b.kind.as_str(),
@@ -808,9 +827,12 @@ impl StoreTx for Db<'_> {
 
     fn append_action(&mut self, a: &ActionRow) -> StoreResult<ActionId> {
         self.insert(
-            "INSERT INTO action_log (ts, action, object_id, session_id, harness, trust, \
+            &format!(
+                "INSERT INTO action_log (id, ts, action, object_id, session_id, harness, trust, \
              hostname, machine_id, os_user, brot_version, detail) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             VALUES ({id}, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                id = crate::dbio::next_id_sql("action_log")
+            ),
             params![
                 a.ts,
                 a.action.as_str(),
@@ -826,6 +848,14 @@ impl StoreTx for Db<'_> {
             ],
         )
         .map(ActionId)
+    }
+
+    fn import_tables(&mut self, tables: &bitrot_sanitation_core::dbio::Tables) -> StoreResult<()> {
+        crate::dbio::import_tables(self.conn, tables)
+    }
+
+    fn prune_objects(&mut self, ids: &[ObjectId]) -> StoreResult<()> {
+        crate::dbio::prune_objects(self.conn, ids)
     }
 
     fn insert_session_link(&mut self, l: &SessionLinkRow, now: &str) -> StoreResult<bool> {

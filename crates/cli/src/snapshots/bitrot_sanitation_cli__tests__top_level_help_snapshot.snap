@@ -10,6 +10,7 @@ Commands:
   object   Register, list, and inspect objects
   blocker  Add, list, and resolve blockers
   session  List and inspect sessions
+  db       Export, import, and prune the database
   help     Print this message or the help of the given subcommand(s)
 
 Options:

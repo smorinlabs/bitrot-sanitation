@@ -4,7 +4,9 @@
 //! point is `src/main.rs`; this library holds what it composes.
 
 pub mod adapters;
+pub mod config;
 pub mod crash;
+pub mod dbio;
 pub mod logging;
 pub mod paths;
 pub mod sqlite;
