@@ -162,14 +162,15 @@ error[BROT201]: 'brot object' requires a subcommand
 - [ ] [P03-TS02] `doctor` report-only writes exactly one action row and no other change (FR-STAT-9); `--fix` writes the corrections
 - [ ] [P03-TS03] Evaluation contract (C3, C8): port failure gives `unknown`, never satisfies a blocker; types evaluate only declared conditions
 - [x] [P03-TS04] Liveness: PID gone plus stale transcript gives `presumed-dead`; objects become `orphaned`; `session adopt` clears it
-- [ ] [P03-TS05] `db export` then `db import` round-trips; `db prune --dry-run` lists only `cleaned`/`gone` rows past the date; prune exports first
+- [x] [P03-TS05] `db export` then `db import` round-trips; `db prune --dry-run` lists only `cleaned`/`gone` rows past the date; prune exports first
 - [ ] [P03-T01] `evaluate` for `path-absent`, `branch-merged`, `pr-merged-or-closed` (via `GhCli`), `object-cleaned`
 - [x] [P03-T02] D-21 recursive scope query and fork hint; FR-SES-5 cleanup state
 - [x] [P03-T03] Liveness checks and `orphaned` flag; `object adopt`, `session adopt`, `session link` (human only)
       As built: the scope walk ignores evaluation-type actions (`blocker-evaluate`, `doctor`, `doctor-fix`, `check-run`, `import`, `prune`); a `presumed-dead` session that acts again is `active` again; `blocker list` also lists objects that need validation (FR-OBJ-5c). Liveness for Muse and OpenCode sessions is not checked yet (their native session lists are unverified), so those sessions are never presumed dead; `liveness.stale-after` is fixed at 6 h.
 - [ ] [P03-T04] `doctor` with `--fix`, `--discover`, and scope flags; the `--all` network warning
 - [ ] [P03-T05] `blocker evaluate`; `evaluate.triggers` config, with `scheduled` reserved
-- [ ] [P03-T06] `db export|import|prune`
+- [x] [P03-T06] `db export|import|prune`
+      As built: the export is one JSON document with every table; import refuses a non-empty database and keeps the target's own machine identity; prune exports first, needs `--yes` and an agent or human caller, and skips objects with a `pending` or `held` quarantine row. IDs freed by a prune are never assigned again (`id_floor.*` keys in `meta`, no schema change). The layered config loader (design §13) is in, with `evaluate.triggers` and `liveness.stale-after` read; a project file may not set either.
 - [ ] [P03-T07] Canonical blocker references (P07 review finding 15): `blocker add --condition branch-merged` stores the repository's common git dir, the full ref and the base, not the raw `--ref` text; `cloud-gone` validates its reference as a cloud locator. The evaluator needs these to know which repository and base to check (FR-OBJ-7 "exact reference")
 - [ ] Regression Test Status
 
