@@ -447,7 +447,8 @@ no checked blockers to evaluate in scope
       - worktree, killed after `effect_started_at`, git refused: it stays `cleaning` and reported until `--assume-lost`
       - `trash`: no marker, released; marker and path gone, `cleaned`; marker and path present, `active` with `needs_validation`
       - local branch: the backup ref exists, `cleaned`, also when the branch name was created again; no backup ref, released
-      - remote branch: no marker, released; marker and tracking ref absent, `cleaned`; marker and tracking ref present, released, and the next clean finishes it as `already-absent`
+      - remote branch: no marker, released; marker and tracking ref absent, `cleaned`; marker older than 120 s and tracking ref present, released, and the next clean finishes it as `already-absent`; marker younger than 120 s and tracking ref present, not released and reported
+      - a worktree, local-branch or remote-branch claim whose repository directory is missing or unreadable: `doctor --fix` reports it and changes nothing; it recovers the claim after the repository returns, and `--assume-lost` ends it otherwise
       - restore killed after its same-volume rename: row `restored`, object `active`; killed before it: marker cleared, row `held`
       - purge killed mid-deletion, and purge killed after the record was removed but before its directory was: finished, row `purged`
       - a `held` row whose item is missing with no marker: reported, unchanged, never `active`; `--assume-lost` ends it
@@ -560,7 +561,7 @@ no checked blockers to evaluate in scope
 - [ ] [P05-TS26] `doctor --fix --assume-lost <id> --reason <text>`
       - refused for a `hook` or `unattributed` caller (`BROT402`), without `--reason` (`BROT201`), and with the lock held (`BROT508`)
       - refused with `BROT503` for a healthy `held` row, for an object a plain `doctor --fix` can end, and for a member of a claim group that is not its leader
-      - for each of the five states design §8.3 lists, it ends the live row as `abandoned`, deletes the claim rows, sets the status from `locate` (`active` with `needs_validation`, or `gone`), records a `doctor-fix` action with `assume_lost`, and deletes or moves no file
+      - for each state design §8.3 lists for `--assume-lost` (nine, each one that normal recovery reports and leaves unchanged), it ends the live row as `abandoned`, deletes the claim rows, sets the status from `locate` (`active` with `needs_validation`, or `gone`), records a `doctor-fix` action with `assume_lost`, and deletes or moves no file
       - an item it leaves in a quarantine directory still has its `record.json`
 - [ ] [P05-TS27] Limits and accepted losses (design §9.6) are asserted, not hidden; each test pins today's documented behavior so a change is visible
       - a writer with a file open writes into the quarantined item after capture
@@ -618,7 +619,7 @@ no checked blockers to evaluate in scope
 - [ ] [P05-T12] Stage 2 freshness: locator re-canonicalization, re-evaluation of `satisfied` blockers, the one-directional type-check correction, missing-parent as unknown, a `gone` worktree found present, and the read-only database open under `--dry-run`
 - [ ] [P05-T13] Worktree removal (design §6.2): the backup-ref transaction, the repeat of step 10b under `--force`, `effect_started_at`, `git worktree remove`, the outcome read from `git worktree list`, the plan's lists (ignored files, modified and untracked files, the command that brings it back), and the stale-entry plan
 - [ ] [P05-T14] Quarantine layout and identity (§9.5): `<area>/<machine_id>/<obj-id>/<n>/`, `area.json`, `record.json` and the attempt token, exclusive attempt directories, component validation without following symlinks, payload-only deletion with the rule for read-only directories and user-immutable flags, the `EXDEV` fallback, and the empty-directory sweep on every exit path and in `doctor --fix`
-- [ ] [P05-T15] Phase markers and the §8.3 recovery tables (missing rows, captures, other claims, rows in `held`), and the five states `--assume-lost` accepts
+- [ ] [P05-T15] Phase markers and the §8.3 recovery tables (missing rows, captures, other claims, rows in `held`), and the one rule for `--assume-lost` with the states it covers
 - [ ] [P05-T16] Git hardening (§6.2): `--refmap=`, `--no-recurse-submodules`, `--no-auto-maintenance`, `--no-write-commit-graph` and `--no-write-fetch-head` on the fetch, the full-ref push, `option no-deref` and the `symbolic-ref` refusal, the tracking-ref delete where the push left one, the `partial-clone`, `operation-in-progress` and wider `checked-out` refusals, `hidden-changes` for existing paths only, the branch base, `GIT_NO_LAZY_FETCH=1`, `-c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false`, and the process-group kill
 - [ ] [P05-T17] Mount detection and deny-list resolution (§9 steps 6c–6d, §13): mount table plus `STATX_MNT_ID` on Linux (V12) for every entry, files included, refusal when the table is unreadable, deny entries in written and fully resolved form, nested linked worktrees in every plan, and `deny.unprotect` covering a root's git directory
 - [ ] [P05-T18] New command surface (§12): `brot doctor --fix --assume-lost <id> --reason <text>` and `brot quarantine purge <id>…`, with their rows in the status-by-command table (§9.4) and `CONFORMANCE.md`

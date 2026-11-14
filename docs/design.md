@@ -740,7 +740,9 @@ As built (P04-T05), the per-harness sections:
 | | no such ref | the transaction did not commit (it is atomic): release |
 | remote `branch` | no `effect_started_at` | the push was never started: release |
 | | `effect_started_at`; the tracking ref is absent | the push deleted the branch and git removed the tracking ref with it, or the branch was already absent: finish as `cleaned` |
-| | `effect_started_at`; the tracking ref is present | release; the next clean fetches again and finishes an already-deleted branch as `cleaned` (§6.2) |
+| | `effect_started_at` older than 120 s, the time limit of the push (§6.2); the tracking ref is present | release; the next clean fetches again and finishes an already-deleted branch as `cleaned` (§6.2) |
+| | `effect_started_at` younger than that; the tracking ref is present | not released yet: a `git push` that outlived brot may still be running. Reported, with the time after which a `--fix` releases it; no change. Ended by that later `--fix`, or by `--assume-lost` |
+| any git claim (a `worktree`, a local or remote `branch`) | the repository cannot be read: its directory is missing or unreadable, or `git` fails in it | none of the rows above can be applied, because their evidence is in the repository. Reported; no change. A later `--fix` recovers the claim if the repository comes back; otherwise ended by `--assume-lost` |
 | `pr`, `custom` | — | release; the next clean reads the PR state and only marks a closed PR |
 
 **Rows in `held`** (an interrupted purge, restore or transfer; the lock rule applies). One row per phase:
@@ -760,16 +762,20 @@ Recovery never continues a source deletion (T10, R7): after a kill the values re
 
 **Empty directories.** Every `doctor --fix` run applies §9.5 "Empty directories" to the two places a row of this registry, in any state, can have used: the area its item path names, and the beside-item area of its original path's parent. That covers what a crash left after a restore, purge or transfer had committed, and an attempt directory made for a capture that never ran. A brot-owned directory that is not empty and that no `pending` or `held` row needs is reported and never deleted.
 
-**`brot doctor --fix --assume-lost <id> --reason <text>`** ends what normal recovery reports and cannot end. It applies only to these states; for any other object it refuses with `BROT503`, exit 5 ("normal recovery applies"), so it cannot orphan a healthy quarantined item:
+**`brot doctor --fix --assume-lost <id> --reason <text>`** ends what normal recovery reports and cannot end. The rule is stated once, here: it applies exactly when normal recovery (a plain `doctor --fix`), run under the same lock, reports the object and changes nothing. For any other object it refuses with `BROT503`, exit 5 ("normal recovery applies"). Recovery does not report a healthy quarantined item, so the command cannot orphan one. The rule covers these nine states of the tables above, and no other:
 - a `pending` or `held` row whose evidence is unavailable (the volume or the area is gone for good);
 - a `held` row whose item is missing with no marker that explains it;
 - a capture that cannot be moved back (the original path stays occupied or unusable);
 - a started deletion whose remainder cannot be deleted;
-- a worktree claim whose removal was started while git still lists the worktree. The caller asserts that no `git worktree remove` process is still running.
+- a worktree claim whose removal was started while git still lists the worktree. The caller asserts that no `git worktree remove` process is still running;
+- a claim of a git type (a worktree, a local or remote branch) whose repository cannot be read;
+- a remote-branch claim whose push was started less than 120 s ago while the tracking ref is still present. The caller asserts that no `git push` is still running;
+- a cross-volume restore past `restore_publish_started_at` whose staging directory cannot be found or is not the row's;
+- a transfer past `source_delete_started_at` whose central copy is not the row's, or whose central area is unavailable.
 
 Rules:
 - Callers: `agent` or `human` only; others get `BROT402`, exit 4. `--reason` is required (`BROT201`, exit 2). The lock rule applies (`BROT508`). For a claim group it is given the leader's ID; given another member, it refuses with `BROT503` and names the leader.
-- In one transaction: the live row to `abandoned`; the group's claim rows deleted; each member's status from `locate` on its original path: present, `active` with `needs_validation`; absent or unknown, `gone`, reason `assumed lost: <reason>`. A `doctor-fix` action records `{"assume_lost":true}`, the caller, the reason and the item path.
+- In one transaction: the live row to `abandoned`; the group's claim rows deleted; each member's status from `locate` (for a path object, on its original path): present, `active` with `needs_validation`; absent or unknown, `gone`, reason `assumed lost: <reason>`. This is the one place where an unknown existence ends as `gone`, because the caller has declared the thing lost. A `doctor-fix` action records `{"assume_lost":true}`, the caller, the reason and the item path.
 - It never deletes or moves a file. An item left in a brot-owned directory is named in the output, and is reported by later `doctor` runs until a person moves or deletes it; its `record.json` says where it came from.
 
 ---
@@ -1220,7 +1226,7 @@ Losses the owner accepted (decision D-B):
 What it does **not** protect against:
 - *(In scope, residual.)* A worktree is removed by git, not captured. What git's own check does not see is deleted when it appears between step 10b and the end of `git worktree remove`: an ignored file, and a private ref created in that window. A modified or untracked file created then makes git refuse.
 - *(In scope, residual.)* Under a cleared `dirty-tree` or `submodules`, `git worktree remove --force` refuses nothing: a file created after brot's repeat of step 10b is deleted. With `submodules`, the submodule repositories git keeps under the worktree's administrative entry are deleted too, with any commit in them that is on no remote; brot does not look inside a submodule.
-- *(In scope, residual.)* brot does not kill its git child when brot itself is killed. A `git worktree remove` that outlives brot runs to its end, so recovery never releases that claim while git still lists the worktree (§8.3). A `git push` that outlives brot can delete the remote branch after recovery released the claim; the backup ref exists by then.
+- *(In scope, residual.)* brot does not kill its git child when brot itself is killed. A `git worktree remove` that outlives brot runs to its end, so recovery never releases that claim while git still lists the worktree (§8.3). Recovery releases a remote-branch claim only after the push's 120 s time limit has passed since `effect_started_at`; a `git push` that outlived brot and still runs after that can delete the remote branch after the release. The backup ref exists by then.
 - *(In scope, residual.)* A process that holds a file open keeps writing to it after a capture: into the quarantined item in `quarantine` mode, lost with it in `hard` mode. During a transfer or a cross-volume restore, a write to a source file after its last comparison (T10) is lost, and so is a write through a memory mapping that has not yet changed the file's times at T7. A write is also missed when its timestamp cannot differ from the recorded one: on a filesystem whose timestamps are coarser than 2 seconds, on a network filesystem that stamps with a server's clock, or after the system clock is set back (§9.5 "Fresh entries"). T10 cannot compare every field of an entry that brot's own deletions have already changed: for a directory it has opened, and for the later names of a hard-linked file, a change of mode, owner, attributes or flags alone goes unseen from then until the entry is removed. A change of content is still seen there: a file's size or mtime, a new or missing entry in a directory.
 - *(In scope, residual.)* The transfer manifest does not cover inode numbers, ctime, birth time, access time, the layout of a sparse file, or macOS access-control lists (V15). A copied item has new values for the first four, a sparse file is stored in full, and an ACL is not carried.
 - *(In scope, residual.)* Power loss. A drive that reports a flush it did not perform can lose a transferred item between T9 and its real write. A capture rename is not flushed: it can be undone while its marker survives; the item is then back at its original path and the row is reported as missing its item.
