@@ -241,20 +241,46 @@ fn brot_in_removed_dir(dir: &std::path::Path, db: &std::path::Path, args: &[&str
     cmd
 }
 
-/// A deleted working directory fails the command instead of resolving
-/// relative locators against `/`; help and version still work.
+/// A deleted working directory fails only what must resolve a relative
+/// path, instead of resolving it against `/`; commands that need no cwd,
+/// absolute paths and URLs work, and so do help and version.
 #[cfg(unix)]
 #[test]
-fn removed_cwd_fails_instead_of_resolving_against_root() {
+fn removed_cwd_fails_only_relative_resolution() {
     let root = support::temp_dir("gone-cwd");
     let db = root.join("db").join("brot.db");
-    let gone = |name: &str| {
-        let d = root.join(name);
+    let n = std::cell::Cell::new(0);
+    let gone = || {
+        n.set(n.get() + 1);
+        let d = root.join(format!("d{}", n.get()));
         std::fs::create_dir_all(&d).unwrap();
         d
     };
+    let fails_with_brot101 = |args: &[&str]| {
+        let mut full = args.to_vec();
+        full.push("--json");
+        let out = brot_in_removed_dir(&gone(), &db, &full)
+            .assert()
+            .code(1)
+            .stdout("")
+            .get_output()
+            .stderr
+            .clone();
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["error"]["code"], "BROT101", "{args:?}");
+        assert_eq!(
+            value["error"]["message"], "the current directory cannot be read",
+            "{args:?}"
+        );
+    };
+    let succeeds = |args: &[&str]| -> String {
+        let out = brot_in_removed_dir(&gone(), &db, args).assert().success();
+        String::from_utf8_lossy(&out.get_output().stdout).into_owned()
+    };
+
+    // Relative resolution fails and creates nothing.
     brot_in_removed_dir(
-        &gone("a"),
+        &gone(),
         &db,
         &["object", "register", "notes.txt", "--type", "file"],
     )
@@ -263,35 +289,54 @@ fn removed_cwd_fails_instead_of_resolving_against_root() {
     .stdout("")
     .stderr(starts_with("error[BROT101]: "))
     .stderr(contains("current directory"));
-    let out = brot_in_removed_dir(
-        &gone("b"),
-        &db,
-        &[
-            "object",
-            "register",
-            "notes.txt",
-            "--type",
-            "file",
-            "--json",
-        ],
-    )
-    .assert()
-    .code(1)
-    .stdout("")
-    .get_output()
-    .stderr
-    .clone();
-    let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(value["error"]["code"], "BROT101");
-    assert!(!db.exists(), "no database should be created");
-    brot_in_removed_dir(&gone("c"), &db, &["--help"])
-        .assert()
-        .success()
-        .stdout(contains("Usage: brot"));
-    brot_in_removed_dir(&gone("d"), &db, &["--version"])
-        .assert()
-        .success()
-        .stdout(starts_with("brot "));
+    fails_with_brot101(&["object", "register", "notes.txt", "--type", "file"]);
+    fails_with_brot101(&["object", "register", "main", "--type", "branch"]);
+
+    // Absolute paths, URLs and commands that need no cwd work.
+    let abs = root.join("abs.txt");
+    let abs = abs.to_str().unwrap();
+    succeeds(&["object", "register", abs, "--type", "file"]);
+    succeeds(&[
+        "object",
+        "register",
+        "https://github.com/o/x/pull/1",
+        "--type",
+        "pr",
+    ]);
+    // The failed registrations created no object: the first one is obj_1.
+    let list = succeeds(&["object", "list", "--json"]);
+    assert!(
+        list.contains("abs.txt") && !list.contains("notes.txt"),
+        "{list}"
+    );
+    assert!(succeeds(&["object", "view", "obj_1"]).contains("abs.txt"));
+    succeeds(&["object", "note", "obj_1", "--text", "seen"]);
+    succeeds(&["session", "list"]);
+    succeeds(&["blocker", "list", "--all"]);
+
+    // A relative blocker reference needs the cwd; an absolute one does not.
+    fails_with_brot101(&[
+        "blocker",
+        "add",
+        "obj_2",
+        "--condition",
+        "path-absent",
+        "--ref",
+        "rel.txt",
+    ]);
+    succeeds(&[
+        "blocker",
+        "add",
+        "obj_2",
+        "--condition",
+        "path-absent",
+        "--ref",
+        abs,
+    ]);
+    succeeds(&["object", "mark-cleaned", "obj_1"]);
+
+    assert!(succeeds(&["--help"]).contains("Usage: brot"));
+    assert!(succeeds(&["--version"]).starts_with("brot "));
 }
 
 /// SIGINT and SIGTERM while waiting (R67, design §14): see
@@ -449,4 +494,25 @@ fn missing_required_argument_is_named() {
         value["error"]["message"],
         "the following required arguments were not provided: <ID>"
     );
+}
+
+/// P03-T03: `session link` is human only; a process without a terminal on
+/// stdin is refused with exit 4 and the `BROT402` envelope.
+#[test]
+fn session_link_without_a_terminal_is_refused() {
+    let db = support::fresh_db("link-no-tty");
+    brot()
+        .env("BROT_DB", &db)
+        .args([
+            "session",
+            "link",
+            "claude-code:b",
+            "--continues",
+            "claude-code:a",
+            "--json",
+        ])
+        .assert()
+        .code(4)
+        .stdout("")
+        .stderr(contains("\"code\":\"BROT402\""));
 }

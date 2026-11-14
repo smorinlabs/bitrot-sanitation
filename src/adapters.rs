@@ -5,7 +5,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use bitrot_sanitation_core::ports::{Clock, FileKind, FsPort, GitPort};
+use bitrot_sanitation_core::model::Harness;
+use bitrot_sanitation_core::ports::{Clock, FileId, FileKind, FsPort, GitPort, LivenessPort};
 use bitrot_sanitation_core::service::HostFacts;
 
 /// The real filesystem.
@@ -36,9 +37,22 @@ impl FsPort for SystemFs {
         }
     }
 
-    fn dir_entries(&self, dir: &Path) -> io::Result<Vec<OsString>> {
+    fn file_id(&self, path: &Path) -> io::Result<Option<FileId>> {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(path) {
+            Ok(m) => Ok(Some(FileId {
+                dev: m.dev(),
+                ino: m.ino(),
+            })),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn dir_entries(&self, dir: &Path) -> io::Result<Vec<(OsString, u64)>> {
+        use std::os::unix::fs::DirEntryExt;
         std::fs::read_dir(dir)?
-            .map(|e| e.map(|e| e.file_name()))
+            .map(|e| e.map(|e| (e.file_name(), e.ino())))
             .collect()
     }
 }
@@ -125,5 +139,58 @@ pub fn host_facts(version: &str) -> HostFacts {
         hostname: gethostname::gethostname().to_string_lossy().into_owned(),
         os_user: user,
         brot_version: version.to_owned(),
+    }
+}
+
+/// Liveness facts from `ps` and the filesystem (design §10.4).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemLiveness;
+
+impl LivenessPort for SystemLiveness {
+    /// `ps -o lstart= -p <pid>` with a fixed locale and time zone, so the
+    /// text compares equal across runs.
+    fn process_started(&self, pid: i64) -> io::Result<Option<String>> {
+        if pid <= 0 {
+            return Err(io::Error::other(format!("invalid PID {pid}")));
+        }
+        let out = Command::new("ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        match (out.status.success(), text.is_empty()) {
+            (true, false) => Ok(Some(text)),
+            // `ps` exits 1 with no output when no process matches.
+            (false, true) if out.status.code() == Some(1) => Ok(None),
+            _ => Err(io::Error::other(format!(
+                "ps failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))),
+        }
+    }
+
+    fn modified(&self, path: &Path) -> io::Result<Option<jiff::Timestamp>> {
+        match std::fs::metadata(path) {
+            Ok(m) => jiff::Timestamp::try_from(m.modified()?)
+                .map(Some)
+                .map_err(io::Error::other),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Muse (`muse sessions --json`) and OpenCode (`session_v2`) have native
+    /// lists whose formats are not yet verified (design §10.3 ❓), so they
+    /// report an error, which keeps their sessions alive.
+    fn natively_listed(&self, harness: Harness, _id: &str) -> io::Result<Option<bool>> {
+        match harness {
+            Harness::Muse | Harness::OpenCode => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "native session list not read in this version",
+            )),
+            Harness::ClaudeCode | Harness::Codex | Harness::Other => Ok(None),
+        }
     }
 }

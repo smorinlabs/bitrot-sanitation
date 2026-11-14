@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bitrot_sanitation::adapters::{GitCli, SystemClock, SystemFs, host_facts};
+use bitrot_sanitation::adapters::{GitCli, SystemClock, SystemFs, SystemLiveness, host_facts};
 use bitrot_sanitation::dbio::ExportFiles;
 use bitrot_sanitation::paths::Dirs;
 use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore};
@@ -161,7 +161,7 @@ fn runtime_parts(signals: &Signals, committed: &Arc<AtomicBool>) -> Parts {
 /// Load the configuration layers (design §13) from the process environment.
 fn load_config(
     explicit: Option<&std::path::Path>,
-    cwd: &std::path::Path,
+    cwd: Option<&std::path::Path>,
 ) -> Result<bitrot_sanitation_core::config::Config, BrotError> {
     let dirs = Dirs::from_process_env()
         .map_err(|e| BrotError::new(ErrorCode::Io, format!("finding the home directory: {e}")))?;
@@ -183,6 +183,7 @@ impl Parts {
             init_logging: &logging::init,
             load_config: &load_config,
             dump_files: &self.files,
+            liveness: &SystemLiveness,
         }
     }
 }

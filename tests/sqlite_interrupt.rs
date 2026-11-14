@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bitrot_sanitation::sqlite::{Cancelled, SqliteStore};
-use bitrot_sanitation_core::ErrorCode;
 use bitrot_sanitation_core::store::Store;
+use bitrot_sanitation_core::{BrotError, ErrorCode};
 use rusqlite::Connection;
 
 fn flag() -> (Arc<AtomicBool>, Cancelled) {
@@ -19,15 +19,16 @@ fn flag() -> (Arc<AtomicBool>, Cancelled) {
 }
 
 /// A write (`BEGIN IMMEDIATE`) against a held write lock, returning how
-/// long it waited before being refused.
-fn blocked_write(store: &SqliteStore) -> Duration {
+/// long it waited and the busy error that refused it.
+fn blocked_write(store: &SqliteStore) -> (Duration, BrotError) {
     let start = Instant::now();
-    let result = store.write(&mut |_| Ok(()));
-    assert!(
-        result.is_err(),
-        "the write should have been refused as busy"
-    );
-    start.elapsed()
+    let err = store
+        .write(&mut |_| Ok(()))
+        .expect_err("the write should have been refused as busy");
+    let waited = start.elapsed();
+    assert_eq!(err.code, ErrorCode::Io, "{err:?}");
+    assert!(err.message.contains("database is locked"), "{err:?}");
+    (waited, err)
 }
 
 #[test]
@@ -37,7 +38,7 @@ fn busy_timeout_still_expires() {
     let holder = Connection::open(&db).unwrap();
     holder.execute_batch("BEGIN IMMEDIATE").unwrap();
     let store = SqliteStore::open_with_timeout(&db, Duration::from_millis(250)).unwrap();
-    let waited = blocked_write(&store);
+    let (waited, _) = blocked_write(&store);
     assert!(
         waited >= Duration::from_millis(240) && waited < Duration::from_secs(3),
         "waited {waited:?}"
@@ -56,9 +57,14 @@ fn cancellation_ends_the_busy_wait() {
         std::thread::sleep(Duration::from_millis(100));
         flag.store(true, Ordering::SeqCst);
     });
-    let waited = blocked_write(&store);
+    let (waited, _) = blocked_write(&store);
     raise.join().unwrap();
-    assert!(waited < Duration::from_secs(3), "waited {waited:?}");
+    // The flag rises after 100 ms: an earlier refusal is not the
+    // cancellation ending the wait.
+    assert!(
+        waited >= Duration::from_millis(90) && waited < Duration::from_secs(3),
+        "waited {waited:?}"
+    );
 }
 
 #[test]

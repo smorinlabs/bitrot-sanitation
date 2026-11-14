@@ -1,7 +1,8 @@
 //! `snapshot`, `import_tables`, and `prune_objects` for [`State`].
 //!
 //! Rows use the SQLite column names. The fake models fewer columns than the
-//! schema (no `notes.id`, `session_links.created_at`, or session PIDs) and
+//! schema (no `notes.id`, `session_links.created_at`, or the session columns
+//! no primitive writes, such as `end_reason`) and
 //! holds no `quarantine_items` or `hook_events`; it emits and accepts only
 //! what it models.
 
@@ -49,6 +50,8 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
                     "start_source": opt(x.start_source.as_ref()),
                     "transcript_path": x.transcript_path, "liveness": x.liveness.as_str(),
                     "started_at": x.started_at, "ended_at": x.ended_at,
+                    "harness_pid": x.harness_pid, "harness_pid_started": x.harness_pid_started,
+                    "liveness_checked_at": x.liveness_checked_at,
                 }))
             })
             .collect(),
@@ -248,6 +251,9 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 "liveness",
                 "started_at",
                 "ended_at",
+                "harness_pid",
+                "harness_pid_started",
+                "liveness_checked_at",
             ])?;
             let id = SessionId(c.int("id")?);
             unique(s.sessions.iter().any(|x| x.id == id), table)?;
@@ -261,6 +267,9 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 liveness: c.parsed("liveness")?,
                 started_at: c.str("started_at")?,
                 ended_at: c.opt_str("ended_at")?,
+                harness_pid: c.opt_int("harness_pid")?,
+                harness_pid_started: c.opt_str("harness_pid_started")?,
+                liveness_checked_at: c.opt_str("liveness_checked_at")?,
             });
             Ok(())
         }

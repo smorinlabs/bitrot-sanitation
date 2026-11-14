@@ -6,8 +6,8 @@ use std::io::{self, Write};
 
 use bitrot_sanitation_core::model::Source;
 use bitrot_sanitation_core::service::{
-    BlockerView, ImportReport, MarkCleaned, ObjectDetail, ObjectSummary, PruneReport, Registered,
-    SessionDetail, SessionSummary, Verified,
+    BlockerView, Hint, ImportReport, MarkCleaned, ObjectDetail, ObjectSummary, PruneReport,
+    Registered, SessionDetail, SessionSummary, ValidationItem, Verified,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -43,6 +43,22 @@ pub enum Rendered {
     Imported(ImportReport),
     /// `db prune`.
     Pruned(PruneReport),
+    /// A listing followed by hint lines; `hints[]` in JSON (design §7).
+    Hinted(Box<Rendered>, Vec<Hint>),
+    /// `blocker list` followed by validation work (FR-OBJ-5c).
+    WithValidation(Box<Rendered>, Vec<ValidationItem>),
+}
+
+impl Rendered {
+    /// `inner` with `hints`, or `inner` alone when there are none.
+    #[must_use]
+    pub fn with_hints(inner: Rendered, hints: Vec<Hint>) -> Rendered {
+        if hints.is_empty() {
+            inner
+        } else {
+            Rendered::Hinted(Box::new(inner), hints)
+        }
+    }
 }
 
 fn json_line(out: &mut dyn Write, v: &impl Serialize) -> io::Result<()> {
@@ -84,8 +100,13 @@ fn object_line(o: &ObjectSummary, fresh: bool) -> String {
     } else {
         o.status.to_string()
     };
+    let via = o
+        .via_inferred_link
+        .as_ref()
+        .map(|rule| format!("  (via inferred link: {rule})"))
+        .unwrap_or_default();
     format!(
-        "{}  {}  {}  {}  {}",
+        "{}  {}  {}  {}  {}{via}",
         o.id,
         o.type_key,
         o.locator,
@@ -115,11 +136,12 @@ fn blocker_line(b: &BlockerView) -> String {
 
 fn session_line(s: &SessionSummary) -> String {
     format!(
-        "{}  {}  {}  {}  {} object{}",
+        "{}  {}  {}  {}  {}  {} object{}",
         s.id,
         s.harness,
         s.harness_session_id,
         s.liveness,
+        s.cleanup,
         s.objects,
         if s.objects == 1 { "" } else { "s" }
     )
@@ -210,6 +232,18 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         | Rendered::Exported(_)
         | Rendered::Imported(_)
         | Rendered::Pruned(_) => crate::db::table(r, out),
+        Rendered::WithValidation(inner, items) => {
+            table(inner, out)?;
+            items
+                .iter()
+                .try_for_each(|v| writeln!(out, "{}  {}", object_line(&v.object, true), v.label))
+        }
+        Rendered::Hinted(inner, hints) => {
+            table(inner, out)?;
+            hints
+                .iter()
+                .try_for_each(|h| writeln!(out, "{}", h.message))
+        }
     }
 }
 
@@ -226,6 +260,9 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::SessionDetail(d) => vec![d.summary.id.to_string()],
         Rendered::Export(_) | Rendered::Exported(_) | Rendered::Imported(_) => Vec::new(),
         Rendered::Pruned(p) => p.objects.iter().map(|o| o.id.to_string()).collect(),
+        Rendered::Hinted(inner, _) | Rendered::WithValidation(inner, _) => {
+            return names(inner, out);
+        }
     };
     ids.iter().try_for_each(|i| writeln!(out, "{i}"))
 }
@@ -247,6 +284,20 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::Exported(e) => json!({ "export": e }),
         Rendered::Imported(i) => json!({ "import": i }),
         Rendered::Pruned(p) => json!({ "prune": p }),
+        Rendered::WithValidation(inner, items) => {
+            let mut doc = json_document(inner);
+            if let Some(map) = doc.as_object_mut() {
+                map.insert("needs_validation".to_owned(), json!(items));
+            }
+            doc
+        }
+        Rendered::Hinted(inner, hints) => {
+            let mut doc = json_document(inner);
+            if let Some(map) = doc.as_object_mut() {
+                map.insert("hints".to_owned(), json!(hints));
+            }
+            doc
+        }
     }
 }
 
@@ -266,6 +317,11 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
             Rendered::Objects(v) => v.iter().try_for_each(|o| json_line(out, o)),
             Rendered::Blockers(v) => v.iter().try_for_each(|b| json_line(out, b)),
             Rendered::Sessions(v) => v.iter().try_for_each(|s| json_line(out, s)),
+            Rendered::Hinted(inner, _) => render(inner, format, out),
+            Rendered::WithValidation(inner, items) => {
+                render(inner, format, out)?;
+                items.iter().try_for_each(|v| json_line(out, v))
+            }
             other => json_line(out, &json_document(other)),
         },
     }

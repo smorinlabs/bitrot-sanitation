@@ -50,7 +50,9 @@ pub fn project_file(cwd: &Path) -> Option<PathBuf> {
 }
 
 /// Read every layer and resolve the effective configuration. `explicit`
-/// (`--config` / `BROT_CONFIG`) replaces the user file and must exist.
+/// (`--config` / `BROT_CONFIG`) replaces the user file and must exist; a
+/// relative one is read against `cwd`. Without a readable `cwd` no project
+/// file is read.
 ///
 /// # Errors
 /// `BROT104` when a file cannot be read (or `explicit` is missing),
@@ -59,7 +61,7 @@ pub fn load(
     dirs: &Dirs,
     system: &[PathBuf],
     explicit: Option<&Path>,
-    cwd: &Path,
+    cwd: Option<&Path>,
 ) -> Result<Config, BrotError> {
     let mut layers = Vec::new();
     // Least important system file first: `resolve` keeps order within a layer.
@@ -67,10 +69,13 @@ pub fn load(
         layers.extend(read_layer(Layer::System, path, false)?);
     }
     match explicit.filter(|p| !p.as_os_str().is_empty()) {
-        Some(p) => layers.extend(read_layer(Layer::User, &cwd.join(p), true)?),
+        Some(p) => {
+            let path = cwd.map_or_else(|| p.to_path_buf(), |c| c.join(p));
+            layers.extend(read_layer(Layer::User, &path, true)?);
+        }
         None => layers.extend(read_layer(Layer::User, &dirs.user_config(), false)?),
     }
-    if let Some(p) = project_file(cwd) {
+    if let Some(p) = cwd.and_then(project_file) {
         layers.extend(read_layer(Layer::Project, &p, false)?);
     }
     config::resolve(&layers)
@@ -221,7 +226,7 @@ mod tests {
             &repo.join(".brot").join(FILE_NAME),
             "[delete]\nmode = \"trash\"\n",
         );
-        let c = load(&d, std::slice::from_ref(&system), None, &repo).unwrap();
+        let c = load(&d, std::slice::from_ref(&system), None, Some(&repo)).unwrap();
         assert_eq!(c.evaluate.triggers, vec![Trigger::OnDemand]);
         assert_eq!(c.delete.mode, DeleteMode::Trash);
         assert_eq!(
@@ -240,7 +245,7 @@ mod tests {
             &second,
             "[liveness]\nstale-after = \"2h\"\n[delete]\nmode = \"trash\"\n",
         );
-        let c = load(&dirs(&root), &[first, second], None, &root).unwrap();
+        let c = load(&dirs(&root), &[first, second], None, Some(&root)).unwrap();
         assert_eq!(c.liveness.stale_after.text, "1h");
         assert_eq!(
             c.delete.mode,
@@ -252,7 +257,7 @@ mod tests {
     #[test]
     fn missing_default_files_are_skipped() {
         let root = temp("missing");
-        let c = load(&dirs(&root), &[root.join("nope.toml")], None, &root).unwrap();
+        let c = load(&dirs(&root), &[root.join("nope.toml")], None, Some(&root)).unwrap();
         assert_eq!(c, Config::default());
     }
 
@@ -263,10 +268,10 @@ mod tests {
         write(&d.user_config(), "[liveness]\nstale-after = \"1h\"\n");
         let explicit = root.join("other.toml");
         write(&explicit, "[delete]\nmode = \"trash\"\n");
-        let c = load(&d, &[], Some(&explicit), &root).unwrap();
+        let c = load(&d, &[], Some(&explicit), Some(&root)).unwrap();
         assert_eq!(c.delete.mode, DeleteMode::Trash);
         assert_eq!(c.liveness.stale_after.text, "6h", "user file not read");
-        let e = load(&d, &[], Some(&root.join("absent.toml")), &root).unwrap_err();
+        let e = load(&d, &[], Some(&root.join("absent.toml")), Some(&root)).unwrap_err();
         assert_eq!(e.code, ErrorCode::ConfigUnreadable);
     }
 
@@ -275,16 +280,16 @@ mod tests {
         let root = temp("codes");
         let d = dirs(&root);
         write(&d.user_config(), "[evaluate\n");
-        let e = load(&d, &[], None, &root).unwrap_err();
+        let e = load(&d, &[], None, Some(&root)).unwrap_err();
         assert_eq!(e.code, ErrorCode::ConfigParse);
         assert!(e.message.contains(FILE_NAME), "{}", e.message);
         write(&d.user_config(), "[evaluate]\ntriggers = [\"scheduled\"]\n");
-        let e = load(&d, &[], None, &root).unwrap_err();
+        let e = load(&d, &[], None, Some(&root)).unwrap_err();
         assert_eq!(e.code, ErrorCode::ConfigInvalid);
         // A directory where the file should be cannot be read.
         fs::remove_file(d.user_config()).unwrap();
         fs::create_dir_all(d.user_config()).unwrap();
-        let e = load(&d, &[], None, &root).unwrap_err();
+        let e = load(&d, &[], None, Some(&root)).unwrap_err();
         assert_eq!(e.code, ErrorCode::ConfigUnreadable);
     }
 }

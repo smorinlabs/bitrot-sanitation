@@ -20,6 +20,15 @@ pub enum FileKind {
     Other,
 }
 
+/// Which file a path names: its device and inode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId {
+    /// `st_dev`.
+    pub dev: u64,
+    /// `st_ino`.
+    pub ino: u64,
+}
+
 /// Local filesystem reads.
 pub trait FsPort: Send + Sync {
     /// `realpath(3)` of an absolute path: every symlink resolved. Fails with
@@ -35,12 +44,20 @@ pub trait FsPort: Send + Sync {
     /// Any I/O error other than not-found.
     fn lstat(&self, path: &Path) -> io::Result<Option<FileKind>>;
 
-    /// The names of the entries in directory `dir`, spelled as stored on
-    /// disk, without `.` and `..`, in no particular order.
+    /// The identity of what is at `path`, from `lstat(2)` (a final symlink
+    /// is not followed); `Ok(None)` when absent.
+    ///
+    /// # Errors
+    /// Any I/O error other than not-found.
+    fn file_id(&self, path: &Path) -> io::Result<Option<FileId>>;
+
+    /// The entries of directory `dir` as (name spelled as stored on disk,
+    /// inode from the directory entry), without `.` and `..`, in no
+    /// particular order.
     ///
     /// # Errors
     /// `dir` is missing, is not a directory, or cannot be read.
-    fn dir_entries(&self, dir: &Path) -> io::Result<Vec<OsString>>;
+    fn dir_entries(&self, dir: &Path) -> io::Result<Vec<(OsString, u64)>>;
 }
 
 /// Local, non-network git queries (`git -C <path> rev-parse …`).
@@ -108,4 +125,33 @@ pub trait DumpFiles: Send + Sync {
     /// # Errors
     /// The underlying I/O error; nothing may be pruned then.
     fn save_backup(&self, bytes: &[u8]) -> io::Result<PathBuf>;
+}
+
+/// The facts session liveness reads (design §10.4; FR-HOOK-2). Every
+/// method may fail; the caller treats a failure as "cannot tell", which
+/// keeps the session alive.
+pub trait LivenessPort: Send + Sync {
+    /// The start time of process `pid` (`ps -o lstart=`), or `Ok(None)`
+    /// when no such process exists.
+    ///
+    /// # Errors
+    /// The check could not run.
+    fn process_started(&self, pid: i64) -> io::Result<Option<String>>;
+
+    /// The modification time of `path`, or `Ok(None)` when it is absent.
+    ///
+    /// # Errors
+    /// Any I/O error other than not-found.
+    fn modified(&self, path: &Path) -> io::Result<Option<jiff::Timestamp>>;
+
+    /// Whether the harness's own session list includes the session:
+    /// `Ok(None)` when the harness has no such list.
+    ///
+    /// # Errors
+    /// The harness has a list but it could not be read.
+    fn natively_listed(
+        &self,
+        harness: crate::model::Harness,
+        harness_session_id: &str,
+    ) -> io::Result<Option<bool>>;
 }

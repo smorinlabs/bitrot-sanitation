@@ -4,7 +4,10 @@
 use super::{World, caller, file};
 use crate::dbio::{TABLES, Tables};
 use crate::error::ErrorCode;
-use crate::model::{BlockerId, ConditionKind, ObjectId, Source};
+use crate::model::{
+    BlockerId, ConditionKind, Harness, Liveness, ObjectId, SessionLinkRow, SessionProcess, Source,
+    StartSource,
+};
 use crate::service::BlockerSpec;
 use crate::store::{Store, read, write};
 
@@ -59,6 +62,39 @@ fn seed(store: &dyn Store) -> (ObjectId, ObjectId, ObjectId) {
         .expect("agent blocker");
     svc.blocker_resolve(&human, agent_blocker.id, Some("done"))
         .expect("resolve");
+    // Session columns and links that only the liveness and link primitives write.
+    write(store, |tx| {
+        let parent = tx
+            .session_by_harness(Harness::ClaudeCode, "s-1")?
+            .map(|s| s.id)
+            .expect("the agent's session");
+        let child = tx.insert_session(
+            Harness::Codex,
+            "t-2",
+            StartSource::Fork,
+            "2026-11-12T09:00:00.000Z",
+        )?;
+        tx.insert_session_link(
+            &SessionLinkRow {
+                src: child,
+                dst: parent,
+                kind: "forked_from".to_owned(),
+                link_source: "hook".to_owned(),
+                rule: "codex.session_meta.forked_from_id".to_owned(),
+            },
+            "2026-11-12T09:00:00.000Z",
+        )?;
+        tx.set_session_process(
+            parent,
+            &SessionProcess {
+                transcript_path: Some("/t.jsonl".to_owned()),
+                harness_pid: Some(4242),
+                harness_pid_started: Some("Thu Nov 12 09:00:00 2026".to_owned()),
+            },
+        )?;
+        tx.set_session_liveness(child, Liveness::PresumedDead, "2026-11-12T10:00:00.000Z")
+    })
+    .expect("session facts");
     (a, b, c)
 }
 
@@ -78,6 +114,14 @@ fn snapshot_lists_every_table(store: &dyn Store) {
     assert_eq!(names, expected);
     assert!(!snap.is_empty());
     assert!(!snap.tables["action_log"].is_empty());
+    assert_eq!(snap.tables["session_links"].len(), 1);
+    let parent = &snap.tables["sessions"][0];
+    assert_eq!(parent["harness_pid"], 4242);
+    assert_eq!(parent["harness_pid_started"], "Thu Nov 12 09:00:00 2026");
+    assert_eq!(
+        snap.tables["sessions"][1]["liveness_checked_at"],
+        "2026-11-12T10:00:00.000Z"
+    );
 }
 
 fn snapshot_round_trips_through_import(from: &dyn Store, to: &dyn Store) {
@@ -107,6 +151,12 @@ fn snapshot_round_trips_through_import(from: &dyn Store, to: &dyn Store) {
         read(from, |r| r.sessions()).expect("sessions"),
         read(to, |r| r.sessions()).expect("sessions")
     );
+    for s in read(from, |r| r.sessions()).expect("sessions") {
+        assert_eq!(
+            read(from, |r| r.session_links(s.id)).expect("links"),
+            read(to, |r| r.session_links(s.id)).expect("links")
+        );
+    }
 }
 
 fn import_is_all_or_nothing(from: &dyn Store, to: &dyn Store) {

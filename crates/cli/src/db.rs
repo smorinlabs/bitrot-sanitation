@@ -25,6 +25,17 @@ fn io_error(what: &str, path: &Path, e: &io::Error) -> BrotError {
     BrotError::new(ErrorCode::Io, format!("{what} {}: {e}", path.display()))
 }
 
+/// `path` against the working directory; a relative path needs one.
+fn absolute(call: &Call<'_>, path: &Path) -> Result<std::path::PathBuf, BrotError> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    call.cwd.map(|c| c.join(path)).ok_or_else(|| {
+        BrotError::new(ErrorCode::Io, "the current directory cannot be read")
+            .with_hint("give an absolute path, or cd to an existing directory and retry")
+    })
+}
+
 pub(crate) fn execute(
     cmd: DbCmd,
     svc: &Services<'_>,
@@ -36,7 +47,7 @@ pub(crate) fn execute(
             if output_file == Path::new("-") {
                 Rendered::Export(dump.to_json())
             } else {
-                let path = call.cwd.join(output_file);
+                let path = absolute(call, &output_file)?;
                 call.files
                     .write(&path, &dump.to_json())
                     .map_err(|e| io_error("writing", &path, &e))?;
@@ -50,7 +61,7 @@ pub(crate) fn execute(
             let path = if file == Path::new("-") {
                 file
             } else {
-                call.cwd.join(file)
+                absolute(call, &file)?
             };
             let bytes = call
                 .files

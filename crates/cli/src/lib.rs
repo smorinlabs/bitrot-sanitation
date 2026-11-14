@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use bitrot_sanitation_core::config::Config;
 use bitrot_sanitation_core::context::{self, ContextInputs};
-use bitrot_sanitation_core::ports::{Clock, FsPort, GitPort, Ports};
+use bitrot_sanitation_core::ports::{Clock, FsPort, GitPort, LivenessPort, Ports};
 use bitrot_sanitation_core::service::{HostFacts, Services, origin_from_argv};
 use bitrot_sanitation_core::store::Store;
 use bitrot_sanitation_core::types::TypeRegistry;
@@ -108,14 +108,16 @@ pub struct CallEnv {
     /// Whether stdin is a terminal.
     pub stdin_tty: bool,
     /// The working directory; `None` when it cannot be read (for
-    /// example, it was deleted). Commands then fail with `BROT101`.
+    /// example, it was deleted). Only resolving a relative path then fails,
+    /// with `BROT101`.
     pub cwd: Option<PathBuf>,
 }
 
 /// Loads the effective configuration (design §13): the `--config` /
-/// `BROT_CONFIG` file, if given, and the working directory.
+/// `BROT_CONFIG` file, if given, and the working directory (`None` when it
+/// cannot be read: then no project file is read).
 pub type ConfigLoader =
-    dyn Fn(Option<&std::path::Path>, &std::path::Path) -> Result<Config, BrotError>;
+    dyn Fn(Option<&std::path::Path>, Option<&std::path::Path>) -> Result<Config, BrotError>;
 
 /// Everything `run` needs from the composition root (design §1.3).
 pub struct Runtime<'a> {
@@ -142,6 +144,8 @@ pub struct Runtime<'a> {
     pub load_config: &'a ConfigLoader,
     /// Export and import files (`db`).
     pub dump_files: &'a dyn bitrot_sanitation_core::ports::DumpFiles,
+    /// Session liveness facts (design §10.4).
+    pub liveness: &'a dyn LivenessPort,
 }
 
 /// Global flags (design §12.1; R4.1, R4.4, R4.5).
@@ -353,13 +357,7 @@ where
         on_behalf_of: g.on_behalf_of.clone(),
     })
     .map_err(fail)?;
-    let cwd = rt.env.cwd.as_deref().ok_or_else(|| {
-        fail(
-            BrotError::new(ErrorCode::Io, "the current directory cannot be read")
-                .with_hint("it may have been deleted; cd to an existing directory and retry"),
-        )
-    })?;
-    let config = (rt.load_config)(g.config.as_deref(), cwd).map_err(fail)?;
+    let config = (rt.load_config)(g.config.as_deref(), rt.env.cwd.as_deref()).map_err(fail)?;
     let store = (rt.open_store)().map_err(fail)?;
     let svc = Services {
         store: store.as_ref(),
@@ -381,10 +379,11 @@ where
     let origin = origin_from_argv(&argv);
     let call = Call {
         caller: &caller,
-        cwd,
+        cwd: rt.env.cwd.as_deref(),
         origin: &origin,
         config: &config,
         files: rt.dump_files,
+        liveness: rt.liveness,
     };
     let result = commands::execute(command, &svc, &call).map_err(fail)?;
     render::render(&result, format, out).map_err(CliError::Stdout)

@@ -42,7 +42,7 @@ impl ObjectType for WorktreeType {
     }
 
     fn canonicalize(&self, raw: &RawLocator, ports: &Ports<'_>) -> Result<Locator, BrotError> {
-        let real = existing_realpath(&absolute(&raw.input, &raw.cwd)?, ports)?;
+        let real = existing_realpath(&absolute(raw)?, ports)?;
         let top = ports
             .git
             .toplevel(&real)
@@ -115,8 +115,8 @@ impl ObjectType for BranchType {
         let reference = full_ref(&raw.input)?;
         let repo_in = match &raw.repo {
             Some(r) if r.is_absolute() => r.clone(),
-            Some(r) => raw.cwd.join(r),
-            None => raw.cwd.clone(),
+            Some(r) => raw.require_cwd()?.join(r),
+            None => raw.require_cwd()?.to_path_buf(),
         };
         let repo_real = existing_realpath(&repo_in, ports)?;
         let repo = utf8(&common_dir(&repo_real, ports)?)?;
@@ -158,9 +158,15 @@ impl ObjectType for BranchType {
     fn locate(&self, loc: &Locator, ports: &Ports<'_>) -> Result<Existence, BrotError> {
         let field = |k: &str| loc.fields.get(k).map_or("", String::as_str);
         let repo = Path::new(field("repo"));
-        // A deleted clone takes every branch recorded in it, local or remote.
+        // A deleted clone takes its local branches with it; a remote branch
+        // may still exist on the server.
         match ports.fs.lstat(repo) {
             Ok(Some(_)) => {}
+            Ok(None) if loc.fields.contains_key("remote") => {
+                return Ok(Existence::Unknown(
+                    "the local clone is gone; checking the remote needs the network".to_owned(),
+                ));
+            }
             Ok(None) => return Ok(Existence::Gone),
             Err(e) => return Err(io_error("checking the repository", &e)),
         }
