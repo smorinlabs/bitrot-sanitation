@@ -171,6 +171,12 @@ impl ObjectType for BranchType {
     fn locate(&self, loc: &Locator, ports: &Ports<'_>) -> Result<Existence, BrotError> {
         let field = |k: &str| loc.fields.get(k).map_or("", String::as_str);
         let repo = Path::new(field("repo"));
+        // A deleted clone takes every branch recorded in it, local or remote.
+        match ports.fs.lstat(repo) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(Existence::Gone),
+            Err(e) => return Err(io_error("checking the repository", &e)),
+        }
         let (check, remote) = match loc.fields.get("remote") {
             None => (field("ref").to_owned(), false),
             Some(remote) => {

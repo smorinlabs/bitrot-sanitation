@@ -406,6 +406,25 @@ fn locate_reports_existence() {
 }
 
 #[test]
+fn branch_in_a_deleted_repo_is_gone() {
+    let (fs, git) = world();
+    let ports = Ports { fs: &fs, git: &git };
+    let reg = builtin_registry();
+    let branch = reg.get("branch").unwrap();
+    let local = branch
+        .canonicalize(&RawLocator::new("fix", "/r/x"), &ports)
+        .unwrap();
+    let mut raw = RawLocator::new("fix", "/r/x");
+    raw.remote = Some("origin".into());
+    let remote = branch.canonicalize(&raw, &ports).unwrap();
+    assert_eq!(branch.locate(&local, &ports).unwrap(), Existence::Exists);
+
+    fs.remove("/r/x/.git");
+    assert_eq!(branch.locate(&local, &ports).unwrap(), Existence::Gone);
+    assert_eq!(branch.locate(&remote, &ports).unwrap(), Existence::Gone);
+}
+
+#[test]
 fn registry_knows_every_builtin_and_its_conditions() {
     let reg = builtin_registry();
     assert_eq!(
