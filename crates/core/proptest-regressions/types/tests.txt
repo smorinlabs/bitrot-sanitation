@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc b19b0d8d5f483b0ec9c0df872ddfc323c86a01014c45d3775e53b9351a3c5aa8 # shrinks to scheme = "HtTPſ://", host = "A", owner = "a", repo = "-", n = "1", tail = ""
 cc e889a9a72692c2964aa853c043ce2e4edd17373b226dcd0b87ca4375cf79b31b # shrinks to input = "f.txt/../link/r", dir = false
+cc 7100da9e34db068e65705dd578745b1596dc281177854f7af3074b7024743884 # shrinks to input = "Real", dir = false, flips = 284762330402

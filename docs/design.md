@@ -86,9 +86,9 @@ The library writes to no process stream and installs no signal handler (R67 laye
 
 | Type | Canonical locator | Example `locator_key` |
 |---|---|---|
-| `file`, `directory` | Absolute path, with the parent `realpath`-resolved and the final component kept as given (so a symlink is registered as the link, not its target) | `file:/Users/s/tmp/out.csv` |
+| `file`, `directory` | Absolute path, with the parent `realpath`-resolved and the final component not followed (so a symlink is registered as the link, not its target). As built (v0.2.1): an existing final component that is not an exact entry of its parent takes the spelling of the one parent entry with the same inode (on the parent's device). Because the match is by identity, the volume's own rules decide: on APFS `F.TXT` and `f.txt`, `STRASSE.TXT` and `straße.txt`, and NFD and NFC spellings of one name are each one object. The typed name is kept when the component is missing, when no entry or several entries (hard links) have its inode, when it is a mount point, and when the parent cannot be searched or listed. Still not covered: a hard-linked file typed in a non-stored spelling, and filesystems whose directory-entry inode differs from `lstat`'s (some overlay filesystems), which keep the typed name. | `file:/Users/s/tmp/out.csv` |
 | `worktree` | `realpath` of the worktree root, plus the common git dir of its primary repo | `worktree:/Users/s/c/x-fix?repo=/Users/s/c/x/.git` |
-| `branch` | Primary repo common dir + full ref; a remote branch adds the remote name and the remote URL | `branch:/Users/s/c/x/.git#refs/heads/fix` · `branch:/Users/s/c/x/.git#refs/heads/fix@origin=https://github.com/o/x.git` |
+| `branch` | Primary repo common dir + full ref; a remote branch adds the remote name and the remote URL. As built (v0.2.1): userinfo is stripped from a `scheme://` URL before it is stored; scp-style addresses and query strings are kept as git returns them. Existence of a remote branch is read from the local remote-tracking ref only (no network): present means exists, and the `BROT503` refusal from `object mark-cleaned` hints at `git fetch --prune <remote>`; absent means unknown. When the stored repository is missing, a local branch is gone and a remote branch is unknown, because it may still exist on the server | `branch:/Users/s/c/x/.git#refs/heads/fix` · `branch:/Users/s/c/x/.git#refs/heads/fix@origin=https://github.com/o/x.git` |
 | `pr` | `https://<host>/<owner>/<repo>/pull/<n>`, lowercased host, no trailing parts | `pr:https://github.com/o/x/pull/12` |
 | `cloud` | provider / account-or-project / region / resource type / resource ID (FR-CLOUD-1) | `cloud:gcp/my-proj/us-central1/run.service/api` |
 | `custom` | subtype + caller-supplied exact string | `custom:fly-volume/vol_123` |
@@ -105,10 +105,11 @@ The library writes to no process stream and installs no signal handler (R67 laye
                                                      └──► quarantined ──purge──► cleaned
                                                                      └─restore─► active
  any status ──(object found missing by doctor/clean)──► gone
- any status ──(object validate --keep)──────────────► keep   (never cleanable until updated)
+ active/blocked/ready ──(object update --status keep, validate --keep)──► keep   (never cleanable until unpinned)
+ keep ──(object update --status active; agent or human only)──► active/blocked
 ```
 
-`cleaning` is written by the stage-10 claim transaction (§9), before any effect runs. While an object is `cleaning`, writes that could change its plan refuse with `BROT508`. A crash therefore leaves `cleaning` behind; `brot doctor` reports it, and `doctor --fix` resolves it by the recovery rules in §8.3. `status_checked_at` and `status_reason` are written with every status change (FR-OBJ-4b).
+`cleaning` is written by the stage-10 claim transaction (§9), before any effect runs. While an object is `cleaning`, writes that could change its plan refuse with `BROT508`. A crash therefore leaves `cleaning` behind; `brot doctor` reports it, and `doctor --fix` resolves it by the recovery rules in §8.3. `status_checked_at` and `status_reason` are written with every status change (FR-OBJ-4b). As built (v0.2.1): `status_checked_at` moves only on a status change or an existence check (`object mark-cleaned`); notes, links, blocker adds and a plain `object validate` move `updated_at` only. Pinning is allowed only from `active`, `blocked` or `ready`, and unpinning only from `keep`; any other current status refuses with `BROT503`, and `cleaning` with `BROT508`. Unpinning makes an object cleanable again, so it needs an `agent` or `human` caller (`BROT402`); pinning is open to every caller.
 
 ---
 
@@ -119,7 +120,7 @@ The library writes to no process stream and installs no signal handler (R67 laye
 | Statement | Why | Source |
 |---|---|---|
 | `PRAGMA journal_mode = WAL` | Readers do not block writers (NFR-STO-2). The mode persists in the file, so it is set once at create time: a connection that reads a mode other than `wal` converts the file under `migrate.lock` (§4), because the conversion returns `SQLITE_BUSY` without consulting `busy_timeout` when another process has the new file open (found by the P02-TS03 race test). | sqlite.org/wal.html: "readers do not block writers and a writer does not block readers" |
-| `PRAGMA busy_timeout = 5000` | Waits up to 5 s for a lock instead of failing at once. Hook processes override it to 250 ms (§5). | sqlite.org/pragma.html#pragma_busy_timeout |
+| `PRAGMA busy_timeout = 5000` | Waits up to 5 s for a lock instead of failing at once. As built (v0.2.1): a `busy_handler` with the same deadline replaces the pragma (which then reads 0), so SIGINT/SIGTERM can end the wait; the `migrate.lock` wait polls `try_lock` for the same reason. Hook processes override it to 250 ms (§5). | sqlite.org/pragma.html#pragma_busy_timeout |
 | `PRAGMA foreign_keys = ON` | Enforces the references below. It is set before any transaction on every connection. | sqlite.org/foreignkeys.html: enforcement "must be enabled separately for each database connection"; pragma.html: it "is a no-op within a transaction" |
 | `PRAGMA synchronous = FULL` | FR-SES-6 asks for durable writes. `NORMAL` is the common WAL pairing, but a commit under it "might roll back following a power loss or system crash". `FULL` adds one WAL sync per commit; the P04 latency benchmark (V1) measures what that costs on the hook path. | sqlite.org/pragma.html#pragma_synchronous |
 
@@ -263,6 +264,12 @@ CREATE TRIGGER action_log_no_update BEFORE UPDATE ON action_log
 CREATE TRIGGER action_log_no_delete BEFORE DELETE ON action_log
   WHEN (SELECT value FROM meta WHERE key = 'prune_in_progress') IS NULL
   BEGIN SELECT RAISE(ABORT, 'action_log is append-only'); END;
+-- Migration 2 (v0.2.1): REPLACE deletes the old row without firing delete
+-- triggers, so refuse an insert onto an existing positive ID. An
+-- auto-assigned ID reads as -1 in a BEFORE INSERT trigger, hence the guard.
+CREATE TRIGGER action_log_no_replace BEFORE INSERT ON action_log
+  WHEN NEW.id > 0 AND EXISTS (SELECT 1 FROM action_log WHERE id = NEW.id)
+  BEGIN SELECT RAISE(ABORT, 'action_log is append-only'); END;
 ```
 
 The action-list extension beyond FR-OBJ-11's ten names covers other requirements that must be logged:
@@ -282,7 +289,7 @@ FR-OBJ-11's ten names are a subset, unchanged.
 
 ### 3.4 Trust is derived, never stored twice
 
-An object's trust is `max(registrations.source)` under the order `human > agent-requested > agent > hook > unattributed` (FR-OBJ-5a). `needs_validation` is set when every registration is `hook` or `unattributed`, or when an `unattributed` registration is the only non-hook one (FR-HOOK-5). It is cleared by `object validate` or by an explicit `agent`/`human` registration (FR-OBJ-5b). Both effects are written in the same transaction as the registration. As built (P02): the flag is set only when a `hook` or `unattributed` registration *creates* the object; a later such registration leaves it unchanged, so a validated object stays valid. Re-registering a `cleaned` or `gone` object makes it `active` again.
+An object's trust is `max(registrations.source)` under the order `human > agent-requested > agent > hook > unattributed` (FR-OBJ-5a). `needs_validation` is set when every registration is `hook` or `unattributed`, or when an `unattributed` registration is the only non-hook one (FR-HOOK-5). It is cleared by `object validate` or by an explicit `agent`/`human` registration (FR-OBJ-5b). Both effects are written in the same transaction as the registration. As built (v0.2.1): the flag is set when a `hook` or `unattributed` registration *creates* the object or revives a `cleaned` or `gone` one; a later such registration on a live object leaves it unchanged, so a validated object stays valid. Re-registering a `cleaned` or `gone` object makes it `active` again. `object validate` needs an `agent` or `human` caller; `hook` and `unattributed` get `BROT402`.
 
 ### 3.5 Writers keep status current (FR-OBJ-4a)
 
@@ -659,7 +666,7 @@ Per the `cli-standards` skill (plan mode), this section is the interface spec, a
 | `brot object mark-cleaned <id> [--note]` | Record a clean done outside `brot` | FR-OBJ-12 |
 | `brot object restore <id>` | Restore from quarantine | FR-DEL-11 |
 | `brot blocker add <obj-id> (--condition C --ref R \| --text T [--ref R])` | Add a checked or agent blocker | FR-OBJ-6, 7, 7a |
-| `brot blocker list [--mine]` | Unresolved blockers; `agent` kind first | FR-OBJ-7d |
+| `brot blocker list [--mine]` | Unresolved blockers; `agent` kind first. As built (v0.2.1): blockers on a `cleaned` or `gone` object are not listed. They stay open, `object view` shows them, and they apply again if the object is registered again; brot never resolves a blocker on its own | FR-OBJ-7d |
 | `brot blocker resolve <id> [--note]` | Mark resolved | FR-OBJ-7b |
 | `brot blocker evaluate` | Evaluate checked blockers in scope (also the detached session-start child) | FR-STAT-5, 6, 8 |
 | `brot session list` / `view <id>` | Sessions with liveness and cleanup state | FR-SES-1–5 |
@@ -799,10 +806,10 @@ stale-after = "6h"
 | `BROT205` | 2 | Consent needed but prompting unavailable (`--no-input`, no TTY) |
 | `BROT301` | 3 | Object, session, or blocker not found |
 | `BROT401` | 4 | `gh` not authenticated |
-| `BROT402` | 4 | Trust level not allowed for this action (check command, `--as-human`, `--force` without TTY) |
+| `BROT402` | 4 | Trust level not allowed for this action (check command, `--as-human`, `--force` without TTY, `object validate` or unpin from a `hook`/`unattributed` caller) |
 | `BROT501` | 5 | Database schema newer than this binary |
 | `BROT502` | 5 | Stored status was stale; corrected (only reported under `--dry-run`), clean refused (FR-OBJ-4c) |
-| `BROT503` | 5 | Not cleanable: blockers, `needs_validation`, or `keep`; also `object mark-cleaned` finding the object still present (the check is recorded) |
+| `BROT503` | 5 | Not cleanable: blockers, `needs_validation`, or `keep`; also `object mark-cleaned` finding the object still present (the check is recorded), a pin or unpin from a status that does not allow it (§2), and `object mark-cleaned` on a `keep` object (unpin it first) |
 | `BROT504` | 5 | Type check refused (overridable) |
 | `BROT505` | 5 | Deny list (never overridable) |
 | `BROT506` | 5 | Sanity pass refused (overridable) |
@@ -810,6 +817,7 @@ stale-after = "6h"
 | `BROT508` | 5 | Object is being cleaned, or its cleanability changed between check and claim (§9 stage 10a) |
 | `BROT901` / `BROT902` | 130 / 143 | SIGINT / SIGTERM (`signal-hook`) |
 
+- **Signals.** A pending SIGINT or SIGTERM ends a blocked wait and aborts a write before it commits, so the transaction rolls back and the command exits 130 or 143 (`BROT901` / `BROT902`). Once a write has committed, or when the command otherwise succeeds, the signal is ignored and the normal exit status stands.
 - **Envelope (R7.8).** Under a machine format, the error goes to stderr as `{"error":{"code":"BROT503","message":"…","hint":"run 'brot blocker list --mine'"}}`. stdout stays empty on error.
 - **Crates (R67).** `thiserror` in core; `anyhow` only in the facade binary.
 - **Logging (R58).** `tracing` 0.1.44 with `tracing-subscriber` 0.3.23 (`env-filter`), to stderr, on one `-v`/`-q`/`--debug` ladder. In `brot hook` mode, stderr output is suppressed (harnesses may surface it) and a plain append-only file writer to `hook.log` is installed instead. R58 leaves the file-sink slot to R59, which is not cited, so this is a recorded addition (§16).

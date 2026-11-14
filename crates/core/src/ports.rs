@@ -3,6 +3,7 @@
 //! P02 declares only the methods `canonicalize` and `locate` need. Later
 //! milestones add the effectful ones (rename, worktree remove, …).
 
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -19,6 +20,15 @@ pub enum FileKind {
     Other,
 }
 
+/// Which file a path names: its device and inode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId {
+    /// `st_dev`.
+    pub dev: u64,
+    /// `st_ino`.
+    pub ino: u64,
+}
+
 /// Local filesystem reads.
 pub trait FsPort: Send + Sync {
     /// `realpath(3)` of an absolute path: every symlink resolved. Fails with
@@ -33,6 +43,21 @@ pub trait FsPort: Send + Sync {
     /// # Errors
     /// Any I/O error other than not-found.
     fn lstat(&self, path: &Path) -> io::Result<Option<FileKind>>;
+
+    /// The identity of what is at `path`, from `lstat(2)` (a final symlink
+    /// is not followed); `Ok(None)` when absent.
+    ///
+    /// # Errors
+    /// Any I/O error other than not-found.
+    fn file_id(&self, path: &Path) -> io::Result<Option<FileId>>;
+
+    /// The entries of directory `dir` as (name spelled as stored on disk,
+    /// inode from the directory entry), without `.` and `..`, in no
+    /// particular order.
+    ///
+    /// # Errors
+    /// `dir` is missing, is not a directory, or cannot be read.
+    fn dir_entries(&self, dir: &Path) -> io::Result<Vec<(OsString, u64)>>;
 }
 
 /// Local, non-network git queries (`git -C <path> rev-parse …`).

@@ -43,6 +43,41 @@ fn fresh_database_reaches_latest_with_a_backup_taken_first() {
     );
 }
 
+/// A v1 database (as released in 0.2.0) gains migration 2's
+/// `action_log_no_replace` trigger, with a v1 backup taken first.
+#[test]
+fn a_v1_database_upgrades_to_latest() {
+    let db = support::fresh_db("v1");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch("DROP TRIGGER action_log_no_replace; PRAGMA user_version = 1;")
+        .unwrap();
+    drop(conn);
+
+    drop(SqliteStore::open(&db).unwrap());
+    assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
+    let has_trigger: i64 = Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' \
+             AND name = 'action_log_no_replace'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(has_trigger, 1);
+    let backups = support::files_in(&db.parent().unwrap().join("backups"));
+    assert!(
+        backups.iter().any(|b| b
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("brot-v1-")),
+        "{backups:?}"
+    );
+}
+
 #[test]
 fn a_newer_schema_is_refused_with_brot501() {
     let db = support::fresh_db("too-new");
@@ -99,7 +134,7 @@ fn racing_migrators_write_one_backup_and_both_succeed() {
         }
         let backups = support::files_in(&db.parent().unwrap().join("backups"));
         assert_eq!(backups.len(), 1, "round {round}: {backups:?}");
-        assert_eq!(user_version(&db), 1);
+        assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
     }
 }
 

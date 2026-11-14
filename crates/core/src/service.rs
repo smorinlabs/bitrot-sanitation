@@ -440,6 +440,57 @@ fn session_summary(r: &dyn StoreRead, s: SessionRow) -> Result<SessionSummary, B
     })
 }
 
+/// Refuse a `hook` or `unattributed` caller: only an agent or a human may
+/// `verb` an object (FR-OBJ-5b).
+fn require_explicit(caller: &Caller, verb: &str, id: ObjectId) -> Result<(), BrotError> {
+    if caller.source.is_explicit() {
+        return Ok(());
+    }
+    Err(BrotError::new(
+        ErrorCode::TrustRefused,
+        format!(
+            "a {} caller cannot {verb} {id}; an agent or a human must",
+            caller.source
+        ),
+    )
+    .with_hint("run it from an agent session or a terminal"))
+}
+
+/// Refuse a write to an object that a clean has claimed (design §9 stage 10).
+fn refuse_cleaning(current: Status, verb: &str, id: ObjectId) -> Result<(), BrotError> {
+    if current != Status::Cleaning {
+        return Ok(());
+    }
+    Err(BrotError::new(
+        ErrorCode::CleanClaimRefused,
+        format!("{id} is being cleaned; cannot {verb} it"),
+    ))
+}
+
+/// Refuse a status change that does not apply to `current`: `BROT508` while
+/// cleaning, else `BROT503`.
+fn refuse_transition(
+    current: Status,
+    allowed: bool,
+    verb: &str,
+    id: ObjectId,
+) -> Result<(), BrotError> {
+    refuse_cleaning(current, verb, id)?;
+    if allowed {
+        return Ok(());
+    }
+    Err(BrotError::new(
+        ErrorCode::NotCleanable,
+        format!("cannot {verb} {id}: it is {current}"),
+    )
+    .with_hint(format!("run 'brot object view {id}'")))
+}
+
+/// Whether `keep` may pin an object in `current` status.
+const fn pinnable(current: Status) -> bool {
+    matches!(current, Status::Active | Status::Blocked | Status::Ready)
+}
+
 fn require_object(r: &dyn StoreRead, id: ObjectId) -> Result<ObjectRow, BrotError> {
     r.object(id)?
         .ok_or_else(|| not_found(format!("object {id}")))
@@ -512,11 +563,16 @@ impl Services<'_> {
     }
 
     /// Recompute and write an object's status (design §3.5).
+    /// `status_checked_at` moves only when the status changes or `checked`
+    /// says this write confirmed it against the facts by an existence check
+    /// (design §2, FR-OBJ-4b);
+    /// `updated_at` moves on every write.
     fn refresh(
         tx: &mut dyn StoreTx,
         id: ObjectId,
         requested: Option<(Status, &str)>,
         needs_validation: Option<bool>,
+        checked: bool,
         now: &str,
     ) -> Result<ObjectSummary, BrotError> {
         let o = require_object(tx, id)?;
@@ -538,6 +594,11 @@ impl Services<'_> {
                 status,
                 reason,
                 needs_validation: needs_validation.unwrap_or(o.needs_validation),
+                checked_at: if checked || status != o.status {
+                    now.to_owned()
+                } else {
+                    o.status_checked_at.clone()
+                },
                 now: now.to_owned(),
             },
         )?;
@@ -545,7 +606,7 @@ impl Services<'_> {
     }
 
     /// Canonicalize a blocker's reference outside any transaction.
-    fn new_blocker(&self, spec: &BlockerSpec, cwd: &Path) -> Result<NewBlocker, BrotError> {
+    fn new_blocker(&self, spec: &BlockerSpec, cwd: Option<&Path>) -> Result<NewBlocker, BrotError> {
         match spec {
             BlockerSpec::Agent { text, reference } => {
                 if text.trim().is_empty() {
@@ -570,7 +631,8 @@ impl Services<'_> {
                     ConditionKind::PrMergedOrClosed => canonical_pr_url(r)?,
                     ConditionKind::PathAbsent => {
                         let t = self.types.get("file")?;
-                        let loc = t.canonicalize(&RawLocator::new(r, cwd), &self.ports)?;
+                        let raw = RawLocator::with_cwd(r, cwd.map(Path::to_path_buf));
+                        let loc = t.canonicalize(&raw, &self.ports)?;
                         loc.fields.get("path").cloned().unwrap_or_default()
                     }
                     ConditionKind::ObjectCleaned => {
@@ -624,7 +686,9 @@ impl Services<'_> {
     ///
     /// `needs_validation` (FR-OBJ-5b, design §3.4): a new object gets it when
     /// the registration is `hook` or `unattributed`; an explicit `agent`,
-    /// `agent-requested`, or `human` registration clears it; any other
+    /// `agent-requested`, or `human` registration clears it; a `hook` or
+    /// `unattributed` registration that revives a `cleaned` or `gone` object
+    /// sets it, because the thing now at that locator is new; any other
     /// registration leaves it as it was, so a validated object stays valid.
     ///
     /// # Errors
@@ -639,19 +703,22 @@ impl Services<'_> {
         let blockers = req
             .blockers
             .iter()
-            .map(|b| self.new_blocker(b, &req.raw.cwd))
+            .map(|b| self.new_blocker(b, req.raw.cwd.as_deref()))
             .collect::<Result<Vec<_>, _>>()?;
         let now = self.now();
         store::write(self.store, |tx| {
             let actor = self.actor(tx, caller, &now)?;
             let explicit = caller.source.is_explicit();
             let (id, created, nv, revive) = match tx.object_by_locator(loc.type_key, &loc.key)? {
-                Some(o) => (
-                    o.id,
-                    false,
-                    if explicit { false } else { o.needs_validation },
-                    matches!(o.status, Status::Cleaned | Status::Gone),
-                ),
+                Some(o) => {
+                    let revive = matches!(o.status, Status::Cleaned | Status::Gone);
+                    let nv = if explicit {
+                        false
+                    } else {
+                        revive || o.needs_validation
+                    };
+                    (o.id, false, nv, revive)
+                }
                 None => {
                     let id = tx.insert_object(&NewObject {
                         type_key: loc.type_key.to_owned(),
@@ -689,7 +756,7 @@ impl Services<'_> {
                 self.insert_blocker(tx, actor, id, b, &now)?;
             }
             let requested = revive.then_some((Status::Active, "registered again"));
-            let object = Self::refresh(tx, id, requested, Some(nv), &now)?;
+            let object = Self::refresh(tx, id, requested, Some(nv), false, &now)?;
             Ok(Registered {
                 object,
                 created,
@@ -808,10 +875,18 @@ impl Services<'_> {
         })
     }
 
-    /// `object update --status keep|active` (FR-OBJ-4).
+    /// `object update --status keep|active` (FR-OBJ-4): `keep` pins an
+    /// `active`, `blocked`, or `ready` object; `active` unpins a `keep`
+    /// object, deriving `active` or `blocked` from its open blockers.
+    ///
+    /// Unpinning makes an object cleanable again, so it takes the same trust
+    /// as `object validate`; pinning is open to any caller.
     ///
     /// # Errors
-    /// `BROT201` for another status; `BROT301`; storage failure.
+    /// `BROT201` for another status; `BROT402` for an unpin by a `hook` or
+    /// `unattributed` caller; `BROT301`; `BROT508` for a `cleaning`
+    /// object (design §9); `BROT503` for any other current status the
+    /// change does not apply to; storage failure.
     pub fn object_update(
         &self,
         caller: &Caller,
@@ -823,9 +898,17 @@ impl Services<'_> {
             Status::Active => "updated: active",
             other => return Err(usage(format!("status {other} is set only by brot"))),
         };
+        if status == Status::Active {
+            require_explicit(caller, "unpin", id)?;
+        }
         let now = self.now();
         store::write(self.store, |tx| {
-            require_object(tx, id)?;
+            let current = require_object(tx, id)?.status;
+            if status == Status::Keep {
+                refuse_transition(current, pinnable(current), "pin", id)?;
+            } else {
+                refuse_transition(current, current == Status::Keep, "unpin", id)?;
+            }
             let actor = self.actor(tx, caller, &now)?;
             self.log(
                 tx,
@@ -835,7 +918,7 @@ impl Services<'_> {
                 &json!({"status": status}),
                 &now,
             )?;
-            Self::refresh(tx, id, Some((status, reason)), None, &now)
+            Self::refresh(tx, id, Some((status, reason)), None, false, &now)
         })
     }
 
@@ -863,7 +946,7 @@ impl Services<'_> {
                 created_at: now.clone(),
             })?;
             self.log(tx, actor, Action::Note, Some(id), &json!({}), &now)?;
-            Self::refresh(tx, id, None, None, &now)
+            Self::refresh(tx, id, None, None, false, &now)
         })
     }
 
@@ -894,23 +977,34 @@ impl Services<'_> {
                 &json!({"depends_on": depends_on, "added": added}),
                 &now,
             )?;
-            Self::refresh(tx, id, None, None, &now)
+            Self::refresh(tx, id, None, None, false, &now)
         })
     }
 
-    /// `object validate [--keep]` (FR-OBJ-5b).
+    /// `object validate [--keep]` (FR-OBJ-5b): only an agent or a human
+    /// validates, so a `hook` or `unattributed` caller is refused.
+    ///
+    /// `--keep` follows the `object update --status keep` pin rule.
     ///
     /// # Errors
-    /// `BROT301`; storage failure.
+    /// `BROT402` for a `hook` or `unattributed` caller; `BROT301`; `BROT508`
+    /// for a `cleaning` object; `BROT503` for `--keep` on an object that is
+    /// not `active`, `blocked`, or `ready`; storage failure.
     pub fn object_validate(
         &self,
         caller: &Caller,
         id: ObjectId,
         keep: bool,
     ) -> Result<ObjectSummary, BrotError> {
+        require_explicit(caller, "validate", id)?;
         let now = self.now();
         store::write(self.store, |tx| {
-            require_object(tx, id)?;
+            let current = require_object(tx, id)?.status;
+            if keep {
+                refuse_transition(current, pinnable(current), "validate --keep", id)?;
+            } else {
+                refuse_cleaning(current, "validate", id)?;
+            }
             let actor = self.actor(tx, caller, &now)?;
             self.log(
                 tx,
@@ -921,16 +1015,19 @@ impl Services<'_> {
                 &now,
             )?;
             let requested = keep.then_some((Status::Keep, "validated: keep"));
-            Self::refresh(tx, id, requested, Some(false), &now)
+            Self::refresh(tx, id, requested, Some(false), false, &now)
         })
     }
 
     /// `object mark-cleaned` (FR-OBJ-12): verify where possible, record the
     /// result either way. An object found still present keeps its status
-    /// and the call fails with `BROT503` after the check is recorded.
+    /// and the call fails with `BROT503` after the check is recorded. A
+    /// pinned (`keep`) or `cleaning` object is refused before anything is
+    /// written, whoever the caller is, so mark-cleaned cannot drop a pin.
     ///
     /// # Errors
-    /// `BROT301`; `BROT503` when the object still exists; storage failure.
+    /// `BROT301`; `BROT508` for a `cleaning` object; `BROT503` for a `keep`
+    /// object or when the object still exists; storage failure.
     pub fn object_mark_cleaned(
         &self,
         caller: &Caller,
@@ -952,6 +1049,17 @@ impl Services<'_> {
         };
         let now = self.now();
         let outcome = store::write(self.store, |tx| {
+            let current = require_object(tx, id)?.status;
+            refuse_cleaning(current, "mark-cleaned", id)?;
+            if current == Status::Keep {
+                return Err(BrotError::new(
+                    ErrorCode::NotCleanable,
+                    format!("{id} is pinned (keep); it cannot be marked cleaned"),
+                )
+                .with_hint(format!(
+                    "unpin it first with 'brot object update {id} --status active'"
+                )));
+            }
             let actor = self.actor(tx, caller, &now)?;
             if let Some(body) = note {
                 tx.insert_note(&NoteRow {
@@ -972,8 +1080,15 @@ impl Services<'_> {
             )?;
             let requested =
                 (verified != Verified::Exists).then_some((Status::Cleaned, why.as_str()));
+            // The check stamps `status_checked_at` only when it confirms
+            // the stored status; a change to `cleaned` stamps it anyway.
+            let confirms = match verified {
+                Verified::Gone => true,
+                Verified::Exists => !matches!(current, Status::Cleaned | Status::Gone),
+                Verified::Unverifiable => false,
+            };
             Ok(MarkCleaned {
-                object: Self::refresh(tx, id, requested, None, &now)?,
+                object: Self::refresh(tx, id, requested, None, confirms, &now)?,
                 verified,
             })
         })?;
@@ -985,7 +1100,13 @@ impl Services<'_> {
                     loc.display()
                 ),
             )
-            .with_hint(format!("clean it first, or run 'brot object view {id}'")));
+            .with_hint(match (t.key(), loc.fields.get("remote")) {
+                ("branch", Some(remote)) => format!(
+                    "the remote-tracking ref may be stale; run 'git fetch --prune {remote}' in {}, then retry",
+                    loc.fields.get("repo").map_or("the repository", String::as_str)
+                ),
+                _ => format!("clean it first, or run 'brot object view {id}'"),
+            }));
         }
         Ok(outcome)
     }
@@ -993,21 +1114,27 @@ impl Services<'_> {
     /// `blocker add` (FR-OBJ-6, 7, 7a).
     ///
     /// # Errors
-    /// `BROT201` for an invalid spec; `BROT301`; storage failure.
-    pub fn blocker_add(
+    /// `BROT201` for an invalid spec; `BROT101` for a relative path with no
+    /// readable `cwd`; `BROT301`; `BROT508` for a `cleaning` object; storage
+    /// failure.
+    pub fn blocker_add<'c>(
         &self,
         caller: &Caller,
         object: ObjectId,
         spec: &BlockerSpec,
-        cwd: &Path,
+        cwd: impl Into<Option<&'c Path>>,
     ) -> Result<BlockerView, BrotError> {
-        let b = self.new_blocker(spec, cwd)?;
+        let b = self.new_blocker(spec, cwd.into())?;
         let now = self.now();
         store::write(self.store, |tx| {
-            require_object(tx, object)?;
+            refuse_cleaning(
+                require_object(tx, object)?.status,
+                "add a blocker to",
+                object,
+            )?;
             let actor = self.actor(tx, caller, &now)?;
             let id = self.insert_blocker(tx, actor, object, &b, &now)?;
-            Self::refresh(tx, object, None, None, &now)?;
+            Self::refresh(tx, object, None, None, false, &now)?;
             tx.blocker(id)?
                 .map(Into::into)
                 .ok_or_else(|| not_found(format!("blocker {id}")))
@@ -1025,8 +1152,11 @@ impl Services<'_> {
         scope: Scope,
     ) -> Result<Vec<BlockerView>, BrotError> {
         let mut out = store::read(self.store, |r| {
+            // A hold on a finished object is kept but not listed: it applies
+            // again if the object returns (P07-T12).
             let objects: Vec<ObjectId> = Self::scoped_objects(r, caller, scope)?
                 .iter()
+                .filter(|o| !matches!(o.status, Status::Cleaned | Status::Gone))
                 .map(|o| o.id)
                 .collect();
             Ok(r.blockers(None)?
@@ -1066,7 +1196,7 @@ impl Services<'_> {
                     &json!({"blocker": id, "note": note}),
                     &now,
                 )?;
-                Self::refresh(tx, b.object_id, None, None, &now)?;
+                Self::refresh(tx, b.object_id, None, None, false, &now)?;
             }
             tx.blocker(id)?
                 .map(Into::into)
@@ -1115,5 +1245,566 @@ impl Services<'_> {
                 summary: session_summary(r, row)?,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fakes::{FakeFs, FakeGit, FixedClock};
+    use crate::store::InMemoryStore;
+    use crate::types::builtin_registry;
+
+    const PATH: &str = "/Users/s/tmp/out.csv";
+
+    struct World {
+        store: InMemoryStore,
+        types: TypeRegistry,
+        fs: FakeFs,
+        git: FakeGit,
+        clock: FixedClock,
+        host: HostFacts,
+    }
+
+    impl World {
+        fn new() -> Self {
+            let fs = FakeFs::new();
+            fs.dir("/Users/s/tmp").file(PATH);
+            Self {
+                store: InMemoryStore::new(),
+                types: builtin_registry(),
+                fs,
+                git: FakeGit::new(),
+                clock: FixedClock::default_start(),
+                host: HostFacts {
+                    hostname: "host-a".to_owned(),
+                    os_user: "s".to_owned(),
+                    brot_version: "0.2.0".to_owned(),
+                },
+            }
+        }
+
+        fn svc(&self) -> Services<'_> {
+            Services {
+                store: &self.store,
+                types: &self.types,
+                ports: Ports {
+                    fs: &self.fs,
+                    git: &self.git,
+                },
+                clock: &self.clock,
+                host: &self.host,
+            }
+        }
+
+        fn register(&self, source: Source) -> ObjectSummary {
+            self.svc()
+                .register(
+                    &caller(source),
+                    &RegisterRequest {
+                        type_key: "file".to_owned(),
+                        raw: RawLocator::new(PATH, "/Users/s"),
+                        origin: "test".to_owned(),
+                        note: None,
+                        blockers: Vec::new(),
+                    },
+                )
+                .unwrap()
+                .object
+        }
+
+        fn object(&self, id: ObjectId) -> ObjectRow {
+            store::read(&self.store, |r| require_object(r, id)).unwrap()
+        }
+    }
+
+    fn seed_status(w: &World, id: ObjectId, status: Status) {
+        store::write(&w.store, |tx| {
+            let o = require_object(tx, id)?;
+            tx.set_status(
+                id,
+                &StatusUpdate {
+                    status,
+                    reason: "seeded".to_owned(),
+                    needs_validation: o.needs_validation,
+                    checked_at: "2026-11-12T08:00:00.000Z".to_owned(),
+                    now: "2026-11-12T08:00:00.000Z".to_owned(),
+                },
+            )
+        })
+        .unwrap();
+    }
+
+    fn caller(source: Source) -> Caller {
+        Caller {
+            session: None,
+            source,
+        }
+    }
+
+    #[test]
+    fn validate_refuses_hook_and_unattributed_callers() {
+        let w = World::new();
+        let id = w.register(Source::Hook).id;
+        for source in [Source::Unattributed, Source::Hook] {
+            let e = w
+                .svc()
+                .object_validate(&caller(source), id, false)
+                .unwrap_err();
+            assert_eq!(e.code, ErrorCode::TrustRefused, "{source}");
+            assert!(w.object(id).needs_validation, "{source}");
+        }
+        for source in [Source::Agent, Source::AgentRequested, Source::Human] {
+            let w = World::new();
+            let id = w.register(Source::Hook).id;
+            let o = w.svc().object_validate(&caller(source), id, false).unwrap();
+            assert!(!o.needs_validation, "{source}");
+        }
+    }
+
+    #[test]
+    fn update_allows_pin_only_from_live_and_unpin_only_from_keep() {
+        for &current in Status::ALL {
+            for target in [Status::Keep, Status::Active] {
+                let w = World::new();
+                let id = w.register(Source::Human).id;
+                seed_status(&w, id, current);
+                let result = w.svc().object_update(&caller(Source::Human), id, target);
+                let allowed = match target {
+                    Status::Keep => {
+                        matches!(current, Status::Active | Status::Blocked | Status::Ready)
+                    }
+                    _ => current == Status::Keep,
+                };
+                if allowed {
+                    let o = result.unwrap();
+                    assert_eq!(o.status, target, "{current} -> {target}");
+                } else {
+                    let e = result.unwrap_err();
+                    let want = if current == Status::Cleaning {
+                        ErrorCode::CleanClaimRefused
+                    } else {
+                        ErrorCode::NotCleanable
+                    };
+                    assert_eq!(e.code, want, "{current} -> {target}");
+                    assert_eq!(w.object(id).status, current, "{current} -> {target}");
+                }
+            }
+        }
+    }
+
+    fn clean_and_recreate(w: &World, id: ObjectId) {
+        w.fs.remove(PATH);
+        w.svc()
+            .object_mark_cleaned(&caller(Source::Human), id, None)
+            .unwrap();
+        w.fs.file(PATH);
+    }
+
+    #[test]
+    fn a_hook_or_unattributed_revival_needs_validation_again() {
+        for source in [Source::Hook, Source::Unattributed] {
+            let w = World::new();
+            let id = w.register(Source::Human).id;
+            clean_and_recreate(&w, id);
+            let o = w.register(source);
+            assert_eq!(o.status, Status::Active, "{source}");
+            assert!(o.needs_validation, "{source}");
+        }
+    }
+
+    #[test]
+    fn other_re_registrations_keep_the_normal_validation_rule() {
+        let w = World::new();
+        let id = w.register(Source::Human).id;
+        assert!(!w.register(Source::Hook).needs_validation, "live object");
+        clean_and_recreate(&w, id);
+        assert!(
+            !w.register(Source::Agent).needs_validation,
+            "explicit revival"
+        );
+    }
+
+    #[test]
+    fn only_status_changes_and_checks_confirm_the_status() {
+        let w = World::new();
+        let svc = w.svc();
+        let human = caller(Source::Human);
+        let first = w.register(Source::Human);
+        let other = svc
+            .register(
+                &human,
+                &RegisterRequest {
+                    type_key: "pr".to_owned(),
+                    raw: RawLocator::new("https://github.com/o/x/pull/12", "/Users/s"),
+                    origin: "test".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap()
+            .object;
+        let id = first.id;
+        let checked = first.status_checked_at.clone();
+
+        let o = svc.object_note(&human, id, "a note").unwrap();
+        assert_eq!(o.status_checked_at, checked, "note");
+        assert!(o.updated_at > first.updated_at, "note bumps updated_at");
+        let o = svc.object_link(&human, id, other.id).unwrap();
+        assert_eq!(o.status_checked_at, checked, "link");
+        let o = w.register(Source::Human);
+        assert_eq!(o.status_checked_at, checked, "re-register");
+
+        svc.blocker_add(
+            &human,
+            id,
+            &BlockerSpec::Agent {
+                text: "wait".to_owned(),
+                reference: None,
+            },
+            Path::new("/Users/s"),
+        )
+        .unwrap();
+        let after_block = w.object(id);
+        assert_eq!(after_block.status, Status::Blocked);
+        assert!(after_block.status_checked_at > checked, "status change");
+
+        let o = svc.object_validate(&human, id, false).unwrap();
+        assert_eq!(
+            o.status_checked_at, after_block.status_checked_at,
+            "validate runs no existence check"
+        );
+        assert!(o.updated_at > after_block.updated_at, "validate is a write");
+    }
+
+    #[test]
+    fn unpin_needs_an_agent_or_human_but_pin_is_open_to_all() {
+        for source in [Source::Unattributed, Source::Hook] {
+            let w = World::new();
+            let id = w.register(Source::Human).id;
+            let o = w
+                .svc()
+                .object_update(&caller(source), id, Status::Keep)
+                .unwrap();
+            assert_eq!(o.status, Status::Keep, "{source} pins");
+            let e = w
+                .svc()
+                .object_update(&caller(source), id, Status::Active)
+                .unwrap_err();
+            assert_eq!(e.code, ErrorCode::TrustRefused, "{source}");
+            assert_eq!(w.object(id).status, Status::Keep, "{source}");
+        }
+        for source in [Source::Agent, Source::AgentRequested, Source::Human] {
+            let w = World::new();
+            let id = w.register(Source::Human).id;
+            seed_status(&w, id, Status::Keep);
+            let o = w
+                .svc()
+                .object_update(&caller(source), id, Status::Active)
+                .unwrap();
+            assert_eq!(o.status, Status::Active, "{source}");
+        }
+    }
+
+    #[test]
+    fn validate_keep_follows_the_pin_rule() {
+        for &current in Status::ALL {
+            let w = World::new();
+            let id = w.register(Source::Hook).id;
+            seed_status(&w, id, current);
+            let result = w.svc().object_validate(&caller(Source::Human), id, true);
+            if matches!(current, Status::Active | Status::Blocked | Status::Ready) {
+                assert_eq!(result.unwrap().status, Status::Keep, "{current}");
+            } else {
+                let want = if current == Status::Cleaning {
+                    ErrorCode::CleanClaimRefused
+                } else {
+                    ErrorCode::NotCleanable
+                };
+                assert_eq!(result.unwrap_err().code, want, "{current}");
+                let o = w.object(id);
+                assert_eq!(o.status, current, "{current}");
+                assert!(o.needs_validation, "{current}");
+            }
+        }
+    }
+
+    #[test]
+    fn validate_and_blocker_add_refuse_a_cleaning_object() {
+        let w = World::new();
+        let human = caller(Source::Human);
+        let id = w.register(Source::Hook).id;
+        seed_status(&w, id, Status::Cleaning);
+        let e = w.svc().object_validate(&human, id, false).unwrap_err();
+        assert_eq!(e.code, ErrorCode::CleanClaimRefused);
+        assert!(w.object(id).needs_validation);
+        let e = w
+            .svc()
+            .blocker_add(
+                &human,
+                id,
+                &BlockerSpec::Agent {
+                    text: "wait".to_owned(),
+                    reference: None,
+                },
+                Path::new("/Users/s"),
+            )
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::CleanClaimRefused);
+        let blockers = store::read(&w.store, |r| r.blockers(Some(id))).unwrap();
+        assert!(blockers.is_empty());
+        assert_eq!(w.object(id).status, Status::Cleaning);
+    }
+
+    #[test]
+    fn a_hook_revival_of_a_gone_object_needs_validation_again() {
+        let w = World::new();
+        let id = w.register(Source::Human).id;
+        seed_status(&w, id, Status::Gone);
+        assert!(!w.object(id).needs_validation);
+        let o = w.register(Source::Hook);
+        assert_eq!(o.status, Status::Active);
+        assert!(o.needs_validation);
+    }
+
+    #[test]
+    fn unpinning_an_object_with_open_blockers_derives_blocked() {
+        let w = World::new();
+        let human = caller(Source::Human);
+        let id = w.register(Source::Human).id;
+        w.svc()
+            .blocker_add(
+                &human,
+                id,
+                &BlockerSpec::Agent {
+                    text: "wait".to_owned(),
+                    reference: None,
+                },
+                Path::new("/Users/s"),
+            )
+            .unwrap();
+        let o = w.svc().object_update(&human, id, Status::Keep).unwrap();
+        assert_eq!(o.status, Status::Keep);
+        let o = w.svc().object_update(&human, id, Status::Active).unwrap();
+        assert_eq!(o.status, Status::Blocked);
+        assert_eq!(o.status_reason, "1 open blocker");
+    }
+
+    #[test]
+    fn mark_cleaned_finding_the_object_present_stamps_the_check() {
+        let w = World::new();
+        let before = w.register(Source::Human);
+        let e = w
+            .svc()
+            .object_mark_cleaned(&caller(Source::Human), before.id, None)
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotCleanable);
+        let after = w.object(before.id);
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.status_reason, before.status_reason);
+        assert!(after.status_checked_at > before.status_checked_at);
+        assert_eq!(after.status_checked_at, after.updated_at);
+    }
+
+    #[test]
+    fn a_remote_branch_that_still_exists_hints_at_pruning() {
+        use crate::fakes::FakeRepo;
+        let w = World::new();
+        w.fs.dir("/r/x").dir("/r/x/.git");
+        w.git.repo(FakeRepo {
+            common_dir: "/r/x/.git".into(),
+            worktrees: vec!["/r/x".into()],
+            remotes: [(
+                "origin".to_owned(),
+                "https://example.com/o/x.git".to_owned(),
+            )]
+            .into(),
+            refs: ["refs/remotes/origin/feat".to_owned()].into(),
+        });
+        let mut raw = RawLocator::new("feat", "/r/x");
+        raw.remote = Some("origin".to_owned());
+        let id = w
+            .svc()
+            .register(
+                &caller(Source::Human),
+                &RegisterRequest {
+                    type_key: "branch".to_owned(),
+                    raw,
+                    origin: "test".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap()
+            .object
+            .id;
+        let err = w
+            .svc()
+            .object_mark_cleaned(&caller(Source::Human), id, None)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotCleanable);
+        let hint = err.hint.unwrap();
+        assert!(
+            hint.contains("git fetch --prune origin") && hint.contains("/r/x/.git"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn blocker_list_hides_holds_on_finished_objects_until_they_return() {
+        let w = World::new();
+        let svc = w.svc();
+        let human = caller(Source::Human);
+        let id = w.register(Source::Human).id;
+        svc.blocker_add(
+            &human,
+            id,
+            &BlockerSpec::Agent {
+                text: "wait for demo".to_owned(),
+                reference: None,
+            },
+            Path::new("/Users/s"),
+        )
+        .unwrap();
+        assert_eq!(svc.blocker_list(&human, Scope::All).unwrap().len(), 1);
+
+        w.fs.remove(PATH);
+        svc.object_mark_cleaned(&human, id, None).unwrap();
+        assert_eq!(w.object(id).status, Status::Cleaned);
+        assert!(
+            svc.blocker_list(&human, Scope::All).unwrap().is_empty(),
+            "a cleaned object's holds are not listed"
+        );
+        let view = svc.object_view(id).unwrap();
+        assert_eq!(view.blockers.len(), 1, "object view still shows the hold");
+        assert_eq!(
+            view.blockers[0].state,
+            BlockerState::Open,
+            "the hold is kept"
+        );
+
+        seed_status(&w, id, Status::Gone);
+        assert!(
+            svc.blocker_list(&human, Scope::All).unwrap().is_empty(),
+            "a gone object's holds are not listed"
+        );
+
+        w.fs.file(PATH);
+        assert_eq!(
+            w.register(Source::Human).status,
+            Status::Blocked,
+            "the hold applies again when the object returns"
+        );
+        assert_eq!(svc.blocker_list(&human, Scope::All).unwrap().len(), 1);
+    }
+
+    fn register_pr(w: &World) -> ObjectId {
+        w.svc()
+            .register(
+                &caller(Source::Human),
+                &RegisterRequest {
+                    type_key: "pr".to_owned(),
+                    raw: RawLocator::new("https://github.com/o/x/pull/12", "/Users/s"),
+                    origin: "test".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap()
+            .object
+            .id
+    }
+
+    #[test]
+    fn mark_cleaned_refuses_a_pinned_or_cleaning_object() {
+        for current in [Status::Keep, Status::Cleaning] {
+            for source in [Source::Unattributed, Source::Human] {
+                let w = World::new();
+                let id = register_pr(&w);
+                seed_status(&w, id, current);
+                let before = w.object(id);
+                let actions = |w: &World| {
+                    store::read(&w.store, |r| r.actions(Some(id)))
+                        .unwrap()
+                        .len()
+                };
+                let logged = actions(&w);
+                let e = w
+                    .svc()
+                    .object_mark_cleaned(&caller(source), id, Some("done"))
+                    .unwrap_err();
+                if current == Status::Keep {
+                    assert_eq!(e.code, ErrorCode::NotCleanable, "{source}");
+                    let hint = e.hint.clone().unwrap_or_default();
+                    assert!(
+                        hint.contains(&format!("brot object update {id} --status active")),
+                        "{hint}"
+                    );
+                } else {
+                    assert_eq!(e.code, ErrorCode::CleanClaimRefused, "{source}");
+                }
+                assert_eq!(w.object(id), before, "{current} {source}: nothing written");
+                assert_eq!(actions(&w), logged, "{current} {source}: nothing logged");
+                let notes = store::read(&w.store, |r| r.notes(id)).unwrap();
+                assert!(notes.is_empty(), "{current} {source}");
+            }
+        }
+    }
+
+    #[test]
+    fn mark_cleaned_still_cleans_a_live_object() {
+        for current in [Status::Active, Status::Blocked, Status::Ready] {
+            let w = World::new();
+            let id = register_pr(&w);
+            seed_status(&w, id, current);
+            let out = w
+                .svc()
+                .object_mark_cleaned(&caller(Source::Human), id, None)
+                .unwrap();
+            assert_eq!(out.object.status, Status::Cleaned, "{current}");
+            assert_eq!(out.verified, Verified::Unverifiable, "{current}");
+        }
+    }
+
+    #[test]
+    fn mark_cleaned_stamps_only_a_check_that_confirms_the_stored_status() {
+        let human = caller(Source::Human);
+
+        // A file found present again contradicts a stored `cleaned`.
+        let w = World::new();
+        let id = w.register(Source::Human).id;
+        clean_and_recreate(&w, id);
+        let cleaned = w.object(id);
+        assert_eq!(cleaned.status, Status::Cleaned);
+        let e = w.svc().object_mark_cleaned(&human, id, None).unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotCleanable);
+        let after = w.object(id);
+        assert_eq!(after.status, Status::Cleaned);
+        assert_eq!(
+            after.status_checked_at, cleaned.status_checked_at,
+            "exists vs cleaned"
+        );
+
+        // A file verified gone again confirms a stored `cleaned`.
+        w.fs.remove(PATH);
+        let out = w.svc().object_mark_cleaned(&human, id, None).unwrap();
+        assert_eq!(out.verified, Verified::Gone);
+        assert!(
+            out.object.status_checked_at > after.status_checked_at,
+            "gone confirms"
+        );
+
+        // An unverifiable PR confirms nothing once it is already cleaned.
+        let w = World::new();
+        let pr = register_pr(&w);
+        let first = w.svc().object_mark_cleaned(&human, pr, None).unwrap();
+        assert_eq!(first.object.status, Status::Cleaned);
+        let again = w.svc().object_mark_cleaned(&human, pr, None).unwrap();
+        assert_eq!(again.verified, Verified::Unverifiable);
+        assert_eq!(
+            again.object.status_checked_at, first.object.status_checked_at,
+            "unverifiable"
+        );
+        assert!(again.object.updated_at > first.object.updated_at);
     }
 }

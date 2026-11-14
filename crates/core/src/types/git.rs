@@ -42,7 +42,7 @@ impl ObjectType for WorktreeType {
     }
 
     fn canonicalize(&self, raw: &RawLocator, ports: &Ports<'_>) -> Result<Locator, BrotError> {
-        let real = existing_realpath(&absolute(&raw.input, &raw.cwd)?, ports)?;
+        let real = existing_realpath(&absolute(raw)?, ports)?;
         let top = ports
             .git
             .toplevel(&real)
@@ -77,6 +77,23 @@ impl ObjectType for WorktreeType {
 #[derive(Debug, Clone, Copy)]
 pub struct BranchType;
 
+/// A remote URL with any credentials removed, so a token never reaches the
+/// key, the stored locator, or any output, and rotating it keeps the key.
+///
+/// A `scheme://` URL loses its whole userinfo (user and password). Other
+/// forms (scp-like `[user@]host:path`, which has no password field, and
+/// local paths) are returned exactly as git reported them.
+pub(super) fn strip_credentials(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..end].rfind('@') {
+        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
+        None => url.to_owned(),
+    }
+}
+
 fn full_ref(input: &str) -> Result<String, BrotError> {
     let name = input.trim();
     if name.is_empty() || name.chars().any(char::is_whitespace) {
@@ -98,8 +115,8 @@ impl ObjectType for BranchType {
         let reference = full_ref(&raw.input)?;
         let repo_in = match &raw.repo {
             Some(r) if r.is_absolute() => r.clone(),
-            Some(r) => raw.cwd.join(r),
-            None => raw.cwd.clone(),
+            Some(r) => raw.require_cwd()?.join(r),
+            None => raw.require_cwd()?.to_path_buf(),
         };
         let repo_real = existing_realpath(&repo_in, ports)?;
         let repo = utf8(&common_dir(&repo_real, ports)?)?;
@@ -117,10 +134,12 @@ impl ObjectType for BranchType {
                         "a remote branch is named by its branch, not '{reference}'"
                     )));
                 }
-                let url = ports
-                    .git
-                    .remote_url(Path::new(&repo), remote)
-                    .map_err(|e| git_error("reading the remote URL", &e))?;
+                let url = strip_credentials(
+                    &ports
+                        .git
+                        .remote_url(Path::new(&repo), remote)
+                        .map_err(|e| git_error("reading the remote URL", &e))?,
+                );
                 Ok(locator(
                     "branch",
                     None,
@@ -139,6 +158,18 @@ impl ObjectType for BranchType {
     fn locate(&self, loc: &Locator, ports: &Ports<'_>) -> Result<Existence, BrotError> {
         let field = |k: &str| loc.fields.get(k).map_or("", String::as_str);
         let repo = Path::new(field("repo"));
+        // A deleted clone takes its local branches with it; a remote branch
+        // may still exist on the server.
+        match ports.fs.lstat(repo) {
+            Ok(Some(_)) => {}
+            Ok(None) if loc.fields.contains_key("remote") => {
+                return Ok(Existence::Unknown(
+                    "the local clone is gone; checking the remote needs the network".to_owned(),
+                ));
+            }
+            Ok(None) => return Ok(Existence::Gone),
+            Err(e) => return Err(io_error("checking the repository", &e)),
+        }
         let (check, remote) = match loc.fields.get("remote") {
             None => (field("ref").to_owned(), false),
             Some(remote) => {

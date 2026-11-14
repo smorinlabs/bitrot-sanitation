@@ -9,8 +9,24 @@ fn brot() -> Command {
     let mut cmd = cargo_bin_cmd!("brot");
     cmd.timeout(Duration::from_secs(10))
         .env_remove("BROT_OUTPUT");
+    without_session_env(&mut cmd);
     cmd
 }
+
+/// Clear the variables that pick the caller's session (design §10.2), so
+/// tests do not depend on the runner's environment.
+fn without_session_env(cmd: &mut Command) {
+    for key in SESSION_ENV {
+        cmd.env_remove(key);
+    }
+}
+
+const SESSION_ENV: [&str; 4] = [
+    "BROT_SESSION",
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "MUSE_SESSION_ID",
+];
 
 #[test]
 fn bare_invocation_prints_help_to_stdout() {
@@ -160,4 +176,316 @@ fn register_twice_is_idempotent_end_to_end() {
     run(&["object", "list", "-o", "name", "--all"])
         .success()
         .stdout("obj_1\n");
+}
+
+/// A command group without a subcommand is a usage error that names the
+/// group; table format adds the group's help, machine formats only the
+/// envelope.
+#[test]
+fn group_without_subcommand_is_usage_error_with_group_help() {
+    for group in ["object", "blocker", "session"] {
+        let message = format!("'brot {group}' requires a subcommand");
+        brot()
+            .arg(group)
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(starts_with(format!("error[BROT201]: {message}\n")))
+            .stderr(contains(format!("hint: run 'brot {group} --help'")))
+            .stderr(contains(format!("Usage: brot {group} [OPTIONS] <COMMAND>")));
+        let spellings: [(&[&str], Option<&str>); 3] = [
+            (&[group, "--json"], None),
+            (&["--json", group], None),
+            (&[group], Some("json")),
+        ];
+        for (args, env) in spellings {
+            let mut cmd = brot();
+            cmd.args(args);
+            if let Some(v) = env {
+                cmd.env("BROT_OUTPUT", v);
+            }
+            let out = cmd.assert().code(2).stdout("").get_output().stderr.clone();
+            let value: serde_json::Value = serde_json::from_slice(&out)
+                .unwrap_or_else(|e| panic!("{args:?}: {e}: {}", String::from_utf8_lossy(&out)));
+            assert_eq!(value["error"]["code"], "BROT201", "{args:?}");
+            assert_eq!(value["error"]["message"], message, "{args:?}");
+            assert_eq!(
+                value["error"]["hint"],
+                format!("run 'brot {group} --help'"),
+                "{args:?}"
+            );
+        }
+    }
+}
+
+/// Run the binary from `dir` after removing `dir`, so the process starts
+/// with a working directory that no longer exists.
+#[cfg(unix)]
+fn brot_in_removed_dir(dir: &std::path::Path, db: &std::path::Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("sh");
+    cmd.timeout(Duration::from_secs(10))
+        .env_remove("BROT_OUTPUT")
+        .env("BROT_DB", db)
+        .arg("-c")
+        .arg(r#"cd "$1" && rmdir "$1" && shift 2 && exec "$BROT_BIN" "$@""#)
+        .arg("sh")
+        .arg(dir)
+        .arg("unused")
+        .args(args)
+        .env("BROT_BIN", env!("CARGO_BIN_EXE_brot"));
+    without_session_env(&mut cmd);
+    cmd
+}
+
+/// A deleted working directory fails only what must resolve a relative
+/// path, instead of resolving it against `/`; commands that need no cwd,
+/// absolute paths and URLs work, and so do help and version.
+#[cfg(unix)]
+#[test]
+fn removed_cwd_fails_only_relative_resolution() {
+    let root = support::temp_dir("gone-cwd");
+    let db = root.join("db").join("brot.db");
+    let n = std::cell::Cell::new(0);
+    let gone = || {
+        n.set(n.get() + 1);
+        let d = root.join(format!("d{}", n.get()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    };
+    let fails_with_brot101 = |args: &[&str]| {
+        let mut full = args.to_vec();
+        full.push("--json");
+        let out = brot_in_removed_dir(&gone(), &db, &full)
+            .assert()
+            .code(1)
+            .stdout("")
+            .get_output()
+            .stderr
+            .clone();
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["error"]["code"], "BROT101", "{args:?}");
+        assert_eq!(
+            value["error"]["message"], "the current directory cannot be read",
+            "{args:?}"
+        );
+    };
+    let succeeds = |args: &[&str]| -> String {
+        let out = brot_in_removed_dir(&gone(), &db, args).assert().success();
+        String::from_utf8_lossy(&out.get_output().stdout).into_owned()
+    };
+
+    // Relative resolution fails and creates nothing.
+    brot_in_removed_dir(
+        &gone(),
+        &db,
+        &["object", "register", "notes.txt", "--type", "file"],
+    )
+    .assert()
+    .code(1)
+    .stdout("")
+    .stderr(starts_with("error[BROT101]: "))
+    .stderr(contains("current directory"));
+    fails_with_brot101(&["object", "register", "notes.txt", "--type", "file"]);
+    fails_with_brot101(&["object", "register", "main", "--type", "branch"]);
+
+    // Absolute paths, URLs and commands that need no cwd work.
+    let abs = root.join("abs.txt");
+    let abs = abs.to_str().unwrap();
+    succeeds(&["object", "register", abs, "--type", "file"]);
+    succeeds(&[
+        "object",
+        "register",
+        "https://github.com/o/x/pull/1",
+        "--type",
+        "pr",
+    ]);
+    // The failed registrations created no object: the first one is obj_1.
+    let list = succeeds(&["object", "list", "--json"]);
+    assert!(
+        list.contains("abs.txt") && !list.contains("notes.txt"),
+        "{list}"
+    );
+    assert!(succeeds(&["object", "view", "obj_1"]).contains("abs.txt"));
+    succeeds(&["object", "note", "obj_1", "--text", "seen"]);
+    succeeds(&["session", "list"]);
+    succeeds(&["blocker", "list", "--all"]);
+
+    // A relative blocker reference needs the cwd; an absolute one does not.
+    fails_with_brot101(&[
+        "blocker",
+        "add",
+        "obj_2",
+        "--condition",
+        "path-absent",
+        "--ref",
+        "rel.txt",
+    ]);
+    succeeds(&[
+        "blocker",
+        "add",
+        "obj_2",
+        "--condition",
+        "path-absent",
+        "--ref",
+        abs,
+    ]);
+    succeeds(&["object", "mark-cleaned", "obj_1"]);
+
+    assert!(succeeds(&["--help"]).contains("Usage: brot"));
+    assert!(succeeds(&["--version"]).starts_with("brot "));
+}
+
+/// SIGINT and SIGTERM while waiting (R67, design §14): see
+/// `signals::*` below.
+#[cfg(unix)]
+mod signals {
+    use std::path::Path;
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::support;
+
+    fn spawn(db: &Path, cwd: &Path, args: &[&str]) -> Child {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_brot"));
+        for key in super::SESSION_ENV {
+            cmd.env_remove(key);
+        }
+        cmd.args(args)
+            .current_dir(cwd)
+            .env("BROT_DB", db)
+            .env_remove("BROT_OUTPUT")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn brot")
+    }
+
+    fn send(child: &Child, signal: &str) {
+        let ok = Command::new("kill")
+            .args([signal, &child.id().to_string()])
+            .status()
+            .expect("run kill")
+            .success();
+        assert!(ok, "kill {signal} failed");
+    }
+
+    /// Wait up to `limit` for `child`; kill it and panic on timeout.
+    fn wait(child: &mut Child, limit: Duration) -> (ExitStatus, Duration) {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                return (status, start.elapsed());
+            }
+            if start.elapsed() > limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("brot did not exit within {limit:?} of the signal");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_for(cond: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !cond() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "brot never got ready"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn object_count(db: &Path) -> i64 {
+        let conn = rusqlite::Connection::open(db).expect("open the database");
+        conn.query_row("SELECT count(*) FROM objects", [], |r| r.get(0))
+            .expect("count objects")
+    }
+
+    /// SIGINT while another process holds `migrate.lock` stops the wait
+    /// and exits 130, migrating and writing nothing.
+    #[test]
+    fn sigint_interrupts_the_migrate_lock_wait() {
+        let dir = support::temp_dir("sig-lock");
+        let db = dir.join("brot.db");
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        let lock = std::fs::File::create(dir.join("migrate.lock")).unwrap();
+        lock.lock().unwrap();
+        let mut child = spawn(
+            &db,
+            &dir,
+            &["object", "register", "notes.txt", "--type", "file"],
+        );
+        wait_for(|| db.exists());
+        std::thread::sleep(Duration::from_millis(300));
+        send(&child, "-INT");
+        let (status, _) = wait(&mut child, Duration::from_secs(3));
+        assert_eq!(status.code(), Some(130), "{status:?}");
+        drop(lock);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 0, "the migration must not have run");
+    }
+
+    /// SIGTERM while another connection holds the write lock stops the
+    /// busy wait well before `busy_timeout` and exits 143 with nothing
+    /// written.
+    #[test]
+    fn sigterm_interrupts_the_busy_wait() {
+        let dir = support::temp_dir("sig-busy");
+        let db = dir.join("brot.db");
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        bitrot_sanitation::sqlite::SqliteStore::open(&db).unwrap();
+        let holder = rusqlite::Connection::open(&db).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut child = spawn(
+            &db,
+            &dir,
+            &["object", "register", "notes.txt", "--type", "file"],
+        );
+        // No cheap readiness condition: the database, `-wal`, and `-shm`
+        // files already exist, and the blocked child leaves no trace on
+        // disk. 700 ms is ample for the handlers to install and the busy
+        // wait to start, and well under the 5 s busy timeout.
+        std::thread::sleep(Duration::from_millis(700));
+        send(&child, "-TERM");
+        let (status, elapsed) = wait(&mut child, Duration::from_secs(10));
+        assert_eq!(status.code(), Some(143), "{status:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the busy wait ran on for {elapsed:?} after SIGTERM"
+        );
+        holder.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(object_count(&db), 0);
+    }
+}
+
+/// A missing required argument is named in the message, in every format.
+#[test]
+fn missing_required_argument_is_named() {
+    brot()
+        .args(["object", "register"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(starts_with(
+            "error[BROT201]: the following required arguments were not provided: \
+             --type <TYPE>, <LOCATOR>\n",
+        ));
+    let out = brot()
+        .args(["object", "view", "--json"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .get_output()
+        .stderr
+        .clone();
+    let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        value["error"]["message"],
+        "the following required arguments were not provided: <ID>"
+    );
 }

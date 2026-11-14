@@ -37,7 +37,7 @@ impl Harness {
             types: builtin_registry(),
             env: CallEnv {
                 stdin_tty: true,
-                cwd: "/Users/s".into(),
+                cwd: Some("/Users/s".into()),
                 ..CallEnv::default()
             },
         }
@@ -237,6 +237,12 @@ fn object_commands_round_trip() {
     assert_eq!(v["blocker"]["resolved_note"], "merged");
 
     assert_eq!(
+        h.err(&["brot", "object", "mark-cleaned", "obj_2"]),
+        "BROT503",
+        "a pinned object must be unpinned first"
+    );
+    h.ok(&["brot", "object", "update", "obj_2", "--status", "active"]);
+    assert_eq!(
         h.ok(&["brot", "object", "mark-cleaned", "obj_2"]),
         "obj_2  pr  https://github.com/o/x/pull/12  cleaned  (agent)  [not verifiable]\n"
     );
@@ -314,5 +320,9 @@ fn failures_map_to_codes() {
     assert_eq!(
         out,
         "obj_1  file  /Users/s/tmp/out.csv  active  (unattributed, needs validation)\n"
+    );
+    assert_eq!(
+        no_tty.err(&["brot", "object", "validate", "obj_1"]),
+        "BROT402"
     );
 }

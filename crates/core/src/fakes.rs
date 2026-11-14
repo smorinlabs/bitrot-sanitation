@@ -2,11 +2,12 @@
 //! this crate's tests and by downstream crates' tests.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::ports::{Clock, FileKind, FsPort, GitPort};
+use crate::ports::{Clock, FileId, FileKind, FsPort, GitPort};
 
 fn not_found(path: &Path) -> io::Error {
     io::Error::new(
@@ -15,62 +16,229 @@ fn not_found(path: &Path) -> io::Error {
     )
 }
 
+fn denied(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{}: permission denied", path.display()),
+    )
+}
+
 #[derive(Debug, Clone)]
-enum Node {
+enum Kind {
     File,
     Dir,
     Symlink(PathBuf),
 }
 
-/// An in-memory filesystem: files, directories, and symlinks under `/`.
+/// One directory entry. Hard links are entries that share an `ino`.
+#[derive(Debug, Clone)]
+struct Node {
+    kind: Kind,
+    ino: u64,
+}
+
+/// The fake's only device.
+const DEV: u64 = 1;
+/// The inode of `/`.
+const ROOT_INO: u64 = 1;
+
+#[derive(Debug)]
+struct Tree {
+    /// Entries keyed by their stored path.
+    nodes: BTreeMap<PathBuf, Node>,
+    next_ino: u64,
+}
+
+impl Default for Tree {
+    fn default() -> Self {
+        Self {
+            nodes: BTreeMap::new(),
+            next_ino: ROOT_INO + 1,
+        }
+    }
+}
+
+/// An in-memory filesystem: files, directories, symlinks, and hard links
+/// under `/`, every entry with an inode on one device.
 #[derive(Debug, Default)]
 pub struct FakeFs {
-    nodes: Mutex<BTreeMap<PathBuf, Node>>,
+    tree: Mutex<Tree>,
+    case_insensitive: bool,
+    unreadable: Mutex<BTreeSet<PathBuf>>,
+    unsearchable: Mutex<BTreeSet<PathBuf>>,
+}
+
+/// The form a case-insensitive fake volume compares names in: lowercase,
+/// `ß` as `ss`, and the decomposed accents `e`/`E` + U+0301 composed. This
+/// is a small stand-in for APFS's case folding and normalization, enough
+/// for tests; it is not the real table.
+fn folded(name: &OsStr) -> Option<String> {
+    let s = name.to_str()?;
+    let composed = s.replace("e\u{301}", "é").replace("E\u{301}", "É");
+    Some(composed.to_lowercase().replace('ß', "ss"))
 }
 
 impl FakeFs {
-    /// An empty filesystem holding only `/`.
+    /// An empty, case-sensitive filesystem holding only `/`.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    fn insert(&self, path: &Path, node: Node) {
-        let mut nodes = self.nodes.lock().expect("fake fs lock");
-        let mut cur = PathBuf::from("/");
-        if let Some(parent) = path.parent() {
-            for c in parent.components().skip(1) {
-                cur.push(c);
-                nodes.entry(cur.clone()).or_insert(Node::Dir);
-            }
+    /// An empty filesystem that, like the macOS APFS default, matches names
+    /// ignoring case and normalization (see [`folded`] for the fake's rule)
+    /// and keeps the spelling they were created with. Two spellings of one
+    /// name cannot coexist in a directory.
+    #[must_use]
+    pub fn case_insensitive() -> Self {
+        Self {
+            case_insensitive: true,
+            ..Self::default()
         }
-        nodes.insert(path.to_path_buf(), node);
+    }
+
+    /// The stored path of the entry `name` in the stored directory
+    /// `parent`, and its node.
+    fn lookup(&self, tree: &Tree, parent: &Path, name: &OsStr) -> Option<(PathBuf, Node)> {
+        let exact = parent.join(name);
+        if let Some(n) = tree.nodes.get(&exact) {
+            return Some((exact, n.clone()));
+        }
+        if !self.case_insensitive {
+            return None;
+        }
+        let want = folded(name)?;
+        tree.nodes
+            .iter()
+            .find(|(k, _)| {
+                k.parent() == Some(parent)
+                    && k.file_name().and_then(folded).is_some_and(|f| f == want)
+            })
+            .map(|(k, n)| (k.clone(), n.clone()))
+    }
+
+    /// The stored spelling of `path`'s parent, found lexically (no symlink
+    /// is followed), creating missing directories when `create` is set.
+    fn stored_parent(&self, tree: &mut Tree, path: &Path, create: bool) -> Option<PathBuf> {
+        let mut cur = PathBuf::from("/");
+        for c in path.parent()?.components().skip(1) {
+            let name = c.as_os_str();
+            cur = match self.lookup(tree, &cur, name) {
+                Some((stored, _)) => stored,
+                None if create => {
+                    let p = cur.join(name);
+                    let ino = tree.next_ino;
+                    tree.next_ino += 1;
+                    tree.nodes.insert(
+                        p.clone(),
+                        Node {
+                            kind: Kind::Dir,
+                            ino,
+                        },
+                    );
+                    p
+                }
+                None => return None,
+            };
+        }
+        Some(cur)
+    }
+
+    fn insert(&self, path: &Path, kind: Kind, ino: Option<u64>) {
+        let mut tree = self.tree.lock().expect("fake fs lock");
+        let parent = self
+            .stored_parent(&mut tree, path, true)
+            .expect("absolute path");
+        let name = path.file_name().expect("a named entry");
+        let key = self
+            .lookup(&tree, &parent, name)
+            .map_or_else(|| parent.join(name), |(k, _)| k);
+        let ino = ino.unwrap_or_else(|| {
+            tree.next_ino += 1;
+            tree.next_ino - 1
+        });
+        tree.nodes.insert(key, Node { kind, ino });
     }
 
     /// Add a directory (and its missing parents).
     pub fn dir(&self, path: impl AsRef<Path>) -> &Self {
-        self.insert(path.as_ref(), Node::Dir);
+        self.insert(path.as_ref(), Kind::Dir, None);
         self
     }
 
     /// Add a file (and its missing parent directories).
     pub fn file(&self, path: impl AsRef<Path>) -> &Self {
-        self.insert(path.as_ref(), Node::File);
+        self.insert(path.as_ref(), Kind::File, None);
         self
     }
 
     /// Add a symlink at `link` pointing to the absolute `target`.
     pub fn symlink(&self, link: impl AsRef<Path>, target: impl AsRef<Path>) -> &Self {
-        self.insert(link.as_ref(), Node::Symlink(target.as_ref().to_path_buf()));
+        self.insert(
+            link.as_ref(),
+            Kind::Symlink(target.as_ref().to_path_buf()),
+            None,
+        );
         self
     }
 
-    /// Remove an entry.
-    pub fn remove(&self, path: impl AsRef<Path>) -> &Self {
-        self.nodes
+    /// Add a hard link at `link` to the existing entry `existing`.
+    ///
+    /// # Panics
+    /// `existing` is not an entry.
+    pub fn hard_link(&self, link: impl AsRef<Path>, existing: impl AsRef<Path>) -> &Self {
+        let node = {
+            let mut tree = self.tree.lock().expect("fake fs lock");
+            let existing = existing.as_ref();
+            let parent = self.stored_parent(&mut tree, existing, false);
+            parent
+                .and_then(|p| self.lookup(&tree, &p, existing.file_name()?))
+                .map(|(_, n)| n)
+                .expect("hard_link: no such entry")
+        };
+        self.insert(link.as_ref(), node.kind, Some(node.ino));
+        self
+    }
+
+    /// Make listing the directory at `path` fail with `PermissionDenied`,
+    /// like a `--x` directory, while its entries stay reachable.
+    pub fn unreadable(&self, path: impl AsRef<Path>) -> &Self {
+        self.unreadable
             .lock()
             .expect("fake fs lock")
-            .remove(path.as_ref());
+            .insert(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Make the directory at `path` like a `chmod 000` one: it can be named,
+    /// but looking anything up in it or listing it fails with
+    /// `PermissionDenied`.
+    pub fn unsearchable(&self, path: impl AsRef<Path>) -> &Self {
+        self.unsearchable
+            .lock()
+            .expect("fake fs lock")
+            .insert(path.as_ref().to_path_buf());
+        self
+    }
+
+    fn is_unsearchable(&self, dir: &Path) -> bool {
+        self.unsearchable
+            .lock()
+            .expect("fake fs lock")
+            .contains(dir)
+    }
+
+    /// Remove the entry at `path`, found through any spelling the fake
+    /// accepts (no symlink is followed). Nothing beneath it is removed.
+    pub fn remove(&self, path: impl AsRef<Path>) -> &Self {
+        let path = path.as_ref();
+        let mut tree = self.tree.lock().expect("fake fs lock");
+        let found = self
+            .stored_parent(&mut tree, path, false)
+            .and_then(|p| self.lookup(&tree, &p, path.file_name()?));
+        if let Some((key, _)) = found {
+            tree.nodes.remove(&key);
+        }
         self
     }
 
@@ -78,7 +246,6 @@ impl FakeFs {
         if depth > 40 {
             return Err(io::Error::other("too many levels of symbolic links"));
         }
-        let nodes = self.nodes.lock().expect("fake fs lock").clone();
         let mut cur = PathBuf::from("/");
         for c in path.components() {
             match c {
@@ -87,18 +254,56 @@ impl FakeFs {
                     cur.pop();
                 }
                 Component::Normal(name) => {
-                    cur.push(name);
-                    match nodes.get(&cur) {
+                    if self.is_unsearchable(&cur) {
+                        return Err(denied(path));
+                    }
+                    let found = {
+                        let tree = self.tree.lock().expect("fake fs lock");
+                        self.lookup(&tree, &cur, name)
+                    };
+                    match found {
                         None => return Err(not_found(path)),
-                        Some(Node::Symlink(target)) => {
-                            cur = self.resolve(target, depth + 1)?;
+                        Some((
+                            _,
+                            Node {
+                                kind: Kind::Symlink(target),
+                                ..
+                            },
+                        )) => {
+                            cur = self.resolve(&target, depth + 1)?;
                         }
-                        Some(Node::File | Node::Dir) => {}
+                        Some((stored, _)) => cur = stored,
                     }
                 }
             }
         }
         Ok(cur)
+    }
+
+    /// The node at `path` without following a final symlink.
+    fn node(&self, path: &Path) -> io::Result<Option<Node>> {
+        if path == Path::new("/") {
+            return Ok(Some(Node {
+                kind: Kind::Dir,
+                ino: ROOT_INO,
+            }));
+        }
+        let parent = match path.parent() {
+            Some(p) => match self.resolve(p, 0) {
+                Ok(p) => p,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            },
+            None => PathBuf::from("/"),
+        };
+        let Some(name) = path.file_name() else {
+            return self.node(&parent);
+        };
+        if self.is_unsearchable(&parent) {
+            return Err(denied(path));
+        }
+        let tree = self.tree.lock().expect("fake fs lock");
+        Ok(self.lookup(&tree, &parent, name).map(|(_, n)| n))
     }
 }
 
@@ -111,26 +316,48 @@ impl FsPort for FakeFs {
     }
 
     fn lstat(&self, path: &Path) -> io::Result<Option<FileKind>> {
-        if path == Path::new("/") {
-            return Ok(Some(FileKind::Dir));
-        }
-        let parent = match path.parent() {
-            Some(p) => match self.resolve(p, 0) {
-                Ok(p) => p,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e),
-            },
-            None => PathBuf::from("/"),
-        };
-        let Some(name) = path.file_name() else {
-            return Ok(Some(FileKind::Dir));
-        };
-        let nodes = self.nodes.lock().expect("fake fs lock");
-        Ok(nodes.get(&parent.join(name)).map(|n| match n {
-            Node::File => FileKind::File,
-            Node::Dir => FileKind::Dir,
-            Node::Symlink(_) => FileKind::Symlink,
+        Ok(self.node(path)?.map(|n| match n.kind {
+            Kind::File => FileKind::File,
+            Kind::Dir => FileKind::Dir,
+            Kind::Symlink(_) => FileKind::Symlink,
         }))
+    }
+
+    fn file_id(&self, path: &Path) -> io::Result<Option<FileId>> {
+        Ok(self.node(path)?.map(|n| FileId {
+            dev: DEV,
+            ino: n.ino,
+        }))
+    }
+
+    fn dir_entries(&self, dir: &Path) -> io::Result<Vec<(OsString, u64)>> {
+        let dir = self.realpath(dir)?;
+        if self.unreadable.lock().expect("fake fs lock").contains(&dir)
+            || self.is_unsearchable(&dir)
+        {
+            return Err(denied(&dir));
+        }
+        let tree = self.tree.lock().expect("fake fs lock");
+        if dir != Path::new("/")
+            && !matches!(
+                tree.nodes.get(&dir),
+                Some(Node {
+                    kind: Kind::Dir,
+                    ..
+                })
+            )
+        {
+            return Err(io::Error::other(format!(
+                "{}: not a directory",
+                dir.display()
+            )));
+        }
+        Ok(tree
+            .nodes
+            .iter()
+            .filter(|(k, _)| k.parent() == Some(dir.as_path()))
+            .filter_map(|(k, n)| Some((k.file_name()?.to_os_string(), n.ino)))
+            .collect())
     }
 }
 

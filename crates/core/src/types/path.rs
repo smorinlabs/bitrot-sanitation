@@ -1,12 +1,15 @@
 //! `file` and `directory` (design §2, §6.2).
 //!
 //! Canonical form: an absolute path whose parent is `realpath`-resolved and
-//! whose final component is kept as given, so a symlink is registered as the
-//! link, not its target. A parent that does not exist yet is resolved up to
+//! whose final component is not followed, so a symlink is registered as the
+//! link, not its target. An existing final component takes the spelling its
+//! directory stores (FR-OBJ-8 on case-insensitive volumes, where `realpath`
+//! already does this for the parents); a missing one is kept as given. A
+//! parent that does not exist yet is resolved up to
 //! its deepest existing ancestor and the rest is kept lexically, so a path
 //! can be registered before it is created or after it is gone.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -32,16 +35,16 @@ pub(crate) fn io_error(context: &str, e: &io::Error) -> BrotError {
     BrotError::new(ErrorCode::Io, format!("{context}: {e}"))
 }
 
-/// The input as an absolute path, relative to `cwd` when needed.
-pub(crate) fn absolute(input: &str, cwd: &Path) -> Result<PathBuf, BrotError> {
-    if input.is_empty() {
+/// The raw input as an absolute path, relative to its `cwd` when needed.
+pub(crate) fn absolute(raw: &RawLocator) -> Result<PathBuf, BrotError> {
+    if raw.input.is_empty() {
         return Err(usage("the locator is empty"));
     }
-    let p = Path::new(input);
+    let p = Path::new(&raw.input);
     Ok(if p.is_absolute() {
         p.to_path_buf()
     } else {
-        cwd.join(p)
+        raw.require_cwd()?.join(p)
     })
 }
 
@@ -88,11 +91,51 @@ pub(crate) fn canonical_path(p: &Path, fs: &dyn FsPort) -> io::Result<PathBuf> {
         .collect();
     match cleaned.components().next_back() {
         Some(Component::Normal(name)) => {
-            let parent = cleaned.parent().unwrap_or(Path::new("/"));
-            Ok(resolve_fixpoint(parent, fs)?.join(name))
+            let parent = resolve_fixpoint(cleaned.parent().unwrap_or(Path::new("/")), fs)?;
+            let name = stored_name(&parent, name, fs)?;
+            Ok(parent.join(name))
         }
         _ => resolve_fixpoint(&cleaned, fs),
     }
+}
+
+/// The spelling `parent` stores for its entry `name`. When `name` exists
+/// but is not an exact entry, the volume matched it by its own rules (case
+/// folding, Unicode normalization), so the entry is found by identity: the
+/// one entry of `parent` whose inode is `name`'s. The typed name is kept
+/// when `name` is missing; when no entry, or more than one (hard links),
+/// has that inode; when `name` is on another device than `parent` (a mount
+/// point, whose directory entry holds the covered inode); and when `parent`
+/// cannot be searched or listed for lack of permission.
+fn stored_name(parent: &Path, name: &OsStr, fs: &dyn FsPort) -> io::Result<OsString> {
+    fn or_typed<T>(r: io::Result<Option<T>>) -> io::Result<Option<T>> {
+        match r {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+            r => r,
+        }
+    }
+    let typed = name.to_owned();
+    let Some(id) = or_typed(fs.file_id(&parent.join(name)))? else {
+        return Ok(typed);
+    };
+    let Some(entries) = or_typed(fs.dir_entries(parent).map(Some))? else {
+        return Ok(typed);
+    };
+    if entries.iter().any(|(e, _)| e == name) {
+        return Ok(typed);
+    }
+    match or_typed(fs.file_id(parent))? {
+        Some(p) if p.dev == id.dev => {}
+        _ => return Ok(typed),
+    }
+    let mut same = entries
+        .into_iter()
+        .filter(|(_, ino)| *ino == id.ino)
+        .map(|(e, _)| e);
+    Ok(match (same.next(), same.next()) {
+        (Some(stored), None) => stored,
+        _ => typed,
+    })
 }
 
 /// Repeat [`resolve_existing`] until the result stops changing. A lexical
@@ -117,7 +160,7 @@ impl ObjectType for PathType {
     }
 
     fn canonicalize(&self, raw: &RawLocator, ports: &Ports<'_>) -> Result<Locator, BrotError> {
-        let abs = absolute(&raw.input, &raw.cwd)?;
+        let abs = absolute(raw)?;
         let canon = canonical_path(&abs, ports.fs).map_err(|e| io_error("resolving path", &e))?;
         let s = utf8(&canon)?;
         Ok(locator(self.key, None, &s, [("path", s.clone())]))

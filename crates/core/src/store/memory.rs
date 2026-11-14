@@ -8,9 +8,9 @@ use std::sync::Mutex;
 use super::{Store, StoreRead, StoreResult, StoreTx};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, Liveness, NewBlocker,
-    NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId, RegistrationRow,
-    SessionId, SessionLinkRow, SessionRow, Source, StartSource, StatusUpdate,
+    ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState, Harness, Liveness,
+    NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
+    RegistrationRow, SessionId, SessionLinkRow, SessionRow, Source, StartSource, StatusUpdate,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -32,6 +32,27 @@ fn next_id(len: usize) -> i64 {
 
 fn constraint(message: impl Into<String>) -> BrotError {
     BrotError::new(ErrorCode::Io, message)
+}
+
+const FOREIGN_KEY: &str = "FOREIGN KEY constraint failed";
+
+impl State {
+    /// The `REFERENCES objects(id)` check SQLite applies.
+    fn require_object(&self, id: ObjectId) -> StoreResult<()> {
+        if self.objects.iter().any(|o| o.id == id) {
+            Ok(())
+        } else {
+            Err(constraint(FOREIGN_KEY))
+        }
+    }
+
+    /// The nullable `REFERENCES sessions(id)` check SQLite applies.
+    fn require_session(&self, id: Option<SessionId>) -> StoreResult<()> {
+        match id {
+            Some(s) if !self.sessions.iter().any(|row| row.id == s) => Err(constraint(FOREIGN_KEY)),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl StoreRead for State {
@@ -186,7 +207,7 @@ impl StoreTx for State {
         o.status = u.status;
         o.status_reason.clone_from(&u.reason);
         o.needs_validation = u.needs_validation;
-        o.status_checked_at.clone_from(&u.now);
+        o.status_checked_at.clone_from(&u.checked_at);
         o.updated_at.clone_from(&u.now);
         Ok(())
     }
@@ -199,6 +220,8 @@ impl StoreTx for State {
         origin: &str,
         now: &str,
     ) -> StoreResult<RegistrationId> {
+        self.require_object(object)?;
+        self.require_session(session)?;
         let id = RegistrationId(next_id(self.registrations.len()));
         self.registrations.push(RegistrationRow {
             id,
@@ -242,6 +265,8 @@ impl StoreTx for State {
     }
 
     fn insert_note(&mut self, note: &NoteRow) -> StoreResult<()> {
+        self.require_object(note.object_id)?;
+        self.require_session(note.session_id)?;
         self.notes.push(note.clone());
         Ok(())
     }
@@ -250,6 +275,8 @@ impl StoreTx for State {
         if src == dst {
             return Err(constraint("CHECK constraint failed: src <> dst"));
         }
+        self.require_object(src)?;
+        self.require_object(dst)?;
         if self
             .object_links
             .iter()
@@ -272,6 +299,13 @@ impl StoreTx for State {
         session: Option<SessionId>,
         now: &str,
     ) -> StoreResult<BlockerId> {
+        self.require_object(object)?;
+        self.require_session(session)?;
+        if b.kind == BlockerKind::Checked && (b.condition.is_none() || b.reference.is_none()) {
+            return Err(constraint(
+                "CHECK constraint failed: kind = 'agent' OR (condition IS NOT NULL AND reference IS NOT NULL)",
+            ));
+        }
         let id = BlockerId(next_id(self.blockers.len()));
         self.blockers.push(BlockerRow {
             id,
@@ -299,6 +333,7 @@ impl StoreTx for State {
         note: Option<&str>,
         now: &str,
     ) -> StoreResult<()> {
+        self.require_session(session)?;
         let b = self
             .blockers
             .iter_mut()
@@ -312,6 +347,10 @@ impl StoreTx for State {
     }
 
     fn append_action(&mut self, action: &ActionRow) -> StoreResult<ActionId> {
+        if let Some(o) = action.object_id {
+            self.require_object(o)?;
+        }
+        self.require_session(action.session_id)?;
         let id = ActionId(next_id(self.actions.len()));
         let mut row = action.clone();
         row.id = Some(id);

@@ -1,10 +1,11 @@
 //! Production adapters for the local ports (design §1.2).
 
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use bitrot_sanitation_core::ports::{Clock, FileKind, FsPort, GitPort};
+use bitrot_sanitation_core::ports::{Clock, FileId, FileKind, FsPort, GitPort};
 use bitrot_sanitation_core::service::HostFacts;
 
 /// The real filesystem.
@@ -33,6 +34,25 @@ impl FsPort for SystemFs {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    fn file_id(&self, path: &Path) -> io::Result<Option<FileId>> {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(path) {
+            Ok(m) => Ok(Some(FileId {
+                dev: m.dev(),
+                ino: m.ino(),
+            })),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn dir_entries(&self, dir: &Path) -> io::Result<Vec<(OsString, u64)>> {
+        use std::os::unix::fs::DirEntryExt;
+        std::fs::read_dir(dir)?
+            .map(|e| e.map(|e| (e.file_name(), e.ino())))
+            .collect()
     }
 }
 

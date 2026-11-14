@@ -106,6 +106,49 @@ obj_1  file  /Users/s/tmp/out.csv  active  (human, 2 registrations)
 
 ---
 
+## [x] Project P07: P02 review fixes (v0.2.1)
+**Goal/Requirement**: Fix the defects a post-merge code review (`/code-review xhigh` on `main` at `7a4646d`) found in the P02 code, before P03 builds on it.
+- Every fix lands with a test that failed before it
+- Released as patch v0.2.1; no data migration needed (no v0.2.0 database exists in use)
+
+**Out of Scope**
+- Review finding 15 (`--ref` validation and repo binding for `branch-merged` / `cloud-gone`): moved to P03, which builds the evaluator
+
+### Tests & Tasks
+- [x] [P07-T01] Refuse `INSERT OR REPLACE` onto existing `action_log` rows (migration 2, `action_log_no_replace`) — finding 1
+- [x] [P07-T02] `object validate` and unpin need an `agent` or `human` caller (`BROT402`) — finding 2
+- [x] [P07-T03] Strip userinfo from `scheme://` remote URLs before storing; leave scp-style addresses as is — finding 3
+- [x] [P07-T04] When the working directory cannot be read, fail with `BROT101` only where a relative path must be resolved (a relative locator, a relative or omitted `--repo`, a relative blocker `--ref`), instead of resolving against `/`; absolute paths, URLs and commands that need no cwd still work — finding 4
+- [x] [P07-T05] An existing final path component takes its on-disk spelling, found by inode, so `F.TXT` and `f.txt` (and, on APFS, `STRASSE.TXT` and `straße.txt`, or NFD and NFC spellings) are one object (owner decision Q1.A) — finding 5
+- [x] [P07-T06] A local branch whose repository is deleted is `gone`, not a git error; a remote branch is `unknown`, because it may still exist on the server — finding 6
+- [x] [P07-T07] Pin only from `active`/`blocked`/`ready`, unpin only from `keep`; `validate --keep` follows the same rule; `cleaning` refuses with `BROT508` — finding 7
+- [x] [P07-T08] `brot object|blocker|session` without a subcommand is a usage error with the group's help — finding 8
+- [x] [P07-T09] A present remote-tracking ref still counts as exists; the `BROT503` refusal hints at `git fetch --prune <remote>` (owner decision Q2.A) — finding 9
+- [x] [P07-T10] `SqliteStore` and `InMemoryStore` primitives refuse the same writes; 15 refusal cases in the shared contract suite — finding 10
+- [x] [P07-T11] A `hook`/`unattributed` revival of a `cleaned`/`gone` object needs validation again — finding 11
+- [x] [P07-T12] `blocker list` hides blockers on `cleaned` and `gone` objects; the blockers stay open and apply again if the object returns — finding 12
+      Decision Q3 was asked and not yet answered when this landed. Q3.A (hide) was taken as the reversible default: it writes nothing and drops no hold. The alternative, Q3.B, resolves the blockers when the object is cleaned.
+- [x] [P07-T13] `status_checked_at` moves only on a status change or an existence check — finding 13
+- [x] [P07-T14] SIGINT/SIGTERM interrupt the lock and busy waits, abort before commit with 130/143, and never override a committed result — finding 14
+- [x] [P07-TS01] Each task above has a test shown failing before its fix
+- [x] [P07-T15] Independent review of the PR before merge (a fresh agent, given the diff only). It found 8 defects, all fixed with tests: a remote branch in a deleted clone is `unknown`, not `gone`; only commands that resolve a relative path fail from a deleted working directory; `object mark-cleaned` refuses a `keep` object (`BROT503`) and a `cleaning` one (`BROT508`); `status_checked_at` moves only when a check confirms the stored status; the final path component is matched by inode, which also covers Unicode folding and normalization; a path under an unsearchable parent still registers
+- [x] [P07-TS02] `make check`, `just all` and `just test-slow` pass on the integration branch; CI green
+      Known limits, recorded for later: a token in a remote URL's query string is still stored; a hard-linked file typed in a spelling that is not stored can still become two objects; a relative `BROT_DB` is untested when the working directory is deleted
+
+### Deliverable
+```bash
+$ brot object
+error[BROT201]: 'brot object' requires a subcommand
+```
+
+### Automated Verification
+- `just all` and `just test-slow` pass; the schema snapshot shows `action_log_no_replace`
+
+### Manual Verification
+- Ctrl-C a `brot object register` that is waiting on a held `migrate.lock`; it exits 130 and writes nothing
+
+---
+
 ## [ ] Project P03: Status, blockers, doctor (v0.3.0)
 **Goal/Requirement**: Blocker evaluation, the D-21 related-object scope, liveness, `doctor` reconciliation, export, import, and prune.
 - Requirements: FR-OBJ-4d, 5c, 7 (evaluation), 7d, 13 (D-21); FR-SES-4, 5, 7; FR-HOOK-2 (checks), 18 (`--discover`); FR-STAT-1, 2, 3, 5, 8, 9, 10; NFR-STO-4, 7; NFR-2.
@@ -126,6 +169,7 @@ obj_1  file  /Users/s/tmp/out.csv  active  (human, 2 registrations)
 - [ ] [P03-T04] `doctor` with `--fix`, `--discover`, and scope flags; the `--all` network warning
 - [ ] [P03-T05] `blocker evaluate`; `evaluate.triggers` config, with `scheduled` reserved
 - [ ] [P03-T06] `db export|import|prune`
+- [ ] [P03-T07] Canonical blocker references (P07 review finding 15): `blocker add --condition branch-merged` stores the repository's common git dir, the full ref and the base, not the raw `--ref` text; `cloud-gone` validates its reference as a cloud locator. The evaluator needs these to know which repository and base to check (FR-OBJ-7 "exact reference")
 - [ ] Regression Test Status
 
 ### Deliverable
@@ -159,7 +203,7 @@ obj_4  stored=blocked  computed=ready  (blk_3 satisfied: PR merged)  fix recomme
 - [ ] [P04-TS02] Adapter fixture tests: every fixture parses to the expected `HookEvent`; every output snapshot is harness-correct JSON (`insta`)
 - [ ] [P04-TS03] Recognizer table tests for every FR-OBJ-9 rule, including chained commands and the FR-OBJ-9a exclusion list
 - [ ] [P04-TS04] Fail-open tests: malformed JSON, unknown event (`pre-tool`), locked database, schema-behind database, injected panic all exit 0 and log to `hook.log`
-- [ ] [P04-TS05] Latency benchmark (`slow`): `post-tool-use` p95 < 100 ms, `session-end` < 1 s, over 200 runs (V1)
+- [ ] [P04-TS05] Latency benchmark (`slow`): `post-tool-use` p95 < 100 ms, `session-end` < 1 s, over 200 runs (V1). Include a file registered in a directory with 10,000 entries: since v0.2.1 canonicalizing an existing final path component always reads the whole parent directory, whether or not its spelling matches (P07-T05; the v0.2.1 review measured 35 ms for 50,000 entries in a debug build)
 - [ ] [P04-TS06] Same-process `continues` rule: links on matching PID and start time; no link when either is missing; the harness PID resolves through an intermediate shell or stays NULL (V2, V8)
 - [ ] [P04-TS07] Session-start FYI lists only scope objects and blockers cleared since `last_fyi_at` (FR-STAT-7)
 - [ ] [P04-T01] `brot hook` entry point, event model, and the four adapters
@@ -204,10 +248,10 @@ obj_9  worktree  /Users/s/c/x-fix  active  auto-detected; verify before cleanup
 - [ ] [P05-TS03] Sanity pass: an escaping symlink refuses a recursive delete; `/`, `$HOME`, a primary repo root, the data dir, and every default prefix refuse even with `--force` and `--force-agent`; a linked worktree is not a repo root; `deny.unprotect` in user config removes one exact entry, and the same key in project config is rejected with `BROT203`
 - [ ] [P05-TS04] Stale stored status refuses with `BROT502` and is corrected (FR-OBJ-4c); `needs_validation` and open blockers refuse with `BROT503`
 - [ ] [P05-TS05] Quarantine: same-volume rename, cross-volume copy-verify-delete, restore of both (cross-volume restore copies, verifies, then removes the quarantine copy), restore refuses an occupied path, purge honors retention
-- [ ] [P05-TS06] Remote branch: backup ref created, leased delete refuses when the remote head moved (`BROT507`), using a local bare remote
+- [ ] [P05-TS06] Remote branch: backup ref created, leased delete refuses when the remote head moved (`BROT507`), using a local bare remote. The delete addresses the remote by its name, never by the stored URL: since v0.2.1 the stored URL has its userinfo stripped (P07-T03), so it may not be usable for a push
 - [ ] [P05-TS07] Override gate: `--force` without a TTY exits 4; `--force-agent` without `--reason` exits 2; every override is logged and marked in `object list`
 - [ ] [P05-TS08] `--dry-run` output equals the executed plan and has no side effects (C5): with a stale stored status and with `--force-agent`, the database file is byte-identical afterwards
-- [ ] [P05-TS09] Claim race: a blocker added after stage 3 makes stage 10a refuse with `BROT508`; `blocker add`, `object validate --keep`, and a second `object clean` against a `cleaning` object refuse with `BROT508`
+- [ ] [P05-TS09] Claim race: a blocker added after stage 3 makes stage 10a refuse with `BROT508`; `blocker add`, `object validate --keep`, and a second `object clean` against a `cleaning` object refuse with `BROT508`; so does `object register --blocked-by-*` on a `cleaning` object, which inserts blockers without going through `blocker add` (found in P07)
 - [ ] [P05-TS10] Crash recovery: kill the process after the claim, after a same-volume rename, and mid copy-verify-delete; `doctor --fix` reaches `abandoned`, `held`, or report-only respectively, and loses no data
 - [ ] [P05-TS11] Worktree: with `status.showUntrackedFiles=no` set, an untracked file still refuses (`BROT504`); ignored files appear in the plan; no other worktree's metadata changes; a `--force` override passes `--force` to `git worktree remove`
 - [ ] [P05-T01] `check`, `plan_clean`, `execute` for `file`, `directory`, `worktree`, `branch` (local and remote), `pr`
