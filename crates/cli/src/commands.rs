@@ -7,7 +7,7 @@ use bitrot_sanitation_core::context::{Caller, SessionRef};
 use bitrot_sanitation_core::model::{BlockerId, ConditionKind, ObjectId, Status};
 use bitrot_sanitation_core::ports::LivenessPort;
 use bitrot_sanitation_core::service::{
-    BlockerSpec, DEFAULT_STALE_AFTER, LinkKind, ListQuery, RegisterRequest, Scope, Services, SortBy,
+    BlockerSpec, LinkKind, ListQuery, RegisterRequest, Scope, Services, SortBy,
 };
 use bitrot_sanitation_core::types::RawLocator;
 use clap::{Args, Subcommand, ValueEnum};
@@ -503,7 +503,7 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             Rendered::Blocker(svc.blocker_resolve(caller, id, note.as_deref())?)
         }
         Command::Session(SessionCmd::List) => {
-            svc.liveness_apply(call.liveness, DEFAULT_STALE_AFTER)?;
+            svc.liveness_apply(call.liveness, call.config.liveness.stale_after.duration)?;
             Rendered::Sessions(svc.session_list()?)
         }
         Command::Session(SessionCmd::View { id }) => {

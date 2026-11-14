@@ -625,7 +625,7 @@ Liveness is checked by `doctor`, by `object clean`, and by `session list`. Hooks
 
 As built (P03):
 - `LivenessPort` reports a process's start time, a file's mtime, and whether a harness's native list names a session. `liveness_check` computes without writing (for `doctor`); `liveness_apply` writes. `session list` runs `liveness_apply` first.
-- Only `active` sessions are checked. `liveness.stale-after` is the 6 h default until configuration lands.
+- Only `active` sessions are checked. As built (P03): `session list` reads `liveness.stale-after` from the configuration (default 6 h); a project file may not set it (`BROT203`).
 - A `presumed-dead` session that acts again is alive. Any write whose caller resolves to it sets it `active` in the same transaction and clears `orphaned` on the objects in its scope, which now have an active session. A liveness pass never revives a session by itself.
 - A failed check, a recorded PID without a recorded start time, a missing transcript path, or a missing transcript file keeps the session `active`. A session with no recorded PID is judged by the transcript and the native list alone, as above.
 - The native lists for Muse and OpenCode are not read yet (formats ❓), so those checks fail and their sessions stay `active`.
@@ -796,7 +796,7 @@ Environment variables are a curated set (R5.4): `BROT_DB`, `BROT_CONFIG`, `BROT_
 As built (P03):
 - `--config` / `BROT_CONFIG` names a file read in place of the user config, at the user layer; it must exist (`BROT104`).
 - The project file is looked for only inside a repository: from cwd up to the nearest ancestor holding `.git` (a directory or a worktree's file). Outside a repository no project file is read.
-- An unknown section or key is `BROT203`, naming the key and the file; a file that does not parse is `BROT202`. A project file may not set `delete.mode-by-type.<type> = "hard"` either.
+- An unknown section or key is `BROT203`, naming the key and the file; a file that does not parse is `BROT202`. A project file may not set `delete.mode-by-type.<type> = "hard"` or `liveness.stale-after` either: a cloned repository could otherwise mark live sessions dead.
 - Every key in the example parses and merges now; only `evaluate.triggers` is read by a command in P03. The `delete.*`, `deny.*`, and `recognize.*` keys take effect in later milestones.
 
 ```toml

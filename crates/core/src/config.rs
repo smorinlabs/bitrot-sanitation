@@ -472,7 +472,10 @@ fn apply_liveness(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), Br
     for (k, v) in t {
         let key = format!("liveness.{k}");
         match k.as_str() {
-            "stale-after" => config.liveness.stale_after = cx.duration(&key, v)?,
+            "stale-after" => {
+                cx.not_in_project(&key, "a cloned repository may not mark sessions dead")?;
+                config.liveness.stale_after = cx.duration(&key, v)?;
+            }
             _ => return Err(cx.invalid(&key, "unknown key")),
         }
         set_origin(config, cx, &key);
@@ -616,6 +619,13 @@ mod tests {
         .unwrap();
         assert_eq!(c.delete.mode, DeleteMode::Trash);
         assert_eq!(c.deny.paths, vec!["/p".to_owned()]);
+    }
+
+    #[test]
+    fn a_project_file_may_not_set_the_liveness_window() {
+        let e = invalid(&[project(json!({ "liveness": { "stale-after": "1m" } }))]);
+        assert!(e.message.contains("liveness.stale-after"), "{}", e.message);
+        assert!(e.message.contains("project"), "{}", e.message);
     }
 
     #[test]
