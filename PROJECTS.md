@@ -160,10 +160,11 @@ error[BROT201]: 'brot object' requires a subcommand
 ### Tests & Tasks
 - [x] [P03-TS01] Scope tests on the §7 worked example (A, B, S, F): default scopes {1}, {1,2}, {2}, {3} plus the hint; missing link falls back to D-7; cycles terminate; `proptest` equivalence of both stores' scope walks
 - [ ] [P03-TS02] `doctor` report-only writes exactly one action row and no other change (FR-STAT-9); `--fix` writes the corrections
-- [ ] [P03-TS03] Evaluation contract (C3, C8): port failure gives `unknown`, never satisfies a blocker; types evaluate only declared conditions
+- [x] [P03-TS03] Evaluation contract (C3, C8): port failure gives `unknown`, never satisfies a blocker; types evaluate only declared conditions
 - [x] [P03-TS04] Liveness: PID gone plus stale transcript gives `presumed-dead`; objects become `orphaned`; `session adopt` clears it
 - [x] [P03-TS05] `db export` then `db import` round-trips; `db prune --dry-run` lists only `cleaned`/`gone` rows past the date; prune exports first
-- [ ] [P03-T01] `evaluate` for `path-absent`, `branch-merged`, `pr-merged-or-closed` (via `GhCli`), `object-cleaned`
+- [x] [P03-T01] `evaluate` for `path-absent`, `branch-merged`, `pr-merged-or-closed` (via `GhCli`), `object-cleaned`
+      As built: `evaluate` returns true, false or unknown and never fails; a port failure, a missing or unauthenticated `gh`, and a `gh` call that runs past 30 seconds all give unknown. A `branch-merged` blocker stores the branch tip at add time and is not satisfied while the branch has no commits of its own. `open` and `satisfied` checked blockers are evaluated; false reopens a satisfied one; `blocker resolve` settles either. Known limit: a squash-merged or rebase-merged branch evaluates false (use a `pr-merged-or-closed` blocker for those). Verified against the real `gh` on 2026-11-14: a merged PR gave true, and an unauthenticated `gh` gave unknown with exit 0.
 - [x] [P03-T02] D-21 recursive scope query and fork hint; FR-SES-5 cleanup state
 - [x] [P03-T03] Liveness checks and `orphaned` flag; `object adopt`, `session adopt`, `session link` (human only)
       As built: the scope walk ignores evaluation-type actions (`blocker-evaluate`, `doctor`, `doctor-fix`, `check-run`, `import`, `prune`); a `presumed-dead` session that acts again is `active` again; `blocker list` also lists objects that need validation (FR-OBJ-5c). Liveness for Muse and OpenCode sessions is not checked yet (their native session lists are unverified), so those sessions are never presumed dead; `liveness.stale-after` is fixed at 6 h.
@@ -171,7 +172,7 @@ error[BROT201]: 'brot object' requires a subcommand
 - [ ] [P03-T05] `blocker evaluate`; `evaluate.triggers` config, with `scheduled` reserved
 - [x] [P03-T06] `db export|import|prune`
       As built: the export is one JSON document with every table; import refuses a non-empty database and keeps the target's own machine identity; prune exports first, needs `--yes` and an agent or human caller, and skips objects with a `pending` or `held` quarantine row. IDs freed by a prune are never assigned again (`id_floor.*` keys in `meta`, no schema change). The layered config loader (design §13) is in, with `evaluate.triggers` and `liveness.stale-after` read; a project file may not set either.
-- [ ] [P03-T07] Canonical blocker references (P07 review finding 15): `blocker add --condition branch-merged` stores the repository's common git dir, the full ref and the base, not the raw `--ref` text; `cloud-gone` validates its reference as a cloud locator. The evaluator needs these to know which repository and base to check (FR-OBJ-7 "exact reference")
+- [x] [P03-T07] Canonical blocker references (P07 review finding 15): `blocker add --condition branch-merged` stores the repository's common git dir, the full ref and the base, not the raw `--ref` text; `cloud-gone` validates its reference as a cloud locator. The evaluator needs these to know which repository and base to check (FR-OBJ-7 "exact reference")
 - [ ] Regression Test Status
 
 ### Deliverable
