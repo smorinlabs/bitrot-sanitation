@@ -561,7 +561,9 @@ fn a_fresh_branch_blocker_warns() {
         a
     };
     let hint = "refs/heads/feat has no commits beyond refs/heads/main yet; blk_3 stays open \
-                until the branch gets commits and they are merged";
+                until the branch gets commits of its own and a merge commit brings them into \
+                refs/heads/main; work fast-forwarded into the base does not count: resolve it \
+                by hand, or use a pr-merged-or-closed blocker";
     let out = h.ok(&args(&[]));
     assert!(
         out.contains("(already merged) into refs/heads/main"),
@@ -1221,4 +1223,34 @@ fn discover_register_commands_register_exactly_their_candidates() {
     }
     let v = json(&h.ok(&["brot", "doctor", "--discover", "--json"]));
     assert_eq!(v["doctor"]["discover"]["candidates"], serde_json::json!([]));
+}
+
+/// Review E6: after an `unknown` check, the line says so instead of
+/// presenting the old state as confirmed at that time.
+#[test]
+fn an_unknown_last_check_is_shown_as_unknown() {
+    use bitrot_sanitation_core::ports::PrState;
+    let h = scenario();
+    h.forge
+        .pr("https://github.com/o/x/pull/12", PrState::Merged);
+    h.ok(&["brot", "blocker", "evaluate"]);
+    let view = h.ok(&["brot", "object", "view", "obj_1"]);
+    assert!(view.contains("satisfied · as of 09:00Z"), "{view}");
+    h.forge.fail();
+    h.ok(&["brot", "blocker", "evaluate"]);
+    let view = h.ok(&["brot", "object", "view", "obj_1"]);
+    assert!(
+        view.contains("satisfied · last check unknown at 09:00Z"),
+        "{view}"
+    );
+    assert!(!view.contains("satisfied · as of"), "{view}");
+
+    let open = scenario();
+    open.forge.fail();
+    open.ok(&["brot", "blocker", "evaluate"]);
+    let list = open.ok(&["brot", "blocker", "list"]);
+    assert!(
+        list.contains("open · last check unknown at 09:00Z"),
+        "{list}"
+    );
 }

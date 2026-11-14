@@ -130,6 +130,17 @@ fn session_objects_ignore_evaluation_actions(store: &dyn Store) {
         std::path::Path::new("/w"),
     )
     .expect("blocker");
+    // Evaluation never creates the caller's session (review E4), so the
+    // evaluating session exists before it evaluates.
+    write(store, |tx| {
+        tx.insert_session(
+            Harness::ClaudeCode,
+            "evaluator",
+            crate::model::StartSource::Startup,
+            "2026-11-12T09:00:00.000Z",
+        )
+    })
+    .expect("session");
     let evaluator = caller(Source::Agent, Some("evaluator"));
     let evals = svc
         .blocker_evaluate(&evaluator, Scope::All, &crate::fakes::FakeForge::new())

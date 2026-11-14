@@ -469,9 +469,25 @@ pub fn branch_merged_reference(
     .to_text())
 }
 
+/// Whether a stored `branch-merged` reference is the raw `--ref` text
+/// v0.2.1 wrote (review E5): no ` into <base> in <repo>` structure, so it
+/// names no repository or base and can never be evaluated.
+#[must_use]
+pub fn is_legacy_branch_merged(reference: &str) -> bool {
+    !reference.trim().is_empty()
+        && !reference.contains(" into ")
+        && BranchMergedRef::parse(reference).is_none()
+}
+
 /// Evaluate `branch-merged` with local git only (design §6.2).
 fn branch_merged(reference: &str, ports: &EvalPorts<'_>) -> Tri {
     let Some(r) = BranchMergedRef::parse(reference) else {
+        if is_legacy_branch_merged(reference) {
+            return Tri::Unknown(format!(
+                "written by an older brot; add it again with `brot blocker add <object> \
+                 --condition branch-merged --ref {reference} --base <base>` and resolve this one"
+            ));
+        }
         return Tri::Unknown(format!("malformed branch-merged reference '{reference}'"));
     };
     let (git, repo) = (ports.local.git, Path::new(&r.repo));
@@ -493,17 +509,88 @@ fn branch_merged(reference: &str, ports: &EvalPorts<'_>) -> Tri {
             Err(e) => return Tri::Unknown(format!("checking {full}: {e}")),
         }
     }
-    match git.is_ancestor(repo, &r.reference, &r.base) {
-        // Already in the base when the blocker was added and not moved
-        // since: the work it waits for has not happened yet (P03 F1).
-        Ok(true) if r.contained_at_add && r.tip.as_deref() == tips.first().map(String::as_str) => {
-            Tri::FalseBecause(format!(
-                "{} has no commits beyond {} since the blocker was added",
-                r.reference, r.base
-            ))
-        }
+    let (current, base) = (&tips[0], &tips[1]);
+    let Some(recorded) = r.tip.as_deref() else {
+        // A reference written before tips were recorded: ancestry alone.
+        return match git.is_ancestor(repo, &r.reference, &r.base) {
+            Ok(true) => Tri::True,
+            Ok(false) => Tri::False,
+            Err(e) => Tri::Unknown(format!("git merge-base: {e}")),
+        };
+    };
+    let unknown = |e: io::Error| Tri::Unknown(format!("git: {e}"));
+    match git.is_ancestor(repo, current, base) {
+        Ok(true) => {}
+        Ok(false) => return Tri::False,
+        Err(e) => return unknown(e),
+    }
+    if r.contained_at_add {
+        own_commits_merged(git, repo, &r, recorded, current, base)
+    } else {
+        recorded_work_merged(git, repo, &r, recorded)
+    }
+}
+
+/// The branch already sat in its base when the blocker was added (review
+/// E1): only its own later commits, brought into the base by a merge
+/// commit, satisfy it. The tip must have moved, must not be the base tip,
+/// and must not be one of the base's own first-parent commits since the
+/// recorded tip, nor an ancestor of the recorded tip (a ref moved
+/// backwards). Work fast-forwarded into the base is indistinguishable
+/// from moving the branch onto the base, so it stays false.
+fn own_commits_merged(
+    git: &dyn crate::ports::GitPort,
+    repo: &Path,
+    r: &BranchMergedRef,
+    recorded: &str,
+    current: &str,
+    base: &str,
+) -> Tri {
+    let not_yet = || {
+        Tri::FalseBecause(format!(
+            "{}: no commits of its own were merged into {}",
+            r.reference, r.base
+        ))
+    };
+    if current == recorded || current == base {
+        return not_yet();
+    }
+    // Moved back to (or onto something already under) the recorded tip.
+    match git.is_ancestor(repo, current, recorded) {
+        Ok(true) => return not_yet(),
+        Ok(false) => {}
+        Err(e) => return Tri::Unknown(format!("git merge-base: {e}")),
+    }
+    match git.first_parent_commits(repo, recorded, base) {
+        Ok(chain) if chain.iter().any(|c| c == current) => not_yet(),
+        Ok(_) => Tri::True,
+        Err(e) => Tri::Unknown(format!("git rev-list: {e}")),
+    }
+}
+
+/// The branch had commits of its own when the blocker was added (review
+/// E1): the recorded tip, or a patch-equivalent copy of each of its
+/// commits (a rebase), must be in the base.
+fn recorded_work_merged(
+    git: &dyn crate::ports::GitPort,
+    repo: &Path,
+    r: &BranchMergedRef,
+    recorded: &str,
+) -> Tri {
+    let in_base = match git.is_ancestor(repo, recorded, &r.base) {
+        Ok(true) => Ok(true),
+        Ok(false) => git
+            .has_unmerged_patches(repo, &r.base, recorded)
+            .map(|unmerged| !unmerged),
+        Err(e) => Err(e),
+    };
+    match in_base {
         Ok(true) => Tri::True,
-        Ok(false) => Tri::False,
-        Err(e) => Tri::Unknown(format!("git merge-base: {e}")),
+        Ok(false) => Tri::FalseBecause(format!(
+            "the commits recorded when the blocker was added ({}) are not in {}",
+            recorded.get(..12).unwrap_or(recorded),
+            r.base
+        )),
+        Err(e) => Tri::Unknown(format!("git: {e}")),
     }
 }

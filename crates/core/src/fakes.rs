@@ -382,6 +382,8 @@ pub struct FakeGit {
     symbolic: Mutex<BTreeMap<String, String>>,
     failing: Mutex<bool>,
     tips: Mutex<BTreeMap<String, String>>,
+    equivalent: Mutex<BTreeSet<(String, String)>>,
+    first_parent: Mutex<BTreeMap<(String, String), Vec<String>>>,
 }
 
 impl FakeGit {
@@ -425,6 +427,40 @@ impl FakeGit {
             .expect("fake git lock")
             .insert(full_ref.to_owned(), sha.to_owned());
         self
+    }
+
+    /// Record that every commit of `base..head` has a patch-equivalent in
+    /// `base` (a rebased copy was merged). Names are refs or commit SHAs.
+    pub fn patch_equivalent(&self, head: &str, base: &str) -> &Self {
+        self.equivalent
+            .lock()
+            .expect("fake git lock")
+            .insert((self.resolve(head), self.resolve(base)));
+        self
+    }
+
+    /// Set what `rev-list --first-parent <exclude>..<include>` lists. Names
+    /// are refs or commit SHAs; unset pairs list nothing.
+    pub fn first_parent(&self, exclude: &str, include: &str, commits: &[&str]) -> &Self {
+        self.first_parent.lock().expect("fake git lock").insert(
+            (self.resolve(exclude), self.resolve(include)),
+            commits.iter().map(|c| (*c).to_owned()).collect(),
+        );
+        self
+    }
+
+    /// A ref's tip (`sha-<ref>` unless set with [`FakeGit::tip`]); any
+    /// other name is taken as a commit SHA.
+    fn resolve(&self, name: &str) -> String {
+        if !name.starts_with("refs/") {
+            return name.to_owned();
+        }
+        self.tips
+            .lock()
+            .expect("fake git lock")
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| format!("sha-{name}"))
     }
 
     /// Make every later merge and `rev-parse` query fail, like a broken `git`.
@@ -486,18 +522,18 @@ impl GitPort for FakeGit {
         }
         if let Some(missing) = [ancestor, descendant]
             .into_iter()
-            .find(|x| !r.refs.contains(*x))
+            .find(|x| x.starts_with("refs/") && !r.refs.contains(*x))
         {
             return Err(io::Error::other(format!(
                 "fatal: Not a valid object name {missing}"
             )));
         }
+        let (a, d) = (self.resolve(ancestor), self.resolve(descendant));
+        let ancestry = self.ancestry.lock().expect("fake git lock");
         Ok(ancestor == descendant
-            || self
-                .ancestry
-                .lock()
-                .expect("fake git lock")
-                .contains(&(ancestor.to_owned(), descendant.to_owned())))
+            || a == d
+            || ancestry.contains(&(ancestor.to_owned(), descendant.to_owned()))
+            || ancestry.contains(&(a, d)))
     }
 
     fn rev_parse(&self, repo: &Path, full_ref: &str) -> io::Result<Option<String>> {
@@ -536,6 +572,37 @@ impl GitPort for FakeGit {
             .into_iter()
             .filter(|x| x.starts_with("refs/heads/"))
             .collect())
+    }
+
+    fn has_unmerged_patches(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool> {
+        if self.is_ancestor(repo, head, base)? {
+            return Ok(false);
+        }
+        let key = (self.resolve(head), self.resolve(base));
+        Ok(!self
+            .equivalent
+            .lock()
+            .expect("fake git lock")
+            .contains(&key))
+    }
+
+    fn first_parent_commits(
+        &self,
+        repo: &Path,
+        exclude: &str,
+        include: &str,
+    ) -> io::Result<Vec<String>> {
+        self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        if *self.failing.lock().expect("fake git lock") {
+            return Err(io::Error::other("fatal: git failed"));
+        }
+        Ok(self
+            .first_parent
+            .lock()
+            .expect("fake git lock")
+            .get(&(self.resolve(exclude), self.resolve(include)))
+            .cloned()
+            .unwrap_or_default())
     }
 }
 

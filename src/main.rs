@@ -191,7 +191,10 @@ fn runtime_parts(signals: &Signals, committed: &Arc<AtomicBool>) -> Parts {
         .map(|dirs| database_path(&dirs, std::env::var_os("BROT_DB")));
     Parts {
         env,
-        forge: GhCli::default(),
+        forge: GhCli::default().with_cancel({
+            let watch = signals.clone();
+            Arc::new(move || watch.pending().is_some())
+        }),
         types,
         host: host_facts(BUILD_INFO.version),
         open,

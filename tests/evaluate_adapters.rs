@@ -1,5 +1,6 @@
 //! P03-T01 against the real adapters: `GhCli` through a stub `gh`, and
-//! `branch-merged` through `GitCli` on a throwaway repository (`slow`).
+//! `branch-merged` through `GitCli` on a throwaway repository. These run
+//! in the default profile: each takes well under a second.
 mod support;
 
 use std::path::Path;
@@ -73,6 +74,63 @@ fn gh_cli_kills_a_hung_gh() {
     );
 }
 
+#[cfg(unix)]
+fn script(dir: &Path, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let gh = dir.join("gh");
+    std::fs::write(&gh, format!("#!/bin/sh\n{body}")).expect("write the stub gh");
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755))
+        .expect("make the stub gh executable");
+    gh
+}
+
+/// Review E3: a `gh` that leaves a background child holding its output
+/// pipe open still returns as soon as `gh` itself exits.
+#[cfg(unix)]
+#[test]
+fn gh_cli_does_not_wait_for_a_grandchild_holding_the_pipe() {
+    use std::time::{Duration, Instant};
+    let dir = support::temp_dir("grandchild-gh");
+    let gh = script(&dir, "sleep 10 &\necho '{\"state\":\"MERGED\"}'\n");
+    let start = Instant::now();
+    let got = GhCli::with_program(&gh).pr_state("https://github.com/o/x/pull/1");
+    assert_eq!(got.unwrap(), PrState::Merged);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// Review E3: a pending signal stops the wait and kills `gh`.
+#[cfg(unix)]
+#[test]
+fn gh_cli_stops_waiting_when_cancelled() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let dir = support::temp_dir("cancel-gh");
+    let gh = script(&dir, "exec sleep 10\n");
+    let flag = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&flag);
+    let cli = GhCli::with_program(&gh).with_cancel(Arc::new(move || seen.load(Ordering::SeqCst)));
+    let setter = Arc::clone(&flag);
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        setter.store(true, Ordering::SeqCst);
+    });
+    let start = Instant::now();
+    let e = cli.pr_state("https://github.com/o/x/pull/1").unwrap_err();
+    t.join().unwrap();
+    assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "{e}");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(cli.cancelled());
+}
+
 #[test]
 fn gh_cli_without_gh_is_an_error() {
     let dir = support::temp_dir("nogh");
@@ -81,7 +139,7 @@ fn gh_cli_without_gh_is_an_error() {
     assert!(e.to_string().contains("gh"), "{e}");
 }
 
-mod slow {
+mod real_git {
     use std::path::Path;
     use std::process::Command;
 
@@ -108,6 +166,13 @@ mod slow {
             .args(args)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
+            // Never the user's or system git config (commit.gpgsign, hooks, …).
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "brot-test")
+            .env("GIT_AUTHOR_EMAIL", "brot@example.invalid")
+            .env("GIT_COMMITTER_NAME", "brot-test")
+            .env("GIT_COMMITTER_EMAIL", "brot@example.invalid")
             .output()
             .expect("git runs");
         assert!(
@@ -118,7 +183,6 @@ mod slow {
     }
 
     #[test]
-    #[ignore = "slow: run with `just test-slow`"]
     fn branch_merged_evaluates_with_real_git() {
         let root = support::temp_dir("merge");
         let repo = root.join("x");
@@ -208,5 +272,220 @@ mod slow {
         git(&repo, &["branch", "-q", "-D", "feat"]);
         assert!(matches!(eval(&feat), Tri::Unknown(_)));
         assert!(forge.calls().is_empty());
+    }
+
+    /// A throwaway repository on `main` with one commit, plus the
+    /// `branch-merged` machinery against `feat` and base `main`.
+    struct Repo {
+        dir: std::path::PathBuf,
+    }
+
+    impl Repo {
+        fn new(label: &str) -> Self {
+            let dir = support::temp_dir(label).join("x");
+            std::fs::create_dir(&dir).expect("test repository");
+            let r = Self { dir };
+            r.git(&["init", "-q", "-b", "main"]);
+            r.commit("init");
+            r
+        }
+
+        fn git(&self, args: &[&str]) {
+            git(&self.dir, args);
+        }
+
+        /// A commit that changes its own file, so patch IDs differ.
+        fn commit(&self, name: &str) {
+            std::fs::write(self.dir.join(format!("{name}.txt")), name).expect("test repository");
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-q", "-m", name]);
+        }
+
+        fn on(&self, branch: &str) {
+            self.git(&["switch", "-q", branch]);
+        }
+
+        fn reference(&self) -> String {
+            let local = Ports {
+                fs: &SystemFs,
+                git: &GitCli,
+            };
+            let reg = builtin_registry();
+            let loc = reg
+                .get("branch")
+                .expect("test repository")
+                .canonicalize(&RawLocator::new("feat", &self.dir), &local)
+                .expect("test repository");
+            branch_merged_reference(&loc, Some("main"), &local).expect("test repository")
+        }
+
+        fn eval(&self, reference: &str) -> Tri {
+            let forge = FakeForge::new();
+            let reg = builtin_registry();
+            evaluate_declared(
+                reg.get("branch").expect("test repository"),
+                &Condition {
+                    kind: ConditionKind::BranchMerged,
+                    reference,
+                },
+                &EvalPorts {
+                    local: Ports {
+                        fs: &SystemFs,
+                        git: &GitCli,
+                    },
+                    forge: &forge,
+                },
+            )
+        }
+    }
+
+    fn is_false(t: &Tri) -> bool {
+        matches!(t, Tri::False | Tri::FalseBecause(_))
+    }
+
+    /// Review E1 (a): an empty branch moved onto new base commits (by
+    /// `branch -f`, or by rebasing the empty branch) is not merged work.
+    #[test]
+    fn e1a_moving_an_empty_branch_does_not_satisfy() {
+        let r = Repo::new("e1a");
+        r.git(&["branch", "feat"]);
+        let reference = r.reference();
+        assert!(reference.contains("(already merged)"), "{reference}");
+        assert!(is_false(&r.eval(&reference)));
+        r.commit("m1");
+        r.git(&["branch", "-f", "feat", "main"]);
+        let got = r.eval(&reference);
+        assert!(is_false(&got), "branch -f: {got:?}");
+        r.commit("m2");
+        r.on("feat");
+        r.git(&["rebase", "-q", "main"]);
+        r.on("main");
+        let got = r.eval(&reference);
+        assert!(is_false(&got), "rebased empty branch: {got:?}");
+    }
+
+    /// An empty branch moved back to an older base commit is not merged
+    /// work either.
+    #[test]
+    fn e1a_moving_an_empty_branch_backwards_does_not_satisfy() {
+        let r = Repo::new("e1back");
+        r.commit("m1");
+        r.git(&["branch", "feat"]);
+        let reference = r.reference();
+        r.git(&["branch", "-f", "feat", "main~1"]);
+        let got = r.eval(&reference);
+        assert!(is_false(&got), "moved back: {got:?}");
+    }
+
+    /// Review E1 (b): moving a branch with unmerged work onto the base
+    /// does not merge that work.
+    #[test]
+    fn e1b_moving_a_branch_with_work_does_not_satisfy() {
+        let r = Repo::new("e1b");
+        r.git(&["switch", "-q", "-c", "feat"]);
+        r.commit("x1");
+        r.on("main");
+        let reference = r.reference();
+        assert!(!reference.contains("(already merged)"), "{reference}");
+        assert_eq!(r.eval(&reference), Tri::False);
+        r.git(&["branch", "-f", "feat", "main"]);
+        let got = r.eval(&reference);
+        assert!(
+            matches!(&got, Tri::FalseBecause(why) if why.contains("are not in refs/heads/main")),
+            "{got:?}"
+        );
+    }
+
+    /// A merge commit satisfies; a new unmerged commit afterwards reopens.
+    #[test]
+    fn e1_merge_commit_then_new_work() {
+        let r = Repo::new("e1m");
+        r.git(&["switch", "-q", "-c", "feat"]);
+        r.commit("x1");
+        r.on("main");
+        let reference = r.reference();
+        r.commit("m1");
+        assert_eq!(r.eval(&reference), Tri::False, "base moved, branch did not");
+        r.git(&["merge", "-q", "--no-ff", "--no-edit", "feat"]);
+        assert_eq!(r.eval(&reference), Tri::True);
+        r.on("feat");
+        r.commit("y1");
+        r.on("main");
+        assert_eq!(r.eval(&reference), Tri::False, "new unmerged commits");
+    }
+
+    /// Rebasing the recorded work and fast-forwarding it into the base
+    /// satisfies (`git cherry` finds the rebased copies).
+    #[test]
+    fn e1_rebase_then_merge_satisfies() {
+        let r = Repo::new("e1r");
+        r.git(&["switch", "-q", "-c", "feat"]);
+        r.commit("x1");
+        r.on("main");
+        let reference = r.reference();
+        r.commit("m1");
+        r.on("feat");
+        r.git(&["rebase", "-q", "main"]);
+        r.on("main");
+        assert_eq!(r.eval(&reference), Tri::False, "rebased, not merged");
+        r.git(&["merge", "-q", "--ff-only", "feat"]);
+        assert_eq!(r.eval(&reference), Tri::True);
+    }
+
+    /// A branch that was empty at add time and then got its own commits:
+    /// merged by a merge commit is true; fast-forwarded is the documented
+    /// limit (false).
+    #[test]
+    fn e1_fresh_branch_merged_by_merge_commit_or_fast_forward() {
+        let r = Repo::new("e1f");
+        r.git(&["branch", "feat"]);
+        let reference = r.reference();
+        r.on("feat");
+        r.commit("f1");
+        r.on("main");
+        assert_eq!(r.eval(&reference), Tri::False);
+        r.commit("m1");
+        r.git(&["merge", "-q", "--no-ff", "--no-edit", "feat"]);
+        assert_eq!(r.eval(&reference), Tri::True);
+
+        let ff = Repo::new("e1ff");
+        ff.git(&["branch", "feat"]);
+        let reference = ff.reference();
+        ff.on("feat");
+        ff.commit("f1");
+        ff.on("main");
+        ff.git(&["merge", "-q", "--ff-only", "feat"]);
+        assert!(is_false(&ff.eval(&reference)), "fast-forward stays false");
+    }
+
+    #[test]
+    fn git_cli_cherry_and_first_parent() {
+        let r = Repo::new("e1git");
+        let common = r.dir.join(".git");
+        let g = GitCli;
+        let base = g.rev_parse(&common, "refs/heads/main").unwrap().unwrap();
+        r.git(&["switch", "-q", "-c", "feat"]);
+        r.commit("x1");
+        assert!(
+            g.has_unmerged_patches(&common, "refs/heads/main", "refs/heads/feat")
+                .unwrap()
+        );
+        r.on("main");
+        r.commit("m1");
+        let m1 = g.rev_parse(&common, "refs/heads/main").unwrap().unwrap();
+        assert_eq!(
+            g.first_parent_commits(&common, &base, "refs/heads/main")
+                .unwrap(),
+            vec![m1]
+        );
+        r.git(&["cherry-pick", "feat"]);
+        assert!(
+            !g.has_unmerged_patches(&common, "refs/heads/main", "refs/heads/feat")
+                .unwrap()
+        );
+        assert!(
+            g.has_unmerged_patches(&common, "refs/heads/main", "nope")
+                .is_err()
+        );
     }
 }

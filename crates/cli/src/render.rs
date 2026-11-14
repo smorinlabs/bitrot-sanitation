@@ -158,9 +158,13 @@ fn blocker_line(b: &BlockerView) -> String {
         },
         (None, None) => String::new(),
     };
-    let state = match &b.last_evaluated_at {
-        Some(ts) => format!("{} · as of {}Z", b.state, hhmm(ts)),
-        None => b.state.to_string(),
+    // An unknown last check confirmed nothing, so it is not an "as of".
+    let state = match (&b.last_evaluated_at, b.last_result.as_deref()) {
+        (Some(ts), Some("unknown")) => {
+            format!("{} · last check unknown at {}Z", b.state, hhmm(ts))
+        }
+        (Some(ts), _) => format!("{} · as of {}Z", b.state, hhmm(ts)),
+        (None, _) => b.state.to_string(),
     };
     format!(
         "{}  {}  {}  {}  {}",

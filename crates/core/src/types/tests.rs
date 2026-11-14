@@ -883,6 +883,12 @@ mod evaluate {
         fn local_branches(&self, _: &Path) -> io::Result<Vec<String>> {
             Err(broken())
         }
+        fn has_unmerged_patches(&self, _: &Path, _: &str, _: &str) -> io::Result<bool> {
+            Err(broken())
+        }
+        fn first_parent_commits(&self, _: &Path, _: &str, _: &str) -> io::Result<Vec<String>> {
+            Err(broken())
+        }
     }
 
     impl ForgePort for Failing {
@@ -935,6 +941,12 @@ mod evaluate {
             panic!("git called")
         }
         fn local_branches(&self, _: &Path) -> io::Result<Vec<String>> {
+            panic!("git called")
+        }
+        fn has_unmerged_patches(&self, _: &Path, _: &str, _: &str) -> io::Result<bool> {
+            panic!("git called")
+        }
+        fn first_parent_commits(&self, _: &Path, _: &str, _: &str) -> io::Result<Vec<String>> {
             panic!("git called")
         }
     }
@@ -1147,45 +1159,185 @@ mod evaluate {
         assert_eq!(e.code, ErrorCode::Usage);
     }
 
-    /// P03 F1: a branch already contained in its base when the blocker was
-    /// added must gain commits of its own and have them merged; the old
-    /// reference form keeps the old rule.
+    /// A repository whose refs point at opaque commit SHAs; relations are
+    /// set per case with `merged`, `patch_equivalent` and `first_parent`.
+    fn sha_world(main: &str, feat: &str) -> (FakeFs, FakeGit) {
+        let fs = FakeFs::new();
+        fs.dir("/r/x/.git");
+        let git = FakeGit::new();
+        git.repo(FakeRepo {
+            common_dir: "/r/x/.git".into(),
+            worktrees: vec!["/r/x".into()],
+            remotes: BTreeMap::new(),
+            refs: ["refs/heads/main".to_owned(), "refs/heads/feat".to_owned()].into(),
+        });
+        git.tip("refs/heads/main", main)
+            .tip("refs/heads/feat", feat);
+        (fs, git)
+    }
+
+    fn eval_feat(git: &FakeGit, fs: &FakeFs, recorded: &str, contained: bool) -> Tri {
+        let r = tipped_ref("refs/heads/feat", "refs/heads/main", recorded, contained);
+        eval(
+            "branch",
+            ConditionKind::BranchMerged,
+            &r,
+            fs,
+            git,
+            &FakeForge::new(),
+        )
+    }
+
+    fn no_own_commits() -> Tri {
+        Tri::FalseBecause(
+            "refs/heads/feat: no commits of its own were merged into refs/heads/main".to_owned(),
+        )
+    }
+
+    /// Review E1: a branch that was empty when the blocker was added (R in
+    /// the base) is satisfied only by its own commits arriving in the base
+    /// through a merge commit, never by moving the branch ref.
     #[test]
-    fn branch_merged_guards_a_branch_with_no_commits_of_its_own() {
+    fn branch_merged_fresh_branch_needs_its_own_commits_merged() {
+        // Not moved: R = C = B.
+        let (fs, git) = sha_world("b0", "b0");
+        assert_eq!(eval_feat(&git, &fs, "b0", true), no_own_commits());
+        // (a) main gained m1 and feat was forced (or pulled) to it.
+        let (fs, git) = sha_world("m1", "m1");
+        git.merged("b0", "m1");
+        assert_eq!(eval_feat(&git, &fs, "b0", true), no_own_commits());
+        // feat was moved to a main commit that main has since moved past.
+        let (fs, git) = sha_world("m2", "m1");
+        git.merged("b0", "m1")
+            .merged("b0", "m2")
+            .merged("m1", "m2")
+            .first_parent("b0", "m2", &["m2", "m1"]);
+        assert_eq!(eval_feat(&git, &fs, "b0", true), no_own_commits());
+        // Its own commit f1, not merged yet.
+        let (fs, git) = sha_world("b0", "f1");
+        git.merged("b0", "f1");
+        assert_eq!(eval_feat(&git, &fs, "b0", true), Tri::False);
+        // f1 merged by a merge commit mg.
+        let (fs, git) = sha_world("mg", "f1");
+        git.merged("b0", "f1")
+            .merged("f1", "mg")
+            .merged("b0", "mg")
+            .first_parent("b0", "mg", &["mg"]);
+        assert_eq!(eval_feat(&git, &fs, "b0", true), Tri::True);
+        // feat moved back to an older main commit a9 (C is an ancestor of
+        // R): not its own work either.
+        let (fs, git) = sha_world("b0", "a9");
+        git.merged("a9", "b0");
+        assert_eq!(eval_feat(&git, &fs, "b0", true), no_own_commits());
+        // Known limit: f1 fast-forwarded into main stays false.
+        let (fs, git) = sha_world("f1", "f1");
+        git.merged("b0", "f1").first_parent("b0", "f1", &["f1"]);
+        assert_eq!(eval_feat(&git, &fs, "b0", true), no_own_commits());
+    }
+
+    /// Review E1: a branch with recorded work R is satisfied only when R
+    /// (or a rebased copy of it) is in the base and the current tip is too.
+    #[test]
+    fn branch_merged_recorded_work_must_reach_the_base() {
+        let missing = Tri::FalseBecause(
+            "the commits recorded when the blocker was added (x1) are not in refs/heads/main"
+                .to_owned(),
+        );
+        // Unmerged work.
+        let (fs, git) = sha_world("b0", "x1");
+        git.merged("b0", "x1");
+        assert_eq!(eval_feat(&git, &fs, "x1", false), Tri::False);
+        // (b) feat forced back to main: the recorded x1 was never merged.
+        let (fs, git) = sha_world("b0", "b0");
+        git.merged("b0", "x1");
+        assert_eq!(eval_feat(&git, &fs, "x1", false), missing);
+        // A normal merge commit.
+        let (fs, git) = sha_world("mg", "x1");
+        git.merged("x1", "mg");
+        assert_eq!(eval_feat(&git, &fs, "x1", false), Tri::True);
+        // Rebased to x2, then fast-forwarded into main.
+        let (fs, git) = sha_world("x2", "x2");
+        git.patch_equivalent("x1", "x2");
+        assert_eq!(eval_feat(&git, &fs, "x1", false), Tri::True);
+        // New unmerged commit y1 after the merge: false (reopens).
+        let (fs, git) = sha_world("mg", "y1");
+        git.merged("x1", "mg").merged("x1", "y1");
+        assert_eq!(eval_feat(&git, &fs, "x1", false), Tri::False);
+        // The base moved, the branch did not.
+        let (fs, git) = sha_world("m1", "x1");
+        git.merged("b0", "m1").merged("b0", "x1");
+        assert_eq!(eval_feat(&git, &fs, "x1", false), Tri::False);
+        // C3: missing ref or failing git is unknown.
+        let (fs, git) = sha_world("mg", "x1");
+        git.merged("x1", "mg");
+        let gone = tipped_ref("refs/heads/gone", "refs/heads/main", "x1", false);
+        assert!(matches!(
+            eval(
+                "branch",
+                ConditionKind::BranchMerged,
+                &gone,
+                &fs,
+                &git,
+                &FakeForge::new()
+            ),
+            Tri::Unknown(_)
+        ));
+        git.fail_merge_queries();
+        assert!(matches!(eval_feat(&git, &fs, "x1", false), Tri::Unknown(_)));
+        assert!(matches!(eval_feat(&git, &fs, "b0", true), Tri::Unknown(_)));
+    }
+
+    /// Review E5: v0.2.1 stored the raw `--ref` text; it is recognized
+    /// and explained instead of reported as malformed forever.
+    #[test]
+    fn a_v021_branch_merged_reference_says_how_to_replace_it() {
         let (fs, git) = merge_world();
-        let forge = FakeForge::new();
-        let e = |r: &str| eval("branch", ConditionKind::BranchMerged, r, &fs, &git, &forge);
-        let tip = "sha-refs/heads/feat";
-        let fresh = tipped_ref("refs/heads/feat", "refs/heads/main", tip, true);
+        let got = eval(
+            "branch",
+            ConditionKind::BranchMerged,
+            "feature",
+            &fs,
+            &git,
+            &FakeForge::new(),
+        );
         assert_eq!(
-            e(&fresh),
-            Tri::FalseBecause(
-                "refs/heads/feat has no commits beyond refs/heads/main since the blocker was added"
+            got,
+            Tri::Unknown(
+                "written by an older brot; add it again with `brot blocker add <object> \
+                 --condition branch-merged --ref feature --base <base>` and resolve this one"
                     .to_owned()
             )
         );
-        assert_eq!(e(&fresh).as_str(), "false");
-        let later = tipped_ref("refs/heads/feat", "refs/heads/main", tip, false);
-        assert_eq!(e(&later), Tri::True, "not contained at add, merged now");
-        let wip = tipped_ref(
-            "refs/heads/wip",
-            "refs/heads/main",
-            "sha-refs/heads/wip",
-            false,
+        assert!(is_legacy_branch_merged("feature"));
+        assert!(is_legacy_branch_merged("refs/heads/feature"));
+        assert!(
+            is_legacy_branch_merged("my feature"),
+            "any raw text without ` into `"
         );
-        assert_eq!(e(&wip), Tri::False);
+        let current = tipped_ref("refs/heads/feat", "refs/heads/main", "ab12", false);
+        assert!(!is_legacy_branch_merged(&current));
+        assert!(!is_legacy_branch_merged(&merged_ref(
+            "refs/heads/feat",
+            "refs/heads/main"
+        )));
+        // Anything else that does not parse is still malformed, not legacy.
+        assert!(!is_legacy_branch_merged("refs/heads/a into b in /r"));
+    }
+
+    /// A reference without a recorded tip keeps the plain ancestry rule.
+    #[test]
+    fn branch_merged_without_a_tip_uses_ancestry() {
+        let (fs, git) = merge_world();
+        let forge = FakeForge::new();
+        let e = |r: &str| eval("branch", ConditionKind::BranchMerged, r, &fs, &git, &forge);
         assert_eq!(
             e(&merged_ref("refs/heads/feat", "refs/heads/main")),
-            Tri::True,
-            "a reference without a tip evaluates the old way"
+            Tri::True
         );
-        // The branch got commits and they were merged: the tip moved.
-        git.tip("refs/heads/feat", "sha-new");
-        assert_eq!(e(&fresh), Tri::True);
-        // C3: a failing rev-parse or merge query is unknown.
-        git.fail_merge_queries();
-        assert!(matches!(e(&fresh), Tri::Unknown(_)));
-        assert!(matches!(e(&later), Tri::Unknown(_)));
+        assert_eq!(
+            e(&merged_ref("refs/heads/wip", "refs/heads/main")),
+            Tri::False
+        );
     }
 
     #[test]

@@ -397,7 +397,7 @@ const fn existence_label(e: &Existence) -> &'static str {
 /// (creating a first-seen session, reviving a presumed-dead one): a
 /// report-only run writes nothing but its one action (FR-STAT-9), and
 /// `--fix` writes only what its report showed.
-fn observed_actor(r: &dyn StoreRead, caller: &Caller) -> Result<Actor, BrotError> {
+pub(super) fn observed_actor(r: &dyn StoreRead, caller: &Caller) -> Result<Actor, BrotError> {
     let session = match &caller.session {
         None => None,
         Some(SessionRef::Id(id)) => Some(
