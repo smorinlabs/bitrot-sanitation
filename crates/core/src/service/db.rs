@@ -103,6 +103,7 @@ impl Services<'_> {
     /// `BROT201` for a schema mismatch or a non-empty database; storage
     /// failure.
     pub fn db_import(&self, caller: &Caller, dump: &Dump) -> Result<ImportReport, BrotError> {
+        crate::dbio::check_ids(&dump.tables)?;
         let mut tables = dump.tables.clone();
         let rows: BTreeMap<String, usize> = tables
             .iter()
@@ -421,6 +422,35 @@ mod tests {
         assert_eq!(e.code, ErrorCode::Usage);
         assert!(e.message.contains("not empty"), "{}", e.message);
         assert_eq!(snap(&to), before);
+    }
+
+    #[test]
+    fn import_refuses_ids_and_floors_above_two_to_the_53() {
+        let w = World::new();
+        let from = InMemoryStore::new();
+        seeded(&w, &from);
+        let dump = w.svc(&from).db_export().expect("export");
+        let too_big = serde_json::json!(9_223_372_036_854_775_807_i64);
+
+        let mut floor = dump.clone();
+        floor.tables.get_mut("meta").expect("meta").push(
+            serde_json::json!({ "key": "id_floor.objects", "value": too_big.to_string() })
+                .as_object()
+                .expect("row")
+                .clone(),
+        );
+        let mut id = dump.clone();
+        id.tables.get_mut("objects").expect("objects")[0].insert(
+            "id".to_owned(),
+            serde_json::json!(9_007_199_254_740_993_i64),
+        );
+        for (bad, what) in [(floor, "id_floor.objects"), (id, "objects.id")] {
+            let to = InMemoryStore::new();
+            let e = w.svc(&to).db_import(&agent(), &bad).expect_err("refused");
+            assert_eq!(e.code, ErrorCode::Usage, "{e:?}");
+            assert!(e.message.contains(what), "{}", e.message);
+            assert!(snap(&to).is_empty());
+        }
     }
 
     #[test]

@@ -718,7 +718,7 @@ impl StoreTx for Db<'_> {
                 "INSERT INTO objects (id, type, subtype, locator_key, locator_json, status, \
              needs_validation, status_checked_at, status_reason, created_at, updated_at) \
              VALUES ({id}, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7, ?7)",
-                id = crate::dbio::next_id_sql("objects")
+                id = crate::dbio::next_id(self.conn, "objects")?
             ),
             params![
                 o.type_key,
@@ -766,7 +766,7 @@ impl StoreTx for Db<'_> {
             &format!(
                 "INSERT INTO registrations (id, object_id, session_id, source, origin, created_at) \
              VALUES ({id}, ?1, ?2, ?3, ?4, ?5)",
-                id = crate::dbio::next_id_sql("registrations")
+                id = crate::dbio::next_id(self.conn, "registrations")?
             ),
             params![object.0, session.map(|s| s.0), source.as_str(), origin, now],
         )
@@ -784,7 +784,7 @@ impl StoreTx for Db<'_> {
             &format!(
                 "INSERT INTO sessions (id, harness, harness_session_id, start_source, started_at) \
              VALUES ({id}, ?1, ?2, ?3, ?4)",
-                id = crate::dbio::next_id_sql("sessions")
+                id = crate::dbio::next_id(self.conn, "sessions")?
             ),
             params![
                 harness.as_str(),
@@ -800,7 +800,7 @@ impl StoreTx for Db<'_> {
         self.exec(
             &format!(
                 "INSERT INTO notes (id, object_id, session_id, body, created_at) VALUES ({id}, ?1, ?2, ?3, ?4)",
-                id = crate::dbio::next_id_sql("notes")
+                id = crate::dbio::next_id(self.conn, "notes")?
             ),
             params![
                 n.object_id.0,
@@ -832,7 +832,7 @@ impl StoreTx for Db<'_> {
             &format!(
                 "INSERT INTO blockers (id, object_id, kind, condition, reference, text, \
              created_by_session, created_at) VALUES ({id}, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                id = crate::dbio::next_id_sql("blockers")
+                id = crate::dbio::next_id(self.conn, "blockers")?
             ),
             params![
                 object.0,
@@ -891,7 +891,7 @@ impl StoreTx for Db<'_> {
                 "INSERT INTO action_log (id, ts, action, object_id, session_id, harness, trust, \
              hostname, machine_id, os_user, brot_version, detail) \
              VALUES ({id}, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                id = crate::dbio::next_id_sql("action_log")
+                id = crate::dbio::next_id(self.conn, "action_log")?
             ),
             params![
                 a.ts,

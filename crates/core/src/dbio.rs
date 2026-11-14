@@ -54,6 +54,44 @@ pub const ID_TABLES: [&str; 6] = [
     "action_log",
 ];
 
+/// The largest ID or ID floor `brot` accepts or assigns: 2^53, the largest
+/// integer every JSON reader holds exactly.
+pub const MAX_ID: i64 = 1 << 53;
+
+/// Refuse an import whose row IDs or ID floors are above [`MAX_ID`], or
+/// whose `id_floor.*` rows are malformed: past that bound every later
+/// insert into the table would fail.
+///
+/// # Errors
+/// `BROT201` naming the table and column, or the floor key.
+pub fn check_ids(tables: &Tables) -> Result<(), BrotError> {
+    let bad = |what: String| {
+        BrotError::new(
+            ErrorCode::Usage,
+            format!("the import file's {what} is not an ID from 1 to 2^53"),
+        )
+        .with_hint("the export was edited or is damaged; use an unmodified export")
+    };
+    for (table, rows) in tables {
+        for r in rows {
+            if table == "meta" {
+                let Some(key) = text(r, "key").filter(|k| k.starts_with(ID_FLOOR_PREFIX)) else {
+                    continue;
+                };
+                match id_floor(r) {
+                    Some((_, floor)) if floor <= MAX_ID => {}
+                    _ => return Err(bad(key.to_owned())),
+                }
+            } else if let Some(v) = r.get("id").filter(|v| !v.is_null()) {
+                if !v.as_i64().is_some_and(|i| (1..=MAX_ID).contains(&i)) {
+                    return Err(bad(format!("{table}.id {v}")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The table an `id_floor.<table>` meta row names, and its floor; `None`
 /// for any other row or a malformed value.
 #[must_use]

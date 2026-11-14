@@ -391,3 +391,35 @@ mod slow {
         assert_eq!(left, 0);
     }
 }
+
+#[test]
+fn an_exhausted_id_space_fails_clearly() {
+    let db = support::fresh_db("floor-max");
+    let store = SqliteStore::open(&db).unwrap();
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO meta (key, value) VALUES ('id_floor.objects', '9007199254740992')",
+            [],
+        )
+        .unwrap();
+    let e = store::write(&store, |tx| {
+        tx.insert_object(&bitrot_sanitation_core::model::NewObject {
+            type_key: "file".to_owned(),
+            subtype: None,
+            locator_key: "/w/x".to_owned(),
+            locator_json: "{}".to_owned(),
+            status: bitrot_sanitation_core::model::Status::Active,
+            needs_validation: false,
+            status_reason: "registered".to_owned(),
+            now: "2026-11-14T00:00:00.000Z".to_owned(),
+        })
+    })
+    .unwrap_err();
+    assert!(!e.message.contains("datatype mismatch"), "{}", e.message);
+    assert!(
+        e.message.contains("objects") && e.message.contains("exhausted"),
+        "{}",
+        e.message
+    );
+}

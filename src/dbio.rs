@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::io::{Read, Write};
 
 use bitrot_sanitation_core::dbio::{
-    ID_FLOOR_PREFIX, ID_TABLES, PRUNE_IN_PROGRESS, Row, Snapshot, TABLES, Tables, id_floor,
+    ID_FLOOR_PREFIX, ID_TABLES, MAX_ID, PRUNE_IN_PROGRESS, Row, Snapshot, TABLES, Tables, id_floor,
 };
 use bitrot_sanitation_core::model::ObjectId;
 use bitrot_sanitation_core::ports::DumpFiles;
@@ -78,13 +78,23 @@ fn to_sql(table: &str, col: &str, v: &Value) -> StoreResult<SqlValue> {
     })
 }
 
-/// The SQL expression for the next ID in `table` (one of [`ID_TABLES`]):
-/// above both the highest row and the table's floor.
-pub(crate) fn next_id_sql(table: &str) -> String {
-    format!(
-        "(SELECT max(coalesce((SELECT max(id) FROM \"{table}\"), 0), \
-         coalesce((SELECT CAST(value AS INTEGER) FROM meta WHERE key = '{ID_FLOOR_PREFIX}{table}'), 0)) + 1)"
-    )
+/// The next ID in `table` (one of [`ID_TABLES`]): above both the highest
+/// row and the table's floor, and at most [`MAX_ID`].
+pub(crate) fn next_id(conn: &Connection, table: &str) -> StoreResult<i64> {
+    let top: i64 = conn
+        .prepare_cached(&format!(
+            "SELECT max(coalesce((SELECT max(id) FROM \"{table}\"), 0), \
+             coalesce((SELECT CAST(value AS INTEGER) FROM meta WHERE key = '{ID_FLOOR_PREFIX}{table}'), 0))"
+        ))
+        .and_then(|mut s| s.query_row([], |r| r.get(0)))
+        .map_err(|e| db_error(&e))?;
+    if top >= MAX_ID {
+        return Err(io_error(format!(
+            "{table} IDs are exhausted: the next one would exceed 2^53"
+        ))
+        .with_hint("export, then import into a new database"));
+    }
+    Ok(top + 1)
 }
 
 /// Raise `table`'s floor to at least `floor`.
