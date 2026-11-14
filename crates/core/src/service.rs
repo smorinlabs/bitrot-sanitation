@@ -440,6 +440,22 @@ fn session_summary(r: &dyn StoreRead, s: SessionRow) -> Result<SessionSummary, B
     })
 }
 
+/// Refuse a `hook` or `unattributed` caller: only an agent or a human may
+/// `verb` an object (FR-OBJ-5b).
+fn require_explicit(caller: &Caller, verb: &str, id: ObjectId) -> Result<(), BrotError> {
+    if caller.source.is_explicit() {
+        return Ok(());
+    }
+    Err(BrotError::new(
+        ErrorCode::TrustRefused,
+        format!(
+            "a {} caller cannot {verb} {id}; an agent or a human must",
+            caller.source
+        ),
+    )
+    .with_hint("run it from an agent session or a terminal"))
+}
+
 fn require_object(r: &dyn StoreRead, id: ObjectId) -> Result<ObjectRow, BrotError> {
     r.object(id)?
         .ok_or_else(|| not_found(format!("object {id}")))
@@ -826,8 +842,12 @@ impl Services<'_> {
     /// `active`, `blocked`, or `ready` object; `active` unpins a `keep`
     /// object, deriving `active` or `blocked` from its open blockers.
     ///
+    /// Unpinning makes an object cleanable again, so it takes the same trust
+    /// as `object validate`; pinning is open to any caller.
+    ///
     /// # Errors
-    /// `BROT201` for another status; `BROT301`; `BROT508` for a `cleaning`
+    /// `BROT201` for another status; `BROT402` for an unpin by a `hook` or
+    /// `unattributed` caller; `BROT301`; `BROT508` for a `cleaning`
     /// object (design §9); `BROT503` for any other current status the
     /// change does not apply to; storage failure.
     pub fn object_update(
@@ -841,6 +861,9 @@ impl Services<'_> {
             Status::Active => "updated: active",
             other => return Err(usage(format!("status {other} is set only by brot"))),
         };
+        if status == Status::Active {
+            require_explicit(caller, "unpin", id)?;
+        }
         let now = self.now();
         store::write(self.store, |tx| {
             let current = require_object(tx, id)?.status;
@@ -950,16 +973,7 @@ impl Services<'_> {
         id: ObjectId,
         keep: bool,
     ) -> Result<ObjectSummary, BrotError> {
-        if !caller.source.is_explicit() {
-            return Err(BrotError::new(
-                ErrorCode::TrustRefused,
-                format!(
-                    "a {} caller cannot validate {id}; an agent or a human must",
-                    caller.source
-                ),
-            )
-            .with_hint("run it from an agent session or a terminal"));
-        }
+        require_explicit(caller, "validate", id)?;
         let now = self.now();
         store::write(self.store, |tx| {
             require_object(tx, id)?;
@@ -1396,5 +1410,34 @@ mod tests {
             o.status_checked_at > after_block.status_checked_at,
             "validate is a check"
         );
+    }
+
+    #[test]
+    fn unpin_needs_an_agent_or_human_but_pin_is_open_to_all() {
+        for source in [Source::Unattributed, Source::Hook] {
+            let w = World::new();
+            let id = w.register(Source::Human).id;
+            let o = w
+                .svc()
+                .object_update(&caller(source), id, Status::Keep)
+                .unwrap();
+            assert_eq!(o.status, Status::Keep, "{source} pins");
+            let e = w
+                .svc()
+                .object_update(&caller(source), id, Status::Active)
+                .unwrap_err();
+            assert_eq!(e.code, ErrorCode::TrustRefused, "{source}");
+            assert_eq!(w.object(id).status, Status::Keep, "{source}");
+        }
+        for source in [Source::Agent, Source::AgentRequested, Source::Human] {
+            let w = World::new();
+            let id = w.register(Source::Human).id;
+            seed_status(&w, id, Status::Keep);
+            let o = w
+                .svc()
+                .object_update(&caller(source), id, Status::Active)
+                .unwrap();
+            assert_eq!(o.status, Status::Active, "{source}");
+        }
     }
 }
