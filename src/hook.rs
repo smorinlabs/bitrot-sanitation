@@ -23,8 +23,10 @@
 //!   is then parsed and logged but not recorded.
 //! - Signals keep their default disposition: a harness that kills a slow
 //!   hook ends it, which loses at most one event.
-//! - Log lines carry the harness, event, outcome, and reason, never payload
-//!   or command text.
+//! - Log lines carry an error code and fixed text, plus the harness, event
+//!   and outcome; never an error's own message (which can hold a path),
+//!   never payload or command text (H1). A harness or event name that is
+//!   not plain `[A-Za-z0-9._-]` is logged as `invalid`.
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -32,7 +34,8 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bitrot_sanitation_core::config::{Config, RecognizeConfig, Trigger};
@@ -70,8 +73,43 @@ pub const HOOK_DEADLINE: Duration = Duration::from_millis(1000);
 pub const LOG_CAP: u64 = 1024 * 1024;
 
 /// Held while stdout is written, so the watchdog never exits halfway
-/// through the harness's output.
+/// through the harness's output, unless the write stays blocked longer
+/// than [`OUTPUT_GRACE`] (H2).
 static OUTPUT: Mutex<()> = Mutex::new(());
+
+/// How long the watchdog waits for a stdout write in progress.
+const OUTPUT_GRACE: Duration = Duration::from_millis(100);
+
+/// What the hook is doing, for the deadline line (H3).
+static PHASE: AtomicU8 = AtomicU8::new(0);
+const PHASES: [&str; 5] = [
+    "starting",
+    "reading stdin",
+    "waiting for the database",
+    "running the dispatcher",
+    "writing stdout",
+];
+
+fn phase(p: u8) {
+    PHASE.store(p, Ordering::Relaxed);
+}
+
+/// The validated harness and event names, for the deadline line.
+static NAMES: OnceLock<(&'static str, String)> = OnceLock::new();
+
+/// `name` when it is plain `[A-Za-z0-9._-]` text, else `invalid`: a name
+/// from the command line is never copied into `hook.log` unchecked (H1).
+fn log_safe(name: &str) -> &str {
+    if !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        name
+    } else {
+        "invalid"
+    }
+}
 
 /// Whether `args` is a hook invocation: `hook` is the first argument and no
 /// help was asked for (`brot hook --help` goes to the normal help).
@@ -106,10 +144,12 @@ fn guarded(args: &[OsString]) {
             .map(|s| (*s).to_owned())
             .or_else(|| payload.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "panic".to_owned());
+        // The cause goes to `crash.jsonl` only: it can hold any text (H1).
         tracing::error!(
-            harness = harness.as_deref().unwrap_or("-"),
-            event = event.as_deref().unwrap_or("-"),
-            "panic caught at the hook boundary: {cause}"
+            harness = log_safe(harness.as_deref().unwrap_or("-")),
+            event = log_safe(event.as_deref().unwrap_or("-")),
+            "{}: panic caught at the hook boundary",
+            ErrorCode::Unexpected
         );
         if let Some(d) = &dirs {
             crash::record(
@@ -124,24 +164,34 @@ fn guarded(args: &[OsString]) {
 
 fn body(harness: Option<&str>, event: Option<&str>, dirs: Option<&Dirs>) {
     let Some(name) = harness else {
+        drain_stdin();
         tracing::warn!("no harness given; nothing recorded");
         return;
     };
     let harness = match name.parse::<Harness>() {
         Ok(h) if h != Harness::Other => h,
         _ => {
-            tracing::warn!(harness = name, "unknown harness; nothing recorded");
+            drain_stdin();
+            tracing::warn!(
+                harness = log_safe(name),
+                "unknown harness; nothing recorded"
+            );
             return;
         }
     };
     let Some(event) = event else {
+        drain_stdin();
         tracing::warn!(harness = name, "no event given; nothing recorded");
         return;
     };
-    // An event no adapter handles never reads stdin (E1).
+    let _ = NAMES.set((harness.as_str(), log_safe(event).to_owned()));
+    let safe_event = log_safe(event);
+    // An event no adapter handles is drained and discarded, never parsed,
+    // so a harness writing to it gets no broken pipe (H4).
     let payload = if bitrot_sanitation_core::hook::reads_payload(harness, event) {
         read_stdin()
     } else {
+        drain_stdin();
         Vec::new()
     };
     #[cfg(debug_assertions)]
@@ -151,6 +201,7 @@ fn body(harness: Option<&str>, event: Option<&str>, dirs: Option<&Dirs>) {
     let env = HookEnv {
         muse_session_id: var("MUSE_SESSION_ID"),
     };
+    phase(2);
     let (store, store_problem) = match open_store(dirs) {
         Ok(s) => (Some(s), None),
         Err(p) => (None, Some(p)),
@@ -163,20 +214,22 @@ fn body(harness: Option<&str>, event: Option<&str>, dirs: Option<&Dirs>) {
         plugin_version: plugin_version(),
         received_at: format_ts(jiff::Timestamp::now()),
     };
+    phase(3);
     let report = match &store {
         Some(store) => dispatch(store, dirs, &req),
         // No usable database: the event is parsed and logged only.
         None => handle(None, &RecordOnly, &req),
     };
     if report.needs_log() {
-        log_report(harness, event, &report, store_problem.as_deref());
+        log_report(harness, safe_event, &report, store_problem.as_deref());
     } else if report.ignored.is_some() {
         // Its `ignored` row already exists (E6).
-        tracing::debug!(harness = harness.as_str(), event, "ignored");
+        tracing::debug!(harness = harness.as_str(), event = safe_event, "ignored");
     }
     if let Some(text) = render(harness, event, &report.output) {
         // A closed stdout loses the context, never the exit status.
         let _held = OUTPUT.lock();
+        phase(4);
         let mut out = io::stdout().lock();
         let _ = writeln!(out, "{text}").and_then(|()| out.flush());
     }
@@ -282,7 +335,8 @@ impl RefreshPort for LoggedRefresh {
             Ok(false) => {
                 tracing::info!("a background refresh for {session} is still running; none started");
             }
-            Err(e) => tracing::warn!("{}: {}; no background refresh", e.code, e.message),
+            // The code only: the message can hold a path (H1).
+            Err(e) => tracing::warn!("{}: no background refresh", e.code),
         }
         result
     }
@@ -328,6 +382,7 @@ fn read_stdin() -> Vec<u8> {
     if stdin.is_terminal() {
         return Vec::new();
     }
+    phase(1);
     let mut buf = Vec::new();
     let mut lock = stdin.lock();
     let limit = u64::try_from(MAX_PAYLOAD).unwrap_or(u64::MAX) + 1;
@@ -336,6 +391,17 @@ fn read_stdin() -> Vec<u8> {
         let _ = io::copy(&mut lock, &mut io::sink());
     }
     buf
+}
+
+/// Read and discard stdin without keeping it, bounded by the deadline;
+/// nothing from a terminal (H4).
+fn drain_stdin() {
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        return;
+    }
+    phase(1);
+    let _ = io::copy(&mut stdin.lock(), &mut io::sink());
 }
 
 fn open_store(dirs: Option<&Dirs>) -> Result<SqliteStore, String> {
@@ -348,7 +414,8 @@ fn open_store(dirs: Option<&Dirs>) -> Result<SqliteStore, String> {
         Ok(Unmigrated::Behind(v)) => Err(format!(
             "database schema v{v} is behind; a hook never migrates (run 'brot doctor --fix')"
         )),
-        Err(e) => Err(format!("{}: {}", e.code, e.message)),
+        // The code only: SQLite's message names the file (H1).
+        Err(e) => Err(format!("{}: the database could not be opened", e.code)),
     }
 }
 
@@ -410,9 +477,32 @@ fn start_watchdog(deadline: Duration) {
         .name("hook-deadline".to_owned())
         .spawn(move || {
             std::thread::sleep(deadline);
-            let _held = OUTPUT.lock();
+            // Wait briefly for a stdout write in progress; a write blocked
+            // on a full pipe does not hold the hook past the deadline (H2).
+            let until = std::time::Instant::now() + OUTPUT_GRACE;
+            let held = loop {
+                match OUTPUT.try_lock() {
+                    Ok(g) => break Some(g),
+                    Err(std::sync::TryLockError::Poisoned(p)) => break Some(p.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock)
+                        if std::time::Instant::now() < until =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => break None,
+                }
+            };
+            let (harness, event) = NAMES.get().map_or(("-", "-"), |(h, e)| (*h, e.as_str()));
+            let doing = PHASES[usize::from(PHASE.load(Ordering::Relaxed)).min(PHASES.len() - 1)];
+            let incomplete = if held.is_some() {
+                ""
+            } else {
+                "; stdout output may be incomplete"
+            };
             tracing::error!(
-                "the hook deadline of {} ms passed; exiting 0 (was stdin left open?)",
+                harness,
+                event,
+                "the hook deadline of {} ms passed while {doing}; exiting 0{incomplete}",
                 deadline.as_millis()
             );
             std::process::exit(0);

@@ -133,7 +133,9 @@ pub struct HookReport {
     pub ignored: Option<IgnoreReason>,
     /// Whether a `hook_events` row was committed.
     pub recorded: bool,
-    /// What went wrong, for `hook.log`. Never payload or command text.
+    /// What went wrong, for `hook.log`: an error code and fixed text only,
+    /// never an error's own message (which can hold a path) and never a
+    /// value from the payload (H1).
     pub problem: Option<String>,
     /// What to print.
     pub output: HookOutput,
@@ -179,7 +181,8 @@ pub fn handle<D: HookDispatcher>(
     let event = match parse(req.harness, req.event, req.payload, req.env) {
         Err(e) => {
             report.outcome = HookOutcome::Error;
-            report.problem = Some(e.message);
+            // The adapters' messages are fixed text naming a field.
+            report.problem = Some(format!("{}: {}", e.code, e.message));
             None
         }
         Ok(Parsed::Ignored(i)) => {
@@ -195,7 +198,7 @@ pub fn handle<D: HookDispatcher>(
     let Some(event) = event else {
         match crate::store::write(store, |tx| tx.insert_hook_event(&row(report.outcome, None))) {
             Ok(_) => report.recorded = true,
-            Err(e) => report.problem = Some(not_recorded(report.problem.take(), &e.message)),
+            Err(e) => report.problem = Some(not_recorded(report.problem.take(), e.code)),
         }
         return report;
     };
@@ -219,7 +222,10 @@ pub fn handle<D: HookDispatcher>(
             // The dispatcher (or the row) failed and rolled back; record the
             // failure in a second short transaction.
             report.outcome = HookOutcome::Error;
-            report.problem = Some(e.message);
+            report.problem = Some(format!(
+                "{}: the event could not be handled and was rolled back",
+                e.code
+            ));
             if crate::store::write(store, |tx| {
                 tx.insert_hook_event(&row(HookOutcome::Error, None))
             })
@@ -230,15 +236,16 @@ pub fn handle<D: HookDispatcher>(
         }
         // The transaction never started (a lock held past the hook's busy
         // wait): retrying would wait again, so the event goes to the log.
-        Err(e) => report.problem = Some(not_recorded(None, &e.message)),
+        Err(e) => report.problem = Some(not_recorded(None, e.code)),
     }
     report
 }
 
-fn not_recorded(earlier: Option<String>, why: &str) -> String {
+fn not_recorded(earlier: Option<String>, code: crate::ErrorCode) -> String {
+    let why = format!("not recorded: {code}: the database write failed");
     match earlier {
-        Some(p) => format!("{p}; not recorded: {why}"),
-        None => format!("not recorded: {why}"),
+        Some(p) => format!("{p}; {why}"),
+        None => why,
     }
 }
 

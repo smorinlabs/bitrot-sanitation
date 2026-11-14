@@ -21,7 +21,8 @@ pub(super) fn object(payload: &[u8]) -> Result<Value, BrotError> {
         )));
     }
     let v: Value = serde_json::from_slice(payload)
-        .map_err(|e| bad(format!("payload is not valid JSON: {e}")))?;
+        // The parser's message can quote payload text; it is not kept (H1).
+        .map_err(|_| bad("payload is not valid JSON"))?;
     if v.is_object() {
         Ok(v)
     } else {
@@ -38,7 +39,7 @@ pub(super) fn str_at<'v>(v: &'v Value, path: &str) -> Option<&'v str> {
 
 /// A required non-empty string.
 pub(super) fn required<'v>(v: &'v Value, path: &str) -> Result<&'v str, BrotError> {
-    str_at(v, path).ok_or_else(|| bad(format!("payload has no {path}")))
+    str_at(v, path).ok_or_else(|| bad(format!("payload has no {}", field(path))))
 }
 
 /// An absolute path at `path`; a relative one counts as absent (E4): it
@@ -60,7 +61,8 @@ fn checked(id: &str, path: &str) -> Result<String, BrotError> {
         Ok(id.to_owned())
     } else {
         Err(bad(format!(
-            "payload {path} is longer than {MAX_ID} bytes or holds a control character"
+            "payload {} is longer than {MAX_ID} bytes or holds a control character",
+            field(path)
         )))
     }
 }
@@ -76,12 +78,41 @@ pub(super) fn opt_id(v: &Value, path: &str) -> Result<Option<String>, BrotError>
     str_at(v, path).map(|id| checked(id, path)).transpose()
 }
 
-/// The payload's `hook_event_name`, when it has one, must name `event`
-/// (`PostToolUse` for `post-tool-use`; E5).
+/// A JSON pointer from this crate's code (`/tool_input/command`) as a
+/// field name for a message (`tool_input.command`): fixed text, no slash.
+fn field(path: &str) -> String {
+    path.trim_start_matches('/').replace('/', ".")
+}
+
+/// Whether the payload's `hook_event_name`, when it has one, names `event`
+/// exactly (`PostToolUse` for `post-tool-use`; E5): for Claude Code and
+/// Muse, whose payloads were captured.
 pub(super) fn check_event_name(v: &Value, event: &str) -> Result<(), BrotError> {
-    let Some(name) = v.get("hook_event_name").and_then(Value::as_str) else {
-        return Ok(());
+    match v.get("hook_event_name").and_then(Value::as_str) {
+        Some(name) if kebab(name) != event => Err(bad(
+            // Which field disagreed, never what it held (H1).
+            "payload hook_event_name does not match the event",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the payload's `hook_event_name`, when it has one, names `event`
+/// ignoring case and separators (`session_start`, `SESSION-START`): for
+/// Codex, documented but not captured (H5).
+pub(super) fn event_name_matches_leniently(v: &Value, event: &str) -> bool {
+    let fold = |s: &str| -> String {
+        s.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
     };
+    v.get("hook_event_name")
+        .and_then(Value::as_str)
+        .is_none_or(|name| fold(name) == fold(event))
+}
+
+fn kebab(name: &str) -> String {
     let mut kebab = String::new();
     for (i, c) in name.chars().enumerate() {
         if c.is_ascii_uppercase() {
@@ -93,14 +124,7 @@ pub(super) fn check_event_name(v: &Value, event: &str) -> Result<(), BrotError> 
             kebab.push(c);
         }
     }
-    if kebab == event {
-        Ok(())
-    } else {
-        Err(bad(format!(
-            "payload hook_event_name '{}' does not match the event '{event}'",
-            bounded(name, MAX_NAME)
-        )))
-    }
+    kebab
 }
 
 /// A shell command line: a string at `path`. Anything else (absent, an

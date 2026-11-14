@@ -185,6 +185,10 @@ pub enum IgnoreReason {
     NoParentSession,
     /// A tool event with no `tool_name`.
     NoToolName,
+    /// A Codex `hook_event_name` that does not name the event even ignoring
+    /// case and separators. Codex is not captured, so this is not treated
+    /// as an error (H5).
+    EventNameMismatch,
     /// A shell tool whose command is not a string (an argument array, or
     /// absent).
     UnreadableCommand,

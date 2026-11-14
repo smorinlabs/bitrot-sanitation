@@ -10,6 +10,7 @@
   - the shape of `tool_response` for `Bash` and `apply_patch` (written here as a plain string);
   - every ID, the model name, and the command output;
   - `agent_type: "default"`.
+- **`hook_event_name` spelling unverified.** The adapter compares it with the event argument ignoring case and separators, and a mismatch is `ignored` (reason `event-name-mismatch`), not `error`, so a spelling the docs got wrong does not turn every Codex event into an error. Claude Code and Muse keep the exact check.
 - **Not written:** `PostToolUseFailure`. It is in the binary's event list but not on the docs page, so its payload is unknown.
 
 | File | Event | Expected mapping |
