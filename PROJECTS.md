@@ -263,7 +263,7 @@ obj_9  worktree  /Users/s/c/x-fix  active  auto-detected; verify before cleanup
 
 ---
 
-## [ ] Project P08: P04 review follow-ups (v0.4.1)
+## [x] Project P08: P04 review follow-ups (v0.4.1)
 **Goal/Requirement**: Close the low-severity items the last review pass of the P04 pull request left open. None can lose data or break a harness.
 - Every fix lands with a test that failed before it
 
@@ -271,11 +271,16 @@ obj_9  worktree  /Users/s/c/x-fix  active  auto-detected; verify before cleanup
 - The harness captures still owed for P04-TS01 (owner steps)
 
 ### Tests & Tasks
-- [ ] [P08-T01] A relative `BROT_CONFIG` is resolved the same way by the hook and by the refresh child: the hook passes the child the path it actually loaded (today the child joins it to the hook's process directory, the hook to the payload `cwd`)
-- [ ] [P08-T02] `brot blocker evaluate --trigger session-start` run by hand without `BROT_DB` uses the default database path; today it prints nothing, evaluates nothing and exits 0
-- [ ] [P08-T03] `doctor` hook detection reports `unknown`, not `not-declared`, when `brot` appears as a word in a hook command or plugin file and the rule does not match (for example `if command -v brot >/dev/null; then brot hook …; fi`, `{ brot hook …; }`, `env -i brot hook …`, or a plugin that names the binary through a constant), and no longer counts a heredoc body line, a redirection target or a logged string as a declaration
-- [ ] [P08-T04] Table output replaces terminal control characters in every value that came from a database row or a file (object locators, notes, blocker text), as the `doctor` table already does
-- [ ] Regression Test Status
+- [x] [P08-T01] A relative `BROT_CONFIG` is resolved the same way by the hook and by the refresh child: the hook passes the child the path it actually loaded (today the child joins it to the hook's process directory, the hook to the payload `cwd`)
+      As built: one resolver (`config::explicit_path`, the payload `cwd`, else the process directory); the hook gives the child the absolute path of the file it read for `BROT_CONFIG`, and removes the variable when it read none.
+- [x] [P08-T02] `brot blocker evaluate --trigger session-start` run by hand without `BROT_DB` uses the default database path; today it prints nothing, evaluates nothing and exits 0
+      As built: the never-create guard is on the resolved path (`BROT_DB`, else the default); with no file there it prints `warning: no database at <path>; nothing evaluated, and none created` on stderr and exits 0, as report-only `doctor` does for a missing database.
+- [x] [P08-T03] `doctor` hook detection reports `unknown`, not `not-declared`, when `brot` appears as a word in a hook command or plugin file and the rule does not match (for example `if command -v brot >/dev/null; then brot hook …; fi`, `{ brot hook …; }`, `env -i brot hook …`, or a plugin that names the binary through a constant), and no longer counts a heredoc body line, a redirection target or a logged string as a declaration
+      As built: hook commands are read with the recognizers' shell scanner (heredoc bodies and redirection targets are not commands); unquoted keywords, subshells and the listed wrappers' no-argument options count as command positions; a `brot` word the rule does not match gives `unknown`, and an OpenCode string inside a logging call's arguments counts for nothing (design §10.5, docs/hook-contract.md §8).
+- [x] [P08-T04] Table output replaces terminal control characters in every value that came from a database row or a file (object locators, notes, blocker text), as the `doctor` table already does
+      As built: every `table` row of `render.rs` and of the `db` commands has each control character, a newline included, replaced by `?` before its line end; JSON and JSONL keep the exact values, `name` prints IDs only.
+- [x] Regression Test Status
+      524 tests pass (`just all`), plus `just test-slow` (the latency benchmark included) and `just msrv`. Each fix landed with a test that failed first.
 
 ### Deliverable
 ```bash
