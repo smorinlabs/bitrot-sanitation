@@ -1,0 +1,8 @@
+{
+  "description": "brot hooks (docs/hook-contract.md §2)",
+  "hooks": {
+    "SessionStart": [{"matcher": "", "hooks": [{"type": "command", "command": "brot hook claude-code session-start"}]}],
+    "SessionEnd": [{"matcher": "", "hooks": [{"type": "command", "command": "brot hook claude-code session-end"}]}],
+    "PostToolUse": [{"matcher": "Bash|Write", "hooks": [{"type": "command", "command": "brot hook claude-code post-tool-use"}]}]
+  }
+}

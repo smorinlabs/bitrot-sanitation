@@ -67,7 +67,7 @@ A second, free run with `--provider echo` (no model, no tools) is in `echo-provi
 | `PreCompact`, `PostCompact` | No compaction in a short run; the echo provider ignores the `--context-compaction-*-threshold` flags. |
 | `SessionStart source=fork/clear`, `SessionFork` | Fork and `/clear` are interactive (TUI). Resume was captured headlessly through `muse exec --session-id` (see above). |
 | `StopFailure`, `Notification`, `Interrupt` | Not triggered by a successful headless run. |
-| Plugin-delivered real payloads | Approving a plugin writes `trust.json` under `XDG_CONFIG_HOME`, so the plugin route needed an isolated config dir, which has no login. Real payloads were captured through `-c hooks=…` instead; plugin hooks are expected to get the same stdin plus the plugin variables above (unverified). |
+| Plugin-delivered real payloads | Approving a plugin writes its approval under `XDG_CONFIG_HOME` (in the isolated capture: `settings.json` `runtime_capabilities."plugin:<id>:hook:<hook-id>"`, and no `trust.json`; P04-T05), so the plugin route needed an isolated config dir, which has no login. Real payloads were captured through `-c hooks=…` instead; plugin hooks are expected to get the same stdin plus the plugin variables above (unverified). |
 
 ## Side effects on the owner's state
 

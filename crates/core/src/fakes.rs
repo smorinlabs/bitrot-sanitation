@@ -1043,3 +1043,44 @@ impl crate::ports::RefreshPort for FakeRefresh {
         Ok(true)
     }
 }
+
+/// A [`crate::ports::HarnessConfigPort`] answering from a table: a harness
+/// not set reads as not declared, with nothing read.
+#[derive(Debug, Default)]
+pub struct FakeHarnessConfig {
+    configs: Mutex<BTreeMap<&'static str, crate::harness_config::HookConfig>>,
+}
+
+impl FakeHarnessConfig {
+    /// Nothing declared anywhere.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `harness`'s configuration reads as `config`.
+    pub fn set(
+        &self,
+        harness: crate::model::Harness,
+        config: crate::harness_config::HookConfig,
+    ) -> &Self {
+        self.configs
+            .lock()
+            .expect("fake harness config lock")
+            .insert(harness.as_str(), config);
+        self
+    }
+}
+
+impl crate::ports::HarnessConfigPort for FakeHarnessConfig {
+    fn hook_config(&self, harness: crate::model::Harness) -> crate::harness_config::HookConfig {
+        self.configs
+            .lock()
+            .expect("fake harness config lock")
+            .get(harness.as_str())
+            .cloned()
+            .unwrap_or_else(|| {
+                crate::harness_config::HookConfig::not_declared("no configuration", Vec::new())
+            })
+    }
+}

@@ -43,6 +43,17 @@ pub const SESSION_ENV: [&str; 5] = [
     "OPENCODE_SESSION_ID",
 ];
 
+/// The variables that locate each harness's own configuration, which
+/// `doctor` reads (design §10.5). Binary tests that run `doctor` remove
+/// them and set `HOME` to a temp directory, so the owner's real harness
+/// configuration is never read.
+pub const HARNESS_CONFIG_ENV: [&str; 4] = [
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "OPENCODE_CONFIG_DIR",
+    "XDG_DATA_HOME",
+];
+
 /// Point every configuration layer at an empty directory (design §13), so a
 /// test never reads the real `~/.config/brot` or `/etc/xdg`. Pass the pairs
 /// to `.envs(..)` and also remove `BROT_CONFIG`.

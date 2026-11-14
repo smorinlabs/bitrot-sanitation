@@ -1,9 +1,42 @@
 ---
 source: crates/cli/src/tests_support.rs
+assertion_line: 1011
 expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\", \"json\"]))"
 ---
 {
   "doctor": {
+    "attribution": {
+      "harnesses": [
+        {
+          "harness": "claude-code",
+          "hook_events": 0,
+          "resolved": 0,
+          "verdict": "no-hook-events"
+        },
+        {
+          "harness": "codex",
+          "hook_events": 0,
+          "resolved": 0,
+          "verdict": "no-hook-events"
+        },
+        {
+          "harness": "muse",
+          "hook_events": 0,
+          "resolved": 0,
+          "verdict": "no-hook-events"
+        },
+        {
+          "harness": "opencode",
+          "hook_events": 0,
+          "resolved": 0,
+          "verdict": "no-hook-events"
+        }
+      ],
+      "note": "an unattributed registration names no session, so it cannot be assigned to a harness",
+      "since": "2026-11-05T09:00:00.013Z",
+      "unattributed": 0,
+      "window": "7d"
+    },
     "changes": 2,
     "checked": true,
     "cleaning": {
@@ -25,6 +58,64 @@ expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\", \"json\"]))"
       "ran": true
     },
     "fix": false,
+    "hooks": {
+      "harnesses": [
+        {
+          "advice": [
+            "install the brot plugin for Claude Code, which declares the hooks (docs/hook-contract.md §2); brot never writes Claude Code's configuration"
+          ],
+          "declaration": "not-declared",
+          "declaration_reason": "no configuration",
+          "errors": 0,
+          "events": 0,
+          "firing": false,
+          "harness": "claude-code",
+          "read": [],
+          "sources": []
+        },
+        {
+          "advice": [
+            "install the brot plugin for Codex, which declares the hooks (docs/hook-contract.md §2); brot never writes Codex's configuration"
+          ],
+          "declaration": "not-declared",
+          "declaration_reason": "no configuration",
+          "errors": 0,
+          "events": 0,
+          "firing": false,
+          "harness": "codex",
+          "read": [],
+          "sources": []
+        },
+        {
+          "advice": [
+            "install the brot plugin for Muse, which declares the hooks (docs/hook-contract.md §2); brot never writes Muse's configuration"
+          ],
+          "declaration": "not-declared",
+          "declaration_reason": "no configuration",
+          "errors": 0,
+          "events": 0,
+          "firing": false,
+          "harness": "muse",
+          "read": [],
+          "sources": []
+        },
+        {
+          "advice": [
+            "install the brot plugin for OpenCode, which declares the hooks (docs/hook-contract.md §2); brot never writes OpenCode's configuration"
+          ],
+          "declaration": "not-declared",
+          "declaration_reason": "no configuration",
+          "errors": 0,
+          "events": 0,
+          "firing": false,
+          "harness": "opencode",
+          "read": [],
+          "sources": []
+        }
+      ],
+      "since": "2026-11-11T09:00:00.013Z",
+      "window": "24h"
+    },
     "objects": [
       {
         "blockers": [

@@ -4,10 +4,11 @@
 
 use super::{World, caller, file};
 use crate::dbio::Tables;
-use crate::fakes::{FakeForge, FakeLiveness};
+use crate::fakes::{FakeForge, FakeHarnessConfig, FakeLiveness};
+use crate::harness_config::{Declaration, HookConfig, HookSource, Trust};
 use crate::model::{
-    Action, BlockerState, ConditionKind, Harness, Liveness, ObjectId, SessionProcess, Source,
-    Status,
+    Action, BlockerState, ConditionKind, Harness, HookEventRow, HookOutcome, Liveness, ObjectId,
+    SessionProcess, Source, Status,
 };
 use crate::service::{
     BlockerSpec, DEFAULT_STALE_AFTER, DatabaseCheck, DoctorReport, DoctorRequest, SchemaCheck,
@@ -114,7 +115,35 @@ fn request<'a>(
         liveness: live,
         warn,
         database: database(),
+        harness_config: config(),
+        scoped: false,
     }
+}
+
+/// A declared, trusted Claude Code hook, and nothing elsewhere (P04-T05).
+fn config() -> &'static FakeHarnessConfig {
+    static CONFIG: std::sync::OnceLock<FakeHarnessConfig> = std::sync::OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let port = FakeHarnessConfig::new();
+        port.set(
+            Harness::ClaudeCode,
+            HookConfig {
+                declaration: Declaration::Declared,
+                reason: None,
+                sources: vec![HookSource {
+                    path: "/c/plugins/brot/hooks/hooks.json".to_owned(),
+                    plugin: Some("brot@t4".to_owned()),
+                    version: Some("0.4.0".to_owned()),
+                    events: vec!["session-start".to_owned()],
+                    trust: Trust::Trusted,
+                    trust_reason: "enabled".to_owned(),
+                }],
+                read: Vec::new(),
+                plugin_files_read: 0,
+            },
+        );
+        port
+    })
 }
 
 fn tables(store: &dyn Store) -> Tables {
@@ -133,6 +162,19 @@ fn report_only_appends_one_action_and_nothing_else(store: &dyn Store) {
     let w = World::new();
     let (forge, live) = (FakeForge::new(), FakeLiveness::new());
     let s = seed(&w, store, &live);
+    write(store, |tx| {
+        tx.insert_hook_event(&HookEventRow {
+            id: None,
+            session_id: None,
+            harness: Harness::ClaudeCode,
+            event: "post-tool-use".to_owned(),
+            outcome: HookOutcome::Error,
+            plugin_version: Some("0.4.0".to_owned()),
+            received_at: "2026-11-14T08:59:00.000Z".to_owned(),
+        })
+        .map(|_| ())
+    })
+    .expect("hook event");
     let before = tables(store);
     let report = w
         .services(store)
@@ -172,6 +214,13 @@ fn report_only_appends_one_action_and_nothing_else(store: &dyn Store) {
             .any(|x| x.computed == Liveness::PresumedDead)
     );
     assert_eq!(report.changes, 4, "three objects and one session");
+    // The hook and attribution sections are reported and change nothing.
+    let hooks = report.hooks.as_ref().expect("hooks section");
+    let claude = &hooks.harnesses[0];
+    assert_eq!(claude.harness, Harness::ClaudeCode);
+    assert_eq!(claude.declaration, Declaration::Declared);
+    assert_eq!((claude.events, claude.errors), (1, 1));
+    assert!(report.attribution.is_some(), "attribution section");
 
     // ... and wrote exactly one action row.
     let after = tables(store);

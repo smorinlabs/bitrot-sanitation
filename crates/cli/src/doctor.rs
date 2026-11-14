@@ -9,10 +9,11 @@ use std::io::{self, Write};
 use bitrot_sanitation_core::BrotError;
 use bitrot_sanitation_core::config::{Config, Trigger};
 use bitrot_sanitation_core::context::Caller;
+use bitrot_sanitation_core::harness_config::{Declaration, Trust};
 use bitrot_sanitation_core::ports::Ports;
 use bitrot_sanitation_core::service::{
-    DatabaseCheck, DoctorReport, DoctorRequest, ObjectCheck, SchemaCheck, SchemaState, Scope,
-    Services,
+    Attribution, AttributionSection, DatabaseCheck, DoctorReport, DoctorRequest, HarnessHooks,
+    HooksSection, ObjectCheck, SchemaCheck, SchemaState, Scope, Services,
 };
 use bitrot_sanitation_core::store::Store;
 use serde_json::{Value, json};
@@ -29,6 +30,7 @@ pub(crate) fn run(
     caller: &Caller,
     config: &Config,
     quiet: bool,
+    session_flag: bool,
 ) -> Result<Rendered, BrotError> {
     let facts = (rt.database_facts)();
     let latest = facts.latest;
@@ -94,6 +96,8 @@ pub(crate) fn run(
             liveness: rt.liveness,
             warn: &warn,
             database,
+            harness_config: rt.harness_config,
+            scoped: session_flag || a.all || a.object.is_some() || !a.type_.is_empty(),
         },
     )?;
     Ok(Rendered::Doctor(Box::new(report)))
@@ -222,6 +226,12 @@ pub(crate) fn table(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
             writeln!(out, "  could not list {e}")?;
         }
     }
+    if let Some(h) = &d.hooks {
+        hooks_table(h, out)?;
+    }
+    if let Some(a) = &d.attribution {
+        attribution_table(a, out)?;
+    }
     match (d.changes, d.fix) {
         (0, _) => writeln!(out, "no changes"),
         (n, false) => writeln!(
@@ -231,6 +241,111 @@ pub(crate) fn table(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
         ),
         (n, true) => writeln!(out, "{} applied", plural(n, "change")),
     }
+}
+
+const fn trust_label(t: Trust) -> &'static str {
+    match t {
+        Trust::Trusted => "trusted",
+        Trust::PartlyTrusted => "partly trusted",
+        Trust::NotTrusted => "not trusted",
+        Trust::NotApplicable => "no consent step",
+        Trust::Unknown => "trust unknown",
+    }
+}
+
+/// `claude-code  declared, trusted  last 2026-… post-tool-use (ok)  24h: 3 events, 0 errors`.
+fn harness_line(e: &HarnessHooks, window: &str) -> String {
+    let mut line = format!("  {}  ", e.harness);
+    line.push_str(match e.declaration {
+        Declaration::Declared => "declared",
+        Declaration::NotDeclared => "not declared",
+        Declaration::Unknown => "unknown",
+    });
+    if let Some(t) = e.trust {
+        line.push_str(&format!(", {}", trust_label(t)));
+    }
+    match &e.last_event {
+        Some(l) => line.push_str(&format!(
+            "  last event {} {} ({})",
+            l.at, l.event, l.outcome
+        )),
+        None => line.push_str("  no event seen"),
+    }
+    line.push_str(&format!(
+        "  {window}: {}, {}",
+        plural(e.events, "event"),
+        plural(e.errors, "error")
+    ));
+    if let Some(v) = &e.plugin_version {
+        line.push_str(&format!("  plugin {v}"));
+    }
+    line
+}
+
+fn hooks_table(h: &HooksSection, out: &mut dyn Write) -> io::Result<()> {
+    writeln!(
+        out,
+        "hooks per harness (machine-wide; events since {}, {}):",
+        h.since, h.window
+    )?;
+    if let Some(note) = h.scope_note {
+        writeln!(out, "  note: {note}")?;
+    }
+    for e in &h.harnesses {
+        writeln!(out, "{}", harness_line(e, &h.window))?;
+        if let Some(why) = &e.declaration_reason {
+            writeln!(out, "    {why}")?;
+        }
+        for s in &e.sources {
+            let mut from = format!("    from {}", s.path);
+            match (&s.plugin, &s.version) {
+                (Some(p), Some(v)) => from.push_str(&format!(" (plugin {p} {v})")),
+                (Some(p), None) => from.push_str(&format!(" (plugin {p})")),
+                _ => {}
+            }
+            from.push_str(&format!(": {}; {}", trust_label(s.trust), s.trust_reason));
+            writeln!(out, "{from}")?;
+        }
+        for a in &e.advice {
+            writeln!(out, "    to do: {a}")?;
+        }
+    }
+    Ok(())
+}
+
+fn attribution_table(a: &AttributionSection, out: &mut dyn Write) -> io::Result<()> {
+    writeln!(
+        out,
+        "attribution per harness (machine-wide; registrations since {}, {}): {} ({})",
+        a.since,
+        a.window,
+        plural(a.unattributed, "unattributed registration"),
+        a.note
+    )?;
+    if let Some(note) = a.scope_note {
+        writeln!(out, "  note: {note}")?;
+    }
+    for e in &a.harnesses {
+        let verdict = match e.verdict {
+            Attribution::Working => "working",
+            Attribution::Suspect => "suspect",
+            Attribution::NoData => "no explicit registrations",
+            Attribution::NoHookEvents => "no hook events",
+        };
+        let mut line = format!("  {}  {verdict}", e.harness);
+        if e.verdict != Attribution::NoHookEvents || e.resolved > 0 {
+            line.push_str(&format!(
+                "  {} resolved, {}",
+                e.resolved,
+                plural(e.hook_events, "hook event")
+            ));
+        }
+        writeln!(out, "{line}")?;
+        if let Some(m) = &e.meaning {
+            writeln!(out, "    {m}")?;
+        }
+    }
+    Ok(())
 }
 
 /// The `name` form: objects with a recommended (or applied) fix.
@@ -250,8 +365,9 @@ fn with_kind(kind: &str, v: &impl serde::Serialize) -> Value {
     v
 }
 
-/// The `jsonl` form: one line per object, session, and candidate, each
-/// with a `kind`, then one `summary` line with the other sections.
+/// The `jsonl` form: one line per object, session, candidate, harness hook
+/// check (`hooks`) and harness attribution check (`attribution`), each with
+/// a `kind`, then one `summary` line with the other sections.
 pub(crate) fn jsonl(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
     for o in &d.objects {
         json_line(out, &with_kind("object", o))?;
@@ -264,12 +380,23 @@ pub(crate) fn jsonl(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
             json_line(out, &with_kind("candidate", c))?;
         }
     }
+    for e in d.hooks.iter().flat_map(|h| &h.harnesses) {
+        json_line(out, &with_kind("hooks", e))?;
+    }
+    for e in d.attribution.iter().flat_map(|a| &a.harnesses) {
+        json_line(out, &with_kind("attribution", e))?;
+    }
     let mut summary = json!(d);
     if let Some(map) = summary.as_object_mut() {
         map.remove("objects");
         map.remove("sessions");
         if let Some(disc) = map.get_mut("discover").and_then(Value::as_object_mut) {
             disc.remove("candidates");
+        }
+        for key in ["hooks", "attribution"] {
+            if let Some(section) = map.get_mut(key).and_then(Value::as_object_mut) {
+                section.remove("harnesses");
+            }
         }
         map.insert("kind".to_owned(), json!("summary"));
     }

@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "name": "brot",
+  "version": "0.4.0",
+  "compat": {"source": "native", "manifestDir": ".muse-plugin"},
+  "capabilities": {
+    "skills": [], "commands": [], "mcpServers": [], "reminders": [],
+    "hooks": [
+      {"id": "session-start", "event": "SessionStart", "command": ["brot", "hook", "muse", "session-start"], "timeoutMs": 5000},
+      {"id": "post-tool-use", "event": "PostToolUse", "command": ["brot", "hook", "muse", "post-tool-use"], "timeoutMs": 5000}
+    ]
+  }
+}
