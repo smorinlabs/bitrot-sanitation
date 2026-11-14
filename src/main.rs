@@ -139,6 +139,18 @@ fn main() -> ExitCode {
             OutputFormat::Table,
         ),
         Ok(Err(CliError::Failure { error, format })) => fail(&error, format),
+        Ok(Err(CliError::MissingSubcommand {
+            error,
+            format,
+            help,
+        })) => {
+            let status = fail(&error, format);
+            if !format.is_machine() {
+                let mut err = io::stderr().lock();
+                let _ = writeln!(err).and_then(|()| write!(err, "{help}"));
+            }
+            status
+        }
         Err(payload) => {
             let cause = payload
                 .downcast_ref::<&str>()

@@ -161,3 +161,43 @@ fn register_twice_is_idempotent_end_to_end() {
         .success()
         .stdout("obj_1\n");
 }
+
+/// A command group without a subcommand is a usage error that names the
+/// group; table format adds the group's help, machine formats only the
+/// envelope.
+#[test]
+fn group_without_subcommand_is_usage_error_with_group_help() {
+    for group in ["object", "blocker", "session"] {
+        let message = format!("'brot {group}' requires a subcommand");
+        brot()
+            .arg(group)
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(starts_with(format!("error[BROT201]: {message}\n")))
+            .stderr(contains(format!("hint: run 'brot {group} --help'")))
+            .stderr(contains(format!("Usage: brot {group} [OPTIONS] <COMMAND>")));
+        let spellings: [(&[&str], Option<&str>); 3] = [
+            (&[group, "--json"], None),
+            (&["--json", group], None),
+            (&[group], Some("json")),
+        ];
+        for (args, env) in spellings {
+            let mut cmd = brot();
+            cmd.args(args);
+            if let Some(v) = env {
+                cmd.env("BROT_OUTPUT", v);
+            }
+            let out = cmd.assert().code(2).stdout("").get_output().stderr.clone();
+            let value: serde_json::Value = serde_json::from_slice(&out)
+                .unwrap_or_else(|e| panic!("{args:?}: {e}: {}", String::from_utf8_lossy(&out)));
+            assert_eq!(value["error"]["code"], "BROT201", "{args:?}");
+            assert_eq!(value["error"]["message"], message, "{args:?}");
+            assert_eq!(
+                value["error"]["hint"],
+                format!("run 'brot {group} --help'"),
+                "{args:?}"
+            );
+        }
+    }
+}

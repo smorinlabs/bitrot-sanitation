@@ -237,6 +237,16 @@ pub enum CliError {
         /// The format the envelope should use.
         format: OutputFormat,
     },
+    /// A command group was given without a subcommand: a usage failure,
+    /// plus that group's help for the caller to print after it.
+    MissingSubcommand {
+        /// The usage failure.
+        error: BrotError,
+        /// The format the envelope should use.
+        format: OutputFormat,
+        /// The group's rendered help.
+        help: String,
+    },
     /// Writing the result stream failed.
     Stdout(io::Error),
 }
@@ -244,7 +254,9 @@ pub enum CliError {
 impl std::fmt::Display for CliError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CliError::Failure { error, .. } => write!(f, "{}: {}", error.code, error.message),
+            CliError::Failure { error, .. } | CliError::MissingSubcommand { error, .. } => {
+                write!(f, "{}: {}", error.code, error.message)
+            }
             CliError::Stdout(e) => write!(f, "writing output: {e}"),
         }
     }
@@ -253,7 +265,9 @@ impl std::fmt::Display for CliError {
 impl std::error::Error for CliError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            CliError::Failure { error, .. } => Some(error),
+            CliError::Failure { error, .. } | CliError::MissingSubcommand { error, .. } => {
+                Some(error)
+            }
             CliError::Stdout(e) => Some(e),
         }
     }
@@ -262,8 +276,9 @@ impl std::error::Error for CliError {
 /// Parse `args` and run the command, writing results to `out`.
 ///
 /// # Errors
-/// A [`CliError::Failure`] for any classified failure, or
-/// [`CliError::Stdout`] if writing results fails.
+/// A [`CliError::Failure`] for any classified failure,
+/// [`CliError::MissingSubcommand`] for a group given without a subcommand,
+/// or [`CliError::Stdout`] if writing results fails.
 pub fn run<I, T>(args: I, rt: &Runtime<'_>, out: &mut dyn Write) -> Result<(), CliError>
 where
     I: IntoIterator<Item = T>,
@@ -274,6 +289,24 @@ where
         Ok(cli) => cli,
         Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => {
             return write!(out, "{}", e.render()).map_err(CliError::Stdout);
+        }
+        Err(e) if is_missing_subcommand(&e) => {
+            let format = prescan_format(&args);
+            return Err(match group_path(&e) {
+                Some(group) => CliError::MissingSubcommand {
+                    error: BrotError::new(
+                        ErrorCode::Usage,
+                        format!("'{group}' requires a subcommand"),
+                    )
+                    .with_hint(format!("run '{group} --help'")),
+                    format,
+                    help: group_help(&group),
+                },
+                None => CliError::Failure {
+                    error: usage_error(&e),
+                    format,
+                },
+            });
         }
         Err(e) => {
             return Err(CliError::Failure {
@@ -354,6 +387,36 @@ fn usage_error(e: &clap::Error) -> BrotError {
         .trim()
         .to_owned();
     BrotError::new(ErrorCode::Usage, message).with_hint("run 'brot --help'")
+}
+
+fn is_missing_subcommand(e: &clap::Error) -> bool {
+    use clap::error::ErrorKind;
+    matches!(
+        e.kind(),
+        ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    )
+}
+
+/// The command path (`brot object`) from the error's `Usage:` line.
+fn group_path(e: &clap::Error) -> Option<String> {
+    let rendered = e.render().to_string();
+    let usage = rendered
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix("Usage: "))?;
+    let path: Vec<&str> = usage
+        .split_whitespace()
+        .take_while(|t| !t.starts_with(['[', '<']))
+        .collect();
+    (path.len() > 1).then(|| path.join(" "))
+}
+
+/// The summary help `<group> -h` would print, at the snapshot width.
+fn group_help(group: &str) -> String {
+    let args = group.split(' ').chain(std::iter::once("-h"));
+    match Cli::command().term_width(100).try_get_matches_from(args) {
+        Err(e) => e.render().to_string(),
+        Ok(_) => String::new(),
+    }
 }
 
 /// Best-effort format detection for errors raised before parsing succeeds.
@@ -468,6 +531,29 @@ mod tests {
             Err(CliError::Failure { error, format }) => {
                 assert_eq!(error.code, ErrorCode::Usage);
                 assert_eq!(format, OutputFormat::Json);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// `brot object` with no subcommand: the stderr a table caller sees.
+    #[test]
+    fn missing_subcommand_snapshot() {
+        match run_str(&["brot", "object", "-o", "table"]) {
+            (
+                Err(CliError::MissingSubcommand {
+                    error,
+                    format,
+                    help,
+                }),
+                out,
+            ) => {
+                assert!(out.is_empty());
+                assert_eq!(format, OutputFormat::Table);
+                let mut err = Vec::new();
+                render_failure(&error, format, &mut err).unwrap();
+                let err = String::from_utf8(err).unwrap();
+                insta::assert_snapshot!(format!("{err}\n{help}"));
             }
             other => panic!("unexpected: {other:?}"),
         }
