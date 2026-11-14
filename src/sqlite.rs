@@ -608,6 +608,10 @@ impl StoreRead for Db<'_> {
             },
         )
     }
+
+    fn snapshot(&self) -> StoreResult<bitrot_sanitation_core::dbio::Snapshot> {
+        crate::dbio::snapshot(self.conn)
+    }
 }
 
 impl StoreTx for Db<'_> {
@@ -770,5 +774,13 @@ impl StoreTx for Db<'_> {
             ],
         )
         .map(ActionId)
+    }
+
+    fn import_tables(&mut self, tables: &bitrot_sanitation_core::dbio::Tables) -> StoreResult<()> {
+        crate::dbio::import_tables(self.conn, tables)
+    }
+
+    fn prune_objects(&mut self, ids: &[ObjectId]) -> StoreResult<()> {
+        crate::dbio::prune_objects(self.conn, ids)
     }
 }

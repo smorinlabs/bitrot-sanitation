@@ -6,8 +6,8 @@ use std::io::{self, Write};
 
 use bitrot_sanitation_core::model::Source;
 use bitrot_sanitation_core::service::{
-    BlockerView, MarkCleaned, ObjectDetail, ObjectSummary, Registered, SessionDetail,
-    SessionSummary, Verified,
+    BlockerView, ImportReport, MarkCleaned, ObjectDetail, ObjectSummary, PruneReport, Registered,
+    SessionDetail, SessionSummary, Verified,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -35,6 +35,14 @@ pub enum Rendered {
     Sessions(Vec<SessionSummary>),
     /// `session view`.
     SessionDetail(Box<SessionDetail>),
+    /// `db export` to standard output: the export itself, in any format.
+    Export(Vec<u8>),
+    /// `db export --output-file`.
+    Exported(crate::db::ExportWritten),
+    /// `db import`.
+    Imported(ImportReport),
+    /// `db prune`.
+    Pruned(PruneReport),
 }
 
 fn json_line(out: &mut dyn Write, v: &impl Serialize) -> io::Result<()> {
@@ -198,6 +206,10 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
             }
             Ok(())
         }
+        Rendered::Export(_)
+        | Rendered::Exported(_)
+        | Rendered::Imported(_)
+        | Rendered::Pruned(_) => crate::db::table(r, out),
     }
 }
 
@@ -212,6 +224,8 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Blockers(v) => v.iter().map(|b| b.id.to_string()).collect(),
         Rendered::Sessions(v) => v.iter().map(|s| s.id.to_string()).collect(),
         Rendered::SessionDetail(d) => vec![d.summary.id.to_string()],
+        Rendered::Export(_) | Rendered::Exported(_) | Rendered::Imported(_) => Vec::new(),
+        Rendered::Pruned(p) => p.objects.iter().map(|o| o.id.to_string()).collect(),
     };
     ids.iter().try_for_each(|i| writeln!(out, "{i}"))
 }
@@ -229,6 +243,10 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::Blockers(v) => json!({ "blockers": v }),
         Rendered::Sessions(v) => json!({ "sessions": v }),
         Rendered::SessionDetail(d) => json!({ "session": d }),
+        Rendered::Export(b) => serde_json::from_slice(b).unwrap_or_default(),
+        Rendered::Exported(e) => json!({ "export": e }),
+        Rendered::Imported(i) => json!({ "import": i }),
+        Rendered::Pruned(p) => json!({ "prune": p }),
     }
 }
 
@@ -237,6 +255,9 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
 /// # Errors
 /// Any error from writing to `out`.
 pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Result<()> {
+    if let Rendered::Export(bytes) = r {
+        return out.write_all(bytes);
+    }
     match format {
         OutputFormat::Table => table(r, out),
         OutputFormat::Name => names(r, out),

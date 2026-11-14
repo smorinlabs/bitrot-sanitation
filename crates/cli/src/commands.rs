@@ -150,6 +150,9 @@ pub enum Command {
     /// List and inspect sessions
     #[command(subcommand)]
     Session(SessionCmd),
+    /// Export, import, and prune the database
+    #[command(subcommand)]
+    Db(DbCmd),
 }
 
 /// `brot object …`.
@@ -316,6 +319,35 @@ pub enum SessionCmd {
     },
 }
 
+/// `brot db …` (NFR-STO-4, 7).
+#[derive(Debug, Subcommand)]
+pub enum DbCmd {
+    /// Write every table to a JSON export
+    Export {
+        /// Where to write it (`-`: standard output)
+        #[arg(long, value_name = "PATH", default_value = "-")]
+        output_file: PathBuf,
+    },
+    /// Load an export into an empty database
+    Import {
+        /// The export to load (`-`: standard input)
+        #[arg(long, value_name = "PATH")]
+        file: PathBuf,
+    },
+    /// Delete cleaned and gone objects whose last action is before a date, after exporting
+    Prune {
+        /// Cutoff: YYYY-MM-DD (midnight UTC) or an RFC 3339 timestamp
+        #[arg(long, value_name = "DATE")]
+        cleaned_before: String,
+        /// List what would be deleted; write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Consent to delete
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+}
+
 /// What a command needs beyond the services.
 pub struct Call<'a> {
     /// The resolved caller.
@@ -326,6 +358,8 @@ pub struct Call<'a> {
     pub origin: &'a str,
     /// The effective configuration (design §13).
     pub config: &'a bitrot_sanitation_core::config::Config,
+    /// Export and import files (`db`).
+    pub files: &'a dyn bitrot_sanitation_core::ports::DumpFiles,
 }
 
 /// Run one command.
@@ -427,5 +461,6 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
         Command::Session(SessionCmd::View { id }) => {
             Rendered::SessionDetail(Box::new(svc.session_view(&SessionRef::parse(&id)?)?))
         }
+        Command::Db(cmd) => crate::db::execute(cmd, svc, call)?,
     })
 }

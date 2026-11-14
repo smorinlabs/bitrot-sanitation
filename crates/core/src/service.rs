@@ -1225,6 +1225,10 @@ impl Services<'_> {
     }
 }
 
+mod db;
+
+pub use db::{ImportReport, KeptView, PruneReport, PruneRequest};
+
 #[cfg(test)]
 mod tests {
     use super::*;

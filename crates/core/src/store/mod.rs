@@ -13,6 +13,7 @@ pub mod contract;
 
 pub use memory::InMemoryStore;
 
+use crate::dbio::{Snapshot, Tables};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     ActionId, ActionRow, BlockerId, BlockerRow, Harness, NewBlocker, NewObject, NoteRow, ObjectId,
@@ -117,10 +118,17 @@ pub trait StoreRead {
     /// # Errors
     /// Storage failure.
     fn session_links(&self, session: SessionId) -> StoreResult<Vec<SessionLinkRow>>;
+
+    /// Every table, row by row, for `db export` (NFR-STO-4).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn snapshot(&self) -> StoreResult<Snapshot>;
 }
 
-/// Writes, inside one write transaction. There is deliberately no way to
-/// change or remove an action-log entry (FR-OBJ-11).
+/// Writes, inside one write transaction. No primitive changes an
+/// action-log entry, and only [`StoreTx::prune_objects`] removes any
+/// (FR-OBJ-11, NFR-STO-7).
 pub trait StoreTx: StoreRead {
     /// Insert an object; fails if (type, locator) exists.
     ///
@@ -200,6 +208,23 @@ pub trait StoreTx: StoreRead {
     /// # Errors
     /// Storage failure.
     fn append_action(&mut self, action: &ActionRow) -> StoreResult<ActionId>;
+
+    /// Insert exported rows as they are, keeping their IDs, parents first
+    /// (`db import`). Tables absent from `tables` are skipped.
+    ///
+    /// # Errors
+    /// An unknown table or column, a constraint violation, or storage
+    /// failure.
+    fn import_tables(&mut self, tables: &Tables) -> StoreResult<()>;
+
+    /// Delete these objects and every row that refers to them, their
+    /// action-log entries included (`db prune`, NFR-STO-7). The only way to
+    /// remove an action-log entry; SQLite allows it by setting
+    /// `prune_in_progress` for the duration (design §3.2).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn prune_objects(&mut self, ids: &[ObjectId]) -> StoreResult<()>;
 }
 
 /// The persistence port: short read and write transactions.

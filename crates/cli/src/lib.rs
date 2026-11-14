@@ -5,6 +5,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod commands;
+mod db;
 pub mod render;
 
 use std::ffi::OsString;
@@ -139,6 +140,8 @@ pub struct Runtime<'a> {
     /// Loads the effective configuration (design §13) from the
     /// `--config` / `BROT_CONFIG` file, if given, and the working directory.
     pub load_config: &'a ConfigLoader,
+    /// Export and import files (`db`).
+    pub dump_files: &'a dyn bitrot_sanitation_core::ports::DumpFiles,
 }
 
 /// Global flags (design §12.1; R4.1, R4.4, R4.5).
@@ -381,6 +384,7 @@ where
         cwd,
         origin: &origin,
         config: &config,
+        files: rt.dump_files,
     };
     let result = commands::execute(command, &svc, &call).map_err(fail)?;
     render::render(&result, format, out).map_err(CliError::Stdout)

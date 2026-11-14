@@ -1,0 +1,129 @@
+//! `brot db export|import|prune` (NFR-STO-4, 7; design §12.1).
+
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::Path;
+
+use bitrot_sanitation_core::dbio::{Dump, parse_cutoff};
+use bitrot_sanitation_core::service::{PruneRequest, Services};
+use bitrot_sanitation_core::{BrotError, ErrorCode};
+use serde::Serialize;
+
+use crate::commands::{Call, DbCmd};
+use crate::render::Rendered;
+
+/// `db export --output-file`: where it went and what it held.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExportWritten {
+    /// The file written.
+    pub path: String,
+    /// Rows by table.
+    pub rows: BTreeMap<String, usize>,
+}
+
+fn io_error(what: &str, path: &Path, e: &io::Error) -> BrotError {
+    BrotError::new(ErrorCode::Io, format!("{what} {}: {e}", path.display()))
+}
+
+pub(crate) fn execute(
+    cmd: DbCmd,
+    svc: &Services<'_>,
+    call: &Call<'_>,
+) -> Result<Rendered, BrotError> {
+    Ok(match cmd {
+        DbCmd::Export { output_file } => {
+            let dump = svc.db_export()?;
+            if output_file == Path::new("-") {
+                Rendered::Export(dump.to_json())
+            } else {
+                let path = call.cwd.join(output_file);
+                call.files
+                    .write(&path, &dump.to_json())
+                    .map_err(|e| io_error("writing", &path, &e))?;
+                Rendered::Exported(ExportWritten {
+                    path: path.display().to_string(),
+                    rows: dump.row_counts(),
+                })
+            }
+        }
+        DbCmd::Import { file } => {
+            let path = if file == Path::new("-") {
+                file
+            } else {
+                call.cwd.join(file)
+            };
+            let bytes = call
+                .files
+                .read(&path)
+                .map_err(|e| io_error("reading", &path, &e))?;
+            Rendered::Imported(svc.db_import(call.caller, &Dump::from_json(&bytes)?)?)
+        }
+        DbCmd::Prune {
+            cleaned_before,
+            dry_run,
+            yes,
+        } => Rendered::Pruned(svc.db_prune(
+            call.caller,
+            &PruneRequest {
+                cutoff: parse_cutoff(&cleaned_before)?,
+                dry_run,
+                yes,
+            },
+            call.files,
+        )?),
+    })
+}
+
+fn total(rows: &BTreeMap<String, usize>) -> usize {
+    rows.values().sum()
+}
+
+pub(crate) fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
+    match r {
+        Rendered::Export(bytes) => out.write_all(bytes),
+        Rendered::Exported(e) => writeln!(
+            out,
+            "exported {} rows from {} tables to {}",
+            total(&e.rows),
+            e.rows.len(),
+            e.path
+        ),
+        Rendered::Imported(i) => writeln!(
+            out,
+            "imported {} rows into {} tables (export of {} at {})",
+            total(&i.rows),
+            i.rows.len(),
+            i.source_machine_id,
+            i.exported_at
+        ),
+        Rendered::Pruned(p) => {
+            let verb = if p.dry_run { "would prune" } else { "pruned" };
+            for o in &p.objects {
+                writeln!(
+                    out,
+                    "{verb}  {}  {}  {}  {}",
+                    o.id, o.type_key, o.locator, o.status
+                )?;
+            }
+            for k in &p.kept {
+                let why = serde_json::to_value(k.reason)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                writeln!(out, "kept  {}  ({why})", k.id)?;
+            }
+            let n = p.objects.len();
+            let noun = if n == 1 { "object" } else { "objects" };
+            match &p.export {
+                Some(path) => writeln!(out, "{n} {noun} pruned; export saved to {path}"),
+                None if p.dry_run => writeln!(
+                    out,
+                    "{n} {noun} would be pruned (cleaned or gone, last action before {}); nothing written",
+                    p.cutoff
+                ),
+                None => writeln!(out, "nothing to prune before {}", p.cutoff),
+            }
+        }
+        _ => Ok(()),
+    }
+}

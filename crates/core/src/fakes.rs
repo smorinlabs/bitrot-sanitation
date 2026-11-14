@@ -319,3 +319,46 @@ impl Clock for FixedClock {
         now
     }
 }
+
+/// In-memory [`crate::ports::DumpFiles`]: files by path, plus every backup
+/// saved, in order. `fail_backups` makes `save_backup` fail.
+#[derive(Debug, Default)]
+pub struct FakeDumpFiles {
+    /// Files by path (`-` is standard input).
+    pub files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
+    /// Backups saved by `save_backup`, in order.
+    pub backups: Mutex<Vec<Vec<u8>>>,
+    /// Whether `save_backup` fails.
+    pub fail_backups: std::sync::atomic::AtomicBool,
+}
+
+impl crate::ports::DumpFiles for FakeDumpFiles {
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.files
+            .lock()
+            .expect("fake files lock")
+            .get(path)
+            .cloned()
+            .ok_or_else(|| not_found(path))
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.files
+            .lock()
+            .expect("fake files lock")
+            .insert(path.to_path_buf(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn save_backup(&self, bytes: &[u8]) -> io::Result<PathBuf> {
+        if self.fail_backups.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("disk full"));
+        }
+        let mut backups = self.backups.lock().expect("fake backups lock");
+        backups.push(bytes.to_vec());
+        Ok(PathBuf::from(format!(
+            "/backups/export-{}.json",
+            backups.len()
+        )))
+    }
+}

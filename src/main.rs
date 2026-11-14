@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bitrot_sanitation::adapters::{GitCli, SystemClock, SystemFs, host_facts};
+use bitrot_sanitation::dbio::ExportFiles;
 use bitrot_sanitation::paths::Dirs;
 use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore};
 use bitrot_sanitation::{BUILD_INFO, config, crash, database_path, logging};
@@ -112,6 +113,7 @@ struct Parts {
     types: TypeRegistry,
     host: HostFacts,
     open: Box<dyn Fn() -> Result<Arc<dyn Store>, BrotError>>,
+    files: ExportFiles,
 }
 
 fn var(key: &str) -> Option<String> {
@@ -144,11 +146,15 @@ fn runtime_parts(signals: &Signals, committed: &Arc<AtomicBool>) -> Parts {
             committed: Arc::clone(&committed),
         }))
     });
+    let db = Dirs::from_process_env()
+        .ok()
+        .map(|dirs| database_path(&dirs, std::env::var_os("BROT_DB")));
     Parts {
         env,
         types,
         host: host_facts(BUILD_INFO.version),
         open,
+        files: ExportFiles::new(db.as_deref()),
     }
 }
 
@@ -176,6 +182,7 @@ impl Parts {
             open_store: self.open.as_ref(),
             init_logging: &logging::init,
             load_config: &load_config,
+            dump_files: &self.files,
         }
     }
 }

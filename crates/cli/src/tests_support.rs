@@ -18,6 +18,7 @@ pub struct Harness {
     pub host: HostFacts,
     pub types: TypeRegistry,
     pub env: CallEnv,
+    pub files: bitrot_sanitation_core::fakes::FakeDumpFiles,
 }
 
 impl Harness {
@@ -40,6 +41,7 @@ impl Harness {
                 cwd: Some("/Users/s".into()),
                 ..CallEnv::default()
             },
+            files: bitrot_sanitation_core::fakes::FakeDumpFiles::default(),
         }
     }
 
@@ -57,6 +59,7 @@ impl Harness {
             open_store: &open,
             init_logging: &|_| {},
             load_config: &|_, _| Ok(bitrot_sanitation_core::config::Config::default()),
+            dump_files: &self.files,
         };
         let mut out = Vec::new();
         let result = crate::run(args.iter().copied(), &rt, &mut out);

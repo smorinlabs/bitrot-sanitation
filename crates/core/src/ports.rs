@@ -86,3 +86,26 @@ pub struct Ports<'a> {
     /// Local git queries.
     pub git: &'a dyn GitPort,
 }
+
+/// Export and import files (NFR-STO-4, 7).
+pub trait DumpFiles: Send + Sync {
+    /// Read an import file; `-` reads standard input.
+    ///
+    /// # Errors
+    /// The underlying I/O error.
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
+
+    /// Write an export file, replacing any file at `path` atomically.
+    ///
+    /// # Errors
+    /// The underlying I/O error.
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+
+    /// Save the export `db prune` takes before it deletes anything, as a
+    /// new, synced file in the backups directory beside the database.
+    /// Returns its path.
+    ///
+    /// # Errors
+    /// The underlying I/O error; nothing may be pruned then.
+    fn save_backup(&self, bytes: &[u8]) -> io::Result<PathBuf>;
+}

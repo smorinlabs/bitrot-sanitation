@@ -5,6 +5,8 @@
 
 use std::sync::Mutex;
 
+mod dump;
+
 use super::{Store, StoreRead, StoreResult, StoreTx};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
@@ -26,8 +28,10 @@ struct State {
     actions: Vec<ActionRow>,
 }
 
-fn next_id(len: usize) -> i64 {
-    i64::try_from(len).expect("row count fits i64") + 1
+/// The next key after the highest in use, as SQLite assigns a rowid; a
+/// prune or an import can leave gaps.
+fn next_id(ids: impl Iterator<Item = i64>) -> i64 {
+    ids.max().unwrap_or(0) + 1
 }
 
 fn constraint(message: impl Into<String>) -> BrotError {
@@ -168,6 +172,10 @@ impl StoreRead for State {
             .cloned()
             .collect())
     }
+
+    fn snapshot(&self) -> StoreResult<crate::dbio::Snapshot> {
+        dump::snapshot(self)
+    }
 }
 
 impl StoreTx for State {
@@ -180,7 +188,7 @@ impl StoreTx for State {
                 "UNIQUE constraint failed: objects.type, objects.locator_key",
             ));
         }
-        let id = ObjectId(next_id(self.objects.len()));
+        let id = ObjectId(next_id(self.objects.iter().map(|o| o.id.0)));
         self.objects.push(ObjectRow {
             id,
             type_key: o.type_key.clone(),
@@ -222,7 +230,7 @@ impl StoreTx for State {
     ) -> StoreResult<RegistrationId> {
         self.require_object(object)?;
         self.require_session(session)?;
-        let id = RegistrationId(next_id(self.registrations.len()));
+        let id = RegistrationId(next_id(self.registrations.iter().map(|r| r.id.0)));
         self.registrations.push(RegistrationRow {
             id,
             object_id: object,
@@ -249,7 +257,7 @@ impl StoreTx for State {
                 "UNIQUE constraint failed: sessions.harness, sessions.harness_session_id",
             ));
         }
-        let id = SessionId(next_id(self.sessions.len()));
+        let id = SessionId(next_id(self.sessions.iter().map(|s| s.id.0)));
         self.sessions.push(SessionRow {
             id,
             harness,
@@ -306,7 +314,7 @@ impl StoreTx for State {
                 "CHECK constraint failed: kind = 'agent' OR (condition IS NOT NULL AND reference IS NOT NULL)",
             ));
         }
-        let id = BlockerId(next_id(self.blockers.len()));
+        let id = BlockerId(next_id(self.blockers.iter().map(|b| b.id.0)));
         self.blockers.push(BlockerRow {
             id,
             object_id: object,
@@ -351,11 +359,21 @@ impl StoreTx for State {
             self.require_object(o)?;
         }
         self.require_session(action.session_id)?;
-        let id = ActionId(next_id(self.actions.len()));
+        let id = ActionId(next_id(
+            self.actions.iter().filter_map(|a| a.id.map(|i| i.0)),
+        ));
         let mut row = action.clone();
         row.id = Some(id);
         self.actions.push(row);
         Ok(id)
+    }
+
+    fn import_tables(&mut self, tables: &crate::dbio::Tables) -> StoreResult<()> {
+        dump::import_tables(self, tables)
+    }
+
+    fn prune_objects(&mut self, ids: &[ObjectId]) -> StoreResult<()> {
+        dump::prune_objects(self, ids)
     }
 }
 

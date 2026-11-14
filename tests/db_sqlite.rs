@@ -1,0 +1,211 @@
+//! P03-TS05 (SQLite half): export and import round-trip every table and
+//! column, and `prune_objects` lifts the append-only trigger only for its
+//! own transaction.
+#![allow(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
+mod support;
+
+use bitrot_sanitation::sqlite::SqliteStore;
+use bitrot_sanitation_core::dbio::{PRUNE_IN_PROGRESS, TABLES, Tables};
+use bitrot_sanitation_core::model::ObjectId;
+use bitrot_sanitation_core::store::{self, Store};
+use bitrot_sanitation_core::{BrotError, ErrorCode};
+use rusqlite::Connection;
+
+/// One row in every table, every column set, including the ones no service
+/// writes yet (`harness_pid`, `delete_command`, quarantine, hook events).
+const SEED: &str = r#"
+INSERT INTO sessions VALUES (1,'claude-code','s-1','/w','startup','/t.jsonl',4242,'2026-11-01T00:00:00.000Z','active','2026-11-01T00:00:01.000Z',NULL,'2026-11-01T00:00:00.000Z',NULL,'2026-11-01T00:00:02.000Z','2026-11-01T00:00:03.000Z');
+INSERT INTO sessions VALUES (2,'codex','t-2',NULL,'fork',NULL,NULL,NULL,'presumed-dead',NULL,'gone','2026-11-01T00:00:00.000Z','2026-11-02T00:00:00.000Z',NULL,NULL);
+INSERT INTO session_links VALUES (2,1,'forked_from','hook','codex.session_meta.forked_from_id','2026-11-01T00:00:00.000Z');
+INSERT INTO objects VALUES (1,'file',NULL,'/w/a','{"path":"/w/a"}','cleaned',0,0,'2026-11-01T00:00:00.000Z','marked cleaned',NULL,NULL,NULL,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z');
+INSERT INTO objects VALUES (2,'cloud','run.service','gcp/p/r/s','{}','active',1,1,'2026-11-01T00:00:00.000Z','registered','["gcloud","run","services","delete","s"]','["gcloud","run","services","describe","s"]',30000,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z');
+INSERT INTO registrations VALUES (1,1,1,'agent','argv:brot object register a','2026-11-01T00:00:00.000Z');
+INSERT INTO notes VALUES (7,1,1,'a note','2026-11-01T00:00:00.000Z');
+INSERT INTO object_links VALUES (2,1,'depends_on','2026-11-01T00:00:00.000Z');
+INSERT INTO blockers VALUES (1,2,'checked','object-cleaned','obj_1',NULL,'satisfied','true','2026-11-01T00:00:00.000Z',1,NULL,NULL,'2026-11-01T00:00:00.000Z',NULL);
+INSERT INTO quarantine_items VALUES (1,1,'/w/a','/q/a','rename','purged','2026-11-01T00:00:00.000Z','2026-11-01T00:00:01.000Z','2026-11-02T00:00:00.000Z');
+INSERT INTO hook_events VALUES (1,1,'claude-code','SessionStart','ok','0.4.0','2026-11-01T00:00:00.000Z');
+INSERT INTO action_log VALUES (1,'2026-11-01T00:00:00.000Z','register',1,1,'claude-code','agent','h','m','u','0.3.0','{"x":1.5}');
+INSERT INTO action_log VALUES (2,'2026-11-01T00:00:00.000Z','doctor',NULL,NULL,NULL,'human','h','m','u','0.3.0','{}');
+"#;
+
+fn seeded(label: &str) -> (std::path::PathBuf, SqliteStore) {
+    let db = support::fresh_db(label);
+    let store = SqliteStore::open(&db).unwrap();
+    Connection::open(&db).unwrap().execute_batch(SEED).unwrap();
+    (db, store)
+}
+
+/// `SELECT *` of every table but `meta`, as text, in key order.
+fn dump_sql(db: &std::path::Path) -> Vec<(String, Vec<String>)> {
+    let conn = Connection::open(db).unwrap();
+    TABLES
+        .iter()
+        .filter(|t| **t != "meta")
+        .map(|t| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT quote(t.rowid), * FROM {t} AS t ORDER BY t.rowid"
+                ))
+                .unwrap();
+            let n = stmt.column_count();
+            let rows = stmt
+                .query_map([], |r| {
+                    let mut cells = Vec::new();
+                    for i in 1..n {
+                        cells.push(format!("{:?}", r.get_ref(i)?));
+                    }
+                    Ok(cells.join("|"))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            ((*t).to_owned(), rows)
+        })
+        .collect()
+}
+
+#[test]
+fn snapshot_covers_exactly_the_schema_tables() {
+    let (db, store) = seeded("snap-tables");
+    let conn = Connection::open(&db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        .unwrap();
+    let schema: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let snap = store::read(&store, |r| r.snapshot()).unwrap();
+    assert_eq!(snap.tables.keys().cloned().collect::<Vec<_>>(), schema);
+    assert_eq!(snap.schema_version, 2);
+    let s = &snap.tables["sessions"][0];
+    assert_eq!(s["harness_pid"], 4242);
+    assert_eq!(snap.tables["objects"][1]["check_timeout_ms"], 30000);
+    assert_eq!(
+        snap.tables["objects"][1]["delete_command"],
+        r#"["gcloud","run","services","delete","s"]"#
+    );
+    assert_eq!(
+        snap.tables["action_log"][0]["detail"], r#"{"x":1.5}"#,
+        "JSON text stays text"
+    );
+}
+
+#[test]
+fn every_table_and_column_round_trips() {
+    let (from_db, from) = seeded("rt-from");
+    let snap = store::read(&from, |r| r.snapshot()).unwrap();
+    let json = serde_json::to_vec(&snap.tables).unwrap();
+    let mut tables: Tables = serde_json::from_slice(&json).unwrap();
+    tables.remove("meta");
+    let to_db = support::fresh_db("rt-to");
+    let to = SqliteStore::open(&to_db).unwrap();
+    store::write(&to, |tx| tx.import_tables(&tables)).unwrap();
+    assert_eq!(dump_sql(&from_db), dump_sql(&to_db));
+}
+
+#[test]
+fn import_refuses_unknown_columns_without_running_their_sql() {
+    let to = SqliteStore::open(&support::fresh_db("rt-inject")).unwrap();
+    let mut tables = Tables::new();
+    let row = serde_json::json!({ "id\") VALUES (1); DROP TABLE objects; --": 1 });
+    tables.insert("objects".to_owned(), vec![row.as_object().unwrap().clone()]);
+    let e = store::write(&to, |tx| tx.import_tables(&tables)).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Io);
+    assert!(e.message.contains("no column"), "{}", e.message);
+    assert!(store::read(&to, |r| r.objects(None)).unwrap().is_empty());
+    let mut meta = Tables::new();
+    meta.insert(
+        "meta".to_owned(),
+        vec![
+            serde_json::json!({"key": "k", "value": "v"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        ],
+    );
+    assert!(
+        store::write(&to, |tx| tx.import_tables(&meta)).is_err(),
+        "meta is never imported"
+    );
+}
+
+#[test]
+fn prune_lifts_the_trigger_only_inside_its_transaction() {
+    let (db, store) = seeded("prune-trigger");
+    store::write(&store, |tx| tx.prune_objects(&[ObjectId(2)])).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    let key: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [PRUNE_IN_PROGRESS],
+            |r| r.get(0),
+        )
+        .ok();
+    assert_eq!(key, None, "the key is removed after a prune");
+    let delete = conn.execute("DELETE FROM action_log", []);
+    assert!(
+        delete.unwrap_err().to_string().contains("append-only"),
+        "outside a prune the log is append-only again"
+    );
+    let objects: i64 = conn
+        .query_row("SELECT count(*) FROM objects", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(objects, 1);
+}
+
+#[test]
+fn a_failing_prune_leaves_no_key_and_deletes_nothing() {
+    let (db, store) = seeded("prune-fail");
+    let before = dump_sql(&db);
+    // Object 1 still has a quarantine row the primitive deletes, so the
+    // failure comes after some deletes have run inside the transaction.
+    let err = store
+        .write(&mut |tx| {
+            tx.prune_objects(&[ObjectId(1)])?;
+            Err(BrotError::new(ErrorCode::Io, "injected after the deletes"))
+        })
+        .unwrap_err();
+    assert_eq!(err.message, "injected after the deletes");
+    assert_eq!(dump_sql(&db), before);
+    let conn = Connection::open(&db).unwrap();
+    let keys: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM meta WHERE key = ?1",
+            [PRUNE_IN_PROGRESS],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(keys, 0);
+    assert!(conn.execute("DELETE FROM action_log", []).is_err());
+}
+
+#[test]
+fn prune_removes_every_row_that_refers_to_the_object() {
+    let (db, store) = seeded("prune-rows");
+    store::write(&store, |tx| tx.prune_objects(&[ObjectId(1)])).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    for (table, col) in [
+        ("registrations", "object_id"),
+        ("notes", "object_id"),
+        ("object_links", "dst"),
+        ("quarantine_items", "object_id"),
+        ("action_log", "object_id"),
+        ("objects", "id"),
+    ] {
+        let n: i64 = conn
+            .query_row(
+                &format!("SELECT count(*) FROM {table} WHERE {col} = 1"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "{table}");
+    }
+    let log: i64 = conn
+        .query_row("SELECT count(*) FROM action_log", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(log, 1, "entries of other objects stay");
+}

@@ -6,6 +6,7 @@
 pub mod adapters;
 pub mod config;
 pub mod crash;
+pub mod dbio;
 pub mod logging;
 pub mod paths;
 pub mod sqlite;
