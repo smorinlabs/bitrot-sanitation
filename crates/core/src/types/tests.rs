@@ -160,7 +160,9 @@ proptest! {
         let once = git::strip_credentials(&url);
         prop_assert_eq!(git::strip_credentials(&once), once.clone());
         prop_assert!(!once.contains("SECRET"));
-        if !scp {
+        if scp {
+            prop_assert_eq!(&once, &url);
+        } else {
             let authority = once.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
             prop_assert!(!authority.contains('@'), "{url} -> {once}");
         }
@@ -294,8 +296,12 @@ fn remote_url_credentials_are_stripped() {
         ("git@github.com:o/x.git", "git@github.com:o/x.git"),
         ("github.com:o/x.git", "github.com:o/x.git"),
         ("git@github.com:o/x@v.git", "git@github.com:o/x@v.git"),
-        ("git:SECRET@github.com:o/x.git", "git@github.com:o/x.git"),
+        (
+            "git:SECRET@github.com:o/x.git",
+            "git:SECRET@github.com:o/x.git",
+        ),
         ("host:path@x", "host:path@x"),
+        ("host:repo@x:y", "host:repo@x:y"),
     ] {
         assert_eq!(git::strip_credentials(input), want, "{input}");
     }

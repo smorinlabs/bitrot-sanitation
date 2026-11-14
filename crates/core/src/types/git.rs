@@ -80,30 +80,17 @@ pub struct BranchType;
 /// A remote URL with any credentials removed, so a token never reaches the
 /// key, the stored locator, or any output, and rotating it keeps the key.
 ///
-/// A `scheme://` URL loses its whole userinfo (user and password). The
-/// scp-like `user@host:path` form keeps its login name, which is part of
-/// the address, and loses only a password. Local paths are unchanged.
+/// A `scheme://` URL loses its whole userinfo (user and password). Other
+/// forms (scp-like `[user@]host:path`, which has no password field, and
+/// local paths) are returned exactly as git reported them.
 pub(super) fn strip_credentials(url: &str) -> String {
-    if let Some((scheme, rest)) = url.split_once("://") {
-        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        return match rest[..end].rfind('@') {
-            Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
-            None => url.to_owned(),
-        };
-    }
-    // scp-like `user:password@host:path`: the userinfo holds no '/', and a
-    // host and ':' must follow the '@'.
-    let Some(at) = url.find('@') else {
+    let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_owned();
     };
-    let (userinfo, after) = (&url[..at], &url[at + 1..]);
-    match (userinfo.split_once(':'), after.find(':')) {
-        (Some((user, _)), Some(colon))
-            if !userinfo.contains('/') && colon > 0 && !after[..colon].contains('/') =>
-        {
-            format!("{user}@{after}")
-        }
-        _ => url.to_owned(),
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..end].rfind('@') {
+        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
+        None => url.to_owned(),
     }
 }
 
