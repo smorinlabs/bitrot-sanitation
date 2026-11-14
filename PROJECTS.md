@@ -120,7 +120,7 @@ obj_1  file  /Users/s/tmp/out.csv  active  (human, 2 registrations)
 - [x] [P07-T03] Strip userinfo from `scheme://` remote URLs before storing; leave scp-style addresses as is — finding 3
 - [x] [P07-T04] Fail with `BROT101` when the working directory cannot be read, instead of resolving against `/` — finding 4
 - [x] [P07-T05] An existing final path component takes its on-disk case, so `F.TXT` and `f.txt` are one object (owner decision Q1.A) — finding 5
-- [x] [P07-T06] A branch whose repository is deleted is `gone`, not a git error — finding 6
+- [x] [P07-T06] A local branch whose repository is deleted is `gone`, not a git error; a remote branch is `unknown`, because it may still exist on the server — finding 6
 - [x] [P07-T07] Pin only from `active`/`blocked`/`ready`, unpin only from `keep`; `validate --keep` follows the same rule; `cleaning` refuses with `BROT508` — finding 7
 - [x] [P07-T08] `brot object|blocker|session` without a subcommand is a usage error with the group's help — finding 8
 - [x] [P07-T09] A present remote-tracking ref still counts as exists; the `BROT503` refusal hints at `git fetch --prune <remote>` (owner decision Q2.A) — finding 9

@@ -528,7 +528,7 @@ fn locate_reports_existence() {
 }
 
 #[test]
-fn branch_in_a_deleted_repo_is_gone() {
+fn deleted_repo_takes_local_branches_not_remote_ones() {
     let (fs, git) = world();
     let ports = Ports { fs: &fs, git: &git };
     let reg = builtin_registry();
@@ -543,7 +543,11 @@ fn branch_in_a_deleted_repo_is_gone() {
 
     fs.remove("/r/x/.git");
     assert_eq!(branch.locate(&local, &ports).unwrap(), Existence::Gone);
-    assert_eq!(branch.locate(&remote, &ports).unwrap(), Existence::Gone);
+    // The branch may still exist on the server.
+    assert_eq!(
+        branch.locate(&remote, &ports).unwrap(),
+        Existence::Unknown("the local clone is gone; checking the remote needs the network".into())
+    );
 }
 
 #[test]
