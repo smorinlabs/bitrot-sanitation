@@ -374,6 +374,11 @@ fn hook_sections_read_harness_config_and_write_nothing() {
     );
     assert_eq!(hooks[0]["events"], 1);
     assert_eq!(hooks[0]["plugin_version"], "0.4.0");
+    assert_eq!(
+        hooks[0]["plugin_files_read"], 2,
+        "brot's and the other plugin's hooks.json, counted, not named"
+    );
+    assert!(!String::from_utf8_lossy(&out).contains("lint"));
     assert_eq!(hooks[2]["errors"], 1);
     assert!(
         !String::from_utf8_lossy(&out).contains("fixture-secret-do-not-print"),

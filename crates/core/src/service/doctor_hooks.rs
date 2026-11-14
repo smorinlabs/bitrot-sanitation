@@ -24,6 +24,14 @@ pub const FIRING_WINDOW: SignedDuration = SignedDuration::from_hours(24);
 /// are rarer than hook events, so the window is a week.
 pub const ATTRIBUTION_WINDOW: SignedDuration = SignedDuration::from_hours(24 * 7);
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if signature"
+)]
+const fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// The harnesses brot has hooks for, in report order.
 const HARNESSES: [Harness; 4] = [
     Harness::ClaudeCode,
@@ -65,8 +73,11 @@ pub struct HarnessHooks {
     pub trust: Option<Trust>,
     /// Every declaration found.
     pub sources: Vec<HookSource>,
-    /// The configuration files read, or tried.
+    /// The fixed configuration files read, or tried.
     pub read: Vec<String>,
+    /// Plugin files read besides, counted, not named.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub plugin_files_read: usize,
     /// The newest event from this harness, however old.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_event: Option<LastEvent>,
@@ -293,6 +304,7 @@ pub(super) fn sections(
                 advice: advice(h, &config, trust, events, errors),
                 sources: config.sources,
                 read: config.read,
+                plugin_files_read: config.plugin_files_read,
                 last_event: s.as_ref().map(|s| LastEvent {
                     at: s.last.received_at.clone(),
                     event: s.last.event.clone(),
