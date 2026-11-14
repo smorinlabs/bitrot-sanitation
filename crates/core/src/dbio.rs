@@ -112,6 +112,9 @@ pub type Tables = BTreeMap<String, Vec<Row>>;
 pub struct Snapshot {
     /// The store's schema version (`PRAGMA user_version` for SQLite).
     pub schema_version: i64,
+    /// The oldest schema version whose exported rows this store imports
+    /// unchanged (no migration since then changed a column).
+    pub rows_fit_from: i64,
     /// Every table in [`TABLES`], rows in key order.
     pub tables: Tables,
 }

@@ -397,3 +397,29 @@ fn an_import_row_that_breaks_the_schema_is_brot201() {
     let v: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(v["error"]["code"], "BROT201");
 }
+
+/// An export from an older schema whose rows still fit (v1, v2: migrations
+/// 2 and 3 add only a trigger and indexes) imports into the current one; a
+/// newer one is refused.
+#[test]
+fn an_older_export_imports_and_a_newer_one_is_refused() {
+    let s = Sandbox::new("db-versions");
+    s.seed("a", 1);
+    let export: Value = serde_json::from_slice(&s.ok("a", &["db", "export"])).unwrap();
+    assert_eq!(export["schema_version"], 3);
+    for (version, ok) in [(2, true), (1, true), (4, false)] {
+        let mut old = export.clone();
+        old["schema_version"] = Value::from(version);
+        let target = format!("v{version}");
+        let assert = s
+            .brot(&target)
+            .args(["db", "import", "--file", "-"])
+            .write_stdin(serde_json::to_vec(&old).unwrap())
+            .assert();
+        if ok {
+            assert.success();
+        } else {
+            assert.code(2);
+        }
+    }
+}

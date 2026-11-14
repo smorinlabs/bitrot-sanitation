@@ -116,10 +116,13 @@ impl Services<'_> {
         }
         store::write(self.store, |tx| {
             let target = tx.snapshot()?;
-            if dump.schema_version != target.schema_version {
+            // An older export imports when no migration since changed a
+            // column; a newer one never does.
+            let fits = target.rows_fit_from..=target.schema_version;
+            if !fits.contains(&dump.schema_version) {
                 return Err(usage(format!(
-                    "the export is at schema v{} but this database is at v{}",
-                    dump.schema_version, target.schema_version
+                    "the export is at schema v{} but this database takes v{} to v{}",
+                    dump.schema_version, target.rows_fit_from, target.schema_version
                 ))
                 .with_hint("import with the brot version that wrote the export"));
             }

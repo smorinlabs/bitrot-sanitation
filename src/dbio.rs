@@ -168,6 +168,7 @@ pub(crate) fn snapshot(conn: &Connection) -> StoreResult<Snapshot> {
     }
     Ok(Snapshot {
         schema_version,
+        rows_fit_from: crate::sqlite::ROWS_FIT_FROM,
         tables,
     })
 }

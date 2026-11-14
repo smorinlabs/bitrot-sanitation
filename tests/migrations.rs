@@ -50,8 +50,12 @@ fn a_v1_database_upgrades_to_latest() {
     let db = support::fresh_db("v1");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
-    conn.execute_batch("DROP TRIGGER action_log_no_replace; PRAGMA user_version = 1;")
-        .unwrap();
+    conn.execute_batch(
+        "DROP TRIGGER action_log_no_replace; DROP INDEX notes_object_id; \
+         DROP INDEX object_links_dst; DROP INDEX quarantine_items_object_id; \
+         PRAGMA user_version = 1;",
+    )
+    .unwrap();
     drop(conn);
 
     drop(SqliteStore::open(&db).unwrap());
@@ -74,6 +78,54 @@ fn a_v1_database_upgrades_to_latest() {
             .to_str()
             .unwrap()
             .starts_with("brot-v1-")),
+        "{backups:?}"
+    );
+}
+
+/// A v2 database (as released before 0.3.0) gains migration 3's foreign-key
+/// indexes, with a v2 backup taken first.
+#[test]
+fn a_v2_database_upgrades_to_v3_with_a_backup() {
+    let db = support::fresh_db("v2");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS notes_object_id; DROP INDEX IF EXISTS object_links_dst; \
+         DROP INDEX IF EXISTS quarantine_items_object_id; PRAGMA user_version = 2;",
+    )
+    .unwrap();
+    drop(conn);
+
+    drop(SqliteStore::open(&db).unwrap());
+    assert_eq!(user_version(&db), 3);
+    let indexes: Vec<String> = {
+        let conn = Connection::open(&db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL ORDER BY name")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    for name in [
+        "notes_object_id",
+        "object_links_dst",
+        "quarantine_items_object_id",
+    ] {
+        assert!(
+            indexes.iter().any(|i| i == name),
+            "{name} missing from {indexes:?}"
+        );
+    }
+    let backups = support::files_in(&db.parent().unwrap().join("backups"));
+    assert!(
+        backups.iter().any(|b| b
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("brot-v2-")),
         "{backups:?}"
     );
 }

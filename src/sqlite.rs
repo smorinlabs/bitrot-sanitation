@@ -49,14 +49,20 @@ pub fn migrations() -> Migrations<'static> {
             },
         ),
         M::up(include_str!("migrations/002_action_log_no_replace.sql")),
+        M::up(include_str!("migrations/003_fk_indexes.sql")),
     ])
 }
 
 /// The schema version this binary migrates to.
 #[must_use]
 pub fn latest_version() -> usize {
-    2
+    3
 }
+
+/// The oldest schema version whose rows fit the latest unchanged:
+/// migrations 2 and 3 add only a trigger and indexes, so an export from v1
+/// or v2 imports as it is.
+pub const ROWS_FIT_FROM: i64 = 1;
 
 fn db_error(e: &rusqlite::Error) -> BrotError {
     BrotError::new(ErrorCode::Io, format!("database: {e}"))
