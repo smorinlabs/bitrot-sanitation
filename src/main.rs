@@ -135,6 +135,7 @@ fn runtime_parts(signals: &Signals, committed: &Arc<AtomicBool>) -> Parts {
         claude_code_session_id: var("CLAUDE_CODE_SESSION_ID"),
         codex_thread_id: var("CODEX_THREAD_ID"),
         muse_session_id: var("MUSE_SESSION_ID"),
+        opencode_session_id: var("OPENCODE_SESSION_ID"),
         stdin_tty: io::stdin().is_terminal(),
         cwd: std::env::current_dir().ok(),
     };

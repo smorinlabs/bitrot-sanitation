@@ -23,11 +23,12 @@ fn without_session_env(cmd: &mut Command) {
     }
 }
 
-const SESSION_ENV: [&str; 4] = [
+const SESSION_ENV: [&str; 5] = [
     "BROT_SESSION",
     "CLAUDE_CODE_SESSION_ID",
     "CODEX_THREAD_ID",
     "MUSE_SESSION_ID",
+    "OPENCODE_SESSION_ID",
 ];
 
 #[test]
