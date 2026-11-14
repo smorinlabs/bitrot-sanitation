@@ -178,7 +178,8 @@ fn claude_code_fixtures() {
     assert_eq!(
         start.kind,
         EventKind::SessionStart {
-            source: StartSource::Startup
+            source: StartSource::Startup,
+            forked_from: None,
         }
     );
     assert!(start.transcript.is_some());
@@ -298,7 +299,8 @@ fn muse_fixtures() {
     assert_eq!(
         resume.kind,
         EventKind::SessionStart {
-            source: StartSource::Resume
+            source: StartSource::Resume,
+            forked_from: None,
         }
     );
     assert_eq!(
@@ -352,9 +354,26 @@ fn opencode_fixtures() {
     assert_eq!(
         event(&c, "fork/session.hook.fork.json").kind,
         EventKind::SessionStart {
-            source: StartSource::Fork
+            source: StartSource::Fork,
+            forked_from: None,
         }
     );
+    // The plugin may add the parent it asked OpenCode for (P04 contract).
+    let with_parent = bitrot_sanitation_core::hook::opencode::parse(
+        "session-forked",
+        br#"{"sessionID":"ses_FORK","forkedFrom":"ses_ORIG"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        with_parent,
+        Parsed::Event(bitrot_sanitation_core::hook::HookEvent {
+            kind: EventKind::SessionStart {
+                source: StartSource::Fork,
+                forked_from: Some(ref p),
+            },
+            ..
+        }) if p == "ses_ORIG"
+    ));
     assert_eq!(
         event(&c, "session.execution.succeeded.json").kind,
         EventKind::ExecutionEnded {

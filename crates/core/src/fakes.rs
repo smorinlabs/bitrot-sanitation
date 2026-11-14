@@ -950,6 +950,7 @@ impl crate::ports::ProcessPort for FakeProcesses {
 pub struct FakeHarnessRecords {
     forks: Mutex<BTreeMap<(&'static str, String), String>>,
     failing: Mutex<bool>,
+    reads: Mutex<usize>,
 }
 
 impl FakeHarnessRecords {
@@ -973,6 +974,12 @@ impl FakeHarnessRecords {
         *self.failing.lock().expect("fake records lock") = true;
         self
     }
+
+    /// How many reads were made.
+    #[must_use]
+    pub fn reads(&self) -> usize {
+        *self.reads.lock().expect("fake records lock")
+    }
 }
 
 impl crate::ports::HarnessRecordsPort for FakeHarnessRecords {
@@ -981,6 +988,7 @@ impl crate::ports::HarnessRecordsPort for FakeHarnessRecords {
         harness: crate::model::Harness,
         harness_session_id: &str,
     ) -> io::Result<Option<String>> {
+        *self.reads.lock().expect("fake records lock") += 1;
         if *self.failing.lock().expect("fake records lock") {
             return Err(io::Error::other("records unreadable"));
         }

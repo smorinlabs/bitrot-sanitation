@@ -47,6 +47,7 @@ pub fn parse(event: &str, payload: &[u8], env: &HookEnv) -> Result<Parsed, BrotE
             None,
             EventKind::SessionStart {
                 source: json::start_source(str_at(&v, "/source")),
+                forked_from: None,
             },
         ),
         "session-end" => (

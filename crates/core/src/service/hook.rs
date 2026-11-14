@@ -8,7 +8,9 @@
 //!   and never deletes anything.
 //! - **Links**, only from the evidence §10.3 names (§7: missing links never
 //!   guess): `spawned` from a subagent event's explicit parent and child
-//!   (`link_source = hook`); `forked_from` from the harness's own records
+//!   (`link_source = hook`); `forked_from` from a parent the payload names
+//!   (the OpenCode plugin's `forkedFrom`, `hook`), else from the harness's
+//!   own records
 //!   (FR-HOOK-3, `inferred`); `continues` from the same-process `/clear`
 //!   rule (`inferred`).
 //! - **Registrations.** A tool use runs the recognizers; the candidates are
@@ -413,7 +415,16 @@ impl HookHandler<'_> {
         if let (Some(process), Harness::ClaudeCode, StartSource::Clear) = (process, h, source) {
             Self::continued(tx, &row, process, now)?;
         }
-        if let Some(parent) = forked_from.filter(|p| *p != event.session) {
+        // The payload's parent (`hook`) wins; the records' (`inferred`)
+        // are read only without one (see `gather`).
+        let named = match &event.kind {
+            EventKind::SessionStart {
+                forked_from: Some(p),
+                ..
+            } => Some((p.as_str(), "hook", "payload.forkedFrom")),
+            _ => forked_from.map(|p| (p, "inferred", fork_rule(h))),
+        };
+        if let Some((parent, link_source, rule)) = named.filter(|(p, ..)| *p != event.session) {
             let dst = match tx.session_by_harness(h, parent)? {
                 Some(s) => s.id,
                 None => tx.insert_session(h, parent, StartSource::Unknown, now)?,
@@ -423,8 +434,8 @@ impl HookHandler<'_> {
                     src: row.id,
                     dst,
                     kind: "forked_from".to_owned(),
-                    link_source: "inferred".to_owned(),
-                    rule: fork_rule(h).to_owned(),
+                    link_source: link_source.to_owned(),
+                    rule: rule.to_owned(),
                 },
                 now,
             )?;
@@ -470,9 +481,16 @@ impl HookDispatcher for HookHandler<'_> {
 
     fn gather(&self, event: &HookEvent) -> HookFacts {
         match &event.kind {
-            EventKind::SessionStart { source } => HookFacts::Start {
+            EventKind::SessionStart {
+                source,
+                forked_from,
+            } => HookFacts::Start {
                 process: harness_process(event.harness, &self.ports),
-                forked_from: if *source == StartSource::Fork {
+                // A parent the payload names is used as is (`hook`); the
+                // harness's records are read only without one.
+                forked_from: if forked_from.is_some() {
+                    None
+                } else if *source == StartSource::Fork {
                     self.ports
                         .records
                         .forked_from(event.harness, &event.session)
@@ -502,7 +520,7 @@ impl HookDispatcher for HookHandler<'_> {
         let mut output = HookOutput::Nothing;
         let mut refresh = false;
         let session = match &event.kind {
-            EventKind::SessionStart { source } => {
+            EventKind::SessionStart { source, .. } => {
                 let sid = self.session_start(tx, event, *source, facts, now)?;
                 // The context is rendered after the links, so a `/clear`
                 // continuation already sees its inherited scope (§7).

@@ -604,9 +604,19 @@ fn parse_ps_info(line: &str) -> io::Result<ProcessInfo> {
 
 /// The harnesses' own session records (FR-HOOK-3). Only OpenCode's is
 /// read: its fork parent is `session_v2.fork_session_id` in its SQLite
-/// database, opened read-only (captured in P04-TS01, D16; design §10.3).
+/// database (captured in P04-TS01, D16; design §10.3).
 /// The Claude Code, Codex, and Muse formats are unverified, so they answer
 /// `None`.
+///
+/// The read never creates, removes, or modifies a file in OpenCode's data
+/// directory. A plain read-only open of a WAL database creates `-wal` and
+/// `-shm` when they are absent and cannot remove them, and any WAL reader
+/// writes its read marks into `-shm` (measured in
+/// `tests/opencode_records.rs`). So the database is read only when it has
+/// no `-wal`, `-shm`, or `-journal` beside it, through an `immutable=1`
+/// read-only URI, which takes no lock and opens no side file; with side
+/// files present (OpenCode running, or a crash left them) the read is
+/// skipped and answers `None`.
 #[derive(Debug, Default, Clone)]
 pub struct HarnessRecords {
     /// OpenCode's database: `OPENCODE_DB`, else
@@ -619,12 +629,14 @@ impl HarnessRecordsPort for HarnessRecords {
         let (Harness::OpenCode, Some(db)) = (harness, &self.opencode_db) else {
             return Ok(None);
         };
-        if !db.is_file() {
+        if !db.is_file() || has_side_files(db) {
             return Ok(None);
         }
         let conn = rusqlite::Connection::open_with_flags(
-            db,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            immutable_uri(db),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(io::Error::other)?;
         conn.busy_timeout(Duration::from_millis(100))
@@ -642,6 +654,31 @@ impl HarnessRecordsPort for HarnessRecords {
             })?;
         Ok(parent.flatten().filter(|p| !p.is_empty()))
     }
+}
+
+/// Whether SQLite side files sit beside `db`: a WAL (`-wal`, `-shm`) or a
+/// rollback journal (`-journal`). A missing answer counts as present.
+fn has_side_files(db: &Path) -> bool {
+    ["-wal", "-shm", "-journal"].iter().any(|suffix| {
+        let mut p = db.as_os_str().to_owned();
+        p.push(suffix);
+        !matches!(std::fs::symlink_metadata(&p), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    })
+}
+
+/// `file:<path>?mode=ro&immutable=1`, with the characters a URI path
+/// reserves (`%`, `?`, `#`) percent-encoded.
+fn immutable_uri(db: &Path) -> String {
+    let mut path = String::new();
+    for c in db.to_string_lossy().chars() {
+        match c {
+            '%' => path.push_str("%25"),
+            '?' => path.push_str("%3f"),
+            '#' => path.push_str("%23"),
+            c => path.push(c),
+        }
+    }
+    format!("file:{path}?mode=ro&immutable=1")
 }
 
 /// Hostname, OS user, and version for the action log (FR-OBJ-11, 5b).

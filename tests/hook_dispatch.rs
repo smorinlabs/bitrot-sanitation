@@ -367,6 +367,36 @@ fn an_opencode_fork_links_its_parent_from_the_records_only() {
     }
 }
 
+#[test]
+fn an_opencode_fork_with_forked_from_links_without_reading_the_records() {
+    let w = World::new();
+    // The records would name another parent; they must not be read.
+    w.records.fork(
+        Harness::OpenCode,
+        "ses_FORK2000000000000000000000",
+        "ses_OTHER",
+    );
+    let r = w.hook(
+        Harness::OpenCode,
+        "session-forked",
+        br#"{"sessionID":"ses_FORK2000000000000000000000","forkedFrom":"ses_ORIG1000000000000000000000"}"#,
+        &HookEnv::default(),
+    );
+    assert_eq!(r.problem, None);
+    assert_eq!(w.records.reads(), 0, "no database access at all");
+    let links: Vec<_> = w.links().iter().map(|l| link_tuple(&w, l)).collect();
+    assert_eq!(
+        links,
+        [tuple(
+            "ses_FORK2000000000000000000000",
+            "forked_from",
+            "ses_ORIG1000000000000000000000",
+            "hook",
+            "payload.forkedFrom"
+        )]
+    );
+}
+
 // ---- subagents ------------------------------------------------------------
 
 #[test]

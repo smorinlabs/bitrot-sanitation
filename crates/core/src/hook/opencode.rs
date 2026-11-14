@@ -8,7 +8,7 @@
 //! | Event | Object | Maps to |
 //! |---|---|---|
 //! | `session-created` | the `session.created` event | `parentID` set: subagent start from the parent; else session start, `startup` (FR-HOOK-11) |
-//! | `session-forked` | the `session.hook("fork")` input, `{sessionID}` (the new session) | session start, `fork`; the original is not in it (D16) |
+//! | `session-forked` | the `session.hook("fork")` input, `{sessionID}` (the new session), plus an optional top-level `forkedFrom` the plugin adds | session start, `fork`; the original is not in OpenCode's input (D16), so the plugin sends it as `forkedFrom` when it can ask OpenCode for it |
 //! | `execution-ended` | a `session.execution.*` event other than `started` | `interrupted` with `reason: "shutdown"`: session end; else one execution ended (FR-HOOK-12, 13) |
 //! | `session-deleted` | the `session.deleted` event (not captured) | session end, `deleted` |
 //! | `tool-after` | the `tool.execute.after` input | `shell` and `write` tool uses |
@@ -69,6 +69,7 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
                     id,
                     EventKind::SessionStart {
                         source: StartSource::Startup,
+                        forked_from: None,
                     },
                 ),
             }
@@ -77,6 +78,9 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
             required(&v, "/sessionID")?.to_owned(),
             EventKind::SessionStart {
                 source: StartSource::Fork,
+                forked_from: str_at(&v, "/forkedFrom")
+                    .filter(|p| !p.is_empty())
+                    .map(|p| bounded(p, MAX_NAME)),
             },
         ),
         "session-deleted" => (

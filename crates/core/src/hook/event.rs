@@ -63,6 +63,10 @@ pub enum EventKind {
     SessionStart {
         /// How it started.
         source: StartSource,
+        /// The session this one was forked from, when the payload names it
+        /// (the OpenCode plugin's optional `forkedFrom`, design §10.3).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        forked_from: Option<String>,
     },
     /// A session ended (FR-HOOK-6).
     SessionEnd {

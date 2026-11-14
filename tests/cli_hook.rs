@@ -482,12 +482,11 @@ fn a_real_worktree_add_registers_through_the_hook_with_bounded_git_spawns() {
     assert!(env.log().is_empty(), "{:?}", env.log());
 }
 
-#[test]
-fn an_opencode_fork_reads_the_parent_from_the_live_opencode_database() {
-    let env = Env::new("hook-opencode").with_db();
+/// An OpenCode database in WAL mode with one fork row; the connection is
+/// returned open (OpenCode running).
+fn opencode_db(env: &Env) -> (PathBuf, Connection) {
     let dir = env.dir.join("data/opencode");
     std::fs::create_dir_all(&dir).unwrap();
-    // OpenCode keeps its database in WAL mode and open while it runs.
     let live = Connection::open(dir.join("opencode.db")).unwrap();
     live.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -497,6 +496,42 @@ fn an_opencode_fork_reads_the_parent_from_the_live_opencode_database() {
            ('ses_FORK2000000000000000000000', NULL, 'ses_ORIG1000000000000000000000');",
     )
     .unwrap();
+    (dir, live)
+}
+
+/// Every file in `dir` with its bytes.
+fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    support::files_in(dir)
+        .into_iter()
+        .map(|p| {
+            let b = std::fs::read(&p).unwrap();
+            (p, b)
+        })
+        .collect()
+}
+
+fn fork_links(env: &Env) -> Vec<(String, String, String, String, String)> {
+    let conn = Connection::open(&env.db).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.harness_session_id, l.kind, d.harness_session_id, l.link_source, l.rule \
+             FROM session_links l JOIN sessions s ON s.id = l.src JOIN sessions d ON d.id = l.dst",
+        )
+        .unwrap();
+    stmt.query_map([], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+#[test]
+fn an_opencode_fork_reads_a_closed_opencode_database_without_touching_it() {
+    let env = Env::new("hook-opencode").with_db();
+    let (dir, live) = opencode_db(&env);
+    drop(live);
+    let before = snapshot(&dir);
     env.hook_with(
         &["opencode", "session-forked"],
         &fixture("opencode/fork/session.hook.fork.json"),
@@ -504,27 +539,70 @@ fn an_opencode_fork_reads_the_parent_from_the_live_opencode_database() {
             c.env_remove("OPENCODE_DB");
         },
     );
-    drop(live);
-    let conn = Connection::open(&env.db).unwrap();
-    let got: (String, String, String, String, String) = conn
-        .query_row(
-            "SELECT s.harness_session_id, l.kind, d.harness_session_id, l.link_source, l.rule \
-             FROM session_links l JOIN sessions s ON s.id = l.src JOIN sessions d ON d.id = l.dst",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .unwrap();
     assert_eq!(
-        got,
-        (
+        snapshot(&dir),
+        before,
+        "no file created, removed or changed"
+    );
+    assert_eq!(
+        fork_links(&env),
+        [(
             "ses_FORK2000000000000000000000".to_owned(),
             "forked_from".to_owned(),
             "ses_ORIG1000000000000000000000".to_owned(),
             "inferred".to_owned(),
             "opencode.session_v2.fork_session_id".to_owned(),
-        )
+        )]
     );
     assert!(env.log().is_empty(), "{:?}", env.log());
+}
+
+#[test]
+fn an_opencode_fork_skips_a_running_opencode_database() {
+    let env = Env::new("hook-opencode-live").with_db();
+    let (dir, live) = opencode_db(&env);
+    let before = snapshot(&dir);
+    env.hook_with(
+        &["opencode", "session-forked"],
+        &fixture("opencode/fork/session.hook.fork.json"),
+        |c| {
+            c.env_remove("OPENCODE_DB");
+        },
+    );
+    assert_eq!(
+        snapshot(&dir),
+        before,
+        "no file created, removed or changed"
+    );
+    drop(live);
+    assert!(fork_links(&env).is_empty(), "side files present: not read");
+    assert_eq!(env.rows(), [row("opencode", "session-forked", "ok")]);
+}
+
+#[test]
+fn an_opencode_fork_takes_the_parent_the_plugin_sends() {
+    let env = Env::new("hook-opencode-named").with_db();
+    let (dir, live) = opencode_db(&env);
+    let before = snapshot(&dir);
+    env.hook_with(
+        &["opencode", "session-forked"],
+        br#"{"sessionID":"ses_FORK2000000000000000000000","forkedFrom":"ses_ORIG1000000000000000000000"}"#,
+        |c| {
+            c.env_remove("OPENCODE_DB");
+        },
+    );
+    assert_eq!(snapshot(&dir), before);
+    drop(live);
+    assert_eq!(
+        fork_links(&env),
+        [(
+            "ses_FORK2000000000000000000000".to_owned(),
+            "forked_from".to_owned(),
+            "ses_ORIG1000000000000000000000".to_owned(),
+            "hook".to_owned(),
+            "payload.forkedFrom".to_owned(),
+        )]
+    );
 }
 
 #[test]
