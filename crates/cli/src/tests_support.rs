@@ -1176,3 +1176,33 @@ fn doctor_sessions_cleaning_and_discover_sections() {
     );
     assert!(h.ok(&["brot", "doctor"]).ends_with("no changes\n"));
 }
+
+/// Review E6: after an `unknown` check, the line says so instead of
+/// presenting the old state as confirmed at that time.
+#[test]
+fn an_unknown_last_check_is_shown_as_unknown() {
+    use bitrot_sanitation_core::ports::PrState;
+    let h = scenario();
+    h.forge
+        .pr("https://github.com/o/x/pull/12", PrState::Merged);
+    h.ok(&["brot", "blocker", "evaluate"]);
+    let view = h.ok(&["brot", "object", "view", "obj_1"]);
+    assert!(view.contains("satisfied · as of 09:00Z"), "{view}");
+    h.forge.fail();
+    h.ok(&["brot", "blocker", "evaluate"]);
+    let view = h.ok(&["brot", "object", "view", "obj_1"]);
+    assert!(
+        view.contains("satisfied · last check unknown at 09:00Z"),
+        "{view}"
+    );
+    assert!(!view.contains("satisfied · as of"), "{view}");
+
+    let open = scenario();
+    open.forge.fail();
+    open.ok(&["brot", "blocker", "evaluate"]);
+    let list = open.ok(&["brot", "blocker", "list"]);
+    assert!(
+        list.contains("open · last check unknown at 09:00Z"),
+        "{list}"
+    );
+}

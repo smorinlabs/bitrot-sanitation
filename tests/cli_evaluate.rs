@@ -71,7 +71,7 @@ fn blocker_evaluate_uses_gh_from_path_and_records_the_result() {
         .stdout(contains("blk_1  obj_1  pr-merged-or-closed").and(contains("unknown (")));
     run(&empty, &["blocker", "list"])
         .success()
-        .stdout(contains("checked  open · as of"));
+        .stdout(contains("checked  open · last check unknown at"));
 
     stub_gh(&bin, "OPEN");
     run(&bin, &["blocker", "evaluate"])
