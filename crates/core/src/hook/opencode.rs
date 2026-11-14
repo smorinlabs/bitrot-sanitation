@@ -78,9 +78,10 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
             required(&v, "/sessionID")?.to_owned(),
             EventKind::SessionStart {
                 source: StartSource::Fork,
+                // Used whole: a cut ID would name another session.
                 forked_from: str_at(&v, "/forkedFrom")
                     .filter(|p| !p.is_empty())
-                    .map(|p| bounded(p, MAX_NAME)),
+                    .map(str::to_owned),
             },
         ),
         "session-deleted" => (

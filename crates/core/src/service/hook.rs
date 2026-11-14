@@ -525,7 +525,15 @@ impl HookDispatcher for HookHandler<'_> {
                 // The context is rendered after the links, so a `/clear`
                 // continuation already sees its inherited scope (§7).
                 let fyi = super::fyi::session_fyi(tx, sid)?;
-                tx.set_last_fyi(sid, now)?;
+                // A clear written after this hook's start time but before
+                // its transaction is listed now; stamping the later time
+                // keeps it from being listed again.
+                let newest = fyi
+                    .cleared
+                    .iter()
+                    .filter_map(|i| i.cleared_at.as_deref())
+                    .max();
+                tx.set_last_fyi(sid, newest.filter(|t| *t > now).unwrap_or(now))?;
                 if let Some(text) = fyi.render() {
                     output = HookOutput::SessionContext(text);
                 }

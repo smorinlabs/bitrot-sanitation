@@ -272,8 +272,10 @@ fn main() -> ExitCode {
         // and the command exits 143. Should that not happen within the
         // grace period, the process exits anyway.
         let terminate = Arc::clone(&signals.terminate);
+        let deadline = bitrot_sanitation::refresh::deadline();
         std::thread::spawn(move || {
-            std::thread::sleep(bitrot_sanitation::refresh::REFRESH_DEADLINE);
+            std::thread::sleep(deadline);
+            bitrot_sanitation::refresh::log_line("background refresh stopped at its deadline");
             terminate.store(true, Ordering::SeqCst);
             std::thread::sleep(bitrot_sanitation::refresh::REFRESH_GRACE);
             std::process::exit(i32::from(ErrorCode::Terminated.exit().code()));

@@ -518,3 +518,77 @@ fn every_harness_prints_nothing_for_an_empty_scope() {
         assert_eq!(w.hook(h, event, &payload), HookOutput::Nothing, "{rel}");
     }
 }
+
+/// The OpenCode plugin sends a minimal `session-created` for a root
+/// session itself (OpenCode delivers none, D8; docs/hook-contract.md).
+/// A repeat must be harmless: one session row, and blockers already
+/// reported are not sent again.
+#[test]
+fn a_repeated_opencode_root_session_created_is_idempotent() {
+    let w = World::new();
+    let caller = Caller {
+        session: Some(SessionRef::Harness(Harness::OpenCode, "ses_R".to_owned())),
+        source: Source::Agent,
+    };
+    w.fs.file("/w/o.txt").file("/w/gate");
+    let o = w
+        .svc()
+        .register(
+            &caller,
+            &RegisterRequest {
+                type_key: "file".to_owned(),
+                raw: RawLocator::new("/w/o.txt", PathBuf::from("/w")),
+                origin: "argv:brot object register /w/o.txt --type file".to_owned(),
+                note: None,
+                blockers: Vec::new(),
+            },
+        )
+        .unwrap()
+        .object
+        .id;
+    let k = w
+        .svc()
+        .blocker_add(
+            &caller,
+            o,
+            &BlockerSpec::Checked {
+                condition: ConditionKind::PathAbsent,
+                reference: "/w/gate".to_owned(),
+                base: None,
+            },
+            Path::new("/w"),
+        )
+        .unwrap()
+        .id;
+    w.fs.remove("/w/gate");
+    w.svc()
+        .blocker_evaluate(&caller, Scope::Caller, &FakeForge::new())
+        .unwrap();
+
+    let created = r#"{"data":{"sessionID":"ses_R"}}"#;
+    let HookOutput::SessionContext(first) = w.hook(Harness::OpenCode, "session-created", created)
+    else {
+        panic!("the first start reports the cleared blocker");
+    };
+    assert!(first.contains(&format!("{k} ")), "{first}");
+    assert_eq!(
+        w.hook(Harness::OpenCode, "session-created", created),
+        HookOutput::Nothing,
+        "already reported"
+    );
+    let rows: Vec<_> = read(&w.store, |r| r.sessions())
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.harness == Harness::OpenCode)
+        .collect();
+    assert_eq!(rows.len(), 1, "one session row");
+    assert_eq!(
+        render(
+            Harness::OpenCode,
+            "session-created",
+            &HookOutput::SessionContext("x".to_owned())
+        )
+        .as_deref(),
+        Some(r#"{"context":"x"}"#)
+    );
+}

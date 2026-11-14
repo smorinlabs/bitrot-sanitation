@@ -41,9 +41,29 @@ pub const REFRESH_DEADLINE: Duration = Duration::from_secs(120);
 /// How long the watchdog then waits for an orderly stop before exiting.
 pub const REFRESH_GRACE: Duration = Duration::from_secs(5);
 
-/// Append `refresh failed: <code>` to `hook.log`, best-effort: the refresh
+/// The watchdog's deadline: [`REFRESH_DEADLINE`]. Debug builds take
+/// `BROT_REFRESH_TEST_DEADLINE_MS` instead, so a test can reach it.
+#[must_use]
+pub fn deadline() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("BROT_REFRESH_TEST_DEADLINE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    REFRESH_DEADLINE
+}
+
+/// Append `background refresh failed: <code>` to `hook.log`: the refresh
 /// child's stderr is null, and only the code is logged.
 pub fn log_failure(code: ErrorCode) {
+    log_line(&format!("background refresh failed: {code}"));
+}
+
+/// Append one `WARN` line to `hook.log`, best-effort. `text` must hold no
+/// path or payload text.
+pub fn log_line(text: &str) {
     let Ok(dirs) = crate::paths::Dirs::from_process_env() else {
         return;
     };
@@ -57,7 +77,7 @@ pub fn log_failure(code: ErrorCode) {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     if let Ok(mut f) = options.open(&path) {
         let ts = bitrot_sanitation_core::model::format_ts(jiff::Timestamp::now());
-        let _ = writeln!(f, "{ts}  WARN background refresh failed: {code}");
+        let _ = writeln!(f, "{ts}  WARN {text}");
     }
 }
 

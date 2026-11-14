@@ -90,7 +90,15 @@ Optional fields the plugin adds at the top level:
 - **`forkedFrom`** on `session-forked`: the parent session's ID. OpenCode's fork hook gives only the new session's ID. **Send it when you can**, for example from OpenCode's own session API. brot then records `forked_from` with `link_source = hook`. Without it, brot reads `session_v2.fork_session_id` from OpenCode's database, but only when that read cannot write a file: never while OpenCode holds `-wal`/`-shm` side files beside the database. OpenCode keeps them while it runs, so **without `forkedFrom` the fork link is normally missing while OpenCode runs**.
 - **`directory`** on `tool-after`: the plugin's `ctx.location.directory`. A relative `write` path is joined to it; without it the path stays relative and registers nothing. (OpenCode does not say whether a `write` created a file, so file writes register nothing today in any case; `shell` commands register normally.)
 
-What OpenCode does not deliver, and so is not forwarded: the root session's `session.created` (the root is first seen through a tool event), and `location.shutdown` (no session; such sessions end by liveness, design §10.4).
+**Root sessions: send `session-created` yourself (recommended).** OpenCode does not deliver the root session's `session.created` to plugins (D8). The plugin should therefore run, the first time it sees a root session (one with no parent), `brot hook opencode session-created` with the minimal object:
+
+```json
+{"data":{"sessionID":"<root session ID>"}}
+```
+
+brot treats it as a session start: it prints the session-start context (§4) and, when configured, starts the background refresh (§5). Without it, a root OpenCode session gets no session-start context and no background refresh; its session row is still created, on its first tool event. Sending it again for the same session is harmless: the row is not duplicated, blockers already reported are not reported again (each session start reports only what cleared since the last one), and no second refresh starts while one for that session runs (`tests/hook_context.rs`, `tests/cli_hook_refresh.rs`).
+
+Not forwarded: `location.shutdown` (no session; such sessions end by liveness, design §10.4).
 
 **Attribution of explicit `brot` calls (FR-HOOK-4).** Calls the agent makes in its shell (`brot object register …`) find their session from the environment. OpenCode 2.3.0 sets `OPENCODE_SESSION_ID` in the agent shell, and brot reads it, so nothing is needed there. For older OpenCode versions, the plugin's `tool.execute.before` hook prefixes the shell command with exactly:
 
@@ -120,7 +128,7 @@ In the agent's shell (not in the hook), `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_
 
 Only a **session start** can print, and only when there is something to say. Every other event prints nothing.
 
-The session-start events are `session-start` (Claude Code, Codex, Muse), and for OpenCode a root `session-created` (no `parentID`) and `session-forked`. A child's `session-created` prints nothing.
+The session-start events are `session-start` (Claude Code, Codex, Muse), and for OpenCode a root `session-created` (no `parentID`; the plugin sends it itself, §2) and `session-forked`. A child's `session-created` prints nothing.
 
 When it prints, stdout is exactly one line of JSON followed by a newline:
 
@@ -152,9 +160,18 @@ The text is at most 25 lines and 5,025 characters: at most 10 items per list, ea
 - **No database creation or migration.** With no database, or one whose schema is behind, the event is logged and not recorded; the next ordinary `brot` command migrates.
 - **Time budgets** (design §10.1): `post-tool-use` p95 under 100 ms; `session-end` and `session-start` under 1 s. Measured p95 on macOS arm64, debug build: 33.4 ms for the slowest tool case, 5.7 ms for `session-end`, 8.0 ms for `session-start`. A harness timeout of 1 s or more does not cut a normal run; a hook the harness kills loses that one event.
 - **No harness configuration written,** and no file created, removed or changed in another tool's data directory.
-- **A background process at session start, only when configured.** When `session-start` is in `evaluate.triggers` (the default is `["on-demand", "session-start"]`) and the session's objects have a checked blocker, the session-start hook starts `brot blocker evaluate --session ses_<n> --trigger session-start` and returns without waiting. That child may call `gh` (pull-request blockers; NFR-2). It runs in its own process group with no terminal and no output to the harness, ends within 120 s, and at most one runs per session at a time. Removing `session-start` from `evaluate.triggers` (user or system configuration; a project file may not change it) turns it off.
+- **A background process at session start, only when configured.** When `session-start` is in `evaluate.triggers` (the default is `["on-demand", "session-start"]`) and the session's objects have a checked blocker, the session-start hook starts `brot blocker evaluate --session ses_<n> --trigger session-start` and returns without waiting. That child may call `gh` (pull-request blockers; NFR-2). It runs in its own process group with no terminal and no output to the harness, and at most one runs per session at a time. At 120 s it stops the `gh` call in flight and writes nothing; it exits by 125 s at the latest. Removing `session-start` from `evaluate.triggers` (user or system configuration; a project file may not change it) turns it off.
 
-## 6. Plugin-version discovery
+## 6. What is documented but not captured
+
+These parts of the contract come from harness documentation or are inferred from neighbouring captures, not from a captured payload (P04-TS01, `docs/research/p04-hook-payloads.md`). They are what a capture should check first.
+
+- **Codex: everything** (§2, Codex).
+- **The output envelopes.** No harness has yet been seen accepting brot's session-start output. The Claude Code, Codex and Muse envelope follows their documentation; the OpenCode `{"context": …}` object is brot's own definition for the plugin.
+- **Claude Code and Muse:** `PostCompact`, and `SessionStart` with `source` `compact`, `clear`, `resume` (Claude Code) or `fork`; these need an interactive or persisted session. Muse `resume` is captured.
+- **OpenCode:** `session-deleted` (`data.sessionID`) and the `execution-ended` interrupt with `data.reason: "shutdown"`: their field paths are inferred from the captured events.
+
+## 7. Plugin-version discovery
 
 brot stores the plugin's version with every event (`hook_events.plugin_version`), best-effort:
 

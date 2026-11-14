@@ -254,3 +254,89 @@ fn a_failed_refresh_logs_its_code_and_no_path() {
     assert!(!log.contains("brot_config.toml"), "no path: {log}");
     assert_eq!(env.gh_calls(), 0);
 }
+
+#[test]
+fn the_deadline_stops_a_slow_refresh_and_writes_nothing() {
+    let env = Env::new("refresh-deadline").with_pr_blocker();
+    let t = Instant::now();
+    let out = env
+        .cmd()
+        .env("BROT_REFRESH_TEST_DEADLINE_MS", "500")
+        .args([
+            "blocker",
+            "evaluate",
+            "--session",
+            "ses_1",
+            "--trigger",
+            "session-start",
+        ])
+        .output()
+        .unwrap();
+    let took = t.elapsed();
+    assert_eq!(out.status.code(), Some(143), "{out:?}");
+    assert!(
+        took < Duration::from_secs(GH_DELAY_S),
+        "gh was not waited for: {took:?}"
+    );
+    assert_eq!(env.blocker_state(), "open", "nothing written");
+    let n: i64 = Connection::open(&env.db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM blockers WHERE last_evaluated_at IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 0);
+    let log = std::fs::read_to_string(env.dir.join("state/brot/hook.log")).unwrap();
+    assert!(
+        log.contains("background refresh stopped at its deadline"),
+        "{log}"
+    );
+}
+
+/// The OpenCode plugin's own minimal `session-created` for a root
+/// session (docs/hook-contract.md): repeated while a refresh runs, it
+/// starts no second one.
+#[test]
+fn a_repeated_opencode_session_created_starts_one_refresh() {
+    let env = Env::new("refresh-opencode");
+    let run = |args: &[&str]| {
+        env.cmd()
+            .env("BROT_SESSION", "opencode:ses_R")
+            .args(args)
+            .assert()
+            .success();
+    };
+    run(&["object", "register", PR, "--type", "pr"]);
+    run(&[
+        "blocker",
+        "add",
+        "obj_1",
+        "--condition",
+        "pr-merged-or-closed",
+        "--ref",
+        PR,
+    ]);
+    for _ in 0..3 {
+        let out = env
+            .cmd()
+            .args(["hook", "opencode", "session-created"])
+            .write_stdin(r#"{"data":{"sessionID":"ses_R"}}"#)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty() && out.stdout.is_empty(), "{out:?}");
+    }
+    env.wait_for_refresh();
+    assert_eq!(env.gh_calls(), 1, "one refresh, not three");
+    let n: i64 = Connection::open(&env.db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sessions WHERE harness = 'opencode'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+}
