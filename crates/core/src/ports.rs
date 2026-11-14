@@ -85,6 +85,69 @@ pub trait GitPort: Send + Sync {
     /// # Errors
     /// `git` failed for a reason other than a missing ref.
     fn ref_exists(&self, repo: &Path, full_ref: &str) -> io::Result<bool>;
+
+    /// Whether `ancestor` is an ancestor of (or equal to) `descendant` in
+    /// the repository at `repo` (`git merge-base --is-ancestor`).
+    ///
+    /// # Errors
+    /// Either ref does not resolve, or `git` failed.
+    fn is_ancestor(&self, repo: &Path, ancestor: &str, descendant: &str) -> io::Result<bool>;
+
+    /// The full ref a symbolic ref points to (`git symbolic-ref -q`);
+    /// `Ok(None)` when `name` is not a symbolic ref.
+    ///
+    /// # Errors
+    /// `git` failed.
+    fn symbolic_ref(&self, repo: &Path, name: &str) -> io::Result<Option<String>>;
+
+    /// The commit SHA the full ref points to (`git rev-parse --verify`);
+    /// `Ok(None)` when the ref does not exist.
+    ///
+    /// # Errors
+    /// `git` failed for a reason other than a missing ref.
+    fn rev_parse(&self, repo: &Path, full_ref: &str) -> io::Result<Option<String>>;
+
+    /// The roots of the repository's linked worktrees (`git worktree list
+    /// --porcelain`), without the primary checkout or a bare entry.
+    ///
+    /// # Errors
+    /// `git` failed.
+    fn linked_worktrees(&self, repo: &Path) -> io::Result<Vec<PathBuf>>;
+
+    /// The repository's local branches as full refs (`refs/heads/…`).
+    ///
+    /// # Errors
+    /// `git` failed.
+    fn local_branches(&self, repo: &Path) -> io::Result<Vec<String>>;
+
+    /// Whether patch-equivalence proves `base..head` is merged into `base`:
+    /// the range holds at least one commit, no merge commit (`git cherry`
+    /// cannot see merges), and every commit has a patch-equivalent in
+    /// `base` (`git cherry <base> <head>` prints no `+` line).
+    ///
+    /// # Errors
+    /// Either revision does not resolve, or `git` failed.
+    fn patches_in_base(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool>;
+
+    /// Whether commit `sha` still exists in the repository (`git rev-parse
+    /// --verify --quiet <sha>^{commit}`); `Ok(false)` after it was
+    /// garbage-collected.
+    ///
+    /// # Errors
+    /// `git` failed.
+    fn commit_exists(&self, repo: &Path, sha: &str) -> io::Result<bool>;
+
+    /// The commits `git rev-list --first-parent <exclude>..<include>`
+    /// lists, as full SHAs, newest first.
+    ///
+    /// # Errors
+    /// Either revision does not resolve, or `git` failed.
+    fn first_parent_commits(
+        &self,
+        repo: &Path,
+        exclude: &str,
+        include: &str,
+    ) -> io::Result<Vec<String>>;
 }
 
 /// Wall-clock time.
@@ -102,4 +165,94 @@ pub struct Ports<'a> {
     pub fs: &'a dyn FsPort,
     /// Local git queries.
     pub git: &'a dyn GitPort,
+}
+
+/// A pull request's state on its forge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrState {
+    /// Open (including draft).
+    Open,
+    /// Merged.
+    Merged,
+    /// Closed without merging.
+    Closed,
+}
+
+/// The code forge (design §1.2): network calls, reachable only from
+/// `evaluate` (contract C2).
+pub trait ForgePort: Send + Sync {
+    /// The state of the PR at the canonical `url`.
+    ///
+    /// # Errors
+    /// The forge tool is missing, not authenticated, or failed.
+    fn pr_state(&self, url: &str) -> io::Result<PrState>;
+
+    /// Whether the user asked to stop (SIGINT or SIGTERM): evaluation
+    /// checks it between blockers and then writes nothing.
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+/// The ports `evaluate` may use: the local ones plus the network-capable
+/// forge. Kept apart from [`Ports`] so `canonicalize` and `locate` cannot
+/// reach the network (contract C2).
+#[derive(Clone, Copy)]
+pub struct EvalPorts<'a> {
+    /// Local ports.
+    pub local: Ports<'a>,
+    /// The forge.
+    pub forge: &'a dyn ForgePort,
+}
+
+/// Export and import files (NFR-STO-4, 7).
+pub trait DumpFiles: Send + Sync {
+    /// Read an import file; `-` reads standard input.
+    ///
+    /// # Errors
+    /// The underlying I/O error.
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
+
+    /// Write an export file, replacing any file at `path` atomically.
+    ///
+    /// # Errors
+    /// The underlying I/O error.
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+
+    /// Save the export `db prune` takes before it deletes anything, as a
+    /// new, synced file in the backups directory beside the database.
+    /// Returns its path.
+    ///
+    /// # Errors
+    /// The underlying I/O error; nothing may be pruned then.
+    fn save_backup(&self, bytes: &[u8]) -> io::Result<PathBuf>;
+}
+
+/// The facts session liveness reads (design §10.4; FR-HOOK-2). Every
+/// method may fail; the caller treats a failure as "cannot tell", which
+/// keeps the session alive.
+pub trait LivenessPort: Send + Sync {
+    /// The start time of process `pid` (`ps -o lstart=`), or `Ok(None)`
+    /// when no such process exists.
+    ///
+    /// # Errors
+    /// The check could not run.
+    fn process_started(&self, pid: i64) -> io::Result<Option<String>>;
+
+    /// The modification time of `path`, or `Ok(None)` when it is absent.
+    ///
+    /// # Errors
+    /// Any I/O error other than not-found.
+    fn modified(&self, path: &Path) -> io::Result<Option<jiff::Timestamp>>;
+
+    /// Whether the harness's own session list includes the session:
+    /// `Ok(None)` when the harness has no such list.
+    ///
+    /// # Errors
+    /// The harness has a list but it could not be read.
+    fn natively_listed(
+        &self,
+        harness: crate::model::Harness,
+        harness_session_id: &str,
+    ) -> io::Result<Option<bool>>;
 }

@@ -8,7 +8,10 @@ use predicates::str::{contains, starts_with};
 fn brot() -> Command {
     let mut cmd = cargo_bin_cmd!("brot");
     cmd.timeout(Duration::from_secs(10))
-        .env_remove("BROT_OUTPUT");
+        .env_remove("BROT_OUTPUT")
+        .envs(support::config_env())
+        .env_remove("BROT_CONFIG")
+        .current_dir(support::isolated_cwd());
     without_session_env(&mut cmd);
     cmd
 }
@@ -226,6 +229,8 @@ fn brot_in_removed_dir(dir: &std::path::Path, db: &std::path::Path, args: &[&str
     cmd.timeout(Duration::from_secs(10))
         .env_remove("BROT_OUTPUT")
         .env("BROT_DB", db)
+        .envs(support::config_env())
+        .env_remove("BROT_CONFIG")
         .arg("-c")
         .arg(r#"cd "$1" && rmdir "$1" && shift 2 && exec "$BROT_BIN" "$@""#)
         .arg("sh")
@@ -354,6 +359,8 @@ mod signals {
             .current_dir(cwd)
             .env("BROT_DB", db)
             .env_remove("BROT_OUTPUT")
+            .envs(support::config_env())
+            .env_remove("BROT_CONFIG")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -488,4 +495,25 @@ fn missing_required_argument_is_named() {
         value["error"]["message"],
         "the following required arguments were not provided: <ID>"
     );
+}
+
+/// P03-T03: `session link` is human only; a process without a terminal on
+/// stdin is refused with exit 4 and the `BROT402` envelope.
+#[test]
+fn session_link_without_a_terminal_is_refused() {
+    let db = support::fresh_db("link-no-tty");
+    brot()
+        .env("BROT_DB", &db)
+        .args([
+            "session",
+            "link",
+            "claude-code:b",
+            "--continues",
+            "claude-code:a",
+            "--json",
+        ])
+        .assert()
+        .code(4)
+        .stdout("")
+        .stderr(contains("\"code\":\"BROT402\""));
 }

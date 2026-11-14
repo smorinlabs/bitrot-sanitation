@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::ports::{Clock, FileId, FileKind, FsPort, GitPort};
+use crate::ports::{Clock, FileId, FileKind, ForgePort, FsPort, GitPort, PrState};
 
 fn not_found(path: &Path) -> io::Error {
     io::Error::new(
@@ -378,6 +378,14 @@ pub struct FakeRepo {
 #[derive(Debug, Default)]
 pub struct FakeGit {
     repos: Mutex<Vec<FakeRepo>>,
+    ancestry: Mutex<BTreeSet<(String, String)>>,
+    symbolic: Mutex<BTreeMap<String, String>>,
+    failing: Mutex<bool>,
+    tips: Mutex<BTreeMap<String, String>>,
+    equivalent: Mutex<BTreeSet<(String, String)>>,
+    merges: Mutex<BTreeSet<(String, String)>>,
+    gone: Mutex<BTreeSet<String>>,
+    first_parent: Mutex<BTreeMap<(String, String), Vec<String>>>,
 }
 
 impl FakeGit {
@@ -390,6 +398,95 @@ impl FakeGit {
     /// Add a repository.
     pub fn repo(&self, repo: FakeRepo) -> &Self {
         self.repos.lock().expect("fake git lock").push(repo);
+        self
+    }
+
+    /// Record that full ref `ancestor` is merged into full ref `descendant`
+    /// in every repository (both must still exist in the repository).
+    pub fn merged(&self, ancestor: &str, descendant: &str) -> &Self {
+        self.ancestry
+            .lock()
+            .expect("fake git lock")
+            .insert((ancestor.to_owned(), descendant.to_owned()));
+        self
+    }
+
+    /// Make symbolic ref `name` point to the full ref `target`.
+    pub fn symbolic(&self, name: &str, target: &str) -> &Self {
+        self.symbolic
+            .lock()
+            .expect("fake git lock")
+            .insert(name.to_owned(), target.to_owned());
+        self
+    }
+
+    /// Point the full ref `full_ref` at commit `sha` in every repository
+    /// (it must still exist in the repository). A ref without a tip set
+    /// here reads as `sha-<full_ref>`.
+    pub fn tip(&self, full_ref: &str, sha: &str) -> &Self {
+        self.tips
+            .lock()
+            .expect("fake git lock")
+            .insert(full_ref.to_owned(), sha.to_owned());
+        self
+    }
+
+    /// Record that every commit of `base..head` has a patch-equivalent in
+    /// `base` (a rebased copy was merged). Names are refs or commit SHAs.
+    pub fn patch_equivalent(&self, head: &str, base: &str) -> &Self {
+        self.equivalent
+            .lock()
+            .expect("fake git lock")
+            .insert((self.resolve(head), self.resolve(base)));
+        self
+    }
+
+    /// Make commit `sha` disappear, as after `git gc --prune=now`.
+    pub fn forget(&self, sha: &str) -> &Self {
+        self.gone
+            .lock()
+            .expect("fake git lock")
+            .insert(sha.to_owned());
+        self
+    }
+
+    /// Record that `base..head` holds a merge commit, which patch
+    /// equivalence cannot vouch for (review N1).
+    pub fn merge_commits_in(&self, head: &str, base: &str) -> &Self {
+        self.merges
+            .lock()
+            .expect("fake git lock")
+            .insert((self.resolve(head), self.resolve(base)));
+        self
+    }
+
+    /// Set what `rev-list --first-parent <exclude>..<include>` lists. Names
+    /// are refs or commit SHAs; unset pairs list nothing.
+    pub fn first_parent(&self, exclude: &str, include: &str, commits: &[&str]) -> &Self {
+        self.first_parent.lock().expect("fake git lock").insert(
+            (self.resolve(exclude), self.resolve(include)),
+            commits.iter().map(|c| (*c).to_owned()).collect(),
+        );
+        self
+    }
+
+    /// A ref's tip (`sha-<ref>` unless set with [`FakeGit::tip`]); any
+    /// other name is taken as a commit SHA.
+    fn resolve(&self, name: &str) -> String {
+        if !name.starts_with("refs/") {
+            return name.to_owned();
+        }
+        self.tips
+            .lock()
+            .expect("fake git lock")
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| format!("sha-{name}"))
+    }
+
+    /// Make every later merge and `rev-parse` query fail, like a broken `git`.
+    pub fn fail_merge_queries(&self) -> &Self {
+        *self.failing.lock().expect("fake git lock") = true;
         self
     }
 
@@ -438,6 +535,173 @@ impl GitPort for FakeGit {
         let r = self.find(repo).ok_or_else(|| not_a_repo(repo))?;
         Ok(r.refs.contains(full_ref))
     }
+
+    fn is_ancestor(&self, repo: &Path, ancestor: &str, descendant: &str) -> io::Result<bool> {
+        let r = self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        if *self.failing.lock().expect("fake git lock") {
+            return Err(io::Error::other("fatal: git failed"));
+        }
+        if let Some(missing) = [ancestor, descendant]
+            .into_iter()
+            .find(|x| x.starts_with("refs/") && !r.refs.contains(*x))
+        {
+            return Err(io::Error::other(format!(
+                "fatal: Not a valid object name {missing}"
+            )));
+        }
+        let (a, d) = (self.resolve(ancestor), self.resolve(descendant));
+        let ancestry = self.ancestry.lock().expect("fake git lock");
+        Ok(ancestor == descendant
+            || a == d
+            || ancestry.contains(&(ancestor.to_owned(), descendant.to_owned()))
+            || ancestry.contains(&(a, d)))
+    }
+
+    fn rev_parse(&self, repo: &Path, full_ref: &str) -> io::Result<Option<String>> {
+        let r = self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        if *self.failing.lock().expect("fake git lock") {
+            return Err(io::Error::other("fatal: git failed"));
+        }
+        Ok(r.refs.contains(full_ref).then(|| {
+            self.tips
+                .lock()
+                .expect("fake git lock")
+                .get(full_ref)
+                .cloned()
+                .unwrap_or_else(|| format!("sha-{full_ref}"))
+        }))
+    }
+
+    fn symbolic_ref(&self, repo: &Path, name: &str) -> io::Result<Option<String>> {
+        self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        Ok(self
+            .symbolic
+            .lock()
+            .expect("fake git lock")
+            .get(name)
+            .cloned())
+    }
+
+    fn linked_worktrees(&self, repo: &Path) -> io::Result<Vec<PathBuf>> {
+        let r = self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        Ok(r.worktrees.into_iter().skip(1).collect())
+    }
+
+    fn local_branches(&self, repo: &Path) -> io::Result<Vec<String>> {
+        let r = self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        Ok(r.refs
+            .into_iter()
+            .filter(|x| x.starts_with("refs/heads/"))
+            .collect())
+    }
+
+    fn commit_exists(&self, repo: &Path, sha: &str) -> io::Result<bool> {
+        self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        if *self.failing.lock().expect("fake git lock") {
+            return Err(io::Error::other("fatal: git failed"));
+        }
+        Ok(!self.gone.lock().expect("fake git lock").contains(sha))
+    }
+
+    fn patches_in_base(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool> {
+        if self.is_ancestor(repo, head, base)? {
+            return Ok(false);
+        }
+        let key = (self.resolve(head), self.resolve(base));
+        Ok(!self.merges.lock().expect("fake git lock").contains(&key)
+            && self
+                .equivalent
+                .lock()
+                .expect("fake git lock")
+                .contains(&key))
+    }
+
+    fn first_parent_commits(
+        &self,
+        repo: &Path,
+        exclude: &str,
+        include: &str,
+    ) -> io::Result<Vec<String>> {
+        self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        if *self.failing.lock().expect("fake git lock") {
+            return Err(io::Error::other("fatal: git failed"));
+        }
+        Ok(self
+            .first_parent
+            .lock()
+            .expect("fake git lock")
+            .get(&(self.resolve(exclude), self.resolve(include)))
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+/// An in-memory forge: PR states by canonical URL, with every call logged.
+#[derive(Debug, Default)]
+pub struct FakeForge {
+    states: Mutex<BTreeMap<String, PrState>>,
+    failing: Mutex<bool>,
+    calls: Mutex<Vec<String>>,
+    cancel_after: Mutex<Option<usize>>,
+}
+
+impl FakeForge {
+    /// Report a pending signal (`cancelled`) once `n` calls were made,
+    /// like SIGINT arriving during a slow `gh` call.
+    pub fn cancel_after(&self, n: usize) -> &Self {
+        *self.cancel_after.lock().expect("fake forge lock") = Some(n);
+        self
+    }
+
+    /// No PRs.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the state of the PR at `url`.
+    pub fn pr(&self, url: &str, state: PrState) -> &Self {
+        self.states
+            .lock()
+            .expect("fake forge lock")
+            .insert(url.to_owned(), state);
+        self
+    }
+
+    /// Make every later call fail, like `gh` without a login.
+    pub fn fail(&self) -> &Self {
+        *self.failing.lock().expect("fake forge lock") = true;
+        self
+    }
+
+    /// The URLs asked about, in order.
+    #[must_use]
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("fake forge lock").clone()
+    }
+}
+
+impl ForgePort for FakeForge {
+    fn pr_state(&self, url: &str) -> io::Result<PrState> {
+        self.calls
+            .lock()
+            .expect("fake forge lock")
+            .push(url.to_owned());
+        if *self.failing.lock().expect("fake forge lock") {
+            return Err(io::Error::other("gh: not logged in"));
+        }
+        self.states
+            .lock()
+            .expect("fake forge lock")
+            .get(url)
+            .copied()
+            .ok_or_else(|| io::Error::other(format!("no pull request found for {url}")))
+    }
+
+    fn cancelled(&self) -> bool {
+        let after = *self.cancel_after.lock().expect("fake forge lock");
+        after.is_some_and(|n| self.calls.lock().expect("fake forge lock").len() >= n)
+    }
 }
 
 /// A clock that returns a fixed instant, advanced by one millisecond per
@@ -471,5 +735,152 @@ impl Clock for FixedClock {
             .checked_add(jiff::SignedDuration::from_millis(1))
             .expect("fixed clock in range");
         now
+    }
+}
+
+/// In-memory [`crate::ports::DumpFiles`]: files by path, plus every backup
+/// saved, in order. `fail_backups` makes `save_backup` fail.
+#[derive(Debug, Default)]
+pub struct FakeDumpFiles {
+    /// Files by path (`-` is standard input).
+    pub files: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
+    /// Backups saved by `save_backup`, in order.
+    pub backups: Mutex<Vec<Vec<u8>>>,
+    /// Whether `save_backup` fails.
+    pub fail_backups: std::sync::atomic::AtomicBool,
+}
+
+impl crate::ports::DumpFiles for FakeDumpFiles {
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.files
+            .lock()
+            .expect("fake files lock")
+            .get(path)
+            .cloned()
+            .ok_or_else(|| not_found(path))
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.files
+            .lock()
+            .expect("fake files lock")
+            .insert(path.to_path_buf(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn save_backup(&self, bytes: &[u8]) -> io::Result<PathBuf> {
+        if self.fail_backups.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("disk full"));
+        }
+        let mut backups = self.backups.lock().expect("fake backups lock");
+        backups.push(bytes.to_vec());
+        Ok(PathBuf::from(format!(
+            "/backups/export-{}.json",
+            backups.len()
+        )))
+    }
+}
+
+/// A scripted [`LivenessPort`](crate::ports::LivenessPort): processes,
+/// file modification times, and native session lists set by the test.
+#[derive(Debug, Default)]
+pub struct FakeLiveness {
+    processes: Mutex<BTreeMap<i64, String>>,
+    mtimes: Mutex<BTreeMap<PathBuf, jiff::Timestamp>>,
+    native: Mutex<BTreeMap<&'static str, BTreeSet<String>>>,
+    failing: Mutex<bool>,
+}
+
+impl FakeLiveness {
+    /// Nothing running, no files, no native lists.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Process `pid` is running and started at `started`.
+    pub fn process(&self, pid: i64, started: &str) -> &Self {
+        self.processes
+            .lock()
+            .expect("fake liveness lock")
+            .insert(pid, started.to_owned());
+        self
+    }
+
+    /// Process `pid` has exited.
+    pub fn kill(&self, pid: i64) -> &Self {
+        self.processes
+            .lock()
+            .expect("fake liveness lock")
+            .remove(&pid);
+        self
+    }
+
+    /// `path` exists and was last modified at `at`.
+    pub fn modified_at(&self, path: impl AsRef<Path>, at: jiff::Timestamp) -> &Self {
+        self.mtimes
+            .lock()
+            .expect("fake liveness lock")
+            .insert(path.as_ref().to_path_buf(), at);
+        self
+    }
+
+    /// `harness` has a native session list holding exactly `ids`.
+    pub fn native_list(&self, harness: crate::model::Harness, ids: &[&str]) -> &Self {
+        self.native.lock().expect("fake liveness lock").insert(
+            harness.as_str(),
+            ids.iter().map(|s| (*s).to_owned()).collect(),
+        );
+        self
+    }
+
+    /// Make every check fail.
+    pub fn fail(&self) -> &Self {
+        *self.failing.lock().expect("fake liveness lock") = true;
+        self
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if *self.failing.lock().expect("fake liveness lock") {
+            Err(io::Error::other("liveness check failed"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl crate::ports::LivenessPort for FakeLiveness {
+    fn process_started(&self, pid: i64) -> io::Result<Option<String>> {
+        self.check()?;
+        Ok(self
+            .processes
+            .lock()
+            .expect("fake liveness lock")
+            .get(&pid)
+            .cloned())
+    }
+
+    fn modified(&self, path: &Path) -> io::Result<Option<jiff::Timestamp>> {
+        self.check()?;
+        Ok(self
+            .mtimes
+            .lock()
+            .expect("fake liveness lock")
+            .get(path)
+            .copied())
+    }
+
+    fn natively_listed(
+        &self,
+        harness: crate::model::Harness,
+        harness_session_id: &str,
+    ) -> io::Result<Option<bool>> {
+        self.check()?;
+        Ok(self
+            .native
+            .lock()
+            .expect("fake liveness lock")
+            .get(harness.as_str())
+            .map(|ids| ids.contains(harness_session_id)))
     }
 }

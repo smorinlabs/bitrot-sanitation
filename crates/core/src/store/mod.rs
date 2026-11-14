@@ -13,12 +13,26 @@ pub mod contract;
 
 pub use memory::InMemoryStore;
 
+use crate::dbio::{Snapshot, Tables};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    ActionId, ActionRow, BlockerId, BlockerRow, Harness, NewBlocker, NewObject, NoteRow, ObjectId,
-    ObjectLinkRow, ObjectRow, RegistrationId, RegistrationRow, SessionId, SessionLinkRow,
-    SessionRow, Source, StartSource, StatusUpdate,
+    Action, ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, Liveness,
+    NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
+    RegistrationRow, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource,
+    StatusUpdate,
 };
+
+/// Action kinds that do not relate a session to an object by intent, so
+/// the D-21 scope ignores them (design §7, as built P03): a session that
+/// evaluates or reconciles another session's object does not take it on.
+pub const NON_SCOPING_ACTIONS: &[Action] = &[
+    Action::BlockerEvaluate,
+    Action::Doctor,
+    Action::DoctorFix,
+    Action::CheckRun,
+    Action::Import,
+    Action::Prune,
+];
 
 /// Result alias for store calls.
 pub type StoreResult<T> = Result<T, BrotError>;
@@ -48,7 +62,8 @@ pub trait StoreRead {
     ) -> StoreResult<Option<ObjectRow>>;
 
     /// Objects ordered by ID: all of them, or (D-7 base) those with at least
-    /// one action-log entry from `session`.
+    /// one action-log entry from `session` whose action is not in
+    /// [`NON_SCOPING_ACTIONS`].
     ///
     /// # Errors
     /// Storage failure.
@@ -117,10 +132,33 @@ pub trait StoreRead {
     /// # Errors
     /// Storage failure.
     fn session_links(&self, session: SessionId) -> StoreResult<Vec<SessionLinkRow>>;
+
+    /// Every table, row by row, for `db export` (NFR-STO-4).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn snapshot(&self) -> StoreResult<Snapshot>;
+
+    /// The D-21 walk (design §7): `session` plus every session reached from
+    /// it over `continues` and `spawned` links (`src` to `dst`), recursively;
+    /// `forked_from` is never followed. Terminates on cycles. Ordered by ID.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn related_sessions(&self, session: SessionId) -> StoreResult<Vec<SessionId>>;
+
+    /// Objects with an action-log entry from any of
+    /// [`related_sessions`](Self::related_sessions)`(session)`, ordered by ID.
+    /// Entries whose action is in [`NON_SCOPING_ACTIONS`] do not count.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn related_objects(&self, session: SessionId) -> StoreResult<Vec<ObjectRow>>;
 }
 
-/// Writes, inside one write transaction. There is deliberately no way to
-/// change or remove an action-log entry (FR-OBJ-11).
+/// Writes, inside one write transaction. No primitive changes an
+/// action-log entry, and only [`StoreTx::prune_objects`] removes any
+/// (FR-OBJ-11, NFR-STO-7).
 pub trait StoreTx: StoreRead {
     /// Insert an object; fails if (type, locator) exists.
     ///
@@ -195,11 +233,72 @@ pub trait StoreTx: StoreRead {
         now: &str,
     ) -> StoreResult<()>;
 
+    /// Record one evaluation of a checked blocker (FR-STAT-8): its result
+    /// (`true`, `false`, or `unknown`), the time, and its state after it.
+    ///
+    /// # Errors
+    /// Storage failure, an invalid result, or the blocker does not exist.
+    fn record_evaluation(
+        &mut self,
+        id: BlockerId,
+        result: &str,
+        state: BlockerState,
+        now: &str,
+    ) -> StoreResult<()>;
+
     /// Append an action-log entry (its `id` field is ignored).
     ///
     /// # Errors
     /// Storage failure.
     fn append_action(&mut self, action: &ActionRow) -> StoreResult<ActionId>;
+
+    /// Insert exported rows as they are, keeping their IDs, parents first
+    /// (`db import`). Tables absent from `tables` are skipped.
+    ///
+    /// # Errors
+    /// An unknown table or column, a constraint violation, or storage
+    /// failure.
+    fn import_tables(&mut self, tables: &Tables) -> StoreResult<()>;
+
+    /// Delete these objects and every row that refers to them, their
+    /// action-log entries included (`db prune`, NFR-STO-7). The only way to
+    /// remove an action-log entry; SQLite allows it by setting
+    /// `prune_in_progress` for the duration (design §3.2).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn prune_objects(&mut self, ids: &[ObjectId]) -> StoreResult<()>;
+
+    /// Add a session link; `Ok(false)` when (src, dst, kind) already exists.
+    ///
+    /// # Errors
+    /// Storage failure, a self-link, an unknown kind or link source, or
+    /// either session does not exist.
+    fn insert_session_link(&mut self, link: &SessionLinkRow, now: &str) -> StoreResult<bool>;
+
+    /// Write a session's liveness and when it was checked.
+    ///
+    /// # Errors
+    /// Storage failure, or the session does not exist.
+    fn set_session_liveness(
+        &mut self,
+        id: SessionId,
+        liveness: Liveness,
+        checked_at: &str,
+    ) -> StoreResult<()>;
+
+    /// Record the facts liveness reads (design §10.4): transcript path,
+    /// harness PID, and that process's start time.
+    ///
+    /// # Errors
+    /// Storage failure, or the session does not exist.
+    fn set_session_process(&mut self, id: SessionId, process: &SessionProcess) -> StoreResult<()>;
+
+    /// Set or clear the `orphaned` flag (FR-OBJ-4d); moves `updated_at`.
+    ///
+    /// # Errors
+    /// Storage failure, or the object does not exist.
+    fn set_orphaned(&mut self, id: ObjectId, orphaned: bool, now: &str) -> StoreResult<()>;
 }
 
 /// The persistence port: short read and write transactions.

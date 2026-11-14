@@ -433,6 +433,24 @@ pub struct SessionRow {
     pub started_at: String,
     /// End time.
     pub ended_at: Option<String>,
+    /// The harness process ID recorded at `SessionStart` (FR-HOOK-2).
+    pub harness_pid: Option<i64>,
+    /// That process's start time, as the liveness port reports it; guards
+    /// against PID reuse (design §10.4).
+    pub harness_pid_started: Option<String>,
+    /// When liveness was last checked (design §10.4).
+    pub liveness_checked_at: Option<String>,
+}
+
+/// The process facts liveness reads (design §10.4), written together.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionProcess {
+    /// Transcript location (FR-SES-2).
+    pub transcript_path: Option<String>,
+    /// Harness process ID.
+    pub harness_pid: Option<i64>,
+    /// That process's start time.
+    pub harness_pid_started: Option<String>,
 }
 
 /// A session link (design §3.2 `session_links`).

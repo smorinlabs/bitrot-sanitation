@@ -1,0 +1,102 @@
+---
+source: crates/cli/src/tests_support.rs
+expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\", \"json\"]))"
+---
+{
+  "doctor": {
+    "changes": 2,
+    "checked": true,
+    "cleaning": {
+      "objects": [],
+      "recovery": "recovery of objects stuck in cleaning is not available yet (it arrives with clean, P05)"
+    },
+    "database": {
+      "filesystem": "apfs",
+      "network": false,
+      "path": "/Users/s/.local/share/brot/brot.db",
+      "schema": {
+        "found": 2,
+        "latest": 2,
+        "state": "current"
+      }
+    },
+    "evaluation": {
+      "blockers": 1,
+      "ran": true
+    },
+    "fix": false,
+    "objects": [
+      {
+        "blockers": [
+          {
+            "computed": "satisfied",
+            "condition": "pr-merged-or-closed",
+            "id": "blk_1",
+            "reference": "https://github.com/o/x/pull/12",
+            "result": "true",
+            "stored": "open"
+          }
+        ],
+        "changes": [
+          "blk_1 open → satisfied (pr-merged-or-closed: true)",
+          "status blocked → active (no open blockers)"
+        ],
+        "computed": "active",
+        "computed_orphaned": false,
+        "computed_reason": "no open blockers",
+        "existence": "exists",
+        "fix_recommended": true,
+        "fixed": false,
+        "id": "obj_1",
+        "locator": "/Users/s/tmp/out.csv",
+        "notes": [],
+        "stored": "blocked",
+        "stored_orphaned": false,
+        "type": "file"
+      },
+      {
+        "blockers": [],
+        "changes": [],
+        "computed": "active",
+        "computed_orphaned": false,
+        "computed_reason": "registered",
+        "existence": "unknown",
+        "existence_reason": "checking a PR needs the network",
+        "fix_recommended": false,
+        "fixed": false,
+        "id": "obj_2",
+        "locator": "https://github.com/o/x/pull/12",
+        "notes": [],
+        "stored": "active",
+        "stored_orphaned": false,
+        "type": "pr"
+      },
+      {
+        "blockers": [],
+        "changes": [
+          "status active → gone (found missing by doctor)"
+        ],
+        "computed": "gone",
+        "computed_orphaned": false,
+        "computed_reason": "found missing by doctor",
+        "existence": "gone",
+        "fix_recommended": true,
+        "fixed": false,
+        "id": "obj_3",
+        "locator": "/Users/s/tmp/gone.txt",
+        "notes": [],
+        "stored": "active",
+        "stored_orphaned": false,
+        "type": "file"
+      }
+    ],
+    "sessions": [
+      {
+        "computed": "active",
+        "reason": "no harness PID recorded; no transcript recorded",
+        "session": "ses_1",
+        "stored": "active"
+      }
+    ]
+  }
+}

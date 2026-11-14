@@ -7,12 +7,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bitrot_sanitation_core::model::{
-    ActionId, ActionRow, BlockerId, BlockerRow, Harness, NewBlocker, NewObject, NoteRow, ObjectId,
-    ObjectLinkRow, ObjectRow, RegistrationId, RegistrationRow, SessionId, SessionLinkRow,
-    SessionRow, Source, StartSource, StatusUpdate,
+    ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, Liveness, NewBlocker,
+    NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId, RegistrationRow,
+    SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
 };
 use bitrot_sanitation_core::store::{Store, StoreRead, StoreResult, StoreTx};
 use bitrot_sanitation_core::{BrotError, ErrorCode};
+use rusqlite::config::DbConfig;
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use rusqlite_migration::{M, Migrations};
@@ -49,14 +50,20 @@ pub fn migrations() -> Migrations<'static> {
             },
         ),
         M::up(include_str!("migrations/002_action_log_no_replace.sql")),
+        M::up(include_str!("migrations/003_fk_indexes.sql")),
     ])
 }
 
 /// The schema version this binary migrates to.
 #[must_use]
 pub fn latest_version() -> usize {
-    2
+    3
 }
+
+/// The oldest schema version whose rows fit the latest unchanged:
+/// migrations 2 and 3 add only a trigger and indexes, so an export from v1
+/// or v2 imports as it is.
+pub const ROWS_FIT_FROM: i64 = 1;
 
 fn db_error(e: &rusqlite::Error) -> BrotError {
     BrotError::new(ErrorCode::Io, format!("database: {e}"))
@@ -273,6 +280,120 @@ impl SqliteStore {
     }
 }
 
+/// What [`SqliteStore::open_unmigrated`] found.
+#[derive(Debug)]
+pub enum Unmigrated {
+    /// The schema is at [`latest_version`]; the store is ready.
+    Current(SqliteStore),
+    /// The schema is behind, at this version (0: an empty file).
+    Behind(i64),
+    /// No file at the path.
+    Missing,
+}
+
+impl SqliteStore {
+    /// Open an existing database without creating, converting, or
+    /// migrating anything: the report-only `doctor` path (FR-STAT-9,
+    /// design §4). No directory is created, the journal mode is left as it
+    /// is, and `migrate.lock` is never taken. The connection is read-write,
+    /// because report-only `doctor` still appends its one `doctor` entry; a
+    /// schema behind this binary is returned as [`Unmigrated::Behind`] and
+    /// the connection is closed at once, so nothing reads it with newer
+    /// code.
+    ///
+    /// Side files: SQLite may create `<db>-wal` and `<db>-shm` while a WAL
+    /// database is open; when none existed beforehand they are removed again
+    /// when the store closes. When either existed beforehand (another
+    /// process has the database open, or left them behind), the WAL is made
+    /// persistent, so closing removes neither (a missing one may then be
+    /// created and left in place).
+    ///
+    /// The database file: a schema that is behind or too new is closed
+    /// without a checkpoint, so frames another process left in the WAL stay
+    /// there and the file's bytes do not change. (With no side files
+    /// beforehand the WAL is empty, so the close writes nothing either.) A
+    /// current schema is closed normally: that store appends the `doctor`
+    /// entry, and the close checkpoints the WAL into the file.
+    ///
+    /// # Errors
+    /// `BROT501` for a newer schema; `BROT101` for database failures.
+    pub fn open_unmigrated(
+        path: &Path,
+        busy: Duration,
+        cancelled: Cancelled,
+    ) -> Result<Unmigrated, BrotError> {
+        match fs::metadata(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Unmigrated::Missing),
+            Err(e) => {
+                return Err(BrotError::new(
+                    ErrorCode::Io,
+                    format!("{}: {e}", path.display()),
+                ));
+            }
+        }
+        // SQLite keeps `-wal` and `-shm` beside the real file, so a symlink
+        // at `path` is resolved before looking for them, and the resolved
+        // path is the one opened.
+        let real = fs::canonicalize(path)
+            .map_err(|e| BrotError::new(ErrorCode::Io, format!("{}: {e}", path.display())))?;
+        let path = real.as_path();
+        let side_existed = ["-wal", "-shm"].iter().any(|s| {
+            let mut p = path.as_os_str().to_owned();
+            p.push(s);
+            fs::symlink_metadata(Path::new(&p)).is_ok()
+        });
+        let open = |flags: rusqlite::OpenFlags| -> Result<Connection, BrotError> {
+            let mut conn = Connection::open_with_flags(
+                path,
+                flags
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+            )
+            .map_err(|e| db_error(&e))?;
+            set_busy_handler(&mut conn, busy, &cancelled).map_err(|e| db_error(&e))?;
+            if side_existed {
+                let mut persist: std::ffi::c_int = 1;
+                conn.file_control(
+                    Some(rusqlite::MAIN_DB),
+                    rusqlite::FileControl::PersistWal(&mut persist),
+                )
+                .map_err(|e| db_error_at("persist_wal", &e))?;
+                // A WAL that already existed may hold another process's
+                // frames; closing must not checkpoint them into the file.
+                conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                    .map_err(|e| db_error_at("no_ckpt_on_close", &e))?;
+            }
+            Ok(conn)
+        };
+        // Read-write even for the version check: a read-only connection to
+        // a WAL database still creates `-wal` and `-shm` but cannot remove
+        // them on close, so it would leave files behind.
+        let mut conn = open(rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let found = user_version(&conn)?;
+        let latest = i64::try_from(latest_version()).unwrap_or(i64::MAX);
+        if found > latest {
+            return Err(too_new(found));
+        }
+        if found < latest {
+            return Ok(Unmigrated::Behind(found));
+        }
+        // A current schema gets the normal close: this store appends the
+        // `doctor` entry, so it writes anyway, and a checkpoint on close
+        // keeps the WAL from growing.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
+            .map_err(|e| db_error_at("no_ckpt_on_close", &e))?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| db_error_at("foreign_keys", &e))?;
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(|e| db_error_at("synchronous", &e))?;
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
+        Ok(Unmigrated::Current(Self {
+            conn: Mutex::new(conn),
+        }))
+    }
+}
+
 impl Store for SqliteStore {
     fn read(&self, f: &mut dyn FnMut(&dyn StoreRead) -> StoreResult<()>) -> StoreResult<()> {
         let mut conn = self.conn.lock().expect("sqlite store lock");
@@ -334,7 +455,8 @@ fn object_row(r: &Row<'_>) -> rusqlite::Result<ObjectRow> {
 }
 
 const SESSION_COLS: &str = "id, harness, harness_session_id, start_cwd, start_source, \
-     transcript_path, liveness, started_at, ended_at";
+     transcript_path, liveness, started_at, ended_at, harness_pid, harness_pid_started, \
+     liveness_checked_at";
 
 fn session_row(r: &Row<'_>) -> rusqlite::Result<SessionRow> {
     Ok(SessionRow {
@@ -347,8 +469,22 @@ fn session_row(r: &Row<'_>) -> rusqlite::Result<SessionRow> {
         liveness: parsed(r, 6)?,
         started_at: r.get(7)?,
         ended_at: r.get(8)?,
+        harness_pid: r.get(9)?,
+        harness_pid_started: r.get(10)?,
+        liveness_checked_at: r.get(11)?,
     })
 }
+
+/// `NON_SCOPING_ACTIONS` as SQL text; the store contract checks they agree.
+const NON_SCOPING: &str =
+    "'blocker-evaluate', 'doctor', 'doctor-fix', 'check-run', 'import', 'prune'";
+
+/// The D-21 walk (design §7). `UNION`, not `UNION ALL`, so cycles end.
+const SCOPE_CTE: &str = "WITH RECURSIVE scope(sid) AS (\
+     SELECT ?1 \
+     UNION \
+     SELECT l.dst FROM session_links AS l JOIN scope AS s ON l.src = s.sid \
+     WHERE l.kind IN ('continues', 'spawned'))";
 
 const BLOCKER_COLS: &str = "id, object_id, kind, condition, reference, text, state, last_result, \
      last_evaluated_at, created_by_session, resolved_by_session, resolved_note, created_at, \
@@ -467,7 +603,8 @@ impl StoreRead for Db<'_> {
             Some(s) => self.all(
                 &format!(
                     "SELECT {OBJECT_COLS} FROM objects WHERE id IN \
-                     (SELECT object_id FROM action_log WHERE session_id = ?1) ORDER BY id"
+                     (SELECT object_id FROM action_log WHERE session_id = ?1 \
+                     AND action NOT IN ({NON_SCOPING})) ORDER BY id"
                 ),
                 [s.0],
                 object_row,
@@ -595,7 +732,7 @@ impl StoreRead for Db<'_> {
     fn session_links(&self, session: SessionId) -> StoreResult<Vec<SessionLinkRow>> {
         self.all(
             "SELECT src, dst, kind, link_source, rule FROM session_links \
-             WHERE src = ?1 OR dst = ?1 ORDER BY created_at, src, dst",
+             WHERE src = ?1 OR dst = ?1 ORDER BY created_at, src, dst, kind",
             [session.0],
             |r| {
                 Ok(SessionLinkRow {
@@ -608,14 +745,41 @@ impl StoreRead for Db<'_> {
             },
         )
     }
+
+    fn snapshot(&self) -> StoreResult<bitrot_sanitation_core::dbio::Snapshot> {
+        crate::dbio::snapshot(self.conn)
+    }
+
+    fn related_sessions(&self, session: SessionId) -> StoreResult<Vec<SessionId>> {
+        self.all(
+            &format!("{SCOPE_CTE} SELECT sid FROM scope ORDER BY sid"),
+            [session.0],
+            |r| Ok(SessionId(r.get(0)?)),
+        )
+    }
+
+    fn related_objects(&self, session: SessionId) -> StoreResult<Vec<ObjectRow>> {
+        self.all(
+            &format!(
+                "{SCOPE_CTE} SELECT {OBJECT_COLS} FROM objects WHERE id IN \
+                 (SELECT a.object_id FROM action_log AS a \
+                  WHERE a.session_id IN (SELECT sid FROM scope) AND a.object_id IS NOT NULL \
+                  AND a.action NOT IN ({NON_SCOPING})) \
+                 ORDER BY id"
+            ),
+            [session.0],
+            object_row,
+        )
+    }
 }
 
 impl StoreTx for Db<'_> {
     fn insert_object(&mut self, o: &NewObject) -> StoreResult<ObjectId> {
+        let id = crate::dbio::next_id(self.conn, "objects")?;
         self.insert(
-            "INSERT INTO objects (type, subtype, locator_key, locator_json, status, \
+            "INSERT INTO objects (id, type, subtype, locator_key, locator_json, status, \
              needs_validation, status_checked_at, status_reason, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7, ?7)",
+             VALUES (?9, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7, ?7)",
             params![
                 o.type_key,
                 o.subtype,
@@ -625,6 +789,7 @@ impl StoreTx for Db<'_> {
                 o.needs_validation,
                 o.now,
                 o.status_reason,
+                id
             ],
         )
         .map(ObjectId)
@@ -658,10 +823,18 @@ impl StoreTx for Db<'_> {
         origin: &str,
         now: &str,
     ) -> StoreResult<RegistrationId> {
+        let id = crate::dbio::next_id(self.conn, "registrations")?;
         self.insert(
-            "INSERT INTO registrations (object_id, session_id, source, origin, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![object.0, session.map(|s| s.0), source.as_str(), origin, now],
+            "INSERT INTO registrations (id, object_id, session_id, source, origin, created_at) \
+             VALUES (?6, ?1, ?2, ?3, ?4, ?5)",
+            params![
+                object.0,
+                session.map(|s| s.0),
+                source.as_str(),
+                origin,
+                now,
+                id
+            ],
         )
         .map(RegistrationId)
     }
@@ -673,28 +846,30 @@ impl StoreTx for Db<'_> {
         start_source: StartSource,
         now: &str,
     ) -> StoreResult<SessionId> {
+        let id = crate::dbio::next_id(self.conn, "sessions")?;
         self.insert(
-            "INSERT INTO sessions (harness, harness_session_id, start_source, started_at) \
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO sessions (id, harness, harness_session_id, start_source, started_at) \
+             VALUES (?5, ?1, ?2, ?3, ?4)",
             params![
                 harness.as_str(),
                 harness_session_id,
                 start_source.as_str(),
-                now
+                now,
+                id
             ],
         )
         .map(SessionId)
     }
 
     fn insert_note(&mut self, n: &NoteRow) -> StoreResult<()> {
+        let id = crate::dbio::next_id(self.conn, "notes")?;
         self.exec(
-            "INSERT INTO notes (object_id, session_id, body, created_at) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO notes (id, object_id, session_id, body, created_at) VALUES (?5, ?1, ?2, ?3, ?4)",
             params![
                 n.object_id.0,
                 n.session_id.map(|s| s.0),
                 n.body,
-                n.created_at
-            ],
+                n.created_at, id],
         )
         .map(drop)
     }
@@ -715,9 +890,10 @@ impl StoreTx for Db<'_> {
         session: Option<SessionId>,
         now: &str,
     ) -> StoreResult<BlockerId> {
+        let id = crate::dbio::next_id(self.conn, "blockers")?;
         self.insert(
-            "INSERT INTO blockers (object_id, kind, condition, reference, text, \
-             created_by_session, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO blockers (id, object_id, kind, condition, reference, text, \
+             created_by_session, created_at) VALUES (?8, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 object.0,
                 b.kind.as_str(),
@@ -726,6 +902,7 @@ impl StoreTx for Db<'_> {
                 b.text,
                 session.map(|s| s.0),
                 now,
+                id
             ],
         )
         .map(BlockerId)
@@ -750,11 +927,31 @@ impl StoreTx for Db<'_> {
         }
     }
 
+    fn record_evaluation(
+        &mut self,
+        id: BlockerId,
+        result: &str,
+        state: BlockerState,
+        now: &str,
+    ) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE blockers SET state = ?2, last_result = ?3, last_evaluated_at = ?4 \
+             WHERE id = ?1",
+            params![id.0, state.as_str(), result, now],
+        )?;
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(BrotError::new(ErrorCode::Io, format!("no blocker {id}")))
+        }
+    }
+
     fn append_action(&mut self, a: &ActionRow) -> StoreResult<ActionId> {
+        let id = crate::dbio::next_id(self.conn, "action_log")?;
         self.insert(
-            "INSERT INTO action_log (ts, action, object_id, session_id, harness, trust, \
+            "INSERT INTO action_log (id, ts, action, object_id, session_id, harness, trust, \
              hostname, machine_id, os_user, brot_version, detail) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             VALUES (?12, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 a.ts,
                 a.action.as_str(),
@@ -767,8 +964,132 @@ impl StoreTx for Db<'_> {
                 a.os_user,
                 a.brot_version,
                 a.detail,
+                id
             ],
         )
         .map(ActionId)
+    }
+
+    fn import_tables(&mut self, tables: &bitrot_sanitation_core::dbio::Tables) -> StoreResult<()> {
+        crate::dbio::import_tables(self.conn, tables)
+    }
+
+    fn prune_objects(&mut self, ids: &[ObjectId]) -> StoreResult<()> {
+        crate::dbio::prune_objects(self.conn, ids)
+    }
+
+    fn insert_session_link(&mut self, l: &SessionLinkRow, now: &str) -> StoreResult<bool> {
+        self.exec(
+            "INSERT INTO session_links (src, dst, kind, link_source, rule, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (src, dst, kind) DO NOTHING",
+            params![l.src.0, l.dst.0, l.kind, l.link_source, l.rule, now],
+        )
+        .map(|n| n == 1)
+    }
+
+    fn set_session_liveness(
+        &mut self,
+        id: SessionId,
+        liveness: Liveness,
+        checked_at: &str,
+    ) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE sessions SET liveness = ?2, liveness_checked_at = ?3 WHERE id = ?1",
+            params![id.0, liveness.as_str(), checked_at],
+        )?;
+        one_row(n, || format!("no session {id}"))
+    }
+
+    fn set_session_process(&mut self, id: SessionId, p: &SessionProcess) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE sessions SET transcript_path = ?2, harness_pid = ?3, \
+             harness_pid_started = ?4 WHERE id = ?1",
+            params![
+                id.0,
+                p.transcript_path,
+                p.harness_pid,
+                p.harness_pid_started
+            ],
+        )?;
+        one_row(n, || format!("no session {id}"))
+    }
+
+    fn set_orphaned(&mut self, id: ObjectId, orphaned: bool, now: &str) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE objects SET orphaned = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id.0, orphaned, now],
+        )?;
+        one_row(n, || format!("no object {id}"))
+    }
+}
+
+fn one_row(n: usize, what: impl FnOnce() -> String) -> StoreResult<()> {
+    if n == 1 {
+        Ok(())
+    } else {
+        Err(BrotError::new(ErrorCode::Io, what()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    use bitrot_sanitation_core::model::{NewObject, Status};
+    use bitrot_sanitation_core::store::{self, Store};
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+    use super::SqliteStore;
+
+    /// Every insert runs the same statement text whatever ID it assigns,
+    /// so `prepare_cached` reuses one prepared statement instead of
+    /// preparing a new one per row.
+    #[test]
+    fn inserts_keep_their_statement_text_constant() {
+        let dir = std::env::temp_dir().join(format!(
+            "brot-sqlite-trace-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        let store = SqliteStore::open(&dir.join("brot.db")).unwrap();
+        let seen: Arc<StdMutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |e: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = e
+                        && sql.starts_with("INSERT INTO objects")
+                    {
+                        sink.lock().unwrap().push(sql.to_owned());
+                    }
+                }),
+            )
+            .unwrap();
+        for k in 0..3 {
+            store::write(&store as &dyn Store, |tx| {
+                tx.insert_object(&NewObject {
+                    type_key: "file".to_owned(),
+                    subtype: None,
+                    locator_key: format!("/w/{k}"),
+                    locator_json: "{}".to_owned(),
+                    status: Status::Active,
+                    needs_validation: false,
+                    status_reason: "registered".to_owned(),
+                    now: "2026-11-14T00:00:00.000Z".to_owned(),
+                })
+            })
+            .unwrap();
+        }
+        let texts = seen.lock().unwrap().clone();
+        assert_eq!(texts.len(), 3, "{texts:#?}");
+        assert!(
+            texts.iter().all(|t| *t == texts[0]),
+            "distinct texts: {texts:#?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

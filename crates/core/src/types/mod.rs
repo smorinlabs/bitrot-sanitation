@@ -17,12 +17,14 @@ use serde_json::Value;
 
 use crate::error::{BrotError, ErrorCode};
 use crate::model::ConditionKind;
-use crate::ports::Ports;
+use crate::ports::{EvalPorts, Ports};
 
 pub use cloud::CloudType;
 pub use custom::CustomType;
-pub use git::{BranchType, WorktreeType};
-pub use path::PathType;
+pub use git::{
+    BranchMergedRef, BranchType, WorktreeType, branch_merged_reference, is_legacy_branch_merged,
+};
+pub use path::{PathType, containing_directory_missing, is_location_missing};
 pub use pr::{PrType, canonical_pr_url};
 
 /// Raw user or hook input for one locator.
@@ -155,6 +157,68 @@ pub enum Existence {
     Unknown(String),
 }
 
+/// The result of evaluating a condition (design §6.1): never an error.
+/// A port failure is `Unknown` with its reason (contract C3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tri {
+    /// The condition holds.
+    True,
+    /// The condition does not hold.
+    False,
+    /// The condition does not hold, with a reason worth showing.
+    FalseBecause(String),
+    /// It could not be decided, with the reason.
+    Unknown(String),
+}
+
+impl Tri {
+    /// The stored `blockers.last_result` text.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Tri::True => "true",
+            Tri::False | Tri::FalseBecause(_) => "false",
+            Tri::Unknown(_) => "unknown",
+        }
+    }
+}
+
+/// A checked blocker's condition and its stored exact reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Condition<'a> {
+    /// The condition kind.
+    pub kind: ConditionKind,
+    /// The canonical reference stored with the blocker.
+    pub reference: &'a str,
+}
+
+/// The built-in type that evaluates `kind` (design §6.2); `None` for
+/// `object-cleaned`, which core evaluates from the store.
+#[must_use]
+pub const fn condition_owner(kind: ConditionKind) -> Option<&'static str> {
+    match kind {
+        ConditionKind::PathAbsent => Some("file"),
+        ConditionKind::BranchMerged => Some("branch"),
+        ConditionKind::PrMergedOrClosed => Some("pr"),
+        ConditionKind::CloudGone => Some("cloud"),
+        ConditionKind::ObjectCleaned => None,
+    }
+}
+
+/// Evaluate `cond` through `t`, but only when `t` declares it (contract
+/// C8): an undeclared condition is `Unknown` and touches no port.
+pub fn evaluate_declared(t: &dyn ObjectType, cond: &Condition<'_>, ports: &EvalPorts<'_>) -> Tri {
+    if t.conditions().contains(&cond.kind) {
+        t.evaluate(cond, ports)
+    } else {
+        not_declared(t.key(), cond.kind)
+    }
+}
+
+pub(crate) fn not_declared(key: &str, kind: ConditionKind) -> Tri {
+    Tri::Unknown(format!("type {key} does not evaluate {kind}"))
+}
+
 /// One object type (design §6.1).
 pub trait ObjectType: Send + Sync {
     /// The stable type key stored in `objects.type`.
@@ -177,6 +241,23 @@ pub trait ObjectType: Send + Sync {
     /// The checked-blocker conditions this type evaluates (FR-OBJ-7).
     fn conditions(&self) -> &'static [ConditionKind] {
         &[]
+    }
+
+    /// Evaluate a checked-blocker condition this type declares in
+    /// [`ObjectType::conditions`] (FR-OBJ-7). Never fails: a port failure is
+    /// [`Tri::Unknown`] (contract C3). A condition the type does not declare
+    /// is `Unknown` without any port call (contract C8).
+    fn evaluate(&self, cond: &Condition<'_>, _ports: &EvalPorts<'_>) -> Tri {
+        not_declared(self.key(), cond.kind)
+    }
+
+    /// Unregistered things of this type near the registered locators
+    /// `near` (FR-STAT-3), as canonical locators. Local reads only; the
+    /// caller drops the ones already registered. One result per item (or
+    /// per repository that cannot be listed), so a failure hides nothing
+    /// else. Default: none.
+    fn discover(&self, _near: &[Locator], _ports: &Ports<'_>) -> Vec<Result<Locator, BrotError>> {
+        Vec::new()
     }
 }
 

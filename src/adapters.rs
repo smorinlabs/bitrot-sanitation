@@ -4,8 +4,12 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
-use bitrot_sanitation_core::ports::{Clock, FileId, FileKind, FsPort, GitPort};
+use bitrot_sanitation_core::model::Harness;
+use bitrot_sanitation_core::ports::{
+    Clock, FileId, FileKind, ForgePort, FsPort, GitPort, LivenessPort, PrState,
+};
 use bitrot_sanitation_core::service::HostFacts;
 
 /// The real filesystem.
@@ -115,6 +119,319 @@ impl GitPort for GitCli {
             )),
         }
     }
+
+    fn is_ancestor(&self, repo: &Path, ancestor: &str, descendant: &str) -> io::Result<bool> {
+        let out = Self::run(
+            repo,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                "--end-of-options",
+                ancestor,
+                descendant,
+            ],
+        )?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(io::Error::other(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            )),
+        }
+    }
+
+    fn rev_parse(&self, repo: &Path, full_ref: &str) -> io::Result<Option<String>> {
+        if !self.ref_exists(repo, full_ref)? {
+            return Ok(None);
+        }
+        let spec = format!("{full_ref}^{{commit}}");
+        Self::stdout_line(repo, &["rev-parse", "--verify", "--end-of-options", &spec]).map(Some)
+    }
+
+    fn symbolic_ref(&self, repo: &Path, name: &str) -> io::Result<Option<String>> {
+        let out = Self::run(repo, &["symbolic-ref", "-q", "--", name])?;
+        match out.status.code() {
+            Some(0) => Ok(Some(
+                String::from_utf8_lossy(&out.stdout).trim_end().to_owned(),
+            )),
+            Some(1) => Ok(None),
+            _ => Err(io::Error::other(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            )),
+        }
+    }
+
+    fn linked_worktrees(&self, repo: &Path) -> io::Result<Vec<PathBuf>> {
+        let text = Self::stdout_line(repo, &["worktree", "list", "--porcelain", "-z"])?;
+        Ok(linked_worktrees_from_porcelain(&text))
+    }
+
+    fn local_branches(&self, repo: &Path) -> io::Result<Vec<String>> {
+        let text = Self::stdout_line(
+            repo,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+        )?;
+        Ok(text
+            .lines()
+            .filter(|l| l.starts_with("refs/heads/"))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn commit_exists(&self, repo: &Path, sha: &str) -> io::Result<bool> {
+        let spec = format!("{sha}^{{commit}}");
+        let out = Self::run(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &spec,
+            ],
+        )?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(io::Error::other(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            )),
+        }
+    }
+
+    fn patches_in_base(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool> {
+        if [base, head].iter().any(|r| r.starts_with('-')) {
+            return Err(io::Error::other("a revision may not start with '-'"));
+        }
+        // `git cherry` skips merge commits, so a range holding one (an
+        // evil merge, a hand-made resolution) is never proved (review N1).
+        let range = format!("{base}..{head}");
+        let merges =
+            Self::stdout_line(repo, &["rev-list", "--merges", "--end-of-options", &range])?;
+        if !merges.is_empty() {
+            return Ok(false);
+        }
+        let text = Self::stdout_line(repo, &["cherry", base, head])?;
+        Ok(text.lines().next().is_some() && !text.lines().any(|l| l.starts_with('+')))
+    }
+
+    fn first_parent_commits(
+        &self,
+        repo: &Path,
+        exclude: &str,
+        include: &str,
+    ) -> io::Result<Vec<String>> {
+        let range = format!("{exclude}..{include}");
+        let text = Self::stdout_line(
+            repo,
+            &["rev-list", "--first-parent", "--end-of-options", &range],
+        )?;
+        Ok(text.lines().map(str::to_owned).collect())
+    }
+}
+
+/// The linked worktree roots in `git worktree list --porcelain -z` output:
+/// every `worktree <path>` record but the first (the primary checkout) and
+/// any marked `bare`. Fields end with NUL and records with an empty field.
+fn linked_worktrees_from_porcelain(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut record: Vec<&str> = Vec::new();
+    let mut first = true;
+    for field in text.split('\0').chain(std::iter::once("")) {
+        if !field.is_empty() {
+            record.push(field);
+            continue;
+        }
+        if record.is_empty() {
+            continue;
+        }
+        let path = record.iter().find_map(|f| f.strip_prefix("worktree "));
+        let bare = record.contains(&"bare");
+        if let Some(p) = path
+            && !first
+            && !bare
+        {
+            out.push(PathBuf::from(p));
+        }
+        first = false;
+        record.clear();
+    }
+    out
+}
+
+/// The user's `gh`, spawned with an argument vector, never a shell, with
+/// null stdin and prompts disabled. It makes network calls, so only
+/// `evaluate` reaches it (NFR-2a, contract C2).
+#[derive(Clone)]
+pub struct GhCli {
+    program: PathBuf,
+    timeout: Duration,
+    cancel: Option<Cancel>,
+}
+
+/// Whether a pending signal asks the command to stop.
+pub type Cancel = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+impl std::fmt::Debug for GhCli {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GhCli")
+            .field("program", &self.program)
+            .field("timeout", &self.timeout)
+            .field("cancellable", &self.cancel.is_some())
+            .finish()
+    }
+}
+
+/// How long one `gh` call may run before it is killed.
+pub const GH_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl Default for GhCli {
+    fn default() -> Self {
+        Self::with_program("gh")
+    }
+}
+
+impl GhCli {
+    /// Run `program` in place of `gh` from `PATH`.
+    pub fn with_program(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            timeout: GH_TIMEOUT,
+            cancel: None,
+        }
+    }
+
+    /// Kill a call that runs longer than `timeout` (default [`GH_TIMEOUT`]).
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Stop waiting for `gh` (and kill it) once `cancel` returns true.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: Cancel) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+}
+
+impl ForgePort for GhCli {
+    fn pr_state(&self, url: &str) -> io::Result<PrState> {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(["pr", "view", "--json", "state", "--", url])
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1");
+        let out = output_within(&mut cmd, self.timeout, &|| self.cancelled()).map_err(|e| {
+            if matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+            ) {
+                e
+            } else {
+                io::Error::new(e.kind(), format!("running {}: {e}", self.program.display()))
+            }
+        })?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(io::Error::other(
+                err.lines().next().unwrap_or("gh failed").to_owned(),
+            ));
+        }
+        let bad = || io::Error::other("gh printed no PR state");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| bad())?;
+        match v.get("state").and_then(serde_json::Value::as_str) {
+            Some("OPEN") => Ok(PrState::Open),
+            Some("MERGED") => Ok(PrState::Merged),
+            Some("CLOSED") => Ok(PrState::Closed),
+            _ => Err(bad()),
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c())
+    }
+}
+
+/// After the child exits, how long the pipe readers get to finish. A
+/// background grandchild can hold the pipes open for much longer; the
+/// output read so far is used then (review E3).
+const DRAIN_GRACE: Duration = Duration::from_millis(200);
+
+/// Run `cmd` with null stdin and captured output, killing it after
+/// `timeout` or once `cancelled` returns true (no async runtime: poll
+/// `try_wait` with short sleeps). The pipes are drained on their own
+/// threads so a chatty child cannot stall, and are never waited for past
+/// [`DRAIN_GRACE`] after the child exits, so the bound holds.
+fn output_within(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    type Sink = Arc<Mutex<Vec<u8>>>;
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> (Sink, std::thread::JoinHandle<()>) {
+        let sink: Sink = Arc::default();
+        let into = Arc::clone(&sink);
+        let handle = std::thread::spawn(move || {
+            let Some(mut p) = pipe else { return };
+            let mut chunk = [0_u8; 8192];
+            while let Ok(n) = p.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut buf) = into.lock() {
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+            }
+        });
+        (sink, handle)
+    }
+    fn take(sink: &Sink) -> Vec<u8> {
+        sink.lock()
+            .map(|mut b| std::mem::take(&mut *b))
+            .unwrap_or_default()
+    }
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (stdout, out_thread) = drain(child.stdout.take());
+    let (stderr, err_thread) = drain(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let stop = if cancelled() {
+            Some(io::Error::new(io::ErrorKind::Interrupted, "interrupted"))
+        } else if Instant::now() >= deadline {
+            Some(io::Error::new(io::ErrorKind::TimedOut, "gh timed out"))
+        } else {
+            None
+        };
+        if let Some(e) = stop {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let grace = (Instant::now() + DRAIN_GRACE).min(deadline.max(Instant::now()));
+    while !(out_thread.is_finished() && err_thread.is_finished()) && Instant::now() < grace {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(std::process::Output {
+        status,
+        stdout: take(&stdout),
+        stderr: take(&stderr),
+    })
 }
 
 /// The system clock.
@@ -138,5 +455,196 @@ pub fn host_facts(version: &str) -> HostFacts {
         hostname: gethostname::gethostname().to_string_lossy().into_owned(),
         os_user: user,
         brot_version: version.to_owned(),
+    }
+}
+
+/// Liveness facts from `ps` and the filesystem (design §10.4).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemLiveness;
+
+impl LivenessPort for SystemLiveness {
+    /// `ps -o lstart= -p <pid>` with a fixed locale and time zone, so the
+    /// text compares equal across runs.
+    fn process_started(&self, pid: i64) -> io::Result<Option<String>> {
+        if pid <= 0 {
+            return Err(io::Error::other(format!("invalid PID {pid}")));
+        }
+        let out = Command::new("ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        match (out.status.success(), text.is_empty()) {
+            (true, false) => Ok(Some(text)),
+            // `ps` exits 1 with no output when no process matches.
+            (false, true) if out.status.code() == Some(1) => Ok(None),
+            _ => Err(io::Error::other(format!(
+                "ps failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))),
+        }
+    }
+
+    fn modified(&self, path: &Path) -> io::Result<Option<jiff::Timestamp>> {
+        match std::fs::metadata(path) {
+            Ok(m) => jiff::Timestamp::try_from(m.modified()?)
+                .map(Some)
+                .map_err(io::Error::other),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Muse (`muse sessions --json`) and OpenCode (`session_v2`) have native
+    /// lists whose formats are not yet verified (design §10.3 ❓), so they
+    /// report an error, which keeps their sessions alive.
+    fn natively_listed(&self, harness: Harness, _id: &str) -> io::Result<Option<bool>> {
+        match harness {
+            Harness::Muse | Harness::OpenCode => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "native session list not read in this version",
+            )),
+            Harness::ClaudeCode | Harness::Codex | Harness::Other => Ok(None),
+        }
+    }
+}
+
+/// The type of the filesystem holding `path`, or of its nearest existing
+/// ancestor (design §3.1: `doctor` warns about a network filesystem), from
+/// the mount table: `/proc/self/mounts` on Linux, `/sbin/mount` elsewhere.
+/// `None` when it cannot be told; that is never an error.
+#[must_use]
+pub fn filesystem_type(path: &Path) -> Option<String> {
+    let mut dir = path;
+    let existing = loop {
+        if let Ok(real) = std::fs::canonicalize(dir) {
+            break real;
+        }
+        dir = dir.parent()?;
+    };
+    let mounts = match std::fs::read_to_string("/proc/self/mounts") {
+        Ok(text) => parse_proc_mounts(&text),
+        Err(_) => {
+            let out = Command::new("/sbin/mount")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            parse_bsd_mount(&String::from_utf8_lossy(&out.stdout))
+        }
+    };
+    mounts
+        .into_iter()
+        .filter(|(mount, _)| existing.starts_with(mount))
+        .max_by_key(|(mount, _)| mount.components().count())
+        .map(|(_, fstype)| fstype)
+}
+
+/// `(mount point, type)` from `/proc/self/mounts` lines
+/// (`device mountpoint type options 0 0`, with `\040`-style escapes).
+fn parse_proc_mounts(text: &str) -> Vec<(PathBuf, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let (_, mount, fstype) = (fields.next()?, fields.next()?, fields.next()?);
+            Some((PathBuf::from(unescape_octal(mount)), fstype.to_owned()))
+        })
+        .collect()
+}
+
+fn unescape_octal(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('\\') {
+        out.push_str(&rest[..i]);
+        let code = rest
+            .get(i + 1..i + 4)
+            .and_then(|d| u8::from_str_radix(d, 8).ok());
+        match code {
+            Some(b) => {
+                out.push(char::from(b));
+                rest = &rest[i + 4..];
+            }
+            None => {
+                out.push('\\');
+                rest = &rest[i + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `(mount point, type)` from BSD/macOS `mount` lines
+/// (`device on /mount/point (type, option, …)`).
+fn parse_bsd_mount(text: &str) -> Vec<(PathBuf, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once(" on ")?;
+            let open = rest.rfind(" (")?;
+            let (mount, opts) = (&rest[..open], &rest[open + 2..]);
+            let fstype = opts.split([',', ')']).next()?.trim();
+            (!fstype.is_empty()).then(|| (PathBuf::from(mount), fstype.to_owned()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn porcelain_lists_linked_worktrees_only() {
+        let text = "worktree /r/x\0HEAD abc\0branch refs/heads/main\0\0\
+                    worktree /r/x fix\0HEAD def\0branch refs/heads/fix\0\0\
+                    worktree /r/bare\0bare\0\0";
+        assert_eq!(
+            linked_worktrees_from_porcelain(text),
+            vec![PathBuf::from("/r/x fix")]
+        );
+        assert!(linked_worktrees_from_porcelain("").is_empty());
+    }
+
+    #[test]
+    fn mount_tables_parse() {
+        let bsd = "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n\
+                   //sam@nas/share on /Volumes/My Share (smbfs, nodev, nosuid, mounted by sam)\n\
+                   map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)\n";
+        assert_eq!(
+            parse_bsd_mount(bsd),
+            vec![
+                (PathBuf::from("/"), "apfs".to_owned()),
+                (PathBuf::from("/Volumes/My Share"), "smbfs".to_owned()),
+                (
+                    PathBuf::from("/System/Volumes/Data/home"),
+                    "autofs".to_owned()
+                ),
+            ]
+        );
+        let proc = "/dev/sda1 / ext4 rw 0 0\nnas:/x /mnt/my\\040nfs nfs4 rw 0 0\n";
+        assert_eq!(
+            parse_proc_mounts(proc),
+            vec![
+                (PathBuf::from("/"), "ext4".to_owned()),
+                (PathBuf::from("/mnt/my nfs"), "nfs4".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_local_temp_dir_is_on_a_known_local_filesystem() {
+        let dir = std::env::temp_dir().join("brot-not-there").join("brot.db");
+        let Some(t) = filesystem_type(&dir) else {
+            println!("skipped: no readable mount table on this machine");
+            return;
+        };
+        assert!(
+            !bitrot_sanitation_core::service::is_network_filesystem(&t),
+            "{t}"
+        );
     }
 }

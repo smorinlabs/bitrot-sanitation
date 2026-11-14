@@ -1,0 +1,7 @@
+---
+source: crates/cli/src/db.rs
+expression: seeded().ok(&DRY)
+---
+would prune  obj_1  file  /Users/s/gone-a.txt  cleaned
+would prune  obj_2  file  /Users/s/gone-b.txt  cleaned
+2 objects would be pruned (cleaned or gone, last action before 2026-11-13T00:00:00.000Z); nothing written

@@ -5,6 +5,8 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod commands;
+mod db;
+mod doctor;
 pub mod render;
 
 use std::ffi::OsString;
@@ -12,8 +14,9 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use bitrot_sanitation_core::config::Config;
 use bitrot_sanitation_core::context::{self, ContextInputs};
-use bitrot_sanitation_core::ports::{Clock, FsPort, GitPort, Ports};
+use bitrot_sanitation_core::ports::{Clock, ForgePort, FsPort, GitPort, LivenessPort, Ports};
 use bitrot_sanitation_core::service::{HostFacts, Services, origin_from_argv};
 use bitrot_sanitation_core::store::Store;
 use bitrot_sanitation_core::types::TypeRegistry;
@@ -109,6 +112,37 @@ pub struct CallEnv {
     /// example, it was deleted). Only resolving a relative path then fails,
     /// with `BROT101`.
     pub cwd: Option<PathBuf>,
+    /// `BROT_CONFIG`, when set and not empty: the `--config` default. Read
+    /// here rather than by clap, so an empty value means unset.
+    pub brot_config: Option<PathBuf>,
+}
+
+/// Loads the effective configuration (design §13): the `--config` /
+/// `BROT_CONFIG` file, if given, and the working directory (`None` when it
+/// cannot be read: then no project file is read).
+pub type ConfigLoader =
+    dyn Fn(Option<&std::path::Path>, Option<&std::path::Path>) -> Result<Config, BrotError>;
+
+/// What the report-only `doctor` open finds (design §4). That open never
+/// creates, converts, or migrates the database.
+pub enum UnmigratedStore {
+    /// The schema is at this binary's version.
+    Current(Arc<dyn Store>),
+    /// The schema is behind, at this version.
+    Behind(i64),
+    /// There is no database file.
+    Missing,
+}
+
+/// Where the database is, for `doctor` (design §3.1, §4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseFacts {
+    /// The database file.
+    pub path: String,
+    /// The filesystem type it sits on, when it could be told.
+    pub filesystem: Option<String>,
+    /// The schema version this binary migrates to.
+    pub latest: i64,
 }
 
 /// Everything `run` needs from the composition root (design §1.3).
@@ -131,6 +165,22 @@ pub struct Runtime<'a> {
     pub open_store: &'a dyn Fn() -> Result<Arc<dyn Store>, BrotError>,
     /// Installs logging at the chosen level (`None`: no flag given).
     pub init_logging: &'a dyn Fn(Option<LogLevel>),
+    /// Forge port (network); only evaluating commands use it.
+    pub forge: &'a dyn ForgePort,
+    /// Writes one warning line to stderr (the library owns no stream).
+    pub warn: &'a dyn Fn(&str),
+    /// Loads the effective configuration (design §13) from the
+    /// `--config` / `BROT_CONFIG` file, if given, and the working directory.
+    pub load_config: &'a ConfigLoader,
+    /// Export and import files (`db`).
+    pub dump_files: &'a dyn bitrot_sanitation_core::ports::DumpFiles,
+    /// Session liveness facts (design §10.4).
+    pub liveness: &'a dyn LivenessPort,
+    /// Opens the store for a report-only `doctor`: no create, no WAL
+    /// conversion, no migration (FR-STAT-9, design §4).
+    pub open_unmigrated: &'a dyn Fn() -> Result<UnmigratedStore, BrotError>,
+    /// Where the database is and its filesystem.
+    pub database_facts: &'a dyn Fn() -> DatabaseFacts,
 }
 
 /// Global flags (design §12.1; R4.1, R4.4, R4.5).
@@ -152,14 +202,8 @@ pub struct GlobalArgs {
     #[arg(long, global = true)]
     pub debug: bool,
 
-    /// Use this config file in place of the user config
-    #[arg(
-        long,
-        global = true,
-        value_name = "PATH",
-        env = "BROT_CONFIG",
-        hide_env_values = true
-    )]
+    /// Use this config file in place of the user config (or set BROT_CONFIG)
+    #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
     /// Output format
@@ -342,6 +386,12 @@ where
         on_behalf_of: g.on_behalf_of.clone(),
     })
     .map_err(fail)?;
+    let explicit = g.config.as_deref().or(rt.env.brot_config.as_deref());
+    let config = (rt.load_config)(explicit, rt.env.cwd.as_deref()).map_err(fail)?;
+    if let Command::Doctor(a) = &command {
+        let report = doctor::run(a, rt, &caller, &config, g.quiet).map_err(fail)?;
+        return render::render(&report, format, out).map_err(CliError::Stdout);
+    }
     let store = (rt.open_store)().map_err(fail)?;
     let svc = Services {
         store: store.as_ref(),
@@ -365,8 +415,17 @@ where
         caller: &caller,
         cwd: rt.env.cwd.as_deref(),
         origin: &origin,
+        forge: rt.forge,
+        config: &config,
+        files: rt.dump_files,
+        liveness: rt.liveness,
     };
     let result = commands::execute(command, &svc, &call).map_err(fail)?;
+    if let render::Rendered::BlockerAdded(_, hints) = &result
+        && !g.quiet
+    {
+        hints.iter().for_each(|h| (rt.warn)(h));
+    }
     render::render(&result, format, out).map_err(CliError::Stdout)
 }
 

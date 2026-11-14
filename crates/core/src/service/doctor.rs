@@ -1,0 +1,1876 @@
+//! `brot doctor` (design §8.3; FR-STAT-3, 9, 10; FR-HOOK-18; NFR-STO-3).
+//!
+//! Every fact is gathered first, outside any transaction: blocker
+//! evaluation (which may reach the network), session liveness, and
+//! `locate`. The report is computed from those facts in memory. A
+//! report-only run then appends exactly one `doctor` action and writes
+//! nothing else (FR-STAT-9); `--fix` writes the same computed corrections in
+//! one transaction, re-checking each object's stored status there.
+
+use std::collections::BTreeSet;
+
+use serde::Serialize;
+use serde_json::json;
+
+use super::evaluate::{
+    Timed, evaluation_candidates, legacy_branch_blockers, next_state, object_cleaned,
+};
+use super::{Actor, Scope, Services, SessionLiveness, not_found, require_object};
+use crate::context::{Caller, SessionRef};
+use crate::error::{BrotError, ErrorCode};
+use crate::model::{
+    Action, BlockerId, BlockerRow, BlockerState, ConditionKind, ObjectId, ObjectRow, Status,
+};
+use crate::ports::{ForgePort, LivenessPort};
+use crate::status::{StatusFacts, derive_status};
+use crate::store::{self, StoreRead, StoreTx};
+use crate::types::{Existence, Locator, Tri, display_locator, is_location_missing};
+
+/// Filesystem types that are network filesystems (design §3.1: WAL needs
+/// every process on one host). Compared case-insensitively.
+const NETWORK_FILESYSTEMS: &[&str] = &[
+    "nfs",
+    "nfs4",
+    "smbfs",
+    "smb",
+    "smb2",
+    "smb3",
+    "cifs",
+    "afpfs",
+    "webdav",
+    "davfs",
+    "fuse.davfs",
+    "sshfs",
+    "fuse.sshfs",
+    "9p",
+    "afs",
+    "ceph",
+    "glusterfs",
+    "fuse.glusterfs",
+    "lustre",
+];
+
+/// Whether `fstype` names a network filesystem.
+#[must_use]
+pub fn is_network_filesystem(fstype: &str) -> bool {
+    let t = fstype.trim().to_ascii_lowercase();
+    NETWORK_FILESYSTEMS.contains(&t.as_str())
+}
+
+/// The schema as `doctor` found it (design §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SchemaState {
+    /// At this binary's version.
+    Current,
+    /// Behind: a report-only run reports it, `--fix` migrates.
+    Behind,
+    /// No database file yet: `--fix` creates it.
+    Missing,
+    /// Was behind (or missing); this `--fix` run migrated it.
+    Migrated,
+}
+
+/// The schema version check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SchemaCheck {
+    /// The version the database had when `doctor` started (0: no file).
+    pub found: i64,
+    /// The version this binary migrates to.
+    pub latest: i64,
+    /// What that means.
+    pub state: SchemaState,
+}
+
+/// The database section of the report: where it is and its schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DatabaseCheck {
+    /// The database file.
+    pub path: String,
+    /// The filesystem type it sits on, when the facade could tell.
+    pub filesystem: Option<String>,
+    /// Whether that is a network filesystem (design §3.1); `false` when
+    /// the type is unknown.
+    pub network: bool,
+    /// The schema check.
+    pub schema: SchemaCheck,
+}
+
+impl DatabaseCheck {
+    /// The section for a database at `path` on `filesystem`.
+    #[must_use]
+    pub fn new(path: impl Into<String>, filesystem: Option<String>, schema: SchemaCheck) -> Self {
+        let network = filesystem.as_deref().is_some_and(is_network_filesystem);
+        Self {
+            path: path.into(),
+            filesystem,
+            network,
+            schema,
+        }
+    }
+}
+
+/// What `doctor` checks and whether it writes.
+pub struct DoctorRequest<'a> {
+    /// `--all` or the calling session's scope (the default).
+    pub scope: Scope,
+    /// `--object`: only this object.
+    pub object: Option<ObjectId>,
+    /// `--type`: only these types; empty means all.
+    pub types: Vec<String>,
+    /// `--fix`: write the corrections.
+    pub fix: bool,
+    /// `--discover`: list unregistered candidates (FR-STAT-3).
+    pub discover: bool,
+    /// Whether the `on-demand` evaluation trigger is configured (FR-STAT-5).
+    pub evaluate: bool,
+    /// `liveness.stale-after`.
+    pub stale_after: jiff::SignedDuration,
+    /// The forge, for checked blockers (NFR-2a).
+    pub forge: &'a dyn ForgePort,
+    /// Session liveness facts.
+    pub liveness: &'a dyn LivenessPort,
+    /// Prints one warning line on stderr (the FR-STAT-10 network warning).
+    pub warn: &'a dyn Fn(&str),
+    /// The database section, from the facade.
+    pub database: DatabaseCheck,
+}
+
+/// Whether blockers were re-evaluated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EvaluationCheck {
+    /// Whether evaluation ran.
+    pub ran: bool,
+    /// How many checked blockers were evaluated.
+    pub blockers: usize,
+    /// Why it did not run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+}
+
+/// One checked blocker as `doctor` evaluated it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BlockerCheck {
+    /// `blk_<n>`.
+    pub id: BlockerId,
+    /// The condition.
+    pub condition: Option<ConditionKind>,
+    /// Its reference.
+    pub reference: Option<String>,
+    /// `true`, `false`, or `unknown`.
+    pub result: &'static str,
+    /// Why, when the result carries a reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The stored state.
+    pub stored: BlockerState,
+    /// The state the result gives.
+    pub computed: BlockerState,
+}
+
+/// One object in scope: stored and computed facts (FR-STAT-9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObjectCheck {
+    /// `obj_<n>`.
+    pub id: ObjectId,
+    /// Type key.
+    #[serde(rename = "type")]
+    pub type_key: String,
+    /// Locator without the type prefix.
+    pub locator: String,
+    /// Stored status.
+    pub stored: Status,
+    /// Status the facts give.
+    pub computed: Status,
+    /// Why the computed status is what it is.
+    pub computed_reason: String,
+    /// Stored `orphaned` flag.
+    pub stored_orphaned: bool,
+    /// `orphaned` as the liveness check gives it.
+    pub computed_orphaned: bool,
+    /// What `locate` found: `exists`, `gone`, or `unknown`.
+    pub existence: &'static str,
+    /// Why existence is unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existence_reason: Option<String>,
+    /// Checked blockers evaluated.
+    pub blockers: Vec<BlockerCheck>,
+    /// What would change (or changed, with `--fix`), and why.
+    pub changes: Vec<String>,
+    /// Facts reported but never changed by `doctor`.
+    pub notes: Vec<String>,
+    /// Whether `--fix` would write something for this object.
+    pub fix_recommended: bool,
+    /// Whether this run wrote it.
+    pub fixed: bool,
+}
+
+/// An unregistered thing near registered objects (FR-STAT-3): a candidate
+/// only, never registered by `doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Candidate {
+    /// Type key.
+    #[serde(rename = "type")]
+    pub type_key: &'static str,
+    /// Locator without the type prefix.
+    pub locator: String,
+    /// The command that would register it.
+    pub register: String,
+}
+
+/// The `--discover` section.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DiscoverSection {
+    /// Candidates, in discovery order.
+    pub candidates: Vec<Candidate>,
+    /// Repositories that could not be listed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+}
+
+/// Objects stuck in `cleaning` (design §8.3): reported only. Their
+/// `--fix` recovery arrives with the clean pipeline (P05).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CleaningSection {
+    /// The objects.
+    pub objects: Vec<ObjectId>,
+    /// Always says that recovery is not available yet.
+    pub recovery: &'static str,
+}
+
+/// A `branch-merged` blocker written before P03 (review D5): its stored
+/// reference is the raw `--ref` text, without the repository and base, so
+/// it evaluates `unknown` forever. Detected by the evaluation code's
+/// [`legacy_branch_blockers`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LegacyBlocker {
+    /// `blk_<n>`.
+    pub id: BlockerId,
+    /// The blocked object.
+    pub object: ObjectId,
+    /// The stored reference.
+    pub reference: String,
+    /// What to do about it.
+    pub advice: String,
+}
+
+/// The report rows for the legacy blockers the evaluation code detects
+/// ([`legacy_branch_blockers`]): one detector for both.
+fn legacy_rows(found: Vec<super::BlockerView>) -> Vec<LegacyBlocker> {
+    found
+        .into_iter()
+        .map(|b| LegacyBlocker {
+            id: b.id,
+            object: b.object,
+            advice: format!(
+                "written before P03 and never evaluated; resolve it with 'brot blocker \
+                 resolve {}' and add it again with 'brot blocker add {} --condition \
+                 branch-merged --ref <branch> --base <base>'",
+                b.id, b.object
+            ),
+            reference: b.reference.unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// What `--fix` cannot do yet for objects stuck in `cleaning`.
+pub const CLEANING_RECOVERY: &str =
+    "recovery of objects stuck in cleaning is not available yet (it arrives with clean, P05)";
+
+/// The whole `doctor` report.
+///
+/// Extension point (P04): the per-harness hook and attribution sections
+/// of design §8.3 (FR-HOOK-5a, 9) are added here as further fields, with
+/// the facts they need passed in [`DoctorRequest`]. Until then the report
+/// has no such keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DoctorReport {
+    /// Whether this run wrote corrections (`--fix`).
+    pub fix: bool,
+    /// The database section.
+    pub database: DatabaseCheck,
+    /// Whether objects were checked: `false` when the schema is behind or
+    /// the database is missing and this run does not migrate.
+    pub checked: bool,
+    /// Blocker evaluation.
+    pub evaluation: EvaluationCheck,
+    /// Every object in scope.
+    pub objects: Vec<ObjectCheck>,
+    /// Every `active` session, judged (design §10.4).
+    pub sessions: Vec<SessionLiveness>,
+    /// Objects stuck in `cleaning`.
+    pub cleaning: CleaningSection,
+    /// `--discover` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discover: Option<DiscoverSection>,
+    /// `branch-merged` blockers from before P03; absent when none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub legacy_blockers: Vec<LegacyBlocker>,
+    /// Corrections recommended (or written, with `--fix`): objects plus
+    /// sessions whose liveness changes.
+    pub changes: usize,
+}
+
+impl DoctorReport {
+    /// The report for a database `doctor` did not check because its schema
+    /// is behind or it does not exist yet (design §4): nothing is read or
+    /// written, and `--fix` migrates.
+    #[must_use]
+    pub fn unchecked(database: DatabaseCheck) -> Self {
+        Self {
+            fix: false,
+            database,
+            checked: false,
+            evaluation: EvaluationCheck {
+                ran: false,
+                blockers: 0,
+                skipped: Some("the database was not checked".to_owned()),
+            },
+            objects: Vec::new(),
+            sessions: Vec::new(),
+            cleaning: CleaningSection {
+                objects: Vec::new(),
+                recovery: CLEANING_RECOVERY,
+            },
+            discover: None,
+            legacy_blockers: Vec::new(),
+            changes: 0,
+        }
+    }
+}
+
+/// Why a live object found missing becomes `gone`.
+const GONE_REASON: &str = "found missing by doctor";
+
+/// The computed status of an object stored as `stored` with `open` open
+/// blockers after evaluation and `existence` from `locate`, its reason,
+/// and a fact to report without changing anything.
+///
+/// Binding rules (design review, P03): only `active`, `blocked`, and
+/// `ready` objects become `gone` when `locate` says gone; `keep`,
+/// `quarantined`, `cleaning`, and `cleaned` never do, and a missing pinned
+/// object is reported. `unknown` never changes a status. A `cleaned` or
+/// `gone` object found present again is reported, not revived
+/// (registering it again revives it). Everything else is
+/// [`derive_status`], the function every writer uses.
+fn compute_status(
+    stored: Status,
+    reason: &str,
+    open: usize,
+    existence: &Existence,
+) -> (Status, String, Option<String>) {
+    let live = matches!(stored, Status::Active | Status::Blocked | Status::Ready);
+    let requested = (live && *existence == Existence::Gone).then_some(Status::Gone);
+    let (status, why) = derive_status(&StatusFacts {
+        current: stored,
+        current_reason: reason,
+        requested,
+        requested_reason: GONE_REASON,
+        open_blockers: open,
+    });
+    let note = match (stored, existence) {
+        (Status::Keep, Existence::Gone) => Some(
+            "missing: locate found it gone; a pinned (keep) object is never marked gone".to_owned(),
+        ),
+        (Status::Cleaned | Status::Gone, Existence::Exists) => Some(format!(
+            "present again; doctor does not revive a {stored} object (register it again to track it)"
+        )),
+        (Status::Cleaning, _) => Some(format!("stuck in cleaning; {CLEANING_RECOVERY}")),
+        _ => None,
+    };
+    (status, why, note)
+}
+
+const fn existence_label(e: &Existence) -> &'static str {
+    match e {
+        Existence::Exists => "exists",
+        Existence::Gone => "gone",
+        Existence::Unknown(_) => "unknown",
+    }
+}
+
+/// The caller as recorded, without the writes [`Services::actor`] makes
+/// (creating a first-seen session, reviving a presumed-dead one): a
+/// report-only run writes nothing but its one action (FR-STAT-9), and
+/// `--fix` writes only what its report showed.
+pub(super) fn observed_actor(r: &dyn StoreRead, caller: &Caller) -> Result<Actor, BrotError> {
+    let session = match &caller.session {
+        None => None,
+        Some(SessionRef::Id(id)) => Some(
+            r.session(*id)?
+                .ok_or_else(|| not_found(format!("session {id}")))?,
+        ),
+        Some(SessionRef::Harness(h, hid)) => r.session_by_harness(*h, hid)?,
+    };
+    Ok(Actor {
+        session: session.map(|s| (s.id, s.harness)),
+        source: caller.source,
+    })
+}
+
+/// The command that registers a discovered candidate.
+fn register_command(loc: &Locator) -> String {
+    let field = |k: &str| loc.fields.get(k).map_or("", String::as_str);
+    let q = |s: &str| shell_words::quote(s).into_owned();
+    match loc.type_key {
+        "worktree" => format!("brot object register {} --type worktree", q(field("path"))),
+        // The full ref after `--`: a name that looks like a ref or an
+        // option registers as itself.
+        "branch" => format!(
+            "brot object register --type branch --repo {} -- {}",
+            q(field("repo")),
+            q(field("ref"))
+        ),
+        other => format!("brot object register {} --type {other}", q(loc.display())),
+    }
+}
+
+/// What doctor's evaluation gives: the summary, the report's results in
+/// blocker order, and the timed results `--fix` records.
+type DoctorEvaluation = (EvaluationCheck, Vec<(BlockerRow, Tri)>, Vec<Timed>);
+
+/// One object's gathered facts, kept for the `--fix` write.
+struct Gathered {
+    row: ObjectRow,
+    existence: Existence,
+    locator: Option<Locator>,
+}
+
+impl Services<'_> {
+    /// `brot doctor` (design §8.3).
+    ///
+    /// 1. Gather, outside any transaction: the objects in scope, an
+    ///    evaluation of their open and satisfied checked blockers (only when
+    ///    the `on-demand` trigger is configured; with the whole machine in
+    ///    scope the FR-STAT-10 warning is printed first), session liveness
+    ///    (design §10.4), and `locate` for each object.
+    /// 2. Compute each object's status with [`compute_status`] and report
+    ///    what would change and why.
+    /// 3. The caller's session is resolved read-only in both modes: it is
+    ///    never created or revived, because `--session` is a scope flag
+    ///    here (FR-STAT-10). Report-only: append one `doctor` action and
+    ///    nothing else. With
+    ///    `fix`: one transaction writes session liveness and `orphaned`, the
+    ///    evaluation results (with a `blocker-evaluate` action per state
+    ///    change, as `blocker evaluate` does), and the statuses, re-checking
+    ///    each stored status first; it appends one `doctor-fix` action per
+    ///    changed object and one `doctor` action for the run.
+    ///
+    /// Objects stuck in `cleaning` are reported only. A failure to read
+    /// one object (an unknown type, a malformed locator, a `locate` error)
+    /// makes its existence unknown; the run goes on.
+    ///
+    /// # Errors
+    /// `BROT301` for an unknown `--object` or calling session ID; storage
+    /// failure.
+    pub fn doctor(
+        &self,
+        caller: &Caller,
+        req: &DoctorRequest<'_>,
+    ) -> Result<DoctorReport, BrotError> {
+        let (rows, blockers, whole_machine, legacy) = store::read(self.store, |r| {
+            if let Some(SessionRef::Id(id)) = &caller.session {
+                r.session(*id)?
+                    .ok_or_else(|| not_found(format!("session {id}")))?;
+            }
+            let rows: Vec<ObjectRow> = match req.object {
+                Some(id) => vec![require_object(r, id)?],
+                None => Self::scoped_objects(r, caller, req.scope)?,
+            }
+            .into_iter()
+            .filter(|o| req.types.is_empty() || req.types.contains(&o.type_key))
+            .collect();
+            let ids: BTreeSet<ObjectId> = rows.iter().map(|o| o.id).collect();
+            let blockers: Vec<BlockerRow> = r
+                .blockers(None)?
+                .into_iter()
+                .filter(|b| ids.contains(&b.object_id))
+                .collect();
+            let whole =
+                req.object.is_none() && Self::scope_session(r, caller, req.scope)?.is_none();
+            let legacy = legacy_rows(legacy_branch_blockers(r, &rows)?);
+            Ok((rows, blockers, whole, legacy))
+        })?;
+
+        let (evaluation, results, timed) = self.doctor_evaluate(&rows, whole_machine, req)?;
+        let liveness = self.liveness_check(req.liveness, req.stale_after)?;
+        let orphaned: BTreeSet<ObjectId> = liveness.orphaned.iter().copied().collect();
+
+        let gathered: Vec<Gathered> = rows
+            .into_iter()
+            .map(|row| {
+                let (existence, locator) = self.locate_row(&row);
+                Gathered {
+                    row,
+                    existence,
+                    locator,
+                }
+            })
+            .collect();
+        let objects: Vec<ObjectCheck> = gathered
+            .iter()
+            .map(|g| object_check(g, &blockers, &results, orphaned.contains(&g.row.id)))
+            .collect();
+        let cleaning = CleaningSection {
+            objects: gathered
+                .iter()
+                .filter(|g| g.row.status == Status::Cleaning)
+                .map(|g| g.row.id)
+                .collect(),
+            recovery: CLEANING_RECOVERY,
+        };
+        let discover = if req.discover {
+            let near: Vec<Locator> = gathered.iter().filter_map(|g| g.locator.clone()).collect();
+            Some(self.discover_near(&near)?)
+        } else {
+            None
+        };
+        let session_changes = liveness
+            .sessions
+            .iter()
+            .filter(|s| s.computed != s.stored)
+            .count();
+        let changes = objects.iter().filter(|c| c.fix_recommended).count() + session_changes;
+        let mut report = DoctorReport {
+            fix: req.fix,
+            database: req.database.clone(),
+            checked: true,
+            evaluation,
+            objects,
+            sessions: liveness.sessions,
+            cleaning,
+            discover,
+            legacy_blockers: legacy,
+            changes,
+        };
+        let detail = |report: &DoctorReport| {
+            json!({
+                "fix": report.fix,
+                "scope": match (req.object, req.scope) {
+                    (Some(_), _) => "object",
+                    (None, Scope::All) => "all",
+                    (None, Scope::Caller) => "caller",
+                },
+                "objects": report.objects.len(),
+                "changes": report.changes,
+                "evaluated": report.evaluation.ran,
+            })
+        };
+        let now = self.now();
+        if !req.fix {
+            store::write(self.store, |tx| {
+                let actor = observed_actor(tx, caller)?;
+                self.log(tx, actor, Action::Doctor, None, &detail(&report), &now)
+            })?;
+            return Ok(report);
+        }
+        store::write(self.store, |tx| {
+            super::liveness::apply_judged(tx, &report.sessions, &now)?;
+            // Read-only here too: reviving or creating the caller's
+            // session would write facts the report did not show.
+            let actor = observed_actor(tx, caller)?;
+            // Each result with the time its own check ran (review E2).
+            self.record_timed(tx, actor, &timed, &now)?;
+            for (check, g) in report.objects.iter_mut().zip(&gathered) {
+                check.fixed = self.fix_one(tx, actor, check, g, &now)?;
+            }
+            self.log(tx, actor, Action::Doctor, None, &detail(&report), &now)?;
+            Ok(())
+        })?;
+        Ok(report)
+    }
+
+    /// Evaluate the checked blockers of `rows`, or skip it without the
+    /// `on-demand` trigger, through the shared [`Services::evaluate_timed`]
+    /// (network checks first, each result stamped with its own check
+    /// time). `object-cleaned` is read from the store now, so the report
+    /// and `--fix` use one result. Returns the report's results in blocker
+    /// order and the timed ones `--fix` records.
+    ///
+    /// # Errors
+    /// `BROT901` when a signal stopped the evaluation: a report from a
+    /// partial list is never shown or written. Storage failure.
+    fn doctor_evaluate(
+        &self,
+        rows: &[ObjectRow],
+        whole_machine: bool,
+        req: &DoctorRequest<'_>,
+    ) -> Result<DoctorEvaluation, BrotError> {
+        if !req.evaluate {
+            return Ok((
+                EvaluationCheck {
+                    ran: false,
+                    blockers: 0,
+                    skipped: Some(
+                        "evaluate.triggers does not include on-demand; stored blocker states \
+                         were used"
+                            .to_owned(),
+                    ),
+                },
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
+        let candidates = store::read(self.store, |r| evaluation_candidates(r, rows))?;
+        let n = candidates.len();
+        if whole_machine && n > 0 {
+            (req.warn)(&format!(
+                "evaluating {n} checked blocker{}; this makes network calls",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        let evaluated = self.evaluate_timed(candidates, req.forge);
+        if req.forge.cancelled() {
+            return Err(BrotError::new(
+                ErrorCode::Interrupted,
+                "interrupted; nothing was written",
+            ));
+        }
+        let timed = store::read(self.store, |r| {
+            evaluated
+                .iter()
+                .map(|t| {
+                    Ok(match &t.tri {
+                        Some(tri) => Timed {
+                            blocker: t.blocker.clone(),
+                            tri: Some(tri.clone()),
+                            at: t.at.clone(),
+                        },
+                        None => Timed {
+                            at: self.now(),
+                            tri: Some(object_cleaned(r, t.blocker.reference.as_deref())?),
+                            blocker: t.blocker.clone(),
+                        },
+                    })
+                })
+                .collect::<Result<Vec<_>, BrotError>>()
+        })?;
+        let mut results: Vec<(BlockerRow, Tri)> = timed
+            .iter()
+            .filter_map(|t| t.tri.clone().map(|tri| (t.blocker.clone(), tri)))
+            .collect();
+        results.sort_by_key(|(b, _)| b.id);
+        Ok((
+            EvaluationCheck {
+                ran: true,
+                blockers: n,
+                skipped: None,
+            },
+            results,
+            timed,
+        ))
+    }
+
+    /// `locate` for a stored row; any failure is unknown existence.
+    fn locate_row(&self, o: &ObjectRow) -> (Existence, Option<Locator>) {
+        let t = match self.types.get(&o.type_key) {
+            Ok(t) => t,
+            Err(e) => return (Existence::Unknown(e.message), None),
+        };
+        let loc =
+            match Locator::from_stored(t.key(), o.subtype.clone(), &o.locator_key, &o.locator_json)
+            {
+                Ok(l) => l,
+                Err(e) => return (Existence::Unknown(e.message), None),
+            };
+        match t.locate(&loc, &self.ports) {
+            Ok(e) => (e, Some(loc)),
+            Err(e) => (Existence::Unknown(e.message), Some(loc)),
+        }
+    }
+
+    /// `--discover` (FR-STAT-3): every type's candidates near the
+    /// registered locators, one repository at a time, minus everything
+    /// registered (in scope or not). Nothing is registered.
+    fn discover_near(&self, near: &[Locator]) -> Result<DiscoverSection, BrotError> {
+        let mut repos: Vec<&String> = Vec::new();
+        for repo in near.iter().filter_map(|l| l.fields.get("repo")) {
+            if !repos.contains(&repo) {
+                repos.push(repo);
+            }
+        }
+        let mut section = DiscoverSection::default();
+        let mut found: Vec<Locator> = Vec::new();
+        for repo in repos {
+            let group: Vec<Locator> = near
+                .iter()
+                .filter(|l| l.fields.get("repo") == Some(repo))
+                .cloned()
+                .collect();
+            for key in self.types.keys() {
+                for item in self.types.get(key)?.discover(&group, &self.ports) {
+                    match item {
+                        Ok(loc) => found.push(loc),
+                        Err(e) => section.errors.push(format!("{repo}: {}", e.message)),
+                    }
+                }
+            }
+        }
+        found.sort_by(|a, b| (a.type_key, &a.key).cmp(&(b.type_key, &b.key)));
+        found.dedup_by(|a, b| a.type_key == b.type_key && a.key == b.key);
+        section.candidates = store::read(self.store, |r| {
+            let mut out = Vec::new();
+            for loc in &found {
+                if r.object_by_locator(loc.type_key, &loc.key)?.is_none() {
+                    out.push(Candidate {
+                        type_key: loc.type_key,
+                        locator: loc.display().to_owned(),
+                        register: register_command(loc),
+                    });
+                }
+            }
+            Ok(out)
+        })?;
+        Ok(section)
+    }
+
+    /// Write one object's corrections inside the `--fix` transaction, after
+    /// liveness and evaluations were recorded; re-checks the stored status,
+    /// so the gone rule applies to what is stored now. Appends a
+    /// `doctor-fix` action and returns `true` when anything changed.
+    fn fix_one(
+        &self,
+        tx: &mut dyn StoreTx,
+        actor: Actor,
+        check: &ObjectCheck,
+        g: &Gathered,
+        now: &str,
+    ) -> Result<bool, BrotError> {
+        let Some(row) = tx.object(g.row.id)? else {
+            return Ok(false);
+        };
+        let open = tx
+            .blockers(Some(row.id))?
+            .iter()
+            .filter(|b| b.state == BlockerState::Open)
+            .count();
+        let (status, _, _) = compute_status(row.status, &row.status_reason, open, &g.existence);
+        if status != row.status {
+            let requested = (status == Status::Gone).then_some((Status::Gone, GONE_REASON));
+            Self::refresh(tx, row.id, requested, None, true, now)?;
+        }
+        let after = require_object(tx, row.id)?;
+        let blockers_changed = check.blockers.iter().any(|b| b.computed != b.stored);
+        let changed = after.status != g.row.status || after.orphaned != g.row.orphaned;
+        if !(changed || blockers_changed) {
+            return Ok(false);
+        }
+        self.log(
+            tx,
+            actor,
+            Action::DoctorFix,
+            Some(row.id),
+            &json!({
+                "from": g.row.status,
+                "to": after.status,
+                "reason": after.status_reason,
+                "orphaned": after.orphaned,
+                "changes": check.changes,
+            }),
+            now,
+        )?;
+        Ok(true)
+    }
+}
+
+/// The report row for one object.
+fn object_check(
+    g: &Gathered,
+    blockers: &[BlockerRow],
+    results: &[(BlockerRow, Tri)],
+    becomes_orphaned: bool,
+) -> ObjectCheck {
+    let o = &g.row;
+    let evaluated: Vec<BlockerCheck> = results
+        .iter()
+        .filter(|(b, _)| b.object_id == o.id)
+        .map(|(b, tri)| BlockerCheck {
+            id: b.id,
+            condition: b.condition,
+            reference: b.reference.clone(),
+            result: tri.as_str(),
+            reason: match tri {
+                Tri::Unknown(r) | Tri::FalseBecause(r) => Some(r.clone()),
+                _ => None,
+            },
+            stored: b.state,
+            computed: next_state(tri, b.state),
+        })
+        .collect();
+    let open = blockers
+        .iter()
+        .filter(|b| b.object_id == o.id)
+        .filter(|b| {
+            let state = evaluated
+                .iter()
+                .find(|e| e.id == b.id)
+                .map_or(b.state, |e| e.computed);
+            state == BlockerState::Open
+        })
+        .count();
+    let (computed, computed_reason, note) =
+        compute_status(o.status, &o.status_reason, open, &g.existence);
+    let computed_orphaned = o.orphaned || (becomes_orphaned && o.status.is_outstanding());
+    let mut changes: Vec<String> = evaluated
+        .iter()
+        .filter(|b| b.computed != b.stored)
+        .map(|b| {
+            let condition = b.condition.map(|c| c.to_string()).unwrap_or_default();
+            format!(
+                "{} {} → {} ({condition}: {})",
+                b.id, b.stored, b.computed, b.result
+            )
+        })
+        .collect();
+    if computed != o.status {
+        changes.push(format!(
+            "status {} → {computed} ({computed_reason})",
+            o.status
+        ));
+    }
+    if computed_orphaned != o.orphaned {
+        changes.push("orphaned: no active session has it in scope".to_owned());
+    }
+    let mut notes: Vec<String> = note.into_iter().collect();
+    if let Existence::Unknown(why) = &g.existence
+        && is_location_missing(why)
+        && matches!(
+            o.status,
+            Status::Active | Status::Blocked | Status::Ready | Status::Keep
+        )
+    {
+        notes.push(format!(
+            "location missing ({why}); if you removed it, run `brot object mark-cleaned {}`",
+            o.id
+        ));
+    }
+    if o.status == Status::Keep
+        && let Some(b) = evaluated.iter().find(|b| b.computed != b.stored)
+    {
+        notes.push(format!("{} changes, but a pinned object stays keep", b.id));
+    }
+    let fix_recommended = !changes.is_empty();
+    ObjectCheck {
+        id: o.id,
+        type_key: o.type_key.clone(),
+        locator: display_locator(&o.locator_key).to_owned(),
+        stored: o.status,
+        computed,
+        computed_reason,
+        stored_orphaned: o.orphaned,
+        computed_orphaned,
+        existence: existence_label(&g.existence),
+        existence_reason: match &g.existence {
+            Existence::Unknown(r) => Some(r.clone()),
+            _ => None,
+        },
+        blockers: evaluated,
+        changes,
+        notes,
+        fix_recommended,
+        fixed: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::fakes::{FakeForge, FakeFs, FakeGit, FakeLiveness, FakeRepo, FixedClock};
+    use crate::model::{NewObject, Source, StatusUpdate};
+    use crate::ports::{Ports, PrState};
+    use crate::service::{BlockerSpec, DEFAULT_STALE_AFTER, HostFacts, RegisterRequest, Services};
+    use crate::store::InMemoryStore;
+    use crate::types::{RawLocator, TypeRegistry, builtin_registry};
+
+    struct World {
+        store: InMemoryStore,
+        types: TypeRegistry,
+        fs: FakeFs,
+        git: FakeGit,
+        clock: FixedClock,
+        host: HostFacts,
+        forge: FakeForge,
+        live: FakeLiveness,
+    }
+
+    const PR: &str = "https://github.com/o/x/pull/12";
+
+    impl World {
+        fn new() -> Self {
+            let fs = FakeFs::new();
+            fs.dir("/r/x/.git")
+                .dir("/r/x-fix")
+                .file("/r/x/a")
+                .file("/r/x/b");
+            let git = FakeGit::new();
+            git.repo(FakeRepo {
+                common_dir: "/r/x/.git".into(),
+                worktrees: vec!["/r/x".into(), "/r/x-fix".into()],
+                remotes: [("origin".to_owned(), "https://github.com/o/x.git".to_owned())].into(),
+                refs: [
+                    "refs/heads/main",
+                    "refs/heads/feat",
+                    "refs/heads/fix",
+                    "refs/remotes/origin/main",
+                ]
+                .map(str::to_owned)
+                .into(),
+            });
+            Self {
+                store: InMemoryStore::new(),
+                types: builtin_registry(),
+                fs,
+                git,
+                clock: FixedClock::default_start(),
+                host: HostFacts {
+                    hostname: "h".to_owned(),
+                    os_user: "u".to_owned(),
+                    brot_version: "0.3.0".to_owned(),
+                },
+                forge: FakeForge::new(),
+                live: FakeLiveness::new(),
+            }
+        }
+
+        fn svc(&self) -> Services<'_> {
+            Services {
+                store: &self.store,
+                types: &self.types,
+                ports: Ports {
+                    fs: &self.fs,
+                    git: &self.git,
+                },
+                clock: &self.clock,
+                host: &self.host,
+            }
+        }
+
+        fn register(&self, who: &Caller, type_key: &str, input: &str) -> ObjectId {
+            self.svc()
+                .register(
+                    who,
+                    &RegisterRequest {
+                        type_key: type_key.to_owned(),
+                        raw: RawLocator::new(input, "/r/x"),
+                        origin: "test".to_owned(),
+                        note: None,
+                        blockers: Vec::new(),
+                    },
+                )
+                .unwrap()
+                .object
+                .id
+        }
+
+        fn block_on_pr(&self, o: ObjectId) {
+            self.svc()
+                .blocker_add(
+                    &human(),
+                    o,
+                    &BlockerSpec::Checked {
+                        condition: ConditionKind::PrMergedOrClosed,
+                        reference: PR.to_owned(),
+                        base: None,
+                    },
+                    Path::new("/r/x"),
+                )
+                .unwrap();
+        }
+
+        fn request<'a>(&'a self, warn: &'a dyn Fn(&str)) -> DoctorRequest<'a> {
+            DoctorRequest {
+                scope: Scope::Caller,
+                object: None,
+                types: Vec::new(),
+                fix: false,
+                discover: false,
+                evaluate: true,
+                stale_after: DEFAULT_STALE_AFTER,
+                forge: &self.forge,
+                liveness: &self.live,
+                warn,
+                database: DatabaseCheck::new(
+                    "/d/brot.db",
+                    None,
+                    SchemaCheck {
+                        found: 2,
+                        latest: 2,
+                        state: SchemaState::Current,
+                    },
+                ),
+            }
+        }
+
+        fn doctor(&self, who: &Caller, req: &DoctorRequest<'_>) -> DoctorReport {
+            self.svc().doctor(who, req).unwrap()
+        }
+
+        fn set_status(&self, id: ObjectId, status: Status) {
+            store::write(&self.store, |tx| {
+                tx.set_status(
+                    id,
+                    &StatusUpdate {
+                        status,
+                        reason: "seeded".to_owned(),
+                        needs_validation: false,
+                        checked_at: "t".to_owned(),
+                        now: "t".to_owned(),
+                    },
+                )
+            })
+            .unwrap();
+        }
+
+        fn object_count(&self) -> usize {
+            store::read(&self.store, |r| r.objects(None)).unwrap().len()
+        }
+    }
+
+    fn human() -> Caller {
+        Caller {
+            session: None,
+            source: Source::Human,
+        }
+    }
+
+    fn agent(session: &str) -> Caller {
+        Caller {
+            session: Some(SessionRef::Harness(
+                crate::model::Harness::ClaudeCode,
+                session.to_owned(),
+            )),
+            source: Source::Agent,
+        }
+    }
+
+    /// The binding status rules: only live objects become `gone`; `keep`,
+    /// `quarantined`, `cleaning`, and `cleaned` never do; unknown never
+    /// changes a status; a finished object found again is only reported.
+    #[test]
+    fn status_rules_for_every_status_and_existence() {
+        let unknown = Existence::Unknown("no tracking ref".to_owned());
+        for stored in Status::ALL.iter().copied() {
+            for existence in [Existence::Exists, Existence::Gone, unknown.clone()] {
+                let (computed, _, note) = compute_status(stored, "old", 0, &existence);
+                let live = matches!(stored, Status::Active | Status::Blocked | Status::Ready);
+                let want = match (&existence, live, stored) {
+                    (Existence::Gone, true, _) => Status::Gone,
+                    (_, true, Status::Blocked) => Status::Active,
+                    _ => stored,
+                };
+                assert_eq!(computed, want, "{stored} with {existence:?}");
+                let noted = matches!(
+                    (stored, &existence),
+                    (Status::Keep, Existence::Gone)
+                        | (Status::Cleaned | Status::Gone, Existence::Exists)
+                        | (Status::Cleaning, _)
+                );
+                assert_eq!(
+                    note.is_some(),
+                    noted,
+                    "note for {stored} with {existence:?}"
+                );
+            }
+        }
+        // Open blockers still block a live object whose existence is unknown.
+        assert_eq!(
+            compute_status(Status::Active, "r", 1, &unknown).0,
+            Status::Blocked
+        );
+    }
+
+    /// D1 reproduction: the directory holding every object is moved aside
+    /// (an unmounted volume), `doctor --fix` runs from an unattributed
+    /// caller, and the directory returns. Nothing becomes `gone`, the
+    /// blocker stays open and tracked, and the report says where to look.
+    #[test]
+    fn a_missing_containing_directory_proves_nothing() {
+        let w = World::new();
+        w.fs.file("/r/x/lock");
+        let mut raw = RawLocator::new("feat", "/r/x");
+        raw.repo = Some("/r/x".into());
+        let branch = w
+            .svc()
+            .register(
+                &human(),
+                &RegisterRequest {
+                    type_key: "branch".to_owned(),
+                    raw,
+                    origin: "test".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap()
+            .object
+            .id;
+        let worktree = w.register(&human(), "worktree", "/r/x-fix");
+        let file = w.register(&human(), "file", "/r/x/a");
+        w.svc()
+            .blocker_add(
+                &human(),
+                file,
+                &BlockerSpec::Checked {
+                    condition: ConditionKind::PathAbsent,
+                    reference: "/r/x/lock".to_owned(),
+                    base: None,
+                },
+                Path::new("/r/x"),
+            )
+            .unwrap();
+        let unattributed = Caller {
+            session: None,
+            source: Source::Unattributed,
+        };
+        let status = |id| {
+            store::read(&w.store, |r| r.object(id))
+                .unwrap()
+                .unwrap()
+                .status
+        };
+
+        w.fs.remove("/r");
+        let mut req = w.request(&|_| {});
+        req.scope = Scope::All;
+        req.fix = true;
+        let r = w.doctor(&unattributed, &req);
+        assert_eq!(r.changes, 0, "{:#?}", r.objects);
+        for (id, want) in [
+            (branch, Status::Active),
+            (worktree, Status::Active),
+            (file, Status::Blocked),
+        ] {
+            let c = r.objects.iter().find(|c| c.id == id).unwrap();
+            assert_eq!((c.existence, c.computed), ("unknown", want), "{id}");
+            assert_eq!(
+                c.notes,
+                vec![format!(
+                    "location missing ({}); if you removed it, run `brot object mark-cleaned {id}`",
+                    c.existence_reason.as_deref().unwrap()
+                )],
+                "{id}"
+            );
+            assert_eq!(status(id), want, "{id} unchanged");
+        }
+        let blk = &r.objects.iter().find(|c| c.id == file).unwrap().blockers[0];
+        assert_eq!(blk.result, "unknown");
+        assert_eq!(
+            blk.reason.as_deref(),
+            Some("the containing directory /r/x is missing")
+        );
+        assert_eq!(blk.computed, BlockerState::Open);
+
+        w.fs.dir("/r/x/.git").dir("/r/x-fix");
+        req.fix = false;
+        let r = w.doctor(&unattributed, &req);
+        assert_eq!(r.changes, 0, "{:#?}", r.objects);
+        assert!(
+            r.objects
+                .iter()
+                .all(|c| c.existence == "exists" && c.notes.is_empty())
+        );
+        assert_eq!(
+            status(file),
+            Status::Blocked,
+            "the blocker is still tracked"
+        );
+    }
+
+    /// D5: `branch-merged` blockers written before P03 (raw `--ref`
+    /// text, no ` into `) are listed with the advice to add them again.
+    #[test]
+    fn legacy_branch_merged_blockers_are_listed() {
+        let w = World::new();
+        let o = w.register(&human(), "file", "/r/x/a");
+        let legacy = store::write(&w.store, |tx| {
+            tx.insert_blocker(
+                o,
+                &crate::model::NewBlocker {
+                    kind: crate::model::BlockerKind::Checked,
+                    condition: Some(ConditionKind::BranchMerged),
+                    reference: Some("feat".to_owned()),
+                    text: None,
+                },
+                None,
+                "t",
+            )
+        })
+        .unwrap();
+        w.svc()
+            .blocker_add(
+                &human(),
+                o,
+                &BlockerSpec::Checked {
+                    condition: ConditionKind::BranchMerged,
+                    reference: "feat".to_owned(),
+                    base: Some("main".to_owned()),
+                },
+                Path::new("/r/x"),
+            )
+            .unwrap();
+        let r = w.doctor(&human(), &w.request(&|_| {}));
+        assert_eq!(
+            r.legacy_blockers,
+            vec![LegacyBlocker {
+                id: legacy,
+                object: o,
+                reference: "feat".to_owned(),
+                advice: format!(
+                    "written before P03 and never evaluated; resolve it with 'brot blocker \
+                     resolve {legacy}' and add it again with 'brot blocker add {o} --condition \
+                     branch-merged --ref <branch> --base <base>'"
+                ),
+            }]
+        );
+    }
+
+    /// A forge whose call re-creates a path, like a file put back while a
+    /// slow `gh` call runs.
+    struct RecreatingForge<'a> {
+        fs: &'a FakeFs,
+        path: &'static str,
+    }
+
+    impl ForgePort for RecreatingForge<'_> {
+        fn pr_state(&self, _url: &str) -> std::io::Result<PrState> {
+            self.fs.file(self.path);
+            Ok(PrState::Merged)
+        }
+    }
+
+    /// Follow-up 2 (review E2 on the doctor path): `--fix` writes each
+    /// blocker's `last_evaluated_at` from the time its own check ran,
+    /// network checks first.
+    #[test]
+    fn each_result_carries_the_time_its_check_ran() {
+        let w = World::new();
+        let o = w.register(&human(), "file", "/r/x/a");
+        let blocker = |condition, reference: &str| {
+            w.svc()
+                .blocker_add(
+                    &human(),
+                    o,
+                    &BlockerSpec::Checked {
+                        condition,
+                        reference: reference.to_owned(),
+                        base: None,
+                    },
+                    Path::new("/r/x"),
+                )
+                .unwrap()
+                .id
+        };
+        let path = blocker(ConditionKind::PathAbsent, "/r/x/later");
+        let pr = blocker(ConditionKind::PrMergedOrClosed, PR);
+        let forge = RecreatingForge {
+            fs: &w.fs,
+            path: "/r/x/later",
+        };
+        let mut req = w.request(&|_| {});
+        req.fix = true;
+        req.forge = &forge;
+        let r = w.doctor(&human(), &req);
+        let result = |id| {
+            r.objects[0]
+                .blockers
+                .iter()
+                .find(|b| b.id == id)
+                .unwrap()
+                .result
+        };
+        assert_eq!((result(pr), result(path)), ("true", "false"));
+        let row = |id| store::read(&w.store, |r| r.blocker(id)).unwrap().unwrap();
+        let (p, q) = (row(pr).last_evaluated_at, row(path).last_evaluated_at);
+        assert!(p.is_some() && p < q, "{p:?} then {q:?}");
+        let doctor_ts = store::read(&w.store, |r| r.actions(None))
+            .unwrap()
+            .into_iter()
+            .rfind(|a| a.action == Action::Doctor)
+            .unwrap()
+            .ts;
+        assert!(
+            q.as_deref() < Some(doctor_ts.as_str()),
+            "stamped before the write"
+        );
+    }
+
+    /// Follow-up 3: a signal during evaluation stops doctor before any
+    /// report or write; the command then exits 130 or 143.
+    #[test]
+    fn a_cancelled_doctor_reports_and_writes_nothing() {
+        let w = World::new();
+        let o = w.register(&human(), "file", "/r/x/a");
+        w.block_on_pr(o);
+        w.block_on_pr(w.register(&human(), "file", "/r/x/b"));
+        w.forge.pr(PR, PrState::Merged);
+        w.forge.cancel_after(1);
+        let before = store::read(&w.store, |r| r.snapshot()).unwrap().tables;
+        for fix in [false, true] {
+            let mut req = w.request(&|_| {});
+            req.scope = Scope::All;
+            req.fix = fix;
+            let e = w.svc().doctor(&human(), &req).unwrap_err();
+            assert_eq!(e.code, crate::ErrorCode::Interrupted, "fix={fix}");
+        }
+        let after = store::read(&w.store, |r| r.snapshot()).unwrap().tables;
+        assert_eq!(before, after, "nothing written");
+    }
+
+    #[test]
+    fn a_finished_object_found_again_is_reported_not_revived() {
+        let w = World::new();
+        let o = w.register(&human(), "file", "/r/x/a");
+        w.set_status(o, Status::Cleaned);
+        let r = w.doctor(&human(), &w.request(&|_| {}));
+        let c = &r.objects[0];
+        assert_eq!(
+            (c.stored, c.computed, c.existence),
+            (Status::Cleaned, Status::Cleaned, "exists")
+        );
+        assert!(!c.fix_recommended);
+        assert!(c.notes[0].contains("register it again"), "{:?}", c.notes);
+    }
+
+    /// A remote branch whose tracking ref is gone is unknown, not gone.
+    #[test]
+    fn unknown_existence_never_changes_a_status() {
+        let w = World::new();
+        let mut raw = RawLocator::new("feat", "/r/x");
+        raw.remote = Some("origin".to_owned());
+        let o = w
+            .svc()
+            .register(
+                &human(),
+                &RegisterRequest {
+                    type_key: "branch".to_owned(),
+                    raw,
+                    origin: "test".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap()
+            .object
+            .id;
+        let r = w.doctor(&human(), &w.request(&|_| {}));
+        let c = r.objects.iter().find(|c| c.id == o).unwrap();
+        assert_eq!((c.existence, c.computed), ("unknown", Status::Active));
+        assert!(c.existence_reason.is_some());
+        assert!(!c.fix_recommended);
+    }
+
+    /// One object whose type is unknown or whose locator is malformed is
+    /// reported as unknown; the run goes on.
+    #[test]
+    fn one_bad_object_does_not_stop_the_run() {
+        let w = World::new();
+        store::write(&w.store, |tx| {
+            tx.insert_object(&NewObject {
+                type_key: "bogus".to_owned(),
+                subtype: None,
+                locator_key: "bogus:x".to_owned(),
+                locator_json: "{}".to_owned(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "seeded".to_owned(),
+                now: "t".to_owned(),
+            })
+        })
+        .unwrap();
+        let good = w.register(&human(), "file", "/r/x/a");
+        w.fs.remove("/r/x/a");
+        let r = w.doctor(&human(), &w.request(&|_| {}));
+        assert_eq!(r.objects[0].existence, "unknown");
+        assert_eq!(r.objects[0].computed, Status::Active);
+        let g = r.objects.iter().find(|c| c.id == good).unwrap();
+        assert_eq!(g.computed, Status::Gone);
+    }
+
+    /// P03-T05: without `on-demand`, evaluation does not run (no forge
+    /// call, no network warning) and the report says so; the rest runs.
+    #[test]
+    fn evaluation_is_skipped_without_the_on_demand_trigger() {
+        let w = World::new();
+        w.forge.pr(PR, PrState::Merged);
+        let o = w.register(&human(), "file", "/r/x/a");
+        w.block_on_pr(o);
+        let gone = w.register(&human(), "file", "/r/x/b");
+        w.fs.remove("/r/x/b");
+        let warned = std::cell::RefCell::new(Vec::new());
+        let warn = |m: &str| warned.borrow_mut().push(m.to_owned());
+        let mut req = w.request(&warn);
+        req.scope = Scope::All;
+        req.evaluate = false;
+        let r = w.doctor(&human(), &req);
+        assert!(!r.evaluation.ran);
+        assert!(
+            r.evaluation
+                .skipped
+                .as_deref()
+                .unwrap()
+                .contains("on-demand"),
+            "{:?}",
+            r.evaluation
+        );
+        assert!(w.forge.calls().is_empty(), "no network call");
+        assert!(warned.borrow().is_empty(), "no network warning");
+        let c = r.objects.iter().find(|c| c.id == o).unwrap();
+        assert_eq!(c.computed, Status::Blocked, "stored blocker states stand");
+        assert!(c.blockers.is_empty());
+        let g = r.objects.iter().find(|c| c.id == gone).unwrap();
+        assert_eq!(g.computed, Status::Gone, "locate still runs");
+    }
+
+    /// FR-STAT-10: `--all` warns before evaluating; a session scope does
+    /// not.
+    #[test]
+    fn all_warns_before_its_network_calls() {
+        let w = World::new();
+        w.forge.pr(PR, PrState::Merged);
+        let o = w.register(&agent("s1"), "file", "/r/x/a");
+        w.block_on_pr(o);
+        let warned = std::cell::RefCell::new(Vec::new());
+        let warn = |m: &str| {
+            assert!(w.forge.calls().is_empty(), "warned before the call");
+            warned.borrow_mut().push(m.to_owned());
+        };
+        let mut req = w.request(&warn);
+        req.scope = Scope::All;
+        let r = w.doctor(&agent("s1"), &req);
+        assert_eq!(
+            *warned.borrow(),
+            vec!["evaluating 1 checked blocker; this makes network calls".to_owned()]
+        );
+        assert_eq!(r.evaluation.blockers, 1);
+        let c = &r.objects[0];
+        assert_eq!((c.stored, c.computed), (Status::Blocked, Status::Active));
+        assert!(
+            c.changes.iter().any(|x| x.contains("satisfied")),
+            "{:?}",
+            c.changes
+        );
+
+        warned.borrow_mut().clear();
+        let req = w.request(&warn);
+        w.doctor(&agent("s1"), &req);
+        assert!(
+            warned.borrow().is_empty(),
+            "the session scope does not warn"
+        );
+    }
+
+    #[test]
+    fn object_and_type_flags_narrow_the_scope() {
+        let w = World::new();
+        let a = w.register(&human(), "file", "/r/x/a");
+        let wt = w.register(&human(), "worktree", "/r/x-fix");
+        let mut req = w.request(&|_| {});
+        req.object = Some(a);
+        let r = w.doctor(&agent("someone"), &req);
+        assert_eq!(r.objects.iter().map(|c| c.id).collect::<Vec<_>>(), vec![a]);
+        req.object = None;
+        req.scope = Scope::All;
+        req.types = vec!["worktree".to_owned()];
+        let r = w.doctor(&human(), &req);
+        assert_eq!(r.objects.iter().map(|c| c.id).collect::<Vec<_>>(), vec![wt]);
+        req.object = Some(ObjectId(99));
+        let e = w.svc().doctor(&human(), &req).unwrap_err();
+        assert_eq!(e.code, crate::ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn cleaning_objects_are_reported_and_left_alone() {
+        let w = World::new();
+        let o = w.register(&human(), "file", "/r/x/a");
+        w.set_status(o, Status::Cleaning);
+        w.fs.remove("/r/x/a");
+        let mut req = w.request(&|_| {});
+        req.fix = true;
+        let r = w.doctor(&human(), &req);
+        assert_eq!(r.cleaning.objects, vec![o]);
+        assert_eq!(r.cleaning.recovery, CLEANING_RECOVERY);
+        assert_eq!(r.objects[0].computed, Status::Cleaning);
+        let row = store::read(&w.store, |r| r.object(o)).unwrap().unwrap();
+        assert_eq!(row.status, Status::Cleaning);
+    }
+
+    /// FR-STAT-3: worktrees and local branches near registered objects,
+    /// minus registered ones, the primary checkout, and the checked-out and
+    /// default branches; nothing is registered, even with `--fix`.
+    /// D2: one item that cannot be canonicalized is reported and the rest
+    /// of its type is still listed.
+    #[test]
+    fn one_bad_candidate_does_not_hide_the_others() {
+        let w = World::new();
+        w.fs.dir("/q/y/.git")
+            .dir("/q/y-ok")
+            .symlink("/q/y-bad", "/q/nowhere");
+        w.git.repo(FakeRepo {
+            common_dir: "/q/y/.git".into(),
+            worktrees: vec!["/q/y".into(), "/q/y-bad".into(), "/q/y-ok".into()],
+            remotes: std::collections::BTreeMap::new(),
+            refs: ["refs/heads/a\u{a0}b", "refs/heads/other"]
+                .map(str::to_owned)
+                .into(),
+        });
+        let o = w.register(&human(), "worktree", "/q/y");
+        let mut req = w.request(&|_| {});
+        req.object = Some(o);
+        req.discover = true;
+        let d = w.doctor(&human(), &req).discover.unwrap();
+        let got: Vec<&str> = d.candidates.iter().map(|c| c.locator.as_str()).collect();
+        assert_eq!(
+            got,
+            vec!["/q/y/.git#refs/heads/other", "/q/y-ok?repo=/q/y/.git"]
+        );
+        assert_eq!(d.errors.len(), 2, "{:?}", d.errors);
+        assert!(
+            d.errors.iter().any(|e| e.contains("/q/y-bad")),
+            "{:?}",
+            d.errors
+        );
+        assert!(
+            d.errors.iter().any(|e| e.contains("a\u{a0}b")),
+            "{:?}",
+            d.errors
+        );
+    }
+
+    #[test]
+    fn discover_lists_candidates_and_registers_nothing() {
+        let w = World::new();
+        w.git.symbolic("HEAD", "refs/heads/main");
+        let mut raw = RawLocator::new("feat", "/r/x");
+        raw.repo = Some("/r/x".into());
+        w.svc()
+            .register(
+                &human(),
+                &RegisterRequest {
+                    type_key: "branch".to_owned(),
+                    raw,
+                    origin: "test".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap();
+        let n = w.object_count();
+        for fix in [false, true] {
+            let mut req = w.request(&|_| {});
+            req.discover = true;
+            req.fix = fix;
+            let r = w.doctor(&human(), &req);
+            let d = r.discover.unwrap();
+            let got: Vec<(&str, &str)> = d
+                .candidates
+                .iter()
+                .map(|c| (c.type_key, c.locator.as_str()))
+                .collect();
+            assert_eq!(
+                got,
+                vec![
+                    ("branch", "/r/x/.git#refs/heads/fix"),
+                    ("worktree", "/r/x-fix?repo=/r/x/.git"),
+                ]
+            );
+            assert_eq!(
+                d.candidates[0].register,
+                "brot object register --type branch --repo /r/x/.git -- refs/heads/fix"
+            );
+            assert_eq!(
+                d.candidates[1].register,
+                "brot object register /r/x-fix --type worktree"
+            );
+            assert_eq!(w.object_count(), n, "candidates are never registered");
+        }
+        let r = w.doctor(&human(), &w.request(&|_| {}));
+        assert!(r.discover.is_none(), "no section without --discover");
+    }
+
+    #[test]
+    fn network_filesystems_are_recognized() {
+        for t in [
+            "nfs",
+            "NFS4",
+            "smbfs",
+            "cifs",
+            "afpfs",
+            "webdav",
+            "fuse.sshfs",
+        ] {
+            assert!(is_network_filesystem(t), "{t}");
+        }
+        for t in ["apfs", "ext4", "btrfs", "tmpfs", "hfs", "zfs", ""] {
+            assert!(!is_network_filesystem(t), "{t}");
+        }
+        let d = DatabaseCheck::new(
+            "/d",
+            Some("nfs".to_owned()),
+            SchemaCheck {
+                found: 2,
+                latest: 2,
+                state: SchemaState::Current,
+            },
+        );
+        assert!(d.network);
+    }
+}
+
+#[cfg(test)]
+mod fix_tests {
+    use super::*;
+    use crate::fakes::{FakeForge, FakeFs, FakeGit, FakeLiveness, FakeRepo, FixedClock};
+    use crate::model::{Harness, Liveness, SessionProcess, Source, StatusUpdate};
+    use crate::ports::Ports;
+    use crate::service::{DEFAULT_STALE_AFTER, HostFacts, RegisterRequest};
+    use crate::store::InMemoryStore;
+    use crate::types::{RawLocator, TypeRegistry, builtin_registry};
+
+    struct W {
+        store: InMemoryStore,
+        types: TypeRegistry,
+        fs: FakeFs,
+        git: FakeGit,
+        clock: FixedClock,
+        host: HostFacts,
+        forge: FakeForge,
+        live: FakeLiveness,
+    }
+
+    impl W {
+        fn new() -> Self {
+            let fs = FakeFs::new();
+            fs.dir("/w");
+            Self {
+                store: InMemoryStore::new(),
+                types: builtin_registry(),
+                fs,
+                git: FakeGit::new(),
+                clock: FixedClock::default_start(),
+                host: HostFacts {
+                    hostname: "h".to_owned(),
+                    os_user: "u".to_owned(),
+                    brot_version: "0.3.0".to_owned(),
+                },
+                forge: FakeForge::new(),
+                live: FakeLiveness::new(),
+            }
+        }
+
+        fn svc(&self) -> Services<'_> {
+            Services {
+                store: &self.store,
+                types: &self.types,
+                ports: Ports {
+                    fs: &self.fs,
+                    git: &self.git,
+                },
+                clock: &self.clock,
+                host: &self.host,
+            }
+        }
+
+        fn register(&self, who: &Caller, path: &str) -> ObjectId {
+            self.fs.file(path);
+            self.svc()
+                .register(
+                    who,
+                    &RegisterRequest {
+                        type_key: "file".to_owned(),
+                        raw: RawLocator::new(path, "/w"),
+                        origin: "test".to_owned(),
+                        note: None,
+                        blockers: Vec::new(),
+                    },
+                )
+                .unwrap()
+                .object
+                .id
+        }
+
+        fn run(&self, who: &Caller, fix: bool) -> DoctorReport {
+            self.svc()
+                .doctor(
+                    who,
+                    &DoctorRequest {
+                        scope: Scope::All,
+                        object: None,
+                        types: Vec::new(),
+                        fix,
+                        discover: false,
+                        evaluate: true,
+                        stale_after: DEFAULT_STALE_AFTER,
+                        forge: &self.forge,
+                        liveness: &self.live,
+                        warn: &|_| {},
+                        database: DatabaseCheck::new(
+                            "/d",
+                            None,
+                            SchemaCheck {
+                                found: 2,
+                                latest: 2,
+                                state: SchemaState::Current,
+                            },
+                        ),
+                    },
+                )
+                .unwrap()
+        }
+
+        fn kill(&self, harness_id: &str) {
+            let id = store::read(&self.store, |r| {
+                r.session_by_harness(Harness::ClaudeCode, harness_id)
+            })
+            .unwrap()
+            .unwrap()
+            .id;
+            let path = format!("/w/{harness_id}.jsonl");
+            store::write(&self.store, |tx| {
+                tx.set_session_process(
+                    id,
+                    &SessionProcess {
+                        transcript_path: Some(path.clone()),
+                        harness_pid: Some(7),
+                        harness_pid_started: Some("then".to_owned()),
+                    },
+                )
+            })
+            .unwrap();
+            let stale = jiff::Timestamp::from_second(1_794_474_000 - 7 * 3600).unwrap();
+            self.live.modified_at(&path, stale);
+        }
+
+        fn liveness(&self, harness_id: &str) -> Liveness {
+            store::read(&self.store, |r| {
+                r.session_by_harness(Harness::ClaudeCode, harness_id)
+            })
+            .unwrap()
+            .unwrap()
+            .liveness
+        }
+    }
+
+    fn session(id: &str) -> Caller {
+        Caller {
+            session: Some(SessionRef::Harness(Harness::ClaudeCode, id.to_owned())),
+            source: Source::Agent,
+        }
+    }
+
+    /// `--fix` run from a session writes what it reported: it neither
+    /// revives the caller (dead this run or before) nor creates one.
+    #[test]
+    fn fix_from_a_session_writes_what_it_reports() {
+        let w = W::new();
+        let o = w.register(&session("me"), "/w/a");
+        w.kill("me");
+        let r = w.run(&session("me"), true);
+        assert_eq!(r.changes, 2, "the session and its orphan");
+        assert_eq!(w.liveness("me"), Liveness::PresumedDead);
+        let row = store::read(&w.store, |r| r.object(o)).unwrap().unwrap();
+        assert!(row.orphaned);
+        let again = w.run(&session("me"), true);
+        assert_eq!(again.changes, 0, "{:?} {:?}", again.sessions, again.objects);
+        assert_eq!(w.liveness("me"), Liveness::PresumedDead, "not revived");
+        assert!(
+            store::read(&w.store, |r| r.object(o))
+                .unwrap()
+                .unwrap()
+                .orphaned,
+            "still orphaned"
+        );
+        w.run(&session("first-seen"), true);
+        assert!(
+            store::read(&w.store, |r| r
+                .session_by_harness(Harness::ClaudeCode, "first-seen"))
+            .unwrap()
+            .is_none(),
+            "doctor creates no session"
+        );
+    }
+
+    /// The binding status rules, as `--fix` writes them.
+    #[test]
+    fn fix_applies_the_status_rules_for_every_status() {
+        let w = W::new();
+        let human = Caller {
+            session: None,
+            source: Source::Human,
+        };
+        let mut seeded = Vec::new();
+        for (i, status) in Status::ALL.iter().copied().enumerate() {
+            let missing = w.register(&human, &format!("/w/missing-{i}"));
+            let present = w.register(&human, &format!("/w/present-{i}"));
+            w.fs.remove(format!("/w/missing-{i}"));
+            store::write(&w.store, |tx| {
+                for id in [missing, present] {
+                    tx.set_status(
+                        id,
+                        &StatusUpdate {
+                            status,
+                            reason: "seeded".to_owned(),
+                            needs_validation: false,
+                            checked_at: "t".to_owned(),
+                            now: "t".to_owned(),
+                        },
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            seeded.push((status, missing, present));
+        }
+        w.run(&human, true);
+        for (status, missing, present) in seeded {
+            let get = |id| {
+                store::read(&w.store, |r| r.object(id))
+                    .unwrap()
+                    .unwrap()
+                    .status
+            };
+            let live = matches!(status, Status::Active | Status::Blocked | Status::Ready);
+            let after_missing = if live { Status::Gone } else { status };
+            assert_eq!(get(missing), after_missing, "{status}, missing");
+            let after_present = if status == Status::Blocked {
+                Status::Active
+            } else {
+                status
+            };
+            assert_eq!(get(present), after_present, "{status}, present");
+        }
+    }
+
+    /// A worktree directory deleted without `git worktree remove` is still
+    /// listed by git; it is skipped, and the other candidates remain.
+    #[test]
+    fn a_stale_worktree_entry_does_not_hide_the_others() {
+        let w = W::new();
+        w.fs.dir("/r/x/.git").dir("/r/x-b");
+        w.git.repo(FakeRepo {
+            common_dir: "/r/x/.git".into(),
+            worktrees: vec!["/r/x".into(), "/r/x-a".into(), "/r/x-b".into()],
+            remotes: std::collections::BTreeMap::new(),
+            refs: ["refs/heads/main".to_owned()].into(),
+        });
+        let wt = w
+            .types
+            .get("worktree")
+            .unwrap()
+            .canonicalize(&RawLocator::new("/r/x", "/r/x"), &w.svc().ports)
+            .unwrap();
+        let found = w
+            .types
+            .get("worktree")
+            .unwrap()
+            .discover(&[wt], &w.svc().ports)
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            found.iter().map(|l| l.key.as_str()).collect::<Vec<_>>(),
+            vec!["worktree:/r/x-b?repo=/r/x/.git"]
+        );
+    }
+}

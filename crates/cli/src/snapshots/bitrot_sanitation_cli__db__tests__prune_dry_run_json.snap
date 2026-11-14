@@ -1,0 +1,5 @@
+---
+source: crates/cli/src/db.rs
+expression: h.ok(&args)
+---
+{"prune":{"cutoff":"2026-11-13T00:00:00.000Z","dry_run":true,"export":null,"kept":[],"objects":[{"created_at":"2026-11-12T09:00:00.000Z","id":"obj_1","locator":"/Users/s/gone-a.txt","needs_validation":false,"open_blockers":0,"orphaned":false,"registrations":1,"status":"cleaned","status_checked_at":"2026-11-12T09:00:00.002Z","status_reason":"mark-cleaned: verified gone","subtype":null,"trust":"human","type":"file","updated_at":"2026-11-12T09:00:00.002Z"},{"created_at":"2026-11-12T09:00:00.001Z","id":"obj_2","locator":"/Users/s/gone-b.txt","needs_validation":false,"open_blockers":0,"orphaned":false,"registrations":1,"status":"cleaned","status_checked_at":"2026-11-12T09:00:00.003Z","status_reason":"mark-cleaned: verified gone","subtype":null,"trust":"human","type":"file","updated_at":"2026-11-12T09:00:00.003Z"}]}}

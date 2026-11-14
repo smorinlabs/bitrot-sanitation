@@ -24,6 +24,20 @@ use crate::types::{
     Existence, Locator, RawLocator, TypeRegistry, canonical_pr_url, display_locator,
 };
 
+mod doctor;
+mod evaluate;
+mod liveness;
+mod scope;
+
+pub use doctor::{
+    BlockerCheck, CLEANING_RECOVERY, Candidate, CleaningSection, DatabaseCheck, DiscoverSection,
+    DoctorReport, DoctorRequest, EvaluationCheck, LegacyBlocker, ObjectCheck, SchemaCheck,
+    SchemaState, is_network_filesystem,
+};
+pub use evaluate::{BlockerEvaluation, blocker_hints, legacy_branch_blockers};
+pub use liveness::{Adopted, DEFAULT_STALE_AFTER, LinkKind, LivenessReport, SessionLiveness};
+pub use scope::{CleanupState, Hint, VALIDATION_LABEL, ValidationItem};
+
 /// Facts about this machine and binary, recorded on every action
 /// (FR-OBJ-11, FR-HOOK-5b). The facade gathers them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +80,8 @@ pub enum BlockerSpec {
         condition: ConditionKind,
         /// The reference (URL, path, object ID, …).
         reference: String,
+        /// `branch-merged` only: the base branch (`--base`).
+        base: Option<String>,
     },
     /// Free text, with an optional exact reference.
     Agent {
@@ -158,6 +174,10 @@ pub struct ObjectSummary {
     pub created_at: String,
     /// Last change time.
     pub updated_at: String,
+    /// Set by `object list` when the object is in scope only through an
+    /// `inferred` session link: that link's rule (design §7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via_inferred_link: Option<String>,
 }
 
 /// One registration.
@@ -362,6 +382,8 @@ pub struct SessionSummary {
     pub ended_at: Option<String>,
     /// Objects with an action from this session.
     pub objects: usize,
+    /// FR-SES-5 over the session's D-21 scope.
+    pub cleanup: CleanupState,
 }
 
 /// One session link.
@@ -421,11 +443,13 @@ fn summary(r: &dyn StoreRead, o: &ObjectRow) -> Result<ObjectSummary, BrotError>
         open_blockers: open,
         created_at: o.created_at.clone(),
         updated_at: o.updated_at.clone(),
+        via_inferred_link: None,
     })
 }
 
 fn session_summary(r: &dyn StoreRead, s: SessionRow) -> Result<SessionSummary, BrotError> {
     let objects = r.objects(Some(s.id))?.len();
+    let cleanup = scope::cleanup_state(r, s.id)?;
     Ok(SessionSummary {
         id: s.id,
         harness: s.harness,
@@ -437,6 +461,7 @@ fn session_summary(r: &dyn StoreRead, s: SessionRow) -> Result<SessionSummary, B
         started_at: s.started_at,
         ended_at: s.ended_at,
         objects,
+        cleanup,
     })
 }
 
@@ -515,7 +540,8 @@ impl Services<'_> {
     }
 
     /// Resolve the caller's session, creating it on first use when it is
-    /// named by harness identity (design §10.2).
+    /// named by harness identity (design §10.2), and revive it if it was
+    /// presumed dead (design §10.4).
     fn actor(&self, tx: &mut dyn StoreTx, caller: &Caller, now: &str) -> Result<Actor, BrotError> {
         let session = match &caller.session {
             None => None,
@@ -530,6 +556,9 @@ impl Services<'_> {
                 None => Some((tx.insert_session(*h, hid, StartSource::Unknown, now)?, *h)),
             },
         };
+        if let Some((id, _)) = session {
+            liveness::revive(tx, id, now)?;
+        }
         Ok(Actor {
             session,
             source: caller.source,
@@ -622,10 +651,16 @@ impl Services<'_> {
             BlockerSpec::Checked {
                 condition,
                 reference,
+                base,
             } => {
                 let r = reference.trim();
                 if r.is_empty() {
                     return Err(usage(format!("condition {condition} needs a --ref")));
+                }
+                if base.is_some() && *condition != ConditionKind::BranchMerged {
+                    return Err(usage(format!(
+                        "--base applies only to branch-merged, not {condition}"
+                    )));
                 }
                 let exact = match condition {
                     ConditionKind::PrMergedOrClosed => canonical_pr_url(r)?,
@@ -638,7 +673,9 @@ impl Services<'_> {
                     ConditionKind::ObjectCleaned => {
                         r.parse::<ObjectId>().map_err(usage)?.to_string()
                     }
-                    ConditionKind::BranchMerged | ConditionKind::CloudGone => r.to_owned(),
+                    ConditionKind::BranchMerged | ConditionKind::CloudGone => {
+                        self.checked_reference(*condition, r, base.as_deref(), cwd)?
+                    }
                 };
                 Ok(NewBlocker {
                     kind: BlockerKind::Checked,
@@ -780,8 +817,8 @@ impl Services<'_> {
         })
     }
 
-    /// Objects in scope: `None` means all; `Some(None)` is an unknown
-    /// session, which has no objects.
+    /// Objects in scope: all with no calling session or `Scope::All`;
+    /// none for an unknown session; else the D-21 walk (design §7).
     fn scoped_objects(
         r: &dyn StoreRead,
         caller: &Caller,
@@ -790,7 +827,7 @@ impl Services<'_> {
         match Self::scope_session(r, caller, scope)? {
             None => r.objects(None),
             Some(None) => Ok(Vec::new()),
-            Some(Some(s)) => r.objects(Some(s)),
+            Some(Some(s)) => r.related_objects(s),
         }
     }
 
@@ -804,6 +841,10 @@ impl Services<'_> {
         q: &ListQuery,
     ) -> Result<Vec<ObjectSummary>, BrotError> {
         let mut rows = store::read(self.store, |r| {
+            let marks = match Self::scope_session(r, caller, q.scope)? {
+                Some(Some(s)) => scope::inferred_only(r, s)?,
+                _ => std::collections::BTreeMap::new(),
+            };
             Self::scoped_objects(r, caller, q.scope)?
                 .iter()
                 .filter(|o| {
@@ -814,8 +855,12 @@ impl Services<'_> {
                     }
                 })
                 .filter(|o| q.types.is_empty() || q.types.contains(&o.type_key))
-                .map(|o| summary(r, o))
-                .collect::<Result<Vec<_>, _>>()
+                .map(|o| {
+                    let mut s = summary(r, o)?;
+                    s.via_inferred_link = marks.get(&o.id).cloned();
+                    Ok(s)
+                })
+                .collect::<Result<Vec<_>, BrotError>>()
         })?;
         let rank = |s: Status| Status::ALL.iter().position(|x| *x == s);
         match q.sort {
@@ -1169,8 +1214,9 @@ impl Services<'_> {
         Ok(out)
     }
 
-    /// `blocker resolve` (FR-OBJ-7b). Resolving a blocker that is not open
-    /// changes nothing.
+    /// `blocker resolve` (FR-OBJ-7b). An open or `satisfied` blocker
+    /// becomes `resolved` and is never evaluated again; resolving a
+    /// resolved blocker changes nothing.
     ///
     /// # Errors
     /// `BROT301`; storage failure.
@@ -1185,7 +1231,7 @@ impl Services<'_> {
             let b = tx
                 .blocker(id)?
                 .ok_or_else(|| not_found(format!("blocker {id}")))?;
-            if b.state == BlockerState::Open {
+            if b.state != BlockerState::Resolved {
                 let actor = self.actor(tx, caller, &now)?;
                 tx.resolve_blocker(id, actor.session_id(), note, &now)?;
                 self.log(
@@ -1247,6 +1293,10 @@ impl Services<'_> {
         })
     }
 }
+
+mod db;
+
+pub use db::{ImportReport, KeptView, PruneReport, PruneRequest};
 
 #[cfg(test)]
 mod tests {

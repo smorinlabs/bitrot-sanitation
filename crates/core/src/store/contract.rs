@@ -8,13 +8,17 @@
 
 use std::path::PathBuf;
 
+mod db;
+mod doctor;
+
 use super::{Store, read, write};
 use crate::context::{Caller, SessionRef};
 use crate::error::ErrorCode;
 use crate::fakes::{FakeFs, FakeGit, FixedClock};
 use crate::model::{
-    Action, ActionRow, BlockerId, BlockerKind, BlockerState, ConditionKind, Harness, NewBlocker,
-    NewObject, NoteRow, ObjectId, SessionId, Source, StartSource, Status, StatusUpdate,
+    Action, ActionRow, BlockerId, BlockerKind, BlockerState, ConditionKind, Harness, Liveness,
+    NewBlocker, NewObject, NoteRow, ObjectId, SessionId, SessionLinkRow, SessionProcess, Source,
+    StartSource, Status, StatusUpdate,
 };
 use crate::ports::Ports;
 use crate::service::{BlockerSpec, HostFacts, ListQuery, RegisterRequest, Scope, Services};
@@ -92,6 +96,72 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     primitives_round_trip(&make());
     primitives_enforce_constraints(&make());
     status_checked_at_tracks_checks(&make());
+    db::run(&make);
+    doctor::run(&make);
+    scope_walk_worked_example(&make());
+    scope_walk_terminates_on_cycles(&make());
+    session_primitives_round_trip(&make());
+    session_link_constraints(&make());
+    scope_and_liveness_services(&make());
+    only_intent_actions_widen_the_scope(&make());
+    blocker_evaluations_round_trip(&make());
+    session_objects_ignore_evaluation_actions(&make());
+}
+
+/// Review D4: a session that only evaluated an object does not count or
+/// list it (`objects(Some(session))`, `session list`, `session view`).
+fn session_objects_ignore_evaluation_actions(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let owner = caller(Source::Agent, Some("owner"));
+    let o = svc
+        .register(&owner, &file("o"))
+        .expect("register")
+        .object
+        .id;
+    svc.blocker_add(
+        &owner,
+        o,
+        &BlockerSpec::Checked {
+            condition: ConditionKind::PathAbsent,
+            reference: "/w/absent".to_owned(),
+            base: None,
+        },
+        std::path::Path::new("/w"),
+    )
+    .expect("blocker");
+    // Evaluation never creates the caller's session (review E4), so the
+    // evaluating session exists before it evaluates.
+    write(store, |tx| {
+        tx.insert_session(
+            Harness::ClaudeCode,
+            "evaluator",
+            crate::model::StartSource::Startup,
+            "2026-11-12T09:00:00.000Z",
+        )
+    })
+    .expect("session");
+    let evaluator = caller(Source::Agent, Some("evaluator"));
+    let evals = svc
+        .blocker_evaluate(&evaluator, Scope::All, &crate::fakes::FakeForge::new())
+        .expect("evaluate");
+    assert!(evals[0].changed, "a blocker-evaluate action was logged");
+    let e = read(store, |r| {
+        r.session_by_harness(Harness::ClaudeCode, "evaluator")
+    })
+    .expect("read")
+    .expect("the evaluating session exists")
+    .id;
+    assert!(
+        read(store, |r| r.objects(Some(e)))
+            .expect("read")
+            .is_empty()
+    );
+    let listed = svc.session_list().expect("list");
+    let row = listed.iter().find(|s| s.id == e).expect("listed");
+    assert_eq!(row.objects, 0);
+    let view = svc.session_view(&SessionRef::Id(e)).expect("view");
+    assert!(view.object_ids.is_empty());
 }
 
 fn idempotent_registration(store: &dyn Store) {
@@ -274,6 +344,7 @@ fn write_rolls_back_on_error(store: &dyn Store) {
     req.blockers.push(BlockerSpec::Checked {
         condition: ConditionKind::ObjectCleaned,
         reference: "obj_999".to_owned(),
+        base: None,
     });
     let err = svc
         .register(&caller(Source::Human, None), &req)
@@ -392,6 +463,7 @@ fn blockers_drive_status(store: &dyn Store) {
     let pr = BlockerSpec::Checked {
         condition: ConditionKind::PrMergedOrClosed,
         reference: "HTTPS://GitHub.com/o/x/pull/7/files".to_owned(),
+        base: None,
     };
     let b1 = svc.blocker_add(&human, o, &pr, "/w".as_ref()).expect("add");
     assert_eq!(
@@ -736,4 +808,482 @@ fn status_checked_at_tracks_checks(store: &dyn Store) {
         .expect("validate");
     assert_eq!(validated.status_checked_at, first.status_checked_at);
     assert!(validated.updated_at > noted.updated_at);
+}
+
+const T0: &str = "2026-11-12T09:00:00.000Z";
+
+/// Insert one session per name, in order (`ses_1`, `ses_2`, …).
+fn sessions(store: &dyn Store, names: &[&str]) -> Vec<SessionId> {
+    write(store, |tx| {
+        names
+            .iter()
+            .map(|n| tx.insert_session(Harness::ClaudeCode, n, StartSource::Startup, T0))
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .expect("insert sessions")
+}
+
+fn link(src: SessionId, dst: SessionId, kind: &str, link_source: &str) -> SessionLinkRow {
+    SessionLinkRow {
+        src,
+        dst,
+        kind: kind.to_owned(),
+        link_source: link_source.to_owned(),
+        rule: "test".to_owned(),
+    }
+}
+
+fn add_links(store: &dyn Store, links: &[SessionLinkRow]) {
+    write(store, |tx| {
+        for l in links {
+            assert!(tx.insert_session_link(l, T0)?, "new link {l:?}");
+        }
+        Ok(())
+    })
+    .expect("insert links");
+}
+
+fn related_ids(store: &dyn Store, s: SessionId) -> Vec<ObjectId> {
+    read(store, |r| r.related_objects(s))
+        .expect("related objects")
+        .iter()
+        .map(|o| o.id)
+        .collect()
+}
+
+/// P03-TS01 (design §7 worked example): A registers obj_1; B continues A;
+/// B spawned S, which registers obj_2; F forked from B registers obj_3.
+fn scope_walk_worked_example(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let ses = sessions(store, &["A", "B", "S", "F", "lonely"]);
+    let (a, b, sub, f, lonely) = (ses[0], ses[1], ses[2], ses[3], ses[4]);
+    add_links(
+        store,
+        &[
+            link(b, a, "continues", "inferred"),
+            link(b, sub, "spawned", "hook"),
+            link(f, b, "forked_from", "hook"),
+        ],
+    );
+    let o1 = svc
+        .register(&caller(Source::Agent, Some("A")), &file("1"))
+        .expect("1")
+        .object
+        .id;
+    let o2 = svc
+        .register(&caller(Source::Agent, Some("S")), &file("2"))
+        .expect("2")
+        .object
+        .id;
+    let o3 = svc
+        .register(&caller(Source::Agent, Some("F")), &file("3"))
+        .expect("3")
+        .object
+        .id;
+
+    let walk = |s| read(store, |r| r.related_sessions(s)).expect("walk");
+    assert_eq!(walk(a), vec![a]);
+    assert_eq!(walk(b), vec![a, b, sub], "continues back, spawned down");
+    assert_eq!(walk(sub), vec![sub]);
+    assert_eq!(walk(f), vec![f], "forked_from is never followed");
+    assert_eq!(related_ids(store, a), vec![o1]);
+    assert_eq!(related_ids(store, b), vec![o1, o2]);
+    assert_eq!(related_ids(store, sub), vec![o2]);
+    assert_eq!(related_ids(store, f), vec![o3]);
+    assert_eq!(
+        walk(lonely),
+        vec![lonely],
+        "no link: the session alone (D-7)"
+    );
+    assert!(related_ids(store, lonely).is_empty());
+    assert_eq!(
+        walk(SessionId(99)),
+        vec![SessionId(99)],
+        "an unknown session walks to itself"
+    );
+    assert!(related_ids(store, SessionId(99)).is_empty());
+}
+
+/// P03-TS01: a link cycle terminates and visits each session once.
+fn scope_walk_terminates_on_cycles(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let ses = sessions(store, &["x", "y", "z"]);
+    let (x, y, z) = (ses[0], ses[1], ses[2]);
+    add_links(
+        store,
+        &[
+            link(x, y, "continues", "hook"),
+            link(y, z, "spawned", "hook"),
+            link(z, x, "continues", "human"),
+            link(y, x, "spawned", "inferred"),
+        ],
+    );
+    let oz = svc
+        .register(&caller(Source::Agent, Some("z")), &file("z"))
+        .expect("z")
+        .object
+        .id;
+    let ox = svc
+        .register(&caller(Source::Agent, Some("x")), &file("x"))
+        .expect("x")
+        .object
+        .id;
+    for s in [x, y, z] {
+        assert_eq!(
+            read(store, |r| r.related_sessions(s)).expect("walk"),
+            vec![x, y, z]
+        );
+        assert_eq!(related_ids(store, s), vec![oz, ox]);
+    }
+}
+
+fn session_primitives_round_trip(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let s = sessions(store, &["p"])[0];
+    let id = svc
+        .register(&caller(Source::Agent, Some("p")), &file("p"))
+        .expect("p")
+        .object
+        .id;
+    let row = read(store, |r| r.session(s))
+        .expect("read")
+        .expect("session");
+    assert_eq!(
+        (
+            row.harness_pid,
+            row.harness_pid_started,
+            row.liveness_checked_at
+        ),
+        (None, None, None)
+    );
+    let process = SessionProcess {
+        transcript_path: Some("/w/t.jsonl".to_owned()),
+        harness_pid: Some(4242),
+        harness_pid_started: Some("Thu Nov 12 09:00:00 2026".to_owned()),
+    };
+    write(store, |tx| {
+        tx.set_session_process(s, &process)?;
+        tx.set_session_liveness(s, Liveness::PresumedDead, "2026-11-12T10:00:00.000Z")?;
+        tx.set_orphaned(id, true, "2026-11-12T10:00:00.001Z")
+    })
+    .expect("writes");
+    let row = read(store, |r| r.session(s))
+        .expect("read")
+        .expect("session");
+    assert_eq!(row.transcript_path, process.transcript_path);
+    assert_eq!(row.harness_pid, Some(4242));
+    assert_eq!(row.harness_pid_started, process.harness_pid_started);
+    assert_eq!(row.liveness, Liveness::PresumedDead);
+    assert_eq!(
+        row.liveness_checked_at.as_deref(),
+        Some("2026-11-12T10:00:00.000Z")
+    );
+    let o = read(store, |r| r.object(id))
+        .expect("read")
+        .expect("object");
+    assert!(o.orphaned);
+    assert_eq!(o.updated_at, "2026-11-12T10:00:00.001Z");
+    write(store, |tx| {
+        tx.set_orphaned(id, false, "2026-11-12T10:00:00.002Z")
+    })
+    .expect("clear");
+    assert!(
+        !read(store, |r| r.object(id))
+            .expect("read")
+            .expect("object")
+            .orphaned
+    );
+
+    let missing = SessionId(99);
+    assert!(
+        write(store, |tx| tx.set_session_liveness(
+            missing,
+            Liveness::Ended,
+            T0
+        ))
+        .is_err()
+    );
+    assert!(write(store, |tx| tx.set_session_process(missing, &process)).is_err());
+    assert!(write(store, |tx| tx.set_orphaned(ObjectId(99), true, T0)).is_err());
+}
+
+fn session_link_constraints(store: &dyn Store) {
+    let ses = sessions(store, &["l1", "l2"]);
+    let (a, b) = (ses[0], ses[1]);
+    let l = link(a, b, "continues", "human");
+    assert!(write(store, |tx| tx.insert_session_link(&l, T0)).expect("first"));
+    assert!(
+        !write(store, |tx| tx.insert_session_link(&l, T0)).expect("again"),
+        "an existing (src, dst, kind) is not added twice"
+    );
+    assert!(
+        write(store, |tx| tx
+            .insert_session_link(&link(a, b, "spawned", "hook"), T0))
+        .expect("another kind"),
+        "the kind is part of the key"
+    );
+    for bad in [
+        link(a, a, "continues", "hook"),
+        link(a, SessionId(99), "continues", "hook"),
+        link(SessionId(99), a, "continues", "hook"),
+        link(b, a, "parent", "hook"),
+        link(b, a, "continues", "guess"),
+    ] {
+        let e = write(store, |tx| tx.insert_session_link(&bad, T0)).expect_err("refused");
+        assert_eq!(e.code, ErrorCode::Io, "{bad:?}");
+    }
+    let links = read(store, |r| r.session_links(a)).expect("links");
+    assert_eq!(links.len(), 2, "refused links left nothing behind");
+    assert_eq!(links[0].link_source, "human");
+}
+
+/// P03-TS01 and TS04 above the primitives, so both stores run them: the
+/// marker, the fork hint, cleanup state, liveness, orphans, and adoption.
+fn scope_and_liveness_services(store: &dyn Store) {
+    use crate::fakes::FakeLiveness;
+    use crate::service::{CleanupState, DEFAULT_STALE_AFTER};
+
+    let w = World::new();
+    let svc = w.services(store);
+    let ses = sessions(store, &["A", "B", "F"]);
+    let (a, b, f) = (ses[0], ses[1], ses[2]);
+    add_links(
+        store,
+        &[
+            link(b, a, "continues", "inferred"),
+            link(f, b, "forked_from", "hook"),
+        ],
+    );
+    let o1 = svc
+        .register(&caller(Source::Agent, Some("A")), &file("1"))
+        .expect("1")
+        .object
+        .id;
+    let listed = svc
+        .object_list(&caller(Source::Agent, Some("B")), &ListQuery::default())
+        .expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].via_inferred_link.as_deref(), Some("test"));
+    let hints = svc
+        .scope_hints(&caller(Source::Agent, Some("F")), Scope::Caller)
+        .expect("hints");
+    assert_eq!(hints.len(), 1);
+    assert_eq!((hints[0].session, hints[0].objects), (b, 1));
+    let summaries = svc.session_list().expect("sessions");
+    assert_eq!(summaries[1].cleanup, CleanupState::Outstanding);
+    assert_eq!(summaries[2].cleanup, CleanupState::Clean);
+
+    let live = FakeLiveness::new();
+    let o4 = svc
+        .register(&caller(Source::Agent, Some("D")), &file("4"))
+        .expect("4")
+        .object
+        .id;
+    let d = read(store, |r| r.session_by_harness(Harness::ClaudeCode, "D"))
+        .expect("read")
+        .expect("D")
+        .id;
+    write(store, |tx| {
+        for (s, path) in [(a, "/w/a.jsonl"), (d, "/w/d.jsonl")] {
+            tx.set_session_process(
+                s,
+                &SessionProcess {
+                    transcript_path: Some(path.to_owned()),
+                    harness_pid: Some(7),
+                    harness_pid_started: Some("then".to_owned()),
+                },
+            )?;
+        }
+        Ok(())
+    })
+    .expect("process facts");
+    let stale = jiff::Timestamp::from_second(1_794_474_000 - 7 * 3600).expect("ts");
+    live.modified_at("/w/a.jsonl", stale)
+        .modified_at("/w/d.jsonl", stale);
+    let report = svc
+        .liveness_apply(&live, DEFAULT_STALE_AFTER)
+        .expect("apply");
+    assert_eq!(
+        report.orphaned,
+        vec![o4],
+        "obj_1 is not an orphan: B is active and has it in scope"
+    );
+    assert!(
+        read(store, |r| r.object(o4))
+            .expect("read")
+            .expect("o4")
+            .orphaned
+    );
+    assert_eq!(
+        read(store, |r| r.session(a))
+            .expect("read")
+            .expect("A")
+            .liveness,
+        Liveness::PresumedDead
+    );
+    write(store, |tx| tx.set_orphaned(o1, true, T0)).expect("flag");
+    let adopted = svc
+        .session_adopt(&caller(Source::Agent, Some("F")), &SessionRef::Id(a))
+        .expect("adopt");
+    assert_eq!(adopted.objects.len(), 1);
+    assert!(
+        !read(store, |r| r.object(o1))
+            .expect("read")
+            .expect("o1")
+            .orphaned
+    );
+    assert_eq!(
+        related_ids(store, f),
+        vec![o1],
+        "adoption brings it into F's scope"
+    );
+    assert!(
+        svc.liveness_apply(&live, DEFAULT_STALE_AFTER)
+            .expect("again")
+            .orphaned
+            .is_empty()
+    );
+}
+
+/// As built (P03): an evaluate, doctor, check, import, or prune entry by
+/// session X on session Y's object does not put it in X's scope; every
+/// other action kind does.
+fn only_intent_actions_widen_the_scope(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let y_obj = svc
+        .register(&caller(Source::Agent, Some("Y")), &file("y"))
+        .expect("y")
+        .object
+        .id;
+    for (i, action) in Action::ALL.iter().enumerate() {
+        let x = write(store, |tx| {
+            let x =
+                tx.insert_session(Harness::Codex, &format!("x{i}"), StartSource::Startup, T0)?;
+            let machine_id = tx.machine_id()?;
+            tx.append_action(&ActionRow {
+                id: None,
+                ts: T0.to_owned(),
+                action: *action,
+                object_id: Some(y_obj),
+                session_id: Some(x),
+                harness: Some(Harness::Codex),
+                trust: Source::Agent,
+                hostname: "h".to_owned(),
+                machine_id,
+                os_user: "u".to_owned(),
+                brot_version: "0.3.0".to_owned(),
+                detail: "{}".to_owned(),
+            })?;
+            Ok(x)
+        })
+        .expect("seed");
+        let excluded = super::NON_SCOPING_ACTIONS.contains(action);
+        let want = if excluded { vec![] } else { vec![y_obj] };
+        assert_eq!(related_ids(store, x), want, "{action}");
+    }
+    assert_eq!(super::NON_SCOPING_ACTIONS.len(), 6);
+}
+/// P03-T05 (FR-STAT-8): `record_evaluation` stores the result, the time,
+/// and the state, and refuses a missing blocker or an invalid result.
+fn blocker_evaluations_round_trip(store: &dyn Store) {
+    const NOW: &str = "2026-11-12T09:00:00.000Z";
+    const LATER: &str = "2026-11-12T10:00:00.000Z";
+    let (blocker, other) = write(store, |tx| {
+        let o = tx.insert_object(&NewObject {
+            type_key: "file".to_owned(),
+            subtype: None,
+            locator_key: "file:/w/e".to_owned(),
+            locator_json: "{\"path\":\"/w/e\"}".to_owned(),
+            status: Status::Active,
+            needs_validation: false,
+            status_reason: "registered".to_owned(),
+            now: NOW.to_owned(),
+        })?;
+        let checked = |r: &str| NewBlocker {
+            kind: BlockerKind::Checked,
+            condition: Some(ConditionKind::PathAbsent),
+            reference: Some(r.to_owned()),
+            text: None,
+        };
+        Ok((
+            tx.insert_blocker(o, &checked("/w/e"), None, NOW)?,
+            tx.insert_blocker(o, &checked("/w/f"), None, NOW)?,
+        ))
+    })
+    .expect("seed");
+    write(store, |tx| {
+        tx.record_evaluation(blocker, "false", BlockerState::Open, NOW)
+    })
+    .expect("record false");
+    let b = read(store, |r| r.blocker(blocker))
+        .expect("read")
+        .expect("row");
+    assert_eq!(
+        (
+            b.state,
+            b.last_result.as_deref(),
+            b.last_evaluated_at.as_deref()
+        ),
+        (BlockerState::Open, Some("false"), Some(NOW))
+    );
+    write(store, |tx| {
+        tx.record_evaluation(blocker, "true", BlockerState::Satisfied, LATER)
+    })
+    .expect("record true");
+    let b = read(store, |r| r.blocker(blocker))
+        .expect("read")
+        .expect("row");
+    assert_eq!(
+        (
+            b.state,
+            b.last_result.as_deref(),
+            b.last_evaluated_at.as_deref()
+        ),
+        (BlockerState::Satisfied, Some("true"), Some(LATER))
+    );
+    assert_eq!(
+        (b.resolved_at, b.resolved_by_session, b.resolved_note),
+        (None, None, None),
+        "satisfied is not resolved"
+    );
+    write(store, |tx| {
+        tx.record_evaluation(blocker, "false", BlockerState::Open, LATER)
+    })
+    .expect("reopen");
+    let b = read(store, |r| r.blocker(blocker))
+        .expect("read")
+        .expect("row");
+    assert_eq!(
+        (b.state, b.last_result.as_deref()),
+        (BlockerState::Open, Some("false")),
+        "a satisfied blocker can be reopened (P03 F2)"
+    );
+    let untouched = read(store, |r| r.blocker(other))
+        .expect("read")
+        .expect("row");
+    assert_eq!(
+        (untouched.last_result, untouched.last_evaluated_at),
+        (None, None)
+    );
+
+    let before = read(store, |r| r.blockers(None)).expect("snapshot");
+    for (label, id, result) in [
+        ("missing blocker", BlockerId(999), "true"),
+        ("invalid result", other, "maybe"),
+    ] {
+        let got = write(store, |tx| {
+            tx.record_evaluation(id, result, BlockerState::Open, LATER)
+        })
+        .map_err(|e| e.code);
+        assert_eq!(got, Err(ErrorCode::Io), "{label}");
+    }
+    assert_eq!(
+        read(store, |r| r.blockers(None)).expect("snapshot"),
+        before,
+        "refused writes change nothing"
+    );
 }
