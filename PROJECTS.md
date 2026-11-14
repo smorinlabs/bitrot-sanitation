@@ -316,9 +316,9 @@ no checked blockers to evaluate in scope
       - Round 3 (2026-11-14, against `be857af`, with the threat model stated) **blocked**: Codex 8 blockers, 2 majors, 1 minor group; second reviewer 6 blockers, 7 majors, 11 minors. Seven of Codex's eight blockers were in mechanisms that revision 2 had added.
       - Owner decisions, 2026-11-14 (design §9.0; final, and not review findings): the threat model; a worktree is deleted, not quarantined, and ignored files go with it; a cross-volume quarantine is copy, verify, delete (FR-DEL-14 as written); an override clears only named refusals, eight keys are never overridable, and only `--force-agent` needs `--reason`; every quarantined item has a record file beside it.
       - Revision 3 of the design (branch `docs/p05-s9-design-fixes`) applies those decisions and removes the round-2 mechanisms. `docs/reviews/2026-11-14-s9-resolution.md` maps every finding of rounds 1 to 3 to its disposition.
-      - Round 4 is pending. It is the last round: there is no round 5.
+      - Round 4 has not run yet. It is the last round: there is no round 5.
       - Pass rule for round 4. Each reviewer labels every finding with a severity, a component (rename core, cross-volume copy, worktree removal, branch and remote branch, recovery, other) and whether it is inside the threat model. Pass means zero blockers inside the threat model from both reviewers. If the only blockers are in worktree removal or in branch and remote-branch cleaning, P05 is narrowed to files and folders. A blocker in the rename core, the copy stage or recovery goes back to the owner.
-      - P05-T01 starts only after round 4 passes. Three departures in design §9.7 (FR-DEL-3a, and FR-DEL-7's ref name and push command) await the owner's sign-off with this gate.
+      - P05-T01 starts only after round 4 passes. The owner approved the three other departures in design §9.7 (FR-DEL-3a, and FR-DEL-7's ref name and push command) on 2026-11-14.
 - [ ] [P05-TS01] `assert_object_type_contract` (C1–C9) for every built-in type against recording fakes
       - C4, renames: only the three of design §6.3 C4 happen (capture, move back, the transfer's final rename); any other rename fails the test
       - C4, removals and creations: only those C4 lists; the root itself is removed only by `trash`
