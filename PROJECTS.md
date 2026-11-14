@@ -147,7 +147,7 @@ error[BROT201]: 'brot object' requires a subcommand
 
 ---
 
-## [ ] Project P03: Status, blockers, doctor (v0.3.0)
+## [~] Project P03: Status, blockers, doctor (v0.3.0)
 **Goal/Requirement**: Blocker evaluation, the D-21 related-object scope, liveness, `doctor` reconciliation, export, import, and prune.
 - Requirements: FR-OBJ-4d, 5c, 7 (evaluation), 7d, 13 (D-21); FR-SES-4, 5, 7; FR-HOOK-2 (checks), 18 (`--discover`); FR-STAT-1, 2, 3, 5, 8, 9, 10; NFR-STO-4, 7; NFR-2.
 - Design: §6.2 `evaluate`, §7, §8, §10.4, §12.1 (`blocker evaluate`, `doctor`, `session adopt`, `db`).
