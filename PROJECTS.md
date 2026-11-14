@@ -119,7 +119,7 @@ obj_1  file  /Users/s/tmp/out.csv  active  (human, 2 registrations)
 - [x] [P07-T02] `object validate` and unpin need an `agent` or `human` caller (`BROT402`) — finding 2
 - [x] [P07-T03] Strip userinfo from `scheme://` remote URLs before storing; leave scp-style addresses as is — finding 3
 - [x] [P07-T04] When the working directory cannot be read, fail with `BROT101` only where a relative path must be resolved (a relative locator, a relative or omitted `--repo`, a relative blocker `--ref`), instead of resolving against `/`; absolute paths, URLs and commands that need no cwd still work — finding 4
-- [x] [P07-T05] An existing final path component takes its on-disk case, so `F.TXT` and `f.txt` are one object (owner decision Q1.A) — finding 5
+- [x] [P07-T05] An existing final path component takes its on-disk spelling, found by inode, so `F.TXT` and `f.txt` (and, on APFS, `STRASSE.TXT` and `straße.txt`, or NFD and NFC spellings) are one object (owner decision Q1.A) — finding 5
 - [x] [P07-T06] A local branch whose repository is deleted is `gone`, not a git error; a remote branch is `unknown`, because it may still exist on the server — finding 6
 - [x] [P07-T07] Pin only from `active`/`blocked`/`ready`, unpin only from `keep`; `validate --keep` follows the same rule; `cleaning` refuses with `BROT508` — finding 7
 - [x] [P07-T08] `brot object|blocker|session` without a subcommand is a usage error with the group's help — finding 8
@@ -201,7 +201,7 @@ obj_4  stored=blocked  computed=ready  (blk_3 satisfied: PR merged)  fix recomme
 - [ ] [P04-TS02] Adapter fixture tests: every fixture parses to the expected `HookEvent`; every output snapshot is harness-correct JSON (`insta`)
 - [ ] [P04-TS03] Recognizer table tests for every FR-OBJ-9 rule, including chained commands and the FR-OBJ-9a exclusion list
 - [ ] [P04-TS04] Fail-open tests: malformed JSON, unknown event (`pre-tool`), locked database, schema-behind database, injected panic all exit 0 and log to `hook.log`
-- [ ] [P04-TS05] Latency benchmark (`slow`): `post-tool-use` p95 < 100 ms, `session-end` < 1 s, over 200 runs (V1). Include a file registered in a directory with 10,000 entries: since v0.2.1 canonicalizing an existing final path component always reads the whole parent directory, whether or not its spelling matches (P07-T05; 35 ms for 50,000 entries in a debug build)
+- [ ] [P04-TS05] Latency benchmark (`slow`): `post-tool-use` p95 < 100 ms, `session-end` < 1 s, over 200 runs (V1). Include a file registered in a directory with 10,000 entries: since v0.2.1 canonicalizing an existing final path component always reads the whole parent directory, whether or not its spelling matches (P07-T05; the v0.2.1 review measured 35 ms for 50,000 entries in a debug build)
 - [ ] [P04-TS06] Same-process `continues` rule: links on matching PID and start time; no link when either is missing; the harness PID resolves through an intermediate shell or stays NULL (V2, V8)
 - [ ] [P04-TS07] Session-start FYI lists only scope objects and blockers cleared since `last_fyi_at` (FR-STAT-7)
 - [ ] [P04-T01] `brot hook` entry point, event model, and the four adapters
