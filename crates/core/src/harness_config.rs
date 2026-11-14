@@ -374,6 +374,8 @@ pub fn command_hook_event(command: &str, harness: Harness) -> Option<String> {
 #[derive(Debug, PartialEq, Eq)]
 enum Js {
     Str(String),
+    /// A template literal (`` `…` ``), tagged or not.
+    Tpl(String),
     Word(String),
     Punct(char),
 }
@@ -464,13 +466,13 @@ fn js_tokens(text: &str) -> Option<Vec<Js>> {
                 }
                 i += 1;
             }
-            out.push(Js::Str(s));
+            out.push(Js::Tpl(s));
         } else if c == '/' {
             let regex = match out.last() {
                 None => true,
                 Some(Js::Punct(p)) => "(,=:[!&|?{};+-*%<>~^".contains(*p),
                 Some(Js::Word(w)) => REGEX_AFTER.contains(&w.as_str()),
-                Some(Js::Str(_)) => false,
+                Some(Js::Str(_) | Js::Tpl(_)) => false,
             };
             if regex {
                 let mut class = false;
@@ -518,7 +520,7 @@ fn js_tokens(text: &str) -> Option<Vec<Js>> {
 fn array_strings(tokens: &[Js]) -> Vec<&str> {
     let mut out = Vec::new();
     let mut k = 0;
-    while let Some(Js::Str(s)) = tokens.get(k) {
+    while let Some(Js::Str(s) | Js::Tpl(s)) = tokens.get(k) {
         out.push(s.as_str());
         if tokens.get(k + 1) != Some(&Js::Punct(',')) {
             break;
@@ -526,6 +528,34 @@ fn array_strings(tokens: &[Js]) -> Vec<&str> {
         k += 2;
     }
     out
+}
+
+/// Whether a template literal runs as a tagged template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tag {
+    /// Not a template, or a template right after an operator, a keyword
+    /// or the start: a plain value.
+    Untagged,
+    /// Right after a name (`` $`…` ``, `` sh`…` ``): the tag function runs
+    /// it, so it is code wherever it appears.
+    Tagged,
+    /// Right after `)` or `]` (`` $.cwd(d)`…` `` is tagged, `` if (x) `…` ``
+    /// is not): brot cannot tell.
+    Unsure,
+}
+
+/// The [`Tag`] of token `i`.
+fn tag(tokens: &[Js], i: usize) -> Tag {
+    if !matches!(tokens.get(i), Some(Js::Tpl(_))) {
+        return Tag::Untagged;
+    }
+    match i.checked_sub(1).map(|k| &tokens[k]) {
+        Some(Js::Word(w)) if w == "/regex/" => Tag::Unsure,
+        Some(Js::Word(w)) if REGEX_AFTER.contains(&w.as_str()) => Tag::Untagged,
+        Some(Js::Word(_)) => Tag::Tagged,
+        Some(Js::Punct(')' | ']') | Js::Str(_) | Js::Tpl(_)) => Tag::Unsure,
+        _ => Tag::Untagged,
+    }
 }
 
 /// Whether a call named `name` logs its arguments: its last `.` part is
@@ -584,6 +614,12 @@ fn logged(tokens: &[Js]) -> Vec<bool> {
 ///   starting `"hook", "opencode"` (`spawn("brot", ["hook", "opencode",
 ///   e])`).
 ///
+/// The logging rule applies to plain string and untagged template
+/// literals only: a tagged template (`` $`…` ``, any `` tag`…` ``) runs its
+/// text, so it counts wherever it appears; one brot cannot tell is tagged
+/// (right after `)` or `]`) and that names brot gives
+/// [`SourceMatch::Unclear`] inside a logging call.
+///
 /// Otherwise, a string literal outside a logging call that names `brot`
 /// as a word ([`names_brot`]: `const BIN = "brot"`) gives
 /// [`SourceMatch::Unclear`]; a logged string counts for nothing.
@@ -594,10 +630,12 @@ pub fn opencode_plugin_match(text: &str) -> SourceMatch {
     };
     let logged = logged(&tokens);
     let h = Harness::OpenCode;
+    // A tagged template runs its text, so the logging rule skips it.
+    let code = |i: usize| !logged[i] || tag(&tokens, i) == Tag::Tagged;
     let found = tokens.iter().enumerate().any(|(i, t)| {
-        !logged[i]
+        code(i)
             && match t {
-                Js::Str(s) => {
+                Js::Str(s) | Js::Tpl(s) => {
                     command_hook_event(s, h).is_some()
                         || (i > 0
                             && tokens[i - 1] == Js::Punct('(')
@@ -614,13 +652,15 @@ pub fn opencode_plugin_match(text: &str) -> SourceMatch {
                 _ => false,
             }
     });
+    // A string brot can check only as a value, or a template it cannot
+    // tell is tagged, that names brot: unclear.
+    let unclear = tokens.iter().enumerate().any(|(i, t)| {
+        matches!(t, Js::Str(s) | Js::Tpl(s) if names_brot(s))
+            && (code(i) || tag(&tokens, i) == Tag::Unsure)
+    });
     if found {
         SourceMatch::Declares
-    } else if tokens
-        .iter()
-        .zip(&logged)
-        .any(|(t, &l)| !l && matches!(t, Js::Str(s) if names_brot(s)))
-    {
+    } else if unclear {
         SourceMatch::Unclear
     } else {
         SourceMatch::DoesNot
@@ -935,6 +975,12 @@ mod tests {
             "const a = ['x', 'brot', 'hook', 'opencode']",
             "execSync('sudo brot hook opencode ' + e)",
         ];
+        for t in [
+            "console.log($.cwd(d)`brot hook opencode x`)",
+            "console.log(a[0]`brot hook opencode x`)",
+        ] {
+            assert_eq!(opencode_plugin_match(t), SourceMatch::Unclear, "{t}");
+        }
         for t in unclear {
             assert_eq!(opencode_plugin_match(t), SourceMatch::Unclear, "{t}");
             assert_eq!(opencode_plugin_declares(t), SourceMatch::DoesNot, "{t}");
@@ -945,6 +991,8 @@ mod tests {
             r#"await client.app.log({ body: { message: "brot hook opencode " + e } })"#,
             "logger.info(['brot', 'hook', 'opencode', e])",
             r#"console.error("x", ("brot hook opencode x"))"#,
+            "console.log(`brot hook opencode x`)",
+            "console.log(await `brot hook opencode x`)",
         ];
         for t in logged {
             assert_eq!(opencode_plugin_match(t), SourceMatch::DoesNot, "{t}");
@@ -954,6 +1002,8 @@ mod tests {
             r#"if (ok) { Bun.spawn(["brot", "hook", "opencode", e]) }"#,
             "await $`brot hook opencode tool-after`; console.log('brot')",
             "logger.debug(() => { $`brot hook opencode x` })",
+            "console.log(await $`brot hook opencode tool-after`)",
+            "console.log(sh`brot hook opencode tool-after`)",
             "log(function () { spawn('brot', ['hook', 'opencode', e]) })",
         ];
         for t in still {
