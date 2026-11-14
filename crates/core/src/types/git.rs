@@ -33,6 +33,23 @@ fn common_dir(repo: &Path, ports: &Ports<'_>) -> Result<PathBuf, BrotError> {
     existing_realpath(&dir, ports)
 }
 
+/// The distinct `repo` fields of `near` whose repository still exists, in
+/// order (FR-STAT-3: repositories where `brot` has registered objects).
+fn repos_of(near: &[Locator], ports: &Ports<'_>) -> Result<Vec<String>, BrotError> {
+    let mut out: Vec<String> = Vec::new();
+    for repo in near.iter().filter_map(|l| l.fields.get("repo")) {
+        if out.contains(repo) {
+            continue;
+        }
+        match ports.fs.lstat(Path::new(repo)) {
+            Ok(Some(_)) => out.push(repo.clone()),
+            Ok(None) => {}
+            Err(e) => return Err(io_error("checking the repository", &e)),
+        }
+    }
+    Ok(out)
+}
+
 /// A git worktree: the `realpath` of its root plus its common git dir.
 #[derive(Debug, Clone, Copy)]
 pub struct WorktreeType;
@@ -70,6 +87,22 @@ impl ObjectType for WorktreeType {
 
     fn conditions(&self) -> &'static [ConditionKind] {
         &[ConditionKind::PathAbsent]
+    }
+
+    /// The linked worktrees of every existing repository named by a
+    /// locator in `near` (the primary checkout is never a candidate).
+    fn discover(&self, near: &[Locator], ports: &Ports<'_>) -> Result<Vec<Locator>, BrotError> {
+        let mut out = Vec::new();
+        for repo in repos_of(near, ports)? {
+            let roots = ports
+                .git
+                .linked_worktrees(Path::new(&repo))
+                .map_err(|e| git_error(&format!("listing the worktrees of {repo}"), &e))?;
+            for root in roots {
+                out.push(self.canonicalize(&RawLocator::new(utf8(&root)?, root.clone()), ports)?);
+            }
+        }
+        Ok(out)
     }
 
     fn evaluate(&self, cond: &Condition<'_>, ports: &EvalPorts<'_>) -> Tri {
@@ -197,6 +230,42 @@ impl ObjectType for BranchType {
 
     fn conditions(&self) -> &'static [ConditionKind] {
         &[ConditionKind::BranchMerged]
+    }
+
+    /// The local branches of every existing repository named by a locator
+    /// in `near`, except the branch the primary checkout has out and the
+    /// local twin of the remote default branch (`refs/remotes/origin/HEAD`).
+    fn discover(&self, near: &[Locator], ports: &Ports<'_>) -> Result<Vec<Locator>, BrotError> {
+        let mut out = Vec::new();
+        for repo in repos_of(near, ports)? {
+            let dir = Path::new(&repo);
+            let listing = |e: &io::Error| git_error(&format!("listing the branches of {repo}"), e);
+            let mut skip = Vec::new();
+            if let Some(head) = ports
+                .git
+                .symbolic_ref(dir, "HEAD")
+                .map_err(|e| listing(&e))?
+            {
+                skip.push(head);
+            }
+            if let Some(default) = ports
+                .git
+                .symbolic_ref(dir, "refs/remotes/origin/HEAD")
+                .map_err(|e| listing(&e))?
+                && let Some(name) = default.strip_prefix("refs/remotes/origin/")
+            {
+                skip.push(format!("refs/heads/{name}"));
+            }
+            for reference in ports.git.local_branches(dir).map_err(|e| listing(&e))? {
+                if skip.contains(&reference) {
+                    continue;
+                }
+                let mut raw = RawLocator::with_cwd(reference, None);
+                raw.repo = Some(dir.to_path_buf());
+                out.push(self.canonicalize(&raw, ports)?);
+            }
+        }
+        Ok(out)
     }
 
     fn evaluate(&self, cond: &Condition<'_>, ports: &EvalPorts<'_>) -> Tri {

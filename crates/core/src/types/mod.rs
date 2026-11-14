@@ -248,6 +248,16 @@ pub trait ObjectType: Send + Sync {
     fn evaluate(&self, cond: &Condition<'_>, _ports: &EvalPorts<'_>) -> Tri {
         not_declared(self.key(), cond.kind)
     }
+
+    /// Unregistered things of this type near the registered locators
+    /// `near` (FR-STAT-3), as canonical locators. Local reads only; the
+    /// caller drops the ones already registered. Default: none.
+    ///
+    /// # Errors
+    /// A local tool or I/O failure.
+    fn discover(&self, _near: &[Locator], _ports: &Ports<'_>) -> Result<Vec<Locator>, BrotError> {
+        Ok(Vec::new())
+    }
 }
 
 /// The registration bus (design §6.1): every type is looked up here.

@@ -152,6 +152,37 @@ fn orphans(r: &dyn StoreRead, dead: &BTreeSet<SessionId>) -> Result<Vec<ObjectId
     Ok(out.into_iter().collect())
 }
 
+/// Write judged sessions inside the caller's write: each still-`active`
+/// session's liveness and check time, and `orphaned` on the objects the
+/// newly dead ones leave without a live owner. A session that ended or was
+/// judged meanwhile is left as is.
+pub(super) fn apply_judged(
+    tx: &mut dyn StoreTx,
+    sessions: &[SessionLiveness],
+    now: &str,
+) -> Result<LivenessReport, BrotError> {
+    let mut written = Vec::new();
+    let mut dead = BTreeSet::new();
+    for s in sessions {
+        if tx.session(s.session)?.map(|r| r.liveness) != Some(Liveness::Active) {
+            continue;
+        }
+        tx.set_session_liveness(s.session, s.computed, now)?;
+        if s.computed == Liveness::PresumedDead {
+            dead.insert(s.session);
+        }
+        written.push(s.clone());
+    }
+    let orphaned = orphans(tx, &dead)?;
+    for o in &orphaned {
+        tx.set_orphaned(*o, true, now)?;
+    }
+    Ok(LivenessReport {
+        sessions: written,
+        orphaned,
+    })
+}
+
 /// A `presumed-dead` session that acts again is alive: set it `active` and
 /// clear `orphaned` on the objects in its scope, which now have an active
 /// session. Runs inside the acting write (`Services::actor`).
@@ -187,7 +218,7 @@ fn need_session(caller: &Caller) -> Result<(), BrotError> {
 }
 
 impl Services<'_> {
-    fn judge_all(
+    pub(super) fn judge_all(
         &self,
         port: &dyn LivenessPort,
         stale_after: jiff::SignedDuration,
@@ -245,29 +276,7 @@ impl Services<'_> {
     ) -> Result<LivenessReport, BrotError> {
         let sessions = self.judge_all(port, stale_after)?;
         let now = self.now();
-        store::write(self.store, |tx| {
-            let mut written = Vec::new();
-            let mut dead = BTreeSet::new();
-            for s in &sessions {
-                // A session that ended or was judged meanwhile is left as is.
-                if tx.session(s.session)?.map(|r| r.liveness) != Some(Liveness::Active) {
-                    continue;
-                }
-                tx.set_session_liveness(s.session, s.computed, &now)?;
-                if s.computed == Liveness::PresumedDead {
-                    dead.insert(s.session);
-                }
-                written.push(s.clone());
-            }
-            let orphaned = orphans(tx, &dead)?;
-            for o in &orphaned {
-                tx.set_orphaned(*o, true, &now)?;
-            }
-            Ok(LivenessReport {
-                sessions: written,
-                orphaned,
-            })
-        })
+        store::write(self.store, |tx| apply_judged(tx, &sessions, &now))
     }
 
     fn adopt_one(

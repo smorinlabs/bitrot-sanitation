@@ -106,6 +106,19 @@ pub trait GitPort: Send + Sync {
     /// # Errors
     /// `git` failed for a reason other than a missing ref.
     fn rev_parse(&self, repo: &Path, full_ref: &str) -> io::Result<Option<String>>;
+
+    /// The roots of the repository's linked worktrees (`git worktree list
+    /// --porcelain`), without the primary checkout or a bare entry.
+    ///
+    /// # Errors
+    /// `git` failed.
+    fn linked_worktrees(&self, repo: &Path) -> io::Result<Vec<PathBuf>>;
+
+    /// The repository's local branches as full refs (`refs/heads/…`).
+    ///
+    /// # Errors
+    /// `git` failed.
+    fn local_branches(&self, repo: &Path) -> io::Result<Vec<String>>;
 }
 
 /// Wall-clock time.

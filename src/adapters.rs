@@ -160,6 +160,52 @@ impl GitPort for GitCli {
             )),
         }
     }
+
+    fn linked_worktrees(&self, repo: &Path) -> io::Result<Vec<PathBuf>> {
+        let text = Self::stdout_line(repo, &["worktree", "list", "--porcelain", "-z"])?;
+        Ok(linked_worktrees_from_porcelain(&text))
+    }
+
+    fn local_branches(&self, repo: &Path) -> io::Result<Vec<String>> {
+        let text = Self::stdout_line(
+            repo,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+        )?;
+        Ok(text
+            .lines()
+            .filter(|l| l.starts_with("refs/heads/"))
+            .map(str::to_owned)
+            .collect())
+    }
+}
+
+/// The linked worktree roots in `git worktree list --porcelain -z` output:
+/// every `worktree <path>` record but the first (the primary checkout) and
+/// any marked `bare`. Fields end with NUL and records with an empty field.
+fn linked_worktrees_from_porcelain(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut record: Vec<&str> = Vec::new();
+    let mut first = true;
+    for field in text.split('\0').chain(std::iter::once("")) {
+        if !field.is_empty() {
+            record.push(field);
+            continue;
+        }
+        if record.is_empty() {
+            continue;
+        }
+        let path = record.iter().find_map(|f| f.strip_prefix("worktree "));
+        let bare = record.contains(&"bare");
+        if let Some(p) = path
+            && !first
+            && !bare
+        {
+            out.push(PathBuf::from(p));
+        }
+        first = false;
+        record.clear();
+    }
+    out
 }
 
 /// The user's `gh`, spawned with an argument vector, never a shell, with

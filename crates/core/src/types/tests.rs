@@ -833,6 +833,12 @@ mod evaluate {
         fn rev_parse(&self, _: &Path, _: &str) -> io::Result<Option<String>> {
             Err(broken())
         }
+        fn linked_worktrees(&self, _: &Path) -> io::Result<Vec<PathBuf>> {
+            Err(broken())
+        }
+        fn local_branches(&self, _: &Path) -> io::Result<Vec<String>> {
+            Err(broken())
+        }
     }
 
     impl ForgePort for Failing {
@@ -879,6 +885,12 @@ mod evaluate {
             panic!("git called")
         }
         fn rev_parse(&self, _: &Path, _: &str) -> io::Result<Option<String>> {
+            panic!("git called")
+        }
+        fn linked_worktrees(&self, _: &Path) -> io::Result<Vec<PathBuf>> {
+            panic!("git called")
+        }
+        fn local_branches(&self, _: &Path) -> io::Result<Vec<String>> {
             panic!("git called")
         }
     }
