@@ -1,0 +1,157 @@
+---
+source: crates/cli/src/tests_support.rs
+expression: "json(&h.ok(&[\"brot\", \"object\", \"view\", \"obj_1\", \"--json\"]))"
+---
+{
+  "object": {
+    "blockers": [
+      {
+        "condition": "pr-merged-or-closed",
+        "created_at": "2026-11-12T09:00:00.002Z",
+        "created_by_session": null,
+        "id": "blk_1",
+        "kind": "checked",
+        "last_evaluated_at": null,
+        "last_result": null,
+        "object": "obj_1",
+        "reference": "https://github.com/o/x/pull/12",
+        "resolved_at": null,
+        "resolved_by_session": null,
+        "resolved_note": null,
+        "state": "open",
+        "text": null
+      },
+      {
+        "condition": null,
+        "created_at": "2026-11-12T09:00:00.003Z",
+        "created_by_session": null,
+        "id": "blk_2",
+        "kind": "agent",
+        "last_evaluated_at": null,
+        "last_result": null,
+        "object": "obj_1",
+        "reference": null,
+        "resolved_at": null,
+        "resolved_by_session": null,
+        "resolved_note": null,
+        "state": "open",
+        "text": "wait for the demo"
+      }
+    ],
+    "created_at": "2026-11-12T09:00:00.000Z",
+    "depended_on_by": [],
+    "depends_on": [
+      "obj_2"
+    ],
+    "history": [
+      {
+        "action": "register",
+        "brot_version": "0.2.0",
+        "detail": {
+          "created": true,
+          "registration": "reg_1",
+          "source": "human"
+        },
+        "harness": null,
+        "hostname": "host-a",
+        "id": "act_1",
+        "machine_id": "00000000-0000-4000-8000-000000000000",
+        "os_user": "s",
+        "session": null,
+        "trust": "human",
+        "ts": "2026-11-12T09:00:00.000Z"
+      },
+      {
+        "action": "note",
+        "brot_version": "0.2.0",
+        "detail": {},
+        "harness": null,
+        "hostname": "host-a",
+        "id": "act_2",
+        "machine_id": "00000000-0000-4000-8000-000000000000",
+        "os_user": "s",
+        "session": null,
+        "trust": "human",
+        "ts": "2026-11-12T09:00:00.000Z"
+      },
+      {
+        "action": "blocker-add",
+        "brot_version": "0.2.0",
+        "detail": {
+          "blocker": "blk_1"
+        },
+        "harness": null,
+        "hostname": "host-a",
+        "id": "act_4",
+        "machine_id": "00000000-0000-4000-8000-000000000000",
+        "os_user": "s",
+        "session": null,
+        "trust": "human",
+        "ts": "2026-11-12T09:00:00.002Z"
+      },
+      {
+        "action": "blocker-add",
+        "brot_version": "0.2.0",
+        "detail": {
+          "blocker": "blk_2"
+        },
+        "harness": null,
+        "hostname": "host-a",
+        "id": "act_5",
+        "machine_id": "00000000-0000-4000-8000-000000000000",
+        "os_user": "s",
+        "session": null,
+        "trust": "human",
+        "ts": "2026-11-12T09:00:00.003Z"
+      },
+      {
+        "action": "link",
+        "brot_version": "0.2.0",
+        "detail": {
+          "added": true,
+          "depends_on": "obj_2"
+        },
+        "harness": null,
+        "hostname": "host-a",
+        "id": "act_6",
+        "machine_id": "00000000-0000-4000-8000-000000000000",
+        "os_user": "s",
+        "session": null,
+        "trust": "human",
+        "ts": "2026-11-12T09:00:00.004Z"
+      }
+    ],
+    "id": "obj_1",
+    "locator": "/Users/s/tmp/out.csv",
+    "locator_fields": {
+      "path": "/Users/s/tmp/out.csv"
+    },
+    "needs_validation": false,
+    "notes": [
+      {
+        "body": "export for the demo",
+        "created_at": "2026-11-12T09:00:00.000Z",
+        "session": null
+      }
+    ],
+    "open_blockers": 2,
+    "orphaned": false,
+    "registration_list": [
+      {
+        "created_at": "2026-11-12T09:00:00.000Z",
+        "id": "reg_1",
+        "origin": "argv:brot object register tmp/out.csv --type file --note 'export for the demo'",
+        "session": null,
+        "source": "human"
+      }
+    ],
+    "registrations": 1,
+    "status": "blocked",
+    "status_checked_at": "2026-11-12T09:00:00.004Z",
+    "status_reason": "2 open blockers",
+    "subtype": null,
+    "trust": "human",
+    "type": "file",
+    "updated_at": "2026-11-12T09:00:00.004Z"
+  }
+}

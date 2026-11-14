@@ -118,7 +118,7 @@ The library writes to no process stream and installs no signal handler (R67 laye
 
 | Statement | Why | Source |
 |---|---|---|
-| `PRAGMA journal_mode = WAL` | Readers do not block writers (NFR-STO-2). The mode persists in the file, so it is set once at create time and re-asserted cheaply. | sqlite.org/wal.html: "readers do not block writers and a writer does not block readers" |
+| `PRAGMA journal_mode = WAL` | Readers do not block writers (NFR-STO-2). The mode persists in the file, so it is set once at create time: a connection that reads a mode other than `wal` converts the file under `migrate.lock` (§4), because the conversion returns `SQLITE_BUSY` without consulting `busy_timeout` when another process has the new file open (found by the P02-TS03 race test). | sqlite.org/wal.html: "readers do not block writers and a writer does not block readers" |
 | `PRAGMA busy_timeout = 5000` | Waits up to 5 s for a lock instead of failing at once. Hook processes override it to 250 ms (§5). | sqlite.org/pragma.html#pragma_busy_timeout |
 | `PRAGMA foreign_keys = ON` | Enforces the references below. It is set before any transaction on every connection. | sqlite.org/foreignkeys.html: enforcement "must be enabled separately for each database connection"; pragma.html: it "is a no-op within a transaction" |
 | `PRAGMA synchronous = FULL` | FR-SES-6 asks for durable writes. `NORMAL` is the common WAL pairing, but a commit under it "might roll back following a power loss or system crash". `FULL` adds one WAL sync per commit; the P04 latency benchmark (V1) measures what that costs on the hook path. | sqlite.org/pragma.html#pragma_synchronous |

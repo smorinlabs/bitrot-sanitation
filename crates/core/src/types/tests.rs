@@ -1,0 +1,323 @@
+use std::path::PathBuf;
+
+use proptest::prelude::*;
+
+use super::*;
+use crate::fakes::{FakeFs, FakeGit, FakeRepo};
+
+fn world() -> (FakeFs, FakeGit) {
+    let fs = FakeFs::new();
+    fs.dir("/w/real")
+        .file("/w/real/f.txt")
+        .symlink("/w/link", "/w/real")
+        .symlink("/w/flink", "/w/real/f.txt")
+        .dir("/r/x/.git")
+        .dir("/r/x/src")
+        .dir("/r/x-fix/sub")
+        .symlink("/w/wt", "/r/x-fix");
+    let git = FakeGit::new();
+    git.repo(FakeRepo {
+        common_dir: "/r/x/.git".into(),
+        worktrees: vec!["/r/x".into(), "/r/x-fix".into()],
+        remotes: [("origin".to_owned(), "https://github.com/o/x.git".to_owned())].into(),
+        refs: [
+            "refs/heads/fix".to_owned(),
+            "refs/remotes/origin/fix".to_owned(),
+        ]
+        .into(),
+    });
+    (fs, git)
+}
+
+fn canon(key: &str, raw: &RawLocator) -> Result<Locator, BrotError> {
+    let (fs, git) = world();
+    let ports = Ports { fs: &fs, git: &git };
+    builtin_registry().get(key)?.canonicalize(raw, &ports)
+}
+
+fn field(loc: &Locator, k: &str) -> String {
+    loc.fields.get(k).cloned().unwrap_or_default()
+}
+
+/// Feed a canonical locator back in as raw input.
+fn reraw(loc: &Locator) -> RawLocator {
+    let mut raw = RawLocator::new("", "/");
+    match loc.type_key {
+        "file" | "directory" | "worktree" => raw.input = field(loc, "path"),
+        "branch" => {
+            raw.input = field(loc, "ref");
+            raw.repo = Some(PathBuf::from(field(loc, "repo")));
+            raw.remote = loc.fields.get("remote").cloned();
+        }
+        "pr" => raw.input = field(loc, "url"),
+        "custom" => {
+            raw.input = field(loc, "value");
+            raw.subtype = loc.subtype.clone();
+        }
+        _ => raw.input = loc.display().to_owned(),
+    }
+    raw
+}
+
+/// Contract C1: deterministic and idempotent.
+fn assert_idempotent(key: &str, raw: &RawLocator) -> Result<(), TestCaseError> {
+    let Ok(first) = canon(key, raw) else {
+        return Ok(());
+    };
+    prop_assert_eq!(&canon(key, raw).expect("deterministic"), &first);
+    let again = canon(key, &reraw(&first));
+    prop_assert_eq!(again.as_ref().ok(), Some(&first), "raw: {:?}", raw);
+    let prefix = format!("{key}:");
+    prop_assert!(first.key.starts_with(&prefix));
+    Ok(())
+}
+
+fn segment() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("w".to_owned()),
+        Just("real".to_owned()),
+        Just("link".to_owned()),
+        Just("flink".to_owned()),
+        Just("f.txt".to_owned()),
+        Just("new".to_owned()),
+        Just("..".to_owned()),
+        Just(".".to_owned()),
+        Just("r".to_owned()),
+        Just("x".to_owned()),
+        Just("x-fix".to_owned()),
+        Just("wt".to_owned()),
+        Just("sub".to_owned()),
+        "[a-z é]{1,6}",
+    ]
+}
+
+fn path_input() -> impl Strategy<Value = String> {
+    (
+        any::<bool>(),
+        prop::collection::vec(segment(), 1..7),
+        any::<bool>(),
+    )
+        .prop_map(|(abs, segs, trailing)| {
+            let mut s = segs.join("/");
+            if abs {
+                s.insert(0, '/');
+            }
+            if trailing {
+                s.push('/');
+            }
+            s
+        })
+}
+
+proptest! {
+    /// P02-TS02 (contract C1) for `file` and `directory`.
+    #[test]
+    fn path_types_are_idempotent(input in path_input(), dir in any::<bool>()) {
+        let key = if dir { "directory" } else { "file" };
+        assert_idempotent(key, &RawLocator::new(input, "/w"))?;
+    }
+
+    /// P02-TS02 (contract C1) for `worktree`.
+    #[test]
+    fn worktrees_are_idempotent(input in path_input()) {
+        assert_idempotent("worktree", &RawLocator::new(input, "/r"))?;
+    }
+
+    /// P02-TS02 (contract C1) for `branch`, local and remote.
+    #[test]
+    fn branches_are_idempotent(
+        name in "(refs/heads/)?[a-z][a-z0-9/_.-]{0,12}",
+        repo in prop_oneof![Just("/r/x"), Just("/r/x/src"), Just("x-fix/sub"), Just("/w/wt"), Just("/nope")],
+        remote in prop::option::of(prop_oneof![Just("origin"), Just("gone")]),
+    ) {
+        let mut raw = RawLocator::new(name, "/r");
+        raw.repo = Some(repo.into());
+        raw.remote = remote.map(str::to_owned);
+        assert_idempotent("branch", &raw)?;
+    }
+
+    /// P02-TS02 (contract C1) for `pr`.
+    #[test]
+    fn prs_are_idempotent(
+        scheme in "(h|H)(t|T)(t|T)(p|P)(s|S)?://",
+        host in "[A-Za-z][A-Za-z0-9.-]{0,10}",
+        owner in "[A-Za-z0-9_-]{1,8}",
+        repo in "[A-Za-z0-9_.-]{1,8}",
+        n in "0{0,2}[1-9][0-9]{0,4}",
+        tail in "(/files|/commits/[a-f0-9]{4})?/?(\\?[a-z=&]{0,6})?(#[a-z-]{0,6})?",
+    ) {
+        let input = format!("{scheme}{host}/{owner}/{repo}/pull/{n}{tail}");
+        let loc = canon("pr", &RawLocator::new(input.clone(), "/")).expect("valid PR URL");
+        prop_assert!(!loc.key.contains(['?', '#']));
+        assert_idempotent("pr", &RawLocator::new(input, "/"))?;
+    }
+
+    /// P02-TS02 (contract C1) for `cloud`.
+    #[test]
+    fn clouds_are_idempotent(
+        parts in prop::collection::vec("[a-z0-9.-]{1,8}", 4),
+        id in "[a-zA-Z0-9_/-]{1,12}",
+    ) {
+        let input = format!("{}/{id}", parts.join("/"));
+        assert_idempotent("cloud", &RawLocator::new(input, "/"))?;
+    }
+
+    /// P02-TS02 (contract C1) for `custom`.
+    #[test]
+    fn customs_are_idempotent(subtype in "[a-z-]{1,8}", value in ".{1,20}") {
+        let mut raw = RawLocator::new(value, "/");
+        raw.subtype = Some(subtype);
+        assert_idempotent("custom", &raw)?;
+    }
+}
+
+#[test]
+fn path_keeps_a_final_symlink_and_resolves_parents() {
+    let key = |input: &str| canon("file", &RawLocator::new(input, "/w")).unwrap().key;
+    assert_eq!(key("/w/flink"), "file:/w/flink");
+    assert_eq!(key("link/f.txt"), "file:/w/real/f.txt");
+    assert_eq!(key("/w/link/../real/./f.txt"), "file:/w/real/f.txt");
+    assert_eq!(key("new/deeper/out.csv"), "file:/w/new/deeper/out.csv");
+    assert_eq!(key("/w/link/new/../out.csv"), "file:/w/real/out.csv");
+    assert_eq!(key("missing/../link/r"), "file:/w/real/r");
+    assert_eq!(
+        canon("directory", &RawLocator::new("/w/real/", "/"))
+            .unwrap()
+            .key,
+        "directory:/w/real"
+    );
+    assert_eq!(
+        canon("file", &RawLocator::new("", "/w")).unwrap_err().code,
+        ErrorCode::Usage
+    );
+}
+
+#[test]
+fn worktree_and_branch_keys_match_design_section_2() {
+    let wt = canon("worktree", &RawLocator::new("/w/wt/sub", "/")).unwrap();
+    assert_eq!(wt.key, "worktree:/r/x-fix?repo=/r/x/.git");
+    assert_eq!(wt.display(), "/r/x-fix?repo=/r/x/.git");
+
+    let mut raw = RawLocator::new("fix", "/r/x/src");
+    assert_eq!(
+        canon("branch", &raw).unwrap().key,
+        "branch:/r/x/.git#refs/heads/fix"
+    );
+    raw.remote = Some("origin".into());
+    assert_eq!(
+        canon("branch", &raw).unwrap().key,
+        "branch:/r/x/.git#refs/heads/fix@origin=https://github.com/o/x.git"
+    );
+    raw.remote = Some("nope".into());
+    assert_eq!(
+        canon("branch", &raw).unwrap_err().code,
+        ErrorCode::ExternalTool
+    );
+    let outside = RawLocator::new("fix", "/w");
+    assert_eq!(
+        canon("branch", &outside).unwrap_err().code,
+        ErrorCode::ExternalTool
+    );
+    let missing = RawLocator::new("/nope", "/");
+    assert_eq!(
+        canon("worktree", &missing).unwrap_err().code,
+        ErrorCode::Usage
+    );
+}
+
+#[test]
+fn pr_cloud_and_custom_keys() {
+    let pr = |s: &str| canon("pr", &RawLocator::new(s, "/")).map(|l| l.key);
+    assert_eq!(
+        pr("HTTP://GitHub.com/o/x/pull/012/files?w=1#top").unwrap(),
+        "pr:https://github.com/o/x/pull/12"
+    );
+    for bad in [
+        "github.com/o/x/pull/1",
+        "https://github.com/o/x/issues/1",
+        "https://github.com/o/x/pull/0",
+        "https://u@github.com/o/x/pull/1",
+        "https://github.com/o/x/pull/",
+    ] {
+        assert_eq!(pr(bad).unwrap_err().code, ErrorCode::Usage, "{bad}");
+    }
+
+    let cloud = canon(
+        "cloud",
+        &RawLocator::new("gcp/my-proj/us-central1/run.service/api", "/"),
+    )
+    .unwrap();
+    assert_eq!(cloud.key, "cloud:gcp/my-proj/us-central1/run.service/api");
+    assert_eq!(field(&cloud, "resource_type"), "run.service");
+    assert!(canon("cloud", &RawLocator::new("gcp//r/t/id", "/")).is_err());
+    assert!(canon("cloud", &RawLocator::new("gcp/a/r/t", "/")).is_err());
+
+    let mut raw = RawLocator::new("vol_123", "/");
+    assert_eq!(canon("custom", &raw).unwrap_err().code, ErrorCode::Usage);
+    raw.subtype = Some("fly-volume".into());
+    let custom = canon("custom", &raw).unwrap();
+    assert_eq!(custom.key, "custom:fly-volume/vol_123");
+    assert_eq!(custom.subtype.as_deref(), Some("fly-volume"));
+}
+
+#[test]
+fn locate_reports_existence() {
+    let (fs, git) = world();
+    let ports = Ports { fs: &fs, git: &git };
+    let reg = builtin_registry();
+    let loc = |key: &str, raw: RawLocator| {
+        let t = reg.get(key).unwrap();
+        t.locate(&t.canonicalize(&raw, &ports).unwrap(), &ports)
+            .unwrap()
+    };
+    assert_eq!(
+        loc("file", RawLocator::new("/w/flink", "/")),
+        Existence::Exists
+    );
+    assert_eq!(loc("file", RawLocator::new("/w/new", "/")), Existence::Gone);
+    assert_eq!(
+        loc("worktree", RawLocator::new("/r/x-fix", "/")),
+        Existence::Exists
+    );
+    assert_eq!(
+        loc("branch", RawLocator::new("fix", "/r/x")),
+        Existence::Exists
+    );
+    assert_eq!(
+        loc("branch", RawLocator::new("other", "/r/x")),
+        Existence::Gone
+    );
+    let mut remote = RawLocator::new("other", "/r/x");
+    remote.remote = Some("origin".into());
+    assert!(matches!(loc("branch", remote), Existence::Unknown(_)));
+    assert!(matches!(
+        loc("pr", RawLocator::new("https://github.com/o/x/pull/1", "/")),
+        Existence::Unknown(_)
+    ));
+}
+
+#[test]
+fn registry_knows_every_builtin_and_its_conditions() {
+    let reg = builtin_registry();
+    assert_eq!(
+        reg.keys(),
+        [
+            "branch",
+            "cloud",
+            "custom",
+            "directory",
+            "file",
+            "pr",
+            "worktree"
+        ]
+    );
+    assert_eq!(
+        reg.get("nope").err().map(|e| e.code),
+        Some(ErrorCode::Usage)
+    );
+    assert_eq!(
+        reg.get("pr").unwrap().conditions(),
+        [ConditionKind::PrMergedOrClosed]
+    );
+    assert!(reg.get("custom").unwrap().conditions().is_empty());
+}

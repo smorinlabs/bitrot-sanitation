@@ -1,0 +1,429 @@
+//! The P02 commands: `object`, `blocker`, `session` (design §12.1, §12.1a).
+
+use std::path::PathBuf;
+
+use bitrot_sanitation_core::BrotError;
+use bitrot_sanitation_core::context::{Caller, SessionRef};
+use bitrot_sanitation_core::model::{BlockerId, ConditionKind, ObjectId, Status};
+use bitrot_sanitation_core::service::{
+    BlockerSpec, ListQuery, RegisterRequest, Scope, Services, SortBy,
+};
+use bitrot_sanitation_core::types::RawLocator;
+use clap::{Args, Subcommand, ValueEnum};
+
+use crate::render::Rendered;
+
+fn object_id(s: &str) -> Result<ObjectId, String> {
+    s.parse()
+}
+
+fn blocker_id(s: &str) -> Result<BlockerId, String> {
+    s.parse()
+}
+
+/// Object types (FR-OBJ-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TypeArg {
+    /// A file.
+    File,
+    /// A directory.
+    Directory,
+    /// A git worktree.
+    Worktree,
+    /// A git branch.
+    Branch,
+    /// A pull request.
+    Pr,
+    /// A cloud resource.
+    Cloud,
+    /// Anything else, with --subtype.
+    Custom,
+}
+
+impl TypeArg {
+    fn key(self) -> &'static str {
+        match self {
+            TypeArg::File => "file",
+            TypeArg::Directory => "directory",
+            TypeArg::Worktree => "worktree",
+            TypeArg::Branch => "branch",
+            TypeArg::Pr => "pr",
+            TypeArg::Cloud => "cloud",
+            TypeArg::Custom => "custom",
+        }
+    }
+}
+
+/// Statuses `object list --status` filters on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum StatusArg {
+    /// Registered and not blocked.
+    Active,
+    /// At least one open blocker.
+    Blocked,
+    /// Type checks passed.
+    Ready,
+    /// Being cleaned.
+    Cleaning,
+    /// In quarantine.
+    Quarantined,
+    /// Cleaned.
+    Cleaned,
+    /// Found missing.
+    Gone,
+    /// Pinned.
+    Keep,
+}
+
+impl From<StatusArg> for Status {
+    fn from(s: StatusArg) -> Self {
+        match s {
+            StatusArg::Active => Status::Active,
+            StatusArg::Blocked => Status::Blocked,
+            StatusArg::Ready => Status::Ready,
+            StatusArg::Cleaning => Status::Cleaning,
+            StatusArg::Quarantined => Status::Quarantined,
+            StatusArg::Cleaned => Status::Cleaned,
+            StatusArg::Gone => Status::Gone,
+            StatusArg::Keep => Status::Keep,
+        }
+    }
+}
+
+/// Statuses a person may set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UpdateStatus {
+    /// Pin: never cleanable until updated.
+    Keep,
+    /// Unpin.
+    Active,
+}
+
+/// `--sort-by`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum SortArg {
+    /// By ID.
+    #[default]
+    Id,
+    /// By status, then ID.
+    Status,
+    /// Most recently updated first.
+    Updated,
+}
+
+/// Checked-blocker conditions (FR-OBJ-7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ConditionArg {
+    /// PR <url> is merged or closed.
+    PrMergedOrClosed,
+    /// Path <p> no longer exists.
+    PathAbsent,
+    /// Branch <b> is merged into its base.
+    BranchMerged,
+    /// Object <id> is cleaned.
+    ObjectCleaned,
+    /// The cloud resource is gone.
+    CloudGone,
+}
+
+impl From<ConditionArg> for ConditionKind {
+    fn from(c: ConditionArg) -> Self {
+        match c {
+            ConditionArg::PrMergedOrClosed => ConditionKind::PrMergedOrClosed,
+            ConditionArg::PathAbsent => ConditionKind::PathAbsent,
+            ConditionArg::BranchMerged => ConditionKind::BranchMerged,
+            ConditionArg::ObjectCleaned => ConditionKind::ObjectCleaned,
+            ConditionArg::CloudGone => ConditionKind::CloudGone,
+        }
+    }
+}
+
+/// Top-level commands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Register, list, and inspect objects
+    #[command(subcommand)]
+    Object(ObjectCmd),
+    /// Add, list, and resolve blockers
+    #[command(subcommand)]
+    Blocker(BlockerCmd),
+    /// List and inspect sessions
+    #[command(subcommand)]
+    Session(SessionCmd),
+}
+
+/// `brot object …`.
+#[derive(Debug, Subcommand)]
+pub enum ObjectCmd {
+    /// Register an object, or add a registration to an existing one (idempotent)
+    Register(RegisterArgs),
+    /// List outstanding objects in scope
+    List(ListArgs),
+    /// Show one object: registrations, trust, blockers, links, notes, history
+    View {
+        /// Object ID (obj_<n>)
+        #[arg(value_parser = object_id)]
+        id: ObjectId,
+    },
+    /// Change an object's fields; `--status keep` pins it
+    Update {
+        /// Object ID (obj_<n>)
+        #[arg(value_parser = object_id)]
+        id: ObjectId,
+        /// New status
+        #[arg(long, value_enum)]
+        status: UpdateStatus,
+    },
+    /// Append a note
+    Note {
+        /// Object ID (obj_<n>)
+        #[arg(value_parser = object_id)]
+        id: ObjectId,
+        /// Note text
+        #[arg(long)]
+        text: String,
+    },
+    /// Record that this object depends on another
+    Link {
+        /// Object ID (obj_<n>)
+        #[arg(value_parser = object_id)]
+        id: ObjectId,
+        /// The object it depends on
+        #[arg(long, value_name = "ID", value_parser = object_id)]
+        depends_on: ObjectId,
+    },
+    /// Clear needs-validation
+    Validate {
+        /// Object ID (obj_<n>)
+        #[arg(value_parser = object_id)]
+        id: ObjectId,
+        /// Also pin the object (status keep)
+        #[arg(long)]
+        keep: bool,
+    },
+    /// Record a clean done outside brot, verifying it where possible
+    MarkCleaned {
+        /// Object ID (obj_<n>)
+        #[arg(value_parser = object_id)]
+        id: ObjectId,
+        /// Note to record with it
+        #[arg(long)]
+        note: Option<String>,
+    },
+}
+
+/// `brot object register` arguments.
+#[derive(Debug, Args)]
+pub struct RegisterArgs {
+    /// Path, branch name, PR URL, cloud locator, or custom string
+    pub locator: String,
+    /// Object type
+    #[arg(long = "type", value_enum)]
+    pub type_: TypeArg,
+    /// Subtype (custom only)
+    #[arg(long)]
+    pub subtype: Option<String>,
+    /// Repository (branch only; default: the current directory)
+    #[arg(long, value_name = "PATH")]
+    pub repo: Option<PathBuf>,
+    /// Remote name (remote branch only)
+    #[arg(long, value_name = "NAME")]
+    pub remote: Option<String>,
+    /// Append a note in the same action
+    #[arg(long)]
+    pub note: Option<String>,
+    /// Blocked until this PR is merged or closed (repeatable)
+    #[arg(long, value_name = "URL")]
+    pub blocked_by_pr: Vec<String>,
+    /// Blocked until this path no longer exists (repeatable)
+    #[arg(long, value_name = "PATH")]
+    pub blocked_by_path: Vec<String>,
+    /// Blocked until this object is cleaned (repeatable)
+    #[arg(long, value_name = "ID")]
+    pub blocked_by_object: Vec<String>,
+}
+
+/// `brot object list` arguments.
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// Only these statuses (repeatable; default: all but cleaned and gone)
+    #[arg(long, value_enum)]
+    pub status: Vec<StatusArg>,
+    /// Only these types (repeatable)
+    #[arg(long = "type", value_enum)]
+    pub type_: Vec<TypeArg>,
+    /// Every object on the machine, not just the calling session's
+    #[arg(long)]
+    pub all: bool,
+    /// Order
+    #[arg(long, value_enum, default_value_t)]
+    pub sort_by: SortArg,
+}
+
+/// `brot blocker …`.
+#[derive(Debug, Subcommand)]
+pub enum BlockerCmd {
+    /// Add a checked blocker (--condition with --ref) or an agent blocker (--text)
+    Add {
+        /// The blocked object (obj_<n>)
+        #[arg(value_parser = object_id)]
+        object: ObjectId,
+        /// Condition brot evaluates
+        #[arg(
+            long,
+            value_enum,
+            requires = "reference",
+            conflicts_with = "text",
+            required_unless_present = "text"
+        )]
+        condition: Option<ConditionArg>,
+        /// Exact reference: URL, path, branch, or object ID
+        #[arg(long = "ref", id = "reference", value_name = "REF")]
+        reference: Option<String>,
+        /// Free-text condition brot lists but never evaluates
+        #[arg(long)]
+        text: Option<String>,
+    },
+    /// List unresolved blockers in scope, agent blockers first
+    List {
+        /// Only the calling session's objects (the default)
+        #[arg(long, conflicts_with = "all")]
+        mine: bool,
+        /// Blockers on every object on the machine
+        #[arg(long)]
+        all: bool,
+    },
+    /// Mark a blocker resolved
+    Resolve {
+        /// Blocker ID (blk_<n>)
+        #[arg(value_parser = blocker_id)]
+        id: BlockerId,
+        /// Resolution note
+        #[arg(long)]
+        note: Option<String>,
+    },
+}
+
+/// `brot session …`.
+#[derive(Debug, Subcommand)]
+pub enum SessionCmd {
+    /// List sessions
+    List,
+    /// Show one session (ses_<n> or <harness>:<id>)
+    View {
+        /// Session
+        id: String,
+    },
+}
+
+/// What a command needs beyond the services.
+pub struct Call<'a> {
+    /// The resolved caller.
+    pub caller: &'a Caller,
+    /// The working directory.
+    pub cwd: &'a std::path::Path,
+    /// The registration origin (argv).
+    pub origin: &'a str,
+}
+
+/// Run one command.
+///
+/// # Errors
+/// Any service failure.
+pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rendered, BrotError> {
+    let caller = call.caller;
+    Ok(match cmd {
+        Command::Object(ObjectCmd::Register(a)) => {
+            let mut raw = RawLocator::new(a.locator, call.cwd);
+            raw.subtype = a.subtype;
+            raw.repo = a.repo;
+            raw.remote = a.remote;
+            let checked = |condition, refs: Vec<String>| {
+                refs.into_iter().map(move |reference| BlockerSpec::Checked {
+                    condition,
+                    reference,
+                })
+            };
+            let blockers = checked(ConditionKind::PrMergedOrClosed, a.blocked_by_pr)
+                .chain(checked(ConditionKind::PathAbsent, a.blocked_by_path))
+                .chain(checked(ConditionKind::ObjectCleaned, a.blocked_by_object))
+                .collect();
+            Rendered::Registered(svc.register(
+                caller,
+                &RegisterRequest {
+                    type_key: a.type_.key().to_owned(),
+                    raw,
+                    origin: call.origin.to_owned(),
+                    note: a.note,
+                    blockers,
+                },
+            )?)
+        }
+        Command::Object(ObjectCmd::List(a)) => Rendered::Objects(svc.object_list(
+            caller,
+            &ListQuery {
+                scope: if a.all { Scope::All } else { Scope::Caller },
+                statuses: a.status.into_iter().map(Into::into).collect(),
+                types: a.type_.iter().map(|t| t.key().to_owned()).collect(),
+                sort: match a.sort_by {
+                    SortArg::Id => SortBy::Id,
+                    SortArg::Status => SortBy::Status,
+                    SortArg::Updated => SortBy::Updated,
+                },
+            },
+        )?),
+        Command::Object(ObjectCmd::View { id }) => {
+            Rendered::ObjectDetail(Box::new(svc.object_view(id)?))
+        }
+        Command::Object(ObjectCmd::Update { id, status }) => {
+            let s = match status {
+                UpdateStatus::Keep => Status::Keep,
+                UpdateStatus::Active => Status::Active,
+            };
+            Rendered::Object(svc.object_update(caller, id, s)?)
+        }
+        Command::Object(ObjectCmd::Note { id, text }) => {
+            Rendered::Object(svc.object_note(caller, id, &text)?)
+        }
+        Command::Object(ObjectCmd::Link { id, depends_on }) => {
+            Rendered::Object(svc.object_link(caller, id, depends_on)?)
+        }
+        Command::Object(ObjectCmd::Validate { id, keep }) => {
+            Rendered::Object(svc.object_validate(caller, id, keep)?)
+        }
+        Command::Object(ObjectCmd::MarkCleaned { id, note }) => {
+            Rendered::MarkCleaned(svc.object_mark_cleaned(caller, id, note.as_deref())?)
+        }
+        Command::Blocker(BlockerCmd::Add {
+            object,
+            condition,
+            reference,
+            text,
+        }) => {
+            let spec = match (condition, text) {
+                (Some(c), _) => BlockerSpec::Checked {
+                    condition: c.into(),
+                    reference: reference.unwrap_or_default(),
+                },
+                (None, Some(text)) => BlockerSpec::Agent { text, reference },
+                (None, None) => {
+                    return Err(BrotError::new(
+                        bitrot_sanitation_core::ErrorCode::Usage,
+                        "give --condition with --ref, or --text",
+                    ));
+                }
+            };
+            Rendered::Blocker(svc.blocker_add(caller, object, &spec, call.cwd)?)
+        }
+        Command::Blocker(BlockerCmd::List { mine: _, all }) => Rendered::Blockers(
+            svc.blocker_list(caller, if all { Scope::All } else { Scope::Caller })?,
+        ),
+        Command::Blocker(BlockerCmd::Resolve { id, note }) => {
+            Rendered::Blocker(svc.blocker_resolve(caller, id, note.as_deref())?)
+        }
+        Command::Session(SessionCmd::List) => Rendered::Sessions(svc.session_list()?),
+        Command::Session(SessionCmd::View { id }) => {
+            Rendered::SessionDetail(Box::new(svc.session_view(&SessionRef::parse(&id)?)?))
+        }
+    })
+}

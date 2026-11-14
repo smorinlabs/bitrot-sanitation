@@ -1,0 +1,80 @@
+//! Ports (design §1.2): dyn-compatible, `Send + Sync`, synchronous.
+//!
+//! P02 declares only the methods `canonicalize` and `locate` need. Later
+//! milestones add the effectful ones (rename, worktree remove, …).
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// What `lstat` found at a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    /// A regular file.
+    File,
+    /// A directory.
+    Dir,
+    /// A symbolic link (not followed).
+    Symlink,
+    /// Anything else (socket, device, …).
+    Other,
+}
+
+/// Local filesystem reads.
+pub trait FsPort: Send + Sync {
+    /// `realpath(3)` of an absolute path: every symlink resolved. Fails with
+    /// `NotFound` when any component is missing.
+    ///
+    /// # Errors
+    /// The underlying I/O error.
+    fn realpath(&self, path: &Path) -> io::Result<PathBuf>;
+
+    /// `lstat(2)` without following a final symlink; `Ok(None)` when absent.
+    ///
+    /// # Errors
+    /// Any I/O error other than not-found.
+    fn lstat(&self, path: &Path) -> io::Result<Option<FileKind>>;
+}
+
+/// Local, non-network git queries (`git -C <path> rev-parse …`).
+pub trait GitPort: Send + Sync {
+    /// The absolute common git directory of the repository containing `path`.
+    ///
+    /// # Errors
+    /// `path` is not inside a repository, or `git` failed.
+    fn common_dir(&self, path: &Path) -> io::Result<PathBuf>;
+
+    /// The absolute root of the work tree containing `path`.
+    ///
+    /// # Errors
+    /// `path` is not inside a work tree, or `git` failed.
+    fn toplevel(&self, path: &Path) -> io::Result<PathBuf>;
+
+    /// The configured URL of `remote` in the repository at `repo`.
+    ///
+    /// # Errors
+    /// No such remote, or `git` failed.
+    fn remote_url(&self, repo: &Path, remote: &str) -> io::Result<String>;
+
+    /// Whether the full ref exists in the repository at `repo`.
+    ///
+    /// # Errors
+    /// `git` failed for a reason other than a missing ref.
+    fn ref_exists(&self, repo: &Path, full_ref: &str) -> io::Result<bool>;
+}
+
+/// Wall-clock time.
+pub trait Clock: Send + Sync {
+    /// The current instant.
+    fn now(&self) -> jiff::Timestamp;
+}
+
+/// The ports a built-in type may use (design §6.1). P02 holds only local,
+/// non-network ports, which is what keeps `canonicalize` and `locate`
+/// network-free (contract C2).
+#[derive(Clone, Copy)]
+pub struct Ports<'a> {
+    /// Filesystem reads.
+    pub fs: &'a dyn FsPort,
+    /// Local git queries.
+    pub git: &'a dyn GitPort,
+}

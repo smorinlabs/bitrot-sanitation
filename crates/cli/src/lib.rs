@@ -4,13 +4,24 @@
 //! boundary (signals, exit status, crash sink) lives in the facade's `main`.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+pub mod commands;
+pub mod render;
+
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use bitrot_sanitation_core::context::{self, ContextInputs};
+use bitrot_sanitation_core::ports::{Clock, FsPort, GitPort, Ports};
+use bitrot_sanitation_core::service::{HostFacts, Services, origin_from_argv};
+use bitrot_sanitation_core::store::Store;
+use bitrot_sanitation_core::types::TypeRegistry;
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 use clap::{ArgAction, Args, CommandFactory, Parser, ValueEnum};
 use serde::Serialize;
+
+use crate::commands::{Call, Command};
 
 /// Build facts compiled into the binary by the facade's `build.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -58,6 +69,65 @@ pub struct Cli {
     /// Flags accepted by every command.
     #[command(flatten)]
     pub global: GlobalArgs,
+
+    /// The command to run.
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+/// A log level chosen by the `-q`/`-v`/`--debug` ladder (design §14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    /// `-q`.
+    Error,
+    /// The default.
+    Warn,
+    /// `-v`.
+    Info,
+    /// `-vv`.
+    Debug,
+    /// `-vvv` or `--debug`.
+    Trace,
+}
+
+/// What the calling process's environment says (design §10.2), gathered by
+/// the facade so this crate reads no environment for context.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallEnv {
+    /// `BROT_SESSION`.
+    pub brot_session: Option<String>,
+    /// `CLAUDE_CODE_SESSION_ID`.
+    pub claude_code_session_id: Option<String>,
+    /// `CODEX_THREAD_ID`.
+    pub codex_thread_id: Option<String>,
+    /// `MUSE_SESSION_ID`.
+    pub muse_session_id: Option<String>,
+    /// Whether stdin is a terminal.
+    pub stdin_tty: bool,
+    /// The working directory.
+    pub cwd: PathBuf,
+}
+
+/// Everything `run` needs from the composition root (design §1.3).
+pub struct Runtime<'a> {
+    /// Build facts.
+    pub info: &'a BuildInfo,
+    /// Calling environment.
+    pub env: &'a CallEnv,
+    /// Object types.
+    pub types: &'a TypeRegistry,
+    /// Filesystem port.
+    pub fs: &'a dyn FsPort,
+    /// Git port.
+    pub git: &'a dyn GitPort,
+    /// Clock.
+    pub clock: &'a dyn Clock,
+    /// Machine facts.
+    pub host: &'a HostFacts,
+    /// Opens the store; called only by commands that need it.
+    pub open_store: &'a dyn Fn() -> Result<Arc<dyn Store>, BrotError>,
+    /// Installs logging at the chosen level (`None`: no flag given).
+    pub init_logging: &'a dyn Fn(Option<LogLevel>),
 }
 
 /// Global flags (design §12.1; R4.1, R4.4, R4.5).
@@ -138,6 +208,23 @@ impl GlobalArgs {
             self.output
         }
     }
+
+    /// The level the flags ask for, if any.
+    #[must_use]
+    pub const fn log_level(&self) -> Option<LogLevel> {
+        if self.debug {
+            Some(LogLevel::Trace)
+        } else if self.quiet {
+            Some(LogLevel::Error)
+        } else {
+            match self.verbose {
+                0 => None,
+                1 => Some(LogLevel::Info),
+                2 => Some(LogLevel::Debug),
+                _ => Some(LogLevel::Trace),
+            }
+        }
+    }
 }
 
 /// Why `run` did not complete normally.
@@ -177,7 +264,7 @@ impl std::error::Error for CliError {
 /// # Errors
 /// A [`CliError::Failure`] for any classified failure, or
 /// [`CliError::Stdout`] if writing results fails.
-pub fn run<I, T>(args: I, info: &BuildInfo, out: &mut dyn Write) -> Result<(), CliError>
+pub fn run<I, T>(args: I, rt: &Runtime<'_>, out: &mut dyn Write) -> Result<(), CliError>
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
@@ -196,12 +283,55 @@ where
         }
     };
 
+    (rt.init_logging)(cli.global.log_level());
+    let format = cli.global.format();
     if cli.global.version {
-        return print_version(info, cli.global.format(), out).map_err(CliError::Stdout);
+        return print_version(rt.info, format, out).map_err(CliError::Stdout);
     }
 
-    // No command given: help on stdout, exit 0 (R7.9).
-    write!(out, "{}", Cli::command().render_help()).map_err(CliError::Stdout)
+    let Some(command) = cli.command else {
+        // No command given: help on stdout, exit 0 (R7.9).
+        return write!(out, "{}", Cli::command().render_help()).map_err(CliError::Stdout);
+    };
+    let fail = |error| CliError::Failure { error, format };
+    let g = &cli.global;
+    let caller = context::resolve(&ContextInputs {
+        flag: g.session.clone(),
+        brot_session: rt.env.brot_session.clone(),
+        claude_code_session_id: rt.env.claude_code_session_id.clone(),
+        codex_thread_id: rt.env.codex_thread_id.clone(),
+        muse_session_id: rt.env.muse_session_id.clone(),
+        stdin_tty: rt.env.stdin_tty,
+        as_human: g.as_human,
+        on_behalf_of: g.on_behalf_of.clone(),
+    })
+    .map_err(fail)?;
+    let store = (rt.open_store)().map_err(fail)?;
+    let svc = Services {
+        store: store.as_ref(),
+        types: rt.types,
+        ports: Ports {
+            fs: rt.fs,
+            git: rt.git,
+        },
+        clock: rt.clock,
+        host: rt.host,
+    };
+    let argv: Vec<String> = std::iter::once("brot".to_owned())
+        .chain(
+            args.iter()
+                .skip(1)
+                .map(|a| a.to_string_lossy().into_owned()),
+        )
+        .collect();
+    let origin = origin_from_argv(&argv);
+    let call = Call {
+        caller: &caller,
+        cwd: &rt.env.cwd,
+        origin: &origin,
+    };
+    let result = commands::execute(command, &svc, &call).map_err(fail)?;
+    render::render(&result, format, out).map_err(CliError::Stdout)
 }
 
 fn print_version(info: &BuildInfo, format: OutputFormat, out: &mut dyn Write) -> io::Result<()> {
@@ -291,6 +421,9 @@ pub fn render_failure(
 }
 
 #[cfg(test)]
+mod tests_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -301,9 +434,8 @@ mod tests {
     };
 
     fn run_str(args: &[&str]) -> (Result<(), CliError>, String) {
-        let mut out = Vec::new();
-        let result = run(args.iter().copied(), &INFO, &mut out);
-        (result, String::from_utf8(out).unwrap())
+        let h = tests_support::Harness::new();
+        h.run_with(args, &INFO)
     }
 
     #[test]

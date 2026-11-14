@@ -1,0 +1,370 @@
+//! `InMemoryStore`: the shipped fake (R01 F013).
+//!
+//! A write runs against a copy of the state and replaces it only on `Ok`,
+//! which gives the same all-or-nothing behavior as a SQLite transaction.
+
+use std::sync::Mutex;
+
+use super::{Store, StoreRead, StoreResult, StoreTx};
+use crate::error::{BrotError, ErrorCode};
+use crate::model::{
+    ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, Liveness, NewBlocker,
+    NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId, RegistrationRow,
+    SessionId, SessionLinkRow, SessionRow, Source, StartSource, StatusUpdate,
+};
+
+#[derive(Debug, Clone, Default)]
+struct State {
+    machine_id: String,
+    objects: Vec<ObjectRow>,
+    registrations: Vec<RegistrationRow>,
+    sessions: Vec<SessionRow>,
+    session_links: Vec<SessionLinkRow>,
+    notes: Vec<NoteRow>,
+    object_links: Vec<ObjectLinkRow>,
+    blockers: Vec<BlockerRow>,
+    actions: Vec<ActionRow>,
+}
+
+fn next_id(len: usize) -> i64 {
+    i64::try_from(len).expect("row count fits i64") + 1
+}
+
+fn constraint(message: impl Into<String>) -> BrotError {
+    BrotError::new(ErrorCode::Io, message)
+}
+
+impl StoreRead for State {
+    fn machine_id(&self) -> StoreResult<String> {
+        Ok(self.machine_id.clone())
+    }
+
+    fn object(&self, id: ObjectId) -> StoreResult<Option<ObjectRow>> {
+        Ok(self.objects.iter().find(|o| o.id == id).cloned())
+    }
+
+    fn object_by_locator(
+        &self,
+        type_key: &str,
+        locator_key: &str,
+    ) -> StoreResult<Option<ObjectRow>> {
+        Ok(self
+            .objects
+            .iter()
+            .find(|o| o.type_key == type_key && o.locator_key == locator_key)
+            .cloned())
+    }
+
+    fn objects(&self, session: Option<SessionId>) -> StoreResult<Vec<ObjectRow>> {
+        Ok(self
+            .objects
+            .iter()
+            .filter(|o| {
+                session.is_none_or(|s| {
+                    self.actions
+                        .iter()
+                        .any(|a| a.session_id == Some(s) && a.object_id == Some(o.id))
+                })
+            })
+            .cloned()
+            .collect())
+    }
+
+    fn registrations(&self, object: ObjectId) -> StoreResult<Vec<RegistrationRow>> {
+        Ok(self
+            .registrations
+            .iter()
+            .filter(|r| r.object_id == object)
+            .cloned()
+            .collect())
+    }
+
+    fn notes(&self, object: ObjectId) -> StoreResult<Vec<NoteRow>> {
+        Ok(self
+            .notes
+            .iter()
+            .filter(|n| n.object_id == object)
+            .cloned()
+            .collect())
+    }
+
+    fn object_links(&self, object: ObjectId) -> StoreResult<Vec<ObjectLinkRow>> {
+        Ok(self
+            .object_links
+            .iter()
+            .filter(|l| l.src == object || l.dst == object)
+            .cloned()
+            .collect())
+    }
+
+    fn blocker(&self, id: BlockerId) -> StoreResult<Option<BlockerRow>> {
+        Ok(self.blockers.iter().find(|b| b.id == id).cloned())
+    }
+
+    fn blockers(&self, object: Option<ObjectId>) -> StoreResult<Vec<BlockerRow>> {
+        Ok(self
+            .blockers
+            .iter()
+            .filter(|b| object.is_none_or(|o| b.object_id == o))
+            .cloned()
+            .collect())
+    }
+
+    fn actions(&self, object: Option<ObjectId>) -> StoreResult<Vec<ActionRow>> {
+        Ok(self
+            .actions
+            .iter()
+            .filter(|a| object.is_none_or(|o| a.object_id == Some(o)))
+            .cloned()
+            .collect())
+    }
+
+    fn session(&self, id: SessionId) -> StoreResult<Option<SessionRow>> {
+        Ok(self.sessions.iter().find(|s| s.id == id).cloned())
+    }
+
+    fn session_by_harness(
+        &self,
+        harness: Harness,
+        harness_session_id: &str,
+    ) -> StoreResult<Option<SessionRow>> {
+        Ok(self
+            .sessions
+            .iter()
+            .find(|s| s.harness == harness && s.harness_session_id == harness_session_id)
+            .cloned())
+    }
+
+    fn sessions(&self) -> StoreResult<Vec<SessionRow>> {
+        Ok(self.sessions.clone())
+    }
+
+    fn session_links(&self, session: SessionId) -> StoreResult<Vec<SessionLinkRow>> {
+        Ok(self
+            .session_links
+            .iter()
+            .filter(|l| l.src == session || l.dst == session)
+            .cloned()
+            .collect())
+    }
+}
+
+impl StoreTx for State {
+    fn insert_object(&mut self, o: &NewObject) -> StoreResult<ObjectId> {
+        if self
+            .object_by_locator(&o.type_key, &o.locator_key)?
+            .is_some()
+        {
+            return Err(constraint(
+                "UNIQUE constraint failed: objects.type, objects.locator_key",
+            ));
+        }
+        let id = ObjectId(next_id(self.objects.len()));
+        self.objects.push(ObjectRow {
+            id,
+            type_key: o.type_key.clone(),
+            subtype: o.subtype.clone(),
+            locator_key: o.locator_key.clone(),
+            locator_json: o.locator_json.clone(),
+            status: o.status,
+            orphaned: false,
+            needs_validation: o.needs_validation,
+            status_checked_at: o.now.clone(),
+            status_reason: o.status_reason.clone(),
+            created_at: o.now.clone(),
+            updated_at: o.now.clone(),
+        });
+        Ok(id)
+    }
+
+    fn set_status(&mut self, id: ObjectId, u: &StatusUpdate) -> StoreResult<()> {
+        let o = self
+            .objects
+            .iter_mut()
+            .find(|o| o.id == id)
+            .ok_or_else(|| constraint(format!("no object {id}")))?;
+        o.status = u.status;
+        o.status_reason.clone_from(&u.reason);
+        o.needs_validation = u.needs_validation;
+        o.status_checked_at.clone_from(&u.now);
+        o.updated_at.clone_from(&u.now);
+        Ok(())
+    }
+
+    fn insert_registration(
+        &mut self,
+        object: ObjectId,
+        session: Option<SessionId>,
+        source: Source,
+        origin: &str,
+        now: &str,
+    ) -> StoreResult<RegistrationId> {
+        let id = RegistrationId(next_id(self.registrations.len()));
+        self.registrations.push(RegistrationRow {
+            id,
+            object_id: object,
+            session_id: session,
+            source,
+            origin: origin.to_owned(),
+            created_at: now.to_owned(),
+        });
+        Ok(id)
+    }
+
+    fn insert_session(
+        &mut self,
+        harness: Harness,
+        harness_session_id: &str,
+        start_source: StartSource,
+        now: &str,
+    ) -> StoreResult<SessionId> {
+        if self
+            .session_by_harness(harness, harness_session_id)?
+            .is_some()
+        {
+            return Err(constraint(
+                "UNIQUE constraint failed: sessions.harness, sessions.harness_session_id",
+            ));
+        }
+        let id = SessionId(next_id(self.sessions.len()));
+        self.sessions.push(SessionRow {
+            id,
+            harness,
+            harness_session_id: harness_session_id.to_owned(),
+            start_cwd: None,
+            start_source: Some(start_source),
+            transcript_path: None,
+            liveness: Liveness::Active,
+            started_at: now.to_owned(),
+            ended_at: None,
+        });
+        Ok(id)
+    }
+
+    fn insert_note(&mut self, note: &NoteRow) -> StoreResult<()> {
+        self.notes.push(note.clone());
+        Ok(())
+    }
+
+    fn insert_object_link(&mut self, src: ObjectId, dst: ObjectId, now: &str) -> StoreResult<bool> {
+        if src == dst {
+            return Err(constraint("CHECK constraint failed: src <> dst"));
+        }
+        if self
+            .object_links
+            .iter()
+            .any(|l| l.src == src && l.dst == dst)
+        {
+            return Ok(false);
+        }
+        self.object_links.push(ObjectLinkRow {
+            src,
+            dst,
+            created_at: now.to_owned(),
+        });
+        Ok(true)
+    }
+
+    fn insert_blocker(
+        &mut self,
+        object: ObjectId,
+        b: &NewBlocker,
+        session: Option<SessionId>,
+        now: &str,
+    ) -> StoreResult<BlockerId> {
+        let id = BlockerId(next_id(self.blockers.len()));
+        self.blockers.push(BlockerRow {
+            id,
+            object_id: object,
+            kind: b.kind,
+            condition: b.condition,
+            reference: b.reference.clone(),
+            text: b.text.clone(),
+            state: BlockerState::Open,
+            last_result: None,
+            last_evaluated_at: None,
+            created_by_session: session,
+            resolved_by_session: None,
+            resolved_note: None,
+            created_at: now.to_owned(),
+            resolved_at: None,
+        });
+        Ok(id)
+    }
+
+    fn resolve_blocker(
+        &mut self,
+        id: BlockerId,
+        session: Option<SessionId>,
+        note: Option<&str>,
+        now: &str,
+    ) -> StoreResult<()> {
+        let b = self
+            .blockers
+            .iter_mut()
+            .find(|b| b.id == id)
+            .ok_or_else(|| constraint(format!("no blocker {id}")))?;
+        b.state = BlockerState::Resolved;
+        b.resolved_by_session = session;
+        b.resolved_note = note.map(str::to_owned);
+        b.resolved_at = Some(now.to_owned());
+        Ok(())
+    }
+
+    fn append_action(&mut self, action: &ActionRow) -> StoreResult<ActionId> {
+        let id = ActionId(next_id(self.actions.len()));
+        let mut row = action.clone();
+        row.id = Some(id);
+        self.actions.push(row);
+        Ok(id)
+    }
+}
+
+/// An in-memory [`Store`].
+#[derive(Debug)]
+pub struct InMemoryStore {
+    state: Mutex<State>,
+}
+
+impl InMemoryStore {
+    /// The machine ID every `InMemoryStore` reports unless told otherwise.
+    pub const MACHINE_ID: &'static str = "00000000-0000-4000-8000-000000000000";
+
+    /// An empty store with [`Self::MACHINE_ID`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_machine_id(Self::MACHINE_ID)
+    }
+
+    /// An empty store with the given machine ID.
+    #[must_use]
+    pub fn with_machine_id(machine_id: &str) -> Self {
+        Self {
+            state: Mutex::new(State {
+                machine_id: machine_id.to_owned(),
+                ..State::default()
+            }),
+        }
+    }
+}
+
+impl Default for InMemoryStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Store for InMemoryStore {
+    fn read(&self, f: &mut dyn FnMut(&dyn StoreRead) -> StoreResult<()>) -> StoreResult<()> {
+        let state = self.state.lock().expect("in-memory store lock");
+        f(&*state)
+    }
+
+    fn write(&self, f: &mut dyn FnMut(&mut dyn StoreTx) -> StoreResult<()>) -> StoreResult<()> {
+        let mut state = self.state.lock().expect("in-memory store lock");
+        let mut draft = state.clone();
+        f(&mut draft)?;
+        *state = draft;
+        Ok(())
+    }
+}

@@ -1,0 +1,697 @@
+//! `SqliteStore`: the production `Store` adapter (design §3, §4, §5).
+
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use bitrot_sanitation_core::model::{
+    ActionId, ActionRow, BlockerId, BlockerRow, Harness, NewBlocker, NewObject, NoteRow, ObjectId,
+    ObjectLinkRow, ObjectRow, RegistrationId, RegistrationRow, SessionId, SessionLinkRow,
+    SessionRow, Source, StartSource, StatusUpdate,
+};
+use bitrot_sanitation_core::store::{Store, StoreRead, StoreResult, StoreTx};
+use bitrot_sanitation_core::{BrotError, ErrorCode};
+use rusqlite::types::Type;
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite_migration::{M, Migrations};
+
+/// The default `busy_timeout` (design §3.1).
+pub const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+
+/// The embedded, forward-only migrations (design §4).
+#[must_use]
+pub fn migrations() -> Migrations<'static> {
+    Migrations::new(vec![M::up_with_hook(
+        include_str!("migrations/001_init.sql"),
+        |tx: &rusqlite::Transaction<'_>| {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('created_by_version', ?1)",
+                [env!("CARGO_PKG_VERSION")],
+            )?;
+            Ok(())
+        },
+    )])
+}
+
+/// The schema version this binary migrates to.
+#[must_use]
+pub fn latest_version() -> usize {
+    1
+}
+
+fn db_error(e: &rusqlite::Error) -> BrotError {
+    BrotError::new(ErrorCode::Io, format!("database: {e}"))
+}
+
+fn db_error_at(step: &str, e: &rusqlite::Error) -> BrotError {
+    BrotError::new(ErrorCode::Io, format!("database ({step}): {e}"))
+}
+
+fn migration_error(e: &rusqlite_migration::Error) -> BrotError {
+    BrotError::new(ErrorCode::Io, format!("database migration: {e}"))
+}
+
+fn too_new(found: i64) -> BrotError {
+    BrotError::new(
+        ErrorCode::SchemaTooNew,
+        format!(
+            "database schema v{found} is newer than this brot supports (v{})",
+            latest_version()
+        ),
+    )
+    .with_hint("upgrade brot; downgrades are never attempted")
+}
+
+fn user_version(conn: &Connection) -> Result<i64, BrotError> {
+    conn.pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(|e| db_error_at("user_version", &e))
+}
+
+/// Where the migration lock file and backups for `db` live: beside it.
+fn side_paths(db: &Path) -> (PathBuf, PathBuf) {
+    let dir = db.parent().unwrap_or(Path::new("."));
+    (dir.join("migrate.lock"), dir.join("backups"))
+}
+
+/// The design §4 sequence: lock, re-check, back up, migrate, unlock.
+fn migrate(conn: &mut Connection, db: &Path) -> Result<(), BrotError> {
+    let ms = migrations();
+    let pending = |c: &Connection| ms.pending_migrations(c).map_err(|e| migration_error(&e));
+    let n = pending(conn)?;
+    if n < 0 {
+        return Err(too_new(user_version(conn)?));
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    let lock = lock_beside(db)?;
+    let (_, backups) = side_paths(db);
+    let n = pending(conn)?;
+    if n < 0 {
+        return Err(too_new(user_version(conn)?));
+    }
+    if n > 0 {
+        let from = user_version(conn)?;
+        let backup = backup_path(&backups, from);
+        tracing::info!(from, to = latest_version(), backup = %backup.display(), "migrating database");
+        fs::create_dir_all(&backups)
+            .and_then(|()| {
+                let target = backup
+                    .to_str()
+                    .ok_or_else(|| std::io::Error::other("backup path is not valid UTF-8"))?;
+                conn.execute("VACUUM INTO ?1", [target])
+                    .map(drop)
+                    .map_err(std::io::Error::other)
+            })
+            .map_err(|e| {
+                BrotError::new(
+                    ErrorCode::ConfigUnreadable,
+                    format!("migration backup to {} failed: {e}", backup.display()),
+                )
+                .with_hint("the migration did not run; free space or fix permissions, then retry")
+            })?;
+        ms.to_latest(conn).map_err(|e| migration_error(&e))?;
+    } else {
+        tracing::debug!("another process migrated the database");
+    }
+    drop(lock);
+    Ok(())
+}
+
+/// Take the exclusive advisory lock on `migrate.lock` beside `db`; it is
+/// released when the returned file is dropped.
+fn lock_beside(db: &Path) -> Result<File, BrotError> {
+    let (lock_path, _) = side_paths(db);
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| BrotError::new(ErrorCode::Io, format!("{}: {e}", lock_path.display())))?;
+    lock.lock().map_err(|e| {
+        BrotError::new(
+            ErrorCode::Io,
+            format!("locking {}: {e}", lock_path.display()),
+        )
+    })?;
+    Ok(lock)
+}
+
+/// Put the file in WAL mode (design §3.1). The mode persists, so this only
+/// writes on a new file. Converting needs an exclusive lock, and SQLite
+/// returns `SQLITE_BUSY` for it without consulting `busy_timeout` when
+/// another process has the file open; so the conversion runs under
+/// `migrate.lock`, which serializes every process that finds the file
+/// not yet in WAL mode.
+fn ensure_wal(conn: &Connection, db: &Path) -> Result<(), BrotError> {
+    let mode = |c: &Connection| -> Result<String, BrotError> {
+        c.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+            .map_err(|e| db_error_at("journal_mode", &e))
+    };
+    if mode(conn)?.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
+    let lock = lock_beside(db)?;
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .map_err(|e| db_error_at("journal_mode", &e))?;
+    drop(lock);
+    Ok(())
+}
+
+fn backup_path(dir: &Path, from: i64) -> PathBuf {
+    let ts = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%S%.3fZ");
+    dir.join(format!("brot-v{from}-{ts}-{}.db", std::process::id()))
+}
+
+/// The SQLite-backed [`Store`]. One connection, guarded by a mutex, because
+/// `rusqlite::Connection` is `Send` but not `Sync`.
+#[derive(Debug)]
+pub struct SqliteStore {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteStore {
+    /// Open (creating if needed) and migrate the database at `path`, with
+    /// the default busy timeout.
+    ///
+    /// # Errors
+    /// `BROT501` for a newer schema; `BROT104` when the migration backup
+    /// fails; `BROT101` for other database or filesystem failures.
+    pub fn open(path: &Path) -> Result<Self, BrotError> {
+        Self::open_with_timeout(path, BUSY_TIMEOUT)
+    }
+
+    /// [`Self::open`] with an explicit busy timeout (hooks use 250 ms, §5).
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_with_timeout(path: &Path, busy: Duration) -> Result<Self, BrotError> {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            fs::create_dir_all(dir)
+                .map_err(|e| BrotError::new(ErrorCode::Io, format!("{}: {e}", dir.display())))?;
+        }
+        let mut conn = Connection::open(path).map_err(|e| db_error(&e))?;
+        conn.busy_timeout(busy).map_err(|e| db_error(&e))?;
+        ensure_wal(&conn, path)?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| db_error_at("foreign_keys", &e))?;
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(|e| db_error_at("synchronous", &e))?;
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
+        migrate(&mut conn, path)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+}
+
+impl Store for SqliteStore {
+    fn read(&self, f: &mut dyn FnMut(&dyn StoreRead) -> StoreResult<()>) -> StoreResult<()> {
+        let mut conn = self.conn.lock().expect("sqlite store lock");
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|e| db_error(&e))?;
+        f(&Db { conn: &tx })?;
+        tx.commit().map_err(|e| db_error(&e))
+    }
+
+    fn write(&self, f: &mut dyn FnMut(&mut dyn StoreTx) -> StoreResult<()>) -> StoreResult<()> {
+        let mut conn = self.conn.lock().expect("sqlite store lock");
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| db_error(&e))?;
+        f(&mut Db { conn: &tx })?;
+        tx.commit().map_err(|e| db_error(&e))
+    }
+}
+
+struct Db<'c> {
+    conn: &'c Connection,
+}
+
+fn parsed<T: FromStr<Err = String>>(row: &Row<'_>, i: usize) -> rusqlite::Result<T> {
+    row.get::<_, String>(i)?
+        .parse()
+        .map_err(|e: String| rusqlite::Error::FromSqlConversionFailure(i, Type::Text, e.into()))
+}
+
+fn parsed_opt<T: FromStr<Err = String>>(row: &Row<'_>, i: usize) -> rusqlite::Result<Option<T>> {
+    row.get::<_, Option<String>>(i)?
+        .map(|s| {
+            s.parse().map_err(|e: String| {
+                rusqlite::Error::FromSqlConversionFailure(i, Type::Text, e.into())
+            })
+        })
+        .transpose()
+}
+
+const OBJECT_COLS: &str = "id, type, subtype, locator_key, locator_json, status, orphaned, \
+     needs_validation, status_checked_at, status_reason, created_at, updated_at";
+
+fn object_row(r: &Row<'_>) -> rusqlite::Result<ObjectRow> {
+    Ok(ObjectRow {
+        id: ObjectId(r.get(0)?),
+        type_key: r.get(1)?,
+        subtype: r.get(2)?,
+        locator_key: r.get(3)?,
+        locator_json: r.get(4)?,
+        status: parsed(r, 5)?,
+        orphaned: r.get(6)?,
+        needs_validation: r.get(7)?,
+        status_checked_at: r.get(8)?,
+        status_reason: r.get(9)?,
+        created_at: r.get(10)?,
+        updated_at: r.get(11)?,
+    })
+}
+
+const SESSION_COLS: &str = "id, harness, harness_session_id, start_cwd, start_source, \
+     transcript_path, liveness, started_at, ended_at";
+
+fn session_row(r: &Row<'_>) -> rusqlite::Result<SessionRow> {
+    Ok(SessionRow {
+        id: SessionId(r.get(0)?),
+        harness: parsed(r, 1)?,
+        harness_session_id: r.get(2)?,
+        start_cwd: r.get(3)?,
+        start_source: parsed_opt(r, 4)?,
+        transcript_path: r.get(5)?,
+        liveness: parsed(r, 6)?,
+        started_at: r.get(7)?,
+        ended_at: r.get(8)?,
+    })
+}
+
+const BLOCKER_COLS: &str = "id, object_id, kind, condition, reference, text, state, last_result, \
+     last_evaluated_at, created_by_session, resolved_by_session, resolved_note, created_at, \
+     resolved_at";
+
+fn blocker_row(r: &Row<'_>) -> rusqlite::Result<BlockerRow> {
+    Ok(BlockerRow {
+        id: BlockerId(r.get(0)?),
+        object_id: ObjectId(r.get(1)?),
+        kind: parsed(r, 2)?,
+        condition: parsed_opt(r, 3)?,
+        reference: r.get(4)?,
+        text: r.get(5)?,
+        state: parsed(r, 6)?,
+        last_result: r.get(7)?,
+        last_evaluated_at: r.get(8)?,
+        created_by_session: r.get::<_, Option<i64>>(9)?.map(SessionId),
+        resolved_by_session: r.get::<_, Option<i64>>(10)?.map(SessionId),
+        resolved_note: r.get(11)?,
+        created_at: r.get(12)?,
+        resolved_at: r.get(13)?,
+    })
+}
+
+const ACTION_COLS: &str = "id, ts, action, object_id, session_id, harness, trust, hostname, \
+     machine_id, os_user, brot_version, detail";
+
+fn action_row(r: &Row<'_>) -> rusqlite::Result<ActionRow> {
+    Ok(ActionRow {
+        id: Some(ActionId(r.get(0)?)),
+        ts: r.get(1)?,
+        action: parsed(r, 2)?,
+        object_id: r.get::<_, Option<i64>>(3)?.map(ObjectId),
+        session_id: r.get::<_, Option<i64>>(4)?.map(SessionId),
+        harness: parsed_opt(r, 5)?,
+        trust: parsed(r, 6)?,
+        hostname: r.get(7)?,
+        machine_id: r.get(8)?,
+        os_user: r.get(9)?,
+        brot_version: r.get(10)?,
+        detail: r.get(11)?,
+    })
+}
+
+impl Db<'_> {
+    fn all<T>(
+        &self,
+        sql: &str,
+        args: impl rusqlite::Params,
+        map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> StoreResult<Vec<T>> {
+        let mut stmt = self.conn.prepare_cached(sql).map_err(|e| db_error(&e))?;
+        stmt.query_map(args, map)
+            .and_then(Iterator::collect)
+            .map_err(|e| db_error(&e))
+    }
+
+    fn one<T>(
+        &self,
+        sql: &str,
+        args: impl rusqlite::Params,
+        map: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> StoreResult<Option<T>> {
+        let mut stmt = self.conn.prepare_cached(sql).map_err(|e| db_error(&e))?;
+        stmt.query_row(args, map)
+            .optional()
+            .map_err(|e| db_error(&e))
+    }
+
+    fn exec(&self, sql: &str, args: impl rusqlite::Params) -> StoreResult<usize> {
+        let mut stmt = self.conn.prepare_cached(sql).map_err(|e| db_error(&e))?;
+        stmt.execute(args).map_err(|e| db_error(&e))
+    }
+
+    fn insert(&self, sql: &str, args: impl rusqlite::Params) -> StoreResult<i64> {
+        self.exec(sql, args)?;
+        Ok(self.conn.last_insert_rowid())
+    }
+}
+
+impl StoreRead for Db<'_> {
+    fn machine_id(&self) -> StoreResult<String> {
+        self.one("SELECT value FROM meta WHERE key = 'machine_id'", [], |r| {
+            r.get(0)
+        })?
+        .ok_or_else(|| BrotError::new(ErrorCode::Unexpected, "meta.machine_id is missing"))
+    }
+
+    fn object(&self, id: ObjectId) -> StoreResult<Option<ObjectRow>> {
+        self.one(
+            &format!("SELECT {OBJECT_COLS} FROM objects WHERE id = ?1"),
+            [id.0],
+            object_row,
+        )
+    }
+
+    fn object_by_locator(
+        &self,
+        type_key: &str,
+        locator_key: &str,
+    ) -> StoreResult<Option<ObjectRow>> {
+        self.one(
+            &format!("SELECT {OBJECT_COLS} FROM objects WHERE type = ?1 AND locator_key = ?2"),
+            [type_key, locator_key],
+            object_row,
+        )
+    }
+
+    fn objects(&self, session: Option<SessionId>) -> StoreResult<Vec<ObjectRow>> {
+        match session {
+            None => self.all(
+                &format!("SELECT {OBJECT_COLS} FROM objects ORDER BY id"),
+                [],
+                object_row,
+            ),
+            Some(s) => self.all(
+                &format!(
+                    "SELECT {OBJECT_COLS} FROM objects WHERE id IN \
+                     (SELECT object_id FROM action_log WHERE session_id = ?1) ORDER BY id"
+                ),
+                [s.0],
+                object_row,
+            ),
+        }
+    }
+
+    fn registrations(&self, object: ObjectId) -> StoreResult<Vec<RegistrationRow>> {
+        self.all(
+            "SELECT id, object_id, session_id, source, origin, created_at FROM registrations \
+             WHERE object_id = ?1 ORDER BY id",
+            [object.0],
+            |r| {
+                Ok(RegistrationRow {
+                    id: RegistrationId(r.get(0)?),
+                    object_id: ObjectId(r.get(1)?),
+                    session_id: r.get::<_, Option<i64>>(2)?.map(SessionId),
+                    source: parsed::<Source>(r, 3)?,
+                    origin: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            },
+        )
+    }
+
+    fn notes(&self, object: ObjectId) -> StoreResult<Vec<NoteRow>> {
+        self.all(
+            "SELECT object_id, session_id, body, created_at FROM notes WHERE object_id = ?1 \
+             ORDER BY id",
+            [object.0],
+            |r| {
+                Ok(NoteRow {
+                    object_id: ObjectId(r.get(0)?),
+                    session_id: r.get::<_, Option<i64>>(1)?.map(SessionId),
+                    body: r.get(2)?,
+                    created_at: r.get(3)?,
+                })
+            },
+        )
+    }
+
+    fn object_links(&self, object: ObjectId) -> StoreResult<Vec<ObjectLinkRow>> {
+        self.all(
+            "SELECT src, dst, created_at FROM object_links WHERE src = ?1 OR dst = ?1 \
+             ORDER BY rowid",
+            [object.0],
+            |r| {
+                Ok(ObjectLinkRow {
+                    src: ObjectId(r.get(0)?),
+                    dst: ObjectId(r.get(1)?),
+                    created_at: r.get(2)?,
+                })
+            },
+        )
+    }
+
+    fn blocker(&self, id: BlockerId) -> StoreResult<Option<BlockerRow>> {
+        self.one(
+            &format!("SELECT {BLOCKER_COLS} FROM blockers WHERE id = ?1"),
+            [id.0],
+            blocker_row,
+        )
+    }
+
+    fn blockers(&self, object: Option<ObjectId>) -> StoreResult<Vec<BlockerRow>> {
+        match object {
+            None => self.all(
+                &format!("SELECT {BLOCKER_COLS} FROM blockers ORDER BY id"),
+                [],
+                blocker_row,
+            ),
+            Some(o) => self.all(
+                &format!("SELECT {BLOCKER_COLS} FROM blockers WHERE object_id = ?1 ORDER BY id"),
+                [o.0],
+                blocker_row,
+            ),
+        }
+    }
+
+    fn actions(&self, object: Option<ObjectId>) -> StoreResult<Vec<ActionRow>> {
+        match object {
+            None => self.all(
+                &format!("SELECT {ACTION_COLS} FROM action_log ORDER BY id"),
+                [],
+                action_row,
+            ),
+            Some(o) => self.all(
+                &format!("SELECT {ACTION_COLS} FROM action_log WHERE object_id = ?1 ORDER BY id"),
+                [o.0],
+                action_row,
+            ),
+        }
+    }
+
+    fn session(&self, id: SessionId) -> StoreResult<Option<SessionRow>> {
+        self.one(
+            &format!("SELECT {SESSION_COLS} FROM sessions WHERE id = ?1"),
+            [id.0],
+            session_row,
+        )
+    }
+
+    fn session_by_harness(
+        &self,
+        harness: Harness,
+        harness_session_id: &str,
+    ) -> StoreResult<Option<SessionRow>> {
+        self.one(
+            &format!(
+                "SELECT {SESSION_COLS} FROM sessions WHERE harness = ?1 AND harness_session_id = ?2"
+            ),
+            [harness.as_str(), harness_session_id],
+            session_row,
+        )
+    }
+
+    fn sessions(&self) -> StoreResult<Vec<SessionRow>> {
+        self.all(
+            &format!("SELECT {SESSION_COLS} FROM sessions ORDER BY id"),
+            [],
+            session_row,
+        )
+    }
+
+    fn session_links(&self, session: SessionId) -> StoreResult<Vec<SessionLinkRow>> {
+        self.all(
+            "SELECT src, dst, kind, link_source, rule FROM session_links \
+             WHERE src = ?1 OR dst = ?1 ORDER BY created_at, src, dst",
+            [session.0],
+            |r| {
+                Ok(SessionLinkRow {
+                    src: SessionId(r.get(0)?),
+                    dst: SessionId(r.get(1)?),
+                    kind: r.get(2)?,
+                    link_source: r.get(3)?,
+                    rule: r.get(4)?,
+                })
+            },
+        )
+    }
+}
+
+impl StoreTx for Db<'_> {
+    fn insert_object(&mut self, o: &NewObject) -> StoreResult<ObjectId> {
+        self.insert(
+            "INSERT INTO objects (type, subtype, locator_key, locator_json, status, \
+             needs_validation, status_checked_at, status_reason, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7, ?7)",
+            params![
+                o.type_key,
+                o.subtype,
+                o.locator_key,
+                o.locator_json,
+                o.status.as_str(),
+                o.needs_validation,
+                o.now,
+                o.status_reason,
+            ],
+        )
+        .map(ObjectId)
+    }
+
+    fn set_status(&mut self, id: ObjectId, u: &StatusUpdate) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE objects SET status = ?2, status_reason = ?3, needs_validation = ?4, \
+             status_checked_at = ?5, updated_at = ?5 WHERE id = ?1",
+            params![id.0, u.status.as_str(), u.reason, u.needs_validation, u.now],
+        )?;
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(BrotError::new(ErrorCode::Io, format!("no object {id}")))
+        }
+    }
+
+    fn insert_registration(
+        &mut self,
+        object: ObjectId,
+        session: Option<SessionId>,
+        source: Source,
+        origin: &str,
+        now: &str,
+    ) -> StoreResult<RegistrationId> {
+        self.insert(
+            "INSERT INTO registrations (object_id, session_id, source, origin, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![object.0, session.map(|s| s.0), source.as_str(), origin, now],
+        )
+        .map(RegistrationId)
+    }
+
+    fn insert_session(
+        &mut self,
+        harness: Harness,
+        harness_session_id: &str,
+        start_source: StartSource,
+        now: &str,
+    ) -> StoreResult<SessionId> {
+        self.insert(
+            "INSERT INTO sessions (harness, harness_session_id, start_source, started_at) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                harness.as_str(),
+                harness_session_id,
+                start_source.as_str(),
+                now
+            ],
+        )
+        .map(SessionId)
+    }
+
+    fn insert_note(&mut self, n: &NoteRow) -> StoreResult<()> {
+        self.exec(
+            "INSERT INTO notes (object_id, session_id, body, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                n.object_id.0,
+                n.session_id.map(|s| s.0),
+                n.body,
+                n.created_at
+            ],
+        )
+        .map(drop)
+    }
+
+    fn insert_object_link(&mut self, src: ObjectId, dst: ObjectId, now: &str) -> StoreResult<bool> {
+        self.exec(
+            "INSERT OR IGNORE INTO object_links (src, dst, kind, created_at) \
+             VALUES (?1, ?2, 'depends_on', ?3)",
+            params![src.0, dst.0, now],
+        )
+        .map(|n| n == 1)
+    }
+
+    fn insert_blocker(
+        &mut self,
+        object: ObjectId,
+        b: &NewBlocker,
+        session: Option<SessionId>,
+        now: &str,
+    ) -> StoreResult<BlockerId> {
+        self.insert(
+            "INSERT INTO blockers (object_id, kind, condition, reference, text, \
+             created_by_session, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                object.0,
+                b.kind.as_str(),
+                b.condition.map(|c| c.as_str()),
+                b.reference,
+                b.text,
+                session.map(|s| s.0),
+                now,
+            ],
+        )
+        .map(BlockerId)
+    }
+
+    fn resolve_blocker(
+        &mut self,
+        id: BlockerId,
+        session: Option<SessionId>,
+        note: Option<&str>,
+        now: &str,
+    ) -> StoreResult<()> {
+        self.exec(
+            "UPDATE blockers SET state = 'resolved', resolved_by_session = ?2, \
+             resolved_note = ?3, resolved_at = ?4 WHERE id = ?1",
+            params![id.0, session.map(|s| s.0), note, now],
+        )
+        .map(drop)
+    }
+
+    fn append_action(&mut self, a: &ActionRow) -> StoreResult<ActionId> {
+        self.insert(
+            "INSERT INTO action_log (ts, action, object_id, session_id, harness, trust, \
+             hostname, machine_id, os_user, brot_version, detail) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                a.ts,
+                a.action.as_str(),
+                a.object_id.map(|o| o.0),
+                a.session_id.map(|s| s.0),
+                a.harness.map(|h| h.as_str()),
+                a.trust.as_str(),
+                a.hostname,
+                a.machine_id,
+                a.os_user,
+                a.brot_version,
+                a.detail,
+            ],
+        )
+        .map(ActionId)
+    }
+}

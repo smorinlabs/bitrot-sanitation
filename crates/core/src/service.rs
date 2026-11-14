@@ -1,0 +1,1119 @@
+//! Core services: every rule that turns a command into stored facts.
+//!
+//! Each write gathers local facts first (canonicalize, locate), then runs
+//! one short store transaction (design §5) that records the fact, appends
+//! its action-log entry, and recomputes the affected status with
+//! [`derive_status`] (design §3.5).
+
+use std::path::Path;
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::context::{Caller, SessionRef};
+use crate::error::{BrotError, ErrorCode};
+use crate::model::{
+    Action, ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState, ConditionKind,
+    Harness, Liveness, NewBlocker, NewObject, NoteRow, ObjectId, ObjectRow, RegistrationId,
+    SessionId, SessionRow, Source, StartSource, Status, StatusUpdate, format_ts, trust_of,
+};
+use crate::ports::{Clock, Ports};
+use crate::status::{StatusFacts, derive_status};
+use crate::store::{self, Store, StoreRead, StoreTx};
+use crate::types::{
+    Existence, Locator, RawLocator, TypeRegistry, canonical_pr_url, display_locator,
+};
+
+/// Facts about this machine and binary, recorded on every action
+/// (FR-OBJ-11, FR-HOOK-5b). The facade gathers them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostFacts {
+    /// Machine hostname.
+    pub hostname: String,
+    /// OS user.
+    pub os_user: String,
+    /// `brot` version.
+    pub brot_version: String,
+}
+
+/// Build the `origin` of a command-line registration from its argv.
+#[must_use]
+pub fn origin_from_argv(argv: &[String]) -> String {
+    format!("argv:{}", shell_words::join(argv))
+}
+
+/// Everything a service call needs, borrowed from the composition root.
+#[derive(Clone, Copy)]
+pub struct Services<'a> {
+    /// Persistence.
+    pub store: &'a dyn Store,
+    /// Object types.
+    pub types: &'a TypeRegistry,
+    /// Local ports.
+    pub ports: Ports<'a>,
+    /// Time.
+    pub clock: &'a dyn Clock,
+    /// Machine facts.
+    pub host: &'a HostFacts,
+}
+
+/// A blocker as a command asks for it, before its reference is canonical.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockerSpec {
+    /// A condition `brot` evaluates, with its exact reference.
+    Checked {
+        /// The condition.
+        condition: ConditionKind,
+        /// The reference (URL, path, object ID, …).
+        reference: String,
+    },
+    /// Free text, with an optional exact reference.
+    Agent {
+        /// The condition in words.
+        text: String,
+        /// An optional reference.
+        reference: Option<String>,
+    },
+}
+
+/// `object register`.
+#[derive(Debug, Clone)]
+pub struct RegisterRequest {
+    /// Object type key.
+    pub type_key: String,
+    /// The raw locator.
+    pub raw: RawLocator,
+    /// Where the registration came from (argv or hook rule).
+    pub origin: String,
+    /// A note to append in the same transaction.
+    pub note: Option<String>,
+    /// Blockers to add in the same transaction.
+    pub blockers: Vec<BlockerSpec>,
+}
+
+/// Which objects a listing covers (FR-OBJ-13, 13a; D-7 base in P02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scope {
+    /// The calling session's objects, or all objects with no calling session.
+    #[default]
+    Caller,
+    /// Every object on the machine.
+    All,
+}
+
+/// `object list --sort-by`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortBy {
+    /// By ID.
+    #[default]
+    Id,
+    /// By status, then ID.
+    Status,
+    /// Most recently updated first.
+    Updated,
+}
+
+/// `object list`.
+#[derive(Debug, Clone, Default)]
+pub struct ListQuery {
+    /// Scope.
+    pub scope: Scope,
+    /// Only these statuses; empty means outstanding ones (not cleaned or gone).
+    pub statuses: Vec<Status>,
+    /// Only these types; empty means all.
+    pub types: Vec<String>,
+    /// Order.
+    pub sort: SortBy,
+}
+
+/// One object, as every listing shows it (FR-STAT-4 stable schema).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObjectSummary {
+    /// `obj_<n>`.
+    pub id: ObjectId,
+    /// Type key.
+    #[serde(rename = "type")]
+    pub type_key: String,
+    /// Subtype (custom).
+    pub subtype: Option<String>,
+    /// Canonical locator without the type prefix.
+    pub locator: String,
+    /// Lifecycle status.
+    pub status: Status,
+    /// Which fact set it.
+    pub status_reason: String,
+    /// When it was last confirmed (FR-OBJ-4b).
+    pub status_checked_at: String,
+    /// Orphaned flag.
+    pub orphaned: bool,
+    /// Needs-validation flag.
+    pub needs_validation: bool,
+    /// Highest registration trust (FR-OBJ-5a).
+    pub trust: Option<Source>,
+    /// Number of registrations.
+    pub registrations: usize,
+    /// Number of open blockers.
+    pub open_blockers: usize,
+    /// Creation time.
+    pub created_at: String,
+    /// Last change time.
+    pub updated_at: String,
+}
+
+/// One registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegistrationView {
+    /// `reg_<n>`.
+    pub id: RegistrationId,
+    /// Registering session.
+    pub session: Option<SessionId>,
+    /// Source and trust.
+    pub source: Source,
+    /// Hook rule or argv.
+    pub origin: String,
+    /// Time.
+    pub created_at: String,
+}
+
+/// One note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NoteView {
+    /// Writing session.
+    pub session: Option<SessionId>,
+    /// Text.
+    pub body: String,
+    /// Time.
+    pub created_at: String,
+}
+
+/// One blocker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BlockerView {
+    /// `blk_<n>`.
+    pub id: BlockerId,
+    /// The blocked object.
+    pub object: ObjectId,
+    /// Kind.
+    pub kind: BlockerKind,
+    /// Condition (checked).
+    pub condition: Option<ConditionKind>,
+    /// Reference.
+    pub reference: Option<String>,
+    /// Text (agent).
+    pub text: Option<String>,
+    /// State.
+    pub state: BlockerState,
+    /// Last evaluation result.
+    pub last_result: Option<String>,
+    /// Last evaluation time.
+    pub last_evaluated_at: Option<String>,
+    /// Creating session.
+    pub created_by_session: Option<SessionId>,
+    /// Resolving session.
+    pub resolved_by_session: Option<SessionId>,
+    /// Resolution note.
+    pub resolved_note: Option<String>,
+    /// Creation time.
+    pub created_at: String,
+    /// Resolution time.
+    pub resolved_at: Option<String>,
+}
+
+impl From<BlockerRow> for BlockerView {
+    fn from(b: BlockerRow) -> Self {
+        Self {
+            id: b.id,
+            object: b.object_id,
+            kind: b.kind,
+            condition: b.condition,
+            reference: b.reference,
+            text: b.text,
+            state: b.state,
+            last_result: b.last_result,
+            last_evaluated_at: b.last_evaluated_at,
+            created_by_session: b.created_by_session,
+            resolved_by_session: b.resolved_by_session,
+            resolved_note: b.resolved_note,
+            created_at: b.created_at,
+            resolved_at: b.resolved_at,
+        }
+    }
+}
+
+/// One action-log entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ActionView {
+    /// `act_<n>`.
+    pub id: Option<ActionId>,
+    /// Time.
+    pub ts: String,
+    /// Action name.
+    pub action: Action,
+    /// Acting session.
+    pub session: Option<SessionId>,
+    /// Acting harness.
+    pub harness: Option<Harness>,
+    /// Actor trust.
+    pub trust: Source,
+    /// Hostname.
+    pub hostname: String,
+    /// Machine ID.
+    pub machine_id: String,
+    /// OS user.
+    pub os_user: String,
+    /// `brot` version.
+    pub brot_version: String,
+    /// Detail.
+    pub detail: Value,
+}
+
+impl From<ActionRow> for ActionView {
+    fn from(a: ActionRow) -> Self {
+        Self {
+            id: a.id,
+            ts: a.ts,
+            action: a.action,
+            session: a.session_id,
+            harness: a.harness,
+            trust: a.trust,
+            hostname: a.hostname,
+            machine_id: a.machine_id,
+            os_user: a.os_user,
+            brot_version: a.brot_version,
+            detail: serde_json::from_str(&a.detail).unwrap_or(Value::String(a.detail)),
+        }
+    }
+}
+
+/// `object view`: one object with everything recorded about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObjectDetail {
+    /// The summary fields.
+    #[serde(flatten)]
+    pub summary: ObjectSummary,
+    /// Locator fields.
+    pub locator_fields: Value,
+    /// Registrations, oldest first.
+    pub registration_list: Vec<RegistrationView>,
+    /// All blockers, oldest first.
+    pub blockers: Vec<BlockerView>,
+    /// Objects this one depends on.
+    pub depends_on: Vec<ObjectId>,
+    /// Objects that depend on this one.
+    pub depended_on_by: Vec<ObjectId>,
+    /// Notes, oldest first.
+    pub notes: Vec<NoteView>,
+    /// Action history, oldest first.
+    pub history: Vec<ActionView>,
+}
+
+/// `object register` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Registered {
+    /// The object after the registration.
+    pub object: ObjectSummary,
+    /// Whether this registration created the object.
+    pub created: bool,
+    /// The new registration.
+    pub registration: RegistrationId,
+}
+
+/// How `mark-cleaned` verified the object (FR-OBJ-12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Verified {
+    /// Checked and found missing.
+    Gone,
+    /// Could not be checked locally.
+    Unverifiable,
+    /// Checked and still present: recorded, status unchanged.
+    Exists,
+}
+
+/// `object mark-cleaned` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MarkCleaned {
+    /// The object after the write.
+    pub object: ObjectSummary,
+    /// The verification result.
+    pub verified: Verified,
+}
+
+/// One session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionSummary {
+    /// `ses_<n>`.
+    pub id: SessionId,
+    /// Harness.
+    pub harness: Harness,
+    /// Harness session ID.
+    pub harness_session_id: String,
+    /// How it started.
+    pub start_source: Option<StartSource>,
+    /// Start cwd.
+    pub start_cwd: Option<String>,
+    /// Transcript location.
+    pub transcript_path: Option<String>,
+    /// Stored liveness (checked from P03).
+    pub liveness: Liveness,
+    /// Start time.
+    pub started_at: String,
+    /// End time.
+    pub ended_at: Option<String>,
+    /// Objects with an action from this session.
+    pub objects: usize,
+}
+
+/// One session link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionLinkView {
+    /// Source session.
+    pub src: SessionId,
+    /// Destination session.
+    pub dst: SessionId,
+    /// Kind.
+    pub kind: String,
+    /// Link source.
+    pub link_source: String,
+    /// Rule.
+    pub rule: String,
+}
+
+/// `session view`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionDetail {
+    /// The summary fields.
+    #[serde(flatten)]
+    pub summary: SessionSummary,
+    /// Links with this session at either end.
+    pub links: Vec<SessionLinkView>,
+    /// Object IDs with an action from this session.
+    pub object_ids: Vec<ObjectId>,
+}
+
+fn not_found(what: impl std::fmt::Display) -> BrotError {
+    BrotError::new(ErrorCode::NotFound, format!("no {what}"))
+}
+
+fn usage(message: impl Into<String>) -> BrotError {
+    BrotError::new(ErrorCode::Usage, message)
+}
+
+fn summary(r: &dyn StoreRead, o: &ObjectRow) -> Result<ObjectSummary, BrotError> {
+    let regs = r.registrations(o.id)?;
+    let open = r
+        .blockers(Some(o.id))?
+        .iter()
+        .filter(|b| b.state == BlockerState::Open)
+        .count();
+    Ok(ObjectSummary {
+        id: o.id,
+        type_key: o.type_key.clone(),
+        subtype: o.subtype.clone(),
+        locator: display_locator(&o.locator_key).to_owned(),
+        status: o.status,
+        status_reason: o.status_reason.clone(),
+        status_checked_at: o.status_checked_at.clone(),
+        orphaned: o.orphaned,
+        needs_validation: o.needs_validation,
+        trust: trust_of(regs.iter().map(|g| g.source)),
+        registrations: regs.len(),
+        open_blockers: open,
+        created_at: o.created_at.clone(),
+        updated_at: o.updated_at.clone(),
+    })
+}
+
+fn session_summary(r: &dyn StoreRead, s: SessionRow) -> Result<SessionSummary, BrotError> {
+    let objects = r.objects(Some(s.id))?.len();
+    Ok(SessionSummary {
+        id: s.id,
+        harness: s.harness,
+        harness_session_id: s.harness_session_id,
+        start_source: s.start_source,
+        start_cwd: s.start_cwd,
+        transcript_path: s.transcript_path,
+        liveness: s.liveness,
+        started_at: s.started_at,
+        ended_at: s.ended_at,
+        objects,
+    })
+}
+
+fn require_object(r: &dyn StoreRead, id: ObjectId) -> Result<ObjectRow, BrotError> {
+    r.object(id)?
+        .ok_or_else(|| not_found(format!("object {id}")))
+}
+
+/// The acting session, resolved inside a write transaction.
+#[derive(Debug, Clone, Copy)]
+struct Actor {
+    session: Option<(SessionId, Harness)>,
+    source: Source,
+}
+
+impl Actor {
+    fn session_id(self) -> Option<SessionId> {
+        self.session.map(|s| s.0)
+    }
+}
+
+impl Services<'_> {
+    fn now(&self) -> String {
+        format_ts(self.clock.now())
+    }
+
+    /// Resolve the caller's session, creating it on first use when it is
+    /// named by harness identity (design §10.2).
+    fn actor(&self, tx: &mut dyn StoreTx, caller: &Caller, now: &str) -> Result<Actor, BrotError> {
+        let session = match &caller.session {
+            None => None,
+            Some(SessionRef::Id(id)) => {
+                let s = tx
+                    .session(*id)?
+                    .ok_or_else(|| not_found(format!("session {id}")))?;
+                Some((s.id, s.harness))
+            }
+            Some(SessionRef::Harness(h, hid)) => match tx.session_by_harness(*h, hid)? {
+                Some(s) => Some((s.id, s.harness)),
+                None => Some((tx.insert_session(*h, hid, StartSource::Unknown, now)?, *h)),
+            },
+        };
+        Ok(Actor {
+            session,
+            source: caller.source,
+        })
+    }
+
+    fn log(
+        &self,
+        tx: &mut dyn StoreTx,
+        actor: Actor,
+        action: Action,
+        object: Option<ObjectId>,
+        detail: &Value,
+        now: &str,
+    ) -> Result<ActionId, BrotError> {
+        let machine_id = tx.machine_id()?;
+        tx.append_action(&ActionRow {
+            id: None,
+            ts: now.to_owned(),
+            action,
+            object_id: object,
+            session_id: actor.session_id(),
+            harness: actor.session.map(|s| s.1),
+            trust: actor.source,
+            hostname: self.host.hostname.clone(),
+            machine_id,
+            os_user: self.host.os_user.clone(),
+            brot_version: self.host.brot_version.clone(),
+            detail: detail.to_string(),
+        })
+    }
+
+    /// Recompute and write an object's status (design §3.5).
+    fn refresh(
+        tx: &mut dyn StoreTx,
+        id: ObjectId,
+        requested: Option<(Status, &str)>,
+        needs_validation: Option<bool>,
+        now: &str,
+    ) -> Result<ObjectSummary, BrotError> {
+        let o = require_object(tx, id)?;
+        let open = tx
+            .blockers(Some(id))?
+            .iter()
+            .filter(|b| b.state == BlockerState::Open)
+            .count();
+        let (status, reason) = derive_status(&StatusFacts {
+            current: o.status,
+            current_reason: &o.status_reason,
+            requested: requested.map(|r| r.0),
+            requested_reason: requested.map_or("", |r| r.1),
+            open_blockers: open,
+        });
+        tx.set_status(
+            id,
+            &StatusUpdate {
+                status,
+                reason,
+                needs_validation: needs_validation.unwrap_or(o.needs_validation),
+                now: now.to_owned(),
+            },
+        )?;
+        summary(tx, &require_object(tx, id)?)
+    }
+
+    /// Canonicalize a blocker's reference outside any transaction.
+    fn new_blocker(&self, spec: &BlockerSpec, cwd: &Path) -> Result<NewBlocker, BrotError> {
+        match spec {
+            BlockerSpec::Agent { text, reference } => {
+                if text.trim().is_empty() {
+                    return Err(usage("an agent blocker needs non-empty --text"));
+                }
+                Ok(NewBlocker {
+                    kind: BlockerKind::Agent,
+                    condition: None,
+                    reference: reference.clone().filter(|r| !r.is_empty()),
+                    text: Some(text.clone()),
+                })
+            }
+            BlockerSpec::Checked {
+                condition,
+                reference,
+            } => {
+                let r = reference.trim();
+                if r.is_empty() {
+                    return Err(usage(format!("condition {condition} needs a --ref")));
+                }
+                let exact = match condition {
+                    ConditionKind::PrMergedOrClosed => canonical_pr_url(r)?,
+                    ConditionKind::PathAbsent => {
+                        let t = self.types.get("file")?;
+                        let loc = t.canonicalize(&RawLocator::new(r, cwd), &self.ports)?;
+                        loc.fields.get("path").cloned().unwrap_or_default()
+                    }
+                    ConditionKind::ObjectCleaned => {
+                        r.parse::<ObjectId>().map_err(usage)?.to_string()
+                    }
+                    ConditionKind::BranchMerged | ConditionKind::CloudGone => r.to_owned(),
+                };
+                Ok(NewBlocker {
+                    kind: BlockerKind::Checked,
+                    condition: Some(*condition),
+                    reference: Some(exact),
+                    text: None,
+                })
+            }
+        }
+    }
+
+    fn insert_blocker(
+        &self,
+        tx: &mut dyn StoreTx,
+        actor: Actor,
+        object: ObjectId,
+        b: &NewBlocker,
+        now: &str,
+    ) -> Result<BlockerId, BrotError> {
+        if b.condition == Some(ConditionKind::ObjectCleaned) {
+            let target = b
+                .reference
+                .as_deref()
+                .unwrap_or_default()
+                .parse::<ObjectId>()
+                .map_err(usage)?;
+            require_object(tx, target)?;
+            if target == object {
+                return Err(usage("an object cannot be blocked by itself"));
+            }
+        }
+        let id = tx.insert_blocker(object, b, actor.session_id(), now)?;
+        self.log(
+            tx,
+            actor,
+            Action::BlockerAdd,
+            Some(object),
+            &json!({"blocker": id}),
+            now,
+        )?;
+        Ok(id)
+    }
+
+    /// `object register`: idempotent on (type, locator) (FR-OBJ-8, 10).
+    ///
+    /// `needs_validation` (FR-OBJ-5b, design §3.4): a new object gets it when
+    /// the registration is `hook` or `unattributed`; an explicit `agent`,
+    /// `agent-requested`, or `human` registration clears it; any other
+    /// registration leaves it as it was, so a validated object stays valid.
+    ///
+    /// # Errors
+    /// Canonicalization, blocker, session, or storage failures.
+    pub fn register(
+        &self,
+        caller: &Caller,
+        req: &RegisterRequest,
+    ) -> Result<Registered, BrotError> {
+        let t = self.types.get(&req.type_key)?;
+        let loc = t.canonicalize(&req.raw, &self.ports)?;
+        let blockers = req
+            .blockers
+            .iter()
+            .map(|b| self.new_blocker(b, &req.raw.cwd))
+            .collect::<Result<Vec<_>, _>>()?;
+        let now = self.now();
+        store::write(self.store, |tx| {
+            let actor = self.actor(tx, caller, &now)?;
+            let explicit = caller.source.is_explicit();
+            let (id, created, nv, revive) = match tx.object_by_locator(loc.type_key, &loc.key)? {
+                Some(o) => (
+                    o.id,
+                    false,
+                    if explicit { false } else { o.needs_validation },
+                    matches!(o.status, Status::Cleaned | Status::Gone),
+                ),
+                None => {
+                    let id = tx.insert_object(&NewObject {
+                        type_key: loc.type_key.to_owned(),
+                        subtype: loc.subtype.clone(),
+                        locator_key: loc.key.clone(),
+                        locator_json: loc.json(),
+                        status: Status::Active,
+                        needs_validation: !explicit,
+                        status_reason: "registered".to_owned(),
+                        now: now.clone(),
+                    })?;
+                    (id, true, !explicit, false)
+                }
+            };
+            let reg =
+                tx.insert_registration(id, actor.session_id(), caller.source, &req.origin, &now)?;
+            self.log(
+                tx,
+                actor,
+                Action::Register,
+                Some(id),
+                &json!({"registration": reg, "source": caller.source, "created": created}),
+                &now,
+            )?;
+            if let Some(body) = &req.note {
+                tx.insert_note(&NoteRow {
+                    object_id: id,
+                    session_id: actor.session_id(),
+                    body: body.clone(),
+                    created_at: now.clone(),
+                })?;
+                self.log(tx, actor, Action::Note, Some(id), &json!({}), &now)?;
+            }
+            for b in &blockers {
+                self.insert_blocker(tx, actor, id, b, &now)?;
+            }
+            let requested = revive.then_some((Status::Active, "registered again"));
+            let object = Self::refresh(tx, id, requested, Some(nv), &now)?;
+            Ok(Registered {
+                object,
+                created,
+                registration: reg,
+            })
+        })
+    }
+
+    fn scope_session(
+        r: &dyn StoreRead,
+        caller: &Caller,
+        scope: Scope,
+    ) -> Result<Option<Option<SessionId>>, BrotError> {
+        if scope == Scope::All {
+            return Ok(None);
+        }
+        Ok(match &caller.session {
+            None => None,
+            Some(SessionRef::Id(id)) => Some(r.session(*id)?.map(|s| s.id)),
+            Some(SessionRef::Harness(h, hid)) => Some(r.session_by_harness(*h, hid)?.map(|s| s.id)),
+        })
+    }
+
+    /// Objects in scope: `None` means all; `Some(None)` is an unknown
+    /// session, which has no objects.
+    fn scoped_objects(
+        r: &dyn StoreRead,
+        caller: &Caller,
+        scope: Scope,
+    ) -> Result<Vec<ObjectRow>, BrotError> {
+        match Self::scope_session(r, caller, scope)? {
+            None => r.objects(None),
+            Some(None) => Ok(Vec::new()),
+            Some(Some(s)) => r.objects(Some(s)),
+        }
+    }
+
+    /// `object list`: stored rows only (FR-STAT-5).
+    ///
+    /// # Errors
+    /// Storage failure.
+    pub fn object_list(
+        &self,
+        caller: &Caller,
+        q: &ListQuery,
+    ) -> Result<Vec<ObjectSummary>, BrotError> {
+        let mut rows = store::read(self.store, |r| {
+            Self::scoped_objects(r, caller, q.scope)?
+                .iter()
+                .filter(|o| {
+                    if q.statuses.is_empty() {
+                        o.status.is_outstanding()
+                    } else {
+                        q.statuses.contains(&o.status)
+                    }
+                })
+                .filter(|o| q.types.is_empty() || q.types.contains(&o.type_key))
+                .map(|o| summary(r, o))
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        let rank = |s: Status| Status::ALL.iter().position(|x| *x == s);
+        match q.sort {
+            SortBy::Id => rows.sort_by_key(|o| o.id),
+            SortBy::Status => rows.sort_by_key(|o| (rank(o.status), o.id)),
+            SortBy::Updated => {
+                rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// `object view`.
+    ///
+    /// # Errors
+    /// `BROT301` for an unknown object; storage failure.
+    pub fn object_view(&self, id: ObjectId) -> Result<ObjectDetail, BrotError> {
+        store::read(self.store, |r| {
+            let o = require_object(r, id)?;
+            let links = r.object_links(id)?;
+            Ok(ObjectDetail {
+                summary: summary(r, &o)?,
+                locator_fields: serde_json::from_str(&o.locator_json).unwrap_or(Value::Null),
+                registration_list: r
+                    .registrations(id)?
+                    .into_iter()
+                    .map(|g| RegistrationView {
+                        id: g.id,
+                        session: g.session_id,
+                        source: g.source,
+                        origin: g.origin,
+                        created_at: g.created_at,
+                    })
+                    .collect(),
+                blockers: r.blockers(Some(id))?.into_iter().map(Into::into).collect(),
+                depends_on: links
+                    .iter()
+                    .filter(|l| l.src == id)
+                    .map(|l| l.dst)
+                    .collect(),
+                depended_on_by: links
+                    .iter()
+                    .filter(|l| l.dst == id)
+                    .map(|l| l.src)
+                    .collect(),
+                notes: r
+                    .notes(id)?
+                    .into_iter()
+                    .map(|n| NoteView {
+                        session: n.session_id,
+                        body: n.body,
+                        created_at: n.created_at,
+                    })
+                    .collect(),
+                history: r.actions(Some(id))?.into_iter().map(Into::into).collect(),
+            })
+        })
+    }
+
+    /// `object update --status keep|active` (FR-OBJ-4).
+    ///
+    /// # Errors
+    /// `BROT201` for another status; `BROT301`; storage failure.
+    pub fn object_update(
+        &self,
+        caller: &Caller,
+        id: ObjectId,
+        status: Status,
+    ) -> Result<ObjectSummary, BrotError> {
+        let reason = match status {
+            Status::Keep => "updated: keep",
+            Status::Active => "updated: active",
+            other => return Err(usage(format!("status {other} is set only by brot"))),
+        };
+        let now = self.now();
+        store::write(self.store, |tx| {
+            require_object(tx, id)?;
+            let actor = self.actor(tx, caller, &now)?;
+            self.log(
+                tx,
+                actor,
+                Action::Update,
+                Some(id),
+                &json!({"status": status}),
+                &now,
+            )?;
+            Self::refresh(tx, id, Some((status, reason)), None, &now)
+        })
+    }
+
+    /// `object note` (FR-OBJ-3).
+    ///
+    /// # Errors
+    /// `BROT201` for empty text; `BROT301`; storage failure.
+    pub fn object_note(
+        &self,
+        caller: &Caller,
+        id: ObjectId,
+        text: &str,
+    ) -> Result<ObjectSummary, BrotError> {
+        if text.trim().is_empty() {
+            return Err(usage("the note is empty"));
+        }
+        let now = self.now();
+        store::write(self.store, |tx| {
+            require_object(tx, id)?;
+            let actor = self.actor(tx, caller, &now)?;
+            tx.insert_note(&NoteRow {
+                object_id: id,
+                session_id: actor.session_id(),
+                body: text.to_owned(),
+                created_at: now.clone(),
+            })?;
+            self.log(tx, actor, Action::Note, Some(id), &json!({}), &now)?;
+            Self::refresh(tx, id, None, None, &now)
+        })
+    }
+
+    /// `object link --depends-on` (FR-OBJ-6).
+    ///
+    /// # Errors
+    /// `BROT201` for a self-link; `BROT301`; storage failure.
+    pub fn object_link(
+        &self,
+        caller: &Caller,
+        id: ObjectId,
+        depends_on: ObjectId,
+    ) -> Result<ObjectSummary, BrotError> {
+        if id == depends_on {
+            return Err(usage("an object cannot depend on itself"));
+        }
+        let now = self.now();
+        store::write(self.store, |tx| {
+            require_object(tx, id)?;
+            require_object(tx, depends_on)?;
+            let actor = self.actor(tx, caller, &now)?;
+            let added = tx.insert_object_link(id, depends_on, &now)?;
+            self.log(
+                tx,
+                actor,
+                Action::Link,
+                Some(id),
+                &json!({"depends_on": depends_on, "added": added}),
+                &now,
+            )?;
+            Self::refresh(tx, id, None, None, &now)
+        })
+    }
+
+    /// `object validate [--keep]` (FR-OBJ-5b).
+    ///
+    /// # Errors
+    /// `BROT301`; storage failure.
+    pub fn object_validate(
+        &self,
+        caller: &Caller,
+        id: ObjectId,
+        keep: bool,
+    ) -> Result<ObjectSummary, BrotError> {
+        let now = self.now();
+        store::write(self.store, |tx| {
+            require_object(tx, id)?;
+            let actor = self.actor(tx, caller, &now)?;
+            self.log(
+                tx,
+                actor,
+                Action::Validate,
+                Some(id),
+                &json!({"keep": keep}),
+                &now,
+            )?;
+            let requested = keep.then_some((Status::Keep, "validated: keep"));
+            Self::refresh(tx, id, requested, Some(false), &now)
+        })
+    }
+
+    /// `object mark-cleaned` (FR-OBJ-12): verify where possible, record the
+    /// result either way. An object found still present keeps its status
+    /// and the call fails with `BROT503` after the check is recorded.
+    ///
+    /// # Errors
+    /// `BROT301`; `BROT503` when the object still exists; storage failure.
+    pub fn object_mark_cleaned(
+        &self,
+        caller: &Caller,
+        id: ObjectId,
+        note: Option<&str>,
+    ) -> Result<MarkCleaned, BrotError> {
+        let row = store::read(self.store, |r| require_object(r, id))?;
+        let t = self.types.get(&row.type_key)?;
+        let loc = Locator::from_stored(
+            t.key(),
+            row.subtype.clone(),
+            &row.locator_key,
+            &row.locator_json,
+        )?;
+        let (verified, why) = match t.locate(&loc, &self.ports)? {
+            Existence::Gone => (Verified::Gone, "mark-cleaned: verified gone".to_owned()),
+            Existence::Unknown(r) => (Verified::Unverifiable, format!("mark-cleaned: {r}")),
+            Existence::Exists => (Verified::Exists, String::new()),
+        };
+        let now = self.now();
+        let outcome = store::write(self.store, |tx| {
+            let actor = self.actor(tx, caller, &now)?;
+            if let Some(body) = note {
+                tx.insert_note(&NoteRow {
+                    object_id: id,
+                    session_id: actor.session_id(),
+                    body: body.to_owned(),
+                    created_at: now.clone(),
+                })?;
+                self.log(tx, actor, Action::Note, Some(id), &json!({}), &now)?;
+            }
+            self.log(
+                tx,
+                actor,
+                Action::CleanManual,
+                Some(id),
+                &json!({"verified": verified}),
+                &now,
+            )?;
+            let requested =
+                (verified != Verified::Exists).then_some((Status::Cleaned, why.as_str()));
+            Ok(MarkCleaned {
+                object: Self::refresh(tx, id, requested, None, &now)?,
+                verified,
+            })
+        })?;
+        if verified == Verified::Exists {
+            return Err(BrotError::new(
+                ErrorCode::NotCleanable,
+                format!(
+                    "{id} still exists at {}; the check was recorded",
+                    loc.display()
+                ),
+            )
+            .with_hint(format!("clean it first, or run 'brot object view {id}'")));
+        }
+        Ok(outcome)
+    }
+
+    /// `blocker add` (FR-OBJ-6, 7, 7a).
+    ///
+    /// # Errors
+    /// `BROT201` for an invalid spec; `BROT301`; storage failure.
+    pub fn blocker_add(
+        &self,
+        caller: &Caller,
+        object: ObjectId,
+        spec: &BlockerSpec,
+        cwd: &Path,
+    ) -> Result<BlockerView, BrotError> {
+        let b = self.new_blocker(spec, cwd)?;
+        let now = self.now();
+        store::write(self.store, |tx| {
+            require_object(tx, object)?;
+            let actor = self.actor(tx, caller, &now)?;
+            let id = self.insert_blocker(tx, actor, object, &b, &now)?;
+            Self::refresh(tx, object, None, None, &now)?;
+            tx.blocker(id)?
+                .map(Into::into)
+                .ok_or_else(|| not_found(format!("blocker {id}")))
+        })
+    }
+
+    /// `blocker list`: open blockers on objects in scope, `agent` kind
+    /// first (FR-OBJ-7d).
+    ///
+    /// # Errors
+    /// Storage failure.
+    pub fn blocker_list(
+        &self,
+        caller: &Caller,
+        scope: Scope,
+    ) -> Result<Vec<BlockerView>, BrotError> {
+        let mut out = store::read(self.store, |r| {
+            let objects: Vec<ObjectId> = Self::scoped_objects(r, caller, scope)?
+                .iter()
+                .map(|o| o.id)
+                .collect();
+            Ok(r.blockers(None)?
+                .into_iter()
+                .filter(|b| b.state == BlockerState::Open && objects.contains(&b.object_id))
+                .map(BlockerView::from)
+                .collect::<Vec<_>>())
+        })?;
+        out.sort_by_key(|b| (b.kind != BlockerKind::Agent, b.id));
+        Ok(out)
+    }
+
+    /// `blocker resolve` (FR-OBJ-7b). Resolving a blocker that is not open
+    /// changes nothing.
+    ///
+    /// # Errors
+    /// `BROT301`; storage failure.
+    pub fn blocker_resolve(
+        &self,
+        caller: &Caller,
+        id: BlockerId,
+        note: Option<&str>,
+    ) -> Result<BlockerView, BrotError> {
+        let now = self.now();
+        store::write(self.store, |tx| {
+            let b = tx
+                .blocker(id)?
+                .ok_or_else(|| not_found(format!("blocker {id}")))?;
+            if b.state == BlockerState::Open {
+                let actor = self.actor(tx, caller, &now)?;
+                tx.resolve_blocker(id, actor.session_id(), note, &now)?;
+                self.log(
+                    tx,
+                    actor,
+                    Action::BlockerResolve,
+                    Some(b.object_id),
+                    &json!({"blocker": id, "note": note}),
+                    &now,
+                )?;
+                Self::refresh(tx, b.object_id, None, None, &now)?;
+            }
+            tx.blocker(id)?
+                .map(Into::into)
+                .ok_or_else(|| not_found(format!("blocker {id}")))
+        })
+    }
+
+    /// `session list`.
+    ///
+    /// # Errors
+    /// Storage failure.
+    pub fn session_list(&self) -> Result<Vec<SessionSummary>, BrotError> {
+        store::read(self.store, |r| {
+            r.sessions()?
+                .into_iter()
+                .map(|s| session_summary(r, s))
+                .collect()
+        })
+    }
+
+    /// `session view`.
+    ///
+    /// # Errors
+    /// `BROT301`; storage failure.
+    pub fn session_view(&self, session: &SessionRef) -> Result<SessionDetail, BrotError> {
+        store::read(self.store, |r| {
+            let row = match session {
+                SessionRef::Id(id) => r.session(*id)?,
+                SessionRef::Harness(h, hid) => r.session_by_harness(*h, hid)?,
+            }
+            .ok_or_else(|| not_found("such session"))?;
+            let id = row.id;
+            Ok(SessionDetail {
+                links: r
+                    .session_links(id)?
+                    .into_iter()
+                    .map(|l| SessionLinkView {
+                        src: l.src,
+                        dst: l.dst,
+                        kind: l.kind,
+                        link_source: l.link_source,
+                        rule: l.rule,
+                    })
+                    .collect(),
+                object_ids: r.objects(Some(id))?.iter().map(|o| o.id).collect(),
+                summary: session_summary(r, row)?,
+            })
+        })
+    }
+}

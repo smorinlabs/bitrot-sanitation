@@ -4,15 +4,20 @@
 //! broken result pipe, then a classified failure, then anything unexpected.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use bitrot_sanitation::adapters::{GitCli, SystemClock, SystemFs, host_facts};
 use bitrot_sanitation::paths::Dirs;
-use bitrot_sanitation::{BUILD_INFO, crash};
-use bitrot_sanitation_cli::{CliError, OutputFormat, render_failure};
+use bitrot_sanitation::sqlite::SqliteStore;
+use bitrot_sanitation::{BUILD_INFO, crash, database_path, logging};
+use bitrot_sanitation_cli::{CallEnv, CliError, OutputFormat, Runtime, render_failure};
+use bitrot_sanitation_core::service::HostFacts;
+use bitrot_sanitation_core::store::Store;
+use bitrot_sanitation_core::types::{TypeRegistry, register_builtin_types};
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 
 /// Cooperative cancellation flags: handlers only store a flag (R67), so
@@ -59,12 +64,66 @@ fn fail(error: &BrotError, format: OutputFormat) -> ExitCode {
     exit_for(error.code)
 }
 
+/// The production adapters (design §1.1: constructed only here).
+struct Parts {
+    env: CallEnv,
+    types: TypeRegistry,
+    host: HostFacts,
+    open: Box<dyn Fn() -> Result<Arc<dyn Store>, BrotError>>,
+}
+
+fn var(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+fn runtime_parts() -> Parts {
+    let mut types = TypeRegistry::new();
+    register_builtin_types(&mut types);
+    let env = CallEnv {
+        brot_session: var("BROT_SESSION"),
+        claude_code_session_id: var("CLAUDE_CODE_SESSION_ID"),
+        codex_thread_id: var("CODEX_THREAD_ID"),
+        muse_session_id: var("MUSE_SESSION_ID"),
+        stdin_tty: io::stdin().is_terminal(),
+        cwd: std::env::current_dir().unwrap_or_else(|_| "/".into()),
+    };
+    let open = Box::new(|| -> Result<Arc<dyn Store>, BrotError> {
+        let dirs = Dirs::from_process_env().map_err(|e| {
+            BrotError::new(ErrorCode::Io, format!("finding the home directory: {e}"))
+        })?;
+        let path = database_path(&dirs, std::env::var_os("BROT_DB"));
+        Ok(Arc::new(SqliteStore::open(&path)?))
+    });
+    Parts {
+        env,
+        types,
+        host: host_facts(BUILD_INFO.version),
+        open,
+    }
+}
+
+impl Parts {
+    fn runtime(&self) -> Runtime<'_> {
+        Runtime {
+            info: &BUILD_INFO,
+            env: &self.env,
+            types: &self.types,
+            fs: &SystemFs,
+            git: &GitCli,
+            clock: &SystemClock,
+            host: &self.host,
+            open_store: self.open.as_ref(),
+            init_logging: &logging::init,
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let signals = Signals::install();
 
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut out = io::stdout().lock();
-        bitrot_sanitation_cli::run(std::env::args_os(), &BUILD_INFO, &mut out)
+        bitrot_sanitation_cli::run(std::env::args_os(), &runtime_parts().runtime(), &mut out)
             .and_then(|()| out.flush().map_err(CliError::Stdout))
     }));
 

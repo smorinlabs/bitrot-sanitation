@@ -1,0 +1,251 @@
+//! Rendering command results in `table`, `json`, `jsonl`, and `name`
+//! (design §12.1; R7.2, FR-STAT-4). Machine shapes are pinned by `insta`
+//! snapshots.
+
+use std::io::{self, Write};
+
+use bitrot_sanitation_core::model::Source;
+use bitrot_sanitation_core::service::{
+    BlockerView, MarkCleaned, ObjectDetail, ObjectSummary, Registered, SessionDetail,
+    SessionSummary, Verified,
+};
+use serde::Serialize;
+use serde_json::json;
+
+use crate::OutputFormat;
+
+/// A command result, before rendering.
+#[derive(Debug)]
+pub enum Rendered {
+    /// `object register`.
+    Registered(Registered),
+    /// `object list`.
+    Objects(Vec<ObjectSummary>),
+    /// One object after a change.
+    Object(ObjectSummary),
+    /// `object view`.
+    ObjectDetail(Box<ObjectDetail>),
+    /// `object mark-cleaned`.
+    MarkCleaned(MarkCleaned),
+    /// One blocker.
+    Blocker(BlockerView),
+    /// `blocker list`.
+    Blockers(Vec<BlockerView>),
+    /// `session list`.
+    Sessions(Vec<SessionSummary>),
+    /// `session view`.
+    SessionDetail(Box<SessionDetail>),
+}
+
+fn json_line(out: &mut dyn Write, v: &impl Serialize) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, v).map_err(io::Error::other)?;
+    writeln!(out)
+}
+
+fn trust_label(t: Option<Source>) -> String {
+    match t {
+        Some(Source::AgentRequested) => "agent-requested, self-reported".to_owned(),
+        Some(s) => s.to_string(),
+        None => "no registrations".to_owned(),
+    }
+}
+
+/// `(human, 2 registrations, needs validation)`.
+fn tags(o: &ObjectSummary) -> String {
+    let mut parts = vec![trust_label(o.trust)];
+    if o.registrations > 1 {
+        parts.push(format!("{} registrations", o.registrations));
+    }
+    if o.needs_validation {
+        parts.push("needs validation".to_owned());
+    }
+    if o.orphaned {
+        parts.push("orphaned".to_owned());
+    }
+    format!("({})", parts.join(", "))
+}
+
+/// `09:14Z` from a stored timestamp (FR-OBJ-4b freshness).
+fn hhmm(ts: &str) -> &str {
+    ts.get(11..16).unwrap_or(ts)
+}
+
+fn object_line(o: &ObjectSummary, fresh: bool) -> String {
+    let status = if fresh {
+        format!("{} · as of {}Z", o.status, hhmm(&o.status_checked_at))
+    } else {
+        o.status.to_string()
+    };
+    format!(
+        "{}  {}  {}  {}  {}",
+        o.id,
+        o.type_key,
+        o.locator,
+        status,
+        tags(o)
+    )
+}
+
+fn blocker_line(b: &BlockerView) -> String {
+    let what = match (&b.condition, &b.text) {
+        (Some(c), _) => format!("{c} {}", b.reference.as_deref().unwrap_or("")),
+        (None, Some(t)) => match &b.reference {
+            Some(r) => format!("\"{t}\" ({r})"),
+            None => format!("\"{t}\""),
+        },
+        (None, None) => String::new(),
+    };
+    format!(
+        "{}  {}  {}  {}  {}",
+        b.id,
+        b.object,
+        b.kind,
+        b.state,
+        what.trim_end()
+    )
+}
+
+fn session_line(s: &SessionSummary) -> String {
+    format!(
+        "{}  {}  {}  {}  {} object{}",
+        s.id,
+        s.harness,
+        s.harness_session_id,
+        s.liveness,
+        s.objects,
+        if s.objects == 1 { "" } else { "s" }
+    )
+}
+
+fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
+    match r {
+        Rendered::Registered(x) => writeln!(out, "{}", object_line(&x.object, false)),
+        Rendered::Object(o) => writeln!(out, "{}", object_line(o, false)),
+        Rendered::Objects(v) if v.is_empty() => writeln!(out, "no objects in scope"),
+        Rendered::Objects(v) => v
+            .iter()
+            .try_for_each(|o| writeln!(out, "{}", object_line(o, true))),
+        Rendered::ObjectDetail(d) => {
+            let s = &d.summary;
+            writeln!(out, "{}", object_line(s, true))?;
+            writeln!(out, "  reason: {}", s.status_reason)?;
+            if let Some(sub) = &s.subtype {
+                writeln!(out, "  subtype: {sub}")?;
+            }
+            writeln!(out, "  registrations:")?;
+            for g in &d.registration_list {
+                let ses = g.session.map(|s| format!(" {s}")).unwrap_or_default();
+                writeln!(
+                    out,
+                    "    {}  {}{ses}  {}  {}",
+                    g.id, g.source, g.created_at, g.origin
+                )?;
+            }
+            if !d.blockers.is_empty() {
+                writeln!(out, "  blockers:")?;
+                for b in &d.blockers {
+                    writeln!(out, "    {}", blocker_line(b))?;
+                }
+            }
+            for dep in &d.depends_on {
+                writeln!(out, "  depends on: {dep}")?;
+            }
+            for dep in &d.depended_on_by {
+                writeln!(out, "  depended on by: {dep}")?;
+            }
+            if !d.notes.is_empty() {
+                writeln!(out, "  notes:")?;
+                for n in &d.notes {
+                    writeln!(out, "    {}  {}", n.created_at, n.body)?;
+                }
+            }
+            writeln!(out, "  history:")?;
+            for a in &d.history {
+                let id = a.id.map(|i| i.to_string()).unwrap_or_default();
+                writeln!(out, "    {id}  {}  {}  {}", a.ts, a.action, a.trust)?;
+            }
+            Ok(())
+        }
+        Rendered::MarkCleaned(m) => {
+            let how = match m.verified {
+                Verified::Gone => "verified gone",
+                Verified::Unverifiable => "not verifiable",
+                Verified::Exists => "still exists",
+            };
+            writeln!(out, "{}  [{how}]", object_line(&m.object, false))
+        }
+        Rendered::Blocker(b) => writeln!(out, "{}", blocker_line(b)),
+        Rendered::Blockers(v) if v.is_empty() => writeln!(out, "no unresolved blockers in scope"),
+        Rendered::Blockers(v) => v
+            .iter()
+            .try_for_each(|b| writeln!(out, "{}", blocker_line(b))),
+        Rendered::Sessions(v) if v.is_empty() => writeln!(out, "no sessions"),
+        Rendered::Sessions(v) => v
+            .iter()
+            .try_for_each(|s| writeln!(out, "{}", session_line(s))),
+        Rendered::SessionDetail(d) => {
+            writeln!(out, "{}", session_line(&d.summary))?;
+            writeln!(out, "  started: {}", d.summary.started_at)?;
+            for l in &d.links {
+                writeln!(
+                    out,
+                    "  {} {} {} ({}: {})",
+                    l.src, l.kind, l.dst, l.link_source, l.rule
+                )?;
+            }
+            for o in &d.object_ids {
+                writeln!(out, "  object: {o}")?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
+    let ids: Vec<String> = match r {
+        Rendered::Registered(x) => vec![x.object.id.to_string()],
+        Rendered::Object(o) => vec![o.id.to_string()],
+        Rendered::Objects(v) => v.iter().map(|o| o.id.to_string()).collect(),
+        Rendered::ObjectDetail(d) => vec![d.summary.id.to_string()],
+        Rendered::MarkCleaned(m) => vec![m.object.id.to_string()],
+        Rendered::Blocker(b) => vec![b.id.to_string()],
+        Rendered::Blockers(v) => v.iter().map(|b| b.id.to_string()).collect(),
+        Rendered::Sessions(v) => v.iter().map(|s| s.id.to_string()).collect(),
+        Rendered::SessionDetail(d) => vec![d.summary.id.to_string()],
+    };
+    ids.iter().try_for_each(|i| writeln!(out, "{i}"))
+}
+
+/// The one JSON document for `-o json`.
+#[must_use]
+pub fn json_document(r: &Rendered) -> serde_json::Value {
+    match r {
+        Rendered::Registered(x) => json!(x),
+        Rendered::Object(o) => json!({ "object": o }),
+        Rendered::Objects(v) => json!({ "objects": v }),
+        Rendered::ObjectDetail(d) => json!({ "object": d }),
+        Rendered::MarkCleaned(m) => json!(m),
+        Rendered::Blocker(b) => json!({ "blocker": b }),
+        Rendered::Blockers(v) => json!({ "blockers": v }),
+        Rendered::Sessions(v) => json!({ "sessions": v }),
+        Rendered::SessionDetail(d) => json!({ "session": d }),
+    }
+}
+
+/// Write `r` in `format`.
+///
+/// # Errors
+/// Any error from writing to `out`.
+pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Result<()> {
+    match format {
+        OutputFormat::Table => table(r, out),
+        OutputFormat::Name => names(r, out),
+        OutputFormat::Json => json_line(out, &json_document(r)),
+        OutputFormat::Jsonl => match r {
+            Rendered::Objects(v) => v.iter().try_for_each(|o| json_line(out, o)),
+            Rendered::Blockers(v) => v.iter().try_for_each(|b| json_line(out, b)),
+            Rendered::Sessions(v) => v.iter().try_for_each(|s| json_line(out, s)),
+            other => json_line(out, &json_document(other)),
+        },
+    }
+}

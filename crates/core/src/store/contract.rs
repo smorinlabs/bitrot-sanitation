@@ -1,0 +1,498 @@
+//! `assert_store_contract` (design §3.6; P02-TS01): the behaviors every
+//! [`Store`] must show, run against `InMemoryStore` here and against
+//! `SqliteStore` in the facade's tests.
+//!
+//! The SQLite-only half of TS01 (the `action_log` triggers refuse raw
+//! `UPDATE` and `DELETE`) lives with `SqliteStore`, because the port itself
+//! offers no way to change or remove an entry.
+
+use std::path::PathBuf;
+
+use super::{Store, read, write};
+use crate::context::{Caller, SessionRef};
+use crate::error::ErrorCode;
+use crate::fakes::{FakeFs, FakeGit, FixedClock};
+use crate::model::{
+    Action, BlockerState, ConditionKind, Harness, NewObject, ObjectId, Source, StartSource, Status,
+};
+use crate::ports::Ports;
+use crate::service::{BlockerSpec, HostFacts, ListQuery, RegisterRequest, Scope, Services};
+use crate::types::{RawLocator, builtin_registry};
+
+struct World {
+    fs: FakeFs,
+    git: FakeGit,
+    clock: FixedClock,
+    host: HostFacts,
+    types: crate::types::TypeRegistry,
+}
+
+impl World {
+    fn new() -> Self {
+        let fs = FakeFs::new();
+        fs.dir("/w");
+        Self {
+            fs,
+            git: FakeGit::new(),
+            clock: FixedClock::default_start(),
+            host: HostFacts {
+                hostname: "host-a".to_owned(),
+                os_user: "sam".to_owned(),
+                brot_version: "0.2.0".to_owned(),
+            },
+            types: builtin_registry(),
+        }
+    }
+
+    fn services<'a>(&'a self, store: &'a dyn Store) -> Services<'a> {
+        Services {
+            store,
+            types: &self.types,
+            ports: Ports {
+                fs: &self.fs,
+                git: &self.git,
+            },
+            clock: &self.clock,
+            host: &self.host,
+        }
+    }
+}
+
+fn caller(source: Source, session: Option<&str>) -> Caller {
+    Caller {
+        session: session.map(|s| SessionRef::Harness(Harness::ClaudeCode, s.to_owned())),
+        source,
+    }
+}
+
+fn file(input: &str) -> RegisterRequest {
+    RegisterRequest {
+        type_key: "file".to_owned(),
+        raw: RawLocator::new(input, PathBuf::from("/w")),
+        origin: format!("argv:brot object register {input} --type file"),
+        note: None,
+        blockers: Vec::new(),
+    }
+}
+
+/// Run every store behavior against stores made by `make` (one per case).
+///
+/// # Panics
+/// On the first behavior the store does not show.
+pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
+    idempotent_registration(&make());
+    trust_derivation(&make());
+    needs_validation_rules(&make());
+    action_log_is_append_only(&make());
+    write_rolls_back_on_error(&make());
+    sessions_and_scope(&make());
+    action_entries_carry_identity(&make());
+    blockers_drive_status(&make());
+    primitives_round_trip(&make());
+}
+
+fn idempotent_registration(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let human = caller(Source::Human, None);
+    let first = svc
+        .register(&human, &file("out.csv"))
+        .expect("first register");
+    let second = svc
+        .register(&human, &file("/w/./out.csv"))
+        .expect("second register");
+    assert!(
+        first.created && !second.created,
+        "idempotent on (type, locator)"
+    );
+    assert_eq!(first.object.id, second.object.id);
+    assert_eq!(second.object.registrations, 2);
+    assert_eq!(second.object.locator, "/w/out.csv");
+    assert_eq!(second.object.status, Status::Active);
+    assert_ne!(first.registration, second.registration);
+
+    let dir = RegisterRequest {
+        type_key: "directory".to_owned(),
+        ..file("out.csv")
+    };
+    let d = svc.register(&human, &dir).expect("directory register");
+    assert!(
+        d.created,
+        "the same path under another type is another object"
+    );
+    assert_ne!(d.object.id, first.object.id);
+
+    let all = svc
+        .object_list(&human, &ListQuery::default())
+        .expect("list");
+    assert_eq!(all.len(), 2);
+    let registers = read(store, |r| r.actions(None))
+        .expect("actions")
+        .iter()
+        .filter(|a| a.action == Action::Register)
+        .count();
+    assert_eq!(registers, 3, "one register action per registration");
+}
+
+fn trust_derivation(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let steps = [
+        (caller(Source::Unattributed, None), Source::Unattributed),
+        (caller(Source::Hook, Some("s1")), Source::Hook),
+        (caller(Source::Agent, Some("s1")), Source::Agent),
+        (
+            caller(Source::AgentRequested, Some("s1")),
+            Source::AgentRequested,
+        ),
+        (caller(Source::Hook, Some("s2")), Source::AgentRequested),
+        (caller(Source::Human, None), Source::Human),
+        (caller(Source::Agent, Some("s2")), Source::Human),
+    ];
+    for (i, (who, expected)) in steps.iter().enumerate() {
+        let r = svc.register(who, &file("t.txt")).expect("register");
+        assert_eq!(r.object.trust, Some(*expected), "trust after step {i}");
+        assert_eq!(r.object.registrations, i + 1);
+    }
+}
+
+fn needs_validation_rules(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let hook = caller(Source::Hook, Some("s1"));
+    let unattributed = caller(Source::Unattributed, None);
+    let agent = caller(Source::Agent, Some("s1"));
+    let human = caller(Source::Human, None);
+
+    let a = svc.register(&hook, &file("a")).expect("hook");
+    assert!(
+        a.object.needs_validation,
+        "hook-only object needs validation"
+    );
+    let a = svc
+        .register(&unattributed, &file("a"))
+        .expect("unattributed");
+    assert!(a.object.needs_validation, "unattributed does not validate");
+    let a = svc.register(&agent, &file("a")).expect("agent");
+    assert!(
+        !a.object.needs_validation,
+        "explicit agent registration validates"
+    );
+
+    let b = svc
+        .register(&unattributed, &file("b"))
+        .expect("unattributed");
+    assert!(
+        b.object.needs_validation,
+        "unattributed-only object needs validation"
+    );
+
+    let c = svc.register(&hook, &file("c")).expect("hook");
+    let v = svc
+        .object_validate(&human, c.object.id, false)
+        .expect("validate");
+    assert!(!v.needs_validation);
+    assert_eq!(v.status, Status::Active);
+    let c = svc.register(&hook, &file("c")).expect("hook again");
+    assert!(
+        !c.object.needs_validation,
+        "a validated object stays validated"
+    );
+
+    let d = svc.register(&human, &file("d")).expect("human");
+    assert!(!d.object.needs_validation);
+    let d = svc.register(&hook, &file("d")).expect("hook after human");
+    assert!(
+        !d.object.needs_validation,
+        "a hook never re-flags an object"
+    );
+
+    let e = svc.register(&hook, &file("e")).expect("hook");
+    let k = svc
+        .object_validate(&agent, e.object.id, true)
+        .expect("keep");
+    assert_eq!((k.status, k.needs_validation), (Status::Keep, false));
+    let validations = read(store, |r| r.actions(Some(e.object.id)))
+        .expect("actions")
+        .iter()
+        .filter(|a| a.action == Action::Validate)
+        .count();
+    assert_eq!(validations, 1, "validation is logged");
+}
+
+fn action_log_is_append_only(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let human = caller(Source::Human, None);
+    let o = svc
+        .register(&human, &file("x"))
+        .expect("register")
+        .object
+        .id;
+    let before = read(store, |r| r.actions(None)).expect("actions");
+    svc.object_note(&human, o, "first").expect("note");
+    svc.object_update(&human, o, Status::Keep).expect("keep");
+    svc.register(&human, &file("y")).expect("register");
+    let after = read(store, |r| r.actions(None)).expect("actions");
+    assert_eq!(after.len(), before.len() + 3);
+    assert_eq!(
+        &after[..before.len()],
+        &before[..],
+        "earlier entries unchanged"
+    );
+    let ids: Vec<_> = after.iter().map(|a| a.id).collect();
+    let mut sorted = ids.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(ids, sorted, "IDs strictly increase");
+}
+
+fn write_rolls_back_on_error(store: &dyn Store) {
+    let failed: Result<(), _> = write(store, |tx| {
+        tx.insert_object(&NewObject {
+            type_key: "file".to_owned(),
+            subtype: None,
+            locator_key: "file:/w/never".to_owned(),
+            locator_json: "{\"path\":\"/w/never\"}".to_owned(),
+            status: Status::Active,
+            needs_validation: false,
+            status_reason: "registered".to_owned(),
+            now: "2026-11-12T09:00:00.000Z".to_owned(),
+        })?;
+        Err(crate::error::BrotError::new(ErrorCode::Usage, "abort"))
+    });
+    assert_eq!(failed.map_err(|e| e.code), Err(ErrorCode::Usage));
+    let found = read(store, |r| r.object_by_locator("file", "file:/w/never")).expect("read");
+    assert!(found.is_none(), "an aborted write leaves nothing behind");
+
+    let w = World::new();
+    let svc = w.services(store);
+    let mut req = file("z");
+    req.blockers.push(BlockerSpec::Checked {
+        condition: ConditionKind::ObjectCleaned,
+        reference: "obj_999".to_owned(),
+    });
+    let err = svc
+        .register(&caller(Source::Human, None), &req)
+        .expect_err("unknown blocker target");
+    assert_eq!(err.code, ErrorCode::NotFound);
+    let found = read(store, |r| r.object_by_locator("file", "file:/w/z")).expect("read");
+    assert!(found.is_none(), "a failed register leaves no object");
+    let sessions = read(store, |r| r.sessions()).expect("sessions");
+    assert!(sessions.is_empty());
+}
+
+fn sessions_and_scope(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let a = caller(Source::Agent, Some("A"));
+    let b = caller(Source::Agent, Some("B"));
+    let oa = svc.register(&a, &file("a")).expect("a").object.id;
+    let ob = svc.register(&b, &file("b")).expect("b").object.id;
+    svc.register(&a, &file("a")).expect("a again");
+
+    let sessions = svc.session_list().expect("sessions");
+    assert_eq!(sessions.len(), 2, "a session is created once, on first use");
+    assert_eq!(sessions[0].start_source, Some(StartSource::Unknown));
+    assert_eq!(sessions[0].harness_session_id, "A");
+    assert_eq!(sessions[0].objects, 1);
+
+    let ids = |c: &Caller, scope| {
+        svc.object_list(
+            c,
+            &ListQuery {
+                scope,
+                ..ListQuery::default()
+            },
+        )
+        .expect("list")
+        .iter()
+        .map(|o| o.id)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&a, Scope::Caller), vec![oa], "D-7: own objects only");
+    assert_eq!(ids(&b, Scope::Caller), vec![ob]);
+    assert_eq!(ids(&a, Scope::All), vec![oa, ob]);
+    assert_eq!(
+        ids(&caller(Source::Human, None), Scope::Caller),
+        vec![oa, ob],
+        "FR-OBJ-13a: no session sees all"
+    );
+    assert!(ids(&caller(Source::Agent, Some("unseen")), Scope::Caller).is_empty());
+
+    let by_id = Caller {
+        session: Some(SessionRef::Id(sessions[1].id)),
+        source: Source::Agent,
+    };
+    svc.object_note(&by_id, oa, "from B")
+        .expect("note by ses id");
+    assert_eq!(
+        ids(&b, Scope::Caller),
+        vec![oa, ob],
+        "any action brings an object into scope"
+    );
+    let missing = Caller {
+        session: Some(SessionRef::Id(crate::model::SessionId(99))),
+        source: Source::Agent,
+    };
+    let err = svc
+        .register(&missing, &file("q"))
+        .expect_err("unknown ses id");
+    assert_eq!(err.code, ErrorCode::NotFound);
+}
+
+fn action_entries_carry_identity(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let machine = read(store, |r| r.machine_id()).expect("machine id");
+    assert_eq!(machine.len(), 36, "machine_id is a UUID: {machine}");
+    assert_eq!(
+        read(store, |r| r.machine_id()).expect("again"),
+        machine,
+        "stable"
+    );
+
+    let o = svc
+        .register(&caller(Source::AgentRequested, Some("S")), &file("m"))
+        .expect("register")
+        .object
+        .id;
+    let acts = read(store, |r| r.actions(Some(o))).expect("actions");
+    let a = &acts[0];
+    assert_eq!(a.action, Action::Register);
+    assert_eq!(a.trust, Source::AgentRequested);
+    assert_eq!(a.harness, Some(Harness::ClaudeCode));
+    assert!(a.session_id.is_some());
+    assert_eq!(
+        (
+            a.hostname.as_str(),
+            a.os_user.as_str(),
+            a.brot_version.as_str()
+        ),
+        ("host-a", "sam", "0.2.0")
+    );
+    assert_eq!(a.machine_id, machine);
+    assert!(a.ts.ends_with('Z') && a.ts.len() == 24, "{}", a.ts);
+    let detail: serde_json::Value = serde_json::from_str(&a.detail).expect("detail is JSON");
+    assert_eq!(detail["source"], "agent-requested");
+}
+
+fn blockers_drive_status(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let human = caller(Source::Human, None);
+    let o = svc
+        .register(&human, &file("p"))
+        .expect("register")
+        .object
+        .id;
+    let pr = BlockerSpec::Checked {
+        condition: ConditionKind::PrMergedOrClosed,
+        reference: "HTTPS://GitHub.com/o/x/pull/7/files".to_owned(),
+    };
+    let b1 = svc.blocker_add(&human, o, &pr, "/w".as_ref()).expect("add");
+    assert_eq!(
+        b1.reference.as_deref(),
+        Some("https://github.com/o/x/pull/7")
+    );
+    let agent = BlockerSpec::Agent {
+        text: "wait for the demo".to_owned(),
+        reference: None,
+    };
+    let b2 = svc
+        .blocker_add(&human, o, &agent, "/w".as_ref())
+        .expect("add");
+    let view = svc.object_view(o).expect("view");
+    assert_eq!(view.summary.status, Status::Blocked);
+    assert_eq!(view.summary.status_reason, "2 open blockers");
+
+    let listed = svc.blocker_list(&human, Scope::Caller).expect("list");
+    assert_eq!(
+        listed.iter().map(|b| b.id).collect::<Vec<_>>(),
+        vec![b2.id, b1.id],
+        "agent kind first"
+    );
+
+    svc.blocker_resolve(&human, b1.id, Some("merged"))
+        .expect("resolve");
+    let r2 = svc.blocker_resolve(&human, b2.id, None).expect("resolve");
+    assert_eq!(r2.state, BlockerState::Resolved);
+    let again = svc
+        .blocker_resolve(&human, b2.id, None)
+        .expect("resolve again");
+    assert_eq!(again, r2, "resolving a resolved blocker changes nothing");
+    let view = svc.object_view(o).expect("view");
+    assert_eq!(
+        (view.summary.status, view.summary.status_reason.as_str()),
+        (Status::Active, "no open blockers")
+    );
+    assert!(
+        svc.blocker_list(&human, Scope::Caller)
+            .expect("list")
+            .is_empty()
+    );
+
+    svc.object_update(&human, o, Status::Keep).expect("keep");
+    svc.blocker_add(&human, o, &agent, "/w".as_ref())
+        .expect("add");
+    assert_eq!(
+        svc.object_view(o).expect("view").summary.status,
+        Status::Keep
+    );
+    let unpinned = svc
+        .object_update(&human, o, Status::Active)
+        .expect("active");
+    assert_eq!(unpinned.status, Status::Blocked);
+    let err = svc.object_view(ObjectId(999)).expect_err("unknown object");
+    assert_eq!(err.code, ErrorCode::NotFound);
+}
+
+fn primitives_round_trip(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let human = caller(Source::Human, None);
+    let mut req = file("q");
+    req.note = Some("made by a test".to_owned());
+    let a = svc.register(&human, &req).expect("register").object.id;
+    let b = svc
+        .register(&human, &file("r"))
+        .expect("register")
+        .object
+        .id;
+    svc.object_link(&human, a, b).expect("link");
+    svc.object_link(&human, a, b).expect("link is idempotent");
+    let view = svc.object_view(a).expect("view");
+    assert_eq!(view.depends_on, vec![b]);
+    assert_eq!(view.notes.len(), 1);
+    assert_eq!(view.notes[0].body, "made by a test");
+    assert_eq!(view.locator_fields["path"], "/w/q");
+    assert_eq!(
+        view.registration_list[0].origin,
+        "argv:brot object register q --type file"
+    );
+    assert_eq!(svc.object_view(b).expect("view").depended_on_by, vec![a]);
+
+    let sid = read(store, |r| r.sessions()).expect("sessions");
+    assert!(sid.is_empty(), "human calls create no session");
+    let s = write(store, |tx| {
+        tx.insert_session(
+            Harness::Codex,
+            "t-1",
+            StartSource::Startup,
+            "2026-11-12T09:00:00.000Z",
+        )
+    })
+    .expect("insert session");
+    let dup = write(store, |tx| {
+        tx.insert_session(
+            Harness::Codex,
+            "t-1",
+            StartSource::Startup,
+            "2026-11-12T09:00:00.000Z",
+        )
+    });
+    assert!(dup.is_err(), "(harness, harness_session_id) is unique");
+    let detail = svc.session_view(&SessionRef::Id(s)).expect("session view");
+    assert_eq!(detail.summary.harness, Harness::Codex);
+    assert!(detail.object_ids.is_empty());
+}

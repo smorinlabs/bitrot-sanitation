@@ -1,0 +1,40 @@
+---
+source: crates/cli/src/tests_support.rs
+expression: "json(&h.ok(&[\"brot\", \"blocker\", \"list\", \"-o\", \"json\"]))"
+---
+{
+  "blockers": [
+    {
+      "condition": null,
+      "created_at": "2026-11-12T09:00:00.003Z",
+      "created_by_session": null,
+      "id": "blk_2",
+      "kind": "agent",
+      "last_evaluated_at": null,
+      "last_result": null,
+      "object": "obj_1",
+      "reference": null,
+      "resolved_at": null,
+      "resolved_by_session": null,
+      "resolved_note": null,
+      "state": "open",
+      "text": "wait for the demo"
+    },
+    {
+      "condition": "pr-merged-or-closed",
+      "created_at": "2026-11-12T09:00:00.002Z",
+      "created_by_session": null,
+      "id": "blk_1",
+      "kind": "checked",
+      "last_evaluated_at": null,
+      "last_result": null,
+      "object": "obj_1",
+      "reference": "https://github.com/o/x/pull/12",
+      "resolved_at": null,
+      "resolved_by_session": null,
+      "resolved_note": null,
+      "state": "open",
+      "text": null
+    }
+  ]
+}

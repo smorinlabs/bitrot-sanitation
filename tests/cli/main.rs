@@ -104,3 +104,60 @@ fn output_env_selects_envelope_format() {
         .code(2)
         .stderr(starts_with("{\"error\":"));
 }
+
+#[path = "../support/mod.rs"]
+mod support;
+
+/// The P02 deliverable through the real binary and a real database. stdin
+/// is not a terminal under the test runner, so the caller is
+/// `unattributed` (design §10.2).
+#[test]
+fn register_twice_is_idempotent_end_to_end() {
+    let dir = support::temp_dir("e2e");
+    let file = dir.join("out.csv");
+    std::fs::write(&file, "a,b\n").unwrap();
+    let db = dir.join("db").join("brot.db");
+    let run = |args: &[&str]| {
+        brot()
+            .args(args)
+            .env("BROT_DB", &db)
+            .env_remove("BROT_SESSION")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("MUSE_SESSION_ID")
+            .assert()
+    };
+    let path = file.to_str().unwrap();
+    run(&["object", "register", path, "--type", "file"])
+        .success()
+        .stdout(format!(
+            "obj_1  file  {path}  active  (unattributed, needs validation)\n"
+        ));
+    run(&["object", "register", path, "--type", "file"])
+        .success()
+        .stdout(format!(
+            "obj_1  file  {path}  active  (unattributed, 2 registrations, needs validation)\n"
+        ));
+    run(&[
+        "object",
+        "register",
+        path,
+        "--type",
+        "file",
+        "--session",
+        "codex:t1",
+    ])
+    .success()
+    .stdout(format!(
+        "obj_1  file  {path}  active  (agent, 3 registrations)\n"
+    ));
+    run(&["object", "view", "obj_9"])
+        .code(3)
+        .stderr(starts_with("error[BROT301]"));
+    run(&["--as-human", "object", "list"])
+        .code(4)
+        .stderr(starts_with("error[BROT402]"));
+    run(&["object", "list", "-o", "name", "--all"])
+        .success()
+        .stdout("obj_1\n");
+}

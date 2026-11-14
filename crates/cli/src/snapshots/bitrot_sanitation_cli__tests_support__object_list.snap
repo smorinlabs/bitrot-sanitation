@@ -1,0 +1,40 @@
+---
+source: crates/cli/src/tests_support.rs
+expression: "json(&h.ok(&[\"brot\", \"object\", \"list\", \"-o\", \"json\"]))"
+---
+{
+  "objects": [
+    {
+      "created_at": "2026-11-12T09:00:00.000Z",
+      "id": "obj_1",
+      "locator": "/Users/s/tmp/out.csv",
+      "needs_validation": false,
+      "open_blockers": 2,
+      "orphaned": false,
+      "registrations": 1,
+      "status": "blocked",
+      "status_checked_at": "2026-11-12T09:00:00.004Z",
+      "status_reason": "2 open blockers",
+      "subtype": null,
+      "trust": "human",
+      "type": "file",
+      "updated_at": "2026-11-12T09:00:00.004Z"
+    },
+    {
+      "created_at": "2026-11-12T09:00:00.001Z",
+      "id": "obj_2",
+      "locator": "https://github.com/o/x/pull/12",
+      "needs_validation": false,
+      "open_blockers": 0,
+      "orphaned": false,
+      "registrations": 1,
+      "status": "active",
+      "status_checked_at": "2026-11-12T09:00:00.001Z",
+      "status_reason": "registered",
+      "subtype": null,
+      "trust": "agent",
+      "type": "pr",
+      "updated_at": "2026-11-12T09:00:00.001Z"
+    }
+  ]
+}

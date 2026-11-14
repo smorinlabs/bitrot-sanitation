@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b19b0d8d5f483b0ec9c0df872ddfc323c86a01014c45d3775e53b9351a3c5aa8 # shrinks to scheme = "HtTPſ://", host = "A", owner = "a", repo = "-", n = "1", tail = ""
+cc e889a9a72692c2964aa853c043ce2e4edd17373b226dcd0b87ca4375cf79b31b # shrinks to input = "f.txt/../link/r", dir = false

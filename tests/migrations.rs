@@ -1,0 +1,132 @@
+//! P02-TS03: migrations (design §4): fresh database, backup-before-step,
+//! racing migrators, a newer schema, and the `sqlite_schema` snapshot.
+mod support;
+
+use std::process::Command;
+
+use bitrot_sanitation::sqlite::{SqliteStore, latest_version};
+use bitrot_sanitation_core::ErrorCode;
+use rusqlite::Connection;
+
+fn user_version(db: &std::path::Path) -> i64 {
+    Connection::open(db)
+        .expect("open database")
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .expect("read user_version")
+}
+
+#[test]
+fn fresh_database_reaches_latest_with_a_backup_taken_first() {
+    let db = support::fresh_db("fresh");
+    drop(SqliteStore::open(&db).unwrap());
+    assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
+
+    let backups = support::files_in(&db.parent().unwrap().join("backups"));
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    let name = backups[0].file_name().unwrap().to_str().unwrap();
+    assert!(
+        name.starts_with("brot-v0-") && name.ends_with(&format!("-{}.db", std::process::id())),
+        "{name}"
+    );
+    assert_eq!(
+        user_version(&backups[0]),
+        0,
+        "the backup is the pre-migration database"
+    );
+
+    drop(SqliteStore::open(&db).unwrap());
+    let again = support::files_in(&db.parent().unwrap().join("backups"));
+    assert_eq!(
+        again.len(),
+        1,
+        "an up-to-date database is not backed up again"
+    );
+}
+
+#[test]
+fn a_newer_schema_is_refused_with_brot501() {
+    let db = support::fresh_db("too-new");
+    drop(SqliteStore::open(&db).unwrap());
+    Connection::open(&db)
+        .unwrap()
+        .pragma_update(None, "user_version", 99)
+        .unwrap();
+    let err = SqliteStore::open(&db).unwrap_err();
+    assert_eq!(err.code, ErrorCode::SchemaTooNew);
+    assert!(err.message.contains("v99"), "{}", err.message);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_brot"))
+        .args(["object", "list", "--json"])
+        .env("BROT_DB", &db)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(5));
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(envelope["error"]["code"], "BROT501");
+    assert!(out.stdout.is_empty());
+    assert_eq!(user_version(&db), 99, "downgrades are never attempted");
+}
+
+#[test]
+fn racing_migrators_write_one_backup_and_both_succeed() {
+    for round in 0..5 {
+        let db = support::fresh_db("race");
+        let go = db.with_file_name("go");
+        let spawn = || {
+            Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "while [ ! -e \"$GO\" ]; do :; done; exec \"$BROT\" object list --all",
+                ])
+                .env("GO", &go)
+                .env("BROT", env!("CARGO_BIN_EXE_brot"))
+                .env("BROT_DB", &db)
+                .output()
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(spawn);
+            let b = s.spawn(spawn);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::fs::write(&go, "").unwrap();
+            (a.join().unwrap().unwrap(), b.join().unwrap().unwrap())
+        });
+        for out in [&a, &b] {
+            assert!(
+                out.status.success(),
+                "round {round}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let backups = support::files_in(&db.parent().unwrap().join("backups"));
+        assert_eq!(backups.len(), 1, "round {round}: {backups:?}");
+        assert_eq!(user_version(&db), 1);
+    }
+}
+
+/// The migration fixture snapshot of `sqlite_schema` (P02 automated
+/// verification). Any schema change shows up in review.
+#[test]
+fn sqlite_schema_snapshot() {
+    let db = support::fresh_db("schema");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT type, name, sql FROM sqlite_schema \
+             WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+        )
+        .unwrap();
+    let rows: Vec<String> = stmt
+        .query_map([], |r| {
+            Ok(format!(
+                "-- {} {}\n{};",
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?.unwrap_or_default()
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    insta::assert_snapshot!(rows.join("\n\n"));
+}
