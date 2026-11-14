@@ -79,3 +79,64 @@ the owner allows one.
   once a deletion has started; `doctor --fix` finishes it).
 
 The fix instructions are in `s9-round4-fix-brief.md`.
+
+## Confirmation pass, Codex, 2026-11-14: NOT ALL CLOSED
+
+Report: `2026-11-14-s9-codex-round4-confirm.md` (at `ef951a2`). Both original
+findings are closed; each fix has a new blocker in it.
+
+| Fix | New problem | Shown by |
+|---|---|---|
+| B1, "Fresh entries" (an entry's timestamps must be 3 seconds old) | The rule assumes the entry's timestamps and brot's clock are the same clock. On a filesystem stamped by a lagging server clock, a fresh write looks old; a same-size overwrite in the same tick during the copy passes T4, T6, T7 and T10, and the older copy replaces the newer source. The design lists this as a residual; the reviewer says a listed loss is not an enforced precondition | Inferred; arithmetic modelled; no real network filesystem |
+| B2, the one rule (partial, shallow, alternates) | A filtered clone whose remote was removed and re-added has no partial-clone configuration left, is not shallow and has no alternates, but still lacks blobs (its `.promisor` pack remains) | Reproduced with git 2.54.0 |
+
+Reviewer's smallest changes: make the clock assumption an enforced
+prerequisite (refuse sources whose timestamp clock or resolution cannot meet
+the guard); extend the predicate to surviving promisor-pack markers.
+
+Coordinator's scratch test (git 2.54.0, Apple) of a direct check instead of
+more indicators: `GIT_NO_LAZY_FETCH=1 git rev-list --objects --missing=error
+<ref>` exits 0 on a full clone and 128 (`fatal: missing blob object …`) on a
+filtered clone, with its configuration intact and with it removed. It exits 0
+on a shallow clone (the walk stops at the boundary) and on a `--shared` clone
+(objects are found through the alternate), so those two checks are still
+needed.
+
+## Confirmation pass, second reviewer, 2026-11-14: NOT ALL CLOSED
+
+Report: `2026-11-14-s9-claude-round4-confirm.md`. 19 of 20 items closed. One
+new blocker in the M3 fix (worktree removal): the stale-entry plan (the
+worktree's directory was removed by hand, git still lists it) deletes
+unpushed submodule commits held under the administrative entry with no
+refusal. Reproduced. Seven minor points in the fixes.
+
+## Where this leaves the gate
+
+Three items are open after the confirmation passes, one per mechanism:
+
+| Item | Component | Reviewer's smallest change | Coordinator's note |
+|---|---|---|---|
+| Lagging-clock write during the copy (Codex) | cross-volume copy | Enforce the clock assumption: refuse sources whose timestamps cannot meet the guard | Comparing the content again (a hash) immediately before each unlink needs no clock assumption and would remove the 3-second wait |
+| Filtered clone with its configuration removed (Codex) | branch and remote branch | Also refuse surviving promisor-pack markers | A direct check (`git rev-list --objects --missing=error`) fails on every missing object whatever the cause; tested |
+| Stale entry with unpushed submodule commits (second reviewer) | worktree removal | Run the submodule test against the entry's `modules/` repositories | Exact command given and reproduced by the reviewer |
+
+Both passes found a hole in a fix made hours earlier. That pattern, and the
+choice of what to do about the copy stage in particular, goes to the owner.
+
+## Owner decision after the first confirmation pass, 2026-11-14
+
+Option A: one more fix-and-confirm pass with automatic endings. The three
+fail-closed fixes are applied and each reviewer confirms its own item. If the
+copy stage is still not confirmed, it is deferred to a later project without
+asking again (items on other volumes stay quarantined beside their
+original). If a git fix is not confirmed, the git cleanup it protects is
+deferred the same way. P05 code starts after this pass in every case. The
+owner accepted the stated window for the copy stage: a write by a program
+that holds the file open, between brot's last check and the delete.
+
+Coordinator's tests before that decision: re-hashing a file while another
+descriptor overwrites bytes behind the read position still matched the
+manifest, so a content comparison cannot prove stability (the earlier claim
+to the owner was corrected); `git rev-list --objects --missing=error` is
+fooled by a replace ref unless `GIT_NO_REPLACE_OBJECTS=1` is set. Brief:
+`s9-round4-fix2-brief.md`.
