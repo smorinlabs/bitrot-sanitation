@@ -19,7 +19,14 @@ fn world() -> (FakeFs, FakeGit) {
     git.repo(FakeRepo {
         common_dir: "/r/x/.git".into(),
         worktrees: vec!["/r/x".into(), "/r/x-fix".into()],
-        remotes: [("origin".to_owned(), "https://github.com/o/x.git".to_owned())].into(),
+        remotes: [
+            ("origin".to_owned(), "https://github.com/o/x.git".to_owned()),
+            (
+                "tok".to_owned(),
+                "https://user:ghp_SECRET@github.com/o/x.git".to_owned(),
+            ),
+        ]
+        .into(),
         refs: [
             "refs/heads/fix".to_owned(),
             "refs/remotes/origin/fix".to_owned(),
@@ -128,12 +135,35 @@ proptest! {
     fn branches_are_idempotent(
         name in "(refs/heads/)?[a-z][a-z0-9/_.-]{0,12}",
         repo in prop_oneof![Just("/r/x"), Just("/r/x/src"), Just("x-fix/sub"), Just("/w/wt"), Just("/nope")],
-        remote in prop::option::of(prop_oneof![Just("origin"), Just("gone")]),
+        remote in prop::option::of(prop_oneof![Just("origin"), Just("tok"), Just("gone")]),
     ) {
         let mut raw = RawLocator::new(name, "/r");
         raw.repo = Some(repo.into());
         raw.remote = remote.map(str::to_owned);
         assert_idempotent("branch", &raw)?;
+    }
+
+    /// Stripping credentials is idempotent and leaves no userinfo behind.
+    #[test]
+    fn credential_stripping_is_idempotent(
+        scheme in "(https?|ssh|git)://",
+        user in "([a-z%0-9]{1,6}(:[a-zA-Z%0-9_@]{0,8})?@)?",
+        host in "([a-z0-9.-]{1,8}|\\[[0-9a-f:]{2,8}\\])(:[0-9]{1,4})?",
+        path in "(/[a-z0-9@._-]{0,6}){0,3}",
+        scp in any::<bool>(),
+    ) {
+        let url = if scp {
+            format!("{}{host}:{}", user.replace(':', "x"), path.trim_start_matches('/'))
+        } else {
+            format!("{scheme}{user}{host}{path}")
+        };
+        let once = git::strip_credentials(&url);
+        prop_assert_eq!(git::strip_credentials(&once), once.clone());
+        prop_assert!(!once.contains("SECRET"));
+        if !scp {
+            let authority = once.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
+            prop_assert!(!authority.contains('@'), "{url} -> {once}");
+        }
     }
 
     /// P02-TS02 (contract C1) for `pr`.
@@ -223,6 +253,85 @@ fn worktree_and_branch_keys_match_design_section_2() {
         canon("worktree", &missing).unwrap_err().code,
         ErrorCode::Usage
     );
+}
+
+#[test]
+fn remote_url_credentials_are_stripped() {
+    for (input, want) in [
+        (
+            "https://user:ghp_SECRET@github.com/o/x.git",
+            "https://github.com/o/x.git",
+        ),
+        (
+            "https://ghp_SECRET@github.com/o/x.git",
+            "https://github.com/o/x.git",
+        ),
+        (
+            "http://u:p%40ss@example.com:8080/o/x.git",
+            "http://example.com:8080/o/x.git",
+        ),
+        (
+            "https://u:pw@[::1]:8443/o/x.git",
+            "https://[::1]:8443/o/x.git",
+        ),
+        ("https://[fe80::1]/o/x.git", "https://[fe80::1]/o/x.git"),
+        (
+            "ssh://git@github.com:22/o/x.git",
+            "ssh://github.com:22/o/x.git",
+        ),
+        ("git://u:tok@host/x", "git://host/x"),
+        ("https://u:tok@host", "https://host"),
+        ("https://u:tok@host?x=1", "https://host?x=1"),
+        (
+            "https://github.com/o/x@v.git",
+            "https://github.com/o/x@v.git",
+        ),
+        ("https://github.com/o/x.git", "https://github.com/o/x.git"),
+        ("file:///srv/git/x.git", "file:///srv/git/x.git"),
+        ("/srv/git/x.git", "/srv/git/x.git"),
+        ("../x.git", "../x.git"),
+        ("/srv/a@b:c/x.git", "/srv/a@b:c/x.git"),
+        ("git@github.com:o/x.git", "git@github.com:o/x.git"),
+        ("github.com:o/x.git", "github.com:o/x.git"),
+        ("git@github.com:o/x@v.git", "git@github.com:o/x@v.git"),
+        ("git:SECRET@github.com:o/x.git", "git@github.com:o/x.git"),
+        ("host:path@x", "host:path@x"),
+    ] {
+        assert_eq!(git::strip_credentials(input), want, "{input}");
+    }
+}
+
+#[test]
+fn remote_branch_key_carries_no_token() {
+    let mut raw = RawLocator::new("fix", "/r/x");
+    raw.remote = Some("tok".into());
+    let loc = canon("branch", &raw).unwrap();
+    assert_eq!(
+        loc.key,
+        "branch:/r/x/.git#refs/heads/fix@tok=https://github.com/o/x.git"
+    );
+    assert_eq!(field(&loc, "url"), "https://github.com/o/x.git");
+    assert!(!format!("{loc:?}").contains("SECRET"));
+
+    let (fs, _) = world();
+    let git = FakeGit::new();
+    git.repo(FakeRepo {
+        common_dir: "/r/x/.git".into(),
+        worktrees: vec!["/r/x".into()],
+        remotes: [(
+            "tok".to_owned(),
+            "https://user:ghp_ROTATED@github.com/o/x.git".to_owned(),
+        )]
+        .into(),
+        ..FakeRepo::default()
+    });
+    let ports = Ports { fs: &fs, git: &git };
+    let rotated = builtin_registry()
+        .get("branch")
+        .unwrap()
+        .canonicalize(&raw, &ports)
+        .unwrap();
+    assert_eq!(rotated.key, loc.key);
 }
 
 #[test]

@@ -85,6 +85,24 @@ fn worktree_and_branch_canonicalize_and_locate_with_real_git() {
     );
     assert!(matches!(locate("branch", &remote), Existence::Unknown(_)));
 
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "tok",
+            "https://user:ghp_SECRET@example.invalid/o/x.git",
+        ],
+    );
+    let mut tok = RawLocator::new("main", &repo);
+    tok.remote = Some("tok".into());
+    let tok = canon("branch", &tok);
+    assert_eq!(
+        tok.key,
+        format!("branch:{common}#refs/heads/main@tok=https://example.invalid/o/x.git")
+    );
+    assert!(!format!("{tok:?}").contains("SECRET"));
+
     // Not-a-repo errors are covered against FakeGit: the temp root here
     // lives under target/, which is itself inside a git work tree.
 }
