@@ -34,6 +34,8 @@ pub struct Harness {
     pub opens: std::cell::Cell<usize>,
     /// The harnesses' configuration, for `doctor`.
     pub harness_config: FakeHarnessConfig,
+    /// Check commands (design §11).
+    pub command: bitrot_sanitation_core::fakes::FakeCommand,
 }
 
 impl Harness {
@@ -65,6 +67,7 @@ impl Harness {
             filesystem: Some("apfs".to_owned()),
             opens: std::cell::Cell::new(0),
             harness_config: FakeHarnessConfig::new(),
+            command: bitrot_sanitation_core::fakes::FakeCommand::new(),
         }
     }
 
@@ -106,6 +109,7 @@ impl Harness {
             open_store: &open,
             init_logging: &|_| {},
             forge: &self.forge,
+            command: Some(&self.command),
             warn: &|w| self.warnings.borrow_mut().push(w.to_owned()),
             load_config: &load_config,
             dump_files: &self.files,

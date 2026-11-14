@@ -110,6 +110,58 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     only_intent_actions_widen_the_scope(&make());
     blocker_evaluations_round_trip(&make());
     session_objects_ignore_evaluation_actions(&make());
+    commands_round_trip(&make());
+}
+
+/// P06: `set_commands` writes the three command columns as given, every
+/// read returns them, the snapshot exports them, and a missing object is
+/// refused.
+fn commands_round_trip(store: &dyn Store) {
+    use crate::model::ObjectCommands;
+    let w = World::new();
+    let svc = w.services(store);
+    let o = svc
+        .register(&caller(Source::Human, None), &file("c"))
+        .expect("register")
+        .object
+        .id;
+    let row = read(store, |r| r.object(o)).expect("read").expect("row");
+    assert_eq!(row.commands, ObjectCommands::default());
+    let c = ObjectCommands {
+        delete_command: Some(r#"["gcloud","delete","x"]"#.to_owned()),
+        check_command: Some(r#"["check","x"]"#.to_owned()),
+        check_timeout_ms: Some(1500),
+    };
+    write(store, |tx| {
+        tx.set_commands(o, &c, "2026-11-12T10:00:00.000Z")
+    })
+    .expect("set");
+    let row = read(store, |r| r.object(o)).expect("read").expect("row");
+    assert_eq!(row.commands, c);
+    assert_eq!(row.updated_at, "2026-11-12T10:00:00.000Z");
+    let by_locator = read(store, |r| r.object_by_locator("file", &row.locator_key))
+        .expect("read")
+        .expect("row");
+    assert_eq!(by_locator.commands, c);
+    assert_eq!(
+        read(store, |r| r.objects(None)).expect("all")[0].commands,
+        c
+    );
+    let snap = read(store, |r| r.snapshot()).expect("snapshot");
+    let exported = &snap.tables["objects"][0];
+    assert_eq!(exported["check_command"], r#"["check","x"]"#);
+    assert_eq!(exported["delete_command"], r#"["gcloud","delete","x"]"#);
+    assert_eq!(exported["check_timeout_ms"], 1500);
+    write(store, |tx| {
+        tx.set_commands(o, &ObjectCommands::default(), "2026-11-12T10:00:01.000Z")
+    })
+    .expect("clear");
+    let row = read(store, |r| r.object(o)).expect("read").expect("row");
+    assert_eq!(row.commands, ObjectCommands::default());
+    let missing = write(store, |tx| {
+        tx.set_commands(ObjectId(999), &c, "2026-11-12T10:00:02.000Z")
+    });
+    assert!(missing.is_err(), "no such object");
 }
 
 /// Review D4: a session that only evaluated an object does not count or
@@ -147,7 +199,12 @@ fn session_objects_ignore_evaluation_actions(store: &dyn Store) {
     .expect("session");
     let evaluator = caller(Source::Agent, Some("evaluator"));
     let evals = svc
-        .blocker_evaluate(&evaluator, Scope::All, &crate::fakes::FakeForge::new())
+        .blocker_evaluate(
+            &evaluator,
+            Scope::All,
+            &crate::fakes::FakeForge::new(),
+            crate::service::NO_CHECKS,
+        )
         .expect("evaluate");
     assert!(evals[0].changed, "a blocker-evaluate action was logged");
     let e = read(store, |r| {

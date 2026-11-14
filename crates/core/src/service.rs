@@ -24,6 +24,7 @@ use crate::types::{
     Existence, Locator, RawLocator, TypeRegistry, canonical_pr_url, display_locator,
 };
 
+mod cloud;
 mod doctor;
 mod doctor_hooks;
 mod evaluate;
@@ -32,6 +33,7 @@ pub mod hook;
 mod liveness;
 mod scope;
 
+pub use cloud::{Checks, CloudClean, NO_CHECKS, REFRESH_SKIPS_CHECKS, REPORT_ONLY_SKIPS_CHECKS};
 pub use doctor::{
     BlockerCheck, CLEANING_RECOVERY, Candidate, CleaningSection, DatabaseCheck, DiscoverSection,
     DoctorReport, DoctorRequest, EvaluationCheck, LegacyBlocker, ObjectCheck, SchemaCheck,
@@ -332,6 +334,16 @@ pub struct ObjectDetail {
     pub notes: Vec<NoteView>,
     /// Action history, oldest first.
     pub history: Vec<ActionView>,
+    /// `cloud`: the delete command `object clean` prints (FR-CLOUD-3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delete_command: Option<Vec<String>>,
+    /// `cloud`: the check command (FR-CLOUD-6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_command: Option<Vec<String>>,
+    /// `cloud`: the check command's timeout in milliseconds, when one is
+    /// set (default 30 s).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_timeout_ms: Option<i64>,
 }
 
 /// `object register` result.
@@ -516,6 +528,17 @@ fn refuse_transition(
         format!("cannot {verb} {id}: it is {current}"),
     )
     .with_hint(format!("run 'brot object view {id}'")))
+}
+
+/// `BROT503`: a pinned object cannot be marked cleaned.
+fn pinned_refusal(id: ObjectId) -> BrotError {
+    BrotError::new(
+        ErrorCode::NotCleanable,
+        format!("{id} is pinned (keep); it cannot be marked cleaned"),
+    )
+    .with_hint(format!(
+        "unpin it first with 'brot object update {id} --status active'"
+    ))
 }
 
 /// Whether `keep` may pin an object in `current` status.
@@ -751,8 +774,14 @@ impl Services<'_> {
         caller: &Caller,
         req: &RegisterRequest,
     ) -> Result<Registered, BrotError> {
+        self.register_with(caller, req, &crate::cloud::CommandsUpdate::default())
+    }
+
+    /// Canonicalize a registration's locator and blockers, outside any
+    /// transaction.
+    fn prepare<'r>(&self, req: &'r RegisterRequest) -> Result<Prepared<'r>, BrotError> {
         let t = self.types.get(&req.type_key)?;
-        let prepared = Prepared {
+        Ok(Prepared {
             loc: t.canonicalize(&req.raw, &self.ports)?,
             origin: &req.origin,
             note: req.note.as_deref(),
@@ -761,11 +790,6 @@ impl Services<'_> {
                 .iter()
                 .map(|b| self.new_blocker(b, req.raw.cwd.as_deref()))
                 .collect::<Result<Vec<_>, _>>()?,
-        };
-        let now = self.now();
-        store::write(self.store, |tx| {
-            let actor = self.actor(tx, caller, &now)?;
-            self.record_registration(tx, actor, &prepared, &now)
         })
     }
 
@@ -949,6 +973,17 @@ impl Services<'_> {
                     })
                     .collect(),
                 history: r.actions(Some(id))?.into_iter().map(Into::into).collect(),
+                delete_command: o
+                    .commands
+                    .delete_command
+                    .as_deref()
+                    .and_then(crate::cloud::stored_argv),
+                check_command: o
+                    .commands
+                    .check_command
+                    .as_deref()
+                    .and_then(crate::cloud::stored_argv),
+                check_timeout_ms: o.commands.check_timeout_ms,
             })
         })
     }
@@ -1111,8 +1146,21 @@ impl Services<'_> {
         caller: &Caller,
         id: ObjectId,
         note: Option<&str>,
+        checks: Checks<'_>,
     ) -> Result<MarkCleaned, BrotError> {
-        let row = store::read(self.store, |r| require_object(r, id))?;
+        // Resolve the caller first, read-only, so an unknown session fails
+        // before a check command runs: a run must always be logged
+        // (FR-CLOUD-7f), and its log names the caller.
+        let row = store::read(self.store, |r| {
+            doctor::observed_actor(r, caller)?;
+            require_object(r, id)
+        })?;
+        // Refuse before any check command runs (FR-CLOUD-6): the write below
+        // would refuse anyway.
+        refuse_cleaning(row.status, "mark-cleaned", id)?;
+        if row.status == Status::Keep {
+            return Err(pinned_refusal(id));
+        }
         let t = self.types.get(&row.type_key)?;
         let loc = Locator::from_stored(
             t.key(),
@@ -1120,7 +1168,20 @@ impl Services<'_> {
             &row.locator_key,
             &row.locator_json,
         )?;
-        let (verified, why) = match t.locate(&loc, &self.ports)? {
+        // A cloud object with a check command is verified by running it
+        // first (FR-CLOUD-5, 6; FR-OBJ-12); its `check-run` is logged in
+        // its own write.
+        let found = match crate::cloud::CheckCommand::from_stored(&row.commands) {
+            None => t.locate(&loc, &self.ports)?,
+            Some(Err(why)) => Existence::Unknown(why),
+            Some(Ok(check)) => match checks {
+                Checks::Run(port) => {
+                    self.run_check(port, caller, id, &check, "mark-cleaned", true)?
+                }
+                Checks::Skip(why) => Existence::Unknown(why.to_owned()),
+            },
+        };
+        let (verified, why) = match found {
             Existence::Gone => (Verified::Gone, "mark-cleaned: verified gone".to_owned()),
             Existence::Unknown(r) => (Verified::Unverifiable, format!("mark-cleaned: {r}")),
             Existence::Exists => (Verified::Exists, String::new()),
@@ -1130,13 +1191,7 @@ impl Services<'_> {
             let current = require_object(tx, id)?.status;
             refuse_cleaning(current, "mark-cleaned", id)?;
             if current == Status::Keep {
-                return Err(BrotError::new(
-                    ErrorCode::NotCleanable,
-                    format!("{id} is pinned (keep); it cannot be marked cleaned"),
-                )
-                .with_hint(format!(
-                    "unpin it first with 'brot object update {id} --status active'"
-                )));
+                return Err(pinned_refusal(id));
             }
             let actor = self.actor(tx, caller, &now)?;
             if let Some(body) = note {
@@ -1179,6 +1234,10 @@ impl Services<'_> {
                 ),
             )
             .with_hint(match (t.key(), loc.fields.get("remote")) {
+                ("cloud", _) => format!(
+                    "its check command says it still exists; delete it first (see 'brot object \
+                     clean {id}'), then retry"
+                ),
                 ("branch", Some(remote)) => format!(
                     "the remote-tracking ref may be stale; run 'git fetch --prune {remote}' in {}, then retry",
                     loc.fields.get("repo").map_or("the repository", String::as_str)
@@ -1479,7 +1538,7 @@ mod tests {
     fn clean_and_recreate(w: &World, id: ObjectId) {
         w.fs.remove(PATH);
         w.svc()
-            .object_mark_cleaned(&caller(Source::Human), id, None)
+            .object_mark_cleaned(&caller(Source::Human), id, None, crate::service::NO_CHECKS)
             .unwrap();
         w.fs.file(PATH);
     }
@@ -1679,7 +1738,12 @@ mod tests {
         let before = w.register(Source::Human);
         let e = w
             .svc()
-            .object_mark_cleaned(&caller(Source::Human), before.id, None)
+            .object_mark_cleaned(
+                &caller(Source::Human),
+                before.id,
+                None,
+                crate::service::NO_CHECKS,
+            )
             .unwrap_err();
         assert_eq!(e.code, ErrorCode::NotCleanable);
         let after = w.object(before.id);
@@ -1723,7 +1787,7 @@ mod tests {
             .id;
         let err = w
             .svc()
-            .object_mark_cleaned(&caller(Source::Human), id, None)
+            .object_mark_cleaned(&caller(Source::Human), id, None, crate::service::NO_CHECKS)
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::NotCleanable);
         let hint = err.hint.unwrap();
@@ -1752,7 +1816,8 @@ mod tests {
         assert_eq!(svc.blocker_list(&human, Scope::All).unwrap().len(), 1);
 
         w.fs.remove(PATH);
-        svc.object_mark_cleaned(&human, id, None).unwrap();
+        svc.object_mark_cleaned(&human, id, None, crate::service::NO_CHECKS)
+            .unwrap();
         assert_eq!(w.object(id).status, Status::Cleaned);
         assert!(
             svc.blocker_list(&human, Scope::All).unwrap().is_empty(),
@@ -1814,7 +1879,12 @@ mod tests {
                 let logged = actions(&w);
                 let e = w
                     .svc()
-                    .object_mark_cleaned(&caller(source), id, Some("done"))
+                    .object_mark_cleaned(
+                        &caller(source),
+                        id,
+                        Some("done"),
+                        crate::service::NO_CHECKS,
+                    )
                     .unwrap_err();
                 if current == Status::Keep {
                     assert_eq!(e.code, ErrorCode::NotCleanable, "{source}");
@@ -1842,7 +1912,7 @@ mod tests {
             seed_status(&w, id, current);
             let out = w
                 .svc()
-                .object_mark_cleaned(&caller(Source::Human), id, None)
+                .object_mark_cleaned(&caller(Source::Human), id, None, crate::service::NO_CHECKS)
                 .unwrap();
             assert_eq!(out.object.status, Status::Cleaned, "{current}");
             assert_eq!(out.verified, Verified::Unverifiable, "{current}");
@@ -1859,7 +1929,10 @@ mod tests {
         clean_and_recreate(&w, id);
         let cleaned = w.object(id);
         assert_eq!(cleaned.status, Status::Cleaned);
-        let e = w.svc().object_mark_cleaned(&human, id, None).unwrap_err();
+        let e = w
+            .svc()
+            .object_mark_cleaned(&human, id, None, crate::service::NO_CHECKS)
+            .unwrap_err();
         assert_eq!(e.code, ErrorCode::NotCleanable);
         let after = w.object(id);
         assert_eq!(after.status, Status::Cleaned);
@@ -1870,7 +1943,10 @@ mod tests {
 
         // A file verified gone again confirms a stored `cleaned`.
         w.fs.remove(PATH);
-        let out = w.svc().object_mark_cleaned(&human, id, None).unwrap();
+        let out = w
+            .svc()
+            .object_mark_cleaned(&human, id, None, crate::service::NO_CHECKS)
+            .unwrap();
         assert_eq!(out.verified, Verified::Gone);
         assert!(
             out.object.status_checked_at > after.status_checked_at,
@@ -1880,9 +1956,15 @@ mod tests {
         // An unverifiable PR confirms nothing once it is already cleaned.
         let w = World::new();
         let pr = register_pr(&w);
-        let first = w.svc().object_mark_cleaned(&human, pr, None).unwrap();
+        let first = w
+            .svc()
+            .object_mark_cleaned(&human, pr, None, crate::service::NO_CHECKS)
+            .unwrap();
         assert_eq!(first.object.status, Status::Cleaned);
-        let again = w.svc().object_mark_cleaned(&human, pr, None).unwrap();
+        let again = w
+            .svc()
+            .object_mark_cleaned(&human, pr, None, crate::service::NO_CHECKS)
+            .unwrap();
         assert_eq!(again.verified, Verified::Unverifiable);
         assert_eq!(
             again.object.status_checked_at, first.object.status_checked_at,

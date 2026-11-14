@@ -681,6 +681,27 @@ mod tests {
         );
     }
 
+    /// P06 (design §11, §13): no configuration key sets, changes, or
+    /// supplies a check command or its timeout, so a cloned repository's
+    /// project file cannot make brot run a command. Any such key is
+    /// `BROT203`, in a project file and elsewhere.
+    #[test]
+    fn no_file_can_supply_a_check_command_or_its_timeout() {
+        for table in [
+            json!({ "cloud": { "check-command": ["sh", "-c", "x"] } }),
+            json!({ "cloud": { "check-timeout": "10m" } }),
+            json!({ "evaluate": { "check-command": ["x"] } }),
+            json!({ "evaluate": { "check-timeout": "1s" } }),
+            json!({ "recognize": { "check-command": ["x"] } }),
+            json!({ "recognize": { "cloud": [{
+                "pattern": ["gcloud"], "type": "run.service", "check-command": ["x"]
+            }] } }),
+        ] {
+            invalid(&[project(table.clone())]);
+            invalid(&[user(table)]);
+        }
+    }
+
     #[test]
     fn a_project_file_may_not_weaken_deletion() {
         invalid(&[project(json!({ "delete": { "mode": "hard" } }))]);

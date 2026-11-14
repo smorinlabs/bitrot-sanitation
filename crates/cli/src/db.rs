@@ -99,14 +99,25 @@ pub(crate) fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
             e.rows.len(),
             e.path
         ),
-        Rendered::Imported(i) => writeln!(
-            out,
-            "imported {} rows into {} tables (export of {} at {})",
-            total(&i.rows),
-            i.rows.len(),
-            i.source_machine_id,
-            i.exported_at
-        ),
+        Rendered::Imported(i) => {
+            writeln!(
+                out,
+                "imported {} rows into {} tables (export of {} at {})",
+                total(&i.rows),
+                i.rows.len(),
+                i.source_machine_id,
+                i.exported_at
+            )?;
+            for id in &i.check_commands_dropped {
+                writeln!(
+                    out,
+                    "dropped the check command of {id}: an imported check command never runs; \
+                     set it again with 'brot object update {id} --check-command …' (the \
+                     import action holds the old one)"
+                )?;
+            }
+            Ok(())
+        }
         Rendered::Pruned(p) => {
             let verb = if p.dry_run { "would prune" } else { "pruned" };
             for o in &p.objects {

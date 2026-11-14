@@ -1097,3 +1097,78 @@ impl crate::ports::HarnessConfigPort for FakeHarnessConfig {
             })
     }
 }
+
+/// A recording [`CommandPort`](crate::ports::CommandPort): each program
+/// (`argv[0]`) answers with the exit it was given, and every call is
+/// logged. An unscripted program does not start, so a test sees `unknown`
+/// rather than a made-up answer.
+#[derive(Debug, Default)]
+pub struct FakeCommand {
+    exits: Mutex<BTreeMap<String, crate::ports::CommandExit>>,
+    calls: Mutex<Vec<(Vec<String>, std::time::Duration)>>,
+}
+
+impl FakeCommand {
+    /// No programs scripted.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Make `program` end with `exit`.
+    pub fn answer(&self, program: &str, exit: crate::ports::CommandExit) -> &Self {
+        self.exits
+            .lock()
+            .expect("fake command lock")
+            .insert(program.to_owned(), exit);
+        self
+    }
+
+    /// Every argument vector run, in order.
+    #[must_use]
+    pub fn calls(&self) -> Vec<Vec<String>> {
+        self.calls
+            .lock()
+            .expect("fake command lock")
+            .iter()
+            .map(|(argv, _)| argv.clone())
+            .collect()
+    }
+
+    /// The timeout each call was given, in order.
+    #[must_use]
+    pub fn timeouts(&self) -> Vec<std::time::Duration> {
+        self.calls
+            .lock()
+            .expect("fake command lock")
+            .iter()
+            .map(|(_, t)| *t)
+            .collect()
+    }
+}
+
+impl crate::ports::CommandPort for FakeCommand {
+    fn run(&self, argv: &[String], timeout: std::time::Duration) -> crate::ports::CommandRun {
+        self.calls
+            .lock()
+            .expect("fake command lock")
+            .push((argv.to_vec(), timeout));
+        let exit = argv
+            .first()
+            .and_then(|p| {
+                self.exits
+                    .lock()
+                    .expect("fake command lock")
+                    .get(p)
+                    .cloned()
+            })
+            .unwrap_or_else(|| crate::ports::CommandExit::NotStarted("not scripted".to_owned()));
+        crate::ports::CommandRun {
+            exit,
+            duration: std::time::Duration::from_millis(5),
+            stdout: format!("ran {}", argv.join(" ")),
+            stderr: String::new(),
+            truncated: false,
+        }
+    }
+}

@@ -13,8 +13,8 @@ use super::{State, constraint};
 use crate::dbio::{ID_FLOOR_PREFIX, Row, Snapshot, TABLES, Tables, id_floor};
 use crate::error::BrotError;
 use crate::model::{
-    ActionId, ActionRow, BlockerId, BlockerRow, HookEventRow, NoteRow, ObjectId, ObjectRow,
-    RegistrationId, RegistrationRow, SessionId, SessionLinkRow, SessionRow,
+    ActionId, ActionRow, BlockerId, BlockerRow, HookEventRow, NoteRow, ObjectCommands, ObjectId,
+    ObjectRow, RegistrationId, RegistrationRow, SessionId, SessionLinkRow, SessionRow,
 };
 use crate::store::{StoreRead, StoreResult, StoreTx};
 
@@ -85,6 +85,9 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
                     "needs_validation": i64::from(x.needs_validation),
                     "status_checked_at": x.status_checked_at, "status_reason": x.status_reason,
                     "created_at": x.created_at, "updated_at": x.updated_at,
+                    "delete_command": x.commands.delete_command,
+                    "check_command": x.commands.check_command,
+                    "check_timeout_ms": x.commands.check_timeout_ms,
                 }))
             })
             .collect(),
@@ -362,6 +365,9 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 "status_reason",
                 "created_at",
                 "updated_at",
+                "delete_command",
+                "check_command",
+                "check_timeout_ms",
             ])?;
             let id = ObjectId(c.int("id")?);
             unique(s.objects.iter().any(|x| x.id == id), table)?;
@@ -385,6 +391,11 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 status_reason: c.str("status_reason")?,
                 created_at: c.str("created_at")?,
                 updated_at: c.str("updated_at")?,
+                commands: ObjectCommands {
+                    delete_command: c.opt_str("delete_command")?,
+                    check_command: c.opt_str("check_command")?,
+                    check_timeout_ms: c.opt_int("check_timeout_ms")?,
+                },
             });
             Ok(())
         }

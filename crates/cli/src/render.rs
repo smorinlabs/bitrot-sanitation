@@ -54,6 +54,8 @@ pub enum Rendered {
     WithValidation(Box<Rendered>, Vec<ValidationItem>),
     /// `doctor`.
     Doctor(Box<bitrot_sanitation_core::service::DoctorReport>),
+    /// `object clean` of a cloud object: the command to print.
+    CloudClean(bitrot_sanitation_core::service::CloudClean),
 }
 
 impl Rendered {
@@ -205,6 +207,7 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
             if let Some(sub) = &s.subtype {
                 writeln!(out, "  subtype: {sub}")?;
             }
+            crate::cloud::detail_lines(d, out)?;
             writeln!(out, "  registrations:")?;
             for g in &d.registration_list {
                 let ses = g.session.map(|s| format!(" {s}")).unwrap_or_default();
@@ -293,6 +296,7 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         | Rendered::Imported(_)
         | Rendered::Pruned(_) => crate::db::table(r, out),
         Rendered::Doctor(d) => crate::doctor::table(d, out),
+        Rendered::CloudClean(c) => crate::cloud::clean_table(c, out),
         Rendered::WithValidation(inner, items) => {
             table(inner, out)?;
             items
@@ -323,6 +327,7 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Export(_) | Rendered::Exported(_) | Rendered::Imported(_) => Vec::new(),
         Rendered::Pruned(p) => p.objects.iter().map(|o| o.id.to_string()).collect(),
         Rendered::Doctor(d) => crate::doctor::names(d),
+        Rendered::CloudClean(c) => vec![c.object.id.to_string()],
         Rendered::Hinted(inner, _) | Rendered::WithValidation(inner, _) => {
             return names(inner, out);
         }
@@ -359,6 +364,7 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::Imported(i) => json!({ "import": i }),
         Rendered::Pruned(p) => json!({ "prune": p }),
         Rendered::Doctor(d) => json!({ "doctor": d }),
+        Rendered::CloudClean(c) => json!({ "clean": c }),
         Rendered::WithValidation(inner, items) => {
             let mut doc = json_document(inner);
             if let Some(map) = doc.as_object_mut() {

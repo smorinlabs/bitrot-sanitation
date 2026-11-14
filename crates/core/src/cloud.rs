@@ -1,0 +1,355 @@
+//! Cloud commands (design §11; FR-CLOUD-3, 6, 7): the command-line form of
+//! a delete or check command, its stored form, and what one check run
+//! means. Pure: running a command is [`crate::ports::CommandPort`]'s job.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::error::{BrotError, ErrorCode};
+use crate::model::ObjectCommands;
+use crate::ports::{CommandExit, CommandRun};
+use crate::types::Existence;
+
+/// A check command's timeout when none was set (FR-CLOUD-7c).
+pub const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The longest timeout `--check-timeout` accepts.
+pub const MAX_CHECK_TIMEOUT: Duration = Duration::from_secs(600);
+
+fn usage(message: String) -> BrotError {
+    BrotError::new(ErrorCode::Usage, message)
+}
+
+/// Parse a command flag's value: a JSON array of strings, the argument
+/// vector itself (design §12.1a). A shell string is never accepted, so
+/// nothing is split, quoted, or expanded.
+///
+/// # Errors
+/// `BROT201` for anything but a non-empty array of strings whose first
+/// element (the program) is not blank, or for a NUL byte, which no
+/// argument can carry.
+pub fn parse_argv(flag: &str, text: &str) -> Result<Vec<String>, BrotError> {
+    let bad = |why: &str| {
+        usage(format!("{flag}: {why}")).with_hint(format!(
+            "give the argument vector as a JSON array of strings, for example \
+             {flag} '[\"gcloud\",\"run\",\"services\",\"describe\",\"api\"]'"
+        ))
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(text) else {
+        return Err(bad(
+            "not a JSON array of strings (a shell command line is not accepted)",
+        ));
+    };
+    let argv = items
+        .into_iter()
+        .map(|v| match v {
+            Value::String(s) => Ok(s),
+            _ => Err(bad("every element must be a string")),
+        })
+        .collect::<Result<Vec<String>, BrotError>>()?;
+    match argv.first() {
+        None => return Err(bad("the array is empty")),
+        Some(program) if program.trim().is_empty() => {
+            return Err(bad("the program (the first element) is empty"));
+        }
+        Some(_) => {}
+    }
+    if argv.iter().any(|a| a.contains('\0')) {
+        return Err(bad("an argument contains a NUL byte"));
+    }
+    Ok(argv)
+}
+
+/// Parse `--check-timeout`: a duration such as `30s` or `2m`, more than
+/// zero and at most [`MAX_CHECK_TIMEOUT`]. Returns milliseconds, the
+/// stored form.
+///
+/// # Errors
+/// `BROT201` for anything else.
+pub fn parse_timeout(text: &str) -> Result<i64, BrotError> {
+    let bad = || {
+        usage(format!(
+            "--check-timeout: '{text}' is not a duration between 1ms and 10m (for example 30s)"
+        ))
+    };
+    let span: jiff::Span = text.trim().parse().map_err(|_| bad())?;
+    let d = span
+        .to_duration(jiff::SpanRelativeTo::days_are_24_hours())
+        .map_err(|_| bad())?;
+    let ms = d.as_millis();
+    let max = i128::try_from(MAX_CHECK_TIMEOUT.as_millis()).unwrap_or(i128::MAX);
+    if ms <= 0 || ms > max {
+        return Err(bad());
+    }
+    i64::try_from(ms).map_err(|_| bad())
+}
+
+/// The stored argv JSON text, parsed; `None` when it is not a valid
+/// argument vector.
+#[must_use]
+pub fn stored_argv(text: &str) -> Option<Vec<String>> {
+    parse_argv("stored", text).ok()
+}
+
+/// The stored form of an argument vector.
+#[must_use]
+pub fn argv_json(argv: &[String]) -> String {
+    Value::from(argv.to_vec()).to_string()
+}
+
+/// An argument vector as one line a person can paste into a shell: each
+/// argument quoted only when it needs it.
+#[must_use]
+pub fn display_command(argv: &[String]) -> String {
+    shell_words::join(argv)
+}
+
+/// A check command ready to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckCommand {
+    /// The argument vector.
+    pub argv: Vec<String>,
+    /// When it is killed.
+    pub timeout: Duration,
+}
+
+impl CheckCommand {
+    /// The object's check command: `None` when it has none, `Some(Err)`
+    /// when the stored text is not an argument vector.
+    #[must_use]
+    pub fn from_stored(c: &ObjectCommands) -> Option<Result<Self, String>> {
+        let text = c.check_command.as_deref()?;
+        let Some(argv) = stored_argv(text) else {
+            return Some(Err(
+                "the stored check command is not an argument vector".to_owned()
+            ));
+        };
+        let timeout = c
+            .check_timeout_ms
+            .and_then(|ms| u64::try_from(ms).ok())
+            .filter(|ms| *ms > 0)
+            .map_or(DEFAULT_CHECK_TIMEOUT, Duration::from_millis);
+        Some(Ok(Self { argv, timeout }))
+    }
+}
+
+/// What one run says (FR-CLOUD-6): exit 0 means the resource exists, exit
+/// 1 that it is gone, and anything else, or a timeout, is unknown. Only
+/// the exit status is read; the output is never interpreted (FR-CLOUD-7e).
+#[must_use]
+pub fn existence(run: &CommandRun, timeout: Duration) -> Existence {
+    match &run.exit {
+        CommandExit::Code(0) => Existence::Exists,
+        CommandExit::Code(1) => Existence::Gone,
+        CommandExit::Code(n) => Existence::Unknown(format!(
+            "the check command exited {n} (only 0, exists, and 1, gone, are answers)"
+        )),
+        CommandExit::Signal(Some(n)) => {
+            Existence::Unknown(format!("the check command was ended by signal {n}"))
+        }
+        CommandExit::Signal(None) => {
+            Existence::Unknown("the check command was ended by a signal".to_owned())
+        }
+        CommandExit::TimedOut => Existence::Unknown(format!(
+            "the check command timed out after {} ms and was killed",
+            timeout.as_millis()
+        )),
+        CommandExit::Interrupted => {
+            Existence::Unknown("the check command was interrupted".to_owned())
+        }
+        CommandExit::NotStarted(why) => {
+            Existence::Unknown(format!("the check command could not start: {why}"))
+        }
+    }
+}
+
+/// The `check-run` action's detail (FR-CLOUD-7f): the argument vector, how
+/// it ended (`exit` is the status, or `"timeout"`, `"signal"`,
+/// `"interrupted"`, `"not-started"`), how long it ran, what that means, why
+/// it ran, and the bounded output.
+#[must_use]
+pub fn run_detail(argv: &[String], run: &CommandRun, found: &Existence, purpose: &str) -> Value {
+    let (exit, error) = match &run.exit {
+        CommandExit::Code(n) => (json!(n), None),
+        CommandExit::Signal(n) => (json!("signal"), n.map(|n| format!("signal {n}"))),
+        CommandExit::TimedOut => (json!("timeout"), None),
+        CommandExit::Interrupted => (json!("interrupted"), None),
+        CommandExit::NotStarted(why) => (json!("not-started"), Some(why.clone())),
+    };
+    let mut detail = json!({
+        "argv": argv,
+        "exit": exit,
+        "duration_ms": u64::try_from(run.duration.as_millis()).unwrap_or(u64::MAX),
+        "result": match found {
+            Existence::Exists => "exists",
+            Existence::Gone => "gone",
+            Existence::Unknown(_) => "unknown",
+        },
+        "purpose": purpose,
+        "stdout": run.stdout,
+        "stderr": run.stderr,
+        "output_truncated": run.truncated,
+    });
+    if let (Some(e), Some(map)) = (error, detail.as_object_mut()) {
+        map.insert("error".to_owned(), json!(e));
+    }
+    detail
+}
+
+/// A change to an object's commands, as `object register` and `object
+/// update` take it. `None` leaves a field as stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandsUpdate {
+    /// `--delete-command`.
+    pub delete_command: Option<Vec<String>>,
+    /// `--check-command`: only a `human` caller may give it (FR-CLOUD-7a).
+    pub check_command: Option<Vec<String>>,
+    /// `--check-timeout`, in milliseconds: also `human` only.
+    pub check_timeout_ms: Option<i64>,
+}
+
+impl CommandsUpdate {
+    /// Whether it changes nothing.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.delete_command.is_none()
+            && self.check_command.is_none()
+            && self.check_timeout_ms.is_none()
+    }
+
+    /// Whether it sets or changes the check command or its timeout.
+    #[must_use]
+    pub const fn touches_check(&self) -> bool {
+        self.check_command.is_some() || self.check_timeout_ms.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(exit: CommandExit) -> CommandRun {
+        CommandRun {
+            exit,
+            duration: Duration::from_millis(12),
+            stdout: "out".to_owned(),
+            stderr: String::new(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn argv_is_a_json_array_never_a_shell_string() {
+        assert_eq!(
+            parse_argv(
+                "--check-command",
+                r#"["gcloud","run","services","describe","a b;c"]"#
+            )
+            .unwrap(),
+            vec!["gcloud", "run", "services", "describe", "a b;c"]
+        );
+        for bad in [
+            "gcloud run services describe api",
+            "[]",
+            r#"[""]"#,
+            r#"["  "]"#,
+            r#"["x", 1]"#,
+            r#"{"argv":["x"]}"#,
+            "[\"x\", \"a\\u0000b\"]",
+        ] {
+            let e = parse_argv("--check-command", bad).unwrap_err();
+            assert_eq!(e.code, ErrorCode::Usage, "{bad}");
+        }
+    }
+
+    #[test]
+    fn timeouts_parse_to_milliseconds_within_bounds() {
+        assert_eq!(parse_timeout("30s").unwrap(), 30_000);
+        assert_eq!(parse_timeout("2m").unwrap(), 120_000);
+        assert_eq!(parse_timeout("250ms").unwrap(), 250);
+        for bad in ["0s", "-1s", "11m", "soon", ""] {
+            assert!(parse_timeout(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn exit_codes_map_to_exists_gone_and_unknown() {
+        let t = DEFAULT_CHECK_TIMEOUT;
+        assert_eq!(existence(&run(CommandExit::Code(0)), t), Existence::Exists);
+        assert_eq!(existence(&run(CommandExit::Code(1)), t), Existence::Gone);
+        for other in [
+            CommandExit::Code(2),
+            CommandExit::Code(-1),
+            CommandExit::Signal(Some(9)),
+            CommandExit::TimedOut,
+            CommandExit::Interrupted,
+            CommandExit::NotStarted("no such file".to_owned()),
+        ] {
+            assert!(
+                matches!(existence(&run(other.clone()), t), Existence::Unknown(_)),
+                "{other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_stored_timeout_defaults_to_thirty_seconds() {
+        let mut c = ObjectCommands {
+            check_command: Some(r#"["true"]"#.to_owned()),
+            ..ObjectCommands::default()
+        };
+        let check = CheckCommand::from_stored(&c).unwrap().unwrap();
+        assert_eq!(check.timeout, Duration::from_secs(30));
+        c.check_timeout_ms = Some(1500);
+        let check = CheckCommand::from_stored(&c).unwrap().unwrap();
+        assert_eq!(check.timeout, Duration::from_millis(1500));
+        c.check_command = Some("true".to_owned());
+        assert!(CheckCommand::from_stored(&c).unwrap().is_err());
+        assert!(CheckCommand::from_stored(&ObjectCommands::default()).is_none());
+    }
+
+    #[test]
+    fn a_run_is_logged_with_its_status_duration_and_output() {
+        let argv = vec!["check".to_owned(), "x".to_owned()];
+        let d = run_detail(
+            &argv,
+            &run(CommandExit::Code(1)),
+            &Existence::Gone,
+            "mark-cleaned",
+        );
+        assert_eq!(d["argv"], json!(["check", "x"]));
+        assert_eq!(d["exit"], 1);
+        assert_eq!(d["duration_ms"], 12);
+        assert_eq!(d["result"], "gone");
+        assert_eq!(d["stdout"], "out");
+        let t = run_detail(
+            &argv,
+            &run(CommandExit::TimedOut),
+            &Existence::Unknown(String::new()),
+            "doctor",
+        );
+        assert_eq!(t["exit"], "timeout");
+        assert_eq!(t["result"], "unknown");
+    }
+
+    #[test]
+    fn a_command_displays_as_one_pasteable_line() {
+        let argv: Vec<String> = [
+            "gcloud",
+            "run",
+            "services",
+            "delete",
+            "api",
+            "--project",
+            "my proj",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert_eq!(
+            display_command(&argv),
+            "gcloud run services delete api --project 'my proj'"
+        );
+        assert_eq!(stored_argv(&argv_json(&argv)), Some(argv));
+    }
+}

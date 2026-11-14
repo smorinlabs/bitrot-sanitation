@@ -117,6 +117,9 @@ fn fail(error: &BrotError, format: OutputFormat) -> ExitCode {
 struct Parts {
     env: CallEnv,
     forge: DeadlineForge,
+    /// `None` for the session-start refresh child: it runs no check
+    /// command (design §11, FR-CLOUD-7d).
+    command: Option<bitrot_sanitation::command::SystemProcess>,
     refresh_child: bool,
     types: TypeRegistry,
     host: HostFacts,
@@ -217,6 +220,12 @@ fn runtime_parts(
             },
             expired: Arc::clone(expired),
         },
+        command: (!refresh_child).then(|| {
+            let watch = signals.clone();
+            bitrot_sanitation::command::SystemProcess::with_cancel(Arc::new(move || {
+                watch.pending().is_some()
+            }))
+        }),
         refresh_child,
         types,
         host: host_facts(BUILD_INFO.version),
@@ -252,6 +261,10 @@ impl Parts {
             open_store: self.open.as_ref(),
             init_logging: &logging::init,
             forge: &self.forge,
+            command: self
+                .command
+                .as_ref()
+                .map(|c| c as &dyn bitrot_sanitation_core::ports::CommandPort),
             warn: if self.refresh_child {
                 // The refresh child's stderr is null: its warnings (no
                 // paths) go to `hook.log`.

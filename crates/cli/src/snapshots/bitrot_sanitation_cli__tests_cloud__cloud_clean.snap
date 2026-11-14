@@ -1,0 +1,38 @@
+---
+source: crates/cli/src/tests_cloud.rs
+expression: doc
+---
+{
+  "clean": {
+    "command": "gcloud run services delete api --project my-proj --region us-central1",
+    "delete_command": [
+      "gcloud",
+      "run",
+      "services",
+      "delete",
+      "api",
+      "--project",
+      "my-proj",
+      "--region",
+      "us-central1"
+    ],
+    "executed": false,
+    "object": {
+      "created_at": "2026-11-12T09:00:00.000Z",
+      "id": "obj_1",
+      "locator": "gcp/my-proj/us-central1/run.service/api",
+      "needs_validation": false,
+      "open_blockers": 0,
+      "orphaned": false,
+      "registrations": 1,
+      "status": "active",
+      "status_checked_at": "2026-11-12T09:00:00.000Z",
+      "status_reason": "registered",
+      "subtype": null,
+      "trust": "human",
+      "type": "cloud",
+      "updated_at": "2026-11-12T09:00:00.000Z"
+    },
+    "then": "brot object mark-cleaned obj_1"
+  }
+}

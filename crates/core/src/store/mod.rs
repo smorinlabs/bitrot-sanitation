@@ -17,9 +17,9 @@ use crate::dbio::{Snapshot, Tables};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     Action, ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, HookEventRow,
-    Liveness, NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
-    RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
-    StartSource, StatusUpdate,
+    Liveness, NewBlocker, NewObject, NoteRow, ObjectCommands, ObjectId, ObjectLinkRow, ObjectRow,
+    RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess,
+    SessionRow, Source, StartSource, StatusUpdate,
 };
 
 /// Action kinds that do not relate a session to an object by intent, so
@@ -389,6 +389,18 @@ pub trait StoreTx: StoreRead {
     /// # Errors
     /// Storage failure, or the session does not exist.
     fn set_last_fyi(&mut self, id: SessionId, at: &str) -> StoreResult<()>;
+
+    /// Write an object's three command columns as given (design §11);
+    /// moves `updated_at`.
+    ///
+    /// # Errors
+    /// Storage failure, or the object does not exist.
+    fn set_commands(
+        &mut self,
+        id: ObjectId,
+        commands: &ObjectCommands,
+        now: &str,
+    ) -> StoreResult<()>;
 
     /// Set or clear the `orphaned` flag (FR-OBJ-4d); moves `updated_at`.
     ///

@@ -3,12 +3,14 @@
 use std::path::PathBuf;
 
 use bitrot_sanitation_core::BrotError;
+use bitrot_sanitation_core::cloud::{CommandsUpdate, parse_argv, parse_timeout};
 use bitrot_sanitation_core::config::Trigger;
 use bitrot_sanitation_core::context::{Caller, SessionRef};
 use bitrot_sanitation_core::model::{BlockerId, ConditionKind, ObjectId, Status};
 use bitrot_sanitation_core::ports::LivenessPort;
 use bitrot_sanitation_core::service::{
-    BlockerSpec, LinkKind, ListQuery, RegisterRequest, Scope, Services, SortBy,
+    BlockerSpec, Checks, LinkKind, ListQuery, REFRESH_SKIPS_CHECKS, RegisterRequest, Scope,
+    Services, SortBy,
 };
 use bitrot_sanitation_core::types::RawLocator;
 use clap::{Args, Subcommand, ValueEnum};
@@ -238,7 +240,7 @@ impl TypeArg {
 #[derive(Debug, Subcommand)]
 pub enum ObjectCmd {
     /// Register an object, or add a registration to an existing one (idempotent)
-    Register(RegisterArgs),
+    Register(Box<RegisterArgs>),
     /// List outstanding objects in scope
     List(ListArgs),
     /// Show one object: registrations, trust, blockers, links, notes, history
@@ -248,14 +250,7 @@ pub enum ObjectCmd {
         id: ObjectId,
     },
     /// Change an object's fields; `--status keep` pins it
-    Update {
-        /// Object ID (obj_<n>)
-        #[arg(value_parser = object_id)]
-        id: ObjectId,
-        /// New status
-        #[arg(long, value_enum)]
-        status: UpdateStatus,
-    },
+    Update(UpdateArgs),
     /// Append a note
     Note {
         /// Object ID (obj_<n>)
@@ -292,6 +287,16 @@ pub enum ObjectCmd {
         #[arg(long)]
         note: Option<String>,
     },
+    /// Clean an object. Only cloud objects so far: prints the delete
+    /// command and runs nothing
+    Clean {
+        /// Object ID (obj_<n>)
+        #[arg(value_parser = object_id)]
+        id: ObjectId,
+        /// Show what would be done; for a cloud object the same text
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Take an object on as the calling session; clears orphaned
     Adopt {
         /// Object ID (obj_<n>)
@@ -300,11 +305,124 @@ pub enum ObjectCmd {
     },
 }
 
+/// `brot object update` arguments.
+#[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("change").required(true).multiple(true)
+    .args(["status", "delete_command", "check_command", "check_timeout"])))]
+pub struct UpdateArgs {
+    /// Object ID (obj_<n>)
+    #[arg(value_parser = object_id)]
+    pub id: ObjectId,
+    /// New status
+    #[arg(long, value_enum, conflicts_with_all = ["delete_command", "check_command", "check_timeout"])]
+    pub status: Option<UpdateStatus>,
+    #[command(flatten)]
+    pub commands: CommandArgs,
+}
+
+/// The cloud command flags of `object register` and `object update`
+/// (design §11, §12.1a).
+#[derive(Debug, Args)]
+pub struct CommandArgs {
+    /// Cloud only: the command that deletes it, as a JSON array of strings;
+    /// `object clean` prints it and never runs it
+    #[arg(long, value_name = "JSON")]
+    pub delete_command: Option<String>,
+    /// Cloud only, human only: a command that checks it, as a JSON array of
+    /// strings, run without a shell; exit 0 means it exists, 1 that it is gone
+    #[arg(long, value_name = "JSON")]
+    pub check_command: Option<String>,
+    /// Human only: kill the check command after this long (default 30s,
+    /// at most 10m)
+    #[arg(long, value_name = "DURATION")]
+    pub check_timeout: Option<String>,
+}
+
+impl CommandArgs {
+    fn update(&self) -> Result<CommandsUpdate, BrotError> {
+        Ok(CommandsUpdate {
+            delete_command: self
+                .delete_command
+                .as_deref()
+                .map(|t| parse_argv("--delete-command", t))
+                .transpose()?,
+            check_command: self
+                .check_command
+                .as_deref()
+                .map(|t| parse_argv("--check-command", t))
+                .transpose()?,
+            check_timeout_ms: self
+                .check_timeout
+                .as_deref()
+                .map(parse_timeout)
+                .transpose()?,
+        })
+    }
+}
+
+/// The cloud locator flags (FR-CLOUD-1), in place of the positional
+/// locator.
+#[derive(Debug, Args)]
+pub struct CloudArgs {
+    /// Cloud only: the provider, for example gcp (with --account, --region,
+    /// --resource-type and --resource-id, in place of LOCATOR)
+    #[arg(long, value_name = "NAME", conflicts_with = "locator",
+          requires_all = ["account", "region", "resource_type", "resource_id"])]
+    pub provider: Option<String>,
+    /// Cloud only: the account or project
+    #[arg(long, value_name = "ID", requires = "provider")]
+    pub account: Option<String>,
+    /// Cloud only: the region (or `global`)
+    #[arg(long, value_name = "REGION", requires = "provider")]
+    pub region: Option<String>,
+    /// Cloud only: the resource type, for example run.service
+    #[arg(long, value_name = "TYPE", requires = "provider")]
+    pub resource_type: Option<String>,
+    /// Cloud only: the resource ID (may contain `/`)
+    #[arg(long, value_name = "ID", requires = "provider")]
+    pub resource_id: Option<String>,
+}
+
+impl CloudArgs {
+    /// The `provider/account/region/resource-type/resource-id` locator the
+    /// flags spell, or `None` without `--provider`.
+    fn locator(&self) -> Result<Option<String>, BrotError> {
+        let Some(provider) = &self.provider else {
+            return Ok(None);
+        };
+        let parts = [
+            ("--provider", Some(provider)),
+            ("--account", self.account.as_ref()),
+            ("--region", self.region.as_ref()),
+            ("--resource-type", self.resource_type.as_ref()),
+        ];
+        let mut out = Vec::new();
+        for (flag, value) in parts {
+            let v = value.map(String::as_str).unwrap_or_default();
+            if v.contains('/') {
+                return Err(BrotError::new(
+                    bitrot_sanitation_core::ErrorCode::Usage,
+                    format!("{flag} '{v}' may not contain '/'"),
+                ));
+            }
+            out.push(v);
+        }
+        out.push(self.resource_id.as_deref().unwrap_or_default());
+        Ok(Some(out.join("/")))
+    }
+}
+
 /// `brot object register` arguments.
 #[derive(Debug, Args)]
 pub struct RegisterArgs {
-    /// Path, branch name, PR URL, cloud locator, or custom string
-    pub locator: String,
+    /// Path, branch name, PR URL, cloud locator
+    /// (provider/account/region/resource-type/resource-id), or custom string
+    #[arg(required_unless_present = "provider")]
+    pub locator: Option<String>,
+    #[command(flatten)]
+    pub cloud: CloudArgs,
+    #[command(flatten)]
+    pub commands: CommandArgs,
     /// Object type
     #[arg(long = "type", value_enum)]
     pub type_: TypeArg,
@@ -484,6 +602,8 @@ pub struct Call<'a> {
     pub origin: &'a str,
     /// The forge, for evaluating commands only (NFR-2a).
     pub forge: &'a dyn bitrot_sanitation_core::ports::ForgePort,
+    /// Runs check commands; `None` where none may run (design §11).
+    pub command: Option<&'a dyn bitrot_sanitation_core::ports::CommandPort>,
     /// The effective configuration (design §13).
     pub config: &'a bitrot_sanitation_core::config::Config,
     /// Export and import files (`db`).
@@ -495,6 +615,16 @@ pub struct Call<'a> {
     pub warn: &'a dyn Fn(&str),
 }
 
+impl Call<'_> {
+    /// The check commands this process may run (FR-CLOUD-6).
+    fn checks(&self) -> Checks<'_> {
+        self.command.map_or(
+            Checks::Skip("check commands do not run in this process"),
+            Checks::Run,
+        )
+    }
+}
+
 /// Run one command.
 ///
 /// # Errors
@@ -503,7 +633,23 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
     let caller = call.caller;
     Ok(match cmd {
         Command::Object(ObjectCmd::Register(a)) => {
-            let mut raw = RawLocator::with_cwd(a.locator, call.cwd.map(Into::into));
+            let input = match (a.cloud.locator()?, a.locator) {
+                (Some(l), _) | (None, Some(l)) => l,
+                (None, None) => {
+                    return Err(BrotError::new(
+                        bitrot_sanitation_core::ErrorCode::Usage,
+                        "give a LOCATOR (or, for --type cloud, --provider with the other cloud flags)",
+                    ));
+                }
+            };
+            if a.cloud.provider.is_some() && a.type_ != TypeArg::Cloud {
+                return Err(BrotError::new(
+                    bitrot_sanitation_core::ErrorCode::Usage,
+                    "--provider and the other cloud locator flags apply only to --type cloud",
+                ));
+            }
+            let update = a.commands.update()?;
+            let mut raw = RawLocator::with_cwd(input, call.cwd.map(Into::into));
             raw.subtype = a.subtype;
             raw.repo = a.repo;
             raw.remote = a.remote;
@@ -518,7 +664,7 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                 .chain(checked(ConditionKind::PathAbsent, a.blocked_by_path))
                 .chain(checked(ConditionKind::ObjectCleaned, a.blocked_by_object))
                 .collect();
-            Rendered::Registered(svc.register(
+            Rendered::Registered(svc.register_with(
                 caller,
                 &RegisterRequest {
                     type_key: a.type_.key().to_owned(),
@@ -527,6 +673,7 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                     note: a.note,
                     blockers,
                 },
+                &update,
             )?)
         }
         Command::Object(ObjectCmd::List(a)) => {
@@ -549,12 +696,20 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
         Command::Object(ObjectCmd::View { id }) => {
             Rendered::ObjectDetail(Box::new(svc.object_view(id)?))
         }
-        Command::Object(ObjectCmd::Update { id, status }) => {
-            let s = match status {
-                UpdateStatus::Keep => Status::Keep,
-                UpdateStatus::Active => Status::Active,
-            };
-            Rendered::Object(svc.object_update(caller, id, s)?)
+        Command::Object(ObjectCmd::Update(a)) => match a.status {
+            Some(status) => {
+                let s = match status {
+                    UpdateStatus::Keep => Status::Keep,
+                    UpdateStatus::Active => Status::Active,
+                };
+                Rendered::Object(svc.object_update(caller, a.id, s)?)
+            }
+            None => {
+                Rendered::Object(svc.object_update_commands(caller, a.id, &a.commands.update()?)?)
+            }
+        },
+        Command::Object(ObjectCmd::Clean { id, dry_run: _ }) => {
+            Rendered::CloudClean(svc.object_clean(id)?)
         }
         Command::Object(ObjectCmd::Note { id, text }) => {
             Rendered::Object(svc.object_note(caller, id, &text)?)
@@ -565,9 +720,9 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
         Command::Object(ObjectCmd::Validate { id, keep }) => {
             Rendered::Object(svc.object_validate(caller, id, keep)?)
         }
-        Command::Object(ObjectCmd::MarkCleaned { id, note }) => {
-            Rendered::MarkCleaned(svc.object_mark_cleaned(caller, id, note.as_deref())?)
-        }
+        Command::Object(ObjectCmd::MarkCleaned { id, note }) => Rendered::MarkCleaned(
+            svc.object_mark_cleaned(caller, id, note.as_deref(), call.checks())?,
+        ),
         Command::Blocker(BlockerCmd::Add {
             object,
             condition,
@@ -614,10 +769,16 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                 TriggerArg::SessionStart => "brot blocker evaluate --trigger session-start",
             };
             call.config.require_trigger(trigger.into(), command)?;
+            // The session-start refresh runs no check command (design §11).
+            let checks = match trigger {
+                TriggerArg::OnDemand => call.checks(),
+                TriggerArg::SessionStart => Checks::Skip(REFRESH_SKIPS_CHECKS),
+            };
             let (done, left) = svc.blocker_refresh(
                 caller,
                 if all { Scope::All } else { Scope::Caller },
                 call.forge,
+                checks,
             )?;
             if left > 0 {
                 (call.warn)(&format!(

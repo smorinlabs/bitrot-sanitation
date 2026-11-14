@@ -1,0 +1,589 @@
+//! P06-TS01, TS02 (the service half), TS04: cloud commands against the
+//! fakes.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::cloud::CommandsUpdate;
+use crate::context::{Caller, SessionRef};
+use crate::error::ErrorCode;
+use crate::fakes::{FakeCommand, FakeForge, FakeFs, FakeGit, FakeLiveness, FixedClock};
+use crate::model::{Action, BlockerState, ConditionKind, Harness, ObjectId, Source, Status};
+use crate::ports::{CommandExit, Ports};
+use crate::service::{
+    BlockerSpec, Checks, DatabaseCheck, DoctorRequest, HostFacts, NO_CHECKS, REFRESH_SKIPS_CHECKS,
+    RegisterRequest, SchemaCheck, SchemaState, Scope, Services, Verified,
+};
+use crate::store::{self, InMemoryStore};
+use crate::types::{RawLocator, TypeRegistry, builtin_registry};
+
+const API: &str = "gcp/my-proj/us-central1/run.service/api";
+
+struct World {
+    store: InMemoryStore,
+    types: TypeRegistry,
+    fs: FakeFs,
+    git: FakeGit,
+    clock: FixedClock,
+    host: HostFacts,
+    command: FakeCommand,
+}
+
+impl World {
+    fn new() -> Self {
+        let fs = FakeFs::new();
+        fs.dir("/w");
+        Self {
+            store: InMemoryStore::new(),
+            types: builtin_registry(),
+            fs,
+            git: FakeGit::new(),
+            clock: FixedClock::default_start(),
+            host: HostFacts {
+                hostname: "host-a".to_owned(),
+                os_user: "s".to_owned(),
+                brot_version: "0.6.0".to_owned(),
+            },
+            command: FakeCommand::new(),
+        }
+    }
+
+    fn svc(&self) -> Services<'_> {
+        Services {
+            store: &self.store,
+            types: &self.types,
+            ports: Ports {
+                fs: &self.fs,
+                git: &self.git,
+            },
+            clock: &self.clock,
+            host: &self.host,
+        }
+    }
+
+    fn run(&self) -> Checks<'_> {
+        Checks::Run(&self.command)
+    }
+
+    fn actions(&self) -> usize {
+        store::read(&self.store, |r| r.actions(None)).unwrap().len()
+    }
+
+    fn objects(&self) -> usize {
+        store::read(&self.store, |r| r.objects(None)).unwrap().len()
+    }
+
+    fn check_runs(&self, id: ObjectId) -> Vec<serde_json::Value> {
+        store::read(&self.store, |r| r.actions(Some(id)))
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.action == Action::CheckRun)
+            .map(|a| serde_json::from_str(&a.detail).unwrap())
+            .collect()
+    }
+
+    fn status(&self, id: ObjectId) -> Status {
+        store::read(&self.store, |r| r.object(id))
+            .unwrap()
+            .unwrap()
+            .status
+    }
+
+    /// Register `locator` as a cloud object, as a human, with a delete
+    /// command and the given check command.
+    fn cloud(&self, locator: &str, check: Option<&[&str]>) -> ObjectId {
+        self.svc()
+            .register_with(&human(), &cloud_req(locator), &update(true, check, None))
+            .unwrap()
+            .object
+            .id
+    }
+}
+
+fn argv(words: &[&str]) -> Vec<String> {
+    words.iter().map(|w| (*w).to_owned()).collect()
+}
+
+fn update(delete: bool, check: Option<&[&str]>, timeout_ms: Option<i64>) -> CommandsUpdate {
+    CommandsUpdate {
+        delete_command: delete.then(|| {
+            argv(&[
+                "gcloud",
+                "run",
+                "services",
+                "delete",
+                "api",
+                "--project",
+                "my-proj",
+                "--region",
+                "us-central1",
+            ])
+        }),
+        check_command: check.map(argv),
+        check_timeout_ms: timeout_ms,
+    }
+}
+
+fn cloud_req(locator: &str) -> RegisterRequest {
+    RegisterRequest {
+        type_key: "cloud".to_owned(),
+        raw: RawLocator::new(locator, PathBuf::from("/w")),
+        origin: "argv:test".to_owned(),
+        note: None,
+        blockers: Vec::new(),
+    }
+}
+
+fn human() -> Caller {
+    Caller {
+        session: None,
+        source: Source::Human,
+    }
+}
+
+fn agent() -> Caller {
+    Caller {
+        session: Some(SessionRef::Harness(Harness::ClaudeCode, "s-1".to_owned())),
+        source: Source::Agent,
+    }
+}
+
+fn not_human() -> Vec<Caller> {
+    [
+        Source::Agent,
+        Source::AgentRequested,
+        Source::Hook,
+        Source::Unattributed,
+    ]
+    .into_iter()
+    .map(|source| Caller {
+        session: None,
+        source,
+    })
+    .collect()
+}
+
+const CHECK: &[&str] = &["check-api", "a b;c|$(d)"];
+
+/// P06-TS01: only a `human` sets a check command, at registration; every
+/// other trust level gets `BROT402` and nothing is written.
+#[test]
+fn only_a_human_sets_a_check_command_at_registration() {
+    let w = World::new();
+    for caller in not_human() {
+        for u in [
+            update(true, Some(CHECK), None),
+            CommandsUpdate {
+                check_timeout_ms: Some(5000),
+                ..update(true, Some(CHECK), None)
+            },
+        ] {
+            let e = w
+                .svc()
+                .register_with(&caller, &cloud_req(API), &u)
+                .unwrap_err();
+            assert_eq!(e.code, ErrorCode::TrustRefused, "{:?}", caller.source);
+            assert_eq!(e.code.exit().code(), 4);
+        }
+    }
+    assert_eq!((w.objects(), w.actions()), (0, 0), "nothing was written");
+    let id = w.cloud(API, Some(CHECK));
+    let view = w.svc().object_view(id).unwrap();
+    assert_eq!(view.check_command, Some(argv(CHECK)));
+    assert_eq!(view.delete_command.unwrap()[0], "gcloud");
+}
+
+/// P06-TS01: changing a check command, by re-registering or by `object
+/// update`, is human-only too; re-registering without one keeps it.
+#[test]
+fn only_a_human_changes_a_check_command() {
+    let w = World::new();
+    let id = w.cloud(API, Some(CHECK));
+    let before = w.actions();
+    for caller in not_human() {
+        let e = w
+            .svc()
+            .register_with(
+                &caller,
+                &cloud_req(API),
+                &update(false, Some(&["other"]), None),
+            )
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::TrustRefused);
+        for u in [
+            update(false, Some(&["other"]), None),
+            update(false, None, Some(1000)),
+        ] {
+            let e = w.svc().object_update_commands(&caller, id, &u).unwrap_err();
+            assert_eq!(e.code, ErrorCode::TrustRefused, "{:?}", caller.source);
+        }
+    }
+    assert_eq!(w.actions(), before, "no refused call wrote anything");
+
+    // An agent may re-register it, and set the delete command, without
+    // touching the check command.
+    w.svc()
+        .register_with(&agent(), &cloud_req(API), &CommandsUpdate::default())
+        .unwrap();
+    w.svc()
+        .object_update_commands(
+            &agent(),
+            id,
+            &CommandsUpdate {
+                delete_command: Some(argv(&["gcloud", "delete", "x"])),
+                ..CommandsUpdate::default()
+            },
+        )
+        .unwrap();
+    let view = w.svc().object_view(id).unwrap();
+    assert_eq!(view.check_command, Some(argv(CHECK)), "kept");
+    assert_eq!(view.delete_command, Some(argv(&["gcloud", "delete", "x"])));
+
+    w.svc()
+        .object_update_commands(&human(), id, &update(false, Some(&["new"]), Some(2500)))
+        .unwrap();
+    let view = w.svc().object_view(id).unwrap();
+    assert_eq!(view.check_command, Some(argv(&["new"])));
+    assert_eq!(view.check_timeout_ms, Some(2500));
+    let last = view.history.last().unwrap();
+    assert_eq!(last.action, Action::Update);
+    assert_eq!(last.detail["check_command"], serde_json::json!(["new"]));
+}
+
+/// The delete command needs an explicit caller; commands fit only cloud
+/// objects; a new cloud object needs a delete command; a timeout needs a
+/// check command.
+#[test]
+fn command_rules_for_delete_commands_types_and_timeouts() {
+    let w = World::new();
+    let unattributed = Caller {
+        session: None,
+        source: Source::Unattributed,
+    };
+    let e = w
+        .svc()
+        .register_with(&unattributed, &cloud_req(API), &update(true, None, None))
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::TrustRefused);
+    let e = w
+        .svc()
+        .register_with(&agent(), &cloud_req(API), &CommandsUpdate::default())
+        .unwrap_err();
+    assert_eq!(
+        e.code,
+        ErrorCode::Usage,
+        "a new cloud object needs a delete command"
+    );
+    let e = w
+        .svc()
+        .register_with(&human(), &cloud_req(API), &update(true, None, Some(1000)))
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Usage, "a timeout needs a check command");
+    w.fs.file("/w/f");
+    let mut file = cloud_req("/w/f");
+    file.type_key = "file".to_owned();
+    let e = w
+        .svc()
+        .register_with(&human(), &file, &update(true, None, None))
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Usage);
+    assert_eq!((w.objects(), w.actions()), (0, 0));
+    let id = w
+        .svc()
+        .register_with(&agent(), &cloud_req(API), &update(true, None, None))
+        .unwrap()
+        .object
+        .id;
+    let file = w.svc().register(&agent(), &file).unwrap().object.id;
+    let e = w
+        .svc()
+        .object_update_commands(&human(), file, &update(true, None, None))
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Usage);
+    assert!(w.svc().object_view(id).unwrap().check_command.is_none());
+}
+
+/// P06-TS02 (service half): mark-cleaned runs the check command first,
+/// with its argv exactly as stored and its timeout; exit 0 refuses with
+/// the run recorded, 1 cleans as verified, anything else cleans as
+/// unverifiable.
+#[test]
+fn mark_cleaned_runs_the_check_command_first() {
+    let w = World::new();
+    let cases = [
+        (CommandExit::Code(0), None),
+        (CommandExit::Code(1), Some(Verified::Gone)),
+        (CommandExit::Code(2), Some(Verified::Unverifiable)),
+        (CommandExit::TimedOut, Some(Verified::Unverifiable)),
+    ];
+    for (n, (exit, verified)) in cases.into_iter().enumerate() {
+        let program = format!("check-{n}");
+        w.command.answer(&program, exit.clone());
+        let id = w.cloud(&format!("gcp/p/r/t/x{n}"), Some(&[&program, "a b;c|$(d)"]));
+        let result = w.svc().object_mark_cleaned(&agent(), id, None, w.run());
+        let runs = w.check_runs(id);
+        assert_eq!(runs.len(), 1, "{exit:?}: one check-run");
+        assert_eq!(runs[0]["argv"], serde_json::json!([program, "a b;c|$(d)"]));
+        assert_eq!(runs[0]["purpose"], "mark-cleaned");
+        match verified {
+            None => {
+                let e = result.unwrap_err();
+                assert_eq!(e.code, ErrorCode::NotCleanable);
+                assert_eq!(w.status(id), Status::Active, "unchanged");
+                assert_eq!(runs[0]["result"], "exists");
+            }
+            Some(v) => {
+                let m = result.unwrap();
+                assert_eq!(m.verified, v, "{exit:?}");
+                assert_eq!(m.object.status, Status::Cleaned);
+            }
+        }
+    }
+    assert_eq!(w.command.timeouts(), vec![Duration::from_secs(30); 4]);
+    assert_eq!(w.command.calls()[0], argv(&["check-0", "a b;c|$(d)"]));
+}
+
+/// An unknown calling session fails before the check command runs, since
+/// every run is logged under its caller (FR-CLOUD-7f).
+#[test]
+fn mark_cleaned_resolves_the_caller_before_running_anything() {
+    let w = World::new();
+    w.command.answer("check", CommandExit::Code(1));
+    let id = w.cloud(API, Some(&["check"]));
+    let ghost = Caller {
+        session: Some(SessionRef::Id(crate::model::SessionId(999))),
+        source: Source::Agent,
+    };
+    let e = w
+        .svc()
+        .object_mark_cleaned(&ghost, id, None, w.run())
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotFound);
+    assert!(w.command.calls().is_empty(), "nothing ran");
+    assert!(w.check_runs(id).is_empty());
+}
+
+#[test]
+fn mark_cleaned_without_a_check_command_is_unverifiable_and_runs_nothing() {
+    let w = World::new();
+    let id = w.cloud(API, None);
+    let m = w
+        .svc()
+        .object_mark_cleaned(&agent(), id, None, w.run())
+        .unwrap();
+    assert_eq!(m.verified, Verified::Unverifiable);
+    assert!(w.command.calls().is_empty());
+    // A pinned object is refused before its check command could run.
+    let pinned = w.cloud("gcp/p/r/t/pinned", Some(&["check"]));
+    w.svc()
+        .object_update(&human(), pinned, Status::Keep)
+        .unwrap();
+    let e = w
+        .svc()
+        .object_mark_cleaned(&agent(), pinned, None, w.run())
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotCleanable);
+    assert!(w.command.calls().is_empty());
+}
+
+fn block_on_cloud(w: &World, blocked: ObjectId, reference: &str) {
+    w.svc()
+        .blocker_add(
+            &agent(),
+            blocked,
+            &BlockerSpec::Checked {
+                condition: ConditionKind::CloudGone,
+                reference: reference.to_owned(),
+                base: None,
+            },
+            None,
+        )
+        .unwrap();
+}
+
+/// `cloud-gone` runs the check command once per call, for objects in the
+/// evaluated scope only; the session-start refresh runs none and leaves
+/// the blockers as they are.
+#[test]
+fn cloud_gone_runs_the_check_command_only_in_scope() {
+    let w = World::new();
+    w.command.answer("check", CommandExit::Code(1));
+    let api = w.cloud(API, Some(&["check", "api"]));
+    let other = w.cloud("gcp/p/r/t/other", Some(&["check", "other"]));
+    block_on_cloud(&w, api, API);
+    block_on_cloud(&w, api, API);
+    block_on_cloud(&w, other, API);
+
+    // The refresh: nothing runs, nothing is recorded.
+    let (out, left) = w
+        .svc()
+        .blocker_refresh(
+            &agent(),
+            Scope::All,
+            &FakeForge::new(),
+            Checks::Skip(REFRESH_SKIPS_CHECKS),
+        )
+        .unwrap();
+    assert!(out.is_empty() && left == 0);
+    assert!(w.command.calls().is_empty());
+
+    let out = w
+        .svc()
+        .blocker_evaluate(&agent(), Scope::All, &FakeForge::new(), w.run())
+        .unwrap();
+    assert_eq!(out.len(), 3);
+    assert!(out.iter().all(|e| e.result == "true" && e.changed));
+    assert_eq!(w.command.calls(), vec![argv(&["check", "api"])], "once");
+    assert_eq!(w.check_runs(api).len(), 1);
+    assert!(
+        out.iter()
+            .all(|e| e.blocker.state == BlockerState::Satisfied)
+    );
+
+    // An object outside the evaluated scope is never checked.
+    let w = World::new();
+    w.command.answer("check", CommandExit::Code(1));
+    let api = w.cloud(API, Some(&["check"]));
+    w.fs.file("/w/f");
+    let mut file = cloud_req("/w/f");
+    file.type_key = "file".to_owned();
+    let mine = Caller {
+        session: Some(SessionRef::Harness(Harness::Codex, "mine".to_owned())),
+        source: Source::Agent,
+    };
+    let f = w.svc().register(&mine, &file).unwrap().object.id;
+    block_on_cloud(&w, f, API);
+    let out = w
+        .svc()
+        .blocker_evaluate(&mine, Scope::Caller, &FakeForge::new(), w.run())
+        .unwrap();
+    assert_eq!(out[0].result, "unknown");
+    assert!(
+        out[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("is in the evaluated scope"),
+        "{:?}",
+        out[0].reason
+    );
+    assert!(w.command.calls().is_empty());
+    assert!(w.check_runs(api).is_empty());
+}
+
+fn doctor_request<'a>(
+    forge: &'a FakeForge,
+    live: &'a FakeLiveness,
+    config: &'a crate::fakes::FakeHarnessConfig,
+    checks: Checks<'a>,
+    fix: bool,
+) -> DoctorRequest<'a> {
+    DoctorRequest {
+        checks,
+        scope: Scope::All,
+        object: None,
+        types: Vec::new(),
+        fix,
+        discover: false,
+        evaluate: true,
+        stale_after: crate::service::DEFAULT_STALE_AFTER,
+        forge,
+        liveness: live,
+        warn: &|_| {},
+        database: DatabaseCheck::new(
+            "/db",
+            None,
+            SchemaCheck {
+                state: SchemaState::Current,
+                found: 3,
+                latest: 3,
+            },
+        ),
+        harness_config: config,
+        scoped: false,
+    }
+}
+
+/// A report-only doctor runs no check command and says why; `--fix` runs
+/// it, records the run, and marks a gone object `gone`.
+#[test]
+fn doctor_runs_check_commands_only_with_fix() {
+    let w = World::new();
+    w.command.answer("check", CommandExit::Code(1));
+    let api = w.cloud(API, Some(&["check"]));
+    let (forge, live, config) = (
+        FakeForge::new(),
+        FakeLiveness::new(),
+        crate::fakes::FakeHarnessConfig::new(),
+    );
+    let report = w
+        .svc()
+        .doctor(
+            &human(),
+            &doctor_request(&forge, &live, &config, w.run(), false),
+        )
+        .unwrap();
+    let o = &report.objects[0];
+    assert_eq!(o.existence, "unknown");
+    assert!(o.existence_reason.as_deref().unwrap().contains("--fix"));
+    assert!(
+        o.notes
+            .iter()
+            .any(|n| n.starts_with("its check command was not run")),
+        "{:?}",
+        o.notes
+    );
+    assert!(w.command.calls().is_empty());
+    assert!(w.check_runs(api).is_empty());
+
+    // Without the on-demand trigger, --fix runs none either.
+    let mut off = doctor_request(&forge, &live, &config, w.run(), true);
+    off.evaluate = false;
+    let report = w.svc().doctor(&human(), &off).unwrap();
+    assert_eq!(report.objects[0].existence, "unknown");
+    assert!(w.command.calls().is_empty());
+    assert_eq!(w.status(api), Status::Active);
+
+    let report = w
+        .svc()
+        .doctor(
+            &human(),
+            &doctor_request(&forge, &live, &config, w.run(), true),
+        )
+        .unwrap();
+    assert_eq!(report.objects[0].existence, "gone");
+    assert_eq!(w.status(api), Status::Gone);
+    assert_eq!(w.check_runs(api)[0]["purpose"], "doctor");
+    assert_eq!(w.command.calls().len(), 1);
+}
+
+/// P06-TS04 (service half): `object clean` returns the delete command to
+/// print, runs nothing, and writes nothing.
+#[test]
+fn clean_prints_the_delete_command_and_runs_nothing() {
+    let w = World::new();
+    let id = w.cloud(API, Some(&["check"]));
+    let before = w.actions();
+    let c = w.svc().object_clean(id).unwrap();
+    assert_eq!(
+        c.command,
+        "gcloud run services delete api --project my-proj --region us-central1"
+    );
+    assert_eq!(c.then, format!("brot object mark-cleaned {id}"));
+    assert!(!c.executed);
+    assert!(w.command.calls().is_empty(), "nothing ran");
+    assert_eq!(w.actions(), before, "nothing was written");
+    assert_eq!(w.status(id), Status::Active);
+
+    w.fs.file("/w/f");
+    let mut file = cloud_req("/w/f");
+    file.type_key = "file".to_owned();
+    let f = w.svc().register(&agent(), &file).unwrap().object.id;
+    assert_eq!(w.svc().object_clean(f).unwrap_err().code, ErrorCode::Usage);
+    w.svc().object_update(&human(), id, Status::Keep).unwrap();
+    assert_eq!(
+        w.svc().object_clean(id).unwrap_err().code,
+        ErrorCode::NotCleanable
+    );
+    let _ = NO_CHECKS;
+}

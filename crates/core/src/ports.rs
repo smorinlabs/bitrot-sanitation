@@ -343,3 +343,53 @@ pub trait HarnessConfigPort: Send + Sync {
     /// What `harness`'s configuration says about the brot hook.
     fn hook_config(&self, harness: crate::model::Harness) -> crate::harness_config::HookConfig;
 }
+
+/// How much of each output stream a check command keeps: the rest is read
+/// and dropped, so a chatty command cannot stall or fill the action log
+/// (design §11).
+pub const CHECK_OUTPUT_LIMIT: usize = 4096;
+
+/// How a command run by [`CommandPort`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandExit {
+    /// It exited with this status.
+    Code(i32),
+    /// A signal ended it (its number, when known).
+    Signal(Option<i32>),
+    /// It ran past its timeout and was killed.
+    TimedOut,
+    /// A pending SIGINT or SIGTERM stopped it; it was killed.
+    Interrupted,
+    /// It could not be started (for example, no such program).
+    NotStarted(String),
+}
+
+/// One run of a user-supplied command (FR-CLOUD-6, 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRun {
+    /// How it ended.
+    pub exit: CommandExit,
+    /// How long it ran.
+    pub duration: std::time::Duration,
+    /// Standard output, at most [`CHECK_OUTPUT_LIMIT`] bytes, lossily
+    /// decoded.
+    pub stdout: String,
+    /// Standard error, likewise bounded.
+    pub stderr: String,
+    /// Whether either stream had more than the limit.
+    pub truncated: bool,
+}
+
+/// Runs a user-supplied check command (design §1.2, §11; FR-CLOUD-7):
+/// an argument vector, never a shell; stdin is null; stdout and stderr are
+/// captured, bounded, and returned for the action log only; the command is
+/// killed at `timeout`. Infallible: every failure is a [`CommandExit`].
+///
+/// Deliberately absent from [`Ports`], [`EvalPorts`], `Services` and the
+/// hook's ports: only the commands FR-CLOUD-6 names (on-demand
+/// evaluation, `doctor --fix`, `object mark-cleaned`) are handed one, as an
+/// explicit argument, so no hook code path can reach it (FR-CLOUD-7d).
+pub trait CommandPort: Send + Sync {
+    /// Run `argv[0]` with the arguments `argv[1..]`.
+    fn run(&self, argv: &[String], timeout: std::time::Duration) -> CommandRun;
+}

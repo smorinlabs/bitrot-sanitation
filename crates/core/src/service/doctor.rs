@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 use serde_json::json;
 
+use super::cloud::{Checks, CloudChecks, NO_ON_DEMAND_SKIPS_CHECKS, REPORT_ONLY_SKIPS_CHECKS};
 use super::doctor_hooks::{AttributionSection, HooksSection};
 use super::evaluate::{
     Timed, evaluation_candidates, legacy_branch_blockers, next_state, object_cleaned,
@@ -129,6 +130,11 @@ pub struct DoctorRequest<'a> {
     pub stale_after: jiff::SignedDuration,
     /// The forge, for checked blockers (NFR-2a).
     pub forge: &'a dyn ForgePort,
+    /// Check commands, for cloud objects and `cloud-gone` (design §11).
+    /// Used only with `fix`: a report-only run runs none, because every
+    /// run is logged (FR-CLOUD-7f) and that run writes only its `doctor`
+    /// action (FR-STAT-9).
+    pub checks: Checks<'a>,
     /// Session liveness facts.
     pub liveness: &'a dyn LivenessPort,
     /// Prints one warning line on stderr (the FR-STAT-10 network warning).
@@ -402,6 +408,13 @@ const fn existence_label(e: &Existence) -> &'static str {
     }
 }
 
+/// Whether `doctor` checks the existence of an object in `status` with its
+/// check command: only where the result can change a status (§8.3), and
+/// never for one a clean has claimed.
+const fn existence_checked(status: Status) -> bool {
+    matches!(status, Status::Active | Status::Blocked | Status::Ready)
+}
+
 /// The caller as recorded, without the writes [`Services::actor`] makes
 /// (creating a first-seen session, reviving a presumed-dead one): a
 /// report-only run writes nothing but its one action (FR-STAT-9), and
@@ -505,14 +518,33 @@ impl Services<'_> {
             Ok((rows, blockers, whole, legacy))
         })?;
 
-        let (evaluation, results, timed) = self.doctor_evaluate(&rows, whole_machine, req)?;
+        // Check commands run only with `--fix`, and only when on-demand
+        // evaluation is configured: they are network checks (design §11).
+        let checks = match (req.fix, req.evaluate) {
+            (false, _) => Checks::Skip(REPORT_ONLY_SKIPS_CHECKS),
+            (true, false) => Checks::Skip(NO_ON_DEMAND_SKIPS_CHECKS),
+            (true, true) => req.checks,
+        };
+        let cloud = CloudChecks::new(checks, caller, "doctor", &rows);
+        let (evaluation, results, timed) =
+            self.doctor_evaluate(&rows, whole_machine, req, &cloud)?;
         let liveness = self.liveness_check(req.liveness, req.stale_after)?;
         let orphaned: BTreeSet<ObjectId> = liveness.orphaned.iter().copied().collect();
 
         let gathered: Vec<Gathered> = rows
             .into_iter()
             .map(|row| {
-                let (existence, locator) = self.locate_row(&row);
+                let (mut existence, locator) = self.locate_row(&row);
+                // A cloud object's existence comes from its check command
+                // (FR-CLOUD-6), under the same rules as evaluation: only
+                // for an object its result could change (§8.3 status
+                // rules), and none after a signal.
+                if existence_checked(row.status)
+                    && !req.forge.cancelled()
+                    && let Some(found) = cloud.existence(self, &row)
+                {
+                    existence = found;
+                }
                 Gathered {
                     row,
                     existence,
@@ -520,10 +552,25 @@ impl Services<'_> {
                 }
             })
             .collect();
-        let objects: Vec<ObjectCheck> = gathered
+        if req.forge.cancelled() {
+            return Err(BrotError::new(
+                ErrorCode::Interrupted,
+                "interrupted; nothing was written",
+            ));
+        }
+        let mut objects: Vec<ObjectCheck> = gathered
             .iter()
             .map(|g| object_check(g, &blockers, &results, orphaned.contains(&g.row.id)))
             .collect();
+        if let Some(why) = cloud.skipped() {
+            for (check, g) in objects.iter_mut().zip(&gathered) {
+                if g.row.commands.check_command.is_some() && existence_checked(g.row.status) {
+                    check
+                        .notes
+                        .push(format!("its check command was not run: {why}"));
+                }
+            }
+        }
         let cleaning = CleaningSection {
             objects: gathered
                 .iter()
@@ -614,6 +661,7 @@ impl Services<'_> {
         rows: &[ObjectRow],
         whole_machine: bool,
         req: &DoctorRequest<'_>,
+        cloud: &CloudChecks<'_>,
     ) -> Result<DoctorEvaluation, BrotError> {
         if !req.evaluate {
             return Ok((
@@ -632,13 +680,25 @@ impl Services<'_> {
         }
         let candidates = store::read(self.store, |r| evaluation_candidates(r, rows))?;
         let n = candidates.len();
-        if whole_machine && n > 0 {
+        let commands = if cloud.runs() {
+            rows.iter()
+                .filter(|o| existence_checked(o.status) && o.commands.check_command.is_some())
+                .count()
+        } else {
+            0
+        };
+        if whole_machine && n + commands > 0 {
+            let also = match commands {
+                0 => String::new(),
+                1 => " and 1 check command".to_owned(),
+                m => format!(" and {m} check commands"),
+            };
             (req.warn)(&format!(
-                "evaluating {n} checked blocker{}; this makes network calls",
+                "evaluating {n} checked blocker{}{also}; this makes network calls",
                 if n == 1 { "" } else { "s" }
             ));
         }
-        let evaluated = self.evaluate_timed(candidates, req.forge);
+        let evaluated = self.evaluate_timed(candidates, req.forge, cloud);
         if req.forge.cancelled() {
             return Err(BrotError::new(
                 ErrorCode::Interrupted,
@@ -1002,6 +1062,7 @@ mod tests {
 
         fn request<'a>(&'a self, warn: &'a dyn Fn(&str)) -> DoctorRequest<'a> {
             DoctorRequest {
+                checks: crate::service::NO_CHECKS,
                 scope: Scope::Caller,
                 object: None,
                 types: Vec::new(),
@@ -1720,6 +1781,7 @@ mod fix_tests {
                 .doctor(
                     who,
                     &DoctorRequest {
+                        checks: crate::service::NO_CHECKS,
                         scope: Scope::All,
                         object: None,
                         types: Vec::new(),

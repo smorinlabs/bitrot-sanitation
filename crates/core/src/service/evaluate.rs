@@ -6,6 +6,7 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::json;
 
+use super::cloud::{Checks, CloudChecks};
 use super::{Actor, BlockerView, Scope, Services};
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
@@ -168,8 +169,9 @@ impl Services<'_> {
         caller: &Caller,
         scope: Scope,
         forge: &dyn ForgePort,
+        checks: Checks<'_>,
     ) -> Result<Vec<BlockerEvaluation>, BrotError> {
-        self.blocker_refresh(caller, scope, forge)
+        self.blocker_refresh(caller, scope, forge, checks)
             .map(|(out, _)| out)
     }
 
@@ -178,7 +180,15 @@ impl Services<'_> {
     /// deadline (design §5). The deadline is not an interrupt: no further
     /// check starts, the check it cut is dropped, and every result
     /// gathered before it is recorded with its own check time. A signal
-    /// ([`ForgePort::cancelled`]) still writes nothing.
+    /// ([`ForgePort::cancelled`]) still writes nothing, except the
+    /// `check-run` entries of check commands that already ran.
+    ///
+    /// `cloud-gone` runs the cloud object's check command through
+    /// `checks` (design §11), only for a cloud object in the evaluated
+    /// scope and at most once per call; each run appends a `check-run`
+    /// action at once. With [`Checks::Skip`] (the session-start refresh),
+    /// `cloud-gone` blockers are not evaluated at all: their stored state
+    /// and last result stay as they are.
     ///
     /// # Errors
     /// Storage failure; `BROT901`/`BROT902` after a signal.
@@ -187,19 +197,24 @@ impl Services<'_> {
         caller: &Caller,
         scope: Scope,
         forge: &dyn ForgePort,
+        checks: Checks<'_>,
     ) -> Result<(Vec<BlockerEvaluation>, usize), BrotError> {
         // Resolve the caller first, read-only, so an unknown session fails
         // before any check (and any network call) runs (review N5).
-        let (actor, candidates) = store::read(self.store, |r| {
+        let (actor, mut candidates, objects) = store::read(self.store, |r| {
             let actor = super::doctor::observed_actor(r, caller)?;
             let objects = Self::scoped_objects(r, caller, scope)?;
-            Ok((actor, evaluation_candidates(r, &objects)?))
+            Ok((actor, evaluation_candidates(r, &objects)?, objects))
         })?;
+        let cloud = CloudChecks::new(checks, caller, "blocker-evaluate", &objects);
+        if !cloud.runs() {
+            candidates.retain(|b| b.condition != Some(ConditionKind::CloudGone));
+        }
         if candidates.is_empty() {
             return Ok((Vec::new(), 0));
         }
         let total = candidates.len();
-        let results = self.evaluate_timed(candidates, forge);
+        let results = self.evaluate_timed(candidates, forge, &cloud);
         let left = total - results.len();
         if forge.cancelled() {
             return Err(BrotError::new(
@@ -220,7 +235,7 @@ impl Services<'_> {
     /// Evaluate each candidate outside any transaction. Blockers never
     /// evaluated go first, then the oldest `last_evaluated_at`, so a
     /// refresh stopped by its deadline makes progress the next time
-    /// (review X2); among equals, network checks (`pr-merged-or-closed`)
+    /// (review X2); among equals, network checks (`pr-merged-or-closed`, `cloud-gone`)
     /// go before local ones, so a local result is as fresh as possible
     /// when written. Each result carries the time
     /// taken just before its own check (review E2), so "as of" is never
@@ -230,6 +245,7 @@ impl Services<'_> {
         &self,
         mut candidates: Vec<BlockerRow>,
         forge: &dyn ForgePort,
+        cloud: &CloudChecks<'_>,
     ) -> Vec<Timed> {
         let ports = EvalPorts {
             local: self.ports,
@@ -240,7 +256,10 @@ impl Services<'_> {
                 (
                     b.last_evaluated_at.is_some(),
                     b.last_evaluated_at.clone(),
-                    b.condition != Some(ConditionKind::PrMergedOrClosed),
+                    !matches!(
+                        b.condition,
+                        Some(ConditionKind::PrMergedOrClosed | ConditionKind::CloudGone)
+                    ),
                     b.id,
                 )
             };
@@ -254,7 +273,7 @@ impl Services<'_> {
                 break;
             }
             let at = self.now();
-            let tri = self.evaluate_one(&b, &ports);
+            let tri = self.evaluate_one(&b, &ports, cloud);
             // A check the deadline cut is not a result.
             if forge.expired() {
                 break;
@@ -339,10 +358,20 @@ impl Services<'_> {
 
     /// Evaluate one blocker through its condition's owning type; `None` for
     /// `object-cleaned`, which is read from the store inside the write.
-    fn evaluate_one(&self, b: &BlockerRow, ports: &EvalPorts<'_>) -> Option<Tri> {
+    fn evaluate_one(
+        &self,
+        b: &BlockerRow,
+        ports: &EvalPorts<'_>,
+        cloud: &CloudChecks<'_>,
+    ) -> Option<Tri> {
         let (Some(kind), Some(reference)) = (b.condition, b.reference.as_deref()) else {
             return Some(Tri::Unknown("the blocker has no condition".to_owned()));
         };
+        // The check command is stored with the cloud object, not in the
+        // reference, so the service runs it (design §11).
+        if kind == ConditionKind::CloudGone {
+            return Some(cloud.cloud_gone(self, reference));
+        }
         let owner = condition_owner(kind)?;
         Some(match self.types.get(owner) {
             Ok(t) => match evaluate_declared(t, &Condition { kind, reference }, ports) {
@@ -651,7 +680,7 @@ mod tests {
 
         fn evaluate(&self, caller: &Caller, scope: Scope) -> Vec<super::BlockerEvaluation> {
             self.svc()
-                .blocker_evaluate(caller, scope, &self.forge)
+                .blocker_evaluate(caller, scope, &self.forge, crate::service::NO_CHECKS)
                 .unwrap()
         }
 
@@ -718,7 +747,9 @@ mod tests {
 
         // object-cleaned turns true once its target is cleaned.
         w.fs.remove(FILE);
-        w.svc().object_mark_cleaned(&human(), a, None).unwrap();
+        w.svc()
+            .object_mark_cleaned(&human(), a, None, crate::service::NO_CHECKS)
+            .unwrap();
         let out = w.evaluate(&human(), Scope::All);
         assert_eq!(
             out.iter()
@@ -983,7 +1014,7 @@ mod tests {
         };
         let out = w
             .svc()
-            .blocker_evaluate(&human(), Scope::All, &forge)
+            .blocker_evaluate(&human(), Scope::All, &forge, crate::service::NO_CHECKS)
             .unwrap();
         let result = |id| out.iter().find(|e| e.blocker.id == id).unwrap().result;
         assert_eq!(result(pr), "true");
@@ -1091,7 +1122,7 @@ mod tests {
         let before = store::read(&w.store, |r| r.actions(None)).unwrap().len();
         let e = w
             .svc()
-            .blocker_evaluate(&human(), Scope::All, &forge)
+            .blocker_evaluate(&human(), Scope::All, &forge, crate::service::NO_CHECKS)
             .unwrap_err();
         assert_eq!(e.code, ErrorCode::Interrupted);
         for id in [pr, path] {
@@ -1134,7 +1165,7 @@ mod tests {
         };
         let e = w
             .svc()
-            .blocker_evaluate(&ghost, Scope::All, &w.forge)
+            .blocker_evaluate(&ghost, Scope::All, &w.forge, crate::service::NO_CHECKS)
             .unwrap_err();
         assert_eq!(e.code, ErrorCode::NotFound);
         assert!(w.forge.calls().is_empty(), "no network check ran");

@@ -4,6 +4,7 @@
 //! boundary (signals, exit status, crash sink) lives in the facade's `main`.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+mod cloud;
 pub mod commands;
 mod db;
 mod doctor;
@@ -169,6 +170,10 @@ pub struct Runtime<'a> {
     pub init_logging: &'a dyn Fn(Option<LogLevel>),
     /// Forge port (network); only evaluating commands use it.
     pub forge: &'a dyn ForgePort,
+    /// Runs check commands (design §11); `None` where none may run (the
+    /// session-start refresh child). Only `blocker evaluate`, `doctor
+    /// --fix` and `object mark-cleaned` are handed it (FR-CLOUD-6).
+    pub command: Option<&'a dyn bitrot_sanitation_core::ports::CommandPort>,
     /// Writes one warning line to stderr (the library owns no stream).
     pub warn: &'a dyn Fn(&str),
     /// Loads the effective configuration (design §13) from the
@@ -422,6 +427,7 @@ where
         cwd: rt.env.cwd.as_deref(),
         origin: &origin,
         forge: rt.forge,
+        command: rt.command,
         config: &config,
         files: rt.dump_files,
         liveness: rt.liveness,
@@ -560,6 +566,9 @@ pub fn render_failure(
 
 #[cfg(test)]
 mod tests_support;
+
+#[cfg(test)]
+mod tests_cloud;
 
 #[cfg(test)]
 mod tests {

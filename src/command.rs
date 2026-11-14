@@ -1,0 +1,206 @@
+//! `SystemProcess`, the production [`CommandPort`] (design §1.2, §11;
+//! FR-CLOUD-7): runs a user-supplied check command as an argument vector,
+//! never through a shell.
+//!
+//! - stdin is null, so the command cannot prompt;
+//! - stdout and stderr are drained on their own threads and only the first
+//!   [`CHECK_OUTPUT_LIMIT`] bytes of each are kept, for the action log;
+//! - on Unix the command leads a new process group, and at the timeout (or
+//!   on SIGINT/SIGTERM) the whole group is sent SIGKILL with `kill -KILL --
+//!   -<pgid>`, then the child itself is killed. `unsafe` is forbidden, so
+//!   the group signal goes through the system `kill` program; if that
+//!   program cannot run, only the child is killed, and a grandchild that
+//!   left the group or ignores the pipes may outlive it.
+//!
+//! The adapter is constructed only by `main` for ordinary commands, never
+//! for `brot hook` or the session-start refresh child (FR-CLOUD-7d).
+
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use bitrot_sanitation_core::ports::{CHECK_OUTPUT_LIMIT, CommandExit, CommandPort, CommandRun};
+
+use crate::adapters::Cancel;
+
+/// After the command exits, how long the pipe readers get to finish: a
+/// background grandchild may hold the pipes open much longer.
+const DRAIN_GRACE: Duration = Duration::from_millis(200);
+
+/// The production check-command runner.
+#[derive(Clone, Default)]
+pub struct SystemProcess {
+    cancel: Option<Cancel>,
+}
+
+impl std::fmt::Debug for SystemProcess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SystemProcess")
+            .field("cancellable", &self.cancel.is_some())
+            .finish()
+    }
+}
+
+impl SystemProcess {
+    /// Kill the command once `cancel` returns true (a pending signal).
+    #[must_use]
+    pub fn with_cancel(cancel: Cancel) -> Self {
+        Self {
+            cancel: Some(cancel),
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c())
+    }
+}
+
+/// The first [`CHECK_OUTPUT_LIMIT`] bytes of a stream, and whether there
+/// were more.
+#[derive(Default)]
+struct Bounded {
+    bytes: Vec<u8>,
+    more: bool,
+}
+
+type Sink = Arc<Mutex<Bounded>>;
+
+fn drain(pipe: Option<impl Read + Send + 'static>) -> (Sink, JoinHandle<()>) {
+    let sink: Sink = Arc::default();
+    let into = Arc::clone(&sink);
+    let handle = std::thread::spawn(move || {
+        let Some(mut p) = pipe else { return };
+        let mut chunk = [0_u8; 8192];
+        while let Ok(n) = p.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            if let Ok(mut b) = into.lock() {
+                let room = CHECK_OUTPUT_LIMIT.saturating_sub(b.bytes.len());
+                b.bytes.extend_from_slice(&chunk[..n.min(room)]);
+                b.more |= n > room;
+            }
+        }
+    });
+    (sink, handle)
+}
+
+fn take(sink: &Sink) -> (String, bool) {
+    sink.lock().map_or_else(
+        |_| (String::new(), false),
+        |b| (String::from_utf8_lossy(&b.bytes).into_owned(), b.more),
+    )
+}
+
+/// SIGKILL the process group `pgid` leads, through the system `kill`
+/// (`unsafe_code` is forbidden, so `kill(2)` cannot be called directly).
+#[cfg(unix)]
+fn kill_group(pgid: u32) {
+    let target = format!("-{pgid}");
+    for program in ["/bin/kill", "/usr/bin/kill"] {
+        let status = Command::new(program)
+            .args(["-KILL", "--", &target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if status.is_ok() {
+            return;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_pgid: u32) {}
+
+#[cfg(unix)]
+fn signal_of(status: std::process::ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal()
+}
+
+#[cfg(not(unix))]
+fn signal_of(_status: std::process::ExitStatus) -> Option<i32> {
+    None
+}
+
+impl CommandPort for SystemProcess {
+    fn run(&self, argv: &[String], timeout: Duration) -> CommandRun {
+        let start = Instant::now();
+        let not_started = |why: String| CommandRun {
+            exit: CommandExit::NotStarted(why),
+            duration: start.elapsed(),
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+        };
+        let Some((program, args)) = argv.split_first() else {
+            return not_started("the argument vector is empty".to_owned());
+        };
+        // A signal already pending: start nothing.
+        if self.cancelled() {
+            return CommandRun {
+                exit: CommandExit::Interrupted,
+                ..not_started(String::new())
+            };
+        }
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return not_started(e.to_string()),
+        };
+        let (stdout, out_thread) = drain(child.stdout.take());
+        let (stderr, err_thread) = drain(child.stderr.take());
+        let deadline = start + timeout;
+        let exit = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    break match status.code() {
+                        Some(code) => CommandExit::Code(code),
+                        None => CommandExit::Signal(signal_of(status)),
+                    };
+                }
+                Ok(None) => {}
+                Err(e) => break CommandExit::NotStarted(format!("waiting for it: {e}")),
+            }
+            let stop = if self.cancelled() {
+                Some(CommandExit::Interrupted)
+            } else if Instant::now() >= deadline {
+                Some(CommandExit::TimedOut)
+            } else {
+                None
+            };
+            if let Some(exit) = stop {
+                kill_group(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                break exit;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let grace = Instant::now() + DRAIN_GRACE;
+        while !(out_thread.is_finished() && err_thread.is_finished()) && Instant::now() < grace {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (stdout, more_out) = take(&stdout);
+        let (stderr, more_err) = take(&stderr);
+        CommandRun {
+            exit,
+            duration: start.elapsed(),
+            stdout,
+            stderr,
+            truncated: more_out || more_err,
+        }
+    }
+}

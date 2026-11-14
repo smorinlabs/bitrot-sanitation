@@ -356,6 +356,22 @@ pub struct ObjectRow {
     pub created_at: String,
     /// Last change time.
     pub updated_at: String,
+    /// The cloud commands (design §11); empty for every other type.
+    pub commands: ObjectCommands,
+}
+
+/// An object's stored commands (design §3.2 `objects.delete_command`,
+/// `check_command`, `check_timeout_ms`; FR-CLOUD-3, 6, 7). The commands are
+/// argument vectors as JSON text, stored as written so an export carries
+/// them byte for byte.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObjectCommands {
+    /// The delete command: printed by `object clean`, never run.
+    pub delete_command: Option<String>,
+    /// The check command `brot` runs (exit 0 exists, 1 gone).
+    pub check_command: Option<String>,
+    /// The check command's timeout in milliseconds; `None` is the default.
+    pub check_timeout_ms: Option<i64>,
 }
 
 /// A new object, before it has an ID.
