@@ -189,4 +189,4 @@ Each is reported by every `doctor` run with its path (design §9.6):
 - the remainder of a copy's source that could not be fully deleted (`source_left_path`);
 - a directory that `git worktree remove` could not finish deleting;
 - a brot-owned quarantine directory that is not empty and that no live row needs (after `--assume-lost`, or after an outside edit); its `record.json` says where the item came from;
-- a remainder that purge cannot delete (for example `EACCES`): the row stays `held` and every purge retries it; `--assume-lost` can end the row, but the files stay until a person fixes the cause.
+- a remainder that purge cannot delete because something blocks it that the deletion rule of design §9.5 does not relax (a system-immutable flag, a Linux immutable attribute, an entry owned by another user): the row stays `held` and every purge retries it; `--assume-lost` can end the row, but the files stay until a person fixes the cause.
