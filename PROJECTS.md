@@ -313,6 +313,9 @@ no checked blockers to evaluate in scope
 - [x] [P09-T05] The forbidden-name scan in `tests/hook_no_commands.rs` also covers `std::process` in the core-side hook modules, and keeps the facade exceptions explicit (P06 review F17)
       As built in P06 (`afc46b2`): `NO_PROCESS` is checked in every hook-path module except `src/hook.rs` and `src/refresh.rs`; adding `use std::process::Command;` to `crates/core/src/service/hook.rs` fails the test (checked in round 2)
 - [ ] [P09-T06] Find the newest `import` action with a targeted store query; today each `object clean` and each check run reads the whole action log for it (P06 review round 2, coordinator's reading of `Provenance::read`)
+- [ ] [P09-T07] `doctor --fix` and `object mark-cleaned` say on screen when a check command was refused and why; today `doctor --fix` prints `ok` and `mark-cleaned` prints only `[not verifiable]`, and the reason appears only in `doctor -o json`, in `blocker evaluate` and in the stored reason (P06 review round 3)
+- [ ] [P09-T08] No "running the check command" notice when a pending signal cancels the start (P06 review round 3)
+- [ ] [P09-T09] Decide what the object's source label shows after `db import`: it still reads `(human)` from imported registration rows, while `set by:` says `imported by …` (P06 review round 3)
 - [ ] Regression Test Status
 
 ### Deliverable
