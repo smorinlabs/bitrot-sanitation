@@ -1078,7 +1078,13 @@ impl Services<'_> {
                     loc.display()
                 ),
             )
-            .with_hint(format!("clean it first, or run 'brot object view {id}'")));
+            .with_hint(match (t.key(), loc.fields.get("remote")) {
+                ("branch", Some(remote)) => format!(
+                    "the remote-tracking ref may be stale; run 'git fetch --prune {remote}' in {}, then retry",
+                    loc.fields.get("repo").map_or("the repository", String::as_str)
+                ),
+                _ => format!("clean it first, or run 'brot object view {id}'"),
+            }));
         }
         Ok(outcome)
     }
@@ -1572,5 +1578,49 @@ mod tests {
         assert_eq!(after.status_reason, before.status_reason);
         assert!(after.status_checked_at > before.status_checked_at);
         assert_eq!(after.status_checked_at, after.updated_at);
+    }
+
+    #[test]
+    fn a_remote_branch_that_still_exists_hints_at_pruning() {
+        use crate::fakes::FakeRepo;
+        let w = World::new();
+        w.fs.dir("/r/x").dir("/r/x/.git");
+        w.git.repo(FakeRepo {
+            common_dir: "/r/x/.git".into(),
+            worktrees: vec!["/r/x".into()],
+            remotes: [(
+                "origin".to_owned(),
+                "https://example.com/o/x.git".to_owned(),
+            )]
+            .into(),
+            refs: ["refs/remotes/origin/feat".to_owned()].into(),
+        });
+        let mut raw = RawLocator::new("feat", "/r/x");
+        raw.remote = Some("origin".to_owned());
+        let id = w
+            .svc()
+            .register(
+                &caller(Source::Human),
+                &RegisterRequest {
+                    type_key: "branch".to_owned(),
+                    raw,
+                    origin: "test".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap()
+            .object
+            .id;
+        let err = w
+            .svc()
+            .object_mark_cleaned(&caller(Source::Human), id, None)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotCleanable);
+        let hint = err.hint.unwrap();
+        assert!(
+            hint.contains("git fetch --prune origin") && hint.contains("/r/x/.git"),
+            "{hint}"
+        );
     }
 }
