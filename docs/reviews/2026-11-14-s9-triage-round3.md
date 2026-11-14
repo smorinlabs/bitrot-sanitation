@@ -368,3 +368,27 @@ all three".
 
 `docs/requirements.md` stays unchanged; design §9.7 lists them as approved.
 No owner decision about the deletion design is open.
+
+---
+
+# Coordinator checks before round 4, 2026-11-14
+
+Found by the coordinator's own read of the copy stage and fixed before the
+reviewers saw the text:
+
+- Step T10 (and R7) compared each source entry with values recorded at copy
+  time, including mtime, ctime and link count, before unlinking it. Observed
+  on APFS: deleting a child changes its parent directory's mtime, ctime and
+  link count; unlinking one hard link changes the other name's ctime and link
+  count. Every directory transfer would have ended `transferred-source-left`.
+- The stage's rule "refuse rather than copy with a loss" contradicted §9.6,
+  which lists access-control lists and sparse layout as not carried. The rule
+  is narrowed to what the manifest covers. Stated to the owner as accepted
+  limits of the Q4 answer.
+- A read-only directory or an immutable flag, carried faithfully onto brot's
+  own copy, stopped `hard`, purge, abandon, T10 and R7. One rule now lets brot
+  relax owner permission on a directory, and a user flag on an entry with no
+  link outside the item, inside its own attempt directories before deleting.
+
+Gate text added: a blocker labelled `other` goes back to the owner; on a pass
+the author fixes the majors and each reviewer confirms only its own.

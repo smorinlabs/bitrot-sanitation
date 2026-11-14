@@ -108,16 +108,22 @@ Every finding gets all three labels:
 The gate passes when both reviewers report zero blockers inside the threat
 model. Blockers only in `worktree removal` or `branch and remote branch`
 narrow P05 to files and folders. A blocker in `rename core`,
-`cross-volume copy` or `recovery` goes back to the owner. You do not need to
-predict the outcome; label honestly.
+`cross-volume copy`, `recovery` or `other` goes back to the owner. You do not
+need to predict the outcome; label honestly.
+
+After the round, on a pass, the author fixes the majors and each reviewer is
+asked to confirm only the fixes to its own findings. That confirmation is not
+a further review round.
 
 ## Conduct
 
-- Read-only: do not edit, stage or commit anything in the worktree, and do
-  not create branches. Do not touch any other directory under
+- Read-only: do not edit, stage or commit any tracked file in the worktree,
+  and do not create branches. Do not touch any other directory under
   `/Users/stevemorin/c/`.
 - Experiments only in the scratch directory named in your task message, with
-  throwaway repositories and files. No network. No `sudo`. Signal only
+  throwaway repositories and files. If your task message names a scratch
+  folder and a report file inside the worktree, those two untracked paths are
+  the only things you may create there. No network. No `sudo`. Signal only
   processes you started. There is no `brot` binary for this design; do not
   build or run one.
 - The shell is zsh: quote arguments containing `?`, `*` or `&`.
