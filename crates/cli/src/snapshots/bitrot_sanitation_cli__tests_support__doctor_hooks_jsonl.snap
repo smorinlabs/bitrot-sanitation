@@ -1,6 +1,6 @@
 ---
 source: crates/cli/src/tests_support.rs
-assertion_line: 1172
+assertion_line: 1173
 expression: lines
 ---
 [
@@ -138,23 +138,22 @@ expression: lines
     "harness": "muse",
     "hook_events": 1,
     "kind": "attribution",
-    "meaning": "explicit brot calls from the agent's shell arrive unattributed: MUSE_SESSION_ID may not reach the shell",
     "resolved": 0,
-    "verdict": "suspect"
+    "verdict": "unclear"
   },
   {
     "harness": "opencode",
     "hook_events": 1,
     "kind": "attribution",
-    "meaning": "explicit brot calls from the agent's shell arrive unattributed: OPENCODE_SESSION_ID may not reach the shell (OpenCode sets it from 2.3.0); otherwise the plugin must prefix each shell command with BROT_SESSION=opencode:<id> (design §10.2, docs/hook-contract.md §2)",
     "resolved": 0,
-    "verdict": "suspect"
+    "verdict": "unclear"
   },
   {
     "attribution": {
       "note": "an unattributed registration names no session, so it cannot be assigned to a harness",
       "since": "2026-11-05T09:00:00.019Z",
       "unattributed": 1,
+      "unattributed_causes": "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)",
       "window": "7d"
     },
     "changes": 2,

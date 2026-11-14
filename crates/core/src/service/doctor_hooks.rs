@@ -78,6 +78,9 @@ pub struct HarnessHooks {
     /// Plugin files read besides, counted, not named.
     #[serde(skip_serializing_if = "is_zero")]
     pub plugin_files_read: usize,
+    /// The settings file that turns every hook off, when one does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hooks_disabled: Option<String>,
     /// The newest event from this harness, however old.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_event: Option<LastEvent>,
@@ -122,6 +125,11 @@ pub enum Attribution {
     NoData,
     /// The harness sent no hook event in the window.
     NoHookEvents,
+    /// The harness sent hook events and none of the explicit registrations
+    /// resolved to it, while some arrived `unattributed`, and other
+    /// harnesses sent hook events too: the unattributed ones cannot be
+    /// tied to this harness.
+    Unclear,
 }
 
 /// One harness's attribution check.
@@ -155,6 +163,9 @@ pub struct AttributionSection {
     pub unattributed: usize,
     /// Why they are not split by harness.
     pub note: &'static str,
+    /// When any arrived: the possible causes, neutrally.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unattributed_causes: Option<String>,
     /// One entry per harness, in a fixed order.
     pub harnesses: Vec<HarnessAttribution>,
 }
@@ -162,6 +173,9 @@ pub struct AttributionSection {
 /// Why unattributed registrations are not split by harness.
 pub const UNATTRIBUTED_NOTE: &str =
     "an unattributed registration names no session, so it cannot be assigned to a harness";
+
+/// The possible causes of unattributed registrations, machine-wide.
+pub const UNATTRIBUTED_CAUSES: &str = "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)";
 
 /// What the facade reads for the sections: the harness configuration.
 /// Gathered before any transaction.
@@ -231,13 +245,26 @@ fn advice(
         (Declaration::Unknown, _) => out.push(format!(
             "check {name}'s configuration by hand against {CONTRACT} §2; brot did not change it"
         )),
-        (Declaration::Declared, Some(Trust::NotTrusted | Trust::PartlyTrusted)) => {
-            out.push(consent_advice(h, &config.sources));
+        (Declaration::Declared, _) => {
+            if let Some(path) = &config.hooks_disabled {
+                out.push(format!(
+                    "disableAllHooks is true in {path}, so no brot hook runs; remove that setting to let them run"
+                ));
+            }
+            // Every declaration that will not run keeps its advice, whatever
+            // the others say (review G1).
+            let blocked: Vec<HookSource> = config
+                .sources
+                .iter()
+                .filter(|s| matches!(s.trust, Trust::NotTrusted | Trust::PartlyTrusted))
+                .cloned()
+                .collect();
+            if !blocked.is_empty() {
+                out.push(consent_advice(h, &blocked));
+            } else if trust == Some(Trust::Unknown) && events == 0 {
+                out.push(format!("if no event arrives, {}", consent_advice(h, &config.sources)));
+            }
         }
-        (Declaration::Declared, Some(Trust::Unknown)) if events == 0 => {
-            out.push(format!("if no event arrives, {}", consent_advice(h, &config.sources)));
-        }
-        _ => {}
     }
     if config.declaration == Declaration::Declared && events == 0 {
         out.push(format!(
@@ -305,6 +332,7 @@ pub(super) fn sections(
                 sources: config.sources,
                 read: config.read,
                 plugin_files_read: config.plugin_files_read,
+                hooks_disabled: config.hooks_disabled.clone(),
                 last_event: s.as_ref().map(|s| LastEvent {
                     at: s.last.received_at.clone(),
                     event: s.last.event.clone(),
@@ -329,6 +357,8 @@ pub(super) fn sections(
         scope_note,
         unattributed: registrations.unattributed,
         note: UNATTRIBUTED_NOTE,
+        unattributed_causes: (registrations.unattributed > 0)
+            .then(|| UNATTRIBUTED_CAUSES.to_owned()),
         harnesses: HARNESSES
             .iter()
             .map(|&h| attribution_for(h, &weekly, &registrations))
@@ -342,6 +372,9 @@ fn attribution_for(
     weekly: &[HookEventStats],
     registrations: &RegistrationStats,
 ) -> HarnessAttribution {
+    // Only a harness that alone sent hook events in the window can be
+    // blamed for unattributed registrations (review G5).
+    let sole = weekly.iter().filter(|s| s.events > 0).count() == 1;
     let hook_events = weekly
         .iter()
         .find(|s| s.harness == h)
@@ -354,7 +387,8 @@ fn attribution_for(
     let verdict = match (hook_events, resolved, registrations.unattributed) {
         (0, 0, _) => Attribution::NoHookEvents,
         (_, 1.., _) => Attribution::Working,
-        (_, 0, 1..) => Attribution::Suspect,
+        (_, 0, 1..) if sole => Attribution::Suspect,
+        (_, 0, 1..) => Attribution::Unclear,
         (_, 0, 0) => Attribution::NoData,
     };
     HarnessAttribution {
@@ -396,6 +430,7 @@ mod tests {
             sources: vec![source("brot", trust)],
             read: vec!["/cfg/settings.json".to_owned()],
             plugin_files_read: 0,
+            hooks_disabled: None,
         }
     }
 
@@ -747,13 +782,15 @@ mod tests {
                 // Its only event is older than the window.
                 (Harness::Codex, 0, 0, Attribution::NoHookEvents),
                 (Harness::Muse, 0, 0, Attribution::NoHookEvents),
-                (Harness::OpenCode, 1, 0, Attribution::Suspect),
+                // Claude Code sent hook events too, so the unattributed
+                // rows cannot be tied to OpenCode (review G5).
+                (Harness::OpenCode, 1, 0, Attribution::Unclear),
             ]
         );
-        let meaning = a.harnesses[3].meaning.as_deref().expect("meaning");
+        assert_eq!(a.harnesses[3].meaning, None);
+        let causes = a.unattributed_causes.as_deref().expect("causes");
         assert!(
-            meaning.contains("OPENCODE_SESSION_ID")
-                && meaning.contains("BROT_SESSION=opencode:<id>")
+            causes.contains("OPENCODE_SESSION_ID") && causes.contains("BROT_SESSION=opencode:<id>")
         );
         assert_eq!(a.harnesses[0].meaning, None);
 
@@ -772,5 +809,100 @@ mod tests {
         .expect("seed");
         let (_, a) = run(&empty, &FakeHarnessConfig::new(), false);
         assert_eq!(a.harnesses[2].verdict, Attribution::NoData);
+    }
+
+    /// Review G1(c): a not-trusted declaration keeps its advice whatever
+    /// another declaration says, and the summary is `mixed`.
+    #[test]
+    fn a_not_trusted_source_keeps_its_advice_in_a_mix() {
+        let mut config = declared(Trust::NotTrusted);
+        config.sources[0].plugin = Some("brot@t4".to_owned());
+        config.sources.push(HookSource {
+            plugin: None,
+            trust: Trust::NotApplicable,
+            ..source("settings", Trust::NotApplicable)
+        });
+        let port = FakeHarnessConfig::new();
+        port.set(Harness::ClaudeCode, config);
+        let (hooks, _) = run(&InMemoryStore::new(), &port, false);
+        let e = entry(&hooks, Harness::ClaudeCode);
+        assert_eq!(e.trust, Some(Trust::Mixed));
+        assert_eq!(
+            e.advice[0],
+            "enable the plugin in Claude Code: /plugin, then enable brot@t4"
+        );
+    }
+
+    /// Review G3: `disableAllHooks` is reported and comes first in the advice.
+    #[test]
+    fn hooks_disabled_in_settings_is_reported() {
+        let mut config = declared(Trust::Trusted);
+        config.hooks_disabled = Some("/c/settings.json".to_owned());
+        let port = FakeHarnessConfig::new();
+        port.set(Harness::ClaudeCode, config);
+        let (hooks, _) = run(&InMemoryStore::new(), &port, false);
+        let e = entry(&hooks, Harness::ClaudeCode);
+        assert_eq!(e.hooks_disabled.as_deref(), Some("/c/settings.json"));
+        assert_eq!(
+            e.advice[0],
+            "disableAllHooks is true in /c/settings.json, so no brot hook runs; remove that setting to let them run"
+        );
+    }
+
+    /// Review G5: an unattributed registration is blamed on a harness only
+    /// when that harness is the only one with hook events in the window.
+    #[test]
+    fn unattributed_rows_blame_a_harness_only_when_it_is_the_only_one() {
+        let seed = |harnesses: &[Harness]| {
+            let store = InMemoryStore::new();
+            write(&store, |tx| {
+                for &h in harnesses {
+                    tx.insert_hook_event(&event(
+                        h,
+                        "session-start",
+                        HookOutcome::Ok,
+                        "2026-11-14T11:00:00.000Z",
+                    ))?;
+                }
+                let id = tx.insert_object(&object(1))?;
+                tx.insert_registration(
+                    id,
+                    None,
+                    Source::Unattributed,
+                    "test",
+                    "2026-11-14T00:00:00.000Z",
+                )?;
+                Ok(())
+            })
+            .expect("seed");
+            store
+        };
+        let both = seed(&[Harness::ClaudeCode, Harness::Muse]);
+        let (_, a) = run(&both, &FakeHarnessConfig::new(), false);
+        assert_eq!(a.harnesses[0].verdict, Attribution::Unclear);
+        assert_eq!(a.harnesses[2].verdict, Attribution::Unclear);
+        assert!(a.harnesses.iter().all(|e| e.meaning.is_none()), "{a:?}");
+        let causes = a
+            .unattributed_causes
+            .as_deref()
+            .expect("machine-wide causes");
+        assert!(
+            causes.contains("CLAUDE_CODE_SESSION_ID") && causes.contains("script"),
+            "{causes}"
+        );
+
+        let one = seed(&[Harness::Muse]);
+        let (_, a) = run(&one, &FakeHarnessConfig::new(), false);
+        assert_eq!(a.harnesses[2].verdict, Attribution::Suspect);
+        assert!(
+            a.harnesses[2]
+                .meaning
+                .as_deref()
+                .is_some_and(|m| m.contains("MUSE_SESSION_ID"))
+        );
+        assert!(a.unattributed_causes.is_some());
+
+        let (_, a) = run(&InMemoryStore::new(), &FakeHarnessConfig::new(), false);
+        assert_eq!(a.unattributed_causes, None);
     }
 }

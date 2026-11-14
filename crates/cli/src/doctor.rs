@@ -157,8 +157,20 @@ fn schema_line(d: &DatabaseCheck) -> Option<String> {
     }
 }
 
-/// The table form.
+/// The table form. Every value in it can come from a database row, a
+/// harness file or the environment, so control characters (other than the
+/// line ends) are replaced by `?` before anything reaches the terminal.
 pub(crate) fn table(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
+    let mut buf = Vec::new();
+    table_raw(d, &mut buf)?;
+    let text: String = String::from_utf8_lossy(&buf)
+        .chars()
+        .map(|c| if c.is_control() && c != '\n' { '?' } else { c })
+        .collect();
+    out.write_all(text.as_bytes())
+}
+
+fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
     if d.database.network {
         writeln!(
             out,
@@ -250,6 +262,7 @@ const fn trust_label(t: Trust) -> &'static str {
         Trust::NotTrusted => "not trusted",
         Trust::NotApplicable => "no consent step",
         Trust::Unknown => "trust unknown",
+        Trust::Mixed => "mixed (see each source)",
     }
 }
 
@@ -263,6 +276,9 @@ fn harness_line(e: &HarnessHooks, window: &str) -> String {
     });
     if let Some(t) = e.trust {
         line.push_str(&format!(", {}", trust_label(t)));
+    }
+    if let Some(path) = &e.hooks_disabled {
+        line.push_str(&format!(", hooks disabled by disableAllHooks in {path}"));
     }
     match &e.last_event {
         Some(l) => line.push_str(&format!(
@@ -325,12 +341,16 @@ fn attribution_table(a: &AttributionSection, out: &mut dyn Write) -> io::Result<
     if let Some(note) = a.scope_note {
         writeln!(out, "  note: {note}")?;
     }
+    if let Some(causes) = &a.unattributed_causes {
+        writeln!(out, "  possible causes: {causes}")?;
+    }
     for e in &a.harnesses {
         let verdict = match e.verdict {
             Attribution::Working => "working",
             Attribution::Suspect => "suspect",
             Attribution::NoData => "no explicit registrations",
             Attribution::NoHookEvents => "no hook events",
+            Attribution::Unclear => "unclear",
         };
         let mut line = format!("  {}  {verdict}", e.harness);
         if e.verdict != Attribution::NoHookEvents || e.resolved > 0 {

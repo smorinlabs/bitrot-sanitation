@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use bitrot_sanitation_core::harness_config::{
-    Declaration, HookConfig, HookSource, Trust, brot_hook_event, command_hook_event,
+    Declaration, HookConfig, HookSource, SourceMatch, Trust, brot_hook_event, command_hook_event,
     opencode_plugin_declares,
 };
 use bitrot_sanitation_core::model::Harness;
@@ -135,6 +135,7 @@ struct Scan {
     plugin_files: usize,
     sources: Vec<HookSource>,
     failures: Vec<String>,
+    hooks_disabled: Option<String>,
 }
 
 /// What a read gave: `Ok(None)` for a missing file; `Err(())` when it
@@ -195,6 +196,7 @@ impl Scan {
                 sources: self.sources,
                 read: self.read,
                 plugin_files_read: 0,
+                hooks_disabled: None,
             }
         } else if self.failures.is_empty() {
             HookConfig::not_declared(none, self.read)
@@ -202,6 +204,7 @@ impl Scan {
             HookConfig::unknown(self.failures.join("; "), self.read)
         };
         config.plugin_files_read = self.plugin_files;
+        config.hooks_disabled = self.hooks_disabled;
         config
     }
 }
@@ -209,8 +212,21 @@ impl Scan {
 /// The text of a failed read, without the path (the caller names the
 /// file).
 fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    use std::os::unix::fs::OpenOptionsExt;
     let fail = |e: &std::io::Error| format!("could not be read ({})", e.kind());
-    let file = match std::fs::File::open(path) {
+    // The type first, so a FIFO or device is never opened; the open is
+    // non-blocking as well, in case the path changes in between.
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(fail(&e)),
+        Ok(m) if !m.is_file() => return Err("is not a regular file".to_owned()),
+        Ok(_) => {}
+    }
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(fail(&e)),
@@ -339,6 +355,11 @@ fn claude_code(dir: &Path) -> HookConfig {
     let settings = scan.object(&fixed(&settings_path));
     if let Ok(Some(s)) = &settings {
         settings_source(&mut scan, &settings_path, s, Harness::ClaudeCode);
+        // Claude Code's documented switch for every hook; nothing else in
+        // the settings is interpreted (no capture confirms its effect).
+        if s.get("disableAllHooks").and_then(Value::as_bool) == Some(true) {
+            scan.hooks_disabled = Some(settings_path.display().to_string());
+        }
     }
     let settings_name = settings_path.display().to_string();
     let enabled = |name: &str| -> (Trust, String) {
@@ -377,6 +398,12 @@ fn claude_code(dir: &Path) -> HookConfig {
                     }
                 }
             }
+        }
+        if installs.len() > MAX_PLUGINS {
+            scan.fail(
+                &fixed(&registry_path),
+                format!("lists more than {MAX_PLUGINS} installs; not every one was read"),
+            );
         }
         for (name, install) in installs.into_iter().take(MAX_PLUGINS) {
             let Some(root) = install
@@ -609,6 +636,12 @@ fn muse(config: &Path, data: &Path) -> HookConfig {
                 Map::new()
             }
         };
+        if plugins.len() > MAX_PLUGINS {
+            scan.fail(
+                &fixed(&registry_path),
+                format!("lists more than {MAX_PLUGINS} plugins; not every one was read"),
+            );
+        }
         for (id, p) in plugins.iter().take(MAX_PLUGINS) {
             let Some(cache) = p.get("cache_path").and_then(Value::as_str) else {
                 scan.shape(&fixed(&registry_path), "a plugin has no cache_path");
@@ -719,20 +752,31 @@ fn opencode(dir: &Path) -> HookConfig {
         })
         .collect();
     files.sort();
+    if files.len() > MAX_PLUGINS {
+        scan.failures.push(format!(
+            "{} holds more than {MAX_PLUGINS} plugin files; not every one was read",
+            plugins.display()
+        ));
+    }
     for path in files.into_iter().take(MAX_PLUGINS) {
         let file = plugin_file(&path, format!("a plugin file in {}", plugins.display()));
-        if let Ok(Some(b)) = scan.bytes(&file)
-            && opencode_plugin_declares(&String::from_utf8_lossy(&b))
-        {
-            let stem = path.file_stem().and_then(|s| s.to_str());
-            scan.sources.push(source(
-                &path,
-                stem,
-                None,
-                Vec::new(),
-                Trust::NotApplicable,
-                "OpenCode loads plugin files without a consent step".to_owned(),
-            ));
+        let Ok(Some(b)) = scan.bytes(&file) else {
+            continue;
+        };
+        match opencode_plugin_declares(&String::from_utf8_lossy(&b)) {
+            SourceMatch::DoesNot => {}
+            SourceMatch::Uncertain => scan.fail(&file, "could not be parsed with certainty"),
+            SourceMatch::Declares => {
+                let stem = path.file_stem().and_then(|s| s.to_str());
+                scan.sources.push(source(
+                    &path,
+                    stem,
+                    None,
+                    Vec::new(),
+                    Trust::NotApplicable,
+                    "OpenCode loads plugin files without a consent step".to_owned(),
+                ));
+            }
         }
     }
     scan.finish(none)

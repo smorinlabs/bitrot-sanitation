@@ -1,6 +1,6 @@
 ---
 source: crates/cli/src/tests_support.rs
-assertion_line: 1160
+assertion_line: 1161
 expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\",\n\"json\"]))[\"doctor\"].as_object().map(|d|\nserde_json::json!({\"hooks\": d[\"hooks\"], \"attribution\": d[\"attribution\"]}))"
 ---
 {
@@ -21,21 +21,20 @@ expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\",\n\"json\"]))[\"doctor\"]
       {
         "harness": "muse",
         "hook_events": 1,
-        "meaning": "explicit brot calls from the agent's shell arrive unattributed: MUSE_SESSION_ID may not reach the shell",
         "resolved": 0,
-        "verdict": "suspect"
+        "verdict": "unclear"
       },
       {
         "harness": "opencode",
         "hook_events": 1,
-        "meaning": "explicit brot calls from the agent's shell arrive unattributed: OPENCODE_SESSION_ID may not reach the shell (OpenCode sets it from 2.3.0); otherwise the plugin must prefix each shell command with BROT_SESSION=opencode:<id> (design §10.2, docs/hook-contract.md §2)",
         "resolved": 0,
-        "verdict": "suspect"
+        "verdict": "unclear"
       }
     ],
     "note": "an unattributed registration names no session, so it cannot be assigned to a harness",
     "since": "2026-11-05T09:00:00.015Z",
     "unattributed": 1,
+    "unattributed_causes": "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)",
     "window": "7d"
   },
   "hooks": {
