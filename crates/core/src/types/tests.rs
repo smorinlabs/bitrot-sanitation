@@ -583,6 +583,14 @@ fn locate_reports_existence() {
         Existence::Exists
     );
     assert_eq!(loc("file", RawLocator::new("/w/new", "/")), Existence::Gone);
+    // D1: absence is proven only inside an existing directory.
+    for key in ["file", "directory"] {
+        assert_eq!(
+            loc(key, RawLocator::new("/w/unmounted/x", "/")),
+            Existence::Unknown("the containing directory /w/unmounted is missing".into()),
+            "{key}"
+        );
+    }
     assert_eq!(
         loc("worktree", RawLocator::new("/r/x-fix", "/")),
         Existence::Exists
@@ -619,7 +627,11 @@ fn deleted_repo_takes_local_branches_not_remote_ones() {
     assert_eq!(branch.locate(&local, &ports).unwrap(), Existence::Exists);
 
     fs.remove("/r/x/.git");
-    assert_eq!(branch.locate(&local, &ports).unwrap(), Existence::Gone);
+    assert_eq!(
+        branch.locate(&local, &ports).unwrap(),
+        Existence::Unknown("the repository /r/x/.git is missing".into()),
+        "a missing repository proves nothing (D1)"
+    );
     // The branch may still exist on the server.
     assert_eq!(
         branch.locate(&remote, &ports).unwrap(),
@@ -738,8 +750,40 @@ mod evaluate {
             assert_eq!(e("/r/x/src/a.rs"), Tri::False, "{key} present");
             assert_eq!(e("/r/x/src"), Tri::False, "{key} dir present");
             assert_eq!(e("/r/x/src/gone.rs"), Tri::True, "{key} absent");
-            assert_eq!(e("/nowhere/at/all"), Tri::True, "{key} parent absent");
+            assert_eq!(
+                e("/nowhere/at/all"),
+                Tri::Unknown("the containing directory /nowhere/at is missing".into()),
+                "{key} parent absent"
+            );
         }
+    }
+
+    /// D1 reproduction: the directory holding the path is moved aside,
+    /// then returns. Absence is not proven meanwhile.
+    #[test]
+    fn path_absent_is_unknown_while_the_directory_is_away() {
+        let (fs, git) = merge_world();
+        let forge = FakeForge::new();
+        let e = || {
+            eval(
+                "file",
+                ConditionKind::PathAbsent,
+                "/r/x/src/a.rs",
+                &fs,
+                &git,
+                &forge,
+            )
+        };
+        assert_eq!(e(), Tri::False);
+        fs.remove("/r/x/src");
+        assert_eq!(
+            e(),
+            Tri::Unknown("the containing directory /r/x/src is missing".into())
+        );
+        fs.dir("/r/x/src");
+        assert_eq!(e(), Tri::False, "the file came back with its directory");
+        fs.remove("/r/x/src/a.rs");
+        assert_eq!(e(), Tri::True);
     }
 
     #[test]

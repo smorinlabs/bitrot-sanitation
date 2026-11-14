@@ -103,12 +103,16 @@ fn worktree_and_branch_canonicalize_and_locate_with_real_git() {
     );
     assert!(!format!("{tok:?}").contains("SECRET"));
 
-    // The clone is deleted: its local branches are gone; a remote branch
+    // The clone is deleted: nothing is proven gone (D1); a remote branch
     // may still exist on the server.
     std::fs::remove_dir_all(&wt).unwrap();
     std::fs::remove_dir_all(&repo).unwrap();
     let reg_branch = reg.get("branch").unwrap();
-    assert_eq!(reg_branch.locate(&fix, &ports).unwrap(), Existence::Gone);
+    assert_eq!(
+        reg_branch.locate(&fix, &ports).unwrap(),
+        Existence::Unknown(format!("the repository {common} is missing")),
+        "a missing repository proves nothing (D1)"
+    );
     assert_eq!(
         reg_branch.locate(&remote, &ports).unwrap(),
         Existence::Unknown("the local clone is gone; checking the remote needs the network".into())

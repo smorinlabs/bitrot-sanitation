@@ -22,7 +22,7 @@ use crate::ports::{EvalPorts, Ports};
 pub use cloud::CloudType;
 pub use custom::CustomType;
 pub use git::{BranchMergedRef, BranchType, WorktreeType, branch_merged_reference};
-pub use path::PathType;
+pub use path::{PathType, containing_directory_missing, is_location_missing};
 pub use pr::{PrType, canonical_pr_url};
 
 /// Raw user or hook input for one locator.

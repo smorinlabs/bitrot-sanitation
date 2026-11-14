@@ -22,7 +22,7 @@ use crate::model::{
 use crate::ports::{ForgePort, LivenessPort};
 use crate::status::{StatusFacts, derive_status};
 use crate::store::{self, StoreRead, StoreTx};
-use crate::types::{Existence, Locator, Tri, display_locator};
+use crate::types::{Existence, Locator, Tri, display_locator, is_location_missing};
 
 /// Filesystem types that are network filesystems (design §3.1: WAL needs
 /// every process on one host). Compared case-insensitively.
@@ -759,6 +759,18 @@ fn object_check(
         changes.push("orphaned: no active session has it in scope".to_owned());
     }
     let mut notes: Vec<String> = note.into_iter().collect();
+    if let Existence::Unknown(why) = &g.existence
+        && is_location_missing(why)
+        && matches!(
+            o.status,
+            Status::Active | Status::Blocked | Status::Ready | Status::Keep
+        )
+    {
+        notes.push(format!(
+            "location missing ({why}); if you removed it, run `brot object mark-cleaned {}`",
+            o.id
+        ));
+    }
     if o.status == Status::Keep
         && let Some(b) = evaluated.iter().find(|b| b.computed != b.stored)
     {
@@ -993,6 +1005,103 @@ mod tests {
         assert_eq!(
             compute_status(Status::Active, "r", 1, &unknown).0,
             Status::Blocked
+        );
+    }
+
+    /// D1 reproduction: the directory holding every object is moved aside
+    /// (an unmounted volume), `doctor --fix` runs from an unattributed
+    /// caller, and the directory returns. Nothing becomes `gone`, the
+    /// blocker stays open and tracked, and the report says where to look.
+    #[test]
+    fn a_missing_containing_directory_proves_nothing() {
+        let w = World::new();
+        w.fs.file("/r/x/lock");
+        let mut raw = RawLocator::new("feat", "/r/x");
+        raw.repo = Some("/r/x".into());
+        let branch = w
+            .svc()
+            .register(
+                &human(),
+                &RegisterRequest {
+                    type_key: "branch".to_owned(),
+                    raw,
+                    origin: "test".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap()
+            .object
+            .id;
+        let worktree = w.register(&human(), "worktree", "/r/x-fix");
+        let file = w.register(&human(), "file", "/r/x/a");
+        w.svc()
+            .blocker_add(
+                &human(),
+                file,
+                &BlockerSpec::Checked {
+                    condition: ConditionKind::PathAbsent,
+                    reference: "/r/x/lock".to_owned(),
+                    base: None,
+                },
+                Path::new("/r/x"),
+            )
+            .unwrap();
+        let unattributed = Caller {
+            session: None,
+            source: Source::Unattributed,
+        };
+        let status = |id| {
+            store::read(&w.store, |r| r.object(id))
+                .unwrap()
+                .unwrap()
+                .status
+        };
+
+        w.fs.remove("/r");
+        let mut req = w.request(&|_| {});
+        req.scope = Scope::All;
+        req.fix = true;
+        let r = w.doctor(&unattributed, &req);
+        assert_eq!(r.changes, 0, "{:#?}", r.objects);
+        for (id, want) in [
+            (branch, Status::Active),
+            (worktree, Status::Active),
+            (file, Status::Blocked),
+        ] {
+            let c = r.objects.iter().find(|c| c.id == id).unwrap();
+            assert_eq!((c.existence, c.computed), ("unknown", want), "{id}");
+            assert_eq!(
+                c.notes,
+                vec![format!(
+                    "location missing ({}); if you removed it, run `brot object mark-cleaned {id}`",
+                    c.existence_reason.as_deref().unwrap()
+                )],
+                "{id}"
+            );
+            assert_eq!(status(id), want, "{id} unchanged");
+        }
+        let blk = &r.objects.iter().find(|c| c.id == file).unwrap().blockers[0];
+        assert_eq!(blk.result, "unknown");
+        assert_eq!(
+            blk.reason.as_deref(),
+            Some("the containing directory /r/x is missing")
+        );
+        assert_eq!(blk.computed, BlockerState::Open);
+
+        w.fs.dir("/r/x/.git").dir("/r/x-fix");
+        req.fix = false;
+        let r = w.doctor(&unattributed, &req);
+        assert_eq!(r.changes, 0, "{:#?}", r.objects);
+        assert!(
+            r.objects
+                .iter()
+                .all(|c| c.existence == "exists" && c.notes.is_empty())
+        );
+        assert_eq!(
+            status(file),
+            Status::Blocked,
+            "the blocker is still tracked"
         );
     }
 

@@ -78,11 +78,8 @@ impl ObjectType for WorktreeType {
 
     fn locate(&self, loc: &Locator, ports: &Ports<'_>) -> Result<Existence, BrotError> {
         let path = loc.fields.get("path").map_or("", String::as_str);
-        match ports.fs.lstat(Path::new(path)) {
-            Ok(Some(_)) => Ok(Existence::Exists),
-            Ok(None) => Ok(Existence::Gone),
-            Err(e) => Err(io_error("checking worktree", &e)),
-        }
+        super::path::locate_path(Path::new(path), ports.fs)
+            .map_err(|e| io_error("checking worktree", &e))
     }
 
     fn conditions(&self) -> &'static [ConditionKind] {
@@ -204,8 +201,9 @@ impl ObjectType for BranchType {
     fn locate(&self, loc: &Locator, ports: &Ports<'_>) -> Result<Existence, BrotError> {
         let field = |k: &str| loc.fields.get(k).map_or("", String::as_str);
         let repo = Path::new(field("repo"));
-        // A deleted clone takes its local branches with it; a remote branch
-        // may still exist on the server.
+        // A missing repository proves nothing (D1): it may be moved aside
+        // or on an unmounted volume, and a remote branch may still exist on
+        // the server.
         match ports.fs.lstat(repo) {
             Ok(Some(_)) => {}
             Ok(None) if loc.fields.contains_key("remote") => {
@@ -213,7 +211,12 @@ impl ObjectType for BranchType {
                     "the local clone is gone; checking the remote needs the network".to_owned(),
                 ));
             }
-            Ok(None) => return Ok(Existence::Gone),
+            Ok(None) => {
+                return Ok(Existence::Unknown(format!(
+                    "the repository {} is missing",
+                    repo.display()
+                )));
+            }
             Err(e) => return Err(io_error("checking the repository", &e)),
         }
         let (check, remote) = match loc.fields.get("remote") {

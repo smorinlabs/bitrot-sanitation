@@ -16,7 +16,7 @@ use std::path::{Component, Path, PathBuf};
 use super::{Condition, Existence, Locator, ObjectType, RawLocator, Tri, locator, usage};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::ConditionKind;
-use crate::ports::{EvalPorts, FsPort, Ports};
+use crate::ports::{EvalPorts, FileKind, FsPort, Ports};
 
 /// A filesystem path type: `file` or `directory`.
 #[derive(Debug, Clone, Copy)]
@@ -168,11 +168,7 @@ impl ObjectType for PathType {
 
     fn locate(&self, loc: &Locator, ports: &Ports<'_>) -> Result<Existence, BrotError> {
         let path = loc.fields.get("path").map_or("", String::as_str);
-        match ports.fs.lstat(Path::new(path)) {
-            Ok(Some(_)) => Ok(Existence::Exists),
-            Ok(None) => Ok(Existence::Gone),
-            Err(e) => Err(io_error("checking path", &e)),
-        }
+        locate_path(Path::new(path), ports.fs).map_err(|e| io_error("checking path", &e))
     }
 
     fn conditions(&self) -> &'static [ConditionKind] {
@@ -194,9 +190,47 @@ pub(crate) fn path_absent(reference: &str, ports: &EvalPorts<'_>) -> Tri {
     if !p.is_absolute() {
         return Tri::Unknown(format!("'{reference}' is not an absolute path"));
     }
-    match ports.local.fs.lstat(p) {
-        Ok(None) => Tri::True,
-        Ok(Some(_)) => Tri::False,
+    match locate_path(p, ports.local.fs) {
+        Ok(Existence::Gone) => Tri::True,
+        Ok(Existence::Exists) => Tri::False,
+        Ok(Existence::Unknown(why)) => Tri::Unknown(why),
         Err(e) => Tri::Unknown(format!("checking {reference}: {e}")),
     }
+}
+
+/// The reason given when the directory that would hold a path is missing
+/// (D1): nothing is proven absent then, because the directory may only be
+/// moved aside or unmounted.
+#[must_use]
+pub fn containing_directory_missing(dir: &Path) -> String {
+    format!("the containing directory {} is missing", dir.display())
+}
+
+/// Whether an unknown-existence reason says the location itself is
+/// missing (a containing directory or a repository), as opposed to a fact
+/// that needs the network.
+#[must_use]
+pub fn is_location_missing(reason: &str) -> bool {
+    (reason.starts_with("the containing directory ") || reason.starts_with("the repository "))
+        && reason.ends_with(" is missing")
+}
+
+/// Whether something is at `path` (not following a final symlink). Absence
+/// is proven only inside an existing directory (D1): when the parent is
+/// missing too, the result is unknown.
+///
+/// # Errors
+/// An I/O error other than not-found.
+pub(crate) fn locate_path(path: &Path, fs: &dyn FsPort) -> io::Result<Existence> {
+    if fs.lstat(path)?.is_some() {
+        return Ok(Existence::Exists);
+    }
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(Existence::Gone);
+    };
+    Ok(match fs.lstat(parent)? {
+        Some(FileKind::Dir) => Existence::Gone,
+        Some(FileKind::Symlink) if fs.realpath(parent).is_ok() => Existence::Gone,
+        _ => Existence::Unknown(containing_directory_missing(parent)),
+    })
 }
