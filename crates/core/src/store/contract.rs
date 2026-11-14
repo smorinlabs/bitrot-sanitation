@@ -597,6 +597,7 @@ fn primitives_enforce_constraints(store: &dyn Store) {
                         reason: "pinned".to_owned(),
                         needs_validation: false,
                         now: NOW.to_owned(),
+                        checked_at: NOW.to_owned(),
                     },
                 )
             }),
