@@ -808,10 +808,14 @@ impl Services<'_> {
         })
     }
 
-    /// `object update --status keep|active` (FR-OBJ-4).
+    /// `object update --status keep|active` (FR-OBJ-4): `keep` pins an
+    /// `active`, `blocked`, or `ready` object; `active` unpins a `keep`
+    /// object, deriving `active` or `blocked` from its open blockers.
     ///
     /// # Errors
-    /// `BROT201` for another status; `BROT301`; storage failure.
+    /// `BROT201` for another status; `BROT301`; `BROT508` for a `cleaning`
+    /// object (design §9); `BROT503` for any other current status the
+    /// change does not apply to; storage failure.
     pub fn object_update(
         &self,
         caller: &Caller,
@@ -825,7 +829,29 @@ impl Services<'_> {
         };
         let now = self.now();
         store::write(self.store, |tx| {
-            require_object(tx, id)?;
+            let current = require_object(tx, id)?.status;
+            let allowed = match status {
+                Status::Keep => matches!(current, Status::Active | Status::Blocked | Status::Ready),
+                _ => current == Status::Keep,
+            };
+            if current == Status::Cleaning {
+                return Err(BrotError::new(
+                    ErrorCode::CleanClaimRefused,
+                    format!("{id} is being cleaned; it cannot be updated"),
+                ));
+            }
+            if !allowed {
+                let verb = if status == Status::Keep {
+                    "pin"
+                } else {
+                    "unpin"
+                };
+                return Err(BrotError::new(
+                    ErrorCode::NotCleanable,
+                    format!("cannot {verb} {id}: it is {current}"),
+                )
+                .with_hint(format!("run 'brot object view {id}'")));
+            }
             let actor = self.actor(tx, caller, &now)?;
             self.log(
                 tx,
@@ -1200,6 +1226,22 @@ mod tests {
         }
     }
 
+    fn seed_status(w: &World, id: ObjectId, status: Status) {
+        store::write(&w.store, |tx| {
+            let o = require_object(tx, id)?;
+            tx.set_status(
+                id,
+                &StatusUpdate {
+                    status,
+                    reason: "seeded".to_owned(),
+                    needs_validation: o.needs_validation,
+                    now: "2026-11-12T08:00:00.000Z".to_owned(),
+                },
+            )
+        })
+        .unwrap();
+    }
+
     fn caller(source: Source) -> Caller {
         Caller {
             session: None,
@@ -1224,6 +1266,37 @@ mod tests {
             let id = w.register(Source::Hook).id;
             let o = w.svc().object_validate(&caller(source), id, false).unwrap();
             assert!(!o.needs_validation, "{source}");
+        }
+    }
+
+    #[test]
+    fn update_allows_pin_only_from_live_and_unpin_only_from_keep() {
+        for &current in Status::ALL {
+            for target in [Status::Keep, Status::Active] {
+                let w = World::new();
+                let id = w.register(Source::Human).id;
+                seed_status(&w, id, current);
+                let result = w.svc().object_update(&caller(Source::Human), id, target);
+                let allowed = match target {
+                    Status::Keep => {
+                        matches!(current, Status::Active | Status::Blocked | Status::Ready)
+                    }
+                    _ => current == Status::Keep,
+                };
+                if allowed {
+                    let o = result.unwrap();
+                    assert_eq!(o.status, target, "{current} -> {target}");
+                } else {
+                    let e = result.unwrap_err();
+                    let want = if current == Status::Cleaning {
+                        ErrorCode::CleanClaimRefused
+                    } else {
+                        ErrorCode::NotCleanable
+                    };
+                    assert_eq!(e.code, want, "{current} -> {target}");
+                    assert_eq!(w.object(id).status, current, "{current} -> {target}");
+                }
+            }
         }
     }
 }
