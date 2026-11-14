@@ -37,6 +37,34 @@ pub const NON_SCOPING_ACTIONS: &[Action] = &[
 /// Result alias for store calls.
 pub type StoreResult<T> = Result<T, BrotError>;
 
+/// One harness's `hook_events` summary (FR-HOOK-9), from
+/// [`StoreRead::hook_event_stats`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookEventStats {
+    /// The harness.
+    pub harness: Harness,
+    /// Its newest row, whenever it was received.
+    pub last: HookEventRow,
+    /// The plugin version of its newest row that carries one.
+    pub plugin_version: Option<String>,
+    /// Rows received at or after `since`.
+    pub events: usize,
+    /// Of those, rows with outcome `error`.
+    pub errors: usize,
+}
+
+/// Registrations created at or after a time (FR-HOOK-5a), from
+/// [`StoreRead::registration_stats`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegistrationStats {
+    /// `unattributed` ones: no session was resolved, so no harness is known.
+    pub unattributed: usize,
+    /// Explicit `agent` and `agent-requested` ones, per harness of the
+    /// session they resolved to, in harness text order; harnesses with none
+    /// are absent.
+    pub resolved: Vec<(Harness, usize)>,
+}
+
 /// Reads, inside a read or write transaction.
 pub trait StoreRead {
     /// The database's stable machine ID (FR-HOOK-5b).
@@ -160,6 +188,20 @@ pub trait StoreRead {
     /// # Errors
     /// Storage failure.
     fn hook_events(&self) -> StoreResult<Vec<HookEventRow>>;
+
+    /// A summary per harness that has any `hook_events` row, in harness
+    /// text order, counting rows received at or after `since` (FR-HOOK-9).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn hook_event_stats(&self, since: &str) -> StoreResult<Vec<HookEventStats>>;
+
+    /// Counts of the registrations created at or after `since`
+    /// (FR-HOOK-5a).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn registration_stats(&self, since: &str) -> StoreResult<RegistrationStats>;
 }
 
 /// Writes, inside one write transaction. No primitive changes an

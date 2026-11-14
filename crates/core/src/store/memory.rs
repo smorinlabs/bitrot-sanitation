@@ -8,7 +8,9 @@ use std::sync::Mutex;
 
 mod dump;
 
-use super::{NON_SCOPING_ACTIONS, Store, StoreRead, StoreResult, StoreTx};
+use super::{
+    HookEventStats, NON_SCOPING_ACTIONS, RegistrationStats, Store, StoreRead, StoreResult, StoreTx,
+};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState, Harness, HookEventRow,
@@ -255,6 +257,62 @@ impl StoreRead for State {
 
     fn hook_events(&self) -> StoreResult<Vec<HookEventRow>> {
         Ok(self.hook_events.clone())
+    }
+
+    fn hook_event_stats(&self, since: &str) -> StoreResult<Vec<HookEventStats>> {
+        let mut out: Vec<HookEventStats> = Vec::new();
+        for e in &self.hook_events {
+            let recent = e.received_at.as_str() >= since;
+            let error = recent && e.outcome == crate::model::HookOutcome::Error;
+            match out.iter_mut().find(|s| s.harness == e.harness) {
+                Some(s) => {
+                    s.last = e.clone();
+                    if e.plugin_version.is_some() {
+                        s.plugin_version.clone_from(&e.plugin_version);
+                    }
+                    s.events += usize::from(recent);
+                    s.errors += usize::from(error);
+                }
+                None => out.push(HookEventStats {
+                    harness: e.harness,
+                    last: e.clone(),
+                    plugin_version: e.plugin_version.clone(),
+                    events: usize::from(recent),
+                    errors: usize::from(error),
+                }),
+            }
+        }
+        out.sort_by_key(|s| s.harness.as_str());
+        Ok(out)
+    }
+
+    fn registration_stats(&self, since: &str) -> StoreResult<RegistrationStats> {
+        let mut stats = RegistrationStats::default();
+        for r in self
+            .registrations
+            .iter()
+            .filter(|r| r.created_at.as_str() >= since)
+        {
+            match r.source {
+                Source::Unattributed => stats.unattributed += 1,
+                Source::Agent | Source::AgentRequested => {
+                    let Some(h) = r
+                        .session_id
+                        .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+                        .map(|s| s.harness)
+                    else {
+                        continue;
+                    };
+                    match stats.resolved.iter_mut().find(|(k, _)| *k == h) {
+                        Some((_, n)) => *n += 1,
+                        None => stats.resolved.push((h, 1)),
+                    }
+                }
+                Source::Hook | Source::Human => {}
+            }
+        }
+        stats.resolved.sort_by_key(|(h, _)| h.as_str());
+        Ok(stats)
     }
 }
 
