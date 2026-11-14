@@ -281,3 +281,31 @@ fn an_empty_brot_config_is_unset() {
         .assert()
         .code(2);
 }
+
+/// A `BROT_CONFIG` that is not UTF-8 is used as the path it names, exactly
+/// as `--config` would use it, never ignored as if unset.
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_brot_config_behaves_like_the_flag() {
+    use std::os::unix::ffi::OsStrExt;
+    let s = Sandbox::new("cfg-non-utf8");
+    let mut raw = s.root.as_os_str().as_bytes().to_vec();
+    raw.extend_from_slice(b"/conf-\xff.toml");
+    let path = std::ffi::OsStr::from_bytes(&raw);
+    let code = |cmd: &mut Command| {
+        let out = cmd
+            .args(["object", "list", "--all", "--json"])
+            .output()
+            .expect("run");
+        let v: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_default();
+        (out.status.code(), v["error"]["code"].clone())
+    };
+    let by_flag = code(s.brot(&s.root).arg("--config").arg(path));
+    let by_env = code(s.brot(&s.root).env("BROT_CONFIG", path));
+    assert_eq!(
+        by_flag.0,
+        Some(1),
+        "the flag names a missing file: {by_flag:?}"
+    );
+    assert_eq!(by_env, by_flag);
+}

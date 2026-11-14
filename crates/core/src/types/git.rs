@@ -479,6 +479,11 @@ pub fn is_legacy_branch_merged(reference: &str) -> bool {
         && BranchMergedRef::parse(reference).is_none()
 }
 
+/// What to do when merged work cannot be recognized. `<blocker>` is
+/// replaced with the blocker's ID by the evaluating service.
+const RESOLVE_ADVICE: &str = "if the work was merged in another form, resolve this blocker by \
+     hand (`brot blocker resolve <blocker>`) or replace it with a pr-merged-or-closed blocker";
+
 /// Evaluate `branch-merged` with local git only (design §6.2).
 fn branch_merged(reference: &str, ports: &EvalPorts<'_>) -> Tri {
     let Some(r) = BranchMergedRef::parse(reference) else {
@@ -519,6 +524,20 @@ fn branch_merged(reference: &str, ports: &EvalPorts<'_>) -> Tri {
         };
     };
     let unknown = |e: io::Error| Tri::Unknown(format!("git: {e}"));
+    // Review N4: the recorded commit was rewritten away and pruned. Never
+    // fall back to anything that could read as merged.
+    match git.commit_exists(repo, recorded) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Tri::Unknown(format!(
+                "the commit recorded when the blocker was added ({}) no longer exists in {} \
+                 (rewritten, then garbage-collected); {RESOLVE_ADVICE}",
+                recorded.get(..12).unwrap_or(recorded),
+                r.repo
+            ));
+        }
+        Err(e) => return unknown(e),
+    }
     match git.is_ancestor(repo, current, base) {
         Ok(true) => {}
         Ok(false) => return Tri::False,
@@ -533,11 +552,11 @@ fn branch_merged(reference: &str, ports: &EvalPorts<'_>) -> Tri {
 
 /// The branch already sat in its base when the blocker was added (review
 /// E1): only its own later commits, brought into the base by a merge
-/// commit, satisfy it. The tip must have moved, must not be the base tip,
-/// and must not be one of the base's own first-parent commits since the
-/// recorded tip, nor an ancestor of the recorded tip (a ref moved
-/// backwards). Work fast-forwarded into the base is indistinguishable
-/// from moving the branch onto the base, so it stays false.
+/// commit, satisfy it. An unmoved tip, or one moved behind the recorded
+/// tip, is false. A tip that moved onto the base tip or the base's own
+/// first-parent commits since the recorded tip is unknown (review N2):
+/// work fast-forwarded into the base and a branch synced to its base look
+/// the same.
 fn own_commits_merged(
     git: &dyn crate::ports::GitPort,
     repo: &Path,
@@ -552,17 +571,31 @@ fn own_commits_merged(
             r.reference, r.base
         ))
     };
-    if current == recorded || current == base {
+    // Not moved, or moved back to (or under) the recorded tip.
+    if current == recorded {
         return not_yet();
     }
-    // Moved back to (or onto something already under) the recorded tip.
     match git.is_ancestor(repo, current, recorded) {
         Ok(true) => return not_yet(),
         Ok(false) => {}
         Err(e) => return Tri::Unknown(format!("git merge-base: {e}")),
     }
+    // Moved into the base's own history (synced, pulled, fast-forwarded):
+    // merged work and a moved ref look the same, so it cannot be judged.
+    // Unknown keeps an open blocker open and a satisfied one satisfied
+    // (review N2).
+    let into_base = || {
+        Tri::Unknown(format!(
+            "{} now points into {}'s own history; whether its commits were merged \
+             cannot be told",
+            r.reference, r.base
+        ))
+    };
+    if current == base {
+        return into_base();
+    }
     match git.first_parent_commits(repo, recorded, base) {
-        Ok(chain) if chain.iter().any(|c| c == current) => not_yet(),
+        Ok(chain) if chain.iter().any(|c| c == current) => into_base(),
         Ok(_) => Tri::True,
         Err(e) => Tri::Unknown(format!("git rev-list: {e}")),
     }
@@ -579,15 +612,17 @@ fn recorded_work_merged(
 ) -> Tri {
     let in_base = match git.is_ancestor(repo, recorded, &r.base) {
         Ok(true) => Ok(true),
-        Ok(false) => git
-            .has_unmerged_patches(repo, &r.base, recorded)
-            .map(|unmerged| !unmerged),
+        Ok(false) => git.patches_in_base(repo, &r.base, recorded),
         Err(e) => Err(e),
     };
     match in_base {
         Ok(true) => Tri::True,
+        // Accepted limit (review N3): rewritten work stays false; the
+        // current tip is never accepted instead, since a reset onto another
+        // merged branch would then satisfy the blocker.
         Ok(false) => Tri::FalseBecause(format!(
-            "the commits recorded when the blocker was added ({}) are not in {}",
+            "the commits recorded when the blocker was added ({}) are not in {}: they were \
+             rewritten (amend, squash, rebase with edits) or never merged; {RESOLVE_ADVICE}",
             recorded.get(..12).unwrap_or(recorded),
             r.base
         )),

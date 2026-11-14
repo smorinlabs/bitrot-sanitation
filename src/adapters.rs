@@ -179,12 +179,41 @@ impl GitPort for GitCli {
             .collect())
     }
 
-    fn has_unmerged_patches(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool> {
+    fn commit_exists(&self, repo: &Path, sha: &str) -> io::Result<bool> {
+        let spec = format!("{sha}^{{commit}}");
+        let out = Self::run(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &spec,
+            ],
+        )?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(io::Error::other(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            )),
+        }
+    }
+
+    fn patches_in_base(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool> {
         if [base, head].iter().any(|r| r.starts_with('-')) {
             return Err(io::Error::other("a revision may not start with '-'"));
         }
+        // `git cherry` skips merge commits, so a range holding one (an
+        // evil merge, a hand-made resolution) is never proved (review N1).
+        let range = format!("{base}..{head}");
+        let merges =
+            Self::stdout_line(repo, &["rev-list", "--merges", "--end-of-options", &range])?;
+        if !merges.is_empty() {
+            return Ok(false);
+        }
         let text = Self::stdout_line(repo, &["cherry", base, head])?;
-        Ok(text.lines().any(|l| l.starts_with('+')))
+        Ok(text.lines().next().is_some() && !text.lines().any(|l| l.starts_with('+')))
     }
 
     fn first_parent_commits(
@@ -504,8 +533,12 @@ impl GitPort for HookGit {
         GitCli.local_branches(repo)
     }
 
-    fn has_unmerged_patches(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool> {
-        GitCli.has_unmerged_patches(repo, base, head)
+    fn patches_in_base(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool> {
+        GitCli.patches_in_base(repo, base, head)
+    }
+
+    fn commit_exists(&self, repo: &Path, sha: &str) -> io::Result<bool> {
+        GitCli.commit_exists(repo, sha)
     }
 
     fn first_parent_commits(
