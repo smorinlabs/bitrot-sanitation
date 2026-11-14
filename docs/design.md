@@ -581,6 +581,14 @@ No `git worktree prune` is ever run: it acts on every worktree in the repository
 1. the leased command for a person to run, `git push --force-with-lease=refs/heads/<name>:<sha> <remote> :refs/heads/<name>`. `<sha>` is the SHA of the tracking ref `refs/remotes/<remote>/<name>` that stage 5 read. The lease makes the push fail when the branch has moved on the server. The full ref name keeps a same-named tag from being matched (§9.7);
 2. the instruction to run `brot object mark-cleaned <id>` afterwards.
 
+The wording follows the cloud case (§11, P06):
+
+```
+obj_14 is a remote branch; brot does not delete it. Run:
+  git push --force-with-lease=refs/heads/fix:<sha> origin :refs/heads/fix
+then: brot object mark-cleaned obj_14
+```
+
 - **Exit status and code.** As for a `cloud` object: the command exits 0 for that object and no error code is involved. Printing proves nothing was deleted, so the object keeps its status, and the final status after such a plan is never `cleaned`.
 - **No tracking ref, no command.** The lease needs the SHA, and brot makes no network call to learn it. brot never prints a push without a lease. Step 2b reads a remote branch whose tracking ref is absent as `unknown` (§2): the clean refuses with `BROT502`, exit 5, and writes nothing. The message gives the command that creates the tracking ref, `git fetch <remote> refs/heads/<name>:refs/remotes/<remote>/<name>`; after it, the clean prints the leased command.
 - **After the push.** In an ordinary clone the push removes the tracking ref; `locate` then reads the branch as `unknown`, and `object mark-cleaned` finishes (§2). A `--single-branch` clone keeps the tracking ref, and `mark-cleaned` then answers `BROT503`. The printed text says so and gives the command that removes the tracking ref only if it still has the leased value: `git update-ref -d refs/remotes/<remote>/<name> <sha>`.
