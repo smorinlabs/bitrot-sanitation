@@ -131,12 +131,17 @@ pub struct Recognized {
 
 /// Recognize the objects a shell command created (FR-OBJ-9). Pure.
 ///
+/// A list holding `||` registers nothing: its exit status does not prove
+/// that any one command in it ran and succeeded. A shell keyword, `{`, a
+/// subshell, a function definition or an expanded command name stops
+/// recognition for the rest of the line, because later lines may be a
+/// body that never ran.
+///
 /// The working directory is followed through the chain: `cd` (or
-/// `pushd`) moves it for the rest of its `&&` list, as long as no `||`
-/// precedes the later command in that list. After `;`, a newline or `&`,
-/// inside a pipeline, after a subshell or after any command that could
-/// move it (`popd`, `source`, `eval`, a keyword, an expanded command
-/// name), it is unknown. Then only absolute paths still resolve.
+/// `pushd`) moves it for the rest of its `&&` list. After `;`, a newline
+/// or `&`, inside a pipeline, or after a command that could move it
+/// (`popd`, `source`, `eval`), it is unknown. Then only absolute paths
+/// still resolve.
 #[must_use]
 pub fn recognize_command(call: &CommandCall<'_>, cloud: &[CloudRecognizer]) -> Recognized {
     let mut out = Recognized::default();
@@ -153,6 +158,7 @@ pub fn recognize_command(call: &CommandCall<'_>, cloud: &[CloudRecognizer]) -> R
         pr_creates: 0,
         pr_blocked: false,
         pr_at: None,
+        stopped: false,
     };
     let cmds = &script.commands;
     let mut start = 0;
@@ -210,10 +216,13 @@ const GIT_ENV: &[&str] = &[
 ];
 
 /// Command names after which the working directory is unknown.
-const MOVES_CWD: &[&str] = &[
-    "popd", "source", ".", "eval", "exec", "builtin", "command", "if", "then", "else", "elif",
-    "fi", "do", "done", "while", "until", "for", "case", "esac", "select", "function", "!", "time",
-    "coproc", "[[", "]]",
+const MOVES_CWD: &[&str] = &["popd", "source", ".", "eval", "exec", "builtin", "command"];
+
+/// Shell keywords: a compound command starts, so later commands on the
+/// line may be a body that never ran.
+const KEYWORDS: &[&str] = &[
+    "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "case", "esac",
+    "select", "function", "!", "time", "coproc", "[[", "]]",
 ];
 
 /// What one command does to the working directory.
@@ -235,6 +244,8 @@ struct State<'a> {
     pr_blocked: bool,
     /// Where the PR candidate goes, and the directory `gh` ran in.
     pr_at: Option<(usize, Option<PathBuf>)>,
+    /// A compound command started: nothing more registers.
+    stopped: bool,
 }
 
 impl State<'_> {
@@ -246,22 +257,16 @@ impl State<'_> {
     ) {
         let mut local = self.cwd.clone();
         let mut moved = false;
-        let mut cd_seen = false;
-        let mut or_seen = false;
+        let quiet = list.iter().any(|(_, op)| *op == Some(Op::Or));
         let mut start = 0;
         while start < list.len() {
             let mut end = start;
             while end + 1 < list.len() && list[end].1 == Some(Op::Pipe) {
                 end += 1;
             }
-            if cd_seen && or_seen {
-                // `a || cd x && b`, `cd x || a && b`: b may run without
-                // the cd.
-                local = None;
-            }
             let pipeline = end > start;
             for (cmd, _) in &list[start..=end] {
-                let effect = self.command(cmd, local.as_deref(), cloud, out);
+                let effect = self.command(cmd, local.as_deref(), quiet, cloud, out);
                 match effect {
                     Effect::Neutral => {}
                     Effect::Cd(_) | Effect::Unknown if pipeline => {
@@ -273,16 +278,12 @@ impl State<'_> {
                     Effect::Cd(dir) => {
                         local = dir;
                         moved = true;
-                        cd_seen = true;
                     }
                     Effect::Unknown => {
                         local = None;
                         moved = true;
                     }
                 }
-            }
-            if list[end].1 == Some(Op::Or) {
-                or_seen = true;
             }
             start = end + 1;
         }
@@ -293,15 +294,17 @@ impl State<'_> {
     }
 
     /// Recognize one command run in `cwd`, and report its effect on the
-    /// working directory.
+    /// working directory. A `quiet` command registers nothing.
     fn command(
         &mut self,
         cmd: &lex::SimpleCommand,
         cwd: Option<&Path>,
+        quiet: bool,
         cloud: &[CloudRecognizer],
         out: &mut Recognized,
     ) -> Effect {
-        if cmd.opaque {
+        if self.stopped || cmd.opaque {
+            self.stopped = true;
             return Effect::Unknown;
         }
         let mut assigned_git_env = false;
@@ -316,11 +319,13 @@ impl State<'_> {
             self.git_env |= assigned_git_env;
             return Effect::Neutral;
         };
-        let Some(name) = first.as_deref() else {
+        let Some(name) = first.as_deref().filter(|n| !KEYWORDS.contains(n)) else {
+            // `if`, `{`, `f()`, `$CMD`, …
+            self.stopped = true;
             return Effect::Unknown;
         };
         let static_argv: Option<Vec<String>> = argv.iter().cloned().collect();
-        if let Some(argv) = &static_argv {
+        if let Some(argv) = static_argv.as_ref().filter(|_| !quiet) {
             for r in cloud.iter().filter(|r| argv.starts_with(&r.pattern)) {
                 out.cloud.push(CloudMatch {
                     pattern: r.pattern.clone(),
@@ -332,6 +337,7 @@ impl State<'_> {
         match name {
             "git" => {
                 if let Some(argv) = &static_argv
+                    && !quiet
                     && !assigned_git_env
                     && !self.git_env
                 {
@@ -344,10 +350,11 @@ impl State<'_> {
                     && argv.get(2).cloned().flatten().as_deref() == Some("create")
                 {
                     self.pr_creates += 1;
-                    self.pr_blocked |= argv[3..]
-                        .iter()
-                        .flatten()
-                        .any(|a| matches!(a.as_str(), "-w" | "--web" | "--dry-run"));
+                    self.pr_blocked |= quiet
+                        || argv[3..]
+                            .iter()
+                            .flatten()
+                            .any(|a| matches!(a.as_str(), "-w" | "--web" | "--dry-run"));
                     self.pr_at = Some((out.candidates.len(), cwd.map(Path::to_path_buf)));
                 }
                 Effect::Neutral

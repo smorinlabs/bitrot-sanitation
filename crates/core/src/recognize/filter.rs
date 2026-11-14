@@ -3,7 +3,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use super::{Candidate, join_logical};
-use crate::ports::Ports;
+use crate::ports::{FileKind, Ports};
 use crate::types::{Locator, TypeRegistry};
 
 /// The built-in exclusions under the home directory (FR-OBJ-9a): harness
@@ -25,12 +25,17 @@ const HOME_EXCLUSIONS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exclusions {
     prefixes: Vec<PathBuf>,
+    /// Without a home directory the harness paths are unknown, so no new
+    /// file is registered.
+    home_known: bool,
 }
 
 impl Exclusions {
     /// The built-in list plus `recognize.file-exclude-prefixes`. A
     /// configured `~` or `~/…` is under `home`; without a home it is
-    /// dropped, as is a relative entry (it names no fixed place).
+    /// dropped, as is a relative entry (it names no fixed place). With no
+    /// `home`, file candidates are rejected: the harness paths cannot be
+    /// excluded.
     #[must_use]
     pub fn new(home: Option<&Path>, configured: &[String]) -> Self {
         let mut prefixes: Vec<PathBuf> = home
@@ -49,7 +54,10 @@ impl Exclusions {
             };
             prefixes.extend(p);
         }
-        Self { prefixes }
+        Self {
+            prefixes,
+            home_known: home.is_some(),
+        }
     }
 
     /// The prefix or rule that excludes either spelling of a path.
@@ -148,10 +156,40 @@ fn judge(
             }
             Err(e) => return Err(format!("checking {}: {e}", field("ref"))),
         },
+        "worktree" => linked_root(c, Path::new(field("path")), ports)?,
         "file" => file_rules(c, Path::new(field("path")), ports, exclusions)?,
         _ => {}
     }
     Ok(loc)
+}
+
+/// `WorktreeType::canonicalize` resolves any path to the work tree that
+/// holds it. `git worktree add` makes a linked worktree at the path it is
+/// given, so the path must be that root, and the root must hold a `.git`
+/// file (a primary checkout holds a directory).
+fn linked_root(c: &Candidate, root: &Path, ports: &Ports<'_>) -> Result<(), String> {
+    let typed = Path::new(&c.raw.input);
+    let requested = match &c.raw.cwd {
+        _ if typed.is_absolute() => typed.to_path_buf(),
+        Some(cwd) => cwd.join(typed),
+        None => return Err("a relative path with no directory".to_owned()),
+    };
+    let real = ports
+        .fs
+        .realpath(&requested)
+        .map_err(|e| format!("resolving {}: {e}", requested.display()))?;
+    if real != root {
+        return Err(format!(
+            "{} is inside the work tree {}, not its root",
+            real.display(),
+            root.display()
+        ));
+    }
+    match ports.fs.lstat(&root.join(".git")) {
+        Ok(Some(FileKind::File)) => Ok(()),
+        Ok(_) => Err(format!("{} is not a linked worktree", root.display())),
+        Err(e) => Err(format!("checking {}: {e}", root.display())),
+    }
 }
 
 /// FR-OBJ-9a: not under an excluded prefix, and outside any git work tree.
@@ -161,6 +199,11 @@ fn file_rules(
     ports: &Ports<'_>,
     exclusions: &Exclusions,
 ) -> Result<(), String> {
+    if !exclusions.home_known {
+        return Err(
+            "the home directory is unknown, so the harness paths cannot be excluded".to_owned(),
+        );
+    }
     let typed = Path::new(&c.raw.input);
     let lexical = match &c.raw.cwd {
         Some(cwd) => join_logical(cwd, typed),

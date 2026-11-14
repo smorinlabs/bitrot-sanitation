@@ -372,10 +372,6 @@ fn chained_commands_are_each_recognized() {
             ],
         ),
         ("git branch a | cat", &["git-branch branch:a cwd=/r/demo"]),
-        (
-            "git status || git branch a",
-            &["git-branch branch:a cwd=/r/demo"],
-        ),
         ("git branch a &", &["git-branch branch:a cwd=/r/demo"]),
         (
             "git branch a & git branch b",
@@ -438,10 +434,6 @@ fn a_cd_in_an_and_chain_moves_the_directory_for_the_rest_of_it() {
             &["git-branch branch:n cwd=/r/demo/my dir"],
         ),
         (
-            "cd sub && git branch n || echo failed",
-            &["git-branch branch:n cwd=/r/demo/sub"],
-        ),
-        (
             "cd sub && git branch a; git branch b",
             &["git-branch branch:a cwd=/r/demo/sub"],
         ),
@@ -454,6 +446,57 @@ fn a_cd_in_an_and_chain_moves_the_directory_for_the_rest_of_it() {
             &["git-branch branch:a cwd=/r/demo"],
         ),
     ]);
+}
+
+/// With `||` in a list, exit 0 does not prove that any one command in it
+/// ran and succeeded, so the list registers nothing.
+#[test]
+fn a_list_with_an_or_registers_nothing() {
+    check_none(&[
+        "git status || git branch a",
+        "cd sub && git branch n || echo failed",
+        "git checkout -b main || git checkout main",
+        "git worktree add /abs/x || true",
+        "git worktree add sub || true",
+        "git -C /abs branch y || exit 1",
+    ]);
+    assert!(
+        gh(
+            "gh pr create --fill || gh pr view --json url -q .url",
+            Some(PR_URL)
+        )
+        .is_empty()
+    );
+    let mut c = call("gcloud run deploy a || true");
+    c.failed = false;
+    assert!(recognize_command(&c, &gcloud()).cloud.is_empty());
+    // Other lists on the line still count.
+    assert_eq!(
+        run("git status || true; git branch a"),
+        ["git-branch branch:a cwd=/r/demo"]
+    );
+}
+
+/// After a keyword, `{`, or a function definition, later lines may be a
+/// body that never ran: nothing more on the line registers.
+#[test]
+fn nothing_registers_after_a_compound_command_starts() {
+    check_none(&[
+        "if [ -d /abs/x ]; then\necho ok\nelse\ngit worktree add /abs/x -b y\nfi",
+        "f() {\ngit worktree add /abs/x\n}",
+        "f () {\ngit worktree add /abs/x\n}",
+        "{ true; }; git worktree add /abs/x",
+        "while false; do git -C /abs branch y; done",
+        "for d in a; do\ngit worktree add /abs/$d\ndone",
+        "case x in\n*) git worktree add /abs/x;;\nesac",
+        "! git branch x",
+        "$GIT branch x; git -C /abs branch y",
+    ]);
+    // Commands before the compound command still count.
+    assert_eq!(
+        run("git branch a; if true; then git branch b; fi"),
+        ["git-branch branch:a cwd=/r/demo"]
+    );
 }
 
 #[test]
@@ -1013,6 +1056,7 @@ fn world() -> (FakeFs, FakeGit) {
     fs.dir("/r/demo/.git")
         .dir("/r/demo/sub")
         .dir("/r/demo/wt/x-fix")
+        .file("/r/demo/wt/x-fix/.git")
         .file("/r/demo/notes.txt")
         .dir("/scratch")
         .file("/scratch/out.csv")
@@ -1087,6 +1131,59 @@ fn recognized_git_objects_are_canonicalized_and_must_exist() {
     assert_eq!(f.rejected[0].candidate.raw.input, "nope");
     assert!(
         f.rejected[0].reason.contains("refs/heads/nope"),
+        "{}",
+        f.rejected[0].reason
+    );
+}
+
+/// `WorktreeType::canonicalize` resolves any path to the work tree that
+/// holds it; a recognized worktree must be that root, and linked.
+#[test]
+fn a_worktree_candidate_must_be_a_linked_worktree_root() {
+    let f = filter_in(
+        vec![
+            cand("worktree", "sub", Rule::GitWorktreeAdd),
+            cand("worktree", ".", Rule::GitWorktreeAdd),
+            cand("worktree", "/r/demo", Rule::GitWorktreeAdd),
+            cand("worktree", "wt/x-fix", Rule::GitWorktreeAdd),
+            cand("worktree", "wt/x-fix/", Rule::GitWorktreeAdd),
+        ],
+        &[],
+    );
+    assert_eq!(
+        accepted_keys(&f),
+        [
+            "worktree:/r/demo/wt/x-fix?repo=/r/demo/.git",
+            "worktree:/r/demo/wt/x-fix?repo=/r/demo/.git",
+        ]
+    );
+    let rejected: Vec<&str> = f
+        .rejected
+        .iter()
+        .map(|r| r.candidate.raw.input.as_str())
+        .collect();
+    assert_eq!(rejected, ["sub", ".", "/r/demo"]);
+}
+
+/// Without a home directory the harness exclusions cannot be applied, so
+/// no new file is registered.
+#[test]
+fn files_need_a_known_home_directory() {
+    let (fs, git) = world();
+    let ports = Ports { fs: &fs, git: &git };
+    let ex = Exclusions::new(None, &[]);
+    let f = filter_candidates(
+        vec![
+            file("/scratch/out.csv"),
+            cand("pr", PR_URL, Rule::GhPrCreate),
+        ],
+        &builtin_registry(),
+        &ports,
+        &ex,
+    );
+    assert_eq!(accepted_keys(&f), [format!("pr:{PR_URL}")]);
+    assert!(
+        f.rejected[0].reason.contains("home"),
         "{}",
         f.rejected[0].reason
     );
