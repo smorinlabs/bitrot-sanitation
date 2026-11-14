@@ -980,12 +980,14 @@ T4 is owned by its own session and is not edited here. These are the points its 
 |---|---|
 | DEP-01 session register | Covered by `brot hook <h> session-start` (payload) and the auto-create in §10.2. No separate command is needed. |
 | DEP-02, DEP-08 | `--json`/`-o json` everywhere, the exit table in §14, and `brot --version -o json`. |
-| DEP-03 hook entry point | `brot hook <harness> <event>`, with event names per §10.3. Plugin version: the payload's plugin-root variable (`CLAUDE_PLUGIN_ROOT`, `PLUGIN_ROOT`, `MUSE_PLUGIN_ROOT`) is read to locate the manifest and stored in `hook_events.plugin_version`. |
+| DEP-03 hook entry point | `brot hook <harness> <event>`, with event names per §10.3. Plugin version: the hook process's plugin-root environment variable (`MUSE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_ROOT`, `PLUGIN_ROOT`, in that order; amended in P04-T06, the payload carries none) is read to locate the manifest and stored in `hook_events.plugin_version`. The full contract for T4 is `docs/hook-contract.md`. |
 | DEP-13 | `hook_events` table; `brot session view <id>` shows events received. |
 | HC-07a / conflict C-1 (pre-tool pass-through) | **Compatible without a requirement change.** `brot hook <h> pre-tool` is accepted as an `ignored` event (§10.1). Shipping that hook declaration is T4's call. FR-HOOK-16 still holds, because `brot` installs nothing and acts on nothing pre-tool. |
 | C-3 project-level default mode | **Met** through R5.1's project layer (§13). |
 | C-2 stored cleanup policy, C-4 worktree archive and local-branch backup modes | **Not adopted.** They reopen D-3 and D-4, which this phase does not do. Partial seams already exist: local-branch backup refs (§6.2), and config layering a policy key could join. Reopening either is an owner decision for a later phase. |
 | OpenCode env injection | Exact prefix format `BROT_SESSION=opencode:<sessionID> ` (§10.3). |
+| OpenCode fork parent (P04) | The plugin should add a top-level `forkedFrom` (the parent session ID) to `session-forked`; without it the fork link is normally missing while OpenCode runs (§10.3). |
+| Session-start background refresh (P04) | With `session-start` in `evaluate.triggers`, a session-start hook may leave a detached `brot blocker evaluate` child that calls `gh`, bounded at 120 s, one per session (§5). |
 | Command spellings | Use §12.2's canonical paths. |
 
 ---
