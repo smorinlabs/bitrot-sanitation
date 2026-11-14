@@ -1079,8 +1079,15 @@ impl Services<'_> {
             )?;
             let requested =
                 (verified != Verified::Exists).then_some((Status::Cleaned, why.as_str()));
+            // The check stamps `status_checked_at` only when it confirms
+            // the stored status; a change to `cleaned` stamps it anyway.
+            let confirms = match verified {
+                Verified::Gone => true,
+                Verified::Exists => !matches!(current, Status::Cleaned | Status::Gone),
+                Verified::Unverifiable => false,
+            };
             Ok(MarkCleaned {
-                object: Self::refresh(tx, id, requested, None, true, &now)?,
+                object: Self::refresh(tx, id, requested, None, confirms, &now)?,
                 verified,
             })
         })?;
@@ -1755,5 +1762,47 @@ mod tests {
             assert_eq!(out.object.status, Status::Cleaned, "{current}");
             assert_eq!(out.verified, Verified::Unverifiable, "{current}");
         }
+    }
+
+    #[test]
+    fn mark_cleaned_stamps_only_a_check_that_confirms_the_stored_status() {
+        let human = caller(Source::Human);
+
+        // A file found present again contradicts a stored `cleaned`.
+        let w = World::new();
+        let id = w.register(Source::Human).id;
+        clean_and_recreate(&w, id);
+        let cleaned = w.object(id);
+        assert_eq!(cleaned.status, Status::Cleaned);
+        let e = w.svc().object_mark_cleaned(&human, id, None).unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotCleanable);
+        let after = w.object(id);
+        assert_eq!(after.status, Status::Cleaned);
+        assert_eq!(
+            after.status_checked_at, cleaned.status_checked_at,
+            "exists vs cleaned"
+        );
+
+        // A file verified gone again confirms a stored `cleaned`.
+        w.fs.remove(PATH);
+        let out = w.svc().object_mark_cleaned(&human, id, None).unwrap();
+        assert_eq!(out.verified, Verified::Gone);
+        assert!(
+            out.object.status_checked_at > after.status_checked_at,
+            "gone confirms"
+        );
+
+        // An unverifiable PR confirms nothing once it is already cleaned.
+        let w = World::new();
+        let pr = register_pr(&w);
+        let first = w.svc().object_mark_cleaned(&human, pr, None).unwrap();
+        assert_eq!(first.object.status, Status::Cleaned);
+        let again = w.svc().object_mark_cleaned(&human, pr, None).unwrap();
+        assert_eq!(again.verified, Verified::Unverifiable);
+        assert_eq!(
+            again.object.status_checked_at, first.object.status_checked_at,
+            "unverifiable"
+        );
+        assert!(again.object.updated_at > first.object.updated_at);
     }
 }
