@@ -133,10 +133,15 @@ fn a_handled_event_is_recorded_without_a_log_line() {
         ]
     );
     assert!(env.log().is_empty(), "{:?}", env.log());
-    // This lane creates no session rows.
+    // Each event's session is tracked; the sanitised fixture paths do not
+    // exist here, so the worktree registers nothing.
     let conn = Connection::open(&env.db).unwrap();
     let n: i64 = conn
         .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 2);
+    let n: i64 = conn
+        .query_row("SELECT count(*) FROM objects", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 0);
 }
@@ -328,4 +333,119 @@ fn an_error_is_logged_even_at_the_error_level() {
         c.env("BROT_LOG_LEVEL", "error");
     });
     assert_eq!(env.log().len(), 1, "{:?}", env.log());
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=brot-test",
+            "-c",
+            "user.email=brot@example.invalid",
+        ])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {:?}", out);
+}
+
+/// A `git` on `PATH` that logs each call to `<dir>/git.log` and runs the
+/// real one: the hook's git spawns, counted.
+fn git_shim(dir: &Path) -> PathBuf {
+    let real = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
+    let bin = dir.join("shim");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("git");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{real}' \"$@\"\n",
+            dir.join("git.log").display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    bin
+}
+
+fn spawns(dir: &Path) -> usize {
+    let n = std::fs::read_to_string(dir.join("git.log"))
+        .map(|t| t.lines().count())
+        .unwrap_or(0);
+    let _ = std::fs::remove_file(dir.join("git.log"));
+    n
+}
+
+#[test]
+fn a_real_worktree_add_registers_through_the_hook_with_bounded_git_spawns() {
+    let env = Env::new("hook-real").with_db();
+    let repo = env.dir.join("demo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    git(&repo, &["worktree", "add", "-q", "-b", "x-fix", "wt/x-fix"]);
+    git(
+        &repo,
+        &["worktree", "add", "-q", "wt/plain", "main", "--force"],
+    );
+    git(&repo, &["branch", "topic"]);
+    let bin = git_shim(&env.dir);
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let run = |command: &str| {
+        let payload = serde_json::json!({
+            "session_id": "s-1",
+            "cwd": repo,
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+            "tool_response": {"stdout": ""},
+        });
+        env.hook_with(
+            &["claude-code", "post-tool-use"],
+            payload.to_string().as_bytes(),
+            |c| {
+                c.env("PATH", &path);
+            },
+        );
+        spawns(&env.dir)
+    };
+    // As built (design §10.1): one combined `rev-parse` per worktree, plus
+    // one `show-ref` per branch; the new worktree's repository is reused.
+    assert_eq!(run("git worktree add wt/x-fix -b x-fix"), 2);
+    assert_eq!(run("git worktree add wt/plain main"), 1);
+    assert_eq!(run("git branch topic"), 2);
+    assert_eq!(run("ls"), 0);
+
+    let conn = Connection::open(&env.db).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT o.type, o.needs_validation, g.source, g.origin FROM objects o \
+             JOIN registrations g ON g.object_id = o.id ORDER BY g.id",
+        )
+        .unwrap();
+    let got: Vec<(String, bool, String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let row = |t: &str, o: &str| (t.to_owned(), true, "hook".to_owned(), o.to_owned());
+    assert_eq!(
+        got,
+        [
+            row("worktree", "post-tool-use:git-worktree-add"),
+            row("branch", "post-tool-use:git-worktree-add-branch"),
+            row("worktree", "post-tool-use:git-worktree-add"),
+            row("branch", "post-tool-use:git-branch"),
+        ]
+    );
+    assert!(env.log().is_empty(), "{:?}", env.log());
 }

@@ -30,15 +30,23 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bitrot_sanitation_core::config::RecognizeConfig;
 use bitrot_sanitation_core::hook::dispatch::{HookReport, HookRequest, RecordOnly, handle};
 use bitrot_sanitation_core::hook::output::render;
 use bitrot_sanitation_core::hook::{HookEnv, MAX_NAME, MAX_PAYLOAD, bounded};
 use bitrot_sanitation_core::model::{Harness, HookOutcome, format_ts};
-use bitrot_sanitation_core::store::Store;
+use bitrot_sanitation_core::ports::Ports;
+use bitrot_sanitation_core::service::Services;
+use bitrot_sanitation_core::service::hook::{HookHandler, HookPorts};
+use bitrot_sanitation_core::types::builtin_registry;
+use bitrot_sanitation_core::{BrotError, ErrorCode};
 
+use crate::adapters::{
+    HarnessRecords, HookGit, SystemClock, SystemFs, SystemLiveness, SystemProcesses, host_facts,
+};
 use crate::paths::Dirs;
 use crate::sqlite::{SqliteStore, Unmigrated};
-use crate::{BUILD_INFO, crash, database_path, logging};
+use crate::{BUILD_INFO, config, crash, database_path, logging};
 
 /// The hook process's busy wait (design §5).
 pub const HOOK_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
@@ -127,7 +135,11 @@ fn body(harness: Option<&str>, event: Option<&str>, dirs: Option<&Dirs>) {
         plugin_version: plugin_version(),
         received_at: format_ts(jiff::Timestamp::now()),
     };
-    let report = handle(store.as_ref().map(|s| s as &dyn Store), &RecordOnly, &req);
+    let report = match &store {
+        Some(store) => dispatch(store, dirs, &req),
+        // No usable database: the event is parsed and logged only.
+        None => handle(None, &RecordOnly, &req),
+    };
     if report.needs_log() {
         log_report(harness, event, &report, store_problem.as_deref());
     }
@@ -136,6 +148,48 @@ fn body(harness: Option<&str>, event: Option<&str>, dirs: Option<&Dirs>) {
         let mut out = io::stdout().lock();
         let _ = writeln!(out, "{text}").and_then(|()| out.flush());
     }
+}
+
+/// Run the hook dispatcher (design §10.3) against `store` with the
+/// production adapters.
+fn dispatch(store: &SqliteStore, dirs: Option<&Dirs>, req: &HookRequest<'_>) -> HookReport {
+    let types = builtin_registry();
+    let host = host_facts(BUILD_INFO.version);
+    let git = HookGit::default();
+    let home = etcetera::home_dir().ok();
+    let records = HarnessRecords {
+        opencode_db: std::env::var_os("OPENCODE_DB")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs.map(|d| d.data_dir().join("opencode").join("opencode.db"))),
+    };
+    let recognize = |cwd: Option<&Path>| -> Result<RecognizeConfig, BrotError> {
+        let dirs = dirs.ok_or_else(|| BrotError::new(ErrorCode::Io, "no home directory"))?;
+        let explicit = std::env::var_os("BROT_CONFIG").map(PathBuf::from);
+        let system = config::system_files(std::env::var_os("XDG_CONFIG_DIRS"));
+        config::load(dirs, &system, explicit.as_deref(), cwd).map(|c| c.recognize)
+    };
+    let handler = HookHandler {
+        svc: Services {
+            store,
+            types: &types,
+            ports: Ports {
+                fs: &SystemFs,
+                git: &git,
+            },
+            clock: &SystemClock,
+            host: &host,
+        },
+        ports: HookPorts {
+            processes: &SystemProcesses,
+            liveness: &SystemLiveness,
+            records: &records,
+        },
+        event_name: req.event,
+        home: home.as_deref(),
+        recognize: &recognize,
+    };
+    handle(Some(store), &handler, req)
 }
 
 fn log_report(harness: Harness, event: &str, report: &HookReport, store_problem: Option<&str>) {

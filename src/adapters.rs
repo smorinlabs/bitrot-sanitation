@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::ports::{
-    Clock, FileId, FileKind, ForgePort, FsPort, GitPort, LivenessPort, PrState,
+    Clock, FileId, FileKind, ForgePort, FsPort, GitPort, HarnessRecordsPort, LivenessPort, PrState,
+    ProcessInfo, ProcessPort,
 };
 use bitrot_sanitation_core::service::HostFacts;
 
@@ -326,6 +327,188 @@ pub struct SystemClock;
 impl Clock for SystemClock {
     fn now(&self) -> jiff::Timestamp {
         jiff::Timestamp::now()
+    }
+}
+
+/// [`GitCli`] for the hook process (design §10.1 budget). `toplevel` and
+/// `common_dir` are answered together by one `git rev-parse
+/// --path-format=absolute --show-toplevel --git-common-dir`, and both
+/// answers are kept for the life of the process under the queried path and
+/// under the work tree root: a worktree and the branch `git worktree add -b`
+/// made in it share one spawn. When the combined query fails (a bare
+/// repository, a path inside `.git`), the single query runs, so no answer
+/// differs from [`GitCli`]'s. Every other query is [`GitCli`]'s.
+#[derive(Debug, Default)]
+pub struct HookGit {
+    located: std::sync::Mutex<Vec<(PathBuf, PathBuf, PathBuf)>>,
+}
+
+impl HookGit {
+    /// The (work tree root, common git dir) of `path`, from the cache or one
+    /// combined query; `None` when the combined query fails.
+    fn locate(&self, path: &Path) -> Option<(PathBuf, PathBuf)> {
+        let mut cache = self.located.lock().ok()?;
+        if let Some((_, top, common)) = cache.iter().find(|(p, _, _)| p == path) {
+            return Some((top.clone(), common.clone()));
+        }
+        let out = GitCli::run(
+            path,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-common-dir",
+            ],
+        )
+        .ok()
+        .filter(|o| o.status.success())?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        let [top, common] = text.lines().collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let (top, common) = (PathBuf::from(top), PathBuf::from(common));
+        cache.push((path.to_path_buf(), top.clone(), common.clone()));
+        if top != path {
+            cache.push((top.clone(), top.clone(), common.clone()));
+        }
+        Some((top, common))
+    }
+}
+
+impl GitPort for HookGit {
+    fn common_dir(&self, path: &Path) -> io::Result<PathBuf> {
+        match self.locate(path) {
+            Some((_, common)) => Ok(common),
+            None => GitCli.common_dir(path),
+        }
+    }
+
+    fn toplevel(&self, path: &Path) -> io::Result<PathBuf> {
+        match self.locate(path) {
+            Some((top, _)) => Ok(top),
+            None => GitCli.toplevel(path),
+        }
+    }
+
+    fn remote_url(&self, repo: &Path, remote: &str) -> io::Result<String> {
+        GitCli.remote_url(repo, remote)
+    }
+
+    fn ref_exists(&self, repo: &Path, full_ref: &str) -> io::Result<bool> {
+        GitCli.ref_exists(repo, full_ref)
+    }
+
+    fn is_ancestor(&self, repo: &Path, ancestor: &str, descendant: &str) -> io::Result<bool> {
+        GitCli.is_ancestor(repo, ancestor, descendant)
+    }
+
+    fn symbolic_ref(&self, repo: &Path, name: &str) -> io::Result<Option<String>> {
+        GitCli.symbolic_ref(repo, name)
+    }
+
+    fn rev_parse(&self, repo: &Path, full_ref: &str) -> io::Result<Option<String>> {
+        GitCli.rev_parse(repo, full_ref)
+    }
+
+    fn linked_worktrees(&self, repo: &Path) -> io::Result<Vec<PathBuf>> {
+        GitCli.linked_worktrees(repo)
+    }
+
+    fn local_branches(&self, repo: &Path) -> io::Result<Vec<String>> {
+        GitCli.local_branches(repo)
+    }
+}
+
+/// The process table through `ps` (design §10.4).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemProcesses;
+
+impl ProcessPort for SystemProcesses {
+    fn parent(&self) -> Option<i64> {
+        #[cfg(unix)]
+        {
+            Some(i64::from(std::os::unix::process::parent_id()))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    /// `ps -o ppid= -o comm= -p <pid>` in the C locale.
+    fn info(&self, pid: i64) -> io::Result<Option<ProcessInfo>> {
+        if pid <= 0 {
+            return Err(io::Error::other(format!("invalid PID {pid}")));
+        }
+        let out = Command::new("ps")
+            .args(["-o", "ppid=", "-o", "comm=", "-p", &pid.to_string()])
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        match (out.status.success(), text.is_empty()) {
+            (true, false) => parse_ps_info(&text).map(Some),
+            // `ps` exits 1 with no output when no process matches.
+            (false, true) if out.status.code() == Some(1) => Ok(None),
+            _ => Err(io::Error::other(format!(
+                "ps failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))),
+        }
+    }
+}
+
+/// `<ppid> <command>` from `ps -o ppid= -o comm=`.
+fn parse_ps_info(line: &str) -> io::Result<ProcessInfo> {
+    let (ppid, command) = line
+        .trim()
+        .split_once(char::is_whitespace)
+        .ok_or_else(|| io::Error::other(format!("unexpected ps output: {line}")))?;
+    Ok(ProcessInfo {
+        ppid: ppid.parse().map_err(io::Error::other)?,
+        command: command.trim().to_owned(),
+    })
+}
+
+/// The harnesses' own session records (FR-HOOK-3). Only OpenCode's is
+/// read: its fork parent is `session_v2.fork_session_id` in its SQLite
+/// database, opened read-only (captured in P04-TS01, D16; design §10.3).
+/// The Claude Code, Codex, and Muse formats are unverified, so they answer
+/// `None`.
+#[derive(Debug, Default, Clone)]
+pub struct HarnessRecords {
+    /// OpenCode's database: `OPENCODE_DB`, else
+    /// `$XDG_DATA_HOME/opencode/opencode.db`.
+    pub opencode_db: Option<PathBuf>,
+}
+
+impl HarnessRecordsPort for HarnessRecords {
+    fn forked_from(&self, harness: Harness, id: &str) -> io::Result<Option<String>> {
+        let (Harness::OpenCode, Some(db)) = (harness, &self.opencode_db) else {
+            return Ok(None);
+        };
+        if !db.is_file() {
+            return Ok(None);
+        }
+        let conn = rusqlite::Connection::open_with_flags(
+            db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(io::Error::other)?;
+        conn.busy_timeout(Duration::from_millis(100))
+            .map_err(io::Error::other)?;
+        let parent: Option<Option<String>> = conn
+            .query_row(
+                "SELECT fork_session_id FROM session_v2 WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(io::Error::other(e)),
+            })?;
+        Ok(parent.flatten().filter(|p| !p.is_empty()))
     }
 }
 
