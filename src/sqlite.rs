@@ -13,6 +13,7 @@ use bitrot_sanitation_core::model::{
 };
 use bitrot_sanitation_core::store::{Store, StoreRead, StoreResult, StoreTx};
 use bitrot_sanitation_core::{BrotError, ErrorCode};
+use rusqlite::config::DbConfig;
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use rusqlite_migration::{M, Migrations};
@@ -307,6 +308,13 @@ impl SqliteStore {
     /// persistent, so closing removes neither (a missing one may then be
     /// created and left in place).
     ///
+    /// The database file: a schema that is behind or too new is closed
+    /// without a checkpoint, so frames another process left in the WAL stay
+    /// there and the file's bytes do not change. (With no side files
+    /// beforehand the WAL is empty, so the close writes nothing either.) A
+    /// current schema is closed normally: that store appends the `doctor`
+    /// entry, and the close checkpoints the WAL into the file.
+    ///
     /// # Errors
     /// `BROT501` for a newer schema; `BROT101` for database failures.
     pub fn open_unmigrated(
@@ -345,6 +353,10 @@ impl SqliteStore {
                     rusqlite::FileControl::PersistWal(&mut persist),
                 )
                 .map_err(|e| db_error_at("persist_wal", &e))?;
+                // A WAL that already existed may hold another process's
+                // frames; closing must not checkpoint them into the file.
+                conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                    .map_err(|e| db_error_at("no_ckpt_on_close", &e))?;
             }
             Ok(conn)
         };
@@ -360,6 +372,11 @@ impl SqliteStore {
         if found < latest {
             return Ok(Unmigrated::Behind(found));
         }
+        // A current schema gets the normal close: this store appends the
+        // `doctor` entry, so it writes anyway, and a checkpoint on close
+        // keeps the WAL from growing.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
+            .map_err(|e| db_error_at("no_ckpt_on_close", &e))?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(|e| db_error_at("foreign_keys", &e))?;
         conn.pragma_update(None, "synchronous", "FULL")

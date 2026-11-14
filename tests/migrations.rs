@@ -363,3 +363,46 @@ fn the_unmigrated_open_never_removes_existing_side_files() {
         );
     }
 }
+
+/// A schema-behind database whose WAL still holds frames: the report-only
+/// open must not checkpoint them into the database file on close, so the
+/// file stays byte-identical (the WAL keeps them).
+#[test]
+fn the_unmigrated_open_does_not_checkpoint_on_close() {
+    use bitrot_sanitation::sqlite::{Cancelled, Unmigrated};
+    let never: Cancelled = std::sync::Arc::new(|| false);
+    let db = support::fresh_db("unmigrated-ckpt");
+    drop(SqliteStore::open(&db).unwrap());
+    // Another process writes and exits without checkpointing.
+    let other = Connection::open(&db).unwrap();
+    other
+        .set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+    other
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint = 0; \
+             INSERT INTO meta (key, value) VALUES ('note', 'in the wal'); \
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    drop(other);
+    let wal = {
+        let mut p = db.as_os_str().to_owned();
+        p.push("-wal");
+        std::path::PathBuf::from(p)
+    };
+    assert!(
+        std::fs::metadata(&wal).unwrap().len() > 0,
+        "the WAL holds frames"
+    );
+    let before = std::fs::read(&db).unwrap();
+    let got = SqliteStore::open_unmigrated(&db, std::time::Duration::from_millis(100), never);
+    assert!(matches!(got, Ok(Unmigrated::Behind(1))), "{:?}", got.err());
+    assert!(
+        std::fs::read(&db).unwrap() == before,
+        "brot.db is byte-identical"
+    );
+}
