@@ -207,7 +207,7 @@ impl StoreTx for State {
         o.status = u.status;
         o.status_reason.clone_from(&u.reason);
         o.needs_validation = u.needs_validation;
-        o.status_checked_at.clone_from(&u.now);
+        o.status_checked_at.clone_from(&u.checked_at);
         o.updated_at.clone_from(&u.now);
         Ok(())
     }

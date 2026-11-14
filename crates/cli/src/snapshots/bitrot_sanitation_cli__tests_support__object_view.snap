@@ -147,7 +147,7 @@ expression: "json(&h.ok(&[\"brot\", \"object\", \"view\", \"obj_1\", \"--json\"]
     ],
     "registrations": 1,
     "status": "blocked",
-    "status_checked_at": "2026-11-12T09:00:00.004Z",
+    "status_checked_at": "2026-11-12T09:00:00.002Z",
     "status_reason": "2 open blockers",
     "subtype": null,
     "trust": "human",

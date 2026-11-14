@@ -572,8 +572,15 @@ impl StoreTx for Db<'_> {
     fn set_status(&mut self, id: ObjectId, u: &StatusUpdate) -> StoreResult<()> {
         let n = self.exec(
             "UPDATE objects SET status = ?2, status_reason = ?3, needs_validation = ?4, \
-             status_checked_at = ?5, updated_at = ?5 WHERE id = ?1",
-            params![id.0, u.status.as_str(), u.reason, u.needs_validation, u.now],
+             status_checked_at = ?6, updated_at = ?5 WHERE id = ?1",
+            params![
+                id.0,
+                u.status.as_str(),
+                u.reason,
+                u.needs_validation,
+                u.now,
+                u.checked_at
+            ],
         )?;
         if n == 1 {
             Ok(())

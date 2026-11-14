@@ -388,7 +388,10 @@ pub struct StatusUpdate {
     pub reason: String,
     /// New `needs_validation`.
     pub needs_validation: bool,
-    /// Write time (`status_checked_at` and `updated_at`).
+    /// New `status_checked_at`: the write time when the status changed or
+    /// was checked, else the stored value (FR-OBJ-4b).
+    pub checked_at: String,
+    /// Write time (`updated_at`).
     pub now: String,
 }
 

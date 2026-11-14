@@ -91,6 +91,7 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     blockers_drive_status(&make());
     primitives_round_trip(&make());
     primitives_enforce_constraints(&make());
+    status_checked_at_tracks_checks(&make());
 }
 
 fn idempotent_registration(store: &dyn Store) {
@@ -711,4 +712,27 @@ fn primitives_enforce_constraints(store: &dyn Store) {
         tx.resolve_blocker(blocker, Some(s), Some("done"), NOW)
     })
     .expect("resolve an existing blocker");
+}
+
+/// FR-OBJ-4b, design §2: a write that neither changes the status nor checks
+/// it (note, validate) moves `updated_at` but leaves `status_checked_at`
+/// alone.
+fn status_checked_at_tracks_checks(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let human = caller(Source::Human, None);
+    let first = svc
+        .register(&human, &file("out.csv"))
+        .expect("register")
+        .object;
+    let noted = svc
+        .object_note(&human, first.id, "still here")
+        .expect("note");
+    assert_eq!(noted.status_checked_at, first.status_checked_at);
+    assert!(noted.updated_at > first.updated_at);
+    let validated = svc
+        .object_validate(&human, first.id, false)
+        .expect("validate");
+    assert_eq!(validated.status_checked_at, first.status_checked_at);
+    assert!(validated.updated_at > noted.updated_at);
 }
