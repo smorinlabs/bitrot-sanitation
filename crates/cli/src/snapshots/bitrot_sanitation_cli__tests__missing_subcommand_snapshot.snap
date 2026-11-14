@@ -1,0 +1,36 @@
+---
+source: crates/cli/src/lib.rs
+expression: "format!(\"{err}\\n{help}\")"
+---
+error[BROT201]: 'brot object' requires a subcommand
+hint: run 'brot object --help'
+
+Register, list, and inspect objects
+
+Usage: brot object [OPTIONS] <COMMAND>
+
+Commands:
+  register      Register an object, or add a registration to an existing one (idempotent)
+  list          List outstanding objects in scope
+  view          Show one object: registrations, trust, blockers, links, notes, history
+  update        Change an object's fields; `--status keep` pins it
+  note          Append a note
+  link          Record that this object depends on another
+  validate      Clear needs-validation
+  mark-cleaned  Record a clean done outside brot, verifying it where possible
+  help          Print this message or the help of the given subcommand(s)
+
+Options:
+  -V, --version              Print version (`-o json` for version, commit, and build time)
+  -v, --verbose...           More diagnostic output on stderr (repeatable)
+  -q, --quiet                Only errors on stderr
+      --debug                Full diagnostic output on stderr
+      --config <PATH>        Use this config file in place of the user config [env: BROT_CONFIG]
+  -o, --output <OUTPUT>      Output format [env: BROT_OUTPUT] [default: table] [possible values:
+                             table, json, jsonl, name]
+      --json                 Shorthand for `--output json`
+      --no-input             Never prompt; fail where consent would be needed
+      --session <ID>         Act as this brot session [env: BROT_SESSION]
+      --as-human             Record this action as a human's, not an agent's
+      --on-behalf-of <USER>  Record the user this action is on behalf of
+  -h, --help                 Print help (see more with '--help')

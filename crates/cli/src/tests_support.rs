@@ -37,7 +37,7 @@ impl Harness {
             types: builtin_registry(),
             env: CallEnv {
                 stdin_tty: true,
-                cwd: "/Users/s".into(),
+                cwd: Some("/Users/s".into()),
                 ..CallEnv::default()
             },
         }

@@ -1,7 +1,11 @@
 //! `brot` entry point: the process boundary (R67; design §1.3, §14).
 //!
-//! Precedence when deciding the exit status: a pending signal, then a
-//! broken result pipe, then a classified failure, then anything unexpected.
+//! Signals (design §14): a SIGINT or SIGTERM ends a blocked wait, and a
+//! write transaction that has not committed rolls back; the command then
+//! exits 130 or 143. A signal that arrives once a write has committed, or
+//! during a command that otherwise succeeds, is ignored: the command keeps
+//! its normal exit status. Otherwise the precedence is a broken result
+//! pipe, then a classified failure, then anything unexpected.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use std::io::{self, IsTerminal, Write};
@@ -12,16 +16,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bitrot_sanitation::adapters::{GitCli, SystemClock, SystemFs, host_facts};
 use bitrot_sanitation::paths::Dirs;
-use bitrot_sanitation::sqlite::SqliteStore;
+use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore};
 use bitrot_sanitation::{BUILD_INFO, crash, database_path, logging};
 use bitrot_sanitation_cli::{CallEnv, CliError, OutputFormat, Runtime, render_failure};
 use bitrot_sanitation_core::service::HostFacts;
-use bitrot_sanitation_core::store::Store;
+use bitrot_sanitation_core::store::{Store, StoreRead, StoreResult, StoreTx};
 use bitrot_sanitation_core::types::{TypeRegistry, register_builtin_types};
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 
 /// Cooperative cancellation flags: handlers only store a flag (R67), so
-/// destructors run and streams flush on every path.
+/// destructors run and streams flush on every path. The store polls them
+/// while it waits, and [`Guarded`] checks them before each commit.
+#[derive(Clone)]
 struct Signals {
     interrupt: Arc<AtomicBool>,
     terminate: Arc<AtomicBool>,
@@ -54,6 +60,42 @@ impl Signals {
     }
 }
 
+/// A [`Store`] that refuses to commit once a signal is pending, so the
+/// write rolls back, and that records whether any write committed.
+struct Guarded {
+    inner: Arc<dyn Store>,
+    signals: Signals,
+    committed: Arc<AtomicBool>,
+}
+
+impl Store for Guarded {
+    fn read(&self, f: &mut dyn FnMut(&dyn StoreRead) -> StoreResult<()>) -> StoreResult<()> {
+        self.inner.read(f)
+    }
+
+    fn write(&self, f: &mut dyn FnMut(&mut dyn StoreTx) -> StoreResult<()>) -> StoreResult<()> {
+        self.inner.write(&mut |tx| {
+            f(tx)?;
+            match self.signals.pending() {
+                Some(code) => Err(BrotError::new(code, "interrupted; nothing was written")),
+                None => Ok(()),
+            }
+        })?;
+        self.committed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// The signal exit status to use in place of the command's own, if any:
+/// only for a command that failed before any write committed.
+fn signal_exit(pending: Option<ErrorCode>, succeeded: bool, committed: bool) -> Option<ErrorCode> {
+    if succeeded || committed {
+        None
+    } else {
+        pending
+    }
+}
+
 fn exit_for(code: ErrorCode) -> ExitCode {
     ExitCode::from(code.exit().code())
 }
@@ -76,7 +118,7 @@ fn var(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
-fn runtime_parts() -> Parts {
+fn runtime_parts(signals: &Signals, committed: &Arc<AtomicBool>) -> Parts {
     let mut types = TypeRegistry::new();
     register_builtin_types(&mut types);
     let env = CallEnv {
@@ -85,14 +127,22 @@ fn runtime_parts() -> Parts {
         codex_thread_id: var("CODEX_THREAD_ID"),
         muse_session_id: var("MUSE_SESSION_ID"),
         stdin_tty: io::stdin().is_terminal(),
-        cwd: std::env::current_dir().unwrap_or_else(|_| "/".into()),
+        cwd: std::env::current_dir().ok(),
     };
-    let open = Box::new(|| -> Result<Arc<dyn Store>, BrotError> {
+    let (signals, committed) = (signals.clone(), Arc::clone(committed));
+    let open = Box::new(move || -> Result<Arc<dyn Store>, BrotError> {
         let dirs = Dirs::from_process_env().map_err(|e| {
             BrotError::new(ErrorCode::Io, format!("finding the home directory: {e}"))
         })?;
         let path = database_path(&dirs, std::env::var_os("BROT_DB"));
-        Ok(Arc::new(SqliteStore::open(&path)?))
+        let watch = signals.clone();
+        let cancelled = Arc::new(move || watch.pending().is_some());
+        let inner = SqliteStore::open_interruptible(&path, BUSY_TIMEOUT, cancelled)?;
+        Ok(Arc::new(Guarded {
+            inner: Arc::new(inner),
+            signals: signals.clone(),
+            committed: Arc::clone(&committed),
+        }))
     });
     Parts {
         env,
@@ -120,14 +170,21 @@ impl Parts {
 
 fn main() -> ExitCode {
     let signals = Signals::install();
+    let committed = Arc::new(AtomicBool::new(false));
 
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut out = io::stdout().lock();
-        bitrot_sanitation_cli::run(std::env::args_os(), &runtime_parts().runtime(), &mut out)
+        let parts = runtime_parts(&signals, &committed);
+        bitrot_sanitation_cli::run(std::env::args_os(), &parts.runtime(), &mut out)
             .and_then(|()| out.flush().map_err(CliError::Stdout))
     }));
 
-    if let Some(code) = signals.pending() {
+    let succeeded = matches!(outcome, Ok(Ok(())));
+    if let Some(code) = signal_exit(
+        signals.pending(),
+        succeeded,
+        committed.load(Ordering::SeqCst),
+    ) {
         return exit_for(code);
     }
 
@@ -139,6 +196,18 @@ fn main() -> ExitCode {
             OutputFormat::Table,
         ),
         Ok(Err(CliError::Failure { error, format })) => fail(&error, format),
+        Ok(Err(CliError::MissingSubcommand {
+            error,
+            format,
+            help,
+        })) => {
+            let status = fail(&error, format);
+            if !format.is_machine() {
+                let mut err = io::stderr().lock();
+                let _ = writeln!(err).and_then(|()| write!(err, "{help}"));
+            }
+            status
+        }
         Err(payload) => {
             let cause = payload
                 .downcast_ref::<&str>()
@@ -153,6 +222,97 @@ fn main() -> ExitCode {
                     error.with_hint(format!("a crash record was written to {}", path.display()));
             }
             fail(&error, OutputFormat::Table)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitrot_sanitation_core::model::{Harness, StartSource};
+    use bitrot_sanitation_core::store::InMemoryStore;
+
+    fn signals() -> Signals {
+        Signals {
+            interrupt: Arc::new(AtomicBool::new(false)),
+            terminate: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn signal_exit_only_replaces_an_uncommitted_failure() {
+        let int = Some(ErrorCode::Interrupted);
+        let term = Some(ErrorCode::Terminated);
+        // Interrupted before any commit: the signal's status.
+        assert_eq!(signal_exit(int, false, false), int);
+        assert_eq!(signal_exit(term, false, false), term);
+        // After a commit, or when the command succeeded: ignored.
+        assert_eq!(signal_exit(int, false, true), None);
+        assert_eq!(signal_exit(int, true, true), None);
+        assert_eq!(signal_exit(term, true, false), None);
+        // No signal: the command's own status.
+        assert_eq!(signal_exit(None, false, false), None);
+    }
+
+    fn guarded(s: &Signals) -> (Guarded, Arc<AtomicBool>) {
+        let committed = Arc::new(AtomicBool::new(false));
+        let store = Guarded {
+            inner: Arc::new(InMemoryStore::new()),
+            signals: s.clone(),
+            committed: Arc::clone(&committed),
+        };
+        (store, committed)
+    }
+
+    fn sessions(store: &dyn Store) -> usize {
+        let mut n = 0;
+        store
+            .read(&mut |r| {
+                n = r.sessions()?.len();
+                Ok(())
+            })
+            .unwrap();
+        n
+    }
+
+    fn add_session(tx: &mut dyn StoreTx) -> StoreResult<()> {
+        tx.insert_session(
+            Harness::Codex,
+            "t1",
+            StartSource::Unknown,
+            "2026-11-13T00:00:00Z",
+        )
+        .map(drop)
+    }
+
+    #[test]
+    fn guarded_write_commits_without_a_signal() {
+        let s = signals();
+        let (store, committed) = guarded(&s);
+        store.write(&mut add_session).unwrap();
+        assert!(committed.load(Ordering::SeqCst));
+        assert_eq!(sessions(&store), 1);
+    }
+
+    #[test]
+    fn guarded_write_rolls_back_once_a_signal_is_pending() {
+        for (flag, code) in [(0, ErrorCode::Interrupted), (1, ErrorCode::Terminated)] {
+            let s = signals();
+            let (store, committed) = guarded(&s);
+            let err = store
+                .write(&mut |tx| {
+                    let flag = if flag == 0 {
+                        &s.interrupt
+                    } else {
+                        &s.terminate
+                    };
+                    flag.store(true, Ordering::SeqCst);
+                    add_session(tx)
+                })
+                .unwrap_err();
+            assert_eq!(err.code, code);
+            assert!(!committed.load(Ordering::SeqCst));
+            assert_eq!(sessions(&store), 0, "the write must have rolled back");
         }
     }
 }

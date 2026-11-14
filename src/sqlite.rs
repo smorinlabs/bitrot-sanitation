@@ -1,10 +1,10 @@
 //! `SqliteStore`: the production `Store` adapter (design §3, §4, §5).
 
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bitrot_sanitation_core::model::{
     ActionId, ActionRow, BlockerId, BlockerRow, Harness, NewBlocker, NewObject, NoteRow, ObjectId,
@@ -19,6 +19,20 @@ use rusqlite_migration::{M, Migrations};
 
 /// The default `busy_timeout` (design §3.1).
 pub const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+
+/// Asks whether the caller wants to stop waiting (a pending SIGINT or
+/// SIGTERM); checked while waiting on `migrate.lock` or a busy database.
+pub type Cancelled = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// How often a blocked lock or busy wait re-checks [`Cancelled`].
+const WAIT_SLICE: Duration = Duration::from_millis(10);
+
+fn interrupted(what: &str) -> BrotError {
+    BrotError::new(
+        ErrorCode::Interrupted,
+        format!("interrupted while waiting for {what}"),
+    )
+}
 
 /// The embedded, forward-only migrations (design §4).
 #[must_use]
@@ -79,7 +93,7 @@ fn side_paths(db: &Path) -> (PathBuf, PathBuf) {
 }
 
 /// The design §4 sequence: lock, re-check, back up, migrate, unlock.
-fn migrate(conn: &mut Connection, db: &Path) -> Result<(), BrotError> {
+fn migrate(conn: &mut Connection, db: &Path, cancelled: &Cancelled) -> Result<(), BrotError> {
     let ms = migrations();
     let pending = |c: &Connection| ms.pending_migrations(c).map_err(|e| migration_error(&e));
     let n = pending(conn)?;
@@ -89,7 +103,7 @@ fn migrate(conn: &mut Connection, db: &Path) -> Result<(), BrotError> {
     if n == 0 {
         return Ok(());
     }
-    let lock = lock_beside(db)?;
+    let lock = lock_beside(db, cancelled)?;
     tracing::debug!(pending = n, "took migrate.lock");
     let (_, backups) = side_paths(db);
     let n = pending(conn)?;
@@ -125,8 +139,9 @@ fn migrate(conn: &mut Connection, db: &Path) -> Result<(), BrotError> {
 }
 
 /// Take the exclusive advisory lock on `migrate.lock` beside `db`; it is
-/// released when the returned file is dropped.
-fn lock_beside(db: &Path) -> Result<File, BrotError> {
+/// released when the returned file is dropped. The wait polls, so
+/// `cancelled` can end it.
+fn lock_beside(db: &Path, cancelled: &Cancelled) -> Result<File, BrotError> {
     let (lock_path, _) = side_paths(db);
     let lock = File::options()
         .create(true)
@@ -134,13 +149,44 @@ fn lock_beside(db: &Path) -> Result<File, BrotError> {
         .write(true)
         .open(&lock_path)
         .map_err(|e| BrotError::new(ErrorCode::Io, format!("{}: {e}", lock_path.display())))?;
-    lock.lock().map_err(|e| {
-        BrotError::new(
-            ErrorCode::Io,
-            format!("locking {}: {e}", lock_path.display()),
-        )
-    })?;
-    Ok(lock)
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => {
+                return Err(BrotError::new(
+                    ErrorCode::Io,
+                    format!("locking {}: {e}", lock_path.display()),
+                ));
+            }
+        }
+        if cancelled() {
+            return Err(interrupted("migrate.lock"));
+        }
+        std::thread::sleep(WAIT_SLICE);
+    }
+}
+
+/// Wait up to `busy` for a locked database, as `busy_timeout` would, but
+/// in short slices that give up as soon as `cancelled` says so.
+fn set_busy_handler(
+    conn: &mut Connection,
+    busy: Duration,
+    cancelled: &Cancelled,
+) -> rusqlite::Result<()> {
+    let cancelled = Arc::clone(cancelled);
+    let mut start = Instant::now();
+    conn.busy_handler(Some(move |count: i32| {
+        if count == 0 {
+            start = Instant::now();
+        }
+        let waited = start.elapsed();
+        if waited >= busy || cancelled() {
+            return false;
+        }
+        std::thread::sleep(WAIT_SLICE.min(busy - waited));
+        true
+    }))
 }
 
 /// Put the file in WAL mode (design §3.1). The mode persists, so this only
@@ -149,7 +195,7 @@ fn lock_beside(db: &Path) -> Result<File, BrotError> {
 /// another process has the file open; so the conversion runs under
 /// `migrate.lock`, which serializes every process that finds the file
 /// not yet in WAL mode.
-fn ensure_wal(conn: &Connection, db: &Path) -> Result<(), BrotError> {
+fn ensure_wal(conn: &Connection, db: &Path, cancelled: &Cancelled) -> Result<(), BrotError> {
     let mode = |c: &Connection| -> Result<String, BrotError> {
         c.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
             .map_err(|e| db_error_at("journal_mode", &e))
@@ -157,7 +203,7 @@ fn ensure_wal(conn: &Connection, db: &Path) -> Result<(), BrotError> {
     if mode(conn)?.eq_ignore_ascii_case("wal") {
         return Ok(());
     }
-    let lock = lock_beside(db)?;
+    let lock = lock_beside(db, cancelled)?;
     tracing::debug!(db = %db.display(), "converting the database to WAL under migrate.lock");
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| db_error_at("journal_mode", &e))?;
@@ -193,19 +239,34 @@ impl SqliteStore {
     /// # Errors
     /// As [`Self::open`].
     pub fn open_with_timeout(path: &Path, busy: Duration) -> Result<Self, BrotError> {
+        Self::open_interruptible(path, busy, Arc::new(|| false))
+    }
+
+    /// [`Self::open_with_timeout`] whose waits on `migrate.lock` and on a
+    /// busy database end early once `cancelled` returns true; the busy
+    /// wait then fails as `SQLITE_BUSY` would, and the lock wait with
+    /// `BROT901`.
+    ///
+    /// # Errors
+    /// As [`Self::open`], plus `BROT901` when cancelled waiting for the lock.
+    pub fn open_interruptible(
+        path: &Path,
+        busy: Duration,
+        cancelled: Cancelled,
+    ) -> Result<Self, BrotError> {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             fs::create_dir_all(dir)
                 .map_err(|e| BrotError::new(ErrorCode::Io, format!("{}: {e}", dir.display())))?;
         }
         let mut conn = Connection::open(path).map_err(|e| db_error(&e))?;
-        conn.busy_timeout(busy).map_err(|e| db_error(&e))?;
-        ensure_wal(&conn, path)?;
+        set_busy_handler(&mut conn, busy, &cancelled).map_err(|e| db_error(&e))?;
+        ensure_wal(&conn, path, &cancelled)?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(|e| db_error_at("foreign_keys", &e))?;
         conn.pragma_update(None, "synchronous", "FULL")
             .map_err(|e| db_error_at("synchronous", &e))?;
         conn.set_transaction_behavior(TransactionBehavior::Immediate);
-        migrate(&mut conn, path)?;
+        migrate(&mut conn, path, &cancelled)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
