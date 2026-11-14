@@ -2,6 +2,7 @@
 //! this crate's tests and by downstream crates' tests.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -26,13 +27,50 @@ enum Node {
 #[derive(Debug, Default)]
 pub struct FakeFs {
     nodes: Mutex<BTreeMap<PathBuf, Node>>,
+    case_insensitive: bool,
+}
+
+/// Whether two entry names are the same name on a case-insensitive volume.
+fn same_folded(a: &OsStr, b: &OsStr) -> bool {
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
+        _ => a == b,
+    }
 }
 
 impl FakeFs {
-    /// An empty filesystem holding only `/`.
+    /// An empty, case-sensitive filesystem holding only `/`.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty filesystem that, like the macOS APFS default, matches names
+    /// case-insensitively and keeps the case they were created with.
+    #[must_use]
+    pub fn case_insensitive() -> Self {
+        Self {
+            case_insensitive: true,
+            ..Self::default()
+        }
+    }
+
+    /// The stored path and node for `path`, whose parent is already in its
+    /// stored spelling.
+    fn lookup(&self, nodes: &BTreeMap<PathBuf, Node>, path: &Path) -> Option<(PathBuf, Node)> {
+        if let Some(n) = nodes.get(path) {
+            return Some((path.to_path_buf(), n.clone()));
+        }
+        let (parent, name) = (path.parent()?, path.file_name()?);
+        if !self.case_insensitive {
+            return None;
+        }
+        nodes
+            .iter()
+            .find(|(k, _)| {
+                k.parent() == Some(parent) && k.file_name().is_some_and(|n| same_folded(n, name))
+            })
+            .map(|(k, n)| (k.clone(), n.clone()))
     }
 
     fn insert(&self, path: &Path, node: Node) {
@@ -88,12 +126,12 @@ impl FakeFs {
                 }
                 Component::Normal(name) => {
                     cur.push(name);
-                    match nodes.get(&cur) {
+                    match self.lookup(&nodes, &cur) {
                         None => return Err(not_found(path)),
-                        Some(Node::Symlink(target)) => {
-                            cur = self.resolve(target, depth + 1)?;
+                        Some((_, Node::Symlink(target))) => {
+                            cur = self.resolve(&target, depth + 1)?;
                         }
-                        Some(Node::File | Node::Dir) => {}
+                        Some((stored, Node::File | Node::Dir)) => cur = stored,
                     }
                 }
             }
@@ -126,11 +164,29 @@ impl FsPort for FakeFs {
             return Ok(Some(FileKind::Dir));
         };
         let nodes = self.nodes.lock().expect("fake fs lock");
-        Ok(nodes.get(&parent.join(name)).map(|n| match n {
-            Node::File => FileKind::File,
-            Node::Dir => FileKind::Dir,
-            Node::Symlink(_) => FileKind::Symlink,
-        }))
+        Ok(self
+            .lookup(&nodes, &parent.join(name))
+            .map(|(_, n)| match n {
+                Node::File => FileKind::File,
+                Node::Dir => FileKind::Dir,
+                Node::Symlink(_) => FileKind::Symlink,
+            }))
+    }
+
+    fn dir_entries(&self, dir: &Path) -> io::Result<Vec<OsString>> {
+        let dir = self.realpath(dir)?;
+        let nodes = self.nodes.lock().expect("fake fs lock");
+        if dir != Path::new("/") && !matches!(nodes.get(&dir), Some(Node::Dir)) {
+            return Err(io::Error::other(format!(
+                "{}: not a directory",
+                dir.display()
+            )));
+        }
+        Ok(nodes
+            .keys()
+            .filter(|k| k.parent() == Some(dir.as_path()))
+            .filter_map(|k| k.file_name().map(OsStr::to_os_string))
+            .collect())
     }
 }
 

@@ -3,6 +3,7 @@
 //! P02 declares only the methods `canonicalize` and `locate` need. Later
 //! milestones add the effectful ones (rename, worktree remove, …).
 
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -33,6 +34,13 @@ pub trait FsPort: Send + Sync {
     /// # Errors
     /// Any I/O error other than not-found.
     fn lstat(&self, path: &Path) -> io::Result<Option<FileKind>>;
+
+    /// The names of the entries in directory `dir`, spelled as stored on
+    /// disk, without `.` and `..`, in no particular order.
+    ///
+    /// # Errors
+    /// `dir` is missing, is not a directory, or cannot be read.
+    fn dir_entries(&self, dir: &Path) -> io::Result<Vec<OsString>>;
 }
 
 /// Local, non-network git queries (`git -C <path> rev-parse …`).
