@@ -108,9 +108,11 @@ impl StoreRead for State {
             .iter()
             .filter(|o| {
                 session.is_none_or(|s| {
-                    self.actions
-                        .iter()
-                        .any(|a| a.session_id == Some(s) && a.object_id == Some(o.id))
+                    self.actions.iter().any(|a| {
+                        a.session_id == Some(s)
+                            && a.object_id == Some(o.id)
+                            && !super::NON_SCOPING_ACTIONS.contains(&a.action)
+                    })
                 })
             })
             .cloned()

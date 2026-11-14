@@ -105,6 +105,52 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     scope_and_liveness_services(&make());
     only_intent_actions_widen_the_scope(&make());
     blocker_evaluations_round_trip(&make());
+    session_objects_ignore_evaluation_actions(&make());
+}
+
+/// Review D4: a session that only evaluated an object does not count or
+/// list it (`objects(Some(session))`, `session list`, `session view`).
+fn session_objects_ignore_evaluation_actions(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let owner = caller(Source::Agent, Some("owner"));
+    let o = svc
+        .register(&owner, &file("o"))
+        .expect("register")
+        .object
+        .id;
+    svc.blocker_add(
+        &owner,
+        o,
+        &BlockerSpec::Checked {
+            condition: ConditionKind::PathAbsent,
+            reference: "/w/absent".to_owned(),
+            base: None,
+        },
+        std::path::Path::new("/w"),
+    )
+    .expect("blocker");
+    let evaluator = caller(Source::Agent, Some("evaluator"));
+    let evals = svc
+        .blocker_evaluate(&evaluator, Scope::All, &crate::fakes::FakeForge::new())
+        .expect("evaluate");
+    assert!(evals[0].changed, "a blocker-evaluate action was logged");
+    let e = read(store, |r| {
+        r.session_by_harness(Harness::ClaudeCode, "evaluator")
+    })
+    .expect("read")
+    .expect("the evaluating session exists")
+    .id;
+    assert!(
+        read(store, |r| r.objects(Some(e)))
+            .expect("read")
+            .is_empty()
+    );
+    let listed = svc.session_list().expect("list");
+    let row = listed.iter().find(|s| s.id == e).expect("listed");
+    assert_eq!(row.objects, 0);
+    let view = svc.session_view(&SessionRef::Id(e)).expect("view");
+    assert!(view.object_ids.is_empty());
 }
 
 fn idempotent_registration(store: &dyn Store) {

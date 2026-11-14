@@ -542,7 +542,8 @@ impl StoreRead for Db<'_> {
             Some(s) => self.all(
                 &format!(
                     "SELECT {OBJECT_COLS} FROM objects WHERE id IN \
-                     (SELECT object_id FROM action_log WHERE session_id = ?1) ORDER BY id"
+                     (SELECT object_id FROM action_log WHERE session_id = ?1 \
+                     AND action NOT IN ({NON_SCOPING})) ORDER BY id"
                 ),
                 [s.0],
                 object_row,
