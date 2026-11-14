@@ -106,7 +106,7 @@ obj_1  file  /Users/s/tmp/out.csv  active  (human, 2 registrations)
 
 ---
 
-## [~] Project P07: P02 review fixes (v0.2.1)
+## [x] Project P07: P02 review fixes (v0.2.1)
 **Goal/Requirement**: Fix the defects a post-merge code review (`/code-review xhigh` on `main` at `7a4646d`) found in the P02 code, before P03 builds on it.
 - Every fix lands with a test that failed before it
 - Released as patch v0.2.1; no data migration needed (no v0.2.0 database exists in use)
@@ -131,7 +131,9 @@ obj_1  file  /Users/s/tmp/out.csv  active  (human, 2 registrations)
 - [x] [P07-T13] `status_checked_at` moves only on a status change or an existence check — finding 13
 - [x] [P07-T14] SIGINT/SIGTERM interrupt the lock and busy waits, abort before commit with 130/143, and never override a committed result — finding 14
 - [x] [P07-TS01] Each task above has a test shown failing before its fix
-- [ ] [P07-TS02] `make check`, `just all` and `just test-slow` pass on the integration branch; CI green
+- [x] [P07-T15] Independent review of the PR before merge (a fresh agent, given the diff only). It found 8 defects, all fixed with tests: a remote branch in a deleted clone is `unknown`, not `gone`; only commands that resolve a relative path fail from a deleted working directory; `object mark-cleaned` refuses a `keep` object (`BROT503`) and a `cleaning` one (`BROT508`); `status_checked_at` moves only when a check confirms the stored status; the final path component is matched by inode, which also covers Unicode folding and normalization; a path under an unsearchable parent still registers
+- [x] [P07-TS02] `make check`, `just all` and `just test-slow` pass on the integration branch; CI green
+      Known limits, recorded for later: a token in a remote URL's query string is still stored; a hard-linked file typed in a spelling that is not stored can still become two objects; a relative `BROT_DB` is untested when the working directory is deleted
 
 ### Deliverable
 ```bash
