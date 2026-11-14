@@ -177,6 +177,7 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
     );
     Ok(Snapshot {
         schema_version: SCHEMA_VERSION,
+        rows_fit_from: SCHEMA_VERSION,
         tables: t,
     })
 }

@@ -339,6 +339,10 @@ mod real_git {
         }
     }
 
+    fn is_unknown(t: &Tri) -> bool {
+        matches!(t, Tri::Unknown(_))
+    }
+
     fn is_false(t: &Tri) -> bool {
         matches!(t, Tri::False | Tri::FalseBecause(_))
     }
@@ -355,13 +359,13 @@ mod real_git {
         r.commit("m1");
         r.git(&["branch", "-f", "feat", "main"]);
         let got = r.eval(&reference);
-        assert!(is_false(&got), "branch -f: {got:?}");
+        assert!(is_unknown(&got), "branch -f: {got:?}");
         r.commit("m2");
         r.on("feat");
         r.git(&["rebase", "-q", "main"]);
         r.on("main");
         let got = r.eval(&reference);
-        assert!(is_false(&got), "rebased empty branch: {got:?}");
+        assert!(is_unknown(&got), "rebased empty branch: {got:?}");
     }
 
     /// An empty branch moved back to an older base commit is not merged
@@ -455,7 +459,8 @@ mod real_git {
         ff.commit("f1");
         ff.on("main");
         ff.git(&["merge", "-q", "--ff-only", "feat"]);
-        assert!(is_false(&ff.eval(&reference)), "fast-forward stays false");
+        let got = ff.eval(&reference);
+        assert!(is_unknown(&got), "fast-forward is never true: {got:?}");
     }
 
     #[test]
@@ -467,7 +472,7 @@ mod real_git {
         r.git(&["switch", "-q", "-c", "feat"]);
         r.commit("x1");
         assert!(
-            g.has_unmerged_patches(&common, "refs/heads/main", "refs/heads/feat")
+            !g.patches_in_base(&common, "refs/heads/main", "refs/heads/feat")
                 .unwrap()
         );
         r.on("main");
@@ -480,12 +485,123 @@ mod real_git {
         );
         r.git(&["cherry-pick", "feat"]);
         assert!(
-            !g.has_unmerged_patches(&common, "refs/heads/main", "refs/heads/feat")
+            g.patches_in_base(&common, "refs/heads/main", "refs/heads/feat")
                 .unwrap()
         );
         assert!(
-            g.has_unmerged_patches(&common, "refs/heads/main", "nope")
+            g.patches_in_base(&common, "refs/heads/main", "nope")
                 .is_err()
+        );
+    }
+
+    /// Review N1: `git cherry` cannot see merge commits. A branch whose
+    /// recorded tip is a merge with a hand-made resolution, then moved
+    /// onto a base that merged the same side branch its own way, must not
+    /// count as merged.
+    #[test]
+    fn n1_an_evil_merge_on_the_branch_is_not_proved_merged_by_cherry() {
+        let r = Repo::new("n1");
+        std::fs::write(r.dir.join("a.txt"), "base\n").unwrap();
+        r.git(&["add", "-A"]);
+        r.git(&["commit", "-q", "-m", "a"]);
+        r.git(&["switch", "-q", "-c", "side"]);
+        std::fs::write(r.dir.join("a.txt"), "side\n").unwrap();
+        r.git(&["commit", "-q", "-am", "side"]);
+        r.on("main");
+        r.git(&["switch", "-q", "-c", "feat"]);
+        r.git(&["merge", "-q", "--no-ff", "--no-commit", "side"]);
+        std::fs::write(r.dir.join("a.txt"), "hand-made resolution\n").unwrap();
+        r.git(&["commit", "-q", "-am", "merge side by hand"]);
+        r.on("main");
+        let reference = r.reference();
+        assert!(!reference.contains("(already merged)"), "{reference}");
+        r.git(&["merge", "-q", "--no-ff", "--no-edit", "side"]);
+        r.git(&["branch", "-f", "feat", "main"]);
+        let got = r.eval(&reference);
+        assert!(is_false(&got), "{got:?}");
+
+        let g = GitCli;
+        let common = r.dir.join(".git");
+        let recorded = reference.split(' ').nth(2).unwrap().to_owned();
+        assert!(
+            !g.patches_in_base(&common, "refs/heads/main", &recorded)
+                .unwrap(),
+            "a range holding a merge commit proves nothing"
+        );
+        assert!(
+            !g.patches_in_base(&common, "refs/heads/main", "refs/heads/main")
+                .unwrap(),
+            "an empty range proves nothing"
+        );
+    }
+
+    /// Review N2: a fresh branch truthfully merged by a merge commit is not
+    /// reopened when it is later synced to its base (`branch -f`, a pull),
+    /// even as the base moves on.
+    #[test]
+    fn n2_syncing_a_merged_fresh_branch_keeps_it_satisfied() {
+        let r = Repo::new("n2");
+        r.git(&["branch", "feat"]);
+        let reference = r.reference();
+        r.on("feat");
+        r.commit("f1");
+        r.on("main");
+        r.commit("m1");
+        r.git(&["merge", "-q", "--no-ff", "--no-edit", "feat"]);
+        assert_eq!(r.eval(&reference), Tri::True);
+        r.git(&["branch", "-f", "feat", "main"]);
+        let got = r.eval(&reference);
+        assert!(is_unknown(&got), "synced: {got:?}");
+        r.commit("m2");
+        let got = r.eval(&reference);
+        assert!(is_unknown(&got), "base moved on: {got:?}");
+        r.on("feat");
+        r.git(&["merge", "-q", "--ff-only", "main"]);
+        r.on("main");
+        let got = r.eval(&reference);
+        assert!(is_unknown(&got), "pulled: {got:?}");
+    }
+
+    /// Review N3 (accepted limit): work amended after the blocker was added
+    /// and then merged stays false, with a reason that says what to do.
+    #[test]
+    fn n3_amended_then_merged_work_stays_false_with_advice() {
+        let r = Repo::new("n3");
+        r.git(&["switch", "-q", "-c", "feat"]);
+        r.commit("x1");
+        r.on("main");
+        let reference = r.reference();
+        r.on("feat");
+        std::fs::write(r.dir.join("x1.txt"), "x1, edited").unwrap();
+        r.git(&["commit", "-q", "-a", "--amend", "--no-edit"]);
+        r.on("main");
+        r.commit("m1");
+        r.git(&["merge", "-q", "--no-ff", "--no-edit", "feat"]);
+        let got = r.eval(&reference);
+        assert!(
+            matches!(&got, Tri::FalseBecause(why)
+                if why.contains("rewritten") && why.contains("brot blocker resolve")),
+            "{got:?}"
+        );
+    }
+
+    /// Review N4 with real git: the recorded commit is rewritten away and
+    /// garbage-collected.
+    #[test]
+    fn n4_a_pruned_recorded_commit_is_unknown_with_advice() {
+        let r = Repo::new("n4");
+        r.git(&["switch", "-q", "-c", "feat"]);
+        r.commit("x1");
+        r.on("main");
+        let reference = r.reference();
+        r.git(&["branch", "-f", "feat", "main"]);
+        r.git(&["reflog", "expire", "--expire=now", "--all"]);
+        r.git(&["gc", "-q", "--prune=now"]);
+        let got = r.eval(&reference);
+        assert!(
+            matches!(&got, Tri::Unknown(why)
+                if why.contains("no longer exists") && why.contains("brot blocker resolve")),
+            "{got:?}"
         );
     }
 }

@@ -19,6 +19,12 @@ use crate::types::{
     evaluate_declared, is_legacy_branch_merged,
 };
 
+/// `why` with the `<object>` and `<blocker>` placeholders filled in.
+fn name_ids(why: &str, b: &BlockerRow) -> String {
+    why.replace("<object>", &b.object_id.to_string())
+        .replace("<blocker>", &b.id.to_string())
+}
+
 /// Whether blockers on an object in `status` are evaluated: not on a
 /// finished object (as `blocker list` hides them) nor on one a clean has
 /// claimed (design §9).
@@ -163,9 +169,12 @@ impl Services<'_> {
         scope: Scope,
         forge: &dyn ForgePort,
     ) -> Result<Vec<BlockerEvaluation>, BrotError> {
-        let candidates = store::read(self.store, |r| {
+        // Resolve the caller first, read-only, so an unknown session fails
+        // before any check (and any network call) runs (review N5).
+        let (actor, candidates) = store::read(self.store, |r| {
+            let actor = super::doctor::observed_actor(r, caller)?;
             let objects = Self::scoped_objects(r, caller, scope)?;
-            evaluation_candidates(r, &objects)
+            Ok((actor, evaluation_candidates(r, &objects)?))
         })?;
         if candidates.is_empty() {
             return Ok(Vec::new());
@@ -178,10 +187,9 @@ impl Services<'_> {
             ));
         }
         let now = self.now();
+        // The actor was resolved read-only, like doctor's: evaluating
+        // revives or creates no session (review E4).
         let mut out = store::write(self.store, |tx| {
-            // Read-only, like doctor: evaluating revives or creates no
-            // session (review E4).
-            let actor = super::doctor::observed_actor(tx, caller)?;
             self.record_timed(tx, actor, &results, &now)
         })?;
         out.sort_by_key(|e| e.blocker.id);
@@ -299,9 +307,12 @@ impl Services<'_> {
         let owner = condition_owner(kind)?;
         Some(match self.types.get(owner) {
             Ok(t) => match evaluate_declared(t, &Condition { kind, reference }, ports) {
-                // Name the object in the v0.2.1 replacement command (E5).
+                // Name the object and blocker in the advice (E5, N3).
                 Tri::Unknown(why) if kind == ConditionKind::BranchMerged => {
-                    Tri::Unknown(why.replace("<object>", &b.object_id.to_string()))
+                    Tri::Unknown(name_ids(&why, b))
+                }
+                Tri::FalseBecause(why) if kind == ConditionKind::BranchMerged => {
+                    Tri::FalseBecause(name_ids(&why, b))
                 }
                 other => other,
             },
@@ -1052,5 +1063,41 @@ mod tests {
             store::read(&w.store, |r| r.actions(None)).unwrap().len(),
             before
         );
+    }
+
+    /// Review N3: the branch-merged advice names the blocker to resolve.
+    #[test]
+    fn branch_merged_advice_names_the_blocker() {
+        let w = World::new();
+        let a = w.object();
+        w.git.tip("refs/heads/feat", "x1");
+        let b = w.block(a, ConditionKind::BranchMerged, "feat");
+        w.git.tip("refs/heads/feat", "sha-refs/heads/main");
+        let out = w.evaluate(&human(), Scope::All);
+        let why = out[0].reason.clone().unwrap_or_default();
+        assert!(
+            why.contains(&format!("`brot blocker resolve {b}`")),
+            "{why}"
+        );
+        assert!(!why.contains("<blocker>"), "{why}");
+    }
+
+    /// Review N5: an unknown `--session ses_N` fails before any check runs.
+    #[test]
+    fn an_unknown_session_fails_before_any_check() {
+        let w = World::new();
+        w.forge.pr(PR, PrState::Merged);
+        let a = w.object();
+        w.block(a, ConditionKind::PrMergedOrClosed, PR);
+        let ghost = Caller {
+            session: Some(SessionRef::Id(crate::model::SessionId(999))),
+            source: Source::Agent,
+        };
+        let e = w
+            .svc()
+            .blocker_evaluate(&ghost, Scope::All, &w.forge)
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotFound);
+        assert!(w.forge.calls().is_empty(), "no network check ran");
     }
 }

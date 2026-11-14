@@ -138,7 +138,10 @@ fn runtime_parts(signals: &Signals, committed: &Arc<AtomicBool>) -> Parts {
         opencode_session_id: var("OPENCODE_SESSION_ID"),
         stdin_tty: io::stdin().is_terminal(),
         cwd: std::env::current_dir().ok(),
-        brot_config: var("BROT_CONFIG").map(Into::into),
+        // `var_os`: a path need not be UTF-8; empty still means unset.
+        brot_config: std::env::var_os("BROT_CONFIG")
+            .filter(|v| !v.is_empty())
+            .map(Into::into),
     };
     let db_path = || -> Result<std::path::PathBuf, BrotError> {
         let dirs = Dirs::from_process_env().map_err(|e| {

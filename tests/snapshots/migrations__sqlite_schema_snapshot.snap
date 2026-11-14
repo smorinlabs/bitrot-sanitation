@@ -11,8 +11,17 @@ CREATE INDEX action_log_session_object ON action_log(session_id, object_id);
 -- index blockers_object_state
 CREATE INDEX blockers_object_state ON blockers(object_id, state);
 
+-- index notes_object_id
+CREATE INDEX notes_object_id ON notes(object_id);
+
+-- index object_links_dst
+CREATE INDEX object_links_dst ON object_links(dst);
+
 -- index objects_status
 CREATE INDEX objects_status ON objects(status);
+
+-- index quarantine_items_object_id
+CREATE INDEX quarantine_items_object_id ON quarantine_items(object_id);
 
 -- index registrations_object
 CREATE INDEX registrations_object ON registrations(object_id);

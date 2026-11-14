@@ -883,7 +883,10 @@ mod evaluate {
         fn local_branches(&self, _: &Path) -> io::Result<Vec<String>> {
             Err(broken())
         }
-        fn has_unmerged_patches(&self, _: &Path, _: &str, _: &str) -> io::Result<bool> {
+        fn patches_in_base(&self, _: &Path, _: &str, _: &str) -> io::Result<bool> {
+            Err(broken())
+        }
+        fn commit_exists(&self, _: &Path, _: &str) -> io::Result<bool> {
             Err(broken())
         }
         fn first_parent_commits(&self, _: &Path, _: &str, _: &str) -> io::Result<Vec<String>> {
@@ -943,7 +946,10 @@ mod evaluate {
         fn local_branches(&self, _: &Path) -> io::Result<Vec<String>> {
             panic!("git called")
         }
-        fn has_unmerged_patches(&self, _: &Path, _: &str, _: &str) -> io::Result<bool> {
+        fn patches_in_base(&self, _: &Path, _: &str, _: &str) -> io::Result<bool> {
+            panic!("git called")
+        }
+        fn commit_exists(&self, _: &Path, _: &str) -> io::Result<bool> {
             panic!("git called")
         }
         fn first_parent_commits(&self, _: &Path, _: &str, _: &str) -> io::Result<Vec<String>> {
@@ -1188,6 +1194,14 @@ mod evaluate {
         )
     }
 
+    fn into_base_history() -> Tri {
+        Tri::Unknown(
+            "refs/heads/feat now points into refs/heads/main's own history; whether its \
+             commits were merged cannot be told"
+                .to_owned(),
+        )
+    }
+
     fn no_own_commits() -> Tri {
         Tri::FalseBecause(
             "refs/heads/feat: no commits of its own were merged into refs/heads/main".to_owned(),
@@ -1202,17 +1216,19 @@ mod evaluate {
         // Not moved: R = C = B.
         let (fs, git) = sha_world("b0", "b0");
         assert_eq!(eval_feat(&git, &fs, "b0", true), no_own_commits());
-        // (a) main gained m1 and feat was forced (or pulled) to it.
+        // (a) main gained m1 and feat was forced (or pulled) to it: the
+        // tip moved into main's own history, which cannot be judged
+        // (review N2): unknown keeps the blocker's state.
         let (fs, git) = sha_world("m1", "m1");
         git.merged("b0", "m1");
-        assert_eq!(eval_feat(&git, &fs, "b0", true), no_own_commits());
+        assert_eq!(eval_feat(&git, &fs, "b0", true), into_base_history());
         // feat was moved to a main commit that main has since moved past.
         let (fs, git) = sha_world("m2", "m1");
         git.merged("b0", "m1")
             .merged("b0", "m2")
             .merged("m1", "m2")
             .first_parent("b0", "m2", &["m2", "m1"]);
-        assert_eq!(eval_feat(&git, &fs, "b0", true), no_own_commits());
+        assert_eq!(eval_feat(&git, &fs, "b0", true), into_base_history());
         // Its own commit f1, not merged yet.
         let (fs, git) = sha_world("b0", "f1");
         git.merged("b0", "f1");
@@ -1229,10 +1245,19 @@ mod evaluate {
         let (fs, git) = sha_world("b0", "a9");
         git.merged("a9", "b0");
         assert_eq!(eval_feat(&git, &fs, "b0", true), no_own_commits());
-        // Known limit: f1 fast-forwarded into main stays false.
+        // Known limit: f1 fast-forwarded into main cannot be told from a
+        // ref moved onto main: unknown, never true.
         let (fs, git) = sha_world("f1", "f1");
         git.merged("b0", "f1").first_parent("b0", "f1", &["f1"]);
-        assert_eq!(eval_feat(&git, &fs, "b0", true), no_own_commits());
+        assert_eq!(eval_feat(&git, &fs, "b0", true), into_base_history());
+        // Review N2: merged by mg (true), then feat synced to main, and
+        // main moved on: unknown, so the satisfied blocker stays satisfied.
+        let (fs, git) = sha_world("m3", "mg");
+        git.merged("f1", "mg")
+            .merged("b0", "mg")
+            .merged("mg", "m3")
+            .first_parent("b0", "m3", &["m3", "mg"]);
+        assert_eq!(eval_feat(&git, &fs, "b0", true), into_base_history());
     }
 
     /// Review E1: a branch with recorded work R is satisfied only when R
@@ -1240,7 +1265,10 @@ mod evaluate {
     #[test]
     fn branch_merged_recorded_work_must_reach_the_base() {
         let missing = Tri::FalseBecause(
-            "the commits recorded when the blocker was added (x1) are not in refs/heads/main"
+            "the commits recorded when the blocker was added (x1) are not in refs/heads/main: \
+             they were rewritten (amend, squash, rebase with edits) or never merged; if the \
+             work was merged in another form, resolve this blocker by hand (`brot blocker \
+             resolve <blocker>`) or replace it with a pr-merged-or-closed blocker"
                 .to_owned(),
         );
         // Unmerged work.
@@ -1259,6 +1287,13 @@ mod evaluate {
         let (fs, git) = sha_world("x2", "x2");
         git.patch_equivalent("x1", "x2");
         assert_eq!(eval_feat(&git, &fs, "x1", false), Tri::True);
+        // Review N1: patch-equivalence proves nothing when the range holds
+        // a merge commit.
+        let (fs, git) = sha_world("b0", "b0");
+        git.merged("b0", "x1")
+            .patch_equivalent("x1", "b0")
+            .merge_commits_in("x1", "b0");
+        assert_eq!(eval_feat(&git, &fs, "x1", false), missing);
         // New unmerged commit y1 after the merge: false (reopens).
         let (fs, git) = sha_world("mg", "y1");
         git.merged("x1", "mg").merged("x1", "y1");
@@ -1322,6 +1357,28 @@ mod evaluate {
         )));
         // Anything else that does not parse is still malformed, not legacy.
         assert!(!is_legacy_branch_merged("refs/heads/a into b in /r"));
+    }
+
+    /// Review N4: a recorded commit that no longer exists is unknown with
+    /// a plain reason, never true, for both kinds of reference.
+    #[test]
+    fn a_garbage_collected_recorded_commit_is_unknown_with_advice() {
+        let gone = |sha: &str| {
+            Tri::Unknown(format!(
+                "the commit recorded when the blocker was added ({sha}) no longer exists in \
+                 /r/x/.git (rewritten, then garbage-collected); if the work was merged in \
+                 another form, resolve this blocker by hand (`brot blocker resolve <blocker>`) \
+                 or replace it with a pr-merged-or-closed blocker"
+            ))
+        };
+        let (fs, git) = sha_world("x2", "x2");
+        git.patch_equivalent("x1", "x2").forget("x1");
+        assert_eq!(eval_feat(&git, &fs, "x1", false), gone("x1"));
+        let (fs, git) = sha_world("mg", "f1");
+        git.merged("f1", "mg")
+            .first_parent("b0", "mg", &["mg"])
+            .forget("b0");
+        assert_eq!(eval_feat(&git, &fs, "b0", true), gone("b0"));
     }
 
     /// A reference without a recorded tip keeps the plain ancestry rule.
