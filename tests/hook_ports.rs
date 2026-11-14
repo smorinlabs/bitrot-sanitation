@@ -127,6 +127,7 @@ fn hook_git_answers_as_git_cli_does() {
             };
             same(hook.toplevel(&path), GitCli.toplevel(&path));
             same(hook.common_dir(&path), GitCli.common_dir(&path));
+            same(hook.git_dir(&path), GitCli.git_dir(&path));
         }
     }
     assert!(hook.ref_exists(&repo, "refs/heads/fix").unwrap());

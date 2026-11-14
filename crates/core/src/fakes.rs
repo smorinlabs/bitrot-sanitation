@@ -523,6 +523,18 @@ impl GitPort for FakeGit {
             .ok_or_else(|| io::Error::other("fatal: this operation must be run in a work tree"))
     }
 
+    /// The primary checkout's git dir is the common dir; a linked
+    /// worktree's is `<common>/worktrees/<its directory name>`.
+    fn git_dir(&self, path: &Path) -> io::Result<PathBuf> {
+        let repo = self.find(path).ok_or_else(|| not_a_repo(path))?;
+        let top = self.toplevel(path)?;
+        if repo.worktrees.first() == Some(&top) {
+            return Ok(repo.common_dir);
+        }
+        let name = top.file_name().unwrap_or_default();
+        Ok(repo.common_dir.join("worktrees").join(name))
+    }
+
     fn remote_url(&self, repo: &Path, remote: &str) -> io::Result<String> {
         let r = self.find(repo).ok_or_else(|| not_a_repo(repo))?;
         r.remotes

@@ -458,7 +458,17 @@ fn apply_recognize(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), B
         let key = format!("recognize.{k}");
         match k.as_str() {
             "file-exclude-prefixes" => {
-                config.recognize.file_exclude_prefixes = cx.strings(&key, v)?
+                // Concatenated across layers, like `deny.prefixes`, so a
+                // project file cannot empty the user's list (P04 review).
+                for entry in cx.strings(&key, v)? {
+                    if !(entry == "~" || entry.starts_with("~/") || entry.starts_with('/')) {
+                        return Err(cx.invalid(
+                            &key,
+                            format!("'{entry}' is not an absolute path, ~ or ~/…"),
+                        ));
+                    }
+                    config.recognize.file_exclude_prefixes.push(entry);
+                }
             }
             "cloud" => {
                 // Design §13 is silent; patterns are protected (P04).
