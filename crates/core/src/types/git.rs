@@ -524,6 +524,20 @@ fn branch_merged(reference: &str, ports: &EvalPorts<'_>) -> Tri {
         };
     };
     let unknown = |e: io::Error| Tri::Unknown(format!("git: {e}"));
+    // Review N4: the recorded commit was rewritten away and pruned. Never
+    // fall back to anything that could read as merged.
+    match git.commit_exists(repo, recorded) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Tri::Unknown(format!(
+                "the commit recorded when the blocker was added ({}) no longer exists in {} \
+                 (rewritten, then garbage-collected); {RESOLVE_ADVICE}",
+                recorded.get(..12).unwrap_or(recorded),
+                r.repo
+            ));
+        }
+        Err(e) => return unknown(e),
+    }
     match git.is_ancestor(repo, current, base) {
         Ok(true) => {}
         Ok(false) => return Tri::False,

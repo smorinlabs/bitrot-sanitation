@@ -129,6 +129,14 @@ pub trait GitPort: Send + Sync {
     /// Either revision does not resolve, or `git` failed.
     fn patches_in_base(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool>;
 
+    /// Whether commit `sha` still exists in the repository (`git rev-parse
+    /// --verify --quiet <sha>^{commit}`); `Ok(false)` after it was
+    /// garbage-collected.
+    ///
+    /// # Errors
+    /// `git` failed.
+    fn commit_exists(&self, repo: &Path, sha: &str) -> io::Result<bool>;
+
     /// The commits `git rev-list --first-parent <exclude>..<include>`
     /// lists, as full SHAs, newest first.
     ///

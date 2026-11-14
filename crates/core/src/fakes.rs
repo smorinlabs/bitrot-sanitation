@@ -384,6 +384,7 @@ pub struct FakeGit {
     tips: Mutex<BTreeMap<String, String>>,
     equivalent: Mutex<BTreeSet<(String, String)>>,
     merges: Mutex<BTreeSet<(String, String)>>,
+    gone: Mutex<BTreeSet<String>>,
     first_parent: Mutex<BTreeMap<(String, String), Vec<String>>>,
 }
 
@@ -437,6 +438,15 @@ impl FakeGit {
             .lock()
             .expect("fake git lock")
             .insert((self.resolve(head), self.resolve(base)));
+        self
+    }
+
+    /// Make commit `sha` disappear, as after `git gc --prune=now`.
+    pub fn forget(&self, sha: &str) -> &Self {
+        self.gone
+            .lock()
+            .expect("fake git lock")
+            .insert(sha.to_owned());
         self
     }
 
@@ -583,6 +593,14 @@ impl GitPort for FakeGit {
             .into_iter()
             .filter(|x| x.starts_with("refs/heads/"))
             .collect())
+    }
+
+    fn commit_exists(&self, repo: &Path, sha: &str) -> io::Result<bool> {
+        self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        if *self.failing.lock().expect("fake git lock") {
+            return Err(io::Error::other("fatal: git failed"));
+        }
+        Ok(!self.gone.lock().expect("fake git lock").contains(sha))
     }
 
     fn patches_in_base(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool> {

@@ -584,4 +584,24 @@ mod real_git {
             "{got:?}"
         );
     }
+
+    /// Review N4 with real git: the recorded commit is rewritten away and
+    /// garbage-collected.
+    #[test]
+    fn n4_a_pruned_recorded_commit_is_unknown_with_advice() {
+        let r = Repo::new("n4");
+        r.git(&["switch", "-q", "-c", "feat"]);
+        r.commit("x1");
+        r.on("main");
+        let reference = r.reference();
+        r.git(&["branch", "-f", "feat", "main"]);
+        r.git(&["reflog", "expire", "--expire=now", "--all"]);
+        r.git(&["gc", "-q", "--prune=now"]);
+        let got = r.eval(&reference);
+        assert!(
+            matches!(&got, Tri::Unknown(why)
+                if why.contains("no longer exists") && why.contains("brot blocker resolve")),
+            "{got:?}"
+        );
+    }
 }

@@ -178,6 +178,27 @@ impl GitPort for GitCli {
             .collect())
     }
 
+    fn commit_exists(&self, repo: &Path, sha: &str) -> io::Result<bool> {
+        let spec = format!("{sha}^{{commit}}");
+        let out = Self::run(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &spec,
+            ],
+        )?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(io::Error::other(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            )),
+        }
+    }
+
     fn patches_in_base(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool> {
         if [base, head].iter().any(|r| r.starts_with('-')) {
             return Err(io::Error::other("a revision may not start with '-'"));

@@ -886,6 +886,9 @@ mod evaluate {
         fn patches_in_base(&self, _: &Path, _: &str, _: &str) -> io::Result<bool> {
             Err(broken())
         }
+        fn commit_exists(&self, _: &Path, _: &str) -> io::Result<bool> {
+            Err(broken())
+        }
         fn first_parent_commits(&self, _: &Path, _: &str, _: &str) -> io::Result<Vec<String>> {
             Err(broken())
         }
@@ -944,6 +947,9 @@ mod evaluate {
             panic!("git called")
         }
         fn patches_in_base(&self, _: &Path, _: &str, _: &str) -> io::Result<bool> {
+            panic!("git called")
+        }
+        fn commit_exists(&self, _: &Path, _: &str) -> io::Result<bool> {
             panic!("git called")
         }
         fn first_parent_commits(&self, _: &Path, _: &str, _: &str) -> io::Result<Vec<String>> {
@@ -1351,6 +1357,28 @@ mod evaluate {
         )));
         // Anything else that does not parse is still malformed, not legacy.
         assert!(!is_legacy_branch_merged("refs/heads/a into b in /r"));
+    }
+
+    /// Review N4: a recorded commit that no longer exists is unknown with
+    /// a plain reason, never true, for both kinds of reference.
+    #[test]
+    fn a_garbage_collected_recorded_commit_is_unknown_with_advice() {
+        let gone = |sha: &str| {
+            Tri::Unknown(format!(
+                "the commit recorded when the blocker was added ({sha}) no longer exists in \
+                 /r/x/.git (rewritten, then garbage-collected); if the work was merged in \
+                 another form, resolve this blocker by hand (`brot blocker resolve <blocker>`) \
+                 or replace it with a pr-merged-or-closed blocker"
+            ))
+        };
+        let (fs, git) = sha_world("x2", "x2");
+        git.patch_equivalent("x1", "x2").forget("x1");
+        assert_eq!(eval_feat(&git, &fs, "x1", false), gone("x1"));
+        let (fs, git) = sha_world("mg", "f1");
+        git.merged("f1", "mg")
+            .first_parent("b0", "mg", &["mg"])
+            .forget("b0");
+        assert_eq!(eval_feat(&git, &fs, "b0", true), gone("b0"));
     }
 
     /// A reference without a recorded tip keeps the plain ancestry rule.
