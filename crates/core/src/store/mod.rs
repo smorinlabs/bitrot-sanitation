@@ -325,6 +325,13 @@ pub trait StoreTx: StoreRead {
     /// Storage failure, or the session does not exist.
     fn set_last_event(&mut self, id: SessionId, at: &str) -> StoreResult<()>;
 
+    /// Write `last_fyi_at`: when the session-start context last covered
+    /// the session (FR-STAT-7).
+    ///
+    /// # Errors
+    /// Storage failure, or the session does not exist.
+    fn set_last_fyi(&mut self, id: SessionId, at: &str) -> StoreResult<()>;
+
     /// Set or clear the `orphaned` flag (FR-OBJ-4d); moves `updated_at`.
     ///
     /// # Errors

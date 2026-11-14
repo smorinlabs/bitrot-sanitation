@@ -10,6 +10,7 @@ pub mod dbio;
 pub mod hook;
 pub mod logging;
 pub mod paths;
+pub mod refresh;
 pub mod sqlite;
 
 pub use bitrot_sanitation_cli::BuildInfo;

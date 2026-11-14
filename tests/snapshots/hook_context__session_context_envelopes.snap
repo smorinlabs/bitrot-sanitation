@@ -1,0 +1,27 @@
+---
+source: tests/hook_context.rs
+expression: rendered
+---
+{
+  "claude-code": {
+    "hookSpecificOutput": {
+      "additionalContext": "brot: blockers on this session's related objects (details: brot blocker list --mine)\nCleared since this session last saw them (1):\n- blk_1 on obj_1 file /w/report.txt (auto-detected; verify before cleanup): path-absent /w/lockfile · satisfied 2026-11-12 09:00Z\nStill-open agent blockers (1):\n- blk_2 on obj_1 file /w/report.txt (auto-detected; verify before cleanup): \"wait for design review\"",
+      "hookEventName": "SessionStart"
+    }
+  },
+  "codex": {
+    "hookSpecificOutput": {
+      "additionalContext": "brot: blockers on this session's related objects (details: brot blocker list --mine)\nCleared since this session last saw them (1):\n- blk_1 on obj_1 file /w/report.txt (auto-detected; verify before cleanup): path-absent /w/lockfile · satisfied 2026-11-12 09:00Z\nStill-open agent blockers (1):\n- blk_2 on obj_1 file /w/report.txt (auto-detected; verify before cleanup): \"wait for design review\"",
+      "hookEventName": "SessionStart"
+    }
+  },
+  "muse": {
+    "hookSpecificOutput": {
+      "additionalContext": "brot: blockers on this session's related objects (details: brot blocker list --mine)\nCleared since this session last saw them (1):\n- blk_1 on obj_1 file /w/report.txt (auto-detected; verify before cleanup): path-absent /w/lockfile · satisfied 2026-11-12 09:00Z\nStill-open agent blockers (1):\n- blk_2 on obj_1 file /w/report.txt (auto-detected; verify before cleanup): \"wait for design review\"",
+      "hookEventName": "SessionStart"
+    }
+  },
+  "opencode": {
+    "context": "brot: blockers on this session's related objects (details: brot blocker list --mine)\nCleared since this session last saw them (1):\n- blk_1 on obj_1 file /w/report.txt (auto-detected; verify before cleanup): path-absent /w/lockfile · satisfied 2026-11-12 09:00Z\nStill-open agent blockers (1):\n- blk_2 on obj_1 file /w/report.txt (auto-detected; verify before cleanup): \"wait for design review\""
+  }
+}

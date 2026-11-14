@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use bitrot_sanitation_core::config::RecognizeConfig;
 use bitrot_sanitation_core::fakes::{
-    FakeFs, FakeGit, FakeHarnessRecords, FakeLiveness, FakeProcesses, FakeRepo, FixedClock,
+    FakeFs, FakeGit, FakeHarnessRecords, FakeLiveness, FakeProcesses, FakeRefresh, FakeRepo,
+    FixedClock,
 };
 use bitrot_sanitation_core::hook::HookEnv;
 use bitrot_sanitation_core::hook::dispatch::{HookReport, HookRequest, handle};
@@ -123,6 +124,8 @@ impl World {
             event_name: event,
             home: Some(Path::new(HOME)),
             recognize: &recognize,
+            session_start_trigger: &|_| false,
+            refresh: &FakeRefresh::new(),
         };
         handle(
             Some(&self.store as &dyn Store),

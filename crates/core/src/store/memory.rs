@@ -368,6 +368,7 @@ impl StoreTx for State {
             liveness_checked_at: None,
             end_reason: None,
             last_event_at: None,
+            last_fyi_at: None,
         });
         Ok(id)
     }
@@ -579,6 +580,11 @@ impl StoreTx for State {
 
     fn set_last_event(&mut self, id: SessionId, at: &str) -> StoreResult<()> {
         self.session_mut(id)?.last_event_at = Some(at.to_owned());
+        Ok(())
+    }
+
+    fn set_last_fyi(&mut self, id: SessionId, at: &str) -> StoreResult<()> {
+        self.session_mut(id)?.last_fyi_at = Some(at.to_owned());
         Ok(())
     }
 

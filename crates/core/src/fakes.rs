@@ -962,3 +962,34 @@ impl crate::ports::HarnessRecordsPort for FakeHarnessRecords {
             .cloned())
     }
 }
+
+/// A recording [`RefreshPort`](crate::ports::RefreshPort): every session a
+/// refresh was asked for, in order. Nothing runs.
+#[derive(Debug, Default)]
+pub struct FakeRefresh {
+    started: Mutex<Vec<crate::model::SessionId>>,
+}
+
+impl FakeRefresh {
+    /// Nothing started yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The sessions a refresh was started for.
+    #[must_use]
+    pub fn started(&self) -> Vec<crate::model::SessionId> {
+        self.started.lock().expect("fake refresh lock").clone()
+    }
+}
+
+impl crate::ports::RefreshPort for FakeRefresh {
+    fn start(&self, session: crate::model::SessionId) -> Result<bool, crate::BrotError> {
+        self.started
+            .lock()
+            .expect("fake refresh lock")
+            .push(session);
+        Ok(true)
+    }
+}

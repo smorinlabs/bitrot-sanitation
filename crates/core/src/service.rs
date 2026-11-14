@@ -26,6 +26,7 @@ use crate::types::{
 
 mod doctor;
 mod evaluate;
+pub mod fyi;
 pub mod hook;
 mod liveness;
 mod scope;

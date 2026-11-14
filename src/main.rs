@@ -242,6 +242,16 @@ impl Parts {
     }
 }
 
+/// Whether this is the detached session-start refresh child:
+/// `--trigger session-start` (or `--trigger=session-start`) anywhere after
+/// the program name. Only `blocker evaluate` accepts the flag, so any other
+/// command with it fails to parse long before the deadline.
+fn is_refresh_child(args: &[std::ffi::OsString]) -> bool {
+    args.windows(2)
+        .any(|w| w[0] == "--trigger" && w[1] == "session-start")
+        || args.iter().any(|a| a == "--trigger=session-start")
+}
+
 fn main() -> ExitCode {
     // `brot hook` is fail-open (FR-HOOK-8): it runs before anything below
     // that could fail, print, or install a handler.
@@ -251,6 +261,15 @@ fn main() -> ExitCode {
     }
     let signals = Signals::install();
     let committed = Arc::new(AtomicBool::new(false));
+    if is_refresh_child(&args) {
+        // The session-start refresh (design §5) is bounded in time: past
+        // its deadline the process ends wherever it is, which loses at
+        // most the uncommitted transaction.
+        std::thread::spawn(|| {
+            std::thread::sleep(bitrot_sanitation::refresh::REFRESH_DEADLINE);
+            std::process::exit(i32::from(ErrorCode::Terminated.exit().code()));
+        });
+    }
 
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut out = io::stdout().lock();

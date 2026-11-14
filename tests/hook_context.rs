@@ -1,0 +1,500 @@
+//! P04-TS07: the session-start context (FR-STAT-7, FR-OBJ-5c; design
+//! §10.1 "Output") and the background refresh decision (FR-STAT-6, design
+//! §5), through the real dispatcher with fake ports and the in-memory
+//! store.
+//!
+//! The context lists only the starting session's related objects (§7):
+//! blockers that cleared since the session last saw them, and its
+//! still-open `agent` blockers. An empty context prints nothing.
+#![allow(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
+
+use std::path::{Path, PathBuf};
+
+use bitrot_sanitation_core::config::RecognizeConfig;
+use bitrot_sanitation_core::context::{Caller, SessionRef};
+use bitrot_sanitation_core::fakes::{
+    FakeForge, FakeFs, FakeGit, FakeHarnessRecords, FakeLiveness, FakeProcesses, FakeRefresh,
+    FixedClock,
+};
+use bitrot_sanitation_core::hook::HookEnv;
+use bitrot_sanitation_core::hook::dispatch::{HookRequest, handle};
+use bitrot_sanitation_core::hook::output::{HookOutput, render};
+use bitrot_sanitation_core::model::{
+    BlockerId, ConditionKind, Harness, ObjectId, SessionId, Source, format_ts,
+};
+use bitrot_sanitation_core::ports::{Clock, Ports};
+use bitrot_sanitation_core::service::hook::{HookHandler, HookPorts};
+use bitrot_sanitation_core::service::{BlockerSpec, HostFacts, RegisterRequest, Scope, Services};
+use bitrot_sanitation_core::store::{InMemoryStore, Store, read};
+use bitrot_sanitation_core::types::{RawLocator, TypeRegistry, builtin_registry};
+
+struct World {
+    store: InMemoryStore,
+    fs: FakeFs,
+    git: FakeGit,
+    clock: FixedClock,
+    host: HostFacts,
+    types: TypeRegistry,
+    procs: FakeProcesses,
+    live: FakeLiveness,
+    records: FakeHarnessRecords,
+    refresh: FakeRefresh,
+    session_start_trigger: bool,
+}
+
+impl World {
+    fn new() -> Self {
+        let fs = FakeFs::new();
+        fs.dir("/w");
+        Self {
+            store: InMemoryStore::new(),
+            fs,
+            git: FakeGit::new(),
+            clock: FixedClock::default_start(),
+            host: HostFacts {
+                hostname: "h".to_owned(),
+                os_user: "u".to_owned(),
+                brot_version: "0.4.0".to_owned(),
+            },
+            types: builtin_registry(),
+            procs: FakeProcesses::new(),
+            live: FakeLiveness::new(),
+            records: FakeHarnessRecords::new(),
+            refresh: FakeRefresh::new(),
+            session_start_trigger: true,
+        }
+    }
+
+    fn svc(&self) -> Services<'_> {
+        Services {
+            store: &self.store,
+            types: &self.types,
+            ports: Ports {
+                fs: &self.fs,
+                git: &self.git,
+            },
+            clock: &self.clock,
+            host: &self.host,
+        }
+    }
+
+    fn caller(id: &str) -> Caller {
+        Caller {
+            session: Some(SessionRef::Harness(Harness::ClaudeCode, id.to_owned())),
+            source: Source::Agent,
+        }
+    }
+
+    /// `session` registers the file `path` (created here); returns its ID.
+    fn register(&self, session: &str, path: &str, source: Source) -> ObjectId {
+        self.fs.file(path);
+        let caller = Caller {
+            source,
+            ..Self::caller(session)
+        };
+        self.svc()
+            .register(
+                &caller,
+                &RegisterRequest {
+                    type_key: "file".to_owned(),
+                    raw: RawLocator::new(path, PathBuf::from("/w")),
+                    origin: format!("argv:brot object register {path} --type file"),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap()
+            .object
+            .id
+    }
+
+    /// A `path-absent` blocker on `object`; `path` exists until removed.
+    fn path_blocker(&self, session: &str, object: ObjectId, path: &str) -> BlockerId {
+        self.fs.file(path);
+        self.svc()
+            .blocker_add(
+                &Self::caller(session),
+                object,
+                &BlockerSpec::Checked {
+                    condition: ConditionKind::PathAbsent,
+                    reference: path.to_owned(),
+                    base: None,
+                },
+                Path::new("/w"),
+            )
+            .unwrap()
+            .id
+    }
+
+    fn agent_blocker(&self, session: &str, object: ObjectId, text: &str) -> BlockerId {
+        self.svc()
+            .blocker_add(
+                &Self::caller(session),
+                object,
+                &BlockerSpec::Agent {
+                    text: text.to_owned(),
+                    reference: None,
+                },
+                Path::new("/w"),
+            )
+            .unwrap()
+            .id
+    }
+
+    fn evaluate(&self, session: &str) {
+        self.svc()
+            .blocker_evaluate(&Self::caller(session), Scope::Caller, &FakeForge::new())
+            .unwrap();
+    }
+
+    fn resolve(&self, session: &str, id: BlockerId) {
+        self.svc()
+            .blocker_resolve(&Self::caller(session), id, None)
+            .unwrap();
+    }
+
+    /// Run `brot hook <harness> <event>` with `payload`; the time is the
+    /// clock's, so it orders with the service writes above.
+    fn hook(&self, harness: Harness, event: &str, payload: &str) -> HookOutput {
+        let recognize = |_: Option<&Path>| Ok(RecognizeConfig::default());
+        let on = self.session_start_trigger;
+        let trigger = move |_: Option<&Path>| on;
+        let handler = HookHandler {
+            svc: self.svc(),
+            ports: HookPorts {
+                processes: &self.procs,
+                liveness: &self.live,
+                records: &self.records,
+            },
+            event_name: event,
+            home: Some(Path::new("/Users/USER")),
+            recognize: &recognize,
+            session_start_trigger: &trigger,
+            refresh: &self.refresh,
+        };
+        let report = handle(
+            Some(&self.store as &dyn Store),
+            &handler,
+            &HookRequest {
+                harness,
+                event,
+                payload: payload.as_bytes(),
+                env: &HookEnv::default(),
+                plugin_version: None,
+                received_at: format_ts(self.clock.now()),
+            },
+        );
+        assert_eq!(report.problem, None);
+        report.output
+    }
+
+    fn start(&self, id: &str) -> Option<String> {
+        let payload = format!(r#"{{"session_id":"{id}","source":"startup","cwd":"/w"}}"#);
+        match self.hook(Harness::ClaudeCode, "session-start", &payload) {
+            HookOutput::SessionContext(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn last_fyi(&self, id: &str) -> Option<String> {
+        read(&self.store, |r| {
+            r.session_by_harness(Harness::ClaudeCode, id)
+        })
+        .unwrap()
+        .unwrap()
+        .last_fyi_at
+    }
+
+    fn refreshes(&self) -> Vec<SessionId> {
+        self.refresh.started()
+    }
+}
+
+#[test]
+fn an_empty_scope_prints_nothing_and_still_records_the_fyi_time() {
+    let w = World::new();
+    assert_eq!(w.start("A"), None);
+    assert!(w.last_fyi("A").is_some(), "the empty context was produced");
+    // An object with no blockers adds nothing either.
+    w.register("A", "/w/a.txt", Source::Agent);
+    assert_eq!(w.start("A"), None);
+    assert!(w.refreshes().is_empty(), "no checked blocker, no refresh");
+}
+
+#[test]
+fn only_the_sessions_own_scope_appears() {
+    let w = World::new();
+    let a = w.register("A", "/w/a.txt", Source::Agent);
+    let b = w.register("B", "/w/b.txt", Source::Agent);
+    let ka = w.path_blocker("A", a, "/w/gate-a");
+    let kb = w.path_blocker("B", b, "/w/gate-b");
+    let ga = w.agent_blocker("A", a, "wait for review of a");
+    let gb = w.agent_blocker("B", b, "wait for review of b");
+    w.fs.remove("/w/gate-a").remove("/w/gate-b");
+    w.evaluate("A");
+    w.evaluate("B");
+
+    let ta = w.start("A").unwrap();
+    let tb = w.start("B").unwrap();
+    for (text, own, other) in [(&ta, [ka, ga], [kb, gb]), (&tb, [kb, gb], [ka, ga])] {
+        for id in own {
+            assert!(text.contains(&format!("{id} ")), "{id} in:\n{text}");
+        }
+        for id in other {
+            assert!(
+                !text.contains(&format!("{id} ")),
+                "{id} leaked into:\n{text}"
+            );
+        }
+    }
+    assert!(
+        !ta.contains("/w/b.txt") && !ta.contains("review of b"),
+        "{ta}"
+    );
+    assert!(
+        !tb.contains("/w/a.txt") && !tb.contains("review of a"),
+        "{tb}"
+    );
+}
+
+#[test]
+fn a_cleared_blocker_appears_once_after_it_clears() {
+    let w = World::new();
+    let o = w.register("A", "/w/a.txt", Source::Agent);
+    let early = w.path_blocker("A", o, "/w/early");
+    let late = w.path_blocker("A", o, "/w/late");
+    let manual = w.agent_blocker("A", o, "ask the owner");
+    w.fs.remove("/w/early");
+    w.evaluate("A");
+
+    // First context: `early` cleared before it.
+    let first = w.start("A").unwrap();
+    assert!(first.contains(&format!("{early} ")), "{first}");
+    assert!(!first.contains(&format!("{late} ")), "still open: {first}");
+    assert!(
+        first.contains(&format!("{manual} ")),
+        "open agent blocker: {first}"
+    );
+
+    // `late` clears and the agent blocker is resolved after it.
+    w.fs.remove("/w/late");
+    w.evaluate("A");
+    w.resolve("A", manual);
+    let second = w.start("A").unwrap();
+    assert!(
+        !second.contains(&format!("{early} ")),
+        "seen already: {second}"
+    );
+    assert!(second.contains(&format!("{late} ")), "{second}");
+    assert!(
+        second.contains(&format!("{manual} ")) && second.contains("resolved"),
+        "a resolved agent blocker is a cleared blocker: {second}"
+    );
+
+    // Nothing new: nothing printed.
+    assert_eq!(w.start("A"), None);
+}
+
+#[test]
+fn a_reopened_blocker_is_not_listed_as_cleared() {
+    let w = World::new();
+    let o = w.register("A", "/w/a.txt", Source::Agent);
+    let k = w.path_blocker("A", o, "/w/gate");
+    w.fs.remove("/w/gate");
+    w.evaluate("A");
+    w.fs.file("/w/gate");
+    w.evaluate("A");
+    assert_eq!(w.start("A"), None, "{k} cleared and reopened");
+}
+
+#[test]
+fn an_open_agent_blocker_is_listed_every_time() {
+    let w = World::new();
+    let o = w.register("A", "/w/a.txt", Source::Agent);
+    let g = w.agent_blocker("A", o, "wait for design review");
+    for _ in 0..2 {
+        let text = w.start("A").unwrap();
+        assert!(text.contains(&format!("{g} ")), "{text}");
+        assert!(text.contains("\"wait for design review\""), "{text}");
+    }
+}
+
+#[test]
+fn a_hook_detected_object_carries_the_validation_label() {
+    let w = World::new();
+    let o = w.register("A", "/w/auto.txt", Source::Hook);
+    w.agent_blocker("A", o, "check it");
+    let text = w.start("A").unwrap();
+    assert!(
+        text.contains("auto-detected; verify before cleanup"),
+        "{text}"
+    );
+    let o2 = w.register("C", "/w/mine.txt", Source::Agent);
+    w.agent_blocker("C", o2, "check it");
+    let text = w.start("C").unwrap();
+    assert!(!text.contains("auto-detected"), "{text}");
+}
+
+#[test]
+fn a_continued_session_inherits_the_lineage_fyi_time() {
+    // `B continues A` (a `/clear`): B has never seen a context, but its
+    // scope is A's, so "since it last saw them" starts at A's last one.
+    let w = World::new();
+    let o = w.register("A", "/w/a.txt", Source::Agent);
+    let early = w.path_blocker("A", o, "/w/early");
+    let late = w.path_blocker("A", o, "/w/late");
+    w.fs.remove("/w/early");
+    w.evaluate("A");
+    assert!(w.start("A").unwrap().contains(&format!("{early} ")));
+    w.fs.remove("/w/late");
+    w.evaluate("A");
+    let a = read(&w.store, |r| r.session_by_harness(Harness::ClaudeCode, "A"))
+        .unwrap()
+        .unwrap()
+        .id;
+    // B exists and continues A before its first start, as after `/clear`.
+    bitrot_sanitation_core::store::write(&w.store, |tx| {
+        let b = tx.insert_session(
+            Harness::ClaudeCode,
+            "B",
+            bitrot_sanitation_core::model::StartSource::Clear,
+            "2026-11-12T09:00:00.000Z",
+        )?;
+        tx.insert_session_link(
+            &bitrot_sanitation_core::model::SessionLinkRow {
+                src: b,
+                dst: a,
+                kind: "continues".to_owned(),
+                link_source: "inferred".to_owned(),
+                rule: "same-process-clear".to_owned(),
+            },
+            "2026-11-12T09:00:00.000Z",
+        )
+    })
+    .unwrap();
+    let text = w.start("B").unwrap();
+    assert!(!text.contains(&format!("{early} ")), "A saw it: {text}");
+    assert!(text.contains(&format!("{late} ")), "{text}");
+}
+
+#[test]
+fn the_text_is_bounded() {
+    let w = World::new();
+    let o = w.register("A", "/w/a.txt", Source::Agent);
+    let long = "x".repeat(5_000);
+    for i in 0..50 {
+        w.agent_blocker("A", o, &format!("{i} {long}\nsecond line"));
+    }
+    let text = w.start("A").unwrap();
+    assert!(
+        text.chars().count() <= bitrot_sanitation_core::service::fyi::MAX_CHARS,
+        "{} chars",
+        text.chars().count()
+    );
+    assert!(text.contains("40 more"), "{text}");
+    assert!(
+        text.lines().all(|l| l.chars().count() <= 200),
+        "every line is cut"
+    );
+    assert!(
+        !text.contains("second line"),
+        "no embedded newline survives"
+    );
+}
+
+#[test]
+fn the_refresh_follows_evaluate_triggers_and_needs_a_checked_blocker() {
+    let w = World::new();
+    let o = w.register("A", "/w/a.txt", Source::Agent);
+    w.agent_blocker("A", o, "only an agent blocker");
+    w.start("A");
+    assert!(
+        w.refreshes().is_empty(),
+        "agent blockers are never evaluated"
+    );
+    w.path_blocker("A", o, "/w/gate");
+    w.start("A");
+    let a = read(&w.store, |r| r.session_by_harness(Harness::ClaudeCode, "A"))
+        .unwrap()
+        .unwrap()
+        .id;
+    assert_eq!(w.refreshes(), [a]);
+
+    let mut off = World::new();
+    off.session_start_trigger = false;
+    let o = off.register("A", "/w/a.txt", Source::Agent);
+    off.path_blocker("A", o, "/w/gate");
+    off.start("A");
+    assert!(
+        off.refreshes().is_empty(),
+        "session-start not in evaluate.triggers"
+    );
+}
+
+#[test]
+fn other_events_never_print_or_refresh() {
+    let w = World::new();
+    let o = w.register("A", "/w/a.txt", Source::Agent);
+    w.agent_blocker("A", o, "x");
+    w.path_blocker("A", o, "/w/gate");
+    let end = w.hook(
+        Harness::ClaudeCode,
+        "session-end",
+        r#"{"session_id":"A","reason":"other"}"#,
+    );
+    assert_eq!(end, HookOutput::Nothing);
+    assert!(w.refreshes().is_empty());
+    assert_eq!(w.last_fyi("A"), None);
+}
+
+/// The sample context, rendered per harness (design §10.3 "Context out").
+#[test]
+fn per_harness_output_snapshots() {
+    let w = World::new();
+    let o = w.register("A", "/w/report.txt", Source::Hook);
+    let k = w.path_blocker("A", o, "/w/lockfile");
+    w.agent_blocker("A", o, "wait for design review");
+    w.fs.remove("/w/lockfile");
+    w.evaluate("A");
+    let _ = k;
+    let text = w.start("A").unwrap();
+    insta::assert_snapshot!("session_context_text", text);
+    let mut rendered = serde_json::Map::new();
+    for (h, event) in [
+        (Harness::ClaudeCode, "session-start"),
+        (Harness::Codex, "session-start"),
+        (Harness::Muse, "session-start"),
+        (Harness::OpenCode, "session-created"),
+    ] {
+        let out = render(h, event, &HookOutput::SessionContext(text.clone())).unwrap();
+        rendered.insert(h.as_str().to_owned(), serde_json::from_str(&out).unwrap());
+    }
+    insta::assert_json_snapshot!("session_context_envelopes", rendered);
+}
+
+#[test]
+fn every_harness_prints_nothing_for_an_empty_scope() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hooks");
+    for (h, event, rel) in [
+        (
+            Harness::ClaudeCode,
+            "session-start",
+            "claude-code/SessionStart.json",
+        ),
+        (
+            Harness::Codex,
+            "session-start",
+            "codex/documented/SessionStart.json",
+        ),
+        (Harness::Muse, "session-start", "muse/SessionStart.json"),
+        (
+            Harness::OpenCode,
+            "session-forked",
+            "opencode/fork/session.hook.fork.json",
+        ),
+    ] {
+        let w = World::new();
+        let payload = std::fs::read_to_string(root.join(rel)).unwrap();
+        assert_eq!(w.hook(h, event, &payload), HookOutput::Nothing, "{rel}");
+    }
+}

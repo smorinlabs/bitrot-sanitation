@@ -17,6 +17,13 @@
 //!   through the same rules as `object register`
 //!   (`Services::record_registration`).
 //!
+//! - **Session-start context** (FR-STAT-7): a session start renders the
+//!   context from stored rows ([`super::fyi`]) and stamps `last_fyi_at` in
+//!   the same transaction.
+//! - **Background refresh** (FR-STAT-6): when `session-start` is in
+//!   `evaluate.triggers` and the scope has a checked blocker to evaluate,
+//!   `after_commit` asks the [`RefreshPort`] to start the detached refresh.
+//!
 //! The phases follow [`HookDispatcher`]: process and git queries happen in
 //! `gather`, outside any transaction (§5); `apply` only writes.
 
@@ -31,7 +38,7 @@ use crate::model::{
     Harness, Liveness, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
     StartSource,
 };
-use crate::ports::{HarnessRecordsPort, LivenessPort, ProcessPort};
+use crate::ports::{HarnessRecordsPort, LivenessPort, ProcessPort, RefreshPort};
 use crate::recognize::{
     Accepted, Change, CommandCall, Exclusions, filter_candidates, origin, recognize_command,
     recognize_file_write,
@@ -55,6 +62,12 @@ pub struct HookPorts<'a> {
 /// the project file, design §13).
 pub type RecognizeLoader<'a> = dyn Fn(Option<&Path>) -> Result<RecognizeConfig, BrotError> + 'a;
 
+/// Whether `session-start` is in `evaluate.triggers` for a directory (the
+/// event's working directory; a project file may not change the key,
+/// design §13). The loader answers `false` when the configuration cannot
+/// be read: no network call the configuration did not ask for (NFR-2).
+pub type TriggerLoader<'a> = dyn Fn(Option<&Path>) -> bool + 'a;
+
 /// The dispatcher `brot hook` runs.
 pub struct HookHandler<'a> {
     /// Types, local ports, and host facts. Its store is never opened here:
@@ -69,6 +82,11 @@ pub struct HookHandler<'a> {
     pub home: Option<&'a Path>,
     /// Reads `[recognize]`; called only when a file write is a candidate.
     pub recognize: &'a RecognizeLoader<'a>,
+    /// Reads whether the session-start trigger is on; called only at a
+    /// session start.
+    pub session_start_trigger: &'a TriggerLoader<'a>,
+    /// Starts the detached background refresh (FR-STAT-6).
+    pub refresh: &'a dyn RefreshPort,
 }
 
 /// The harness process recorded at session start (design §10.4).
@@ -92,6 +110,8 @@ pub enum HookFacts {
         /// The fork parent's harness session ID, from the harness's own
         /// records.
         forked_from: Option<String>,
+        /// Whether `session-start` is in `evaluate.triggers`.
+        refresh_enabled: bool,
     },
     /// A tool use: the candidates to register.
     Tool {
@@ -368,6 +388,7 @@ impl HookHandler<'_> {
             HookFacts::Start {
                 process,
                 forked_from,
+                ..
             } => (process.as_ref(), forked_from.as_deref()),
             _ => (None, None),
         };
@@ -460,6 +481,7 @@ impl HookDispatcher for HookHandler<'_> {
                 } else {
                     None
                 },
+                refresh_enabled: (self.session_start_trigger)(event.cwd.as_deref()),
             },
             EventKind::ToolUsed { tool } => self.tool_facts(event, tool),
             _ => HookFacts::Nothing,
@@ -477,9 +499,27 @@ impl HookDispatcher for HookHandler<'_> {
             return Err(e.clone());
         }
         let h = event.harness;
+        let mut output = HookOutput::Nothing;
+        let mut refresh = false;
         let session = match &event.kind {
             EventKind::SessionStart { source } => {
-                self.session_start(tx, event, *source, facts, now)?
+                let sid = self.session_start(tx, event, *source, facts, now)?;
+                // The context is rendered after the links, so a `/clear`
+                // continuation already sees its inherited scope (§7).
+                let fyi = super::fyi::session_fyi(tx, sid)?;
+                tx.set_last_fyi(sid, now)?;
+                if let Some(text) = fyi.render() {
+                    output = HookOutput::SessionContext(text);
+                }
+                refresh = fyi.checked > 0
+                    && matches!(
+                        facts,
+                        HookFacts::Start {
+                            refresh_enabled: true,
+                            ..
+                        }
+                    );
+                sid
             }
             EventKind::SessionEnd { reason } => {
                 let row = self.touch(tx, h, &event.session, StartSource::Unknown, now)?;
@@ -526,7 +566,17 @@ impl HookDispatcher for HookHandler<'_> {
         };
         Ok(Applied {
             session: Some(session),
-            output: HookOutput::Nothing,
+            output,
+            refresh,
         })
+    }
+
+    /// Start the detached refresh (FR-STAT-6) once the session-start write
+    /// has committed. The port reports its own failures (to `hook.log`):
+    /// this phase never fails and never waits.
+    fn after_commit(&self, _event: &HookEvent, applied: &Applied) {
+        if let (true, Some(session)) = (applied.refresh, applied.session) {
+            let _ = self.refresh.start(session);
+        }
     }
 }

@@ -445,6 +445,9 @@ pub struct SessionRow {
     pub end_reason: Option<String>,
     /// When a hook last wrote for it.
     pub last_event_at: Option<String>,
+    /// When the session-start context last covered it (FR-STAT-7 "since
+    /// the session last saw them").
+    pub last_fyi_at: Option<String>,
 }
 
 /// How a session ended (design §10.3), written with `liveness = ended`.

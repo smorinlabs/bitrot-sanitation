@@ -1,0 +1,9 @@
+---
+source: tests/hook_context.rs
+expression: text
+---
+brot: blockers on this session's related objects (details: brot blocker list --mine)
+Cleared since this session last saw them (1):
+- blk_1 on obj_1 file /w/report.txt (auto-detected; verify before cleanup): path-absent /w/lockfile · satisfied 2026-11-12 09:00Z
+Still-open agent blockers (1):
+- blk_2 on obj_1 file /w/report.txt (auto-detected; verify before cleanup): "wait for design review"

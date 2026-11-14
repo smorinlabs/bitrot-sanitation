@@ -288,3 +288,16 @@ pub trait HarnessRecordsPort: Send + Sync {
         harness_session_id: &str,
     ) -> io::Result<Option<String>>;
 }
+
+/// Starts the detached session-start refresh of a session's checked
+/// blockers (FR-STAT-6; design §5). The hook calls it after its commit and
+/// never waits on what it starts.
+pub trait RefreshPort {
+    /// Start a refresh for `session`'s D-21 scope without waiting for it.
+    /// `Ok(false)` when one for the same session is still running, so
+    /// none was started (the pile-up guard).
+    ///
+    /// # Errors
+    /// The refresh could not be started.
+    fn start(&self, session: crate::model::SessionId) -> Result<bool, crate::BrotError>;
+}

@@ -528,6 +528,30 @@ fn blocker_evaluate_refuses_without_the_on_demand_trigger() {
     assert_eq!(h.forge.calls().len(), 1);
 }
 
+/// P04-T04: the session-start child (`--trigger session-start`) needs
+/// `session-start` in `evaluate.triggers`, whatever `on-demand` says;
+/// `scheduled` is not accepted on the command line.
+#[test]
+fn blocker_evaluate_with_the_session_start_trigger_follows_that_trigger() {
+    use bitrot_sanitation_core::config::Trigger;
+    let child = ["brot", "blocker", "evaluate", "--trigger", "session-start"];
+    let mut h = scenario();
+    h.config.evaluate.triggers = vec![Trigger::OnDemand];
+    assert_eq!(h.err(&child), "BROT203");
+    assert!(h.forge.calls().is_empty(), "no network call");
+    h.config.evaluate.triggers = vec![Trigger::SessionStart];
+    h.ok(&child);
+    assert_eq!(h.forge.calls().len(), 1);
+    assert_eq!(
+        h.err(&["brot", "blocker", "evaluate", "--trigger", "on-demand"]),
+        "BROT203"
+    );
+    assert_eq!(
+        h.err(&["brot", "blocker", "evaluate", "--trigger", "scheduled"]),
+        "BROT201"
+    );
+}
+
 /// P03 F1: a `branch-merged` blocker on a branch its base already contains
 /// warns on stderr and carries the hint in JSON; `--quiet` drops the
 /// stderr line only.

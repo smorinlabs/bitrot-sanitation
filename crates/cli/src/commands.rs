@@ -56,6 +56,26 @@ impl TypeArg {
     }
 }
 
+/// The evaluation trigger a `blocker evaluate` run answers to (design §8.2).
+/// `scheduled` is reserved and not accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum TriggerArg {
+    /// Run by hand (`evaluate.triggers` must include `on-demand`).
+    #[default]
+    OnDemand,
+    /// The detached child a session-start hook starts (FR-STAT-6).
+    SessionStart,
+}
+
+impl From<TriggerArg> for Trigger {
+    fn from(t: TriggerArg) -> Self {
+        match t {
+            TriggerArg::OnDemand => Trigger::OnDemand,
+            TriggerArg::SessionStart => Trigger::SessionStart,
+        }
+    }
+}
+
 /// Statuses `object list --status` filters on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum StatusArg {
@@ -373,6 +393,10 @@ pub enum BlockerCmd {
         /// Blockers on every object on the machine
         #[arg(long)]
         all: bool,
+        /// The evaluation trigger this run answers to; set to
+        /// session-start by the session-start hook's background refresh
+        #[arg(long, value_enum, default_value_t)]
+        trigger: TriggerArg,
     },
     /// Mark a blocker resolved
     Resolve {
@@ -577,9 +601,16 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             };
             Rendered::with_hints(listing, svc.scope_hints(caller, scope)?)
         }
-        Command::Blocker(BlockerCmd::Evaluate { mine: _, all }) => {
-            call.config
-                .require_trigger(Trigger::OnDemand, "brot blocker evaluate")?;
+        Command::Blocker(BlockerCmd::Evaluate {
+            mine: _,
+            all,
+            trigger,
+        }) => {
+            let command = match trigger {
+                TriggerArg::OnDemand => "brot blocker evaluate",
+                TriggerArg::SessionStart => "brot blocker evaluate --trigger session-start",
+            };
+            call.config.require_trigger(trigger.into(), command)?;
             Rendered::Evaluations(svc.blocker_evaluate(
                 caller,
                 if all { Scope::All } else { Scope::Caller },

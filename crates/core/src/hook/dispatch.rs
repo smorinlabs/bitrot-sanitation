@@ -43,6 +43,9 @@ pub struct Applied {
     pub session: Option<SessionId>,
     /// What to print on stdout.
     pub output: HookOutput,
+    /// Whether `after_commit` starts the detached background refresh of
+    /// the session's checked blockers (FR-STAT-6).
+    pub refresh: bool,
 }
 
 /// Handles parsed events. Every method must be fast (design §10.1 budgets)
@@ -95,6 +98,7 @@ impl HookDispatcher for RecordOnly {
                 .session_by_harness(event.harness, &event.session)?
                 .map(|s| s.id),
             output: HookOutput::Nothing,
+            refresh: false,
         })
     }
 }

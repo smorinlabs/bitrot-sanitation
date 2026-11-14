@@ -428,7 +428,7 @@ fn object_row(r: &Row<'_>) -> rusqlite::Result<ObjectRow> {
 
 const SESSION_COLS: &str = "id, harness, harness_session_id, start_cwd, start_source, \
      transcript_path, liveness, started_at, ended_at, harness_pid, harness_pid_started, \
-     liveness_checked_at, end_reason, last_event_at";
+     liveness_checked_at, end_reason, last_event_at, last_fyi_at";
 
 fn session_row(r: &Row<'_>) -> rusqlite::Result<SessionRow> {
     Ok(SessionRow {
@@ -446,6 +446,7 @@ fn session_row(r: &Row<'_>) -> rusqlite::Result<SessionRow> {
         liveness_checked_at: r.get(11)?,
         end_reason: r.get(12)?,
         last_event_at: r.get(13)?,
+        last_fyi_at: r.get(14)?,
     })
 }
 
@@ -1043,6 +1044,14 @@ impl StoreTx for Db<'_> {
     fn set_last_event(&mut self, id: SessionId, at: &str) -> StoreResult<()> {
         let n = self.exec(
             "UPDATE sessions SET last_event_at = ?2 WHERE id = ?1",
+            params![id.0, at],
+        )?;
+        one_row(n, || format!("no session {id}"))
+    }
+
+    fn set_last_fyi(&mut self, id: SessionId, at: &str) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE sessions SET last_fyi_at = ?2 WHERE id = ?1",
             params![id.0, at],
         )?;
         one_row(n, || format!("no session {id}"))

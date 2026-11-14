@@ -1,0 +1,233 @@
+//! P04-T04 / P04-TS07 through the built binary: the session-start hook
+//! starts the detached background refresh (FR-STAT-6, design §5) and does
+//! not wait for it, starts none when `evaluate.triggers` leaves
+//! `session-start` out, and starts only one per session at a time. `gh` is
+//! a slow stub on `PATH`; no real harness or network is involved.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
+mod support;
+
+use std::path::PathBuf;
+use std::process::Output;
+use std::time::{Duration, Instant};
+
+use assert_cmd::cargo::cargo_bin_cmd;
+use rusqlite::Connection;
+
+const PR: &str = "https://github.com/o/x/pull/12";
+const GH_DELAY_S: u64 = 3;
+
+struct Env {
+    dir: PathBuf,
+    db: PathBuf,
+    config_home: PathBuf,
+}
+
+impl Env {
+    fn new(label: &str) -> Self {
+        let dir = support::temp_dir(label);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A `gh` that takes GH_DELAY_S seconds and says the PR merged.
+        let gh = bin.join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nsleep {GH_DELAY_S}\necho '{{\"state\":\"MERGED\"}}'\n",
+                dir.join("gh.log").display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&gh).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&gh, perms).unwrap();
+        Self {
+            db: dir.join("data/brot/brot.db"),
+            config_home: dir.join("config"),
+            dir,
+        }
+    }
+
+    fn cmd(&self) -> assert_cmd::Command {
+        let mut cmd = cargo_bin_cmd!("brot");
+        let path = format!(
+            "{}:{}",
+            self.dir.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        cmd.timeout(Duration::from_secs(30))
+            .env("PATH", path)
+            .env("BROT_DB", &self.db)
+            .env("HOME", &self.dir)
+            .env("XDG_STATE_HOME", self.dir.join("state"))
+            .env("XDG_DATA_HOME", self.dir.join("data"))
+            .envs(support::config_env())
+            .env("XDG_CONFIG_HOME", &self.config_home)
+            .env_remove("BROT_OUTPUT")
+            .env_remove("BROT_CONFIG")
+            .env_remove("BROT_LOG_LEVEL")
+            .env_remove("OPENCODE_DB");
+        for key in support::SESSION_ENV {
+            cmd.env_remove(key);
+        }
+        cmd
+    }
+
+    /// Session `S1` registers the PR and blocks it on its own merge.
+    fn with_pr_blocker(self) -> Self {
+        let run = |args: &[&str]| {
+            self.cmd()
+                .env("BROT_SESSION", "claude-code:S1")
+                .args(args)
+                .assert()
+                .success();
+        };
+        run(&["object", "register", PR, "--type", "pr"]);
+        run(&[
+            "blocker",
+            "add",
+            "obj_1",
+            "--condition",
+            "pr-merged-or-closed",
+            "--ref",
+            PR,
+        ]);
+        self
+    }
+
+    fn triggers(&self, triggers: &str) {
+        let dir = self.config_home.join("brot");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("brot_config.toml"),
+            format!("[evaluate]\ntriggers = {triggers}\n"),
+        )
+        .unwrap();
+    }
+
+    /// One session start for `S1`, timed.
+    fn start(&self) -> (Output, Duration) {
+        let payload = format!(
+            r#"{{"session_id":"S1","source":"resume","cwd":"{}"}}"#,
+            self.dir.display()
+        );
+        let t = Instant::now();
+        let out = self
+            .cmd()
+            .args(["hook", "claude-code", "session-start"])
+            .write_stdin(payload)
+            .output()
+            .unwrap();
+        let took = t.elapsed();
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty(), "{out:?}");
+        (out, took)
+    }
+
+    fn gh_calls(&self) -> usize {
+        std::fs::read_to_string(self.dir.join("gh.log"))
+            .map(|t| t.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn blocker_state(&self) -> String {
+        Connection::open(&self.db)
+            .unwrap()
+            .query_row("SELECT state FROM blockers WHERE id = 1", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// Wait (bounded) until the refresh lock is free again: the child has
+    /// exited.
+    fn wait_for_refresh(&self) {
+        let lock = self.dir.join("state/brot/refresh/ses_1.lock");
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while Instant::now() < deadline {
+            if let Ok(f) = std::fs::File::open(&lock)
+                && f.try_lock().is_ok()
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("the refresh did not finish");
+    }
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8(out.stdout.clone()).unwrap()
+}
+
+#[test]
+fn the_hook_returns_before_a_slow_refresh_finishes() {
+    let env = Env::new("refresh-detached").with_pr_blocker();
+    let (out, took) = env.start();
+    assert!(
+        took < Duration::from_secs(GH_DELAY_S),
+        "the hook waited for the refresh: {took:?}"
+    );
+    eprintln!("session-start hook with a refresh: {took:?}");
+    assert_eq!(stdout(&out), "", "an open checked blocker is not listed");
+    assert_eq!(env.blocker_state(), "open", "not evaluated yet");
+
+    env.wait_for_refresh();
+    assert_eq!(env.gh_calls(), 1);
+    assert_eq!(env.blocker_state(), "satisfied", "the child evaluated it");
+
+    // The next start reports it as cleared, once.
+    let (out, _) = env.start();
+    let text = stdout(&out);
+    let v: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+    let context = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(context.contains("blk_1 on obj_1 pr"), "{context}");
+    assert!(context.contains("satisfied"), "{context}");
+    env.wait_for_refresh();
+}
+
+#[test]
+fn a_second_start_while_a_refresh_runs_starts_none() {
+    let env = Env::new("refresh-pileup").with_pr_blocker();
+    env.start();
+    env.start();
+    env.start();
+    env.wait_for_refresh();
+    assert_eq!(env.gh_calls(), 1, "one refresh, not three");
+}
+
+#[test]
+fn no_refresh_without_the_session_start_trigger() {
+    let env = Env::new("refresh-off").with_pr_blocker();
+    env.triggers(r#"["on-demand"]"#);
+    env.start();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        env.gh_calls(),
+        0,
+        "no network call the config did not ask for"
+    );
+    assert!(!env.dir.join("state/brot/refresh").exists());
+    assert_eq!(env.blocker_state(), "open");
+}
+
+#[test]
+fn the_child_answers_only_to_the_session_start_trigger() {
+    let env = Env::new("refresh-cli").with_pr_blocker();
+    env.triggers(r#"["on-demand"]"#);
+    let out = env
+        .cmd()
+        .args([
+            "blocker",
+            "evaluate",
+            "--session",
+            "ses_1",
+            "--trigger",
+            "session-start",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("BROT203"));
+    assert_eq!(env.gh_calls(), 0);
+}

@@ -30,12 +30,12 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bitrot_sanitation_core::config::RecognizeConfig;
+use bitrot_sanitation_core::config::{Config, RecognizeConfig, Trigger};
 use bitrot_sanitation_core::hook::dispatch::{HookReport, HookRequest, RecordOnly, handle};
 use bitrot_sanitation_core::hook::output::render;
 use bitrot_sanitation_core::hook::{HookEnv, MAX_NAME, MAX_PAYLOAD, bounded};
-use bitrot_sanitation_core::model::{Harness, HookOutcome, format_ts};
-use bitrot_sanitation_core::ports::Ports;
+use bitrot_sanitation_core::model::{Harness, HookOutcome, SessionId, format_ts};
+use bitrot_sanitation_core::ports::{Ports, RefreshPort};
 use bitrot_sanitation_core::service::Services;
 use bitrot_sanitation_core::service::hook::{HookHandler, HookPorts};
 use bitrot_sanitation_core::types::builtin_registry;
@@ -45,6 +45,7 @@ use crate::adapters::{
     HarnessRecords, HookGit, SystemClock, SystemFs, SystemLiveness, SystemProcesses, host_facts,
 };
 use crate::paths::Dirs;
+use crate::refresh::SpawnRefresh;
 use crate::sqlite::{SqliteStore, Unmigrated};
 use crate::{BUILD_INFO, config, crash, database_path, logging};
 
@@ -169,11 +170,29 @@ fn dispatch(store: &SqliteStore, dirs: Option<&Dirs>, req: &HookRequest<'_>) -> 
             }),
     };
     let recognize = |cwd: Option<&Path>| -> Result<RecognizeConfig, BrotError> {
-        let dirs = dirs.ok_or_else(|| BrotError::new(ErrorCode::Io, "no home directory"))?;
-        let explicit = std::env::var_os("BROT_CONFIG").map(PathBuf::from);
-        let system = config::system_files(std::env::var_os("XDG_CONFIG_DIRS"));
-        config::load(dirs, &system, explicit.as_deref(), cwd).map(|c| c.recognize)
+        recognize_config(dirs, cwd).map(|c| c.recognize)
     };
+    // Read only at a session start. An unreadable configuration turns the
+    // refresh off: no network call the configuration did not ask for.
+    let session_start_trigger = |cwd: Option<&Path>| -> bool {
+        match recognize_config(dirs, cwd) {
+            Ok(c) => c.triggers_on(Trigger::SessionStart),
+            Err(e) => {
+                tracing::warn!(
+                    "{}: the configuration could not be read; no background refresh",
+                    e.code
+                );
+                false
+            }
+        }
+    };
+    let refresh = LoggedRefresh(dirs.and_then(|d| {
+        Some(SpawnRefresh {
+            exe: std::env::current_exe().ok()?,
+            lock_dir: d.state_dir().join("refresh"),
+            log: d.hook_log(),
+        })
+    }));
     let handler = HookHandler {
         svc: Services {
             store,
@@ -193,8 +212,42 @@ fn dispatch(store: &SqliteStore, dirs: Option<&Dirs>, req: &HookRequest<'_>) -> 
         event_name: req.event,
         home: home.as_deref(),
         recognize: &recognize,
+        session_start_trigger: &session_start_trigger,
+        refresh: &refresh,
     };
     handle(Some(store), &handler, req)
+}
+
+/// The layered configuration (design §13) for the event's directory.
+fn recognize_config(dirs: Option<&Dirs>, cwd: Option<&Path>) -> Result<Config, BrotError> {
+    let dirs = dirs.ok_or_else(|| BrotError::new(ErrorCode::Io, "no home directory"))?;
+    let explicit = std::env::var_os("BROT_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let system = config::system_files(std::env::var_os("XDG_CONFIG_DIRS"));
+    config::load(dirs, &system, explicit.as_deref(), cwd)
+}
+
+/// [`SpawnRefresh`] that logs why a refresh did not start to `hook.log`
+/// (the dispatcher's `after_commit` cannot fail), with no path in the line.
+struct LoggedRefresh(Option<SpawnRefresh>);
+
+impl RefreshPort for LoggedRefresh {
+    fn start(&self, session: SessionId) -> Result<bool, BrotError> {
+        let Some(inner) = &self.0 else {
+            tracing::warn!("no state directory or executable; no background refresh");
+            return Ok(false);
+        };
+        let result = inner.start(session);
+        match &result {
+            Ok(true) => tracing::info!("background refresh started for {session}"),
+            Ok(false) => {
+                tracing::info!("a background refresh for {session} is still running; none started");
+            }
+            Err(e) => tracing::warn!("{}: {}; no background refresh", e.code, e.message),
+        }
+        result
+    }
 }
 
 fn log_report(harness: Harness, event: &str, report: &HookReport, store_problem: Option<&str>) {
