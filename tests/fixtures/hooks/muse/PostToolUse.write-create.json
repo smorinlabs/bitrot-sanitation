@@ -1,0 +1,30 @@
+{
+  "hook_event_name": "PostToolUse",
+  "tool_name": "write_file",
+  "tool_input": {
+    "content": "hello\n",
+    "path": "notes.txt"
+  },
+  "tool_use_id": "call_01a1d954af3c726e8e5ec8b80bfa7113",
+  "tool_response": {
+    "filePath": "/Users/USER/src/demo/notes.txt",
+    "structuredPatch": [
+      {
+        "oldStart": 1,
+        "oldLines": 0,
+        "newStart": 1,
+        "newLines": 1,
+        "lines": [
+          "+hello"
+        ]
+      }
+    ]
+  },
+  "session_id": "00000000-0000-7000-8000-000000000003",
+  "turn_id": "00000000-0000-7000-8000-000000000004",
+  "cwd": "/Users/USER/src/demo",
+  "transcript_path": null,
+  "model": "muse-spark-1.3-contributor",
+  "permission_mode": "default",
+  "model_provider": "meta"
+}

@@ -1,0 +1,27 @@
+{
+  "id": "evt_1d95c0e66001MHL9hKVzuMKerk",
+  "created": 1794648051302,
+  "metadata": {
+    "instructions": {
+      "initial": true
+    }
+  },
+  "type": "session.instructions.updated",
+  "durable": {
+    "aggregateID": "ses_FAKE1000000000000000000000",
+    "seq": 4,
+    "version": 2
+  },
+  "location": {
+    "directory": "/Users/USER/src/demo"
+  },
+  "data": {
+    "sessionID": "ses_FAKE1000000000000000000000",
+    "delta": {
+      "core/codemode": "b9321aa27fe3f9eb6662ad886008492dd401333a0049c044c54ac2323b9ead1e",
+      "core/skill-guidance": "ed0570c8e72ad2102df912ee1fa2e2b31b37861d885b9dd5f4a70aab0f028bfb",
+      "core/date": "7e11767d20af6d0a757fa2ef151926d9b692ac492d8199662599d0d5e2e86810",
+      "core/environment": "fb77b2090dc68df74c34bd65e4f7c582ebe42491c26062ed24c99039bc5ec8b0"
+    }
+  }
+}

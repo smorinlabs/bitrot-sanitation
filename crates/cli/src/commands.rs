@@ -56,6 +56,26 @@ impl TypeArg {
     }
 }
 
+/// The evaluation trigger a `blocker evaluate` run answers to (design §8.2).
+/// `scheduled` is reserved and not accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum TriggerArg {
+    /// Run by hand (`evaluate.triggers` must include `on-demand`).
+    #[default]
+    OnDemand,
+    /// The detached child a session-start hook starts (FR-STAT-6).
+    SessionStart,
+}
+
+impl From<TriggerArg> for Trigger {
+    fn from(t: TriggerArg) -> Self {
+        match t {
+            TriggerArg::OnDemand => Trigger::OnDemand,
+            TriggerArg::SessionStart => Trigger::SessionStart,
+        }
+    }
+}
+
 /// Statuses `object list --status` filters on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum StatusArg {
@@ -157,6 +177,33 @@ pub enum Command {
     Db(DbCmd),
     /// Recompute statuses from the facts and report what is stale (`--fix` writes)
     Doctor(DoctorArgs),
+    /// Harness hook entry point (hidden; see `brot help hook`)
+    #[command(hide = true, long_about = HOOK_ABOUT)]
+    Hook(HookArgs),
+}
+
+const HOOK_ABOUT: &str = "Harness hook entry point (design §10). A harness plugin runs \
+`brot hook <HARNESS> <EVENT>` with the event's JSON payload (at most 1 MiB) on stdin. \
+`hook` must be the first argument.
+
+The hook never prompts and never writes to stderr. It prints to stdout only what the \
+harness expects for that event, and it always exits 0: a malformed payload, an unknown \
+event, a locked or outdated database, or a crash is appended to $XDG_STATE_HOME/brot/hook.log \
+instead. It never creates or migrates the database. Unknown event names, such as pre-tool, \
+are accepted and ignored.
+
+Events: claude-code, codex, muse: session-start, session-end, post-tool-use, \
+post-tool-use-failure, subagent-start, subagent-stop, post-compact. opencode: \
+session-created, session-forked, execution-ended, session-deleted, tool-after.";
+
+/// `brot hook` arguments. Free strings: an unknown harness or event is
+/// handled fail-open by the facade, never rejected by the parser.
+#[derive(Debug, Args)]
+pub struct HookArgs {
+    /// claude-code, codex, muse, or opencode
+    pub harness: String,
+    /// The harness event, for example session-start
+    pub event: String,
 }
 
 /// `brot doctor` arguments (design §12.1a; FR-STAT-3, 9, 10).
@@ -346,6 +393,10 @@ pub enum BlockerCmd {
         /// Blockers on every object on the machine
         #[arg(long)]
         all: bool,
+        /// The evaluation trigger this run answers to; set to
+        /// session-start by the session-start hook's background refresh
+        #[arg(long, value_enum, default_value_t)]
+        trigger: TriggerArg,
     },
     /// Mark a blocker resolved
     Resolve {
@@ -439,6 +490,9 @@ pub struct Call<'a> {
     pub files: &'a dyn bitrot_sanitation_core::ports::DumpFiles,
     /// Session liveness facts.
     pub liveness: &'a dyn LivenessPort,
+    /// Writes one warning line (stderr; `hook.log` for the session-start
+    /// refresh child).
+    pub warn: &'a dyn Fn(&str),
 }
 
 /// Run one command.
@@ -550,14 +604,28 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             };
             Rendered::with_hints(listing, svc.scope_hints(caller, scope)?)
         }
-        Command::Blocker(BlockerCmd::Evaluate { mine: _, all }) => {
-            call.config
-                .require_trigger(Trigger::OnDemand, "brot blocker evaluate")?;
-            Rendered::Evaluations(svc.blocker_evaluate(
+        Command::Blocker(BlockerCmd::Evaluate {
+            mine: _,
+            all,
+            trigger,
+        }) => {
+            let command = match trigger {
+                TriggerArg::OnDemand => "brot blocker evaluate",
+                TriggerArg::SessionStart => "brot blocker evaluate --trigger session-start",
+            };
+            call.config.require_trigger(trigger.into(), command)?;
+            let (done, left) = svc.blocker_refresh(
                 caller,
                 if all { Scope::All } else { Scope::Caller },
                 call.forge,
-            )?)
+            )?;
+            if left > 0 {
+                (call.warn)(&format!(
+                    "background refresh deadline: {} checked, {left} left for the next refresh",
+                    done.len()
+                ));
+            }
+            Rendered::Evaluations(done, left)
         }
         Command::Blocker(BlockerCmd::Resolve { id, note }) => {
             Rendered::Blocker(svc.blocker_resolve(caller, id, note.as_deref())?)
@@ -574,6 +642,12 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             return Err(BrotError::new(
                 bitrot_sanitation_core::ErrorCode::Unexpected,
                 "doctor is dispatched before the store is opened",
+            ));
+        }
+        Command::Hook(_) => {
+            return Err(BrotError::new(
+                bitrot_sanitation_core::ErrorCode::Usage,
+                "'hook' must be the first argument: brot hook <harness> <event>",
             ));
         }
         Command::Object(ObjectCmd::Adopt { id }) => Rendered::Object(svc.object_adopt(caller, id)?),

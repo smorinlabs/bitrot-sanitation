@@ -74,6 +74,20 @@ pub trait GitPort: Send + Sync {
     /// `path` is not inside a work tree, or `git` failed.
     fn toplevel(&self, path: &Path) -> io::Result<PathBuf>;
 
+    /// The absolute git dir of the work tree containing `path`
+    /// (`git rev-parse --absolute-git-dir`): the common dir for a primary
+    /// checkout, `<common>/worktrees/<name>` for a linked worktree.
+    ///
+    /// # Errors
+    /// `path` is not inside a repository, or `git` failed. Unsupported by
+    /// default, which makes the recognizer reject the worktree.
+    fn git_dir(&self, path: &Path) -> io::Result<PathBuf> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("no git dir for {}", path.display()),
+        ))
+    }
+
     /// The configured URL of `remote` in the repository at `repo`.
     ///
     /// # Errors
@@ -192,6 +206,13 @@ pub trait ForgePort: Send + Sync {
     fn cancelled(&self) -> bool {
         false
     }
+
+    /// Whether the session-start refresh's own deadline has passed
+    /// (design §5). Not an interrupt: evaluation starts no further check,
+    /// drops the check the deadline cut, and records the rest.
+    fn expired(&self) -> bool {
+        false
+    }
 }
 
 /// The ports `evaluate` may use: the local ones plus the network-capable
@@ -255,4 +276,70 @@ pub trait LivenessPort: Send + Sync {
         harness: crate::model::Harness,
         harness_session_id: &str,
     ) -> io::Result<Option<bool>>;
+}
+
+/// One process, as `ps -o ppid= -o comm=` reports it (design §10.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessInfo {
+    /// Its parent's PID.
+    pub ppid: i64,
+    /// Its command name, as `ps` prints it: a bare name, a path, or a
+    /// login shell's `-zsh`.
+    pub command: String,
+}
+
+/// The process facts a hook reads at session start to find the harness
+/// process (design §10.4; FR-HOOK-2). Every failure means "cannot tell",
+/// which leaves the harness PID unknown.
+pub trait ProcessPort: Send + Sync {
+    /// The hook process's own parent PID.
+    fn parent(&self) -> Option<i64>;
+
+    /// Process `pid`'s parent and command name; `Ok(None)` when no such
+    /// process exists.
+    ///
+    /// # Errors
+    /// The check could not run.
+    fn info(&self, pid: i64) -> io::Result<Option<ProcessInfo>>;
+}
+
+/// A harness's own session records, read after the fact (FR-HOOK-3,
+/// design §10.3). Best-effort: a failure or an absent answer leaves the
+/// link out and never blocks the event.
+pub trait HarnessRecordsPort: Send + Sync {
+    /// The harness session ID that `harness_session_id` was forked from,
+    /// as the harness's own records give it; `Ok(None)` when they name
+    /// none, or when `brot` reads no records for that harness.
+    ///
+    /// # Errors
+    /// The records exist but could not be read.
+    fn forked_from(
+        &self,
+        harness: crate::model::Harness,
+        harness_session_id: &str,
+    ) -> io::Result<Option<String>>;
+}
+
+/// Starts the detached session-start refresh of a session's checked
+/// blockers (FR-STAT-6; design §5). The hook calls it after its commit and
+/// never waits on what it starts.
+pub trait RefreshPort {
+    /// Start a refresh for `session`'s D-21 scope without waiting for it.
+    /// `Ok(false)` when one for the same session is still running, so
+    /// none was started (the pile-up guard).
+    ///
+    /// # Errors
+    /// The refresh could not be started.
+    fn start(&self, session: crate::model::SessionId) -> Result<bool, crate::BrotError>;
+}
+
+/// Reads a harness's own configuration for the brot hook (design §10.5;
+/// FR-HOOK-9, 17). Read-only: an adapter opens only the files design §10.5
+/// names, writes, creates and repairs nothing, and runs no harness.
+/// Infallible: a file it cannot read or understand gives
+/// [`Declaration::Unknown`](crate::harness_config::Declaration::Unknown)
+/// with a fixed reason that never quotes the file.
+pub trait HarnessConfigPort: Send + Sync {
+    /// What `harness`'s configuration says about the brot hook.
+    fn hook_config(&self, harness: crate::model::Harness) -> crate::harness_config::HookConfig;
 }

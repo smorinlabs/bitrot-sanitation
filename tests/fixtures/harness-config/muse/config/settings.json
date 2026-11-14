@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "managed_hooks_path": "/elsewhere/managed-hooks.json",
+  "runtime_capabilities": {
+    "plugin:brot:hook:session-start": {"enabled": true, "trusted_definition_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111"},
+    "plugin:brot:hook:post-tool-use": {"enabled": true, "trusted_definition_hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222"}
+  }
+}

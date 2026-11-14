@@ -8,13 +8,15 @@ use std::sync::Mutex;
 
 mod dump;
 
-use super::{NON_SCOPING_ACTIONS, Store, StoreRead, StoreResult, StoreTx};
+use super::{
+    HookEventStats, NON_SCOPING_ACTIONS, RegistrationStats, Store, StoreRead, StoreResult, StoreTx,
+};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState, Harness, Liveness,
-    NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
-    RegistrationRow, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource,
-    StatusUpdate,
+    ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState, Harness, HookEventRow,
+    Liveness, NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
+    RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
+    StartSource, StatusUpdate,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -28,6 +30,7 @@ struct State {
     object_links: Vec<ObjectLinkRow>,
     blockers: Vec<BlockerRow>,
     actions: Vec<ActionRow>,
+    hook_events: Vec<HookEventRow>,
     /// `session_links.created_at`, by `(src, dst, kind)`; the row type does
     /// not carry it.
     link_times: std::collections::BTreeMap<(SessionId, SessionId, String), String>,
@@ -251,6 +254,68 @@ impl StoreRead for State {
             .cloned()
             .collect())
     }
+
+    fn hook_events(&self) -> StoreResult<Vec<HookEventRow>> {
+        Ok(self.hook_events.clone())
+    }
+
+    fn hook_event_stats(&self, since: &str) -> StoreResult<Vec<HookEventStats>> {
+        let mut out: Vec<HookEventStats> = Vec::new();
+        for e in &self.hook_events {
+            let recent = e.received_at.as_str() >= since;
+            let error = recent && e.outcome == crate::model::HookOutcome::Error;
+            match out.iter_mut().find(|s| s.harness == e.harness) {
+                Some(s) => {
+                    s.last = e.clone();
+                    if e.plugin_version.is_some() {
+                        s.plugin_version.clone_from(&e.plugin_version);
+                    }
+                    s.events += usize::from(recent);
+                    s.errors += usize::from(error);
+                }
+                None => out.push(HookEventStats {
+                    harness: e.harness,
+                    last: e.clone(),
+                    plugin_version: e.plugin_version.clone(),
+                    events: usize::from(recent),
+                    errors: usize::from(error),
+                }),
+            }
+        }
+        out.sort_by_key(|s| s.harness.as_str());
+        Ok(out)
+    }
+
+    fn registration_stats(&self, since: &str) -> StoreResult<RegistrationStats> {
+        let mut stats = RegistrationStats::default();
+        for r in self
+            .registrations
+            .iter()
+            .filter(|r| r.created_at.as_str() >= since)
+        {
+            match r.source {
+                Source::Unattributed => stats.unattributed += 1,
+                Source::Agent | Source::AgentRequested
+                    if !super::origin_names_session_flag(&r.origin) =>
+                {
+                    let Some(h) = r
+                        .session_id
+                        .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+                        .map(|s| s.harness)
+                    else {
+                        continue;
+                    };
+                    match stats.resolved.iter_mut().find(|(k, _)| *k == h) {
+                        Some((_, n)) => *n += 1,
+                        None => stats.resolved.push((h, 1)),
+                    }
+                }
+                Source::Agent | Source::AgentRequested | Source::Hook | Source::Human => {}
+            }
+        }
+        stats.resolved.sort_by_key(|(h, _)| h.as_str());
+        Ok(stats)
+    }
 }
 
 impl StoreTx for State {
@@ -361,6 +426,9 @@ impl StoreTx for State {
             harness_pid: None,
             harness_pid_started: None,
             liveness_checked_at: None,
+            end_reason: None,
+            last_event_at: None,
+            last_fyi_at: None,
         });
         Ok(id)
     }
@@ -546,6 +614,40 @@ impl StoreTx for State {
         Ok(())
     }
 
+    fn set_session_start(
+        &mut self,
+        id: SessionId,
+        source: StartSource,
+        cwd: Option<&str>,
+    ) -> StoreResult<()> {
+        let s = self.session_mut(id)?;
+        s.start_source = Some(source);
+        s.start_cwd = cwd.map(str::to_owned);
+        Ok(())
+    }
+
+    fn set_session_end(&mut self, id: SessionId, end: Option<&SessionEnd>) -> StoreResult<()> {
+        let s = self.session_mut(id)?;
+        s.liveness = if end.is_some() {
+            Liveness::Ended
+        } else {
+            Liveness::Active
+        };
+        s.end_reason = end.map(|e| e.reason.clone());
+        s.ended_at = end.map(|e| e.at.clone());
+        Ok(())
+    }
+
+    fn set_last_event(&mut self, id: SessionId, at: &str) -> StoreResult<()> {
+        self.session_mut(id)?.last_event_at = Some(at.to_owned());
+        Ok(())
+    }
+
+    fn set_last_fyi(&mut self, id: SessionId, at: &str) -> StoreResult<()> {
+        self.session_mut(id)?.last_fyi_at = Some(at.to_owned());
+        Ok(())
+    }
+
     fn set_orphaned(&mut self, id: ObjectId, orphaned: bool, now: &str) -> StoreResult<()> {
         let o = self
             .objects
@@ -555,6 +657,15 @@ impl StoreTx for State {
         o.orphaned = orphaned;
         o.updated_at = now.to_owned();
         Ok(())
+    }
+
+    fn insert_hook_event(&mut self, event: &HookEventRow) -> StoreResult<i64> {
+        self.require_session(event.session_id)?;
+        let id = next_id(self.hook_events.iter().filter_map(|e| e.id));
+        let mut row = event.clone();
+        row.id = Some(id);
+        self.hook_events.push(row);
+        Ok(id)
     }
 }
 

@@ -1,0 +1,9 @@
+{
+  "hook_event_name": "SessionStart",
+  "source": "resume",
+  "session_id": "00000000-0000-7000-8000-000000000900",
+  "cwd": "/Users/USER/src/demo",
+  "transcript_path": null,
+  "model": "unknown",
+  "permission_mode": "default"
+}

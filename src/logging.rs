@@ -1,5 +1,5 @@
 //! Logging (design §14, R58; P02-T06): one `tracing` subscriber on stderr.
-//! The hook-mode file sink arrives with `brot hook` (P04).
+//! The hook-mode file sink is installed by `crate::hook` instead (P04).
 
 use bitrot_sanitation_cli::LogLevel;
 

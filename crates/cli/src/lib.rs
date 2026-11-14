@@ -106,6 +106,8 @@ pub struct CallEnv {
     pub codex_thread_id: Option<String>,
     /// `MUSE_SESSION_ID`.
     pub muse_session_id: Option<String>,
+    /// `OPENCODE_SESSION_ID`.
+    pub opencode_session_id: Option<String>,
     /// Whether stdin is a terminal.
     pub stdin_tty: bool,
     /// The working directory; `None` when it cannot be read (for
@@ -181,6 +183,8 @@ pub struct Runtime<'a> {
     pub open_unmigrated: &'a dyn Fn() -> Result<UnmigratedStore, BrotError>,
     /// Where the database is and its filesystem.
     pub database_facts: &'a dyn Fn() -> DatabaseFacts,
+    /// The harnesses' own configuration, read-only (`doctor`, design §10.5).
+    pub harness_config: &'a dyn bitrot_sanitation_core::ports::HarnessConfigPort,
 }
 
 /// Global flags (design §12.1; R4.1, R4.4, R4.5).
@@ -381,6 +385,7 @@ where
         claude_code_session_id: rt.env.claude_code_session_id.clone(),
         codex_thread_id: rt.env.codex_thread_id.clone(),
         muse_session_id: rt.env.muse_session_id.clone(),
+        opencode_session_id: rt.env.opencode_session_id.clone(),
         stdin_tty: rt.env.stdin_tty,
         as_human: g.as_human,
         on_behalf_of: g.on_behalf_of.clone(),
@@ -389,7 +394,8 @@ where
     let explicit = g.config.as_deref().or(rt.env.brot_config.as_deref());
     let config = (rt.load_config)(explicit, rt.env.cwd.as_deref()).map_err(fail)?;
     if let Command::Doctor(a) = &command {
-        let report = doctor::run(a, rt, &caller, &config, g.quiet).map_err(fail)?;
+        let scoped = g.session.is_some();
+        let report = doctor::run(a, rt, &caller, &config, g.quiet, scoped).map_err(fail)?;
         return render::render(&report, format, out).map_err(CliError::Stdout);
     }
     let store = (rt.open_store)().map_err(fail)?;
@@ -419,6 +425,7 @@ where
         config: &config,
         files: rt.dump_files,
         liveness: rt.liveness,
+        warn: rt.warn,
     };
     let result = commands::execute(command, &svc, &call).map_err(fail)?;
     if let render::Rendered::BlockerAdded(_, hints) = &result

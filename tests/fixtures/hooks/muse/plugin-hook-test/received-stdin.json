@@ -1,0 +1,5 @@
+{
+  "hook_event_name": "PostToolUse",
+  "SENTINEL_FIELD": "brot-sentinel-42",
+  "tool_name": "Bash"
+}

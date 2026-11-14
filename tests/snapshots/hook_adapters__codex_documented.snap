@@ -1,0 +1,112 @@
+---
+source: tests/hook_adapters.rs
+expression: snapshot(&c)
+---
+{
+  "documented/PostCompact.json": {
+    "event": "post-compact",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "type": "compacted"
+      },
+      "result": "event",
+      "session": "00000000-0000-7000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "documented/PostToolUse.apply-patch.json": {
+    "event": "post-tool-use",
+    "parsed": {
+      "reason": {
+        "detail": "apply_patch",
+        "reason": "untracked-tool"
+      },
+      "result": "ignored"
+    }
+  },
+  "documented/PostToolUse.bash-worktree.json": {
+    "event": "post-tool-use",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "tool": {
+          "command": "git worktree add wt/x-fix -b x-fix",
+          "cwd": "/Users/USER/src/demo",
+          "failed": true,
+          "output": "Preparing worktree (new branch 'x-fix')\nHEAD is now at 0000000 init\n",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-7000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "documented/SessionEnd.json": {
+    "event": "session-end",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "reason": "other",
+        "type": "session-end"
+      },
+      "result": "event",
+      "session": "00000000-0000-7000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "documented/SessionStart.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "source": "startup",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-7000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "documented/SubagentStart.json": {
+    "event": "subagent-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "agent_type": "default",
+        "child": "00000000-0000-7000-8000-000000000003",
+        "type": "subagent-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-7000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "documented/SubagentStop.json": {
+    "event": "subagent-stop",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "child": "00000000-0000-7000-8000-000000000003",
+        "type": "subagent-stop"
+      },
+      "result": "event",
+      "session": "00000000-0000-7000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  }
+}

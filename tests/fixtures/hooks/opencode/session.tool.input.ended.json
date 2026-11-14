@@ -1,0 +1,19 @@
+{
+  "id": "evt_1d95c13920013vp307e1Zt04qB",
+  "created": 1794648052626,
+  "type": "session.tool.input.ended",
+  "durable": {
+    "aggregateID": "ses_FAKE1000000000000000000000",
+    "seq": 14,
+    "version": 1
+  },
+  "location": {
+    "directory": "/Users/USER/src/demo"
+  },
+  "data": {
+    "sessionID": "ses_FAKE1000000000000000000000",
+    "assistantMessageID": "msg_1d95c0e70001wTuTx3xUdWm1dU",
+    "id": "bcd5d8017",
+    "text": "{\"command\":\"git worktree add wt/x-fix -b x-fix\",\"workdir\":\"/Users/USER/src/demo\",\"timeout\":120000}"
+  }
+}

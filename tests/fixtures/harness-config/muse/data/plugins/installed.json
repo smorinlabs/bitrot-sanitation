@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "plugins": {
+    "brot": {
+      "id": "brot",
+      "display_name": "brot",
+      "version": "0.4.0",
+      "manifest_family": "muse",
+      "enabled": true,
+      "trust": "user-local",
+      "source": {"provenance": "native-local", "path": "/src/brot-plugin"},
+      "installed_at": "2026-11-14T09:00:00.000000Z",
+      "updated_at": null,
+      "cache_path": "plugins/cache/local/brot/0d1e/package"
+    }
+  }
+}

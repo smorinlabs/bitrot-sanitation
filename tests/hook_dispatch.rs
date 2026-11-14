@@ -1,0 +1,1285 @@
+//! The hook dispatcher (P04-T02, P04-T03, P04-TS06) on the captured
+//! fixtures, with fake ports and the in-memory store: what each event
+//! writes. Fixture paths are sanitised (`/Users/USER/…`), so the
+//! filesystem and git are fakes built around those paths.
+#![allow(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
+
+use std::path::{Path, PathBuf};
+
+use bitrot_sanitation_core::config::RecognizeConfig;
+use bitrot_sanitation_core::fakes::{
+    FakeFs, FakeGit, FakeHarnessRecords, FakeLiveness, FakeProcesses, FakeRefresh, FakeRepo,
+    FixedClock,
+};
+use bitrot_sanitation_core::hook::HookEnv;
+use bitrot_sanitation_core::hook::dispatch::{HookReport, HookRequest, handle};
+use bitrot_sanitation_core::model::{
+    Harness, HookOutcome, Liveness, ObjectRow, RegistrationRow, SessionLinkRow, SessionRow, Source,
+    StartSource, Status, StatusUpdate,
+};
+use bitrot_sanitation_core::ports::Ports;
+use bitrot_sanitation_core::service::hook::{HookHandler, HookPorts, harness_process};
+use bitrot_sanitation_core::service::{HostFacts, Services};
+use bitrot_sanitation_core::store::{InMemoryStore, Store, read, write};
+use bitrot_sanitation_core::types::{TypeRegistry, builtin_registry};
+use bitrot_sanitation_core::{BrotError, ErrorCode};
+use serde_json::Value;
+
+const HOME: &str = "/Users/USER";
+const DEMO: &str = "/Users/USER/src/demo";
+const CC_ID: &str = "00000000-0000-4000-8000-000000000001";
+const CC_AGENT: &str = "a0000000000000001";
+const STARTED: &str = "Sat Nov 14 08:00:00 2026";
+
+struct World {
+    store: InMemoryStore,
+    fs: FakeFs,
+    git: FakeGit,
+    clock: FixedClock,
+    host: HostFacts,
+    types: TypeRegistry,
+    procs: FakeProcesses,
+    live: FakeLiveness,
+    records: FakeHarnessRecords,
+    config_fails: bool,
+    tick: std::cell::Cell<u32>,
+}
+
+impl World {
+    fn new() -> Self {
+        Self {
+            store: InMemoryStore::new(),
+            fs: FakeFs::new(),
+            git: FakeGit::new(),
+            clock: FixedClock::default_start(),
+            host: HostFacts {
+                hostname: "h".to_owned(),
+                os_user: "u".to_owned(),
+                brot_version: "0.4.0".to_owned(),
+            },
+            types: builtin_registry(),
+            procs: FakeProcesses::new(),
+            live: FakeLiveness::new(),
+            records: FakeHarnessRecords::new(),
+            config_fails: false,
+            tick: std::cell::Cell::new(0),
+        }
+    }
+
+    /// `/Users/USER/src/demo` is a repository with a linked worktree at
+    /// `wt/x-fix` on the new branch `x-fix`.
+    fn with_repo(self) -> Self {
+        self.fs
+            .dir(DEMO)
+            .dir(format!("{DEMO}/.git"))
+            .dir(format!("{DEMO}/wt/x-fix"))
+            .file(format!("{DEMO}/wt/x-fix/.git"));
+        self.git.repo(FakeRepo {
+            common_dir: format!("{DEMO}/.git").into(),
+            worktrees: vec![DEMO.into(), format!("{DEMO}/wt/x-fix").into()],
+            remotes: Default::default(),
+            refs: ["refs/heads/main".to_owned(), "refs/heads/x-fix".to_owned()].into(),
+        });
+        self
+    }
+
+    /// The hook's parent is the Claude Code process 21008.
+    fn under_claude(self) -> Self {
+        self.procs.parent(21008).process(21008, 21006, "claude");
+        self.live.process(21008, STARTED);
+        self
+    }
+
+    fn hook(&self, harness: Harness, event: &str, payload: &[u8], env: &HookEnv) -> HookReport {
+        let n = self.tick.get();
+        self.tick.set(n + 1);
+        let svc = Services {
+            store: &self.store,
+            types: &self.types,
+            ports: Ports {
+                fs: &self.fs,
+                git: &self.git,
+            },
+            clock: &self.clock,
+            host: &self.host,
+        };
+        let fails = self.config_fails;
+        let recognize = move |_: Option<&Path>| {
+            if fails {
+                Err(BrotError::new(
+                    ErrorCode::ConfigParse,
+                    "config does not parse",
+                ))
+            } else {
+                Ok(RecognizeConfig::default())
+            }
+        };
+        let handler = HookHandler {
+            svc,
+            ports: HookPorts {
+                processes: &self.procs,
+                liveness: &self.live,
+                records: &self.records,
+            },
+            event_name: event,
+            home: Some(Path::new(HOME)),
+            git_env: false,
+            recognize: &recognize,
+            session_start_trigger: &|_| false,
+            refresh: &FakeRefresh::new(),
+        };
+        handle(
+            Some(&self.store as &dyn Store),
+            &handler,
+            &HookRequest {
+                harness,
+                event,
+                payload,
+                env,
+                plugin_version: None,
+                received_at: format!("2026-11-14T09:00:{:02}.000Z", n),
+            },
+        )
+    }
+
+    fn fixture(&self, harness: Harness, event: &str, rel: &str) -> HookReport {
+        let report = self.hook(harness, event, &fixture(rel), &env_of(rel));
+        assert_eq!(report.problem, None, "{rel}");
+        report
+    }
+
+    fn sessions(&self) -> Vec<SessionRow> {
+        read(&self.store, |r| r.sessions()).unwrap()
+    }
+
+    fn session(&self, harness: Harness, id: &str) -> SessionRow {
+        read(&self.store, |r| r.session_by_harness(harness, id))
+            .unwrap()
+            .unwrap_or_else(|| panic!("no session {id}"))
+    }
+
+    fn links(&self) -> Vec<SessionLinkRow> {
+        let mut all = Vec::new();
+        for s in self.sessions() {
+            for l in read(&self.store, |r| r.session_links(s.id)).unwrap() {
+                if !all.contains(&l) {
+                    all.push(l);
+                }
+            }
+        }
+        all
+    }
+
+    fn objects(&self) -> Vec<ObjectRow> {
+        read(&self.store, |r| r.objects(None)).unwrap()
+    }
+
+    fn registrations(&self, o: &ObjectRow) -> Vec<RegistrationRow> {
+        read(&self.store, |r| r.registrations(o.id)).unwrap()
+    }
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hooks")
+}
+
+fn fixture(rel: &str) -> Vec<u8> {
+    std::fs::read(root().join(rel)).unwrap()
+}
+
+/// The environment view from the fixture's sibling `.env.json`.
+fn env_of(rel: &str) -> HookEnv {
+    let env = root().join(rel.replace(".json", ".env.json"));
+    let muse = std::fs::read(env)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| {
+            v["env_values"]["MUSE_SESSION_ID"]
+                .as_str()
+                .map(str::to_owned)
+        });
+    HookEnv {
+        muse_session_id: muse,
+    }
+}
+
+fn link_tuple(w: &World, l: &SessionLinkRow) -> (String, String, String, String, String) {
+    let id = |s| {
+        w.sessions()
+            .into_iter()
+            .find(|r| r.id == s)
+            .unwrap()
+            .harness_session_id
+    };
+    (
+        id(l.src),
+        l.kind.clone(),
+        id(l.dst),
+        l.link_source.clone(),
+        l.rule.clone(),
+    )
+}
+
+fn tuple(
+    src: &str,
+    kind: &str,
+    dst: &str,
+    source: &str,
+    rule: &str,
+) -> (String, String, String, String, String) {
+    (
+        src.to_owned(),
+        kind.to_owned(),
+        dst.to_owned(),
+        source.to_owned(),
+        rule.to_owned(),
+    )
+}
+
+// ---- session start, per harness ------------------------------------------
+
+#[test]
+fn claude_code_session_start_creates_the_session_with_its_process() {
+    let w = World::new().under_claude();
+    let r = w.fixture(
+        Harness::ClaudeCode,
+        "session-start",
+        "claude-code/SessionStart.json",
+    );
+    assert_eq!(r.outcome, HookOutcome::Ok);
+    let s = w.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(s.start_source, Some(StartSource::Startup));
+    assert_eq!(s.start_cwd.as_deref(), Some(DEMO));
+    assert_eq!(
+        s.transcript_path.as_deref(),
+        Some(
+            "/Users/USER/.claude/projects/-Users-USER-src-demo/00000000-0000-4000-8000-000000000001.jsonl"
+        )
+    );
+    assert_eq!(s.harness_pid, Some(21008));
+    assert_eq!(s.harness_pid_started.as_deref(), Some(STARTED));
+    assert_eq!(s.liveness, Liveness::Active);
+    assert_eq!(s.last_event_at.as_deref(), Some("2026-11-14T09:00:00.000Z"));
+    let events = read(&w.store, |r| r.hook_events()).unwrap();
+    assert_eq!(events[0].session_id, Some(s.id));
+}
+
+#[test]
+fn muse_session_start_records_the_versioned_muse_binary() {
+    let w = World::new();
+    w.procs
+        .parent(59430)
+        .process(59430, 59429, "muse-bin-1.4.20-R8619.1");
+    w.live.process(59430, STARTED);
+    w.fixture(Harness::Muse, "session-start", "muse/SessionStart.json");
+    let s = &w.sessions()[0];
+    assert_eq!(
+        (s.harness, s.start_source, s.harness_pid),
+        (Harness::Muse, Some(StartSource::Startup), Some(59430))
+    );
+    assert_eq!(s.start_cwd.as_deref(), Some(DEMO));
+    assert_eq!(s.transcript_path, None, "Muse sends null (D6)");
+}
+
+#[test]
+fn codex_session_start_never_guesses_a_harness_process() {
+    let w = World::new();
+    w.procs.parent(700).process(700, 1, "codex");
+    w.live.process(700, STARTED);
+    w.fixture(
+        Harness::Codex,
+        "session-start",
+        "codex/documented/SessionStart.json",
+    );
+    let s = &w.sessions()[0];
+    assert_eq!(s.start_source, Some(StartSource::Startup));
+    assert_eq!(
+        (s.harness_pid, s.harness_pid_started.as_deref()),
+        (None, None)
+    );
+}
+
+#[test]
+fn opencode_child_creation_links_the_parent_it_names() {
+    let w = World::new();
+    w.fixture(
+        Harness::OpenCode,
+        "session-created",
+        "opencode/session.created.json",
+    );
+    let child = w.session(Harness::OpenCode, "ses_FAKE2000000000000000000000");
+    let parent = w.session(Harness::OpenCode, "ses_FAKE1000000000000000000000");
+    assert_eq!(child.start_source, Some(StartSource::Subagent));
+    assert_eq!(parent.start_source, Some(StartSource::Unknown));
+    let links: Vec<_> = w.links().iter().map(|l| link_tuple(&w, l)).collect();
+    assert_eq!(
+        links,
+        [tuple(
+            "ses_FAKE1000000000000000000000",
+            "spawned",
+            "ses_FAKE2000000000000000000000",
+            "hook",
+            "payload.data.parentID"
+        )]
+    );
+}
+
+#[test]
+fn an_opencode_fork_links_its_parent_from_the_records_only() {
+    let w = World::new();
+    w.records.fork(
+        Harness::OpenCode,
+        "ses_FORK2000000000000000000000",
+        "ses_ORIG1000000000000000000000",
+    );
+    w.fixture(
+        Harness::OpenCode,
+        "session-forked",
+        "opencode/fork/session.hook.fork.json",
+    );
+    let fork = w.session(Harness::OpenCode, "ses_FORK2000000000000000000000");
+    assert_eq!(fork.start_source, Some(StartSource::Fork));
+    let links: Vec<_> = w.links().iter().map(|l| link_tuple(&w, l)).collect();
+    assert_eq!(
+        links,
+        [tuple(
+            "ses_FORK2000000000000000000000",
+            "forked_from",
+            "ses_ORIG1000000000000000000000",
+            "inferred",
+            "opencode.session_v2.fork_session_id"
+        )]
+    );
+
+    // No record, or unreadable records: no link, and the event still lands.
+    for broken in [false, true] {
+        let w = World::new();
+        if broken {
+            w.records.fail();
+        }
+        let r = w.fixture(
+            Harness::OpenCode,
+            "session-forked",
+            "opencode/fork/session.hook.fork.json",
+        );
+        assert_eq!(r.outcome, HookOutcome::Ok);
+        assert_eq!(w.sessions().len(), 1);
+        assert!(w.links().is_empty());
+    }
+}
+
+#[test]
+fn an_opencode_fork_with_forked_from_links_without_reading_the_records() {
+    let w = World::new();
+    // The records would name another parent; they must not be read.
+    w.records.fork(
+        Harness::OpenCode,
+        "ses_FORK2000000000000000000000",
+        "ses_OTHER",
+    );
+    let r = w.hook(
+        Harness::OpenCode,
+        "session-forked",
+        br#"{"sessionID":"ses_FORK2000000000000000000000","forkedFrom":"ses_ORIG1000000000000000000000"}"#,
+        &HookEnv::default(),
+    );
+    assert_eq!(r.problem, None);
+    assert_eq!(w.records.reads(), 0, "no database access at all");
+    let links: Vec<_> = w.links().iter().map(|l| link_tuple(&w, l)).collect();
+    assert_eq!(
+        links,
+        [tuple(
+            "ses_FORK2000000000000000000000",
+            "forked_from",
+            "ses_ORIG1000000000000000000000",
+            "hook",
+            "payload.forkedFrom"
+        )]
+    );
+}
+
+// ---- subagents ------------------------------------------------------------
+
+#[test]
+fn claude_code_subagent_events_link_parent_to_child_once() {
+    let w = World::new();
+    for _ in 0..2 {
+        w.fixture(
+            Harness::ClaudeCode,
+            "subagent-start",
+            "claude-code/SubagentStart.delegated.json",
+        );
+    }
+    assert_eq!(w.sessions().len(), 2);
+    let child = w.session(Harness::ClaudeCode, CC_AGENT);
+    assert_eq!(child.start_source, Some(StartSource::Subagent));
+    let links: Vec<_> = w.links().iter().map(|l| link_tuple(&w, l)).collect();
+    assert_eq!(
+        links,
+        [tuple(
+            CC_ID,
+            "spawned",
+            CC_AGENT,
+            "hook",
+            "payload.agent_id"
+        )]
+    );
+
+    for _ in 0..2 {
+        w.fixture(
+            Harness::ClaudeCode,
+            "subagent-stop",
+            "claude-code/SubagentStop.delegated.json",
+        );
+    }
+    let child = w.session(Harness::ClaudeCode, CC_AGENT);
+    assert_eq!(child.liveness, Liveness::Ended);
+    assert_eq!(child.end_reason.as_deref(), Some("subagent-stop"));
+    assert_eq!(w.links().len(), 1);
+    assert_eq!(
+        w.session(Harness::ClaudeCode, CC_ID).liveness,
+        Liveness::Active,
+        "the parent keeps running"
+    );
+}
+
+#[test]
+fn muse_subagent_events_take_the_parent_from_the_environment() {
+    let w = World::new();
+    w.fixture(
+        Harness::Muse,
+        "subagent-start",
+        "muse/SubagentStart.delegated.json",
+    );
+    let links: Vec<_> = w.links().iter().map(|l| link_tuple(&w, l)).collect();
+    assert_eq!(
+        links,
+        [tuple(
+            "00000000-0000-7000-8000-000000000003",
+            "spawned",
+            "00000000-0000-7000-8000-000000000010",
+            "hook",
+            "env.MUSE_SESSION_ID"
+        )]
+    );
+
+    // Without MUSE_SESSION_ID the parent is unknown: nothing is written.
+    let w = World::new();
+    let r = w.hook(
+        Harness::Muse,
+        "subagent-start",
+        &fixture("muse/SubagentStart.delegated.json"),
+        &HookEnv::default(),
+    );
+    assert_eq!(r.outcome, HookOutcome::Ignored);
+    assert!(w.sessions().is_empty());
+}
+
+#[test]
+fn a_tool_use_inside_a_subagent_is_the_childs() {
+    let w = World::new().with_repo();
+    let payload = String::from_utf8(fixture("claude-code/PostToolUse.bash-worktree.json"))
+        .unwrap()
+        .replacen(
+            "\"tool_name\"",
+            &format!("\"agent_id\": \"{CC_AGENT}\", \"tool_name\""),
+            1,
+        );
+    let r = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        payload.as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(r.outcome, HookOutcome::Ok);
+    let child = w.session(Harness::ClaudeCode, CC_AGENT);
+    for o in w.objects() {
+        let regs = w.registrations(&o);
+        assert_eq!(regs[0].session_id, Some(child.id), "{}", o.locator_key);
+    }
+    let links: Vec<_> = w.links().iter().map(|l| link_tuple(&w, l)).collect();
+    assert_eq!(
+        links,
+        [tuple(
+            CC_ID,
+            "spawned",
+            CC_AGENT,
+            "hook",
+            "payload.agent_id"
+        )]
+    );
+}
+
+// ---- registrations ----------------------------------------------------------
+
+#[test]
+fn a_worktree_add_registers_the_worktree_and_branch_needing_validation() {
+    let w = World::new().with_repo();
+    w.fixture(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        "claude-code/PostToolUse.bash-worktree.json",
+    );
+    let session = w.session(Harness::ClaudeCode, CC_ID);
+    let objects = w.objects();
+    let got: Vec<(&str, &str, bool)> = objects
+        .iter()
+        .map(|o| {
+            (
+                o.type_key.as_str(),
+                o.locator_key.as_str(),
+                o.needs_validation,
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                "worktree",
+                "worktree:/Users/USER/src/demo/wt/x-fix?repo=/Users/USER/src/demo/.git",
+                true
+            ),
+            (
+                "branch",
+                "branch:/Users/USER/src/demo/.git#refs/heads/x-fix",
+                true
+            ),
+        ]
+    );
+    let origins: Vec<(String, Source, Option<_>)> = objects
+        .iter()
+        .flat_map(|o| w.registrations(o))
+        .map(|g| (g.origin, g.source, g.session_id))
+        .collect();
+    assert_eq!(
+        origins,
+        [
+            (
+                "post-tool-use:git-worktree-add".to_owned(),
+                Source::Hook,
+                Some(session.id)
+            ),
+            (
+                "post-tool-use:git-worktree-add-branch".to_owned(),
+                Source::Hook,
+                Some(session.id)
+            ),
+        ]
+    );
+    assert_eq!(
+        session.last_event_at.as_deref(),
+        Some("2026-11-14T09:00:00.000Z")
+    );
+}
+
+#[test]
+fn repeated_tool_events_are_idempotent() {
+    let w = World::new().with_repo();
+    for _ in 0..3 {
+        w.fixture(
+            Harness::ClaudeCode,
+            "post-tool-use",
+            "claude-code/PostToolUse.bash-worktree.json",
+        );
+    }
+    assert_eq!(w.sessions().len(), 1);
+    let objects = w.objects();
+    assert_eq!(objects.len(), 2, "one object per locator");
+    assert!(objects.iter().all(|o| o.needs_validation));
+    assert!(objects.iter().all(|o| o.status == Status::Active));
+}
+
+#[test]
+fn a_hook_revival_of_a_cleaned_object_needs_validation_again() {
+    let w = World::new().with_repo();
+    w.fixture(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        "claude-code/PostToolUse.bash-worktree.json",
+    );
+    let o = w.objects()[0].clone();
+    write(&w.store, |tx| {
+        tx.set_status(
+            o.id,
+            &StatusUpdate {
+                status: Status::Cleaned,
+                reason: "cleaned".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-11-14T09:30:00.000Z".to_owned(),
+                now: "2026-11-14T09:30:00.000Z".to_owned(),
+            },
+        )
+    })
+    .unwrap();
+    w.fixture(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        "claude-code/PostToolUse.bash-worktree.json",
+    );
+    let o = read(&w.store, |r| r.object(o.id)).unwrap().unwrap();
+    assert_eq!((o.status, o.needs_validation), (Status::Active, true));
+}
+
+#[test]
+fn a_created_file_outside_a_work_tree_registers_and_an_edit_does_not() {
+    let w = World::new();
+    w.fs.file(format!("{DEMO}/notes.txt"));
+    w.fixture(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        "claude-code/PostToolUse.write-update.json",
+    );
+    assert!(w.objects().is_empty(), "update registers nothing");
+    w.fixture(
+        Harness::Muse,
+        "post-tool-use",
+        "muse/PostToolUse.write-create.json",
+    );
+    assert!(
+        w.objects().is_empty(),
+        "an unknown change registers nothing"
+    );
+    w.fixture(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        "claude-code/PostToolUse.write-create.json",
+    );
+    let objects = w.objects();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].type_key, "file");
+    assert!(objects[0].needs_validation);
+    assert_eq!(
+        w.registrations(&objects[0])[0].origin,
+        "post-tool-use:file-write"
+    );
+}
+
+#[test]
+fn a_failed_command_registers_nothing() {
+    let w = World::new().with_repo();
+    let payload = format!(
+        r#"{{"session_id":"{CC_ID}","cwd":"{DEMO}","tool_name":"Bash",
+            "tool_input":{{"command":"git worktree add wt/x-fix -b x-fix"}},"error":"Exit code 128"}}"#
+    );
+    let r = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use-failure",
+        payload.as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(r.outcome, HookOutcome::Ok);
+    assert!(w.objects().is_empty());
+    assert_eq!(w.sessions().len(), 1, "the session is still tracked");
+}
+
+#[test]
+fn a_candidate_that_does_not_canonicalize_loses_nothing_else() {
+    let w = World::new().with_repo();
+    let payload = format!(
+        r#"{{"session_id":"{CC_ID}","cwd":"{DEMO}","tool_name":"Bash",
+            "tool_input":{{"command":"git branch x-fix && git worktree add wt/nowhere"}},
+            "tool_response":{{"stdout":""}}}}"#
+    );
+    let r = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        payload.as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!((r.outcome, r.problem), (HookOutcome::Ok, None));
+    let keys: Vec<String> = w.objects().into_iter().map(|o| o.locator_key).collect();
+    assert_eq!(keys, ["branch:/Users/USER/src/demo/.git#refs/heads/x-fix"]);
+}
+
+#[test]
+fn an_unreadable_config_fails_the_file_write_event_and_writes_nothing() {
+    let mut w = World::new();
+    w.config_fails = true;
+    let r = w.fixture_err();
+    assert_eq!((r.outcome, r.recorded), (HookOutcome::Error, true));
+    assert!(w.objects().is_empty());
+    assert!(w.sessions().is_empty(), "the transaction rolled back");
+    let events = read(&w.store, |r| r.hook_events()).unwrap();
+    assert_eq!(events[0].outcome, HookOutcome::Error);
+
+    // A shell event does not read the configuration.
+    let w2 = World {
+        config_fails: true,
+        ..World::new().with_repo()
+    };
+    w2.fixture(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        "claude-code/PostToolUse.bash-worktree.json",
+    );
+    assert_eq!(w2.objects().len(), 2);
+}
+
+impl World {
+    fn fixture_err(&self) -> HookReport {
+        self.fs.file(format!("{DEMO}/notes.txt"));
+        self.hook(
+            Harness::ClaudeCode,
+            "post-tool-use",
+            &fixture("claude-code/PostToolUse.write-create.json"),
+            &HookEnv::default(),
+        )
+    }
+}
+
+// ---- session end, resume, other events -------------------------------------
+
+#[test]
+fn session_end_marks_the_session_ended_and_keeps_everything() {
+    let w = World::new().with_repo();
+    w.fixture(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        "claude-code/PostToolUse.bash-worktree.json",
+    );
+    w.fixture(
+        Harness::ClaudeCode,
+        "session-end",
+        "claude-code/SessionEnd.json",
+    );
+    let s = w.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(s.liveness, Liveness::Ended);
+    assert_eq!(s.end_reason.as_deref(), Some("other"));
+    assert_eq!(s.ended_at.as_deref(), Some("2026-11-14T09:00:01.000Z"));
+    assert_eq!(w.objects().len(), 2, "nothing is deleted");
+    // A second end keeps the first.
+    w.hook(
+        Harness::ClaudeCode,
+        "session-end",
+        format!(r#"{{"session_id":"{CC_ID}","reason":"logout"}}"#).as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(
+        w.session(Harness::ClaudeCode, CC_ID).end_reason.as_deref(),
+        Some("other")
+    );
+}
+
+#[test]
+fn a_resumed_session_with_the_same_id_is_active_again() {
+    let w = World::new();
+    for (event, rel) in [
+        (
+            "session-start",
+            "muse/echo-provider/SessionStart.resume.json",
+        ),
+        ("session-end", "muse/echo-provider/SessionEnd.resume.json"),
+        (
+            "session-start",
+            "muse/echo-provider/SessionStart.resume.json",
+        ),
+    ] {
+        w.fixture(Harness::Muse, event, rel);
+    }
+    let all = w.sessions();
+    assert_eq!(all.len(), 1);
+    let resumed = &all[0];
+    assert_eq!(resumed.liveness, Liveness::Active);
+    assert_eq!(
+        (resumed.end_reason.as_deref(), resumed.ended_at.as_deref()),
+        (None, None)
+    );
+}
+
+#[test]
+fn compaction_and_ignored_events() {
+    let w = World::new();
+    w.fixture(
+        Harness::Codex,
+        "post-compact",
+        "codex/documented/PostCompact.json",
+    );
+    let s = &w.sessions()[0];
+    assert_eq!(s.start_source, Some(StartSource::Unknown));
+    assert!(s.last_event_at.is_some());
+    assert!(
+        w.links().is_empty(),
+        "compaction keeps the session ID: no link"
+    );
+
+    let w = World::new();
+    let r = w.hook(Harness::ClaudeCode, "pre-tool", b"{}", &HookEnv::default());
+    assert_eq!(r.outcome, HookOutcome::Ignored);
+    assert!(w.sessions().is_empty());
+    assert_eq!(read(&w.store, |r| r.hook_events()).unwrap().len(), 1);
+}
+
+#[test]
+fn a_presumed_dead_session_that_acts_again_is_active() {
+    let w = World::new();
+    w.fixture(
+        Harness::ClaudeCode,
+        "session-start",
+        "claude-code/SessionStart.json",
+    );
+    let s = w.session(Harness::ClaudeCode, CC_ID);
+    write(&w.store, |tx| {
+        tx.set_session_liveness(s.id, Liveness::PresumedDead, "2026-11-14T10:00:00.000Z")
+    })
+    .unwrap();
+    // A `PostCompact` payload: the session start's own fields, renamed (a
+    // mismatched `hook_event_name` is an error since E5).
+    let compact = serde_json::json!({
+        "session_id": CC_ID,
+        "hook_event_name": "PostCompact",
+        "trigger": "manual",
+    });
+    let r = w.hook(
+        Harness::ClaudeCode,
+        "post-compact",
+        compact.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(r.problem, None);
+    assert_eq!(
+        w.session(Harness::ClaudeCode, CC_ID).liveness,
+        Liveness::Active
+    );
+}
+
+// ---- P04-TS06: the same-process `continues` rule ----------------------------
+
+fn start(w: &World, harness: Harness, id: &str, source: &str) {
+    let r = w.hook(
+        harness,
+        "session-start",
+        format!(r#"{{"session_id":"{id}","source":"{source}"}}"#).as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(r.outcome, HookOutcome::Ok);
+}
+
+fn end(w: &World, harness: Harness, id: &str, reason: &str) {
+    w.hook(
+        harness,
+        "session-end",
+        format!(r#"{{"session_id":"{id}","reason":"{reason}"}}"#).as_bytes(),
+        &HookEnv::default(),
+    );
+}
+
+fn clear_twice(w: &World, harness: Harness) {
+    start(w, harness, "A", "startup");
+    end(w, harness, "A", "clear");
+    start(w, harness, "B", "clear");
+}
+
+fn continues(w: &World) -> Vec<(String, String, String, String, String)> {
+    w.links()
+        .iter()
+        .filter(|l| l.kind == "continues")
+        .map(|l| link_tuple(w, l))
+        .collect()
+}
+
+#[test]
+fn ts06_clear_in_the_same_process_links_continues() {
+    let w = World::new().under_claude();
+    clear_twice(&w, Harness::ClaudeCode);
+    assert_eq!(
+        continues(&w),
+        [tuple(
+            "B",
+            "continues",
+            "A",
+            "inferred",
+            "same-process-clear"
+        )]
+    );
+}
+
+#[test]
+fn ts06_no_link_without_a_pid_or_a_start_time() {
+    // No parent at all.
+    let w = World::new();
+    clear_twice(&w, Harness::ClaudeCode);
+    assert!(continues(&w).is_empty());
+    assert_eq!(w.session(Harness::ClaudeCode, "B").harness_pid, None);
+
+    // A parent whose start time cannot be read: the PID is not recorded.
+    let w = World::new();
+    w.procs.parent(21008).process(21008, 1, "claude");
+    clear_twice(&w, Harness::ClaudeCode);
+    assert!(continues(&w).is_empty());
+    let b = w.session(Harness::ClaudeCode, "B");
+    assert_eq!((b.harness_pid, b.harness_pid_started), (None, None));
+}
+
+#[test]
+fn ts06_no_link_when_the_process_differs_or_the_end_was_not_a_clear() {
+    // Same PID, different start time (PID reuse).
+    let w = World::new().under_claude();
+    start(&w, Harness::ClaudeCode, "A", "startup");
+    end(&w, Harness::ClaudeCode, "A", "clear");
+    w.live.process(21008, "Sat Nov 14 08:30:00 2026");
+    start(&w, Harness::ClaudeCode, "B", "clear");
+    assert!(continues(&w).is_empty());
+
+    // The same process, but A ended for another reason.
+    let w = World::new().under_claude();
+    start(&w, Harness::ClaudeCode, "A", "startup");
+    end(&w, Harness::ClaudeCode, "A", "logout");
+    start(&w, Harness::ClaudeCode, "B", "clear");
+    assert!(continues(&w).is_empty());
+
+    // The same process and a clear end, but B did not start from a clear.
+    let w = World::new().under_claude();
+    start(&w, Harness::ClaudeCode, "A", "startup");
+    end(&w, Harness::ClaudeCode, "A", "clear");
+    start(&w, Harness::ClaudeCode, "B", "startup");
+    assert!(continues(&w).is_empty());
+}
+
+#[test]
+fn ts06_three_sessions_in_one_process_chain_without_guessing() {
+    let w = World::new().under_claude();
+    clear_twice(&w, Harness::ClaudeCode);
+    end(&w, Harness::ClaudeCode, "B", "clear");
+    start(&w, Harness::ClaudeCode, "C", "clear");
+    // Repeating C's start adds nothing.
+    start(&w, Harness::ClaudeCode, "C", "clear");
+    assert_eq!(
+        continues(&w),
+        [
+            tuple("B", "continues", "A", "inferred", "same-process-clear"),
+            tuple("C", "continues", "B", "inferred", "same-process-clear"),
+        ]
+    );
+}
+
+#[test]
+fn ts06_the_rule_is_off_for_codex_and_muse() {
+    for harness in [Harness::Codex, Harness::Muse] {
+        let w = World::new();
+        let command = if harness == Harness::Muse {
+            "muse-bin-1.4.20"
+        } else {
+            "codex"
+        };
+        w.procs.parent(21008).process(21008, 1, command);
+        w.live.process(21008, STARTED);
+        clear_twice(&w, harness);
+        assert!(continues(&w).is_empty(), "{harness}");
+    }
+}
+
+#[test]
+fn ts06_the_harness_pid_resolves_through_one_shell_or_stays_null() {
+    let w = World::new();
+    w.procs
+        .parent(500)
+        .process(500, 400, "/bin/zsh")
+        .process(400, 1, "claude");
+    w.live.process(400, STARTED).process(500, STARTED);
+    let ports = HookPorts {
+        processes: &w.procs,
+        liveness: &w.live,
+        records: &w.records,
+    };
+    let p = harness_process(Harness::ClaudeCode, &ports).unwrap();
+    assert_eq!((p.pid, p.started.as_str()), (400, STARTED));
+    assert_eq!(
+        harness_process(Harness::Muse, &ports),
+        None,
+        "not Muse's binary"
+    );
+
+    // A login shell spelled `-zsh` is a shell too.
+    let w = World::new();
+    w.procs
+        .parent(500)
+        .process(500, 400, "-zsh")
+        .process(400, 1, "claude");
+    w.live.process(400, STARTED);
+    let ports = HookPorts {
+        processes: &w.procs,
+        liveness: &w.live,
+        records: &w.records,
+    };
+    assert_eq!(
+        harness_process(Harness::ClaudeCode, &ports).map(|p| p.pid),
+        Some(400)
+    );
+
+    // Two shells: only one level is stepped over.
+    let w = World::new();
+    w.procs
+        .parent(600)
+        .process(600, 500, "bash")
+        .process(500, 400, "zsh")
+        .process(400, 1, "claude");
+    w.live.process(400, STARTED);
+    let ports = HookPorts {
+        processes: &w.procs,
+        liveness: &w.live,
+        records: &w.records,
+    };
+    assert_eq!(harness_process(Harness::ClaudeCode, &ports), None);
+
+    // `ps` failing.
+    let w = World::new();
+    w.procs.parent(21008).fail();
+    let ports = HookPorts {
+        processes: &w.procs,
+        liveness: &w.live,
+        records: &w.records,
+    };
+    assert_eq!(harness_process(Harness::ClaudeCode, &ports), None);
+}
+
+#[test]
+fn the_captured_parent_chains_resolve_to_the_harness() {
+    for (harness, dir) in [
+        (Harness::ClaudeCode, "claude-code"),
+        (Harness::Muse, "muse"),
+    ] {
+        let mut checked = 0;
+        for entry in std::fs::read_dir(root().join(dir)).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.to_string_lossy().ends_with(".env.json") {
+                continue;
+            }
+            let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let Some(chain) = v["parent_chain"].as_array() else {
+                continue;
+            };
+            let w = World::new();
+            w.procs.parent(v["ppid"].as_i64().unwrap());
+            for p in chain {
+                w.procs.process(
+                    p["pid"].as_i64().unwrap(),
+                    p["ppid"].as_i64().unwrap(),
+                    p["comm"].as_str().unwrap(),
+                );
+                w.live.process(p["pid"].as_i64().unwrap(), STARTED);
+            }
+            let ports = HookPorts {
+                processes: &w.procs,
+                liveness: &w.live,
+                records: &w.records,
+            };
+            assert_eq!(
+                harness_process(harness, &ports).map(|p| p.pid),
+                chain[0]["pid"].as_i64(),
+                "{}",
+                path.display()
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "{dir}");
+    }
+}
+
+#[test]
+fn a_subagent_event_naming_one_session_twice_links_nothing() {
+    let w = World::new();
+    for event in ["subagent-start", "subagent-stop"] {
+        let r = w.hook(
+            Harness::ClaudeCode,
+            event,
+            br#"{"session_id":"s","agent_id":"s"}"#,
+            &HookEnv::default(),
+        );
+        assert_eq!((r.outcome, r.problem), (HookOutcome::Ok, None));
+    }
+    assert_eq!(w.sessions().len(), 1);
+    assert_eq!(w.sessions()[0].liveness, Liveness::Active);
+    assert!(w.links().is_empty());
+}
+
+// ---- review fixes: reopened sessions (D2, D3) --------------------------------
+
+#[test]
+fn d2_a_session_reopened_and_cleared_again_is_continued_again() {
+    let w = World::new().under_claude();
+    clear_twice(&w, Harness::ClaudeCode);
+    start(&w, Harness::ClaudeCode, "A", "resume");
+    end(&w, Harness::ClaudeCode, "A", "clear");
+    start(&w, Harness::ClaudeCode, "D", "clear");
+    assert_eq!(
+        continues(&w),
+        [
+            tuple("B", "continues", "A", "inferred", "same-process-clear"),
+            tuple("D", "continues", "A", "inferred", "same-process-clear"),
+        ]
+    );
+}
+
+#[test]
+fn d2_a_session_resumed_in_a_new_process_is_continued_in_that_process() {
+    let w = World::new().under_claude();
+    clear_twice(&w, Harness::ClaudeCode);
+    w.procs.parent(31000).process(31000, 1, "claude");
+    w.live.process(31000, "Sat Nov 14 08:45:00 2026");
+    start(&w, Harness::ClaudeCode, "A", "resume");
+    end(&w, Harness::ClaudeCode, "A", "clear");
+    start(&w, Harness::ClaudeCode, "D", "clear");
+    assert_eq!(
+        continues(&w),
+        [
+            tuple("B", "continues", "A", "inferred", "same-process-clear"),
+            tuple("D", "continues", "A", "inferred", "same-process-clear"),
+        ]
+    );
+    assert_eq!(w.session(Harness::ClaudeCode, "D").harness_pid, Some(31000));
+}
+
+#[test]
+fn d3_an_ended_session_that_acts_is_active_again() {
+    let w = World::new().with_repo();
+    w.fixture(
+        Harness::ClaudeCode,
+        "session-start",
+        "claude-code/SessionStart.json",
+    );
+    w.fixture(
+        Harness::ClaudeCode,
+        "session-end",
+        "claude-code/SessionEnd.json",
+    );
+    w.fixture(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        "claude-code/PostToolUse.bash-worktree.json",
+    );
+    let s = w.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(s.liveness, Liveness::Active);
+    assert_eq!((s.end_reason, s.ended_at), (None, None));
+    assert_eq!(w.objects().len(), 2);
+
+    // An end for the session itself keeps it ended (and keeps the first end).
+    w.fixture(
+        Harness::ClaudeCode,
+        "session-end",
+        "claude-code/SessionEnd.json",
+    );
+    w.fixture(
+        Harness::ClaudeCode,
+        "session-end",
+        "claude-code/SessionEnd.json",
+    );
+    let s = w.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(s.liveness, Liveness::Ended);
+
+    // A subagent stop ends the child and reopens nothing: neither the
+    // child nor the ended parent it names (N3).
+    w.fixture(
+        Harness::ClaudeCode,
+        "subagent-stop",
+        "claude-code/SubagentStop.delegated.json",
+    );
+    w.fixture(
+        Harness::ClaudeCode,
+        "subagent-stop",
+        "claude-code/SubagentStop.delegated.json",
+    );
+    let child = w.session(Harness::ClaudeCode, CC_AGENT);
+    assert_eq!(child.liveness, Liveness::Ended);
+    assert_eq!(child.end_reason.as_deref(), Some("subagent-stop"));
+    assert_eq!(
+        w.session(Harness::ClaudeCode, CC_ID).liveness,
+        Liveness::Ended
+    );
+
+    // Compaction from an ended session reopens it too.
+    w.fixture(
+        Harness::ClaudeCode,
+        "session-end",
+        "claude-code/SessionEnd.json",
+    );
+    // A real `PostCompact` shape: a mismatched `hook_event_name` is an
+    // error since E5.
+    let compact = serde_json::json!({
+        "session_id": CC_ID,
+        "hook_event_name": "PostCompact",
+        "trigger": "manual",
+    });
+    let r = w.hook(
+        Harness::ClaudeCode,
+        "post-compact",
+        compact.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(r.problem, None);
+    assert_eq!(
+        w.session(Harness::ClaudeCode, CC_ID).liveness,
+        Liveness::Active
+    );
+}
+
+#[test]
+fn n1_a_relative_workdir_registers_nothing_from_the_outer_repository() {
+    let w = World::new().with_repo();
+    let bash = |input: Value| {
+        serde_json::json!({
+            "session_id": "m", "cwd": DEMO, "tool_name": "bash", "tool_input": input,
+            "tool_response": "{\"exit_code\":0,\"output\":\"\"}",
+        })
+        .to_string()
+    };
+    let r = w.hook(
+        Harness::Muse,
+        "post-tool-use",
+        bash(serde_json::json!({"command": "git branch x-fix", "workdir": "proj"})).as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!((r.outcome, r.problem), (HookOutcome::Ok, None));
+    assert!(
+        w.objects().is_empty(),
+        "the outer repository's branch is not registered"
+    );
+
+    // Without a workdir the session directory is the starting directory.
+    w.hook(
+        Harness::Muse,
+        "post-tool-use",
+        bash(serde_json::json!({"command": "git branch x-fix"})).as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(w.objects().len(), 1);
+}
+
+#[test]
+fn n3_a_subagent_stop_never_reopens_its_ended_parent() {
+    let w = World::new().under_claude();
+    start(&w, Harness::ClaudeCode, "A", "startup");
+    end(&w, Harness::ClaudeCode, "A", "clear");
+    w.hook(
+        Harness::ClaudeCode,
+        "subagent-stop",
+        br#"{"session_id":"A","agent_id":"ag1"}"#,
+        &HookEnv::default(),
+    );
+    let a = w.session(Harness::ClaudeCode, "A");
+    assert_eq!(a.liveness, Liveness::Ended);
+    assert_eq!(a.end_reason.as_deref(), Some("clear"));
+    assert!(a.ended_at.is_some());
+    start(&w, Harness::ClaudeCode, "N", "clear");
+    assert_eq!(
+        continues(&w),
+        [tuple(
+            "N",
+            "continues",
+            "A",
+            "inferred",
+            "same-process-clear"
+        )]
+    );
+    // A subagent start from the parent still reopens it.
+    w.hook(
+        Harness::ClaudeCode,
+        "subagent-start",
+        br#"{"session_id":"A","agent_id":"ag2"}"#,
+        &HookEnv::default(),
+    );
+    assert_eq!(
+        w.session(Harness::ClaudeCode, "A").liveness,
+        Liveness::Active
+    );
+}

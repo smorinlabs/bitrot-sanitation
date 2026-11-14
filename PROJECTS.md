@@ -206,7 +206,7 @@ obj_4  stored=blocked  computed=ready  (blk_3 satisfied: PR merged)  fix recomme
 
 ---
 
-## [ ] Project P04: Harness hooks (v0.4.0)
+## [~] Project P04: Harness hooks (v0.4.0)
 **Goal/Requirement**: Automatic, fail-open registration and session tracking through `brot hook <harness> <event>` for Claude Code, Codex, OpenCode, and Muse.
 - Requirements: FR-OBJ-5d, 9, 9a; FR-SES-3 (links), 6; FR-HOOK-1, 2 (PID capture), 3, 4, 5a, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19; FR-STAT-6, 7.
 - Design: §5, §10, §15.
@@ -215,20 +215,37 @@ obj_4  stored=blocked  computed=ready  (blk_3 satisfied: PR merged)  fix recomme
 - Writing any harness config (FR-HOOK-17). The hook declarations themselves ship in T4.
 
 ### Tests & Tasks
-- [ ] [P04-TS01] Capture real payload fixtures for all four harnesses; Muse via `muse plugins hook test` (FR-HOOK-10, V4)
-- [ ] [P04-TS02] Adapter fixture tests: every fixture parses to the expected `HookEvent`; every output snapshot is harness-correct JSON (`insta`)
-- [ ] [P04-TS03] Recognizer table tests for every FR-OBJ-9 rule, including chained commands and the FR-OBJ-9a exclusion list
-- [ ] [P04-TS04] Fail-open tests: malformed JSON, unknown event (`pre-tool`), locked database, schema-behind database, injected panic all exit 0 and log to `hook.log`
-- [ ] [P04-TS05] Latency benchmark (`slow`): `post-tool-use` p95 < 100 ms, `session-end` < 1 s, over 200 runs (V1). Include a file registered in a directory with 10,000 entries: since v0.2.1 canonicalizing an existing final path component always reads the whole parent directory, whether or not its spelling matches (P07-T05; the v0.2.1 review measured 35 ms for 50,000 entries in a debug build)
-- [ ] [P04-TS06] Same-process `continues` rule: links on matching PID and start time; no link when either is missing; the harness PID resolves through an intermediate shell or stays NULL (V2, V8)
-- [ ] [P04-TS07] Session-start FYI lists only scope objects and blockers cleared since `last_fyi_at` (FR-STAT-7)
-- [ ] [P04-T01] `brot hook` entry point, event model, and the four adapters
-- [ ] [P04-T02] Recognizers and hook-source registration with `needs_validation`
-- [ ] [P04-T03] Session start and end, subagent and compaction handling, PID capture, FR-HOOK-3 inferred links
-- [ ] [P04-T04] Session-start context render and detached background evaluation (FR-STAT-6)
-- [ ] [P04-T05] `doctor` sections for hook presence and trust, last event seen, and attribution per harness (FR-HOOK-5a, 9; V5, V6)
-- [ ] [P04-T06] Document the hook contract for T4: event names, the OpenCode `BROT_SESSION=opencode:<id> ` prefix, plugin-version discovery
-- [ ] Regression Test Status
+- [~] [P04-TS01] Capture real payload fixtures for all four harnesses; Muse via `muse plugins hook test` (FR-HOOK-10, V4)
+      Captured on 2026-11-14 into `tests/fixtures/hooks/` for Claude Code 2.1.325, Muse 1.4.20 and OpenCode 2.3.0, through throwaway settings; the owner's harness configuration was checksum-verified unchanged. Findings and 17 disagreements with design §10.3 are in `docs/research/p04-hook-payloads.md`. `muse plugins hook test` replays a fixture and captures nothing, so Muse was captured from a real headless run instead.
+      Still open, owner steps: Codex 0.169.0 (hooks run only once trusted, and its login cannot be isolated, so no payload was captured; the adapter is written from Codex's documentation until then); the interactive-only events (`/clear`, compaction, resume, fork) for every harness. Commands are in the research note and in `tests/fixtures/hooks/codex/README.md`. One more capture is needed for Claude Code: a `PostToolUse` for `cd sub && pwd`, to learn whether the payload's `cwd` is the directory before or after the command (the recognizer assumes before; no fixture contains a `cd`).
+- [x] [P04-TS02] Adapter fixture tests: every fixture parses to the expected `HookEvent`; every output snapshot is harness-correct JSON (`insta`)
+- [x] [P04-TS03] Recognizer table tests for every FR-OBJ-9 rule, including chained commands and the FR-OBJ-9a exclusion list
+- [x] [P04-TS04] Fail-open tests: malformed JSON, unknown event (`pre-tool`), locked database, schema-behind database, injected panic all exit 0 and log to `hook.log`
+- [x] [P04-TS05] Latency benchmark (`slow`): `post-tool-use` p95 < 100 ms, `session-end` < 1 s, over 200 runs (V1). Include a file registered in a directory with 10,000 entries: since v0.2.1 canonicalizing an existing final path component always reads the whole parent directory, whether or not its spelling matches (P07-T05; the v0.2.1 review measured 35 ms for 50,000 entries in a debug build)
+      Measured 2026-11-14, debug build, macOS arm64, 200 runs each: file write in a 10,000-entry directory p95 18.1 ms; `git worktree add -b` p95 33.4 ms; a command with no candidate p95 5.0 ms; `session-end` p95 5.7 ms; `session-start` p95 8.0 ms. Not measured on Linux.
+- [x] [P04-TS06] Same-process `continues` rule: links on matching PID and start time; no link when either is missing; the harness PID resolves through an intermediate shell or stays NULL (V2, V8)
+- [x] [P04-TS07] Session-start FYI lists only scope objects and blockers cleared since `last_fyi_at` (FR-STAT-7)
+- [x] [P04-T01] `brot hook` entry point, event model, and the four adapters
+      As built: the event model and adapters are in `crates/core/src/hook/`; each adapter is a pure function from the event name, the payload and a one-variable view of the environment. The entry point always exits 0, prints nothing on stderr, logs to `hook.log`, never migrates or creates the database, and records every event in `hook_events`. The Codex adapter is written from Codex's documentation, not from captured payloads; its fixtures are in `tests/fixtures/hooks/codex/documented/`. The OpenCode plugin contract (event names and the `{"context": …}` output) is defined in design §10.3 for T4 to adopt.
+- [x] [P04-T02] Recognizers and hook-source registration with `needs_validation`
+      As built: the pure recognizers and the port filter are in `crates/core/src/recognize/` (rule table in design §10.3). `Services::register` is split into a canonicalize step and an in-transaction step, so the CLI and the hook use one implementation. A hook registration has source `hook` and origin `<event>:<rule>`. A cloud pattern match registers nothing until P06.
+- [x] [P04-T03] Session start and end, subagent and compaction handling, PID capture, FR-HOOK-3 inferred links
+      As built: every event creates or revives the sessions it names and stamps `last_event_at`; each event is one transaction. The same-process `continues` rule is Claude Code only (the Codex and Muse `/clear` flows are not captured). The harness PID is recorded for Claude Code and Muse and stays NULL for Codex and OpenCode. The only FR-HOOK-3 reader is OpenCode's fork record, read from OpenCode's own database without writing. Git spawns per event: 1 for `git worktree add`, 2 for `git worktree add -b` and for each branch rule, 0 otherwise.
+- [x] [P04-T04] Session-start context render and detached background evaluation (FR-STAT-6)
+      As built: at session start the hook prints one JSON line with a short text listing, for the session's related objects only, blockers that cleared since the session last looked and its still-open agent blockers (at most 25 lines); an empty context prints nothing. When `session-start` is in `evaluate.triggers` and the scope has a checked blocker, the hook starts `brot blocker evaluate --session <id> --trigger session-start` in its own process group, guarded by a per-session lock and stopped at 120 s. brot reads OpenCode's database only through an immutable open when no side files exist; the plugin can send the fork parent (`forkedFrom`) and a root `session-created` itself (docs/hook-contract.md).
+- [x] [P04-T05] `doctor` sections for hook presence and trust, last event seen, and attribution per harness (FR-HOOK-5a, 9; V5, V6)
+      As built: `brot doctor` has two machine-wide sections. `hooks` shows, per harness, whether a brot hook is declared, its consent state, the last event, the events and errors in the last 24 h, and the plugin version. `attribution` shows whether explicit registrations from the agent's shell resolved to a session in the last 7 days. The adapter reads only the named configuration files of each harness, read-only and bounded, looks only for a `brot hook <harness>` command, and never quotes a file. Codex trust is reported as unknown when any trust is recorded, because brot does not compute Codex's hash. Not read: project-level settings, managed hooks and OpenCode packages listed in `opencode.json`.
+- [x] [P04-T06] Document the hook contract for T4: event names, the OpenCode `BROT_SESSION=opencode:<id> ` prefix, plugin-version discovery
+- [x] [P04-T07] Fixes from the independent review of the P04 pull request (two reviewers, given the diff only, over three rounds). Each has a test that failed first:
+      - Registrations: a branch name starting with `refs/` registers the ref git created, never the existing branch it resembles; a submodule or a `--separate-git-dir` checkout is never taken for a linked worktree; a relative working directory is unknown; `gh pr create` registers only as the last command of the line and only from its own output; text the shell did not run (`$"…"` strings, commands after `exit 0`, one heredoc form) is not read as commands; an inherited `GIT_DIR` blocks git candidates; commands over 64 KiB or 256 simple commands are not scanned. A project config file can no longer empty the user's exclusion list.
+      - Sessions: a failed context render no longer rolls back the session; a session resumed and cleared again is continued again; an ended session that acts is reopened, except by a `SubagentStop`; Codex subagent events record no link until Codex is captured.
+      - The hook boundary: one 1 s deadline for the whole hook run, even while stdin or stdout is blocked; nothing on stderr when `hook.log` cannot be written; `hook.log` lines carry only fixed text and codes, and the file rotates at 1 MiB; payload IDs and directories are validated; a Claude Code payload without a `tool_response` is a failed command; ignored events drain stdin.
+      - The background refresh keeps the results it has at its deadline, uses the hook's database and configuration paths, and never creates a database.
+      - `doctor` hook sections: a hook is declared only when `brot` is at a command position (comments, mentions and look-alikes do not count); a cap or an unparseable file gives `unknown`; mixed consent is shown as mixed; an unattributed registration is blamed on a harness only when it is the only one with events.
+- [x] Regression Test Status
+      516 tests pass (`just all`), plus `just test-slow` (the latency benchmark included) and `just msrv`; CI green on macOS, Ubuntu and the MSRV floor. Both reviewers verified the fixes against their own reproductions.
+      Known limits: when a failing command is masked (for example `… 2>&1 | tail`) and the line exits 0, an object that already existed can be registered (it needs validation, like every hook registration); brot does not know whether Claude Code reports the directory before or after a command (see P04-TS01); table output of object locators is not yet stripped of terminal control characters (the doctor table is).
+      Open, owner steps only: the captures listed under P04-TS01, and the Manual Verification below. The milestone's code is complete and released as v0.4.0.
 
 ### Deliverable
 ```bash
@@ -243,6 +260,34 @@ obj_9  worktree  /Users/s/c/x-fix  active  auto-detected; verify before cleanup
 
 ### Manual Verification
 - Install the T4 plugin in each harness, create a worktree from an agent, and confirm `brot doctor` shows the hook firing and the object registered
+
+---
+
+## [ ] Project P08: P04 review follow-ups (v0.4.1)
+**Goal/Requirement**: Close the low-severity items the last review pass of the P04 pull request left open. None can lose data or break a harness.
+- Every fix lands with a test that failed before it
+
+**Out of Scope**
+- The harness captures still owed for P04-TS01 (owner steps)
+
+### Tests & Tasks
+- [ ] [P08-T01] A relative `BROT_CONFIG` is resolved the same way by the hook and by the refresh child: the hook passes the child the path it actually loaded (today the child joins it to the hook's process directory, the hook to the payload `cwd`)
+- [ ] [P08-T02] `brot blocker evaluate --trigger session-start` run by hand without `BROT_DB` uses the default database path; today it prints nothing, evaluates nothing and exits 0
+- [ ] [P08-T03] `doctor` hook detection reports `unknown`, not `not-declared`, when `brot` appears as a word in a hook command or plugin file and the rule does not match (for example `if command -v brot >/dev/null; then brot hook …; fi`, `{ brot hook …; }`, `env -i brot hook …`, or a plugin that names the binary through a constant), and no longer counts a heredoc body line, a redirection target or a logged string as a declaration
+- [ ] [P08-T04] Table output replaces terminal control characters in every value that came from a database row or a file (object locators, notes, blocker text), as the `doctor` table already does
+- [ ] Regression Test Status
+
+### Deliverable
+```bash
+$ printf 'x' | brot blocker evaluate --trigger session-start
+no checked blockers to evaluate in scope
+```
+
+### Automated Verification
+- `just all` and `just test-slow` pass
+
+### Manual Verification
+- None
 
 ---
 

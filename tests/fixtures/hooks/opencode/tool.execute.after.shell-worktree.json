@@ -1,0 +1,31 @@
+{
+  "tool": "shell",
+  "sessionID": "ses_FAKE1000000000000000000000",
+  "agent": "build",
+  "messageID": "msg_1d95c0e70001wTuTx3xUdWm1dU",
+  "id": "bcd5d8017",
+  "input": {
+    "command": "git worktree add wt/x-fix -b x-fix",
+    "workdir": "/Users/USER/src/demo",
+    "timeout": 120000
+  },
+  "status": "completed",
+  "result": {
+    "output": {
+      "output": "Preparing worktree (new branch 'x-fix')\nHEAD is now at c2183f0 init\n",
+      "exitCode": 0,
+      "wallTimeSeconds": 0.044
+    },
+    "content": [
+      {
+        "type": "text",
+        "text": "Preparing worktree (new branch 'x-fix')\nHEAD is now at c2183f0 init\n"
+      }
+    ],
+    "metadata": {
+      "status": "completed",
+      "truncated": false,
+      "exit": 0
+    }
+  }
+}

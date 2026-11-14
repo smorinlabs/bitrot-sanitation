@@ -16,10 +16,10 @@ pub use memory::InMemoryStore;
 use crate::dbio::{Snapshot, Tables};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, Liveness,
-    NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
-    RegistrationRow, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource,
-    StatusUpdate,
+    Action, ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, HookEventRow,
+    Liveness, NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
+    RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
+    StartSource, StatusUpdate,
 };
 
 /// Action kinds that do not relate a session to an object by intent, so
@@ -36,6 +36,50 @@ pub const NON_SCOPING_ACTIONS: &[Action] = &[
 
 /// Result alias for store calls.
 pub type StoreResult<T> = Result<T, BrotError>;
+
+/// One harness's `hook_events` summary (FR-HOOK-9), from
+/// [`StoreRead::hook_event_stats`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookEventStats {
+    /// The harness.
+    pub harness: Harness,
+    /// Its newest row, whenever it was received.
+    pub last: HookEventRow,
+    /// The plugin version of its newest row that carries one.
+    pub plugin_version: Option<String>,
+    /// Rows received at or after `since`.
+    pub events: usize,
+    /// Of those, rows with outcome `error`.
+    pub errors: usize,
+}
+
+/// Whether a registration's `origin` is a command line that named its
+/// session with `--session` (or `--session=`). Such a registration shows
+/// nothing about whether the agent shell passes its session in the
+/// environment, so the attribution check does not count it (FR-HOOK-5a).
+#[must_use]
+pub fn origin_names_session_flag(origin: &str) -> bool {
+    origin.strip_prefix("argv:").is_some_and(|argv| {
+        shell_words::split(argv).is_ok_and(|words| {
+            words
+                .iter()
+                .any(|w| w == "--session" || w.starts_with("--session="))
+        })
+    })
+}
+
+/// Registrations created at or after a time (FR-HOOK-5a), from
+/// [`StoreRead::registration_stats`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegistrationStats {
+    /// `unattributed` ones: no session was resolved, so no harness is known.
+    pub unattributed: usize,
+    /// Explicit `agent` and `agent-requested` ones, per harness of the
+    /// session they resolved to, in harness text order; harnesses with none
+    /// are absent. Those whose command line named the session with
+    /// `--session` are left out ([`origin_names_session_flag`]).
+    pub resolved: Vec<(Harness, usize)>,
+}
 
 /// Reads, inside a read or write transaction.
 pub trait StoreRead {
@@ -154,6 +198,26 @@ pub trait StoreRead {
     /// # Errors
     /// Storage failure.
     fn related_objects(&self, session: SessionId) -> StoreResult<Vec<ObjectRow>>;
+
+    /// Every `hook_events` row, ordered by ID (FR-HOOK-9).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn hook_events(&self) -> StoreResult<Vec<HookEventRow>>;
+
+    /// A summary per harness that has any `hook_events` row, in harness
+    /// text order, counting rows received at or after `since` (FR-HOOK-9).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn hook_event_stats(&self, since: &str) -> StoreResult<Vec<HookEventStats>>;
+
+    /// Counts of the registrations created at or after `since`
+    /// (FR-HOOK-5a).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn registration_stats(&self, since: &str) -> StoreResult<RegistrationStats>;
 }
 
 /// Writes, inside one write transaction. No primitive changes an
@@ -294,11 +358,49 @@ pub trait StoreTx: StoreRead {
     /// Storage failure, or the session does not exist.
     fn set_session_process(&mut self, id: SessionId, process: &SessionProcess) -> StoreResult<()>;
 
+    /// Write how a session started and its starting directory, as given.
+    ///
+    /// # Errors
+    /// Storage failure, or the session does not exist.
+    fn set_session_start(
+        &mut self,
+        id: SessionId,
+        source: StartSource,
+        cwd: Option<&str>,
+    ) -> StoreResult<()>;
+
+    /// `Some`: mark the session `ended` with its reason and time. `None`:
+    /// make it `active` again and clear both (a resumed session keeps its
+    /// ID).
+    ///
+    /// # Errors
+    /// Storage failure, or the session does not exist.
+    fn set_session_end(&mut self, id: SessionId, end: Option<&SessionEnd>) -> StoreResult<()>;
+
+    /// Write `last_event_at`.
+    ///
+    /// # Errors
+    /// Storage failure, or the session does not exist.
+    fn set_last_event(&mut self, id: SessionId, at: &str) -> StoreResult<()>;
+
+    /// Write `last_fyi_at`: when the session-start context last covered
+    /// the session (FR-STAT-7).
+    ///
+    /// # Errors
+    /// Storage failure, or the session does not exist.
+    fn set_last_fyi(&mut self, id: SessionId, at: &str) -> StoreResult<()>;
+
     /// Set or clear the `orphaned` flag (FR-OBJ-4d); moves `updated_at`.
     ///
     /// # Errors
     /// Storage failure, or the object does not exist.
     fn set_orphaned(&mut self, id: ObjectId, orphaned: bool, now: &str) -> StoreResult<()>;
+
+    /// Append one `hook_events` row (its `id` field is ignored).
+    ///
+    /// # Errors
+    /// Storage failure, or `session_id` names no session.
+    fn insert_hook_event(&mut self, event: &HookEventRow) -> StoreResult<i64>;
 }
 
 /// The persistence port: short read and write transactions.
