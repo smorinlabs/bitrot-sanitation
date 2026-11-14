@@ -804,6 +804,18 @@ fn blocker_evaluations_round_trip(store: &dyn Store) {
         (None, None, None),
         "satisfied is not resolved"
     );
+    write(store, |tx| {
+        tx.record_evaluation(blocker, "false", BlockerState::Open, LATER)
+    })
+    .expect("reopen");
+    let b = read(store, |r| r.blocker(blocker))
+        .expect("read")
+        .expect("row");
+    assert_eq!(
+        (b.state, b.last_result.as_deref()),
+        (BlockerState::Open, Some("false")),
+        "a satisfied blocker can be reopened (P03 F2)"
+    );
     let untouched = read(store, |r| r.blocker(other))
         .expect("read")
         .expect("row");

@@ -84,16 +84,16 @@ impl Services<'_> {
     /// # Errors
     /// Storage failure.
     ///
-    /// Evaluates every open `checked` blocker on the objects in scope, the
-    /// same objects `blocker list` covers, through the type that owns each
-    /// condition (`object-cleaned` from the store). Evaluation runs outside
-    /// any transaction, since `pr-merged-or-closed` makes a network call
-    /// (NFR-2a). One short write then stores each result and time
-    /// (FR-STAT-8); a `true` result satisfies the blocker, appends a
-    /// `blocker-evaluate` action, and recomputes the object's status in the
-    /// same transaction (FR-OBJ-4a). `false` and `unknown` leave the
-    /// blocker open. A blocker that stopped being open in between is left
-    /// as it is.
+    /// Evaluates every open or satisfied `checked` blocker on the objects in
+    /// scope, the same objects `blocker list` covers, through the type that
+    /// owns each condition (`object-cleaned` from the store). Evaluation
+    /// runs outside any transaction, since `pr-merged-or-closed` makes a
+    /// network call (NFR-2a). One short write then stores each result and
+    /// time (FR-STAT-8). `true` satisfies an open blocker and `false`
+    /// reopens a satisfied one; either change appends a `blocker-evaluate`
+    /// action and recomputes the object's status in the same transaction
+    /// (FR-OBJ-4a). `unknown` keeps the state. A `resolved` blocker is never
+    /// evaluated, including one resolved in between.
     ///
     /// The forge is passed in rather than held by [`Services`], so only the
     /// evaluating commands can reach the network.
@@ -115,7 +115,7 @@ impl Services<'_> {
             Ok(r.blockers(None)?
                 .into_iter()
                 .filter(|b| {
-                    b.state == BlockerState::Open
+                    matches!(b.state, BlockerState::Open | BlockerState::Satisfied)
                         && b.kind == BlockerKind::Checked
                         && objects.contains(&b.object_id)
                 })
@@ -146,17 +146,18 @@ impl Services<'_> {
                 // Re-check what the read saw: the blocker may have been
                 // resolved, or its object claimed or finished, meanwhile.
                 let skipped = tx.object(b.object_id)?.is_none_or(|o| !evaluable(o.status));
-                if current.state != BlockerState::Open || skipped {
+                if current.state == BlockerState::Resolved || skipped {
                     continue;
                 }
                 let tri = match tri {
                     Some(t) => t.clone(),
                     None => object_cleaned(tx, current.reference.as_deref())?,
                 };
-                let state = if tri == Tri::True {
-                    BlockerState::Satisfied
-                } else {
-                    BlockerState::Open
+                // True satisfies, false (re)opens, unknown keeps the state.
+                let state = match tri {
+                    Tri::True => BlockerState::Satisfied,
+                    Tri::False | Tri::FalseBecause(_) => BlockerState::Open,
+                    Tri::Unknown(_) => current.state,
                 };
                 tx.record_evaluation(b.id, tri.as_str(), state, &now)?;
                 let changed = state != current.state;
@@ -569,8 +570,8 @@ mod tests {
             out.iter()
                 .map(|e| (e.blocker.id, e.result))
                 .collect::<Vec<_>>(),
-            vec![(cleaned, "true")],
-            "a cleaned object's blockers are not evaluated"
+            vec![(merged, "true"), (cleaned, "true")],
+            "a cleaned object's blockers are not evaluated; b's satisfied one is re-checked"
         );
         assert_eq!(w.status(b), (Status::Active, "no open blockers".to_owned()));
         assert_eq!(w.evaluate_actions(), 4);
@@ -611,11 +612,61 @@ mod tests {
         w.fs.remove(FILE);
         let out = w.evaluate(&human(), Scope::All);
         assert!(out[0].changed);
-        assert!(
-            w.evaluate(&human(), Scope::All).is_empty(),
-            "satisfied is done"
+        let again = w.evaluate(&human(), Scope::All);
+        assert_eq!(
+            again
+                .iter()
+                .map(|e| (e.blocker.id, e.result, e.changed))
+                .collect::<Vec<_>>(),
+            vec![(b, "true", false)],
+            "a satisfied blocker is re-checked, and stays satisfied"
         );
         assert_eq!(w.evaluate_actions(), 1);
+    }
+
+    /// P03 F2: a satisfied blocker whose condition is false again reopens,
+    /// with an action and the object's status recomputed; `unknown` keeps
+    /// it satisfied.
+    #[test]
+    fn satisfied_blockers_reopen_when_false_again() {
+        let w = World::new();
+        w.forge.pr(PR, PrState::Merged);
+        let a = w.object();
+        let path = w.block(a, ConditionKind::PathAbsent, "/r/x/src/later.rs");
+        let pr = w.block(a, ConditionKind::PrMergedOrClosed, PR);
+        let out = w.evaluate(&human(), Scope::All);
+        assert!(
+            out.iter()
+                .all(|e| e.changed && e.blocker.state == BlockerState::Satisfied)
+        );
+        assert_eq!(w.status(a), (Status::Active, "no open blockers".to_owned()));
+        assert_eq!(w.evaluate_actions(), 2);
+
+        w.fs.file("/r/x/src/later.rs");
+        w.forge.fail();
+        let out = w.evaluate(&human(), Scope::All);
+        let got: Vec<_> = out
+            .iter()
+            .map(|e| (e.blocker.id, e.result, e.changed, e.blocker.state))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (path, "false", true, BlockerState::Open),
+                (pr, "unknown", false, BlockerState::Satisfied),
+            ]
+        );
+        assert_eq!(w.row(pr).last_result.as_deref(), Some("unknown"));
+        assert_eq!(w.evaluate_actions(), 3);
+        assert_eq!(w.status(a), (Status::Blocked, "1 open blocker".to_owned()));
+        let last = store::read(&w.store, |r| r.actions(None)).unwrap();
+        let detail: serde_json::Value = serde_json::from_str(&last.last().unwrap().detail).unwrap();
+        assert_eq!(
+            (detail["from"].as_str(), detail["to"].as_str()),
+            (Some("satisfied"), Some("open"))
+        );
+        let listed = w.svc().blocker_list(&human(), Scope::All).unwrap();
+        assert_eq!(listed.iter().map(|b| b.id).collect::<Vec<_>>(), vec![path]);
     }
 
     #[test]

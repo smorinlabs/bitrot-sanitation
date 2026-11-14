@@ -425,11 +425,22 @@ fn blocker_evaluate_command() {
     h.fs.remove("/Users/s/tmp/out.csv");
     assert_eq!(
         h.ok(&["brot", "blocker", "evaluate", "--mine", "-o", "name"]),
-        "blk_3\n"
+        "blk_1\nblk_3\n",
+        "satisfied blockers are re-checked too"
     );
+    // The PR is reopened: its satisfied blocker reopens.
+    h.forge.pr("https://github.com/o/x/pull/12", PrState::Open);
     assert_eq!(
         h.ok(&["brot", "blocker", "evaluate"]),
-        "no checked blockers to evaluate in scope\n"
+        "blk_1  obj_1  pr-merged-or-closed https://github.com/o/x/pull/12  false · open\n\
+         blk_3  obj_1  path-absent /Users/s/tmp/out.csv  true\n"
+    );
+    // `blocker resolve` acts on open blockers only, so blk_3 stays satisfied.
+    h.ok(&["brot", "blocker", "resolve", "blk_1"]);
+    assert_eq!(
+        h.ok(&["brot", "blocker", "evaluate", "-o", "name"]),
+        "blk_3\n",
+        "resolved blockers are never evaluated"
     );
     let forge_fails = scenario();
     forge_fails.forge.fail();
