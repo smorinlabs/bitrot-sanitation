@@ -158,6 +158,10 @@ Run once on 2026-11-14 on macOS 27.2 (APFS) with Apple git 2.54.0, in scratch re
 | The pinned fetch by remote name | With forced extra mappings into a local branch and a tag, and prune, tag-prune and commit-graph settings on: exactly one ref changed; no `FETCH_HEAD`; no commit-graph |
 | Rewrites are applied once | With `a.example` → `b.example` and `b.example` → `c.example`, `git ls-remote --get-url` and `git remote get-url --push --all` both printed the `b.example` URL |
 | The tracking ref after a push by name | Gone in an ordinary clone; a transaction that deletes a missing ref fails, hence the existence test |
+| A fetch by name without `--refmap=` (round 2) | With the extra mapping `+refs/heads/topic:refs/heads/saved`, it overwrote local branch `saved` |
+| The full-ref push with a same-named tag (round 2) | With `refs/heads/v1` and `refs/tags/v1` on the remote, it deleted only the branch; repeated after the branch had vanished on the server, it was rejected (`stale info`, exit 1) and the tag survived |
+| `option no-deref` (round 2) | With `refs/heads/topicx` a symbolic ref to `refs/heads/valuable`, a plain `delete refs/heads/topicx <sha>` deleted `valuable`; with `option no-deref` it deleted only `topicx` |
+| A worktree re-created from its backup ref | `git worktree add --detach <path> refs/brot/backup/<obj-id>/<k>` gives the backed-up commit; a commit made on the branch after the backup transaction is still on the branch after the removal |
 
 The copy-tool and rename observations in design §9.5 "Tried and not tried" come from the coordinator's prototype notes of the same day.
 
