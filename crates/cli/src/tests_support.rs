@@ -237,6 +237,12 @@ fn object_commands_round_trip() {
     assert_eq!(v["blocker"]["resolved_note"], "merged");
 
     assert_eq!(
+        h.err(&["brot", "object", "mark-cleaned", "obj_2"]),
+        "BROT503",
+        "a pinned object must be unpinned first"
+    );
+    h.ok(&["brot", "object", "update", "obj_2", "--status", "active"]);
+    assert_eq!(
         h.ok(&["brot", "object", "mark-cleaned", "obj_2"]),
         "obj_2  pr  https://github.com/o/x/pull/12  cleaned  (agent)  [not verifiable]\n"
     );

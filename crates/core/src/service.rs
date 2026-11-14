@@ -1020,10 +1020,13 @@ impl Services<'_> {
 
     /// `object mark-cleaned` (FR-OBJ-12): verify where possible, record the
     /// result either way. An object found still present keeps its status
-    /// and the call fails with `BROT503` after the check is recorded.
+    /// and the call fails with `BROT503` after the check is recorded. A
+    /// pinned (`keep`) or `cleaning` object is refused before anything is
+    /// written, whoever the caller is, so mark-cleaned cannot drop a pin.
     ///
     /// # Errors
-    /// `BROT301`; `BROT503` when the object still exists; storage failure.
+    /// `BROT301`; `BROT508` for a `cleaning` object; `BROT503` for a `keep`
+    /// object or when the object still exists; storage failure.
     pub fn object_mark_cleaned(
         &self,
         caller: &Caller,
@@ -1045,6 +1048,17 @@ impl Services<'_> {
         };
         let now = self.now();
         let outcome = store::write(self.store, |tx| {
+            let current = require_object(tx, id)?.status;
+            refuse_cleaning(current, "mark-cleaned", id)?;
+            if current == Status::Keep {
+                return Err(BrotError::new(
+                    ErrorCode::NotCleanable,
+                    format!("{id} is pinned (keep); it cannot be marked cleaned"),
+                )
+                .with_hint(format!(
+                    "unpin it first with 'brot object update {id} --status active'"
+                )));
+            }
             let actor = self.actor(tx, caller, &now)?;
             if let Some(body) = note {
                 tx.insert_note(&NoteRow {
@@ -1673,5 +1687,73 @@ mod tests {
             "the hold applies again when the object returns"
         );
         assert_eq!(svc.blocker_list(&human, Scope::All).unwrap().len(), 1);
+    }
+
+    fn register_pr(w: &World) -> ObjectId {
+        w.svc()
+            .register(
+                &caller(Source::Human),
+                &RegisterRequest {
+                    type_key: "pr".to_owned(),
+                    raw: RawLocator::new("https://github.com/o/x/pull/12", "/Users/s"),
+                    origin: "test".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap()
+            .object
+            .id
+    }
+
+    #[test]
+    fn mark_cleaned_refuses_a_pinned_or_cleaning_object() {
+        for current in [Status::Keep, Status::Cleaning] {
+            for source in [Source::Unattributed, Source::Human] {
+                let w = World::new();
+                let id = register_pr(&w);
+                seed_status(&w, id, current);
+                let before = w.object(id);
+                let actions = |w: &World| {
+                    store::read(&w.store, |r| r.actions(Some(id)))
+                        .unwrap()
+                        .len()
+                };
+                let logged = actions(&w);
+                let e = w
+                    .svc()
+                    .object_mark_cleaned(&caller(source), id, Some("done"))
+                    .unwrap_err();
+                if current == Status::Keep {
+                    assert_eq!(e.code, ErrorCode::NotCleanable, "{source}");
+                    let hint = e.hint.clone().unwrap_or_default();
+                    assert!(
+                        hint.contains(&format!("brot object update {id} --status active")),
+                        "{hint}"
+                    );
+                } else {
+                    assert_eq!(e.code, ErrorCode::CleanClaimRefused, "{source}");
+                }
+                assert_eq!(w.object(id), before, "{current} {source}: nothing written");
+                assert_eq!(actions(&w), logged, "{current} {source}: nothing logged");
+                let notes = store::read(&w.store, |r| r.notes(id)).unwrap();
+                assert!(notes.is_empty(), "{current} {source}");
+            }
+        }
+    }
+
+    #[test]
+    fn mark_cleaned_still_cleans_a_live_object() {
+        for current in [Status::Active, Status::Blocked, Status::Ready] {
+            let w = World::new();
+            let id = register_pr(&w);
+            seed_status(&w, id, current);
+            let out = w
+                .svc()
+                .object_mark_cleaned(&caller(Source::Human), id, None)
+                .unwrap();
+            assert_eq!(out.object.status, Status::Cleaned, "{current}");
+            assert_eq!(out.verified, Verified::Unverifiable, "{current}");
+        }
     }
 }
