@@ -1,5 +1,6 @@
 //! P03-TS04 (adapter half): `SystemLiveness` against this test's own child
 //! process and a temporary file.
+#![cfg(unix)]
 mod support;
 
 use std::process::{Command, Stdio};

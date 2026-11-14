@@ -13,7 +13,7 @@ use serde::Serialize;
 use super::{Scope, Services};
 use crate::context::Caller;
 use crate::error::BrotError;
-use crate::model::{ObjectId, SessionId, Status};
+use crate::model::{ObjectId, SessionId, SessionLinkRow, Status};
 use crate::store::{self, StoreRead};
 
 /// The link kinds the walk follows.
@@ -54,6 +54,18 @@ impl std::fmt::Display for CleanupState {
     }
 }
 
+/// Links leaving `session`, in (dst, kind) order, so derived output does
+/// not depend on a store's row order.
+fn outgoing(r: &dyn StoreRead, session: SessionId) -> Result<Vec<SessionLinkRow>, BrotError> {
+    let mut links: Vec<SessionLinkRow> = r
+        .session_links(session)?
+        .into_iter()
+        .filter(|l| l.src == session)
+        .collect();
+    links.sort_by(|a, b| (a.dst, &a.kind).cmp(&(b.dst, &b.kind)));
+    Ok(links)
+}
+
 /// FR-SES-5 over `session`'s D-21 scope. `outstanding` uses the same test
 /// as `object list` (every status but `cleaned` and `gone`, so a `keep`
 /// object counts); `blocked` wins when any related object is `blocked`.
@@ -88,8 +100,8 @@ pub(super) fn inferred_only(
     via.insert(session, None);
     let mut inferred = Vec::new();
     while let Some(s) = strict.pop_front() {
-        for l in r.session_links(s)? {
-            if l.src != s || !FOLLOWED.contains(&l.kind.as_str()) {
+        for l in outgoing(r, s)? {
+            if !FOLLOWED.contains(&l.kind.as_str()) {
                 continue;
             }
             if l.link_source == "inferred" {
@@ -108,9 +120,8 @@ pub(super) fn inferred_only(
         }
     }
     while let Some((s, rule)) = queue.pop_front() {
-        for l in r.session_links(s)? {
-            if l.src == s
-                && FOLLOWED.contains(&l.kind.as_str())
+        for l in outgoing(r, s)? {
+            if FOLLOWED.contains(&l.kind.as_str())
                 && let Entry::Vacant(e) = via.entry(l.dst)
             {
                 e.insert(Some(rule.clone()));
@@ -166,8 +177,8 @@ impl Services<'_> {
             let own: BTreeSet<ObjectId> =
                 r.related_objects(session)?.iter().map(|o| o.id).collect();
             let mut hints = Vec::new();
-            for l in r.session_links(session)? {
-                if l.src != session || l.kind != "forked_from" {
+            for l in outgoing(r, session)? {
+                if l.kind != "forked_from" {
                     continue;
                 }
                 let n = r
@@ -206,7 +217,7 @@ mod tests {
     use super::*;
     use crate::context::SessionRef;
     use crate::fakes::{FakeFs, FakeGit, FixedClock};
-    use crate::model::{Harness, SessionLinkRow, Source, StartSource};
+    use crate::model::{Harness, Source, StartSource};
     use crate::ports::Ports;
     use crate::service::{BlockerSpec, HostFacts, ListQuery, RegisterRequest};
     use crate::store::InMemoryStore;

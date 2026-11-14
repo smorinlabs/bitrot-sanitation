@@ -97,6 +97,7 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     scope_walk_terminates_on_cycles(&make());
     session_primitives_round_trip(&make());
     session_link_constraints(&make());
+    scope_and_liveness_services(&make());
 }
 
 fn idempotent_registration(store: &dyn Store) {
@@ -971,4 +972,112 @@ fn session_link_constraints(store: &dyn Store) {
     let links = read(store, |r| r.session_links(a)).expect("links");
     assert_eq!(links.len(), 2, "refused links left nothing behind");
     assert_eq!(links[0].link_source, "human");
+}
+
+/// P03-TS01 and TS04 above the primitives, so both stores run them: the
+/// marker, the fork hint, cleanup state, liveness, orphans, and adoption.
+fn scope_and_liveness_services(store: &dyn Store) {
+    use crate::fakes::FakeLiveness;
+    use crate::service::{CleanupState, DEFAULT_STALE_AFTER};
+
+    let w = World::new();
+    let svc = w.services(store);
+    let ses = sessions(store, &["A", "B", "F"]);
+    let (a, b, f) = (ses[0], ses[1], ses[2]);
+    add_links(
+        store,
+        &[
+            link(b, a, "continues", "inferred"),
+            link(f, b, "forked_from", "hook"),
+        ],
+    );
+    let o1 = svc
+        .register(&caller(Source::Agent, Some("A")), &file("1"))
+        .expect("1")
+        .object
+        .id;
+    let listed = svc
+        .object_list(&caller(Source::Agent, Some("B")), &ListQuery::default())
+        .expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].via_inferred_link.as_deref(), Some("test"));
+    let hints = svc
+        .scope_hints(&caller(Source::Agent, Some("F")), Scope::Caller)
+        .expect("hints");
+    assert_eq!(hints.len(), 1);
+    assert_eq!((hints[0].session, hints[0].objects), (b, 1));
+    let summaries = svc.session_list().expect("sessions");
+    assert_eq!(summaries[1].cleanup, CleanupState::Outstanding);
+    assert_eq!(summaries[2].cleanup, CleanupState::Clean);
+
+    let live = FakeLiveness::new();
+    let o4 = svc
+        .register(&caller(Source::Agent, Some("D")), &file("4"))
+        .expect("4")
+        .object
+        .id;
+    let d = read(store, |r| r.session_by_harness(Harness::ClaudeCode, "D"))
+        .expect("read")
+        .expect("D")
+        .id;
+    write(store, |tx| {
+        for (s, path) in [(a, "/w/a.jsonl"), (d, "/w/d.jsonl")] {
+            tx.set_session_process(
+                s,
+                &SessionProcess {
+                    transcript_path: Some(path.to_owned()),
+                    harness_pid: Some(7),
+                    harness_pid_started: Some("then".to_owned()),
+                },
+            )?;
+        }
+        Ok(())
+    })
+    .expect("process facts");
+    let stale = jiff::Timestamp::from_second(1_794_474_000 - 7 * 3600).expect("ts");
+    live.modified_at("/w/a.jsonl", stale)
+        .modified_at("/w/d.jsonl", stale);
+    let report = svc
+        .liveness_apply(&live, DEFAULT_STALE_AFTER)
+        .expect("apply");
+    assert_eq!(
+        report.orphaned,
+        vec![o4],
+        "obj_1 is not an orphan: B is active and has it in scope"
+    );
+    assert!(
+        read(store, |r| r.object(o4))
+            .expect("read")
+            .expect("o4")
+            .orphaned
+    );
+    assert_eq!(
+        read(store, |r| r.session(a))
+            .expect("read")
+            .expect("A")
+            .liveness,
+        Liveness::PresumedDead
+    );
+    write(store, |tx| tx.set_orphaned(o1, true, T0)).expect("flag");
+    let adopted = svc
+        .session_adopt(&caller(Source::Agent, Some("F")), &SessionRef::Id(a))
+        .expect("adopt");
+    assert_eq!(adopted.objects.len(), 1);
+    assert!(
+        !read(store, |r| r.object(o1))
+            .expect("read")
+            .expect("o1")
+            .orphaned
+    );
+    assert_eq!(
+        related_ids(store, f),
+        vec![o1],
+        "adoption brings it into F's scope"
+    );
+    assert!(
+        svc.liveness_apply(&live, DEFAULT_STALE_AFTER)
+            .expect("again")
+            .orphaned
+            .is_empty()
+    );
 }
