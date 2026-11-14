@@ -1,0 +1,21 @@
+{
+  "id": "evt_1d95c1221001k3hO2y06Kl0GlT",
+  "created": 1794648052257,
+  "type": "session.reasoning.started",
+  "durable": {
+    "aggregateID": "ses_FAKE1000000000000000000000",
+    "seq": 10,
+    "version": 1
+  },
+  "location": {
+    "directory": "/Users/USER/src/demo"
+  },
+  "data": {
+    "sessionID": "ses_FAKE1000000000000000000000",
+    "assistantMessageID": "msg_1d95c0e70001wTuTx3xUdWm1dU",
+    "ordinal": 0,
+    "native": {
+      "reasoningField": "reasoning"
+    }
+  }
+}

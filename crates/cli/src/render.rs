@@ -35,8 +35,9 @@ pub enum Rendered {
     Sessions(Vec<SessionSummary>),
     /// `session view`.
     SessionDetail(Box<SessionDetail>),
-    /// `blocker evaluate`.
-    Evaluations(Vec<BlockerEvaluation>),
+    /// `blocker evaluate`: the results, and how many candidates the
+    /// session-start refresh's deadline left unchecked.
+    Evaluations(Vec<BlockerEvaluation>, usize),
     /// `blocker add`: the new blocker and its hints (also warned on stderr).
     BlockerAdded(BlockerView, Vec<String>),
     /// `db export` to standard output: the export itself, in any format.
@@ -253,12 +254,21 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Blockers(v) => v
             .iter()
             .try_for_each(|b| writeln!(out, "{}", blocker_line(b))),
-        Rendered::Evaluations(v) if v.is_empty() => {
+        Rendered::Evaluations(v, 0) if v.is_empty() => {
             writeln!(out, "no checked blockers to evaluate in scope")
         }
-        Rendered::Evaluations(v) => v
-            .iter()
-            .try_for_each(|e| writeln!(out, "{}", evaluation_line(e))),
+        Rendered::Evaluations(v, left) => {
+            v.iter()
+                .try_for_each(|e| writeln!(out, "{}", evaluation_line(e)))?;
+            if *left > 0 {
+                writeln!(
+                    out,
+                    "{} checked, {left} left: the refresh deadline stopped evaluation",
+                    v.len()
+                )?;
+            }
+            Ok(())
+        }
         Rendered::Sessions(v) if v.is_empty() => writeln!(out, "no sessions"),
         Rendered::Sessions(v) => v
             .iter()
@@ -309,7 +319,7 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Blockers(v) => v.iter().map(|b| b.id.to_string()).collect(),
         Rendered::Sessions(v) => v.iter().map(|s| s.id.to_string()).collect(),
         Rendered::SessionDetail(d) => vec![d.summary.id.to_string()],
-        Rendered::Evaluations(v) => v.iter().map(|e| e.blocker.id.to_string()).collect(),
+        Rendered::Evaluations(v, _) => v.iter().map(|e| e.blocker.id.to_string()).collect(),
         Rendered::Export(_) | Rendered::Exported(_) | Rendered::Imported(_) => Vec::new(),
         Rendered::Pruned(p) => p.objects.iter().map(|o| o.id.to_string()).collect(),
         Rendered::Doctor(d) => crate::doctor::names(d),
@@ -342,7 +352,8 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::Blockers(v) => json!({ "blockers": v }),
         Rendered::Sessions(v) => json!({ "sessions": v }),
         Rendered::SessionDetail(d) => json!({ "session": d }),
-        Rendered::Evaluations(v) => json!({ "evaluations": v }),
+        Rendered::Evaluations(v, 0) => json!({ "evaluations": v }),
+        Rendered::Evaluations(v, left) => json!({ "evaluations": v, "left": left }),
         Rendered::Export(b) => serde_json::from_slice(b).unwrap_or_default(),
         Rendered::Exported(e) => json!({ "export": e }),
         Rendered::Imported(i) => json!({ "import": i }),
@@ -381,7 +392,7 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
             Rendered::Objects(v) => v.iter().try_for_each(|o| json_line(out, o)),
             Rendered::Blockers(v) => v.iter().try_for_each(|b| json_line(out, b)),
             Rendered::Sessions(v) => v.iter().try_for_each(|s| json_line(out, s)),
-            Rendered::Evaluations(v) => v.iter().try_for_each(|e| json_line(out, e)),
+            Rendered::Evaluations(v, _) => v.iter().try_for_each(|e| json_line(out, e)),
             Rendered::Doctor(d) => crate::doctor::jsonl(d, out),
             Rendered::Hinted(inner, _) => render(inner, format, out),
             Rendered::WithValidation(inner, items) => {

@@ -7,11 +7,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bitrot_sanitation_core::model::{
-    ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, Liveness, NewBlocker,
-    NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId, RegistrationRow,
-    SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
+    ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, HookEventRow, Liveness,
+    NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
+    RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
+    StartSource, StatusUpdate,
 };
-use bitrot_sanitation_core::store::{Store, StoreRead, StoreResult, StoreTx};
+use bitrot_sanitation_core::store::{
+    HookEventStats, RegistrationStats, Store, StoreRead, StoreResult, StoreTx,
+    origin_names_session_flag,
+};
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 use rusqlite::config::DbConfig;
 use rusqlite::types::Type;
@@ -418,6 +422,11 @@ struct Db<'c> {
     conn: &'c Connection,
 }
 
+/// A SQL `count(*)` as a `usize`.
+fn count(n: i64) -> usize {
+    usize::try_from(n).unwrap_or(0)
+}
+
 fn parsed<T: FromStr<Err = String>>(row: &Row<'_>, i: usize) -> rusqlite::Result<T> {
     row.get::<_, String>(i)?
         .parse()
@@ -456,7 +465,7 @@ fn object_row(r: &Row<'_>) -> rusqlite::Result<ObjectRow> {
 
 const SESSION_COLS: &str = "id, harness, harness_session_id, start_cwd, start_source, \
      transcript_path, liveness, started_at, ended_at, harness_pid, harness_pid_started, \
-     liveness_checked_at";
+     liveness_checked_at, end_reason, last_event_at, last_fyi_at";
 
 fn session_row(r: &Row<'_>) -> rusqlite::Result<SessionRow> {
     Ok(SessionRow {
@@ -472,6 +481,9 @@ fn session_row(r: &Row<'_>) -> rusqlite::Result<SessionRow> {
         harness_pid: r.get(9)?,
         harness_pid_started: r.get(10)?,
         liveness_checked_at: r.get(11)?,
+        end_reason: r.get(12)?,
+        last_event_at: r.get(13)?,
+        last_fyi_at: r.get(14)?,
     })
 }
 
@@ -771,6 +783,118 @@ impl StoreRead for Db<'_> {
             object_row,
         )
     }
+
+    fn hook_events(&self) -> StoreResult<Vec<HookEventRow>> {
+        self.all(
+            "SELECT id, session_id, harness, event, outcome, plugin_version, received_at \
+             FROM hook_events ORDER BY id",
+            [],
+            |r| {
+                Ok(HookEventRow {
+                    id: Some(r.get(0)?),
+                    session_id: r.get::<_, Option<i64>>(1)?.map(SessionId),
+                    harness: parsed(r, 2)?,
+                    event: r.get(3)?,
+                    outcome: parsed(r, 4)?,
+                    plugin_version: r.get(5)?,
+                    received_at: r.get(6)?,
+                })
+            },
+        )
+    }
+
+    fn hook_event_stats(&self, since: &str) -> StoreResult<Vec<HookEventStats>> {
+        // One grouped pass over the table, then a lookup by ID for each
+        // harness's newest row and newest plugin version.
+        let groups = self.all(
+            "SELECT harness, max(id), \
+             count(*) FILTER (WHERE received_at >= ?1), \
+             count(*) FILTER (WHERE received_at >= ?1 AND outcome = 'error'), \
+             max(id) FILTER (WHERE plugin_version IS NOT NULL) \
+             FROM hook_events GROUP BY harness ORDER BY harness",
+            [since],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(1)?,
+                    count(r.get(2)?),
+                    count(r.get(3)?),
+                    r.get::<_, Option<i64>>(4)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::with_capacity(groups.len());
+        for (last_id, events, errors, version_id) in groups {
+            let last = self
+                .one(
+                    "SELECT id, session_id, harness, event, outcome, plugin_version, received_at \
+                     FROM hook_events WHERE id = ?1",
+                    [last_id],
+                    |r| {
+                        Ok(HookEventRow {
+                            id: Some(r.get(0)?),
+                            session_id: r.get::<_, Option<i64>>(1)?.map(SessionId),
+                            harness: parsed(r, 2)?,
+                            event: r.get(3)?,
+                            outcome: parsed(r, 4)?,
+                            plugin_version: r.get(5)?,
+                            received_at: r.get(6)?,
+                        })
+                    },
+                )?
+                .ok_or_else(|| BrotError::new(ErrorCode::Io, "hook_events row vanished"))?;
+            let plugin_version = match version_id {
+                None => None,
+                Some(id) => self
+                    .one(
+                        "SELECT plugin_version FROM hook_events WHERE id = ?1",
+                        [id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )?
+                    .flatten(),
+            };
+            out.push(HookEventStats {
+                harness: last.harness,
+                last,
+                plugin_version,
+                events,
+                errors,
+            });
+        }
+        Ok(out)
+    }
+
+    fn registration_stats(&self, since: &str) -> StoreResult<RegistrationStats> {
+        let unattributed: i64 = self
+            .one(
+                "SELECT count(*) FROM registrations WHERE created_at >= ?1 \
+                 AND source = 'unattributed'",
+                [since],
+                |r| r.get(0),
+            )?
+            .unwrap_or(0);
+        let rows = self.all(
+            "SELECT s.harness, r.origin FROM registrations r \
+             JOIN sessions s ON s.id = r.session_id \
+             WHERE r.created_at >= ?1 AND r.source IN ('agent', 'agent-requested') \
+             ORDER BY s.harness",
+            [since],
+            |r| Ok((parsed::<Harness>(r, 0)?, r.get::<_, String>(1)?)),
+        )?;
+        let mut resolved: Vec<(Harness, usize)> = Vec::new();
+        for (h, origin) in rows {
+            if origin_names_session_flag(&origin) {
+                continue;
+            }
+            match resolved.last_mut() {
+                Some((last, n)) if *last == h => *n += 1,
+                _ => resolved.push((h, 1)),
+            }
+        }
+        Ok(RegistrationStats {
+            unattributed: count(unattributed),
+            resolved,
+        })
+    }
 }
 
 impl StoreTx for Db<'_> {
@@ -1014,12 +1138,74 @@ impl StoreTx for Db<'_> {
         one_row(n, || format!("no session {id}"))
     }
 
+    fn set_session_start(
+        &mut self,
+        id: SessionId,
+        source: StartSource,
+        cwd: Option<&str>,
+    ) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE sessions SET start_source = ?2, start_cwd = ?3 WHERE id = ?1",
+            params![id.0, source.as_str(), cwd],
+        )?;
+        one_row(n, || format!("no session {id}"))
+    }
+
+    fn set_session_end(&mut self, id: SessionId, end: Option<&SessionEnd>) -> StoreResult<()> {
+        let liveness = if end.is_some() {
+            Liveness::Ended
+        } else {
+            Liveness::Active
+        };
+        let n = self.exec(
+            "UPDATE sessions SET liveness = ?2, end_reason = ?3, ended_at = ?4 WHERE id = ?1",
+            params![
+                id.0,
+                liveness.as_str(),
+                end.map(|e| e.reason.as_str()),
+                end.map(|e| e.at.as_str())
+            ],
+        )?;
+        one_row(n, || format!("no session {id}"))
+    }
+
+    fn set_last_event(&mut self, id: SessionId, at: &str) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE sessions SET last_event_at = ?2 WHERE id = ?1",
+            params![id.0, at],
+        )?;
+        one_row(n, || format!("no session {id}"))
+    }
+
+    fn set_last_fyi(&mut self, id: SessionId, at: &str) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE sessions SET last_fyi_at = ?2 WHERE id = ?1",
+            params![id.0, at],
+        )?;
+        one_row(n, || format!("no session {id}"))
+    }
+
     fn set_orphaned(&mut self, id: ObjectId, orphaned: bool, now: &str) -> StoreResult<()> {
         let n = self.exec(
             "UPDATE objects SET orphaned = ?2, updated_at = ?3 WHERE id = ?1",
             params![id.0, orphaned, now],
         )?;
         one_row(n, || format!("no object {id}"))
+    }
+
+    fn insert_hook_event(&mut self, e: &HookEventRow) -> StoreResult<i64> {
+        self.insert(
+            "INSERT INTO hook_events (session_id, harness, event, outcome, plugin_version, \
+             received_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                e.session_id.map(|s| s.0),
+                e.harness.as_str(),
+                e.event,
+                e.outcome.as_str(),
+                e.plugin_version,
+                e.received_at,
+            ],
+        )
     }
 }
 

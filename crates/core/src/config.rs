@@ -458,9 +458,21 @@ fn apply_recognize(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), B
         let key = format!("recognize.{k}");
         match k.as_str() {
             "file-exclude-prefixes" => {
-                config.recognize.file_exclude_prefixes = cx.strings(&key, v)?
+                // Concatenated across layers, like `deny.prefixes`, so a
+                // project file cannot empty the user's list (P04 review).
+                for entry in cx.strings(&key, v)? {
+                    if !(entry == "~" || entry.starts_with("~/") || entry.starts_with('/')) {
+                        return Err(cx.invalid(
+                            &key,
+                            format!("'{entry}' is not an absolute path, ~ or ~/…"),
+                        ));
+                    }
+                    config.recognize.file_exclude_prefixes.push(entry);
+                }
             }
             "cloud" => {
+                // Design §13 is silent; patterns are protected (P04).
+                cx.not_in_project(&key, "a cloned repository may not add recognizers")?;
                 let entries = v
                     .as_array()
                     .ok_or_else(|| cx.invalid(&key, "expected an array of tables"))?;
@@ -478,12 +490,16 @@ fn apply_recognize(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), B
                         }
                     }
                     match (pattern, type_) {
-                        (Some(pattern), Some(type_)) if !pattern.is_empty() => {
+                        (Some(pattern), Some(type_))
+                            if !pattern.is_empty()
+                                && !type_.is_empty()
+                                && pattern.iter().all(|p| !p.is_empty()) =>
+                        {
                             cloud.push(CloudRecognizer { pattern, type_ });
                         }
                         _ => {
                             return Err(
-                                cx.invalid(&key, "each entry needs a non-empty pattern and a type")
+                                cx.invalid(&key, "each entry needs a non-empty pattern of non-empty words and a type")
                             );
                         }
                     }

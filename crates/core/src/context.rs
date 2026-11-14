@@ -69,6 +69,9 @@ pub struct ContextInputs {
     pub codex_thread_id: Option<String>,
     /// `MUSE_SESSION_ID`.
     pub muse_session_id: Option<String>,
+    /// `OPENCODE_SESSION_ID`, which OpenCode 2.3.0 sets in the agent shell
+    /// (captured, P04-TS01 D7).
+    pub opencode_session_id: Option<String>,
     /// Whether stdin is a terminal.
     pub stdin_tty: bool,
     /// `--as-human`.
@@ -84,7 +87,7 @@ fn set(v: Option<&String>) -> Option<&str> {
 /// Resolve the calling context.
 ///
 /// Session order: `--session` → `BROT_SESSION` → `CLAUDE_CODE_SESSION_ID` →
-/// `CODEX_THREAD_ID` → `MUSE_SESSION_ID`. Trust: `--as-human` (TTY only)
+/// `CODEX_THREAD_ID` → `MUSE_SESSION_ID` → `OPENCODE_SESSION_ID`. Trust: `--as-human` (TTY only)
 /// gives `human` with no session; a session gives `agent`, or
 /// `agent-requested` with `--on-behalf-of user`; no session gives `human`
 /// with a TTY on stdin and `unattributed` without one.
@@ -103,6 +106,7 @@ pub fn resolve(inputs: &ContextInputs) -> Result<Caller, BrotError> {
             (Harness::ClaudeCode, &inputs.claude_code_session_id),
             (Harness::Codex, &inputs.codex_thread_id),
             (Harness::Muse, &inputs.muse_session_id),
+            (Harness::OpenCode, &inputs.opencode_session_id),
         ]
         .into_iter()
         .find_map(|(h, v)| set(v.as_ref()).map(|id| SessionRef::Harness(h, id.to_owned())))
@@ -214,12 +218,22 @@ mod tests {
                 Source::Agent,
             ),
             (
-                "Muse variable last",
+                "Muse variable next",
                 ContextInputs {
                     muse_session_id: s("e"),
+                    opencode_session_id: s("f"),
                     ..ContextInputs::default()
                 },
                 h(Harness::Muse, "e"),
+                Source::Agent,
+            ),
+            (
+                "OpenCode variable last",
+                ContextInputs {
+                    opencode_session_id: s("ses_f"),
+                    ..ContextInputs::default()
+                },
+                h(Harness::OpenCode, "ses_f"),
                 Source::Agent,
             ),
             (

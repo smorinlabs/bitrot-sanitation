@@ -1,0 +1,33 @@
+{
+  "id": "evt_1d95c1472001CggRtTLH5xbAtG",
+  "created": 1794648052850,
+  "type": "session.step.ended",
+  "durable": {
+    "aggregateID": "ses_FAKE1000000000000000000000",
+    "seq": 19,
+    "version": 1
+  },
+  "location": {
+    "directory": "/Users/USER/src/demo"
+  },
+  "data": {
+    "sessionID": "ses_FAKE1000000000000000000000",
+    "assistantMessageID": "msg_1d95c0e70001wTuTx3xUdWm1dU",
+    "finish": "tool-calls",
+    "rawFinish": "tool_calls",
+    "cost": 0.007051399999999999,
+    "tokens": {
+      "input": 18844,
+      "output": 120,
+      "reasoning": 488,
+      "cache": {
+        "read": 0,
+        "write": 0
+      }
+    },
+    "snapshot": "3f2ba57462aa19dbbae25fcdfadc44d2500ea6cb",
+    "files": [
+      "wt/x-fix"
+    ]
+  }
+}

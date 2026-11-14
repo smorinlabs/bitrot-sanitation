@@ -1,0 +1,18 @@
+{
+  "hook_event_name": "PostToolUse",
+  "tool_name": "bash",
+  "tool_input": {
+    "command": "env | grep -E '^(MUSE|CODEX|CLAUDE|OPENCODE|BROT)[A-Z_]*(SESSION|THREAD)[A-Z_]*=' | sort",
+    "description": "List session env vars",
+    "workdir": "/Users/USER/src/demo"
+  },
+  "tool_use_id": "call_01a1d954c6ed741c95a753b634d092aa",
+  "tool_response": "{\n  \"chunk_id\": \"exec-3-1\",\n  \"command\": \"env | grep -E '^(MUSE|CODEX|CLAUDE|OPENCODE|BROT)[A-Z_]*(SESSION|THREAD)[A-Z_]*=' | sort\",\n  \"description\": \"List session env vars\",\n  \"exit_code\": 0,\n  \"terminal_status\": \"completed\",\n  \"output\": \"MUSE_SESSION_ID=00000000-0000-7000-8000-000000000003\\nMUSE_THREAD_ID=00000000-0000-7000-8000-000000000003\\n\",\n  \"original_output_bytes\": 105,\n  \"original_output_tokens\": 27,\n  \"truncated\": false\n}",
+  "session_id": "00000000-0000-7000-8000-000000000003",
+  "turn_id": "00000000-0000-7000-8000-000000000004",
+  "cwd": "/Users/USER/src/demo",
+  "transcript_path": null,
+  "model": "muse-spark-1.3-contributor",
+  "permission_mode": "default",
+  "model_provider": "meta"
+}

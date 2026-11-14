@@ -1,0 +1,31 @@
+{
+  "tool": "subagent",
+  "sessionID": "ses_FAKE1000000000000000000000",
+  "agent": "build",
+  "messageID": "msg_1d95c21c1001D0RL14eyQUvlI5",
+  "id": "12d1ab12e",
+  "input": {
+    "agent": "general",
+    "description": "Run ls command",
+    "prompt": "Run the shell command: ls, and report the file names",
+    "model": "cerebras/gpt-oss-120b"
+  },
+  "status": "completed",
+  "result": {
+    "output": {
+      "sessionID": "ses_FAKE2000000000000000000000",
+      "status": "running",
+      "output": "The subagent is working in the background (sessionID: ses_FAKE2000000000000000000000). You will receive a <subagent> message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.\nWork on non-overlapping tasks, or briefly tell the user what you launched and end your response.\nTo send it follow-ups or change its instructions while it runs, call subagent again with this sessionID."
+    },
+    "content": [
+      {
+        "type": "text",
+        "text": "The subagent is working in the background (sessionID: ses_FAKE2000000000000000000000). You will receive a <subagent> message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.\nWork on non-overlapping tasks, or briefly tell the user what you launched and end your response.\nTo send it follow-ups or change its instructions while it runs, call subagent again with this sessionID."
+      }
+    ],
+    "metadata": {
+      "sessionID": "ses_FAKE2000000000000000000000",
+      "status": "running"
+    }
+  }
+}

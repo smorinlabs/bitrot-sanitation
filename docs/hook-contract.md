@@ -1,0 +1,212 @@
+# `brot hook`: the contract for harness plugins
+
+This document is for the separate plugin and skill repository (T4, `smorinlabs/bitrot-sanitation-skill`). It states what a plugin declares in each harness, what it passes to `brot`, and what `brot` gives back. brot owns this contract; T4 implements it. Every statement here follows the code in `crates/core/src/hook/`, `crates/core/src/service/hook.rs`, `crates/core/src/service/fyi.rs`, `src/hook.rs` and `src/refresh.rs`, and design §10. Where this document and design §10 disagree, the design is wrong and is fixed.
+
+brot never writes harness configuration (FR-HOOK-17). It installs no hook, no plugin and no manifest. The declarations below are T4's to ship.
+
+## 1. One command per event
+
+Each hook runs one process:
+
+```
+brot hook <harness> <event>
+```
+
+- `hook` must be the first argument. `<harness>` is `claude-code`, `codex`, `muse` or `opencode`.
+- The payload is JSON on stdin, at most 1 MiB (1,048,576 bytes). For an event brot handles, a longer payload is drained and recorded as an `error`. For an event name brot does not handle, stdin is read to end-of-file and discarded without being kept or parsed, so the harness never gets a broken pipe, and the event is recorded as `ignored`. For an unknown harness stdin is drained the same way and nothing is recorded. stdin that is a terminal is not read.
+- **The plugin must close stdin after writing the payload.** brot reads stdin to end-of-file. If the pipe stays open, the hook waits until its deadline: **1 s** for the whole run, after which it writes one line to `hook.log` (naming the harness, the event, and what it was doing: reading stdin, waiting for the database, running the dispatcher, or writing stdout) and exits 0 having recorded nothing, so the event is lost and the harness waited about a second. The same deadline applies if the harness stops reading stdout: the hook then exits within about 100 ms more, and its stdout line may be cut off; the log line says so. Claude Code, Codex and Muse close stdin themselves; the OpenCode plugin must end the stream it writes.
+- Session and subagent IDs must be at most 256 bytes with no control character; otherwise the event is recorded as `error`. A directory (`cwd`, `transcript_path`, a tool's working directory, OpenCode's `directory`) is used only when absolute; a relative one is treated as absent.
+- Claude Code and Muse payloads carry `hook_event_name`; when it does not name the event on the command line (`PostToolUse` for `post-tool-use`), the event is recorded as `error`. Codex is not captured, so its name is compared ignoring case and separators (`session_start` and `SESSION-START` both match `session-start`), and a mismatch is recorded as `ignored`, not `error`.
+- The process's working directory does not matter. brot takes the session's directory from the payload, and uses it to find a project configuration file. The background refresh child (§5) runs in `/`, so it reads no project configuration from either.
+- An event name brot does not handle is accepted, recorded as `ignored`, prints nothing, and writes no `hook.log` line (it is logged only at `debug`). A plugin may therefore declare an event, such as `pre-tool`, before brot handles it (design §15, C-1).
+
+## 2. Events to declare, per harness
+
+### Claude Code
+
+Declare in the plugin's `hooks/hooks.json` (the settings `hooks` shape: `{"hooks": {"<Event>": [{"matcher": "", "hooks": [{"type": "command", "command": "…"}]}]}}`). The payload is Claude Code's own hook input, passed unchanged on stdin.
+
+| Claude Code event | Command | What brot does |
+|---|---|---|
+| `SessionStart` | `brot hook claude-code session-start` | Creates or reopens the session; records the source, directory, transcript path and harness PID; links `/clear` continuations; prints the session-start context (§4) |
+| `SessionEnd` | `brot hook claude-code session-end` | Marks the session ended, with the reason |
+| `PostToolUse` | `brot hook claude-code post-tool-use` | Registers worktrees, branches, PRs and new files the tool created (`Bash`, `Write`) |
+| `PostToolUseFailure` | `brot hook claude-code post-tool-use-failure` | Records the event; a failed command registers nothing |
+| `SubagentStart` | `brot hook claude-code subagent-start` | Links parent `spawned` child |
+| `SubagentStop` | `brot hook claude-code subagent-stop` | The same link; marks the child ended |
+| `PostCompact` | `brot hook claude-code post-compact` | Stamps the session's last event only |
+
+brot reads only the `Bash` and `Write` tools. Other tools are recorded as `ignored` (`untracked-tool`). A `PostToolUse` matcher limited to `Bash|Write` saves one process per other tool call; an empty matcher is also correct.
+
+### Codex (documented, not captured)
+
+Declare in `hooks.json` or `[hooks]` in `config.toml`, as `[[hooks.<Event>]]` with `[[hooks.<Event>.hooks]]` `{type = "command", command = "…"}`. Codex runs a non-managed hook only after its definition is trusted (`[hooks.state.*]` in `~/.codex/config.toml`).
+
+| Codex event | Command |
+|---|---|
+| `SessionStart` | `brot hook codex session-start` |
+| `SessionEnd` | `brot hook codex session-end` |
+| `PostToolUse` | `brot hook codex post-tool-use` |
+| `PostToolUseFailure` | `brot hook codex post-tool-use-failure` |
+| `SubagentStart` | `brot hook codex subagent-start` |
+| `SubagentStop` | `brot hook codex subagent-stop` |
+| `PostCompact` | `brot hook codex post-compact` |
+
+No Codex payload has been captured (P04-TS01; `tests/fixtures/hooks/codex/README.md`). The adapter follows Codex's documentation, so these hold until a capture replaces them:
+
+- **Subagent events record both sessions and no link.** The documentation says `session_id` is the parent and `agent_id` the child, but Muse, which looks alike, puts the child in `session_id`. Link direction unverified; no link is recorded.
+- **Shell commands register nothing.** The `Bash` `tool_response` shape is undocumented, so a command counts as failed unless the response carries `exit_code: 0`. Session, subagent and compaction events are recorded normally.
+- **`apply_patch` is ignored.** One patch can touch several files, and its response is undocumented.
+- **No harness PID and no `/clear` link.** Codex's process chain and `/clear` event order (V2, V8) are unknown, so `harness_pid` stays empty and the same-process `continues` rule is off for Codex.
+- **No fork link.** The rollout's `forked_from_id` key is unverified, so nothing reads it.
+- The `PostToolUseFailure` payload is undocumented; the event is recorded and registers nothing.
+
+### Muse
+
+Declare in the plugin manifest `.muse-plugin/plugin.json`, as `capabilities.hooks[] = {id, event, command: [argv…]}`. Muse runs plugin hooks only after `muse plugins approve <id>`. The command is an argument vector, for example `["brot", "hook", "muse", "session-start"]`.
+
+| Muse event | Command (argv) |
+|---|---|
+| `SessionStart` | `brot hook muse session-start` |
+| `SessionEnd` | `brot hook muse session-end` |
+| `PostToolUse` | `brot hook muse post-tool-use` |
+| `PostToolUseFailure` | `brot hook muse post-tool-use-failure` |
+| `SubagentStart` | `brot hook muse subagent-start` |
+| `SubagentStop` | `brot hook muse subagent-stop` |
+| `PostCompact` | `brot hook muse post-compact` |
+
+brot reads the `bash` and `write_file` tools. Muse does not say whether a `write_file` created a file, so file writes register nothing; `bash` commands register normally. Inside a subagent, Muse puts the child's ID in `session_id`; brot takes the parent from `MUSE_SESSION_ID` (§3). Muse's built-in reminder observers (`subagent_id` ending in `-reminder`) are ignored.
+
+### OpenCode
+
+OpenCode has no command hooks. The T4 plugin is an OpenCode server plugin; it receives JavaScript objects and runs `brot` itself, writing the object it received to stdin as JSON, **unchanged**, except for the two optional fields named below.
+
+| OpenCode source | Command | Object on stdin |
+|---|---|---|
+| the `session.created` event | `brot hook opencode session-created` | the event (`data.sessionID`; `data.parentID` on a child) |
+| `session.hook("fork")` | `brot hook opencode session-forked` | the hook input `{sessionID}` (the new session), plus optional `forkedFrom` |
+| a `session.execution.*` event other than `started` | `brot hook opencode execution-ended` | the event |
+| the `session.deleted` event | `brot hook opencode session-deleted` | the event (`data.sessionID`) |
+| `tool.execute.after` | `brot hook opencode tool-after` | the hook input (`sessionID`, `tool`, `input`, `result`), plus optional `directory` |
+
+Optional fields the plugin adds at the top level:
+
+- **`forkedFrom`** on `session-forked`: the parent session's ID. OpenCode's fork hook gives only the new session's ID. **Send it when you can**, for example from OpenCode's own session API. brot then records `forked_from` with `link_source = hook`. Without it, brot reads `session_v2.fork_session_id` from OpenCode's database, but only when that read cannot write a file: never while OpenCode holds `-wal`/`-shm` side files beside the database. OpenCode keeps them while it runs, so **without `forkedFrom` the fork link is normally missing while OpenCode runs**.
+- **`directory`** on `tool-after`: the plugin's `ctx.location.directory`. A relative `write` path is joined to it; without it the path stays relative and registers nothing. (OpenCode does not say whether a `write` created a file, so file writes register nothing today in any case; `shell` commands register normally.)
+
+**Root sessions: send `session-created` yourself (recommended).** OpenCode does not deliver the root session's `session.created` to plugins (D8). The plugin should therefore run, the first time it sees a root session (one with no parent), `brot hook opencode session-created` with the minimal object:
+
+```json
+{"data":{"sessionID":"<root session ID>"}}
+```
+
+brot treats it as a session start: it prints the session-start context (§4) and, when configured, starts the background refresh (§5). Without it, a root OpenCode session gets no session-start context and no background refresh; its session row is still created, on its first tool event. Sending it again for the same session is harmless: the row is not duplicated, blockers already reported are not reported again (each session start reports only what cleared since the last one), and no second refresh starts while one for that session runs (`tests/hook_context.rs`, `tests/cli_hook_refresh.rs`).
+
+Not forwarded: `location.shutdown` (no session; such sessions end by liveness, design §10.4).
+
+**Attribution of explicit `brot` calls (FR-HOOK-4).** Calls the agent makes in its shell (`brot object register …`) find their session from the environment. OpenCode 2.3.0 sets `OPENCODE_SESSION_ID` in the agent shell, and brot reads it, so nothing is needed there. For older OpenCode versions, the plugin's `tool.execute.before` hook prefixes the shell command with exactly:
+
+```
+BROT_SESSION=opencode:<sessionID> 
+```
+
+(the session ID, then one space, then the original command).
+
+## 3. Environment variables
+
+Inside `brot hook`, the payload's session ID is authoritative, and the session variables of the environment (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `OPENCODE_SESSION_ID`, `BROT_SESSION`) are ignored, with one exception.
+
+| Variable | Read by `brot hook` | Why |
+|---|---|---|
+| `MUSE_SESSION_ID` | yes, Muse only | The root Muse session. Inside a subagent it is the only source of the parent; without it a Muse subagent event is ignored, and a tool event in a subagent is attributed to the child alone |
+| `MUSE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_ROOT`, `PLUGIN_ROOT` | yes | Plugin-version discovery (§6) |
+| `OPENCODE_DB`, else `$XDG_DATA_HOME/opencode/opencode.db` | yes, OpenCode `session-forked` without `forkedFrom` | The fork-record read (§2, OpenCode) |
+| `BROT_DB`, `XDG_DATA_HOME` | yes | The database (`$XDG_DATA_HOME/brot/brot.db`) |
+| `XDG_STATE_HOME` | yes | `hook.log` and the refresh locks (`$XDG_STATE_HOME/brot/`) |
+| `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS`, `BROT_CONFIG` | yes | Configuration (`[recognize]`, `evaluate.triggers`) |
+| `BROT_LOG_LEVEL` | yes | The `hook.log` level (default `warn`) |
+
+In the agent's shell (not in the hook), `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID` and `BROT_SESSION` attribute explicit `brot` calls (design §10.2). Inside a Muse subagent's shell `MUSE_SESSION_ID` is still the root session, so explicit calls there attribute to the root.
+
+## 4. What brot prints, and when
+
+Only a **session start** can print, and only when there is something to say. Every other event prints nothing.
+
+The session-start events are `session-start` (Claude Code, Codex, Muse), and for OpenCode a root `session-created` (no `parentID`; the plugin sends it itself, §2) and `session-forked`. A child's `session-created` prints nothing.
+
+When it prints, stdout is exactly one line of JSON followed by a newline:
+
+| Harness | stdout |
+|---|---|
+| Claude Code, Codex, Muse | `{"hookSpecificOutput":{"additionalContext":"<text>","hookEventName":"SessionStart"}}` |
+| OpenCode | `{"context":"<text>"}`; the plugin passes `<text>` to OpenCode's session context (`session.hook("context")`) |
+
+When nothing is printed, stdout is empty. A plugin must treat empty stdout as "no context".
+
+The text lists only the starting session's related objects (design §7) and holds two lists: blockers that cleared since the session last saw them, and its still-open agent blockers. An object a hook registered carries `auto-detected; verify before cleanup`. Example:
+
+```
+brot: blockers on this session's related objects (details: brot blocker list --mine)
+Cleared since this session last saw them (1):
+- blk_1 path-absent /w/lockfile · satisfied 2026-11-12 09:00Z · on obj_1 file /w/report.txt (auto-detected; verify before cleanup)
+Still-open agent blockers (1):
+- blk_2 "wait for design review" · open · on obj_1 file /w/report.txt (auto-detected; verify before cleanup)
+```
+
+The text is at most 25 lines, 5,025 characters and 4,096 bytes: at most 10 items per list (fewer when the bytes would exceed 4,096; the rest are counted), each line at most 200 characters (a long locator is shortened in the middle, then a long blocker text at its end; the state and the label are always kept). Control characters, U+2028, U+2029 and bidirectional controls in stored text become spaces. Its wording is not a stable interface; a plugin passes it through and does not parse it.
+
+## 5. Guarantees
+
+- **Exit status 0, always.** A malformed payload, an unknown harness or event, a missing, locked or older-schema database, an unreadable configuration and a panic all exit 0. Failures go to `$XDG_STATE_HOME/brot/hook.log`. Each line holds an error code and fixed text, plus the harness, event and outcome: never payload or command text, never a path, and never an error's own message (which can quote either). A harness or event name that is not plain `[A-Za-z0-9._-]` text is logged as `invalid`. Past 1 MiB, `hook.log` is renamed to `hook.log.1`, replacing the previous copy, so the two files hold at most about 2 MiB; concurrent hooks rotate once and lose no line.
+- **A deadline of 1 s for the whole run** (above). It is the design's `session-start` and `session-end` budget; a normal run takes the 250 ms busy wait at most plus a few milliseconds.
+- **Nothing on stderr.**
+- **Nothing on stdout** except §4.
+- **No prompt, no terminal input.**
+- **No database creation or migration.** With no database, or one whose schema is behind, the event is logged and not recorded; the next ordinary `brot` command migrates.
+- **Time budgets** (design §10.1): `post-tool-use` p95 under 100 ms; `session-end` and `session-start` under 1 s. Measured p95 on macOS arm64, debug build: 33.4 ms for the slowest tool case, 5.7 ms for `session-end`, 8.0 ms for `session-start` (that figure with a parent process that is not a harness, an empty context and no refresh spawn). A harness timeout of 1 s or more does not cut a normal run; a hook the harness kills loses that one event.
+- **No harness configuration written,** and no file created, removed or changed in another tool's data directory.
+- **A background process at session start, only when configured.** When `session-start` is in `evaluate.triggers` (the default is `["on-demand", "session-start"]`) and the session's objects have a checked blocker, the session-start hook starts `brot blocker evaluate --session ses_<n> --trigger session-start` and returns without waiting. That child may call `gh` (pull-request blockers; NFR-2). It runs in its own process group, in `/`, with stdin, stdout and stderr not connected to any terminal or to the harness (it keeps the harness's controlling terminal and session: brot cannot call `setsid` without `unsafe`), and at most one runs per session at a time. At 120 s it stops the `gh` call in flight and starts no further check, records the results it already has, logs how many were left, and exits 0; the next refresh checks the never-checked and oldest-checked blockers first. It exits by 125 s at the latest. It inherits any other file descriptor the harness left open without close-on-exec (brot cannot close those without `unsafe`), so a harness that waits for end-of-file on such a descriptor waits for the child, up to 125 s. Removing `session-start` from `evaluate.triggers` (user or system configuration; a project file may not change it) turns it off.
+
+## 6. What is documented but not captured
+
+These parts of the contract come from harness documentation or are inferred from neighbouring captures, not from a captured payload (P04-TS01, `docs/research/p04-hook-payloads.md`). They are what a capture should check first.
+
+- **Codex: everything** (§2, Codex).
+- **The output envelopes.** No harness has yet been seen accepting brot's session-start output. The Claude Code, Codex and Muse envelope follows their documentation; the OpenCode `{"context": …}` object is brot's own definition for the plugin.
+- **Claude Code and Muse:** `PostCompact`, and `SessionStart` with `source` `compact`, `clear`, `resume` (Claude Code) or `fork`; these need an interactive or persisted session. Muse `resume` is captured.
+- **OpenCode:** `session-deleted` (`data.sessionID`) and the `execution-ended` interrupt with `data.reason: "shutdown"`: their field paths are inferred from the captured events.
+
+## 7. Plugin-version discovery
+
+brot stores the plugin's version with every event (`hook_events.plugin_version`), best-effort:
+
+1. The first non-empty of `MUSE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_ROOT`, `PLUGIN_ROOT` in the hook's environment, in that order, that yields a version.
+2. Under that directory, the first of `.claude-plugin/plugin.json`, `.muse-plugin/plugin.json`, `.codex-plugin/plugin.json` that is readable JSON with a non-empty string `version` (the first 64 KiB are read; at most 64 bytes are kept).
+3. Otherwise none.
+
+Claude Code and Muse export these variables to plugin hooks; Codex documents `PLUGIN_ROOT` and `CLAUDE_PLUGIN_ROOT`. OpenCode exports none: an OpenCode plugin that wants its version recorded sets `PLUGIN_ROOT` in the environment of the `brot` process it starts, pointing at a directory with one of the three manifest paths.
+
+## 8. How `brot doctor` detects the declaration
+
+`brot doctor` reports, per harness, whether a brot hook is declared, whether the harness will run it, and the last event seen (design §8.3, §10.5). It reads harness files read-only and runs no harness. A declaration counts only if it matches this rule, so declare the hooks in this form:
+
+- **Claude Code, Codex, and Muse settings hooks:** a `command` string in which `brot` is at a command position: the first word of a simple command (the start, or after `;`, `&&`, `||`, `|`, `&`, a newline or a parenthesis), after any `NAME=value` prefix and any of the wrappers `command`, `env`, `exec`, `nohup`, `time`. The word's last path component must be exactly `brot` (`brot`, `/opt/homebrew/bin/brot`), followed by the words `hook` and the exact harness name; the next word is the event. `brot hook claude-code session-start` and `cd /x && brot hook claude-code session-start` match. `echo brot hook claude-code …`, `sudo brot hook …` and `sh -c 'brot hook claude-code session-start'` do not.
+- **Muse plugin hooks and `command` arrays:** an argument vector whose program is `brot`, or a wrapper followed by `brot`, then `hook` and the harness, for example `["brot", "hook", "muse", "session-start"]`.
+- **OpenCode:** a plugin file directly in `<config>/plugins/` (`.js`, `.mjs`, `.cjs`, `.ts`, `.mts` or `.cts`), read as code with comments removed, that runs brot in one of these forms:
+  - a string literal that is itself such a shell command: `` $`brot hook opencode tool-after` ``, `"brot hook opencode " + event`;
+  - an array literal starting `"brot", "hook", "opencode"`: `Bun.spawn(["brot", "hook", "opencode", event])`;
+  - a call whose first argument is `"brot"` and whose second is an array starting `"hook", "opencode"`: `spawn("brot", ["hook", "opencode", event])`.
+
+  A mention in a comment, or `"brot"`, `"hook"` and `"opencode"` as separate arguments or statements, does not count. A file with an unclosed string, comment or regular expression is reported as unknown. A plugin installed by package name in `opencode.json` is not checked.
+
+Where brot looks:
+
+| Harness | Declaration | Consent |
+|---|---|---|
+| Claude Code | `settings.json` `hooks`; each plugin's `hooks/hooks.json` from `plugins/installed_plugins.json` | `settings.json` `enabledPlugins.<name>@<marketplace>` |
+| Codex | `hooks.json`; `config.toml` `[hooks]` | `config.toml` `[hooks.state.*]` (brot cannot verify the hash, so it reports trust unknown when any is recorded) |
+| Muse | `settings.json` `hooks`; each plugin's `.muse-plugin/plugin.json` from `plugins/installed.json` | `settings.json` `runtime_capabilities."plugin:<id>:hook:<hook-id>"` |
+| OpenCode | `plugins/*.js` and the other extensions above | none: OpenCode loads plugin files without a consent step |
+
+The directories follow each harness's variables: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` (Muse), `OPENCODE_CONFIG_DIR`, each defaulting under `HOME`. A plugin's `installPath` (Claude Code) or `cache_path` (Muse) is followed wherever it points, so a locally developed plugin outside the harness directory is found; there brot reads only `hooks/hooks.json` or `.muse-plugin/plugin.json`, only a regular file, at most 1 MiB, and never prints its content. In Claude Code, `disableAllHooks: true` in `settings.json` is reported, because no hook runs then. brot never writes any of these files (FR-HOOK-17); `doctor` says what to do instead.
+

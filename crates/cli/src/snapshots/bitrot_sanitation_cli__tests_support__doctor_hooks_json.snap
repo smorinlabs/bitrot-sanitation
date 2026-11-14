@@ -1,0 +1,158 @@
+---
+source: crates/cli/src/tests_support.rs
+assertion_line: 1161
+expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\",\n\"json\"]))[\"doctor\"].as_object().map(|d|\nserde_json::json!({\"hooks\": d[\"hooks\"], \"attribution\": d[\"attribution\"]}))"
+---
+{
+  "attribution": {
+    "harnesses": [
+      {
+        "harness": "claude-code",
+        "hook_events": 2,
+        "resolved": 1,
+        "verdict": "working"
+      },
+      {
+        "harness": "codex",
+        "hook_events": 0,
+        "resolved": 0,
+        "verdict": "no-hook-events"
+      },
+      {
+        "harness": "muse",
+        "hook_events": 1,
+        "resolved": 0,
+        "verdict": "unclear"
+      },
+      {
+        "harness": "opencode",
+        "hook_events": 1,
+        "resolved": 0,
+        "verdict": "unclear"
+      }
+    ],
+    "note": "an unattributed registration names no session, so it cannot be assigned to a harness",
+    "since": "2026-11-05T09:00:00.015Z",
+    "unattributed": 1,
+    "unattributed_causes": "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)",
+    "window": "7d"
+  },
+  "hooks": {
+    "harnesses": [
+      {
+        "advice": [
+          "1 event in the last 24h ended in error; see hook.log in brot's state directory"
+        ],
+        "declaration": "declared",
+        "errors": 1,
+        "events": 2,
+        "firing": true,
+        "harness": "claude-code",
+        "last_event": {
+          "at": "2026-11-12T08:30:00.000Z",
+          "event": "post-tool-use",
+          "outcome": "error"
+        },
+        "plugin_version": "0.4.0",
+        "read": [
+          "/Users/s/.claude/plugins/cache/t4/brot/0.4.0/hooks/hooks.json"
+        ],
+        "sources": [
+          {
+            "events": [
+              "post-tool-use",
+              "session-start"
+            ],
+            "path": "/Users/s/.claude/plugins/cache/t4/brot/0.4.0/hooks/hooks.json",
+            "plugin": "brot@t4",
+            "trust": "trusted",
+            "trust_reason": "enabled in /Users/s/.claude/settings.json enabledPlugins",
+            "version": "0.4.0"
+          }
+        ],
+        "trust": "trusted"
+      },
+      {
+        "advice": [
+          "if no event arrives, trust the hook in Codex: run /hooks in a Codex session",
+          "no event in the last 24h; start a new Codex session to check that the hook fires"
+        ],
+        "declaration": "declared",
+        "errors": 0,
+        "events": 0,
+        "firing": false,
+        "harness": "codex",
+        "read": [
+          "/Users/s/.codex/hooks.json"
+        ],
+        "sources": [
+          {
+            "events": [
+              "post-tool-use",
+              "session-start"
+            ],
+            "path": "/Users/s/.codex/hooks.json",
+            "trust": "unknown",
+            "trust_reason": "Codex records trust as a hash of each hook definition (/Users/s/.codex/config.toml [hooks.state]); brot does not compute it"
+          }
+        ],
+        "trust": "unknown"
+      },
+      {
+        "advice": [
+          "approve the plugin's hooks: muse plugins approve brot",
+          "no event in the last 24h; start a new Muse session to check that the hook fires"
+        ],
+        "declaration": "declared",
+        "errors": 0,
+        "events": 0,
+        "firing": false,
+        "harness": "muse",
+        "last_event": {
+          "at": "2026-11-10T08:00:00.000Z",
+          "event": "session-start",
+          "outcome": "ok"
+        },
+        "read": [
+          "/Users/s/.local/share/muse/plugins/cache/local/brot/0d1e/package/.muse-plugin/plugin.json"
+        ],
+        "sources": [
+          {
+            "events": [
+              "post-tool-use",
+              "session-start"
+            ],
+            "path": "/Users/s/.local/share/muse/plugins/cache/local/brot/0d1e/package/.muse-plugin/plugin.json",
+            "plugin": "brot",
+            "trust": "partly-trusted",
+            "trust_reason": "approval recorded for 1 of 2 brot hooks in /Users/s/.config/muse/settings.json runtime_capabilities (the recorded hash is not checked)",
+            "version": "0.4.0"
+          }
+        ],
+        "trust": "partly-trusted"
+      },
+      {
+        "advice": [
+          "check OpenCode's configuration by hand against docs/hook-contract.md §2; brot did not change it"
+        ],
+        "declaration": "unknown",
+        "declaration_reason": "/Users/s/.config/opencode/plugins could not be read (permission denied)",
+        "errors": 0,
+        "events": 1,
+        "firing": true,
+        "harness": "opencode",
+        "last_event": {
+          "at": "2026-11-12T07:00:00.000Z",
+          "event": "tool-after",
+          "outcome": "ok"
+        },
+        "read": [
+          "/Users/s/.config/opencode/plugins"
+        ],
+        "sources": []
+      }
+    ],
+    "since": "2026-11-11T09:00:00.015Z",
+    "window": "24h"
+  }
+}

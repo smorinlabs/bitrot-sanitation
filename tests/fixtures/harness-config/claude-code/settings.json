@@ -1,0 +1,7 @@
+{
+  "env": {"EXAMPLE_TOKEN": "fixture-secret-do-not-print"},
+  "enabledPlugins": {"brot@t4": true, "lint@other": true},
+  "hooks": {
+    "Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "afplay /System/Library/Sounds/Glass.aiff"}]}]
+  }
+}

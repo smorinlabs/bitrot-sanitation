@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::ports::{
-    Clock, FileId, FileKind, ForgePort, FsPort, GitPort, LivenessPort, PrState,
+    Clock, FileId, FileKind, ForgePort, FsPort, GitPort, HarnessRecordsPort, LivenessPort, PrState,
+    ProcessInfo, ProcessPort,
 };
 use bitrot_sanitation_core::service::HostFacts;
 
@@ -103,6 +104,10 @@ impl GitPort for GitCli {
 
     fn toplevel(&self, path: &Path) -> io::Result<PathBuf> {
         Self::stdout_line(path, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
+    }
+
+    fn git_dir(&self, path: &Path) -> io::Result<PathBuf> {
+        Self::stdout_line(path, &["rev-parse", "--absolute-git-dir"]).map(PathBuf::from)
     }
 
     fn remote_url(&self, repo: &Path, remote: &str) -> io::Result<String> {
@@ -442,6 +447,270 @@ impl Clock for SystemClock {
     fn now(&self) -> jiff::Timestamp {
         jiff::Timestamp::now()
     }
+}
+
+/// [`GitCli`] for the hook process (design §10.1 budget). `toplevel` and
+/// `common_dir` are answered together by one `git rev-parse
+/// --path-format=absolute --show-toplevel --git-common-dir`, and both
+/// answers are kept for the life of the process under the queried path and
+/// under the work tree root: a worktree and the branch `git worktree add -b`
+/// made in it share one spawn. When the combined query fails (a bare
+/// repository, a path inside `.git`), the single query runs, so no answer
+/// differs from [`GitCli`]'s. Every other query is [`GitCli`]'s.
+#[derive(Debug, Default)]
+pub struct HookGit {
+    located: std::sync::Mutex<Vec<(PathBuf, Located)>>,
+}
+
+/// One combined `rev-parse` answer.
+#[derive(Debug, Clone)]
+struct Located {
+    top: PathBuf,
+    common: PathBuf,
+    git_dir: PathBuf,
+}
+
+impl HookGit {
+    /// The work tree root, common git dir and git dir of `path`, from the
+    /// cache or one combined query; `None` when the combined query fails.
+    fn locate(&self, path: &Path) -> Option<Located> {
+        let mut cache = self.located.lock().ok()?;
+        if let Some((_, found)) = cache.iter().find(|(p, _)| p == path) {
+            return Some(found.clone());
+        }
+        let out = GitCli::run(
+            path,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-common-dir",
+                "--absolute-git-dir",
+            ],
+        )
+        .ok()
+        .filter(|o| o.status.success())?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        let [top, common, git_dir] = text.lines().collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let found = Located {
+            top: PathBuf::from(top),
+            common: PathBuf::from(common),
+            git_dir: PathBuf::from(git_dir),
+        };
+        cache.push((path.to_path_buf(), found.clone()));
+        if found.top != path {
+            cache.push((found.top.clone(), found.clone()));
+        }
+        Some(found)
+    }
+}
+
+impl GitPort for HookGit {
+    fn common_dir(&self, path: &Path) -> io::Result<PathBuf> {
+        match self.locate(path) {
+            Some(l) => Ok(l.common),
+            None => GitCli.common_dir(path),
+        }
+    }
+
+    fn toplevel(&self, path: &Path) -> io::Result<PathBuf> {
+        match self.locate(path) {
+            Some(l) => Ok(l.top),
+            None => GitCli.toplevel(path),
+        }
+    }
+
+    fn git_dir(&self, path: &Path) -> io::Result<PathBuf> {
+        match self.locate(path) {
+            Some(l) => Ok(l.git_dir),
+            None => GitCli.git_dir(path),
+        }
+    }
+
+    fn remote_url(&self, repo: &Path, remote: &str) -> io::Result<String> {
+        GitCli.remote_url(repo, remote)
+    }
+
+    fn ref_exists(&self, repo: &Path, full_ref: &str) -> io::Result<bool> {
+        GitCli.ref_exists(repo, full_ref)
+    }
+
+    fn is_ancestor(&self, repo: &Path, ancestor: &str, descendant: &str) -> io::Result<bool> {
+        GitCli.is_ancestor(repo, ancestor, descendant)
+    }
+
+    fn symbolic_ref(&self, repo: &Path, name: &str) -> io::Result<Option<String>> {
+        GitCli.symbolic_ref(repo, name)
+    }
+
+    fn rev_parse(&self, repo: &Path, full_ref: &str) -> io::Result<Option<String>> {
+        GitCli.rev_parse(repo, full_ref)
+    }
+
+    fn linked_worktrees(&self, repo: &Path) -> io::Result<Vec<PathBuf>> {
+        GitCli.linked_worktrees(repo)
+    }
+
+    fn local_branches(&self, repo: &Path) -> io::Result<Vec<String>> {
+        GitCli.local_branches(repo)
+    }
+
+    fn patches_in_base(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool> {
+        GitCli.patches_in_base(repo, base, head)
+    }
+
+    fn commit_exists(&self, repo: &Path, sha: &str) -> io::Result<bool> {
+        GitCli.commit_exists(repo, sha)
+    }
+
+    fn first_parent_commits(
+        &self,
+        repo: &Path,
+        exclude: &str,
+        include: &str,
+    ) -> io::Result<Vec<String>> {
+        GitCli.first_parent_commits(repo, exclude, include)
+    }
+}
+
+/// The process table through `ps` (design §10.4).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemProcesses;
+
+impl ProcessPort for SystemProcesses {
+    fn parent(&self) -> Option<i64> {
+        #[cfg(unix)]
+        {
+            Some(i64::from(std::os::unix::process::parent_id()))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    /// `ps -o ppid= -o comm= -p <pid>` in the C locale.
+    fn info(&self, pid: i64) -> io::Result<Option<ProcessInfo>> {
+        if pid <= 0 {
+            return Err(io::Error::other(format!("invalid PID {pid}")));
+        }
+        let out = Command::new("ps")
+            .args(["-o", "ppid=", "-o", "comm=", "-p", &pid.to_string()])
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        match (out.status.success(), text.is_empty()) {
+            (true, false) => parse_ps_info(&text).map(Some),
+            // `ps` exits 1 with no output when no process matches.
+            (false, true) if out.status.code() == Some(1) => Ok(None),
+            _ => Err(io::Error::other(format!(
+                "ps failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))),
+        }
+    }
+}
+
+/// `<ppid> <command>` from `ps -o ppid= -o comm=`.
+fn parse_ps_info(line: &str) -> io::Result<ProcessInfo> {
+    let (ppid, command) = line
+        .trim()
+        .split_once(char::is_whitespace)
+        .ok_or_else(|| io::Error::other(format!("unexpected ps output: {line}")))?;
+    Ok(ProcessInfo {
+        ppid: ppid.parse().map_err(io::Error::other)?,
+        command: command.trim().to_owned(),
+    })
+}
+
+/// The harnesses' own session records (FR-HOOK-3). Only OpenCode's is
+/// read: its fork parent is `session_v2.fork_session_id` in its SQLite
+/// database (captured in P04-TS01, D16; design §10.3).
+/// The Claude Code, Codex, and Muse formats are unverified, so they answer
+/// `None`.
+///
+/// The read never creates, removes, or modifies a file in OpenCode's data
+/// directory. When this reader was built, a plain read-only open of a WAL
+/// database was measured to create `-wal` and `-shm` when they were absent
+/// (and it cannot remove them), and a WAL reader writes its read marks
+/// into `-shm`. So the database is read only when it has no `-wal`,
+/// `-shm`, or `-journal` beside its resolved path (symlinks followed),
+/// through an `immutable=1` read-only URI, which takes no lock and opens
+/// no side file; with side files present (OpenCode running, or a crash
+/// left them) the read is skipped and answers `None`.
+/// `tests/opencode_records.rs` does not repeat the plain-open measurement;
+/// it asserts that this reader leaves every file in the directory
+/// byte-identical, closed, live, stale, and through a symlink.
+#[derive(Debug, Default, Clone)]
+pub struct HarnessRecords {
+    /// OpenCode's database: `OPENCODE_DB`, else
+    /// `$XDG_DATA_HOME/opencode/opencode.db`.
+    pub opencode_db: Option<PathBuf>,
+}
+
+impl HarnessRecordsPort for HarnessRecords {
+    fn forked_from(&self, harness: Harness, id: &str) -> io::Result<Option<String>> {
+        let (Harness::OpenCode, Some(given)) = (harness, &self.opencode_db) else {
+            return Ok(None);
+        };
+        // SQLite keeps the side files beside the resolved file, so a
+        // symlinked path is resolved before the check and the open (E3).
+        let Ok(db) = std::fs::canonicalize(given) else {
+            return Ok(None);
+        };
+        if !db.is_file() || has_side_files(&db) {
+            return Ok(None);
+        }
+        let conn = rusqlite::Connection::open_with_flags(
+            immutable_uri(&db),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(io::Error::other)?;
+        conn.busy_timeout(Duration::from_millis(100))
+            .map_err(io::Error::other)?;
+        let parent: Option<Option<String>> = conn
+            .query_row(
+                "SELECT fork_session_id FROM session_v2 WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(io::Error::other(e)),
+            })?;
+        Ok(parent.flatten().filter(|p| !p.is_empty()))
+    }
+}
+
+/// Whether SQLite side files sit beside `db`: a WAL (`-wal`, `-shm`) or a
+/// rollback journal (`-journal`). A missing answer counts as present.
+fn has_side_files(db: &Path) -> bool {
+    ["-wal", "-shm", "-journal"].iter().any(|suffix| {
+        let mut p = db.as_os_str().to_owned();
+        p.push(suffix);
+        !matches!(std::fs::symlink_metadata(&p), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    })
+}
+
+/// `file:<path>?mode=ro&immutable=1`, with the characters a URI path
+/// reserves (`%`, `?`, `#`) percent-encoded.
+fn immutable_uri(db: &Path) -> String {
+    let mut path = String::new();
+    for c in db.to_string_lossy().chars() {
+        match c {
+            '%' => path.push_str("%25"),
+            '?' => path.push_str("%3f"),
+            '#' => path.push_str("%23"),
+            c => path.push(c),
+        }
+    }
+    format!("file:{path}?mode=ro&immutable=1")
 }
 
 /// Hostname, OS user, and version for the action log (FR-OBJ-11, 5b).

@@ -1,0 +1,13 @@
+{
+  "tool": "subagent",
+  "sessionID": "ses_FAKE1000000000000000000000",
+  "agent": "build",
+  "messageID": "msg_1d95c21c1001D0RL14eyQUvlI5",
+  "id": "12d1ab12e",
+  "input": {
+    "agent": "general",
+    "description": "Run ls command",
+    "prompt": "Run the shell command: ls, and report the file names",
+    "model": "cerebras/gpt-oss-120b"
+  }
+}

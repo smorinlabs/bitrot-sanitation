@@ -523,6 +523,18 @@ impl GitPort for FakeGit {
             .ok_or_else(|| io::Error::other("fatal: this operation must be run in a work tree"))
     }
 
+    /// The primary checkout's git dir is the common dir; a linked
+    /// worktree's is `<common>/worktrees/<its directory name>`.
+    fn git_dir(&self, path: &Path) -> io::Result<PathBuf> {
+        let repo = self.find(path).ok_or_else(|| not_a_repo(path))?;
+        let top = self.toplevel(path)?;
+        if repo.worktrees.first() == Some(&top) {
+            return Ok(repo.common_dir);
+        }
+        let name = top.file_name().unwrap_or_default();
+        Ok(repo.common_dir.join("worktrees").join(name))
+    }
+
     fn remote_url(&self, repo: &Path, remote: &str) -> io::Result<String> {
         let r = self.find(repo).ok_or_else(|| not_a_repo(repo))?;
         r.remotes
@@ -643,6 +655,7 @@ pub struct FakeForge {
     failing: Mutex<bool>,
     calls: Mutex<Vec<String>>,
     cancel_after: Mutex<Option<usize>>,
+    expire_after: Mutex<Option<usize>>,
 }
 
 impl FakeForge {
@@ -650,6 +663,13 @@ impl FakeForge {
     /// like SIGINT arriving during a slow `gh` call.
     pub fn cancel_after(&self, n: usize) -> &Self {
         *self.cancel_after.lock().expect("fake forge lock") = Some(n);
+        self
+    }
+
+    /// Report the refresh deadline passed (`expired`) from the start of
+    /// call `n + 1` on: `n` checks finish, the next one is cut.
+    pub fn expire_after(&self, n: usize) -> &Self {
+        *self.expire_after.lock().expect("fake forge lock") = Some(n);
         self
     }
 
@@ -701,6 +721,11 @@ impl ForgePort for FakeForge {
     fn cancelled(&self) -> bool {
         let after = *self.cancel_after.lock().expect("fake forge lock");
         after.is_some_and(|n| self.calls.lock().expect("fake forge lock").len() >= n)
+    }
+
+    fn expired(&self) -> bool {
+        let after = *self.expire_after.lock().expect("fake forge lock");
+        after.is_some_and(|n| self.calls.lock().expect("fake forge lock").len() > n)
     }
 }
 
@@ -882,5 +907,193 @@ impl crate::ports::LivenessPort for FakeLiveness {
             .expect("fake liveness lock")
             .get(harness.as_str())
             .map(|ids| ids.contains(harness_session_id)))
+    }
+}
+
+/// A scripted [`ProcessPort`](crate::ports::ProcessPort): the hook's parent
+/// and a process table, set by the test.
+#[derive(Debug, Default)]
+pub struct FakeProcesses {
+    parent: Mutex<Option<i64>>,
+    table: Mutex<BTreeMap<i64, crate::ports::ProcessInfo>>,
+    failing: Mutex<bool>,
+}
+
+impl FakeProcesses {
+    /// No parent, no processes.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The hook process's parent is `pid`.
+    pub fn parent(&self, pid: i64) -> &Self {
+        *self.parent.lock().expect("fake processes lock") = Some(pid);
+        self
+    }
+
+    /// Process `pid` runs `command` under parent `ppid`.
+    pub fn process(&self, pid: i64, ppid: i64, command: &str) -> &Self {
+        self.table.lock().expect("fake processes lock").insert(
+            pid,
+            crate::ports::ProcessInfo {
+                ppid,
+                command: command.to_owned(),
+            },
+        );
+        self
+    }
+
+    /// Make every lookup fail.
+    pub fn fail(&self) -> &Self {
+        *self.failing.lock().expect("fake processes lock") = true;
+        self
+    }
+}
+
+impl crate::ports::ProcessPort for FakeProcesses {
+    fn parent(&self) -> Option<i64> {
+        *self.parent.lock().expect("fake processes lock")
+    }
+
+    fn info(&self, pid: i64) -> io::Result<Option<crate::ports::ProcessInfo>> {
+        if *self.failing.lock().expect("fake processes lock") {
+            return Err(io::Error::other("ps failed"));
+        }
+        Ok(self
+            .table
+            .lock()
+            .expect("fake processes lock")
+            .get(&pid)
+            .cloned())
+    }
+}
+
+/// A scripted [`HarnessRecordsPort`](crate::ports::HarnessRecordsPort):
+/// fork parents by (harness, session ID), set by the test.
+#[derive(Debug, Default)]
+pub struct FakeHarnessRecords {
+    forks: Mutex<BTreeMap<(&'static str, String), String>>,
+    failing: Mutex<bool>,
+    reads: Mutex<usize>,
+}
+
+impl FakeHarnessRecords {
+    /// No records.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `harness`'s records say `child` was forked from `parent`.
+    pub fn fork(&self, harness: crate::model::Harness, child: &str, parent: &str) -> &Self {
+        self.forks
+            .lock()
+            .expect("fake records lock")
+            .insert((harness.as_str(), child.to_owned()), parent.to_owned());
+        self
+    }
+
+    /// Make every read fail.
+    pub fn fail(&self) -> &Self {
+        *self.failing.lock().expect("fake records lock") = true;
+        self
+    }
+
+    /// How many reads were made.
+    #[must_use]
+    pub fn reads(&self) -> usize {
+        *self.reads.lock().expect("fake records lock")
+    }
+}
+
+impl crate::ports::HarnessRecordsPort for FakeHarnessRecords {
+    fn forked_from(
+        &self,
+        harness: crate::model::Harness,
+        harness_session_id: &str,
+    ) -> io::Result<Option<String>> {
+        *self.reads.lock().expect("fake records lock") += 1;
+        if *self.failing.lock().expect("fake records lock") {
+            return Err(io::Error::other("records unreadable"));
+        }
+        Ok(self
+            .forks
+            .lock()
+            .expect("fake records lock")
+            .get(&(harness.as_str(), harness_session_id.to_owned()))
+            .cloned())
+    }
+}
+
+/// A recording [`RefreshPort`](crate::ports::RefreshPort): every session a
+/// refresh was asked for, in order. Nothing runs.
+#[derive(Debug, Default)]
+pub struct FakeRefresh {
+    started: Mutex<Vec<crate::model::SessionId>>,
+}
+
+impl FakeRefresh {
+    /// Nothing started yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The sessions a refresh was started for.
+    #[must_use]
+    pub fn started(&self) -> Vec<crate::model::SessionId> {
+        self.started.lock().expect("fake refresh lock").clone()
+    }
+}
+
+impl crate::ports::RefreshPort for FakeRefresh {
+    fn start(&self, session: crate::model::SessionId) -> Result<bool, crate::BrotError> {
+        self.started
+            .lock()
+            .expect("fake refresh lock")
+            .push(session);
+        Ok(true)
+    }
+}
+
+/// A [`crate::ports::HarnessConfigPort`] answering from a table: a harness
+/// not set reads as not declared, with nothing read.
+#[derive(Debug, Default)]
+pub struct FakeHarnessConfig {
+    configs: Mutex<BTreeMap<&'static str, crate::harness_config::HookConfig>>,
+}
+
+impl FakeHarnessConfig {
+    /// Nothing declared anywhere.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `harness`'s configuration reads as `config`.
+    pub fn set(
+        &self,
+        harness: crate::model::Harness,
+        config: crate::harness_config::HookConfig,
+    ) -> &Self {
+        self.configs
+            .lock()
+            .expect("fake harness config lock")
+            .insert(harness.as_str(), config);
+        self
+    }
+}
+
+impl crate::ports::HarnessConfigPort for FakeHarnessConfig {
+    fn hook_config(&self, harness: crate::model::Harness) -> crate::harness_config::HookConfig {
+        self.configs
+            .lock()
+            .expect("fake harness config lock")
+            .get(harness.as_str())
+            .cloned()
+            .unwrap_or_else(|| {
+                crate::harness_config::HookConfig::not_declared("no configuration", Vec::new())
+            })
     }
 }

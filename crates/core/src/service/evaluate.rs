@@ -169,6 +169,25 @@ impl Services<'_> {
         scope: Scope,
         forge: &dyn ForgePort,
     ) -> Result<Vec<BlockerEvaluation>, BrotError> {
+        self.blocker_refresh(caller, scope, forge)
+            .map(|(out, _)| out)
+    }
+
+    /// [`Self::blocker_evaluate`], also returning how many candidates were
+    /// left unchecked because [`ForgePort::expired`] reported the refresh
+    /// deadline (design §5). The deadline is not an interrupt: no further
+    /// check starts, the check it cut is dropped, and every result
+    /// gathered before it is recorded with its own check time. A signal
+    /// ([`ForgePort::cancelled`]) still writes nothing.
+    ///
+    /// # Errors
+    /// Storage failure; `BROT901`/`BROT902` after a signal.
+    pub fn blocker_refresh(
+        &self,
+        caller: &Caller,
+        scope: Scope,
+        forge: &dyn ForgePort,
+    ) -> Result<(Vec<BlockerEvaluation>, usize), BrotError> {
         // Resolve the caller first, read-only, so an unknown session fails
         // before any check (and any network call) runs (review N5).
         let (actor, candidates) = store::read(self.store, |r| {
@@ -177,9 +196,11 @@ impl Services<'_> {
             Ok((actor, evaluation_candidates(r, &objects)?))
         })?;
         if candidates.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
+        let total = candidates.len();
         let results = self.evaluate_timed(candidates, forge);
+        let left = total - results.len();
         if forge.cancelled() {
             return Err(BrotError::new(
                 ErrorCode::Interrupted,
@@ -193,12 +214,15 @@ impl Services<'_> {
             self.record_timed(tx, actor, &results, &now)
         })?;
         out.sort_by_key(|e| e.blocker.id);
-        Ok(out)
+        Ok((out, left))
     }
 
-    /// Evaluate each candidate outside any transaction, network checks
-    /// (`pr-merged-or-closed`) first and local ones last, so a local result
-    /// is as fresh as possible when written. Each result carries the time
+    /// Evaluate each candidate outside any transaction. Blockers never
+    /// evaluated go first, then the oldest `last_evaluated_at`, so a
+    /// refresh stopped by its deadline makes progress the next time
+    /// (review X2); among equals, network checks (`pr-merged-or-closed`)
+    /// go before local ones, so a local result is as fresh as possible
+    /// when written. Each result carries the time
     /// taken just before its own check (review E2), so "as of" is never
     /// later than what the check saw. `None` marks `object-cleaned`, which
     /// is read from the store when recorded.
@@ -211,15 +235,30 @@ impl Services<'_> {
             local: self.ports,
             forge,
         };
-        candidates.sort_by_key(|b| (b.condition != Some(ConditionKind::PrMergedOrClosed), b.id));
+        candidates.sort_by(|a, b| {
+            let key = |b: &BlockerRow| {
+                (
+                    b.last_evaluated_at.is_some(),
+                    b.last_evaluated_at.clone(),
+                    b.condition != Some(ConditionKind::PrMergedOrClosed),
+                    b.id,
+                )
+            };
+            key(a).cmp(&key(b))
+        });
         let mut out = Vec::new();
         for b in candidates {
-            // A pending signal stops between blockers (review E3).
-            if forge.cancelled() {
+            // A pending signal or the refresh deadline stops between
+            // blockers (review E3, X2).
+            if forge.cancelled() || forge.expired() {
                 break;
             }
             let at = self.now();
             let tri = self.evaluate_one(&b, &ports);
+            // A check the deadline cut is not a result.
+            if forge.expired() {
+                break;
+            }
             out.push(Timed {
                 blocker: b,
                 tri,

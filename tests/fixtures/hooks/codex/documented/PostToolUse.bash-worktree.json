@@ -1,0 +1,15 @@
+{
+  "session_id": "00000000-0000-7000-8000-000000000001",
+  "transcript_path": null,
+  "cwd": "/Users/USER/src/demo",
+  "hook_event_name": "PostToolUse",
+  "model": "gpt-5",
+  "permission_mode": "default",
+  "turn_id": "00000000-0000-7000-8000-000000000002",
+  "tool_name": "Bash",
+  "tool_use_id": "call_documented_1",
+  "tool_input": {
+    "command": "git worktree add wt/x-fix -b x-fix"
+  },
+  "tool_response": "Preparing worktree (new branch 'x-fix')\nHEAD is now at 0000000 init\n"
+}

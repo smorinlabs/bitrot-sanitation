@@ -1,0 +1,10 @@
+{
+  "event": "PostToolUse",
+  "matcher_input": "Bash",
+  "cwd": "/Users/USER/scratch/repo-muse",
+  "stdin": {
+    "hook_event_name": "PostToolUse",
+    "SENTINEL_FIELD": "brot-sentinel-42",
+    "tool_name": "Bash"
+  }
+}

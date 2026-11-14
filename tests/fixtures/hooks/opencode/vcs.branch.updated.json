@@ -1,0 +1,11 @@
+{
+  "id": "evt_1d95c0e480015zA2x25WJ4gxRI",
+  "created": 1794648051272,
+  "type": "vcs.branch.updated",
+  "location": {
+    "directory": "/Users/USER/src/demo"
+  },
+  "data": {
+    "branch": "main"
+  }
+}

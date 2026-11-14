@@ -1,0 +1,25 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "transcript_path": "/Users/USER/.claude/projects/-Users-USER-src-demo/00000000-0000-4000-8000-000000000001.jsonl",
+  "cwd": "/Users/USER/src/demo",
+  "prompt_id": "00000000-0000-4000-8000-000000000002",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "env | grep -E '^(MUSE|CODEX|CLAUDE|OPENCODE|BROT)[A-Z_]*(SESSION|THREAD)[A-Z_]*=' | sort",
+    "description": "List session/thread environment variables"
+  },
+  "tool_response": {
+    "stdout": "CLAUDE_CODE_CHILD_SESSION=1\nCLAUDE_CODE_SESSION_ATTENDED=0\nCLAUDE_CODE_SESSION_ID=00000000-0000-4000-8000-000000000001",
+    "stderr": "",
+    "interrupted": false,
+    "isImage": false,
+    "noOutputExpected": false
+  },
+  "tool_use_id": "toolu_01JUaGk3LrNnQ3cjUWq2sBXf",
+  "duration_ms": 25
+}
