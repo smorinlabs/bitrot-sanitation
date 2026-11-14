@@ -702,7 +702,7 @@ impl StoreRead for Db<'_> {
     fn session_links(&self, session: SessionId) -> StoreResult<Vec<SessionLinkRow>> {
         self.all(
             "SELECT src, dst, kind, link_source, rule FROM session_links \
-             WHERE src = ?1 OR dst = ?1 ORDER BY created_at, src, dst",
+             WHERE src = ?1 OR dst = ?1 ORDER BY created_at, src, dst, kind",
             [session.0],
             |r| {
                 Ok(SessionLinkRow {

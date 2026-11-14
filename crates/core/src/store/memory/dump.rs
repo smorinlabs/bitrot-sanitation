@@ -14,10 +14,10 @@ use super::{State, constraint};
 use crate::dbio::{ID_FLOOR_PREFIX, Row, Snapshot, TABLES, Tables, id_floor};
 use crate::error::BrotError;
 use crate::model::{
-    ActionId, ActionRow, BlockerId, BlockerRow, NoteRow, ObjectId, ObjectLinkRow, ObjectRow,
-    RegistrationId, RegistrationRow, SessionId, SessionLinkRow, SessionRow,
+    ActionId, ActionRow, BlockerId, BlockerRow, NoteRow, ObjectId, ObjectRow, RegistrationId,
+    RegistrationRow, SessionId, SessionLinkRow, SessionRow,
 };
-use crate::store::StoreResult;
+use crate::store::{StoreRead, StoreResult, StoreTx};
 
 /// The schema version an `InMemoryStore` reports.
 pub(super) const SCHEMA_VERSION: i64 = 0;
@@ -67,6 +67,7 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
                 row(json!({
                     "src": x.src.0, "dst": x.dst.0, "kind": x.kind,
                     "link_source": x.link_source, "rule": x.rule,
+                    "created_at": s.link_time(x),
                 }))
             })
             .collect(),
@@ -211,6 +212,22 @@ impl Cols<'_> {
         self.opt_int(col)?.ok_or_else(|| self.bad(col))
     }
 
+    /// A `0`/`1` column whose schema default is `0`.
+    fn bool_or_false(&self, col: &str) -> StoreResult<bool> {
+        if self.row.get(col).is_none() {
+            return Ok(false);
+        }
+        self.bool(col)
+    }
+
+    /// A text column with a schema `DEFAULT`, used when it is left out.
+    fn str_or(&self, col: &str, default: &str) -> StoreResult<String> {
+        if self.row.get(col).is_none() {
+            return Ok(default.to_owned());
+        }
+        self.str(col)
+    }
+
     fn bool(&self, col: &str) -> StoreResult<bool> {
         match self.int(col)? {
             0 => Ok(false),
@@ -265,6 +282,14 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
             ])?;
             let id = SessionId(c.int("id")?);
             unique(s.sessions.iter().any(|x| x.id == id), table)?;
+            let harness: crate::model::Harness = c.parsed("harness")?;
+            if s.session_by_harness(harness, &c.str("harness_session_id")?)?
+                .is_some()
+            {
+                return Err(constraint(
+                    "UNIQUE constraint failed: sessions.harness, sessions.harness_session_id",
+                ));
+            }
             s.sessions.push(SessionRow {
                 id,
                 harness: c.parsed("harness")?,
@@ -272,7 +297,10 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 start_cwd: c.opt_str("start_cwd")?,
                 start_source: c.opt_parsed("start_source")?,
                 transcript_path: c.opt_str("transcript_path")?,
-                liveness: c.parsed("liveness")?,
+                liveness: c
+                    .str_or("liveness", "active")?
+                    .parse()
+                    .map_err(constraint)?,
                 started_at: c.str("started_at")?,
                 ended_at: c.opt_str("ended_at")?,
                 harness_pid: c.opt_int("harness_pid")?,
@@ -282,18 +310,22 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
             Ok(())
         }
         "session_links" => {
-            c.check(&["src", "dst", "kind", "link_source", "rule"])?;
-            let (src, dst) = (SessionId(c.int("src")?), SessionId(c.int("dst")?));
-            s.require_session(Some(src))?;
-            s.require_session(Some(dst))?;
-            s.session_links.push(SessionLinkRow {
-                src,
-                dst,
+            c.check(&["src", "dst", "kind", "link_source", "rule", "created_at"])?;
+            let link = SessionLinkRow {
+                src: SessionId(c.int("src")?),
+                dst: SessionId(c.int("dst")?),
                 kind: c.str("kind")?,
                 link_source: c.str("link_source")?,
                 rule: c.str("rule")?,
-            });
-            Ok(())
+            };
+            // The primitive applies the CHECK and foreign-key rules.
+            if s.insert_session_link(&link, &c.str("created_at")?)? {
+                Ok(())
+            } else {
+                Err(constraint(
+                    "UNIQUE constraint failed: session_links.src, session_links.dst, session_links.kind",
+                ))
+            }
         }
         "objects" => {
             c.check(&[
@@ -312,6 +344,13 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
             ])?;
             let id = ObjectId(c.int("id")?);
             unique(s.objects.iter().any(|x| x.id == id), table)?;
+            if s.object_by_locator(&c.str("type")?, &c.str("locator_key")?)?
+                .is_some()
+            {
+                return Err(constraint(
+                    "UNIQUE constraint failed: objects.type, objects.locator_key",
+                ));
+            }
             s.objects.push(ObjectRow {
                 id,
                 type_key: c.str("type")?,
@@ -319,8 +358,8 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 locator_key: c.str("locator_key")?,
                 locator_json: c.str("locator_json")?,
                 status: c.parsed("status")?,
-                orphaned: c.bool("orphaned")?,
-                needs_validation: c.bool("needs_validation")?,
+                orphaned: c.bool_or_false("orphaned")?,
+                needs_validation: c.bool_or_false("needs_validation")?,
                 status_checked_at: c.str("status_checked_at")?,
                 status_reason: c.str("status_reason")?,
                 created_at: c.str("created_at")?,
@@ -370,14 +409,17 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
         "object_links" => {
             c.check(&["src", "dst", "kind", "created_at"])?;
             let (src, dst) = (ObjectId(c.int("src")?), ObjectId(c.int("dst")?));
-            s.require_object(src)?;
-            s.require_object(dst)?;
-            s.object_links.push(ObjectLinkRow {
-                src,
-                dst,
-                created_at: c.str("created_at")?,
-            });
-            Ok(())
+            if c.str("kind")? != "depends_on" {
+                return Err(constraint("CHECK constraint failed: kind = 'depends_on'"));
+            }
+            // The primitive applies the self-link and foreign-key rules.
+            if s.insert_object_link(src, dst, &c.str("created_at")?)? {
+                Ok(())
+            } else {
+                Err(constraint(
+                    "UNIQUE constraint failed: object_links.src, object_links.dst, object_links.kind",
+                ))
+            }
         }
         "blockers" => {
             c.check(&[
@@ -404,15 +446,30 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
             let resolved_by_session = c.opt_int("resolved_by_session")?.map(SessionId);
             s.require_session(created_by_session)?;
             s.require_session(resolved_by_session)?;
+            let kind: crate::model::BlockerKind = c.parsed("kind")?;
+            let last_result = c.opt_str("last_result")?;
+            if last_result
+                .as_deref()
+                .is_some_and(|r| !["true", "false", "unknown"].contains(&r))
+            {
+                return Err(constraint("CHECK constraint failed: last_result"));
+            }
+            if kind == crate::model::BlockerKind::Checked
+                && (c.opt_str("condition")?.is_none() || c.opt_str("reference")?.is_none())
+            {
+                return Err(constraint(
+                    "CHECK constraint failed: kind = 'agent' OR (condition IS NOT NULL AND reference IS NOT NULL)",
+                ));
+            }
             s.blockers.push(BlockerRow {
                 id,
                 object_id,
-                kind: c.parsed("kind")?,
+                kind,
                 condition: c.opt_parsed("condition")?,
                 reference: c.opt_str("reference")?,
                 text: c.opt_str("text")?,
-                state: c.parsed("state")?,
-                last_result: c.opt_str("last_result")?,
+                state: c.str_or("state", "open")?.parse().map_err(constraint)?,
+                last_result,
                 last_evaluated_at: c.opt_str("last_evaluated_at")?,
                 created_by_session,
                 resolved_by_session,
@@ -457,7 +514,7 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 machine_id: c.str("machine_id")?,
                 os_user: c.str("os_user")?,
                 brot_version: c.str("brot_version")?,
-                detail: c.str("detail")?,
+                detail: c.str_or("detail", "{}")?,
             });
             Ok(())
         }
@@ -467,7 +524,24 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
     }
 }
 
+/// An import failure: the file's rows do not fit the schema (`BROT201`,
+/// like a bad header).
+fn bad_row(e: BrotError) -> BrotError {
+    BrotError {
+        code: crate::error::ErrorCode::Usage,
+        message: format!(
+            "the import file's rows do not fit the schema: {}",
+            e.message
+        ),
+        hint: e.hint,
+    }
+}
+
 pub(super) fn import_tables(s: &mut State, tables: &Tables) -> StoreResult<()> {
+    import_all(s, tables).map_err(bad_row)
+}
+
+fn import_all(s: &mut State, tables: &Tables) -> StoreResult<()> {
     if let Some(name) = tables.keys().find(|n| !TABLES.contains(&n.as_str())) {
         return Err(constraint(format!("no such table: {name}")));
     }

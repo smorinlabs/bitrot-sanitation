@@ -113,7 +113,11 @@ fn import_refuses_unknown_columns_without_running_their_sql() {
     let row = serde_json::json!({ "id\") VALUES (1); DROP TABLE objects; --": 1 });
     tables.insert("objects".to_owned(), vec![row.as_object().unwrap().clone()]);
     let e = store::write(&to, |tx| tx.import_tables(&tables)).unwrap_err();
-    assert_eq!(e.code, ErrorCode::Io);
+    assert_eq!(
+        e.code,
+        ErrorCode::Usage,
+        "a bad file is a usage error, like a bad header"
+    );
     assert!(e.message.contains("no column"), "{}", e.message);
     assert!(store::read(&to, |r| r.objects(None)).unwrap().is_empty());
     let mut meta = Tables::new();

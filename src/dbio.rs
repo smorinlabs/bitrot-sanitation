@@ -61,18 +61,38 @@ fn to_json(v: ValueRef<'_>) -> StoreResult<Value> {
     })
 }
 
+/// An import row that does not fit the schema: `BROT201`, like a bad
+/// header.
+fn bad_row(message: impl std::fmt::Display) -> BrotError {
+    BrotError::new(
+        ErrorCode::Usage,
+        format!("the import file's rows do not fit the schema: {message}"),
+    )
+}
+
+/// A failed insert: a constraint or type violation is the file's fault
+/// (`BROT201`); anything else is a database failure (`BROT101`).
+fn insert_error(e: &rusqlite::Error) -> BrotError {
+    match e.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::ConstraintViolation | rusqlite::ErrorCode::TypeMismatch) => {
+            bad_row(e)
+        }
+        _ => db_error(e),
+    }
+}
+
+/// Every column is `INTEGER` or `TEXT`, so a number must be an integer.
 fn to_sql(table: &str, col: &str, v: &Value) -> StoreResult<SqlValue> {
     Ok(match v {
         Value::Null => SqlValue::Null,
         Value::String(s) => SqlValue::Text(s.clone()),
-        Value::Number(n) => match (n.as_i64(), n.as_f64()) {
-            (Some(i), _) => SqlValue::Integer(i),
-            (None, Some(f)) => SqlValue::Real(f),
-            _ => return Err(io_error(format!("{table}.{col}: number out of range"))),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => SqlValue::Integer(i),
+            None => return Err(bad_row(format!("{table}.{col}: {n} is not an integer"))),
         },
         _ => {
-            return Err(io_error(format!(
-                "{table}.{col}: expected text, a number, or null"
+            return Err(bad_row(format!(
+                "{table}.{col}: expected text, an integer, or null"
             )));
         }
     })
@@ -154,7 +174,7 @@ pub(crate) fn snapshot(conn: &Connection) -> StoreResult<Snapshot> {
 
 pub(crate) fn import_tables(conn: &Connection, tables: &Tables) -> StoreResult<()> {
     if let Some(name) = tables.keys().find(|n| !TABLES.contains(&n.as_str())) {
-        return Err(io_error(format!("no such table: {name}")));
+        return Err(bad_row(format!("no such table: {name}")));
     }
     for table in TABLES {
         let Some(rows) = tables.get(table).filter(|r| !r.is_empty()) else {
@@ -163,7 +183,7 @@ pub(crate) fn import_tables(conn: &Connection, tables: &Tables) -> StoreResult<(
         if table == "meta" {
             for row in rows {
                 let (t, floor) = id_floor(row)
-                    .ok_or_else(|| io_error("only id_floor.* meta rows are imported"))?;
+                    .ok_or_else(|| bad_row("only id_floor.* meta rows are imported"))?;
                 raise_floor(conn, t, floor)?;
             }
             continue;
@@ -171,7 +191,7 @@ pub(crate) fn import_tables(conn: &Connection, tables: &Tables) -> StoreResult<(
         let known = columns(conn, table)?;
         for row in rows {
             if let Some(bad) = row.keys().find(|k| !known.contains(k)) {
-                return Err(io_error(format!("table {table} has no column named {bad}")));
+                return Err(bad_row(format!("table {table} has no column named {bad}")));
             }
             let cols: Vec<&String> = row.keys().collect();
             let list = cols
@@ -191,7 +211,7 @@ pub(crate) fn import_tables(conn: &Connection, tables: &Tables) -> StoreResult<(
                 "INSERT INTO \"{table}\" ({list}) VALUES ({marks})"
             ))
             .and_then(|mut s| s.execute(rusqlite::params_from_iter(values)))
-            .map_err(|e| db_error(&e))?;
+            .map_err(|e| insert_error(&e))?;
         }
     }
     Ok(())
