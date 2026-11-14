@@ -9,7 +9,7 @@ use crate::tests_support::{Harness, INFO};
 
 const DELETE: &str =
     r#"["gcloud","run","services","delete","api","--project","my-proj","--region","us-central1"]"#;
-const CHECK: &str = r#"["check-api","a b;c|$(touch x)"]"#;
+const CHECK: &str = r#"["/opt/stub/check-api","a b;c|$(touch x)"]"#;
 
 fn json(s: &str) -> serde_json::Value {
     serde_json::from_str(s).expect("JSON output")
@@ -84,7 +84,9 @@ fn view_shows_the_commands() {
         "{table}"
     );
     assert!(
-        table.contains("  check command: check-api 'a b;c|$(touch x)'  (timeout 45000 ms)\n"),
+        table.contains(
+            "  check command: /opt/stub/check-api 'a b;c|$(touch x)'  (timeout 45000 ms)\n"
+        ),
         "{table}"
     );
     let v = json(&h.ok(&["brot", "object", "view", "obj_1", "--json"]));
@@ -111,7 +113,7 @@ fn table_output_replaces_control_characters_in_commands() {
         "--delete-command",
         "[\"gcloud\",\"\\u001b[2Jdelete\",\"a\\nb\"]",
         "--check-command",
-        "[\"check\\u0007\"]",
+        "[\"/opt/check\\u0007\"]",
     ]);
     for args in [
         &["brot", "object", "clean", "obj_1"][..],
@@ -196,7 +198,7 @@ fn only_a_human_sets_or_changes_a_check_command() {
         CHECK,
     ]);
     let v = json(&h.ok(&["brot", "object", "view", "obj_1", "-o", "json"]));
-    assert_eq!(v["object"]["check_command"][0], "check-api");
+    assert_eq!(v["object"]["check_command"][0], "/opt/stub/check-api");
 }
 
 #[test]
@@ -257,6 +259,21 @@ fn registration_and_update_flags_are_checked() {
             "x",
             "--delete-command",
             DELETE,
+        ],
+        // A check program must be an absolute path (review F2).
+        &[
+            "gcp/p/r/t/x",
+            "--delete-command",
+            DELETE,
+            "--check-command",
+            r#"["check-api"]"#,
+        ],
+        &[
+            "gcp/p/r/t/x",
+            "--delete-command",
+            DELETE,
+            "--check-command",
+            r#"["./check"]"#,
         ],
         // A new cloud object needs a delete command.
         &["gcp/p/r/t/x"],
@@ -336,7 +353,8 @@ fn registration_and_update_flags_are_checked() {
 #[test]
 fn check_commands_run_only_where_fr_cloud_6_says() {
     let h = Harness::new();
-    h.command.answer("check-api", CommandExit::Code(0));
+    h.command
+        .answer("/opt/stub/check-api", CommandExit::Code(0));
     register(&h, &["--check-command", CHECK]);
     h.ok(&[
         "brot",
@@ -382,7 +400,8 @@ fn check_commands_run_only_where_fr_cloud_6_says() {
         "BROT503"
     );
     assert_eq!(h.command.calls().len(), 2);
-    h.command.answer("check-api", CommandExit::Code(1));
+    h.command
+        .answer("/opt/stub/check-api", CommandExit::Code(1));
     h.ok(&["brot", "doctor", "--fix", "--all"]);
     assert_eq!(
         h.command.calls().len(),

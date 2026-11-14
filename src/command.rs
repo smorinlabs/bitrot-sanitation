@@ -129,12 +129,20 @@ fn signal_of(_status: std::process::ExitStatus) -> Option<i32> {
 impl CommandPort for SystemProcess {
     fn run(&self, argv: &[String], timeout: Duration) -> CommandRun {
         let start = Instant::now();
+        let cwd = std::env::current_dir()
+            .ok()
+            .map(|d| d.display().to_string());
+        let resolved = argv.first().map(|p| {
+            std::fs::canonicalize(p).map_or_else(|_| p.clone(), |r| r.display().to_string())
+        });
         let not_started = |why: String| CommandRun {
             exit: CommandExit::NotStarted(why),
             duration: start.elapsed(),
             stdout: String::new(),
             stderr: String::new(),
             truncated: false,
+            cwd: cwd.clone(),
+            program: resolved.clone(),
         };
         let Some((program, args)) = argv.split_first() else {
             return not_started("the argument vector is empty".to_owned());
@@ -201,6 +209,8 @@ impl CommandPort for SystemProcess {
             stdout,
             stderr,
             truncated: more_out || more_err,
+            cwd,
+            program: resolved,
         }
     }
 }

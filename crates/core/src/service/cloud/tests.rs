@@ -163,7 +163,7 @@ fn not_human() -> Vec<Caller> {
     .collect()
 }
 
-const CHECK: &[&str] = &["check-api", "a b;c|$(d)"];
+const CHECK: &[&str] = &["/opt/stub/check-api", "a b;c|$(d)"];
 
 /// P06-TS01: only a `human` sets a check command, at registration; every
 /// other trust level gets `BROT402` and nothing is written.
@@ -240,14 +240,21 @@ fn only_a_human_changes_a_check_command() {
     assert_eq!(view.delete_command, Some(argv(&["gcloud", "delete", "x"])));
 
     w.svc()
-        .object_update_commands(&human(), id, &update(false, Some(&["new"]), Some(2500)))
+        .object_update_commands(
+            &human(),
+            id,
+            &update(false, Some(&["/opt/stub/new"]), Some(2500)),
+        )
         .unwrap();
     let view = w.svc().object_view(id).unwrap();
-    assert_eq!(view.check_command, Some(argv(&["new"])));
+    assert_eq!(view.check_command, Some(argv(&["/opt/stub/new"])));
     assert_eq!(view.check_timeout_ms, Some(2500));
     let last = view.history.last().unwrap();
     assert_eq!(last.action, Action::Update);
-    assert_eq!(last.detail["check_command"], serde_json::json!(["new"]));
+    assert_eq!(
+        last.detail["check_command"],
+        serde_json::json!(["/opt/stub/new"])
+    );
 }
 
 /// The delete command needs an explicit caller; commands fit only cloud
@@ -317,7 +324,7 @@ fn mark_cleaned_runs_the_check_command_first() {
         (CommandExit::TimedOut, Some(Verified::Unverifiable)),
     ];
     for (n, (exit, verified)) in cases.into_iter().enumerate() {
-        let program = format!("check-{n}");
+        let program = format!("/opt/stub/check-{n}");
         w.command.answer(&program, exit.clone());
         let id = w.cloud(&format!("gcp/p/r/t/x{n}"), Some(&[&program, "a b;c|$(d)"]));
         let result = w.svc().object_mark_cleaned(&agent(), id, None, w.run());
@@ -340,7 +347,10 @@ fn mark_cleaned_runs_the_check_command_first() {
         }
     }
     assert_eq!(w.command.timeouts(), vec![Duration::from_secs(30); 4]);
-    assert_eq!(w.command.calls()[0], argv(&["check-0", "a b;c|$(d)"]));
+    assert_eq!(
+        w.command.calls()[0],
+        argv(&["/opt/stub/check-0", "a b;c|$(d)"])
+    );
 }
 
 /// An unknown calling session fails before the check command runs, since
@@ -348,8 +358,8 @@ fn mark_cleaned_runs_the_check_command_first() {
 #[test]
 fn mark_cleaned_resolves_the_caller_before_running_anything() {
     let w = World::new();
-    w.command.answer("check", CommandExit::Code(1));
-    let id = w.cloud(API, Some(&["check"]));
+    w.command.answer("/opt/stub/check", CommandExit::Code(1));
+    let id = w.cloud(API, Some(&["/opt/stub/check"]));
     let ghost = Caller {
         session: Some(SessionRef::Id(crate::model::SessionId(999))),
         source: Source::Agent,
@@ -374,7 +384,7 @@ fn mark_cleaned_without_a_check_command_is_unverifiable_and_runs_nothing() {
     assert_eq!(m.verified, Verified::Unverifiable);
     assert!(w.command.calls().is_empty());
     // A pinned object is refused before its check command could run.
-    let pinned = w.cloud("gcp/p/r/t/pinned", Some(&["check"]));
+    let pinned = w.cloud("gcp/p/r/t/pinned", Some(&["/opt/stub/check"]));
     w.svc()
         .object_update(&human(), pinned, Status::Keep)
         .unwrap();
@@ -407,9 +417,9 @@ fn block_on_cloud(w: &World, blocked: ObjectId, reference: &str) {
 #[test]
 fn cloud_gone_runs_the_check_command_only_in_scope() {
     let w = World::new();
-    w.command.answer("check", CommandExit::Code(1));
-    let api = w.cloud(API, Some(&["check", "api"]));
-    let other = w.cloud("gcp/p/r/t/other", Some(&["check", "other"]));
+    w.command.answer("/opt/stub/check", CommandExit::Code(1));
+    let api = w.cloud(API, Some(&["/opt/stub/check", "api"]));
+    let other = w.cloud("gcp/p/r/t/other", Some(&["/opt/stub/check", "other"]));
     block_on_cloud(&w, api, API);
     block_on_cloud(&w, api, API);
     block_on_cloud(&w, other, API);
@@ -433,7 +443,11 @@ fn cloud_gone_runs_the_check_command_only_in_scope() {
         .unwrap();
     assert_eq!(out.len(), 3);
     assert!(out.iter().all(|e| e.result == "true" && e.changed));
-    assert_eq!(w.command.calls(), vec![argv(&["check", "api"])], "once");
+    assert_eq!(
+        w.command.calls(),
+        vec![argv(&["/opt/stub/check", "api"])],
+        "once"
+    );
     assert_eq!(w.check_runs(api).len(), 1);
     assert!(
         out.iter()
@@ -442,8 +456,8 @@ fn cloud_gone_runs_the_check_command_only_in_scope() {
 
     // An object outside the evaluated scope is never checked.
     let w = World::new();
-    w.command.answer("check", CommandExit::Code(1));
-    let api = w.cloud(API, Some(&["check"]));
+    w.command.answer("/opt/stub/check", CommandExit::Code(1));
+    let api = w.cloud(API, Some(&["/opt/stub/check"]));
     w.fs.file("/w/f");
     let mut file = cloud_req("/w/f");
     file.type_key = "file".to_owned();
@@ -509,8 +523,8 @@ fn doctor_request<'a>(
 #[test]
 fn doctor_runs_check_commands_only_with_fix() {
     let w = World::new();
-    w.command.answer("check", CommandExit::Code(1));
-    let api = w.cloud(API, Some(&["check"]));
+    w.command.answer("/opt/stub/check", CommandExit::Code(1));
+    let api = w.cloud(API, Some(&["/opt/stub/check"]));
     let (forge, live, config) = (
         FakeForge::new(),
         FakeLiveness::new(),
@@ -562,7 +576,7 @@ fn doctor_runs_check_commands_only_with_fix() {
 #[test]
 fn clean_prints_the_delete_command_and_runs_nothing() {
     let w = World::new();
-    let id = w.cloud(API, Some(&["check"]));
+    let id = w.cloud(API, Some(&["/opt/stub/check"]));
     let before = w.actions();
     let c = w.svc().object_clean(id).unwrap();
     assert_eq!(
@@ -586,4 +600,72 @@ fn clean_prints_the_delete_command_and_runs_nothing() {
         ErrorCode::NotCleanable
     );
     let _ = NO_CHECKS;
+}
+
+/// P06 review F2: a check command's program must be an absolute path, so
+/// neither the caller's directory nor its `PATH` picks what runs.
+#[test]
+fn a_check_program_must_be_an_absolute_path() {
+    let w = World::new();
+    for bad in ["check-api", "./check", "a/b", "~/check", "../bin/check"] {
+        let e = w
+            .svc()
+            .register_with(&human(), &cloud_req(API), &update(true, Some(&[bad]), None))
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage, "{bad}");
+        assert!(e.hint.as_deref().unwrap().contains("command -v"), "{e:?}");
+    }
+    assert_eq!(w.objects(), 0);
+    let id = w.cloud(API, None);
+    let e = w
+        .svc()
+        .object_update_commands(&human(), id, &update(false, Some(&["check"]), None))
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Usage);
+    assert!(w.svc().object_view(id).unwrap().check_command.is_none());
+}
+
+/// A stored check command whose program is not absolute (written before
+/// the rule, or into the database file) never runs: unknown, never gone,
+/// and the refusal is logged.
+#[test]
+fn a_stored_relative_program_never_runs() {
+    let w = World::new();
+    w.command.answer("check-api", CommandExit::Code(1));
+    let id = w.cloud(API, None);
+    store::write(&w.store, |tx| {
+        tx.set_commands(
+            id,
+            &crate::model::ObjectCommands {
+                delete_command: Some(r#"["gcloud","delete"]"#.to_owned()),
+                check_command: Some(r#"["check-api","svc"]"#.to_owned()),
+                check_timeout_ms: None,
+            },
+            "2026-11-12T09:00:00.000Z",
+        )
+    })
+    .unwrap();
+    w.fs.file("/w/f");
+    let mut file = cloud_req("/w/f");
+    file.type_key = "file".to_owned();
+    let blocked = w.svc().register(&agent(), &file).unwrap().object.id;
+    block_on_cloud(&w, blocked, API);
+    let out = w
+        .svc()
+        .blocker_evaluate(&agent(), Scope::All, &FakeForge::new(), w.run())
+        .unwrap();
+    assert_eq!(out[0].result, "unknown");
+    let m = w
+        .svc()
+        .object_mark_cleaned(&agent(), id, None, w.run())
+        .unwrap();
+    assert_eq!(m.verified, Verified::Unverifiable, "never gone");
+    assert!(w.command.calls().is_empty(), "it never ran");
+    let runs = w.check_runs(id);
+    assert_eq!(runs.len(), 2, "both refusals are logged");
+    for r in &runs {
+        assert_eq!(r["exit"], "refused");
+        assert_eq!(r["result"], "unknown");
+        assert!(r["error"].as_str().unwrap().contains("absolute"), "{r}");
+    }
 }

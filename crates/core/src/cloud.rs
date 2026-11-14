@@ -143,6 +143,32 @@ pub fn display_command(argv: &[String]) -> Option<String> {
     Some(argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "))
 }
 
+/// Why `argv` may not be a check command's program, if it may not: the
+/// program must be an absolute path, so neither the caller's working
+/// directory nor its `PATH` decides what runs (P06 review F2).
+#[must_use]
+pub fn program_refusal(argv: &[String]) -> Option<String> {
+    let program = argv.first().map_or("", String::as_str);
+    (!program.starts_with('/'))
+        .then(|| format!("the check command's program '{program}' is not an absolute path"))
+}
+
+/// `BROT201` unless `argv`'s program is an absolute path
+/// ([`program_refusal`]).
+///
+/// # Errors
+/// `BROT201`, with a hint that shows how to find one.
+pub fn require_absolute_program(argv: &[String]) -> Result<(), BrotError> {
+    match program_refusal(argv) {
+        None => Ok(()),
+        Some(why) => Err(usage(format!("--check-command: {why}")).with_hint(
+            "give the full path of a script you wrote, for example \
+             '[\"/Users/you/bin/check-api-gone\"]'; 'command -v <name>' prints the full \
+             path of a program on PATH",
+        )),
+    }
+}
+
 /// A check command ready to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckCommand {
@@ -199,13 +225,15 @@ pub fn existence(run: &CommandRun, timeout: Duration) -> Existence {
         CommandExit::NotStarted(why) => {
             Existence::Unknown(format!("the check command could not start: {why}"))
         }
+        CommandExit::Refused(why) => Existence::Unknown(format!("{why}, so it was not run")),
     }
 }
 
 /// The `check-run` action's detail (FR-CLOUD-7f): the argument vector, how
 /// it ended (`exit` is the status, or `"timeout"`, `"signal"`,
 /// `"interrupted"`, `"not-started"`), how long it ran, what that means, why
-/// it ran, and the bounded output.
+/// it ran, the bounded output, the working directory and the program as
+/// resolved (`null` when the run never started).
 #[must_use]
 pub fn run_detail(argv: &[String], run: &CommandRun, found: &Existence, purpose: &str) -> Value {
     let (exit, error) = match &run.exit {
@@ -214,6 +242,7 @@ pub fn run_detail(argv: &[String], run: &CommandRun, found: &Existence, purpose:
         CommandExit::TimedOut => (json!("timeout"), None),
         CommandExit::Interrupted => (json!("interrupted"), None),
         CommandExit::NotStarted(why) => (json!("not-started"), Some(why.clone())),
+        CommandExit::Refused(why) => (json!("refused"), Some(why.clone())),
     };
     let mut detail = json!({
         "argv": argv,
@@ -228,6 +257,8 @@ pub fn run_detail(argv: &[String], run: &CommandRun, found: &Existence, purpose:
         "stdout": run.stdout,
         "stderr": run.stderr,
         "output_truncated": run.truncated,
+        "cwd": run.cwd,
+        "program": run.program,
     });
     if let (Some(e), Some(map)) = (error, detail.as_object_mut()) {
         map.insert("error".to_owned(), json!(e));
@@ -274,6 +305,8 @@ mod tests {
             stdout: "out".to_owned(),
             stderr: String::new(),
             truncated: false,
+            cwd: None,
+            program: None,
         }
     }
 

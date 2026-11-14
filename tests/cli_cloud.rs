@@ -228,6 +228,12 @@ fn mark_cleaned_runs_the_check_and_keeps_its_output_off_the_terminal() {
     assert_eq!(runs[0]["exit"], 1);
     assert_eq!(runs[0]["stdout"], "SECRET-STDOUT-gone\n");
     assert_eq!(runs[0]["stderr"], "SECRET-STDERR-gone\n");
+    assert_eq!(runs[0]["program"], gone, "the program that ran");
+    assert_eq!(
+        runs[0]["cwd"],
+        support::isolated_cwd().display().to_string(),
+        "where it ran"
+    );
     let log = std::fs::read_to_string(env.dir.join("state/brot/hook.log")).unwrap_or_default();
     assert!(!log.contains("SECRET"));
 

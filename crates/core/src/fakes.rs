@@ -1169,6 +1169,8 @@ impl crate::ports::CommandPort for FakeCommand {
             stdout: format!("ran {}", argv.join(" ")),
             stderr: String::new(),
             truncated: false,
+            cwd: Some("/fake/cwd".to_owned()),
+            program: argv.first().cloned(),
         }
     }
 }

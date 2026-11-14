@@ -362,6 +362,9 @@ pub enum CommandExit {
     Interrupted,
     /// It could not be started (for example, no such program).
     NotStarted(String),
+    /// brot refused to start it, for this reason (its program is not an
+    /// absolute path: P06 review F2).
+    Refused(String),
 }
 
 /// One run of a user-supplied command (FR-CLOUD-6, 7).
@@ -378,6 +381,11 @@ pub struct CommandRun {
     pub stderr: String,
     /// Whether either stream had more than the limit.
     pub truncated: bool,
+    /// The working directory it ran in, when known.
+    pub cwd: Option<String>,
+    /// The program that ran, as the runner resolved it (symlinks
+    /// followed), when known.
+    pub program: Option<String>,
 }
 
 /// Runs a user-supplied check command (design §1.2, §11; FR-CLOUD-7):

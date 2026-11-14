@@ -204,6 +204,9 @@ impl Services<'_> {
         update: &CommandsUpdate,
     ) -> Result<Registered, BrotError> {
         require_command_trust(caller, update)?;
+        if let Some(argv) = &update.check_command {
+            crate::cloud::require_absolute_program(argv)?;
+        }
         if !update.is_empty() && req.type_key != "cloud" {
             return Err(usage(format!(
                 "--delete-command, --check-command and --check-timeout apply only to \
@@ -251,6 +254,9 @@ impl Services<'_> {
         update: &CommandsUpdate,
     ) -> Result<ObjectSummary, BrotError> {
         require_command_trust(caller, update)?;
+        if let Some(argv) = &update.check_command {
+            crate::cloud::require_absolute_program(argv)?;
+        }
         let now = self.now();
         store::write(self.store, |tx| {
             let current = require_object(tx, id)?;
@@ -359,7 +365,20 @@ impl Services<'_> {
         purpose: &str,
         create_session: bool,
     ) -> Result<Existence, BrotError> {
-        let run = port.run(&check.argv, check.timeout);
+        // A program that is not an absolute path never runs (F2); the
+        // refusal is logged like a run.
+        let run = match crate::cloud::program_refusal(&check.argv) {
+            None => port.run(&check.argv, check.timeout),
+            Some(why) => crate::ports::CommandRun {
+                exit: crate::ports::CommandExit::Refused(why),
+                duration: std::time::Duration::ZERO,
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
+                cwd: None,
+                program: None,
+            },
+        };
         let found = crate::cloud::existence(&run, check.timeout);
         let detail = crate::cloud::run_detail(&check.argv, &run, &found, purpose);
         let now = self.now();

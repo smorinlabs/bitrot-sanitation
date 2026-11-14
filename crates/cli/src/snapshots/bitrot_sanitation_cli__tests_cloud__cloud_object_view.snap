@@ -6,7 +6,7 @@ expression: v
   "object": {
     "blockers": [],
     "check_command": [
-      "check-api",
+      "/opt/stub/check-api",
       "a b;c|$(touch x)"
     ],
     "check_timeout_ms": 45000,
@@ -47,7 +47,7 @@ expression: v
         "brot_version": "0.2.0",
         "detail": {
           "check_command": [
-            "check-api",
+            "/opt/stub/check-api",
             "a b;c|$(touch x)"
           ],
           "check_timeout_ms": 45000,
@@ -90,7 +90,7 @@ expression: v
       {
         "created_at": "2026-11-12T09:00:00.000Z",
         "id": "reg_1",
-        "origin": "argv:brot object register --type cloud --provider gcp --account my-proj --region us-central1 --resource-type run.service --resource-id api --delete-command '[\"gcloud\",\"run\",\"services\",\"delete\",\"api\",\"--project\",\"my-proj\",\"--region\",\"us-central1\"]' --check-command '[\"check-api\",\"a b;c|$(touch x)\"]' --check-timeout 45s",
+        "origin": "argv:brot object register --type cloud --provider gcp --account my-proj --region us-central1 --resource-type run.service --resource-id api --delete-command '[\"gcloud\",\"run\",\"services\",\"delete\",\"api\",\"--project\",\"my-proj\",\"--region\",\"us-central1\"]' --check-command '[\"/opt/stub/check-api\",\"a b;c|$(touch x)\"]' --check-timeout 45s",
         "session": null,
         "source": "human"
       }
