@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use bitrot_sanitation_core::fakes::{FakeFs, FakeGit, FixedClock};
+use bitrot_sanitation_core::fakes::{FakeFs, FakeGit, FakeLiveness, FixedClock};
 use bitrot_sanitation_core::service::HostFacts;
 use bitrot_sanitation_core::store::{InMemoryStore, Store};
 use bitrot_sanitation_core::types::{TypeRegistry, builtin_registry};
@@ -18,6 +18,7 @@ pub struct Harness {
     pub host: HostFacts,
     pub types: TypeRegistry,
     pub env: CallEnv,
+    pub live: FakeLiveness,
 }
 
 impl Harness {
@@ -40,6 +41,7 @@ impl Harness {
                 cwd: Some("/Users/s".into()),
                 ..CallEnv::default()
             },
+            live: FakeLiveness::new(),
         }
     }
 
@@ -56,6 +58,7 @@ impl Harness {
             host: &self.host,
             open_store: &open,
             init_logging: &|_| {},
+            liveness: &self.live,
         };
         let mut out = Vec::new();
         let result = crate::run(args.iter().copied(), &rt, &mut out);
@@ -417,4 +420,116 @@ fn fork_hint_and_inferred_marker() {
     );
     let sessions = json(&h.ok(&["brot", "session", "list", "--json"]));
     assert_eq!(sessions["sessions"][2]["cleanup"], "outstanding");
+}
+
+/// P03-TS04 at the CLI: `session list` checks liveness and flags orphans;
+/// `session adopt` clears them; `session link` is human only.
+#[test]
+fn liveness_orphans_adopt_and_link() {
+    use bitrot_sanitation_core::model::{SessionId, SessionProcess};
+    use bitrot_sanitation_core::store;
+
+    let h = Harness::new();
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/out.csv",
+        "--type",
+        "file",
+        "--session",
+        "claude-code:dead",
+    ]);
+    store::write(h.store.as_ref(), |tx| {
+        tx.set_session_process(
+            SessionId(1),
+            &SessionProcess {
+                transcript_path: Some("/Users/s/.claude/t.jsonl".to_owned()),
+                harness_pid: Some(4242),
+                harness_pid_started: Some("Thu Nov 12 01:00:00 2026".to_owned()),
+            },
+        )
+    })
+    .unwrap();
+    h.live.modified_at(
+        "/Users/s/.claude/t.jsonl",
+        "2026-11-12T02:00:00Z".parse().unwrap(),
+    );
+
+    assert_eq!(
+        h.ok(&["brot", "session", "list"]),
+        "ses_1  claude-code  dead  presumed-dead  outstanding  1 object\n"
+    );
+    assert_eq!(
+        h.ok(&["brot", "object", "list"]),
+        "obj_1  file  /Users/s/tmp/out.csv  active · as of 09:00Z  (agent, orphaned)\n"
+    );
+    let v = json(&h.ok(&["brot", "object", "view", "obj_1", "--json"]));
+    assert_eq!(v["object"]["orphaned"], true);
+    assert_eq!(h.err(&["brot", "session", "adopt", "ses_1"]), "BROT201");
+    assert_eq!(
+        h.ok(&[
+            "brot",
+            "session",
+            "adopt",
+            "ses_1",
+            "--session",
+            "claude-code:heir"
+        ]),
+        "obj_1  file  /Users/s/tmp/out.csv  active · as of 09:00Z  (agent)\n"
+    );
+    assert_eq!(
+        h.ok(&[
+            "brot",
+            "object",
+            "list",
+            "--session",
+            "claude-code:heir",
+            "-o",
+            "name"
+        ]),
+        "obj_1\n",
+        "adopted objects are in the adopter's scope"
+    );
+    assert_eq!(
+        h.ok(&[
+            "brot",
+            "object",
+            "adopt",
+            "obj_1",
+            "--session",
+            "ses_2",
+            "-o",
+            "name"
+        ]),
+        "obj_1\n"
+    );
+
+    assert_eq!(
+        h.ok(&["brot", "session", "link", "ses_2", "--continues", "ses_1"]),
+        "ses_2  claude-code  heir  active  outstanding  1 object\n  \
+         started: 2026-11-12T09:00:00.003Z\n  \
+         ses_2 continues ses_1 (human: brot session link)\n  \
+         object: obj_1\n"
+    );
+    assert_eq!(
+        h.err(&[
+            "brot",
+            "session",
+            "link",
+            "ses_1",
+            "--spawned",
+            "ses_2",
+            "--session",
+            "ses_2"
+        ]),
+        "BROT402"
+    );
+    assert_eq!(h.err(&["brot", "session", "link", "ses_1"]), "BROT201");
+    let mut no_tty = Harness::new();
+    no_tty.env.stdin_tty = false;
+    assert_eq!(
+        no_tty.err(&["brot", "session", "link", "ses_1", "--spawned", "ses_2"]),
+        "BROT402"
+    );
 }

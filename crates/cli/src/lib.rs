@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bitrot_sanitation_core::context::{self, ContextInputs};
-use bitrot_sanitation_core::ports::{Clock, FsPort, GitPort, Ports};
+use bitrot_sanitation_core::ports::{Clock, FsPort, GitPort, LivenessPort, Ports};
 use bitrot_sanitation_core::service::{HostFacts, Services, origin_from_argv};
 use bitrot_sanitation_core::store::Store;
 use bitrot_sanitation_core::types::TypeRegistry;
@@ -130,6 +130,8 @@ pub struct Runtime<'a> {
     pub open_store: &'a dyn Fn() -> Result<Arc<dyn Store>, BrotError>,
     /// Installs logging at the chosen level (`None`: no flag given).
     pub init_logging: &'a dyn Fn(Option<LogLevel>),
+    /// Session liveness facts (design §10.4).
+    pub liveness: &'a dyn LivenessPort,
 }
 
 /// Global flags (design §12.1; R4.1, R4.4, R4.5).
@@ -370,6 +372,7 @@ where
         caller: &caller,
         cwd,
         origin: &origin,
+        liveness: rt.liveness,
     };
     let result = commands::execute(command, &svc, &call).map_err(fail)?;
     render::render(&result, format, out).map_err(CliError::Stdout)

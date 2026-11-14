@@ -319,3 +319,107 @@ impl Clock for FixedClock {
         now
     }
 }
+
+/// A scripted [`LivenessPort`](crate::ports::LivenessPort): processes,
+/// file modification times, and native session lists set by the test.
+#[derive(Debug, Default)]
+pub struct FakeLiveness {
+    processes: Mutex<BTreeMap<i64, String>>,
+    mtimes: Mutex<BTreeMap<PathBuf, jiff::Timestamp>>,
+    native: Mutex<BTreeMap<&'static str, BTreeSet<String>>>,
+    failing: Mutex<bool>,
+}
+
+impl FakeLiveness {
+    /// Nothing running, no files, no native lists.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Process `pid` is running and started at `started`.
+    pub fn process(&self, pid: i64, started: &str) -> &Self {
+        self.processes
+            .lock()
+            .expect("fake liveness lock")
+            .insert(pid, started.to_owned());
+        self
+    }
+
+    /// Process `pid` has exited.
+    pub fn kill(&self, pid: i64) -> &Self {
+        self.processes
+            .lock()
+            .expect("fake liveness lock")
+            .remove(&pid);
+        self
+    }
+
+    /// `path` exists and was last modified at `at`.
+    pub fn modified_at(&self, path: impl AsRef<Path>, at: jiff::Timestamp) -> &Self {
+        self.mtimes
+            .lock()
+            .expect("fake liveness lock")
+            .insert(path.as_ref().to_path_buf(), at);
+        self
+    }
+
+    /// `harness` has a native session list holding exactly `ids`.
+    pub fn native_list(&self, harness: crate::model::Harness, ids: &[&str]) -> &Self {
+        self.native.lock().expect("fake liveness lock").insert(
+            harness.as_str(),
+            ids.iter().map(|s| (*s).to_owned()).collect(),
+        );
+        self
+    }
+
+    /// Make every check fail.
+    pub fn fail(&self) -> &Self {
+        *self.failing.lock().expect("fake liveness lock") = true;
+        self
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if *self.failing.lock().expect("fake liveness lock") {
+            Err(io::Error::other("liveness check failed"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl crate::ports::LivenessPort for FakeLiveness {
+    fn process_started(&self, pid: i64) -> io::Result<Option<String>> {
+        self.check()?;
+        Ok(self
+            .processes
+            .lock()
+            .expect("fake liveness lock")
+            .get(&pid)
+            .cloned())
+    }
+
+    fn modified(&self, path: &Path) -> io::Result<Option<jiff::Timestamp>> {
+        self.check()?;
+        Ok(self
+            .mtimes
+            .lock()
+            .expect("fake liveness lock")
+            .get(path)
+            .copied())
+    }
+
+    fn natively_listed(
+        &self,
+        harness: crate::model::Harness,
+        harness_session_id: &str,
+    ) -> io::Result<Option<bool>> {
+        self.check()?;
+        Ok(self
+            .native
+            .lock()
+            .expect("fake liveness lock")
+            .get(harness.as_str())
+            .map(|ids| ids.contains(harness_session_id)))
+    }
+}

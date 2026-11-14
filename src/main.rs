@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bitrot_sanitation::adapters::{GitCli, SystemClock, SystemFs, host_facts};
+use bitrot_sanitation::adapters::{GitCli, SystemClock, SystemFs, SystemLiveness, host_facts};
 use bitrot_sanitation::paths::Dirs;
 use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore};
 use bitrot_sanitation::{BUILD_INFO, crash, database_path, logging};
@@ -164,6 +164,7 @@ impl Parts {
             host: &self.host,
             open_store: self.open.as_ref(),
             init_logging: &logging::init,
+            liveness: &SystemLiveness,
         }
     }
 }

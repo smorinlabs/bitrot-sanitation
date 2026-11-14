@@ -24,8 +24,10 @@ use crate::types::{
     Existence, Locator, RawLocator, TypeRegistry, canonical_pr_url, display_locator,
 };
 
+mod liveness;
 mod scope;
 
+pub use liveness::{Adopted, DEFAULT_STALE_AFTER, LinkKind, LivenessReport, SessionLiveness};
 pub use scope::{CleanupState, Hint};
 
 /// Facts about this machine and binary, recorded on every action

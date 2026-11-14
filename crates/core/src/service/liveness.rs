@@ -1,0 +1,749 @@
+//! Session liveness, orphans, adoption, and manual links (design §10.4;
+//! FR-HOOK-2, FR-SES-3, 4, 7, FR-OBJ-4d).
+//!
+//! [`Services::liveness_check`] computes and writes nothing (for `doctor`);
+//! [`Services::liveness_apply`] computes the same report and writes it.
+//! A session is presumed dead only when every check positively says so; a
+//! check that cannot run keeps it alive.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use serde::Serialize;
+use serde_json::json;
+
+use super::{Services, SessionLinkView, not_found, require_object, summary, usage};
+use crate::context::{Caller, SessionRef};
+use crate::error::{BrotError, ErrorCode};
+use crate::model::{Action, Liveness, ObjectId, SessionId, SessionLinkRow, SessionRow, Source};
+use crate::ports::LivenessPort;
+use crate::service::ObjectSummary;
+use crate::store::{self, StoreRead, StoreTx};
+
+/// `liveness.stale-after` default (design §10.4, §13).
+pub const DEFAULT_STALE_AFTER: jiff::SignedDuration = jiff::SignedDuration::from_hours(6);
+
+/// One checked session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionLiveness {
+    /// The session.
+    pub session: SessionId,
+    /// Liveness as stored before the check.
+    pub stored: Liveness,
+    /// Liveness the checks give.
+    pub computed: Liveness,
+    /// Why, in words.
+    pub reason: String,
+}
+
+/// What a liveness pass found (and, from `apply`, wrote).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct LivenessReport {
+    /// Every `active` session, checked.
+    pub sessions: Vec<SessionLiveness>,
+    /// Objects newly flagged `orphaned`.
+    pub orphaned: Vec<ObjectId>,
+}
+
+/// `session adopt` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Adopted {
+    /// The session whose objects were adopted.
+    pub from: SessionId,
+    /// The adopted objects, after the write.
+    pub objects: Vec<ObjectSummary>,
+}
+
+/// The `session link` kinds (FR-SES-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    /// `src` continues `dst`.
+    Continues,
+    /// `src` was forked from `dst`.
+    ForkedFrom,
+    /// `src` spawned `dst`.
+    Spawned,
+}
+
+impl LinkKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            LinkKind::Continues => "continues",
+            LinkKind::ForkedFrom => "forked_from",
+            LinkKind::Spawned => "spawned",
+        }
+    }
+}
+
+/// The `rule` recorded on a `session link` row.
+const HUMAN_LINK_RULE: &str = "brot session link";
+
+/// Judge one `active` session (design §10.4). Dead needs all of: the PID
+/// gone or reused (or never recorded), the transcript older than
+/// `stale_after`, and no native list naming the session.
+fn judge(
+    port: &dyn LivenessPort,
+    s: &SessionRow,
+    now: jiff::Timestamp,
+    stale_after: jiff::SignedDuration,
+) -> (Liveness, String) {
+    let alive = |why: String| (Liveness::Active, why);
+    let pid = match (s.harness_pid, &s.harness_pid_started) {
+        (None, _) => "no harness PID recorded".to_owned(),
+        (Some(pid), recorded) => match port.process_started(pid) {
+            Err(e) => return alive(format!("cannot check PID {pid}: {e}")),
+            Ok(None) => format!("PID {pid} gone"),
+            Ok(Some(started)) => match recorded {
+                Some(r) if *r != started => format!("PID {pid} reused (start time differs)"),
+                Some(_) => return alive(format!("PID {pid} running")),
+                None => return alive(format!("PID {pid} running; start time not recorded")),
+            },
+        },
+    };
+    let Some(path) = &s.transcript_path else {
+        return alive(format!("{pid}; no transcript recorded"));
+    };
+    let mtime = match port.modified(Path::new(path)) {
+        Err(e) => return alive(format!("{pid}; cannot read transcript: {e}")),
+        Ok(None) => return alive(format!("{pid}; transcript missing")),
+        Ok(Some(t)) => t,
+    };
+    let age = now.duration_since(mtime);
+    if age <= stale_after {
+        return alive(format!("{pid}; transcript written {}s ago", age.as_secs()));
+    }
+    match port.natively_listed(s.harness, &s.harness_session_id) {
+        Err(e) => {
+            return alive(format!(
+                "{pid}; cannot read the {} session list: {e}",
+                s.harness
+            ));
+        }
+        Ok(Some(true)) => return alive(format!("{pid}; listed by {}", s.harness)),
+        Ok(Some(false) | None) => {}
+    }
+    (
+        Liveness::PresumedDead,
+        format!("{pid}; transcript stale for {}s", age.as_secs()),
+    )
+}
+
+/// Objects to flag when `dead` sessions die: in a dead session's scope,
+/// outstanding, not yet flagged, and in no surviving `active` session's
+/// scope (a live owner is not an orphan's).
+fn orphans(r: &dyn StoreRead, dead: &BTreeSet<SessionId>) -> Result<Vec<ObjectId>, BrotError> {
+    if dead.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut owned = BTreeSet::new();
+    for s in r.sessions()? {
+        if s.liveness == Liveness::Active && !dead.contains(&s.id) {
+            owned.extend(r.related_objects(s.id)?.into_iter().map(|o| o.id));
+        }
+    }
+    let mut out = BTreeSet::new();
+    for d in dead {
+        for o in r.related_objects(*d)? {
+            if o.status.is_outstanding() && !o.orphaned && !owned.contains(&o.id) {
+                out.insert(o.id);
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+fn resolve_session(r: &dyn StoreRead, s: &SessionRef) -> Result<SessionRow, BrotError> {
+    match s {
+        SessionRef::Id(id) => r.session(*id)?,
+        SessionRef::Harness(h, hid) => r.session_by_harness(*h, hid)?,
+    }
+    .ok_or_else(|| not_found("such session"))
+}
+
+fn need_session(caller: &Caller) -> Result<(), BrotError> {
+    if caller.session.is_some() {
+        return Ok(());
+    }
+    Err(
+        usage("adopting needs a calling session: a live session takes the objects on")
+            .with_hint("set --session or BROT_SESSION"),
+    )
+}
+
+impl Services<'_> {
+    fn judge_all(
+        &self,
+        port: &dyn LivenessPort,
+        stale_after: jiff::SignedDuration,
+    ) -> Result<Vec<SessionLiveness>, BrotError> {
+        let now = self.clock.now();
+        let sessions = store::read(self.store, |r| r.sessions())?;
+        Ok(sessions
+            .iter()
+            .filter(|s| s.liveness == Liveness::Active)
+            .map(|s| {
+                let (computed, reason) = judge(port, s, now, stale_after);
+                SessionLiveness {
+                    session: s.id,
+                    stored: s.liveness,
+                    computed,
+                    reason,
+                }
+            })
+            .collect())
+    }
+
+    /// Check every `active` session and report which would become
+    /// `presumed-dead` and which objects would become `orphaned`. Writes
+    /// nothing (`doctor` report-only, FR-STAT-9).
+    ///
+    /// # Errors
+    /// Storage failure. Port failures keep the session alive instead.
+    pub fn liveness_check(
+        &self,
+        port: &dyn LivenessPort,
+        stale_after: jiff::SignedDuration,
+    ) -> Result<LivenessReport, BrotError> {
+        let sessions = self.judge_all(port, stale_after)?;
+        let dead = sessions
+            .iter()
+            .filter(|s| s.computed == Liveness::PresumedDead)
+            .map(|s| s.session)
+            .collect();
+        let orphaned = store::read(self.store, |r| orphans(r, &dead))?;
+        Ok(LivenessReport { sessions, orphaned })
+    }
+
+    /// [`Self::liveness_check`], then write it in one transaction: each
+    /// checked session's liveness and check time, and the `orphaned` flag.
+    /// Only the `active` to `presumed-dead` transition flags objects, so
+    /// an adopted object stays adopted on later passes. No action is
+    /// logged: an action would bring the objects into the caller's scope.
+    ///
+    /// # Errors
+    /// Storage failure.
+    pub fn liveness_apply(
+        &self,
+        port: &dyn LivenessPort,
+        stale_after: jiff::SignedDuration,
+    ) -> Result<LivenessReport, BrotError> {
+        let sessions = self.judge_all(port, stale_after)?;
+        let now = self.now();
+        store::write(self.store, |tx| {
+            let mut written = Vec::new();
+            let mut dead = BTreeSet::new();
+            for s in &sessions {
+                // A session that ended or was judged meanwhile is left as is.
+                if tx.session(s.session)?.map(|r| r.liveness) != Some(Liveness::Active) {
+                    continue;
+                }
+                tx.set_session_liveness(s.session, s.computed, &now)?;
+                if s.computed == Liveness::PresumedDead {
+                    dead.insert(s.session);
+                }
+                written.push(s.clone());
+            }
+            let orphaned = orphans(tx, &dead)?;
+            for o in &orphaned {
+                tx.set_orphaned(*o, true, &now)?;
+            }
+            Ok(LivenessReport {
+                sessions: written,
+                orphaned,
+            })
+        })
+    }
+
+    fn adopt_one(
+        &self,
+        tx: &mut dyn StoreTx,
+        actor: super::Actor,
+        id: ObjectId,
+        from: Option<SessionId>,
+        now: &str,
+    ) -> Result<ObjectSummary, BrotError> {
+        let was = require_object(tx, id)?.orphaned;
+        self.log(
+            tx,
+            actor,
+            Action::Adopt,
+            Some(id),
+            &json!({"was_orphaned": was, "from": from}),
+            now,
+        )?;
+        tx.set_orphaned(id, false, now)?;
+        summary(tx, &require_object(tx, id)?)
+    }
+
+    /// `object adopt` (FR-SES-7): the calling session takes the object on.
+    /// Appends an `adopt` action, which puts the object in the caller's
+    /// scope, and clears `orphaned`.
+    ///
+    /// # Errors
+    /// `BROT201` with no calling session; `BROT301`; storage failure.
+    pub fn object_adopt(&self, caller: &Caller, id: ObjectId) -> Result<ObjectSummary, BrotError> {
+        need_session(caller)?;
+        let now = self.now();
+        store::write(self.store, |tx| {
+            require_object(tx, id)?;
+            let actor = self.actor(tx, caller, &now)?;
+            self.adopt_one(tx, actor, id, None, &now)
+        })
+    }
+
+    /// `session adopt` (FR-SES-7): adopt every object in `from`'s D-21
+    /// scope, one `adopt` action each.
+    ///
+    /// # Errors
+    /// `BROT201` with no calling session or when adopting from itself;
+    /// `BROT301`; storage failure.
+    pub fn session_adopt(&self, caller: &Caller, from: &SessionRef) -> Result<Adopted, BrotError> {
+        need_session(caller)?;
+        let now = self.now();
+        store::write(self.store, |tx| {
+            let from = resolve_session(tx, from)?.id;
+            let actor = self.actor(tx, caller, &now)?;
+            if actor.session_id() == Some(from) {
+                return Err(usage(format!("{from} cannot adopt its own objects")));
+            }
+            let ids: Vec<ObjectId> = tx.related_objects(from)?.iter().map(|o| o.id).collect();
+            let objects = ids
+                .into_iter()
+                .map(|id| self.adopt_one(tx, actor, id, Some(from), &now))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Adopted { from, objects })
+        })
+    }
+
+    /// `session link` (FR-SES-3): a human at a terminal records a link,
+    /// `link_source=human`. Idempotent on (src, dst, kind).
+    ///
+    /// # Errors
+    /// `BROT402` unless the caller is `human` (which needs a TTY, §10.2);
+    /// `BROT201` for a self-link; `BROT301`; storage failure.
+    pub fn session_link(
+        &self,
+        caller: &Caller,
+        src: &SessionRef,
+        kind: LinkKind,
+        dst: &SessionRef,
+    ) -> Result<SessionLinkView, BrotError> {
+        if caller.source != Source::Human {
+            return Err(BrotError::new(
+                ErrorCode::TrustRefused,
+                format!(
+                    "a {} caller cannot link sessions; only a human at a terminal can",
+                    caller.source
+                ),
+            )
+            .with_hint("run it from a terminal with no session set"));
+        }
+        let now = self.now();
+        store::write(self.store, |tx| {
+            let (s, d) = (resolve_session(tx, src)?.id, resolve_session(tx, dst)?.id);
+            if s == d {
+                return Err(usage("a session cannot be linked to itself"));
+            }
+            let row = SessionLinkRow {
+                src: s,
+                dst: d,
+                kind: kind.as_str().to_owned(),
+                link_source: "human".to_owned(),
+                rule: HUMAN_LINK_RULE.to_owned(),
+            };
+            let added = tx.insert_session_link(&row, &now)?;
+            let actor = self.actor(tx, caller, &now)?;
+            self.log(
+                tx,
+                actor,
+                Action::Link,
+                None,
+                &json!({"src": s, "dst": d, "kind": row.kind, "added": added}),
+                &now,
+            )?;
+            Ok(SessionLinkView {
+                src: s,
+                dst: d,
+                kind: row.kind,
+                link_source: row.link_source,
+                rule: row.rule,
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fakes::{FakeFs, FakeGit, FakeLiveness, FixedClock};
+    use crate::model::{Harness, SessionProcess};
+    use crate::ports::Ports;
+    use crate::service::{HostFacts, RegisterRequest};
+    use crate::store::InMemoryStore;
+    use crate::types::{RawLocator, TypeRegistry, builtin_registry};
+
+    const STARTED: &str = "Thu Nov 12 08:00:00 2026";
+
+    struct World {
+        store: InMemoryStore,
+        types: TypeRegistry,
+        fs: FakeFs,
+        git: FakeGit,
+        clock: FixedClock,
+        host: HostFacts,
+        live: FakeLiveness,
+    }
+
+    /// 2026-11-12T09:00:00Z, the fixed clock's start.
+    fn t0() -> jiff::Timestamp {
+        jiff::Timestamp::from_second(1_794_474_000).unwrap()
+    }
+
+    fn hours_ago(h: i64) -> jiff::Timestamp {
+        t0().checked_sub(jiff::SignedDuration::from_hours(h))
+            .unwrap()
+    }
+
+    impl World {
+        fn new() -> Self {
+            let fs = FakeFs::new();
+            fs.dir("/w");
+            Self {
+                store: InMemoryStore::new(),
+                types: builtin_registry(),
+                fs,
+                git: FakeGit::new(),
+                clock: FixedClock::new(t0()),
+                host: HostFacts {
+                    hostname: "h".to_owned(),
+                    os_user: "u".to_owned(),
+                    brot_version: "0.3.0".to_owned(),
+                },
+                live: FakeLiveness::new(),
+            }
+        }
+
+        fn svc(&self) -> Services<'_> {
+            Services {
+                store: &self.store,
+                types: &self.types,
+                ports: Ports {
+                    fs: &self.fs,
+                    git: &self.git,
+                },
+                clock: &self.clock,
+                host: &self.host,
+            }
+        }
+
+        /// A session with an optional recorded PID (started at `STARTED`)
+        /// and transcript `/w/<name>.jsonl`, plus one registered object.
+        fn session(&self, name: &str, pid: Option<i64>, transcript: bool) -> (SessionId, ObjectId) {
+            let o = self.register(name, name);
+            let s = store::read(&self.store, |r| {
+                r.session_by_harness(Harness::ClaudeCode, name)
+            })
+            .unwrap()
+            .unwrap()
+            .id;
+            store::write(&self.store, |tx| {
+                tx.set_session_process(
+                    s,
+                    &SessionProcess {
+                        transcript_path: transcript.then(|| format!("/w/{name}.jsonl")),
+                        harness_pid: pid,
+                        harness_pid_started: pid.map(|_| STARTED.to_owned()),
+                    },
+                )
+            })
+            .unwrap();
+            (s, o)
+        }
+
+        fn register(&self, session: &str, path: &str) -> ObjectId {
+            self.svc()
+                .register(
+                    &agent(session),
+                    &RegisterRequest {
+                        type_key: "file".to_owned(),
+                        raw: RawLocator::new(path, "/w"),
+                        origin: "test".to_owned(),
+                        note: None,
+                        blockers: Vec::new(),
+                    },
+                )
+                .unwrap()
+                .object
+                .id
+        }
+
+        fn apply(&self) -> LivenessReport {
+            self.svc()
+                .liveness_apply(&self.live, DEFAULT_STALE_AFTER)
+                .unwrap()
+        }
+
+        fn liveness(&self, s: SessionId) -> Liveness {
+            store::read(&self.store, |r| r.session(s))
+                .unwrap()
+                .unwrap()
+                .liveness
+        }
+
+        fn orphaned(&self, o: ObjectId) -> bool {
+            store::read(&self.store, |r| r.object(o))
+                .unwrap()
+                .unwrap()
+                .orphaned
+        }
+    }
+
+    fn agent(session: &str) -> Caller {
+        Caller {
+            session: Some(SessionRef::Harness(Harness::ClaudeCode, session.to_owned())),
+            source: Source::Agent,
+        }
+    }
+
+    fn human() -> Caller {
+        Caller {
+            session: None,
+            source: Source::Human,
+        }
+    }
+
+    /// P03-TS04: PID gone plus a stale transcript gives `presumed-dead`;
+    /// its objects become `orphaned`; `session adopt` clears it, and a
+    /// later pass does not flag it again.
+    #[test]
+    fn a_dead_session_orphans_its_objects_until_adopted() {
+        let w = World::new();
+        let (s, o) = w.session("dead", Some(101), true);
+        w.live.modified_at("/w/dead.jsonl", hours_ago(7));
+
+        let check = w
+            .svc()
+            .liveness_check(&w.live, DEFAULT_STALE_AFTER)
+            .unwrap();
+        assert_eq!(check.sessions[0].computed, Liveness::PresumedDead);
+        assert_eq!(check.orphaned, vec![o]);
+        assert_eq!(w.liveness(s), Liveness::Active, "check writes nothing");
+        assert!(!w.orphaned(o), "check writes nothing");
+
+        let report = w.apply();
+        assert_eq!(report.orphaned, vec![o]);
+        assert_eq!(w.liveness(s), Liveness::PresumedDead);
+        assert!(w.orphaned(o));
+        let checked = store::read(&w.store, |r| r.session(s)).unwrap().unwrap();
+        assert!(checked.liveness_checked_at.is_some());
+
+        let adopted = w
+            .svc()
+            .session_adopt(&agent("heir"), &SessionRef::Id(s))
+            .unwrap();
+        assert_eq!(adopted.from, s);
+        assert_eq!(adopted.objects.len(), 1);
+        assert!(!adopted.objects[0].orphaned);
+        assert!(!w.orphaned(o));
+        let heir = store::read(&w.store, |r| {
+            r.session_by_harness(Harness::ClaudeCode, "heir")
+        })
+        .unwrap()
+        .unwrap();
+        let in_scope = store::read(&w.store, |r| r.related_objects(heir.id)).unwrap();
+        assert_eq!(
+            in_scope.len(),
+            1,
+            "adoption puts the object in the heir's scope"
+        );
+        let actions = store::read(&w.store, |r| r.actions(Some(o))).unwrap();
+        let adopt = actions.iter().find(|a| a.action == Action::Adopt).unwrap();
+        assert_eq!(adopt.session_id, Some(heir.id));
+
+        assert!(w.apply().orphaned.is_empty());
+        assert!(
+            !w.orphaned(o),
+            "a later pass leaves the adopted object alone"
+        );
+    }
+
+    #[test]
+    fn a_running_or_fresh_session_stays_active() {
+        let w = World::new();
+        let (running, _) = w.session("running", Some(101), true);
+        w.live.process(101, STARTED);
+        w.live.modified_at("/w/running.jsonl", hours_ago(9));
+        let (fresh, _) = w.session("fresh", Some(102), true);
+        w.live.modified_at("/w/fresh.jsonl", hours_ago(5));
+        let (reused, ro) = w.session("reused", Some(103), true);
+        w.live.process(103, "Thu Nov 12 08:30:00 2026");
+        w.live.modified_at("/w/reused.jsonl", hours_ago(9));
+        let report = w.apply();
+        assert_eq!(w.liveness(running), Liveness::Active);
+        assert_eq!(w.liveness(fresh), Liveness::Active);
+        assert_eq!(
+            w.liveness(reused),
+            Liveness::PresumedDead,
+            "a reused PID is not the harness"
+        );
+        assert_eq!(report.orphaned, vec![ro]);
+        assert_eq!(report.sessions.len(), 3);
+    }
+
+    /// The safer choice wherever a fact is missing or a check fails.
+    #[test]
+    fn what_cannot_be_proven_dead_stays_active() {
+        let w = World::new();
+        let (no_transcript, _) = w.session("no-transcript", Some(101), false);
+        let (missing, _) = w.session("missing", Some(102), true);
+        let (bare, _) = w.session("bare", None, false);
+        w.apply();
+        for s in [no_transcript, missing, bare] {
+            assert_eq!(w.liveness(s), Liveness::Active, "{s}");
+        }
+
+        let w = World::new();
+        let (s, o) = w.session("x", Some(101), true);
+        w.live.modified_at("/w/x.jsonl", hours_ago(7)).fail();
+        assert!(w.apply().orphaned.is_empty());
+        assert_eq!(
+            w.liveness(s),
+            Liveness::Active,
+            "a failing port keeps it alive"
+        );
+        assert!(!w.orphaned(o));
+    }
+
+    /// Design §10.4: with no PID recorded, the transcript and the native
+    /// list decide.
+    #[test]
+    fn without_a_pid_the_transcript_and_native_list_decide() {
+        let w = World::new();
+        let (s, _) = w.session("np", None, true);
+        w.live.modified_at("/w/np.jsonl", hours_ago(7));
+        w.live.native_list(Harness::ClaudeCode, &["np"]);
+        w.apply();
+        assert_eq!(w.liveness(s), Liveness::Active, "listed natively");
+        w.live.native_list(Harness::ClaudeCode, &[]);
+        w.apply();
+        assert_eq!(w.liveness(s), Liveness::PresumedDead);
+    }
+
+    /// An object a live session also has in scope has an owner.
+    #[test]
+    fn objects_a_live_session_still_sees_are_not_orphaned() {
+        let w = World::new();
+        let (_, shared) = w.session("dead", Some(101), true);
+        w.live.modified_at("/w/dead.jsonl", hours_ago(7));
+        let (_, _) = w.session("alive", Some(102), true);
+        w.live
+            .process(102, STARTED)
+            .modified_at("/w/alive.jsonl", hours_ago(1));
+        w.svc()
+            .object_note(&agent("alive"), shared, "mine too")
+            .unwrap();
+        let only = w.register("dead", "only-dead");
+        let report = w.apply();
+        assert_eq!(report.orphaned, vec![only]);
+        assert!(!w.orphaned(shared));
+    }
+
+    #[test]
+    fn ended_sessions_are_not_rechecked() {
+        let w = World::new();
+        let (s, o) = w.session("ended", Some(101), true);
+        w.live.modified_at("/w/ended.jsonl", hours_ago(7));
+        store::write(&w.store, |tx| {
+            tx.set_session_liveness(s, Liveness::Ended, "t")
+        })
+        .unwrap();
+        let report = w.apply();
+        assert!(report.sessions.is_empty());
+        assert_eq!(w.liveness(s), Liveness::Ended);
+        assert!(!w.orphaned(o));
+    }
+
+    #[test]
+    fn object_adopt_clears_the_flag_and_needs_a_session() {
+        let w = World::new();
+        let (_, o) = w.session("dead", Some(101), true);
+        w.live.modified_at("/w/dead.jsonl", hours_ago(7));
+        w.apply();
+        assert!(w.orphaned(o));
+        let e = w.svc().object_adopt(&human(), o).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage);
+        assert!(w.orphaned(o));
+        let after = w.svc().object_adopt(&agent("heir"), o).unwrap();
+        assert!(!after.orphaned);
+        assert_eq!(
+            w.svc()
+                .object_adopt(&agent("heir"), ObjectId(9))
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            w.svc()
+                .session_adopt(
+                    &agent("dead"),
+                    &SessionRef::Harness(Harness::ClaudeCode, "dead".to_owned())
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::Usage
+        );
+    }
+
+    #[test]
+    fn session_link_is_human_only() {
+        let w = World::new();
+        let (a, _) = w.session("a", None, false);
+        let (b, _) = w.session("b", None, false);
+        let (src, dst) = (SessionRef::Id(b), SessionRef::Id(a));
+        for source in [
+            Source::Agent,
+            Source::AgentRequested,
+            Source::Hook,
+            Source::Unattributed,
+        ] {
+            let c = Caller {
+                session: None,
+                source,
+            };
+            let e = w
+                .svc()
+                .session_link(&c, &src, LinkKind::Continues, &dst)
+                .unwrap_err();
+            assert_eq!(e.code, ErrorCode::TrustRefused, "{source}");
+        }
+        let l = w
+            .svc()
+            .session_link(&human(), &src, LinkKind::Continues, &dst)
+            .unwrap();
+        assert_eq!((l.src, l.dst, l.link_source.as_str()), (b, a, "human"));
+        w.svc()
+            .session_link(&human(), &src, LinkKind::Continues, &dst)
+            .unwrap();
+        let links = store::read(&w.store, |r| r.session_links(b)).unwrap();
+        assert_eq!(links.len(), 1, "idempotent");
+        assert_eq!(
+            store::read(&w.store, |r| r.related_sessions(b)).unwrap(),
+            vec![a, b]
+        );
+        let e = w
+            .svc()
+            .session_link(&human(), &src, LinkKind::Spawned, &src)
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage);
+        let e = w
+            .svc()
+            .session_link(
+                &human(),
+                &SessionRef::Id(SessionId(9)),
+                LinkKind::Spawned,
+                &dst,
+            )
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotFound);
+    }
+}
