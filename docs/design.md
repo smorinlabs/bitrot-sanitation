@@ -96,20 +96,30 @@ The library writes to no process stream and installs no signal handler (R67 laye
 **Status (FR-OBJ-4).** One stored status, plus the `orphaned` and `needs_validation` flags. Transitions:
 
 ```
-            register                     blockers all resolved
- (new) ─────────────► active ◄──────────────────────────────► blocked
-                        │  ▲                                     │
-          type checks   │  │ check fails / new blocker          │
-          pass (doctor) ▼  │                                     │
-                      ready ─── clean ──► cleaning ──┬──► cleaned   (hard, trash, worktree/branch/PR ops)
-                                                     └──► quarantined ──purge──► cleaned
-                                                                     └─restore─► active
- any status ──(object found missing by doctor/clean)──► gone
+            register                       blockers all resolved
+ (new) ─────────────► active ◄────────────────────────────────► blocked
+                       │ ▲  │
+         type checks   │ │  │ check fails / new blocker
+         pass (doctor) ▼ │  │
+                      ready │
+                        │   │
+                  clean │   │ clean
+                        ▼   ▼
+                      cleaning ──┬──► cleaned        (hard, trash, worktree/branch/PR effects)
+                        │        └──► quarantined ──purge──► cleaned   (original path still absent)
+                        │                  │          └────► active    (original path re-created)
+                        │                  └──restore──► active
+                        └──release (refusal, effect error, signal)──► prior status (active or ready)
+ active/blocked/ready ──(found missing by doctor or clean)──► gone
+ keep, cleaning, quarantined, cleaned ──(found missing)──► unchanged; reported only
  active/blocked/ready ──(object update --status keep, validate --keep)──► keep   (never cleanable until unpinned)
  keep ──(object update --status active; agent or human only)──► active/blocked
+ cleaned/gone ──(registered again)──► active
 ```
 
-`cleaning` is written by the stage-10 claim transaction (§9), before any effect runs. While an object is `cleaning`, writes that could change its plan refuse with `BROT508`. A crash therefore leaves `cleaning` behind; `brot doctor` reports it, and `doctor --fix` resolves it by the recovery rules in §8.3. `status_checked_at` and `status_reason` are written with every status change (FR-OBJ-4b). As built (v0.2.1): `status_checked_at` moves only on a status change or an existence check (`object mark-cleaned`); notes, links, blocker adds and a plain `object validate` move `updated_at` only. Pinning is allowed only from `active`, `blocked` or `ready`, and unpinning only from `keep`; any other current status refuses with `BROT503`, and `cleaning` with `BROT508`. Unpinning makes an object cleanable again, so it needs an `agent` or `human` caller (`BROT402`); pinning is open to every caller.
+**Existence never overrides intent.** Only `active`, `blocked` and `ready` objects become `gone` when they are found missing. A `keep` object found missing stays `keep` and is reported: `keep` wins over existence until a caller unpins it. A `quarantined` object's original path is absent by design. `cleaning` is left only through §9 stage 10 or `doctor --fix` claim recovery. `cleaned` is final until a new registration revives it. This rule binds every writer, including P03's `doctor` (§8.3).
+
+`cleaning` is written by the step-10a claim transaction (§9), together with a `clean_claims` row that records the prior status (§3.2, migration 3), before any effect runs. It is left by step 10d (the final status), by the release path (the prior status, re-derived), or by `doctor --fix` recovery from the claim row (§8.3). `derive_status` keeps `cleaning` as it is, so no other writer can end a claim. While an object is `cleaning`, writes that could change its plan refuse with `BROT508` (§9.4). `status_checked_at` and `status_reason` are written with every status change (FR-OBJ-4b). As built (v0.2.1): `status_checked_at` moves only on a status change or an existence check (`object mark-cleaned`); notes, links, blocker adds and a plain `object validate` move `updated_at` only. Pinning is allowed only from `active`, `blocked` or `ready`, and unpinning only from `keep`; any other current status refuses with `BROT503`, and `cleaning` with `BROT508`. Unpinning makes an object cleanable again, so it needs an `agent` or `human` caller (`BROT402`); pinning is open to every caller.
 
 ---
 
@@ -229,9 +239,9 @@ CREATE TABLE blockers (             -- FR-OBJ-6 blocked_by, FR-OBJ-7*
 CREATE TABLE quarantine_items (     -- FR-DEL-11, 14
   id INTEGER PRIMARY KEY, object_id INTEGER NOT NULL REFERENCES objects(id),
   original_path TEXT NOT NULL, quarantine_path TEXT NOT NULL,
-  method TEXT NOT NULL CHECK (method IN ('rename','copy-verify-delete')),
+  method TEXT NOT NULL CHECK (method IN ('rename','copy-verify-delete')),  -- P05 writes 'rename' only (§9.5, Q-A)
   state TEXT NOT NULL CHECK (state IN ('pending','held','abandoned','restored','purged')),
-  created_at TEXT NOT NULL,         -- the stage-10 claim; the row exists before the move (§9)
+  created_at TEXT NOT NULL,         -- the step-10a claim; the row exists before the move (§9)
   moved_at TEXT, closed_at TEXT
 ) STRICT;
 
@@ -283,9 +293,29 @@ The action-list extension beyond FR-OBJ-11's ten names covers other requirements
 
 FR-OBJ-11's ten names are a subset, unchanged.
 
+**Migration 3 (P05, not yet written).** P05 adds this forward-only step (§4) as `src/migrations/003_clean_claims.sql`. It adds no action name: the `action_log` `CHECK` list stays as it is, and the clean pipeline's outcomes (done, released, recovered) live in `detail` of the existing `clean`, `update` and `doctor-fix` actions.
+
+```sql
+CREATE TABLE clean_claims (         -- §9 step 10a; one row per object in `cleaning`
+  object_id    INTEGER PRIMARY KEY REFERENCES objects(id),
+  prior_status TEXT NOT NULL CHECK (prior_status IN ('active','ready')),  -- restored by a release
+  prior_reason TEXT NOT NULL,
+  session_id   INTEGER REFERENCES sessions(id),     -- the claiming session; NULL for human / unattributed
+  mode         TEXT CHECK (mode IN ('quarantine','trash','hard')),  -- NULL for types without a delete mode
+  backup_ref   TEXT,                -- the planned refs/brot/backup/<obj-id>/<n>, for git types (§6.2)
+  created_at   TEXT NOT NULL
+) STRICT;
+
+-- One live quarantine row per object (§9 step 10a).
+CREATE UNIQUE INDEX quarantine_items_one_live
+  ON quarantine_items(object_id) WHERE state IN ('pending','held');
+```
+
+A claim row exists exactly while its object is `cleaning`: step 10a inserts it in the same transaction that writes `cleaning`, and step 10d, the release path and `doctor --fix` recovery delete it in the transaction that ends `cleaning`. `db prune` (P03) skips any object that has a `clean_claims` row or a `pending` or `held` quarantine row. If owner decision Q-A chooses option B (copy, verify, delete), this migration also gains a manifest digest column on `quarantine_items`; option A needs none.
+
 ### 3.3 Indexes
 
-`registrations(object_id)`, `action_log(session_id, object_id)`, `action_log(object_id, ts)`, `blockers(object_id, state)`, `session_links(src, kind)`, `objects(status)`.
+`registrations(object_id)`, `action_log(session_id, object_id)`, `action_log(object_id, ts)`, `blockers(object_id, state)`, `session_links(src, kind)`, `objects(status)`. Migration 3 adds the partial unique index `quarantine_items_one_live`.
 
 ### 3.4 Trust is derived, never stored twice
 
@@ -311,7 +341,7 @@ A `proptest` (R33) generates random session-link graphs and asserts that both st
 
 - **Mechanism.** `rusqlite_migration::Migrations` with a `const` list of `M::up(...)` SQL steps embedded in the binary. The schema version is SQLite's `PRAGMA user_version`, which `rusqlite_migration` manages. Steps are forward-only: no `down` SQL is shipped.
 - **Transactions.** `Migrations::to_latest` applies pending steps inside one `rusqlite` transaction and sets `user_version` before committing. The source shows `let tx = conn.transaction()?` … `set_user_version(&tx, target_version)?`, at `rusqlite_migration/src/lib.rs`, read 2026-11-12. That transaction is deferred, so `brot` does not rely on it for mutual exclusion; the lock file below provides it.
-- **Sequence.** Any command except `brot hook …` and a report-only `brot doctor` (FR-STAT-9 writes nothing) runs this sequence when `pending_migrations(conn) > 0`:
+- **Sequence.** Any command except `brot hook …`, a report-only `brot doctor` (FR-STAT-9 writes nothing) and `brot object clean --dry-run` (§9.3: reports `BROT501` and stops) runs this sequence when `pending_migrations(conn) > 0`:
   1. Take an exclusive advisory lock on `<data>/brot/migrate.lock` with `std::fs::File::lock` (safe std API, stable since Rust 1.89).
   2. Re-read `pending_migrations`. If it is now 0, another process migrated, so unlock and continue.
   3. Back up with `VACUUM INTO '<data>/brot/backups/brot-v<from>-<ts>-<pid>.db'`. SQLite documents that the output "is a consistent snapshot of the original database" and that the target must not already hold content. The PID in the name keeps names unique. `VACUUM` cannot run inside a transaction, which is why the backup comes before `to_latest`, under the file lock instead.
@@ -387,18 +417,50 @@ The verbs map to D-20's list as follows:
 
 ### 6.2 Built-in types
 
-| Type | `check` (FR-DEL-4) | `evaluate` conditions | `plan_clean` effects |
+| Type | `check` (FR-DEL-4; refusal keys in §9.2) | `evaluate` conditions | `plan_clean` effects |
 |---|---|---|---|
-| `file`, `directory` | Sanity pass only | `path-absent` | `Quarantine` / `Trash` / `Unlink` of the path set, per mode (FR-DEL-10–13) |
-| `worktree` | `git status --porcelain=v2 --untracked-files=all --ignore-submodules=none` is empty (no uncommitted or untracked changes). The explicit flags override a user's `status.showUntrackedFiles=no`, which would otherwise hide untracked files. Every commit on the worktree's HEAD is reachable from some remote-tracking ref (`git rev-list HEAD --not --remotes` is empty) | `path-absent` | `GitWorktreeRemove` (`git worktree remove <path>`). `--force` is added only when the stage-7 override gate cleared a stage-4 refusal for this object. No `git worktree prune`: it acts on every worktree in the repository, and `remove` already deletes the target's administrative entry (FR-DEL-6). |
-| `branch` (local) | Merged into its base (`git merge-base --is-ancestor`), or its head commit exists on a remote (`git branch -r --contains <sha>`) | `branch-merged` | `GitUpdateRef refs/brot/backup/<obj-id> <sha>`, then `git branch -d` |
-| `branch` (remote) | Head fetched and recorded; lease target equals the recorded SHA | `branch-merged` | `GitFetch`, `GitUpdateRef refs/brot/backup/<obj-id> <sha>`, `GitPushDeleteLeased` (FR-DEL-7 command verbatim) |
-| `pr` | None (closing is reversible) | `pr-merged-or-closed` | Open: `GhPrClose`. Merged or closed: `MarkOnly` |
-| `cloud` | None | `cloud-gone` (runs the check command, if one is registered) | `PrintCommand` only (FR-CLOUD-3) |
-| `custom` | None; always needs a human or `--force-agent` unless a check command exists | — | `MarkOnly` (a recorded clean) |
+| `file`, `directory` | Sanity pass only (§9 stage 6) | `path-absent` | `Quarantine` / `Trash` / `Unlink` of the root, per mode (FR-DEL-10–13, §9.5) |
+| `worktree` | In order, each a refusal key: HEAD has a commit (`git rev-parse --verify --quiet HEAD`; else `unborn-head`); not locked (`git worktree list --porcelain`; else `locked`); `git status --porcelain=v2 --untracked-files=all --ignore-submodules=none` is empty (else `dirty-tree`; the explicit flags override a user's `status.showUntrackedFiles=no`); no `skip-worktree` or `assume-unchanged` entry (`git ls-files -v` shows no `S` and no lowercase tag; else `hidden-changes`); no initialized submodule (a mode-`160000` entry in `git ls-files --stage` whose path holds a `.git`; else `submodules`); no ignored entry outside `delete.worktree-disposable` (`git status --porcelain=v2 --ignored=matching --untracked-files=all`; else `ignored-files`, **Pending owner decision Q-B**); every commit on HEAD is on some remote-tracking ref (`git rev-list HEAD --not --remotes` is empty; else `unpushed-commits`) | `path-absent` | `GitBackupRef` (HEAD, below), then `GitWorktreeRemove`: `git -c status.showUntrackedFiles=all worktree remove <path>`, so git itself refuses a file created after the check. `--force` (once) is added only when the override gate cleared `dirty-tree` or `submodules` (§9.2). No `git worktree prune`: it acts on every worktree in the repository, and `remove` already deletes the target's administrative entry (FR-DEL-6). |
+| `branch` (local) | Not checked out in any worktree (`git worktree list --porcelain`; else `checked-out`); at the recorded SHA, merged into its base (`git merge-base --is-ancestor <sha> <base>`) or on a remote (`git branch -r --contains <sha>`), else `unmerged` | `branch-merged` | `GitBranchDeleteLocal`: one ref transaction through `git update-ref --stdin` (below) that creates the backup ref and deletes `refs/heads/<name>` only if it still points at `<sha>`. Then `git config --remove-section branch.<name>`, best effort: a failure is recorded in the `clean` action's `detail` and is not an error. No `git branch -d`: it checks the configured upstream or HEAD instead of brot's predicate, and deletes without comparing the ref's old value. |
+| `branch` (remote) | Local only (no network, C5): the remote has exactly one push URL (`git remote get-url --push --all <remote>`), and that URL and the fetch URL (`git remote get-url <remote>`), with userinfo stripped as §2 stores it, both equal the recorded URL; else `remote-url` | `branch-merged` | `GitFetchPinned`, `GitBackupRef`, `GitPushDeleteLeased` (FR-DEL-7 command verbatim), below. The plan's lease target is the tracking ref's SHA when one exists, otherwise "fetched at execution" |
+| `pr` | None (closing is reversible) | `pr-merged-or-closed` | Stage 5 reads the state (`gh pr view <url> --json state`). Open: `GhPrClose` (`gh pr close <url>`). Merged or closed: `MarkOnly` |
+| `cloud` | None | `cloud-gone` (runs the check command, if one is registered) | `PrintCommand` only (FR-CLOUD-3). Printing proves nothing was deleted, so brot takes no claim and writes no status: the object keeps its status until `object mark-cleaned` (P06). The final status after such a plan is never `cleaned` |
+| `custom` | `no-check` unless a check command exists: needs a human `--force` or `--force-agent` with `--override BROT504:no-check` | — | `MarkOnly` (a recorded clean) |
 | any | — | `object-cleaned` (evaluated by core from the store, not by a type) | — |
 
-The local-branch backup ref is a design addition: it costs one `update-ref` and makes a local branch restorable the same way FR-DEL-7 makes a remote one. File and directory modes (quarantine, trash, hard) apply only to `file` and `directory`, as D-4 scopes them. A worktree is recoverable because its check demands a clean tree and remote-reachable commits. Ignored files are the exception: `git worktree remove` deletes them without refusing, so `plan_clean` lists them (`git status --porcelain=v2 --ignored`) in the printed plan, and the deny list and sanity pass see them. T4 conflict C-4 asks for more (§15).
+**Backup refs** (FR-DEL-7, design addition for worktrees and local branches). Every branch or worktree HEAD that a clean removes is first pinned under `refs/brot/backup/<obj-id>/<n>` in the primary repository. `<n>` is 1 plus the highest `<n>` already under `refs/brot/backup/<obj-id>/` (`git for-each-ref`, read in stage 5). It is recorded in the `clean_claims` row in step 10a, so recovery knows which ref the attempt made. The ref is created only if absent: the `create` command of `git update-ref --stdin` fails when the ref exists, and that refuses with `BROT509` and releases. The ref name and its SHA go into the `clean` action's `detail`. brot never moves or deletes a backup ref in v1, so a second clean of a re-registered object never overwrites the first one's history. FR-DEL-7 names the ref `refs/brot/backup/<object-id>`; the per-attempt suffix is a departure (§9.7). brot never writes the bare FR-DEL-7 name, which would also collide with the `<obj-id>/` directory of refs.
+
+**Ref transactions.** `GitBackupRef` and `GitBranchDeleteLocal` send one transaction on stdin to `git update-ref --stdin`:
+
+```
+start
+create refs/brot/backup/<obj-id>/<n> <sha>
+delete refs/heads/<name> <sha>          # GitBranchDeleteLocal only: refused if the branch moved
+prepare
+commit
+```
+
+For a worktree, `<sha>` is the HEAD checked in stage 4 and re-checked in step 10b, and the transaction runs in the worktree with `verify HEAD <sha>` before `create`. A moved branch or HEAD fails the transaction, which creates nothing and releases with `BROT509`.
+
+**Remote-branch effects.**
+1. `GitFetchPinned` fetches the one ref and nothing else, with pruning and tag fetching off whatever the user's config says:
+   `git -c fetch.prune=false -c fetch.pruneTags=false -c remote.<remote>.prune=false -c remote.<remote>.pruneTags=false fetch --no-tags <remote> +refs/heads/<name>:refs/remotes/<remote>/<name>`.
+   - The fetched SHA differs from the planned lease target: `BROT507`, release, report the new head.
+   - The remote ref does not exist (git reports "couldn't find remote ref"): the branch is already deleted on the server. If a tracking ref exists, one `git update-ref --stdin` transaction creates the backup ref at its SHA and deletes `refs/remotes/<remote>/<name>` at that SHA. The clean then finishes as `cleaned`, with `detail` `already-absent`; with no tracking ref there is nothing local to keep, and `detail` says so.
+   - Any other fetch failure: `BROT102`, release.
+2. `GitBackupRef` at the fetched SHA.
+3. `GitPushDeleteLeased`: `git push --delete --force-with-lease=refs/heads/<name>:<sha> <remote> <name>`. A refused lease is `BROT507`, release, report the new head. On success git also deletes the local tracking ref.
+
+The remote is addressed by its name, never by the stored URL, because the stored URL has its userinfo stripped (§2). The one-push-URL rule above is what pins the name to the recorded repository; step 10b re-runs it, so a `git remote set-url` after planning refuses.
+
+**`GitCli` rules** (every call, every type):
+- It passes an argument vector with `-C <repo>`, never a shell.
+- It removes the repository-selection variables `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY` and `GIT_NAMESPACE` from the child's environment.
+- It sets `GIT_TERMINAL_PROMPT=0`, so git never waits for credentials. Read-only calls also set `GIT_OPTIONAL_LOCKS=0` (the `--no-optional-locks` global option), so `git status` never rewrites the index.
+- Network calls (`fetch`, `push`) and every `gh` call are killed after 120 s, which is `BROT102`.
+- A call passes only on exit status 0 **and** the expected output. A non-zero exit is `BROT103`, never a pass: `git rev-list HEAD` on an unborn HEAD exits 128 with empty stdout.
+
+**Recoverability.** A worktree is recoverable through its check (a clean tree and commits on a remote-tracking ref) and its HEAD backup ref. The check reads local tracking refs only, so a stale `origin/topic` can pass it; the backup ref is the guarantee, not the check (§9.6). **Ignored files** are listed in the plan (`git status --porcelain=v2 --ignored`). With working default option A of **Pending owner decision Q-B**, an ignored entry refuses (`BROT504:ignored-files`, overridable) unless some component of its path relative to the worktree root matches `delete.worktree-disposable` (default `["target/", "node_modules/", ".venv/", "build/", "dist/", "__pycache__/", ".DS_Store"]`; a trailing `/` matches directories only). File and directory modes (quarantine, trash, hard) apply only to `file` and `directory`, as D-4 scopes them. T4 conflict C-4 asks for an archive mode (§15).
 
 ### 6.3 Contract test suite
 
@@ -409,11 +471,12 @@ The local-branch backup ref is a design addition: it costs one `update-ref` and 
 | C1 | `canonicalize` is deterministic and idempotent: `canonicalize(canonicalize(x)) == canonicalize(x)`. Property-tested (`proptest`) over generated paths and URLs. |
 | C2 | `canonicalize` and `locate` make no network call (the fake forge and `git fetch`/`push` panic). This supports FR-HOOK-7. |
 | C3 | `evaluate` never returns `Err`. A port failure becomes `Unknown`, and `Unknown` never satisfies a blocker. |
-| C4 | Every path an `execute` touches is inside `plan.roots`, and every effect executed is in `plan.effects`, in order. The recording fakes check this. |
-| C5 | `plan_clean` is pure with respect to mutation: running it twice yields equal plans and records no mutating fake call. `--dry-run` prints exactly that plan (FR-DEL-5). |
-| C6 | `check` returning `Refuse` stops `object clean` unless an override is present, and the deny list stops it even then. This is asserted through the core clean service with each type plugged in. |
-| C7 | After a successful `execute`, `locate` returns `Gone` (or `Unknown` for `cloud` and `custom`). |
+| C4 | Every path an `execute` removes or moves away is inside `plan.roots`. Every path it creates is in `plan.destinations` (the quarantine item path and its `<n>.purging` sibling, §9.5). The only other paths it may change are the git administrative files that a listed git effect edits, which the plan names in `plan.git_admin`: `<common-dir>/worktrees/<name>/` for `git worktree remove`, the refs named in the plan, and the `branch.<name>` config section. Every effect executed is in `plan.effects`, in order. The recording fakes check all four. |
+| C5 | `plan_clean` is pure with respect to mutation: running it twice yields equal plans, records no mutating fake call, and makes only read-only git calls with `GIT_OPTIONAL_LOCKS=0`. `--dry-run` prints exactly that plan (FR-DEL-5). |
+| C6 | `check` returning `Refuse` stops `object clean` unless an override names that refusal's key and the key is overridable (§9.2); the deny list stops it even then. This is asserted through the core clean service with each type plugged in. |
+| C7 | After a successful `execute`, the type's postcondition holds. `file`, `directory`, `worktree`, local `branch`: `locate` returns `Gone`. Remote `branch`: the push or the fetch reported the remote ref absent, and the local tracking ref is absent (so `locate` returns `Unknown`, as §2 defines). `pr`: its state is closed or merged; `locate` still reports that it exists. `cloud`, `custom`: unchanged (`Unknown`). |
 | C8 | A type that declares a condition in `conditions()` evaluates it, and never evaluates one it did not declare. |
+| C9 | `check` and `execute` agree. On an unchanged fixture where `check` passes, `execute` succeeds. For every overridable refusal key, `execute` with the effect variant that key selects (§9.2) succeeds. Fixtures include a submodule, a locked worktree, a branch pushed without an upstream, and a remote branch already deleted on the server. |
 
 Real-adapter coverage: the same suite runs a second time for `file`, `directory`, `worktree`, and local `branch` against `SystemFs` and `GitCli` in temporary directories (`slow` class). Remote-branch and PR cases run against a local bare repository and a stub `gh` on `PATH` (`live` class only for real GitHub).
 
@@ -488,65 +551,250 @@ The configuration key is `evaluate.triggers`, an array that defaults to `["on-de
 
 ### 8.3 `doctor` (FR-STAT-3, 9, 10; FR-HOOK-5a, 9; NFR-STO-3)
 
-1. **Compute in memory.** For each object in scope: re-evaluate blockers, check session liveness (§10.4), run `locate`, and call `derive_status`.
+1. **Compute in memory.** For each object in scope: re-evaluate blockers, check session liveness (§10.4), run `locate`, and call `derive_status`. Existence reconciliation follows §2: only `active`, `blocked` and `ready` objects become `gone`; a missing `keep`, `quarantined`, `cleaning` or `cleaned` object is reported and never changed to `gone`. A remote branch whose tracking ref is absent is `unknown`, not `gone`.
 2. **Report.** For each object: stored status, computed status, what changed and why, and whether a fix is recommended.
 3. **Write only with `--fix`.** A report-only run appends exactly one `doctor` action and writes nothing else (FR-STAT-9). It never migrates: a schema-behind database is reported, and `--fix` migrates (§4).
 4. **Sections beyond objects:**
    - attribution per harness, which checks whether recent agent-shell registrations arrived `unattributed` (FR-HOOK-5a, T4 DG-06);
    - hooks per harness: installed, trusted or approved, and last event seen, from `hook_events` and harness config (FR-HOOK-9; how trust is read per harness is in §10.5);
-   - objects stuck in `cleaning`. `--fix` recovers them from the claim records, never by guessing:
-     - no `pending` quarantine row (hard, trash, git, and PR effects): run `locate`; if the object is gone, write `cleaned`, otherwise write its derived status;
-     - a `pending` row with the original present and the destination absent: the move never happened; mark the row `abandoned` and write the derived status;
-     - original absent and destination present: the move completed; verify the destination (SHA-256 for `copy-verify-delete`), then mark the row `held` and the object `quarantined`;
-     - both present (an interrupted copy or delete): report both paths and change nothing; a human decides;
+   - objects in `cleaning`, and quarantine rows in `held`, recovered by the rules below.
    - `--discover` candidates (FR-STAT-3);
    - the database on a network filesystem (§3.1).
 5. **Network warning.** `--all` prints "evaluating N checked blockers; this makes network calls" before running (FR-STAT-10).
+
+**Claim recovery (`doctor --fix`).** Recovery never guesses and never acts on a live operation.
+- **Lock first.** For each object, `doctor --fix` takes the object's lock (`<data>/brot/locks/obj_<id>.lock`, §9 step 10a) with `File::try_lock`. If another process holds it, a clean, restore or purge is running: report it and change nothing.
+- **From the claim row.** A `cleaning` object is recovered from its `clean_claims` row (§3.2). "Release" below is §9's release path: the claim's prior status, re-derived, the claim row deleted. "Finish" writes the final status, appends a `clean` action with `detail` `{"outcome":"recovered"}`, and deletes the claim row. Every recovery also appends one `doctor-fix` action. A `cleaning` object with no claim row cannot be produced by migration 3's writers; it is reported and never changed.
+- **Every branch ends the claim.** No rule leaves an object in `cleaning`.
+
+| Claim | Evidence (local only) | `--fix` |
+|---|---|---|
+| `quarantine` or `hard`, `pending` row | `<n>.purging` present (a `hard` deletion was interrupted) | finish the deletion as `quarantine purge` does (§9.5); row `purged`; finish as `cleaned` |
+| | original present, item path absent | the capture never happened: row `abandoned`; release |
+| | original absent, item path present | the capture completed: row `held` with `moved_at`; finish as `quarantined`. For `hard`, the report says the deletion did not start and the item is kept |
+| | both present | the capture completed and the original path was re-created afterwards (the capture is one atomic rename): row `held`; finish as `quarantined`; report the re-created path. Purge later decides its status (§9.5) |
+| | both absent, mode `hard` | the deletion completed: row `purged`; finish as `cleaned` |
+| | both absent, mode `quarantine` | the item vanished outside brot: row `abandoned`; release; the next existence check makes it `gone`. Reported prominently |
+| `trash` | `locate` returns `Gone` | finish as `cleaned` |
+| | otherwise | release |
+| `worktree` | `locate` returns `Gone` (directory and administrative entry both absent) | finish as `cleaned` |
+| | otherwise | release; report "`git worktree remove` was interrupted; inspect <path>". HEAD stays pinned by the backup ref when the claim's `backup_ref` exists |
+| local `branch` | the claim's `backup_ref` exists and `refs/heads/<name>` is absent | the ref transaction committed: finish as `cleaned` |
+| | otherwise | the transaction did not commit (it is atomic): release |
+| remote `branch` | the claim's `backup_ref` exists and the tracking ref is absent | the push succeeded (git deletes the tracking ref on success) or the branch was already absent: finish as `cleaned` |
+| | the tracking ref is present, or no backup ref exists | release; the next clean fetches again and handles an already-deleted branch (§6.2) |
+| `pr`, `custom` | — | release; the next clean reads the PR state and only marks a closed PR |
+
+**`held` rows outside a claim** (an interrupted `object restore` or `quarantine purge`; the lock rule applies):
+
+| Evidence | `--fix` |
+|---|---|
+| `<n>.purging` present | finish the purge (§9.5): row `purged`, status from `locate` on the original path, `purge` action |
+| item path present | a normal quarantined item: no change |
+| item path absent, original present, no `<n>.purging` | the restore's exclusive rename completed: row `restored` with `closed_at`, object `active` re-derived, `restore` action |
+| item path absent, original absent, no `<n>.purging` | the item is missing: nothing is left to protect. Row `purged` with `detail` `{"missing":true}`, object `cleaned`. Reported prominently |
+| `quarantine_path` outside `<data>/brot/quarantine/` and the original parent's `.brot-quarantine/` | reported (`BROT509`), never changed |
 
 ---
 
 ## 9. Safe deletion pipeline (FR-DEL)
 
-`brot object clean <id>… [--mode M] [--dry-run] [--force | --force-agent --reason R] [--yes]` runs these stages for each object. Per R6.3, it continues past a failed object and exits 1 if any failed:
+```
+brot object clean <id>… [--mode quarantine|trash|hard] [--dry-run]
+                        [--force | --force-agent] [--override <key>]… [--reason <text>]
+                        [--yes] [--fail-fast]
+```
 
-| # | Stage | Fails with |
-|---|---|---|
-| 1 | **Resolve.** The ID must be a registered object (FR-DEL-6) that is not already `cleaning`. | `BROT301`, exit 3; already `cleaning`: `BROT508`, exit 5 |
-| 2 | **Fresh status (FR-OBJ-4c).** Re-evaluate the object's blockers (network allowed), call `locate`, and recompute `needs_validation`, then `derive_status`. If the result differs from the stored status, write the correction and refuse. Under `--dry-run` the correction is reported, not written. | `BROT502`, exit 5 |
-| 3 | **Cleanable?** No unresolved blocker (FR-OBJ-7c), not `needs_validation` (FR-OBJ-5b), not `keep`. | `BROT503`, exit 5 |
-| 4 | **Type check.** `ObjectType::check` (FR-DEL-4). | `BROT504`, exit 5 (overridable) |
-| 5 | **Plan.** `plan_clean` produces `effects` and `roots`. | — |
-| 6 | **Sanity pass**, detailed in the list below. | Deny list: `BROT505`, exit 5 (not overridable). Sanity: `BROT506`, exit 5 (overridable). |
-| 7 | **Override gate (FR-DEL-9).** `--force` only from a human at a TTY. `--force-agent` requires `--reason`. Both clear stages 4 and 6b only, never 6c. An override is recorded in the plan here and persisted in stage 10a as an `override` action with the session, trust, and reason; `object list` then shows a `! overridden` marker. An override that cleared stage 4 also selects the effect variant that needs it (for a worktree, `git worktree remove --force`); the deny list (6c) is never affected. | `BROT201`, exit 2 for a bad flag combination |
-| 8 | **Confirm (R8.1).** Whenever stdin is a TTY: a stderr prompt listing the plan, skipped by `--yes`. `--no-input` without `--yes` fails. With no TTY there is no prompt, which is the agent case in FR-DEL-8 and D-3. If a harness ever gives an agent shell a TTY (V9), the T4 skill passes `--yes`, which supplies consent and overrides nothing. | `BROT205`, exit 2 |
-| 9 | **Dry run** stops here and prints the plan with no side effects (FR-DEL-5, R8.6). Every earlier stage is read-only under `--dry-run`: stage 2 reports without correcting, and stage 7 persists nothing. Blocker check commands still run, as they do for `blocker eval`. | — |
-| 10 | **Claim, then execute.** (a) **Claim**, in one `BEGIN IMMEDIATE` transaction: re-read the stage-3 facts (stored status, unresolved blockers, `needs_validation`, `keep`) and refuse if any changed since stage 3. Otherwise write `cleaning`, any `override` action, and, for quarantine, a `quarantine_items` row in state `pending` holding both paths and the method. (b) Re-`lstat` every path, refusing if anything changed since stage 6; a refusal returns the object to its derived status and marks the row `abandoned`. (c) `execute`. (d) In one transaction: the final status, the row to `held` with `moved_at`, and the `clean` action. | Claim: `BROT508`, exit 5. Effect: `BROT101`, exit 1 |
+Each object goes through every stage on its own. With one ID, the command exits with that object's code from the table below. With several, it continues past a failed object and exits 1 if any failed (R6.3); `--fail-fast` stops at the first failure and exits with that object's code. Revised 2026-11-14 after the first P05-T00 review round; the record and the finding-by-finding map are in `docs/reviews/2026-11-14-s9-*.md`.
 
-**The `cleaning` claim.** `BEGIN IMMEDIATE` serializes writers but does not revalidate what an earlier transaction read, so stage 10a re-reads the facts that stage 3 approved. From the claim until stage 10d, any write that could make the object uncleanable or change its plan refuses with `BROT508`: `blocker add`, `object validate`, `object update`, and a second `object clean`. A crash leaves the claim in place for `doctor --fix` (§8.3).
+**Numbering.** Stages are numbered 1–10. A step inside a stage is the stage number plus a letter (`6d`, `10c`). Every reference in this document uses that form.
 
-Stage 6, the sanity pass (FR-DEL-1–3a), works over the whole effect set:
-1. **Expand the path set.** Expand every root to its full path set by walking without following symlinks (`lstat`). This is the "full resolved set" that `--dry-run` prints.
-2. **Check symlinks.** For every symlink in the set, resolve its target. A target outside the root's tree is flagged. A recursive delete containing a flagged link refuses.
-3. **Apply the deny list** to the root's `realpath` and to every path in the set:
+**Release.** Several stages below end with "release". Release is one path, defined under stage 10, that ends a claim without cleaning.
+
+### 9.1 Stages
+
+| # | Stage | May write | Fails with |
+|---|---|---|---|
+| 1 | **Resolve.** The ID must be a registered object (FR-DEL-6). Its stored status must be `active`, `blocked` or `ready`; §9.4 gives the refusal for every other status. | nothing | Not registered: `BROT301`, exit 3. `cleaning`: `BROT508`, exit 5. `keep`, `quarantined`, `cleaned`, `gone`: `BROT503`, exit 5 |
+| 2 | **Fresh status (FR-OBJ-4c),** steps 2a–2g below. If the derived status differs from the stored one, write the correction and refuse. | the correction (2g), and blocker state changes; nothing under `--dry-run` | Locator form changed: `BROT509`, exit 5. Stale or unconfirmable status: `BROT502`, exit 5 |
+| 3 | **Cleanable?** No unresolved blocker (FR-OBJ-7c), not `needs_validation` (FR-OBJ-5b), not `keep`. | nothing | `BROT503`, exit 5 |
+| 4 | **Type check** (FR-DEL-4). Acts on the `ObjectType::check` result computed once in step 2e. Each refusal carries a refusal key (§9.2). An overridable refusal does not stop the run here: it is collected and decided in stage 7. | nothing | A non-overridable key: `BROT504`, exit 5, at once, listing every key found |
+| 5 | **Plan.** `plan_clean` produces the effects, the roots, the destinations brot will create, the git administrative paths an effect edits, the backup ref name, and the lease target (§6.2). | nothing | The underlying code, exit 1: `BROT101` (I/O), `BROT102` (network, PR state only), `BROT103` (external tool) |
+| 6 | **Sanity pass** (FR-DEL-1–3a), steps 6a–6e below. | nothing | Deny list, mount point, linked worktree in a path plan, brot-owned path: `BROT505`, exit 5 (never overridable). Escaping symlink: `BROT506` (overridable), collected for stage 7 like a stage-4 refusal. Registered object inside the set: `BROT503`, exit 5; one in `cleaning`: `BROT508`, exit 5 |
+| 7 | **Override gate (FR-DEL-9),** §9.2. Clears each collected refusal whose key an `--override` names; stops on the rest. | nothing (the override is persisted in step 10a) | An uncleared collected refusal: its code (`BROT504` or `BROT506`), exit 5, listing every uncleared key. `--force` without a TTY or from a non-human caller: `BROT402`, exit 4. Bad flag combination: `BROT201`, exit 2. Human reason not given: `BROT205`, exit 2 |
+| 8 | **Dry run** stops here (FR-DEL-5, R8.6) and prints the plan, the full path set, every collected refusal with its key, and which given `--override` keys clear which refusal. Under `--dry-run`, stage 7 does not stop on an uncleared refusal; stage 8 reports it. It never prompts. Read-only rules for the whole run are in §9.3. | nothing | Schema behind the binary: `BROT501`, exit 5. An uncleared collected refusal: its code, exit 5. A plan that would proceed exits 0 |
+| 9 | **Confirm (R8.1).** When stdin is a TTY, a stderr prompt lists the plan; `--yes` skips it. With no TTY there is no prompt (FR-DEL-8, D-3). If a harness gives an agent shell a TTY (V9), the T4 skill passes `--yes`, which supplies consent and overrides nothing. | nothing | `--no-input` without `--yes`, a declined prompt, or an empty answer: `BROT205`, exit 2 |
+| 10 | **Lock, claim, verify, execute, finish,** steps 10a–10e below. | the claim (10a), the result (10d), or a release | Lock held or claim refused: `BROT508`, exit 5. Anything changed since stage 6: `BROT509`, exit 5. Effect: its own code (step 10c) |
+
+`depends_on` links (FR-OBJ-6) are informational and no stage consults them. To make one object wait for another, add an `object-cleaned` blocker.
+
+**Network (NFR-2).** Only these steps may use the network: blocker evaluation in step 2c (`gh` for `pr-merged-or-closed`), the PR state read in stage 5 (`gh pr view`), and the effects in step 10c (`git fetch`, `git push --delete`, `gh pr close`). Every other step, and `canonicalize` and `locate` everywhere (C2), is local.
+
+**Stage 2 steps.**
+- **2a. Locator form.** Re-run `canonicalize` on the stored locator. A different `locator_key` (for example, a parent directory replaced by a symlink) refuses with `BROT509` and writes nothing.
+- **2b. Existence.** Run `locate`. `Gone` gives the fresh status `gone`. For `file`, `directory` and `worktree`, a missing *parent* directory (an unmounted volume, a moved tree) reads as unknown: the clean refuses with `BROT502` and writes nothing, so an unavailable volume never turns objects `gone`.
+- **2c. Blockers.** Re-evaluate every `checked` blocker that is `open` or `satisfied`, through the owning type's `evaluate`. A `satisfied` blocker that now evaluates false reopens (state `open`). `resolved` blockers (marked by `blocker resolve`) are not re-evaluated. Under `--dry-run`, a blocker whose evaluation would run a `CommandPort` check command is not evaluated and prints as `not evaluated`.
+- **2d. Validation.** Recompute `needs_validation` (§3.4).
+- **2e. Type check.** Run `ObjectType::check` once; stage 4 acts on this result. The correction is one-directional: a stored `ready` whose check now refuses has the fresh status `active` (FR-OBJ-4c). A passing check never moves `active` to `ready` here; that is `doctor`'s job (§8.3). So a first clean of an `active` object with passing checks is not refused at stage 2.
+- **2f. Liveness.** Check the liveness of the object's sessions (§10.4) and show `orphaned` in the plan. It does not affect cleanability; only `doctor --fix` writes the flag.
+- **2g. Compare.** Call `derive_status` with these facts. If the status differs from the stored one, write in one `BEGIN IMMEDIATE` transaction: the new status and reason, the blocker state changes (each with a `blocker-evaluate` action, FR-STAT-8), and an `update` action with `detail` `{"source":"clean-stage-2","from":…,"to":…}`; then refuse with `BROT502`. If only blocker states changed, they are written in their own short transaction and the pipeline continues. Under `--dry-run` all of this is reported, not written.
+
+**Stage 6 steps, the sanity pass** (FR-DEL-1–3a). It works over every root of the plan. The deny list applies to *deletion sources*: the paths an effect removes or moves away. The destinations brot creates (the quarantine item path) are brot-owned creations, not deletion sources.
+- **6a. Expand and capture.** Open each root's parent directory and record the root's identity `(st_dev, st_ino, file type)` from `fstatat` without following symlinks, and the parent's identity too. Walk the root without following symlinks (`openat` with `O_NOFOLLOW`, relative to the open parent) and record a manifest: every entry's relative path, type, size, mtime, ctime and inode, plus each symlink's target text. This path set is the "full resolved set" that `--dry-run` prints.
+- **6b. Symlinks.** Resolve every symlink's target. A target outside the root's tree is flagged; a recursive delete containing a flagged link refuses with `BROT506` (key `BROT506:escaping-symlink`).
+- **6c. Mount points.** A root whose `st_dev` differs from its parent's, or any entry whose `st_dev` differs from the root's, refuses with `BROT505`. The walk never descends across a mount. This is a deny-list-class refusal: no override clears it.
+- **6d. Deny list.** Every deletion source is matched, as walked and as its `realpath`, against both forms of every entry. Each entry is canonicalized with the `file` locator function (§2), and both the written form (after `~` and `$HOME` expansion) and the canonical form are kept, so `/etc` also matches `/private/etc` on macOS. A source matches an exact entry when it equals it, and a prefix entry when it equals it or lies under it. The effective list:
    - exact entries: `/`, `$HOME`;
-   - every primary repo root, meaning any directory in the set whose `.git` is a directory;
-   - prefix entries;
-   - `brot`'s data dir, except that `restore` and `purge` may touch `quarantine/` entries recorded as `held`.
+   - every primary repository root in the set (a directory whose `.git` is a directory), and every path inside a primary repository's git directory;
+   - every linked-worktree root (a directory whose `.git` is a file) in a `file` or `directory` plan, and a `file`/`directory` object that is itself a linked worktree: a linked worktree is cleaned only as a `worktree` object, through its type check (FR-DEL-3a, FR-DEL-4);
+   - the default prefixes of FR-DEL-3a, plus every `deny.prefixes` entry;
+   - `brot`'s data dir (`$XDG_DATA_HOME/brot/`), the resolved database path (`BROT_DB` or the default) with its `-wal` and `-shm` files, and the backups directory;
+   - the config files: `$XDG_CONFIG_HOME/brot/`, each `$XDG_CONFIG_DIRS/brot/brot_config.toml`, the `BROT_CONFIG` file when set, and every project `.brot/` directory;
+   - every `.brot-quarantine/` directory (§9.5; **Pending owner decision Q-A**);
+   - every `deny.paths` entry.
 
-   No flag or environment variable overrides the deny list (FR-DEL-3, D-15). FR-DEL-3 says that to delete a protected path, "a human first edits the deny list in config". So the effective list is the built-in default list, plus every `deny.paths`/`deny.prefixes` entry from every layer, minus the exact entries named in `deny.unprotect` in the **user or system** config file. A project config can only add (§13).
+   Inside the data dir and `.brot-quarantine/` directories, only `object restore` and `quarantine purge` may remove entries that the database records as `held` (FR-DEL-3a), plus `hard` mode removing the item it has just captured (§9.5, §9.7); for that removal the deletion source the deny list checked is the original root. That is a rule of the list, not an override. No flag or environment variable overrides the deny list (FR-DEL-3, D-15). The effective list is the built-in list, plus every `deny.paths`/`deny.prefixes` entry from every layer, minus the exact entries named in `deny.unprotect` in the **user or system** config file. A project config can only add (§13). `deny.unprotect` takes exact paths only, never a prefix or a pattern. Unprotecting a cloned repo root is therefore a deliberate one-path edit, for example `unprotect = ["/Users/s/c/old-clone"]`. `brot` never writes config, so an agent can make that edit only by writing the file outside `brot`, which D-5 already accepts as possible.
+- **6e. Registered objects inside the set.** Load every other registered object whose locator path equals or lies under a root, including `worktree` and `branch` objects whose repository lies under a root. If any of them is not `cleaned` or `gone`, refuse with `BROT503` and name them: clean the children first (FR-OBJ-7c, §2 `keep`). If one of them is `cleaning`, refuse with `BROT508`. No override clears either refusal.
 
-   `deny.unprotect` takes exact paths only, never a prefix or a pattern. That makes unprotecting a cloned repo root a deliberate, one-path edit, for example `unprotect = ["/Users/s/c/old-clone"]` to clean an agent's clone. `brot` never writes config, so an agent can make that edit only by writing the file outside `brot`, which D-5 already accepts as possible.
+**Stage 10 steps.**
+- **10a. Lock and claim.** Take an exclusive advisory lock on `<data>/brot/locks/obj_<id>.lock` with `File::try_lock` (the safe std API already used for `migrate.lock`, §4). If another process holds it, refuse with `BROT508`. Then, in one `BEGIN IMMEDIATE` transaction:
+  1. Re-read the facts that stage 3 and step 6e approved: stored status, unresolved blockers, `needs_validation`, `keep`, and the statuses of the registered objects under the roots. Refuse with `BROT508` if any changed.
+  2. Refuse with `BROT508` if another `cleaning` object's locator path equals, contains, or lies under any root of this plan. This reserves overlapping resources atomically.
+  3. Write the status `cleaning`; a `clean_claims` row (§3.2, migration 3) with the prior status and reason, the calling session, the mode, the planned backup ref, and the time; any `override` action (§9.2); and, for `quarantine` and `hard`, a `quarantine_items` row in state `pending` with the original path, the planned item path and method `rename`. The partial unique index `quarantine_items_one_live` refuses a second live row for the object (`BROT508`).
+- **10b. Verify.** Re-run the stage-4 `check` (for a remote branch this repeats the push-URL rule, so a `git remote set-url` after planning is caught), re-walk every root, and compare the full path set and every manifest field from step 6a, directories included. A check result with a refusal key that stage 7 did not clear, or any difference in the walk (a new, missing, replaced or modified entry), refuses with `BROT509` and releases.
+- **10c. Execute.** Run the plan's effects in order (C4). Each effect has a point of no return; before it, any failure releases; after it, the clean finishes in step 10d. Effect failures keep their domain codes: `BROT101` (I/O), `BROT102` (network), `BROT103` (external tool, including a `git` non-zero exit), `BROT401` (`gh` not authenticated), `BROT507` (lease refused), all exit 1 except `BROT401` (exit 4) and `BROT507` (exit 5).
 
-**Modes (FR-DEL-10–14).** For `file` and `directory`, the mode is resolved in this order: `--mode` flag, then the per-type config key, then the global config key, then the default `quarantine`.
+  | Effect | Point of no return | Before it | After it |
+  |---|---|---|---|
+  | `Quarantine` (§9.5) | the capture rename succeeds and the identity and manifest match | release; the `pending` row becomes `abandoned` | 10d: row `held`, object `quarantined` |
+  | `Unlink` (`hard`, §9.5) | the captured item is renamed to `<n>.purging` | as `Quarantine`, except that a capture that verified but could not be renamed to `.purging` ends in 10d as `held` + `quarantined` (nothing deleted) | the deletion runs, then 10d. On an error or a signal mid-deletion, brot stops, writes nothing more, unlocks and exits; the claim and the `<n>.purging` remainder stay, and `doctor --fix` finishes the deletion (§8.3) |
+  | `Trash` | `trash::delete` returns success | release | 10d: `cleaned` |
+  | `GitWorktreeRemove` | `git worktree remove` exits 0 | release (the HEAD backup ref stays; it is immutable and harmless) | 10d: `cleaned` |
+  | `GitBranchDeleteLocal` | the `git update-ref --stdin` transaction commits | release | 10d: `cleaned` |
+  | `GitPushDeleteLeased` | `git push --delete` exits 0 | release | 10d: `cleaned` |
+  | `GhPrClose` | `gh pr close` exits 0 | release | 10d: `cleaned` |
+  | `MarkOnly` | — | — | 10d: `cleaned` |
 
-- **`quarantine`**
-  - Target: `<data>/brot/quarantine/<obj-id>/<n>/<basename>`.
-  - Same volume (compared by `st_dev`): one `rename(2)`.
-  - Different volume: copy, verify (size + SHA-256 of every file), then delete (FR-DEL-14).
-  - Retention defaults to 14 days. `brot quarantine purge` removes `held` items older than the retention window; nothing expires on its own.
-  - `brot object restore <id>` refuses if the original path is occupied (`BROT507`, FR-DEL-11), then reverses the recorded method. A `rename` item is renamed back. A `copy-verify-delete` item lives on another volume, where `rename(2)` fails with `EXDEV`, so restore copies it to a temporary sibling of the original path, verifies size + SHA-256, re-checks that the original path is still free, renames the sibling into place, and only then deletes the quarantine copy.
-- **`trash`:** the `trash` crate (5.3.0; the README says "The library supports Windows, macOS, …"), compiled only for `target_os = "macos"`. Choosing it on Linux is `BROT203`, exit 2 (FR-DEL-12).
-- **`hard`:** `unlink` or recursive remove of the sanity-passed set (FR-DEL-13).
+  A file or directory capture that does not verify is moved back with an exclusive rename and refuses with `BROT509`; if the move back fails because the original path was re-occupied, nothing is deleted: the row becomes `held`, the object `quarantined`, and the refusal names both paths.
+- **10d. Finish.** In one transaction, which requires the object's `clean_claims` row and, for quarantine and hard, its `pending` row still to exist (otherwise `BROT508`, the filesystem is left as it is and both paths are reported): the final status; the row to `held` with `moved_at`, or to `purged` with `closed_at` for `hard`; the `clean` action, whose `detail` records the mode, the effects, each backup ref with its SHA, and the cleared refusal keys; delete the claim row.
+- **10e. Unlock.** Release the lock after 10d or after a release.
+
+**Release** is the one way to end a claim without cleaning. A step-10b refusal, any effect error before its point of no return, and SIGINT or SIGTERM before a point of no return all use it. In one transaction: set the status back to the claim's prior status and re-derive it with the facts in hand (§3.5); mark a `pending` row `abandoned` (nothing was moved); append a `clean` action with `detail` `{"outcome":"released","code":…}`; delete the claim row. Then unlock (10e). A second `object clean` after a release is not refused with `BROT508`.
+
+**Signals.** brot checks for a pending SIGINT or SIGTERM before each effect. Before any point of no return it releases and exits 130 or 143 (`BROT901` / `BROT902`). After one, it finishes step 10d and then exits 130 or 143; the one exception is a `hard` deletion, which stops mid-way as the effect table says and is finished by `doctor --fix`. A crash leaves the claim and the lock file in place; the lock is freed by the operating system, and `doctor --fix` recovers from the claim row (§8.3).
+
+**While an object is `cleaning`,** every write that could make it uncleanable or change its plan refuses with `BROT508` (§9.4). The lock, not the status, is what tells a live clean from a crashed one: `doctor --fix`, `object restore` and `quarantine purge` must `try_lock` the same file first and only report when it is held.
+
+### 9.2 Override gate (stage 7)
+
+**Pending owner decision Q-C** (what an override clears). Working default: option A, below.
+
+- An override clears only the refusals it names, with a repeatable `--override <key>` beside `--force` or `--force-agent`. A key is the refusal key printed with every overridable refusal, `<code>:<reason>`, for example `--override BROT504:dirty-tree`.
+- `--force` only from a `human` caller with stdin on a TTY; otherwise `BROT402`, exit 4. `--force-agent` needs no TTY.
+- Both take `--reason <text>`. `--force-agent` without `--reason` is `BROT201`, exit 2. A human at a TTY without `--reason` is prompted for one line on stderr; under `--no-input`, or on an empty line, that is `BROT205`, exit 2. Under `--dry-run` there is no prompt and no reason is needed.
+- `--override` without `--force` or `--force-agent`, `--force` or `--force-agent` without any `--override`, and a key that is not overridable are each `BROT201`, exit 2. A key that matches no refusal of an object clears nothing there and is listed as unused.
+- An override is recorded in the plan here and persisted in step 10a as one `override` action with the session, trust, reason, each cleared key, and the effect variant it selected. A released attempt keeps its `override` action (history is append-only). `object list` shows `! overridden` on an object for as long as its row holds any `override` action.
+- No key clears the deny list (6c, 6d), the contained-object refusals (6e), or any refusal of stages 1, 2, 3 or 10.
+
+| Key | Raised in | When | Overridable | Effect variant when cleared |
+|---|---|---|---|---|
+| `BROT504:dirty-tree` | 4 | worktree `git status` lists changes or untracked files | yes | `git worktree remove --force` (one `--force`) |
+| `BROT504:submodules` | 4 | worktree has an initialized submodule | yes | `git worktree remove --force` |
+| `BROT504:ignored-files` | 4 | worktree has ignored entries outside `delete.worktree-disposable` (**Pending owner decision Q-B**) | yes | none: plain `git worktree remove` deletes ignored files |
+| `BROT504:unpushed-commits` | 4 | worktree HEAD has commits on no remote-tracking ref | yes | none: HEAD is always pinned by a backup ref |
+| `BROT504:unmerged` | 4 | local branch neither merged into its base nor on a remote | yes | none: the same `update-ref` transaction |
+| `BROT504:no-check` | 4 | `custom` object with no check command | yes | none (`MarkOnly`) |
+| `BROT504:locked` | 4 | worktree is locked | **no**: run `git worktree unlock` first; brot never passes `--force` twice | — |
+| `BROT504:hidden-changes` | 4 | worktree has `skip-worktree` or `assume-unchanged` entries | **no**: clear the bits first | — |
+| `BROT504:unborn-head` | 4 | worktree HEAD has no commit | **no** | — |
+| `BROT504:checked-out` | 4 | local branch is checked out in any worktree | **no** | — |
+| `BROT504:remote-url` | 4 | remote branch's remote has other than one push URL, or its push or fetch URL differs from the recorded URL | **no** | — |
+| `BROT506:escaping-symlink` | 6b | a symlink in a recursive delete points outside the root | yes | none |
+
+### 9.3 `--dry-run` is read-only
+
+A dry run writes nothing anywhere (FR-DEL-5, C5):
+- The database opens read-only. A database behind the binary's schema is reported and the run stops with `BROT501`, exit 5, like a report-only `doctor` (§4); it never migrates or writes a backup.
+- An unknown calling session is shown as unknown and not inserted (§10.2's auto-create is skipped).
+- Stage 2 reports its correction; stage 7 validates the override flags, does not prompt for a reason, and persists nothing.
+- Blockers whose evaluation would run a check command are not evaluated (step 2c), so no `check-run` action is written.
+- Every read-only `git` call, in every run, uses `git --no-optional-locks` (equivalently `GIT_OPTIONAL_LOCKS=0`), so `git status` never refreshes the index.
+- The only fetch is in step 10c, after the dry-run exit.
+- The dry run exits at stage 8, before the confirm prompt, so it never prompts and never fails with `BROT205`.
+
+### 9.4 Commands by object status
+
+Each cell is what the command does for an object in that stored status. "Hook" means a registration that arrives through `brot hook`: hooks fail open (FR-HOOK-8), so where the CLI refuses, the hook records nothing, writes the refusal to `hook.log` with `outcome=error`, and exits 0.
+
+| Command | `active` | `blocked` | `ready` | `keep` | `cleaning` | `quarantined` | `cleaned` | `gone` |
+|---|---|---|---|---|---|---|---|---|
+| `object clean` | pipeline | pipeline (stage 3 refuses while a blocker is open) | pipeline | `BROT503` | `BROT508` | `BROT503`: restore or purge it | `BROT503` | `BROT503` |
+| `object restore` | `BROT301` (no `held` row) | `BROT301` | `BROT301` | `BROT301` | `BROT508` | restores the `held` row (§9.5) | `BROT301` | `BROT301` |
+| `quarantine purge` | no `held` row | no `held` row | no `held` row | no `held` row | skipped and reported (lock held, row `pending`) | purges a `held` row past retention; skipped and reported while its lock is held | no `held` row | no `held` row |
+| `object mark-cleaned` | as built (§11; `BROT503` while still present) | as built | as built | `BROT503` | `BROT508` | `BROT503`: purge it instead | as built | as built |
+| `object update --status keep`, `object validate --keep` | pins | pins | pins | `BROT503` | `BROT508` | `BROT503` | `BROT503` | `BROT503` |
+| `object update --status active` (unpin; `agent`/`human` only) | `BROT503` | `BROT503` | `BROT503` | unpins | `BROT508` | `BROT503` | `BROT503` | `BROT503` |
+| `object validate` | allowed | allowed | allowed | allowed | `BROT508` | allowed | allowed | allowed |
+| `blocker add`; `object register --blocked-by-*` | allowed | allowed | allowed | allowed | `BROT508` (hook: not recorded) | allowed | allowed | allowed |
+| `object register` (same locator, no blockers) | merges | merges | merges | merges | `BROT508` (hook: not recorded) | records the registration; status stays `quarantined` until purge or restore | revives to `active` | revives to `active` |
+| `object register` of a new path inside a `cleaning` object's roots | — | — | — | — | `BROT508` (hook: not recorded) | — | — | — |
+| `blocker resolve`, `object note`, `object link` | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed |
+| Existence reconciliation (`clean` stage 2, `doctor --fix`) | `gone` when missing | `gone` when missing | `gone` when missing | stays `keep`; reported | never; claim recovery only (§8.3) | stays; reported | stays | — |
+| `doctor --fix` recovery | — | — | — | — | from the claim row, only when the lock is free (§8.3) | `held`-row rules (§8.3), only when the lock is free | — | — |
+
+"As built" means the P02 behavior of `object mark-cleaned` described in §11 and §14 `BROT503`. P05 adds the `quarantined` refusal; today that command would overwrite `quarantined`.
+
+### 9.5 Modes (FR-DEL-10–14)
+
+For `file` and `directory`, the mode is resolved in this order: the `--mode` flag, then the per-type config key, then the global config key, then the default `quarantine` (FR-DEL-10). A project config may not choose `hard` (§13).
+
+**Exclusive rename.** Every rename below is relative to an opened parent directory, never follows a symlink, and never replaces an existing entry: `renameat2(RENAME_NOREPLACE)` on Linux, `renameatx_np(RENAME_EXCL)` on macOS, through a safe wrapper crate (`rustix`), because the workspace forbids `unsafe` (R06). `EEXIST` means the destination is occupied; a dangling symlink counts as occupied. A filesystem that does not support the exclusive form refuses with `BROT509`; there is no fallback to a plain rename (V10).
+
+- **`quarantine`.** **Pending owner decision Q-A** (cross-volume quarantine). Working default: option A, quarantine never copies.
+  - Location. When the item's parent directory has the same `st_dev` as `<data>/brot/quarantine/`, the item path is `<data>/brot/quarantine/<obj-id>/<n>/<basename>`. Otherwise it is `<parent>/.brot-quarantine/<obj-id>/<n>/<basename>`, on the item's own volume. `<n>` is the `quarantine_items.id` of the row written in step 10a. A `.brot-quarantine/` directory is created with `mkdirat` when absent; one that exists but is not a real directory owned by the current user refuses with `BROT509`. A rename that still fails with `EXDEV` (two mounts of one filesystem) moves nothing and releases with `BROT101`.
+  - Capture, then verify (step 10c). Check that the parent directory still has its step-6a identity, exclusive-rename the root into the item path, then `fstatat` the item and re-walk it: its identity `(st_dev, st_ino, file type)` and manifest must equal step 6a's. A mismatch moves it back (exclusive rename) and refuses with `BROT509`.
+  - Retention defaults to 14 days (FR-DEL-14). Nothing expires on its own.
+  - FR-DEL-14 says a cross-volume quarantine is "a copy, then verify, then delete". With option A brot never copies. Departure listed in §9.7.
+- **`trash`:** the `trash` crate (5.3.0; the README says "The library supports Windows, macOS, …"), compiled only for `target_os = "macos"`. Choosing it on Linux is `BROT203`, exit 2 (FR-DEL-12). `trash` skips the capture: the item stays recoverable from the Trash. Step 10b still runs.
+- **`hard`:** capture exactly as `quarantine` does (same row, same location, same verification), then exclusive-rename the item directory `<…>/<n>/` to `<…>/<n>.purging` and remove it recursively from the opened directory, never following symlinks and never crossing an `st_dev` boundary (FR-DEL-13). Step 10d marks the row `purged` and the object `cleaned`. Deleting from the brot-owned location, instead of the original path, means a path swapped after verification is never what gets removed.
+
+**`brot object restore <id>`** (FR-DEL-11). Take the object's lock with `try_lock` (held: `BROT508`). It keys on the object's `held` row (none: `BROT301`). The row's `quarantine_path` must lie inside `<data>/brot/quarantine/` or inside the `.brot-quarantine/` directory of the original path's parent, and the item must not be in `<n>.purging`; otherwise `BROT509`. Restore is one exclusive rename from the item path to the original path: `EEXIST`, or a missing parent directory, refuses with `BROT507`. Then one transaction: the row to `restored` with `closed_at`, the object to `active` re-derived (§3.5), and a `restore` action. No row with method `copy-verify-delete` is ever written (Pending owner decision Q-A).
+
+**`brot quarantine purge [--older-than D]`.** For each `held` row whose `moved_at` is older than the window: take the object's lock with `try_lock` (held: skip and report; the command then exits 1, R6.3); check containment as restore does (`BROT509`); exclusive-rename `<…>/<n>/` to `<…>/<n>.purging`; remove it recursively, never following symlinks and never crossing an `st_dev` boundary (a boundary stops the purge, leaves the remainder, and reports `BROT505`); then one transaction: the row to `purged` with `closed_at`, the object's status from `locate` on the original path (present: the path was re-created, so `active`, re-derived; absent: `cleaned`), and a `purge` action. Purge also removes the empty item directory of an `abandoned` row; a non-empty one is reported and left.
+
+### 9.6 Guarantees and limits
+
+What the pipeline guarantees:
+- No path is deleted unless it was in the step-6a path set, unchanged at step 10b, and, for `quarantine` and `hard`, captured with the same identity and manifest in step 10c.
+- No refusal deletes anything. Every refusal has a code.
+- A claim always ends: in step 10d, in a release, or in `doctor --fix` recovery from the claim row.
+- Every git branch and worktree HEAD that brot removes stays reachable under an immutable `refs/brot/backup/<obj-id>/<n>` ref, which brot never deletes in v1.
+- Restore never replaces an existing entry.
+
+What it does **not** protect against:
+- A process that holds a file open keeps writing to it after the capture. In `quarantine` mode the writes land in the quarantined item; in `hard` mode they are lost with it.
+- In `trash` mode there is no capture: a change between step 10b and `trash::delete` goes to the Trash with the item. It stays recoverable there.
+- A process that writes into the brot-owned item path, or into `<n>.purging`, after verification.
+- A hostile process running as the same user. Such a process can edit the config and the database directly (D-5). The pipeline protects against accidents and concurrent agents, not against that.
+- Ignored files under `delete.worktree-disposable` paths are deleted with a worktree without refusal (Pending owner decision Q-B). A file created in such a path after step 10b is deleted too: from step 10b onward the worktree relies on `git worktree remove` itself refusing.
+- The "commits on a remote" worktree check reads local remote-tracking refs, which can be stale (NFR-2 allows no extra network call). The real recoverability guarantee is the HEAD backup ref. Deleting `refs/brot/backup/*`, or the repository, removes it.
+- A remote branch's lease protects that one ref. Server-side rules can still refuse the push (`BROT103`).
+- A filesystem without an exclusive rename cannot use `quarantine` or `hard` (`BROT509`); `trash` remains on macOS.
+- A `.brot-quarantine/` directory (Pending owner decision Q-A) is protected from brot only. Deleting it or its volume by other means loses those items.
+- A hook registration refused while an object is `cleaning` is lost; `doctor --discover` finds the path again (FR-STAT-3).
+- Retention is not backup: a `held` item is removed by `quarantine purge` after the window.
+
+### 9.7 Departures from the requirements (pending owner approval)
+
+`docs/requirements.md` is unchanged. These resolutions depart from a requirement's literal wording:
+
+| Requirement | Literal wording | Design | Why | Decision |
+|---|---|---|---|---|
+| FR-DEL-7 | backup ref `refs/brot/backup/<object-id>` | `refs/brot/backup/<object-id>/<n>`, one immutable ref per attempt, created only if absent, recorded with its SHA in the `clean` action (§6.2) | A re-registered object cleaned twice would overwrite the first backup (Codex B12, Claude B8) | owner approval |
+| FR-DEL-9 | `--force` and `--force-agent` "both override type-check and sanity-pass refusals"; `--reason` required for `--force-agent` | An override clears only the refusals named with `--override <key>`; some type-check refusals are not overridable (`locked`, `hidden-changes`, `unborn-head`, `checked-out`, `remote-url`); a human `--force` also needs a reason, prompted at a TTY (§9.2) | One flag cleared refusals the caller never saw and selected `git worktree remove --force` (Claude B3); a human override had no reason source (Codex M18) | **Q-C** |
+| FR-DEL-14 | "A cross-volume quarantine is a copy, then verify, then delete" | Quarantine never copies: the item goes to `.brot-quarantine/` on its own volume (§9.5) | The copy path cannot be made loss-free (Codex B3, B4; Claude B5) | **Q-A** |
+| FR-DEL-3a | "only `brot restore` and `brot purge` may remove entries of the quarantine area" | `object clean --mode hard` also removes the item it has just captured into the quarantine area, by the purge procedure (§9.5) | Deleting from the brot-owned location after capture-then-verify, not from the original path, is what makes a swapped path harmless (Codex B1) | owner approval |
+| FR-DEL-4 (`worktree`) | refuses on uncommitted or untracked changes and unreachable commits | also refuses on ignored files outside a disposable list, a locked worktree, initialized submodules, hidden index entries and an unborn HEAD (§6.2) | Stricter than the requirement, so not a contradiction; listed because ignored files is an owner decision | **Q-B** for ignored files |
 
 ---
 
@@ -611,7 +859,7 @@ A session is `presumed-dead` when all of these hold:
   - Muse: `muse sessions --json`;
   - OpenCode: `session_v2` in its DB, read-only.
 
-Liveness is checked by `doctor`, by `object clean`, and by `session list`. Hooks never check it. Presumed-dead sessions mark their related objects `orphaned`. Nothing is auto-cleaned or reassigned. `object adopt` / `session adopt` append `adopt` actions (FR-SES-7).
+Liveness is checked by `doctor`, by `object clean` (§9 step 2f: shown in the plan, never written), and by `session list`. Hooks never check it. `doctor --fix` marks the related objects of presumed-dead sessions `orphaned`. Nothing is auto-cleaned or reassigned. `object adopt` / `session adopt` append `adopt` actions (FR-SES-7).
 
 ### 10.5 Hook presence and trust (FR-HOOK-9, 17)
 
@@ -679,7 +927,7 @@ Per the `cli-standards` skill (plan mode), this section is the interface spec, a
 | `brot config view [--show-origin]` / `validate` | R5.7, R5.8 | NFR-3 |
 | `brot completion <shell>` | `clap_complete` (R60) | NFR-4 |
 
-Global flags (R4.1, R4.4, R4.5): `-h/--help`, `-V/--version` (`-o json` gives `{"version","commit","built"}`, T4 DEP-08), `-v/--verbose` (repeatable), `-q/--quiet`, `--debug`, `--config <path>`, `-o/--output table|json|jsonl|name`, `--json`, `--no-input`, `--session <id>`, `--as-human`, `--on-behalf-of user`. Command-local safety flags are `--dry-run`, `-f/--force`, `--force-agent`, `--reason`, `-y/--yes`, and `--mode`.
+Global flags (R4.1, R4.4, R4.5): `-h/--help`, `-V/--version` (`-o json` gives `{"version","commit","built"}`, T4 DEP-08), `-v/--verbose` (repeatable), `-q/--quiet`, `--debug`, `--config <path>`, `-o/--output table|json|jsonl|name`, `--json`, `--no-input`, `--session <id>`, `--as-human`, `--on-behalf-of user`. Command-local safety flags are `--dry-run`, `-f/--force`, `--force-agent`, `--override`, `--reason`, `-y/--yes`, and `--mode`.
 
 The machine formats `json`, `jsonl`, and `name` are stable within a major version (R7.2, FR-STAT-4). The JSON schemas are `insta` snapshots, so a change shows up in review.
 
@@ -701,7 +949,8 @@ Every flag is long-form kebab-case (R3.3). Short letters are only the reserved o
 | `object update` | `--status keep\|active` | enum | Other statuses are set only by `brot` |
 | `object validate` | `--keep` | bool | — |
 | `object clean` | `--mode` | `quarantine\|trash\|hard` | Defaults from config (§13) |
-| | `--dry-run`, `-y/--yes`, `-f/--force`, `--force-agent`, `--reason <text>`, `--fail-fast` | bool / string | §9 stages 7–9; R6.3 |
+| | `--dry-run`, `-y/--yes`, `-f/--force`, `--force-agent`, `--reason <text>`, `--fail-fast` | bool / string | §9 stages 7–9; R6.3. `--reason` goes with either override; a human `--force` without it is prompted (§9.2) |
+| | `--override <key>` | repeatable string, `<code>:<reason>` | Names one refusal an override clears; required with `--force` or `--force-agent` (§9.2, **Pending owner decision Q-C**) |
 | `object mark-cleaned` | `--note` | string | — |
 | `blocker add` | `--condition`, `--ref`, `--text` | §12.1 | `--condition` with `--ref` gives a checked blocker; `--text` gives an agent blocker |
 | `blocker list` | `--mine`, `--all`, `--session <id>` | scope | — |
@@ -750,7 +999,7 @@ R2.1 allows a domain verb when no core verb fits. Each verb below is either indu
 | Item | Location |
 |---|---|
 | Database | `$XDG_DATA_HOME/brot/brot.db` (default `~/.local/share/brot/brot.db`); `BROT_DB` overrides |
-| Quarantine, migration backups | `$XDG_DATA_HOME/brot/quarantine/`, `…/brot/backups/` |
+| Quarantine, migration backups, per-object locks | `$XDG_DATA_HOME/brot/quarantine/`, `…/brot/backups/`, `…/brot/locks/obj_<id>.lock` (§9 step 10a). Items on another volume go to `<parent>/.brot-quarantine/` beside them (§9.5, Pending owner decision Q-A) |
 | User config | `$XDG_CONFIG_HOME/brot/brot_config.toml` |
 | System config | each `$XDG_CONFIG_DIRS/brot/brot_config.toml` |
 | Project config | nearest `.brot/brot_config.toml` walking up from cwd, stopping at the repository root (R5.2) |
@@ -764,14 +1013,22 @@ Environment variables are a curated set (R5.4): `BROT_DB`, `BROT_CONFIG`, `BROT_
 
 **Safety rules on merging** (documented per R5.1's "different merge strategy" allowance):
 - `deny.paths` and `deny.prefixes` arrays **concatenate** across every layer, on top of the built-in list. Only the user and system config files may set `deny.unprotect`, which removes exact entries (FR-DEL-3's "a human first edits the deny list in config"). It is never read from project config, flags, or the environment.
-- A project config file may not set `delete.mode = "hard"` or change `evaluate.triggers`. A cloned repository cannot weaken deletion or cause network calls. Such keys in a project file are `BROT203`, exit 2.
+- A project config file may not weaken deletion or cause network calls, because a cloned repository can carry one. Each of these keys in a project file is `BROT203`, exit 2:
+  - `delete.mode = "hard"`, and `hard` for any type under `[delete.mode-by-type]`;
+  - `delete.quarantine-retention` (any value: a short window would let the default `quarantine purge` remove every held item);
+  - `delete.worktree-disposable` (it decides which ignored files a worktree clean deletes; Pending owner decision Q-B);
+  - `evaluate.triggers`;
+  - `deny.unprotect` (already never read from project config, flags or the environment; rejected, not ignored).
+- **What the deny list protects** (§9 step 6d). Every entry is canonicalized with the `file` locator function and matched in both its written and its canonical form, so `/etc` also matches `/private/etc` on macOS and a symlinked `$HOME` matches through its target. Besides the FR-DEL-3a defaults, the list always holds the resolved database path (`BROT_DB` or the default) with its `-wal` and `-shm` files, the data dir with its backups and locks, the config directory and files of every layer (including `BROT_CONFIG` and every project `.brot/`), every path inside a primary repository's git directory, and every `.brot-quarantine/` directory.
+- **Mount points** are treated as deny entries: a clean refuses when a root is a mount point or its tree crosses an `st_dev` boundary (`BROT505`, §9 step 6c), and no override clears that.
 - A project config **may** set `delete.mode` to `quarantine` or `trash`, per type. This is T4 C-3 (a project-level default mode), met by R5.1's mandatory project layer rather than by a requirement change.
 
 ```toml
 # ~/.config/brot/brot_config.toml — every key with its default
 [delete]
 mode = "quarantine"                 # quarantine | trash | hard
-quarantine-retention = "14d"
+quarantine-retention = "14d"         # user/system config only
+worktree-disposable = ["target/", "node_modules/", ".venv/", "build/", "dist/", "__pycache__/", ".DS_Store"]  # user/system only; Q-B
 [delete.mode-by-type]               # e.g. directory = "trash"
 [deny]
 paths = []                          # added to the built-in list
@@ -790,7 +1047,7 @@ stale-after = "6h"
 
 ## 14. Errors, exit codes, logging (R67, R58, R6.1, R7.8)
 
-- **Catalog.** `ErrorCode` is a `#[non_exhaustive]` enum in core with `const fn as_str()` returning `BROT` plus three digits. It is append-only and pinned by a row test (R67). The hundreds digit equals the exit code for 1xx–5xx.
+- **Catalog.** `ErrorCode` is a `#[non_exhaustive]` enum in core with `const fn as_str()` returning `BROT` plus three digits. It is append-only and pinned by a row test (R67): a code is never renumbered or reused, and new codes are appended (`BROT509` arrives with P05). The hundreds digit equals the exit code for 1xx–5xx.
 - **Exit codes:** `0`, `1`, `2`, `3`, `4`, `5`, `130`, `143` (R6.1).
 
 | Code | Exit | Meaning |
@@ -803,21 +1060,22 @@ stale-after = "6h"
 | `BROT201` | 2 | Usage or parse error |
 | `BROT202` | 2 | Config does not parse |
 | `BROT203` | 2 | Config value invalid or not allowed at that layer |
-| `BROT205` | 2 | Consent needed but prompting unavailable (`--no-input`, no TTY) |
-| `BROT301` | 3 | Object, session, or blocker not found |
+| `BROT205` | 2 | Consent or a required answer not given: prompting unavailable (`--no-input`, no TTY), a declined confirmation, or an empty override reason (§9 stages 7 and 9) |
+| `BROT301` | 3 | Object, session, or blocker not found; also `object restore` on an object with no `held` quarantine row |
 | `BROT401` | 4 | `gh` not authenticated |
 | `BROT402` | 4 | Trust level not allowed for this action (check command, `--as-human`, `--force` without TTY, `object validate` or unpin from a `hook`/`unattributed` caller) |
-| `BROT501` | 5 | Database schema newer than this binary |
-| `BROT502` | 5 | Stored status was stale; corrected (only reported under `--dry-run`), clean refused (FR-OBJ-4c) |
-| `BROT503` | 5 | Not cleanable: blockers, `needs_validation`, or `keep`; also `object mark-cleaned` finding the object still present (the check is recorded), a pin or unpin from a status that does not allow it (§2), and `object mark-cleaned` on a `keep` object (unpin it first) |
-| `BROT504` | 5 | Type check refused (overridable) |
-| `BROT505` | 5 | Deny list (never overridable) |
-| `BROT506` | 5 | Sanity pass refused (overridable) |
-| `BROT507` | 5 | Remote branch moved (lease failed) or restore target occupied |
-| `BROT508` | 5 | Object is being cleaned, or its cleanability changed between check and claim (§9 stage 10a) |
+| `BROT501` | 5 | Database schema newer than this binary; also a schema behind the binary under a read-only run that may not migrate (`object clean --dry-run`, §9.3) |
+| `BROT502` | 5 | Stored status was stale; corrected (only reported under `--dry-run`), clean refused (FR-OBJ-4c). Also an existence that cannot be confirmed (missing parent directory, §9 step 2b): refused, nothing written |
+| `BROT503` | 5 | Not cleanable: blockers, `needs_validation`, or `keep`; also `object mark-cleaned` finding the object still present (the check is recorded), a pin or unpin from a status that does not allow it (§2), and `object mark-cleaned` on a `keep` object (unpin it first). From P05: a clean or `mark-cleaned` of a `quarantined`, `cleaned` or `gone` object (§9.4), and a clean whose path set holds another registered object that is not `cleaned` or `gone` (§9 step 6e) |
+| `BROT504` | 5 | Type check refused. Each refusal carries a key (`BROT504:<reason>`); §9.2 lists which keys an override can clear |
+| `BROT505` | 5 | Deny list, including a mount point, a linked worktree in a path plan, and a brot-owned path (never overridable) |
+| `BROT506` | 5 | Sanity pass refused: an escaping symlink (overridable with `BROT506:escaping-symlink`) |
+| `BROT507` | 5 | Remote branch moved (fetched head differs from the plan, or the lease failed), or restore target occupied (including a dangling symlink) or its parent directory missing |
+| `BROT508` | 5 | Object is being cleaned, restored or purged (its lock is held, or it is `cleaning`), or its cleanability changed between check and claim, or an overlapping object is `cleaning` (§9 steps 6e and 10a, §9.4) |
+| `BROT509` | 5 | Target changed, or could not be bound to its record, between check and act: locator form (step 2a), path set or manifest (step 10b), identity after capture (step 10c), a backup ref or HEAD that moved, a quarantine path outside the quarantine areas, or a filesystem without an exclusive rename (§9) |
 | `BROT901` / `BROT902` | 130 / 143 | SIGINT / SIGTERM (`signal-hook`) |
 
-- **Signals.** A pending SIGINT or SIGTERM ends a blocked wait and aborts a write before it commits, so the transaction rolls back and the command exits 130 or 143 (`BROT901` / `BROT902`). Once a write has committed, or when the command otherwise succeeds, the signal is ignored and the normal exit status stands.
+- **Signals.** A pending SIGINT or SIGTERM ends a blocked wait and aborts a write before it commits, so the transaction rolls back and the command exits 130 or 143 (`BROT901` / `BROT902`). Once a write has committed, or when the command otherwise succeeds, the signal is ignored and the normal exit status stands. `object clean` adds one rule: a signal during stage 10 releases the claim, or finishes it after a point of no return, before exiting (§9.1 "Signals").
 - **Envelope (R7.8).** Under a machine format, the error goes to stderr as `{"error":{"code":"BROT503","message":"…","hint":"run 'brot blocker list --mine'"}}`. stdout stays empty on error.
 - **Crates (R67).** `thiserror` in core; `anyhow` only in the facade binary.
 - **Logging (R58).** `tracing` 0.1.44 with `tracing-subscriber` 0.3.23 (`env-filter`), to stderr, on one `-v`/`-q`/`--debug` ladder. In `brot hook` mode, stderr output is suppressed (harnesses may surface it) and a plain append-only file writer to `hook.log` is installed instead. R58 leaves the file-sink slot to R59, which is not cited, so this is a recorded addition (§16).
@@ -839,6 +1097,7 @@ T4 is owned by its own session and is not edited here. These are the points its 
 | C-2 stored cleanup policy, C-4 worktree archive and local-branch backup modes | **Not adopted.** They reopen D-3 and D-4, which this phase does not do. Partial seams already exist: local-branch backup refs (§6.2), and config layering a policy key could join. Reopening either is an owner decision for a later phase. |
 | OpenCode env injection | Exact prefix format `BROT_SESSION=opencode:<sessionID> ` (§10.3). |
 | Command spellings | Use §12.2's canonical paths. |
+| Override surface (§9.2, Pending owner decision Q-C) | An agent override is `--force-agent --override <key>… --reason <text>`; the skill must pass each refusal key it means to clear, as printed by `--dry-run`. |
 
 ---
 
@@ -872,7 +1131,7 @@ Milestones: **P01** scaffold · **P02** core registry · **P03** status, blocker
 | FR-OBJ-4 | §2, §3.2 | P02 |
 | FR-OBJ-4a | §3.5 | P02 |
 | FR-OBJ-4b | §2, §8.1 | P02 |
-| FR-OBJ-4c | §9 stage 2 | P05 |
+| FR-OBJ-4c | §9 stage 2 (steps 2a–2g) | P05 |
 | FR-OBJ-4d | §10.4 | P03 |
 | FR-OBJ-5 | §3.2 `registrations` | P02 |
 | FR-OBJ-5a | §3.4 | P02 |
@@ -883,7 +1142,7 @@ Milestones: **P01** scaffold · **P02** core registry · **P03** status, blocker
 | FR-OBJ-7 | §3.2, §6.2 | P02, P03 (evaluation) |
 | FR-OBJ-7a | §3.2 `blockers` | P02 |
 | FR-OBJ-7b | §12 `blocker resolve` | P02 |
-| FR-OBJ-7c | §9 stage 3 | P05 |
+| FR-OBJ-7c | §9 stage 3, step 6e | P05 |
 | FR-OBJ-7d | §7, §12 | P03 |
 | FR-OBJ-8 | §2, §3.2 `UNIQUE` | P02 |
 | FR-OBJ-9 | §10.3 recognizers | P04 |
@@ -931,21 +1190,21 @@ Milestones: **P01** scaffold · **P02** core registry · **P03** status, blocker
 | FR-STAT-8 | §8.2 | P03 |
 | FR-STAT-9 | §8.3 | P03 |
 | FR-STAT-10 | §8.3 | P03 |
-| FR-DEL-1 | §9 stage 6 | P05 |
-| FR-DEL-2 | §9 stage 6 | P05 |
-| FR-DEL-3 | §9, §13 | P05 |
-| FR-DEL-3a | §9, §13 | P05 |
-| FR-DEL-4 | §6.2 | P05 |
-| FR-DEL-5 | §9 stage 9, §6.3 C5 | P05 |
+| FR-DEL-1 | §9 stage 6 (steps 6a–6e), step 10b | P05 |
+| FR-DEL-2 | §9 step 6b | P05 |
+| FR-DEL-3 | §9 step 6d, §13 | P05 |
+| FR-DEL-3a | §9 steps 6c–6d, §13 | P05 |
+| FR-DEL-4 | §6.2, §9 stage 4, §9.2 | P05 |
+| FR-DEL-5 | §9 stage 8, §9.3, §6.3 C5 | P05 |
 | FR-DEL-6 | §9 stage 1 | P05 |
-| FR-DEL-7 | §6.2 remote branch | P05 |
-| FR-DEL-8 | §9 stage 8 | P05 |
-| FR-DEL-9 | §9 stage 7 | P05 |
-| FR-DEL-10 | §9 modes, §13 | P05 |
-| FR-DEL-11 | §9, §3.2 `quarantine_items`, §8.3 recovery | P05 |
-| FR-DEL-12 | §9 `trash` | P05 |
-| FR-DEL-13 | §9 `hard` | P05 |
-| FR-DEL-14 | §9 `quarantine` | P05 |
+| FR-DEL-7 | §6.2 remote branch, backup refs; §9.7 | P05 |
+| FR-DEL-8 | §9 stage 9 | P05 |
+| FR-DEL-9 | §9 stage 7, §9.2, §9.7 | P05 |
+| FR-DEL-10 | §9.5, §13 | P05 |
+| FR-DEL-11 | §9.5, §3.2 `quarantine_items` and migration 3, §8.3 recovery | P05 |
+| FR-DEL-12 | §9.5 `trash` | P05 |
+| FR-DEL-13 | §9.5 `hard` | P05 |
+| FR-DEL-14 | §9.5 `quarantine`, §9.7 | P05 |
 | FR-CLOUD-1 | §2, §11 | P02 (record), P06 |
 | FR-CLOUD-2 | §11 | P06 |
 | FR-CLOUD-3 | §6.2, §11 | P06 |
@@ -983,3 +1242,5 @@ Row count check: 27 FR-OBJ + 7 FR-SES + 21 FR-HOOK + 10 FR-STAT + 15 FR-DEL + 7 
 | V7 | `rusqlite` 0.41.1 builds `bundled` on macOS arm64 and Linux x86_64 at MSRV 1.96 | P01 CI |
 | V8 | The hook's parent (or grandparent, through a shell) is the harness process, for every harness. The same-process `continues` rule and PID liveness depend on it. | P04 test per harness. Fallback: `harness_pid` NULL, no same-process links, liveness from transcript and native lists only (§10.4); `doctor` reports it |
 | V9 | Whether any harness gives its agent shell a TTY on stdin. D-14 trust (`human` vs `unattributed`) and the R8.1 prompt both depend on it. | P02 manual check in all four harnesses. If one does, attribution must come from its session variable (FR-HOOK-5), and the skill passes `--yes` |
+| V10 | `rustix` exposes the exclusive rename (`renameat2(RENAME_NOREPLACE)` on Linux, `renameatx_np(RENAME_EXCL)` on macOS) through a safe API, and each platform's test filesystem supports it (§9.5) | P05-T01 spike, before the capture code. If either is missing, `quarantine` and `hard` refuse with `BROT509` on that platform; no plain-rename fallback |
+| V11 | `git fetch` with the explicit refspec and `-c …prune=false` settings prunes nothing under a user's `fetch.prune=true` (§6.2) | P05-TS06 real-git test |
