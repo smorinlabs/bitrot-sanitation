@@ -320,3 +320,101 @@ fn failures_map_to_codes() {
         "BROT402"
     );
 }
+
+/// P03-TS01 at the CLI: the fork hint line and `hints[]`, and the
+/// inferred-link marker (design §7).
+#[test]
+fn fork_hint_and_inferred_marker() {
+    use bitrot_sanitation_core::model::{SessionId, SessionLinkRow};
+    use bitrot_sanitation_core::store;
+
+    let h = Harness::new();
+    for (session, path) in [("A", "/Users/s/tmp/a"), ("F", "/Users/s/tmp/f")] {
+        h.fs.file(path);
+        h.ok(&[
+            "brot",
+            "object",
+            "register",
+            path,
+            "--type",
+            "file",
+            "--session",
+            &format!("claude-code:{session}"),
+        ]);
+    }
+    let b = store::write(h.store.as_ref(), |tx| {
+        let b = tx.insert_session(
+            bitrot_sanitation_core::model::Harness::ClaudeCode,
+            "B-7f3e9a",
+            bitrot_sanitation_core::model::StartSource::Clear,
+            "2026-11-12T09:00:00.000Z",
+        )?;
+        let link = |src, dst, kind: &str, source: &str, rule: &str| SessionLinkRow {
+            src,
+            dst,
+            kind: kind.to_owned(),
+            link_source: source.to_owned(),
+            rule: rule.to_owned(),
+        };
+        tx.insert_session_link(
+            &link(
+                b,
+                SessionId(1),
+                "continues",
+                "inferred",
+                "same-process-clear",
+            ),
+            "2026-11-12T09:00:00.000Z",
+        )?;
+        tx.insert_session_link(
+            &link(
+                SessionId(2),
+                b,
+                "forked_from",
+                "hook",
+                "payload.parent_session_id",
+            ),
+            "2026-11-12T09:00:00.000Z",
+        )?;
+        Ok(b)
+    })
+    .unwrap();
+    assert_eq!(b, SessionId(3));
+
+    assert_eq!(
+        h.ok(&["brot", "object", "list", "--session", "ses_3"]),
+        "obj_1  file  /Users/s/tmp/a  active · as of 09:00Z  (agent)  \
+         (via inferred link: same-process-clear)\n"
+    );
+    assert_eq!(
+        h.ok(&["brot", "object", "list", "--session", "ses_2"]),
+        "obj_2  file  /Users/s/tmp/f  active · as of 09:00Z  (agent)\n\
+         1 object in parent session ses_3 (claude-code B-7f…); use --session ses_3\n"
+    );
+    let v = json(&h.ok(&["brot", "object", "list", "--session", "ses_2", "--json"]));
+    assert_eq!(v["objects"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        v["hints"],
+        serde_json::json!([{
+            "kind": "fork-parent",
+            "message": "1 object in parent session ses_3 (claude-code B-7f…); use --session ses_3",
+            "session": "ses_3",
+            "objects": 1
+        }])
+    );
+    let v = json(&h.ok(&["brot", "object", "list", "--session", "ses_3", "--json"]));
+    assert_eq!(v["objects"][0]["via_inferred_link"], "same-process-clear");
+    assert!(v.get("hints").is_none(), "no hints, no key");
+    assert_eq!(
+        h.ok(&["brot", "object", "list", "--session", "ses_2", "-o", "name"]),
+        "obj_2\n",
+        "name output carries no hint"
+    );
+    assert_eq!(
+        h.ok(&["brot", "blocker", "list", "--mine", "--session", "ses_2"]),
+        "no unresolved blockers in scope\n\
+         1 object in parent session ses_3 (claude-code B-7f…); use --session ses_3\n"
+    );
+    let sessions = json(&h.ok(&["brot", "session", "list", "--json"]));
+    assert_eq!(sessions["sessions"][2]["cleanup"], "outstanding");
+}

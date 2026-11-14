@@ -13,8 +13,9 @@ use crate::context::{Caller, SessionRef};
 use crate::error::ErrorCode;
 use crate::fakes::{FakeFs, FakeGit, FixedClock};
 use crate::model::{
-    Action, ActionRow, BlockerId, BlockerKind, BlockerState, ConditionKind, Harness, NewBlocker,
-    NewObject, NoteRow, ObjectId, SessionId, Source, StartSource, Status, StatusUpdate,
+    Action, ActionRow, BlockerId, BlockerKind, BlockerState, ConditionKind, Harness, Liveness,
+    NewBlocker, NewObject, NoteRow, ObjectId, SessionId, SessionLinkRow, SessionProcess, Source,
+    StartSource, Status, StatusUpdate,
 };
 use crate::ports::Ports;
 use crate::service::{BlockerSpec, HostFacts, ListQuery, RegisterRequest, Scope, Services};
@@ -92,6 +93,10 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     primitives_round_trip(&make());
     primitives_enforce_constraints(&make());
     status_checked_at_tracks_checks(&make());
+    scope_walk_worked_example(&make());
+    scope_walk_terminates_on_cycles(&make());
+    session_primitives_round_trip(&make());
+    session_link_constraints(&make());
 }
 
 fn idempotent_registration(store: &dyn Store) {
@@ -736,4 +741,234 @@ fn status_checked_at_tracks_checks(store: &dyn Store) {
         .expect("validate");
     assert_eq!(validated.status_checked_at, first.status_checked_at);
     assert!(validated.updated_at > noted.updated_at);
+}
+
+const T0: &str = "2026-11-12T09:00:00.000Z";
+
+/// Insert one session per name, in order (`ses_1`, `ses_2`, …).
+fn sessions(store: &dyn Store, names: &[&str]) -> Vec<SessionId> {
+    write(store, |tx| {
+        names
+            .iter()
+            .map(|n| tx.insert_session(Harness::ClaudeCode, n, StartSource::Startup, T0))
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .expect("insert sessions")
+}
+
+fn link(src: SessionId, dst: SessionId, kind: &str, link_source: &str) -> SessionLinkRow {
+    SessionLinkRow {
+        src,
+        dst,
+        kind: kind.to_owned(),
+        link_source: link_source.to_owned(),
+        rule: "test".to_owned(),
+    }
+}
+
+fn add_links(store: &dyn Store, links: &[SessionLinkRow]) {
+    write(store, |tx| {
+        for l in links {
+            assert!(tx.insert_session_link(l, T0)?, "new link {l:?}");
+        }
+        Ok(())
+    })
+    .expect("insert links");
+}
+
+fn related_ids(store: &dyn Store, s: SessionId) -> Vec<ObjectId> {
+    read(store, |r| r.related_objects(s))
+        .expect("related objects")
+        .iter()
+        .map(|o| o.id)
+        .collect()
+}
+
+/// P03-TS01 (design §7 worked example): A registers obj_1; B continues A;
+/// B spawned S, which registers obj_2; F forked from B registers obj_3.
+fn scope_walk_worked_example(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let ses = sessions(store, &["A", "B", "S", "F", "lonely"]);
+    let (a, b, sub, f, lonely) = (ses[0], ses[1], ses[2], ses[3], ses[4]);
+    add_links(
+        store,
+        &[
+            link(b, a, "continues", "inferred"),
+            link(b, sub, "spawned", "hook"),
+            link(f, b, "forked_from", "hook"),
+        ],
+    );
+    let o1 = svc
+        .register(&caller(Source::Agent, Some("A")), &file("1"))
+        .expect("1")
+        .object
+        .id;
+    let o2 = svc
+        .register(&caller(Source::Agent, Some("S")), &file("2"))
+        .expect("2")
+        .object
+        .id;
+    let o3 = svc
+        .register(&caller(Source::Agent, Some("F")), &file("3"))
+        .expect("3")
+        .object
+        .id;
+
+    let walk = |s| read(store, |r| r.related_sessions(s)).expect("walk");
+    assert_eq!(walk(a), vec![a]);
+    assert_eq!(walk(b), vec![a, b, sub], "continues back, spawned down");
+    assert_eq!(walk(sub), vec![sub]);
+    assert_eq!(walk(f), vec![f], "forked_from is never followed");
+    assert_eq!(related_ids(store, a), vec![o1]);
+    assert_eq!(related_ids(store, b), vec![o1, o2]);
+    assert_eq!(related_ids(store, sub), vec![o2]);
+    assert_eq!(related_ids(store, f), vec![o3]);
+    assert_eq!(
+        walk(lonely),
+        vec![lonely],
+        "no link: the session alone (D-7)"
+    );
+    assert!(related_ids(store, lonely).is_empty());
+    assert_eq!(
+        walk(SessionId(99)),
+        vec![SessionId(99)],
+        "an unknown session walks to itself"
+    );
+    assert!(related_ids(store, SessionId(99)).is_empty());
+}
+
+/// P03-TS01: a link cycle terminates and visits each session once.
+fn scope_walk_terminates_on_cycles(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let ses = sessions(store, &["x", "y", "z"]);
+    let (x, y, z) = (ses[0], ses[1], ses[2]);
+    add_links(
+        store,
+        &[
+            link(x, y, "continues", "hook"),
+            link(y, z, "spawned", "hook"),
+            link(z, x, "continues", "human"),
+            link(y, x, "spawned", "inferred"),
+        ],
+    );
+    let oz = svc
+        .register(&caller(Source::Agent, Some("z")), &file("z"))
+        .expect("z")
+        .object
+        .id;
+    let ox = svc
+        .register(&caller(Source::Agent, Some("x")), &file("x"))
+        .expect("x")
+        .object
+        .id;
+    for s in [x, y, z] {
+        assert_eq!(
+            read(store, |r| r.related_sessions(s)).expect("walk"),
+            vec![x, y, z]
+        );
+        assert_eq!(related_ids(store, s), vec![oz, ox]);
+    }
+}
+
+fn session_primitives_round_trip(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let s = sessions(store, &["p"])[0];
+    let id = svc
+        .register(&caller(Source::Agent, Some("p")), &file("p"))
+        .expect("p")
+        .object
+        .id;
+    let row = read(store, |r| r.session(s))
+        .expect("read")
+        .expect("session");
+    assert_eq!(
+        (
+            row.harness_pid,
+            row.harness_pid_started,
+            row.liveness_checked_at
+        ),
+        (None, None, None)
+    );
+    let process = SessionProcess {
+        transcript_path: Some("/w/t.jsonl".to_owned()),
+        harness_pid: Some(4242),
+        harness_pid_started: Some("Thu Nov 12 09:00:00 2026".to_owned()),
+    };
+    write(store, |tx| {
+        tx.set_session_process(s, &process)?;
+        tx.set_session_liveness(s, Liveness::PresumedDead, "2026-11-12T10:00:00.000Z")?;
+        tx.set_orphaned(id, true, "2026-11-12T10:00:00.001Z")
+    })
+    .expect("writes");
+    let row = read(store, |r| r.session(s))
+        .expect("read")
+        .expect("session");
+    assert_eq!(row.transcript_path, process.transcript_path);
+    assert_eq!(row.harness_pid, Some(4242));
+    assert_eq!(row.harness_pid_started, process.harness_pid_started);
+    assert_eq!(row.liveness, Liveness::PresumedDead);
+    assert_eq!(
+        row.liveness_checked_at.as_deref(),
+        Some("2026-11-12T10:00:00.000Z")
+    );
+    let o = read(store, |r| r.object(id))
+        .expect("read")
+        .expect("object");
+    assert!(o.orphaned);
+    assert_eq!(o.updated_at, "2026-11-12T10:00:00.001Z");
+    write(store, |tx| {
+        tx.set_orphaned(id, false, "2026-11-12T10:00:00.002Z")
+    })
+    .expect("clear");
+    assert!(
+        !read(store, |r| r.object(id))
+            .expect("read")
+            .expect("object")
+            .orphaned
+    );
+
+    let missing = SessionId(99);
+    assert!(
+        write(store, |tx| tx.set_session_liveness(
+            missing,
+            Liveness::Ended,
+            T0
+        ))
+        .is_err()
+    );
+    assert!(write(store, |tx| tx.set_session_process(missing, &process)).is_err());
+    assert!(write(store, |tx| tx.set_orphaned(ObjectId(99), true, T0)).is_err());
+}
+
+fn session_link_constraints(store: &dyn Store) {
+    let ses = sessions(store, &["l1", "l2"]);
+    let (a, b) = (ses[0], ses[1]);
+    let l = link(a, b, "continues", "human");
+    assert!(write(store, |tx| tx.insert_session_link(&l, T0)).expect("first"));
+    assert!(
+        !write(store, |tx| tx.insert_session_link(&l, T0)).expect("again"),
+        "an existing (src, dst, kind) is not added twice"
+    );
+    assert!(
+        write(store, |tx| tx
+            .insert_session_link(&link(a, b, "spawned", "hook"), T0))
+        .expect("another kind"),
+        "the kind is part of the key"
+    );
+    for bad in [
+        link(a, a, "continues", "hook"),
+        link(a, SessionId(99), "continues", "hook"),
+        link(SessionId(99), a, "continues", "hook"),
+        link(b, a, "parent", "hook"),
+        link(b, a, "continues", "guess"),
+    ] {
+        let e = write(store, |tx| tx.insert_session_link(&bad, T0)).expect_err("refused");
+        assert_eq!(e.code, ErrorCode::Io, "{bad:?}");
+    }
+    let links = read(store, |r| r.session_links(a)).expect("links");
+    assert_eq!(links.len(), 2, "refused links left nothing behind");
+    assert_eq!(links[0].link_source, "human");
 }

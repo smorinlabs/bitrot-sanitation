@@ -24,6 +24,10 @@ use crate::types::{
     Existence, Locator, RawLocator, TypeRegistry, canonical_pr_url, display_locator,
 };
 
+mod scope;
+
+pub use scope::{CleanupState, Hint};
+
 /// Facts about this machine and binary, recorded on every action
 /// (FR-OBJ-11, FR-HOOK-5b). The facade gathers them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +162,10 @@ pub struct ObjectSummary {
     pub created_at: String,
     /// Last change time.
     pub updated_at: String,
+    /// Set by `object list` when the object is in scope only through an
+    /// `inferred` session link: that link's rule (design §7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via_inferred_link: Option<String>,
 }
 
 /// One registration.
@@ -362,6 +370,8 @@ pub struct SessionSummary {
     pub ended_at: Option<String>,
     /// Objects with an action from this session.
     pub objects: usize,
+    /// FR-SES-5 over the session's D-21 scope.
+    pub cleanup: CleanupState,
 }
 
 /// One session link.
@@ -421,11 +431,13 @@ fn summary(r: &dyn StoreRead, o: &ObjectRow) -> Result<ObjectSummary, BrotError>
         open_blockers: open,
         created_at: o.created_at.clone(),
         updated_at: o.updated_at.clone(),
+        via_inferred_link: None,
     })
 }
 
 fn session_summary(r: &dyn StoreRead, s: SessionRow) -> Result<SessionSummary, BrotError> {
     let objects = r.objects(Some(s.id))?.len();
+    let cleanup = scope::cleanup_state(r, s.id)?;
     Ok(SessionSummary {
         id: s.id,
         harness: s.harness,
@@ -437,6 +449,7 @@ fn session_summary(r: &dyn StoreRead, s: SessionRow) -> Result<SessionSummary, B
         started_at: s.started_at,
         ended_at: s.ended_at,
         objects,
+        cleanup,
     })
 }
 
@@ -779,8 +792,8 @@ impl Services<'_> {
         })
     }
 
-    /// Objects in scope: `None` means all; `Some(None)` is an unknown
-    /// session, which has no objects.
+    /// Objects in scope: all with no calling session or `Scope::All`;
+    /// none for an unknown session; else the D-21 walk (design §7).
     fn scoped_objects(
         r: &dyn StoreRead,
         caller: &Caller,
@@ -789,7 +802,7 @@ impl Services<'_> {
         match Self::scope_session(r, caller, scope)? {
             None => r.objects(None),
             Some(None) => Ok(Vec::new()),
-            Some(Some(s)) => r.objects(Some(s)),
+            Some(Some(s)) => r.related_objects(s),
         }
     }
 
@@ -803,6 +816,10 @@ impl Services<'_> {
         q: &ListQuery,
     ) -> Result<Vec<ObjectSummary>, BrotError> {
         let mut rows = store::read(self.store, |r| {
+            let marks = match Self::scope_session(r, caller, q.scope)? {
+                Some(Some(s)) => scope::inferred_only(r, s)?,
+                _ => std::collections::BTreeMap::new(),
+            };
             Self::scoped_objects(r, caller, q.scope)?
                 .iter()
                 .filter(|o| {
@@ -813,8 +830,12 @@ impl Services<'_> {
                     }
                 })
                 .filter(|o| q.types.is_empty() || q.types.contains(&o.type_key))
-                .map(|o| summary(r, o))
-                .collect::<Result<Vec<_>, _>>()
+                .map(|o| {
+                    let mut s = summary(r, o)?;
+                    s.via_inferred_link = marks.get(&o.id).cloned();
+                    Ok(s)
+                })
+                .collect::<Result<Vec<_>, BrotError>>()
         })?;
         let rank = |s: Status| Status::ALL.iter().position(|x| *x == s);
         match q.sort {

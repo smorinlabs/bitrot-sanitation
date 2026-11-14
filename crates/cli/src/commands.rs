@@ -359,19 +359,23 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                 },
             )?)
         }
-        Command::Object(ObjectCmd::List(a)) => Rendered::Objects(svc.object_list(
-            caller,
-            &ListQuery {
-                scope: if a.all { Scope::All } else { Scope::Caller },
-                statuses: a.status.into_iter().map(Into::into).collect(),
-                types: a.type_.iter().map(|t| t.key().to_owned()).collect(),
-                sort: match a.sort_by {
-                    SortArg::Id => SortBy::Id,
-                    SortArg::Status => SortBy::Status,
-                    SortArg::Updated => SortBy::Updated,
+        Command::Object(ObjectCmd::List(a)) => {
+            let scope = if a.all { Scope::All } else { Scope::Caller };
+            let objects = svc.object_list(
+                caller,
+                &ListQuery {
+                    scope,
+                    statuses: a.status.into_iter().map(Into::into).collect(),
+                    types: a.type_.iter().map(|t| t.key().to_owned()).collect(),
+                    sort: match a.sort_by {
+                        SortArg::Id => SortBy::Id,
+                        SortArg::Status => SortBy::Status,
+                        SortArg::Updated => SortBy::Updated,
+                    },
                 },
-            },
-        )?),
+            )?;
+            Rendered::with_hints(Rendered::Objects(objects), svc.scope_hints(caller, scope)?)
+        }
         Command::Object(ObjectCmd::View { id }) => {
             Rendered::ObjectDetail(Box::new(svc.object_view(id)?))
         }
@@ -415,9 +419,13 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             };
             Rendered::Blocker(svc.blocker_add(caller, object, &spec, call.cwd)?)
         }
-        Command::Blocker(BlockerCmd::List { mine: _, all }) => Rendered::Blockers(
-            svc.blocker_list(caller, if all { Scope::All } else { Scope::Caller })?,
-        ),
+        Command::Blocker(BlockerCmd::List { mine: _, all }) => {
+            let scope = if all { Scope::All } else { Scope::Caller };
+            Rendered::with_hints(
+                Rendered::Blockers(svc.blocker_list(caller, scope)?),
+                svc.scope_hints(caller, scope)?,
+            )
+        }
         Command::Blocker(BlockerCmd::Resolve { id, note }) => {
             Rendered::Blocker(svc.blocker_resolve(caller, id, note.as_deref())?)
         }
