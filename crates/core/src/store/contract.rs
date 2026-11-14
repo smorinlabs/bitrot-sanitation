@@ -13,7 +13,8 @@ use crate::context::{Caller, SessionRef};
 use crate::error::ErrorCode;
 use crate::fakes::{FakeFs, FakeGit, FixedClock};
 use crate::model::{
-    Action, BlockerState, ConditionKind, Harness, NewObject, ObjectId, Source, StartSource, Status,
+    Action, ActionRow, BlockerId, BlockerKind, BlockerState, ConditionKind, Harness, NewBlocker,
+    NewObject, NoteRow, ObjectId, SessionId, Source, StartSource, Status, StatusUpdate,
 };
 use crate::ports::Ports;
 use crate::service::{BlockerSpec, HostFacts, ListQuery, RegisterRequest, Scope, Services};
@@ -89,6 +90,7 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     action_entries_carry_identity(&make());
     blockers_drive_status(&make());
     primitives_round_trip(&make());
+    primitives_enforce_constraints(&make());
 }
 
 fn idempotent_registration(store: &dyn Store) {
@@ -495,4 +497,218 @@ fn primitives_round_trip(store: &dyn Store) {
     let detail = svc.session_view(&SessionRef::Id(s)).expect("session view");
     assert_eq!(detail.summary.harness, Harness::Codex);
     assert!(detail.object_ids.is_empty());
+}
+
+type Primitive = dyn Fn(&mut dyn super::StoreTx) -> super::StoreResult<()>;
+
+/// The schema's constraints hold for the raw primitives too: each refused
+/// write fails with `BROT101` on every store, never `Ok`.
+fn primitives_enforce_constraints(store: &dyn Store) {
+    const NOW: &str = "2026-11-12T09:00:00.000Z";
+    let new_object = |key: &str| NewObject {
+        type_key: "file".to_owned(),
+        subtype: None,
+        locator_key: format!("file:/w/{key}"),
+        locator_json: format!("{{\"path\":\"/w/{key}\"}}"),
+        status: Status::Active,
+        needs_validation: false,
+        status_reason: "registered".to_owned(),
+        now: NOW.to_owned(),
+    };
+    let (a, b, s) = write(store, |tx| {
+        let a = tx.insert_object(&new_object("a"))?;
+        let b = tx.insert_object(&new_object("b"))?;
+        let s = tx.insert_session(Harness::Codex, "c-1", StartSource::Startup, NOW)?;
+        Ok((a, b, s))
+    })
+    .expect("seed");
+    let blocker = write(store, |tx| {
+        tx.insert_blocker(
+            a,
+            &NewBlocker {
+                kind: BlockerKind::Agent,
+                condition: None,
+                reference: None,
+                text: Some("wait".to_owned()),
+            },
+            Some(s),
+            NOW,
+        )
+    })
+    .expect("seed blocker");
+    let missing_o = ObjectId(999);
+    let missing_s = SessionId(999);
+    let agent = |text: &str| NewBlocker {
+        kind: BlockerKind::Agent,
+        condition: None,
+        reference: None,
+        text: Some(text.to_owned()),
+    };
+    let action = |object: Option<ObjectId>, session: Option<SessionId>| ActionRow {
+        id: None,
+        ts: NOW.to_owned(),
+        action: Action::Note,
+        object_id: object,
+        session_id: session,
+        harness: None,
+        trust: Source::Human,
+        hostname: "h".to_owned(),
+        machine_id: "m".to_owned(),
+        os_user: "u".to_owned(),
+        brot_version: "0.2.0".to_owned(),
+        detail: "{}".to_owned(),
+    };
+    let note = |object: ObjectId, session: Option<SessionId>| NoteRow {
+        object_id: object,
+        session_id: session,
+        body: "n".to_owned(),
+        created_at: NOW.to_owned(),
+    };
+
+    let refused: Vec<(&str, Box<Primitive>)> = vec![
+        (
+            "self-link",
+            Box::new(move |tx| tx.insert_object_link(a, a, NOW).map(drop)),
+        ),
+        (
+            "link to a missing object",
+            Box::new(move |tx| tx.insert_object_link(a, missing_o, NOW).map(drop)),
+        ),
+        (
+            "link from a missing object",
+            Box::new(move |tx| tx.insert_object_link(missing_o, a, NOW).map(drop)),
+        ),
+        (
+            "resolve a missing blocker",
+            Box::new(move |tx| tx.resolve_blocker(BlockerId(999), None, None, NOW)),
+        ),
+        (
+            "resolve with a missing session",
+            Box::new(move |tx| tx.resolve_blocker(blocker, Some(missing_s), None, NOW)),
+        ),
+        (
+            "status of a missing object",
+            Box::new(move |tx| {
+                tx.set_status(
+                    missing_o,
+                    &StatusUpdate {
+                        status: Status::Keep,
+                        reason: "pinned".to_owned(),
+                        needs_validation: false,
+                        now: NOW.to_owned(),
+                    },
+                )
+            }),
+        ),
+        (
+            "registration of a missing object",
+            Box::new(move |tx| {
+                tx.insert_registration(missing_o, None, Source::Human, "o", NOW)
+                    .map(drop)
+            }),
+        ),
+        (
+            "registration with a missing session",
+            Box::new(move |tx| {
+                tx.insert_registration(a, Some(missing_s), Source::Agent, "o", NOW)
+                    .map(drop)
+            }),
+        ),
+        (
+            "note on a missing object",
+            Box::new(move |tx| tx.insert_note(&note(missing_o, None))),
+        ),
+        (
+            "note with a missing session",
+            Box::new(move |tx| tx.insert_note(&note(a, Some(missing_s)))),
+        ),
+        (
+            "blocker on a missing object",
+            Box::new(move |tx| {
+                tx.insert_blocker(missing_o, &agent("x"), None, NOW)
+                    .map(drop)
+            }),
+        ),
+        (
+            "blocker with a missing session",
+            Box::new(move |tx| {
+                tx.insert_blocker(a, &agent("x"), Some(missing_s), NOW)
+                    .map(drop)
+            }),
+        ),
+        (
+            "checked blocker without a condition",
+            Box::new(move |tx| {
+                tx.insert_blocker(
+                    a,
+                    &NewBlocker {
+                        kind: BlockerKind::Checked,
+                        condition: None,
+                        reference: None,
+                        text: None,
+                    },
+                    None,
+                    NOW,
+                )
+                .map(drop)
+            }),
+        ),
+        (
+            "action on a missing object",
+            Box::new(move |tx| tx.append_action(&action(Some(missing_o), None)).map(drop)),
+        ),
+        (
+            "action with a missing session",
+            Box::new(move |tx| {
+                tx.append_action(&action(Some(a), Some(missing_s)))
+                    .map(drop)
+            }),
+        ),
+    ];
+    let before = read(store, |r| {
+        Ok((
+            r.object_links(a)?,
+            r.blockers(None)?,
+            r.registrations(a)?,
+            r.notes(a)?,
+            r.actions(None)?,
+        ))
+    })
+    .expect("snapshot");
+    let accepted: Vec<String> = refused
+        .iter()
+        .filter_map(|(label, f)| {
+            let got = write(store, |tx| f(tx)).map_err(|e| e.code);
+            (got != Err(ErrorCode::Io)).then(|| format!("{label}: {got:?}"))
+        })
+        .collect();
+    assert!(
+        accepted.is_empty(),
+        "must be refused with BROT101: {accepted:#?}"
+    );
+    let after = read(store, |r| {
+        Ok((
+            r.object_links(a)?,
+            r.blockers(None)?,
+            r.registrations(a)?,
+            r.notes(a)?,
+            r.actions(None)?,
+        ))
+    })
+    .expect("snapshot");
+    assert_eq!(after, before, "refused writes change nothing");
+
+    assert_eq!(
+        write(store, |tx| tx.insert_object_link(a, b, NOW)),
+        Ok(true)
+    );
+    assert_eq!(
+        write(store, |tx| tx.insert_object_link(a, b, NOW)),
+        Ok(false),
+        "a duplicate link is Ok(false), not an error"
+    );
+    write(store, |tx| {
+        tx.resolve_blocker(blocker, Some(s), Some("done"), NOW)
+    })
+    .expect("resolve an existing blocker");
 }

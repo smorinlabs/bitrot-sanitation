@@ -168,7 +168,7 @@ pub trait StoreTx: StoreRead {
     /// Add a `depends_on` link; `Ok(false)` when it already exists.
     ///
     /// # Errors
-    /// Storage failure.
+    /// Storage failure, a self-link, or either object does not exist.
     fn insert_object_link(&mut self, src: ObjectId, dst: ObjectId, now: &str) -> StoreResult<bool>;
 
     /// Add an open blocker.
@@ -186,7 +186,7 @@ pub trait StoreTx: StoreRead {
     /// Mark a blocker resolved.
     ///
     /// # Errors
-    /// Storage failure.
+    /// Storage failure, or the blocker does not exist.
     fn resolve_blocker(
         &mut self,
         id: BlockerId,

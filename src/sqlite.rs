@@ -633,8 +633,8 @@ impl StoreTx for Db<'_> {
 
     fn insert_object_link(&mut self, src: ObjectId, dst: ObjectId, now: &str) -> StoreResult<bool> {
         self.exec(
-            "INSERT OR IGNORE INTO object_links (src, dst, kind, created_at) \
-             VALUES (?1, ?2, 'depends_on', ?3)",
+            "INSERT INTO object_links (src, dst, kind, created_at) \
+             VALUES (?1, ?2, 'depends_on', ?3) ON CONFLICT (src, dst, kind) DO NOTHING",
             params![src.0, dst.0, now],
         )
         .map(|n| n == 1)
@@ -670,12 +670,16 @@ impl StoreTx for Db<'_> {
         note: Option<&str>,
         now: &str,
     ) -> StoreResult<()> {
-        self.exec(
+        let n = self.exec(
             "UPDATE blockers SET state = 'resolved', resolved_by_session = ?2, \
              resolved_note = ?3, resolved_at = ?4 WHERE id = ?1",
             params![id.0, session.map(|s| s.0), note, now],
-        )
-        .map(drop)
+        )?;
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(BrotError::new(ErrorCode::Io, format!("no blocker {id}")))
+        }
     }
 
     fn append_action(&mut self, a: &ActionRow) -> StoreResult<ActionId> {
