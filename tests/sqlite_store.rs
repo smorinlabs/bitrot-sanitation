@@ -123,6 +123,62 @@ fn action_log_refuses_replace_and_upsert_of_an_existing_entry() {
     assert_eq!(row(&conn).0, 3);
 }
 
+/// A raw row with a non-positive ID must not block normal appends (an
+/// auto-assigned ID is -1 inside a BEFORE INSERT trigger), and REPLACE onto
+/// a positive existing ID stays refused.
+#[test]
+fn a_raw_negative_id_does_not_block_appends() {
+    let db = support::fresh_db("negative-id");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    let insert = |id: &str, host: &str| {
+        conn.execute(
+            &format!(
+                "INSERT INTO action_log (id, ts, action, trust, hostname, machine_id, os_user, \
+                 brot_version) VALUES ({id}, '2026-11-12T09:00:00.000Z', 'doctor', 'human', \
+                 '{host}', 'm', 'u', '0.2.0')"
+            ),
+            [],
+        )
+    };
+    insert("-1", "neg").expect("raw row with id -1");
+    insert("NULL", "a").expect("an auto-ID append still works");
+    insert("NULL", "b").expect("a second auto-ID append still works");
+    let positive: i64 = conn
+        .query_row("SELECT id FROM action_log WHERE hostname = 'a'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(positive > 0, "{positive}");
+
+    let err = conn
+        .execute(
+            &format!(
+                "INSERT OR REPLACE INTO action_log (id, ts, action, trust, hostname, machine_id, \
+                 os_user, brot_version) VALUES ({positive}, '2027-01-01T00:00:00.000Z', \
+                 'import', 'human', 'forged', 'm', 'u', '0.2.0')"
+            ),
+            [],
+        )
+        .expect_err("REPLACE onto a positive existing ID must be refused");
+    assert!(
+        err.to_string().contains("action_log is append-only"),
+        "{err}"
+    );
+    let host: String = conn
+        .query_row(
+            "SELECT hostname FROM action_log WHERE id = ?1",
+            [positive],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(host, "a", "the entry is unchanged");
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM action_log", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 3);
+}
+
 /// Design §3.1 pragmas and the `meta` rows written by migration 1.
 #[test]
 fn connection_setup_and_meta() {

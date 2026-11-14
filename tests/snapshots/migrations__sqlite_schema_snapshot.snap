@@ -162,7 +162,7 @@ CREATE TRIGGER action_log_no_delete BEFORE DELETE ON action_log
 
 -- trigger action_log_no_replace
 CREATE TRIGGER action_log_no_replace BEFORE INSERT ON action_log
-  WHEN EXISTS (SELECT 1 FROM action_log WHERE id = NEW.id)
+  WHEN NEW.id > 0 AND EXISTS (SELECT 1 FROM action_log WHERE id = NEW.id)
   BEGIN SELECT RAISE(ABORT, 'action_log is append-only'); END;
 
 -- trigger action_log_no_update
