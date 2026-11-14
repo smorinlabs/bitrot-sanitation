@@ -57,7 +57,7 @@ $ brot --version -o json
 
 ---
 
-## [~] Project P02: Core registry (v0.2.0)
+## [x] Project P02: Core registry (v0.2.0)
 **Goal/Requirement**: Durable objects, registrations, sessions, blockers, notes, and the append-only action log in SQLite, with migrations, concurrency settings, and the `ObjectType` seam.
 - Requirements: FR-OBJ-1, 2, 3, 4, 4a, 4b, 5, 5a, 5b, 6, 7, 7a, 7b, 8, 10, 11, 12 (manual record), 13 (D-7 base), 13a; FR-SES-1, 2, 3 (storage); FR-HOOK-5, 5b; FR-STAT-4; FR-CLOUD-1 (record only); NFR-STO-1, 2, 3, 5, 6.
 - Design: §2, §3, §4, §5, §6.1, §10.2, §12.1 (object, blocker, session register/list/view).
@@ -86,7 +86,7 @@ $ brot --version -o json
 - [x] [P02-T05] Commands: `object register|list|view|update|note|link|validate|mark-cleaned` (manual record), `blocker add|list|resolve`, `session list|view`, with `-o json`
       `object mark-cleaned` on an object that still exists records the check and exits 5 with `BROT503`, status unchanged
 - [x] [P02-T06] Logging (design §14, R58): `tracing` stderr subscriber on the `-v`/`-q`/`--debug` ladder and `BROT_LOG_LEVEL`; the hook-mode file sink stays in P04
-- [ ] Regression Test Status (CI on the P02 PR)
+- [x] Regression Test Status (CI green on ubuntu, macOS, and msrv-floor 1.96 for PR #6)
 
 ### Deliverable
 ```bash
