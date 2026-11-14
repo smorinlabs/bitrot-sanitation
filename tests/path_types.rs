@@ -63,3 +63,41 @@ fn a_path_under_a_non_searchable_parent_still_registers() {
     }
     assert_eq!(got.unwrap(), format!("file:{}/locked/f.txt", dir.display()));
 }
+
+/// Register `typed` in a fresh directory holding `stored`, when the volume
+/// says the two spellings name one file; `None` (skipped) otherwise.
+fn key_for_variant(label: &str, stored: &str, typed: &str) -> Option<(String, String)> {
+    let dir = support::temp_dir(label);
+    std::fs::write(dir.join(stored), "").expect("write the stored name");
+    if std::fs::symlink_metadata(dir.join(typed)).is_err() {
+        eprintln!(
+            "skipped: {} does not treat {stored:?} and {typed:?} as one name",
+            dir.display()
+        );
+        return None;
+    }
+    let ports = Ports {
+        fs: &SystemFs,
+        git: &GitCli,
+    };
+    let key = builtin_registry()
+        .get("file")
+        .and_then(|t| t.canonicalize(&RawLocator::new(typed, &dir), &ports))
+        .expect("canonicalize")
+        .key;
+    Some((key, format!("file:{}/{stored}", dir.display())))
+}
+
+#[test]
+fn folding_beyond_lowercase_shares_a_key() {
+    if let Some((got, want)) = key_for_variant("fold", "straße.txt", "STRASSE.TXT") {
+        assert_eq!(got, want);
+    }
+}
+
+#[test]
+fn normalization_variants_share_a_key() {
+    if let Some((got, want)) = key_for_variant("nfd", "caf\u{e9}.txt", "cafe\u{301}.txt") {
+        assert_eq!(got, want);
+    }
+}

@@ -309,22 +309,48 @@ fn final_component_takes_its_stored_case() {
         "file:/w/real/F.TXT"
     );
 
-    // Two stored entries match: the volume tells them apart, so the typed
-    // name is kept.
+    // The entry is found by identity, so the volume's own folding rules
+    // apply, not `to_lowercase`: `ß` folds to `ss`, and NFD matches NFC.
     let fs = FakeFs::case_insensitive();
-    fs.file("/d/a.txt").file("/d/A.txt");
+    fs.file("/d/straße.txt")
+        .file("/d/caf\u{e9}.txt")
+        .file("/d/a.txt")
+        .hard_link("/d/b.txt", "/d/a.txt");
     let git = FakeGit::new();
     let ports = Ports { fs: &fs, git: &git };
+    let reg = builtin_registry();
     let file = |input: &str| {
-        builtin_registry()
-            .get("file")
+        reg.get("file")
             .unwrap()
             .canonicalize(&RawLocator::new(input, "/"), &ports)
             .unwrap()
             .key
     };
-    assert_eq!(file("/d/A.txt"), "file:/d/A.txt");
-    assert_eq!(file("/d/a.TXT"), "file:/d/a.TXT");
+    assert_eq!(file("/d/STRASSE.TXT"), "file:/d/straße.txt");
+    assert_eq!(file("/d/cafe\u{301}.txt"), "file:/d/caf\u{e9}.txt");
+    // Hard links: two entries share the inode, so the typed name is kept.
+    assert_eq!(file("/d/A.TXT"), "file:/d/A.TXT");
+    assert_eq!(file("/d/a.txt"), "file:/d/a.txt");
+    assert_eq!(file("/d/b.txt"), "file:/d/b.txt");
+}
+
+#[test]
+fn case_insensitive_fake_keeps_one_entry_per_name() {
+    let fs = FakeFs::case_insensitive();
+    fs.file("/d/a.txt").file("/D/A.TXT");
+    let names: Vec<_> = fs
+        .dir_entries(Path::new("/d"))
+        .unwrap()
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(names, ["a.txt"]);
+    assert_eq!(
+        fs.file_id(Path::new("/d/A.TXT")).unwrap(),
+        fs.file_id(Path::new("/d/a.txt")).unwrap()
+    );
+    fs.remove("/D/A.Txt");
+    assert_eq!(fs.lstat(Path::new("/d/a.txt")).unwrap(), None);
 }
 
 #[test]
