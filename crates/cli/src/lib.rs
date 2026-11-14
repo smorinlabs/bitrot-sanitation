@@ -424,10 +424,10 @@ fn group_path(e: &clap::Error) -> Option<String> {
     (path.len() > 1).then(|| path.join(" "))
 }
 
-/// The summary help `<group> -h` would print, at the snapshot width.
+/// The summary help `<group> -h` would print, at the same width.
 fn group_help(group: &str) -> String {
     let args = group.split(' ').chain(std::iter::once("-h"));
-    match Cli::command().term_width(100).try_get_matches_from(args) {
+    match Cli::command().try_get_matches_from(args) {
         Err(e) => e.render().to_string(),
         Ok(_) => String::new(),
     }
