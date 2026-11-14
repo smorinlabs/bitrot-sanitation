@@ -606,7 +606,7 @@ impl Services<'_> {
     }
 
     /// Canonicalize a blocker's reference outside any transaction.
-    fn new_blocker(&self, spec: &BlockerSpec, cwd: &Path) -> Result<NewBlocker, BrotError> {
+    fn new_blocker(&self, spec: &BlockerSpec, cwd: Option<&Path>) -> Result<NewBlocker, BrotError> {
         match spec {
             BlockerSpec::Agent { text, reference } => {
                 if text.trim().is_empty() {
@@ -631,7 +631,8 @@ impl Services<'_> {
                     ConditionKind::PrMergedOrClosed => canonical_pr_url(r)?,
                     ConditionKind::PathAbsent => {
                         let t = self.types.get("file")?;
-                        let loc = t.canonicalize(&RawLocator::new(r, cwd), &self.ports)?;
+                        let raw = RawLocator::with_cwd(r, cwd.map(Path::to_path_buf));
+                        let loc = t.canonicalize(&raw, &self.ports)?;
                         loc.fields.get("path").cloned().unwrap_or_default()
                     }
                     ConditionKind::ObjectCleaned => {
@@ -702,7 +703,7 @@ impl Services<'_> {
         let blockers = req
             .blockers
             .iter()
-            .map(|b| self.new_blocker(b, &req.raw.cwd))
+            .map(|b| self.new_blocker(b, req.raw.cwd.as_deref()))
             .collect::<Result<Vec<_>, _>>()?;
         let now = self.now();
         store::write(self.store, |tx| {
@@ -1020,10 +1021,13 @@ impl Services<'_> {
 
     /// `object mark-cleaned` (FR-OBJ-12): verify where possible, record the
     /// result either way. An object found still present keeps its status
-    /// and the call fails with `BROT503` after the check is recorded.
+    /// and the call fails with `BROT503` after the check is recorded. A
+    /// pinned (`keep`) or `cleaning` object is refused before anything is
+    /// written, whoever the caller is, so mark-cleaned cannot drop a pin.
     ///
     /// # Errors
-    /// `BROT301`; `BROT503` when the object still exists; storage failure.
+    /// `BROT301`; `BROT508` for a `cleaning` object; `BROT503` for a `keep`
+    /// object or when the object still exists; storage failure.
     pub fn object_mark_cleaned(
         &self,
         caller: &Caller,
@@ -1045,6 +1049,17 @@ impl Services<'_> {
         };
         let now = self.now();
         let outcome = store::write(self.store, |tx| {
+            let current = require_object(tx, id)?.status;
+            refuse_cleaning(current, "mark-cleaned", id)?;
+            if current == Status::Keep {
+                return Err(BrotError::new(
+                    ErrorCode::NotCleanable,
+                    format!("{id} is pinned (keep); it cannot be marked cleaned"),
+                )
+                .with_hint(format!(
+                    "unpin it first with 'brot object update {id} --status active'"
+                )));
+            }
             let actor = self.actor(tx, caller, &now)?;
             if let Some(body) = note {
                 tx.insert_note(&NoteRow {
@@ -1065,8 +1080,15 @@ impl Services<'_> {
             )?;
             let requested =
                 (verified != Verified::Exists).then_some((Status::Cleaned, why.as_str()));
+            // The check stamps `status_checked_at` only when it confirms
+            // the stored status; a change to `cleaned` stamps it anyway.
+            let confirms = match verified {
+                Verified::Gone => true,
+                Verified::Exists => !matches!(current, Status::Cleaned | Status::Gone),
+                Verified::Unverifiable => false,
+            };
             Ok(MarkCleaned {
-                object: Self::refresh(tx, id, requested, None, true, &now)?,
+                object: Self::refresh(tx, id, requested, None, confirms, &now)?,
                 verified,
             })
         })?;
@@ -1092,16 +1114,17 @@ impl Services<'_> {
     /// `blocker add` (FR-OBJ-6, 7, 7a).
     ///
     /// # Errors
-    /// `BROT201` for an invalid spec; `BROT301`; `BROT508` for a `cleaning`
-    /// object; storage failure.
-    pub fn blocker_add(
+    /// `BROT201` for an invalid spec; `BROT101` for a relative path with no
+    /// readable `cwd`; `BROT301`; `BROT508` for a `cleaning` object; storage
+    /// failure.
+    pub fn blocker_add<'c>(
         &self,
         caller: &Caller,
         object: ObjectId,
         spec: &BlockerSpec,
-        cwd: &Path,
+        cwd: impl Into<Option<&'c Path>>,
     ) -> Result<BlockerView, BrotError> {
-        let b = self.new_blocker(spec, cwd)?;
+        let b = self.new_blocker(spec, cwd.into())?;
         let now = self.now();
         store::write(self.store, |tx| {
             refuse_cleaning(
@@ -1673,5 +1696,115 @@ mod tests {
             "the hold applies again when the object returns"
         );
         assert_eq!(svc.blocker_list(&human, Scope::All).unwrap().len(), 1);
+    }
+
+    fn register_pr(w: &World) -> ObjectId {
+        w.svc()
+            .register(
+                &caller(Source::Human),
+                &RegisterRequest {
+                    type_key: "pr".to_owned(),
+                    raw: RawLocator::new("https://github.com/o/x/pull/12", "/Users/s"),
+                    origin: "test".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap()
+            .object
+            .id
+    }
+
+    #[test]
+    fn mark_cleaned_refuses_a_pinned_or_cleaning_object() {
+        for current in [Status::Keep, Status::Cleaning] {
+            for source in [Source::Unattributed, Source::Human] {
+                let w = World::new();
+                let id = register_pr(&w);
+                seed_status(&w, id, current);
+                let before = w.object(id);
+                let actions = |w: &World| {
+                    store::read(&w.store, |r| r.actions(Some(id)))
+                        .unwrap()
+                        .len()
+                };
+                let logged = actions(&w);
+                let e = w
+                    .svc()
+                    .object_mark_cleaned(&caller(source), id, Some("done"))
+                    .unwrap_err();
+                if current == Status::Keep {
+                    assert_eq!(e.code, ErrorCode::NotCleanable, "{source}");
+                    let hint = e.hint.clone().unwrap_or_default();
+                    assert!(
+                        hint.contains(&format!("brot object update {id} --status active")),
+                        "{hint}"
+                    );
+                } else {
+                    assert_eq!(e.code, ErrorCode::CleanClaimRefused, "{source}");
+                }
+                assert_eq!(w.object(id), before, "{current} {source}: nothing written");
+                assert_eq!(actions(&w), logged, "{current} {source}: nothing logged");
+                let notes = store::read(&w.store, |r| r.notes(id)).unwrap();
+                assert!(notes.is_empty(), "{current} {source}");
+            }
+        }
+    }
+
+    #[test]
+    fn mark_cleaned_still_cleans_a_live_object() {
+        for current in [Status::Active, Status::Blocked, Status::Ready] {
+            let w = World::new();
+            let id = register_pr(&w);
+            seed_status(&w, id, current);
+            let out = w
+                .svc()
+                .object_mark_cleaned(&caller(Source::Human), id, None)
+                .unwrap();
+            assert_eq!(out.object.status, Status::Cleaned, "{current}");
+            assert_eq!(out.verified, Verified::Unverifiable, "{current}");
+        }
+    }
+
+    #[test]
+    fn mark_cleaned_stamps_only_a_check_that_confirms_the_stored_status() {
+        let human = caller(Source::Human);
+
+        // A file found present again contradicts a stored `cleaned`.
+        let w = World::new();
+        let id = w.register(Source::Human).id;
+        clean_and_recreate(&w, id);
+        let cleaned = w.object(id);
+        assert_eq!(cleaned.status, Status::Cleaned);
+        let e = w.svc().object_mark_cleaned(&human, id, None).unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotCleanable);
+        let after = w.object(id);
+        assert_eq!(after.status, Status::Cleaned);
+        assert_eq!(
+            after.status_checked_at, cleaned.status_checked_at,
+            "exists vs cleaned"
+        );
+
+        // A file verified gone again confirms a stored `cleaned`.
+        w.fs.remove(PATH);
+        let out = w.svc().object_mark_cleaned(&human, id, None).unwrap();
+        assert_eq!(out.verified, Verified::Gone);
+        assert!(
+            out.object.status_checked_at > after.status_checked_at,
+            "gone confirms"
+        );
+
+        // An unverifiable PR confirms nothing once it is already cleaned.
+        let w = World::new();
+        let pr = register_pr(&w);
+        let first = w.svc().object_mark_cleaned(&human, pr, None).unwrap();
+        assert_eq!(first.object.status, Status::Cleaned);
+        let again = w.svc().object_mark_cleaned(&human, pr, None).unwrap();
+        assert_eq!(again.verified, Verified::Unverifiable);
+        assert_eq!(
+            again.object.status_checked_at, first.object.status_checked_at,
+            "unverifiable"
+        );
+        assert!(again.object.updated_at > first.object.updated_at);
     }
 }
