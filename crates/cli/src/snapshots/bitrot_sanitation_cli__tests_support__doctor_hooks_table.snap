@@ -1,6 +1,6 @@
 ---
 source: crates/cli/src/tests_support.rs
-assertion_line: 1159
+assertion_line: 1160
 expression: "h.ok(&[\"brot\", \"doctor\"])"
 ---
 obj_1  stored=blocked  computed=active  (blk_1 satisfied: pr-merged-or-closed true)  fix recommended
@@ -24,10 +24,9 @@ hooks per harness (machine-wide; events since 2026-11-11T09:00:00.011Z, 24h):
     /Users/s/.config/opencode/plugins could not be read (permission denied)
     to do: check OpenCode's configuration by hand against docs/hook-contract.md §2; brot did not change it
 attribution per harness (machine-wide; registrations since 2026-11-05T09:00:00.011Z, 7d): 1 unattributed registration (an unattributed registration names no session, so it cannot be assigned to a harness)
+  possible causes: an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)
   claude-code  working  1 resolved, 2 hook events
   codex  no hook events
-  muse  suspect  0 resolved, 1 hook event
-    explicit brot calls from the agent's shell arrive unattributed: MUSE_SESSION_ID may not reach the shell
-  opencode  suspect  0 resolved, 1 hook event
-    explicit brot calls from the agent's shell arrive unattributed: OPENCODE_SESSION_ID may not reach the shell (OpenCode sets it from 2.3.0); otherwise the plugin must prefix each shell command with BROT_SESSION=opencode:<id> (design §10.2, docs/hook-contract.md §2)
+  muse  unclear  0 resolved, 1 hook event
+  opencode  unclear  0 resolved, 1 hook event
 2 changes; run 'brot doctor --fix' to apply

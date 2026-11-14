@@ -190,9 +190,14 @@ Claude Code and Muse export these variables to plugin hooks; Codex documents `PL
 
 `brot doctor` reports, per harness, whether a brot hook is declared, whether the harness will run it, and the last event seen (design §8.3, §10.5). It reads harness files read-only and runs no harness. A declaration counts only if it matches this rule, so declare the hooks in this form:
 
-- **Claude Code, Codex, and Muse settings hooks:** a `command` string that, split as a POSIX shell splits it, holds three consecutive words `brot hook <harness>`, where the first word's last path component is `brot` (`brot`, `/opt/homebrew/bin/brot`). The next word is the event. `brot hook claude-code session-start` matches; `sh -c 'brot hook claude-code session-start'` does not, because the quoted text is one word.
-- **Muse plugin hooks:** a `command` argument vector with the same three consecutive arguments, for example `["brot", "hook", "muse", "session-start"]`.
-- **OpenCode:** a plugin file directly in `<config>/plugins/` (`.js`, `.mjs`, `.cjs`, `.ts`, `.mts` or `.cts`) whose text holds the literal `brot hook opencode`, or three consecutive string literals `"brot"`, `"hook"`, `"opencode"` outside comments, as in `Bun.spawn(["brot", "hook", "opencode", event])`. A plugin installed by package name in `opencode.json` is not checked.
+- **Claude Code, Codex, and Muse settings hooks:** a `command` string in which `brot` is at a command position: the first word of a simple command (the start, or after `;`, `&&`, `||`, `|`, `&`, a newline or a parenthesis), after any `NAME=value` prefix and any of the wrappers `command`, `env`, `exec`, `nohup`, `time`. The word's last path component must be exactly `brot` (`brot`, `/opt/homebrew/bin/brot`), followed by the words `hook` and the exact harness name; the next word is the event. `brot hook claude-code session-start` and `cd /x && brot hook claude-code session-start` match. `echo brot hook claude-code …`, `sudo brot hook …` and `sh -c 'brot hook claude-code session-start'` do not.
+- **Muse plugin hooks and `command` arrays:** an argument vector whose program is `brot`, or a wrapper followed by `brot`, then `hook` and the harness, for example `["brot", "hook", "muse", "session-start"]`.
+- **OpenCode:** a plugin file directly in `<config>/plugins/` (`.js`, `.mjs`, `.cjs`, `.ts`, `.mts` or `.cts`), read as code with comments removed, that runs brot in one of these forms:
+  - a string literal that is itself such a shell command: `` $`brot hook opencode tool-after` ``, `"brot hook opencode " + event`;
+  - an array literal starting `"brot", "hook", "opencode"`: `Bun.spawn(["brot", "hook", "opencode", event])`;
+  - a call whose first argument is `"brot"` and whose second is an array starting `"hook", "opencode"`: `spawn("brot", ["hook", "opencode", event])`.
+
+  A mention in a comment, or `"brot"`, `"hook"` and `"opencode"` as separate arguments or statements, does not count. A file with an unclosed string, comment or regular expression is reported as unknown. A plugin installed by package name in `opencode.json` is not checked.
 
 Where brot looks:
 
@@ -203,5 +208,5 @@ Where brot looks:
 | Muse | `settings.json` `hooks`; each plugin's `.muse-plugin/plugin.json` from `plugins/installed.json` | `settings.json` `runtime_capabilities."plugin:<id>:hook:<hook-id>"` |
 | OpenCode | `plugins/*.js` and the other extensions above | none: OpenCode loads plugin files without a consent step |
 
-The directories follow each harness's variables: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` (Muse), `OPENCODE_CONFIG_DIR`, each defaulting under `HOME`. brot never writes any of these files (FR-HOOK-17); `doctor` says what to do instead.
+The directories follow each harness's variables: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` (Muse), `OPENCODE_CONFIG_DIR`, each defaulting under `HOME`. A plugin's `installPath` (Claude Code) or `cache_path` (Muse) is followed wherever it points, so a locally developed plugin outside the harness directory is found; there brot reads only `hooks/hooks.json` or `.muse-plugin/plugin.json`, only a regular file, at most 1 MiB, and never prints its content. In Claude Code, `disableAllHooks: true` in `settings.json` is reported, because no hook runs then. brot never writes any of these files (FR-HOOK-17); `doctor` says what to do instead.
 

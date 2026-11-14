@@ -40,6 +40,21 @@ pub enum Trust {
     NotApplicable,
     /// brot cannot tell.
     Unknown,
+    /// The declarations disagree (harness-level summary only): see each
+    /// source.
+    Mixed,
+}
+
+/// What the OpenCode detection rule found in a plugin's source text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceMatch {
+    /// The file declares the brot hook.
+    Declares,
+    /// The file was understood and declares no brot hook.
+    DoesNot,
+    /// The file could not be read with certainty (an unclosed string,
+    /// comment or regular expression): brot cannot tell.
+    Uncertain,
 }
 
 impl Trust {
@@ -96,6 +111,11 @@ pub struct HookConfig {
     /// else is installed. A brot declaration's own path is in `sources`.
     #[serde(skip_serializing_if = "is_zero")]
     pub plugin_files_read: usize,
+    /// A settings file brot read that turns every hook off (Claude Code
+    /// `disableAllHooks: true`), so no declaration runs whatever its
+    /// consent says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hooks_disabled: Option<String>,
 }
 
 #[expect(
@@ -116,6 +136,7 @@ impl HookConfig {
             sources: Vec::new(),
             read,
             plugin_files_read: 0,
+            hooks_disabled: None,
         }
     }
 
@@ -128,124 +149,378 @@ impl HookConfig {
             sources: Vec::new(),
             read,
             plugin_files_read: 0,
+            hooks_disabled: None,
         }
     }
 
-    /// The harness-level consent: absent when nothing is declared. The hook
-    /// runs when any declaration may run, so `trusted` and `not-applicable`
-    /// win, then `partly-trusted`, then `unknown`, then `not-trusted`.
+    /// The harness-level consent: absent when nothing is declared; the
+    /// common value when every declaration agrees; otherwise `mixed`, so a
+    /// declaration that will not run is never hidden behind one that will.
     #[must_use]
     pub fn trust(&self) -> Option<Trust> {
-        let has = |t: Trust| self.sources.iter().any(|s| s.trust == t);
-        if self.sources.is_empty() {
-            None
-        } else if has(Trust::Trusted) {
-            Some(Trust::Trusted)
-        } else if has(Trust::NotApplicable) {
-            Some(Trust::NotApplicable)
-        } else if has(Trust::PartlyTrusted) {
-            Some(Trust::PartlyTrusted)
-        } else if has(Trust::Unknown) {
-            Some(Trust::Unknown)
+        let first = self.sources.first()?.trust;
+        Some(if self.sources.iter().all(|s| s.trust == first) {
+            first
         } else {
-            Some(Trust::NotTrusted)
-        }
+            Trust::Mixed
+        })
     }
 }
 
-/// The detection rule (`docs/hook-contract.md` §8), over an argument
-/// vector: three consecutive arguments `brot hook <harness>`, where the
-/// first's last path component is `brot`. Returns the event (the next
-/// argument, empty when there is none), or `None` when the vector declares
-/// no brot hook for `harness`.
-#[must_use]
-pub fn brot_hook_event<S: AsRef<str>>(argv: &[S], harness: Harness) -> Option<String> {
-    argv.windows(3).enumerate().find_map(|(i, w)| {
-        let program = w[0].as_ref().rsplit('/').next().unwrap_or_default();
-        (program == "brot" && w[1].as_ref() == "hook" && w[2].as_ref() == harness.as_str()).then(
-            || {
-                argv.get(i + 3)
-                    .map(|e| e.as_ref().to_owned())
-                    .unwrap_or_default()
-            },
-        )
+/// Programs that run the command after them unchanged; `env` may be
+/// followed by `NAME=value` assignments (`docs/hook-contract.md` §8).
+const WRAPPERS: &[&str] = &["command", "env", "exec", "nohup", "time"];
+
+fn base(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or_default()
+}
+
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        let mut chars = name.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
     })
 }
 
-/// The detection rule over a shell command string (Claude Code, Codex and
-/// Muse settings hooks): split as a POSIX shell would, then
-/// [`brot_hook_event`]. A string that does not split (an unclosed quote)
-/// declares nothing.
-#[must_use]
-pub fn command_hook_event(command: &str, harness: Harness) -> Option<String> {
-    let words = shell_words::split(command).ok()?;
-    brot_hook_event(&words, harness)
-}
-
-/// The detection rule over an OpenCode plugin's source text: the plugin
-/// runs `brot` itself, so it declares the hook when its text holds the
-/// literal `brot hook opencode`, or three consecutive string literals
-/// (`'…'`, `"…"` or `` `…` ``) `brot`, `hook`, `opencode`, as in
-/// `spawn("brot", ["hook", "opencode", event])`.
-#[must_use]
-pub fn opencode_plugin_declares(text: &str) -> bool {
-    if text.contains("brot hook opencode") {
-        return true;
+/// The rule over one simple command, as words: after any `NAME=value`
+/// prefix (when `assignments`) and any of [`WRAPPERS`], the program's last
+/// path component is exactly `brot`, followed by `hook` and the exact
+/// harness name. Returns the event, empty when none is named.
+fn simple_command_event(
+    words: &[(String, bool)],
+    harness: Harness,
+    assignments: bool,
+) -> Option<String> {
+    let mut i = 0;
+    let mut assign = assignments;
+    while let Some((w, plain_eq)) = words.get(i) {
+        if assign && *plain_eq && is_assignment(w) {
+            i += 1;
+        } else if WRAPPERS.contains(&base(w)) {
+            assign = base(w) == "env";
+            i += 1;
+        } else {
+            break;
+        }
     }
-    let literals = string_literals(text);
-    brot_hook_event(&literals, Harness::OpenCode).is_some()
+    let word = |k: usize| words.get(i + k).map(|(w, _)| w.as_str());
+    (word(0).map(base) == Some("brot")
+        && word(1) == Some("hook")
+        && word(2) == Some(harness.as_str()))
+    .then(|| word(3).unwrap_or_default().to_owned())
 }
 
-/// The string literals of JavaScript-like text, in order, without escape
-/// processing; `//` and `/* */` comments are skipped. A literal or comment
-/// that is never closed ends the scan.
-fn string_literals(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find(['\'', '"', '`', '/']) {
-        if rest[start..].starts_with("//") {
-            let Some(end) = rest[start..].find('\n') else {
-                break;
-            };
-            rest = &rest[start + end..];
-            continue;
+/// The detection rule (`docs/hook-contract.md` §8) over an argument vector
+/// (a Muse plugin hook, a JSON or TOML `command` array): the vector is one
+/// command, so `brot` must be its program, or follow one of [`WRAPPERS`].
+/// Returns the event (empty when none is named), or `None` when the vector
+/// declares no brot hook for `harness`.
+#[must_use]
+pub fn brot_hook_event<S: AsRef<str>>(argv: &[S], harness: Harness) -> Option<String> {
+    let words: Vec<(String, bool)> = argv.iter().map(|w| (w.as_ref().to_owned(), true)).collect();
+    simple_command_event(&words, harness, false)
+}
+
+/// A shell command split into simple commands of words. Each word carries
+/// whether an `=` in it appeared before any quoting (so it can be an
+/// assignment). `None` for an unclosed quote.
+fn shell_commands(command: &str) -> Option<Vec<Vec<(String, bool)>>> {
+    let mut commands: Vec<Vec<(String, bool)>> = vec![Vec::new()];
+    let mut word = String::new();
+    let (mut in_word, mut quoted, mut plain_eq) = (false, false, false);
+    let mut chars = command.chars().peekable();
+    let end_word = |commands: &mut Vec<Vec<(String, bool)>>,
+                    word: &mut String,
+                    in_word: &mut bool,
+                    plain_eq: bool| {
+        if *in_word {
+            if let Some(c) = commands.last_mut() {
+                c.push((std::mem::take(word), plain_eq));
+            }
+            *in_word = false;
         }
-        if rest[start..].starts_with("/*") {
-            let Some(end) = rest[start + 2..].find("*/") else {
-                break;
-            };
-            rest = &rest[start + 2 + end + 2..];
-            continue;
-        }
-        if rest[start..].starts_with('/') {
-            rest = &rest[start + 1..];
-            continue;
-        }
-        let quote = rest[start..].chars().next().unwrap_or('"');
-        let body = &rest[start + 1..];
-        let mut end = None;
-        let mut escaped = false;
-        for (i, c) in body.char_indices() {
-            match (escaped, c) {
-                (true, _) => escaped = false,
-                (false, '\\') => escaped = true,
-                (false, c) if c == quote => {
-                    end = Some(i);
-                    break;
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => {
+                end_word(&mut commands, &mut word, &mut in_word, plain_eq);
+                (quoted, plain_eq) = (false, false);
+            }
+            '\n' | ';' | '&' | '|' | '(' | ')' => {
+                end_word(&mut commands, &mut word, &mut in_word, plain_eq);
+                (quoted, plain_eq) = (false, false);
+                if commands.last().is_some_and(|c| !c.is_empty()) {
+                    commands.push(Vec::new());
                 }
-                _ => {}
+            }
+            '#' if !in_word => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                if commands.last().is_some_and(|c| !c.is_empty()) {
+                    commands.push(Vec::new());
+                }
+            }
+            '\'' => {
+                (in_word, quoted) = (true, true);
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => word.push(c),
+                    }
+                }
+            }
+            '"' => {
+                (in_word, quoted) = (true, true);
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => word.push(chars.next()?),
+                        c => word.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                (in_word, quoted) = (true, true);
+                if let Some(c) = chars.next() {
+                    word.push(c);
+                }
+            }
+            c => {
+                if c == '=' && !quoted && !word.contains('=') {
+                    plain_eq = true;
+                }
+                in_word = true;
+                word.push(c);
             }
         }
-        let Some(end) = end else { break };
-        out.push(&body[..end]);
-        rest = &body[end + 1..];
+    }
+    end_word(&mut commands, &mut word, &mut in_word, plain_eq);
+    Some(commands)
+}
+
+/// The detection rule over a shell command string (Claude Code, Codex and
+/// Muse settings hooks): `brot` at a command position, that is the first
+/// word of a simple command (the start, or after `;`, `&&`, `||`, `|`, `&`,
+/// a newline or a parenthesis), after any `NAME=value` prefix and any of
+/// [`WRAPPERS`]. A string with an unclosed quote declares nothing.
+#[must_use]
+pub fn command_hook_event(command: &str, harness: Harness) -> Option<String> {
+    shell_commands(command)?
+        .iter()
+        .find_map(|words| simple_command_event(words, harness, true))
+}
+
+/// A token of JavaScript-like source.
+#[derive(Debug, PartialEq, Eq)]
+enum Js {
+    Str(String),
+    Word(String),
+    Punct(char),
+}
+
+/// Words after which `/` starts a regular expression, not a division.
+const REGEX_AFTER: &[&str] = &[
+    "return",
+    "typeof",
+    "instanceof",
+    "in",
+    "of",
+    "new",
+    "delete",
+    "void",
+    "throw",
+    "case",
+    "do",
+    "else",
+    "yield",
+    "await",
+];
+
+/// Tokens of JavaScript-like source, comments removed. `None` when the
+/// text cannot be read with certainty: an unclosed string, template,
+/// comment or regular expression.
+fn js_tokens(text: &str) -> Option<Vec<Js>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<Js> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '/' && next == Some('/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            let rest: String = chars[i + 2..].iter().collect();
+            let end = rest.find("*/")?;
+            i += 2 + rest[..end].chars().count() + 2;
+        } else if c == '\'' || c == '"' {
+            let mut s = String::new();
+            i += 1;
+            loop {
+                match *chars.get(i)? {
+                    '\n' => return None,
+                    '\\' => {
+                        s.push(*chars.get(i + 1)?);
+                        i += 2;
+                    }
+                    q if q == c => {
+                        i += 1;
+                        break;
+                    }
+                    other => {
+                        s.push(other);
+                        i += 1;
+                    }
+                }
+            }
+            out.push(Js::Str(s));
+        } else if c == '`' {
+            let mut s = String::new();
+            let mut depth = 0usize;
+            i += 1;
+            loop {
+                match *chars.get(i)? {
+                    '\\' => {
+                        s.push(*chars.get(i + 1)?);
+                        i += 2;
+                        continue;
+                    }
+                    '`' if depth == 0 => {
+                        i += 1;
+                        break;
+                    }
+                    '$' if chars.get(i + 1) == Some(&'{') => {
+                        depth += 1;
+                        s.push('$');
+                    }
+                    '}' if depth > 0 => {
+                        depth -= 1;
+                        s.push('}');
+                    }
+                    other => s.push(other),
+                }
+                i += 1;
+            }
+            out.push(Js::Str(s));
+        } else if c == '/' {
+            let regex = match out.last() {
+                None => true,
+                Some(Js::Punct(p)) => "(,=:[!&|?{};+-*%<>~^".contains(*p),
+                Some(Js::Word(w)) => REGEX_AFTER.contains(&w.as_str()),
+                Some(Js::Str(_)) => false,
+            };
+            if regex {
+                let mut class = false;
+                i += 1;
+                loop {
+                    match *chars.get(i)? {
+                        '\n' => return None,
+                        '\\' => i += 1,
+                        '[' => class = true,
+                        ']' => class = false,
+                        '/' if !class => break,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                i += 1;
+                while chars.get(i).is_some_and(char::is_ascii_alphabetic) {
+                    i += 1;
+                }
+                out.push(Js::Word("/regex/".to_owned()));
+            } else {
+                out.push(Js::Punct('/'));
+                i += 1;
+            }
+        } else if c.is_alphanumeric() || "_$.".contains(c) {
+            let mut w = String::new();
+            while chars
+                .get(i)
+                .is_some_and(|&c| c.is_alphanumeric() || "_$.".contains(c))
+            {
+                w.push(chars[i]);
+                i += 1;
+            }
+            out.push(Js::Word(w));
+        } else {
+            out.push(Js::Punct(c));
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// The string elements an array literal starts with, from just after its
+/// `[`.
+fn array_strings(tokens: &[Js]) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut k = 0;
+    while let Some(Js::Str(s)) = tokens.get(k) {
+        out.push(s.as_str());
+        if tokens.get(k + 1) != Some(&Js::Punct(',')) {
+            break;
+        }
+        k += 2;
     }
     out
+}
+
+/// The detection rule over an OpenCode plugin's source text, comments
+/// removed (`docs/hook-contract.md` §8): it declares the hook when
+/// - a string literal is itself a shell command that matches
+///   [`command_hook_event`] (`` $`brot hook opencode tool-after` ``,
+///   `"brot hook opencode " + e`);
+/// - an array literal's leading string elements match [`brot_hook_event`]
+///   (`["brot", "hook", "opencode", e]`); or
+/// - a call's first argument is a `brot` string and its second an array
+///   starting `"hook", "opencode"` (`spawn("brot", ["hook", "opencode",
+///   e])`).
+#[must_use]
+pub fn opencode_plugin_declares(text: &str) -> SourceMatch {
+    let Some(tokens) = js_tokens(text) else {
+        return SourceMatch::Uncertain;
+    };
+    let h = Harness::OpenCode;
+    let found = tokens.iter().enumerate().any(|(i, t)| match t {
+        Js::Str(s) => {
+            command_hook_event(s, h).is_some()
+                || (i > 0
+                    && tokens[i - 1] == Js::Punct('(')
+                    && base(s) == "brot"
+                    && tokens.get(i + 1) == Some(&Js::Punct(','))
+                    && tokens.get(i + 2) == Some(&Js::Punct('['))
+                    && {
+                        let mut argv = vec![s.as_str()];
+                        argv.extend(array_strings(&tokens[i + 3..]));
+                        brot_hook_event(&argv, h).is_some()
+                    })
+        }
+        Js::Punct('[') => brot_hook_event(&array_strings(&tokens[i + 1..]), h).is_some(),
+        _ => false,
+    });
+    if found {
+        SourceMatch::Declares
+    } else {
+        SourceMatch::DoesNot
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn declares(text: &str) -> bool {
+        opencode_plugin_declares(text) == SourceMatch::Declares
+    }
 
     #[test]
     fn the_argv_rule_needs_brot_hook_and_the_harness_in_a_row() {
@@ -307,24 +582,20 @@ mod tests {
 
     #[test]
     fn the_opencode_rule_reads_literals_or_the_plain_command() {
-        assert!(opencode_plugin_declares(
-            "await $`brot hook opencode tool-after`"
-        ));
-        assert!(opencode_plugin_declares(
+        assert!(declares("await $`brot hook opencode tool-after`"));
+        assert!(declares(
             "const p = Bun.spawn(['brot', 'hook', 'opencode', name], {stdin: 'pipe'})"
         ));
-        assert!(opencode_plugin_declares(
+        assert!(declares(
             r#"spawn("/usr/local/bin/brot", ["hook", "opencode", "session-created"])"#
         ));
-        assert!(!opencode_plugin_declares(
+        assert!(!declares(
             "export default { id: 'other', async setup(ctx) { log('hook', 'opencode') } }"
         ));
-        assert!(!opencode_plugin_declares(
-            r#"spawn("brot", ["hook", "codex"])"#
-        ));
-        assert!(!opencode_plugin_declares("const s = 'it\\'s brot"));
+        assert!(!declares(r#"spawn("brot", ["hook", "codex"])"#));
+        assert!(!declares("const s = 'it\\'s brot"));
         assert!(
-            opencode_plugin_declares(
+            declares(
                 "// the plugin's shape\n/* it's */ run(\"brot\", [\"hook\", \"opencode\", e])"
             ),
             "an apostrophe in a comment opens no literal"
@@ -343,35 +614,115 @@ mod tests {
     }
 
     #[test]
-    fn harness_trust_rolls_up_to_whether_any_declaration_may_run() {
-        let config = |sources: Vec<HookSource>| HookConfig {
-            declaration: Declaration::Declared,
-            reason: None,
-            sources,
-            read: Vec::new(),
-            plugin_files_read: 0,
-        };
-        assert_eq!(config(Vec::new()).trust(), None);
-        let cases = [
-            (vec![Trust::NotTrusted, Trust::Trusted], Trust::Trusted),
-            (
-                vec![Trust::Unknown, Trust::NotApplicable],
-                Trust::NotApplicable,
-            ),
-            (
-                vec![Trust::NotTrusted, Trust::PartlyTrusted],
-                Trust::PartlyTrusted,
-            ),
-            (vec![Trust::NotTrusted, Trust::Unknown], Trust::Unknown),
-            (vec![Trust::NotTrusted], Trust::NotTrusted),
-        ];
-        for (sources, want) in cases {
-            let got = config(sources.iter().copied().map(source).collect()).trust();
-            assert_eq!(got, Some(want), "{sources:?}");
-        }
+    fn per_declaration_consent_counts() {
         assert_eq!(Trust::of(2, 2), Trust::Trusted);
         assert_eq!(Trust::of(1, 2), Trust::PartlyTrusted);
         assert_eq!(Trust::of(0, 2), Trust::NotTrusted);
         assert_eq!(Trust::of(0, 0), Trust::NotTrusted);
+    }
+
+    /// Review G1(a): `brot` must be at a command position.
+    #[test]
+    fn brot_must_be_at_a_command_position() {
+        let h = Harness::ClaudeCode;
+        let yes = [
+            ("brot hook claude-code session-start", "session-start"),
+            (
+                "cd /x && brot hook claude-code session-start",
+                "session-start",
+            ),
+            ("true; brot hook claude-code x", "x"),
+            ("false || brot hook claude-code x", "x"),
+            ("cat p | brot hook claude-code x", "x"),
+            ("X=1 Y=2 brot hook claude-code x", "x"),
+            ("env X=1 brot hook claude-code x", "x"),
+            ("exec /opt/homebrew/bin/brot hook claude-code x", "x"),
+            ("command brot hook claude-code x", "x"),
+            ("nohup brot hook claude-code x", "x"),
+            ("true&&brot hook claude-code x", "x"),
+        ];
+        for (c, e) in yes {
+            assert_eq!(command_hook_event(c, h).as_deref(), Some(e), "{c}");
+        }
+        let no = [
+            "echo brot hook claude-code session-start",
+            "grep -r brot hook claude-code .",
+            "echo brot hook claude-code is installed",
+            "echo '&&' brot hook claude-code x",
+            "echo \\; brot hook claude-code x",
+            "brot hook claude-code-next x",
+            "notbrot hook claude-code x",
+            "sudo brot hook claude-code x",
+        ];
+        for c in no {
+            assert_eq!(command_hook_event(c, h), None, "{c}");
+        }
+        assert_eq!(
+            brot_hook_event(&["echo", "brot", "hook", "muse"], Harness::Muse),
+            None
+        );
+        assert_eq!(
+            brot_hook_event(
+                &["/usr/bin/env", "brot", "hook", "muse", "x"],
+                Harness::Muse
+            )
+            .as_deref(),
+            Some("x")
+        );
+    }
+
+    /// Review G1(b), G2(a): OpenCode source is read as code.
+    #[test]
+    fn opencode_rule_reads_code_not_text() {
+        let no = [
+            "// TODO: call brot hook opencode\nexport default {}",
+            "/* brot hook opencode */ export default {}",
+            "const s = 'notbrot hook opencode-next'",
+            "log('brot'); log('hook'); log('opencode')",
+            "f('brot', 'hook', 'opencode')",
+            "const a = ['x', 'brot', 'hook', 'opencode']",
+        ];
+        for t in no {
+            assert_eq!(opencode_plugin_declares(t), SourceMatch::DoesNot, "{t}");
+        }
+        let yes = [
+            "Bun.spawn(['brot', 'hook', 'opencode', e])",
+            "spawn('/usr/local/bin/brot', ['hook', 'opencode', e], {})",
+            "await $`brot hook opencode tool-after`",
+            "execSync('brot hook opencode ' + e)",
+            "const q = /'/g; Bun.spawn([\"brot\", \"hook\", \"opencode\", e])",
+            "const r = a / b; const s = c / d; Bun.spawn(['brot', 'hook', 'opencode'])",
+        ];
+        for t in yes {
+            assert_eq!(opencode_plugin_declares(t), SourceMatch::Declares, "{t}");
+        }
+        for t in ["const s = 'unclosed", "x = /abc\n", "/* never closed"] {
+            assert_eq!(opencode_plugin_declares(t), SourceMatch::Uncertain, "{t}");
+        }
+    }
+
+    /// Review G1(c): a mix of consent states is shown as mixed.
+    #[test]
+    fn a_mix_is_mixed_never_the_most_permissive() {
+        let config = |ts: &[Trust]| HookConfig {
+            declaration: Declaration::Declared,
+            reason: None,
+            sources: ts.iter().copied().map(source).collect(),
+            read: Vec::new(),
+            plugin_files_read: 0,
+            hooks_disabled: None,
+        };
+        assert_eq!(
+            config(&[Trust::Trusted, Trust::Trusted]).trust(),
+            Some(Trust::Trusted)
+        );
+        for mix in [
+            [Trust::NotApplicable, Trust::NotTrusted],
+            [Trust::Trusted, Trust::NotTrusted],
+            [Trust::Trusted, Trust::NotApplicable],
+            [Trust::Unknown, Trust::NotTrusted],
+        ] {
+            assert_eq!(config(&mix).trust(), Some(Trust::Mixed), "{mix:?}");
+        }
     }
 }

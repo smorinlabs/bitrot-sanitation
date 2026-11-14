@@ -438,3 +438,153 @@ fn nix_root() -> bool {
     std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o000)).unwrap();
     std::fs::read(&probe).is_ok()
 }
+
+/// Review G1: a command that only mentions brot declares nothing, so a
+/// disabled brot plugin keeps its "not trusted".
+#[test]
+fn a_mention_is_not_a_declaration() {
+    let dir = fixture_tree("hc-mention");
+    let settings = dir.join("claude-code/settings.json");
+    let text = std::fs::read_to_string(&settings)
+        .unwrap()
+        .replace(r#""brot@t4": true"#, r#""brot@t4": false"#)
+        .replace(
+            "afplay /System/Library/Sounds/Glass.aiff",
+            "echo brot hook claude-code is installed",
+        );
+    std::fs::write(&settings, text).unwrap();
+    let c = check(&dir, Harness::ClaudeCode);
+    assert_eq!(c.sources.len(), 1, "{c:?}");
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert_eq!(c.trust(), Some(Trust::NotTrusted));
+
+    std::fs::write(
+        dir.join("opencode/plugins/brot.js"),
+        "// TODO: call brot hook opencode\nlog('brot'); log('hook'); log('opencode');\nconst s = 'notbrot hook opencode-next';\n",
+    )
+    .unwrap();
+    assert_eq!(
+        check(&dir, Harness::OpenCode).declaration,
+        Declaration::NotDeclared
+    );
+}
+
+/// Review G2(a): a regular expression holding a quote does not hide the
+/// declaration; a file brot cannot read with certainty is unknown.
+#[test]
+fn opencode_source_with_a_regex_or_unclosed_text() {
+    let dir = fixture_tree("hc-regex");
+    let plugin = dir.join("opencode/plugins/brot.js");
+    std::fs::write(
+        &plugin,
+        "const q = /'/g;\nexport default { id: 'brot', async setup(ctx) { Bun.spawn(['brot', 'hook', 'opencode', 'tool-after']) } };\n",
+    )
+    .unwrap();
+    assert_eq!(
+        check(&dir, Harness::OpenCode).declaration,
+        Declaration::Declared
+    );
+    std::fs::write(&plugin, "const s = 'unclosed\n").unwrap();
+    let c = check(&dir, Harness::OpenCode);
+    assert_eq!(c.declaration, Declaration::Unknown, "{c:?}");
+    assert!(
+        c.reason
+            .unwrap()
+            .contains("could not be parsed with certainty")
+    );
+}
+
+/// Review G2(b): when a cap stops the reading, the answer is unknown.
+#[test]
+fn a_cap_gives_unknown_not_not_declared() {
+    let dir = fixture_tree("hc-cap");
+    let plugins = dir.join("opencode/plugins");
+    std::fs::rename(plugins.join("brot.js"), plugins.join("zzz-brot.js")).unwrap();
+    for n in 0..250 {
+        std::fs::write(plugins.join(format!("p{n:03}.js")), "export default {}\n").unwrap();
+    }
+    let c = check(&dir, Harness::OpenCode);
+    assert_eq!(c.declaration, Declaration::Unknown, "{:?}", c.reason);
+    assert!(c.reason.unwrap().contains("not every"));
+
+    // 201 Claude Code installs, brot's last in name order.
+    let registry = dir.join("claude-code/plugins/installed_plugins.json");
+    let mut plugins = serde_json::Map::new();
+    for n in 0..200 {
+        let root = dir.join(format!("claude-code/plugins/cache/x/p{n:03}"));
+        plugins.insert(
+            format!("a{n:03}@x"),
+            serde_json::json!([{"scope": "user", "installPath": root, "version": "1"}]),
+        );
+    }
+    plugins.insert(
+        "zzz@t4".to_owned(),
+        serde_json::json!([{"scope": "user", "installPath": dir.join("claude-code/plugins/cache/t4/brot/0.4.0"), "version": "0.4.0"}]),
+    );
+    std::fs::write(
+        &registry,
+        serde_json::json!({"version": 2, "plugins": plugins}).to_string(),
+    )
+    .unwrap();
+    let c = check(&dir, Harness::ClaudeCode);
+    assert_eq!(c.declaration, Declaration::Unknown, "{:?}", c.reason);
+    assert!(c.reason.unwrap().contains("not every"));
+}
+
+/// Review G3: `disableAllHooks: true` is reported.
+#[test]
+fn disable_all_hooks_is_reported() {
+    let dir = fixture_tree("hc-disabled");
+    let settings = dir.join("claude-code/settings.json");
+    let text = std::fs::read_to_string(&settings).unwrap().replacen(
+        '{',
+        "{\n  \"disableAllHooks\": true,",
+        1,
+    );
+    std::fs::write(&settings, text).unwrap();
+    let c = check(&dir, Harness::ClaudeCode);
+    assert_eq!(c.declaration, Declaration::Declared);
+    assert_eq!(
+        c.hooks_disabled.as_deref(),
+        Some(settings.to_str().unwrap())
+    );
+    let fresh = fixture_tree("hc-not-disabled");
+    assert_eq!(check(&fresh, Harness::ClaudeCode).hooks_disabled, None);
+}
+
+/// Review G6: a FIFO where a file is expected never blocks doctor.
+#[test]
+fn a_fifo_does_not_hang() {
+    let dir = fixture_tree("hc-fifo");
+    let settings = dir.join("claude-code/settings.json");
+    std::fs::remove_file(&settings).unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg(&settings)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::write(dir.join("opencode/plugins/brot.js"), "").unwrap();
+    std::fs::remove_file(dir.join("opencode/plugins/brot.js")).unwrap();
+    let fifo_js = dir.join("opencode/plugins/x.js");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo_js)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let a = adapter(&dir);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send((
+            a.hook_config(Harness::ClaudeCode),
+            a.hook_config(Harness::OpenCode),
+        ));
+    });
+    let (claude, opencode) = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("doctor blocked on a FIFO");
+    assert!(claude.read.iter().any(|r| r.ends_with("settings.json")));
+    assert_eq!(opencode.declaration, Declaration::Unknown, "{opencode:?}");
+    assert!(opencode.reason.unwrap().contains("is not a regular file"));
+}

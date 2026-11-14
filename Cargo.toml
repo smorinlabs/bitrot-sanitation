@@ -30,6 +30,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+libc.workspace = true
 signal-hook.workspace = true
 
 [build-dependencies]
@@ -75,7 +76,8 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 rusqlite_migration = "2.7.0"
 # Chosen at P01 (P01-T02)
-gethostname = "1.1.0"  # P02: action_log.hostname (FR-HOOK-5b)
+gethostname = "1.1.0"
+libc = "0.2.191"  # P04-T05 review: O_NONBLOCK for doctor's harness-config reads  # P02: action_log.hostname (FR-HOOK-5b)
 jiff = "0.2.43"
 shell-words = "1.1.1"
 toml = "1.2.1"

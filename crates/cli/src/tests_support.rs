@@ -1080,6 +1080,7 @@ fn hook_states(h: &Harness) {
         }],
         read: vec![path.to_owned()],
         plugin_files_read: 0,
+        hooks_disabled: None,
     };
     h.harness_config
         .set(
@@ -1208,6 +1209,52 @@ fn doctor_reports_hook_sections_in_every_format() {
         "{scoped}"
     );
     assert!(!h.ok(&["brot", "doctor"]).contains("note: machine-wide"));
+}
+
+/// Review G6, G3: values from a database row or a file reach the terminal
+/// without control characters; `disableAllHooks` shows on the harness line.
+#[test]
+fn doctor_table_prints_no_control_characters() {
+    use bitrot_sanitation_core::harness_config::{Declaration, HookConfig, HookSource, Trust};
+    use bitrot_sanitation_core::model::{Harness as H, HookEventRow, HookOutcome};
+    let h = doctor_scenario();
+    h.harness_config.set(
+        H::ClaudeCode,
+        HookConfig {
+            declaration: Declaration::Declared,
+            reason: None,
+            sources: vec![HookSource {
+                path: "/c/\u{1b}[2Jplugin/hooks.json".to_owned(),
+                plugin: Some("brot@t4".to_owned()),
+                version: None,
+                events: Vec::new(),
+                trust: Trust::Trusted,
+                trust_reason: "enabled\u{7}".to_owned(),
+            }],
+            read: Vec::new(),
+            plugin_files_read: 0,
+            hooks_disabled: Some("/c/settings\u{1b}.json".to_owned()),
+        },
+    );
+    bitrot_sanitation_core::store::write(h.store.as_ref(), |tx| {
+        tx.insert_hook_event(&HookEventRow {
+            id: None,
+            session_id: None,
+            harness: H::ClaudeCode,
+            event: "post\u{1b}]0;pwned\u{7}-tool".to_owned(),
+            outcome: HookOutcome::Ok,
+            plugin_version: Some("0.4\u{1b}[31m".to_owned()),
+            received_at: "2026-11-12T08:00:00.000Z".to_owned(),
+        })
+        .map(|_| ())
+    })
+    .unwrap();
+    let out = h.ok(&["brot", "doctor"]);
+    assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
+    assert!(
+        out.contains("  claude-code  declared, trusted, hooks disabled by disableAllHooks in /c/settings?.json"),
+        "{out}"
+    );
 }
 
 /// P03-TS02 through the CLI: report-only appends one action row; `--fix`

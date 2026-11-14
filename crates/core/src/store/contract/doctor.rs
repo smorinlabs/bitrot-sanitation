@@ -140,6 +140,7 @@ fn config() -> &'static FakeHarnessConfig {
                 }],
                 read: Vec::new(),
                 plugin_files_read: 0,
+                hooks_disabled: None,
             },
         );
         port
