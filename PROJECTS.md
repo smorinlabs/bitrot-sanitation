@@ -184,7 +184,7 @@ error[BROT201]: 'brot object' requires a subcommand
       - `doctor --discover` lists every candidate even when one is malformed, and prints register commands that work as printed. The fork hint survives a continued fork. Session object counts ignore objects a session only evaluated.
       - A project config file may not set `delete.quarantine-retention`.
       - Second round, found when the reviewers verified the fixes: patch equivalence can no longer prove a merge when the recorded work is a merge commit; a satisfied fresh-branch blocker stays satisfied when its branch is synced to the base (the result is `unknown`); amended or squashed work that was then merged stays unsatisfied, with advice to resolve by hand (known limit); a recorded commit that no longer exists gives `unknown` with a plain reason. Migration 3 adds indexes on `notes(object_id)`, `object_links(dst)` and `quarantine_items(object_id)`, so `db prune` stays fast when notes and links survive (24,000 objects: 55 s before, 2.6 s after). Report-only `doctor` leaves a schema-behind database file byte-identical.
-- [>] [P03-T09] Known limit, carried to P05 (the deletion design defines the volume identity it needs): after a parent directory is deleted (for example `rm -rf` of a temp directory), the objects inside read as `unknown` and stay in their status until `brot object mark-cleaned <id>`. Telling a deleted directory from an unmounted volume needs the volume identity recorded at registration, which the deletion design (P05) defines.
+- [-] [P03-T09] Known limit, not carried into P05: revision 3 of the deletion design records no volume identity, so after a parent directory is deleted (for example `rm -rf` of a temp directory) the objects inside read as `unknown` and stay in their status until `brot object mark-cleaned <id>`. Telling a deleted directory from an unmounted volume needs a volume identity recorded at registration; a later project would have to record one.
 - [x] Regression Test Status
       307 tests pass (`just all`), plus `just test-slow` and `just msrv`; CI green on macOS, Ubuntu and the MSRV floor. Two independent reviewers verified every fix against their own reproductions and reported nothing above nit level on the final head.
 
@@ -307,6 +307,7 @@ no checked blockers to evaluate in scope
 
 **Out of Scope**
 - Cloud deletion (OOS-4); worktree archive mode and a stored cleanup policy (T4 C-2, C-4; see design §15).
+- A volume identity recorded at registration (P03-T09): the design records none, so an object under a deleted parent directory reads as `unknown` until `brot object mark-cleaned <id>`.
 
 ### Tests & Tasks
 - [ ] [P05-T00] Gate, run before any other P05 task: two independent reviews of design §9 must report no open blocker inside the threat model.
@@ -443,7 +444,7 @@ no checked blockers to evaluate in scope
       - local branch: the backup ref exists, `cleaned`, also when the branch name was created again; no backup ref, released
       - remote branch: no marker, released; marker and tracking ref absent, `cleaned`; marker and tracking ref present, released, and the next clean finishes it as `already-absent`
       - restore killed after its same-volume rename: row `restored`, object `active`; killed before it: marker cleared, row `held`
-      - purge killed mid-deletion: finished, row `purged`
+      - purge killed mid-deletion, and purge killed after the record was removed but before its directory was: finished, row `purged`
       - a `held` row whose item is missing with no marker: reported, unchanged, never `active`; `--assume-lost` ends it
       - evidence unavailable (the volume unmounted; another disk at the same mount point): reported, unchanged; recovered after the right volume returns
       - claim row missing with `pending` row present, `pending` row missing with claim present, and both missing each reach their own row of the missing-rows table
@@ -583,6 +584,7 @@ no checked blockers to evaluate in scope
       - an occupied original path refuses with `BROT507`, when the occupant existed before and when it appears between verification and publish; the occupant survives byte-identical, the staging copy is removed and the row stays `held`
       - a quarantined item that differs from its manifest refuses with `BROT509`, and nothing is restored
       - the process is killed at each step R1 to R8: before `restore_publish_started_at`, the staging copy is removed and the row stays `held`; after it with the item still in staging, the same; after the publish, the row is `restored`, the object `active`, and what is left of the central copy is recorded in `source_left_path`
+      - the publish is refused (`BROT507`) and the process is killed at each step of the abandon: the row ends `held`, never `restored`, and the occupant is untouched
       - a restore from a beside-item area, after a refused transfer, is one same-volume rename
 - [ ] [P05-T01] `check`, `plan_clean`, `execute` for `file`, `directory`, `worktree`, `branch` (local and remote), `pr`, per design §6.2. Starts with the spikes: the exclusive rename through `rustix` on Linux and macOS (V10), the copy stage's primitives (V13), and a safe call for ACLs (V15)
 - [ ] [P05-T02] Sanity-pass stage and deny-list merge rules (§9 stage 6, §13)
