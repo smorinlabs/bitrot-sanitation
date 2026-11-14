@@ -87,8 +87,10 @@ pub fn blocker_hints(b: &BlockerView) -> Vec<String> {
         .map(|r| {
             format!(
                 "{} has no commits beyond {} yet; {} stays open until the branch gets \
-                 commits and they are merged",
-                r.reference, r.base, b.id
+                 commits of its own and a merge commit brings them into {}; work \
+                 fast-forwarded into the base does not count: resolve it by hand, or use a \
+                 pr-merged-or-closed blocker",
+                r.reference, r.base, b.id, r.base
             )
         })
         .into_iter()
@@ -458,7 +460,9 @@ mod tests {
             super::blocker_hints(&fresh),
             vec![format!(
                 "refs/heads/feat has no commits beyond refs/heads/main yet; {} stays open \
-                 until the branch gets commits and they are merged",
+                 until the branch gets commits of its own and a merge commit brings them \
+                 into refs/heads/main; work fast-forwarded into the base does not count: \
+                 resolve it by hand, or use a pr-merged-or-closed blocker",
                 fresh.id
             )]
         );
@@ -579,7 +583,7 @@ mod tests {
         let b = w.register_file(&human(), OTHER);
         let merged = w.block(b, ConditionKind::BranchMerged, "feat");
         // Merged after the blocker was added, so the work it waited for landed.
-        w.git.merged("refs/heads/feat", "refs/heads/main");
+        w.git.merged("sha-refs/heads/feat", "sha-refs/heads/main");
         let cleaned = w.block(b, ConditionKind::ObjectCleaned, &a.to_string());
 
         let out = w.evaluate(&human(), Scope::All);

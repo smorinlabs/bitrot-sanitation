@@ -177,6 +177,28 @@ impl GitPort for GitCli {
             .map(str::to_owned)
             .collect())
     }
+
+    fn has_unmerged_patches(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool> {
+        if [base, head].iter().any(|r| r.starts_with('-')) {
+            return Err(io::Error::other("a revision may not start with '-'"));
+        }
+        let text = Self::stdout_line(repo, &["cherry", base, head])?;
+        Ok(text.lines().any(|l| l.starts_with('+')))
+    }
+
+    fn first_parent_commits(
+        &self,
+        repo: &Path,
+        exclude: &str,
+        include: &str,
+    ) -> io::Result<Vec<String>> {
+        let range = format!("{exclude}..{include}");
+        let text = Self::stdout_line(
+            repo,
+            &["rev-list", "--first-parent", "--end-of-options", &range],
+        )?;
+        Ok(text.lines().map(str::to_owned).collect())
+    }
 }
 
 /// The linked worktree roots in `git worktree list --porcelain -z` output:

@@ -561,7 +561,9 @@ fn a_fresh_branch_blocker_warns() {
         a
     };
     let hint = "refs/heads/feat has no commits beyond refs/heads/main yet; blk_3 stays open \
-                until the branch gets commits and they are merged";
+                until the branch gets commits of its own and a merge commit brings them into \
+                refs/heads/main; work fast-forwarded into the base does not count: resolve it \
+                by hand, or use a pr-merged-or-closed blocker";
     let out = h.ok(&args(&[]));
     assert!(
         out.contains("(already merged) into refs/heads/main"),

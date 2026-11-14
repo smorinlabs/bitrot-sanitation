@@ -167,9 +167,11 @@ fn blocker_add_on_a_branch_already_in_its_base_warns_on_stderr() {
     .stdout(contains("(already merged) into refs/heads/main"))
     .stderr(
         "warning: refs/heads/feat has no commits beyond refs/heads/main yet; blk_1 stays \
-         open until the branch gets commits and they are merged\n",
+         open until the branch gets commits of its own and a merge commit brings them into \
+         refs/heads/main; work fast-forwarded into the base does not count: resolve it by \
+         hand, or use a pr-merged-or-closed blocker\n",
     );
     run(&["blocker", "evaluate"]).success().stdout(contains(
-        "false (refs/heads/feat has no commits beyond refs/heads/main since the blocker was added)",
+        "false (refs/heads/feat: no commits of its own were merged into refs/heads/main)",
     ));
 }

@@ -119,6 +119,25 @@ pub trait GitPort: Send + Sync {
     /// # Errors
     /// `git` failed.
     fn local_branches(&self, repo: &Path) -> io::Result<Vec<String>>;
+
+    /// Whether some commit of `base..head` has no patch-equivalent commit
+    /// in `base` (`git cherry <base> <head>` prints a `+` line).
+    ///
+    /// # Errors
+    /// Either revision does not resolve, or `git` failed.
+    fn has_unmerged_patches(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool>;
+
+    /// The commits `git rev-list --first-parent <exclude>..<include>`
+    /// lists, as full SHAs, newest first.
+    ///
+    /// # Errors
+    /// Either revision does not resolve, or `git` failed.
+    fn first_parent_commits(
+        &self,
+        repo: &Path,
+        exclude: &str,
+        include: &str,
+    ) -> io::Result<Vec<String>>;
 }
 
 /// Wall-clock time.
