@@ -87,6 +87,7 @@ fn migrate(conn: &mut Connection, db: &Path) -> Result<(), BrotError> {
         return Ok(());
     }
     let lock = lock_beside(db)?;
+    tracing::debug!(pending = n, "took migrate.lock");
     let (_, backups) = side_paths(db);
     let n = pending(conn)?;
     if n < 0 {
@@ -154,6 +155,7 @@ fn ensure_wal(conn: &Connection, db: &Path) -> Result<(), BrotError> {
         return Ok(());
     }
     let lock = lock_beside(db)?;
+    tracing::debug!(db = %db.display(), "converting the database to WAL under migrate.lock");
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| db_error_at("journal_mode", &e))?;
     drop(lock);
