@@ -54,6 +54,15 @@ fn project_file_under(cwd: &Path, is_root: &dyn Fn(&Path) -> bool) -> Option<Pat
         .find(|f| f.is_file())
 }
 
+/// The file an explicit configuration path (`--config` / `BROT_CONFIG`)
+/// names: a relative one is read against `cwd`, or, without one, against
+/// the process's directory (it is returned unchanged). The one rule
+/// [`load`] and the hook's refresh hand-off both use (P08-T01).
+#[must_use]
+pub fn explicit_path(explicit: &Path, cwd: Option<&Path>) -> PathBuf {
+    cwd.map_or_else(|| explicit.to_path_buf(), |c| c.join(explicit))
+}
+
 /// Read every layer and resolve the effective configuration. `explicit`
 /// (`--config` / `BROT_CONFIG`) replaces the user file and must exist; a
 /// relative one is read against `cwd`. Without a readable `cwd` no project
@@ -74,10 +83,7 @@ pub fn load(
         layers.extend(read_layer(Layer::System, path, false)?);
     }
     match explicit.filter(|p| !p.as_os_str().is_empty()) {
-        Some(p) => {
-            let path = cwd.map_or_else(|| p.to_path_buf(), |c| c.join(p));
-            layers.extend(read_layer(Layer::User, &path, true)?);
-        }
+        Some(p) => layers.extend(read_layer(Layer::User, &explicit_path(p, cwd), true)?),
         None => layers.extend(read_layer(Layer::User, &dirs.user_config(), false)?),
     }
     if let Some(p) = cwd.and_then(project_file) {

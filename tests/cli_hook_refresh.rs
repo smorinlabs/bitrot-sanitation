@@ -467,6 +467,87 @@ fn the_child_never_creates_a_database() {
     );
 }
 
+/// P08-T01: a relative `BROT_CONFIG` is read against the payload `cwd` by
+/// the hook, and the child is given the file the hook loaded, wherever the
+/// hook process itself runs.
+#[test]
+fn a_relative_config_reaches_the_child_as_the_file_the_hook_loaded() {
+    let env = Env::new("refresh-relcfg").with_pr_blocker();
+    let project = env.dir.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("cfg.toml"),
+        "[evaluate]\ntriggers = [\"session-start\"]\n",
+    )
+    .unwrap();
+    let payload = format!(
+        r#"{{"session_id":"S1","source":"resume","cwd":"{}"}}"#,
+        project.display()
+    );
+    let out = env
+        .cmd()
+        .env("BROT_CONFIG", "cfg.toml")
+        .args(["hook", "claude-code", "session-start"])
+        .write_stdin(payload)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    env.wait_for_refresh();
+    let log = std::fs::read_to_string(env.dir.join("state/brot/hook.log")).unwrap_or_default();
+    assert!(!log.contains("BROT"), "the child failed: {log}");
+    assert_eq!(env.gh_calls(), 1, "the child evaluated");
+    assert_eq!(env.blocker_state(), "satisfied");
+}
+
+/// P08-T02: run by hand without `BROT_DB`, the refresh command evaluates
+/// the default database and prints its results.
+#[test]
+fn by_hand_without_brot_db_the_default_database_is_evaluated() {
+    let env = Env::new("refresh-default-db").with_pr_blocker();
+    let out = env
+        .cmd()
+        .env_remove("BROT_DB")
+        .args([
+            "blocker",
+            "evaluate",
+            "--session",
+            "ses_1",
+            "--trigger",
+            "session-start",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = stdout(&out);
+    assert!(
+        text.contains("blk_1") && text.contains("satisfied"),
+        "{text}"
+    );
+    assert_eq!(env.gh_calls(), 1);
+    assert_eq!(env.blocker_state(), "satisfied");
+}
+
+/// P08-T02: with no database at the default path, it says so and exits 0,
+/// as report-only `doctor` does for a missing database, and creates none.
+#[test]
+fn by_hand_without_a_database_it_says_so_and_creates_none() {
+    let env = Env::new("refresh-default-nodb");
+    let out = env
+        .cmd()
+        .env_remove("BROT_DB")
+        .args(["blocker", "evaluate", "--trigger", "session-start"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!("no database at {}", env.db.display())),
+        "{err}"
+    );
+    assert!(!env.db.exists(), "no database created");
+    assert!(!env.dir.join("data/brot").exists(), "no directory created");
+}
+
 fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
