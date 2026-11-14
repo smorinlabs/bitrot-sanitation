@@ -403,6 +403,8 @@ no checked blockers to evaluate in scope
       - after the push the tracking ref is absent, in an ordinary clone and in a `--single-branch` clone (C7)
       - a symbolic tracking ref refuses with `BROT504:symbolic-ref`
       - a partial clone (blob filter, `extensions.partialclone`) refuses with `BROT504:partial-clone`, and nothing is fetched or deleted
+      - a depth-1 clone (`git rev-parse --is-shallow-repository` prints `true`) refuses with `BROT504:partial-clone` before anything is fetched or deleted, and the message names the shallow case
+      - a `git clone --shared` clone (its `objects/info/alternates` lists the donor), and a clean run with `GIT_ALTERNATE_OBJECT_DIRECTORIES` set, each refuse with `BROT504:partial-clone` before anything is fetched or deleted, and the message names the borrowed-objects case
 - [ ] [P05-TS07] Override gate (§9.2)
       - `--force` without a TTY, or from a non-human caller, exits 4 with `BROT402`
       - `--force-agent` without `--reason` exits 2 with `BROT201`
@@ -461,6 +463,7 @@ no checked blockers to evaluate in scope
       - an unborn HEAD refuses with `BROT504:unborn-head` (not a pass from empty `rev-list` output)
       - a worktree paused in `git rebase -i --autostash` (stopped at `break`), and worktrees with `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`, `sequencer/` or `MERGE_AUTOSTASH`, refuse with `BROT504:operation-in-progress` (not overridable), and the autostash commit still resolves
       - a partial-clone repository refuses with `BROT504:partial-clone`
+      - a worktree of a depth-1 clone, and a worktree of a `git clone --shared` clone, each refuse with `BROT504:partial-clone` before any backup ref is written or anything is removed
       - an ignored `.env` and an ignored `build/` raise no refusal; the plan lists them in the dry run and in the real run, in `table`, `json` and `jsonl`; they are deleted with the worktree
       - commits on no remote-tracking ref refuse with `BROT504:unpushed-commits`; with that override the worktree is removed without `--force`, and its branch still has the commits
       - a detached HEAD whose commit is only on a stale `origin/topic` passes the check, and its HEAD is pinned under the backup ref, which still resolves after `git fetch --prune` and `git gc --prune=now`
@@ -506,6 +509,7 @@ no checked blockers to evaluate in scope
       - a branch pushed without an upstream and not merged into HEAD passes brot's check and is deleted, with its backup ref
       - the `branch.<name>` config section is removed, and a failure to remove it is recorded, not raised
       - a symbolic `refs/heads/<name>` refuses at stage 4 with `BROT504:symbolic-ref`
+      - a local branch in a partial clone, in a depth-1 clone and in a `git clone --shared` clone refuses with `BROT504:partial-clone`, and no ref changes
       - with the check bypassed in a fake, a symbolic ref to `refs/heads/valuable` substituted after step 10b at the same SHA: the `option no-deref` transaction deletes only the symbolic ref, and `valuable` survives
       - the base is the upstream remote's `HEAD` target when present, else the primary worktree's HEAD; with neither, only the "on a remote" test passes
 - [ ] [P05-TS18] Existence precedence (§2)
