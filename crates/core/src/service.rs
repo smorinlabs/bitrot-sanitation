@@ -1129,8 +1129,11 @@ impl Services<'_> {
         scope: Scope,
     ) -> Result<Vec<BlockerView>, BrotError> {
         let mut out = store::read(self.store, |r| {
+            // A hold on a finished object is kept but not listed: it applies
+            // again if the object returns (P07-T12).
             let objects: Vec<ObjectId> = Self::scoped_objects(r, caller, scope)?
                 .iter()
+                .filter(|o| !matches!(o.status, Status::Cleaned | Status::Gone))
                 .map(|o| o.id)
                 .collect();
             Ok(r.blockers(None)?
@@ -1622,5 +1625,53 @@ mod tests {
             hint.contains("git fetch --prune origin") && hint.contains("/r/x/.git"),
             "{hint}"
         );
+    }
+
+    #[test]
+    fn blocker_list_hides_holds_on_finished_objects_until_they_return() {
+        let w = World::new();
+        let svc = w.svc();
+        let human = caller(Source::Human);
+        let id = w.register(Source::Human).id;
+        svc.blocker_add(
+            &human,
+            id,
+            &BlockerSpec::Agent {
+                text: "wait for demo".to_owned(),
+                reference: None,
+            },
+            Path::new("/Users/s"),
+        )
+        .unwrap();
+        assert_eq!(svc.blocker_list(&human, Scope::All).unwrap().len(), 1);
+
+        w.fs.remove(PATH);
+        svc.object_mark_cleaned(&human, id, None).unwrap();
+        assert_eq!(w.object(id).status, Status::Cleaned);
+        assert!(
+            svc.blocker_list(&human, Scope::All).unwrap().is_empty(),
+            "a cleaned object's holds are not listed"
+        );
+        let view = svc.object_view(id).unwrap();
+        assert_eq!(view.blockers.len(), 1, "object view still shows the hold");
+        assert_eq!(
+            view.blockers[0].state,
+            BlockerState::Open,
+            "the hold is kept"
+        );
+
+        seed_status(&w, id, Status::Gone);
+        assert!(
+            svc.blocker_list(&human, Scope::All).unwrap().is_empty(),
+            "a gone object's holds are not listed"
+        );
+
+        w.fs.file(PATH);
+        assert_eq!(
+            w.register(Source::Human).status,
+            Status::Blocked,
+            "the hold applies again when the object returns"
+        );
+        assert_eq!(svc.blocker_list(&human, Scope::All).unwrap().len(), 1);
     }
 }

@@ -666,7 +666,7 @@ Per the `cli-standards` skill (plan mode), this section is the interface spec, a
 | `brot object mark-cleaned <id> [--note]` | Record a clean done outside `brot` | FR-OBJ-12 |
 | `brot object restore <id>` | Restore from quarantine | FR-DEL-11 |
 | `brot blocker add <obj-id> (--condition C --ref R \| --text T [--ref R])` | Add a checked or agent blocker | FR-OBJ-6, 7, 7a |
-| `brot blocker list [--mine]` | Unresolved blockers; `agent` kind first | FR-OBJ-7d |
+| `brot blocker list [--mine]` | Unresolved blockers; `agent` kind first. As built (v0.2.1): blockers on a `cleaned` or `gone` object are not listed. They stay open, `object view` shows them, and they apply again if the object is registered again; brot never resolves a blocker on its own | FR-OBJ-7d |
 | `brot blocker resolve <id> [--note]` | Mark resolved | FR-OBJ-7b |
 | `brot blocker evaluate` | Evaluate checked blockers in scope (also the detached session-start child) | FR-STAT-5, 6, 8 |
 | `brot session list` / `view <id>` | Sessions with liveness and cleanup state | FR-SES-1–5 |

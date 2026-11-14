@@ -126,7 +126,8 @@ obj_1  file  /Users/s/tmp/out.csv  active  (human, 2 registrations)
 - [x] [P07-T09] A present remote-tracking ref still counts as exists; the `BROT503` refusal hints at `git fetch --prune <remote>` (owner decision Q2.A) — finding 9
 - [x] [P07-T10] `SqliteStore` and `InMemoryStore` primitives refuse the same writes; 15 refusal cases in the shared contract suite — finding 10
 - [x] [P07-T11] A `hook`/`unattributed` revival of a `cleaned`/`gone` object needs validation again — finding 11
-- [ ] [P07-T12] Open blockers on cleaned objects (owner decision) — finding 12
+- [x] [P07-T12] `blocker list` hides blockers on `cleaned` and `gone` objects; the blockers stay open and apply again if the object returns — finding 12
+      Decision Q3 was asked and not yet answered when this landed. Q3.A (hide) was taken as the reversible default: it writes nothing and drops no hold. The alternative, Q3.B, resolves the blockers when the object is cleaned.
 - [x] [P07-T13] `status_checked_at` moves only on a status change or an existence check — finding 13
 - [x] [P07-T14] SIGINT/SIGTERM interrupt the lock and busy waits, abort before commit with 130/143, and never override a committed result — finding 14
 - [x] [P07-TS01] Each task above has a test shown failing before its fix
