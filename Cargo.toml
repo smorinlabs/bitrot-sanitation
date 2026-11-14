@@ -39,6 +39,7 @@ jiff.workspace = true
 assert_cmd.workspace = true
 insta.workspace = true
 predicates.workspace = true
+proptest.workspace = true
 serde_json.workspace = true
 
 [lints]

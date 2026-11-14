@@ -126,6 +126,7 @@ dependencies = [
  "insta",
  "jiff",
  "predicates",
+ "proptest",
  "rusqlite",
  "rusqlite_migration",
  "serde_json",

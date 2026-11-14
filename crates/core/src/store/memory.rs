@@ -3,14 +3,16 @@
 //! A write runs against a copy of the state and replaces it only on `Ok`,
 //! which gives the same all-or-nothing behavior as a SQLite transaction.
 
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
-use super::{Store, StoreRead, StoreResult, StoreTx};
+use super::{NON_SCOPING_ACTIONS, Store, StoreRead, StoreResult, StoreTx};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState, Harness, Liveness,
     NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
-    RegistrationRow, SessionId, SessionLinkRow, SessionRow, Source, StartSource, StatusUpdate,
+    RegistrationRow, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource,
+    StatusUpdate,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -36,6 +38,12 @@ fn constraint(message: impl Into<String>) -> BrotError {
 
 const FOREIGN_KEY: &str = "FOREIGN KEY constraint failed";
 
+/// The `session_links.kind` and `link_source` CHECKs (design §3.2).
+const LINK_KINDS: &[&str] = &["continues", "forked_from", "spawned"];
+const LINK_SOURCES: &[&str] = &["hook", "inferred", "human"];
+/// The link kinds the D-21 walk follows (design §7).
+const FOLLOWED_KINDS: &[&str] = &["continues", "spawned"];
+
 impl State {
     /// The `REFERENCES objects(id)` check SQLite applies.
     fn require_object(&self, id: ObjectId) -> StoreResult<()> {
@@ -44,6 +52,13 @@ impl State {
         } else {
             Err(constraint(FOREIGN_KEY))
         }
+    }
+
+    fn session_mut(&mut self, id: SessionId) -> StoreResult<&mut SessionRow> {
+        self.sessions
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| constraint(format!("no session {id}")))
     }
 
     /// The nullable `REFERENCES sessions(id)` check SQLite applies.
@@ -168,6 +183,37 @@ impl StoreRead for State {
             .cloned()
             .collect())
     }
+
+    fn related_sessions(&self, session: SessionId) -> StoreResult<Vec<SessionId>> {
+        // The visited set plays the part of the CTE's UNION: a session is
+        // expanded once, so cycles terminate.
+        let mut seen = BTreeSet::from([session]);
+        let mut todo = vec![session];
+        while let Some(s) = todo.pop() {
+            for l in &self.session_links {
+                if l.src == s && FOLLOWED_KINDS.contains(&l.kind.as_str()) && seen.insert(l.dst) {
+                    todo.push(l.dst);
+                }
+            }
+        }
+        Ok(seen.into_iter().collect())
+    }
+
+    fn related_objects(&self, session: SessionId) -> StoreResult<Vec<ObjectRow>> {
+        let scope: BTreeSet<SessionId> = self.related_sessions(session)?.into_iter().collect();
+        Ok(self
+            .objects
+            .iter()
+            .filter(|o| {
+                self.actions.iter().any(|a| {
+                    a.object_id == Some(o.id)
+                        && !NON_SCOPING_ACTIONS.contains(&a.action)
+                        && a.session_id.is_some_and(|s| scope.contains(&s))
+                })
+            })
+            .cloned()
+            .collect())
+    }
 }
 
 impl StoreTx for State {
@@ -260,6 +306,9 @@ impl StoreTx for State {
             liveness: Liveness::Active,
             started_at: now.to_owned(),
             ended_at: None,
+            harness_pid: None,
+            harness_pid_started: None,
+            liveness_checked_at: None,
         });
         Ok(id)
     }
@@ -356,6 +405,61 @@ impl StoreTx for State {
         row.id = Some(id);
         self.actions.push(row);
         Ok(id)
+    }
+
+    fn insert_session_link(&mut self, link: &SessionLinkRow, _now: &str) -> StoreResult<bool> {
+        if !LINK_KINDS.contains(&link.kind.as_str()) {
+            return Err(constraint("CHECK constraint failed: kind"));
+        }
+        if !LINK_SOURCES.contains(&link.link_source.as_str()) {
+            return Err(constraint("CHECK constraint failed: link_source"));
+        }
+        if link.src == link.dst {
+            return Err(constraint("CHECK constraint failed: src <> dst"));
+        }
+        self.require_session(Some(link.src))?;
+        self.require_session(Some(link.dst))?;
+        if self
+            .session_links
+            .iter()
+            .any(|l| l.src == link.src && l.dst == link.dst && l.kind == link.kind)
+        {
+            return Ok(false);
+        }
+        self.session_links.push(link.clone());
+        Ok(true)
+    }
+
+    fn set_session_liveness(
+        &mut self,
+        id: SessionId,
+        liveness: Liveness,
+        checked_at: &str,
+    ) -> StoreResult<()> {
+        let s = self.session_mut(id)?;
+        s.liveness = liveness;
+        s.liveness_checked_at = Some(checked_at.to_owned());
+        Ok(())
+    }
+
+    fn set_session_process(&mut self, id: SessionId, process: &SessionProcess) -> StoreResult<()> {
+        let s = self.session_mut(id)?;
+        s.transcript_path.clone_from(&process.transcript_path);
+        s.harness_pid = process.harness_pid;
+        s.harness_pid_started
+            .clone_from(&process.harness_pid_started);
+        Ok(())
+    }
+
+    fn set_orphaned(&mut self, id: ObjectId, orphaned: bool, now: &str) -> StoreResult<()> {
+        let o = self
+            .objects
+            .iter_mut()
+            .find(|o| o.id == id)
+            .ok_or_else(|| constraint(format!("no object {id}")))?;
+        o.orphaned = orphaned;
+        o.updated_at = now.to_owned();
+        Ok(())
     }
 }
 

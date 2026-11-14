@@ -103,3 +103,32 @@ pub struct Ports<'a> {
     /// Local git queries.
     pub git: &'a dyn GitPort,
 }
+
+/// The facts session liveness reads (design §10.4; FR-HOOK-2). Every
+/// method may fail; the caller treats a failure as "cannot tell", which
+/// keeps the session alive.
+pub trait LivenessPort: Send + Sync {
+    /// The start time of process `pid` (`ps -o lstart=`), or `Ok(None)`
+    /// when no such process exists.
+    ///
+    /// # Errors
+    /// The check could not run.
+    fn process_started(&self, pid: i64) -> io::Result<Option<String>>;
+
+    /// The modification time of `path`, or `Ok(None)` when it is absent.
+    ///
+    /// # Errors
+    /// Any I/O error other than not-found.
+    fn modified(&self, path: &Path) -> io::Result<Option<jiff::Timestamp>>;
+
+    /// Whether the harness's own session list includes the session:
+    /// `Ok(None)` when the harness has no such list.
+    ///
+    /// # Errors
+    /// The harness has a list but it could not be read.
+    fn natively_listed(
+        &self,
+        harness: crate::model::Harness,
+        harness_session_id: &str,
+    ) -> io::Result<Option<bool>>;
+}

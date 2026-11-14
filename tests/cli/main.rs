@@ -489,3 +489,24 @@ fn missing_required_argument_is_named() {
         "the following required arguments were not provided: <ID>"
     );
 }
+
+/// P03-T03: `session link` is human only; a process without a terminal on
+/// stdin is refused with exit 4 and the `BROT402` envelope.
+#[test]
+fn session_link_without_a_terminal_is_refused() {
+    let db = support::fresh_db("link-no-tty");
+    brot()
+        .env("BROT_DB", &db)
+        .args([
+            "session",
+            "link",
+            "claude-code:b",
+            "--continues",
+            "claude-code:a",
+            "--json",
+        ])
+        .assert()
+        .code(4)
+        .stdout("")
+        .stderr(contains("\"code\":\"BROT402\""));
+}

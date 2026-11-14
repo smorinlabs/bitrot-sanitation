@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use bitrot_sanitation_core::BrotError;
 use bitrot_sanitation_core::context::{Caller, SessionRef};
 use bitrot_sanitation_core::model::{BlockerId, ConditionKind, ObjectId, Status};
+use bitrot_sanitation_core::ports::LivenessPort;
 use bitrot_sanitation_core::service::{
-    BlockerSpec, ListQuery, RegisterRequest, Scope, Services, SortBy,
+    BlockerSpec, DEFAULT_STALE_AFTER, LinkKind, ListQuery, RegisterRequest, Scope, Services, SortBy,
 };
 use bitrot_sanitation_core::types::RawLocator;
 use clap::{Args, Subcommand, ValueEnum};
@@ -210,6 +211,12 @@ pub enum ObjectCmd {
         #[arg(long)]
         note: Option<String>,
     },
+    /// Take an object on as the calling session; clears orphaned
+    Adopt {
+        /// Object ID (obj_<n>)
+        #[arg(value_parser = object_id)]
+        id: ObjectId,
+    },
 }
 
 /// `brot object register` arguments.
@@ -307,13 +314,37 @@ pub enum BlockerCmd {
 /// `brot session …`.
 #[derive(Debug, Subcommand)]
 pub enum SessionCmd {
-    /// List sessions
+    /// List sessions, checking liveness first
     List,
     /// Show one session (ses_<n> or <harness>:<id>)
     View {
         /// Session
         id: String,
     },
+    /// Adopt every related object of another session, typically a dead one
+    Adopt {
+        /// Session (ses_<n> or <harness>:<id>)
+        id: String,
+    },
+    /// Link two sessions (human only, from a terminal)
+    Link(LinkArgs),
+}
+
+/// `brot session link` arguments.
+#[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("kind").required(true).args(["continues", "forked_from", "spawned"])))]
+pub struct LinkArgs {
+    /// The linking session (ses_<n> or <harness>:<id>)
+    pub src: String,
+    /// SRC continues this session
+    #[arg(long, value_name = "DST")]
+    pub continues: Option<String>,
+    /// SRC was forked from this session
+    #[arg(long, value_name = "DST")]
+    pub forked_from: Option<String>,
+    /// SRC spawned this session
+    #[arg(long, value_name = "DST")]
+    pub spawned: Option<String>,
 }
 
 /// What a command needs beyond the services.
@@ -324,6 +355,8 @@ pub struct Call<'a> {
     pub cwd: Option<&'a std::path::Path>,
     /// The registration origin (argv).
     pub origin: &'a str,
+    /// Session liveness facts.
+    pub liveness: &'a dyn LivenessPort,
 }
 
 /// Run one command.
@@ -359,19 +392,23 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                 },
             )?)
         }
-        Command::Object(ObjectCmd::List(a)) => Rendered::Objects(svc.object_list(
-            caller,
-            &ListQuery {
-                scope: if a.all { Scope::All } else { Scope::Caller },
-                statuses: a.status.into_iter().map(Into::into).collect(),
-                types: a.type_.iter().map(|t| t.key().to_owned()).collect(),
-                sort: match a.sort_by {
-                    SortArg::Id => SortBy::Id,
-                    SortArg::Status => SortBy::Status,
-                    SortArg::Updated => SortBy::Updated,
+        Command::Object(ObjectCmd::List(a)) => {
+            let scope = if a.all { Scope::All } else { Scope::Caller };
+            let objects = svc.object_list(
+                caller,
+                &ListQuery {
+                    scope,
+                    statuses: a.status.into_iter().map(Into::into).collect(),
+                    types: a.type_.iter().map(|t| t.key().to_owned()).collect(),
+                    sort: match a.sort_by {
+                        SortArg::Id => SortBy::Id,
+                        SortArg::Status => SortBy::Status,
+                        SortArg::Updated => SortBy::Updated,
+                    },
                 },
-            },
-        )?),
+            )?;
+            Rendered::with_hints(Rendered::Objects(objects), svc.scope_hints(caller, scope)?)
+        }
         Command::Object(ObjectCmd::View { id }) => {
             Rendered::ObjectDetail(Box::new(svc.object_view(id)?))
         }
@@ -415,15 +452,46 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             };
             Rendered::Blocker(svc.blocker_add(caller, object, &spec, call.cwd)?)
         }
-        Command::Blocker(BlockerCmd::List { mine: _, all }) => Rendered::Blockers(
-            svc.blocker_list(caller, if all { Scope::All } else { Scope::Caller })?,
-        ),
+        Command::Blocker(BlockerCmd::List { mine: _, all }) => {
+            let scope = if all { Scope::All } else { Scope::Caller };
+            let blockers = Rendered::Blockers(svc.blocker_list(caller, scope)?);
+            let work = svc.validation_work(caller, scope)?;
+            let listing = if work.is_empty() {
+                blockers
+            } else {
+                Rendered::WithValidation(Box::new(blockers), work)
+            };
+            Rendered::with_hints(listing, svc.scope_hints(caller, scope)?)
+        }
         Command::Blocker(BlockerCmd::Resolve { id, note }) => {
             Rendered::Blocker(svc.blocker_resolve(caller, id, note.as_deref())?)
         }
-        Command::Session(SessionCmd::List) => Rendered::Sessions(svc.session_list()?),
+        Command::Session(SessionCmd::List) => {
+            svc.liveness_apply(call.liveness, DEFAULT_STALE_AFTER)?;
+            Rendered::Sessions(svc.session_list()?)
+        }
         Command::Session(SessionCmd::View { id }) => {
             Rendered::SessionDetail(Box::new(svc.session_view(&SessionRef::parse(&id)?)?))
+        }
+        Command::Object(ObjectCmd::Adopt { id }) => Rendered::Object(svc.object_adopt(caller, id)?),
+        Command::Session(SessionCmd::Adopt { id }) => {
+            Rendered::Objects(svc.session_adopt(caller, &SessionRef::parse(&id)?)?.objects)
+        }
+        Command::Session(SessionCmd::Link(a)) => {
+            let (kind, dst) = match (a.continues, a.forked_from, a.spawned) {
+                (Some(d), _, _) => (LinkKind::Continues, d),
+                (None, Some(d), _) => (LinkKind::ForkedFrom, d),
+                (None, None, Some(d)) => (LinkKind::Spawned, d),
+                (None, None, None) => {
+                    return Err(BrotError::new(
+                        bitrot_sanitation_core::ErrorCode::Usage,
+                        "give --continues, --forked-from, or --spawned",
+                    ));
+                }
+            };
+            let src = SessionRef::parse(&a.src)?;
+            svc.session_link(caller, &src, kind, &SessionRef::parse(&dst)?)?;
+            Rendered::SessionDetail(Box::new(svc.session_view(&src)?))
         }
     })
 }
