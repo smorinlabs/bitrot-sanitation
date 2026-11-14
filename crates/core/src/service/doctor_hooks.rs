@@ -383,6 +383,7 @@ mod tests {
             reason: None,
             sources: vec![source("brot", trust)],
             read: vec!["/cfg/settings.json".to_owned()],
+            plugin_files_read: 0,
         }
     }
 
@@ -547,6 +548,108 @@ mod tests {
         let (hooks, attribution) = run(&store, &port, true);
         assert_eq!(hooks.scope_note, Some(MACHINE_WIDE_NOTE));
         assert_eq!(attribution.scope_note, Some(MACHINE_WIDE_NOTE));
+    }
+
+    /// The five configuration states for every harness, as the port can
+    /// report them, and the first thing the report tells the user to do.
+    /// Two cells never come from the real adapter: Codex is never
+    /// `trusted` (brot cannot verify its trust hash), and OpenCode has no
+    /// consent step, so it is never `not-trusted`. The section must still
+    /// render them.
+    #[test]
+    fn every_state_for_every_harness() {
+        let unreadable = || {
+            HookConfig::unknown(
+                "/f could not be read (permission denied)",
+                vec!["/f".to_owned()],
+            )
+        };
+        let malformed = || HookConfig::unknown("/f is not valid JSON", vec!["/f".to_owned()]);
+        let none = || HookConfig::not_declared("no brot hook in /f", vec!["/f".to_owned()]);
+        let install = |name: &str| {
+            format!(
+                "install the brot plugin for {name}, which declares the hooks (docs/hook-contract.md §2); brot never writes {name}'s configuration"
+            )
+        };
+        let by_hand = |name: &str| {
+            format!(
+                "check {name}'s configuration by hand against docs/hook-contract.md §2; brot did not change it"
+            )
+        };
+        let consent = [
+            (
+                Harness::ClaudeCode,
+                "Claude Code",
+                "enable the plugin in Claude Code: /plugin, then enable brot",
+            ),
+            (
+                Harness::Codex,
+                "Codex",
+                "trust the hook in Codex: run /hooks in a Codex session",
+            ),
+            (
+                Harness::Muse,
+                "Muse",
+                "approve the plugin's hooks: muse plugins approve brot",
+            ),
+            (Harness::OpenCode, "OpenCode", "see docs/hook-contract.md"),
+        ];
+        for (h, name, enable) in consent {
+            let silent = format!(
+                "no event in the last 24h; start a new {name} session to check that the hook fires"
+            );
+            let cases: [(&str, HookConfig, Declaration, Option<Trust>, String); 5] = [
+                (
+                    "declared, trusted",
+                    declared(Trust::Trusted),
+                    Declaration::Declared,
+                    Some(Trust::Trusted),
+                    silent.clone(),
+                ),
+                (
+                    "declared, not trusted",
+                    declared(Trust::NotTrusted),
+                    Declaration::Declared,
+                    Some(Trust::NotTrusted),
+                    enable.to_owned(),
+                ),
+                (
+                    "not declared",
+                    none(),
+                    Declaration::NotDeclared,
+                    None,
+                    install(name),
+                ),
+                (
+                    "unreadable",
+                    unreadable(),
+                    Declaration::Unknown,
+                    None,
+                    by_hand(name),
+                ),
+                (
+                    "malformed",
+                    malformed(),
+                    Declaration::Unknown,
+                    None,
+                    by_hand(name),
+                ),
+            ];
+            for (state, config, declaration, trust, first) in cases {
+                let port = FakeHarnessConfig::new();
+                let reason = config.reason.clone();
+                port.set(h, config);
+                let (hooks, _) = run(&InMemoryStore::new(), &port, false);
+                let e = entry(&hooks, h);
+                assert_eq!(
+                    (e.declaration, e.trust),
+                    (declaration, trust),
+                    "{h} {state}"
+                );
+                assert_eq!(e.declaration_reason, reason, "{h} {state}");
+                assert_eq!(e.advice.first(), Some(&first), "{h} {state}");
+            }
+        }
     }
 
     #[test]

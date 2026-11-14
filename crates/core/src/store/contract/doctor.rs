@@ -139,6 +139,7 @@ fn config() -> &'static FakeHarnessConfig {
                     trust_reason: "enabled".to_owned(),
                 }],
                 read: Vec::new(),
+                plugin_files_read: 0,
             },
         );
         port

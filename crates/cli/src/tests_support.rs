@@ -1053,6 +1053,7 @@ fn hook_states(h: &Harness) {
             trust_reason: why.to_owned(),
         }],
         read: vec![path.to_owned()],
+        plugin_files_read: 0,
     };
     h.harness_config
         .set(
@@ -1147,6 +1148,13 @@ fn doctor_reports_hook_sections_in_every_format() {
     h.fs.file("/Users/s/tmp/u.txt");
     h.env.stdin_tty = false;
     h.ok(&["brot", "object", "register", "tmp/u.txt", "--type", "file"]);
+    // One resolved from the agent shell's environment: attribution works
+    // for Claude Code. (The scenario's `--session` registration does not
+    // count: a flag says nothing about the environment.)
+    h.fs.file("/Users/s/tmp/a.txt");
+    h.env.claude_code_session_id = Some("7f3e".to_owned());
+    h.ok(&["brot", "object", "register", "tmp/a.txt", "--type", "file"]);
+    h.env.claude_code_session_id = None;
     h.env.stdin_tty = true;
     insta::assert_snapshot!("doctor_hooks_table", h.ok(&["brot", "doctor"]));
     insta::assert_json_snapshot!(

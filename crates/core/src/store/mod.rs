@@ -53,6 +53,21 @@ pub struct HookEventStats {
     pub errors: usize,
 }
 
+/// Whether a registration's `origin` is a command line that named its
+/// session with `--session` (or `--session=`). Such a registration shows
+/// nothing about whether the agent shell passes its session in the
+/// environment, so the attribution check does not count it (FR-HOOK-5a).
+#[must_use]
+pub fn origin_names_session_flag(origin: &str) -> bool {
+    origin.strip_prefix("argv:").is_some_and(|argv| {
+        shell_words::split(argv).is_ok_and(|words| {
+            words
+                .iter()
+                .any(|w| w == "--session" || w.starts_with("--session="))
+        })
+    })
+}
+
 /// Registrations created at or after a time (FR-HOOK-5a), from
 /// [`StoreRead::registration_stats`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -61,7 +76,8 @@ pub struct RegistrationStats {
     pub unattributed: usize,
     /// Explicit `agent` and `agent-requested` ones, per harness of the
     /// session they resolved to, in harness text order; harnesses with none
-    /// are absent.
+    /// are absent. Those whose command line named the session with
+    /// `--session` are left out ([`origin_names_session_flag`]).
     pub resolved: Vec<(Harness, usize)>,
 }
 

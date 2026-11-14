@@ -173,6 +173,36 @@ fn registration_stats_since(store: &dyn Store) {
             let id = tx.insert_object(&object(n))?;
             tx.insert_registration(id, session, source, "test", at)?;
         }
+        // A session named by the --session flag proves nothing about the
+        // agent shell's environment: not counted.
+        for (n, origin) in [
+            (
+                7,
+                "argv:brot object register /w/f7 --type file --session claude-code:c-1",
+            ),
+            (
+                8,
+                "argv:brot --session=claude-code:c-1 object register /w/f8",
+            ),
+        ] {
+            let id = tx.insert_object(&object(n))?;
+            tx.insert_registration(
+                id,
+                Some(claude),
+                Source::Agent,
+                origin,
+                "2026-11-14T06:00:00.000Z",
+            )?;
+        }
+        // An argument that merely contains the text still counts.
+        let id = tx.insert_object(&object(9))?;
+        tx.insert_registration(
+            id,
+            Some(claude),
+            Source::Agent,
+            "argv:brot object register /w/--session-notes",
+            "2026-11-14T06:00:00.000Z",
+        )?;
         Ok(())
     })
     .expect("seed");
@@ -180,7 +210,7 @@ fn registration_stats_since(store: &dyn Store) {
         read(store, |r| r.registration_stats(since)).expect("stats"),
         RegistrationStats {
             unattributed: 1,
-            resolved: vec![(Harness::ClaudeCode, 2)],
+            resolved: vec![(Harness::ClaudeCode, 3)],
         }
     );
 }

@@ -100,10 +100,39 @@ impl HarnessConfigPort for HarnessConfigFiles {
     }
 }
 
+/// How a file is named in the report: by its path when it is one of the
+/// fixed files design §10.5 names, or by a label when it is a plugin's file
+/// found through a registry, whose path would reveal what else is
+/// installed.
+struct Named<'a> {
+    path: &'a Path,
+    shown: bool,
+    name: String,
+}
+
+/// A fixed file, reported by its path.
+fn fixed(path: &Path) -> Named<'_> {
+    Named {
+        path,
+        shown: true,
+        name: path.display().to_string(),
+    }
+}
+
+/// A plugin's file, reported only as `label`.
+fn plugin_file<'a>(path: &'a Path, label: String) -> Named<'a> {
+    Named {
+        path,
+        shown: false,
+        name: label,
+    }
+}
+
 /// The findings for one harness, turned into a [`HookConfig`] at the end.
 #[derive(Default)]
 struct Scan {
     read: Vec<String>,
+    plugin_files: usize,
     sources: Vec<HookSource>,
     failures: Vec<String>,
 }
@@ -113,81 +142,101 @@ struct Scan {
 type Found<T> = Result<Option<T>, ()>;
 
 impl Scan {
-    /// Read `path` (at most [`MAX_FILE`] bytes, read-only), noting it.
-    fn bytes(&mut self, path: &Path) -> Found<Vec<u8>> {
-        self.read.push(path.display().to_string());
-        read_bounded(path).map_err(|why| self.failures.push(why))
+    /// Read the file (at most [`MAX_FILE`] bytes, read-only), noting it.
+    fn bytes(&mut self, f: &Named<'_>) -> Found<Vec<u8>> {
+        if f.shown {
+            self.read.push(f.name.clone());
+        } else {
+            self.plugin_files += 1;
+        }
+        read_bounded(f.path).map_err(|why| self.fail(f, why))
     }
 
-    /// Read and parse `path` as JSON.
-    fn json(&mut self, path: &Path) -> Found<Value> {
-        match self.bytes(path)? {
+    /// Read and parse the file as JSON.
+    fn json(&mut self, f: &Named<'_>) -> Found<Value> {
+        match self.bytes(f)? {
             None => Ok(None),
             Some(b) => match serde_json::from_slice::<Value>(&b) {
                 Ok(v) => Ok(Some(v)),
                 // The parse error's text is not kept: it can quote the file.
                 Err(_) => {
-                    self.fail(path, "is not valid JSON");
+                    self.fail(f, "is not valid JSON");
                     Err(())
                 }
             },
         }
     }
 
-    /// Read `path` as a JSON object.
-    fn object(&mut self, path: &Path) -> Found<Map<String, Value>> {
-        match self.json(path)? {
+    /// Read the file as a JSON object.
+    fn object(&mut self, f: &Named<'_>) -> Found<Map<String, Value>> {
+        match self.json(f)? {
             None => Ok(None),
             Some(Value::Object(o)) => Ok(Some(o)),
             Some(_) => {
-                self.shape(path, "not an object");
+                self.shape(f, "not an object");
                 Err(())
             }
         }
     }
 
-    fn fail(&mut self, path: &Path, what: &str) {
-        self.failures.push(format!("{} {what}", path.display()));
+    fn fail(&mut self, f: &Named<'_>, what: impl std::fmt::Display) {
+        self.failures.push(format!("{} {what}", f.name));
     }
 
-    fn shape(&mut self, path: &Path, what: &str) {
-        self.fail(path, &format!("is not in the expected format ({what})"));
+    fn shape(&mut self, f: &Named<'_>, what: &str) {
+        self.fail(f, format!("is not in the expected format ({what})"));
     }
 
     fn finish(self, none: String) -> HookConfig {
-        if !self.sources.is_empty() {
+        let mut config = if !self.sources.is_empty() {
             HookConfig {
                 declaration: Declaration::Declared,
                 reason: None,
                 sources: self.sources,
                 read: self.read,
+                plugin_files_read: 0,
             }
         } else if self.failures.is_empty() {
             HookConfig::not_declared(none, self.read)
         } else {
             HookConfig::unknown(self.failures.join("; "), self.read)
-        }
+        };
+        config.plugin_files_read = self.plugin_files;
+        config
     }
 }
 
+/// The text of a failed read, without the path (the caller names the
+/// file).
 fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    let fail = |e: &std::io::Error| format!("{} could not be read ({})", path.display(), e.kind());
+    let fail = |e: &std::io::Error| format!("could not be read ({})", e.kind());
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(fail(&e)),
     };
     if !file.metadata().map_err(|e| fail(&e))?.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
+        return Err("is not a regular file".to_owned());
     }
     let mut bytes = Vec::new();
     file.take(MAX_FILE + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| fail(&e))?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FILE {
-        return Err(format!("{} is larger than 1 MiB", path.display()));
+        return Err("is larger than 1 MiB".to_owned());
     }
     Ok(Some(bytes))
+}
+
+/// A value copied from a harness file into the report (a plugin name, a
+/// version, an event name): kept only when it is at most 64 characters of
+/// `[A-Za-z0-9._@:+-]`, so no file can put arbitrary text in the report.
+fn token(s: &str) -> Option<String> {
+    (!s.is_empty()
+        && s.len() <= 64
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._@:+-".contains(c)))
+    .then(|| s.to_owned())
 }
 
 /// The brot event of one `command` value: a shell string or an argument
@@ -208,7 +257,9 @@ fn command_event(command: Option<&Value>, harness: Harness) -> Option<String> {
 fn push_event(events: &mut Vec<String>, found: &mut bool, hit: Option<String>) {
     if let Some(e) = hit {
         *found = true;
-        if !e.is_empty() && !events.contains(&e) {
+        if let Some(e) = token(&e)
+            && !events.contains(&e)
+        {
             events.push(e);
         }
     }
@@ -250,8 +301,8 @@ fn source(
     events.sort();
     HookSource {
         path: path.display().to_string(),
-        plugin: plugin.map(str::to_owned),
-        version: version.map(str::to_owned),
+        plugin: plugin.and_then(token),
+        version: version.and_then(token),
         events,
         trust,
         trust_reason: why,
@@ -264,7 +315,7 @@ fn settings_source(scan: &mut Scan, path: &Path, settings: &Map<String, Value>, 
         return;
     };
     match settings_hooks(h, harness) {
-        Err(what) => scan.shape(path, what),
+        Err(what) => scan.shape(&fixed(path), what),
         Ok(None) => {}
         Ok(Some(events)) => scan.sources.push(source(
             path,
@@ -285,7 +336,7 @@ fn claude_code(dir: &Path) -> HookConfig {
     let mut scan = Scan::default();
     let settings_path = dir.join("settings.json");
     let registry_path = dir.join("plugins").join("installed_plugins.json");
-    let settings = scan.object(&settings_path);
+    let settings = scan.object(&fixed(&settings_path));
     if let Ok(Some(s)) = &settings {
         settings_source(&mut scan, &settings_path, s, Harness::ClaudeCode);
     }
@@ -314,14 +365,14 @@ fn claude_code(dir: &Path) -> HookConfig {
             },
         }
     };
-    if let Ok(Some(registry)) = scan.object(&registry_path) {
+    if let Ok(Some(registry)) = scan.object(&fixed(&registry_path)) {
         let mut installs = Vec::new();
         match registry.get("plugins").and_then(Value::as_object) {
-            None => scan.shape(&registry_path, "no plugins object"),
+            None => scan.shape(&fixed(&registry_path), "no plugins object"),
             Some(plugins) => {
                 for (name, list) in plugins {
                     match list.as_array() {
-                        None => scan.shape(&registry_path, "a plugin entry is not a list"),
+                        None => scan.shape(&fixed(&registry_path), "a plugin entry is not a list"),
                         Some(list) => installs.extend(list.iter().map(|i| (name, i))),
                     }
                 }
@@ -334,20 +385,30 @@ fn claude_code(dir: &Path) -> HookConfig {
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
             else {
-                scan.shape(&registry_path, "an install has no absolute installPath");
+                scan.shape(
+                    &fixed(&registry_path),
+                    "an install has no absolute installPath",
+                );
                 continue;
             };
             let hooks_path = root.join("hooks").join("hooks.json");
-            let Ok(Some(hooks)) = scan.object(&hooks_path) else {
+            let file = plugin_file(
+                &hooks_path,
+                format!(
+                    "a plugin's hooks/hooks.json listed in {}",
+                    registry_path.display()
+                ),
+            );
+            let Ok(Some(hooks)) = scan.object(&file) else {
                 continue;
             };
             let Some(h) = hooks.get("hooks") else {
-                scan.shape(&hooks_path, "no hooks object");
+                scan.shape(&file, "no hooks object");
                 continue;
             };
             let events = match settings_hooks(h, Harness::ClaudeCode) {
                 Err(what) => {
-                    scan.shape(&hooks_path, what);
+                    scan.shape(&file, what);
                     continue;
                 }
                 Ok(None) => continue,
@@ -362,7 +423,14 @@ fn claude_code(dir: &Path) -> HookConfig {
             } else {
                 (
                     Trust::Unknown,
-                    format!("installed for scope {scope}; that scope's settings are not read"),
+                    format!(
+                        "installed for scope {}; that scope's settings are not read",
+                        if matches!(scope, "project" | "local") {
+                            scope
+                        } else {
+                            "other than user"
+                        }
+                    ),
                 )
             };
             let version = install.get("version").and_then(Value::as_str);
@@ -424,16 +492,16 @@ fn codex(dir: &Path) -> HookConfig {
     let hooks_path = dir.join("hooks.json");
     let config_path = dir.join("config.toml");
     let mut found: Vec<(PathBuf, Vec<String>)> = Vec::new();
-    if let Ok(Some(v)) = scan.object(&hooks_path) {
+    if let Ok(Some(v)) = scan.object(&fixed(&hooks_path)) {
         match v.get("hooks").map(|h| settings_hooks(h, Harness::Codex)) {
-            None => scan.shape(&hooks_path, "no hooks object"),
-            Some(Err(what)) => scan.shape(&hooks_path, what),
+            None => scan.shape(&fixed(&hooks_path), "no hooks object"),
+            Some(Err(what)) => scan.shape(&fixed(&hooks_path), what),
             Some(Ok(None)) => {}
             Some(Ok(Some(events))) => found.push((hooks_path.clone(), events)),
         }
     }
     // `None`: the trust state could not be read.
-    let trusted: Option<bool> = match scan.bytes(&config_path) {
+    let trusted: Option<bool> = match scan.bytes(&fixed(&config_path)) {
         Err(()) => None,
         Ok(None) => Some(false),
         Ok(Some(b)) => match std::str::from_utf8(&b)
@@ -442,14 +510,14 @@ fn codex(dir: &Path) -> HookConfig {
         {
             None => {
                 // The TOML error's text quotes the failing line: not kept.
-                scan.fail(&config_path, "is not valid TOML");
+                scan.fail(&fixed(&config_path), "is not valid TOML");
                 None
             }
             Some(table) => match table.get("hooks") {
                 None => Some(false),
                 Some(toml::Value::Table(hooks)) => match codex_toml(hooks) {
                     Err(what) => {
-                        scan.shape(&config_path, what);
+                        scan.shape(&fixed(&config_path), what);
                         None
                     }
                     Ok((events, trusted)) => {
@@ -460,7 +528,7 @@ fn codex(dir: &Path) -> HookConfig {
                     }
                 },
                 Some(_) => {
-                    scan.shape(&config_path, "hooks is not a table");
+                    scan.shape(&fixed(&config_path), "hooks is not a table");
                     None
                 }
             },
@@ -517,7 +585,7 @@ fn muse(config: &Path, data: &Path) -> HookConfig {
     let mut scan = Scan::default();
     let settings_path = config.join("settings.json");
     let registry_path = data.join("plugins").join("installed.json");
-    let settings = scan.object(&settings_path);
+    let settings = scan.object(&fixed(&settings_path));
     if let Ok(Some(s)) = &settings {
         settings_source(&mut scan, &settings_path, s, Harness::Muse);
     }
@@ -533,28 +601,35 @@ fn muse(config: &Path, data: &Path) -> HookConfig {
                 .unwrap_or(&empty),
         ),
     };
-    if let Ok(Some(registry)) = scan.object(&registry_path) {
+    if let Ok(Some(registry)) = scan.object(&fixed(&registry_path)) {
         let plugins = match registry.get("plugins").and_then(Value::as_object) {
             Some(p) => p.clone(),
             None => {
-                scan.shape(&registry_path, "no plugins object");
+                scan.shape(&fixed(&registry_path), "no plugins object");
                 Map::new()
             }
         };
         for (id, p) in plugins.iter().take(MAX_PLUGINS) {
             let Some(cache) = p.get("cache_path").and_then(Value::as_str) else {
-                scan.shape(&registry_path, "a plugin has no cache_path");
+                scan.shape(&fixed(&registry_path), "a plugin has no cache_path");
                 continue;
             };
             let manifest_path = data.join(cache).join(".muse-plugin").join("plugin.json");
-            let Ok(Some(manifest)) = scan.object(&manifest_path) else {
+            let file = plugin_file(
+                &manifest_path,
+                format!(
+                    "a plugin's .muse-plugin/plugin.json listed in {}",
+                    registry_path.display()
+                ),
+            );
+            let Ok(Some(manifest)) = scan.object(&file) else {
                 continue;
             };
             let hooks = match manifest.get("capabilities").and_then(|c| c.get("hooks")) {
                 None => continue,
                 Some(Value::Array(h)) => h,
                 Some(_) => {
-                    scan.shape(&manifest_path, "capabilities.hooks is not a list");
+                    scan.shape(&file, "capabilities.hooks is not a list");
                     continue;
                 }
             };
@@ -645,7 +720,8 @@ fn opencode(dir: &Path) -> HookConfig {
         .collect();
     files.sort();
     for path in files.into_iter().take(MAX_PLUGINS) {
-        if let Ok(Some(b)) = scan.bytes(&path)
+        let file = plugin_file(&path, format!("a plugin file in {}", plugins.display()));
+        if let Ok(Some(b)) = scan.bytes(&file)
             && opencode_plugin_declares(&String::from_utf8_lossy(&b))
         {
             let stem = path.file_stem().and_then(|s| s.to_str());

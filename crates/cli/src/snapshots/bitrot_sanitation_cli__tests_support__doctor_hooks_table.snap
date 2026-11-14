@@ -1,13 +1,14 @@
 ---
 source: crates/cli/src/tests_support.rs
-assertion_line: 1151
+assertion_line: 1159
 expression: "h.ok(&[\"brot\", \"doctor\"])"
 ---
 obj_1  stored=blocked  computed=active  (blk_1 satisfied: pr-merged-or-closed true)  fix recommended
 obj_2  stored=active  computed=active  ok
 obj_3  stored=active  computed=gone  (found missing by doctor)  fix recommended
 obj_4  stored=active  computed=active  ok
-hooks per harness (machine-wide; events since 2026-11-11T09:00:00.010Z, 24h):
+obj_5  stored=active  computed=active  ok
+hooks per harness (machine-wide; events since 2026-11-11T09:00:00.011Z, 24h):
   claude-code  declared, trusted  last event 2026-11-12T08:30:00.000Z post-tool-use (error)  24h: 2 events, 1 error  plugin 0.4.0
     from /Users/s/.claude/plugins/cache/t4/brot/0.4.0/hooks/hooks.json (plugin brot@t4 0.4.0): trusted; enabled in /Users/s/.claude/settings.json enabledPlugins
     to do: 1 event in the last 24h ended in error; see hook.log in brot's state directory
@@ -22,7 +23,7 @@ hooks per harness (machine-wide; events since 2026-11-11T09:00:00.010Z, 24h):
   opencode  unknown  last event 2026-11-12T07:00:00.000Z tool-after (ok)  24h: 1 event, 0 errors
     /Users/s/.config/opencode/plugins could not be read (permission denied)
     to do: check OpenCode's configuration by hand against docs/hook-contract.md §2; brot did not change it
-attribution per harness (machine-wide; registrations since 2026-11-05T09:00:00.010Z, 7d): 1 unattributed registration (an unattributed registration names no session, so it cannot be assigned to a harness)
+attribution per harness (machine-wide; registrations since 2026-11-05T09:00:00.011Z, 7d): 1 unattributed registration (an unattributed registration names no session, so it cannot be assigned to a harness)
   claude-code  working  1 resolved, 2 hook events
   codex  no hook events
   muse  suspect  0 resolved, 1 hook event

@@ -10,8 +10,8 @@ expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\", \"json\"]))"
         {
           "harness": "claude-code",
           "hook_events": 0,
-          "resolved": 1,
-          "verdict": "working"
+          "resolved": 0,
+          "verdict": "no-hook-events"
         },
         {
           "harness": "codex",

@@ -1,6 +1,6 @@
 ---
 source: crates/cli/src/tests_support.rs
-assertion_line: 1164
+assertion_line: 1172
 expression: lines
 ---
 [
@@ -153,7 +153,7 @@ expression: lines
   {
     "attribution": {
       "note": "an unattributed registration names no session, so it cannot be assigned to a harness",
-      "since": "2026-11-05T09:00:00.018Z",
+      "since": "2026-11-05T09:00:00.019Z",
       "unattributed": 1,
       "window": "7d"
     },
@@ -179,7 +179,7 @@ expression: lines
     },
     "fix": false,
     "hooks": {
-      "since": "2026-11-11T09:00:00.018Z",
+      "since": "2026-11-11T09:00:00.019Z",
       "window": "24h"
     },
     "kind": "summary"

@@ -89,8 +89,21 @@ pub struct HookConfig {
     pub reason: Option<String>,
     /// Every declaration found.
     pub sources: Vec<HookSource>,
-    /// The configuration files brot read, or tried to, in order.
+    /// The fixed configuration files brot read, or tried to, in order.
     pub read: Vec<String>,
+    /// How many plugin files found through a plugin registry were read
+    /// besides; their paths are not reported, because they would list what
+    /// else is installed. A brot declaration's own path is in `sources`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub plugin_files_read: usize,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if signature"
+)]
+const fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl HookConfig {
@@ -102,6 +115,7 @@ impl HookConfig {
             reason: Some(reason.into()),
             sources: Vec::new(),
             read,
+            plugin_files_read: 0,
         }
     }
 
@@ -113,6 +127,7 @@ impl HookConfig {
             reason: Some(reason.into()),
             sources: Vec::new(),
             read,
+            plugin_files_read: 0,
         }
     }
 
@@ -334,6 +349,7 @@ mod tests {
             reason: None,
             sources,
             read: Vec::new(),
+            plugin_files_read: 0,
         };
         assert_eq!(config(Vec::new()).trust(), None);
         let cases = [

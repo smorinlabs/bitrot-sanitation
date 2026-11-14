@@ -295,7 +295,9 @@ impl StoreRead for State {
         {
             match r.source {
                 Source::Unattributed => stats.unattributed += 1,
-                Source::Agent | Source::AgentRequested => {
+                Source::Agent | Source::AgentRequested
+                    if !super::origin_names_session_flag(&r.origin) =>
+                {
                     let Some(h) = r
                         .session_id
                         .and_then(|id| self.sessions.iter().find(|s| s.id == id))
@@ -308,7 +310,7 @@ impl StoreRead for State {
                         None => stats.resolved.push((h, 1)),
                     }
                 }
-                Source::Hook | Source::Human => {}
+                Source::Agent | Source::AgentRequested | Source::Hook | Source::Human => {}
             }
         }
         stats.resolved.sort_by_key(|(h, _)| h.as_str());

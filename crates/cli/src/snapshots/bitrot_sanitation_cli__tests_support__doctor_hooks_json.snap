@@ -1,6 +1,6 @@
 ---
 source: crates/cli/src/tests_support.rs
-assertion_line: 1152
+assertion_line: 1160
 expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\",\n\"json\"]))[\"doctor\"].as_object().map(|d|\nserde_json::json!({\"hooks\": d[\"hooks\"], \"attribution\": d[\"attribution\"]}))"
 ---
 {
@@ -34,7 +34,7 @@ expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\",\n\"json\"]))[\"doctor\"]
       }
     ],
     "note": "an unattributed registration names no session, so it cannot be assigned to a harness",
-    "since": "2026-11-05T09:00:00.014Z",
+    "since": "2026-11-05T09:00:00.015Z",
     "unattributed": 1,
     "window": "7d"
   },
@@ -153,7 +153,7 @@ expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\",\n\"json\"]))[\"doctor\"]
         "sources": []
       }
     ],
-    "since": "2026-11-11T09:00:00.014Z",
+    "since": "2026-11-11T09:00:00.015Z",
     "window": "24h"
   }
 }

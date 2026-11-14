@@ -14,6 +14,7 @@ use bitrot_sanitation_core::model::{
 };
 use bitrot_sanitation_core::store::{
     HookEventStats, RegistrationStats, Store, StoreRead, StoreResult, StoreTx,
+    origin_names_session_flag,
 };
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 use rusqlite::config::DbConfig;
@@ -803,39 +804,63 @@ impl StoreRead for Db<'_> {
     }
 
     fn hook_event_stats(&self, since: &str) -> StoreResult<Vec<HookEventStats>> {
-        // The newest row per harness, the newest non-empty plugin version,
-        // and the counts since `since`: one pass each, no row loaded twice.
-        self.all(
-            "SELECT e.id, e.session_id, e.harness, e.event, e.outcome, e.plugin_version, \
-             e.received_at, \
-             (SELECT v.plugin_version FROM hook_events v WHERE v.harness = e.harness \
-              AND v.plugin_version IS NOT NULL ORDER BY v.id DESC LIMIT 1), \
-             (SELECT count(*) FROM hook_events c WHERE c.harness = e.harness \
-              AND c.received_at >= ?1), \
-             (SELECT count(*) FROM hook_events c WHERE c.harness = e.harness \
-              AND c.received_at >= ?1 AND c.outcome = 'error') \
-             FROM hook_events e \
-             WHERE e.id IN (SELECT max(id) FROM hook_events GROUP BY harness) \
-             ORDER BY e.harness",
+        // One grouped pass over the table, then a lookup by ID for each
+        // harness's newest row and newest plugin version.
+        let groups = self.all(
+            "SELECT harness, max(id), \
+             count(*) FILTER (WHERE received_at >= ?1), \
+             count(*) FILTER (WHERE received_at >= ?1 AND outcome = 'error'), \
+             max(id) FILTER (WHERE plugin_version IS NOT NULL) \
+             FROM hook_events GROUP BY harness ORDER BY harness",
             [since],
             |r| {
-                Ok(HookEventStats {
-                    harness: parsed(r, 2)?,
-                    last: HookEventRow {
-                        id: Some(r.get(0)?),
-                        session_id: r.get::<_, Option<i64>>(1)?.map(SessionId),
-                        harness: parsed(r, 2)?,
-                        event: r.get(3)?,
-                        outcome: parsed(r, 4)?,
-                        plugin_version: r.get(5)?,
-                        received_at: r.get(6)?,
-                    },
-                    plugin_version: r.get(7)?,
-                    events: count(r.get(8)?),
-                    errors: count(r.get(9)?),
-                })
+                Ok((
+                    r.get::<_, i64>(1)?,
+                    count(r.get(2)?),
+                    count(r.get(3)?),
+                    r.get::<_, Option<i64>>(4)?,
+                ))
             },
-        )
+        )?;
+        let mut out = Vec::with_capacity(groups.len());
+        for (last_id, events, errors, version_id) in groups {
+            let last = self
+                .one(
+                    "SELECT id, session_id, harness, event, outcome, plugin_version, received_at \
+                     FROM hook_events WHERE id = ?1",
+                    [last_id],
+                    |r| {
+                        Ok(HookEventRow {
+                            id: Some(r.get(0)?),
+                            session_id: r.get::<_, Option<i64>>(1)?.map(SessionId),
+                            harness: parsed(r, 2)?,
+                            event: r.get(3)?,
+                            outcome: parsed(r, 4)?,
+                            plugin_version: r.get(5)?,
+                            received_at: r.get(6)?,
+                        })
+                    },
+                )?
+                .ok_or_else(|| BrotError::new(ErrorCode::Io, "hook_events row vanished"))?;
+            let plugin_version = match version_id {
+                None => None,
+                Some(id) => self
+                    .one(
+                        "SELECT plugin_version FROM hook_events WHERE id = ?1",
+                        [id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )?
+                    .flatten(),
+            };
+            out.push(HookEventStats {
+                harness: last.harness,
+                last,
+                plugin_version,
+                events,
+                errors,
+            });
+        }
+        Ok(out)
     }
 
     fn registration_stats(&self, since: &str) -> StoreResult<RegistrationStats> {
@@ -847,14 +872,24 @@ impl StoreRead for Db<'_> {
                 |r| r.get(0),
             )?
             .unwrap_or(0);
-        let resolved = self.all(
-            "SELECT s.harness, count(*) FROM registrations r \
+        let rows = self.all(
+            "SELECT s.harness, r.origin FROM registrations r \
              JOIN sessions s ON s.id = r.session_id \
              WHERE r.created_at >= ?1 AND r.source IN ('agent', 'agent-requested') \
-             GROUP BY s.harness ORDER BY s.harness",
+             ORDER BY s.harness",
             [since],
-            |r| Ok((parsed::<Harness>(r, 0)?, count(r.get(1)?))),
+            |r| Ok((parsed::<Harness>(r, 0)?, r.get::<_, String>(1)?)),
         )?;
+        let mut resolved: Vec<(Harness, usize)> = Vec::new();
+        for (h, origin) in rows {
+            if origin_names_session_flag(&origin) {
+                continue;
+            }
+            match resolved.last_mut() {
+                Some((last, n)) if *last == h => *n += 1,
+                _ => resolved.push((h, 1)),
+            }
+        }
         Ok(RegistrationStats {
             unattributed: count(unattributed),
             resolved,

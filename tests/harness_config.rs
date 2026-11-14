@@ -105,6 +105,11 @@ fn no_secrets(c: &HookConfig) {
     );
     assert!(!text.contains("gpt-fixture"), "{text}");
     assert!(!text.contains("FIXTURE_SECRET_DO_NOT_PRINT"), "{text}");
+    // Other plugins' names and paths say what else is installed: never
+    // reported, whether read fine or failing.
+    for other in ["lint", "other.js", "/other/"] {
+        assert!(!text.contains(other), "{other} reported: {text}");
+    }
 }
 
 fn check(dir: &Path, h: Harness) -> HookConfig {
@@ -278,6 +283,27 @@ fn unreadable_is_unknown_never_installed() {
         let reason = c.reason.unwrap();
         assert!(reason.contains("could not be read"), "{h}: {reason}");
     }
+    // A mode-000 directory would stop `cargo clean`.
+    std::fs::set_permissions(
+        dir.join("opencode/plugins"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    // An unrelated plugin's unreadable file is named only by its role.
+    let dir = fixture_tree("hc-unreadable-other");
+    lock_in(
+        &dir,
+        "claude-code/plugins/cache/other/lint/1.0.0/hooks/hooks.json",
+    );
+    std::fs::remove_dir_all(dir.join("claude-code/plugins/cache/t4")).unwrap();
+    let c = check(&dir, Harness::ClaudeCode);
+    assert_eq!(c.declaration, Declaration::Unknown);
+    assert!(
+        c.reason
+            .unwrap()
+            .starts_with("a plugin's hooks/hooks.json listed in "),
+        "the role, not the path"
+    );
     // An unreadable trust file leaves trust unknown, not "not trusted".
     let dir = fixture_tree("hc-unreadable-trust");
     std::fs::set_permissions(
@@ -376,6 +402,33 @@ fn locations_follow_each_harness_variables() {
     let none = HarnessConfigFiles::from_env(|_| None);
     let c = none.hook_config(Harness::Codex);
     assert_eq!(c.declaration, Declaration::Unknown);
+}
+
+fn lock_in(dir: &Path, rel: &str) {
+    std::fs::set_permissions(dir.join(rel), std::fs::Permissions::from_mode(0o000)).unwrap();
+}
+
+/// Values copied from a file into the report are bounded tokens: a version
+/// or event with other characters is dropped, not printed.
+#[test]
+fn copied_values_are_bounded_tokens() {
+    let dir = fixture_tree("hc-tokens");
+    let registry = dir.join("claude-code/plugins/installed_plugins.json");
+    let text = std::fs::read_to_string(&registry)
+        .unwrap()
+        .replace(r#""version": "0.4.0""#, r#""version": "0.4.0 <script>""#);
+    std::fs::write(&registry, text).unwrap();
+    let hooks = dir.join("claude-code/plugins/cache/t4/brot/0.4.0/hooks/hooks.json");
+    let text = std::fs::read_to_string(&hooks).unwrap().replace(
+        "brot hook claude-code session-end",
+        "brot hook claude-code 'session end; rm'",
+    );
+    std::fs::write(&hooks, text).unwrap();
+    let c = check(&dir, Harness::ClaudeCode);
+    assert_eq!(c.sources[0].version, None, "{c:?}");
+    assert_eq!(c.sources[0].events, ["post-tool-use", "session-start"]);
+    let text = serde_json::to_string(&c).unwrap();
+    assert!(!text.contains("script") && !text.contains("rm"), "{text}");
 }
 
 /// Whether this process can read a mode-000 file (root can).
