@@ -406,3 +406,41 @@ fn the_unmigrated_open_does_not_checkpoint_on_close() {
         "brot.db is byte-identical"
     );
 }
+
+/// When the database path is a symlink, side files beside the real database
+/// count as existing beforehand, and are kept.
+#[cfg(unix)]
+#[test]
+fn the_unmigrated_open_finds_side_files_through_a_symlink() {
+    use bitrot_sanitation::sqlite::{Cancelled, Unmigrated};
+    let never: Cancelled = std::sync::Arc::new(|| false);
+    let real = support::fresh_db("unmigrated-real");
+    drop(SqliteStore::open(&real).unwrap());
+    // Leftovers beside the real file, as a crashed process leaves them.
+    let other = Connection::open(&real).unwrap();
+    let mut persist: std::ffi::c_int = 1;
+    other
+        .file_control(
+            Some(rusqlite::MAIN_DB),
+            rusqlite::FileControl::PersistWal(&mut persist),
+        )
+        .unwrap();
+    other.execute_batch("SELECT count(*) FROM meta;").unwrap();
+    drop(other);
+    assert_eq!(side_files(&real), ["-wal", "-shm"]);
+    let link = support::temp_dir("unmigrated-link-dir").join("brot.db");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    match SqliteStore::open_unmigrated(&link, std::time::Duration::from_millis(100), never).unwrap()
+    {
+        Unmigrated::Current(s) => drop(s),
+        other => panic!(
+            "expected a current schema, got {}",
+            matches!(other, Unmigrated::Behind(_))
+        ),
+    }
+    assert_eq!(
+        side_files(&real),
+        ["-wal", "-shm"],
+        "leftovers beside the real file are kept"
+    );
+}

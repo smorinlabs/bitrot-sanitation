@@ -332,6 +332,12 @@ impl SqliteStore {
                 ));
             }
         }
+        // SQLite keeps `-wal` and `-shm` beside the real file, so a symlink
+        // at `path` is resolved before looking for them, and the resolved
+        // path is the one opened.
+        let real = fs::canonicalize(path)
+            .map_err(|e| BrotError::new(ErrorCode::Io, format!("{}: {e}", path.display())))?;
+        let path = real.as_path();
         let side_existed = ["-wal", "-shm"].iter().any(|s| {
             let mut p = path.as_os_str().to_owned();
             p.push(s);
