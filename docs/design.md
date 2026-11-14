@@ -479,7 +479,7 @@ No cwd or time correlation is used. When no link exists, the walk returns only t
 As built (P03):
 - The walk is two store reads, `related_sessions` and `related_objects`; results are ordered by ID.
 - The fork hint counts the parent's outstanding objects (not `cleaned` or `gone`), whatever `--status` filter the listing used.
-- `object list` and `blocker list` print one hint per `forked_from` parent. Under `-o json`, the document gains a `hints` array (`kind`, `message`, `session`, `objects`) only when there is a hint. `jsonl` and `name` carry no hint.
+- `object list` and `blocker list` print one hint per `forked_from` parent. As built (P03 review, D3): the parents are collected from every session in the walk, not only the scoping one, so a fork that was continued (`/clear`, resume) keeps its hint; a parent is hinted once, and a parent inside the walk is not hinted. Under `-o json`, the document gains a `hints` array (`kind`, `message`, `session`, `objects`) only when there is a hint. `jsonl` and `name` carry no hint.
 - The inferred-link marker appears on `object list` rows only, as `via_inferred_link` in JSON, omitted when unset.
 - An object is marked when every session that brings it into scope is reached only through an `inferred` link. The rule shown is that of the first inferred link on the path to the lowest such session ID.
 - FR-SES-5: `blocked` when any related object is `blocked`; else `outstanding` when any related object has a status other than `cleaned` or `gone` (so `keep` counts); else `clean`.

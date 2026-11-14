@@ -217,11 +217,23 @@ impl Services<'_> {
             };
             let own: BTreeSet<ObjectId> =
                 r.related_objects(session)?.iter().map(|o| o.id).collect();
-            let mut hints = Vec::new();
-            for l in outgoing(r, session)? {
-                if l.kind != "forked_from" {
-                    continue;
+            // Every session in the walk, not only the scoping one: a fork
+            // that was continued (`/clear`, resume) keeps its parent hint.
+            let related = r.related_sessions(session)?;
+            let mut parents: Vec<SessionLinkRow> = Vec::new();
+            for s in &related {
+                for l in outgoing(r, *s)? {
+                    if l.kind == "forked_from"
+                        && !related.contains(&l.dst)
+                        && !parents.iter().any(|p| p.dst == l.dst)
+                    {
+                        parents.push(l);
+                    }
                 }
+            }
+            parents.sort_by_key(|l| l.dst);
+            let mut hints = Vec::new();
+            for l in parents {
                 let n = r
                     .related_objects(l.dst)?
                     .iter()
@@ -419,6 +431,26 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// D3: a fork continued by `/clear` (G continues F) keeps the hint;
+    /// a parent reached twice counts once, and objects already in scope
+    /// are not counted.
+    #[test]
+    fn a_continued_fork_keeps_the_hint() {
+        let (w, [_, b, _, f], [_, o2, _]) = worked_example();
+        let g = w.sessions(&["G"])[0];
+        w.link(g, f, "continues", "hook", "payload.source=clear");
+        let hints = w.svc().scope_hints(&agent("G"), Scope::Caller).unwrap();
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!((hints[0].session, hints[0].objects), (b, 2));
+        // G also forked from B directly, and adopted obj_2: one hint, one
+        // object left to count.
+        w.link(g, b, "forked_from", "hook", "payload.parent_session_id");
+        w.svc().object_adopt(&agent("G"), o2).unwrap();
+        let hints = w.svc().scope_hints(&agent("G"), Scope::Caller).unwrap();
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!((hints[0].session, hints[0].objects), (b, 1));
     }
 
     /// `blocker list --mine` uses the same walk.
