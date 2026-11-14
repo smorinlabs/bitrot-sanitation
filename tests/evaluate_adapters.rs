@@ -51,6 +51,28 @@ fn gh_cli_reads_pr_state_from_an_argument_vector() {
     assert!(e.to_string().contains("Could not resolve"), "{e}");
 }
 
+#[cfg(unix)]
+#[test]
+fn gh_cli_kills_a_hung_gh() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let dir = support::temp_dir("hung-gh");
+    let gh = dir.join("gh");
+    std::fs::write(&gh, "#!/bin/sh\nexec sleep 10\n").unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let start = Instant::now();
+    let e = GhCli::with_program(&gh)
+        .with_timeout(Duration::from_millis(300))
+        .pr_state("https://github.com/o/x/pull/1")
+        .unwrap_err();
+    assert!(e.to_string().contains("gh timed out"), "{e}");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
 #[test]
 fn gh_cli_without_gh_is_an_error() {
     let dir = support::temp_dir("nogh");

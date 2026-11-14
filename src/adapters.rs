@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use bitrot_sanitation_core::ports::{Clock, FileKind, ForgePort, FsPort, GitPort, PrState};
 use bitrot_sanitation_core::service::HostFacts;
@@ -143,7 +144,11 @@ impl GitPort for GitCli {
 #[derive(Debug, Clone)]
 pub struct GhCli {
     program: PathBuf,
+    timeout: Duration,
 }
+
+/// How long one `gh` call may run before it is killed.
+pub const GH_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Default for GhCli {
     fn default() -> Self {
@@ -156,21 +161,31 @@ impl GhCli {
     pub fn with_program(program: impl Into<PathBuf>) -> Self {
         Self {
             program: program.into(),
+            timeout: GH_TIMEOUT,
         }
+    }
+
+    /// Kill a call that runs longer than `timeout` (default [`GH_TIMEOUT`]).
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 }
 
 impl ForgePort for GhCli {
     fn pr_state(&self, url: &str) -> io::Result<PrState> {
-        let out = Command::new(&self.program)
-            .args(["pr", "view", "--json", "state", "--", url])
+        let mut cmd = Command::new(&self.program);
+        cmd.args(["pr", "view", "--json", "state", "--", url])
             .env("GH_PROMPT_DISABLED", "1")
-            .env("GH_NO_UPDATE_NOTIFIER", "1")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| {
+            .env("GH_NO_UPDATE_NOTIFIER", "1");
+        let out = output_within(&mut cmd, self.timeout).map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                e
+            } else {
                 io::Error::new(e.kind(), format!("running {}: {e}", self.program.display()))
-            })?;
+            }
+        })?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             return Err(io::Error::other(
@@ -186,6 +201,52 @@ impl ForgePort for GhCli {
             _ => Err(bad()),
         }
     }
+}
+
+/// Run `cmd` with null stdin and captured output, killing it after
+/// `timeout` (no async runtime: poll `try_wait` with short sleeps). The
+/// pipes are drained on their own threads so a chatty child cannot stall;
+/// after a kill they are not waited for, since a grandchild may still hold
+/// them open.
+fn output_within(cmd: &mut Command, timeout: Duration) -> io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "gh timed out"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
 }
 
 /// The system clock.
