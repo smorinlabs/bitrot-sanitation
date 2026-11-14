@@ -326,6 +326,9 @@ fn the_deadline_records_what_was_checked_and_stops_the_rest() {
         "{log}"
     );
     assert!(log.contains("1 checked, 1 left"), "{log}");
+    // P08-T02: a run by hand also sees its warnings.
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("warning: ") && err.contains("1 left"), "{err}");
 }
 
 /// Review X1: the child runs in a neutral directory, so a broken project
