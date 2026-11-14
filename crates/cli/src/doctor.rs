@@ -87,7 +87,7 @@ pub(crate) fn run(
         caller,
         &DoctorRequest {
             checks: match (a.fix, rt.command) {
-                (true, Some(port)) => Checks::Run(port),
+                (true, Some(port)) => Checks::Run(port, &warn),
                 (true, None) => Checks::Skip("check commands do not run in this process"),
                 (false, _) => Checks::Skip(REPORT_ONLY_SKIPS_CHECKS),
             },

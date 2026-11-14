@@ -39,6 +39,17 @@ pub(crate) fn clean_table(c: &CloudClean, out: &mut dyn Write) -> io::Result<()>
             )?;
         }
     }
+    match &c.set_by {
+        Some(s) => row!(out, "set by: {}", s.describe())?,
+        None => row!(out, "set by: not recorded")?,
+    }
+    if let Some(h) = &c.earlier_human_set_by {
+        row!(
+            out,
+            "note: a human set an earlier delete command of {id} ({}); it was changed since",
+            h.describe()
+        )?;
+    }
     row!(out, "then: {}", c.then)
 }
 

@@ -50,6 +50,7 @@ fn deliverable_clean_prints_the_delete_command_and_runs_nothing() {
     );
     let expected = "obj_1 is a cloud resource; brot does not delete it. Run:\n  \
                     gcloud run services delete api --project my-proj --region us-central1\n\
+                    set by: human at 2026-11-12T09:00:00.000Z\n\
                     then: brot object mark-cleaned obj_1\n";
     assert_eq!(h.ok(&["brot", "object", "clean", "obj_1"]), expected);
     assert_eq!(
@@ -135,7 +136,7 @@ fn table_output_replaces_control_characters_in_commands() {
     let clean = h.ok(&["brot", "object", "clean", "obj_1"]);
     assert_eq!(
         clean.lines().count(),
-        3,
+        4,
         "an argument's newline cannot add a line"
     );
 }
@@ -428,4 +429,13 @@ fn check_commands_run_only_where_fr_cloud_6_says() {
         "a b;c|$(touch x)",
         "passed literally"
     );
+    let notices: Vec<String> = h
+        .warnings
+        .borrow()
+        .iter()
+        .filter(|w| w.starts_with("running the check command of obj_1: "))
+        .cloned()
+        .collect();
+    assert_eq!(notices.len(), 3, "one notice per run: {notices:?}");
+    assert!(notices[0].contains("(set by: human at "), "{notices:?}");
 }

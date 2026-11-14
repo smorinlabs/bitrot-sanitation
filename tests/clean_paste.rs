@@ -216,13 +216,17 @@ fn an_argument_no_line_can_carry_gets_no_paste_line() {
     for (n, arg) in cases.iter().enumerate() {
         let id = format!("obj_{}", n + 1);
         let out = env.clean(n + 1, arg);
+        let (head, rest) = out.split_at(out.find("set by: agent, session ses_1, at ").unwrap_or(0));
+        assert!(
+            rest.ends_with(&format!("\nthen: brot object mark-cleaned {id}\n")),
+            "{out}"
+        );
         assert_eq!(
-            out,
+            head,
             format!(
                 "{id} is a cloud resource; brot does not delete it. Its delete command cannot \
                  be shown on one line (an argument holds a control or invisible character);\n  \
-                 see the exact argument vector with 'brot object clean {id} -o json'\n\
-                 then: brot object mark-cleaned {id}\n"
+                 see the exact argument vector with 'brot object clean {id} -o json'\n"
             ),
             "{arg:?}"
         );

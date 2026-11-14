@@ -33,7 +33,9 @@ pub mod hook;
 mod liveness;
 mod scope;
 
-pub use cloud::{Checks, CloudClean, NO_CHECKS, REFRESH_SKIPS_CHECKS, REPORT_ONLY_SKIPS_CHECKS};
+pub use cloud::{
+    Checks, CloudClean, NO_CHECKS, REFRESH_SKIPS_CHECKS, REPORT_ONLY_SKIPS_CHECKS, SetBy,
+};
 pub use doctor::{
     BlockerCheck, CLEANING_RECOVERY, Candidate, CleaningSection, DatabaseCheck, DiscoverSection,
     DoctorReport, DoctorRequest, EvaluationCheck, LegacyBlocker, ObjectCheck, SchemaCheck,
@@ -1175,8 +1177,8 @@ impl Services<'_> {
             None => t.locate(&loc, &self.ports)?,
             Some(Err(why)) => Existence::Unknown(why),
             Some(Ok(check)) => match checks {
-                Checks::Run(port) => {
-                    self.run_check(port, caller, id, &check, "mark-cleaned", true)?
+                Checks::Run(port, notice) => {
+                    self.run_check((port, notice), caller, id, &check, "mark-cleaned", true)?
                 }
                 Checks::Skip(why) => Existence::Unknown(why.to_owned()),
             },

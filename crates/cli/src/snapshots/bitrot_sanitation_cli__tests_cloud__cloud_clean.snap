@@ -33,6 +33,12 @@ expression: doc
       "type": "cloud",
       "updated_at": "2026-11-12T09:00:00.000Z"
     },
+    "set_by": {
+      "action": "act_2",
+      "at": "2026-11-12T09:00:00.000Z",
+      "session": null,
+      "trust": "human"
+    },
     "then": "brot object mark-cleaned obj_1"
   }
 }

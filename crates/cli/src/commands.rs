@@ -620,7 +620,7 @@ impl Call<'_> {
     fn checks(&self) -> Checks<'_> {
         self.command.map_or(
             Checks::Skip("check commands do not run in this process"),
-            Checks::Run,
+            |port| Checks::Run(port, self.warn),
         )
     }
 }

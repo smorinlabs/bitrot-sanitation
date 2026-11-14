@@ -153,13 +153,22 @@ fn object_clean_prints_the_delete_command_and_runs_nothing() {
     env.set_check(1, &[&check]);
     let out = env.agent(&["object", "clean", "obj_1"]);
     assert!(out.status.success(), "{out:?}");
+    let stdout = text(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(
-        text(&out.stdout),
-        format!(
-            "obj_1 is a cloud resource; brot does not delete it. Run:\n  \
-             {delete} run services delete api\nthen: brot object mark-cleaned obj_1\n"
-        )
+        (lines[0], lines[1], lines[3]),
+        (
+            "obj_1 is a cloud resource; brot does not delete it. Run:",
+            format!("  {delete} run services delete api").as_str(),
+            "then: brot object mark-cleaned obj_1"
+        ),
+        "{stdout}"
     );
+    assert!(
+        lines[2].starts_with("set by: agent, session ses_1, at "),
+        "{stdout}"
+    );
+    assert_eq!(lines.len(), 4);
     assert!(out.stderr.is_empty(), "{out:?}");
     std::thread::sleep(Duration::from_millis(200));
     assert!(

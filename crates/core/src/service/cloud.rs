@@ -20,7 +20,10 @@ use super::{
 use crate::cloud::{CheckCommand, CommandsUpdate, argv_json, display_command, stored_argv};
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
-use crate::model::{Action, BlockerState, ObjectCommands, ObjectId, ObjectRow, Source, Status};
+use crate::model::{
+    Action, ActionId, ActionRow, BlockerState, ObjectCommands, ObjectId, ObjectRow, SessionId,
+    Source, Status,
+};
 use crate::ports::CommandPort;
 use crate::store::{self, StoreTx};
 use crate::types::{Existence, Tri};
@@ -28,8 +31,10 @@ use crate::types::{Existence, Tri};
 /// Whether a call may run check commands (FR-CLOUD-6).
 #[derive(Clone, Copy)]
 pub enum Checks<'a> {
-    /// Run them through this port.
-    Run(&'a dyn CommandPort),
+    /// Run them through this port. Before each run, one line naming the
+    /// command and who set it goes to the notice sink (stderr's warning
+    /// line in the CLI; P06 review F3).
+    Run(&'a dyn CommandPort, &'a dyn Fn(&str)),
     /// Run none; a check command's answer is unknown, for this reason.
     Skip(&'static str),
 }
@@ -54,6 +59,77 @@ pub const REPORT_ONLY_SKIPS_CHECKS: &str = "check commands run only with --fix: 
 pub const NO_ON_DEMAND_SKIPS_CHECKS: &str =
     "evaluate.triggers does not include on-demand, so check commands were not run";
 
+/// A port and the notice sink that names each command before it runs.
+pub(super) type Runner<'a> = (&'a dyn CommandPort, &'a dyn Fn(&str));
+
+/// Who set a command, from its `update` action (P06 review F3, F4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SetBy {
+    /// The setter's trust.
+    pub trust: Source,
+    /// The setter's session, if any.
+    pub session: Option<SessionId>,
+    /// When.
+    pub at: String,
+    /// The `update` action that set it.
+    pub action: Option<ActionId>,
+}
+
+impl SetBy {
+    /// `human at 2026-…` or `agent, session ses_1, at 2026-…`.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self.session {
+            Some(s) => format!("{}, session {s}, at {}", self.trust, self.at),
+            None => format!("{} at {}", self.trust, self.at),
+        }
+    }
+}
+
+/// Who set an object's current `field` (`delete_command` or
+/// `check_command`), from the action log alone (no column records it):
+/// the newest `update` action naming the field, when the value it set is
+/// still the stored one; `None` ("not recorded") otherwise, for example
+/// after a direct write to the database file. Also the newest earlier
+/// setter of the field with `human` trust, when the current setter is not
+/// a human.
+pub(super) fn setters(
+    actions: &[ActionRow],
+    field: &str,
+    stored: Option<&str>,
+) -> (Option<SetBy>, Option<SetBy>) {
+    let set: Vec<(&ActionRow, Value)> = actions
+        .iter()
+        .filter(|a| a.action == Action::Update)
+        .filter_map(|a| {
+            let d: Value = serde_json::from_str(&a.detail).ok()?;
+            d.get(field).cloned().map(|v| (a, v))
+        })
+        .collect();
+    let by = |a: &ActionRow| SetBy {
+        trust: a.trust,
+        session: a.session_id,
+        at: a.ts.clone(),
+        action: a.id,
+    };
+    let current = argv_value(stored);
+    let latest = set
+        .last()
+        .filter(|(_, v)| *v == current && !current.is_null())
+        .map(|(a, _)| by(a));
+    if latest.as_ref().is_some_and(|s| s.trust == Source::Human) {
+        return (latest, None);
+    }
+    let skip = usize::from(latest.is_some());
+    let earlier = set
+        .iter()
+        .rev()
+        .skip(skip)
+        .find(|(a, _)| a.trust == Source::Human)
+        .map(|(a, _)| by(a));
+    (latest, earlier)
+}
+
 /// What `object clean` prints for a cloud object (FR-CLOUD-3): brot never
 /// runs it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -66,6 +142,13 @@ pub struct CloudClean {
     /// `delete_command`; `null` when no such line can show it (an argument
     /// holds a control or invisible character: P06 review F1).
     pub command: Option<String>,
+    /// Who set the current delete command (`null`: not recorded in the
+    /// action log; P06 review F4).
+    pub set_by: Option<SetBy>,
+    /// When the current setter is not a human: the newest earlier `human`
+    /// setter of this object's delete command, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub earlier_human_set_by: Option<SetBy>,
     /// The command that records the clean afterwards.
     pub then: String,
     /// Always `false`: nothing was run.
@@ -338,10 +421,17 @@ impl Services<'_> {
                     ),
                 );
             };
+            let (set_by, earlier_human_set_by) = setters(
+                &r.actions(Some(id))?,
+                "delete_command",
+                row.commands.delete_command.as_deref(),
+            );
             Ok(CloudClean {
                 object: summary(r, &row)?,
                 command: display_command(&argv),
                 delete_command: argv,
+                set_by,
+                earlier_human_set_by,
                 then: format!("brot object mark-cleaned {id}"),
                 executed: false,
             })
@@ -358,7 +448,7 @@ impl Services<'_> {
     /// Storage failure while logging: the result is then not used.
     pub(super) fn run_check(
         &self,
-        port: &dyn CommandPort,
+        (port, notice): Runner<'_>,
         caller: &Caller,
         id: ObjectId,
         check: &CheckCommand,
@@ -368,7 +458,28 @@ impl Services<'_> {
         // A program that is not an absolute path never runs (F2); the
         // refusal is logged like a run.
         let run = match crate::cloud::program_refusal(&check.argv) {
-            None => port.run(&check.argv, check.timeout),
+            None => {
+                // Say what is about to run and who set it (F3).
+                let (set_by, earlier) = store::read(self.store, |r| {
+                    let stored = require_object(r, id)?.commands.check_command;
+                    Ok(setters(
+                        &r.actions(Some(id))?,
+                        "check_command",
+                        stored.as_deref(),
+                    ))
+                })?;
+                let shown = display_command(&check.argv).unwrap_or_else(|| {
+                    format!("(cannot be shown on one line; see 'brot object view {id} -o json')")
+                });
+                let who = set_by.map_or_else(|| "not recorded".to_owned(), |s| s.describe());
+                let mut line = format!("running the check command of {id}: {shown} (set by: {who}");
+                if let Some(h) = earlier {
+                    line.push_str(&format!("; an earlier one was set by {}", h.describe()));
+                }
+                line.push(')');
+                notice(&line);
+                port.run(&check.argv, check.timeout)
+            }
             Some(why) => crate::ports::CommandRun {
                 exit: crate::ports::CommandExit::Refused(why),
                 duration: std::time::Duration::ZERO,
@@ -448,13 +559,13 @@ impl<'a> CloudChecks<'a> {
 
     /// Whether this call runs check commands.
     pub(super) const fn runs(&self) -> bool {
-        matches!(self.checks, Checks::Run(_))
+        matches!(self.checks, Checks::Run(..))
     }
 
     /// Why this call runs none, when it runs none.
     pub(super) const fn skipped(&self) -> Option<&'static str> {
         match self.checks {
-            Checks::Run(_) => None,
+            Checks::Run(..) => None,
             Checks::Skip(why) => Some(why),
         }
     }
@@ -467,8 +578,8 @@ impl<'a> CloudChecks<'a> {
             Ok(c) => c,
             Err(why) => return Some(Existence::Unknown(why)),
         };
-        let port = match self.checks {
-            Checks::Run(port) => port,
+        let runner = match self.checks {
+            Checks::Run(port, notice) => (port, notice),
             Checks::Skip(why) => return Some(Existence::Unknown(why.to_owned())),
         };
         if let Some(found) = self.done.borrow().get(&row.id) {
@@ -478,7 +589,7 @@ impl<'a> CloudChecks<'a> {
             return Some(Existence::Unknown("interrupted".to_owned()));
         }
         let found = svc
-            .run_check(port, self.caller, row.id, &check, self.purpose, false)
+            .run_check(runner, self.caller, row.id, &check, self.purpose, false)
             .unwrap_or_else(|e| {
                 if e.code == ErrorCode::Interrupted {
                     self.interrupted.set(true);
