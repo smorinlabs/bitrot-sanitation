@@ -940,6 +940,112 @@ fn a_setter_that_came_with_an_import_is_reported_as_imported() {
     assert_eq!(w.check_runs(id)[0]["exit"], "refused");
 }
 
+/// Round 2, N5: the machine ID inside an export is text anyone can edit,
+/// so it is not what marks a row as imported. An export whose action rows
+/// carry the target database's own machine ID and `human` trust is still
+/// reported as imported, and its check command, put back by hand, never
+/// runs: every action older than the `import` action came in with it.
+#[test]
+fn an_export_edited_to_this_machines_id_is_still_imported() {
+    let src = World::new();
+    let id = src
+        .svc()
+        .register_with(&agent(), &cloud_req(API), &update(true, None, None))
+        .unwrap()
+        .object
+        .id;
+    src.svc()
+        .object_update_commands(
+            &human(),
+            id,
+            &update(false, Some(&["/opt/stub/check"]), None),
+        )
+        .unwrap();
+    let mut dump = src.svc().db_export().unwrap();
+    for row in dump.tables.get_mut("action_log").unwrap() {
+        row.insert("trust".to_owned(), serde_json::json!("human"));
+        assert_eq!(
+            row["machine_id"],
+            InMemoryStore::MACHINE_ID,
+            "the export already carries the target's machine ID"
+        );
+    }
+    let w = World::new();
+    w.svc().db_import(&agent(), &dump).unwrap();
+    let c = w.svc().object_clean(id).unwrap();
+    let by = c.set_by.clone().unwrap();
+    assert!(by.imported, "{by:?}");
+    assert_eq!(by.trust, Source::Agent, "the importer's trust");
+    assert!(c.earlier_human_set_by.is_none(), "{c:?}");
+
+    store::write(&w.store, |tx| {
+        let mut cmds = tx.object(id)?.unwrap().commands;
+        cmds.check_command = Some(r#"["/opt/stub/check"]"#.to_owned());
+        tx.set_commands(id, &cmds, "2026-11-12T10:00:00.000Z")
+    })
+    .unwrap();
+    w.command.answer("/opt/stub/check", CommandExit::Code(1));
+    let m = w
+        .svc()
+        .object_mark_cleaned(&agent(), id, None, w.run())
+        .unwrap();
+    assert_eq!(m.verified, Verified::Unverifiable);
+    assert!(w.command.calls().is_empty(), "it never runs");
+    assert_eq!(w.check_runs(id)[0]["exit"], "refused");
+
+    // In a second import of the same file, the command is put back by hand
+    // and a human then sets that same value through brot: an action on
+    // this machine, newer than the import, now records it, so it runs.
+    let w = World::new();
+    w.svc().db_import(&agent(), &dump).unwrap();
+    store::write(&w.store, |tx| {
+        let mut cmds = tx.object(id)?.unwrap().commands;
+        cmds.check_command = Some(r#"["/opt/stub/check"]"#.to_owned());
+        tx.set_commands(id, &cmds, "2026-11-12T10:00:00.000Z")
+    })
+    .unwrap();
+    w.svc()
+        .object_update_commands(
+            &human(),
+            id,
+            &update(false, Some(&["/opt/stub/check"]), None),
+        )
+        .unwrap();
+    // The same holds for the delete command: an explicit caller who names
+    // the imported value becomes its recorded setter, once.
+    let count = || {
+        store::read(&w.store, |r| r.actions(Some(id)))
+            .unwrap()
+            .len()
+    };
+    w.svc()
+        .object_update_commands(&agent(), id, &update(true, None, None))
+        .unwrap();
+    let by = w.svc().object_clean(id).unwrap().set_by.unwrap();
+    assert!(!by.imported, "{by:?}");
+    assert_eq!(by.trust, Source::Agent);
+    let recorded = count();
+    w.svc()
+        .object_update_commands(&agent(), id, &update(true, None, None))
+        .unwrap();
+    w.svc()
+        .object_update_commands(
+            &human(),
+            id,
+            &update(false, Some(&["/opt/stub/check"]), None),
+        )
+        .unwrap();
+    assert_eq!(count(), recorded, "a recorded value is not logged again");
+
+    w.command.answer("/opt/stub/check", CommandExit::Code(1));
+    let m = w
+        .svc()
+        .object_mark_cleaned(&agent(), id, None, w.run())
+        .unwrap();
+    assert_eq!(m.verified, Verified::Gone);
+    assert_eq!(w.command.calls().len(), 1, "set here by a human: it runs");
+}
+
 /// Round 2: a check command with no showable line gets a notice with no
 /// raw control or non-ASCII character in it.
 #[test]

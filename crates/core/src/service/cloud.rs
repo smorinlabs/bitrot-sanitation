@@ -97,9 +97,12 @@ impl SetBy {
     }
 }
 
-/// What [`setters`] reads besides an object's own actions: this database's
-/// machine ID (an action written elsewhere came in with an import) and the
-/// newest `import` action.
+/// What [`setters`] reads besides an object's own actions: the newest
+/// `import` action (every older action came in with it, because `db
+/// import` loads only into an empty database and appends its own action
+/// last) and this database's machine ID (an action written elsewhere came
+/// in with an import too). The machine ID alone is not enough: it is text
+/// inside the export file, which whoever prepares the file can set.
 pub(super) struct Provenance {
     machine_id: String,
     import: Option<ActionRow>,
@@ -139,7 +142,9 @@ pub(super) fn setters(
             d.get(field).cloned().map(|v| (a, v))
         })
         .collect();
-    let imported = |a: &ActionRow| a.machine_id != p.machine_id;
+    let imported = |a: &ActionRow| {
+        p.import.as_ref().is_some_and(|i| a.id < i.id) || a.machine_id != p.machine_id
+    };
     let by = |a: &ActionRow| match (imported(a), &p.import) {
         (true, Some(i)) => SetBy {
             trust: i.trust,
@@ -279,7 +284,9 @@ fn argv_value(text: Option<&str>) -> Value {
 
 impl Services<'_> {
     /// Write the commands `update` changes, with one `update` action naming
-    /// the changed fields; `Ok(false)` when nothing changed.
+    /// the changed fields, and any command the caller names whose stored
+    /// value no action on this machine records; `Ok(false)` when there is
+    /// nothing to write.
     fn apply_commands(
         &self,
         tx: &mut dyn StoreTx,
@@ -293,17 +300,42 @@ impl Services<'_> {
         }
         let row = require_object(tx, id)?;
         let next = merged(&row, update)?;
-        if next == row.commands {
+        // A command the caller names is recorded even when its value is
+        // unchanged, if no action on this machine records who set that
+        // value (it was written into the database file, or came with an
+        // import): that is how a person confirms a check command brot
+        // refuses to run as "not recorded" (P06 review round 2, F3).
+        let r: &dyn crate::store::StoreRead = &*tx;
+        let confirms = |named: bool, field: &str, stored: Option<&str>| {
+            if !named || stored.is_none() {
+                return Ok::<bool, BrotError>(false);
+            }
+            let (by, _) = setters(&r.actions(Some(id))?, field, stored, &Provenance::read(r)?);
+            Ok(by.is_none_or(|s| s.imported))
+        };
+        let delete = next.delete_command != row.commands.delete_command
+            || confirms(
+                update.delete_command.is_some(),
+                "delete_command",
+                row.commands.delete_command.as_deref(),
+            )?;
+        let check = next.check_command != row.commands.check_command
+            || confirms(
+                update.check_command.is_some(),
+                "check_command",
+                row.commands.check_command.as_deref(),
+            )?;
+        if !delete && !check && next.check_timeout_ms == row.commands.check_timeout_ms {
             return Ok(false);
         }
         let mut detail = serde_json::Map::new();
-        if next.delete_command != row.commands.delete_command {
+        if delete {
             detail.insert(
                 "delete_command".to_owned(),
                 argv_value(next.delete_command.as_deref()),
             );
         }
-        if next.check_command != row.commands.check_command {
+        if check {
             detail.insert(
                 "check_command".to_owned(),
                 argv_value(next.check_command.as_deref()),
