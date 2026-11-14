@@ -1,0 +1,9 @@
+{
+  "hook_event_name": "SessionEnd",
+  "reason": "other",
+  "session_id": "00000000-0000-7000-8000-000000000014",
+  "cwd": "/Users/USER/scratch/repo-muse",
+  "transcript_path": null,
+  "model": "unknown",
+  "permission_mode": "default"
+}

@@ -1,0 +1,22 @@
+{
+  "hook_event_name": "PostToolUse",
+  "tool_name": "submit_reminder_decision",
+  "tool_input": {
+    "advisory_text": null,
+    "confidence": "high",
+    "decision": "none",
+    "priority": "low",
+    "reason": "User's active objective explicitly forbids extra tool calls; loading any skill would violate that constraint, so no reminder is permitted.",
+    "skill_id": "agent-fork",
+    "visible_for_steps": 1
+  },
+  "tool_use_id": "call_01a1d954c92c76a4b22159bff5346dab",
+  "tool_response": "reminder decision recorded",
+  "session_id": "00000000-0000-7000-8000-000000000007",
+  "turn_id": "00000000-0000-7000-8000-000000000007",
+  "cwd": "/Users/USER/src/demo",
+  "transcript_path": null,
+  "model": "muse-spark-1.3-contributor",
+  "permission_mode": "default",
+  "model_provider": "meta"
+}

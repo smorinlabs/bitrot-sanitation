@@ -1,0 +1,30 @@
+{
+  "id": "evt_1d95c1442001HchpZGInfLNdNw",
+  "created": 1794648052802,
+  "type": "session.tool.success",
+  "durable": {
+    "aggregateID": "ses_FAKE1000000000000000000000",
+    "seq": 18,
+    "version": 2
+  },
+  "location": {
+    "directory": "/Users/USER/src/demo"
+  },
+  "data": {
+    "sessionID": "ses_FAKE1000000000000000000000",
+    "assistantMessageID": "msg_1d95c0e70001wTuTx3xUdWm1dU",
+    "id": "bcd5d8017",
+    "content": [
+      {
+        "type": "text",
+        "text": "Preparing worktree (new branch 'x-fix')\nHEAD is now at c2183f0 init\n"
+      }
+    ],
+    "metadata": {
+      "status": "completed",
+      "truncated": false,
+      "exit": 0
+    },
+    "executed": false
+  }
+}

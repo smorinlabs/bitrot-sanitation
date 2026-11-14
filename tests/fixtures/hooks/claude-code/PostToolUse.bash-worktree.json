@@ -1,0 +1,25 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "transcript_path": "/Users/USER/.claude/projects/-Users-USER-src-demo/00000000-0000-4000-8000-000000000001.jsonl",
+  "cwd": "/Users/USER/src/demo",
+  "prompt_id": "00000000-0000-4000-8000-000000000002",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "git worktree add wt/x-fix -b x-fix",
+    "description": "Add git worktree wt/x-fix on new branch x-fix"
+  },
+  "tool_response": {
+    "stdout": "Preparing worktree (new branch 'x-fix')\nHEAD is now at 134338c init",
+    "stderr": "",
+    "interrupted": false,
+    "isImage": false,
+    "noOutputExpected": false
+  },
+  "tool_use_id": "toolu_012ZTaDRRt8a3f2GAr9MTGdQ",
+  "duration_ms": 188
+}

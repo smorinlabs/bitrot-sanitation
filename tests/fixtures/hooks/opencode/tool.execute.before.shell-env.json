@@ -1,0 +1,12 @@
+{
+  "tool": "shell",
+  "sessionID": "ses_FAKE1000000000000000000000",
+  "agent": "build",
+  "messageID": "msg_1d95c1d8d001qrpcfDBD6cmcIh",
+  "id": "cc210eab1",
+  "input": {
+    "command": "env | grep -E '^(MUSE|CODEX|CLAUDE|OPENCODE|BROT)[A-Z_]*(SESSION|THREAD)[A-Z_]*=' | sort",
+    "workdir": "/Users/USER/src/demo",
+    "timeout": 120000
+  }
+}

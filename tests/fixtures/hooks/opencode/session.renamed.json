@@ -1,0 +1,17 @@
+{
+  "id": "evt_1d95c10b1001D8PCTNDY5hERPO",
+  "created": 1794648051889,
+  "type": "session.renamed",
+  "durable": {
+    "aggregateID": "ses_FAKE1000000000000000000000",
+    "seq": 7,
+    "version": 1
+  },
+  "location": {
+    "directory": "/Users/USER/src/demo"
+  },
+  "data": {
+    "sessionID": "ses_FAKE1000000000000000000000",
+    "title": "Hook payload capture test"
+  }
+}

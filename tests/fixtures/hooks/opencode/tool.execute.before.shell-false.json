@@ -1,0 +1,12 @@
+{
+  "tool": "shell",
+  "sessionID": "ses_FAKE1000000000000000000000",
+  "agent": "build",
+  "messageID": "msg_1d95c1478001j1U5fstqn1jHxY",
+  "id": "239c05a97",
+  "input": {
+    "command": "false",
+    "workdir": "/Users/USER/src/demo",
+    "timeout": 120000
+  }
+}

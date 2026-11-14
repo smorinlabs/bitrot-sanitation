@@ -1,0 +1,25 @@
+{
+  "id": "evt_1d95c1410001FyC2AFPMJ13U4x",
+  "created": 1794648052752,
+  "type": "shell.created",
+  "location": {
+    "directory": "/Users/USER/src/demo"
+  },
+  "data": {
+    "info": {
+      "id": "sh_1d95c139b0017PXoMSPuxmam20",
+      "status": "running",
+      "command": "git worktree add wt/x-fix -b x-fix",
+      "cwd": "/Users/USER/src/demo",
+      "shell": "/bin/zsh",
+      "file": "/Users/USER/.local/share/opencode/shell/c2183f0f2609a752a59cef6819570bcb662d34e1/sh_1d95c139b0017PXoMSPuxmam20.out",
+      "pid": 14183,
+      "metadata": {
+        "sessionID": "ses_FAKE1000000000000000000000"
+      },
+      "time": {
+        "started": 1794648052751
+      }
+    }
+  }
+}
