@@ -169,3 +169,34 @@ fn sqlite_schema_snapshot() {
         .unwrap();
     insta::assert_snapshot!(rows.join("\n\n"));
 }
+
+/// The report-only `doctor` open (P03-T04): a missing file stays missing,
+/// a v1 file is reported behind and left alone, a newer one is refused.
+#[test]
+fn the_unmigrated_open_never_creates_or_migrates() {
+    use bitrot_sanitation::sqlite::{Cancelled, Unmigrated};
+    use std::sync::Arc;
+    use std::time::Duration;
+    let never: Cancelled = Arc::new(|| false);
+    let open = |db: &std::path::Path| {
+        SqliteStore::open_unmigrated(db, Duration::from_millis(100), Arc::clone(&never))
+    };
+    let db = support::fresh_db("unmigrated");
+    assert!(matches!(open(&db), Ok(Unmigrated::Missing)));
+    assert!(!db.exists());
+
+    drop(SqliteStore::open(&db).unwrap());
+    assert!(matches!(open(&db), Ok(Unmigrated::Current(_))));
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 1;")
+        .unwrap();
+    assert!(matches!(open(&db), Ok(Unmigrated::Behind(1))));
+    assert_eq!(user_version(&db), 1, "not migrated");
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 99;")
+        .unwrap();
+    let e = open(&db).unwrap_err();
+    assert_eq!(e.code, ErrorCode::SchemaTooNew);
+}

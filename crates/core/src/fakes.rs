@@ -524,6 +524,19 @@ impl GitPort for FakeGit {
             .get(name)
             .cloned())
     }
+
+    fn linked_worktrees(&self, repo: &Path) -> io::Result<Vec<PathBuf>> {
+        let r = self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        Ok(r.worktrees.into_iter().skip(1).collect())
+    }
+
+    fn local_branches(&self, repo: &Path) -> io::Result<Vec<String>> {
+        let r = self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        Ok(r.refs
+            .into_iter()
+            .filter(|x| x.starts_with("refs/heads/"))
+            .collect())
+    }
 }
 
 /// An in-memory forge: PR states by canonical URL, with every call logged.

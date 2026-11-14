@@ -117,3 +117,67 @@ fn worktree_and_branch_canonicalize_and_locate_with_real_git() {
     // Not-a-repo errors are covered against FakeGit: the temp root here
     // lives under target/, which is itself inside a git work tree.
 }
+
+/// P03-T04 `--discover` against real git: linked worktrees (not the
+/// primary checkout) and local branches, then the type-level candidates.
+#[test]
+fn discover_lists_linked_worktrees_and_branches_with_real_git() {
+    use bitrot_sanitation_core::ports::GitPort;
+    let root = support::temp_dir("git-discover");
+    let repo = root.join("x");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    git(&repo, &["branch", "feat"]);
+    git(&repo, &["worktree", "add", "-q", "-b", "fix", "../x fix"]);
+    let common = repo.join(".git");
+    let wt = root.join("x fix");
+
+    assert_eq!(GitCli.linked_worktrees(&common).unwrap(), vec![wt.clone()]);
+    assert_eq!(GitCli.linked_worktrees(&repo).unwrap(), vec![wt.clone()]);
+    let mut branches = GitCli.local_branches(&common).unwrap();
+    branches.sort();
+    assert_eq!(
+        branches,
+        ["refs/heads/feat", "refs/heads/fix", "refs/heads/main"].map(str::to_owned)
+    );
+
+    let reg = builtin_registry();
+    let ports = Ports {
+        fs: &SystemFs,
+        git: &GitCli,
+    };
+    let near = reg
+        .get("branch")
+        .unwrap()
+        .canonicalize(&RawLocator::new("feat", &repo), &ports)
+        .unwrap();
+    let keys = |key: &str| -> Vec<String> {
+        reg.get(key)
+            .unwrap()
+            .discover(std::slice::from_ref(&near), &ports)
+            .unwrap()
+            .into_iter()
+            .map(|l| l.key)
+            .collect()
+    };
+    let c = common.display();
+    assert_eq!(
+        keys("worktree"),
+        vec![format!("worktree:{}?repo={c}", wt.display())]
+    );
+    assert_eq!(
+        keys("branch"),
+        vec![
+            format!("branch:{c}#refs/heads/feat"),
+            format!("branch:{c}#refs/heads/fix"),
+        ],
+        "main is checked out in the primary worktree"
+    );
+
+    // Deleted without `git worktree remove`: git still lists it, but it
+    // is no candidate.
+    std::fs::remove_dir_all(&wt).unwrap();
+    assert_eq!(GitCli.linked_worktrees(&common).unwrap(), vec![wt.clone()]);
+    assert!(keys("worktree").is_empty());
+}

@@ -15,13 +15,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bitrot_sanitation::adapters::{
-    GhCli, GitCli, SystemClock, SystemFs, SystemLiveness, host_facts,
+    GhCli, GitCli, SystemClock, SystemFs, SystemLiveness, filesystem_type, host_facts,
 };
 use bitrot_sanitation::dbio::ExportFiles;
 use bitrot_sanitation::paths::Dirs;
-use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore};
+use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore, Unmigrated, latest_version};
 use bitrot_sanitation::{BUILD_INFO, config, crash, database_path, logging};
-use bitrot_sanitation_cli::{CallEnv, CliError, OutputFormat, Runtime, render_failure};
+use bitrot_sanitation_cli::{
+    CallEnv, CliError, DatabaseFacts, OutputFormat, Runtime, UnmigratedStore, render_failure,
+};
 use bitrot_sanitation_core::service::HostFacts;
 use bitrot_sanitation_core::store::{Store, StoreRead, StoreResult, StoreTx};
 use bitrot_sanitation_core::types::{TypeRegistry, register_builtin_types};
@@ -116,6 +118,8 @@ struct Parts {
     types: TypeRegistry,
     host: HostFacts,
     open: Box<dyn Fn() -> Result<Arc<dyn Store>, BrotError>>,
+    open_unmigrated: Box<dyn Fn() -> Result<UnmigratedStore, BrotError>>,
+    database_facts: Box<dyn Fn() -> DatabaseFacts>,
     files: ExportFiles,
 }
 
@@ -134,20 +138,52 @@ fn runtime_parts(signals: &Signals, committed: &Arc<AtomicBool>) -> Parts {
         stdin_tty: io::stdin().is_terminal(),
         cwd: std::env::current_dir().ok(),
     };
-    let (signals, committed) = (signals.clone(), Arc::clone(committed));
-    let open = Box::new(move || -> Result<Arc<dyn Store>, BrotError> {
+    let db_path = || -> Result<std::path::PathBuf, BrotError> {
         let dirs = Dirs::from_process_env().map_err(|e| {
             BrotError::new(ErrorCode::Io, format!("finding the home directory: {e}"))
         })?;
-        let path = database_path(&dirs, std::env::var_os("BROT_DB"));
-        let watch = signals.clone();
-        let cancelled = Arc::new(move || watch.pending().is_some());
-        let inner = SqliteStore::open_interruptible(&path, BUSY_TIMEOUT, cancelled)?;
-        Ok(Arc::new(Guarded {
-            inner: Arc::new(inner),
-            signals: signals.clone(),
-            committed: Arc::clone(&committed),
-        }))
+        Ok(database_path(&dirs, std::env::var_os("BROT_DB")))
+    };
+    let guard = {
+        let (signals, committed) = (signals.clone(), Arc::clone(committed));
+        move |inner: Arc<dyn Store>| -> Arc<dyn Store> {
+            Arc::new(Guarded {
+                inner,
+                signals: signals.clone(),
+                committed: Arc::clone(&committed),
+            })
+        }
+    };
+    let cancelled = {
+        let signals = signals.clone();
+        move || -> bitrot_sanitation::sqlite::Cancelled {
+            let watch = signals.clone();
+            Arc::new(move || watch.pending().is_some())
+        }
+    };
+    let open = {
+        let (guard, cancelled) = (guard.clone(), cancelled.clone());
+        Box::new(move || -> Result<Arc<dyn Store>, BrotError> {
+            let inner = SqliteStore::open_interruptible(&db_path()?, BUSY_TIMEOUT, cancelled())?;
+            Ok(guard(Arc::new(inner)))
+        })
+    };
+    let open_unmigrated = Box::new(move || -> Result<UnmigratedStore, BrotError> {
+        Ok(
+            match SqliteStore::open_unmigrated(&db_path()?, BUSY_TIMEOUT, cancelled())? {
+                Unmigrated::Current(s) => UnmigratedStore::Current(guard(Arc::new(s))),
+                Unmigrated::Behind(v) => UnmigratedStore::Behind(v),
+                Unmigrated::Missing => UnmigratedStore::Missing,
+            },
+        )
+    });
+    let database_facts = Box::new(move || {
+        let path = db_path().unwrap_or_default();
+        DatabaseFacts {
+            path: path.display().to_string(),
+            filesystem: filesystem_type(&path),
+            latest: i64::try_from(latest_version()).unwrap_or(i64::MAX),
+        }
     });
     let db = Dirs::from_process_env()
         .ok()
@@ -158,6 +194,8 @@ fn runtime_parts(signals: &Signals, committed: &Arc<AtomicBool>) -> Parts {
         types,
         host: host_facts(BUILD_INFO.version),
         open,
+        open_unmigrated,
+        database_facts,
         files: ExportFiles::new(db.as_deref()),
     }
 }
@@ -193,6 +231,8 @@ impl Parts {
             load_config: &load_config,
             dump_files: &self.files,
             liveness: &SystemLiveness,
+            open_unmigrated: self.open_unmigrated.as_ref(),
+            database_facts: self.database_facts.as_ref(),
         }
     }
 }

@@ -23,6 +23,13 @@ pub struct Harness {
     pub files: bitrot_sanitation_core::fakes::FakeDumpFiles,
     pub config: bitrot_sanitation_core::config::Config,
     pub live: FakeLiveness,
+    /// What the report-only `doctor` open finds: `None` current, `Some(0)`
+    /// no database, `Some(v)` behind at `v`.
+    pub schema_behind: Option<i64>,
+    /// The database's filesystem type.
+    pub filesystem: Option<String>,
+    /// How many times the normal (migrating) open ran.
+    pub opens: std::cell::Cell<usize>,
 }
 
 impl Harness {
@@ -50,12 +57,36 @@ impl Harness {
             files: bitrot_sanitation_core::fakes::FakeDumpFiles::default(),
             config: bitrot_sanitation_core::config::Config::default(),
             live: FakeLiveness::new(),
+            schema_behind: None,
+            filesystem: Some("apfs".to_owned()),
+            opens: std::cell::Cell::new(0),
         }
     }
 
     pub fn run_with(&self, args: &[&str], info: &BuildInfo) -> (Result<(), CliError>, String) {
         let store = Arc::clone(&self.store);
-        let open = move || Ok(Arc::clone(&store) as Arc<dyn Store>);
+        let opens = &self.opens;
+        let open = move || {
+            opens.set(opens.get() + 1);
+            Ok(Arc::clone(&store) as Arc<dyn Store>)
+        };
+        let unmigrated_store = Arc::clone(&self.store);
+        let behind = self.schema_behind;
+        let open_unmigrated = move || {
+            Ok(match behind {
+                None => {
+                    crate::UnmigratedStore::Current(Arc::clone(&unmigrated_store) as Arc<dyn Store>)
+                }
+                Some(0) => crate::UnmigratedStore::Missing,
+                Some(v) => crate::UnmigratedStore::Behind(v),
+            })
+        };
+        let filesystem = self.filesystem.clone();
+        let database_facts = move || crate::DatabaseFacts {
+            path: "/Users/s/.local/share/brot/brot.db".to_owned(),
+            filesystem: filesystem.clone(),
+            latest: 2,
+        };
         let config = self.config.clone();
         let load_config =
             move |_: Option<&std::path::Path>, _: Option<&std::path::Path>| Ok(config.clone());
@@ -74,6 +105,8 @@ impl Harness {
             load_config: &load_config,
             dump_files: &self.files,
             liveness: &self.live,
+            open_unmigrated: &open_unmigrated,
+            database_facts: &database_facts,
         };
         let mut out = Vec::new();
         let result = crate::run(args.iter().copied(), &rt, &mut out);
@@ -480,6 +513,21 @@ fn blocker_evaluate_command() {
     );
 }
 
+/// P03-T05: without `on-demand` in `evaluate.triggers`, `blocker evaluate`
+/// refuses with `BROT203` and makes no call.
+#[test]
+fn blocker_evaluate_refuses_without_the_on_demand_trigger() {
+    use bitrot_sanitation_core::config::Trigger;
+    let mut h = scenario();
+    h.config.evaluate.triggers = vec![Trigger::SessionStart];
+    assert_eq!(h.err(&["brot", "blocker", "evaluate"]), "BROT203");
+    assert_eq!(h.err(&["brot", "blocker", "evaluate", "--all"]), "BROT203");
+    assert!(h.forge.calls().is_empty(), "no network call");
+    h.config.evaluate.triggers = vec![Trigger::OnDemand];
+    h.ok(&["brot", "blocker", "evaluate"]);
+    assert_eq!(h.forge.calls().len(), 1);
+}
+
 /// P03 F1: a `branch-merged` blocker on a branch its base already contains
 /// warns on stderr and carries the hint in JSON; `--quiet` drops the
 /// stderr line only.
@@ -863,4 +911,266 @@ fn session_list_uses_the_configured_stale_after() {
     let out = h.ok(&["brot", "session", "list"]);
     assert!(out.contains("  active  "), "{out}");
     assert!(!out.contains("presumed-dead"), "{out}");
+}
+
+/// The scenario's file, now blocked by a merged PR, plus a missing file.
+fn doctor_scenario() -> Harness {
+    use bitrot_sanitation_core::ports::PrState;
+    let h = scenario();
+    h.ok(&["brot", "blocker", "resolve", "blk_2"]);
+    h.fs.file("/Users/s/tmp/gone.txt");
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/gone.txt",
+        "--type",
+        "file",
+    ]);
+    h.fs.remove("/Users/s/tmp/gone.txt");
+    h.forge
+        .pr("https://github.com/o/x/pull/12", PrState::Merged);
+    h
+}
+
+fn action_count(h: &Harness) -> usize {
+    use bitrot_sanitation_core::store;
+    store::read(h.store.as_ref(), |r| r.actions(None))
+        .unwrap()
+        .len()
+}
+
+/// P03-T04: the PROJECTS.md P03 deliverable shape, in every format.
+#[test]
+fn doctor_reports_in_every_format() {
+    let h = doctor_scenario();
+    assert_eq!(
+        h.ok(&["brot", "doctor"]),
+        "obj_1  stored=blocked  computed=active  (blk_1 satisfied: pr-merged-or-closed true)  fix recommended\n\
+         obj_2  stored=active  computed=active  ok\n\
+         obj_3  stored=active  computed=gone  (found missing by doctor)  fix recommended\n\
+         2 changes; run 'brot doctor --fix' to apply\n"
+    );
+    insta::assert_json_snapshot!("doctor", json(&h.ok(&["brot", "doctor", "-o", "json"])));
+    let lines = h.ok(&["brot", "doctor", "-o", "jsonl"]);
+    let kinds: Vec<String> = lines
+        .lines()
+        .map(|l| json(l)["kind"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds, ["object", "object", "object", "session", "summary"]);
+    assert_eq!(h.ok(&["brot", "doctor", "-o", "name"]), "obj_1\nobj_3\n");
+    assert_eq!(
+        h.ok(&["brot", "doctor", "--object", "obj_2", "--type", "pr"]),
+        "obj_2  stored=active  computed=active  ok\nno changes\n"
+    );
+    assert_eq!(h.err(&["brot", "doctor", "--object", "obj_9"]), "BROT301");
+    assert_eq!(
+        h.err(&["brot", "doctor", "--object", "obj_1", "--all"]),
+        "BROT201"
+    );
+}
+
+/// P03-TS02 through the CLI: report-only appends one action row; `--fix`
+/// writes the corrections and then nothing is left to fix.
+#[test]
+fn doctor_fix_applies_what_the_report_recommends() {
+    use bitrot_sanitation_core::store;
+    let h = doctor_scenario();
+    let snapshot = || {
+        store::read(h.store.as_ref(), |r| r.snapshot())
+            .unwrap()
+            .tables
+    };
+    let before = snapshot();
+    h.ok(&["brot", "doctor"]);
+    let after = snapshot();
+    for (table, rows) in &before {
+        if table != "action_log" {
+            assert_eq!(rows, &after[table], "{table} changed");
+        }
+    }
+    assert_eq!(after["action_log"].len(), before["action_log"].len() + 1);
+    let opens = h.opens.get();
+    h.ok(&["brot", "doctor"]);
+    assert_eq!(
+        h.opens.get(),
+        opens,
+        "report-only never takes the migrating open"
+    );
+
+    assert_eq!(
+        h.ok(&["brot", "doctor", "--fix"]),
+        "obj_1  stored=blocked  computed=active  (blk_1 satisfied: pr-merged-or-closed true)  fixed\n\
+         obj_2  stored=active  computed=active  ok\n\
+         obj_3  stored=active  computed=gone  (found missing by doctor)  fixed\n\
+         2 changes applied\n"
+    );
+    assert_eq!(h.opens.get(), opens + 1);
+    assert_eq!(
+        h.ok(&["brot", "object", "list", "--status", "gone", "-o", "name"]),
+        "obj_3\n"
+    );
+    assert!(h.ok(&["brot", "doctor"]).ends_with("no changes\n"));
+}
+
+/// A schema behind or a missing database is reported and nothing is
+/// written; `--fix` takes the migrating open (design §4).
+#[test]
+fn doctor_reports_a_schema_behind_and_fix_migrates() {
+    let mut h = doctor_scenario();
+    let (n, opens) = (action_count(&h), h.opens.get());
+    h.schema_behind = Some(1);
+    assert_eq!(
+        h.ok(&["brot", "doctor"]),
+        "schema behind (v1 → v2); objects were not checked; run 'brot doctor --fix' to migrate\n"
+    );
+    let v = json(&h.ok(&["brot", "doctor", "--json"]));
+    assert_eq!(v["doctor"]["database"]["schema"]["state"], "behind");
+    assert_eq!(v["doctor"]["checked"], false);
+    assert_eq!(
+        (action_count(&h), h.opens.get()),
+        (n, opens),
+        "nothing written"
+    );
+    h.schema_behind = Some(0);
+    assert!(h.ok(&["brot", "doctor"]).starts_with(
+        "no database at /Users/s/.local/share/brot/brot.db yet (v0 → v2); run 'brot doctor --fix' to create it\n"
+    ));
+    assert_eq!(action_count(&h), n);
+    h.schema_behind = Some(1);
+    let out = h.ok(&["brot", "doctor", "--fix"]);
+    assert!(out.starts_with("schema migrated (v1 → v2)\n"), "{out}");
+    assert_eq!(h.opens.get(), opens + 1);
+}
+
+#[test]
+fn doctor_warns_about_a_network_filesystem() {
+    let mut h = doctor_scenario();
+    h.filesystem = Some("nfs".to_owned());
+    assert!(h.ok(&["brot", "doctor"]).starts_with(
+        "warning: /Users/s/.local/share/brot/brot.db is on a network filesystem (nfs); \
+         SQLite needs every process on one host\n"
+    ));
+    let v = json(&h.ok(&["brot", "doctor", "--json"]));
+    assert_eq!(v["doctor"]["database"]["network"], true);
+}
+
+/// FR-STAT-10 and P03-T05: `--all` warns on stderr before its network
+/// calls (`-q` drops it); without `on-demand`, evaluation is skipped and
+/// said so, and the rest of the report still runs.
+#[test]
+fn doctor_network_warning_and_disabled_evaluation() {
+    use bitrot_sanitation_core::config::Trigger;
+    let mut h = doctor_scenario();
+    h.ok(&["brot", "doctor", "--all", "--session", "claude-code:7f3e"]);
+    assert_eq!(
+        *h.warnings.borrow(),
+        vec!["evaluating 1 checked blocker; this makes network calls".to_owned()]
+    );
+    h.warnings.borrow_mut().clear();
+    h.ok(&["brot", "doctor", "--all", "-q"]);
+    assert!(h.warnings.borrow().is_empty());
+
+    let calls = h.forge.calls().len();
+    h.config.evaluate.triggers = vec![Trigger::SessionStart];
+    let out = h.ok(&["brot", "doctor", "--all"]);
+    assert!(
+        out.starts_with("blocker evaluation skipped: evaluate.triggers does not include on-demand"),
+        "{out}"
+    );
+    assert!(out.contains("obj_3  stored=active  computed=gone"), "{out}");
+    assert_eq!(h.forge.calls().len(), calls, "no network call");
+    assert!(h.warnings.borrow().is_empty());
+}
+
+/// The liveness, cleaning, and `--discover` sections of the table.
+#[test]
+fn doctor_sessions_cleaning_and_discover_sections() {
+    use bitrot_sanitation_core::fakes::FakeRepo;
+    use bitrot_sanitation_core::model::{SessionId, SessionProcess, Status, StatusUpdate};
+    use bitrot_sanitation_core::store;
+    let mut h = Harness::new();
+    h.fs.dir("/Users/s/r/x/.git").dir("/Users/s/r/x-fix");
+    h.git.repo(FakeRepo {
+        common_dir: "/Users/s/r/x/.git".into(),
+        worktrees: vec!["/Users/s/r/x".into(), "/Users/s/r/x-fix".into()],
+        remotes: std::collections::BTreeMap::new(),
+        refs: ["refs/heads/main".to_owned(), "refs/heads/fix".to_owned()].into(),
+    });
+    h.git.symbolic("HEAD", "refs/heads/main");
+    h.env.cwd = Some("/Users/s/r/x".into());
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        ".",
+        "--type",
+        "worktree",
+        "--session",
+        "claude-code:dead",
+    ]);
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/out.csv",
+        "--type",
+        "file",
+    ]);
+    store::write(h.store.as_ref(), |tx| {
+        tx.set_session_process(
+            SessionId(1),
+            &SessionProcess {
+                transcript_path: Some("/Users/s/.claude/t.jsonl".to_owned()),
+                harness_pid: Some(4242),
+                harness_pid_started: Some("then".to_owned()),
+            },
+        )?;
+        tx.set_status(
+            bitrot_sanitation_core::model::ObjectId(2),
+            &StatusUpdate {
+                status: Status::Cleaning,
+                reason: "claimed".to_owned(),
+                needs_validation: false,
+                checked_at: "t".to_owned(),
+                now: "t".to_owned(),
+            },
+        )
+    })
+    .unwrap();
+    h.live.modified_at(
+        "/Users/s/.claude/t.jsonl",
+        "2026-11-12T02:00:00Z".parse().unwrap(),
+    );
+    assert_eq!(
+        h.ok(&["brot", "doctor", "--discover"]),
+        "obj_1  stored=active  computed=active  (orphaned: no active session has it)  fix recommended\n\
+         obj_2  stored=cleaning  computed=cleaning  ok\n\
+         \x20 note: stuck in cleaning; recovery of objects stuck in cleaning is not available yet (it arrives with clean, P05)\n\
+         ses_1  liveness active → presumed-dead  (PID 4242 gone; transcript stale for 25200s)  fix recommended\n\
+         1 object stuck in cleaning (obj_2); recovery of objects stuck in cleaning is not available yet (it arrives with clean, P05)\n\
+         discover: candidates (not registered):\n\
+         \x20 branch  /Users/s/r/x/.git#refs/heads/fix  brot object register fix --type branch --repo /Users/s/r/x/.git\n\
+         \x20 worktree  /Users/s/r/x-fix?repo=/Users/s/r/x/.git  brot object register /Users/s/r/x-fix --type worktree\n\
+         2 changes; run 'brot doctor --fix' to apply\n"
+    );
+    let v = json(&h.ok(&["brot", "doctor", "--discover", "--json"]));
+    assert_eq!(
+        v["doctor"]["discover"]["candidates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    h.ok(&["brot", "doctor", "--fix", "--discover"]);
+    assert_eq!(
+        h.ok(&["brot", "object", "list", "-o", "name"]),
+        "obj_1\nobj_2\n",
+        "candidates are never registered"
+    );
+    assert_eq!(
+        json(&h.ok(&["brot", "object", "view", "obj_1", "--json"]))["object"]["orphaned"],
+        true
+    );
+    assert!(h.ok(&["brot", "doctor"]).ends_with("no changes\n"));
 }

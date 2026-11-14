@@ -6,14 +6,14 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::json;
 
-use super::{BlockerView, Scope, Services};
+use super::{Actor, BlockerView, Scope, Services};
 use crate::context::Caller;
 use crate::error::BrotError;
 use crate::model::{
-    Action, BlockerKind, BlockerRow, BlockerState, ConditionKind, ObjectId, Status,
+    Action, BlockerKind, BlockerRow, BlockerState, ConditionKind, ObjectId, ObjectRow, Status,
 };
 use crate::ports::{EvalPorts, ForgePort};
-use crate::store::{self, StoreRead};
+use crate::store::{self, StoreRead, StoreTx};
 use crate::types::{
     BranchMergedRef, Condition, RawLocator, Tri, branch_merged_reference, condition_owner,
     evaluate_declared,
@@ -22,13 +22,13 @@ use crate::types::{
 /// Whether blockers on an object in `status` are evaluated: not on a
 /// finished object (as `blocker list` hides them) nor on one a clean has
 /// claimed (design §9).
-const fn evaluable(status: Status) -> bool {
+pub(super) const fn evaluable(status: Status) -> bool {
     !matches!(status, Status::Cleaned | Status::Gone | Status::Cleaning)
 }
 
 /// `object-cleaned`: true only when the target's stored status is
 /// `cleaned` (design §6.2); a missing target is unknown.
-fn object_cleaned(r: &dyn StoreRead, reference: Option<&str>) -> Result<Tri, BrotError> {
+pub(super) fn object_cleaned(r: &dyn StoreRead, reference: Option<&str>) -> Result<Tri, BrotError> {
     let Some(id) = reference.and_then(|s| s.parse::<ObjectId>().ok()) else {
         return Ok(Tri::Unknown(format!(
             "'{}' is not an object ID",
@@ -40,6 +40,37 @@ fn object_cleaned(r: &dyn StoreRead, reference: Option<&str>) -> Result<Tri, Bro
         Some(_) => Tri::False,
         None => Tri::Unknown(format!("no object {id}")),
     })
+}
+
+/// Checked blockers to evaluate on `objects` (design §8.2): open or
+/// satisfied ones, on objects whose status allows evaluation.
+pub(super) fn evaluation_candidates(
+    r: &dyn StoreRead,
+    objects: &[ObjectRow],
+) -> Result<Vec<BlockerRow>, BrotError> {
+    let ids: Vec<ObjectId> = objects
+        .iter()
+        .filter(|o| evaluable(o.status))
+        .map(|o| o.id)
+        .collect();
+    Ok(r.blockers(None)?
+        .into_iter()
+        .filter(|b| {
+            matches!(b.state, BlockerState::Open | BlockerState::Satisfied)
+                && b.kind == BlockerKind::Checked
+                && ids.contains(&b.object_id)
+        })
+        .collect())
+}
+
+/// A blocker's state after a result: true satisfies, false (re)opens,
+/// unknown keeps the state.
+pub(super) const fn next_state(tri: &Tri, current: BlockerState) -> BlockerState {
+    match tri {
+        Tri::True => BlockerState::Satisfied,
+        Tri::False | Tri::FalseBecause(_) => BlockerState::Open,
+        Tri::Unknown(_) => current,
+    }
 }
 
 /// Hints to show after adding blocker `b` (P03 F1): a `branch-merged`
@@ -107,97 +138,106 @@ impl Services<'_> {
         forge: &dyn ForgePort,
     ) -> Result<Vec<BlockerEvaluation>, BrotError> {
         let candidates = store::read(self.store, |r| {
-            let objects: Vec<ObjectId> = Self::scoped_objects(r, caller, scope)?
-                .iter()
-                .filter(|o| evaluable(o.status))
-                .map(|o| o.id)
-                .collect();
-            Ok(r.blockers(None)?
-                .into_iter()
-                .filter(|b| {
-                    matches!(b.state, BlockerState::Open | BlockerState::Satisfied)
-                        && b.kind == BlockerKind::Checked
-                        && objects.contains(&b.object_id)
-                })
-                .collect::<Vec<_>>())
+            let objects = Self::scoped_objects(r, caller, scope)?;
+            evaluation_candidates(r, &objects)
         })?;
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
+        let results = self.evaluate_all(candidates, forge);
+        let now = self.now();
+        store::write(self.store, |tx| {
+            self.record_evaluations(tx, caller, &results, &mut None, &now)
+        })
+    }
+
+    /// Evaluate each candidate outside any transaction (NFR-2a: a
+    /// `pr-merged-or-closed` blocker makes a network call). `None` marks
+    /// `object-cleaned`, which is read from the store when recorded.
+    pub(super) fn evaluate_all(
+        &self,
+        candidates: Vec<BlockerRow>,
+        forge: &dyn ForgePort,
+    ) -> Vec<(BlockerRow, Option<Tri>)> {
         let ports = EvalPorts {
             local: self.ports,
             forge,
         };
-        let results: Vec<(BlockerRow, Option<Tri>)> = candidates
+        candidates
             .into_iter()
             .map(|b| {
                 let tri = self.evaluate_one(&b, &ports);
                 (b, tri)
             })
-            .collect();
-        let now = self.now();
-        store::write(self.store, |tx| {
-            let mut actor = None;
-            let mut out = Vec::new();
-            for (b, tri) in &results {
-                let Some(current) = tx.blocker(b.id)? else {
-                    continue;
-                };
-                // Re-check what the read saw: the blocker may have been
-                // resolved, or its object claimed or finished, meanwhile.
-                let skipped = tx.object(b.object_id)?.is_none_or(|o| !evaluable(o.status));
-                if current.state == BlockerState::Resolved || skipped {
-                    continue;
-                }
-                let tri = match tri {
-                    Some(t) => t.clone(),
-                    None => object_cleaned(tx, current.reference.as_deref())?,
-                };
-                // True satisfies, false (re)opens, unknown keeps the state.
-                let state = match tri {
-                    Tri::True => BlockerState::Satisfied,
-                    Tri::False | Tri::FalseBecause(_) => BlockerState::Open,
-                    Tri::Unknown(_) => current.state,
-                };
-                tx.record_evaluation(b.id, tri.as_str(), state, &now)?;
-                let changed = state != current.state;
-                if changed {
-                    let a = match actor {
-                        Some(a) => a,
-                        None => *actor.insert(self.actor(tx, caller, &now)?),
-                    };
-                    self.log(
-                        tx,
-                        a,
-                        Action::BlockerEvaluate,
-                        Some(b.object_id),
-                        &json!({
-                            "blocker": b.id,
-                            "condition": current.condition,
-                            "result": tri.as_str(),
-                            "from": current.state,
-                            "to": state,
-                        }),
-                        &now,
-                    )?;
-                    Self::refresh(tx, b.object_id, None, None, false, &now)?;
-                }
-                let blocker = tx
-                    .blocker(b.id)?
-                    .map(BlockerView::from)
-                    .ok_or_else(|| super::not_found(format!("blocker {}", b.id)))?;
-                out.push(BlockerEvaluation {
-                    blocker,
-                    result: tri.as_str(),
-                    reason: match tri {
-                        Tri::Unknown(r) | Tri::FalseBecause(r) => Some(r),
-                        _ => None,
-                    },
-                    changed,
-                });
+            .collect()
+    }
+
+    /// Store evaluation results inside the caller's write (FR-STAT-8):
+    /// each result and time, the state change, a `blocker-evaluate` action
+    /// per change, and the object's recomputed status (FR-OBJ-4a). `actor`
+    /// is resolved on the first change and reused.
+    pub(super) fn record_evaluations(
+        &self,
+        tx: &mut dyn StoreTx,
+        caller: &Caller,
+        results: &[(BlockerRow, Option<Tri>)],
+        actor: &mut Option<Actor>,
+        now: &str,
+    ) -> Result<Vec<BlockerEvaluation>, BrotError> {
+        let mut out = Vec::new();
+        for (b, tri) in results {
+            let Some(current) = tx.blocker(b.id)? else {
+                continue;
+            };
+            // Re-check what the read saw: the blocker may have been
+            // resolved, or its object claimed or finished, meanwhile.
+            let skipped = tx.object(b.object_id)?.is_none_or(|o| !evaluable(o.status));
+            if current.state == BlockerState::Resolved || skipped {
+                continue;
             }
-            Ok(out)
-        })
+            let tri = match tri {
+                Some(t) => t.clone(),
+                None => object_cleaned(tx, current.reference.as_deref())?,
+            };
+            let state = next_state(&tri, current.state);
+            tx.record_evaluation(b.id, tri.as_str(), state, now)?;
+            let changed = state != current.state;
+            if changed {
+                let a = match *actor {
+                    Some(a) => a,
+                    None => *actor.insert(self.actor(tx, caller, now)?),
+                };
+                self.log(
+                    tx,
+                    a,
+                    Action::BlockerEvaluate,
+                    Some(b.object_id),
+                    &json!({
+                        "blocker": b.id,
+                        "condition": current.condition,
+                        "result": tri.as_str(),
+                        "from": current.state,
+                        "to": state,
+                    }),
+                    now,
+                )?;
+                Self::refresh(tx, b.object_id, None, None, false, now)?;
+            }
+            let blocker = tx
+                .blocker(b.id)?
+                .map(BlockerView::from)
+                .ok_or_else(|| super::not_found(format!("blocker {}", b.id)))?;
+            out.push(BlockerEvaluation {
+                blocker,
+                result: tri.as_str(),
+                reason: match tri {
+                    Tri::Unknown(r) | Tri::FalseBecause(r) => Some(r),
+                    _ => None,
+                },
+                changed,
+            });
+        }
+        Ok(out)
     }
 
     /// Evaluate one blocker through its condition's owning type; `None` for

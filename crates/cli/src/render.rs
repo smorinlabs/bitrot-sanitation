@@ -51,6 +51,8 @@ pub enum Rendered {
     Hinted(Box<Rendered>, Vec<Hint>),
     /// `blocker list` followed by validation work (FR-OBJ-5c).
     WithValidation(Box<Rendered>, Vec<ValidationItem>),
+    /// `doctor`.
+    Doctor(Box<bitrot_sanitation_core::service::DoctorReport>),
 }
 
 impl Rendered {
@@ -65,7 +67,7 @@ impl Rendered {
     }
 }
 
-fn json_line(out: &mut dyn Write, v: &impl Serialize) -> io::Result<()> {
+pub(crate) fn json_line(out: &mut dyn Write, v: &impl Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut *out, v).map_err(io::Error::other)?;
     writeln!(out)
 }
@@ -276,6 +278,7 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         | Rendered::Exported(_)
         | Rendered::Imported(_)
         | Rendered::Pruned(_) => crate::db::table(r, out),
+        Rendered::Doctor(d) => crate::doctor::table(d, out),
         Rendered::WithValidation(inner, items) => {
             table(inner, out)?;
             items
@@ -305,6 +308,7 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Evaluations(v) => v.iter().map(|e| e.blocker.id.to_string()).collect(),
         Rendered::Export(_) | Rendered::Exported(_) | Rendered::Imported(_) => Vec::new(),
         Rendered::Pruned(p) => p.objects.iter().map(|o| o.id.to_string()).collect(),
+        Rendered::Doctor(d) => crate::doctor::names(d),
         Rendered::Hinted(inner, _) | Rendered::WithValidation(inner, _) => {
             return names(inner, out);
         }
@@ -339,6 +343,7 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::Exported(e) => json!({ "export": e }),
         Rendered::Imported(i) => json!({ "import": i }),
         Rendered::Pruned(p) => json!({ "prune": p }),
+        Rendered::Doctor(d) => json!({ "doctor": d }),
         Rendered::WithValidation(inner, items) => {
             let mut doc = json_document(inner);
             if let Some(map) = doc.as_object_mut() {
@@ -373,6 +378,7 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
             Rendered::Blockers(v) => v.iter().try_for_each(|b| json_line(out, b)),
             Rendered::Sessions(v) => v.iter().try_for_each(|s| json_line(out, s)),
             Rendered::Evaluations(v) => v.iter().try_for_each(|e| json_line(out, e)),
+            Rendered::Doctor(d) => crate::doctor::jsonl(d, out),
             Rendered::Hinted(inner, _) => render(inner, format, out),
             Rendered::WithValidation(inner, items) => {
                 render(inner, format, out)?;

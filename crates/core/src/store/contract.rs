@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 
 mod db;
+mod doctor;
 
 use super::{Store, read, write};
 use crate::context::{Caller, SessionRef};
@@ -96,6 +97,7 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     primitives_enforce_constraints(&make());
     status_checked_at_tracks_checks(&make());
     db::run(&make);
+    doctor::run(&make);
     scope_walk_worked_example(&make());
     scope_walk_terminates_on_cycles(&make());
     session_primitives_round_trip(&make());

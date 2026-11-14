@@ -24,10 +24,16 @@ use crate::types::{
     Existence, Locator, RawLocator, TypeRegistry, canonical_pr_url, display_locator,
 };
 
+mod doctor;
 mod evaluate;
 mod liveness;
 mod scope;
 
+pub use doctor::{
+    BlockerCheck, CLEANING_RECOVERY, Candidate, CleaningSection, DatabaseCheck, DiscoverSection,
+    DoctorReport, DoctorRequest, EvaluationCheck, ObjectCheck, SchemaCheck, SchemaState,
+    is_network_filesystem,
+};
 pub use evaluate::{BlockerEvaluation, blocker_hints};
 pub use liveness::{Adopted, DEFAULT_STALE_AFTER, LinkKind, LivenessReport, SessionLiveness};
 pub use scope::{CleanupState, Hint, VALIDATION_LABEL, ValidationItem};

@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use bitrot_sanitation_core::BrotError;
+use bitrot_sanitation_core::config::Trigger;
 use bitrot_sanitation_core::context::{Caller, SessionRef};
 use bitrot_sanitation_core::model::{BlockerId, ConditionKind, ObjectId, Status};
 use bitrot_sanitation_core::ports::LivenessPort;
@@ -154,6 +155,36 @@ pub enum Command {
     /// Export, import, and prune the database
     #[command(subcommand)]
     Db(DbCmd),
+    /// Recompute statuses from the facts and report what is stale (`--fix` writes)
+    Doctor(DoctorArgs),
+}
+
+/// `brot doctor` arguments (design §12.1a; FR-STAT-3, 9, 10).
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Write the corrections (and migrate a schema that is behind)
+    #[arg(long)]
+    pub fix: bool,
+    /// Also list unregistered worktrees and branches near registered objects
+    #[arg(long)]
+    pub discover: bool,
+    /// Only this object (obj_<n>)
+    #[arg(long, value_name = "ID", value_parser = object_id, conflicts_with = "all")]
+    pub object: Option<ObjectId>,
+    /// Only these types (repeatable)
+    #[arg(long = "type", value_enum)]
+    pub type_: Vec<TypeArg>,
+    /// Every object on the machine (network calls for every checked blocker)
+    #[arg(long)]
+    pub all: bool,
+}
+
+impl TypeArg {
+    /// The stored type key.
+    #[must_use]
+    pub fn type_key(self) -> &'static str {
+        self.key()
+    }
 }
 
 /// `brot object …`.
@@ -520,6 +551,8 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             Rendered::with_hints(listing, svc.scope_hints(caller, scope)?)
         }
         Command::Blocker(BlockerCmd::Evaluate { mine: _, all }) => {
+            call.config
+                .require_trigger(Trigger::OnDemand, "brot blocker evaluate")?;
             Rendered::Evaluations(svc.blocker_evaluate(
                 caller,
                 if all { Scope::All } else { Scope::Caller },
@@ -537,6 +570,12 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             Rendered::SessionDetail(Box::new(svc.session_view(&SessionRef::parse(&id)?)?))
         }
         Command::Db(cmd) => crate::db::execute(cmd, svc, call)?,
+        Command::Doctor(_) => {
+            return Err(BrotError::new(
+                bitrot_sanitation_core::ErrorCode::Unexpected,
+                "doctor is dispatched before the store is opened",
+            ));
+        }
         Command::Object(ObjectCmd::Adopt { id }) => Rendered::Object(svc.object_adopt(caller, id)?),
         Command::Session(SessionCmd::Adopt { id }) => {
             Rendered::Objects(svc.session_adopt(caller, &SessionRef::parse(&id)?)?.objects)
