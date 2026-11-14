@@ -4,7 +4,7 @@ Saved by the coordinator on 2026-11-14 from the reviewer's hand-back (the
 reviewer returns its report as a reply and writes no file). Scratch
 experiments (Apple git 2.54.0, `file://` and local remotes, no network) were
 under
-`/private/tmp/claude-501/-Users-stevemorin-c-bitrot-sanitation-p02/3a1af2b4-b3ec-4491-b4da-dfe643a29c2a/scratchpad/s9r4-claude/`
+`<scratch>/s9r4-claude/`
 (`e1`–`e6`, `e8`, `e10`).
 
 Gate: BLOCKED

@@ -24,3 +24,7 @@ P10), deleting a remote branch (P11), and cleaning a hand-deleted worktree
 whose entry holds submodules (P12). The resolution map and the two lists of
 fixes describe the design at `da7c3fc`, before those parts were removed; the
 removed design text can be read at that commit.
+
+Local paths in these files were shortened before they were committed: the
+home directory is written `~/` and a reviewer's scratch directory
+`<scratch>/`. Nothing else in the reviewers' text was changed.

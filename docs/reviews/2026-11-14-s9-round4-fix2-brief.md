@@ -12,7 +12,7 @@ code. Read `2026-11-14-s9-codex-round4-confirm.md`,
 in this folder first.
 
 Work on `docs/p05-s9-design-fixes` in
-`/Users/stevemorin/c/bitrot-sanitation-s9fix`, on top of `ef951a2`. Documents
+`~/c/bitrot-sanitation-s9fix`, on top of `ef951a2`. Documents
 only. Do not push. Do not touch the review worktrees.
 
 The lesson of the first pass: two fixes listed known bad cases, and a

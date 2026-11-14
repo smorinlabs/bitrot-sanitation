@@ -1,8 +1,8 @@
 # Round-3 review of design §9 "Safe deletion pipeline": BLOCKED, 6 open blockers inside the threat model
 
-**Reviewed:** `/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md` at `be857af` (§9 plus §2, §3 with migration 3, §4, §6.2, §6.3, §8.3, §12, §13, §14, §18), `docs/requirements.md`, `PROJECTS.md` P05, all seven files in `docs/reviews/`, the removed lines of `git diff 43a8531..HEAD`, and the as-built code where the design leans on it. Nothing in any checkout was edited, committed or pushed.
+**Reviewed:** `~/c/bitrot-sanitation-s9fix/docs/design.md` at `be857af` (§9 plus §2, §3 with migration 3, §4, §6.2, §6.3, §8.3, §12, §13, §14, §18), `docs/requirements.md`, `PROJECTS.md` P05, all seven files in `docs/reviews/`, the removed lines of `git diff 43a8531..HEAD`, and the as-built code where the design leans on it. Nothing in any checkout was edited, committed or pushed.
 
-**Evidence labels.** `[V]` = I ran it (macOS, APFS, Apple git 2.54.0). `[C]` = read from as-built code. `[R]` = reasoned from the design text. Scripts and fixtures: `/private/tmp/claude-501/-Users-stevemorin-c-bitrot-sanitation-p02/3a1af2b4-b3ec-4491-b4da-dfe643a29c2a/scratchpad/s9-round3/scripts/` (`wt1.sh`–`wt4.sh`, `lock.sh`, `lock_fsm2.sh`).
+**Evidence labels.** `[V]` = I ran it (macOS, APFS, Apple git 2.54.0). `[C]` = read from as-built code. `[R]` = reasoned from the design text. Scripts and fixtures: `<scratch>/s9-round3/scripts/` (`wt1.sh`–`wt4.sh`, `lock.sh`, `lock_fsm2.sh`).
 
 **Counting rule.** A finding inside the §9.0 model that can lose data, delete the wrong thing, or leave a claim that no brot command ends is a blocker. Likelihood is reported separately and does not change severity. A refusal that fails safely and leaves the object in a normal status is major or minor.
 

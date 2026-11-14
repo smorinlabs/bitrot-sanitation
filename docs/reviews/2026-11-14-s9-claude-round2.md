@@ -1,8 +1,8 @@
 # Round-2 review of design §9 "Safe deletion pipeline" — gate result: BLOCKED (4 open blockers)
 
-Reviewed `/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md` at `43a8531` (§9 plus §2, §3 with migration 3, §4, §6.2, §6.3, §8.3, §10.4, §12, §13, §14), `docs/requirements.md`, `PROJECTS.md` P05, the four files in `docs/reviews/`, and the as-built code where the design leans on it. Read-only: nothing was edited, committed or pushed.
+Reviewed `~/c/bitrot-sanitation-s9fix/docs/design.md` at `43a8531` (§9 plus §2, §3 with migration 3, §4, §6.2, §6.3, §8.3, §10.4, §12, §13, §14), `docs/requirements.md`, `PROJECTS.md` P05, the four files in `docs/reviews/`, and the as-built code where the design leans on it. Read-only: nothing was edited, committed or pushed.
 
-Scratch fixtures are in `/private/tmp/claude-501/-Users-stevemorin-c-bitrot-sanitation-p02/3a1af2b4-b3ec-4491-b4da-dfe643a29c2a/scratchpad/s9-round2` (subdirectories `g1`, `g2`, `g3` for git; `fs1`, `excl` for the filesystem; `sq`, `sq2` for SQLite; `scripts`). Host: macOS, APFS, Apple git 2.54.0, SQLite 3.54.
+Scratch fixtures are in `<scratch>/s9-round2` (subdirectories `g1`, `g2`, `g3` for git; `fs1`, `excl` for the filesystem; `sq`, `sq2` for SQLite; `scripts`). Host: macOS, APFS, Apple git 2.54.0, SQLite 3.54.
 
 **Evidence labels.** `[V]` = I ran it in scratch. `[C]` = read from as-built code. `[R]` = reasoned from the design text only.
 

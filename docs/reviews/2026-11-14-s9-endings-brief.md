@@ -8,7 +8,7 @@ project, nothing is fixed again, and P05 code starts. This edit removes the
 deferred parts from the P05 design. It is the last edit before code.
 
 Work on `docs/p05-s9-design-fixes` in
-`/Users/stevemorin/c/bitrot-sanitation-s9fix`, on top of `da7c3fc`.
+`~/c/bitrot-sanitation-s9fix`, on top of `da7c3fc`.
 Documents only. Do not push.
 
 ## 1. The cross-volume copy is deferred (Codex item 1)

@@ -6,12 +6,12 @@ then confirms only the fixes to its own findings. That confirmation cannot
 find new problems, so every fix here must be exact, minimal, and must not
 disturb text the reviewers already accepted.
 
-Read first, in `/Users/stevemorin/c/bitrot-sanitation-reviews-tmp/`:
+Read first, in `~/c/bitrot-sanitation-reviews-tmp/`:
 `2026-11-14-s9-codex-round4.md`, `2026-11-14-s9-claude-round4.md` and
 `s9-triage-round4.md`. Each finding's "smallest change" is the bar.
 
 Work on branch `docs/p05-s9-design-fixes` in
-`/Users/stevemorin/c/bitrot-sanitation-s9fix`, on top of `915b66c`. Documents
+`~/c/bitrot-sanitation-s9fix`, on top of `915b66c`. Documents
 only. Do not push. Do not touch the two review worktrees
 (`bitrot-sanitation-review-s9r4-claude`, `-codex`) or any other directory.
 

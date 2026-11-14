@@ -5,7 +5,7 @@ Everything ran on macOS 27.2.1 (APFS) with the only git on the machine,
 `git version 2.54.0 (Apple Git-157)`. Linux was not tested; on Linux `/tmp` is
 often a separate tmpfs volume, so the cross-volume copy path would be the
 common case there. Scripts and outputs are in
-`/private/tmp/claude-501/-Users-stevemorin-c-bitrot-sanitation-p02/3a1af2b4-b3ec-4491-b4da-dfe643a29c2a/scratchpad/freeze-proto/`
+`<scratch>/freeze-proto/`
 (`e1.sh` to `e5c.sh`, each with a `.out`; a reboot can clear that directory).
 
 Terms: W is a linked worktree's directory; "the entry" is git's

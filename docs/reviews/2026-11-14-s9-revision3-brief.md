@@ -7,7 +7,7 @@ has to be final, consistent, and smaller than revision 2.
 
 ## 1. What you are editing
 
-- Worktree: `/Users/stevemorin/c/bitrot-sanitation-s9fix`, branch
+- Worktree: `~/c/bitrot-sanitation-s9fix`, branch
   `docs/p05-s9-design-fixes` (local only; do not push). Documents only: no
   Rust code, no migrations, no tests are written in this task.
 - `docs/design.md`: section 9 (the clean pipeline) and every section that
@@ -19,12 +19,12 @@ has to be final, consistent, and smaller than revision 2.
 - `docs/reviews/2026-11-14-s9-resolution.md`: the table that maps review
   findings to their resolution.
 
-Never touch `/Users/stevemorin/c/bitrot-sanitation` (the owner's live
+Never touch `~/c/bitrot-sanitation` (the owner's live
 checkout) or any other worktree. Do not use `git stash`.
 
 ## 2. What to read first
 
-All under `/Users/stevemorin/c/bitrot-sanitation-reviews-tmp/`:
+All under `~/c/bitrot-sanitation-reviews-tmp/`:
 
 - `s9-triage-round3.md`: six decisions for revision 3, how each round-3
   finding is disposed of, and (at the end) three owner decisions. **Decision 1

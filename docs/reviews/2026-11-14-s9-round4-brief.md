@@ -119,7 +119,7 @@ a further review round.
 
 - Read-only: do not edit, stage or commit any tracked file in the worktree,
   and do not create branches. Do not touch any other directory under
-  `/Users/stevemorin/c/`.
+  `~/c/`.
 - Experiments only in the scratch directory named in your task message, with
   throwaway repositories and files. If your task message names a scratch
   folder and a report file inside the worktree, those two untracked paths are

@@ -4,7 +4,7 @@ Reviewed `be857af7d86eb45d87c78c57b07b492edea646e4` on `docs/p05-s9-design-fixes
 
 **B1 — INSIDE · Blocker: ordinary work can still create an unretained worktree HEAD after verification**
 
-**Location:** [§6.2, worktree effects 3–6](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:464); [§9.6](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:866). The guarantee says every removed worktree HEAD “stays reachable under an immutable” backup ref. The residual limits explicitly allow ordinary processes to continue writing through an open directory.
+**Location:** [§6.2, worktree effects 3–6](~/c/bitrot-sanitation-s9fix/docs/design.md:464); [§9.6](~/c/bitrot-sanitation-s9fix/docs/design.md:866). The guarantee says every removed worktree HEAD “stays reachable under an immutable” backup ref. The residual limits explicitly allow ordinary processes to continue writing through an open directory.
 
 **Scenario:**
 
@@ -21,7 +21,7 @@ These require no deliberate racer. Documenting them as residuals does not satisf
 
 **B2 — INSIDE · Blocker: worktree removal and repair do not have the crash semantics the recovery table assumes**
 
-**Location:** [§6.2, effects 4–7](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:465); [§9, step 10c](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:747); [§8.3 capture recovery](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:611). The text says, “If git refuses, nothing was deleted,” and places the point of no return at exit 0.
+**Location:** [§6.2, effects 4–7](~/c/bitrot-sanitation-s9fix/docs/design.md:465); [§9, step 10c](~/c/bitrot-sanitation-s9fix/docs/design.md:747); [§8.3 capture recovery](~/c/bitrot-sanitation-s9fix/docs/design.md:611). The text says, “If git refuses, nothing was deleted,” and places the point of no return at exit 0.
 
 Git recursively removes files before returning. It also attempts to delete the administrative entry even when recursive removal failed. A nonzero exit therefore does not establish rollback safety. [Git removal implementation](https://github.com/git/git/blob/v2.54.0/builtin/worktree.c#L1276-L1338).
 
@@ -42,7 +42,7 @@ Two additional uncovered boundaries have the same administrative-recovery proble
 
 **B3 — INSIDE · Blocker: HEAD-only backup omits live private worktree refs**
 
-**Location:** [§6.2 worktree checks and backup rule](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:434). The retained object is “`GitBackupRef` (HEAD).” The operation-in-progress refusal checks specific marker files.
+**Location:** [§6.2 worktree checks and backup rule](~/c/bitrot-sanitation-s9fix/docs/design.md:434). The retained object is “`GitBackupRef` (HEAD).” The operation-in-progress refusal checks specific marker files.
 
 Worktrees can also contain private refs under `refs/worktree`, `refs/rewritten` and `refs/bisect`. They are not shared repository refs. [Git worktree reference rules](https://git-scm.com/docs/git-worktree#_refs).
 
@@ -57,7 +57,7 @@ Worktrees can also contain private refs under `refs/worktree`, `refs/rewritten` 
 
 **B4 — INSIDE · Blocker: URL normalization identifies distinct repositories as equivalent**
 
-**Location:** [§6.2 remote-branch check](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:436): “Normalizing keeps the host and the path only,” removing the user, scheme and `.git` suffix. Relevant requirements are FR-DEL-6/7 and the exact locator rule.
+**Location:** [§6.2 remote-branch check](~/c/bitrot-sanitation-s9fix/docs/design.md:436): “Normalizing keeps the host and the path only,” removing the user, scheme and `.git` suffix. Relevant requirements are FR-DEL-6/7 and the exact locator rule.
 
 **Scenario:**
 
@@ -73,7 +73,7 @@ Similarly, arbitrary servers can serve distinct repositories at `/project` and `
 
 **B5 — INSIDE · Blocker: passing the validated URL value does not freeze Git’s routing**
 
-**Location:** [§6.2 remote effects](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:472): “Every network command below addresses `<url>`.” Existing configuration is explicitly inside §9.0.
+**Location:** [§6.2 remote effects](~/c/bitrot-sanitation-s9fix/docs/design.md:472): “Every network command below addresses `<url>`.” Existing configuration is explicitly inside §9.0.
 
 `git remote get-url` expands URL rewrites. Passing its output to another Git command applies URL interpretation again. [Git remote documentation](https://git-scm.com/docs/git-remote#Documentation/git-remote.txt-get-url), [Git URL handling implementation](https://github.com/git/git/blob/v2.54.0/remote.c#L740-L769).
 
@@ -90,7 +90,7 @@ I confirmed the routing distinction using process-only `-c` configuration and co
 
 **B6 — INSIDE · Blocker: same-path aliases remain writable while another object deletes their resource**
 
-**Location:** [§9, step 6e exception 2](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:733); [step 10a](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:736); [§9.4 writer table](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:818). Step 10a claims the target object, while step 10d marks permitted same-path aliases cleaned.
+**Location:** [§9, step 6e exception 2](~/c/bitrot-sanitation-s9fix/docs/design.md:733); [step 10a](~/c/bitrot-sanitation-s9fix/docs/design.md:736); [§9.4 writer table](~/c/bitrot-sanitation-s9fix/docs/design.md:818). Step 10a claims the target object, while step 10d marks permitted same-path aliases cleaned.
 
 **Scenario:**
 
@@ -105,7 +105,7 @@ This bypasses §2’s `keep` rule and FR-OBJ-7c. The overlapping-clean check doe
 
 **B7 — INSIDE · Blocker: “original present, item absent” does not prove capture never happened**
 
-**Location:** [§8.3 recovery row](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:616): “the capture never happened”; [§9.5 hard deletion](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:845). Hard mode removes the emptied `.purging` directory before step 10d.
+**Location:** [§8.3 recovery row](~/c/bitrot-sanitation-s9fix/docs/design.md:616): “the capture never happened”; [§9.5 hard deletion](~/c/bitrot-sanitation-s9fix/docs/design.md:845). Hard mode removes the emptied `.purging` directory before step 10d.
 
 **Scenario:**
 
@@ -121,7 +121,7 @@ This defeats §2’s rule that completed objects revive only through registratio
 
 **B8 — INSIDE · Blocker: recovery binds availability to a mount pathname, not the recorded volume**
 
-**Location:** [migration 3](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:318); [§8.3 evidence rule](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:598); [§9.5 purge](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:849). Evidence is available when the recorded “mount root is mounted.”
+**Location:** [migration 3](~/c/bitrot-sanitation-s9fix/docs/design.md:318); [§8.3 evidence rule](~/c/bitrot-sanitation-s9fix/docs/design.md:598); [§9.5 purge](~/c/bitrot-sanitation-s9fix/docs/design.md:849). Evidence is available when the recorded “mount root is mounted.”
 
 **Scenario:**
 
@@ -136,7 +136,7 @@ Without a matching hierarchy, doctor can instead close A’s row as missing whil
 
 **M1 — INSIDE · Major: targeted worktree repair still has a repository-wide footprint**
 
-**Location:** [§6.2 effect 5](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:466); [C4](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:504): “No other ref, file or config key changes.”
+**Location:** [§6.2 effect 5](~/c/bitrot-sanitation-s9fix/docs/design.md:466); [C4](~/c/bitrot-sanitation-s9fix/docs/design.md:504): “No other ref, file or config key changes.”
 
 **Scenario:** Another worktree has a stale or mismatched linking file. Brot repairs its captured target. Git subsequently traverses all worktrees and repairs the unrelated linking file too. This changes an unplanned resource and can make the target operation fail because of an unrelated worktree. [Git repair command](https://github.com/git/git/blob/v2.54.0/builtin/worktree.c#L1350-L1366), [repository-wide repair traversal](https://github.com/git/git/blob/v2.54.0/worktree.c#L599-L672).
 
@@ -144,7 +144,7 @@ Without a matching hierarchy, doctor can instead close A’s row as missing whil
 
 **M2 — INSIDE · Major: the fetch command still permits unplanned maintenance writes**
 
-**Location:** [remote effect 1](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:474); C4’s enumerated Git footprint.
+**Location:** [remote effect 1](~/c/bitrot-sanitation-s9fix/docs/design.md:474); C4’s enumerated Git footprint.
 
 **Scenario:** Existing `fetch.writeCommitGraph=true` causes the fetch to write commit-graph files outside the listed footprint. Automatic maintenance is also enabled by default. [Git fetch options](https://git-scm.com/docs/git-fetch#Documentation/git-fetch.txt---no-auto-maintenance), [Git configuration](https://git-scm.com/docs/git-config#Documentation/git-config.txt-fetchwriteCommitGraph).
 
@@ -152,7 +152,7 @@ Without a matching hierarchy, doctor can instead close A’s row as missing whil
 
 **I1 — INSIDE · Minor: contradictory contract and acceptance-test text remains**
 
-**Location:** [C4](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:504) and [P05 tests/tasks](/Users/stevemorin/c/bitrot-sanitation-s9fix/PROJECTS.md:245).
+**Location:** [C4](~/c/bitrot-sanitation-s9fix/docs/design.md:504) and [P05 tests/tasks](~/c/bitrot-sanitation-s9fix/PROJECTS.md:245).
 
 | Remaining contradiction | Concrete consequence | Correction |
 |---|---|---|

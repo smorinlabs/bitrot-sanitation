@@ -6,7 +6,7 @@ These are design findings. The scenarios below are reasoned execution traces, su
 
 **B1 — Blocker: the pinned fetch can overwrite an unrelated local branch**
 
-**Location/rule:** §6.2, remote-branch effect 1: “fetches the one ref and nothing else.” [design.md:446](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:446). Violates FR-DEL-1, FR-DEL-6 and contract C4’s restriction to planned resources.
+**Location/rule:** §6.2, remote-branch effect 1: “fetches the one ref and nothing else.” [design.md:446](~/c/bitrot-sanitation-s9fix/docs/design.md:446). Violates FR-DEL-1, FR-DEL-6 and contract C4’s restriction to planned resources.
 
 An explicit fetch refspec does not disable the remote’s configured mappings. Git can opportunistically update additional destinations through `remote.<name>.fetch`; `--refmap=` disables those mappings. [Git fetch documentation](https://git-scm.com/docs/git-fetch#Documentation/git-fetch.txt---refmapltrefspecgt), [Git implementation](https://github.com/git/git/blob/v2.54.0/builtin/fetch.c#L483-L508).
 
@@ -16,7 +16,7 @@ An explicit fetch refspec does not disable the remote’s configured mappings. G
 
 **B2 — Blocker: quarantine wrapper reuse can delete another database’s held item**
 
-**Location/rule:** §9.5 uses `<obj-id>/<n>/<basename>`, accepts an existing user-owned `.brot-quarantine/`, and deletes the whole `<n>/` wrapper in hard mode and purge. [design.md:760](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:760). FR-DEL-6 and §9.6 prohibit deleting unapproved resources.
+**Location/rule:** §9.5 uses `<obj-id>/<n>/<basename>`, accepts an existing user-owned `.brot-quarantine/`, and deletes the whole `<n>/` wrapper in hard mode and purge. [design.md:760](~/c/bitrot-sanitation-s9fix/docs/design.md:760). FR-DEL-6 and §9.6 prohibit deleting unapproved resources.
 
 The text never requires `<obj-id>/<n>/` to be exclusively created, empty, or associated with this database. Object IDs and quarantine row IDs are unique only within one database. `BROT_DB` permits multiple databases using the same quarantine locations.
 
@@ -31,7 +31,7 @@ The text never requires `<obj-id>/<n>/` to be exclusively created, empty, or ass
 
 **B3 — Blocker: worktree removal is still detached from the approved files and HEAD**
 
-**Location/rule:** §6.2 verifies HEAD when creating the backup, then separately runs `git worktree remove`. §9.6 says removal thereafter relies on Git refusing changes. [design.md:423](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:423), [design.md:443](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:443). Relevant rules: FR-DEL-4, Q-B, and the retained-HEAD guarantee.
+**Location/rule:** §6.2 verifies HEAD when creating the backup, then separately runs `git worktree remove`. §9.6 says removal thereafter relies on Git refusing changes. [design.md:423](~/c/bitrot-sanitation-s9fix/docs/design.md:423), [design.md:443](~/c/bitrot-sanitation-s9fix/docs/design.md:443). Relevant rules: FR-DEL-4, Q-B, and the retained-HEAD guarantee.
 
 Neither the brot lock nor the completed reference transaction prevents another Git process from changing the worktree. Git itself checks cleanliness and subsequently performs recursive removal; that is another check-to-delete interval. [Git worktree implementation](https://github.com/git/git/blob/v2.54.0/builtin/worktree.c#L1240-L1335).
 
@@ -46,7 +46,7 @@ Q-B’s working default does not provide its stated protection as written.
 
 **B4 — Blocker: a backup ref does not guarantee that the retained history exists locally**
 
-**Location/rule:** §6.2 backs up the fetched SHA; §9.6 calls the backup ref the recoverability guarantee. [design.md:431](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:431). FR-DEL-7 requires retained history sufficient to restore a deleted remote branch.
+**Location/rule:** §6.2 backs up the fetched SHA; §9.6 calls the backup ref the recoverability guarantee. [design.md:431](~/c/bitrot-sanitation-s9fix/docs/design.md:431). FR-DEL-7 requires retained history sufficient to restore a deleted remote branch.
 
 The fetch inherits partial-clone filtering. Git documents that `remote.<name>.partialclonefilter` applies to fetches, and that partial clones deliberately omit objects. [Git configuration documentation](https://git-scm.com/docs/git-config#Documentation/git-config.txt-remotenamepartialclonefilter), [Partial-clone documentation](https://git-scm.com/docs/partial-clone).
 
@@ -56,7 +56,7 @@ The fetch inherits partial-clone filtering. Git documents that `remote.<name>.pa
 
 **B5 — Blocker: the local reference transaction can delete a different branch through a symbolic ref**
 
-**Location/rule:** §6.2 specifies `delete refs/heads/<name> <sha>` without disabling symbolic-reference following. [design.md:433](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:433). FR-DEL-6 and C4 restrict deletion to the registered branch.
+**Location/rule:** §6.2 specifies `delete refs/heads/<name> <sha>` without disabling symbolic-reference following. [design.md:433](~/c/bitrot-sanitation-s9fix/docs/design.md:433). FR-DEL-6 and C4 restrict deletion to the registered branch.
 
 Git follows symbolic references unless `--no-deref` or the corresponding stdin option is used. Comparing the old SHA does not identify which reference is deleted. [Git update-ref documentation](https://git-scm.com/docs/git-update-ref).
 
@@ -66,7 +66,7 @@ Git follows symbolic references unless `--no-deref` or the corresponding stdin o
 
 **B6 — Blocker: the remote endpoint remains mutable after its final check**
 
-**Location/rule:** §6.2 says the one-push-URL rule “pins the name to the recorded repository,” but execution still addresses `<remote>` by name. Step 10b is the last check. [design.md:454](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:454). Relevant rules: FR-DEL-6, FR-DEL-7 and exact locator identity.
+**Location/rule:** §6.2 says the one-push-URL rule “pins the name to the recorded repository,” but execution still addresses `<remote>` by name. Step 10b is the last check. [design.md:454](~/c/bitrot-sanitation-s9fix/docs/design.md:454). Relevant rules: FR-DEL-6, FR-DEL-7 and exact locator identity.
 
 **Scenario:** Step 10b validates remote repository A. Fetch obtains A’s `topic` at SHA S and creates its backup. Another agent changes the named remote to repository B before push. B also has `topic` at S. The lease passes and brot deletes B’s branch.
 
@@ -76,7 +76,7 @@ The lease protects the commit value, not repository identity.
 
 **B7 — Blocker: deny-list canonicalization fails for a final-component symlink**
 
-**Location/rule:** Step 6d canonicalizes deny entries using the `file` locator function. That function explicitly leaves the final component unresolved. [design.md:89](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:89), [design.md:651](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:651). Violates FR-DEL-3/3a and §13’s promised alias protection.
+**Location/rule:** Step 6d canonicalizes deny entries using the `file` locator function. That function explicitly leaves the final component unresolved. [design.md:89](~/c/bitrot-sanitation-s9fix/docs/design.md:89), [design.md:651](~/c/bitrot-sanitation-s9fix/docs/design.md:651). Violates FR-DEL-3/3a and §13’s promised alias protection.
 
 **Scenario:** `~/.ssh` is a symlink to `/Vault/ssh`. Both retained forms of the deny entry remain `~/.ssh`, because its final component is not followed. A registered file `/Vault/ssh/private-key` matches neither form. Hard cleanup deletes the protected key without any deny-list edit.
 
@@ -84,7 +84,7 @@ The lease protects the commit value, not repository identity.
 
 **B8 — Blocker: `st_dev` comparisons do not enforce the stated mount-point prohibition**
 
-**Location/rule:** Step 6c detects mounts only through differing device IDs; hard deletion and purge repeat that device-boundary rule. [design.md:650](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:650), [design.md:769](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:769). §13 says mount points always refuse.
+**Location/rule:** Step 6c detects mounts only through differing device IDs; hard deletion and purge repeat that device-boundary rule. [design.md:650](~/c/bitrot-sanitation-s9fix/docs/design.md:650), [design.md:769](~/c/bitrot-sanitation-s9fix/docs/design.md:769). §13 says mount points always refuse.
 
 A same-filesystem bind mount can retain the same device ID. Linux distinguishes mount identity from device identity and provides traversal restrictions that explicitly include bind mounts. [Linux statx documentation](https://man7.org/linux/man-pages/man2/statx.2.html), [Linux openat2 documentation](https://man7.org/linux/man-pages/man2/openat2.2.html).
 
@@ -94,7 +94,7 @@ A same-filesystem bind mount can retain the same device ID. Linux distinguishes 
 
 **B9 — Blocker: recovery makes an unverified capture eligible for ordinary purge**
 
-**Location/rule:** §9.5 requires verification *after* capture, but §8.3 promotes an existing item to `held` using pathname presence alone. Migration 3 stores neither expected identity nor verification completion. [design.md:576](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:576), [design.md:761](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:761). Violates §9.6’s captured-identity guarantee.
+**Location/rule:** §9.5 requires verification *after* capture, but §8.3 promotes an existing item to `held` using pathname presence alone. Migration 3 stores neither expected identity nor verification completion. [design.md:576](~/c/bitrot-sanitation-s9fix/docs/design.md:576), [design.md:761](~/c/bitrot-sanitation-s9fix/docs/design.md:761). Violates §9.6’s captured-identity guarantee.
 
 **Scenario:** Step 10b approves file A. Another process replaces it with valuable file B before capture. Brot renames B into quarantine and crashes before verification. Doctor sees the item, promotes it to ordinary `held`, and starts retention. Purge subsequently deletes B, although B never passed capture verification.
 
@@ -106,7 +106,7 @@ Q-A removes copying, but does not remove this need for durable verification evid
 
 **B10 — Blocker: a free parent-process lock does not prove that its destructive child has stopped**
 
-**Location/rule:** §8.3 treats a free object lock as permission to recover; §9 says a crash frees that lock. `GitCli` executes mutating subprocesses. [design.md:566](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:566), [design.md:689](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:689).
+**Location/rule:** §8.3 treats a free object lock as permission to recover; §9 says a crash frees that lock. `GitCli` executes mutating subprocesses. [design.md:566](~/c/bitrot-sanitation-s9fix/docs/design.md:566), [design.md:689](~/c/bitrot-sanitation-s9fix/docs/design.md:689).
 
 The design does not require mutating children to retain the lock or terminate before recovery becomes possible. Rust’s child-process abstraction does not automatically terminate a child when its handle is dropped. [Rust Child documentation](https://doc.rust-lang.org/std/process/struct.Child.html).
 
@@ -116,7 +116,7 @@ The design does not require mutating children to retain the lock or terminate be
 
 **B11 — Blocker: a crash before creating a new quarantine area leaves a permanent claim**
 
-**Location/rule:** Step 10a records the claim before filesystem effects. §8.3 says missing quarantine containing directories make evidence unavailable and nothing changes. [design.md:568](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:568), [design.md:668](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:668). Conflicts with §9.6’s guarantee that a claim always ends.
+**Location/rule:** Step 10a records the claim before filesystem effects. §8.3 says missing quarantine containing directories make evidence unavailable and nothing changes. [design.md:568](~/c/bitrot-sanitation-s9fix/docs/design.md:568), [design.md:668](~/c/bitrot-sanitation-s9fix/docs/design.md:668). Conflicts with §9.6’s guarantee that a claim always ends.
 
 **Scenario:** This is the first quarantine operation beside an item on another volume. Step 10a commits. Brot crashes before creating `.brot-quarantine/`. The original and its mounted parent remain intact. Doctor refuses recovery because the quarantine area does not exist. Repeated doctor runs cannot change that evidence, while clean, restore and guarded writes refuse `cleaning`.
 
@@ -124,7 +124,7 @@ The design does not require mutating children to retain the lock or terminate be
 
 **M1 — Major: opening SQLite read-only does not establish “writes nothing anywhere”**
 
-**Location/rule:** §9.3: “The database opens read-only.” [design.md:721](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:721). FR-DEL-5 prohibits dry-run side effects.
+**Location/rule:** §9.3: “The database opens read-only.” [design.md:721](~/c/bitrot-sanitation-s9fix/docs/design.md:721). FR-DEL-5 prohibits dry-run side effects.
 
 **Scenario:** A WAL-mode database lacks its sidecars, and its directory is writable. A normal read-only SQLite connection can create `-wal` and `-shm` files. SQLite explicitly documents this read-only opening case. [SQLite WAL documentation](https://www.sqlite.org/wal.html#read_only_databases).
 
@@ -132,7 +132,7 @@ The design does not require mutating children to retain the lock or terminate be
 
 **M2 — Major: read-only Git calls can still fetch objects and write repository state**
 
-**Location/rule:** §9.3 relies on `GIT_OPTIONAL_LOCKS=0`; §9.1 restricts networking to named phases. [design.md:727](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:727). Relevant rules: FR-DEL-5 and NFR-2.
+**Location/rule:** §9.3 relies on `GIT_OPTIONAL_LOCKS=0`; §9.1 restricts networking to named phases. [design.md:727](~/c/bitrot-sanitation-s9fix/docs/design.md:727). Relevant rules: FR-DEL-5 and NFR-2.
 
 **Scenario:** A filtered, incompletely materialized worktree requires a promised tree or blob during a status inspection. Git lazily fetches it and writes objects during the purportedly local check, including under dry run. Suppressing optional locks does not disable lazy fetching. Git provides a separate `--no-lazy-fetch` option. [Git documentation](https://git-scm.com/docs/git#Documentation/git.txt---no-lazy-fetch).
 
@@ -140,7 +140,7 @@ The design does not require mutating children to retain the lock or terminate be
 
 **M3 — Major: completed restore/purge cleanup is not recoverable after a crash**
 
-**Location/rule:** §9.5 commits the final database transition and *then* removes empty quarantine directories. [design.md:767](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:767). The stated purpose is that an empty quarantine directory “never keeps blocking” its parent.
+**Location/rule:** §9.5 commits the final database transition and *then* removes empty quarantine directories. [design.md:767](~/c/bitrot-sanitation-s9fix/docs/design.md:767). The stated purpose is that an empty quarantine directory “never keeps blocking” its parent.
 
 **Scenario:** Restore commits `restored`, then crashes before its `rmdir` operations. The empty `.brot-quarantine/` hierarchy remains. Doctor handles `cleaning` objects and `held` rows; purge additionally handles `abandoned` rows. Neither cleans this completed row’s directories. Step 6d indefinitely refuses cleanup of the parent.
 
@@ -148,7 +148,7 @@ The design does not require mutating children to retain the lock or terminate be
 
 **C1 — Minor: contract C4 excludes paths that the specified effects necessarily modify**
 
-**Location/rule:** C4 permits removed paths only inside `plan.roots` and restricts other Git changes to the enumerated administrative paths. [design.md:474](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:474).
+**Location/rule:** C4 permits removed paths only inside `plan.roots` and restricts other Git changes to the enumerated administrative paths. [design.md:474](~/c/bitrot-sanitation-s9fix/docs/design.md:474).
 
 **Scenario:** A correct hard clean removes the captured item from quarantine, outside its original root. A correct fetch also writes downloaded Git objects and normally `FETCH_HEAD`, outside C4’s listed administrative paths. The literal contract rejects these intended effects.
 
@@ -156,7 +156,7 @@ The design does not require mutating children to retain the lock or terminate be
 
 **C2 — Minor: recovery instructions contradict each other and omit a stated failure state**
 
-**Location:** §8.3 first says a claim-less `cleaning` object is “never changed,” then says to make it `active` with validation required. Step 10d directs missing-row failures to that same no-claim rule. [design.md:567](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:567), [design.md:684](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:684).
+**Location:** §8.3 first says a claim-less `cleaning` object is “never changed,” then says to make it `active` with validation required. Step 10d directs missing-row failures to that same no-claim rule. [design.md:567](~/c/bitrot-sanitation-s9fix/docs/design.md:567), [design.md:684](~/c/bitrot-sanitation-s9fix/docs/design.md:684).
 
 **Scenario:** P05-TS14 removes only the `pending` quarantine row. The claim still exists, so the no-claim rule does not apply. No recovery-table row covers this combination. For an actually missing claim, the two prose rules prescribe opposite outcomes.
 
@@ -164,7 +164,7 @@ The design does not require mutating children to retain the lock or terminate be
 
 **C3 — Minor: the remote-change test expects a different error from the design**
 
-**Location:** P05-TS06 expects `BROT504:remote-url` for a URL change between planning and step 10b. Step 10b prescribes `BROT509` for a newly encountered refusal key. [PROJECTS.md:251](/Users/stevemorin/c/bitrot-sanitation-s9fix/PROJECTS.md:251), [design.md:669](/Users/stevemorin/c/bitrot-sanitation-s9fix/docs/design.md:669).
+**Location:** P05-TS06 expects `BROT504:remote-url` for a URL change between planning and step 10b. Step 10b prescribes `BROT509` for a newly encountered refusal key. [PROJECTS.md:251](~/c/bitrot-sanitation-s9fix/PROJECTS.md:251), [design.md:669](~/c/bitrot-sanitation-s9fix/docs/design.md:669).
 
 **Scenario:** Change the URL after stage 5. An implementation following step 10b fails the named acceptance test despite refusing safely.
 
