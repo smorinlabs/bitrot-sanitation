@@ -585,7 +585,7 @@ no checked blockers to evaluate in scope
       - owner-accepted: a commit that only the worktree's reflog held is unreachable after the removal
 - [ ] [P05-TS28] The transfer: copy, verify, delete (design §9.5), on macOS and on Linux
       - an item on another volume is captured into `.brot-quarantine-<uid>/` and is `held` there; the transfer then ends with the item in the central area, the source gone, the row's path and `area_id` naming the central copy, method `copy-verify-delete`, and a second `clean` action with `outcome` `transferred`
-      - Linux case: an item under a tmpfs `/tmp`, with the database on another filesystem, takes this path (V16)
+      - Linux case: no Linux file system is on the copy stage's list until the P05-T01 spike adds its name, so an item under a tmpfs `/tmp`, with the database on another file system, is captured beside its original and its transfer is refused (`transfer-refused`, the reason names `tmpfs`); once the spike has added the names of both volumes, the same item takes this path (V16)
       - `manifest.json` is written and flushed in `<n>.incoming/` before any content is copied, and its SHA-256 equals the row's `manifest_sha256`
       - the copy carries content, mode, owner, mtime, symlink text (a dangling link included), empty directories, hard links inside the item, extended attributes, the macOS resource fork and file flags; each is checked by re-reading the destination, not by trusting the copy
       - each of these, found by the walk of T1, refuses the transfer (`detail.outcome` `transfer-refused`), leaves the item `held` beside its original, and leaves the exit status 0: a FIFO (never opened; the test would hang otherwise), a socket, a file hard-linked to outside the item, an unreadable file, a mount inside the item
@@ -595,6 +595,9 @@ no checked blockers to evaluate in scope
       - a `chmod` of a source entry between T1 and T4: T4's first snapshot differs from T1's, and the transfer is abandoned
       - fresh entries: an entry whose mtime or ctime is less than 3 seconds old makes brot wait before its first snapshot; one that stays fresh (rewritten every second, or an mtime set in the future) stops the transfer after 15 seconds of waiting, and the item stays `held` beside its original
       - fresh entries, on a `FakeFs` whose timestamps have 2-second ticks: a write in the same tick as the entry's last change leaves equal timestamps, and the wait before the first snapshot is what makes any later write differ (APFS has nanosecond timestamps and cannot exercise this)
+      - where the stage runs (the type comes from a `FakeFs` mount table): a source on a network type (`nfs`), a source on a type that is not on the list (`msdos`, and the candidate `hfs`), and a source whose type cannot be read each refuse the transfer in T1 before any entry is read, with outcome `transfer-refused` and a reason that names the type; the same for the destination's volume; in each case the source is intact and `object restore` brings the item back
+      - the type is read from the mount that holds the opened directory (its mount ID on Linux, `fstatfs` on macOS), not from a path prefix: a listed type mounted over part of the path does not make an unlisted volume pass
+      - a clock that moves backward (a fake `Clock` with a real-time and a monotonic reading): the real-time clock set back by 1 second during the walk of T1 refuses the transfer (`transfer-refused`), and set back during the copy of T4 abandons it (`transfer-abandoned`); in both the source is intact and `object restore` brings the item back; set back during T10, brot stops deleting, the central copy is the item and the rest of the source is left and recorded in `source_left_path`; a clock set forward by an hour before the rule for fresh entries reads it and set back afterwards is noticed at the next reading; a step back of 0.3 seconds is not a stop
       - a file created in the source after T7 is not deleted; the source is left and recorded
       - an item with a nested directory and a hard-link group whose names are in two directories ends `transferred`, not `transferred-source-left`: T10 compares a later name of the group without its ctime and with the reduced link count, and a directory at its removal by device, inode and type
       - a source with a mode-0500 directory, a `uchg` file and a `uchg` directory is fully deleted by T10 (owner write and search permission added, flags cleared, each after the entry's comparison), and the transfer ends `transferred`
@@ -615,6 +618,8 @@ no checked blockers to evaluate in scope
 - [ ] [P05-TS29] Restore across volumes (design §9.5)
       - an item in the central area is restored to another volume: a staging copy in `<n>.restoring/`, flushed and verified against the stored manifest, an exclusive rename into place, the central copy deleted, the row `restored`, the object `active`
       - R3 takes the stability snapshot as T4 does: a write through a descriptor that was already open, made after the final content read of a file and before the snapshot that follows it, abandons the restore with no hash mismatch; a fresh entry makes brot wait as in the transfer
+      - where the stage runs: a restore whose source (the central area) or destination (the original's volume) is on a network type, on a type that is not on the list, or on a type that cannot be read returns `BROT509` naming the type, clears `restore_started_at`, creates no staging directory, and leaves the item `held` in the central area and restorable once the volume's type is on the list
+      - a clock set back by 1 second during the staging copy (before R5) abandons the restore: the central copy is intact and the row stays `held`; set back during R7, brot stops deleting the central copy and the row is `restored` with the remainder recorded
       - an item that arrived by rename gets its manifest built at restore
       - an occupied original path refuses with `BROT507`, when the occupant existed before and when it appears between verification and publish; the occupant survives byte-identical, the staging copy is removed and the row stays `held`
       - a quarantined item that differs from its manifest refuses with `BROT509`, and nothing is restored
@@ -624,7 +629,7 @@ no checked blockers to evaluate in scope
       - a missing parent directory of the original path, found at R3, refuses with `BROT507`, as in a same-volume restore
       - R2 after an abandoned or killed restore of an item that arrived by rename: a `manifest.json` whose SHA-256 equals the row's `manifest_sha256` is used; one that does not is removed and built again
       - a restore from a beside-item area, after a refused transfer, is one same-volume rename
-- [ ] [P05-T01] `check`, `plan_clean`, `execute` for `file`, `directory`, `worktree`, `branch` (local and remote), `pr`, per design §6.2. Starts with the spikes: the exclusive rename through `rustix` on Linux and macOS (V10), the copy stage's primitives (V13), the extended attributes the operating system manages itself (V14), and a safe call for ACLs (V15)
+- [ ] [P05-T01] `check`, `plan_clean`, `execute` for `file`, `directory`, `worktree`, `branch` (local and remote), `pr`, per design §6.2. Starts with the spikes: the exclusive rename through `rustix` on Linux and macOS (V10), the copy stage's primitives (V13), the extended attributes the operating system manages itself (V14), a safe call for ACLs (V15), and the file-system list of the copy stage (V16: for each candidate its timestamp tick and that it stamps from the local real-time clock). The spike runs before any copy code and must run on Linux as well as macOS
 - [ ] [P05-T02] Sanity-pass stage and deny-list merge rules (§9 stage 6, §13)
 - [ ] [P05-T03] `object clean` pipeline, the stage-10 claim group and `BROT508`, TTY confirmation, overrides, per-item results (R6.3)
 - [ ] [P05-T04] Delete modes, the same-volume `object restore`, `quarantine list|purge`, and `doctor --fix` recovery for `cleaning` objects and `held` rows; `trash` on macOS only
@@ -642,7 +647,7 @@ no checked blockers to evaluate in scope
 - [ ] [P05-T16] Git hardening (§6.2): `--refmap=`, `--no-recurse-submodules`, `--no-auto-maintenance`, `--no-write-commit-graph` and `--no-write-fetch-head` on the fetch, the full-ref push, `option no-deref` and the `symbolic-ref` refusal, the tracking-ref delete where the push left one, the `partial-clone`, `operation-in-progress` and wider `checked-out` refusals, `hidden-changes` for existing paths only, the branch base, `GIT_NO_LAZY_FETCH=1`, `-c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false`, and the process-group kill
 - [ ] [P05-T17] Mount detection and deny-list resolution (§9 steps 6c–6d, §13): mount table plus `STATX_MNT_ID` on Linux (V12) for every entry, files included, refusal when the table is unreadable, deny entries in written and fully resolved form, nested linked worktrees in every plan, and `deny.unprotect` covering a root's git directory
 - [ ] [P05-T18] New command surface (§12): `brot doctor --fix --assume-lost <id> --reason <text>` and `brot quarantine purge <id>…`, with their rows in the status-by-command table (§9.4) and `CONFORMANCE.md`
-- [ ] [P05-T19] The copy stage (design §9.5): the transfer and the restore across volumes, with the transfer manifest, the exclusive-creation copy, flushing, verification, the two source-stability checks, the `PRAGMA fullfsync` markers, and their §8.3 recovery rows
+- [ ] [P05-T19] The copy stage (design §9.5): the transfer and the restore across volumes, with the transfer manifest, the exclusive-creation copy, flushing, verification, the two source-stability checks, the file-system list and the backward-clock test, the `PRAGMA fullfsync` markers, and their §8.3 recovery rows
 - [ ] Regression Test Status
 
 ### Deliverable
@@ -665,7 +670,7 @@ obj_9  cleaned
 
 ### Manual Verification
 - Clean a real merged worktree and branch from an agent session with no TTY; confirm no prompt, correct log entries, and a working `refs/brot/backup/<id>/<k>`
-- On Linux, clean a file under `/tmp` in default mode; confirm it ends in the central quarantine area with its `record.json`, and that `brot object restore` brings it back
+- On Linux, clean a file under `/tmp` in default mode. Before the spike has added the file system's name: confirm it stays quarantined beside its original with its `record.json`, and that `brot object restore` brings it back. After: confirm it ends in the central quarantine area with its `record.json`, and that `brot object restore` brings it back
 
 ---
 
