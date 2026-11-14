@@ -422,6 +422,7 @@ where
         config: &config,
         files: rt.dump_files,
         liveness: rt.liveness,
+        warn: rt.warn,
     };
     let result = commands::execute(command, &svc, &call).map_err(fail)?;
     if let render::Rendered::BlockerAdded(_, hints) = &result

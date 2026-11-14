@@ -751,3 +751,71 @@ fn a_repeated_opencode_root_session_created_is_idempotent() {
         Some(r#"{"context":"x"}"#)
     );
 }
+
+/// Review X2: the refresh's own deadline is not an interrupt. Results
+/// gathered before it are recorded; the check cut by it and the ones not
+/// started are left, and the next refresh starts with them.
+#[test]
+fn a_refresh_past_its_deadline_records_what_it_checked() {
+    use bitrot_sanitation_core::model::BlockerState;
+    use bitrot_sanitation_core::ports::PrState;
+    let w = World::new();
+    let o = w.register("A", "/w/a.txt", Source::Agent);
+    let pr = |n: u32| format!("https://github.com/o/x/pull/{n}");
+    let add = |url: &str| {
+        w.svc()
+            .blocker_add(
+                &World::caller("A"),
+                o,
+                &BlockerSpec::Checked {
+                    condition: ConditionKind::PrMergedOrClosed,
+                    reference: url.to_owned(),
+                    base: None,
+                },
+                Path::new("/w"),
+            )
+            .unwrap()
+            .id
+    };
+    let (k12, k13) = (add(&pr(12)), add(&pr(13)));
+    let row = |id| read(&w.store, |r| r.blocker(id)).unwrap().unwrap();
+
+    let forge = FakeForge::new();
+    forge
+        .pr(&pr(12), PrState::Merged)
+        .pr(&pr(13), PrState::Merged)
+        .expire_after(1);
+    let (done, left) = w
+        .svc()
+        .blocker_refresh(&World::caller("A"), Scope::Caller, &forge)
+        .unwrap();
+    // The deadline passes during the second call: that check is cut.
+    assert_eq!(forge.calls(), [pr(12), pr(13)]);
+    assert_eq!((done.len(), left), (1, 1));
+    assert_eq!(row(k12).state, BlockerState::Satisfied, "recorded");
+    assert!(row(k12).last_evaluated_at.is_some());
+    assert_eq!(row(k13).state, BlockerState::Open);
+    assert_eq!(row(k13).last_evaluated_at, None, "not checked, not stamped");
+
+    // The next refresh checks the never-checked blocker first.
+    let next = FakeForge::new();
+    next.pr(&pr(12), PrState::Merged)
+        .pr(&pr(13), PrState::Merged)
+        .expire_after(1);
+    w.svc()
+        .blocker_refresh(&World::caller("A"), Scope::Caller, &next)
+        .unwrap();
+    assert_eq!(next.calls()[0], pr(13));
+    assert_eq!(row(k13).state, BlockerState::Satisfied);
+
+    // A signal still writes nothing.
+    let k15 = add(&pr(15));
+    let signal = FakeForge::new();
+    signal.pr(&pr(15), PrState::Merged).cancel_after(1);
+    let e = w
+        .svc()
+        .blocker_refresh(&World::caller("A"), Scope::Caller, &signal)
+        .unwrap_err();
+    assert_eq!(e.code, bitrot_sanitation_core::ErrorCode::Interrupted);
+    assert_eq!(row(k15).last_evaluated_at, None);
+}
