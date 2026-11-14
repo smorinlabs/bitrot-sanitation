@@ -1,0 +1,522 @@
+//! The hook dispatcher (design §10.1, §10.3, §10.4; P04-T02, P04-T03):
+//! what `brot hook` does with a parsed event.
+//!
+//! - **Sessions.** Every session an event names is created on first sight,
+//!   revived when presumed dead (§10.4), and stamped with
+//!   `last_event_at`. A session start records its source, directory,
+//!   transcript, and the harness process; a session end marks it `ended`
+//!   and never deletes anything.
+//! - **Links**, only from the evidence §10.3 names (§7: missing links never
+//!   guess): `spawned` from a subagent event's explicit parent and child
+//!   (`link_source = hook`); `forked_from` from the harness's own records
+//!   (FR-HOOK-3, `inferred`); `continues` from the same-process `/clear`
+//!   rule (`inferred`).
+//! - **Registrations.** A tool use runs the recognizers; the candidates are
+//!   canonicalized and filtered in [`HookHandler::gather`], and each
+//!   accepted one is registered in the transaction with `source = hook`
+//!   through the same rules as `object register`
+//!   (`Services::record_registration`).
+//!
+//! The phases follow [`HookDispatcher`]: process and git queries happen in
+//! `gather`, outside any transaction (§5); `apply` only writes.
+
+use std::path::Path;
+
+use crate::config::RecognizeConfig;
+use crate::error::BrotError;
+use crate::hook::dispatch::{Applied, HookDispatcher};
+use crate::hook::output::HookOutput;
+use crate::hook::{EventKind, FileChange, HookEvent, ToolUse, WritePath};
+use crate::model::{
+    Harness, Liveness, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
+    StartSource,
+};
+use crate::ports::{HarnessRecordsPort, LivenessPort, ProcessPort};
+use crate::recognize::{
+    Accepted, Change, CommandCall, Exclusions, filter_candidates, origin, recognize_command,
+    recognize_file_write,
+};
+use crate::store::{StoreResult, StoreTx};
+
+use super::{Actor, Prepared, Services};
+
+/// The ports the dispatcher reads besides [`Services::ports`].
+#[derive(Clone, Copy)]
+pub struct HookPorts<'a> {
+    /// The hook's parent and the process table (harness PID, §10.4).
+    pub processes: &'a dyn ProcessPort,
+    /// Process start times, in the format liveness compares (§10.4).
+    pub liveness: &'a dyn LivenessPort,
+    /// The harnesses' own session records (FR-HOOK-3).
+    pub records: &'a dyn HarnessRecordsPort,
+}
+
+/// Loads `[recognize]` for a directory (the event's working directory picks
+/// the project file, design §13).
+pub type RecognizeLoader<'a> = dyn Fn(Option<&Path>) -> Result<RecognizeConfig, BrotError> + 'a;
+
+/// The dispatcher `brot hook` runs.
+pub struct HookHandler<'a> {
+    /// Types, local ports, and host facts. Its store is never opened here:
+    /// `apply` writes through the transaction it is given.
+    pub svc: Services<'a>,
+    /// Process, liveness, and harness-record ports.
+    pub ports: HookPorts<'a>,
+    /// The event name as the harness's hook declaration gave it: the
+    /// `<event>` half of a registration's `origin`.
+    pub event_name: &'a str,
+    /// The user's home directory, for `~` and the FR-OBJ-9a exclusions.
+    pub home: Option<&'a Path>,
+    /// Reads `[recognize]`; called only when a file write is a candidate.
+    pub recognize: &'a RecognizeLoader<'a>,
+}
+
+/// The harness process recorded at session start (design §10.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessProcess {
+    /// Its PID.
+    pub pid: i64,
+    /// Its start time, as [`LivenessPort::process_started`] reports it.
+    pub started: String,
+}
+
+/// What [`HookHandler::gather`] found.
+#[derive(Debug)]
+pub enum HookFacts {
+    /// Nothing to gather for this event.
+    Nothing,
+    /// A session start.
+    Start {
+        /// The harness process, when it could be determined.
+        process: Option<HarnessProcess>,
+        /// The fork parent's harness session ID, from the harness's own
+        /// records.
+        forked_from: Option<String>,
+    },
+    /// A tool use: the candidates to register.
+    Tool {
+        /// The accepted candidates, in command order.
+        accepted: Vec<Accepted>,
+    },
+    /// Gathering failed; `apply` fails with this, so the event is recorded
+    /// as `error` and nothing else is written.
+    Failed(BrotError),
+}
+
+/// Command names that are a shell the harness may run a hook command
+/// through (design §10.4).
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash"];
+
+/// The bare name of a `ps -o comm=` value: the last path component, without
+/// a login shell's leading `-`.
+fn binary_name(command: &str) -> &str {
+    let base = command.trim().rsplit('/').next().unwrap_or_default();
+    base.strip_prefix('-').unwrap_or(base)
+}
+
+/// Whether `command` is the harness's own binary (design §10.4, V8): as
+/// captured, `claude` for Claude Code and `muse-bin-<version>` for Muse
+/// (D11). Codex's process chain is not captured and OpenCode runs no hook
+/// process of its own (the plugin lives in its server), so neither ever
+/// matches: their harness PID stays NULL rather than being guessed.
+fn is_harness_binary(harness: Harness, command: &str) -> bool {
+    let name = binary_name(command);
+    match harness {
+        Harness::ClaudeCode => name == "claude",
+        Harness::Muse => name.starts_with("muse-bin-"),
+        Harness::Codex | Harness::OpenCode | Harness::Other => false,
+    }
+}
+
+/// The harness process for a hook whose parent is `ports.processes.parent`
+/// (design §10.4), or `None` when it cannot be determined: the parent, or
+/// its parent when the parent is a shell (one level only), provided that
+/// process is the harness's own binary and its start time can be read.
+#[must_use]
+pub fn harness_process(harness: Harness, ports: &HookPorts<'_>) -> Option<HarnessProcess> {
+    let info = |pid| ports.processes.info(pid).ok().flatten();
+    let mut pid = ports.processes.parent()?;
+    let mut process = info(pid)?;
+    if SHELLS.contains(&binary_name(&process.command)) {
+        pid = process.ppid;
+        process = info(pid)?;
+    }
+    if !is_harness_binary(harness, &process.command) {
+        return None;
+    }
+    let started = ports.liveness.process_started(pid).ok().flatten()?;
+    Some(HarnessProcess { pid, started })
+}
+
+/// The rule recorded on a `spawned` link: where the event named the parent
+/// (design §10.3).
+const fn spawn_rule(harness: Harness) -> &'static str {
+    match harness {
+        Harness::Muse => "env.MUSE_SESSION_ID",
+        Harness::OpenCode => "payload.data.parentID",
+        Harness::ClaudeCode | Harness::Codex | Harness::Other => "payload.agent_id",
+    }
+}
+
+/// The rule recorded on a `forked_from` link read from the harness's own
+/// records (FR-HOOK-3). Only OpenCode has a reader (design §10.3).
+const fn fork_rule(harness: Harness) -> &'static str {
+    match harness {
+        Harness::OpenCode => "opencode.session_v2.fork_session_id",
+        Harness::ClaudeCode | Harness::Codex | Harness::Muse | Harness::Other => "harness-records",
+    }
+}
+
+/// The same-process `continues` rule's name (design §10.3).
+const SAME_PROCESS_CLEAR: &str = "same-process-clear";
+
+/// The end reason a subagent stop writes on the child.
+const SUBAGENT_STOP: &str = "subagent-stop";
+
+impl HookHandler<'_> {
+    /// The candidates a tool use names, canonicalized and filtered through
+    /// the ports (design §10.3). Only a file candidate reads `[recognize]`:
+    /// `recognize.cloud` matches register nothing until P06, so a shell
+    /// command is recognized without them.
+    fn tool_facts(&self, event: &HookEvent, tool: &ToolUse) -> HookFacts {
+        let candidates = match tool {
+            ToolUse::Shell {
+                command,
+                cwd,
+                failed,
+                output,
+            } => {
+                let call = CommandCall {
+                    command,
+                    cwd: cwd.as_deref(),
+                    stdout: output.as_deref(),
+                    failed: *failed,
+                    home: self.home,
+                };
+                recognize_command(&call, &[]).candidates
+            }
+            ToolUse::FileWrite { path, change } => {
+                let change = match change {
+                    FileChange::Created => Change::Created,
+                    FileChange::Modified => Change::Modified,
+                    FileChange::Unknown => Change::Unknown,
+                };
+                let path = match path {
+                    WritePath::Absolute(p) | WritePath::Relative(p) => p,
+                };
+                recognize_file_write(path, None, change)
+                    .into_iter()
+                    .collect()
+            }
+        };
+        if candidates.is_empty() {
+            return HookFacts::Tool {
+                accepted: Vec::new(),
+            };
+        }
+        let configured = if candidates.iter().any(|c| c.type_key == "file") {
+            match (self.recognize)(event.cwd.as_deref()) {
+                Ok(c) => c.file_exclude_prefixes,
+                Err(e) => return HookFacts::Failed(e),
+            }
+        } else {
+            Vec::new()
+        };
+        let exclusions = Exclusions::new(self.home, &configured);
+        let filtered = filter_candidates(candidates, self.svc.types, &self.svc.ports, &exclusions);
+        HookFacts::Tool {
+            accepted: filtered.accepted,
+        }
+    }
+
+    /// The session's row, created on first sight with `source`, revived
+    /// when presumed dead, and stamped with `last_event_at`.
+    fn touch(
+        &self,
+        tx: &mut dyn StoreTx,
+        harness: Harness,
+        id: &str,
+        source: StartSource,
+        now: &str,
+    ) -> StoreResult<SessionRow> {
+        let sid = match tx.session_by_harness(harness, id)? {
+            Some(s) => s.id,
+            None => tx.insert_session(harness, id, source, now)?,
+        };
+        super::liveness::revive(tx, sid, now)?;
+        tx.set_last_event(sid, now)?;
+        tx.session(sid)?
+            .ok_or_else(|| BrotError::new(crate::ErrorCode::Unexpected, "session vanished"))
+    }
+
+    /// Record how a session started, keeping what an earlier start already
+    /// recorded: a known source and a directory are not overwritten, and
+    /// an ended session (a resume that keeps its ID) is active again.
+    fn started(
+        tx: &mut dyn StoreTx,
+        row: &SessionRow,
+        source: StartSource,
+        cwd: Option<&Path>,
+    ) -> StoreResult<()> {
+        let source = match row.start_source {
+            Some(known) if known != StartSource::Unknown => known,
+            _ => source,
+        };
+        let cwd = row
+            .start_cwd
+            .clone()
+            .or_else(|| cwd.map(|p| p.to_string_lossy().into_owned()));
+        tx.set_session_start(row.id, source, cwd.as_deref())?;
+        if row.liveness == Liveness::Ended {
+            tx.set_session_end(row.id, None)?;
+        }
+        Ok(())
+    }
+
+    /// Ensure `parent spawned child` (design §10.3); idempotent.
+    fn spawned(
+        &self,
+        tx: &mut dyn StoreTx,
+        harness: Harness,
+        parent: &str,
+        child: &str,
+        now: &str,
+    ) -> StoreResult<(SessionRow, SessionRow)> {
+        let p = self.touch(tx, harness, parent, StartSource::Unknown, now)?;
+        let c = self.touch(tx, harness, child, StartSource::Subagent, now)?;
+        if c.start_source == Some(StartSource::Unknown) {
+            tx.set_session_start(c.id, StartSource::Subagent, c.start_cwd.as_deref())?;
+        }
+        tx.insert_session_link(
+            &SessionLinkRow {
+                src: p.id,
+                dst: c.id,
+                kind: "spawned".to_owned(),
+                link_source: "hook".to_owned(),
+                rule: spawn_rule(harness).to_owned(),
+            },
+            now,
+        )?;
+        Ok((p, c))
+    }
+
+    /// The same-process `continues` rule (design §10.3), for Claude Code
+    /// only: V2 (the `/clear` event order) is open for Codex, and Muse's
+    /// `/clear` is not captured. The earlier session is the one in the
+    /// same process (PID and start time both equal) that ended with
+    /// reason `clear` and that no session continues yet; with no such
+    /// session, or more than one, no link is made.
+    fn continued(
+        tx: &mut dyn StoreTx,
+        row: &SessionRow,
+        process: &HarnessProcess,
+        now: &str,
+    ) -> StoreResult<()> {
+        let mut earlier = Vec::new();
+        for s in tx.sessions()? {
+            let same = s.harness == row.harness
+                && s.id != row.id
+                && s.liveness == Liveness::Ended
+                && s.end_reason.as_deref() == Some("clear")
+                && s.harness_pid == Some(process.pid)
+                && s.harness_pid_started.as_deref() == Some(process.started.as_str());
+            if !same {
+                continue;
+            }
+            let continued = tx
+                .session_links(s.id)?
+                .iter()
+                .any(|l| l.kind == "continues" && l.dst == s.id);
+            if !continued {
+                earlier.push(s.id);
+            }
+        }
+        if let [dst] = earlier.as_slice() {
+            tx.insert_session_link(
+                &SessionLinkRow {
+                    src: row.id,
+                    dst: *dst,
+                    kind: "continues".to_owned(),
+                    link_source: "inferred".to_owned(),
+                    rule: SAME_PROCESS_CLEAR.to_owned(),
+                },
+                now,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn session_start(
+        &self,
+        tx: &mut dyn StoreTx,
+        event: &HookEvent,
+        source: StartSource,
+        facts: &HookFacts,
+        now: &str,
+    ) -> StoreResult<SessionId> {
+        let (process, forked_from) = match facts {
+            HookFacts::Start {
+                process,
+                forked_from,
+            } => (process.as_ref(), forked_from.as_deref()),
+            _ => (None, None),
+        };
+        let h = event.harness;
+        let row = self.touch(tx, h, &event.session, source, now)?;
+        Self::started(tx, &row, source, event.cwd.as_deref())?;
+        // Recorded at every start: a resume may run in a new process, and
+        // an unknown process is NULL rather than the previous one.
+        tx.set_session_process(
+            row.id,
+            &SessionProcess {
+                transcript_path: row.transcript_path.clone().or_else(|| {
+                    event
+                        .transcript
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                }),
+                harness_pid: process.map(|p| p.pid),
+                harness_pid_started: process.map(|p| p.started.clone()),
+            },
+        )?;
+        if let (Some(process), Harness::ClaudeCode, StartSource::Clear) = (process, h, source) {
+            Self::continued(tx, &row, process, now)?;
+        }
+        if let Some(parent) = forked_from.filter(|p| *p != event.session) {
+            let dst = match tx.session_by_harness(h, parent)? {
+                Some(s) => s.id,
+                None => tx.insert_session(h, parent, StartSource::Unknown, now)?,
+            };
+            tx.insert_session_link(
+                &SessionLinkRow {
+                    src: row.id,
+                    dst,
+                    kind: "forked_from".to_owned(),
+                    link_source: "inferred".to_owned(),
+                    rule: fork_rule(h).to_owned(),
+                },
+                now,
+            )?;
+        }
+        Ok(row.id)
+    }
+
+    fn tool_used(
+        &self,
+        tx: &mut dyn StoreTx,
+        event: &HookEvent,
+        facts: &HookFacts,
+        now: &str,
+    ) -> StoreResult<SessionId> {
+        let h = event.harness;
+        let actor = match event.subagent.as_ref().filter(|c| **c != event.session) {
+            Some(child) => self.spawned(tx, h, &event.session, child, now)?.1,
+            None => self.touch(tx, h, &event.session, StartSource::Unknown, now)?,
+        };
+        let HookFacts::Tool { accepted } = facts else {
+            return Ok(actor.id);
+        };
+        let who = Actor {
+            session: Some((actor.id, h)),
+            source: Source::Hook,
+        };
+        for a in accepted {
+            let origin = origin(self.event_name, a.candidate.rule);
+            let prepared = Prepared {
+                loc: a.locator.clone(),
+                origin: &origin,
+                note: None,
+                blockers: Vec::new(),
+            };
+            self.svc.record_registration(tx, who, &prepared, now)?;
+        }
+        Ok(actor.id)
+    }
+}
+
+impl HookDispatcher for HookHandler<'_> {
+    type Facts = HookFacts;
+
+    fn gather(&self, event: &HookEvent) -> HookFacts {
+        match &event.kind {
+            EventKind::SessionStart { source } => HookFacts::Start {
+                process: harness_process(event.harness, &self.ports),
+                forked_from: if *source == StartSource::Fork {
+                    self.ports
+                        .records
+                        .forked_from(event.harness, &event.session)
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                },
+            },
+            EventKind::ToolUsed { tool } => self.tool_facts(event, tool),
+            _ => HookFacts::Nothing,
+        }
+    }
+
+    fn apply(
+        &self,
+        tx: &mut dyn StoreTx,
+        event: &HookEvent,
+        facts: &HookFacts,
+        now: &str,
+    ) -> StoreResult<Applied> {
+        if let HookFacts::Failed(e) = facts {
+            return Err(e.clone());
+        }
+        let h = event.harness;
+        let session = match &event.kind {
+            EventKind::SessionStart { source } => {
+                self.session_start(tx, event, *source, facts, now)?
+            }
+            EventKind::SessionEnd { reason } => {
+                let row = self.touch(tx, h, &event.session, StartSource::Unknown, now)?;
+                if row.liveness != Liveness::Ended {
+                    tx.set_session_end(
+                        row.id,
+                        Some(&SessionEnd {
+                            reason: reason.clone(),
+                            at: now.to_owned(),
+                        }),
+                    )?;
+                }
+                row.id
+            }
+            EventKind::ToolUsed { .. } => self.tool_used(tx, event, facts, now)?,
+            EventKind::SubagentStart { child, .. } if *child != event.session => {
+                let (parent, child) = self.spawned(tx, h, &event.session, child, now)?;
+                if child.liveness == Liveness::Ended {
+                    tx.set_session_end(child.id, None)?;
+                }
+                parent.id
+            }
+            EventKind::SubagentStop { child } if *child != event.session => {
+                let (parent, child) = self.spawned(tx, h, &event.session, child, now)?;
+                if child.liveness != Liveness::Ended {
+                    tx.set_session_end(
+                        child.id,
+                        Some(&SessionEnd {
+                            reason: SUBAGENT_STOP.to_owned(),
+                            at: now.to_owned(),
+                        }),
+                    )?;
+                }
+                parent.id
+            }
+            // Compaction keeps the session ID (no link); an OpenCode
+            // execution that ended leaves the session active (FR-HOOK-12);
+            // a subagent event naming one session as both ends links
+            // nothing.
+            _ => {
+                self.touch(tx, h, &event.session, StartSource::Unknown, now)?
+                    .id
+            }
+        };
+        Ok(Applied {
+            session: Some(session),
+            output: HookOutput::Nothing,
+        })
+    }
+}

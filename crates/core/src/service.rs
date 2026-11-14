@@ -26,6 +26,7 @@ use crate::types::{
 
 mod doctor;
 mod evaluate;
+pub mod hook;
 mod liveness;
 mod scope;
 
@@ -522,7 +523,7 @@ fn require_object(r: &dyn StoreRead, id: ObjectId) -> Result<ObjectRow, BrotErro
 }
 
 /// A registration whose locator and blockers are canonical, ready for
-/// [`Services::record_registration`].
+/// `Services::record_registration`.
 struct Prepared<'r> {
     loc: Locator,
     origin: &'r str,

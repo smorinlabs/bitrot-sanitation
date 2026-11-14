@@ -221,3 +221,45 @@ pub trait LivenessPort: Send + Sync {
         harness_session_id: &str,
     ) -> io::Result<Option<bool>>;
 }
+
+/// One process, as `ps -o ppid= -o comm=` reports it (design §10.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessInfo {
+    /// Its parent's PID.
+    pub ppid: i64,
+    /// Its command name, as `ps` prints it: a bare name, a path, or a
+    /// login shell's `-zsh`.
+    pub command: String,
+}
+
+/// The process facts a hook reads at session start to find the harness
+/// process (design §10.4; FR-HOOK-2). Every failure means "cannot tell",
+/// which leaves the harness PID unknown.
+pub trait ProcessPort: Send + Sync {
+    /// The hook process's own parent PID.
+    fn parent(&self) -> Option<i64>;
+
+    /// Process `pid`'s parent and command name; `Ok(None)` when no such
+    /// process exists.
+    ///
+    /// # Errors
+    /// The check could not run.
+    fn info(&self, pid: i64) -> io::Result<Option<ProcessInfo>>;
+}
+
+/// A harness's own session records, read after the fact (FR-HOOK-3,
+/// design §10.3). Best-effort: a failure or an absent answer leaves the
+/// link out and never blocks the event.
+pub trait HarnessRecordsPort: Send + Sync {
+    /// The harness session ID that `harness_session_id` was forked from,
+    /// as the harness's own records give it; `Ok(None)` when they name
+    /// none, or when `brot` reads no records for that harness.
+    ///
+    /// # Errors
+    /// The records exist but could not be read.
+    fn forked_from(
+        &self,
+        harness: crate::model::Harness,
+        harness_session_id: &str,
+    ) -> io::Result<Option<String>>;
+}

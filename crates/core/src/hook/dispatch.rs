@@ -25,11 +25,9 @@
 //! **Do not call a [`crate::service::Services`] method from `apply`.** Each
 //! opens its own `store.write`, and the store is already inside this
 //! transaction: SQLite's connection mutex (and the fake's) would deadlock.
-//! As of P04-T01, `Services::register` canonicalizes through ports and then
-//! writes in its own transaction, and the session auto-create
-//! (`Services::actor`) is private. A lane that needs them splits them: the
-//! canonicalization goes in `gather`, and an in-transaction function that
-//! takes `&mut dyn StoreTx` goes in `apply`.
+//! The in-transaction halves take `&mut dyn StoreTx` instead
+//! (`Services::record_registration`); `brot hook` runs
+//! [`crate::service::hook::HookHandler`].
 
 use super::event::{HookEvent, IgnoreReason, Parsed};
 use super::output::HookOutput;
