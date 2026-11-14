@@ -559,6 +559,43 @@ fn by_hand_without_a_database_it_says_so_and_creates_none() {
     );
 }
 
+/// The real hook marks the child it starts (`BROT_HOOK_REFRESH=1`, set by
+/// `SpawnRefresh::start`), so the child's own lines reach `hook.log`. The
+/// test does not set the marker: a deadline cut by the slow `gh` must be
+/// logged by the detached child.
+#[test]
+fn the_child_the_hook_starts_logs_to_hook_log() {
+    let env = Env::new("refresh-marker").with_pr_blocker();
+    let payload = format!(
+        r#"{{"session_id":"S1","source":"resume","cwd":"{}"}}"#,
+        env.dir.display()
+    );
+    let out = env
+        .cmd()
+        .env_remove("BROT_HOOK_REFRESH")
+        .env("BROT_REFRESH_TEST_DEADLINE_MS", "500")
+        .args(["hook", "claude-code", "session-start"])
+        .write_stdin(payload)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let log_path = env.dir.join("state/brot/hook.log");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut log = String::new();
+    while Instant::now() < deadline {
+        log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if log.contains("background refresh reached its deadline") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        log.contains("background refresh reached its deadline"),
+        "the child logged nothing: {log}"
+    );
+    env.wait_for_refresh();
+}
+
 fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
