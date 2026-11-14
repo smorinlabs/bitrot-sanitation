@@ -1,0 +1,1398 @@
+//! P04-TS03: recognizer table tests for every FR-OBJ-9 rule, the
+//! FR-OBJ-9a file rules, and property tests for the scanner.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use proptest::prelude::*;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::config::{CloudRecognizer, Layer, LayerTable};
+use crate::error::ErrorCode;
+use crate::fakes::{FakeFs, FakeGit, FakeRepo};
+use crate::ports::{FileId, FileKind, FsPort, GitPort, Ports};
+use crate::types::builtin_registry;
+
+const CWD: &str = "/r/demo";
+const HOME: &str = "/home/u";
+
+fn show(c: &Candidate) -> String {
+    let mut s = format!("{} {}:{}", c.rule.as_str(), c.type_key, c.raw.input);
+    match &c.raw.cwd {
+        Some(p) => s.push_str(&format!(" cwd={}", p.display())),
+        None => s.push_str(" cwd=-"),
+    }
+    if let Some(r) = &c.raw.repo {
+        s.push_str(&format!(" repo={}", r.display()));
+    }
+    s
+}
+
+fn call(command: &str) -> CommandCall<'_> {
+    CommandCall {
+        command,
+        cwd: Some(Path::new(CWD)),
+        stdout: None,
+        failed: false,
+        home: Some(Path::new(HOME)),
+    }
+}
+
+fn run_call(c: &CommandCall<'_>) -> Vec<String> {
+    recognize_command(c, &[])
+        .candidates
+        .iter()
+        .map(show)
+        .collect()
+}
+
+fn run(command: &str) -> Vec<String> {
+    run_call(&call(command))
+}
+
+fn check_rows(rows: &[(&str, &[&str])]) {
+    let mut failures = Vec::new();
+    for (cmd, want) in rows {
+        let got = run(cmd);
+        if got != *want {
+            failures.push(format!("{cmd:?}\n   want {want:?}\n    got {got:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} rows failed:\n{}",
+        failures.len(),
+        rows.len(),
+        failures.join("\n")
+    );
+}
+
+fn check_none(cmds: &[&str]) {
+    let rows: Vec<(&str, &[&str])> = cmds.iter().map(|c| (*c, &[][..])).collect();
+    check_rows(&rows);
+}
+
+// ---------------------------------------------------------------- worktree
+
+const WT_X: &str = "git-worktree-add worktree:../x cwd=/r/demo";
+
+#[test]
+fn git_worktree_add_registers_the_worktree_and_a_dash_b_branch() {
+    check_rows(&[
+        (
+            "git worktree add wt/x-fix -b x-fix",
+            &[
+                "git-worktree-add worktree:wt/x-fix cwd=/r/demo",
+                "git-worktree-add-branch branch:x-fix cwd=/r/demo repo=/r/demo/wt/x-fix",
+            ],
+        ),
+        (
+            "git worktree add -b x-fix wt/x-fix",
+            &[
+                "git-worktree-add worktree:wt/x-fix cwd=/r/demo",
+                "git-worktree-add-branch branch:x-fix cwd=/r/demo repo=/r/demo/wt/x-fix",
+            ],
+        ),
+        (
+            "git worktree add -bfoo ../x",
+            &[
+                WT_X,
+                "git-worktree-add-branch branch:foo cwd=/r/demo repo=/r/demo/../x",
+            ],
+        ),
+        (
+            "git worktree add --track -b fix ../x origin/fix",
+            &[
+                WT_X,
+                "git-worktree-add-branch branch:fix cwd=/r/demo repo=/r/demo/../x",
+            ],
+        ),
+        (
+            "git worktree add /abs/wt -b y",
+            &[
+                "git-worktree-add worktree:/abs/wt cwd=/r/demo",
+                "git-worktree-add-branch branch:y cwd=/r/demo repo=/abs/wt",
+            ],
+        ),
+        (
+            "git worktree add \"my dir/x\" -b \"y\"",
+            &[
+                "git-worktree-add worktree:my dir/x cwd=/r/demo",
+                "git-worktree-add-branch branch:y cwd=/r/demo repo=/r/demo/my dir/x",
+            ],
+        ),
+    ]);
+}
+
+#[test]
+fn git_worktree_add_without_dash_b_registers_only_the_worktree() {
+    check_rows(&[
+        ("git worktree add ../x", &[WT_X]),
+        ("git worktree add --detach ../x HEAD~1", &[WT_X]),
+        ("git worktree add -d ../x", &[WT_X]),
+        ("git worktree add ../x main", &[WT_X]),
+        // -B may reset an existing branch: not provably new.
+        ("git worktree add -B x-fix ../x", &[WT_X]),
+        (
+            "git worktree add -f --lock --reason \"keep me\" ../x",
+            &[WT_X],
+        ),
+        ("git worktree add --reason=why -q ../x", &[WT_X]),
+        (
+            "git worktree add --no-checkout --guess-remote ../x",
+            &[WT_X],
+        ),
+        (
+            "git worktree add -- -weird",
+            &["git-worktree-add worktree:-weird cwd=/r/demo"],
+        ),
+        (
+            "git worktree add 'a b'",
+            &["git-worktree-add worktree:a b cwd=/r/demo"],
+        ),
+        (
+            "git worktree add my\\ dir",
+            &["git-worktree-add worktree:my dir cwd=/r/demo"],
+        ),
+        (
+            "git worktree add ~/wt/x",
+            &["git-worktree-add worktree:/home/u/wt/x cwd=/r/demo"],
+        ),
+    ]);
+}
+
+#[test]
+fn git_worktree_forms_that_create_nothing() {
+    check_none(&[
+        "git worktree list",
+        "git worktree remove ../x",
+        "git worktree prune",
+        "git worktree add",
+        "git worktree add -b x",
+        "git worktree add --orphan -b x ../x",
+        "git worktree add ../x main extra",
+        "git worktree add --bogus ../x",
+        "git worktree add --reason",
+        "git worktree add ~user/x",
+    ]);
+}
+
+// ---------------------------------------------------------------- global git options
+
+#[test]
+fn global_git_options_before_the_subcommand() {
+    check_rows(&[
+        (
+            "git -C /r/other worktree add ../x",
+            &["git-worktree-add worktree:../x cwd=/r/other"],
+        ),
+        (
+            "git -C sub worktree add x",
+            &["git-worktree-add worktree:x cwd=/r/demo/sub"],
+        ),
+        ("git -C /a -C b branch n", &["git-branch branch:n cwd=/a/b"]),
+        ("git -C '' branch n", &["git-branch branch:n cwd=/r/demo"]),
+        ("git -c user.name=x --no-pager worktree add ../x", &[WT_X]),
+        (
+            "git --no-optional-locks -P --literal-pathspecs branch n",
+            &["git-branch branch:n cwd=/r/demo"],
+        ),
+        (
+            "git --config-env=core.x=Y branch n",
+            &["git-branch branch:n cwd=/r/demo"],
+        ),
+    ]);
+}
+
+#[test]
+fn global_git_options_that_move_the_repository_register_nothing() {
+    check_none(&[
+        "git --git-dir=/x/.git branch y",
+        "git --git-dir /x/.git branch y",
+        "git --work-tree=/x worktree add ../y",
+        "git --bare branch y",
+        "git --namespace=n branch y",
+        "git --unknown branch y",
+        "git -C",
+        "git -c",
+        "GIT_DIR=/x/.git git branch y",
+        "GIT_WORK_TREE=/x git branch y",
+        "GIT_COMMON_DIR=/x git branch y",
+        "export GIT_DIR=/x/.git && git branch y",
+        "GIT_DIR=/x/.git; git branch y",
+    ]);
+}
+
+// ---------------------------------------------------------------- git branch
+
+const BR_NEW: &str = "git-branch branch:new cwd=/r/demo";
+
+#[test]
+fn git_branch_creates_a_branch() {
+    check_rows(&[
+        ("git branch new", &[BR_NEW]),
+        ("git branch new main", &[BR_NEW]),
+        ("git branch --track new origin/main", &[BR_NEW]),
+        ("git branch --track=inherit new origin/main", &[BR_NEW]),
+        ("git branch -t new origin/main", &[BR_NEW]),
+        ("git branch --no-track new main", &[BR_NEW]),
+        ("git branch -q new", &[BR_NEW]),
+        ("git branch --create-reflog new", &[BR_NEW]),
+        ("git branch -- new", &[BR_NEW]),
+        ("git branch 'new'", &[BR_NEW]),
+    ]);
+}
+
+#[test]
+fn git_branch_forms_that_create_nothing() {
+    check_none(&[
+        "git branch",
+        "git branch -d x",
+        "git branch -D x",
+        "git branch --delete x",
+        "git branch -m a b",
+        "git branch -M a b",
+        "git branch --move a b",
+        "git branch -c a b",
+        "git branch -C a b",
+        "git branch --copy a b",
+        "git branch -f x",
+        "git branch --force x main",
+        "git branch --list",
+        "git branch --list 'f*'",
+        "git branch -l",
+        "git branch -a",
+        "git branch -r",
+        "git branch --all",
+        "git branch --show-current",
+        "git branch -v",
+        "git branch -vv",
+        "git branch --contains HEAD",
+        "git branch --merged",
+        "git branch --no-merged main",
+        "git branch --points-at HEAD",
+        "git branch --sort=-committerdate",
+        "git branch -u origin/x",
+        "git branch --set-upstream-to=origin/x",
+        "git branch --unset-upstream",
+        "git branch --edit-description",
+        "git branch a b c",
+        "git branch -qd x",
+    ]);
+}
+
+// ---------------------------------------------------------------- checkout / switch
+
+const CO: &str = "git-checkout-b branch:feat cwd=/r/demo";
+const SW: &str = "git-switch-c branch:feat cwd=/r/demo";
+
+#[test]
+fn git_checkout_dash_b_and_switch_dash_c_create_a_branch() {
+    check_rows(&[
+        ("git checkout -b feat", &[CO]),
+        ("git checkout -b feat origin/main", &[CO]),
+        ("git checkout -bfeat", &[CO]),
+        ("git checkout -q -b feat --track origin/feat", &[CO]),
+        ("git checkout --no-track -b feat main", &[CO]),
+        ("git switch -c feat", &[SW]),
+        ("git switch -c feat main", &[SW]),
+        ("git switch -cfeat", &[SW]),
+        ("git switch --create feat", &[SW]),
+        ("git switch --create=feat main", &[SW]),
+        ("git switch -c feat --track origin/feat", &[SW]),
+        ("git switch --no-guess -c feat", &[SW]),
+    ]);
+}
+
+#[test]
+fn git_checkout_and_switch_forms_that_create_nothing() {
+    check_none(&[
+        "git checkout main",
+        "git checkout -",
+        "git checkout -B feat",
+        "git checkout -B feat main",
+        "git checkout --orphan feat",
+        "git checkout --detach",
+        "git checkout -b",
+        "git checkout -- file",
+        "git checkout -b feat -- file",
+        "git checkout -b feat a b",
+        "git checkout -qb feat",
+        "git checkout -b a -b b",
+        "git switch main",
+        "git switch -C feat",
+        "git switch --force-create feat",
+        "git switch --orphan feat",
+        "git switch -d HEAD",
+        "git switch --detach HEAD",
+        "git switch -c",
+        "git switch --create",
+    ]);
+}
+
+// ---------------------------------------------------------------- chains and cd
+
+#[test]
+fn chained_commands_are_each_recognized() {
+    check_rows(&[
+        (
+            "git fetch && git worktree add ../x -b y && cd ../x",
+            &[
+                WT_X,
+                "git-worktree-add-branch branch:y cwd=/r/demo repo=/r/demo/../x",
+            ],
+        ),
+        (
+            "git branch a; git branch b",
+            &[
+                "git-branch branch:a cwd=/r/demo",
+                "git-branch branch:b cwd=/r/demo",
+            ],
+        ),
+        (
+            "git branch a;git branch b",
+            &[
+                "git-branch branch:a cwd=/r/demo",
+                "git-branch branch:b cwd=/r/demo",
+            ],
+        ),
+        (
+            "git branch a&&git branch b",
+            &[
+                "git-branch branch:a cwd=/r/demo",
+                "git-branch branch:b cwd=/r/demo",
+            ],
+        ),
+        (
+            "git branch a\ngit branch b",
+            &[
+                "git-branch branch:a cwd=/r/demo",
+                "git-branch branch:b cwd=/r/demo",
+            ],
+        ),
+        ("git branch a | cat", &["git-branch branch:a cwd=/r/demo"]),
+        (
+            "git status || git branch a",
+            &["git-branch branch:a cwd=/r/demo"],
+        ),
+        ("git branch a &", &["git-branch branch:a cwd=/r/demo"]),
+        (
+            "git branch a & git branch b",
+            &[
+                "git-branch branch:a cwd=/r/demo",
+                "git-branch branch:b cwd=/r/demo",
+            ],
+        ),
+        ("git branch a;", &["git-branch branch:a cwd=/r/demo"]),
+        (
+            "git commit -m 'a && git branch fake' && git branch real",
+            &["git-branch branch:real cwd=/r/demo"],
+        ),
+        ("git branch 'a;b'", &["git-branch branch:a;b cwd=/r/demo"]),
+    ]);
+}
+
+#[test]
+fn a_cd_in_an_and_chain_moves_the_directory_for_the_rest_of_it() {
+    check_rows(&[
+        (
+            "cd /r/other && git worktree add ../x -b y",
+            &[
+                "git-worktree-add worktree:../x cwd=/r/other",
+                "git-worktree-add-branch branch:y cwd=/r/other repo=/r/other/../x",
+            ],
+        ),
+        (
+            "cd sub && git branch n",
+            &["git-branch branch:n cwd=/r/demo/sub"],
+        ),
+        ("cd .. && git branch n", &["git-branch branch:n cwd=/r"]),
+        (
+            "cd ./a/../b && git branch n",
+            &["git-branch branch:n cwd=/r/demo/b"],
+        ),
+        (
+            "cd ~/c/x && git branch n",
+            &["git-branch branch:n cwd=/home/u/c/x"],
+        ),
+        ("cd && git branch n", &["git-branch branch:n cwd=/home/u"]),
+        (
+            "cd -- sub && git branch n",
+            &["git-branch branch:n cwd=/r/demo/sub"],
+        ),
+        (
+            "cd -P sub && git branch n",
+            &["git-branch branch:n cwd=/r/demo/sub"],
+        ),
+        (
+            "pushd sub && git branch n",
+            &["git-branch branch:n cwd=/r/demo/sub"],
+        ),
+        (
+            "true && cd sub && git branch n",
+            &["git-branch branch:n cwd=/r/demo/sub"],
+        ),
+        (
+            "cd 'my dir' && git branch n",
+            &["git-branch branch:n cwd=/r/demo/my dir"],
+        ),
+        (
+            "cd sub && git branch n || echo failed",
+            &["git-branch branch:n cwd=/r/demo/sub"],
+        ),
+        (
+            "cd sub && git branch a; git branch b",
+            &["git-branch branch:a cwd=/r/demo/sub"],
+        ),
+        (
+            "cd a && cd b && git branch n",
+            &["git-branch branch:n cwd=/r/demo/a/b"],
+        ),
+        (
+            "git branch a && cd sub",
+            &["git-branch branch:a cwd=/r/demo"],
+        ),
+    ]);
+}
+
+#[test]
+fn an_unknown_directory_still_allows_absolute_worktree_paths() {
+    check_rows(&[
+        (
+            "cd $D && git worktree add /abs/x -b y",
+            &[
+                "git-worktree-add worktree:/abs/x cwd=-",
+                "git-worktree-add-branch branch:y cwd=- repo=/abs/x",
+            ],
+        ),
+        (
+            "cd sub; git worktree add /abs/x",
+            &["git-worktree-add worktree:/abs/x cwd=-"],
+        ),
+    ]);
+}
+
+#[test]
+fn a_cd_whose_effect_is_uncertain_makes_the_directory_unknown() {
+    check_none(&[
+        "cd sub; git branch n",
+        "cd sub\ngit branch n",
+        "cd sub || exit 1 && git branch n",
+        "false || cd sub && git branch n",
+        "cd sub || true; git branch n",
+        "cd sub | cat && git branch n",
+        "echo | cd sub && git branch n",
+        "cd sub & git branch n",
+        "cd - && git branch n",
+        "cd $D && git branch n",
+        "cd \"$D\" && git branch n",
+        "cd a b && git branch n",
+        "cd -x sub && git branch n",
+        "popd && git branch n",
+        "pushd && git branch n",
+        "source env.sh && git branch n",
+        ". env.sh && git branch n",
+        "eval cd sub && git branch n",
+        "builtin cd sub && git branch n",
+        "command cd sub && git branch n",
+        "{ cd sub; git branch n; }",
+        "if true; then git branch n; fi",
+        "(cd sub && git branch n)",
+        "(cd sub) && git branch n",
+        "cd ~user && git branch n",
+    ]);
+}
+
+#[test]
+fn without_a_home_directory_tilde_and_bare_cd_are_unresolvable() {
+    let mut c = call("cd && git branch n");
+    c.home = None;
+    assert!(run_call(&c).is_empty());
+    let mut c = call("git worktree add ~/x");
+    c.home = None;
+    assert!(run_call(&c).is_empty());
+    // A quoted tilde is a literal name.
+    let mut c = call("git worktree add '~/x'");
+    c.home = None;
+    assert_eq!(run_call(&c), ["git-worktree-add worktree:~/x cwd=/r/demo"]);
+}
+
+#[test]
+fn without_a_starting_directory_relative_paths_register_nothing() {
+    let mut c = call("git branch n; git worktree add ../x; git worktree add /abs/y");
+    c.cwd = None;
+    assert_eq!(run_call(&c), ["git-worktree-add worktree:/abs/y cwd=-"]);
+    let mut c = call("cd /r/o && git branch n");
+    c.cwd = None;
+    assert_eq!(run_call(&c), ["git-branch branch:n cwd=/r/o"]);
+}
+
+// ---------------------------------------------------------------- shell syntax
+
+#[test]
+fn redirections_are_not_arguments_or_separators() {
+    check_rows(&[
+        ("git worktree add ../x >/dev/null 2>&1", &[WT_X]),
+        ("git worktree add ../x > out.log", &[WT_X]),
+        ("git worktree add ../x>out.log", &[WT_X]),
+        ("git worktree add ../x &> log", &[WT_X]),
+        ("git worktree add ../x &>>log", &[WT_X]),
+        ("git worktree add ../x 2>/dev/null", &[WT_X]),
+        ("git worktree add ../x 2> /dev/null", &[WT_X]),
+        ("git worktree add ../x >| f", &[WT_X]),
+        ("git worktree add ../x < /dev/null", &[WT_X]),
+        ("git worktree add ../x <<< hi", &[WT_X]),
+        ("git worktree add ../x |& cat", &[WT_X]),
+        ("git worktree add ../x 2>&1 | tee log", &[WT_X]),
+        ("git worktree add ../x >&2", &[WT_X]),
+    ]);
+}
+
+#[test]
+fn comments_continuations_and_heredocs() {
+    check_rows(&[
+        (
+            "git branch a # make a branch",
+            &["git-branch branch:a cwd=/r/demo"],
+        ),
+        ("git branch a#b", &["git-branch branch:a#b cwd=/r/demo"]),
+        ("git worktree add \\\n ../x", &[WT_X]),
+        (
+            "cat <<EOF > f\ngit branch x\nEOF\ngit branch y",
+            &["git-branch branch:y cwd=/r/demo"],
+        ),
+        (
+            "cat <<-'EOF'\n\tgit branch x\n\tEOF\ngit branch y",
+            &["git-branch branch:y cwd=/r/demo"],
+        ),
+        (
+            "git commit -m \"$(cat <<'EOF'\nIt's done (really\nEOF\n)\" && git branch y",
+            &["git-branch branch:y cwd=/r/demo"],
+        ),
+    ]);
+    check_none(&[
+        "# git branch a",
+        "cat <<EOF\ngit branch x\nEOF",
+        "cat <<EOF\ngit branch x",
+    ]);
+}
+
+#[test]
+fn environment_prefixes_are_skipped() {
+    check_rows(&[
+        ("FOO=1 git branch x", &["git-branch branch:x cwd=/r/demo"]),
+        (
+            "A=1 B='two words' git branch x",
+            &["git-branch branch:x cwd=/r/demo"],
+        ),
+        (
+            "FOO=$BAR git branch x",
+            &["git-branch branch:x cwd=/r/demo"],
+        ),
+        ("BROT_SESSION=opencode:ses_1 git worktree add ../x", &[WT_X]),
+        ("FOO=1; git branch x", &["git-branch branch:x cwd=/r/demo"]),
+    ]);
+}
+
+#[test]
+fn wrappers_and_other_spellings_of_git_register_nothing() {
+    check_none(&[
+        "sudo git branch x",
+        "env git branch x",
+        "env FOO=1 git branch x",
+        "command git branch x",
+        "exec git branch x",
+        "nohup git branch x",
+        "time git branch x",
+        "/usr/bin/git branch x",
+        "bash -c 'git branch x'",
+        "sh -c \"git branch x\"",
+        "xargs git branch < names",
+        "eval git branch x",
+    ]);
+}
+
+#[test]
+fn expansions_and_subshells_register_nothing() {
+    check_none(&[
+        "(git branch x)",
+        "git branch $(whoami)",
+        "git branch \"$(whoami)\"",
+        "git branch $NAME",
+        "git branch \"$NAME\"",
+        "git branch ${NAME}",
+        "git branch `whoami`",
+        "git branch \"`whoami`\"",
+        "git worktree add ../x-*",
+        "git branch x?",
+        "git branch x[1]",
+        "git branch {a,b}",
+        "git branch 'ok' $X",
+        "git branch x <(echo)",
+        "$'git' branch x",
+        "$GIT branch x",
+        "g$X branch x",
+        "git $SUB x",
+    ]);
+}
+
+#[test]
+fn malformed_commands_register_nothing() {
+    check_none(&[
+        "git branch \"x",
+        "git branch 'x",
+        "git branch x )",
+        "git branch x &&",
+        "&& git branch x",
+        "git branch x | ",
+        "git branch x ;;",
+        "git branch x ; ; git branch y",
+        "git branch $(x",
+        "git branch `x",
+        "git branch x >",
+        "git branch x \\",
+        "",
+        "   ",
+    ]);
+}
+
+// ---------------------------------------------------------------- exit status
+
+#[test]
+fn a_failed_command_registers_nothing() {
+    let mut c = call("git branch a; git worktree add /abs/x; gh pr create");
+    c.stdout = Some("https://github.com/o/x/pull/1");
+    assert_eq!(run_call(&c).len(), 3);
+    c.failed = true;
+    assert!(run_call(&c).is_empty());
+    assert!(recognize_command(&c, &gcloud()).cloud.is_empty());
+}
+
+// ---------------------------------------------------------------- gh pr create
+
+const PR_URL: &str = "https://github.com/o/x/pull/12";
+
+fn gh(command: &str, stdout: Option<&str>) -> Vec<String> {
+    let mut c = call(command);
+    c.stdout = stdout;
+    run_call(&c)
+}
+
+#[test]
+fn gh_pr_create_takes_the_url_from_stdout() {
+    let want = [format!("gh-pr-create pr:{PR_URL} cwd=/r/demo")];
+    assert_eq!(
+        gh(
+            "gh pr create --title t --body b",
+            Some(&format!("{PR_URL}\n"))
+        ),
+        want
+    );
+    assert_eq!(
+        gh(
+            "gh pr create --fill",
+            Some(&format!(
+                "\nCreating pull request for x into main in o/x\n\n{PR_URL}\n"
+            ))
+        ),
+        want
+    );
+    assert_eq!(
+        gh(
+            "git push -u origin HEAD && gh pr create --fill",
+            Some(PR_URL)
+        ),
+        want
+    );
+    assert_eq!(
+        gh("gh pr create --body \"$(cat body.md)\"", Some(PR_URL)),
+        want
+    );
+    assert_eq!(
+        gh(
+            "gh pr create --body \"$(cat <<'EOF'\nIt's (done\nEOF\n)\"",
+            Some(PR_URL)
+        ),
+        want
+    );
+    // The same URL printed twice (create, then view) is one PR.
+    assert_eq!(
+        gh(
+            "gh pr create --fill && gh pr view --json url -q .url",
+            Some(&format!("{PR_URL}\n{PR_URL}\n"))
+        ),
+        want
+    );
+    // Canonical comparison; the raw input is the line as printed.
+    assert_eq!(
+        gh("gh pr create", Some("https://GitHub.com/o/x/pull/12/\n")),
+        ["gh-pr-create pr:https://GitHub.com/o/x/pull/12/ cwd=/r/demo"]
+    );
+}
+
+#[test]
+fn gh_pr_create_never_guesses_a_url() {
+    let two = format!("{PR_URL}\nhttps://github.com/o/x/pull/13\n");
+    for (cmd, stdout) in [
+        ("gh pr create", None),
+        ("gh pr create", Some("")),
+        ("gh pr create", Some("no url here\n")),
+        (
+            "gh pr create",
+            Some("see https://github.com/o/x/pull/12 for details"),
+        ),
+        ("gh pr create --web", Some(PR_URL)),
+        ("gh pr create -w", Some(PR_URL)),
+        ("gh pr create --dry-run", Some(PR_URL)),
+        ("gh pr create; gh pr create", Some(PR_URL)),
+        ("gh pr create && gh pr view 13", Some(two.as_str())),
+        ("gh pr list", Some(PR_URL)),
+        ("gh pr view 12", Some(PR_URL)),
+        ("echo https://github.com/o/x/pull/12", Some(PR_URL)),
+        ("gh $X create", Some(PR_URL)),
+        ("sudo gh pr create", Some(PR_URL)),
+        ("gh pr create", Some("https://github.com/o/x/issues/12")),
+    ] {
+        assert!(gh(cmd, stdout).is_empty(), "{cmd:?} with {stdout:?}");
+    }
+    let mut c = call("gh pr create");
+    c.stdout = Some(PR_URL);
+    c.failed = true;
+    assert!(run_call(&c).is_empty());
+}
+
+// ---------------------------------------------------------------- cloud patterns
+
+fn gcloud() -> Vec<CloudRecognizer> {
+    vec![CloudRecognizer {
+        pattern: vec!["gcloud".into(), "run".into(), "deploy".into()],
+        type_: "run.service".into(),
+    }]
+}
+
+fn cloud(command: &str) -> Vec<Vec<String>> {
+    recognize_command(&call(command), &gcloud())
+        .cloud
+        .into_iter()
+        .map(|m| {
+            assert_eq!(m.resource_type, "run.service");
+            assert_eq!(m.pattern, ["gcloud", "run", "deploy"]);
+            m.argv
+        })
+        .collect()
+}
+
+#[test]
+fn cloud_patterns_match_an_argv_prefix() {
+    assert_eq!(
+        cloud("gcloud run deploy api --region us-central1"),
+        [["gcloud", "run", "deploy", "api", "--region", "us-central1"]]
+    );
+    assert_eq!(cloud("gcloud run deploy"), [["gcloud", "run", "deploy"]]);
+    assert_eq!(
+        cloud("FOO=1 gcloud \"run\" deploy api"),
+        [["gcloud", "run", "deploy", "api"]]
+    );
+    assert_eq!(
+        cloud("cd x && gcloud run deploy a; gcloud run deploy b"),
+        [
+            ["gcloud", "run", "deploy", "a"],
+            ["gcloud", "run", "deploy", "b"]
+        ]
+    );
+    // The whole argv is reported, so all of it must be static.
+    assert_eq!(cloud("gcloud run deploy \"$SVC\"").len(), 0);
+    for none in [
+        "gcloud run services list",
+        "gcloud run",
+        "gcloud $X deploy",
+        "sudo gcloud run deploy api",
+        "echo gcloud run deploy",
+    ] {
+        assert!(cloud(none).is_empty(), "{none:?}");
+    }
+    let mut c = call("gcloud run deploy api");
+    c.failed = true;
+    assert!(recognize_command(&c, &gcloud()).cloud.is_empty());
+    // None built in (design §10.3).
+    assert!(
+        recognize_command(&call("gcloud run deploy api"), &[])
+            .cloud
+            .is_empty()
+    );
+    // A cloud match is never a candidate.
+    assert!(
+        recognize_command(&call("gcloud run deploy api"), &gcloud())
+            .candidates
+            .is_empty()
+    );
+}
+
+fn cfg(layer: Layer, table: Value) -> Result<crate::config::Config, crate::BrotError> {
+    crate::config::resolve(&[LayerTable {
+        layer,
+        origin: "/f/brot_config.toml".into(),
+        table,
+    }])
+}
+
+#[test]
+fn recognize_cloud_is_set_only_from_user_and_system_files() {
+    let t = json!({ "recognize": { "cloud": [{ "pattern": ["gcloud", "run", "deploy"], "type": "run.service" }] } });
+    assert_eq!(
+        cfg(Layer::User, t.clone()).unwrap().recognize.cloud,
+        gcloud()
+    );
+    assert_eq!(
+        cfg(Layer::System, t.clone()).unwrap().recognize.cloud,
+        gcloud()
+    );
+    let e = cfg(Layer::Project, t).unwrap_err();
+    assert_eq!(e.code, ErrorCode::ConfigInvalid);
+    assert!(e.message.contains("recognize.cloud"), "{}", e.message);
+    assert!(e.message.contains("project"), "{}", e.message);
+    // A project file may still add file exclusions.
+    let c = cfg(
+        Layer::Project,
+        json!({ "recognize": { "file-exclude-prefixes": ["/x"] } }),
+    )
+    .unwrap();
+    assert_eq!(c.recognize.file_exclude_prefixes, ["/x"]);
+}
+
+#[test]
+fn recognize_cloud_entries_are_validated() {
+    for bad in [
+        json!([{ "pattern": ["gcloud", ""], "type": "run.service" }]),
+        json!([{ "pattern": ["gcloud"], "type": "" }]),
+        json!([{ "pattern": [], "type": "t" }]),
+        json!([{ "pattern": ["gcloud"] }]),
+        json!([{ "type": "t" }]),
+        json!([{ "pattern": ["gcloud"], "type": "t", "extra": 1 }]),
+        json!(["gcloud"]),
+        json!({ "pattern": ["gcloud"], "type": "t" }),
+    ] {
+        let e = cfg(
+            Layer::User,
+            json!({ "recognize": { "cloud": bad.clone() } }),
+        )
+        .expect_err(&bad.to_string());
+        assert_eq!(e.code, ErrorCode::ConfigInvalid, "{bad}");
+    }
+}
+
+// ---------------------------------------------------------------- file writes
+
+#[test]
+fn file_writes_register_only_reported_creates() {
+    let cwd = Some(Path::new(CWD));
+    let w = |p: &str, cwd, ch| recognize_file_write(Path::new(p), cwd, ch);
+    let c = w("/tmp/x/notes.txt", cwd, Change::Created).unwrap();
+    assert_eq!(show(&c), "file-write file:/tmp/x/notes.txt cwd=/r/demo");
+    let c = w("notes.txt", cwd, Change::Created).unwrap();
+    assert_eq!(show(&c), "file-write file:notes.txt cwd=/r/demo");
+    let c = w("/abs/n.txt", None, Change::Created).unwrap();
+    assert_eq!(show(&c), "file-write file:/abs/n.txt cwd=-");
+    // A relative path with no known base: no guessing.
+    assert_eq!(w("notes.txt", None, Change::Created), None);
+    assert_eq!(w("", cwd, Change::Created), None);
+    assert_eq!(w("/tmp/n", cwd, Change::Modified), None);
+    assert_eq!(w("/tmp/n", cwd, Change::Unknown), None);
+}
+
+#[test]
+fn origin_is_event_colon_rule() {
+    assert_eq!(
+        origin("post-tool-use", Rule::GitWorktreeAdd),
+        "post-tool-use:git-worktree-add"
+    );
+    assert_eq!(
+        origin("tool-after", Rule::FileWrite),
+        "tool-after:file-write"
+    );
+    let all = [
+        Rule::GitWorktreeAdd,
+        Rule::GitWorktreeAddBranch,
+        Rule::GitBranch,
+        Rule::GitCheckoutB,
+        Rule::GitSwitchC,
+        Rule::GhPrCreate,
+        Rule::FileWrite,
+        Rule::Cloud,
+    ];
+    let names: std::collections::BTreeSet<_> = all.iter().map(|r| r.as_str()).collect();
+    assert_eq!(names.len(), all.len());
+}
+
+// ---------------------------------------------------------------- captured fixtures
+
+fn fixture(rel: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/hooks")
+        .join(rel);
+    serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+}
+
+fn fixture_shell(command: &str, cwd: &str, failed: bool) -> Vec<String> {
+    let c = CommandCall {
+        command,
+        cwd: Some(Path::new(cwd)),
+        stdout: None,
+        failed,
+        home: None,
+    };
+    run_call(&c)
+}
+
+#[test]
+fn captured_shell_payloads_are_recognized() {
+    let want = [
+        "git-worktree-add worktree:wt/x-fix cwd=/Users/USER/src/demo",
+        "git-worktree-add-branch branch:x-fix cwd=/Users/USER/src/demo repo=/Users/USER/src/demo/wt/x-fix",
+    ];
+    let cc = fixture("claude-code/PostToolUse.bash-worktree.json");
+    let got = fixture_shell(
+        cc["tool_input"]["command"].as_str().unwrap(),
+        cc["cwd"].as_str().unwrap(),
+        false,
+    );
+    assert_eq!(got, want);
+
+    let muse = fixture("muse/PostToolUse.bash-worktree.json");
+    let resp: Value = serde_json::from_str(muse["tool_response"].as_str().unwrap()).unwrap();
+    let got = fixture_shell(
+        muse["tool_input"]["command"].as_str().unwrap(),
+        muse["tool_input"]["workdir"].as_str().unwrap(),
+        resp["exit_code"].as_i64() != Some(0),
+    );
+    assert_eq!(got, want);
+
+    let oc = fixture("opencode/tool.execute.after.shell-worktree.json");
+    let got = fixture_shell(
+        oc["input"]["command"].as_str().unwrap(),
+        oc["input"]["workdir"].as_str().unwrap(),
+        oc["result"]["output"]["exitCode"].as_i64() != Some(0),
+    );
+    assert_eq!(got, want);
+
+    // OpenCode reports a failed command as `status: "completed"`; the exit
+    // code decides.
+    let oc = fixture("opencode/tool.execute.after.shell-false.json");
+    assert_eq!(oc["status"], "completed");
+    let failed = oc["result"]["output"]["exitCode"].as_i64() != Some(0);
+    assert!(failed);
+    assert!(fixture_shell("git branch x", "/r", failed).is_empty());
+}
+
+#[test]
+fn captured_claude_code_write_payloads_decide_created() {
+    for (rel, want) in [
+        ("claude-code/PostToolUse.write-create.json", true),
+        ("claude-code/PostToolUse.write-update.json", false),
+    ] {
+        let p = fixture(rel);
+        let created = match p["tool_response"]["type"].as_str() {
+            Some("create") => Change::Created,
+            Some("update") => Change::Modified,
+            _ => Change::Unknown,
+        };
+        let c = recognize_file_write(
+            Path::new(p["tool_input"]["file_path"].as_str().unwrap()),
+            p["cwd"].as_str().map(Path::new),
+            created,
+        );
+        assert_eq!(c.is_some(), want, "{rel}");
+    }
+}
+
+// ---------------------------------------------------------------- step 2: filter
+
+fn world() -> (FakeFs, FakeGit) {
+    let fs = FakeFs::new();
+    fs.dir("/r/demo/.git")
+        .dir("/r/demo/sub")
+        .dir("/r/demo/wt/x-fix")
+        .file("/r/demo/notes.txt")
+        .dir("/scratch")
+        .file("/scratch/out.csv")
+        .dir("/home/u/.claude/projects")
+        .file("/home/u/.claude/projects/a.jsonl")
+        .dir("/home/u/.cache/x")
+        .file("/home/u/.cache/x/y")
+        .dir("/home/u/Library/Caches/z")
+        .file("/home/u/Library/Caches/z/f")
+        .dir("/home/u/scratch")
+        .file("/home/u/scratch/a")
+        .dir("/home/u/docs")
+        .file("/home/u/docs/a.md")
+        .dir("/private/tmp/claude-501/p/s/scratchpad")
+        .file("/private/tmp/claude-501/p/s/scratchpad/f.txt")
+        .dir("/private/tmp/other")
+        .file("/private/tmp/other/f.txt")
+        .dir("/private/tmp/foo")
+        .file("/private/tmp/foo/a")
+        .symlink("/tmp", "/private/tmp");
+    let git = FakeGit::new();
+    git.repo(FakeRepo {
+        common_dir: "/r/demo/.git".into(),
+        worktrees: vec!["/r/demo".into(), "/r/demo/wt/x-fix".into()],
+        remotes: Default::default(),
+        refs: ["refs/heads/main".to_owned(), "refs/heads/x-fix".to_owned()].into(),
+    });
+    (fs, git)
+}
+
+fn filter_in(cands: Vec<Candidate>, configured: &[&str]) -> Filtered {
+    let (fs, git) = world();
+    let ports = Ports { fs: &fs, git: &git };
+    let configured: Vec<String> = configured.iter().map(|s| (*s).to_owned()).collect();
+    let ex = Exclusions::new(Some(Path::new(HOME)), &configured);
+    filter_candidates(cands, &builtin_registry(), &ports, &ex)
+}
+
+fn cand(type_key: &'static str, input: &str, rule: Rule) -> Candidate {
+    Candidate {
+        type_key,
+        raw: RawLocator::new(input, CWD),
+        rule,
+    }
+}
+
+fn file(path: &str) -> Candidate {
+    recognize_file_write(Path::new(path), Some(Path::new(CWD)), Change::Created).unwrap()
+}
+
+fn accepted_keys(f: &Filtered) -> Vec<String> {
+    f.accepted.iter().map(|a| a.locator.key.clone()).collect()
+}
+
+#[test]
+fn recognized_git_objects_are_canonicalized_and_must_exist() {
+    let cands = recognize_command(
+        &call("git worktree add wt/x-fix -b x-fix && git branch main && git branch nope"),
+        &[],
+    )
+    .candidates;
+    let f = filter_in(cands, &[]);
+    assert_eq!(
+        accepted_keys(&f),
+        [
+            "worktree:/r/demo/wt/x-fix?repo=/r/demo/.git",
+            "branch:/r/demo/.git#refs/heads/x-fix",
+            "branch:/r/demo/.git#refs/heads/main",
+        ]
+    );
+    assert_eq!(f.rejected.len(), 1);
+    assert_eq!(f.rejected[0].candidate.raw.input, "nope");
+    assert!(
+        f.rejected[0].reason.contains("refs/heads/nope"),
+        "{}",
+        f.rejected[0].reason
+    );
+}
+
+#[test]
+fn one_rejection_never_drops_another_and_order_is_kept() {
+    let f = filter_in(
+        vec![
+            cand("worktree", "wt/missing", Rule::GitWorktreeAdd),
+            cand(
+                "pr",
+                "https://GITHUB.com/o/x/pull/12/files",
+                Rule::GhPrCreate,
+            ),
+            cand("pr", "not a url", Rule::GhPrCreate),
+            file("/scratch/out.csv"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        accepted_keys(&f),
+        ["pr:https://github.com/o/x/pull/12", "file:/scratch/out.csv"]
+    );
+    let rejected: Vec<&str> = f
+        .rejected
+        .iter()
+        .map(|r| r.candidate.raw.input.as_str())
+        .collect();
+    assert_eq!(rejected, ["wt/missing", "not a url"]);
+    assert!(f.rejected.iter().all(|r| !r.reason.is_empty()));
+}
+
+#[test]
+fn new_files_inside_a_work_tree_or_an_excluded_prefix_are_dropped() {
+    let f = filter_in(
+        vec![
+            file("/scratch/out.csv"),
+            file("notes.txt"),
+            file("/r/demo/sub/new.txt"),
+            file("/home/u/.claude/projects/a.jsonl"),
+            file("/home/u/.cache/x/y"),
+            file("/home/u/Library/Caches/z/f"),
+            file("/tmp/claude-501/p/s/scratchpad/f.txt"),
+            file("/private/tmp/claude-501/p/s/scratchpad/f.txt"),
+            file("/tmp/other/f.txt"),
+            file("/home/u/docs/a.md"),
+            file("/home/u/scratch/a"),
+            file("/tmp/foo/a"),
+        ],
+        &["~/scratch", "/tmp/foo", "relative/ignored"],
+    );
+    assert_eq!(
+        accepted_keys(&f),
+        [
+            "file:/scratch/out.csv",
+            "file:/private/tmp/other/f.txt",
+            "file:/home/u/docs/a.md",
+        ]
+    );
+    let why: Vec<(&str, &str)> = f
+        .rejected
+        .iter()
+        .map(|r| (r.candidate.raw.input.as_str(), r.reason.as_str()))
+        .collect();
+    for (input, reason) in &why {
+        let expect = if input.starts_with("/r/demo") || *input == "notes.txt" {
+            "work tree"
+        } else {
+            "excluded"
+        };
+        assert!(reason.contains(expect), "{input}: {reason}");
+    }
+    assert_eq!(why.len(), 9);
+}
+
+#[test]
+fn the_default_exclusion_list() {
+    let ex = Exclusions::new(Some(Path::new(HOME)), &[]);
+    let got: Vec<String> = ex
+        .prefixes()
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    for want in [
+        "/home/u/.claude",
+        "/home/u/.codex",
+        "/home/u/.config/opencode",
+        "/home/u/.local/share/muse",
+        "/home/u/.local/share/opencode",
+        "/home/u/.cache",
+        "/home/u/Library/Caches",
+    ] {
+        assert!(got.iter().any(|g| g == want), "{want} missing from {got:?}");
+    }
+    let ex = Exclusions::new(None, &["~/x".to_owned(), "/abs".to_owned()]);
+    let got: Vec<&Path> = ex.prefixes().iter().map(PathBuf::as_path).collect();
+    assert_eq!(got, [Path::new("/abs")]);
+}
+
+/// Ports that panic on any call.
+struct NoPorts;
+
+impl FsPort for NoPorts {
+    fn realpath(&self, _: &Path) -> io::Result<PathBuf> {
+        panic!("realpath called")
+    }
+    fn lstat(&self, _: &Path) -> io::Result<Option<FileKind>> {
+        panic!("lstat called")
+    }
+    fn file_id(&self, _: &Path) -> io::Result<Option<FileId>> {
+        panic!("file_id called")
+    }
+    fn dir_entries(&self, _: &Path) -> io::Result<Vec<(std::ffi::OsString, u64)>> {
+        panic!("dir_entries called")
+    }
+}
+
+impl GitPort for NoPorts {
+    fn common_dir(&self, _: &Path) -> io::Result<PathBuf> {
+        panic!("git called")
+    }
+    fn toplevel(&self, _: &Path) -> io::Result<PathBuf> {
+        panic!("git called")
+    }
+    fn remote_url(&self, _: &Path, _: &str) -> io::Result<String> {
+        panic!("git called")
+    }
+    fn ref_exists(&self, _: &Path, _: &str) -> io::Result<bool> {
+        panic!("git called")
+    }
+    fn is_ancestor(&self, _: &Path, _: &str, _: &str) -> io::Result<bool> {
+        panic!("git called")
+    }
+    fn symbolic_ref(&self, _: &Path, _: &str) -> io::Result<Option<String>> {
+        panic!("git called")
+    }
+    fn rev_parse(&self, _: &Path, _: &str) -> io::Result<Option<String>> {
+        panic!("git called")
+    }
+    fn linked_worktrees(&self, _: &Path) -> io::Result<Vec<PathBuf>> {
+        panic!("git called")
+    }
+    fn local_branches(&self, _: &Path) -> io::Result<Vec<String>> {
+        panic!("git called")
+    }
+}
+
+#[test]
+fn no_candidates_means_no_port_calls() {
+    let ports = Ports {
+        fs: &NoPorts,
+        git: &NoPorts,
+    };
+    let ex = Exclusions::new(Some(Path::new(HOME)), &[]);
+    let f = filter_candidates(Vec::new(), &builtin_registry(), &ports, &ex);
+    assert_eq!(f, Filtered::default());
+    // A PR needs no port either.
+    let f = filter_candidates(
+        vec![cand("pr", PR_URL, Rule::GhPrCreate)],
+        &builtin_registry(),
+        &ports,
+        &ex,
+    );
+    assert_eq!(accepted_keys(&f), [format!("pr:{PR_URL}")]);
+}
+
+// ---------------------------------------------------------------- the scanner
+
+/// The scanner's view of a command line: words (`?` marks an unresolvable
+/// one), operators between commands, `!` before an opaque command.
+fn shape(input: &str) -> Option<String> {
+    let script = lex::scan(input)?;
+    let mut out = Vec::new();
+    for (cmd, op) in &script.commands {
+        let mut words: Vec<String> = cmd
+            .words
+            .iter()
+            .map(|w| {
+                let mut s = w.text.clone();
+                if w.unresolvable {
+                    s.push('?');
+                }
+                s
+            })
+            .collect();
+        if cmd.opaque {
+            words.insert(0, "!".into());
+        }
+        out.push(words.join(" "));
+        if let Some(op) = op {
+            out.push(
+                match op {
+                    lex::Op::And => "&&",
+                    lex::Op::Or => "||",
+                    lex::Op::Pipe => "|",
+                    lex::Op::Seq => ";",
+                    lex::Op::Background => "&",
+                }
+                .into(),
+            );
+        }
+    }
+    Some(out.join(" "))
+}
+
+#[test]
+fn the_scanner_splits_on_unquoted_operators_only() {
+    let rows: &[(&str, Option<&str>)] = &[
+        ("a&&b", Some("a && b")),
+        ("a && b || c", Some("a && b || c")),
+        ("a;b", Some("a ; b")),
+        ("a | b |& c", Some("a | b | c")),
+        ("a & b", Some("a & b")),
+        ("a &", Some("a &")),
+        ("a\nb", Some("a ; b")),
+        ("a\n\n b", Some("a ; b")),
+        ("\"a&&b\" 'c;d' e\\;f", Some("a&&b c;d e;f")),
+        ("a 2>&1 >/dev/null", Some("a")),
+        ("a &>x b", Some("a b")),
+        ("a 3< in", Some("a")),
+        ("x=1 a", Some("x=1 a")),
+        ("a $b \"c$d\" 'e$f'", Some("a $b? c$d? e$f")),
+        ("a $(b; c) d", Some("a $(b; c)? d")),
+        ("(a; b) c", Some("! c")),
+        ("a ~/x '~/y' b~", Some("a ~/x ~/y b~")),
+        ("a # c && d", Some("a")),
+        ("a \\\nb", Some("a b")),
+        ("a \"b", None),
+        ("a )", None),
+        ("&& a", None),
+        ("a &&", None),
+        ("a ;;", None),
+    ];
+    let mut failures = Vec::new();
+    for (input, want) in rows {
+        let got = shape(input);
+        if got.as_deref() != *want {
+            failures.push(format!("{input:?}: want {want:?}, got {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn shellish() -> impl Strategy<Value = String> {
+    prop::collection::vec(
+        prop_oneof![
+            Just("git".to_owned()),
+            Just("worktree".to_owned()),
+            Just("add".to_owned()),
+            Just("branch".to_owned()),
+            Just("-b".to_owned()),
+            Just("cd".to_owned()),
+            "[ a-z/.~'\"\\\\$`(){};&|<>#*?=\\n-]{1,4}",
+        ],
+        0..16,
+    )
+    .prop_map(|v| v.join(" "))
+}
+
+proptest! {
+    /// P04-TS03: the scanner and splitter never panic, on any input.
+    #[test]
+    fn the_scanner_never_panics(s in ".*") {
+        let _ = lex::scan(&s);
+    }
+
+    #[test]
+    fn the_scanner_never_panics_on_shell_syntax(s in shellish()) {
+        let _ = lex::scan(&s);
+    }
+
+    /// P04-TS03: recognition is deterministic and never panics.
+    #[test]
+    fn recognition_is_deterministic(
+        s in prop_oneof![shellish(), ".*"],
+        stdout in proptest::option::of(".*"),
+        failed in any::<bool>(),
+        cwd in any::<bool>(),
+    ) {
+        let mut c = call(&s);
+        c.stdout = stdout.as_deref();
+        c.failed = failed;
+        if !cwd {
+            c.cwd = None;
+        }
+        let a = recognize_command(&c, &gcloud());
+        let b = recognize_command(&c, &gcloud());
+        prop_assert_eq!(a, b);
+    }
+
+    /// A branch name round-trips through any quoting.
+    #[test]
+    fn branch_names_round_trip_through_quoting(name in "[a-z][a-z0-9/_.-]{0,12}") {
+        let want = vec![format!("git-branch branch:{name} cwd=/r/demo")];
+        prop_assert_eq!(run(&format!("git branch {name}")), want.clone());
+        prop_assert_eq!(run(&format!("git branch '{name}'")), want.clone());
+        prop_assert_eq!(run(&format!("git branch \"{name}\"")), want.clone());
+        prop_assert_eq!(run(&format!("FOO=1 git -C . branch {name} 2>&1 | cat")), vec![
+            format!("git-branch branch:{name} cwd=/r/demo/."),
+        ]);
+    }
+
+    #[test]
+    fn file_write_recognition_never_panics(path in ".*", rel in any::<bool>()) {
+        let cwd = rel.then(|| Path::new(CWD));
+        let _ = recognize_file_write(Path::new(&path), cwd, Change::Created);
+    }
+}

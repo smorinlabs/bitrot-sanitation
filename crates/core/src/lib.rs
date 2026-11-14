@@ -10,6 +10,7 @@ pub mod error;
 pub mod fakes;
 pub mod model;
 pub mod ports;
+pub mod recognize;
 pub mod service;
 pub mod status;
 pub mod store;
