@@ -436,7 +436,9 @@ pub trait Store: Send + Sync {
     /// ran (FR-CLOUD-7f). A pending signal does not refuse it, and it does
     /// not count as the command's committed write, so the command still
     /// ends with the signal's status (P06 review F5). Nothing else may use
-    /// it.
+    /// it. Whatever the closure writes commits with the entry: when the
+    /// caller's `sessions` row is first seen there (`object mark-cleaned`
+    /// creates it), that row commits too (round 2, N7).
     ///
     /// # Errors
     /// The closure's error (after rollback), or a storage failure.

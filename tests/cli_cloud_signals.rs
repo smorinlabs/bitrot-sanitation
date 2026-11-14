@@ -105,14 +105,7 @@ impl Env {
                 d = self.dir.display()
             ),
         );
-        let n = Connection::open(&self.db)
-            .unwrap()
-            .execute(
-                "UPDATE objects SET check_command = ?1 WHERE id = 1",
-                [serde_json::to_string(&[check]).unwrap()],
-            )
-            .unwrap();
-        assert_eq!(n, 1);
+        support::set_check_as_human(&self.db, 1, &serde_json::to_string(&[check]).unwrap());
     }
 
     fn query<T: rusqlite::types::FromSql>(&self, sql: &str) -> T {

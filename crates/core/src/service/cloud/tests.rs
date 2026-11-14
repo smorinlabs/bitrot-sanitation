@@ -806,8 +806,10 @@ fn a_notice_names_the_check_command_and_its_setter_before_it_runs() {
     w.svc()
         .object_mark_cleaned(&agent(), other, None, w.run())
         .unwrap();
-    let last = w.notices.lock().unwrap().last().cloned().unwrap();
-    assert!(last.ends_with("(set by: not recorded)"), "{last}");
+    // Since round 2 a command no action recorded is refused, not run, so
+    // no "running" notice is given for it.
+    assert_eq!(w.notices.lock().unwrap().len(), 1);
+    assert_eq!(w.check_runs(other)[0]["exit"], "refused");
 }
 
 /// Review F9 (first question): a cloud object with no delete command (one
@@ -852,4 +854,88 @@ fn an_unattributed_caller_gets_one_clear_refusal_for_a_cloud_object() {
         }
     }
     assert_eq!((w.objects(), w.actions()), (0, 0));
+}
+
+/// Round 2, N7: when a signal was already pending, the check command never
+/// started, so no `check-run` row is written; the operation still stops.
+#[test]
+fn a_check_that_never_started_writes_no_row() {
+    let w = World::new();
+    w.command.answer("/opt/stub/check", CommandExit::Cancelled);
+    let id = w.cloud(API, Some(&["/opt/stub/check"]));
+    let e = w
+        .svc()
+        .object_mark_cleaned(&agent(), id, None, w.run())
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Interrupted);
+    assert!(
+        w.check_runs(id).is_empty(),
+        "no row for a run that never started"
+    );
+    assert_eq!(w.status(id), Status::Active);
+}
+
+/// Round 2, N5: a setter that came in with `db import` is reported as
+/// imported (who ran the import and when), never with the imported row's
+/// own trust, even when the export was edited to say `human`; and an
+/// imported setter never lets a check command run.
+#[test]
+fn a_setter_that_came_with_an_import_is_reported_as_imported() {
+    let mut src = World::new();
+    src.store = InMemoryStore::with_machine_id("source-machine");
+    let id = src
+        .svc()
+        .register_with(&agent(), &cloud_req(API), &update(true, None, None))
+        .unwrap()
+        .object
+        .id;
+    src.svc()
+        .object_update_commands(
+            &human(),
+            id,
+            &update(false, Some(&["/opt/stub/check"]), None),
+        )
+        .unwrap();
+    let mut dump = src.svc().db_export().unwrap();
+    for row in dump.tables.get_mut("action_log").unwrap() {
+        row.insert("trust".to_owned(), serde_json::json!("human"));
+    }
+    let w = World::new();
+    w.svc().db_import(&agent(), &dump).unwrap();
+    let c = w.svc().object_clean(id).unwrap();
+    let by = c.set_by.unwrap();
+    assert!(by.imported, "{by:?}");
+    assert_eq!(
+        by.trust,
+        Source::Agent,
+        "the importer's trust, not the row's"
+    );
+    assert!(
+        by.describe().starts_with("imported by agent"),
+        "{}",
+        by.describe()
+    );
+    assert!(
+        c.earlier_human_set_by.is_none(),
+        "an imported row is no evidence"
+    );
+
+    // The import dropped the check command; put the exported one back.
+    store::write(&w.store, |tx| {
+        let mut cmds = tx.object(id)?.unwrap().commands;
+        cmds.check_command = Some(r#"["/opt/stub/check"]"#.to_owned());
+        tx.set_commands(id, &cmds, "2026-11-12T10:00:00.000Z")
+    })
+    .unwrap();
+    w.command.answer("/opt/stub/check", CommandExit::Code(1));
+    let m = w
+        .svc()
+        .object_mark_cleaned(&agent(), id, None, w.run())
+        .unwrap();
+    assert_eq!(m.verified, Verified::Unverifiable);
+    assert!(
+        w.command.calls().is_empty(),
+        "an imported setter never runs it"
+    );
+    assert_eq!(w.check_runs(id)[0]["exit"], "refused");
 }

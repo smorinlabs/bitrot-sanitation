@@ -114,15 +114,7 @@ impl Env {
 
     /// Set `obj_<id>`'s check command, as a human would have.
     fn set_check(&self, id: i64, argv: &[&str]) {
-        let json = serde_json::to_string(argv).unwrap();
-        let n = Connection::open(&self.db)
-            .unwrap()
-            .execute(
-                "UPDATE objects SET check_command = ?1 WHERE id = ?2",
-                rusqlite::params![json, id],
-            )
-            .unwrap();
-        assert_eq!(n, 1);
+        support::set_check_as_human(&self.db, id, &serde_json::to_string(argv).unwrap());
     }
 
     fn check_runs(&self) -> Vec<serde_json::Value> {
@@ -483,5 +475,41 @@ fn a_hostile_resource_id_forges_no_table_row() {
             .count(),
         1,
         "{view}"
+    );
+}
+
+/// Review round 2, F3 route 2 end to end: a check command written into the
+/// database file with a plain `UPDATE` (no action set it) never runs, under
+/// `doctor --fix`; the object is not marked gone and the refusal is logged.
+#[test]
+fn a_check_command_written_into_the_database_never_runs() {
+    let env = Env::new("cloud-raw-update");
+    env.register("gcloud");
+    let check = env.tracer("raw", 1);
+    let n = Connection::open(&env.db)
+        .unwrap()
+        .execute(
+            "UPDATE objects SET check_command = ?1 WHERE id = 1",
+            [serde_json::to_string(&[&check]).unwrap()],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    let out = env.agent(&["doctor", "--fix", "--all"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!env.marker("raw").exists(), "it never ran");
+    let status: String = Connection::open(&env.db)
+        .unwrap()
+        .query_row("SELECT status FROM objects WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(status, "active");
+    let runs = env.check_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["exit"], "refused");
+    assert!(
+        runs[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("brot object update obj_1 --check-command"),
+        "{runs:?}"
     );
 }

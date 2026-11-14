@@ -358,8 +358,11 @@ pub enum CommandExit {
     Signal(Option<i32>),
     /// It ran past its timeout and was killed.
     TimedOut,
-    /// A pending SIGINT or SIGTERM stopped it; it was killed.
+    /// A pending SIGINT, SIGTERM or SIGHUP stopped it; it was killed.
     Interrupted,
+    /// A signal was already pending, so it was never started (round 2,
+    /// N7): not a run, and never logged as one.
+    Cancelled,
     /// It could not be started (for example, no such program).
     NotStarted(String),
     /// It ran past its timeout, and killing its process group failed or it

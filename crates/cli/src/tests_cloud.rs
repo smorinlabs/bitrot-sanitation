@@ -439,3 +439,53 @@ fn check_commands_run_only_where_fr_cloud_6_says() {
     assert_eq!(notices.len(), 3, "one notice per run: {notices:?}");
     assert!(notices[0].contains("(set by: human at "), "{notices:?}");
 }
+
+/// Round 2: `-q` treats the pre-run notice the same way in `doctor --fix`,
+/// `object mark-cleaned` and `blocker evaluate`: it drops it in all three.
+#[test]
+fn quiet_drops_the_pre_run_notice_everywhere() {
+    for quiet in [false, true] {
+        let h = Harness::new();
+        h.command
+            .answer("/opt/stub/check-api", CommandExit::Code(0));
+        register(&h, &["--check-command", CHECK]);
+        h.ok(&[
+            "brot",
+            "object",
+            "register",
+            "tmp/out.csv",
+            "--type",
+            "file",
+        ]);
+        h.ok(&[
+            "brot",
+            "blocker",
+            "add",
+            "obj_2",
+            "--condition",
+            "cloud-gone",
+            "--ref",
+            "gcp/my-proj/us-central1/run.service/api",
+        ]);
+        let q: &[&str] = if quiet { &["-q"] } else { &[] };
+        for cmd in [
+            &["brot", "blocker", "evaluate", "--all"][..],
+            &["brot", "doctor", "--fix", "--all"],
+        ] {
+            let mut args = cmd.to_vec();
+            args.extend_from_slice(q);
+            h.ok(&args);
+        }
+        let mut args = vec!["brot", "object", "mark-cleaned", "obj_1"];
+        args.extend_from_slice(q);
+        let _ = h.run_with(&args, &INFO);
+        let notices = h
+            .warnings
+            .borrow()
+            .iter()
+            .filter(|w| w.starts_with("running the check command"))
+            .count();
+        assert_eq!(h.command.calls().len(), 3, "quiet={quiet}");
+        assert_eq!(notices, if quiet { 0 } else { 3 }, "quiet={quiet}");
+    }
+}

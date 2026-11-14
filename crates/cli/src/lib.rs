@@ -422,8 +422,17 @@ where
         )
         .collect();
     let origin = origin_from_argv(&argv);
+    // The pre-run notice obeys `-q` for every command that runs check
+    // commands, as `doctor`'s warnings do.
+    let quiet = g.quiet;
+    let notice = |line: &str| {
+        if !quiet {
+            (rt.warn)(line);
+        }
+    };
     let call = Call {
         caller: &caller,
+        notice: &notice,
         cwd: rt.env.cwd.as_deref(),
         origin: &origin,
         forge: rt.forge,

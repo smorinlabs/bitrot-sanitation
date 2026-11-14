@@ -182,10 +182,10 @@ impl CommandPort for SystemProcess {
         let Some((program, args)) = argv.split_first() else {
             return not_started("the argument vector is empty".to_owned());
         };
-        // A signal already pending: start nothing.
+        // A signal already pending: start nothing (round 2, N7).
         if self.cancelled() {
             return CommandRun {
-                exit: CommandExit::Interrupted,
+                exit: CommandExit::Cancelled,
                 ..not_started(String::new())
             };
         }

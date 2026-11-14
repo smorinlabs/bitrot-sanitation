@@ -144,7 +144,7 @@ fn a_signal_kills_the_command_and_a_pending_one_starts_none() {
     std::fs::remove_file(&started).unwrap();
     let pending = SystemProcess::with_cancel(std::sync::Arc::new(|| true));
     let run = pending.run(&argv(&[&p]), Duration::from_secs(30));
-    assert_eq!(run.exit, CommandExit::Interrupted);
+    assert_eq!(run.exit, CommandExit::Cancelled, "not a run: never started");
     std::thread::sleep(Duration::from_millis(200));
     assert!(!started.exists(), "nothing was started");
 }

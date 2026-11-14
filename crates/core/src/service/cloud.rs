@@ -71,18 +71,50 @@ pub struct SetBy {
     pub session: Option<SessionId>,
     /// When.
     pub at: String,
-    /// The `update` action that set it.
+    /// The `update` action that set it, or the `import` action that
+    /// brought that action in.
     pub action: Option<ActionId>,
+    /// Whether the setting action came in with `db import`: then `trust`,
+    /// `session` and `at` are the import's, never the imported row's own
+    /// (P06 review round 2, N5).
+    pub imported: bool,
 }
 
 impl SetBy {
-    /// `human at 2026-…` or `agent, session ses_1, at 2026-…`.
+    /// `human at 2026-…`, `agent, session ses_1, at 2026-…`, or `imported
+    /// by agent, session ses_1, at 2026-…`.
     #[must_use]
     pub fn describe(&self) -> String {
-        match self.session {
+        let who = match self.session {
             Some(s) => format!("{}, session {s}, at {}", self.trust, self.at),
             None => format!("{} at {}", self.trust, self.at),
+        };
+        if self.imported {
+            format!("imported by {who}")
+        } else {
+            who
         }
+    }
+}
+
+/// What [`setters`] reads besides an object's own actions: this database's
+/// machine ID (an action written elsewhere came in with an import) and the
+/// newest `import` action.
+pub(super) struct Provenance {
+    machine_id: String,
+    import: Option<ActionRow>,
+}
+
+impl Provenance {
+    pub(super) fn read(r: &dyn crate::store::StoreRead) -> Result<Self, BrotError> {
+        Ok(Self {
+            machine_id: r.machine_id()?,
+            import: r
+                .actions(None)?
+                .into_iter()
+                .rev()
+                .find(|a| a.action == Action::Import),
+        })
     }
 }
 
@@ -97,6 +129,7 @@ pub(super) fn setters(
     actions: &[ActionRow],
     field: &str,
     stored: Option<&str>,
+    p: &Provenance,
 ) -> (Option<SetBy>, Option<SetBy>) {
     let set: Vec<(&ActionRow, Value)> = actions
         .iter()
@@ -106,26 +139,48 @@ pub(super) fn setters(
             d.get(field).cloned().map(|v| (a, v))
         })
         .collect();
-    let by = |a: &ActionRow| SetBy {
-        trust: a.trust,
-        session: a.session_id,
-        at: a.ts.clone(),
-        action: a.id,
+    let imported = |a: &ActionRow| a.machine_id != p.machine_id;
+    let by = |a: &ActionRow| match (imported(a), &p.import) {
+        (true, Some(i)) => SetBy {
+            trust: i.trust,
+            session: i.session_id,
+            at: i.ts.clone(),
+            action: i.id,
+            imported: true,
+        },
+        (true, None) => SetBy {
+            trust: Source::Unattributed,
+            session: None,
+            at: a.ts.clone(),
+            action: None,
+            imported: true,
+        },
+        (false, _) => SetBy {
+            trust: a.trust,
+            session: a.session_id,
+            at: a.ts.clone(),
+            action: a.id,
+            imported: false,
+        },
     };
     let current = argv_value(stored);
     let latest = set
         .last()
         .filter(|(_, v)| *v == current && !current.is_null())
         .map(|(a, _)| by(a));
-    if latest.as_ref().is_some_and(|s| s.trust == Source::Human) {
+    if latest
+        .as_ref()
+        .is_some_and(|s| s.trust == Source::Human && !s.imported)
+    {
         return (latest, None);
     }
     let skip = usize::from(latest.is_some());
+    // An imported row's trust is not evidence (N5).
     let earlier = set
         .iter()
         .rev()
         .skip(skip)
-        .find(|(a, _)| a.trust == Source::Human)
+        .find(|(a, _)| a.trust == Source::Human && !imported(a))
         .map(|(a, _)| by(a));
     (latest, earlier)
 }
@@ -439,6 +494,7 @@ impl Services<'_> {
                 &r.actions(Some(id))?,
                 "delete_command",
                 row.commands.delete_command.as_deref(),
+                &Provenance::read(r)?,
             );
             Ok(CloudClean {
                 object: summary(r, &row)?,
@@ -469,23 +525,37 @@ impl Services<'_> {
         purpose: &str,
         create_session: bool,
     ) -> Result<Existence, BrotError> {
-        // A program that is not an absolute path never runs (F2); the
+        let (set_by, earlier) = store::read(self.store, |r| {
+            let stored = require_object(r, id)?.commands.check_command;
+            Ok(setters(
+                &r.actions(Some(id))?,
+                "check_command",
+                stored.as_deref(),
+                &Provenance::read(r)?,
+            ))
+        })?;
+        // A check command no `update` action on this machine set (written
+        // into the database file, or matching only an imported action)
+        // never runs (P06 review round 2, F3): "recorded or not" is the
+        // whole rule.
+        let unrecorded = set_by.as_ref().is_none_or(|s| s.imported).then(|| {
+            format!(
+                "the check command of {id} was not set through brot on this machine (set by: \
+                 not recorded); a human must set it again with 'brot object update {id} \
+                 --check-command …'"
+            )
+        });
+        // A program that is not an absolute path never runs (F2); either
         // refusal is logged like a run.
-        let run = match crate::cloud::program_refusal(&check.argv) {
+        let run = match crate::cloud::program_refusal(&check.argv).or(unrecorded) {
             None => {
                 // Say what is about to run and who set it (F3).
-                let (set_by, earlier) = store::read(self.store, |r| {
-                    let stored = require_object(r, id)?.commands.check_command;
-                    Ok(setters(
-                        &r.actions(Some(id))?,
-                        "check_command",
-                        stored.as_deref(),
-                    ))
-                })?;
                 let shown = display_command(&check.argv).unwrap_or_else(|| {
                     format!("(cannot be shown on one line; see 'brot object view {id} -o json')")
                 });
-                let who = set_by.map_or_else(|| "not recorded".to_owned(), |s| s.describe());
+                let who = set_by
+                    .as_ref()
+                    .map_or_else(|| "not recorded".to_owned(), SetBy::describe);
                 let mut line = format!("running the check command of {id}: {shown} (set by: {who}");
                 if let Some(h) = earlier {
                     line.push_str(&format!("; an earlier one was set by {}", h.describe()));
@@ -504,6 +574,14 @@ impl Services<'_> {
                 program: None,
             },
         };
+        // A signal was already pending: nothing started, so nothing is
+        // logged; the operation stops (round 2, N7).
+        if run.exit == crate::ports::CommandExit::Cancelled {
+            return Err(BrotError::new(
+                ErrorCode::Interrupted,
+                "interrupted before a check command started; nothing was written",
+            ));
+        }
         let found = crate::cloud::existence(&run, check.timeout);
         let detail = crate::cloud::run_detail(&check.argv, &run, &found, purpose);
         let now = self.now();

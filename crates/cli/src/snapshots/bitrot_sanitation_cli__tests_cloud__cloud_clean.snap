@@ -36,6 +36,7 @@ expression: doc
     "set_by": {
       "action": "act_2",
       "at": "2026-11-12T09:00:00.000Z",
+      "imported": false,
       "session": null,
       "trust": "human"
     },

@@ -228,6 +228,9 @@ pub fn existence(run: &CommandRun, timeout: Duration) -> Existence {
         CommandExit::Interrupted => {
             Existence::Unknown("the check command was interrupted".to_owned())
         }
+        CommandExit::Cancelled => {
+            Existence::Unknown("the check command was not started: interrupted".to_owned())
+        }
         CommandExit::NotStarted(why) => {
             Existence::Unknown(format!("the check command could not start: {why}"))
         }
@@ -250,6 +253,7 @@ pub fn run_detail(argv: &[String], run: &CommandRun, found: &Existence, purpose:
         CommandExit::Signal(n) => (json!("signal"), n.map(|n| format!("signal {n}"))),
         CommandExit::TimedOut => (json!("timeout"), None),
         CommandExit::Interrupted => (json!("interrupted"), None),
+        CommandExit::Cancelled => (json!("cancelled"), None),
         CommandExit::NotStarted(why) => (json!("not-started"), Some(why.clone())),
         CommandExit::Refused(why) => (json!("refused"), Some(why.clone())),
         CommandExit::KillFailed(why) => (json!("kill-failed"), Some(why.clone())),

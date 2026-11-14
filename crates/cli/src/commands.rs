@@ -605,6 +605,8 @@ pub struct Call<'a> {
     pub origin: &'a str,
     /// The forge, for evaluating commands only (NFR-2a).
     pub forge: &'a dyn bitrot_sanitation_core::ports::ForgePort,
+    /// Names each check command before it runs; drops it under `-q`.
+    pub notice: &'a dyn Fn(&str),
     /// Runs check commands; `None` where none may run (design §11).
     pub command: Option<&'a dyn bitrot_sanitation_core::ports::CommandPort>,
     /// The effective configuration (design §13).
@@ -623,7 +625,7 @@ impl Call<'_> {
     fn checks(&self) -> Checks<'_> {
         self.command.map_or(
             Checks::Skip("check commands do not run in this process"),
-            |port| Checks::Run(port, self.warn),
+            |port| Checks::Run(port, self.notice),
         )
     }
 }

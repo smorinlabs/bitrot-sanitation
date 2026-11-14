@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 
+mod cloud;
 mod db;
 mod doctor;
 mod hook;
@@ -111,6 +112,7 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     blocker_evaluations_round_trip(&make());
     session_objects_ignore_evaluation_actions(&make());
     commands_round_trip(&make());
+    cloud::run(&make);
 }
 
 /// P06: `set_commands` writes the three command columns as given, every
