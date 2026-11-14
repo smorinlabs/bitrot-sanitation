@@ -141,6 +141,8 @@ pub enum Tri {
     True,
     /// The condition does not hold.
     False,
+    /// The condition does not hold, with a reason worth showing.
+    FalseBecause(String),
     /// It could not be decided, with the reason.
     Unknown(String),
 }
@@ -151,7 +153,7 @@ impl Tri {
     pub const fn as_str(&self) -> &'static str {
         match self {
             Tri::True => "true",
-            Tri::False => "false",
+            Tri::False | Tri::FalseBecause(_) => "false",
             Tri::Unknown(_) => "unknown",
         }
     }

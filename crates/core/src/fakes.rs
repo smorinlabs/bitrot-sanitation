@@ -227,6 +227,7 @@ pub struct FakeGit {
     ancestry: Mutex<BTreeSet<(String, String)>>,
     symbolic: Mutex<BTreeMap<String, String>>,
     failing: Mutex<bool>,
+    tips: Mutex<BTreeMap<String, String>>,
 }
 
 impl FakeGit {
@@ -261,7 +262,18 @@ impl FakeGit {
         self
     }
 
-    /// Make every later merge query fail, like a broken `git`.
+    /// Point the full ref `full_ref` at commit `sha` in every repository
+    /// (it must still exist in the repository). A ref without a tip set
+    /// here reads as `sha-<full_ref>`.
+    pub fn tip(&self, full_ref: &str, sha: &str) -> &Self {
+        self.tips
+            .lock()
+            .expect("fake git lock")
+            .insert(full_ref.to_owned(), sha.to_owned());
+        self
+    }
+
+    /// Make every later merge and `rev-parse` query fail, like a broken `git`.
     pub fn fail_merge_queries(&self) -> &Self {
         *self.failing.lock().expect("fake git lock") = true;
         self
@@ -332,6 +344,21 @@ impl GitPort for FakeGit {
                 .lock()
                 .expect("fake git lock")
                 .contains(&(ancestor.to_owned(), descendant.to_owned())))
+    }
+
+    fn rev_parse(&self, repo: &Path, full_ref: &str) -> io::Result<Option<String>> {
+        let r = self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        if *self.failing.lock().expect("fake git lock") {
+            return Err(io::Error::other("fatal: git failed"));
+        }
+        Ok(r.refs.contains(full_ref).then(|| {
+            self.tips
+                .lock()
+                .expect("fake git lock")
+                .get(full_ref)
+                .cloned()
+                .unwrap_or_else(|| format!("sha-{full_ref}"))
+        }))
     }
 
     fn symbolic_ref(&self, repo: &Path, name: &str) -> io::Result<Option<String>> {

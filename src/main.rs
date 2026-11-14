@@ -167,6 +167,10 @@ impl Parts {
             open_store: self.open.as_ref(),
             init_logging: &logging::init,
             forge: &self.forge,
+            warn: &|w| {
+                // A broken stderr does not fail the command.
+                let _ = writeln!(io::stderr().lock(), "warning: {w}");
+            },
         }
     }
 }

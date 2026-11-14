@@ -216,25 +216,44 @@ pub struct BranchMergedRef {
     pub reference: String,
     /// The base, as a full ref.
     pub base: String,
+    /// The branch's tip commit when the blocker was added; `None` in
+    /// references written before P03 recorded it.
+    pub tip: Option<String>,
+    /// Whether that tip was already contained in the base then.
+    pub contained_at_add: bool,
 }
 
 impl BranchMergedRef {
     /// The stored text form.
     #[must_use]
     pub fn to_text(&self) -> String {
-        format!("{} into {} in {}", self.reference, self.base, self.repo)
+        let head = match (&self.tip, self.contained_at_add) {
+            (None, _) => self.reference.clone(),
+            (Some(tip), false) => format!("{} at {tip}", self.reference),
+            (Some(tip), true) => format!("{} at {tip} (already merged)", self.reference),
+        };
+        format!("{head} into {} in {}", self.base, self.repo)
     }
 
-    /// Parse the stored text form.
+    /// Parse the stored text form, with or without a recorded tip.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
-        let (reference, rest) = text.split_once(" into ")?;
+        let (head, rest) = text.split_once(" into ")?;
         let (base, repo) = rest.split_once(" in ")?;
+        let (reference, tip, contained_at_add) = match head.split(' ').collect::<Vec<_>>()[..] {
+            [r] => (r, None, false),
+            [r, "at", tip] => (r, Some(tip), false),
+            [r, "at", tip, "(already", "merged)"] => (r, Some(tip), true),
+            _ => return None,
+        };
         let is_ref = |r: &str| r.starts_with("refs/") && !r.contains(char::is_whitespace);
-        (is_ref(reference) && is_ref(base) && repo.starts_with('/')).then(|| Self {
+        let tip_ok = tip.is_none_or(|t| !t.is_empty() && !t.starts_with('('));
+        (is_ref(reference) && is_ref(base) && tip_ok && repo.starts_with('/')).then(|| Self {
             repo: repo.to_owned(),
             reference: reference.to_owned(),
             base: base.to_owned(),
+            tip: tip.map(str::to_owned),
+            contained_at_add,
         })
     }
 }
@@ -306,10 +325,21 @@ pub fn branch_merged_reference(
     if base == reference {
         return Err(usage(format!("{reference} cannot be merged into itself")));
     }
+    let tip = ports
+        .git
+        .rev_parse(repo_path, &reference)
+        .map_err(|e| git_error("reading the branch tip", &e))?
+        .ok_or_else(|| usage(format!("branch {reference} does not exist in {repo}")))?;
+    let contained_at_add = ports
+        .git
+        .is_ancestor(repo_path, &reference, &base)
+        .map_err(|e| git_error("checking the branch against its base", &e))?;
     Ok(BranchMergedRef {
         repo,
         reference,
         base,
+        tip: Some(tip),
+        contained_at_add,
     }
     .to_text())
 }
@@ -325,10 +355,11 @@ fn branch_merged(reference: &str, ports: &EvalPorts<'_>) -> Tri {
         Ok(None) => return Tri::Unknown(format!("repository {} is gone", r.repo)),
         Err(e) => return Tri::Unknown(format!("checking {}: {e}", r.repo)),
     }
+    let mut tips = Vec::new();
     for full in [&r.reference, &r.base] {
-        match git.ref_exists(repo, full) {
-            Ok(true) => {}
-            Ok(false) => {
+        match git.rev_parse(repo, full) {
+            Ok(Some(sha)) => tips.push(sha),
+            Ok(None) => {
                 return Tri::Unknown(format!(
                     "{full} no longer exists in {}; cannot tell whether it was merged",
                     r.repo
@@ -338,6 +369,14 @@ fn branch_merged(reference: &str, ports: &EvalPorts<'_>) -> Tri {
         }
     }
     match git.is_ancestor(repo, &r.reference, &r.base) {
+        // Already in the base when the blocker was added and not moved
+        // since: the work it waits for has not happened yet (P03 F1).
+        Ok(true) if r.contained_at_add && r.tip.as_deref() == tips.first().map(String::as_str) => {
+            Tri::FalseBecause(format!(
+                "{} has no commits beyond {} since the blocker was added",
+                r.reference, r.base
+            ))
+        }
         Ok(true) => Tri::True,
         Ok(false) => Tri::False,
         Err(e) => Tri::Unknown(format!("git merge-base: {e}")),

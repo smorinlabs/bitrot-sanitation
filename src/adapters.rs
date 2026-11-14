@@ -124,6 +124,14 @@ impl GitPort for GitCli {
         }
     }
 
+    fn rev_parse(&self, repo: &Path, full_ref: &str) -> io::Result<Option<String>> {
+        if !self.ref_exists(repo, full_ref)? {
+            return Ok(None);
+        }
+        let spec = format!("{full_ref}^{{commit}}");
+        Self::stdout_line(repo, &["rev-parse", "--verify", "--end-of-options", &spec]).map(Some)
+    }
+
     fn symbolic_ref(&self, repo: &Path, name: &str) -> io::Result<Option<String>> {
         let out = Self::run(repo, &["symbolic-ref", "-q", "--", name])?;
         match out.status.code() {

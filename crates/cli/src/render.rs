@@ -37,6 +37,8 @@ pub enum Rendered {
     SessionDetail(Box<SessionDetail>),
     /// `blocker evaluate`.
     Evaluations(Vec<BlockerEvaluation>),
+    /// `blocker add`: the new blocker and its hints (also warned on stderr).
+    BlockerAdded(BlockerView, Vec<String>),
 }
 
 fn json_line(out: &mut dyn Write, v: &impl Serialize) -> io::Result<()> {
@@ -208,7 +210,9 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
             };
             writeln!(out, "{}  [{how}]", object_line(&m.object, false))
         }
-        Rendered::Blocker(b) => writeln!(out, "{}", blocker_line(b)),
+        Rendered::Blocker(b) | Rendered::BlockerAdded(b, _) => {
+            writeln!(out, "{}", blocker_line(b))
+        }
         Rendered::Blockers(v) if v.is_empty() => writeln!(out, "no unresolved blockers in scope"),
         Rendered::Blockers(v) => v
             .iter()
@@ -248,7 +252,7 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Objects(v) => v.iter().map(|o| o.id.to_string()).collect(),
         Rendered::ObjectDetail(d) => vec![d.summary.id.to_string()],
         Rendered::MarkCleaned(m) => vec![m.object.id.to_string()],
-        Rendered::Blocker(b) => vec![b.id.to_string()],
+        Rendered::Blocker(b) | Rendered::BlockerAdded(b, _) => vec![b.id.to_string()],
         Rendered::Blockers(v) => v.iter().map(|b| b.id.to_string()).collect(),
         Rendered::Sessions(v) => v.iter().map(|s| s.id.to_string()).collect(),
         Rendered::SessionDetail(d) => vec![d.summary.id.to_string()],
@@ -267,6 +271,7 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::ObjectDetail(d) => json!({ "object": d }),
         Rendered::MarkCleaned(m) => json!(m),
         Rendered::Blocker(b) => json!({ "blocker": b }),
+        Rendered::BlockerAdded(b, hints) => json!({ "blocker": b, "hints": hints }),
         Rendered::Blockers(v) => json!({ "blockers": v }),
         Rendered::Sessions(v) => json!({ "sessions": v }),
         Rendered::SessionDetail(d) => json!({ "session": d }),

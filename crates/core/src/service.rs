@@ -26,7 +26,7 @@ use crate::types::{
 
 mod evaluate;
 
-pub use evaluate::BlockerEvaluation;
+pub use evaluate::{BlockerEvaluation, blocker_hints};
 
 /// Facts about this machine and binary, recorded on every action
 /// (FR-OBJ-11, FR-HOOK-5b). The facade gathers them.

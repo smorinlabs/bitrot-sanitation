@@ -181,19 +181,30 @@ mod slow {
                 &ports,
             )
         };
+        let sha = |r: &str| g.rev_parse(&common, r).unwrap().expect("the ref exists");
+        assert_eq!(g.rev_parse(&common, "refs/heads/nope").unwrap(), None);
+        // feat points at a commit main already contains: the fresh-branch guard.
         let feat = reference("feat");
         assert_eq!(
             feat,
             format!(
-                "refs/heads/feat into refs/heads/main in {}",
+                "refs/heads/feat at {} (already merged) into refs/heads/main in {}",
+                sha("refs/heads/feat"),
                 common.display()
             )
         );
-        assert_eq!(eval(&feat), Tri::True);
+        assert!(matches!(eval(&feat), Tri::FalseBecause(_)));
         let wip = reference("wip");
         assert_eq!(eval(&wip), Tri::False);
         git(&repo, &["merge", "-q", "--no-edit", "wip"]);
         assert_eq!(eval(&wip), Tri::True);
+        // feat gets a commit of its own, and it is merged.
+        git(&repo, &["switch", "-q", "feat"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "feat work"]);
+        assert_eq!(eval(&feat), Tri::False);
+        git(&repo, &["switch", "-q", "main"]);
+        git(&repo, &["merge", "-q", "--no-edit", "feat"]);
+        assert_eq!(eval(&feat), Tri::True);
         git(&repo, &["branch", "-q", "-D", "feat"]);
         assert!(matches!(eval(&feat), Tri::Unknown(_)));
         assert!(forge.calls().is_empty());

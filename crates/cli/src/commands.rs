@@ -431,7 +431,9 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                     ));
                 }
             };
-            Rendered::Blocker(svc.blocker_add(caller, object, &spec, call.cwd)?)
+            let added = svc.blocker_add(caller, object, &spec, call.cwd)?;
+            let hints = bitrot_sanitation_core::service::blocker_hints(&added);
+            Rendered::BlockerAdded(added, hints)
         }
         Command::Blocker(BlockerCmd::List { mine: _, all }) => Rendered::Blockers(
             svc.blocker_list(caller, if all { Scope::All } else { Scope::Caller })?,

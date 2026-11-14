@@ -99,3 +99,71 @@ fn blocker_evaluate_uses_gh_from_path_and_records_the_result() {
         .success()
         .stdout(contains("blocker-evaluate"));
 }
+
+/// P03 F1 through the binary: the fresh-branch warning goes to stderr.
+#[test]
+fn blocker_add_on_a_branch_already_in_its_base_warns_on_stderr() {
+    let dir = support::temp_dir("cli-fresh");
+    let repo = dir.join("x");
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+    git(&["branch", "feat"]);
+    let db = dir.join("brot.db");
+    let run = |args: &[&str]| {
+        let mut cmd = cargo_bin_cmd!("brot");
+        cmd.timeout(Duration::from_secs(10))
+            .current_dir(&repo)
+            .args(args)
+            .env("BROT_DB", &db)
+            .env("HOME", &dir)
+            .env_remove("BROT_OUTPUT");
+        for key in SESSION_ENV {
+            cmd.env_remove(key);
+        }
+        cmd.assert()
+    };
+    let path = repo.join("f.txt");
+    std::fs::write(&path, "x").unwrap();
+    run(&[
+        "object",
+        "register",
+        path.to_str().unwrap(),
+        "--type",
+        "file",
+    ])
+    .success();
+    run(&[
+        "blocker",
+        "add",
+        "obj_1",
+        "--condition",
+        "branch-merged",
+        "--ref",
+        "feat",
+        "--base",
+        "main",
+    ])
+    .success()
+    .stdout(contains("(already merged) into refs/heads/main"))
+    .stderr(
+        "warning: refs/heads/feat has no commits beyond refs/heads/main yet; blk_1 stays \
+         open until the branch gets commits and they are merged\n",
+    );
+    run(&["blocker", "evaluate"]).success().stdout(contains(
+        "false (refs/heads/feat has no commits beyond refs/heads/main since the blocker was added)",
+    ));
+}

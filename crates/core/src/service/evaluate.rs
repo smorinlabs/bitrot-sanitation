@@ -15,7 +15,8 @@ use crate::model::{
 use crate::ports::{EvalPorts, ForgePort};
 use crate::store::{self, StoreRead};
 use crate::types::{
-    Condition, RawLocator, Tri, branch_merged_reference, condition_owner, evaluate_declared,
+    BranchMergedRef, Condition, RawLocator, Tri, branch_merged_reference, condition_owner,
+    evaluate_declared,
 };
 
 /// Whether blockers on an object in `status` are evaluated: not on a
@@ -39,6 +40,28 @@ fn object_cleaned(r: &dyn StoreRead, reference: Option<&str>) -> Result<Tri, Bro
         Some(_) => Tri::False,
         None => Tri::Unknown(format!("no object {id}")),
     })
+}
+
+/// Hints to show after adding blocker `b` (P03 F1): a `branch-merged`
+/// blocker on a branch its base already contains stays open until the
+/// branch gets commits of its own and they are merged.
+#[must_use]
+pub fn blocker_hints(b: &BlockerView) -> Vec<String> {
+    let parsed = match (b.condition, b.reference.as_deref()) {
+        (Some(ConditionKind::BranchMerged), Some(r)) => BranchMergedRef::parse(r),
+        _ => None,
+    };
+    parsed
+        .filter(|r| r.contained_at_add)
+        .map(|r| {
+            format!(
+                "{} has no commits beyond {} yet; {} stays open until the branch gets \
+                 commits and they are merged",
+                r.reference, r.base, b.id
+            )
+        })
+        .into_iter()
+        .collect()
 }
 
 /// One blocker evaluated by `blocker evaluate`.
@@ -166,7 +189,7 @@ impl Services<'_> {
                     blocker,
                     result: tri.as_str(),
                     reason: match tri {
-                        Tri::Unknown(r) => Some(r),
+                        Tri::Unknown(r) | Tri::FalseBecause(r) => Some(r),
                         _ => None,
                     },
                     changed,
@@ -341,7 +364,7 @@ mod tests {
     #[test]
     fn branch_merged_stores_repository_full_ref_and_base() {
         let w = World::new();
-        let want = "refs/heads/feat into refs/heads/main in /r/x/.git";
+        let want = "refs/heads/feat at sha-refs/heads/feat into refs/heads/main in /r/x/.git";
         let add = |r, b| w.add(ConditionKind::BranchMerged, r, b);
         assert_eq!(add("feat", Some("main")).unwrap().as_deref(), Some(want));
         assert_eq!(
@@ -358,7 +381,39 @@ mod tests {
             .symbolic("refs/remotes/origin/HEAD", "refs/remotes/origin/main");
         assert_eq!(
             add("feat", None).unwrap().as_deref(),
-            Some("refs/heads/feat into refs/remotes/origin/main in /r/x/.git")
+            Some(
+                "refs/heads/feat at sha-refs/heads/feat into refs/remotes/origin/main in /r/x/.git"
+            )
+        );
+    }
+
+    /// P03 F1: adding a blocker on a branch its base already contains
+    /// gives a hint; any other blocker gives none.
+    #[test]
+    fn a_branch_already_in_its_base_gets_a_hint() {
+        let w = World::new();
+        let o = w.object();
+        let spec = |reference: &str| BlockerSpec::Checked {
+            condition: ConditionKind::BranchMerged,
+            reference: reference.to_owned(),
+            base: Some("main".to_owned()),
+        };
+        let add = |reference| {
+            w.svc()
+                .blocker_add(&human(), o, &spec(reference), Path::new("/r/x/src"))
+                .unwrap()
+        };
+        let pending = add("feat");
+        assert!(super::blocker_hints(&pending).is_empty());
+        w.git.merged("refs/heads/feat", "refs/heads/main");
+        let fresh = add("refs/heads/feat");
+        assert_eq!(
+            super::blocker_hints(&fresh),
+            vec![format!(
+                "refs/heads/feat has no commits beyond refs/heads/main yet; {} stays open \
+                 until the branch gets commits and they are merged",
+                fresh.id
+            )]
         );
     }
 
@@ -469,7 +524,6 @@ mod tests {
     fn true_results_satisfy_blockers_and_update_the_object() {
         let w = World::new();
         w.forge.pr(PR, PrState::Merged);
-        w.git.merged("refs/heads/feat", "refs/heads/main");
         let a = w.object();
         let pr = w.block(a, ConditionKind::PrMergedOrClosed, PR);
         let gone = w.block(a, ConditionKind::PathAbsent, "/r/x/src/never.rs");
@@ -477,6 +531,8 @@ mod tests {
         let hold = w.hold(a);
         let b = w.register_file(&human(), OTHER);
         let merged = w.block(b, ConditionKind::BranchMerged, "feat");
+        // Merged after the blocker was added, so the work it waited for landed.
+        w.git.merged("refs/heads/feat", "refs/heads/main");
         let cleaned = w.block(b, ConditionKind::ObjectCleaned, &a.to_string());
 
         let out = w.evaluate(&human(), Scope::All);

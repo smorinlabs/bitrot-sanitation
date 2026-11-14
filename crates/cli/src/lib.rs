@@ -132,6 +132,8 @@ pub struct Runtime<'a> {
     pub init_logging: &'a dyn Fn(Option<LogLevel>),
     /// Forge port (network); only evaluating commands use it.
     pub forge: &'a dyn ForgePort,
+    /// Writes one warning line to stderr (the library owns no stream).
+    pub warn: &'a dyn Fn(&str),
 }
 
 /// Global flags (design §12.1; R4.1, R4.4, R4.5).
@@ -375,6 +377,11 @@ where
         forge: rt.forge,
     };
     let result = commands::execute(command, &svc, &call).map_err(fail)?;
+    if let render::Rendered::BlockerAdded(_, hints) = &result
+        && !g.quiet
+    {
+        hints.iter().for_each(|h| (rt.warn)(h));
+    }
     render::render(&result, format, out).map_err(CliError::Stdout)
 }
 

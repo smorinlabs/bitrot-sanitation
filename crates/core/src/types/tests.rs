@@ -624,11 +624,26 @@ mod evaluate {
         )
     }
 
+    /// A reference in the pre-tip form: no recorded tip, old evaluation.
     fn merged_ref(r: &str, base: &str) -> String {
         BranchMergedRef {
             repo: "/r/x/.git".to_owned(),
             reference: r.to_owned(),
             base: base.to_owned(),
+            tip: None,
+            contained_at_add: false,
+        }
+        .to_text()
+    }
+
+    /// A reference that recorded `tip` and whether it was contained.
+    fn tipped_ref(r: &str, base: &str, tip: &str, contained: bool) -> String {
+        BranchMergedRef {
+            repo: "/r/x/.git".to_owned(),
+            reference: r.to_owned(),
+            base: base.to_owned(),
+            tip: Some(tip.to_owned()),
+            contained_at_add: contained,
         }
         .to_text()
     }
@@ -731,6 +746,9 @@ mod evaluate {
         fn symbolic_ref(&self, _: &Path, _: &str) -> io::Result<Option<String>> {
             Err(broken())
         }
+        fn rev_parse(&self, _: &Path, _: &str) -> io::Result<Option<String>> {
+            Err(broken())
+        }
     }
 
     impl ForgePort for Failing {
@@ -773,6 +791,9 @@ mod evaluate {
         fn symbolic_ref(&self, _: &Path, _: &str) -> io::Result<Option<String>> {
             panic!("git called")
         }
+        fn rev_parse(&self, _: &Path, _: &str) -> io::Result<Option<String>> {
+            panic!("git called")
+        }
     }
 
     impl ForgePort for Untouchable {
@@ -785,7 +806,12 @@ mod evaluate {
     fn sample(kind: ConditionKind) -> String {
         match kind {
             ConditionKind::PathAbsent => "/r/x/src/a.rs".to_owned(),
-            ConditionKind::BranchMerged => merged_ref("refs/heads/feat", "refs/heads/main"),
+            ConditionKind::BranchMerged => tipped_ref(
+                "refs/heads/feat",
+                "refs/heads/main",
+                "sha-refs/heads/feat",
+                false,
+            ),
             ConditionKind::PrMergedOrClosed => PR.to_owned(),
             ConditionKind::ObjectCleaned => "obj_1".to_owned(),
             ConditionKind::CloudGone => "gcp/p/us-central1/run.service/api".to_owned(),
@@ -888,13 +914,37 @@ mod evaluate {
             "/r/x into y in z/.git",
             "/r/ünï:code/.git",
         ] {
-            let r = BranchMergedRef {
-                repo: repo.to_owned(),
-                reference: "refs/heads/feat/x".to_owned(),
-                base: "refs/remotes/origin/main".to_owned(),
-            };
-            let text = r.to_text();
-            assert_eq!(BranchMergedRef::parse(&text), Some(r), "{text}");
+            for (tip, contained_at_add) in [
+                (None, false),
+                (Some("0123abcd".to_owned()), false),
+                (Some("0123abcd".to_owned()), true),
+            ] {
+                let r = BranchMergedRef {
+                    repo: repo.to_owned(),
+                    reference: "refs/heads/feat/x".to_owned(),
+                    base: "refs/remotes/origin/main".to_owned(),
+                    tip,
+                    contained_at_add,
+                };
+                let text = r.to_text();
+                assert_eq!(BranchMergedRef::parse(&text), Some(r), "{text}");
+            }
+        }
+        assert_eq!(
+            tipped_ref("refs/heads/feat", "refs/heads/main", "ab12", false),
+            "refs/heads/feat at ab12 into refs/heads/main in /r/x/.git"
+        );
+        assert_eq!(
+            tipped_ref("refs/heads/feat", "refs/heads/main", "ab12", true),
+            "refs/heads/feat at ab12 (already merged) into refs/heads/main in /r/x/.git"
+        );
+        for bad in [
+            "refs/heads/feat at into refs/heads/main in /r",
+            "refs/heads/feat at ab12 extra into refs/heads/main in /r",
+            "refs/heads/feat ab12 into refs/heads/main in /r",
+            "refs/heads/feat at ab12 (already into refs/heads/main in /r",
+        ] {
+            assert_eq!(BranchMergedRef::parse(bad), None, "{bad:?}");
         }
         assert_eq!(
             merged_ref("refs/heads/feat", "refs/heads/main"),
@@ -925,12 +975,18 @@ mod evaluate {
         let ports = Ports { fs: &fs, git: &git };
         let feat = branch_loc(&git, &fs, "feat");
         let r = |base| branch_merged_reference(&feat, base, &ports);
-        let want = |base: &str| merged_ref("refs/heads/feat", base);
-        assert_eq!(r(Some("main")).unwrap(), want("refs/heads/main"));
-        assert_eq!(r(Some("refs/heads/main")).unwrap(), want("refs/heads/main"));
+        // feat is already contained in main, but not in origin/main.
+        let want = |base: &str, contained| {
+            tipped_ref("refs/heads/feat", base, "sha-refs/heads/feat", contained)
+        };
+        assert_eq!(r(Some("main")).unwrap(), want("refs/heads/main", true));
+        assert_eq!(
+            r(Some("refs/heads/main")).unwrap(),
+            want("refs/heads/main", true)
+        );
         assert_eq!(
             r(Some("origin/main")).unwrap(),
-            want("refs/remotes/origin/main")
+            want("refs/remotes/origin/main", false)
         );
         for bad in ["nope", "refs/heads/nope", "", "feat", "refs/heads/feat"] {
             let e = r(Some(bad)).unwrap_err();
@@ -941,7 +997,52 @@ mod evaluate {
         assert_eq!(e.code, ErrorCode::Usage);
         assert!(e.message.contains("--base"), "{}", e.message);
         git.symbolic("refs/remotes/origin/HEAD", "refs/remotes/origin/main");
-        assert_eq!(r(None).unwrap(), want("refs/remotes/origin/main"));
+        assert_eq!(r(None).unwrap(), want("refs/remotes/origin/main", false));
+        // A branch that does not exist has no tip to wait on.
+        let never = branch_loc(&git, &fs, "never");
+        let e = branch_merged_reference(&never, Some("main"), &ports).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage);
+    }
+
+    /// P03 F1: a branch already contained in its base when the blocker was
+    /// added must gain commits of its own and have them merged; the old
+    /// reference form keeps the old rule.
+    #[test]
+    fn branch_merged_guards_a_branch_with_no_commits_of_its_own() {
+        let (fs, git) = merge_world();
+        let forge = FakeForge::new();
+        let e = |r: &str| eval("branch", ConditionKind::BranchMerged, r, &fs, &git, &forge);
+        let tip = "sha-refs/heads/feat";
+        let fresh = tipped_ref("refs/heads/feat", "refs/heads/main", tip, true);
+        assert_eq!(
+            e(&fresh),
+            Tri::FalseBecause(
+                "refs/heads/feat has no commits beyond refs/heads/main since the blocker was added"
+                    .to_owned()
+            )
+        );
+        assert_eq!(e(&fresh).as_str(), "false");
+        let later = tipped_ref("refs/heads/feat", "refs/heads/main", tip, false);
+        assert_eq!(e(&later), Tri::True, "not contained at add, merged now");
+        let wip = tipped_ref(
+            "refs/heads/wip",
+            "refs/heads/main",
+            "sha-refs/heads/wip",
+            false,
+        );
+        assert_eq!(e(&wip), Tri::False);
+        assert_eq!(
+            e(&merged_ref("refs/heads/feat", "refs/heads/main")),
+            Tri::True,
+            "a reference without a tip evaluates the old way"
+        );
+        // The branch got commits and they were merged: the tip moved.
+        git.tip("refs/heads/feat", "sha-new");
+        assert_eq!(e(&fresh), Tri::True);
+        // C3: a failing rev-parse or merge query is unknown.
+        git.fail_merge_queries();
+        assert!(matches!(e(&fresh), Tri::Unknown(_)));
+        assert!(matches!(e(&later), Tri::Unknown(_)));
     }
 
     #[test]

@@ -82,6 +82,13 @@ pub trait GitPort: Send + Sync {
     /// # Errors
     /// `git` failed.
     fn symbolic_ref(&self, repo: &Path, name: &str) -> io::Result<Option<String>>;
+
+    /// The commit SHA the full ref points to (`git rev-parse --verify`);
+    /// `Ok(None)` when the ref does not exist.
+    ///
+    /// # Errors
+    /// `git` failed for a reason other than a missing ref.
+    fn rev_parse(&self, repo: &Path, full_ref: &str) -> io::Result<Option<String>>;
 }
 
 /// Wall-clock time.

@@ -19,6 +19,7 @@ pub struct Harness {
     pub types: TypeRegistry,
     pub env: CallEnv,
     pub forge: FakeForge,
+    pub warnings: std::cell::RefCell<Vec<String>>,
 }
 
 impl Harness {
@@ -42,6 +43,7 @@ impl Harness {
                 ..CallEnv::default()
             },
             forge: FakeForge::new(),
+            warnings: std::cell::RefCell::default(),
         }
     }
 
@@ -59,6 +61,7 @@ impl Harness {
             open_store: &open,
             init_logging: &|_| {},
             forge: &self.forge,
+            warn: &|w| self.warnings.borrow_mut().push(w.to_owned()),
         };
         let mut out = Vec::new();
         let result = crate::run(args.iter().copied(), &rt, &mut out);
@@ -355,7 +358,7 @@ fn checked_references_are_canonical() {
                 "main"
             ]
         ),
-        "blk_3  obj_2  checked  open  branch-merged refs/heads/feat into refs/heads/main in /Users/s/r/x/.git\n"
+        "blk_3  obj_2  checked  open  branch-merged refs/heads/feat at sha-refs/heads/feat into refs/heads/main in /Users/s/r/x/.git\n"
     );
     assert_eq!(
         add(
@@ -443,4 +446,63 @@ fn blocker_evaluate_command() {
         h.err(&["brot", "blocker", "evaluate", "--mine", "--all"]),
         "BROT201"
     );
+}
+
+/// P03 F1: a `branch-merged` blocker on a branch its base already contains
+/// warns on stderr and carries the hint in JSON; `--quiet` drops the
+/// stderr line only.
+#[test]
+fn a_fresh_branch_blocker_warns() {
+    use bitrot_sanitation_core::fakes::FakeRepo;
+    let mut h = scenario();
+    h.fs.dir("/Users/s/r/x/.git");
+    h.git.repo(FakeRepo {
+        common_dir: "/Users/s/r/x/.git".into(),
+        worktrees: vec!["/Users/s/r/x".into()],
+        remotes: std::collections::BTreeMap::new(),
+        refs: ["refs/heads/main".to_owned(), "refs/heads/feat".to_owned()].into(),
+    });
+    h.git.merged("refs/heads/feat", "refs/heads/main");
+    h.env.cwd = Some("/Users/s/r/x".into());
+    let args = |extra: &[&'static str]| {
+        let mut a = vec![
+            "brot",
+            "blocker",
+            "add",
+            "obj_2",
+            "--condition",
+            "branch-merged",
+            "--ref",
+            "feat",
+            "--base",
+            "main",
+        ];
+        a.extend_from_slice(extra);
+        a
+    };
+    let hint = "refs/heads/feat has no commits beyond refs/heads/main yet; blk_3 stays open \
+                until the branch gets commits and they are merged";
+    let out = h.ok(&args(&[]));
+    assert!(
+        out.contains("(already merged) into refs/heads/main"),
+        "{out}"
+    );
+    assert_eq!(*h.warnings.borrow(), vec![hint.to_owned()]);
+    let v = json(&h.ok(&args(&["--json"])));
+    assert_eq!(
+        v["hints"],
+        serde_json::json!([hint.replace("blk_3", "blk_4")])
+    );
+    assert_eq!(h.warnings.borrow().len(), 2);
+    h.ok(&args(&["-q"]));
+    assert_eq!(
+        h.warnings.borrow().len(),
+        2,
+        "--quiet drops the stderr line"
+    );
+    let v = json(&h.ok(&[
+        "brot", "blocker", "add", "obj_2", "--text", "wait", "--json",
+    ]));
+    assert_eq!(v["hints"], serde_json::json!([]));
+    assert_eq!(h.warnings.borrow().len(), 2);
 }
