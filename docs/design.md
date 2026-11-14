@@ -105,10 +105,11 @@ The library writes to no process stream and installs no signal handler (R67 laye
                                                      └──► quarantined ──purge──► cleaned
                                                                      └─restore─► active
  any status ──(object found missing by doctor/clean)──► gone
- any status ──(object validate --keep)──────────────► keep   (never cleanable until updated)
+ active/blocked/ready ──(object update --status keep, validate --keep)──► keep   (never cleanable until unpinned)
+ keep ──(object update --status active; agent or human only)──► active/blocked
 ```
 
-`cleaning` is written by the stage-10 claim transaction (§9), before any effect runs. While an object is `cleaning`, writes that could change its plan refuse with `BROT508`. A crash therefore leaves `cleaning` behind; `brot doctor` reports it, and `doctor --fix` resolves it by the recovery rules in §8.3. `status_checked_at` and `status_reason` are written with every status change (FR-OBJ-4b).
+`cleaning` is written by the stage-10 claim transaction (§9), before any effect runs. While an object is `cleaning`, writes that could change its plan refuse with `BROT508`. A crash therefore leaves `cleaning` behind; `brot doctor` reports it, and `doctor --fix` resolves it by the recovery rules in §8.3. `status_checked_at` and `status_reason` are written with every status change (FR-OBJ-4b). As built (v0.2.1): `status_checked_at` moves only on a status change or an existence check (`object mark-cleaned`); notes, links, blocker adds and a plain `object validate` move `updated_at` only. Pinning is allowed only from `active`, `blocked` or `ready`, and unpinning only from `keep`; any other current status refuses with `BROT503`, and `cleaning` with `BROT508`. Unpinning makes an object cleanable again, so it needs an `agent` or `human` caller (`BROT402`); pinning is open to every caller.
 
 ---
 
@@ -119,7 +120,7 @@ The library writes to no process stream and installs no signal handler (R67 laye
 | Statement | Why | Source |
 |---|---|---|
 | `PRAGMA journal_mode = WAL` | Readers do not block writers (NFR-STO-2). The mode persists in the file, so it is set once at create time: a connection that reads a mode other than `wal` converts the file under `migrate.lock` (§4), because the conversion returns `SQLITE_BUSY` without consulting `busy_timeout` when another process has the new file open (found by the P02-TS03 race test). | sqlite.org/wal.html: "readers do not block writers and a writer does not block readers" |
-| `PRAGMA busy_timeout = 5000` | Waits up to 5 s for a lock instead of failing at once. Hook processes override it to 250 ms (§5). | sqlite.org/pragma.html#pragma_busy_timeout |
+| `PRAGMA busy_timeout = 5000` | Waits up to 5 s for a lock instead of failing at once. As built (v0.2.1): a `busy_handler` with the same deadline replaces the pragma (which then reads 0), so SIGINT/SIGTERM can end the wait; the `migrate.lock` wait polls `try_lock` for the same reason. Hook processes override it to 250 ms (§5). | sqlite.org/pragma.html#pragma_busy_timeout |
 | `PRAGMA foreign_keys = ON` | Enforces the references below. It is set before any transaction on every connection. | sqlite.org/foreignkeys.html: enforcement "must be enabled separately for each database connection"; pragma.html: it "is a no-op within a transaction" |
 | `PRAGMA synchronous = FULL` | FR-SES-6 asks for durable writes. `NORMAL` is the common WAL pairing, but a commit under it "might roll back following a power loss or system crash". `FULL` adds one WAL sync per commit; the P04 latency benchmark (V1) measures what that costs on the hook path. | sqlite.org/pragma.html#pragma_synchronous |
 
@@ -263,6 +264,12 @@ CREATE TRIGGER action_log_no_update BEFORE UPDATE ON action_log
 CREATE TRIGGER action_log_no_delete BEFORE DELETE ON action_log
   WHEN (SELECT value FROM meta WHERE key = 'prune_in_progress') IS NULL
   BEGIN SELECT RAISE(ABORT, 'action_log is append-only'); END;
+-- Migration 2 (v0.2.1): REPLACE deletes the old row without firing delete
+-- triggers, so refuse an insert onto an existing positive ID. An
+-- auto-assigned ID reads as -1 in a BEFORE INSERT trigger, hence the guard.
+CREATE TRIGGER action_log_no_replace BEFORE INSERT ON action_log
+  WHEN NEW.id > 0 AND EXISTS (SELECT 1 FROM action_log WHERE id = NEW.id)
+  BEGIN SELECT RAISE(ABORT, 'action_log is append-only'); END;
 ```
 
 The action-list extension beyond FR-OBJ-11's ten names covers other requirements that must be logged:
@@ -282,7 +289,7 @@ FR-OBJ-11's ten names are a subset, unchanged.
 
 ### 3.4 Trust is derived, never stored twice
 
-An object's trust is `max(registrations.source)` under the order `human > agent-requested > agent > hook > unattributed` (FR-OBJ-5a). `needs_validation` is set when every registration is `hook` or `unattributed`, or when an `unattributed` registration is the only non-hook one (FR-HOOK-5). It is cleared by `object validate` or by an explicit `agent`/`human` registration (FR-OBJ-5b). Both effects are written in the same transaction as the registration. As built (P02): the flag is set only when a `hook` or `unattributed` registration *creates* the object; a later such registration leaves it unchanged, so a validated object stays valid. Re-registering a `cleaned` or `gone` object makes it `active` again.
+An object's trust is `max(registrations.source)` under the order `human > agent-requested > agent > hook > unattributed` (FR-OBJ-5a). `needs_validation` is set when every registration is `hook` or `unattributed`, or when an `unattributed` registration is the only non-hook one (FR-HOOK-5). It is cleared by `object validate` or by an explicit `agent`/`human` registration (FR-OBJ-5b). Both effects are written in the same transaction as the registration. As built (v0.2.1): the flag is set when a `hook` or `unattributed` registration *creates* the object or revives a `cleaned` or `gone` one; a later such registration on a live object leaves it unchanged, so a validated object stays valid. Re-registering a `cleaned` or `gone` object makes it `active` again. `object validate` needs an `agent` or `human` caller; `hook` and `unattributed` get `BROT402`.
 
 ### 3.5 Writers keep status current (FR-OBJ-4a)
 
@@ -799,10 +806,10 @@ stale-after = "6h"
 | `BROT205` | 2 | Consent needed but prompting unavailable (`--no-input`, no TTY) |
 | `BROT301` | 3 | Object, session, or blocker not found |
 | `BROT401` | 4 | `gh` not authenticated |
-| `BROT402` | 4 | Trust level not allowed for this action (check command, `--as-human`, `--force` without TTY) |
+| `BROT402` | 4 | Trust level not allowed for this action (check command, `--as-human`, `--force` without TTY, `object validate` or unpin from a `hook`/`unattributed` caller) |
 | `BROT501` | 5 | Database schema newer than this binary |
 | `BROT502` | 5 | Stored status was stale; corrected (only reported under `--dry-run`), clean refused (FR-OBJ-4c) |
-| `BROT503` | 5 | Not cleanable: blockers, `needs_validation`, or `keep`; also `object mark-cleaned` finding the object still present (the check is recorded) |
+| `BROT503` | 5 | Not cleanable: blockers, `needs_validation`, or `keep`; also `object mark-cleaned` finding the object still present (the check is recorded), and a pin or unpin from a status that does not allow it (§2) |
 | `BROT504` | 5 | Type check refused (overridable) |
 | `BROT505` | 5 | Deny list (never overridable) |
 | `BROT506` | 5 | Sanity pass refused (overridable) |

@@ -106,6 +106,46 @@ obj_1  file  /Users/s/tmp/out.csv  active  (human, 2 registrations)
 
 ---
 
+## [~] Project P07: P02 review fixes (v0.2.1)
+**Goal/Requirement**: Fix the defects a post-merge code review (`/code-review xhigh` on `main` at `7a4646d`) found in the P02 code, before P03 builds on it.
+- Every fix lands with a test that failed before it
+- Released as patch v0.2.1; no data migration needed (no v0.2.0 database exists in use)
+
+**Out of Scope**
+- Review finding 15 (`--ref` validation and repo binding for `branch-merged` / `cloud-gone`): moved to P03, which builds the evaluator
+
+### Tests & Tasks
+- [x] [P07-T01] Refuse `INSERT OR REPLACE` onto existing `action_log` rows (migration 2, `action_log_no_replace`) — finding 1
+- [x] [P07-T02] `object validate` and unpin need an `agent` or `human` caller (`BROT402`) — finding 2
+- [x] [P07-T03] Strip userinfo from `scheme://` remote URLs before storing; leave scp-style addresses as is — finding 3
+- [x] [P07-T04] Fail with `BROT101` when the working directory cannot be read, instead of resolving against `/` — finding 4
+- [ ] [P07-T05] Case of an existing final path component (owner decision Q1) — finding 5
+- [x] [P07-T06] A branch whose repository is deleted is `gone`, not a git error — finding 6
+- [x] [P07-T07] Pin only from `active`/`blocked`/`ready`, unpin only from `keep`; `validate --keep` follows the same rule; `cleaning` refuses with `BROT508` — finding 7
+- [x] [P07-T08] `brot object|blocker|session` without a subcommand is a usage error with the group's help — finding 8
+- [ ] [P07-T09] How a present remote-tracking ref counts for a remote branch (owner decision) — finding 9
+- [x] [P07-T10] `SqliteStore` and `InMemoryStore` primitives refuse the same writes; 15 refusal cases in the shared contract suite — finding 10
+- [x] [P07-T11] A `hook`/`unattributed` revival of a `cleaned`/`gone` object needs validation again — finding 11
+- [ ] [P07-T12] Open blockers on cleaned objects (owner decision) — finding 12
+- [x] [P07-T13] `status_checked_at` moves only on a status change or an existence check — finding 13
+- [x] [P07-T14] SIGINT/SIGTERM interrupt the lock and busy waits, abort before commit with 130/143, and never override a committed result — finding 14
+- [x] [P07-TS01] Each task above has a test shown failing before its fix
+- [ ] [P07-TS02] `make check`, `just all` and `just test-slow` pass on the integration branch; CI green
+
+### Deliverable
+```bash
+$ brot object
+error[BROT201]: 'brot object' requires a subcommand
+```
+
+### Automated Verification
+- `just all` and `just test-slow` pass; the schema snapshot shows `action_log_no_replace`
+
+### Manual Verification
+- Ctrl-C a `brot object register` that is waiting on a held `migrate.lock`; it exits 130 and writes nothing
+
+---
+
 ## [ ] Project P03: Status, blockers, doctor (v0.3.0)
 **Goal/Requirement**: Blocker evaluation, the D-21 related-object scope, liveness, `doctor` reconciliation, export, import, and prune.
 - Requirements: FR-OBJ-4d, 5c, 7 (evaluation), 7d, 13 (D-21); FR-SES-4, 5, 7; FR-HOOK-2 (checks), 18 (`--discover`); FR-STAT-1, 2, 3, 5, 8, 9, 10; NFR-STO-4, 7; NFR-2.
