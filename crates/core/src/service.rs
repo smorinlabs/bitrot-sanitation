@@ -25,6 +25,7 @@ use crate::types::{
 };
 
 mod doctor;
+mod doctor_hooks;
 mod evaluate;
 pub mod fyi;
 pub mod hook;
@@ -35,6 +36,10 @@ pub use doctor::{
     BlockerCheck, CLEANING_RECOVERY, Candidate, CleaningSection, DatabaseCheck, DiscoverSection,
     DoctorReport, DoctorRequest, EvaluationCheck, LegacyBlocker, ObjectCheck, SchemaCheck,
     SchemaState, is_network_filesystem,
+};
+pub use doctor_hooks::{
+    ATTRIBUTION_WINDOW, Attribution, AttributionSection, FIRING_WINDOW, HarnessAttribution,
+    HarnessHooks, HooksSection, LastEvent, MACHINE_WIDE_NOTE,
 };
 pub use evaluate::{BlockerEvaluation, blocker_hints, legacy_branch_blockers};
 pub use liveness::{Adopted, DEFAULT_STALE_AFTER, LinkKind, LivenessReport, SessionLiveness};

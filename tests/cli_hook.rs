@@ -826,3 +826,108 @@ fn a_codex_subagent_records_both_sessions_and_no_link() {
         "direction unverified (E7)"
     );
 }
+
+/// D1: the hooks run from one shell named `claude`, so every hook has the
+/// same "harness" parent and the same-process rule can fire.
+#[test]
+fn a_failed_context_render_keeps_the_session_its_pid_and_its_link() {
+    let env = Env::new("hook-fyi-fail").with_db();
+    let d = &env.dir;
+    std::fs::write(
+        d.join("a-start.json"),
+        r#"{"session_id":"A","source":"startup"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("a-end.json"),
+        r#"{"session_id":"A","reason":"clear"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("b-start.json"),
+        r#"{"session_id":"B","source":"clear"}"#,
+    )
+    .unwrap();
+    let shell = d.join("claude");
+    std::os::unix::fs::symlink("/bin/bash", &shell).unwrap();
+    let brot = env!("CARGO_BIN_EXE_brot");
+    let script = format!(
+        "'{brot}' hook claude-code session-start < a-start.json\n\
+         '{brot}' hook claude-code session-end < a-end.json\n\
+         while [ ! -f go ]; do sleep 0.05; done\n\
+         '{brot}' hook claude-code session-start < b-start.json\n:\n"
+    );
+    let mut cmd = std::process::Command::new(&shell);
+    cmd.arg("-c")
+        .arg(script)
+        .current_dir(d)
+        .env("BROT_DB", &env.db)
+        .env("HOME", d)
+        .env("XDG_STATE_HOME", d.join("state"))
+        .env("XDG_DATA_HOME", d.join("data"))
+        .env_remove("BROT_CONFIG")
+        .env_remove("BROT_LOG_LEVEL")
+        .envs(support::config_env());
+    for key in support::SESSION_ENV {
+        cmd.env_remove(key);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while env.rows().len() < 2 {
+        assert!(Instant::now() < deadline, "A's events never landed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // An object in A's scope with a blocker whose condition this binary
+    // does not know: reading it fails, so rendering B's context fails.
+    let conn = Connection::open(&env.db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO objects (id, type, locator_key, locator_json, status, status_checked_at, \
+           status_reason, created_at, updated_at) VALUES (1, 'file', 'file:/x', '{}', 'blocked', \
+           't', 'r', 't', 't');
+         INSERT INTO action_log (ts, action, object_id, session_id, trust, hostname, machine_id, \
+           os_user, brot_version) SELECT 't', 'register', 1, id, 'hook', 'h', 'm', 'u', 'v' \
+           FROM sessions WHERE harness_session_id = 'A';
+         INSERT INTO blockers (object_id, kind, condition, reference, state, created_at) \
+           VALUES (1, 'checked', 'from-a-future-version', 'x', 'open', 't');",
+    )
+    .unwrap();
+    std::fs::write(d.join("go"), "").unwrap();
+    assert!(child.wait().unwrap().success());
+
+    assert_eq!(
+        env.rows(),
+        [
+            row("claude-code", "session-start", "ok"),
+            row("claude-code", "session-end", "ok"),
+            row("claude-code", "session-start", "ok"),
+        ]
+    );
+    let (pid, fyi, event_session): (Option<i64>, Option<String>, Option<i64>) = conn
+        .query_row(
+            "SELECT s.harness_pid, s.last_fyi_at, (SELECT session_id FROM hook_events \
+             ORDER BY id DESC LIMIT 1) FROM sessions s WHERE harness_session_id = 'B'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert!(pid.is_some(), "B's PID is recorded");
+    assert_eq!(fyi, None, "no context was shown, so none is stamped");
+    assert!(event_session.is_some());
+    let link: String = conn
+        .query_row(
+            "SELECT s.harness_session_id || ' ' || l.kind || ' ' || d.harness_session_id \
+             FROM session_links l JOIN sessions s ON s.id = l.src JOIN sessions d ON d.id = l.dst",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(link, "B continues A");
+    let log = env.log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("context was skipped"), "{log:?}");
+    assert!(log[0].contains("outcome=\"ok\""), "{log:?}");
+    assert!(
+        !log[0].contains("from-a-future-version"),
+        "code only: {log:?}"
+    );
+}

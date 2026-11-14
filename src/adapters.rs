@@ -106,6 +106,10 @@ impl GitPort for GitCli {
         Self::stdout_line(path, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
     }
 
+    fn git_dir(&self, path: &Path) -> io::Result<PathBuf> {
+        Self::stdout_line(path, &["rev-parse", "--absolute-git-dir"]).map(PathBuf::from)
+    }
+
     fn remote_url(&self, repo: &Path, remote: &str) -> io::Result<String> {
         Self::stdout_line(repo, &["remote", "get-url", "--", remote])
     }
@@ -455,16 +459,24 @@ impl Clock for SystemClock {
 /// differs from [`GitCli`]'s. Every other query is [`GitCli`]'s.
 #[derive(Debug, Default)]
 pub struct HookGit {
-    located: std::sync::Mutex<Vec<(PathBuf, PathBuf, PathBuf)>>,
+    located: std::sync::Mutex<Vec<(PathBuf, Located)>>,
+}
+
+/// One combined `rev-parse` answer.
+#[derive(Debug, Clone)]
+struct Located {
+    top: PathBuf,
+    common: PathBuf,
+    git_dir: PathBuf,
 }
 
 impl HookGit {
-    /// The (work tree root, common git dir) of `path`, from the cache or one
-    /// combined query; `None` when the combined query fails.
-    fn locate(&self, path: &Path) -> Option<(PathBuf, PathBuf)> {
+    /// The work tree root, common git dir and git dir of `path`, from the
+    /// cache or one combined query; `None` when the combined query fails.
+    fn locate(&self, path: &Path) -> Option<Located> {
         let mut cache = self.located.lock().ok()?;
-        if let Some((_, top, common)) = cache.iter().find(|(p, _, _)| p == path) {
-            return Some((top.clone(), common.clone()));
+        if let Some((_, found)) = cache.iter().find(|(p, _)| p == path) {
+            return Some(found.clone());
         }
         let out = GitCli::run(
             path,
@@ -473,35 +485,47 @@ impl HookGit {
                 "--path-format=absolute",
                 "--show-toplevel",
                 "--git-common-dir",
+                "--absolute-git-dir",
             ],
         )
         .ok()
         .filter(|o| o.status.success())?;
         let text = String::from_utf8(out.stdout).ok()?;
-        let [top, common] = text.lines().collect::<Vec<_>>()[..] else {
+        let [top, common, git_dir] = text.lines().collect::<Vec<_>>()[..] else {
             return None;
         };
-        let (top, common) = (PathBuf::from(top), PathBuf::from(common));
-        cache.push((path.to_path_buf(), top.clone(), common.clone()));
-        if top != path {
-            cache.push((top.clone(), top.clone(), common.clone()));
+        let found = Located {
+            top: PathBuf::from(top),
+            common: PathBuf::from(common),
+            git_dir: PathBuf::from(git_dir),
+        };
+        cache.push((path.to_path_buf(), found.clone()));
+        if found.top != path {
+            cache.push((found.top.clone(), found.clone()));
         }
-        Some((top, common))
+        Some(found)
     }
 }
 
 impl GitPort for HookGit {
     fn common_dir(&self, path: &Path) -> io::Result<PathBuf> {
         match self.locate(path) {
-            Some((_, common)) => Ok(common),
+            Some(l) => Ok(l.common),
             None => GitCli.common_dir(path),
         }
     }
 
     fn toplevel(&self, path: &Path) -> io::Result<PathBuf> {
         match self.locate(path) {
-            Some((top, _)) => Ok(top),
+            Some(l) => Ok(l.top),
             None => GitCli.toplevel(path),
+        }
+    }
+
+    fn git_dir(&self, path: &Path) -> io::Result<PathBuf> {
+        match self.locate(path) {
+            Some(l) => Ok(l.git_dir),
+            None => GitCli.git_dir(path),
         }
     }
 
@@ -609,15 +633,17 @@ fn parse_ps_info(line: &str) -> io::Result<ProcessInfo> {
 /// `None`.
 ///
 /// The read never creates, removes, or modifies a file in OpenCode's data
-/// directory. A plain read-only open of a WAL database creates `-wal` and
-/// `-shm` when they are absent and cannot remove them, and any WAL reader
-/// writes its read marks into `-shm` (measured in
-/// `tests/opencode_records.rs`). So the database is read only when it has
-/// no `-wal`, `-shm`, or `-journal` beside its resolved path (symlinks
-/// followed), through an `immutable=1`
-/// read-only URI, which takes no lock and opens no side file; with side
-/// files present (OpenCode running, or a crash left them) the read is
-/// skipped and answers `None`.
+/// directory. When this reader was built, a plain read-only open of a WAL
+/// database was measured to create `-wal` and `-shm` when they were absent
+/// (and it cannot remove them), and a WAL reader writes its read marks
+/// into `-shm`. So the database is read only when it has no `-wal`,
+/// `-shm`, or `-journal` beside its resolved path (symlinks followed),
+/// through an `immutable=1` read-only URI, which takes no lock and opens
+/// no side file; with side files present (OpenCode running, or a crash
+/// left them) the read is skipped and answers `None`.
+/// `tests/opencode_records.rs` does not repeat the plain-open measurement;
+/// it asserts that this reader leaves every file in the directory
+/// byte-identical, closed, live, stale, and through a symlink.
 #[derive(Debug, Default, Clone)]
 pub struct HarnessRecords {
     /// OpenCode's database: `OPENCODE_DB`, else

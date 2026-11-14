@@ -7,6 +7,7 @@ pub mod adapters;
 pub mod config;
 pub mod crash;
 pub mod dbio;
+pub mod harness_config;
 pub mod hook;
 pub mod logging;
 pub mod paths;

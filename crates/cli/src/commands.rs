@@ -490,6 +490,9 @@ pub struct Call<'a> {
     pub files: &'a dyn bitrot_sanitation_core::ports::DumpFiles,
     /// Session liveness facts.
     pub liveness: &'a dyn LivenessPort,
+    /// Writes one warning line (stderr; `hook.log` for the session-start
+    /// refresh child).
+    pub warn: &'a dyn Fn(&str),
 }
 
 /// Run one command.
@@ -611,11 +614,18 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                 TriggerArg::SessionStart => "brot blocker evaluate --trigger session-start",
             };
             call.config.require_trigger(trigger.into(), command)?;
-            Rendered::Evaluations(svc.blocker_evaluate(
+            let (done, left) = svc.blocker_refresh(
                 caller,
                 if all { Scope::All } else { Scope::Caller },
                 call.forge,
-            )?)
+            )?;
+            if left > 0 {
+                (call.warn)(&format!(
+                    "background refresh deadline: {} checked, {left} left for the next refresh",
+                    done.len()
+                ));
+            }
+            Rendered::Evaluations(done)
         }
         Command::Blocker(BlockerCmd::Resolve { id, note }) => {
             Rendered::Blocker(svc.blocker_resolve(caller, id, note.as_deref())?)

@@ -241,6 +241,14 @@ fn dispatch(store: &SqliteStore, dirs: Option<&Dirs>, req: &HookRequest<'_>) -> 
         },
         event_name: req.event,
         home: home.as_deref(),
+        git_env: [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_NAMESPACE",
+        ]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty())),
         recognize: &recognize,
         session_start_trigger: &session_start_trigger,
         refresh: &refresh,

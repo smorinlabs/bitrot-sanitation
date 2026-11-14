@@ -186,10 +186,20 @@ fn linked_root(c: &Candidate, root: &Path, ports: &Ports<'_>) -> Result<(), Stri
         ));
     }
     match ports.fs.lstat(&root.join(".git")) {
-        Ok(Some(FileKind::File)) => Ok(()),
-        Ok(_) => Err(format!("{} is not a linked worktree", root.display())),
-        Err(e) => Err(format!("checking {}: {e}", root.display())),
+        Ok(Some(FileKind::File)) => {}
+        Ok(_) => return Err(format!("{} is not a linked worktree", root.display())),
+        Err(e) => return Err(format!("checking {}: {e}", root.display())),
     }
+    // A submodule checkout and a `--separate-git-dir` primary checkout
+    // hold a `.git` file too; only a linked worktree's git dir is under
+    // `<common>/worktrees/` (R2).
+    let checking = |e: std::io::Error| format!("checking {}: {e}", root.display());
+    let git_dir = ports.git.git_dir(root).map_err(checking)?;
+    let common = ports.git.common_dir(root).map_err(checking)?;
+    if git_dir == common || !git_dir.starts_with(common.join("worktrees")) {
+        return Err(format!("{} is not a linked worktree", root.display()));
+    }
+    Ok(())
 }
 
 /// FR-OBJ-9a: not under an excluded prefix, and outside any git work tree.

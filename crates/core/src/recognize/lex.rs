@@ -88,9 +88,18 @@ struct Scanner {
     word: RawWord,
     /// The next word is a redirection's target, not an argument.
     redirect_target: bool,
-    /// Heredoc delimiters waiting for the end of the line: (delimiter,
-    /// strip leading tabs).
-    heredocs: Vec<(String, bool)>,
+    /// Heredocs waiting for the end of the line.
+    heredocs: Vec<Heredoc>,
+}
+
+/// A heredoc waiting for its body.
+struct Heredoc {
+    delim: String,
+    /// `<<-`: leading tabs are stripped.
+    strip: bool,
+    /// The delimiter was quoted, so the body is literal: a trailing `\`
+    /// does not join lines.
+    quoted: bool,
 }
 
 fn is_name(s: &str) -> bool {
@@ -318,15 +327,15 @@ impl Scanner {
             self.end_command(Some(Op::Seq))?;
         }
         let pending = std::mem::take(&mut self.heredocs);
-        for (delim, strip) in pending {
-            self.i = self.skip_heredoc_body(self.i, &delim, strip)?;
+        for h in pending {
+            self.i = self.skip_heredoc_body(self.i, &h)?;
         }
         Some(())
     }
 
     /// Skip the lines of a heredoc body starting at `i`, through the line
     /// that is `delim`; the index after it.
-    fn skip_heredoc_body(&self, mut i: usize, delim: &str, strip: bool) -> Option<usize> {
+    fn skip_heredoc_body(&self, mut i: usize, h: &Heredoc) -> Option<usize> {
         loop {
             if i >= self.s.len() {
                 return None;
@@ -335,13 +344,18 @@ impl Scanner {
                 .find(|&k| self.s[k] == '\n')
                 .unwrap_or(self.s.len());
             let line: String = self.s[i..end].iter().collect();
-            let line = if strip {
+            if !h.quoted && line.ends_with('\\') {
+                // The shell joins it with the next line, which this
+                // scanner does not follow (R7).
+                return None;
+            }
+            let line = if h.strip {
                 line.trim_start_matches('\t')
             } else {
                 line.as_str()
             };
             i = (end + 1).min(self.s.len());
-            if line == delim {
+            if line == h.delim {
                 return Some(i);
             }
         }
@@ -406,7 +420,12 @@ impl Scanner {
             if delim.is_empty() || raw.contains('$') || raw.contains('`') {
                 return None;
             }
-            self.heredocs.push((delim, strip));
+            let quoted = raw.contains(['\'', '"', '\\']);
+            self.heredocs.push(Heredoc {
+                delim,
+                strip,
+                quoted,
+            });
             return Some(());
         }
         self.i += 1;
@@ -456,6 +475,8 @@ impl Scanner {
         match self.s.get(i + 1) {
             Some('(') => self.paren_end(i + 1),
             Some('{') => self.brace_end(i + 1),
+            // `$"…"`: a translated double-quoted string (R7).
+            Some('"') => self.double_quote_end(i + 1).map(|(end, _)| end),
             Some('\'') => {
                 // ANSI-C quoting: `\'` does not end it.
                 let mut k = i + 2;
@@ -529,7 +550,7 @@ impl Scanner {
     fn paren_end(&self, i: usize) -> Option<usize> {
         let mut depth = 0usize;
         let mut k = i;
-        let mut heredocs: Vec<(String, bool)> = Vec::new();
+        let mut heredocs: Vec<Heredoc> = Vec::new();
         let mut word_start = true;
         while let Some(&c) = self.s.get(k) {
             let starts = word_start;
@@ -548,8 +569,8 @@ impl Scanner {
                 }
                 '\n' => {
                     k += 1;
-                    for (d, strip) in std::mem::take(&mut heredocs) {
-                        k = self.skip_heredoc_body(k, &d, strip)?;
+                    for h in std::mem::take(&mut heredocs) {
+                        k = self.skip_heredoc_body(k, &h)?;
                     }
                 }
                 '#' if starts => {
@@ -579,7 +600,12 @@ impl Scanner {
                     if delim.is_empty() {
                         return None;
                     }
-                    heredocs.push((delim, strip));
+                    let quoted = raw.contains(['\'', '"', '\\']);
+                    heredocs.push(Heredoc {
+                        delim,
+                        strip,
+                        quoted,
+                    });
                 }
                 '<' if self.s.get(k + 1) == Some(&'<') => k += 3,
                 '\\' => k += 2,

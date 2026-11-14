@@ -1,0 +1,7 @@
+model = "gpt-fixture"
+
+[model_providers.fixture]
+env_key = "FIXTURE_SECRET_DO_NOT_PRINT"
+
+[hooks.state."{{ROOT}}/hooks.json:session_start:0:0"]
+trusted_hash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"

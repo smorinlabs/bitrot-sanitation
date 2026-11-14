@@ -74,6 +74,20 @@ pub trait GitPort: Send + Sync {
     /// `path` is not inside a work tree, or `git` failed.
     fn toplevel(&self, path: &Path) -> io::Result<PathBuf>;
 
+    /// The absolute git dir of the work tree containing `path`
+    /// (`git rev-parse --absolute-git-dir`): the common dir for a primary
+    /// checkout, `<common>/worktrees/<name>` for a linked worktree.
+    ///
+    /// # Errors
+    /// `path` is not inside a repository, or `git` failed. Unsupported by
+    /// default, which makes the recognizer reject the worktree.
+    fn git_dir(&self, path: &Path) -> io::Result<PathBuf> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("no git dir for {}", path.display()),
+        ))
+    }
+
     /// The configured URL of `remote` in the repository at `repo`.
     ///
     /// # Errors
@@ -190,6 +204,13 @@ pub trait ForgePort: Send + Sync {
     /// Whether the user asked to stop (SIGINT or SIGTERM): evaluation
     /// checks it between blockers and then writes nothing.
     fn cancelled(&self) -> bool {
+        false
+    }
+
+    /// Whether the session-start refresh's own deadline has passed
+    /// (design §5). Not an interrupt: evaluation starts no further check,
+    /// drops the check the deadline cut, and records the rest.
+    fn expired(&self) -> bool {
         false
     }
 }
@@ -310,4 +331,15 @@ pub trait RefreshPort {
     /// # Errors
     /// The refresh could not be started.
     fn start(&self, session: crate::model::SessionId) -> Result<bool, crate::BrotError>;
+}
+
+/// Reads a harness's own configuration for the brot hook (design §10.5;
+/// FR-HOOK-9, 17). Read-only: an adapter opens only the files design §10.5
+/// names, writes, creates and repairs nothing, and runs no harness.
+/// Infallible: a file it cannot read or understand gives
+/// [`Declaration::Unknown`](crate::harness_config::Declaration::Unknown)
+/// with a fixed reason that never quotes the file.
+pub trait HarnessConfigPort: Send + Sync {
+    /// What `harness`'s configuration says about the brot hook.
+    fn hook_config(&self, harness: crate::model::Harness) -> crate::harness_config::HookConfig;
 }

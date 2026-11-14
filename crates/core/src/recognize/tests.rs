@@ -36,6 +36,7 @@ fn call(command: &str) -> CommandCall<'_> {
         stdout: None,
         failed: false,
         home: Some(Path::new(HOME)),
+        git_env: false,
     }
 }
 
@@ -84,42 +85,42 @@ fn git_worktree_add_registers_the_worktree_and_a_dash_b_branch() {
             "git worktree add wt/x-fix -b x-fix",
             &[
                 "git-worktree-add worktree:wt/x-fix cwd=/r/demo",
-                "git-worktree-add-branch branch:x-fix cwd=/r/demo repo=/r/demo/wt/x-fix",
+                "git-worktree-add-branch branch:refs/heads/x-fix cwd=/r/demo repo=/r/demo/wt/x-fix",
             ],
         ),
         (
             "git worktree add -b x-fix wt/x-fix",
             &[
                 "git-worktree-add worktree:wt/x-fix cwd=/r/demo",
-                "git-worktree-add-branch branch:x-fix cwd=/r/demo repo=/r/demo/wt/x-fix",
+                "git-worktree-add-branch branch:refs/heads/x-fix cwd=/r/demo repo=/r/demo/wt/x-fix",
             ],
         ),
         (
             "git worktree add -bfoo ../x",
             &[
                 WT_X,
-                "git-worktree-add-branch branch:foo cwd=/r/demo repo=/r/demo/../x",
+                "git-worktree-add-branch branch:refs/heads/foo cwd=/r/demo repo=/r/demo/../x",
             ],
         ),
         (
             "git worktree add --track -b fix ../x origin/fix",
             &[
                 WT_X,
-                "git-worktree-add-branch branch:fix cwd=/r/demo repo=/r/demo/../x",
+                "git-worktree-add-branch branch:refs/heads/fix cwd=/r/demo repo=/r/demo/../x",
             ],
         ),
         (
             "git worktree add /abs/wt -b y",
             &[
                 "git-worktree-add worktree:/abs/wt cwd=/r/demo",
-                "git-worktree-add-branch branch:y cwd=/r/demo repo=/abs/wt",
+                "git-worktree-add-branch branch:refs/heads/y cwd=/r/demo repo=/abs/wt",
             ],
         ),
         (
             "git worktree add \"my dir/x\" -b \"y\"",
             &[
                 "git-worktree-add worktree:my dir/x cwd=/r/demo",
-                "git-worktree-add-branch branch:y cwd=/r/demo repo=/r/demo/my dir/x",
+                "git-worktree-add-branch branch:refs/heads/y cwd=/r/demo repo=/r/demo/my dir/x",
             ],
         ),
     ]);
@@ -132,7 +133,7 @@ fn git_worktree_add_without_dash_b_registers_only_the_worktree() {
         ("git worktree add --detach ../x HEAD~1", &[WT_X]),
         ("git worktree add -d ../x", &[WT_X]),
         ("git worktree add ../x main", &[WT_X]),
-        // -B may reset an existing branch: not provably new.
+        // -B may reset an existing branch:refs/heads/ not provably new.
         ("git worktree add -B x-fix ../x", &[WT_X]),
         (
             "git worktree add -f --lock --reason \"keep me\" ../x",
@@ -191,16 +192,22 @@ fn global_git_options_before_the_subcommand() {
             "git -C sub worktree add x",
             &["git-worktree-add worktree:x cwd=/r/demo/sub"],
         ),
-        ("git -C /a -C b branch n", &["git-branch branch:n cwd=/a/b"]),
-        ("git -C '' branch n", &["git-branch branch:n cwd=/r/demo"]),
+        (
+            "git -C /a -C b branch n",
+            &["git-branch branch:refs/heads/n cwd=/a/b"],
+        ),
+        (
+            "git -C '' branch n",
+            &["git-branch branch:refs/heads/n cwd=/r/demo"],
+        ),
         ("git -c user.name=x --no-pager worktree add ../x", &[WT_X]),
         (
             "git --no-optional-locks -P --literal-pathspecs branch n",
-            &["git-branch branch:n cwd=/r/demo"],
+            &["git-branch branch:refs/heads/n cwd=/r/demo"],
         ),
         (
             "git --config-env=core.x=Y branch n",
-            &["git-branch branch:n cwd=/r/demo"],
+            &["git-branch branch:refs/heads/n cwd=/r/demo"],
         ),
     ]);
 }
@@ -226,7 +233,7 @@ fn global_git_options_that_move_the_repository_register_nothing() {
 
 // ---------------------------------------------------------------- git branch
 
-const BR_NEW: &str = "git-branch branch:new cwd=/r/demo";
+const BR_NEW: &str = "git-branch branch:refs/heads/new cwd=/r/demo";
 
 #[test]
 fn git_branch_creates_a_branch() {
@@ -284,8 +291,8 @@ fn git_branch_forms_that_create_nothing() {
 
 // ---------------------------------------------------------------- checkout / switch
 
-const CO: &str = "git-checkout-b branch:feat cwd=/r/demo";
-const SW: &str = "git-switch-c branch:feat cwd=/r/demo";
+const CO: &str = "git-checkout-b branch:refs/heads/feat cwd=/r/demo";
+const SW: &str = "git-switch-c branch:refs/heads/feat cwd=/r/demo";
 
 #[test]
 fn git_checkout_dash_b_and_switch_dash_c_create_a_branch() {
@@ -340,52 +347,64 @@ fn chained_commands_are_each_recognized() {
             "git fetch && git worktree add ../x -b y && cd ../x",
             &[
                 WT_X,
-                "git-worktree-add-branch branch:y cwd=/r/demo repo=/r/demo/../x",
+                "git-worktree-add-branch branch:refs/heads/y cwd=/r/demo repo=/r/demo/../x",
             ],
         ),
         (
             "git branch a; git branch b",
             &[
-                "git-branch branch:a cwd=/r/demo",
-                "git-branch branch:b cwd=/r/demo",
+                "git-branch branch:refs/heads/a cwd=/r/demo",
+                "git-branch branch:refs/heads/b cwd=/r/demo",
             ],
         ),
         (
             "git branch a;git branch b",
             &[
-                "git-branch branch:a cwd=/r/demo",
-                "git-branch branch:b cwd=/r/demo",
+                "git-branch branch:refs/heads/a cwd=/r/demo",
+                "git-branch branch:refs/heads/b cwd=/r/demo",
             ],
         ),
         (
             "git branch a&&git branch b",
             &[
-                "git-branch branch:a cwd=/r/demo",
-                "git-branch branch:b cwd=/r/demo",
+                "git-branch branch:refs/heads/a cwd=/r/demo",
+                "git-branch branch:refs/heads/b cwd=/r/demo",
             ],
         ),
         (
             "git branch a\ngit branch b",
             &[
-                "git-branch branch:a cwd=/r/demo",
-                "git-branch branch:b cwd=/r/demo",
+                "git-branch branch:refs/heads/a cwd=/r/demo",
+                "git-branch branch:refs/heads/b cwd=/r/demo",
             ],
         ),
-        ("git branch a | cat", &["git-branch branch:a cwd=/r/demo"]),
-        ("git branch a &", &["git-branch branch:a cwd=/r/demo"]),
+        (
+            "git branch a | cat",
+            &["git-branch branch:refs/heads/a cwd=/r/demo"],
+        ),
+        (
+            "git branch a &",
+            &["git-branch branch:refs/heads/a cwd=/r/demo"],
+        ),
         (
             "git branch a & git branch b",
             &[
-                "git-branch branch:a cwd=/r/demo",
-                "git-branch branch:b cwd=/r/demo",
+                "git-branch branch:refs/heads/a cwd=/r/demo",
+                "git-branch branch:refs/heads/b cwd=/r/demo",
             ],
         ),
-        ("git branch a;", &["git-branch branch:a cwd=/r/demo"]),
+        (
+            "git branch a;",
+            &["git-branch branch:refs/heads/a cwd=/r/demo"],
+        ),
         (
             "git commit -m 'a && git branch fake' && git branch real",
-            &["git-branch branch:real cwd=/r/demo"],
+            &["git-branch branch:refs/heads/real cwd=/r/demo"],
         ),
-        ("git branch 'a;b'", &["git-branch branch:a;b cwd=/r/demo"]),
+        (
+            "git branch 'a;b'",
+            &["git-branch branch:refs/heads/a;b cwd=/r/demo"],
+        ),
     ]);
 }
 
@@ -396,54 +415,60 @@ fn a_cd_in_an_and_chain_moves_the_directory_for_the_rest_of_it() {
             "cd /r/other && git worktree add ../x -b y",
             &[
                 "git-worktree-add worktree:../x cwd=/r/other",
-                "git-worktree-add-branch branch:y cwd=/r/other repo=/r/other/../x",
+                "git-worktree-add-branch branch:refs/heads/y cwd=/r/other repo=/r/other/../x",
             ],
         ),
         (
             "cd sub && git branch n",
-            &["git-branch branch:n cwd=/r/demo/sub"],
+            &["git-branch branch:refs/heads/n cwd=/r/demo/sub"],
         ),
-        ("cd .. && git branch n", &["git-branch branch:n cwd=/r"]),
+        (
+            "cd .. && git branch n",
+            &["git-branch branch:refs/heads/n cwd=/r"],
+        ),
         (
             "cd ./a/../b && git branch n",
-            &["git-branch branch:n cwd=/r/demo/b"],
+            &["git-branch branch:refs/heads/n cwd=/r/demo/b"],
         ),
         (
             "cd ~/c/x && git branch n",
-            &["git-branch branch:n cwd=/home/u/c/x"],
+            &["git-branch branch:refs/heads/n cwd=/home/u/c/x"],
         ),
-        ("cd && git branch n", &["git-branch branch:n cwd=/home/u"]),
+        (
+            "cd && git branch n",
+            &["git-branch branch:refs/heads/n cwd=/home/u"],
+        ),
         (
             "cd -- sub && git branch n",
-            &["git-branch branch:n cwd=/r/demo/sub"],
+            &["git-branch branch:refs/heads/n cwd=/r/demo/sub"],
         ),
         (
             "cd -P sub && git branch n",
-            &["git-branch branch:n cwd=/r/demo/sub"],
+            &["git-branch branch:refs/heads/n cwd=/r/demo/sub"],
         ),
         (
             "pushd sub && git branch n",
-            &["git-branch branch:n cwd=/r/demo/sub"],
+            &["git-branch branch:refs/heads/n cwd=/r/demo/sub"],
         ),
         (
             "true && cd sub && git branch n",
-            &["git-branch branch:n cwd=/r/demo/sub"],
+            &["git-branch branch:refs/heads/n cwd=/r/demo/sub"],
         ),
         (
             "cd 'my dir' && git branch n",
-            &["git-branch branch:n cwd=/r/demo/my dir"],
+            &["git-branch branch:refs/heads/n cwd=/r/demo/my dir"],
         ),
         (
             "cd sub && git branch a; git branch b",
-            &["git-branch branch:a cwd=/r/demo/sub"],
+            &["git-branch branch:refs/heads/a cwd=/r/demo/sub"],
         ),
         (
             "cd a && cd b && git branch n",
-            &["git-branch branch:n cwd=/r/demo/a/b"],
+            &["git-branch branch:refs/heads/n cwd=/r/demo/a/b"],
         ),
         (
             "git branch a && cd sub",
-            &["git-branch branch:a cwd=/r/demo"],
+            &["git-branch branch:refs/heads/a cwd=/r/demo"],
         ),
     ]);
 }
@@ -473,7 +498,7 @@ fn a_list_with_an_or_registers_nothing() {
     // Other lists on the line still count.
     assert_eq!(
         run("git status || true; git branch a"),
-        ["git-branch branch:a cwd=/r/demo"]
+        ["git-branch branch:refs/heads/a cwd=/r/demo"]
     );
 }
 
@@ -495,7 +520,7 @@ fn nothing_registers_after_a_compound_command_starts() {
     // Commands before the compound command still count.
     assert_eq!(
         run("git branch a; if true; then git branch b; fi"),
-        ["git-branch branch:a cwd=/r/demo"]
+        ["git-branch branch:refs/heads/a cwd=/r/demo"]
     );
 }
 
@@ -506,7 +531,7 @@ fn an_unknown_directory_still_allows_absolute_worktree_paths() {
             "cd $D && git worktree add /abs/x -b y",
             &[
                 "git-worktree-add worktree:/abs/x cwd=-",
-                "git-worktree-add-branch branch:y cwd=- repo=/abs/x",
+                "git-worktree-add-branch branch:refs/heads/y cwd=- repo=/abs/x",
             ],
         ),
         (
@@ -568,7 +593,7 @@ fn without_a_starting_directory_relative_paths_register_nothing() {
     assert_eq!(run_call(&c), ["git-worktree-add worktree:/abs/y cwd=-"]);
     let mut c = call("cd /r/o && git branch n");
     c.cwd = None;
-    assert_eq!(run_call(&c), ["git-branch branch:n cwd=/r/o"]);
+    assert_eq!(run_call(&c), ["git-branch branch:refs/heads/n cwd=/r/o"]);
 }
 
 // ---------------------------------------------------------------- shell syntax
@@ -597,21 +622,24 @@ fn comments_continuations_and_heredocs() {
     check_rows(&[
         (
             "git branch a # make a branch",
-            &["git-branch branch:a cwd=/r/demo"],
+            &["git-branch branch:refs/heads/a cwd=/r/demo"],
         ),
-        ("git branch a#b", &["git-branch branch:a#b cwd=/r/demo"]),
+        (
+            "git branch a#b",
+            &["git-branch branch:refs/heads/a#b cwd=/r/demo"],
+        ),
         ("git worktree add \\\n ../x", &[WT_X]),
         (
             "cat <<EOF > f\ngit branch x\nEOF\ngit branch y",
-            &["git-branch branch:y cwd=/r/demo"],
+            &["git-branch branch:refs/heads/y cwd=/r/demo"],
         ),
         (
             "cat <<-'EOF'\n\tgit branch x\n\tEOF\ngit branch y",
-            &["git-branch branch:y cwd=/r/demo"],
+            &["git-branch branch:refs/heads/y cwd=/r/demo"],
         ),
         (
             "git commit -m \"$(cat <<'EOF'\nIt's done (really\nEOF\n)\" && git branch y",
-            &["git-branch branch:y cwd=/r/demo"],
+            &["git-branch branch:refs/heads/y cwd=/r/demo"],
         ),
     ]);
     check_none(&[
@@ -624,17 +652,23 @@ fn comments_continuations_and_heredocs() {
 #[test]
 fn environment_prefixes_are_skipped() {
     check_rows(&[
-        ("FOO=1 git branch x", &["git-branch branch:x cwd=/r/demo"]),
+        (
+            "FOO=1 git branch x",
+            &["git-branch branch:refs/heads/x cwd=/r/demo"],
+        ),
         (
             "A=1 B='two words' git branch x",
-            &["git-branch branch:x cwd=/r/demo"],
+            &["git-branch branch:refs/heads/x cwd=/r/demo"],
         ),
         (
             "FOO=$BAR git branch x",
-            &["git-branch branch:x cwd=/r/demo"],
+            &["git-branch branch:refs/heads/x cwd=/r/demo"],
         ),
         ("BROT_SESSION=opencode:ses_1 git worktree add ../x", &[WT_X]),
-        ("FOO=1; git branch x", &["git-branch branch:x cwd=/r/demo"]),
+        (
+            "FOO=1; git branch x",
+            &["git-branch branch:refs/heads/x cwd=/r/demo"],
+        ),
     ]);
 }
 
@@ -759,10 +793,10 @@ fn gh_pr_create_takes_the_url_from_stdout() {
         ),
         want
     );
-    // The same URL printed twice (create, then view) is one PR.
+    // The same URL printed twice is one PR.
     assert_eq!(
         gh(
-            "gh pr create --fill && gh pr view --json url -q .url",
+            "gh pr create --fill",
             Some(&format!("{PR_URL}\n{PR_URL}\n"))
         ),
         want
@@ -984,6 +1018,7 @@ fn fixture_shell(command: &str, cwd: &str, failed: bool) -> Vec<String> {
         stdout: None,
         failed,
         home: None,
+        git_env: false,
     };
     run_call(&c)
 }
@@ -992,7 +1027,7 @@ fn fixture_shell(command: &str, cwd: &str, failed: bool) -> Vec<String> {
 fn captured_shell_payloads_are_recognized() {
     let want = [
         "git-worktree-add worktree:wt/x-fix cwd=/Users/USER/src/demo",
-        "git-worktree-add-branch branch:x-fix cwd=/Users/USER/src/demo repo=/Users/USER/src/demo/wt/x-fix",
+        "git-worktree-add-branch branch:refs/heads/x-fix cwd=/Users/USER/src/demo repo=/Users/USER/src/demo/wt/x-fix",
     ];
     let cc = fixture("claude-code/PostToolUse.bash-worktree.json");
     let got = fixture_shell(
@@ -1077,7 +1112,26 @@ fn world() -> (FakeFs, FakeGit) {
         .dir("/private/tmp/foo")
         .file("/private/tmp/foo/a")
         .symlink("/tmp", "/private/tmp");
+    fs.dir("/r/demo/vendor/lib")
+        .file("/r/demo/vendor/lib/.git")
+        .dir("/r/demo/.git/modules/lib")
+        .dir("/r/sep")
+        .file("/r/sep/.git")
+        .dir("/store/sep.git");
     let git = FakeGit::new();
+    // A submodule checkout and a `--separate-git-dir` primary checkout:
+    // both hold a `.git` file, and neither is a linked worktree. The
+    // submodule is listed first so the fake finds it before `/r/demo`.
+    git.repo(FakeRepo {
+        common_dir: "/r/demo/.git/modules/lib".into(),
+        worktrees: vec!["/r/demo/vendor/lib".into()],
+        ..Default::default()
+    });
+    git.repo(FakeRepo {
+        common_dir: "/store/sep.git".into(),
+        worktrees: vec!["/r/sep".into()],
+        ..Default::default()
+    });
     git.repo(FakeRepo {
         common_dir: "/r/demo/.git".into(),
         worktrees: vec!["/r/demo".into(), "/r/demo/wt/x-fix".into()],
@@ -1128,7 +1182,7 @@ fn recognized_git_objects_are_canonicalized_and_must_exist() {
         ]
     );
     assert_eq!(f.rejected.len(), 1);
-    assert_eq!(f.rejected[0].candidate.raw.input, "nope");
+    assert_eq!(f.rejected[0].candidate.raw.input, "refs/heads/nope");
     assert!(
         f.rejected[0].reason.contains("refs/heads/nope"),
         "{}",
@@ -1487,12 +1541,12 @@ proptest! {
     /// A branch name round-trips through any quoting.
     #[test]
     fn branch_names_round_trip_through_quoting(name in "[a-z][a-z0-9/_.-]{0,12}") {
-        let want = vec![format!("git-branch branch:{name} cwd=/r/demo")];
+        let want = vec![format!("git-branch branch:refs/heads/{name} cwd=/r/demo")];
         prop_assert_eq!(run(&format!("git branch {name}")), want.clone());
         prop_assert_eq!(run(&format!("git branch '{name}'")), want.clone());
         prop_assert_eq!(run(&format!("git branch \"{name}\"")), want.clone());
         prop_assert_eq!(run(&format!("FOO=1 git -C . branch {name} 2>&1 | cat")), vec![
-            format!("git-branch branch:{name} cwd=/r/demo/."),
+            format!("git-branch branch:refs/heads/{name} cwd=/r/demo/."),
         ]);
     }
 
@@ -1501,4 +1555,246 @@ proptest! {
         let cwd = rel.then(|| Path::new(CWD));
         let _ = recognize_file_write(Path::new(&path), cwd, Change::Created);
     }
+}
+
+// ---------------------------------------------------------------- P04 review fixes
+
+/// R1: git always reads these names as short names, so `refs/heads/main`
+/// creates `refs/heads/refs/heads/main`, never the existing `main`.
+#[test]
+fn a_new_branch_name_is_always_a_short_name() {
+    check_rows(&[
+        (
+            "git checkout -b refs/heads/main",
+            &["git-checkout-b branch:refs/heads/refs/heads/main cwd=/r/demo"],
+        ),
+        (
+            "git branch refs/heads/main",
+            &["git-branch branch:refs/heads/refs/heads/main cwd=/r/demo"],
+        ),
+        (
+            "git switch -c refs/tags/v1",
+            &["git-switch-c branch:refs/heads/refs/tags/v1 cwd=/r/demo"],
+        ),
+        (
+            "git worktree add -b refs/heads/main ../x",
+            &[
+                WT_X,
+                "git-worktree-add-branch branch:refs/heads/refs/heads/main cwd=/r/demo repo=/r/demo/../x",
+            ],
+        ),
+    ]);
+    // With `main` existing, the candidate is not the main branch.
+    let cands = recognize_command(&call("git checkout -b refs/heads/main"), &[]).candidates;
+    let f = filter_in(cands, &[]);
+    assert!(f.accepted.is_empty(), "{:?}", accepted_keys(&f));
+    assert!(
+        f.rejected[0].reason.contains("refs/heads/refs/heads/main"),
+        "{}",
+        f.rejected[0].reason
+    );
+}
+
+/// R2: a submodule checkout and a `--separate-git-dir` primary checkout
+/// hold a `.git` file too; only a linked worktree's git dir lies under
+/// `<common>/worktrees/`.
+#[test]
+fn a_submodule_or_separate_git_dir_checkout_is_not_a_linked_worktree() {
+    let f = filter_in(
+        vec![
+            cand("worktree", "vendor/lib", Rule::GitWorktreeAdd),
+            cand("worktree", "/r/sep", Rule::GitWorktreeAdd),
+            cand("worktree", "wt/x-fix", Rule::GitWorktreeAdd),
+        ],
+        &[],
+    );
+    assert_eq!(
+        accepted_keys(&f),
+        ["worktree:/r/demo/wt/x-fix?repo=/r/demo/.git"]
+    );
+    let rejected: Vec<&str> = f
+        .rejected
+        .iter()
+        .map(|r| r.candidate.raw.input.as_str())
+        .collect();
+    assert_eq!(rejected, ["vendor/lib", "/r/sep"]);
+    assert!(
+        f.rejected
+            .iter()
+            .all(|r| r.reason.contains("not a linked worktree")),
+        "{:?}",
+        f.rejected
+    );
+}
+
+/// R3: a relative working directory names no fixed place: it is unknown,
+/// exactly like no working directory.
+#[test]
+fn a_relative_working_directory_is_unknown() {
+    let mut c = call("git branch foo; git worktree add ../x; git worktree add /abs/y");
+    c.cwd = Some(Path::new("proj"));
+    assert_eq!(run_call(&c), ["git-worktree-add worktree:/abs/y cwd=-"]);
+    let mut c = call("cd /abs && git branch n");
+    c.cwd = Some(Path::new("proj"));
+    assert_eq!(run_call(&c), ["git-branch branch:refs/heads/n cwd=/abs"]);
+    let mut c = call("git -C sub branch n");
+    c.cwd = Some(Path::new(""));
+    assert!(run_call(&c).is_empty());
+    let rel = Some(Path::new("rel"));
+    assert_eq!(
+        recognize_file_write(Path::new("notes.txt"), rel, Change::Created),
+        None
+    );
+    let c = recognize_file_write(Path::new("/abs/n.txt"), rel, Change::Created).unwrap();
+    assert_eq!(show(&c), "file-write file:/abs/n.txt cwd=-");
+}
+
+/// R5: the URL must come from a `gh pr create` whose output reaches
+/// stdout last and unfiltered, and that created the PR.
+#[test]
+fn gh_pr_create_registers_only_as_the_last_command() {
+    let exists =
+        format!("a pull request for branch \"x\" into branch \"main\" already exists:\n{PR_URL}\n");
+    for (cmd, stdout) in [
+        ("gh pr create --fill 2>&1 | tail -5", exists.as_str()),
+        ("gh pr create --fill 2>&1", exists.as_str()),
+        ("gh pr create --fill | tail -5", PR_URL),
+        ("gh pr create --fill | cat", PR_URL),
+        ("gh pr create; echo done", PR_URL),
+        ("gh pr create && echo done", PR_URL),
+        ("gh pr create\necho done", PR_URL),
+        ("gh pr create &", PR_URL),
+        (
+            "gh pr create --fill && gh pr view --json url -q .url",
+            PR_URL,
+        ),
+    ] {
+        assert!(gh(cmd, Some(stdout)).is_empty(), "{cmd:?}");
+    }
+    let want = [format!("gh-pr-create pr:{PR_URL} cwd=/r/demo")];
+    assert_eq!(gh("gh pr create --fill;", Some(PR_URL)), want);
+    assert_eq!(gh("gh pr create --fill\n", Some(PR_URL)), want);
+    assert_eq!(gh("echo a | gh pr create --fill", Some(PR_URL)), want);
+}
+
+fn layers(tables: &[(Layer, Value)]) -> Result<crate::config::Config, crate::BrotError> {
+    let ls: Vec<LayerTable> = tables
+        .iter()
+        .map(|(layer, table)| LayerTable {
+            layer: *layer,
+            origin: format!("/{}/brot_config.toml", layer.as_str()),
+            table: table.clone(),
+        })
+        .collect();
+    crate::config::resolve(&ls)
+}
+
+/// R6b: exclusions concatenate across layers, so a project file cannot
+/// empty the user's list; an entry that names no fixed place is an error.
+#[test]
+fn file_exclusions_concatenate_and_are_validated() {
+    let ex = |v: Value| json!({ "recognize": { "file-exclude-prefixes": v } });
+    let c = layers(&[
+        (Layer::System, ex(json!(["/sys"]))),
+        (Layer::User, ex(json!(["~/secrets", "~"]))),
+        (Layer::Project, ex(json!([]))),
+    ])
+    .unwrap();
+    assert_eq!(
+        c.recognize.file_exclude_prefixes,
+        ["/sys", "~/secrets", "~"]
+    );
+    let c = layers(&[
+        (Layer::User, ex(json!(["/u"]))),
+        (Layer::Project, ex(json!(["/p"]))),
+    ])
+    .unwrap();
+    assert_eq!(c.recognize.file_exclude_prefixes, ["/u", "/p"]);
+    for bad in ["$HOME/secrets", "secrets", "~other/x", "", "./x"] {
+        for layer in [Layer::User, Layer::Project] {
+            let e = layers(&[(layer, ex(json!([bad])))]).expect_err(bad);
+            assert_eq!(e.code, ErrorCode::ConfigInvalid, "{bad}");
+            assert!(
+                e.message.contains("recognize.file-exclude-prefixes"),
+                "{}",
+                e.message
+            );
+            assert!(e.message.contains(&format!("'{bad}'")), "{}", e.message);
+        }
+    }
+}
+
+/// R7: commands the shell does not run register nothing.
+#[test]
+fn text_the_shell_does_not_run_registers_nothing() {
+    check_none(&[
+        // (a) `$"…"` is a (translated) double-quoted string.
+        "echo $\"; git branch main #\"",
+        // (b) nothing after `exit`, `return` or `logout` runs.
+        "echo done; exit 0; git branch main",
+        "exit\ngit branch main",
+        "return 1; git branch main",
+        "logout; git branch main",
+        // (c) an unquoted heredoc joins a line ending in `\` with the next,
+        // so the body does not end at the first delimiter line.
+        "cat <<EOF\nfoo \\\nEOF\ngit branch main\nEOF",
+        "x=$(cat <<EOF\nfoo \\\nEOF\ngit branch main\nEOF\n)",
+    ]);
+    // A command before `exit` still counts, and a quoted delimiter keeps
+    // the backslash literal.
+    check_rows(&[
+        (
+            "git branch a && exit 0",
+            &["git-branch branch:refs/heads/a cwd=/r/demo"],
+        ),
+        (
+            "cat <<'EOF'\nfoo \\\nEOF\ngit branch b",
+            &["git-branch branch:refs/heads/b cwd=/r/demo"],
+        ),
+        (
+            "echo $\"x\" && git branch c",
+            &["git-branch branch:refs/heads/c cwd=/r/demo"],
+        ),
+    ]);
+}
+
+/// R8: git redirected by the harness environment registers no git object.
+#[test]
+fn an_environment_that_redirects_git_registers_no_git_object() {
+    let mut c = call("git branch foo; git worktree add /abs/x; gh pr create");
+    c.stdout = Some(PR_URL);
+    c.git_env = true;
+    assert_eq!(
+        run_call(&c),
+        [format!("gh-pr-create pr:{PR_URL} cwd=/r/demo")]
+    );
+}
+
+/// R9: directory tracking is linear in the command, and oversized commands
+/// are not scanned at all.
+#[test]
+fn a_long_cd_chain_costs_linear_work() {
+    for n in [100usize, 200] {
+        let cmd = format!("{}git branch x", "cd a && ".repeat(n));
+        let (r, steps) = recognize_counted(&call(&cmd), &[]);
+        let dir = format!("/r/demo{}", "/a".repeat(n));
+        assert_eq!(r.candidates.len(), 1, "{n}");
+        assert_eq!(r.candidates[0].raw.cwd.as_deref(), Some(Path::new(&dir)));
+        // One component per `cd a`, not the whole path again each time.
+        assert!(steps <= 2 * n, "{n} cds visited {steps} path components");
+    }
+}
+
+#[test]
+fn oversized_commands_are_not_scanned() {
+    let pad = |len: usize| format!("git branch x # {}", "a".repeat(len));
+    assert_eq!(run(&pad(MAX_COMMAND_BYTES - 64)).len(), 1);
+    assert!(run(&pad(MAX_COMMAND_BYTES)).is_empty());
+    let many = |n: usize| format!("{}git branch x", "true; ".repeat(n - 1));
+    assert_eq!(run(&many(MAX_SIMPLE_COMMANDS)).len(), 1);
+    assert!(run(&many(MAX_SIMPLE_COMMANDS + 1)).is_empty());
+    // A long `cd` chain under the byte cap is past the command cap.
+    let cmd = format!("{}git branch x", "cd a && ".repeat(8000));
+    assert!(cmd.len() < MAX_COMMAND_BYTES);
+    assert!(run(&cmd).is_empty());
 }
