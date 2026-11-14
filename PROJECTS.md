@@ -166,6 +166,7 @@ error[BROT201]: 'brot object' requires a subcommand
 - [ ] [P03-T04] `doctor` with `--fix`, `--discover`, and scope flags; the `--all` network warning
 - [ ] [P03-T05] `blocker evaluate`; `evaluate.triggers` config, with `scheduled` reserved
 - [ ] [P03-T06] `db export|import|prune`
+- [ ] [P03-T07] Canonical blocker references (P07 review finding 15): `blocker add --condition branch-merged` stores the repository's common git dir, the full ref and the base, not the raw `--ref` text; `cloud-gone` validates its reference as a cloud locator. The evaluator needs these to know which repository and base to check (FR-OBJ-7 "exact reference")
 - [ ] Regression Test Status
 
 ### Deliverable
@@ -199,7 +200,7 @@ obj_4  stored=blocked  computed=ready  (blk_3 satisfied: PR merged)  fix recomme
 - [ ] [P04-TS02] Adapter fixture tests: every fixture parses to the expected `HookEvent`; every output snapshot is harness-correct JSON (`insta`)
 - [ ] [P04-TS03] Recognizer table tests for every FR-OBJ-9 rule, including chained commands and the FR-OBJ-9a exclusion list
 - [ ] [P04-TS04] Fail-open tests: malformed JSON, unknown event (`pre-tool`), locked database, schema-behind database, injected panic all exit 0 and log to `hook.log`
-- [ ] [P04-TS05] Latency benchmark (`slow`): `post-tool-use` p95 < 100 ms, `session-end` < 1 s, over 200 runs (V1)
+- [ ] [P04-TS05] Latency benchmark (`slow`): `post-tool-use` p95 < 100 ms, `session-end` < 1 s, over 200 runs (V1). Include a file registered in a directory with 10,000 entries: since v0.2.1 a case mismatch on the final path component reads the whole parent directory (P07-T05)
 - [ ] [P04-TS06] Same-process `continues` rule: links on matching PID and start time; no link when either is missing; the harness PID resolves through an intermediate shell or stays NULL (V2, V8)
 - [ ] [P04-TS07] Session-start FYI lists only scope objects and blockers cleared since `last_fyi_at` (FR-STAT-7)
 - [ ] [P04-T01] `brot hook` entry point, event model, and the four adapters
@@ -244,10 +245,10 @@ obj_9  worktree  /Users/s/c/x-fix  active  auto-detected; verify before cleanup
 - [ ] [P05-TS03] Sanity pass: an escaping symlink refuses a recursive delete; `/`, `$HOME`, a primary repo root, the data dir, and every default prefix refuse even with `--force` and `--force-agent`; a linked worktree is not a repo root; `deny.unprotect` in user config removes one exact entry, and the same key in project config is rejected with `BROT203`
 - [ ] [P05-TS04] Stale stored status refuses with `BROT502` and is corrected (FR-OBJ-4c); `needs_validation` and open blockers refuse with `BROT503`
 - [ ] [P05-TS05] Quarantine: same-volume rename, cross-volume copy-verify-delete, restore of both (cross-volume restore copies, verifies, then removes the quarantine copy), restore refuses an occupied path, purge honors retention
-- [ ] [P05-TS06] Remote branch: backup ref created, leased delete refuses when the remote head moved (`BROT507`), using a local bare remote
+- [ ] [P05-TS06] Remote branch: backup ref created, leased delete refuses when the remote head moved (`BROT507`), using a local bare remote. The delete addresses the remote by its name, never by the stored URL: since v0.2.1 the stored URL has its userinfo stripped (P07-T03), so it may not be usable for a push
 - [ ] [P05-TS07] Override gate: `--force` without a TTY exits 4; `--force-agent` without `--reason` exits 2; every override is logged and marked in `object list`
 - [ ] [P05-TS08] `--dry-run` output equals the executed plan and has no side effects (C5): with a stale stored status and with `--force-agent`, the database file is byte-identical afterwards
-- [ ] [P05-TS09] Claim race: a blocker added after stage 3 makes stage 10a refuse with `BROT508`; `blocker add`, `object validate --keep`, and a second `object clean` against a `cleaning` object refuse with `BROT508`
+- [ ] [P05-TS09] Claim race: a blocker added after stage 3 makes stage 10a refuse with `BROT508`; `blocker add`, `object validate --keep`, and a second `object clean` against a `cleaning` object refuse with `BROT508`; so does `object register --blocked-by-*` on a `cleaning` object, which inserts blockers without going through `blocker add` (found in P07)
 - [ ] [P05-TS10] Crash recovery: kill the process after the claim, after a same-volume rename, and mid copy-verify-delete; `doctor --fix` reaches `abandoned`, `held`, or report-only respectively, and loses no data
 - [ ] [P05-TS11] Worktree: with `status.showUntrackedFiles=no` set, an untracked file still refuses (`BROT504`); ignored files appear in the plan; no other worktree's metadata changes; a `--force` override passes `--force` to `git worktree remove`
 - [ ] [P05-T01] `check`, `plan_clean`, `execute` for `file`, `directory`, `worktree`, `branch` (local and remote), `pr`
