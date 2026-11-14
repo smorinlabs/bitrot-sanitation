@@ -263,6 +263,34 @@ obj_9  worktree  /Users/s/c/x-fix  active  auto-detected; verify before cleanup
 
 ---
 
+## [ ] Project P08: P04 review follow-ups (v0.4.1)
+**Goal/Requirement**: Close the low-severity items the last review pass of the P04 pull request left open. None can lose data or break a harness.
+- Every fix lands with a test that failed before it
+
+**Out of Scope**
+- The harness captures still owed for P04-TS01 (owner steps)
+
+### Tests & Tasks
+- [ ] [P08-T01] A relative `BROT_CONFIG` is resolved the same way by the hook and by the refresh child: the hook passes the child the path it actually loaded (today the child joins it to the hook's process directory, the hook to the payload `cwd`)
+- [ ] [P08-T02] `brot blocker evaluate --trigger session-start` run by hand without `BROT_DB` uses the default database path; today it prints nothing, evaluates nothing and exits 0
+- [ ] [P08-T03] `doctor` hook detection reports `unknown`, not `not-declared`, when `brot` appears as a word in a hook command or plugin file and the rule does not match (for example `if command -v brot >/dev/null; then brot hook …; fi`, `{ brot hook …; }`, `env -i brot hook …`, or a plugin that names the binary through a constant), and no longer counts a heredoc body line, a redirection target or a logged string as a declaration
+- [ ] [P08-T04] Table output replaces terminal control characters in every value that came from a database row or a file (object locators, notes, blocker text), as the `doctor` table already does
+- [ ] Regression Test Status
+
+### Deliverable
+```bash
+$ printf 'x' | brot blocker evaluate --trigger session-start
+no checked blockers to evaluate in scope
+```
+
+### Automated Verification
+- `just all` and `just test-slow` pass
+
+### Manual Verification
+- None
+
+---
+
 ## [ ] Project P05: Safe delete for local and git-remote types (v0.5.0)
 **Goal/Requirement**: The full sanity-pass and clean pipeline for files, directories, worktrees, local and remote branches, and PRs, with quarantine, trash, and hard modes.
 - Requirements: FR-OBJ-4c, 7c; FR-DEL-1 to FR-DEL-14 (including 3a); NFR-2 (git-remote cleanup).
