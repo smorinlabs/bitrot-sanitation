@@ -13,8 +13,8 @@ brot hook <harness> <event>
 ```
 
 - `hook` must be the first argument. `<harness>` is `claude-code`, `codex`, `muse` or `opencode`.
-- The payload is JSON on stdin, at most 1 MiB (1,048,576 bytes). A longer payload is drained and recorded as an error. stdin that is a terminal is not read.
-- The process's working directory does not matter. brot takes the session's directory from the payload, and uses it to find a project configuration file.
+- The payload is JSON on stdin, at most 1 MiB (1,048,576 bytes). A longer payload is drained and, for an event brot handles, recorded as an `error`; for an event name brot does not handle it is recorded as `ignored`; for an unknown harness it is neither drained nor recorded. stdin that is a terminal is not read.
+- The process's working directory does not matter. brot takes the session's directory from the payload, and uses it to find a project configuration file. The background refresh child (§5) runs in `/`, so it reads no project configuration from either.
 - An event name brot does not handle is accepted, recorded as `ignored`, and prints nothing. A plugin may therefore declare an event, such as `pre-tool`, before brot handles it (design §15, C-1).
 
 ## 2. Events to declare, per harness
@@ -144,12 +144,12 @@ The text lists only the starting session's related objects (design §7) and hold
 ```
 brot: blockers on this session's related objects (details: brot blocker list --mine)
 Cleared since this session last saw them (1):
-- blk_1 on obj_1 file /w/report.txt (auto-detected; verify before cleanup): path-absent /w/lockfile · satisfied 2026-11-12 09:00Z
+- blk_1 path-absent /w/lockfile · satisfied 2026-11-12 09:00Z · on obj_1 file /w/report.txt (auto-detected; verify before cleanup)
 Still-open agent blockers (1):
-- blk_2 on obj_1 file /w/report.txt (auto-detected; verify before cleanup): "wait for design review"
+- blk_2 "wait for design review" · open · on obj_1 file /w/report.txt (auto-detected; verify before cleanup)
 ```
 
-The text is at most 25 lines and 5,025 characters: at most 10 items per list, each line cut at 200 characters. Its wording is not a stable interface; a plugin passes it through and does not parse it.
+The text is at most 25 lines, 5,025 characters and 4,096 bytes: at most 10 items per list (fewer when the bytes would exceed 4,096; the rest are counted), each line at most 200 characters (a long locator is shortened in the middle, then a long blocker text at its end; the state and the label are always kept). Control characters, U+2028, U+2029 and bidirectional controls in stored text become spaces. Its wording is not a stable interface; a plugin passes it through and does not parse it.
 
 ## 5. Guarantees
 
@@ -158,9 +158,9 @@ The text is at most 25 lines and 5,025 characters: at most 10 items per list, ea
 - **Nothing on stdout** except §4.
 - **No prompt, no terminal input.**
 - **No database creation or migration.** With no database, or one whose schema is behind, the event is logged and not recorded; the next ordinary `brot` command migrates.
-- **Time budgets** (design §10.1): `post-tool-use` p95 under 100 ms; `session-end` and `session-start` under 1 s. Measured p95 on macOS arm64, debug build: 33.4 ms for the slowest tool case, 5.7 ms for `session-end`, 8.0 ms for `session-start`. A harness timeout of 1 s or more does not cut a normal run; a hook the harness kills loses that one event.
+- **Time budgets** (design §10.1): `post-tool-use` p95 under 100 ms; `session-end` and `session-start` under 1 s. Measured p95 on macOS arm64, debug build: 33.4 ms for the slowest tool case, 5.7 ms for `session-end`, 8.0 ms for `session-start` (that figure with a parent process that is not a harness, an empty context and no refresh spawn). A harness timeout of 1 s or more does not cut a normal run; a hook the harness kills loses that one event.
 - **No harness configuration written,** and no file created, removed or changed in another tool's data directory.
-- **A background process at session start, only when configured.** When `session-start` is in `evaluate.triggers` (the default is `["on-demand", "session-start"]`) and the session's objects have a checked blocker, the session-start hook starts `brot blocker evaluate --session ses_<n> --trigger session-start` and returns without waiting. That child may call `gh` (pull-request blockers; NFR-2). It runs in its own process group with no terminal and no output to the harness, and at most one runs per session at a time. At 120 s it stops the `gh` call in flight and writes nothing; it exits by 125 s at the latest. Removing `session-start` from `evaluate.triggers` (user or system configuration; a project file may not change it) turns it off.
+- **A background process at session start, only when configured.** When `session-start` is in `evaluate.triggers` (the default is `["on-demand", "session-start"]`) and the session's objects have a checked blocker, the session-start hook starts `brot blocker evaluate --session ses_<n> --trigger session-start` and returns without waiting. That child may call `gh` (pull-request blockers; NFR-2). It runs in its own process group, in `/`, with stdin, stdout and stderr not connected to any terminal or to the harness (it keeps the harness's controlling terminal and session: brot cannot call `setsid` without `unsafe`), and at most one runs per session at a time. At 120 s it stops the `gh` call in flight and starts no further check, records the results it already has, logs how many were left, and exits 0; the next refresh checks the never-checked and oldest-checked blockers first. It exits by 125 s at the latest. It inherits any other file descriptor the harness left open without close-on-exec (brot cannot close those without `unsafe`), so a harness that waits for end-of-file on such a descriptor waits for the child, up to 125 s. Removing `session-start` from `evaluate.triggers` (user or system configuration; a project file may not change it) turns it off.
 
 ## 6. What is documented but not captured
 

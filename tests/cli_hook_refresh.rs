@@ -33,7 +33,7 @@ impl Env {
         std::fs::write(
             &gh,
             format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\nsleep {GH_DELAY_S}\necho '{{\"state\":\"MERGED\"}}'\n",
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in *pull/11*) ;; *) sleep {GH_DELAY_S} ;; esac\necho '{{\"state\":\"MERGED\"}}'\n",
                 dir.join("gh.log").display()
             ),
         )
@@ -56,6 +56,7 @@ impl Env {
             std::env::var("PATH").unwrap_or_default()
         );
         cmd.timeout(Duration::from_secs(30))
+            .current_dir(support::isolated_cwd())
             .env("PATH", path)
             .env("BROT_DB", &self.db)
             .env("HOME", &self.dir)
@@ -181,7 +182,10 @@ fn the_hook_returns_before_a_slow_refresh_finishes() {
     let context = v["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap();
-    assert!(context.contains("blk_1 on obj_1 pr"), "{context}");
+    assert!(
+        context.contains("- blk_1 pr-merged-or-closed ") && context.contains(" · on obj_1 pr "),
+        "{context}"
+    );
     assert!(context.contains("satisfied"), "{context}");
     env.wait_for_refresh();
 }
@@ -255,13 +259,35 @@ fn a_failed_refresh_logs_its_code_and_no_path() {
     assert_eq!(env.gh_calls(), 0);
 }
 
+/// Review X2: the deadline is not an interrupt. A fast check before it is
+/// recorded; the slow one it cuts is left for the next refresh; the child
+/// exits 0 and says how many were left.
 #[test]
-fn the_deadline_stops_a_slow_refresh_and_writes_nothing() {
-    let env = Env::new("refresh-deadline").with_pr_blocker();
+fn the_deadline_records_what_was_checked_and_stops_the_rest() {
+    let env = Env::new("refresh-deadline");
+    let run = |args: &[&str]| {
+        env.cmd()
+            .env("BROT_SESSION", "claude-code:S1")
+            .args(args)
+            .assert()
+            .success();
+    };
+    run(&["object", "register", PR, "--type", "pr"]);
+    for pr in ["https://github.com/o/x/pull/11", PR] {
+        run(&[
+            "blocker",
+            "add",
+            "obj_1",
+            "--condition",
+            "pr-merged-or-closed",
+            "--ref",
+            pr,
+        ]);
+    }
     let t = Instant::now();
     let out = env
         .cmd()
-        .env("BROT_REFRESH_TEST_DEADLINE_MS", "500")
+        .env("BROT_REFRESH_TEST_DEADLINE_MS", "1000")
         .args([
             "blocker",
             "evaluate",
@@ -273,26 +299,61 @@ fn the_deadline_stops_a_slow_refresh_and_writes_nothing() {
         .output()
         .unwrap();
     let took = t.elapsed();
-    assert_eq!(out.status.code(), Some(143), "{out:?}");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(
         took < Duration::from_secs(GH_DELAY_S),
-        "gh was not waited for: {took:?}"
+        "the slow gh was not waited for: {took:?}"
     );
-    assert_eq!(env.blocker_state(), "open", "nothing written");
-    let n: i64 = Connection::open(&env.db)
-        .unwrap()
-        .query_row(
-            "SELECT count(*) FROM blockers WHERE last_evaluated_at IS NOT NULL",
-            [],
-            |r| r.get(0),
+    let conn = Connection::open(&env.db).unwrap();
+    let state = |id: i64| -> (String, Option<String>) {
+        conn.query_row(
+            "SELECT state, last_evaluated_at FROM blockers WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .unwrap();
-    assert_eq!(n, 0);
+        .unwrap()
+    };
+    let (s1, t1) = state(1);
+    assert_eq!(
+        s1, "satisfied",
+        "the fast check before the deadline is kept"
+    );
+    assert!(t1.is_some());
+    assert_eq!(state(2), ("open".to_owned(), None), "cut, not recorded");
     let log = std::fs::read_to_string(env.dir.join("state/brot/hook.log")).unwrap();
     assert!(
-        log.contains("background refresh stopped at its deadline"),
+        log.contains("background refresh reached its deadline"),
         "{log}"
     );
+    assert!(log.contains("1 checked, 1 left"), "{log}");
+}
+
+/// Review X1: the child runs in a neutral directory, so a broken project
+/// configuration in the hook's directory does not stop it.
+#[test]
+fn the_child_does_not_read_the_hooks_directory() {
+    let env = Env::new("refresh-cwd").with_pr_blocker();
+    let bad = env.dir.join("badrepo");
+    std::fs::create_dir_all(bad.join(".git")).unwrap();
+    std::fs::create_dir_all(bad.join(".brot")).unwrap();
+    std::fs::write(bad.join(".brot/brot_config.toml"), "not = [valid").unwrap();
+    let payload = format!(
+        r#"{{"session_id":"S1","source":"resume","cwd":"{}"}}"#,
+        env.dir.display()
+    );
+    let out = env
+        .cmd()
+        .current_dir(&bad)
+        .args(["hook", "claude-code", "session-start"])
+        .write_stdin(payload)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    env.wait_for_refresh();
+    assert_eq!(env.gh_calls(), 1, "the child evaluated");
+    assert_eq!(env.blocker_state(), "satisfied");
+    let log = std::fs::read_to_string(env.dir.join("state/brot/hook.log")).unwrap_or_default();
+    assert!(!log.contains("BROT202"), "{log}");
 }
 
 /// The OpenCode plugin's own minimal `session-created` for a root

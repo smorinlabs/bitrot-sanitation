@@ -20,6 +20,7 @@ use bitrot_sanitation::adapters::{
 use bitrot_sanitation::dbio::ExportFiles;
 use bitrot_sanitation::harness_config::HarnessConfigFiles;
 use bitrot_sanitation::paths::Dirs;
+use bitrot_sanitation::refresh::DeadlineForge;
 use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore, Unmigrated, latest_version};
 use bitrot_sanitation::{BUILD_INFO, config, crash, database_path, logging};
 use bitrot_sanitation_cli::{
@@ -115,7 +116,8 @@ fn fail(error: &BrotError, format: OutputFormat) -> ExitCode {
 /// The production adapters (design §1.1: constructed only here).
 struct Parts {
     env: CallEnv,
-    forge: GhCli,
+    forge: DeadlineForge,
+    refresh_child: bool,
     types: TypeRegistry,
     host: HostFacts,
     open: Box<dyn Fn() -> Result<Arc<dyn Store>, BrotError>>,
@@ -129,7 +131,12 @@ fn var(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
-fn runtime_parts(signals: &Signals, committed: &Arc<AtomicBool>) -> Parts {
+fn runtime_parts(
+    signals: &Signals,
+    committed: &Arc<AtomicBool>,
+    expired: &Arc<AtomicBool>,
+    refresh_child: bool,
+) -> Parts {
     let mut types = TypeRegistry::new();
     register_builtin_types(&mut types);
     let env = CallEnv {
@@ -197,10 +204,20 @@ fn runtime_parts(signals: &Signals, committed: &Arc<AtomicBool>) -> Parts {
         .map(|dirs| database_path(&dirs, std::env::var_os("BROT_DB")));
     Parts {
         env,
-        forge: GhCli::default().with_cancel({
-            let watch = signals.clone();
-            Arc::new(move || watch.pending().is_some())
-        }),
+        // `gh` is killed by a signal or by the refresh deadline; only the
+        // signal discards results (design §5).
+        forge: DeadlineForge {
+            inner: GhCli::default().with_cancel({
+                let (watch, expired) = (signals.clone(), Arc::clone(expired));
+                Arc::new(move || watch.pending().is_some() || expired.load(Ordering::SeqCst))
+            }),
+            signalled: {
+                let watch = signals.clone();
+                Arc::new(move || watch.pending().is_some())
+            },
+            expired: Arc::clone(expired),
+        },
+        refresh_child,
         types,
         host: host_facts(BUILD_INFO.version),
         open,
@@ -235,9 +252,15 @@ impl Parts {
             open_store: self.open.as_ref(),
             init_logging: &logging::init,
             forge: &self.forge,
-            warn: &|w| {
-                // A broken stderr does not fail the command.
-                let _ = writeln!(io::stderr().lock(), "warning: {w}");
+            warn: if self.refresh_child {
+                // The refresh child's stderr is null: its warnings (no
+                // paths) go to `hook.log`.
+                &|w| bitrot_sanitation::refresh::log_line(w)
+            } else {
+                &|w| {
+                    // A broken stderr does not fail the command.
+                    let _ = writeln!(io::stderr().lock(), "warning: {w}");
+                }
             },
             load_config: &load_config,
             dump_files: &self.files,
@@ -269,18 +292,20 @@ fn main() -> ExitCode {
     let signals = Signals::install();
     let committed = Arc::new(AtomicBool::new(false));
     let refresh_child = is_refresh_child(&args);
+    let expired = Arc::new(AtomicBool::new(false));
     if refresh_child {
         // The session-start refresh (design §5) is bounded in time. At its
-        // deadline the watchdog raises the same flag SIGTERM does: a `gh`
-        // call in flight is killed, evaluation stops, nothing is written,
-        // and the command exits 143. Should that not happen within the
-        // grace period, the process exits anyway.
-        let terminate = Arc::clone(&signals.terminate);
+        // deadline the watchdog sets the expiry flag, which is not an
+        // interrupt: the `gh` call in flight is killed, no further check
+        // starts, the results gathered so far are recorded, and the
+        // command exits 0. Should it still run after the grace period, the
+        // process exits anyway.
+        let expired = Arc::clone(&expired);
         let deadline = bitrot_sanitation::refresh::deadline();
         std::thread::spawn(move || {
             std::thread::sleep(deadline);
-            bitrot_sanitation::refresh::log_line("background refresh stopped at its deadline");
-            terminate.store(true, Ordering::SeqCst);
+            bitrot_sanitation::refresh::log_line("background refresh reached its deadline");
+            expired.store(true, Ordering::SeqCst);
             std::thread::sleep(bitrot_sanitation::refresh::REFRESH_GRACE);
             std::process::exit(i32::from(ErrorCode::Terminated.exit().code()));
         });
@@ -288,7 +313,7 @@ fn main() -> ExitCode {
 
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut out = io::stdout().lock();
-        let parts = runtime_parts(&signals, &committed);
+        let parts = runtime_parts(&signals, &committed, &expired, refresh_child);
         bitrot_sanitation_cli::run(args, &parts.runtime(), &mut out)
             .and_then(|()| out.flush().map_err(CliError::Stdout))
     }));

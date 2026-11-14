@@ -655,6 +655,7 @@ pub struct FakeForge {
     failing: Mutex<bool>,
     calls: Mutex<Vec<String>>,
     cancel_after: Mutex<Option<usize>>,
+    expire_after: Mutex<Option<usize>>,
 }
 
 impl FakeForge {
@@ -662,6 +663,13 @@ impl FakeForge {
     /// like SIGINT arriving during a slow `gh` call.
     pub fn cancel_after(&self, n: usize) -> &Self {
         *self.cancel_after.lock().expect("fake forge lock") = Some(n);
+        self
+    }
+
+    /// Report the refresh deadline passed (`expired`) from the start of
+    /// call `n + 1` on: `n` checks finish, the next one is cut.
+    pub fn expire_after(&self, n: usize) -> &Self {
+        *self.expire_after.lock().expect("fake forge lock") = Some(n);
         self
     }
 
@@ -713,6 +721,11 @@ impl ForgePort for FakeForge {
     fn cancelled(&self) -> bool {
         let after = *self.cancel_after.lock().expect("fake forge lock");
         after.is_some_and(|n| self.calls.lock().expect("fake forge lock").len() >= n)
+    }
+
+    fn expired(&self) -> bool {
+        let after = *self.expire_after.lock().expect("fake forge lock");
+        after.is_some_and(|n| self.calls.lock().expect("fake forge lock").len() > n)
     }
 }
 

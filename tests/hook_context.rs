@@ -417,10 +417,123 @@ fn the_text_is_bounded() {
         text.lines().all(|l| l.chars().count() <= 200),
         "every line is cut"
     );
+}
+
+/// The item lines of a context: every line after the header that starts
+/// an item.
+fn items(text: &str) -> Vec<&str> {
+    text.lines().filter(|l| l.starts_with("- blk_")).collect()
+}
+
+#[test]
+fn the_text_is_bounded_in_bytes() {
+    use bitrot_sanitation_core::service::fyi::MAX_BYTES;
+    let w = World::new();
+    let o = w.register("A", "/w/a.txt", Source::Agent);
+    for i in 0..30 {
+        w.agent_blocker("A", o, &format!("{i} {}", "🦀".repeat(300)));
+    }
+    let k = w.register("A", "/w/b.txt", Source::Agent);
+    for i in 0..30 {
+        let p = format!("/w/gate-{i}");
+        w.path_blocker("A", k, &p);
+        w.fs.remove(&p);
+    }
+    w.evaluate("A");
+    let text = w.start("A").unwrap();
+    assert!(text.len() <= MAX_BYTES, "{} bytes", text.len());
     assert!(
-        !text.contains("second line"),
-        "no embedded newline survives"
+        text.contains(" more; run 'brot blocker list --mine'"),
+        "{text}"
     );
+    let shown = items(&text).len();
+    let more: usize = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("- … and "))
+        .map(|l| l.split(' ').next().unwrap().parse::<usize>().unwrap())
+        .sum();
+    assert_eq!(shown + more, 60, "every item is shown or counted: {text}");
+}
+
+#[test]
+fn a_long_locator_is_shortened_and_the_blocker_and_label_survive() {
+    let w = World::new();
+    // 151 characters, as a worktree locator with a 45-character path is.
+    let dir = format!("/w/{}", "deep/".repeat(28));
+    let path = format!("{dir}end-of-the-path.txt");
+    assert!(path.len() > 150, "{}", path.len());
+    w.fs.dir(&dir);
+    let o = w.register("A", &path, Source::Hook);
+    let g = w.agent_blocker("A", o, "wait for design review");
+    let text = w.start("A").unwrap();
+    let [item] = items(&text)[..] else {
+        panic!("one item: {text}")
+    };
+    assert!(item.chars().count() <= 200, "{item}");
+    assert!(
+        item.starts_with(&format!("- {g} \"wait for design review\" · open")),
+        "the blocker and its state first: {item}"
+    );
+    assert!(
+        item.ends_with("(auto-detected; verify before cleanup)"),
+        "{item}"
+    );
+    assert!(item.contains("/w/deep/"), "the path's start: {item}");
+    assert!(
+        item.contains("/end-of-the-path.txt"),
+        "the path's end: {item}"
+    );
+    assert!(item.contains('…'), "shortened in the middle: {item}");
+}
+
+#[test]
+fn a_long_blocker_text_and_a_long_locator_still_keep_the_label() {
+    let w = World::new();
+    let dir = format!("/w/{}", "deep/".repeat(28));
+    let path = format!("{dir}end.txt");
+    w.fs.dir(&dir);
+    let o = w.register("A", &path, Source::Hook);
+    let long = format!("start of the text {} end", "y".repeat(400));
+    w.agent_blocker("A", o, &long);
+    let text = w.start("A").unwrap();
+    let [item] = items(&text)[..] else {
+        panic!("one item: {text}")
+    };
+    assert!(item.chars().count() <= 200, "{item}");
+    assert!(item.contains("\"start of the text"), "{item}");
+    assert!(item.contains("· open"), "the state survives: {item}");
+    assert!(
+        item.contains("/w/deep/")
+            && item.ends_with("end.txt (auto-detected; verify before cleanup)"),
+        "{item}"
+    );
+}
+
+#[test]
+fn control_characters_never_split_or_escape_an_item() {
+    let w = World::new();
+    let o = w.register("A", "/w/odd\nna\tme\u{1b}[2J\rx.txt", Source::Agent);
+    w.agent_blocker(
+        "A",
+        o,
+        "first\nsecond\tthird\u{1b}[31mfourth\rfifth\u{2028}sixth\u{2029}seventh\u{202e}eighth\u{2066}ninth",
+    );
+    let text = w.start("A").unwrap();
+    assert!(
+        !text.chars().any(|c| (c.is_control() && c != '\n')
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{061c}' | '\u{200e}' | '\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
+        "no control, separator or bidi character but the line breaks: {text:?}"
+    );
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "header, section, one item: {text:?}");
+    let item = lines[2];
+    assert!(item.starts_with("- blk_1 "), "{item:?}");
+    assert!(
+        item.contains("\"first second third [31mfourth fifth sixth seventh eighth ninth\""),
+        "the visible text is kept: {item:?}"
+    );
+    assert!(item.contains("/w/odd na me [2J x.txt"), "{item:?}");
 }
 
 #[test]
@@ -466,6 +579,52 @@ fn other_events_never_print_or_refresh() {
     assert_eq!(end, HookOutput::Nothing);
     assert!(w.refreshes().is_empty());
     assert_eq!(w.last_fyi("A"), None);
+}
+
+/// Item lines for a short locator, a long worktree locator a hook
+/// registered (shortened in the middle, label kept), and a file that needs
+/// validation, reviewed by eye in the snapshot.
+#[test]
+fn item_line_samples() {
+    let w = World::new();
+    let repo = "/Users/sam/src/bitrot-sanitation";
+    let wt = format!("{repo}-worktrees/p04-review-context-fixes-for-the-session-start-lines");
+    w.fs.dir(repo)
+        .dir(format!("{repo}/.git"))
+        .dir(&wt)
+        .file(format!("{wt}/.git"));
+    w.git.repo(bitrot_sanitation_core::fakes::FakeRepo {
+        common_dir: format!("{repo}/.git").into(),
+        worktrees: vec![repo.into(), wt.clone().into()],
+        remotes: Default::default(),
+        refs: ["refs/heads/main".to_owned()].into(),
+    });
+    let short = w.register("A", "/w/a.txt", Source::Agent);
+    w.agent_blocker("A", short, "wait for design review");
+    let tree = w
+        .svc()
+        .register(
+            &Caller {
+                source: Source::Hook,
+                ..World::caller("A")
+            },
+            &RegisterRequest {
+                type_key: "worktree".to_owned(),
+                raw: RawLocator::new(&wt, PathBuf::from("/w")),
+                origin: "argv:brot object register --type worktree".to_owned(),
+                note: None,
+                blockers: Vec::new(),
+            },
+        )
+        .unwrap()
+        .object
+        .id;
+    w.agent_blocker("A", tree, "merge PR 12 first");
+    let auto = w.register("A", "/w/auto-detected.txt", Source::Hook);
+    w.agent_blocker("A", auto, "ask the owner before removing");
+    let text = w.start("A").unwrap();
+    assert!(text.lines().all(|l| l.chars().count() <= 200), "{text}");
+    insta::assert_snapshot!("session_context_item_lines", text);
 }
 
 /// The sample context, rendered per harness (design §10.3 "Context out").
@@ -592,4 +751,72 @@ fn a_repeated_opencode_root_session_created_is_idempotent() {
         .as_deref(),
         Some(r#"{"context":"x"}"#)
     );
+}
+
+/// Review X2: the refresh's own deadline is not an interrupt. Results
+/// gathered before it are recorded; the check cut by it and the ones not
+/// started are left, and the next refresh starts with them.
+#[test]
+fn a_refresh_past_its_deadline_records_what_it_checked() {
+    use bitrot_sanitation_core::model::BlockerState;
+    use bitrot_sanitation_core::ports::PrState;
+    let w = World::new();
+    let o = w.register("A", "/w/a.txt", Source::Agent);
+    let pr = |n: u32| format!("https://github.com/o/x/pull/{n}");
+    let add = |url: &str| {
+        w.svc()
+            .blocker_add(
+                &World::caller("A"),
+                o,
+                &BlockerSpec::Checked {
+                    condition: ConditionKind::PrMergedOrClosed,
+                    reference: url.to_owned(),
+                    base: None,
+                },
+                Path::new("/w"),
+            )
+            .unwrap()
+            .id
+    };
+    let (k12, k13) = (add(&pr(12)), add(&pr(13)));
+    let row = |id| read(&w.store, |r| r.blocker(id)).unwrap().unwrap();
+
+    let forge = FakeForge::new();
+    forge
+        .pr(&pr(12), PrState::Merged)
+        .pr(&pr(13), PrState::Merged)
+        .expire_after(1);
+    let (done, left) = w
+        .svc()
+        .blocker_refresh(&World::caller("A"), Scope::Caller, &forge)
+        .unwrap();
+    // The deadline passes during the second call: that check is cut.
+    assert_eq!(forge.calls(), [pr(12), pr(13)]);
+    assert_eq!((done.len(), left), (1, 1));
+    assert_eq!(row(k12).state, BlockerState::Satisfied, "recorded");
+    assert!(row(k12).last_evaluated_at.is_some());
+    assert_eq!(row(k13).state, BlockerState::Open);
+    assert_eq!(row(k13).last_evaluated_at, None, "not checked, not stamped");
+
+    // The next refresh checks the never-checked blocker first.
+    let next = FakeForge::new();
+    next.pr(&pr(12), PrState::Merged)
+        .pr(&pr(13), PrState::Merged)
+        .expire_after(1);
+    w.svc()
+        .blocker_refresh(&World::caller("A"), Scope::Caller, &next)
+        .unwrap();
+    assert_eq!(next.calls()[0], pr(13));
+    assert_eq!(row(k13).state, BlockerState::Satisfied);
+
+    // A signal still writes nothing.
+    let k15 = add(&pr(15));
+    let signal = FakeForge::new();
+    signal.pr(&pr(15), PrState::Merged).cancel_after(1);
+    let e = w
+        .svc()
+        .blocker_refresh(&World::caller("A"), Scope::Caller, &signal)
+        .unwrap_err();
+    assert_eq!(e.code, bitrot_sanitation_core::ErrorCode::Interrupted);
+    assert_eq!(row(k15).last_evaluated_at, None);
 }

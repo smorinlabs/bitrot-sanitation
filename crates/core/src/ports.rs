@@ -206,6 +206,13 @@ pub trait ForgePort: Send + Sync {
     fn cancelled(&self) -> bool {
         false
     }
+
+    /// Whether the session-start refresh's own deadline has passed
+    /// (design §5). Not an interrupt: evaluation starts no further check,
+    /// drops the check the deadline cut, and records the rest.
+    fn expired(&self) -> bool {
+        false
+    }
 }
 
 /// The ports `evaluate` may use: the local ones plus the network-capable

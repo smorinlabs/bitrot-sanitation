@@ -16,7 +16,11 @@
 //! [`VALIDATION_LABEL`]. The text is built from stored rows only (reads
 //! never evaluate, FR-OBJ-4) and is bounded: at most [`MAX_ITEMS`] items
 //! per list, each line at most [`MAX_LINE`] characters, control characters
-//! replaced, so the whole text stays under [`MAX_CHARS`] characters.
+//! replaced, so the whole text stays under [`MAX_CHARS`] characters and
+//! [`MAX_BYTES`] bytes (fewer items are shown when it would not). An
+//! item reads blocker, its condition or text, its state, then the object,
+//! its locator and the validation label; a long line shortens the locator
+//! in the middle and then the blocker's text, never the label or state.
 
 use serde_json::Value;
 
@@ -32,6 +36,11 @@ use crate::types::display_locator;
 pub const MAX_ITEMS: usize = 10;
 /// Characters per line, after which a line is cut with `…`.
 pub const MAX_LINE: usize = 200;
+/// The most bytes the whole text may take: 4 KiB, well inside the
+/// smallest harness limit design §10.3 notes (Codex's ~2,500-token cap on
+/// `additionalContext`, so at most about 1 token per 1.6 bytes even for
+/// text that tokenizes badly). Items past it are counted, not shown.
+pub const MAX_BYTES: usize = 4096;
 /// An upper bound on the whole text, in characters: three header lines,
 /// two lists of [`MAX_ITEMS`] lines and two "more" lines, each at most
 /// [`MAX_LINE`].
@@ -147,19 +156,105 @@ pub fn session_fyi(r: &dyn StoreRead, session: SessionId) -> Result<SessionFyi, 
     Ok(fyi)
 }
 
-/// One line: control characters become spaces and the line is cut at
-/// [`MAX_LINE`] characters.
-fn line(text: &str) -> String {
-    let clean: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    if clean.chars().count() <= MAX_LINE {
-        return clean;
+/// Whether `c` could break a line or reorder the text a reader sees: a
+/// control character (a newline, a tab, ESC, a carriage return, …), the
+/// Unicode line and paragraph separators, or a bidirectional control.
+fn unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// `text` with every [`unsafe_char`] replaced by a space, so one item
+/// stays one line and no terminal or bidi sequence reaches the harness.
+fn clean(text: &str) -> String {
+    text.chars()
+        .map(|c| if unsafe_char(c) { ' ' } else { c })
+        .collect()
+}
+
+fn width(s: &str) -> usize {
+    s.chars().count()
+}
+
+/// `s` cut to `max` characters at its end, marked with `…`.
+fn cut_end(s: &str, max: usize) -> String {
+    if width(s) <= max {
+        return s.to_owned();
     }
-    let mut cut: String = clean.chars().take(MAX_LINE - 1).collect();
-    cut.push('…');
-    cut
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// `s` shortened to `max` characters in the middle, keeping its start and
+/// its end (a path's root and its last components), marked with `…`.
+fn cut_middle(s: &str, max: usize) -> String {
+    let n = width(s);
+    if n <= max {
+        return s.to_owned();
+    }
+    let keep = max.saturating_sub(1);
+    let head = keep / 2;
+    let tail = keep - head;
+    let mut out: String = s.chars().take(head).collect();
+    out.push('…');
+    out.extend(s.chars().skip(n - tail));
+    out
+}
+
+/// The fewest locator characters kept when a line must be shortened.
+const MIN_LOCATOR: usize = 24;
+
+/// One item line, at most [`MAX_LINE`] characters, in reading order:
+/// what the blocker is and its state, then the object, then its locator,
+/// then the validation label. The fixed parts (IDs, state, time, type,
+/// label) are always kept. When the line is too long the locator is
+/// shortened in the middle first (down to [`MIN_LOCATOR`]), then the
+/// blocker's text or reference at its end.
+fn item_line(i: &FyiItem) -> String {
+    let state = match &i.cleared_at {
+        Some(at) => format!("{} {}", i.blocker.state, minute(at)),
+        None => i.blocker.state.to_string(),
+    };
+    let head = format!("- {} ", i.blocker.id);
+    let object = format!(" · {} · on {} {} ", state, i.object.id, i.object.type_key);
+    let label = if i.object.needs_validation {
+        format!(" ({VALIDATION_LABEL})")
+    } else {
+        String::new()
+    };
+    // An agent blocker's text is cut inside its quotes.
+    let quoted = i.blocker.condition.is_none() && i.blocker.text.is_some();
+    let what = clean(&what(&i.blocker));
+    let locator = clean(display_locator(&i.object.locator_key));
+    let fixed = width(&head) + width(&object) + width(&label);
+    let room = MAX_LINE.saturating_sub(fixed);
+    let (what, locator) = if width(&what) + width(&locator) <= room {
+        (what, locator)
+    } else {
+        let loc_room = room
+            .saturating_sub(width(&what))
+            .max(MIN_LOCATOR.min(width(&locator)));
+        let locator = cut_middle(&locator, loc_room);
+        let max = room.saturating_sub(width(&locator));
+        let what = if quoted && width(&what) > max {
+            let inner: String = what.chars().skip(1).take(width(&what) - 2).collect();
+            format!("\"{}\"", cut_end(&inner, max.saturating_sub(2)))
+        } else {
+            cut_end(&what, max)
+        };
+        (what, locator)
+    };
+    clean(&format!("{head}{what}{object}{locator}{label}"))
 }
 
 /// `2026-11-14 09:14Z` from a stored timestamp.
@@ -168,23 +263,6 @@ fn minute(ts: &str) -> String {
         (Some(d), Some(t)) => format!("{d} {t}Z"),
         _ => ts.to_owned(),
     }
-}
-
-/// `obj_4 file /w/a.txt`, plus the validation label for an object a hook
-/// registered.
-fn object_text(o: &ObjectRow) -> String {
-    let mut s = format!(
-        "{} {} {}",
-        o.id,
-        o.type_key,
-        display_locator(&o.locator_key)
-    );
-    if o.needs_validation {
-        s.push_str(" (");
-        s.push_str(VALIDATION_LABEL);
-        s.push(')');
-    }
-    s
 }
 
 /// What the blocker waits for: `path-absent /w/x` or `"text"`.
@@ -198,27 +276,18 @@ fn what(b: &BlockerRow) -> String {
     }
 }
 
-fn section(out: &mut Vec<String>, title: &str, items: &[FyiItem]) {
+fn section(out: &mut Vec<String>, title: &str, items: &[FyiItem], shown: usize) {
     if items.is_empty() {
         return;
     }
     out.push(format!("{title} ({}):", items.len()));
-    for i in items.iter().take(MAX_ITEMS) {
-        let when = match &i.cleared_at {
-            Some(at) => format!(" · {} {}", i.blocker.state, minute(at)),
-            None => String::new(),
-        };
-        out.push(line(&format!(
-            "- {} on {}: {}{when}",
-            i.blocker.id,
-            object_text(&i.object),
-            what(&i.blocker)
-        )));
+    for i in items.iter().take(shown) {
+        out.push(item_line(i));
     }
-    if items.len() > MAX_ITEMS {
+    if items.len() > shown {
         out.push(format!(
             "- … and {} more; run 'brot blocker list --mine'",
-            items.len() - MAX_ITEMS
+            items.len() - shown
         ));
     }
 }
@@ -231,6 +300,19 @@ impl SessionFyi {
         if self.cleared.is_empty() && self.open_agent.is_empty() {
             return None;
         }
+        // Fewer items per list until the text fits [`MAX_BYTES`]; with no
+        // item shown, it is three short lines of counts.
+        let mut shown = MAX_ITEMS;
+        loop {
+            let text = self.render_with(shown);
+            if text.len() <= MAX_BYTES || shown == 0 {
+                return Some(text);
+            }
+            shown -= 1;
+        }
+    }
+
+    fn render_with(&self, shown: usize) -> String {
         let mut out = vec![
             "brot: blockers on this session's related objects (details: brot blocker list --mine)"
                 .to_owned(),
@@ -239,8 +321,14 @@ impl SessionFyi {
             &mut out,
             "Cleared since this session last saw them",
             &self.cleared,
+            shown,
         );
-        section(&mut out, "Still-open agent blockers", &self.open_agent);
-        Some(out.join("\n"))
+        section(
+            &mut out,
+            "Still-open agent blockers",
+            &self.open_agent,
+            shown,
+        );
+        out.join("\n")
     }
 }
