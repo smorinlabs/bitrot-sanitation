@@ -328,6 +328,21 @@ fn final_component_takes_its_stored_case() {
 }
 
 #[test]
+fn unsearchable_parent_keeps_the_typed_name() {
+    let (fs, git) = ci_world();
+    fs.unsearchable("/w/real");
+    let ports = Ports { fs: &fs, git: &git };
+    let reg = builtin_registry();
+    let file = reg.get("file").unwrap();
+    for input in ["/w/real/F.TXT", "/w/real/f.txt"] {
+        let loc = file
+            .canonicalize(&RawLocator::new(input, "/"), &ports)
+            .unwrap();
+        assert_eq!(loc.key, format!("file:{input}"));
+    }
+}
+
+#[test]
 fn unreadable_parent_keeps_the_typed_name() {
     let (fs, git) = ci_world();
     fs.unreadable("/w/real");

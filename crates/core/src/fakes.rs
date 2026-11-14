@@ -29,6 +29,14 @@ pub struct FakeFs {
     nodes: Mutex<BTreeMap<PathBuf, Node>>,
     case_insensitive: bool,
     unreadable: Mutex<BTreeSet<PathBuf>>,
+    unsearchable: Mutex<BTreeSet<PathBuf>>,
+}
+
+fn denied(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{}: permission denied", path.display()),
+    )
 }
 
 /// Whether two entry names are the same name on a case-insensitive volume.
@@ -114,6 +122,24 @@ impl FakeFs {
         self
     }
 
+    /// Make the directory at `path` like a `chmod 000` one: it can be named,
+    /// but looking anything up in it or listing it fails with
+    /// `PermissionDenied`.
+    pub fn unsearchable(&self, path: impl AsRef<Path>) -> &Self {
+        self.unsearchable
+            .lock()
+            .expect("fake fs lock")
+            .insert(path.as_ref().to_path_buf());
+        self
+    }
+
+    fn is_unsearchable(&self, dir: &Path) -> bool {
+        self.unsearchable
+            .lock()
+            .expect("fake fs lock")
+            .contains(dir)
+    }
+
     /// Remove an entry.
     pub fn remove(&self, path: impl AsRef<Path>) -> &Self {
         self.nodes
@@ -136,6 +162,9 @@ impl FakeFs {
                     cur.pop();
                 }
                 Component::Normal(name) => {
+                    if self.is_unsearchable(&cur) {
+                        return Err(denied(path));
+                    }
                     cur.push(name);
                     match self.lookup(&nodes, &cur) {
                         None => return Err(not_found(path)),
@@ -174,6 +203,9 @@ impl FsPort for FakeFs {
         let Some(name) = path.file_name() else {
             return Ok(Some(FileKind::Dir));
         };
+        if self.is_unsearchable(&parent) {
+            return Err(denied(path));
+        }
         let nodes = self.nodes.lock().expect("fake fs lock");
         Ok(self
             .lookup(&nodes, &parent.join(name))
@@ -186,11 +218,10 @@ impl FsPort for FakeFs {
 
     fn dir_entries(&self, dir: &Path) -> io::Result<Vec<OsString>> {
         let dir = self.realpath(dir)?;
-        if self.unreadable.lock().expect("fake fs lock").contains(&dir) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{}: permission denied", dir.display()),
-            ));
+        if self.unreadable.lock().expect("fake fs lock").contains(&dir)
+            || self.is_unsearchable(&dir)
+        {
+            return Err(denied(&dir));
         }
         let nodes = self.nodes.lock().expect("fake fs lock");
         if dir != Path::new("/") && !matches!(nodes.get(&dir), Some(Node::Dir)) {

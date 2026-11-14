@@ -103,13 +103,16 @@ pub(crate) fn canonical_path(p: &Path, fs: &dyn FsPort) -> io::Result<PathBuf> {
 /// but is not an exact entry, the volume matched it case-insensitively, and
 /// the one entry equal to it ignoring case is the stored spelling. With no
 /// such single entry, when `name` is missing, or when `parent` cannot be
-/// listed for lack of permission, `name` is kept as given.
+/// searched or listed for lack of permission, `name` is kept as given.
 fn stored_name(parent: &Path, name: &OsStr, fs: &dyn FsPort) -> io::Result<OsString> {
-    if fs.lstat(&parent.join(name))?.is_none() {
-        return Ok(name.to_owned());
+    // A parent that cannot be searched (`chmod 000`) or listed (`--x`)
+    // keeps the typed name, so the path still registers.
+    match fs.lstat(&parent.join(name)) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(name.to_owned()),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(name.to_owned()),
+        Err(e) => return Err(e),
     }
-    // A `--x` parent can be traversed but not listed; keep the typed name
-    // so the path still registers.
     let entries = match fs.dir_entries(parent) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(name.to_owned()),
