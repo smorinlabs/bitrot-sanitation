@@ -452,7 +452,7 @@ no checked blockers to evaluate in scope
       - `trash`: no marker, released; marker and path gone, `cleaned`; marker and path present, `active` with `needs_validation`
       - local branch: the backup ref exists, `cleaned`, also when the branch name was created again; no backup ref, released
       - remote branch: no marker, released; marker and tracking ref absent, `cleaned`; marker older than 120 s and tracking ref present, released, and the next clean finishes it as `already-absent`; marker younger than 120 s and tracking ref present, not released and reported
-      - a worktree, local-branch or remote-branch claim whose repository directory is missing or unreadable: `doctor --fix` reports it and changes nothing; it recovers the claim after the repository returns, and `--assume-lost` ends it otherwise
+      - a local-branch claim, and a worktree or remote-branch claim with `effect_started_at`, whose repository directory is missing or unreadable: `doctor --fix` reports it and changes nothing; it recovers the claim after the repository returns, and `--assume-lost` ends it otherwise; a worktree or remote-branch claim without the marker is released even then
       - restore killed after its same-volume rename: row `restored`, object `active`; killed before it: marker cleared, row `held`
       - purge killed mid-deletion, and purge killed after the record was removed but before its directory was: finished, row `purged`
       - a `held` row whose item is missing with no marker: reported, unchanged, never `active`; `--assume-lost` ends it
@@ -499,7 +499,8 @@ no checked blockers to evaluate in scope
       - each effect failure before its point of no return (`BROT101`, `BROT102`, `BROT103`, `BROT401`, `BROT507`) restores the prior status, deletes the claim rows, marks a `pending` row `abandoned`, and appends a `clean` action with `outcome` `released`; a second clean is not `BROT508`
       - SIGINT and SIGTERM before a point of no return release and exit 130 / 143; after one they finish step 10d and exit 130 / 143
       - an error or signal mid-`hard`-deletion ends the claim as `quarantined` with the row `held` and its `destroy_started_at` kept; `object restore` then refuses with `BROT509` and the next purge finishes it
-      - a commit that fails (a busy database injected at a phase marker, at step 10d and at a release) stops the command with the error's code; the state equals the one a kill at that point leaves, and `doctor --fix` recovers it
+      - a commit that fails at step 10d or at a release (a busy database, injected) stops the command with the error's code; the state equals the one a kill at that point leaves, and `doctor --fix` recovers it
+      - a phase marker that cannot be committed leaves its step unrun and takes that step's own failure path: a release for `capture_started_at` and `effect_started_at`; `held` + `quarantined` for `destroy_started_at`
       - step 10d refuses with `BROT508` when its claim row or `pending` row is missing; removing only the `pending` row, only the claim row, and both are three cases, each asserted against its own row of the §8.3 missing-rows table
       - `git worktree remove` exits non-zero and git still lists the worktree: released with `BROT103`, nothing deleted
       - `git worktree remove` exits non-zero after dropping the administrative entry (a file inside a mode-0500 directory): the object is `cleaned`, the `clean` action names the directory left over, and the command exits with `BROT103`
@@ -574,7 +575,7 @@ no checked blockers to evaluate in scope
 - [ ] [P05-TS26] `doctor --fix --assume-lost <id> --reason <text>`
       - refused for a `hook` or `unattributed` caller (`BROT402`), without `--reason` (`BROT201`), and with the lock held (`BROT508`)
       - refused with `BROT503` for a healthy `held` row, for an object a plain `doctor --fix` can end, and for a member of a claim group that is not its leader
-      - for each state design §8.3 lists for `--assume-lost` (nine, each one that normal recovery reports and leaves unchanged), it ends the live row as `abandoned`, deletes the claim rows, sets the status from `locate` (`active` with `needs_validation`, or `gone`), records a `doctor-fix` action with `assume_lost`, and deletes or moves no file
+      - for each state design §8.3 lists for `--assume-lost` (nine today, each one that normal recovery reports and leaves unchanged), it ends the live row as `abandoned`, deletes the claim rows, sets the status from `locate` (`active` with `needs_validation`, or `gone`), records a `doctor-fix` action with `assume_lost`, and deletes or moves no file
       - an item it leaves in a quarantine directory still has its `record.json`
 - [ ] [P05-TS27] Limits and accepted losses (design §9.6) are asserted, not hidden; each test pins today's documented behavior so a change is visible
       - a writer with a file open writes into the quarantined item after capture
