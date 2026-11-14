@@ -521,6 +521,15 @@ fn require_object(r: &dyn StoreRead, id: ObjectId) -> Result<ObjectRow, BrotErro
         .ok_or_else(|| not_found(format!("object {id}")))
 }
 
+/// A registration whose locator and blockers are canonical, ready for
+/// [`Services::record_registration`].
+struct Prepared<'r> {
+    loc: Locator,
+    origin: &'r str,
+    note: Option<&'r str>,
+    blockers: Vec<NewBlocker>,
+}
+
 /// The acting session, resolved inside a write transaction.
 #[derive(Debug, Clone, Copy)]
 struct Actor {
@@ -736,69 +745,86 @@ impl Services<'_> {
         req: &RegisterRequest,
     ) -> Result<Registered, BrotError> {
         let t = self.types.get(&req.type_key)?;
-        let loc = t.canonicalize(&req.raw, &self.ports)?;
-        let blockers = req
-            .blockers
-            .iter()
-            .map(|b| self.new_blocker(b, req.raw.cwd.as_deref()))
-            .collect::<Result<Vec<_>, _>>()?;
+        let prepared = Prepared {
+            loc: t.canonicalize(&req.raw, &self.ports)?,
+            origin: &req.origin,
+            note: req.note.as_deref(),
+            blockers: req
+                .blockers
+                .iter()
+                .map(|b| self.new_blocker(b, req.raw.cwd.as_deref()))
+                .collect::<Result<Vec<_>, _>>()?,
+        };
         let now = self.now();
         store::write(self.store, |tx| {
             let actor = self.actor(tx, caller, &now)?;
-            let explicit = caller.source.is_explicit();
-            let (id, created, nv, revive) = match tx.object_by_locator(loc.type_key, &loc.key)? {
-                Some(o) => {
-                    let revive = matches!(o.status, Status::Cleaned | Status::Gone);
-                    let nv = if explicit {
-                        false
-                    } else {
-                        revive || o.needs_validation
-                    };
-                    (o.id, false, nv, revive)
-                }
-                None => {
-                    let id = tx.insert_object(&NewObject {
-                        type_key: loc.type_key.to_owned(),
-                        subtype: loc.subtype.clone(),
-                        locator_key: loc.key.clone(),
-                        locator_json: loc.json(),
-                        status: Status::Active,
-                        needs_validation: !explicit,
-                        status_reason: "registered".to_owned(),
-                        now: now.clone(),
-                    })?;
-                    (id, true, !explicit, false)
-                }
-            };
-            let reg =
-                tx.insert_registration(id, actor.session_id(), caller.source, &req.origin, &now)?;
-            self.log(
-                tx,
-                actor,
-                Action::Register,
-                Some(id),
-                &json!({"registration": reg, "source": caller.source, "created": created}),
-                &now,
-            )?;
-            if let Some(body) = &req.note {
-                tx.insert_note(&NoteRow {
-                    object_id: id,
-                    session_id: actor.session_id(),
-                    body: body.clone(),
-                    created_at: now.clone(),
+            self.record_registration(tx, actor, &prepared, &now)
+        })
+    }
+
+    /// The in-transaction half of [`Services::register`], shared with the
+    /// hook dispatcher (design §10.3), which canonicalizes in its own
+    /// gather phase: every rule above, for an already canonical locator.
+    fn record_registration(
+        &self,
+        tx: &mut dyn StoreTx,
+        actor: Actor,
+        req: &Prepared<'_>,
+        now: &str,
+    ) -> Result<Registered, BrotError> {
+        let (loc, now) = (&req.loc, now.to_owned());
+        let explicit = actor.source.is_explicit();
+        let (id, created, nv, revive) = match tx.object_by_locator(loc.type_key, &loc.key)? {
+            Some(o) => {
+                let revive = matches!(o.status, Status::Cleaned | Status::Gone);
+                let nv = if explicit {
+                    false
+                } else {
+                    revive || o.needs_validation
+                };
+                (o.id, false, nv, revive)
+            }
+            None => {
+                let id = tx.insert_object(&NewObject {
+                    type_key: loc.type_key.to_owned(),
+                    subtype: loc.subtype.clone(),
+                    locator_key: loc.key.clone(),
+                    locator_json: loc.json(),
+                    status: Status::Active,
+                    needs_validation: !explicit,
+                    status_reason: "registered".to_owned(),
+                    now: now.clone(),
                 })?;
-                self.log(tx, actor, Action::Note, Some(id), &json!({}), &now)?;
+                (id, true, !explicit, false)
             }
-            for b in &blockers {
-                self.insert_blocker(tx, actor, id, b, &now)?;
-            }
-            let requested = revive.then_some((Status::Active, "registered again"));
-            let object = Self::refresh(tx, id, requested, Some(nv), false, &now)?;
-            Ok(Registered {
-                object,
-                created,
-                registration: reg,
-            })
+        };
+        let reg = tx.insert_registration(id, actor.session_id(), actor.source, req.origin, &now)?;
+        self.log(
+            tx,
+            actor,
+            Action::Register,
+            Some(id),
+            &json!({"registration": reg, "source": actor.source, "created": created}),
+            &now,
+        )?;
+        if let Some(body) = req.note {
+            tx.insert_note(&NoteRow {
+                object_id: id,
+                session_id: actor.session_id(),
+                body: body.to_owned(),
+                created_at: now.clone(),
+            })?;
+            self.log(tx, actor, Action::Note, Some(id), &json!({}), &now)?;
+        }
+        for b in &req.blockers {
+            self.insert_blocker(tx, actor, id, b, &now)?;
+        }
+        let requested = revive.then_some((Status::Active, "registered again"));
+        let object = Self::refresh(tx, id, requested, Some(nv), false, &now)?;
+        Ok(Registered {
+            object,
+            created,
+            registration: reg,
         })
     }
 
