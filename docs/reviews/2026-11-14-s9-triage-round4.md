@@ -140,3 +140,37 @@ manifest, so a content comparison cannot prove stability (the earlier claim
 to the owner was corrected); `git rev-list --objects --missing=error` is
 fooled by a replace ref unless `GIT_NO_REPLACE_OBJECTS=1` is set. Brief:
 `s9-round4-fix2-brief.md`.
+
+## Second (last) confirmation pass, 2026-11-14, at `da7c3fc`
+
+| Reviewer | Item | Verdict | What blocked it | Reproduced |
+|---|---|---|---|---|
+| Codex | Copy stage | NOT CONFIRMED | A write through a memory mapping that leaves the file's times unchanged passes every comparison; also a timestamp-preserving write to a later hard-link name. The clock fix itself closed the earlier sequence | Yes, on APFS |
+| Codex | Repository completeness | NOT CONFIRMED | A repository whose `objects` directory is a symbolic link to another repository's passes all four tests; the donor's garbage collection then removes what the backup ref points at | Yes, with a remote-branch delete |
+| Second reviewer | Stale entry | NOT CLOSED | Everything it raised is closed; a paused operation inside a submodule repository under the entry (an autostash) is deleted with no refusal. "The hole exists only for a stale entry that has a `modules/` directory" | Yes |
+
+Reports: `2026-11-14-s9-codex-round4-confirm-2.md`,
+`2026-11-14-s9-claude-round4-confirm-2.md`.
+
+## The owner's automatic endings, as applied by the coordinator
+
+The owner decided beforehand: an unconfirmed part is deferred to a later
+project, nothing is fixed again, and P05 code starts.
+
+| Deferred from P05 | New project | What P05 does instead |
+|---|---|---|
+| The cross-volume copy (transfer and cross-volume restore) | P10 | An item on another volume stays quarantined beside its original and is restored by a same-volume rename |
+| Deleting a remote branch | P11 | brot prints the leased command for a person to run, as it does for a cloud object |
+| Cleaning a hand-deleted worktree whose entry holds submodule repositories | P12 | brot refuses and names the git command that drops the entry |
+
+Reading of "the git cleanup the fix protects" for the completeness check: the
+remote-branch delete, because it is the one clean in which brot itself removes
+the last ref that kept the commits safe. Worktree removal and local-branch
+deletion stay, with the completeness rule as written plus the reviewer's
+suggested refusal of symlinked object directories (not confirmed by any
+reviewer). Stated to the owner, who may narrow further.
+
+In P05 after the endings: file and folder quarantine (same volume or beside
+the item), `trash`, `hard`, restore, purge, worktree removal, local-branch
+deletion, PR closing, recovery. Instructions for the edit:
+`s9-endings-brief.md`.
