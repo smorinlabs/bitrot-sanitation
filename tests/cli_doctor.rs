@@ -41,7 +41,8 @@ impl Env {
             .env("HOME", &self.dir)
             .env_remove("BROT_OUTPUT")
             .env_remove("BROT_CONFIG")
-            .envs(support::config_env());
+            .envs(support::config_env())
+            .current_dir(support::isolated_cwd());
         for key in support::SESSION_ENV {
             cmd.env_remove(key);
         }

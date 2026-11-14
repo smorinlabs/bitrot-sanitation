@@ -42,7 +42,8 @@ fn blocker_evaluate_uses_gh_from_path_and_records_the_result() {
             .env("HOME", &dir)
             .env_remove("BROT_OUTPUT")
             .env_remove("BROT_CONFIG")
-            .envs(support::config_env());
+            .envs(support::config_env())
+            .current_dir(support::isolated_cwd());
         for key in support::SESSION_ENV {
             cmd.env_remove(key);
         }

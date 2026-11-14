@@ -414,8 +414,13 @@ fn prune_removes_objects_and_their_rows(store: &dyn Store) {
             .any(|m| m.get("key").and_then(|k| k.as_str()) == Some(crate::dbio::PRUNE_IN_PROGRESS)),
         "the prune key never outlives the prune"
     );
-    // The append-only rule still holds outside a prune.
-    assert!(write(store, |tx| tx.prune_objects(&[ObjectId(999)])).is_ok());
+    // Pruning an ID that does not exist removes no row of any table. (That
+    // nothing but a prune can remove an action-log entry is tested on
+    // SQLite in `tests/db_sqlite.rs`; the port offers no other delete.)
+    let before = without_meta(&read(store, |r| r.snapshot()).expect("snapshot").tables);
+    write(store, |tx| tx.prune_objects(&[ObjectId(999)])).expect("prune of a missing ID");
+    let after = without_meta(&read(store, |r| r.snapshot()).expect("snapshot").tables);
+    assert_eq!(after, before, "a prune of a missing ID deletes nothing");
 }
 
 /// The highest ID of every user-visible kind, from the typed reads.

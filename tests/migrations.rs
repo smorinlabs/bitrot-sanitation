@@ -95,6 +95,7 @@ fn a_newer_schema_is_refused_with_brot501() {
         .env("BROT_DB", &db)
         .envs(support::config_env())
         .env_remove("BROT_CONFIG")
+        .current_dir(support::isolated_cwd())
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(5));
@@ -120,6 +121,7 @@ fn racing_migrators_write_one_backup_and_both_succeed() {
                 .env("BROT_DB", &db)
                 .envs(support::config_env())
                 .env_remove("BROT_CONFIG")
+                .current_dir(support::isolated_cwd())
                 .output()
         };
         let (a, b) = std::thread::scope(|s| {

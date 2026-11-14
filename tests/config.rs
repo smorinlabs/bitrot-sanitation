@@ -148,20 +148,67 @@ fn unknown_keys_and_parse_errors_have_their_codes() {
 #[test]
 fn system_files_are_read_and_the_user_file_overrides_them() {
     let s = Sandbox::new("cfg-system");
+    // A session with no PID whose transcript was written 2 hours ago: dead
+    // under a 1 h window, alive under 100 h (design §10.4).
+    s.brot(&s.root)
+        .args([
+            "object",
+            "register",
+            "x.txt",
+            "--type",
+            "file",
+            "--session",
+            "claude-code:s1",
+        ])
+        .assert()
+        .success();
+    let transcript = s.root.join("t.jsonl");
+    write(&transcript, "{}\n");
+    std::fs::File::options()
+        .write(true)
+        .open(&transcript)
+        .expect("open transcript")
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 3600))
+        .expect("set mtime");
+    rusqlite::Connection::open(s.db())
+        .expect("open db")
+        .execute(
+            "UPDATE sessions SET transcript_path = ?1, harness_pid = NULL",
+            [transcript.to_str().expect("utf-8 path")],
+        )
+        .expect("record transcript");
+    let liveness = |s: &Sandbox| {
+        let out = s
+            .brot(&s.root)
+            .args(["session", "list", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let v: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
+        v["sessions"][0]["liveness"]
+            .as_str()
+            .expect("liveness")
+            .to_owned()
+    };
+    // The system file alone applies: 1 h, so the session is judged dead.
     write(
         &s.root.join("etc/brot/brot_config.toml"),
-        "[evaluate]\ntriggers = [\"scheduled\"]\n",
+        "[liveness]\nstale-after = \"1h\"\n",
     );
-    s.brot(&s.root)
-        .args(["object", "list", "--all"])
-        .assert()
-        .code(2);
-    write(&s.user_config(), "[evaluate]\ntriggers = [\"on-demand\"]\n");
-    // The system file is still invalid on its own: every file is checked.
-    s.brot(&s.root)
-        .args(["object", "list", "--all"])
-        .assert()
-        .code(2);
+    write(&s.user_config(), "[liveness]\nstale-after = \"100h\"\n");
+    assert_eq!(
+        liveness(&s),
+        "active",
+        "the user file's 100h overrides the system file's 1h"
+    );
+    std::fs::remove_file(s.user_config()).expect("remove user file");
+    assert_eq!(
+        liveness(&s),
+        "presumed-dead",
+        "with the system file alone, 1h applies"
+    );
 }
 
 #[test]
@@ -190,4 +237,24 @@ fn config_flag_and_env_replace_the_user_file() {
         .stderr
         .clone();
     assert_eq!(envelope(&out)["error"]["code"], "BROT104");
+}
+
+/// R6: every binary test's working directory sits under a sandbox whose own
+/// `.git` ends the project-config walk, so a `.brot/brot_config.toml` at the
+/// repository root (this checkout holds `target/`) is never read.
+#[test]
+fn test_directories_end_the_project_walk_inside_the_sandbox() {
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    for dir in [support::temp_dir("walk"), support::isolated_cwd()] {
+        let root = dir
+            .ancestors()
+            .find(|d| d.join(".git").exists())
+            .expect("a root marker");
+        assert!(
+            root.starts_with(std::fs::canonicalize(&tmp).expect("tmp")),
+            "{} walks up to {}, outside the sandbox",
+            dir.display(),
+            root.display()
+        );
+    }
 }

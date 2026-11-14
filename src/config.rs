@@ -42,7 +42,12 @@ pub fn system_files(xdg_config_dirs: Option<OsString>) -> Vec<PathBuf> {
 /// repository there is no project file.
 #[must_use]
 pub fn project_file(cwd: &Path) -> Option<PathBuf> {
-    let root = cwd.ancestors().find(|d| d.join(".git").exists())?;
+    project_file_under(cwd, &|d| d.join(".git").exists())
+}
+
+/// [`project_file`] with the repository-root test passed in.
+fn project_file_under(cwd: &Path, is_root: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let root = cwd.ancestors().find(|d| is_root(d))?;
     cwd.ancestors()
         .take_while(|d| d.starts_with(root))
         .map(|d| d.join(".brot").join(FILE_NAME))
@@ -180,9 +185,12 @@ mod tests {
         let repo = root.join("repo");
         let deep = repo.join("a/b");
         fs::create_dir_all(&deep).unwrap();
-        // Outside a repository: none, even with a file in cwd.
+        // Outside a repository: none, even with a file in cwd. Roots above
+        // `root` are ignored, so this holds even when TMPDIR is itself
+        // inside a work tree.
         write(&deep.join(".brot").join(FILE_NAME), "");
-        assert_eq!(project_file(&deep), None);
+        let inside = |d: &Path| d.starts_with(&root) && d.join(".git").exists();
+        assert_eq!(project_file_under(&deep, &inside), None);
         fs::create_dir_all(repo.join(".git")).unwrap();
         assert_eq!(
             project_file(&deep),
