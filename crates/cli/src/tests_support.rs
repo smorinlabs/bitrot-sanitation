@@ -480,6 +480,21 @@ fn blocker_evaluate_command() {
     );
 }
 
+/// P03-T05: without `on-demand` in `evaluate.triggers`, `blocker evaluate`
+/// refuses with `BROT203` and makes no call.
+#[test]
+fn blocker_evaluate_refuses_without_the_on_demand_trigger() {
+    use bitrot_sanitation_core::config::Trigger;
+    let mut h = scenario();
+    h.config.evaluate.triggers = vec![Trigger::SessionStart];
+    assert_eq!(h.err(&["brot", "blocker", "evaluate"]), "BROT203");
+    assert_eq!(h.err(&["brot", "blocker", "evaluate", "--all"]), "BROT203");
+    assert!(h.forge.calls().is_empty(), "no network call");
+    h.config.evaluate.triggers = vec![Trigger::OnDemand];
+    h.ok(&["brot", "blocker", "evaluate"]);
+    assert_eq!(h.forge.calls().len(), 1);
+}
+
 /// P03 F1: a `branch-merged` blocker on a branch its base already contains
 /// warns on stderr and carries the hint in JSON; `--quiet` drops the
 /// stderr line only.

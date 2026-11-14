@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use bitrot_sanitation_core::BrotError;
+use bitrot_sanitation_core::config::Trigger;
 use bitrot_sanitation_core::context::{Caller, SessionRef};
 use bitrot_sanitation_core::model::{BlockerId, ConditionKind, ObjectId, Status};
 use bitrot_sanitation_core::ports::LivenessPort;
@@ -520,6 +521,8 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             Rendered::with_hints(listing, svc.scope_hints(caller, scope)?)
         }
         Command::Blocker(BlockerCmd::Evaluate { mine: _, all }) => {
+            call.config
+                .require_trigger(Trigger::OnDemand, "brot blocker evaluate")?;
             Rendered::Evaluations(svc.blocker_evaluate(
                 caller,
                 if all { Scope::All } else { Scope::Caller },

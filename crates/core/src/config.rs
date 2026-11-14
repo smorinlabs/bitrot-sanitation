@@ -224,6 +224,32 @@ impl Config {
     pub fn triggers_on(&self, trigger: Trigger) -> bool {
         self.evaluate.triggers.contains(&trigger)
     }
+
+    /// Refuse `command`, which evaluates blockers through `trigger`, when
+    /// `evaluate.triggers` does not include it (FR-STAT-5).
+    ///
+    /// # Errors
+    /// `BROT203`, naming the key and the file that set it.
+    pub fn require_trigger(&self, trigger: Trigger, command: &str) -> Result<(), BrotError> {
+        if self.triggers_on(trigger) {
+            return Ok(());
+        }
+        let origin = self
+            .origins
+            .get("evaluate.triggers")
+            .map_or_else(|| "the configuration".to_owned(), Clone::clone);
+        Err(BrotError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "evaluate.triggers does not include '{}', so {command} does not evaluate",
+                trigger.as_str()
+            ),
+        )
+        .with_hint(format!(
+            "add \"{}\" to evaluate.triggers in {origin}",
+            trigger.as_str()
+        )))
+    }
 }
 
 /// Merge `layers` (any order; sorted by [`Layer`] here, stable within a
@@ -530,6 +556,37 @@ mod tests {
             jiff::SignedDuration::from_hours(6)
         );
         assert!(c.origins.is_empty());
+    }
+
+    /// P03-T05: a command that evaluates on demand refuses, with
+    /// `BROT203` naming the key and the file that set it, when
+    /// `on-demand` is not configured.
+    #[test]
+    fn require_trigger_refuses_a_disabled_trigger() {
+        let on = resolve(&[]).unwrap();
+        assert!(
+            on.require_trigger(Trigger::OnDemand, "brot blocker evaluate")
+                .is_ok()
+        );
+        let off = resolve(&[user(
+            json!({ "evaluate": { "triggers": ["session-start"] } }),
+        )])
+        .unwrap();
+        let e = off
+            .require_trigger(Trigger::OnDemand, "brot blocker evaluate")
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::ConfigInvalid);
+        assert!(e.message.contains("evaluate.triggers"), "{}", e.message);
+        assert!(e.message.contains("on-demand"), "{}", e.message);
+        assert!(
+            e.hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("/u/brot_config.toml"),
+            "{e:?}"
+        );
+        let none = resolve(&[user(json!({ "evaluate": { "triggers": [] } }))]).unwrap();
+        assert!(none.require_trigger(Trigger::OnDemand, "x").is_err());
     }
 
     #[test]
