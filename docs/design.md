@@ -50,8 +50,8 @@ The core never names `rusqlite`, `clap`, or a process API. A built-in type that 
 | Port | Production adapter | Used for | Network? |
 |---|---|---|---|
 | `Store` | `SqliteStore` (facade) | All persistence (§3) | no |
-| `FsPort` | `SystemFs` (uses `rustix` in the facade, so the core allow-list holds) | `lstat`/`fstatat`, `realpath`, `read_link`, walks relative to an open directory, exclusive rename (§9.5), remove, volume ID (`st_dev`) | no |
-| `GitPort` | `GitCli`: spawns the user's `git` with `-C <repo>` and argument vectors, never a shell | Repo detection, worktree state, merge and reachability checks, `fetch`, leased push-delete, backup refs | only `fetch` and `push` (NFR-2b) |
+| `FsPort` | `SystemFs` (uses `rustix` in the facade, so the core allow-list holds) | `lstat`/`fstatat`, `realpath`, `read_link`, walks relative to an open directory, exclusive rename (§9.5), remove, volume ID (`st_dev`); for the copy stage (§9.5): exclusive creation, extended attributes, file flags, flushing | no |
+| `GitPort` | `GitCli`: spawns the user's `git` with `-C <repo>` and argument vectors, never a shell | Repo detection, worktree state, merge and reachability checks, `fetch`, leased push-delete, backup refs, `worktree remove` | only `fetch` and `push` (NFR-2b) |
 | `ForgePort` | `GhCli`: spawns `gh` | PR state, `gh pr close` | yes, on explicit commands and configured triggers only (NFR-2) |
 | `CommandPort` | `SystemProcess` | User-supplied cloud check commands (FR-CLOUD-6/7), liveness probes (`ps`) | depends on the user's command |
 | `TrashPort` | `MacTrash` (`trash` crate, macOS target only) | `trash` delete mode (FR-DEL-12) | no |
@@ -88,7 +88,7 @@ The library writes to no process stream and installs no signal handler (R67 laye
 |---|---|---|
 | `file`, `directory` | Absolute path, with the parent `realpath`-resolved and the final component not followed (so a symlink is registered as the link, not its target). As built (v0.2.1): an existing final component that is not an exact entry of its parent takes the spelling of the one parent entry with the same inode (on the parent's device). Because the match is by identity, the volume's own rules decide: on APFS `F.TXT` and `f.txt`, `STRASSE.TXT` and `straße.txt`, and NFD and NFC spellings of one name are each one object. The typed name is kept when the component is missing, when no entry or several entries (hard links) have its inode, when it is a mount point, and when the parent cannot be searched or listed. Still not covered: a hard-linked file typed in a non-stored spelling, and filesystems whose directory-entry inode differs from `lstat`'s (some overlay filesystems), which keep the typed name. | `file:/Users/s/tmp/out.csv` |
 | `worktree` | `realpath` of the worktree root, plus the common git dir of its primary repo | `worktree:/Users/s/c/x-fix?repo=/Users/s/c/x/.git` |
-| `branch` | Primary repo common dir + full ref; a remote branch adds the remote name and the remote URL. As built (v0.2.1): userinfo is stripped from a `scheme://` URL before it is stored; scp-style addresses and query strings are kept as git returns them. Existence of a remote branch is read from the local remote-tracking ref only (no network): present means exists, and the `BROT503` refusal from `object mark-cleaned` hints at `git fetch --prune <remote>`; absent means unknown. When the stored repository is missing, a remote branch is unknown, because it may still exist on the server. As built (P03 review, D1): a local branch is then unknown too ("the repository <dir> is missing"), not gone, because the repository may be moved aside or on an unmounted volume; `object mark-cleaned` still finishes on unknown | `branch:/Users/s/c/x/.git#refs/heads/fix` · `branch:/Users/s/c/x/.git#refs/heads/fix@origin=https://github.com/o/x.git` |
+| `branch` | Primary repo common dir + full ref; a remote branch adds the remote name and the remote URL. As built (v0.2.1): userinfo is stripped from a `scheme://` URL before it is stored; scp-style addresses and query strings are kept as git returns them. From P05, `locator_json` also records the remote's effective `fetch_url` and `push_url`, outside the key (§6.2 "Remote URLs"). Existence of a remote branch is read from the local remote-tracking ref only (no network): present means exists, and the `BROT503` refusal from `object mark-cleaned` hints at `git fetch --prune <remote>`; absent means unknown. When the stored repository is missing, a remote branch is unknown, because it may still exist on the server. As built (P03 review, D1): a local branch is then unknown too ("the repository <dir> is missing"), not gone, because the repository may be moved aside or on an unmounted volume; `object mark-cleaned` still finishes on unknown | `branch:/Users/s/c/x/.git#refs/heads/fix` · `branch:/Users/s/c/x/.git#refs/heads/fix@origin=https://github.com/o/x.git` |
 | `pr` | `https://<host>/<owner>/<repo>/pull/<n>`, lowercased host, no trailing parts | `pr:https://github.com/o/x/pull/12` |
 | `cloud` | provider / account-or-project / region / resource type / resource ID (FR-CLOUD-1) | `cloud:gcp/my-proj/us-central1/run.service/api` |
 | `custom` | subtype + caller-supplied exact string | `custom:fly-volume/vol_123` |
@@ -115,6 +115,7 @@ The library writes to no process stream and installs no signal handler (R67 laye
  active/blocked/ready ──(object update --status keep, validate --keep)──► keep   (never cleanable until unpinned)
  keep ──(object update --status active; agent or human only)──► active/blocked
  cleaned/gone ──(registered again)──► active
+ gone worktree ──(found present again by clean, §9 step 2b)──► active + needs_validation
 ```
 
 **Existence never overrides intent.** Only `active`, `blocked` and `ready` objects become `gone` when they are found missing, and only when the directory that contains them exists: a path whose containing directory is missing (an unmounted volume) is `unknown` and keeps its status. A `keep` object found missing stays `keep` and is reported: `keep` wins over existence until a caller unpins it. A `quarantined` object's original path is absent by design. `cleaning` is left only through §9 stage 10 or `doctor --fix` claim recovery. `cleaned` is final until a new registration revives it. This rule binds every writer, including P03's `doctor` (§8.3).
@@ -135,6 +136,8 @@ The library writes to no process stream and installs no signal handler (R67 laye
 | `PRAGMA synchronous = FULL` | FR-SES-6 asks for durable writes. `NORMAL` is the common WAL pairing, but a commit under it "might roll back following a power loss or system crash". `FULL` adds one WAL sync per commit; the P04 latency benchmark (V1) measures what that costs on the hook path. | sqlite.org/pragma.html#pragma_synchronous |
 
 WAL requires every process to be on the same host (sqlite.org/wal.html: "All processes using a database must be on the same host computer"). That is consistent with NFR-STO-1 and OOS-7/OOS-11. `brot doctor` warns if `brot.db` sits on a network filesystem.
+
+`synchronous = FULL` syncs with `fsync`, which on macOS does not ask the drive to persist. P05 sets `PRAGMA fullfsync = ON` for the two transactions of the copy stage that permit deleting one copy of an item (§9.5). No other connection sets it, and a hook never does.
 
 ### 3.2 Tables
 
@@ -239,7 +242,7 @@ CREATE TABLE blockers (             -- FR-OBJ-6 blocked_by, FR-OBJ-7*
 CREATE TABLE quarantine_items (     -- FR-DEL-11, 14
   id INTEGER PRIMARY KEY, object_id INTEGER NOT NULL REFERENCES objects(id),
   original_path TEXT NOT NULL, quarantine_path TEXT NOT NULL,
-  method TEXT NOT NULL CHECK (method IN ('rename','copy-verify-delete')),  -- P05 writes 'rename' only (§9.5, Q-A)
+  method TEXT NOT NULL CHECK (method IN ('rename','copy-verify-delete')),  -- 'rename' at capture; 'copy-verify-delete' once a transfer has closed (§9.5)
   state TEXT NOT NULL CHECK (state IN ('pending','held','abandoned','restored','purged')),
   created_at TEXT NOT NULL,         -- the step-10a claim; the row exists before the move (§9)
   moved_at TEXT, closed_at TEXT
@@ -293,36 +296,45 @@ The action-list extension beyond FR-OBJ-11's ten names covers other requirements
 
 FR-OBJ-11's ten names are a subset, unchanged.
 
-**Migration 4 (P05, not yet written).** P05 adds this forward-only step (§4) as `src/migrations/004_clean_claims.sql`. It adds no action name: the `action_log` `CHECK` list stays as it is, and the clean pipeline's outcomes (done, released, recovered) live in `detail` of the existing `clean`, `update` and `doctor-fix` actions.
+**Migration 4 (P05, not yet written).** P05 adds this forward-only step (§4) as `src/migrations/004_clean_claims.sql`. It adds no action name: the `action_log` `CHECK` list stays as it is, and the clean pipeline's outcomes (done, released, recovered, and the outcome of a transfer) live in `detail` of the existing `clean`, `update` and `doctor-fix` actions.
 
 ```sql
 CREATE TABLE clean_claims (         -- §9 step 10a; one row per object in `cleaning`
   object_id    INTEGER PRIMARY KEY REFERENCES objects(id),
+  leader_id    INTEGER NOT NULL REFERENCES objects(id),  -- the object named on the command line (its own ID for that object); claim group, §9 step 10a
   prior_status TEXT NOT NULL CHECK (prior_status IN ('active','ready','gone')),  -- restored by a release; 'gone' only for a stale worktree entry
   prior_reason TEXT NOT NULL,
   session_id   INTEGER REFERENCES sessions(id),     -- the claiming session; NULL for human / unattributed
   mode         TEXT CHECK (mode IN ('quarantine','trash','hard')),  -- NULL for types without a delete mode
-  backup_ref   TEXT,                -- the planned refs/brot/backup/<obj-id>/<n>, for git types (§6.2)
+  backup_ref   TEXT,                -- the planned refs/brot/backup/<obj-id>/<k>, for git types (§6.2)
+  effect_started_at TEXT,           -- phase marker: before `git worktree remove`, `trash::delete` or `git push` (§9 step 10c)
   created_at   TEXT NOT NULL
 ) STRICT;
 
--- Capture evidence (§9 step 10a, §9.5, §8.3). Written with the `pending` row,
--- except `verified_at`, committed after the post-capture verification.
-ALTER TABLE quarantine_items ADD COLUMN verified_at     TEXT;     -- only a row with it is ever 'held'
-ALTER TABLE quarantine_items ADD COLUMN expect_dev      INTEGER;  -- the root's st_dev at step 6a
-ALTER TABLE quarantine_items ADD COLUMN expect_ino      INTEGER;  -- the root's st_ino at step 6a
-ALTER TABLE quarantine_items ADD COLUMN manifest_sha256 TEXT;     -- SHA-256 of the step-6a manifest
-ALTER TABLE quarantine_items ADD COLUMN parent_path     TEXT;     -- the original's parent directory
-ALTER TABLE quarantine_items ADD COLUMN parent_dev      INTEGER;  -- and its identity
-ALTER TABLE quarantine_items ADD COLUMN parent_ino      INTEGER;
-ALTER TABLE quarantine_items ADD COLUMN mount_root      TEXT;     -- mount root of the volume holding the item
+-- Identity of the quarantine directory (§9.5 "Identity check").
+ALTER TABLE quarantine_items ADD COLUMN attempt_token TEXT;  -- random; also in the attempt directory's record.json
+ALTER TABLE quarantine_items ADD COLUMN area_id       TEXT;  -- the ID in the area.json of the area that holds the item
+-- Phase markers (§8.3). Each is committed in its own transaction before the step it permits.
+ALTER TABLE quarantine_items ADD COLUMN capture_started_at TEXT;  -- before the capture rename
+ALTER TABLE quarantine_items ADD COLUMN verified_at        TEXT;  -- after the post-capture verification; only a row with it is ever 'held'
+ALTER TABLE quarantine_items ADD COLUMN destroy_started_at TEXT;  -- before the first deletion of `hard` mode or of a purge
+ALTER TABLE quarantine_items ADD COLUMN restore_started_at TEXT;  -- before a restore's first step
+-- The copy stage (§9.5: the transfer, and a restore across volumes).
+ALTER TABLE quarantine_items ADD COLUMN transfer_started_at        TEXT;  -- before a transfer's first write in the central area; cleared when it closes or is abandoned
+ALTER TABLE quarantine_items ADD COLUMN transfer_area_id           TEXT;  -- the central area's ID while a transfer runs
+ALTER TABLE quarantine_items ADD COLUMN manifest_sha256            TEXT;  -- SHA-256 of manifest.json, for an item that was copied
+ALTER TABLE quarantine_items ADD COLUMN source_delete_started_at   TEXT;  -- after the copy is flushed and verified, before the first deletion of a transfer's source
+ALTER TABLE quarantine_items ADD COLUMN restore_publish_started_at TEXT;  -- after a cross-volume restore's staging copy is verified, before it is renamed into place
+ALTER TABLE quarantine_items ADD COLUMN source_left_path           TEXT;  -- the attempt directory of a copy's source that could not be fully deleted
 
 -- One live quarantine row per object (§9 step 10a).
 CREATE UNIQUE INDEX quarantine_items_one_live
   ON quarantine_items(object_id) WHERE state IN ('pending','held');
 ```
 
-A claim row exists exactly while its object is `cleaning`: step 10a inserts it in the same transaction that writes `cleaning`, and step 10d, the release path and `doctor --fix` recovery delete it in the transaction that ends `cleaning`. `db prune` (P03) skips any object that has a `clean_claims` row or a `pending` or `held` quarantine row. The new `quarantine_items` columns are nullable only because `ALTER TABLE` cannot add a `NOT NULL` column without a default; P05 writes all of them except `verified_at` for every new row, and a row without `verified_at` is never moved to `held` (§9.5). Under owner decision Q-A option B (copy, verify, delete), the same manifest hash would also check the copy.
+A claim row exists exactly while its object is `cleaning`: step 10a inserts it in the same transaction that writes `cleaning`, and step 10d, the release path and `doctor --fix` recovery delete it in the transaction that ends `cleaning`. `db prune` (P03) skips any object that has a `clean_claims` row or a `pending` or `held` quarantine row.
+
+The block above is everything migration 4 adds: the table `clean_claims`, twelve columns on `quarantine_items`, and one index. The twelve columns are nullable because each is written only when its step is reached; `attempt_token` is written with every new row. A row without `verified_at` is never moved to `held` (§9.5). No column stores a mount point, a device number or an inode: a quarantine directory is identified by the two IDs it carries.
 
 ### 3.3 Indexes
 
@@ -355,9 +367,9 @@ A `proptest` (R33) generates random session-link graphs and asserts that both st
 - **Mechanism.** `rusqlite_migration::Migrations` with a `const` list of `M::up(...)` SQL steps embedded in the binary. The schema version is SQLite's `PRAGMA user_version`, which `rusqlite_migration` manages. Steps are forward-only: no `down` SQL is shipped.
 - **Transactions.** `Migrations::to_latest` applies pending steps inside one `rusqlite` transaction and sets `user_version` before committing. The source shows `let tx = conn.transaction()?` … `set_user_version(&tx, target_version)?`, at `rusqlite_migration/src/lib.rs`, read 2026-11-12. That transaction is deferred, so `brot` does not rely on it for mutual exclusion; the lock file below provides it.
 - **Sequence.** Any command except `brot hook …`, a report-only `brot doctor` (FR-STAT-9 writes nothing) and `brot object clean --dry-run` (§9.3: reports `BROT501` and stops) runs this sequence when `pending_migrations(conn) > 0`:
-  1. Take an exclusive advisory lock on `<data>/brot/migrate.lock` with `std::fs::File::lock` (safe std API, stable since Rust 1.89).
+  1. Take an exclusive advisory lock on `<db-dir>/migrate.lock` (`<db-dir>` is the directory that holds the database file, §13) with `std::fs::File::lock` (safe std API, stable since Rust 1.89).
   2. Re-read `pending_migrations`. If it is now 0, another process migrated, so unlock and continue.
-  3. Back up with `VACUUM INTO '<data>/brot/backups/brot-v<from>-<ts>-<pid>.db'`. SQLite documents that the output "is a consistent snapshot of the original database" and that the target must not already hold content. The PID in the name keeps names unique. `VACUUM` cannot run inside a transaction, which is why the backup comes before `to_latest`, under the file lock instead.
+  3. Back up with `VACUUM INTO '<db-dir>/backups/brot-v<from>-<ts>-<pid>.db'`. SQLite documents that the output "is a consistent snapshot of the original database" and that the target must not already hold content. The PID in the name keeps names unique. `VACUUM` cannot run inside a transaction, which is why the backup comes before `to_latest`, under the file lock instead.
   4. Run `to_latest`, then unlock.
 
   The backup is taken whenever a step is pending, including on a fresh install, where it is an empty `brot-v0-…` file; that is what makes "backup exists before the step" testable with one migration.
@@ -439,10 +451,10 @@ The verbs map to D-20's list as follows:
 
 | Type | `check` (FR-DEL-4; refusal keys in §9.2) | `evaluate` conditions | `plan_clean` effects |
 |---|---|---|---|
-| `file`, `directory` | Sanity pass only (§9 stage 6) | `path-absent` | `Quarantine` / `Trash` / `Unlink` of the root, per mode (FR-DEL-10–13, §9.5) |
-| `worktree` | In order, each a refusal key: the repository is not a partial clone (`partial-clone`, below); HEAD has a commit (`git rev-parse --verify --quiet HEAD`; else `unborn-head`); not locked (`git worktree list --porcelain`; else `locked`); no operation in progress: the worktree's git directory (`git rev-parse --git-dir`) holds none of `rebase-merge/`, `rebase-apply/`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`, `sequencer/`, `MERGE_AUTOSTASH` (else `operation-in-progress`: an autostash is a commit that no ref holds, and `git worktree remove` discards it); `git status --porcelain=v2 --untracked-files=all --ignore-submodules=none` is empty (else `dirty-tree`; the explicit flags override a user's `status.showUntrackedFiles=no`); no `assume-unchanged` entry (a lowercase tag in `git ls-files -v`) and no `skip-worktree` entry (tag `S`) whose path exists on disk (else `hidden-changes`; a sparse checkout's absent paths pass); no initialized submodule (a mode-`160000` entry in `git ls-files --stage` whose path holds a `.git`; else `submodules`); no ignored entry outside `delete.worktree-disposable` (`git status --porcelain=v2 --ignored=matching --untracked-files=all`; else `ignored-files`, **Pending owner decision Q-B**); every commit on HEAD is on some remote-tracking ref (`git rev-list HEAD --not --remotes` is empty; else `unpushed-commits`) | `path-absent` | `GitBackupRef` (HEAD), then `GitWorktreeCapture`, below: capture into the quarantine area, verify there, then `git worktree repair` and `git worktree remove` on the captured path. A worktree whose directory is gone but whose administrative entry remains is `gone` (§9 step 2b); its only plan is `GitBackupRef` from the entry's HEAD, then `git worktree remove <path>` to drop the stale entry (§9.4). Its check runs against the administrative entry only: `locked` and `operation-in-progress`, since the directory checks have nothing to read. No `git worktree prune`: it acts on every worktree in the repository (FR-DEL-6). |
+| `file`, `directory` | Sanity pass only (§9 stage 6) | `path-absent` | `Quarantine` / `Trash` / `Unlink` of the root, per mode (FR-DEL-10–14, §9.5). A `Quarantine` outside the central area's volume is followed by the transfer |
+| `worktree` | In order, each a refusal key: the repository is not a partial clone (`partial-clone`, below); HEAD has a commit (`git rev-parse --verify --quiet HEAD`; else `unborn-head`); not locked (`git worktree list --porcelain`; else `locked`); no operation in progress: the worktree's git directory (`git rev-parse --git-dir`) holds none of `rebase-merge/`, `rebase-apply/`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`, `sequencer/`, `MERGE_AUTOSTASH` (else `operation-in-progress`: an autostash is a commit that no ref holds, and `git worktree remove` discards it); `git status --porcelain=v2 --untracked-files=all --ignore-submodules=none` is empty (else `dirty-tree`; the explicit flags override a user's `status.showUntrackedFiles=no`); no `assume-unchanged` entry (a lowercase tag in `git ls-files -v`) and no `skip-worktree` entry (tag `S`) whose path exists on disk (else `hidden-changes`; a sparse checkout's absent paths pass); no initialized submodule (a mode-`160000` entry in `git ls-files --stage` whose path holds a `.git`; else `submodules`); every commit on HEAD is on some remote-tracking ref (`git rev-list HEAD --not --remotes` is empty; else `unpushed-commits`). Files git ignores raise no refusal (owner decision D-B, §9.0); the plan lists them | `path-absent` | `GitBackupRefs` (HEAD and the worktree's private refs), then `GitWorktreeRemove`: git's own `git worktree remove <path>`, below. A worktree is deleted, never quarantined, and has no delete mode. A worktree whose directory is gone but which git still lists is `gone` (§9 step 2b); cleaning it drops the stale administrative entry ("Stale entry", below) |
 | `branch` (local) | Not symbolic (`git symbolic-ref -q refs/heads/<name>` fails; else `symbolic-ref`); not in use by any worktree: no worktree has it checked out (`git worktree list --porcelain`), and no worktree's `rebase-merge/head-name`, `rebase-apply/head-name` or `BISECT_START` names it (else `checked-out`); at the recorded SHA, merged into its base (`git merge-base --is-ancestor <sha> <base>`) or on a remote (`git branch -r --contains <sha>`), else `unmerged`. The **base** is the target of `refs/remotes/<upstream remote>/HEAD` when the branch has an upstream and that ref exists, otherwise the primary worktree's HEAD branch; when neither resolves, only the "on a remote" test applies | `branch-merged` | `GitBranchDeleteLocal`: one ref transaction through `git update-ref --stdin` (below) that creates the backup ref and deletes exactly `refs/heads/<name>`, without following a symbolic ref, only if it still points at `<sha>`. Then `git config --remove-section branch.<name>`, best effort: a failure is recorded in the `clean` action's `detail` and is not an error. No `git branch -d`: it checks the configured upstream or HEAD instead of brot's predicate, and deletes without comparing the ref's old value. |
-| `branch` (remote) | Local only (no network, C5): not a partial clone (`partial-clone`); the tracking ref, if present, is not symbolic (`symbolic-ref`); the remote has exactly one push URL (`git remote get-url --push --all <remote>`) and its **normalized** form equals the normalized recorded URL, else `remote-url`. Normalizing keeps the host and the path only: the host lowercased; scheme, user, password and a trailing `/` or `.git` removed; an scp-style `git@host:o/x.git` reads as host `host`, path `o/x`. So a `pushInsteadOf` rewrite from `https://github.com/o/x` to `git@github.com:o/x.git` passes | `branch-merged` | `GitFetchPinned`, `GitBackupRef`, `GitPushDeleteLeased`, `GitTrackingRefDelete`, below. The plan's lease target is the tracking ref's SHA when one exists, otherwise "fetched at execution" |
+| `branch` (remote) | Local only (no network, C5): not a partial clone (`partial-clone`); the tracking ref, if present, is not symbolic (`symbolic-ref`); the remote has exactly one push URL, and its effective fetch and push URLs equal the recorded ones as strings ("Remote URLs", below; else `remote-url`) | `branch-merged` | `GitFetchPinned`, `GitBackupRef`, `GitPushDeleteLeased`, `GitTrackingRefDelete`, below. The plan's lease target is the tracking ref's SHA when one exists, otherwise "fetched at execution" |
 | `pr` | None (closing is reversible) | `pr-merged-or-closed` | Stage 5 reads the state (`gh pr view <url> --json state`). Open: `GhPrClose` (`gh pr close <url>`). Merged or closed: `MarkOnly` |
 | `cloud` | None | `cloud-gone` (runs the check command, if one is registered) | `PrintCommand` only (FR-CLOUD-3). Printing proves nothing was deleted, so brot takes no claim and writes no status: the object keeps its status until `object mark-cleaned` (P06). The final status after such a plan is never `cleaned` |
 | `custom` | `no-check` unless a check command exists: needs a human `--force` or `--force-agent` with `--override BROT504:no-check` | — | `MarkOnly` (a recorded clean) |
@@ -452,54 +464,110 @@ The verbs map to D-20's list as follows:
 
 **Symbolic refs** (`symbolic-ref`, not overridable). A branch or tracking ref that is itself a symbolic ref refuses at stage 4 and again at step 10b. Every ref transaction also uses the non-dereferencing form (`option no-deref`), so an old-value check that passes still deletes the named ref and never its referent.
 
-**Backup refs** (FR-DEL-7, design addition for worktrees and local branches). Every branch or worktree HEAD that a clean removes is first pinned under `refs/brot/backup/<obj-id>/<n>` in the primary repository. `<n>` is 1 plus the highest `<n>` already under `refs/brot/backup/<obj-id>/` (`git for-each-ref`, read in stage 5). It is recorded in the `clean_claims` row in step 10a, so recovery knows which ref the attempt made. The ref is created only if absent: the `create` command of `git update-ref --stdin` fails when the ref exists, and that refuses with `BROT509` and releases. The ref name and its SHA go into the `clean` action's `detail`. brot never moves or deletes a backup ref in v1, so a second clean of a re-registered object never overwrites the first one's history. FR-DEL-7 names the ref `refs/brot/backup/<object-id>`; the per-attempt suffix is a departure (§9.7). brot never writes the bare FR-DEL-7 name, which would also collide with the `<obj-id>/` directory of refs.
+**Backup refs** (FR-DEL-7, design addition for worktrees and local branches). Every branch or worktree HEAD that a clean removes is first pinned under `refs/brot/backup/<obj-id>/<k>` in the primary repository. `<k>` is 1 plus the highest number already used as `refs/brot/backup/<obj-id>/<number>` (`git for-each-ref`, read in stage 5). It is recorded in the `clean_claims` row in step 10a, so recovery knows which ref the attempt made. The ref is created only if absent: the `create` command of `git update-ref --stdin` fails when the ref exists, and that refuses with `BROT509` and releases. The ref name and its SHA go into the `clean` action's `detail`. brot never moves or deletes a backup ref in v1, so a second clean of a re-registered object never overwrites the first one's history. FR-DEL-7 names the ref `refs/brot/backup/<object-id>`; the per-attempt suffix is a departure (§9.7). brot never writes the bare FR-DEL-7 name, which would also collide with the `<obj-id>/` directory of refs.
 
-**Ref transactions.** `GitBackupRef`, `GitBranchDeleteLocal` and `GitTrackingRefDelete` send one transaction on stdin to `git update-ref --stdin`:
+A worktree also has **private refs**, which only that worktree sees and which git deletes with the worktree: everything under `refs/worktree/`, `refs/bisect/` and `refs/rewritten/`. Each private ref `refs/<rest>` is copied to `refs/brot/backup/<obj-id>/<k>.private/<rest>`, for example `refs/brot/backup/9/1.private/worktree/saved`. The copies cannot go under `<k>/`, because git does not allow a ref below another ref. brot lists the private refs with `git for-each-ref refs/worktree refs/bisect refs/rewritten`, run in the worktree, in stage 5 and again in step 10b.
+
+**Ref transactions.** `GitBackupRefs`, `GitBranchDeleteLocal` and `GitTrackingRefDelete` send one transaction on stdin to `git update-ref --stdin`:
 
 ```
 start
-create refs/brot/backup/<obj-id>/<n> <sha>
+verify HEAD <sha>                                               # worktree only
+verify refs/worktree/saved <value>                              # worktree only: one line per private ref
+create refs/brot/backup/<obj-id>/<k> <sha>
+create refs/brot/backup/<obj-id>/<k>.private/worktree/saved <value>   # worktree only: one line per private ref
 option no-deref
 delete refs/heads/<name> <sha>          # GitBranchDeleteLocal only: refused if the branch moved
 prepare
 commit
 ```
 
-For a worktree, `<sha>` is the HEAD checked in stage 4 and re-checked in step 10b, and the transaction runs in the worktree with `verify HEAD <sha>` before `create` (this `verify` follows HEAD to its branch on purpose: it checks the commit). A moved branch or HEAD fails the transaction, which creates nothing and releases with `BROT509`. `option no-deref` applies to the one command that follows it, so it is written before each `delete` and each `verify` of a branch or tracking ref.
+For a worktree, `<sha>` is the HEAD checked in stage 4 and re-checked in step 10b, and the transaction runs in the worktree, so `HEAD` and the private refs are that worktree's. These `verify` lines follow a symbolic ref on purpose: they check the commit. A moved branch, HEAD or private ref fails the transaction, which creates nothing and releases with `BROT509`. `option no-deref` applies to the one command that follows it, so it is written before each `delete` and each `verify` of a branch or tracking ref.
 
-**Worktree effects** (`GitWorktreeCapture`; the step-10c point of no return is `git worktree remove` exiting 0):
-1. `GitBackupRef` pins HEAD, as above.
-2. **Capture.** Exclusive-rename the worktree directory into its quarantine item path (§9.5: same volume, an exclusively created attempt directory, a `pending` row written in step 10a). The administrative entry `<common-dir>/worktrees/<entry>/` stays where it is.
-3. **Verify in the captured location.** With `GIT_OPTIONAL_LOCKS=0` and `GIT_NO_LAZY_FETCH=1`: re-read HEAD (it must equal the backup ref's SHA); re-run the full stage-4 check (status with untracked and ignored files, the `hidden-changes` flags, submodules, operation in progress); compare identity and manifest with step 6a, excluding the root entry's ctime (§9.5). Git works in the captured directory before `repair`, because its `.git` file still names the administrative entry. On success, write `verified_at` (§9.5).
-4. **Move back** on any difference or failure in 2–3: exclusive-rename the directory back to the original path, run `git worktree repair <original>`, and release with `BROT509` (or the failure's code). If the original path is occupied, the directory stays captured and the row `pending` (§8.3).
-5. `git worktree repair <captured>`, which points the administrative entry at the captured path.
-6. `git -c status.showUntrackedFiles=all worktree remove [--force] <captured>`. `--force` (once) only when the override gate cleared `dirty-tree` or `submodules` (§9.2). If git refuses, nothing was deleted: move back as in 4 and release.
-7. Remove the emptied attempt directories (§9.5). The row becomes `purged`; step 10d marks the object `cleaned`.
+**Worktree removal** (`GitBackupRefs`, then `GitWorktreeRemove`; owner decision D-B). A worktree is cleaned when its work is finished or abandoned. Its commits are on the remote, or the caller has overridden `unpushed-commits` by name. So brot keeps no copy of the directory: it writes backup refs and lets git remove the worktree. Step 10c runs, in order:
+1. **Backup refs.** The ref transaction above. It verifies that HEAD and every private ref still have the values of step 10b and creates their backup refs.
+2. **Under `--force` only** (a cleared `dirty-tree` or `submodules`, §9.2): repeat step 10b in full for this object, the check and the walk, immediately before the command, because `--force` switches off git's own check of the working tree. A difference releases with `BROT509`.
+3. **Marker.** Write `effect_started_at` on the claim row (§9 step 10c).
+4. **Remove.** `git -c status.showUntrackedFiles=all worktree remove [--force] <path>`. Without `--force`, git checks the working tree itself and refuses a modified or untracked file, including one created after step 10b. The `-c` setting makes that check see untracked files whatever the user's configuration says.
+5. **Read the outcome from git's own records, not from the exit status.** After the command returns, or is stopped at its time limit, brot runs `git worktree list --porcelain`.
+   - Git still lists the worktree: git refused before deleting anything (it exits 128), or it was stopped. Release with `BROT103` and git's message. After a stop at the time limit, the report says that files may already be deleted.
+   - Git no longer lists it: the removal is past its point of no return, and step 10d marks the object `cleaned`. Git deletes the directory first and its administrative entry last, and it drops the entry even when it could not delete every file; it then exits non-zero. In that case the `clean` action records the directory that is left, the command exits with `BROT103` after step 10d, and the leftover is a plain directory that a person removes.
 
-Verified on Apple git 2.54.0 (2026-11-14, scratch repositories): a linked worktree moved with `mv`, both with a branch checked out and detached, is repaired by `git worktree repair <moved>` (exit 0; `git worktree list` then shows the moved path, no longer `prunable`) and removed by `git worktree remove <moved>` (exit 0; administrative entry gone; the branch ref is kept). Moving it back needs a second `git worktree repair <original>`. A captured worktree with an untracked file is still refused by `git worktree remove` without `--force` (exit 128).
+**What the plan shows for a worktree,** in `--dry-run` output and in the output of a real run, in every output format:
+- **The files git ignores,** from `git status --porcelain=v2 --ignored=matching --untracked-files=all` (the lines that start with `!`). A directory that an ignore pattern matches is one line ending in `/` and stands for everything under it; the full path set of step 6a is printed as for every type. The list is information only. It raises no refusal: ignored files are always deleted with the worktree (owner decision D-B).
+- **The modified and untracked files,** from the other lines of the same command, when there are any. They are the evidence of the `dirty-tree` refusal, and they are exactly what a cleared `dirty-tree` deletes. A caller who names that override has seen this list; that is the owner's "explicitly abandoned" case.
+- **The command that brings the worktree back:** `git worktree add <path> <branch>`, or for a detached HEAD `git worktree add --detach <path> refs/brot/backup/<obj-id>/<k>`. A private ref is put back with `git update-ref`, from its backup ref.
 
-**Remote-branch effects.** In step 10b brot reads the push URL once (`git remote get-url --push --all <remote>`), checks it against the recorded URL as stage 4 does, and keeps that exact value in memory as `<url>`. Every network command below addresses `<url>`, never the remote's name, so a remote repointed after step 10b is not used. The unstripped value can hold credentials: it is passed to these two commands only and is never stored or logged.
-1. `GitFetchPinned` fetches the one ref into the one tracking ref and nothing else. `--refmap=` (empty) switches off the remote's configured `remote.<name>.fetch` mappings, and fetching from a URL reads no `remote.<name>.*` setting:
-   `git -c fetch.prune=false -c fetch.pruneTags=false fetch --refmap= --no-tags --no-recurse-submodules <url> +refs/heads/<name>:refs/remotes/<remote>/<name>`.
+**What a worktree can hold, and what happens to it.** Every row has one disposition: a refusal, a backup ref, git's own check, a loss the owner accepted, or a residual listed in §9.6. The middle column was observed on Apple git 2.54.0 on 2026-11-14 in scratch repositories.
+
+| What exists in or with the worktree | What plain `git worktree remove` does | What brot does |
+|---|---|---|
+| A modified tracked file, or an untracked file | refuses: `fatal: '<path>' contains modified or untracked files, use --force to delete it` (exit 128) | Refusal `dirty-tree` at stage 4 (FR-DEL-4). Git's own check is the backstop at effect time, so a file created after step 10b is still refused. Cleared by name, the key selects `--force` |
+| A commit on the worktree's branch, pushed | keeps it | nothing is needed |
+| A commit on the worktree's branch, not pushed, including one made after brot's check | keeps it: the branch still points at it after the removal | Refusal `unpushed-commits` at stage 4. A commit that lands later is not lost, because cleaning a worktree never deletes its branch |
+| A detached HEAD at a commit that is on no ref | removes the worktree; the commit is then on no ref, and gone after `git gc --prune=now` | Refusal `unpushed-commits` at stage 4, and the HEAD backup ref, which is written in every case: a local tracking ref can be stale, so the backup ref is the guarantee. Owner-accepted loss (§9.6): a commit made on the detached HEAD after the backup ref is written |
+| Private refs (`refs/worktree/*`, `refs/bisect/*`, `refs/rewritten/*`) | deletes them with the administrative entry | Each is copied under `refs/brot/backup/<obj-id>/<k>.private/` in the same transaction as the HEAD backup. Residual (§9.6): a private ref created after step 10b |
+| The worktree's own reflog | deletes it with the administrative entry | Owner-accepted loss (§9.6). brot does not pin reflog entries |
+| A paused rebase, merge, cherry-pick, revert or bisect, including a rebase autostash | with a clean tree, removes the worktree; the state and the autostash are gone | Refusal `operation-in-progress`, not overridable |
+| Files git ignores (`.env`, build output, a local database) | deletes them silently and succeeds | Owner-accepted loss (§9.6): no refusal; the plan lists them. The first reviewer's round 1 finding about an ignored `.env` is declined by owner decision |
+| A stash made in the worktree | keeps it (`refs/stash` is shared) | nothing is needed |
+| A locked worktree | refuses (exit 128) | Refusal `locked`, not overridable |
+| A linked worktree nested inside this one | refuses it as untracked content, unless an ignore pattern hides it | Step 6d denies a linked-worktree root below the root of any plan (`BROT505`), with git's check as a second line |
+| Initialized submodules | refuses without `--force`; `--force` also switches off git's check for modified files | Refusal `submodules`. Cleared by name, the key selects `--force`, with step 10b repeated immediately before; the residual is in §9.6 |
+| Index entries hidden from status (`skip-worktree` on a path that exists, `assume-unchanged`) | does not see them | Refusal `hidden-changes`, not overridable |
+| A HEAD with no commit | — | Refusal `unborn-head`, not overridable |
+| brot is killed while git is removing | git runs on to its end | The marker `effect_started_at`: recovery never releases the claim while git still lists the worktree (§8.3) |
+| A file git cannot delete (for example inside a mode-0500 directory) | deletes what it can, drops the administrative entry, exits 255 | The outcome is read from `git worktree list` (item 5 above): `cleaned`, with the leftover directory reported |
+
+Also observed that day: `git worktree remove --force` removes a worktree with an initialized submodule; a submodule's git directory holds no `commondir` file, while a linked worktree's administrative entry does; the ref transaction above, with `verify` lines and `.private` copies, commits as one and creates nothing when HEAD has moved; a commit made on the branch after the transaction is still on the branch after the removal; and a worktree re-created from its backup ref with `git worktree add --detach` has the backed-up commit.
+
+**Stale entry.** A worktree whose directory is gone but which git still lists (`git worktree list --porcelain` marks it `prunable`) is `gone`. Cleaning it drops the leftover administrative entry. The plan is the same two effects, with these differences:
+- The path is a root that **must be absent**. Step 6a records that; step 10b checks it again, and so does brot immediately before `git worktree remove`. Anything at the path refuses with `BROT509`.
+- The check asks what the administrative entry can answer: `partial-clone`, `unborn-head`, `locked` and `operation-in-progress`. The directory checks have nothing to read.
+- The entry is the one whose `gitdir` file names `<path>/.git`. The ref transaction and `git for-each-ref` run with `-C <common-dir>/worktrees/<entry>`, where `HEAD` and the private refs are the entry's.
+- `git worktree remove <path>` then drops the entry (observed). If a directory that is not the worktree sits at the path, git itself refuses ("validation failed").
+
+No `git worktree prune` is ever run: it acts on every worktree in the repository (FR-DEL-6).
+
+**Remote URLs.** At registration brot records two more fields in `locator_json`, outside the key:
+- `fetch_url`, what `git ls-remote --get-url <remote>` prints;
+- `push_url`, what `git remote get-url --push --all <remote>` prints, when it prints exactly one line.
+
+Both commands apply the user's `insteadOf` and `pushInsteadOf` rewrites once, exactly as a fetch or a push by the remote's name does. Before a value is stored, credentials are removed: a password from any URL, and the user name too from an `http://` or `https://` URL, where it can be a token. A user name in an `ssh://` URL or an scp-style address (`alice@host:project.git`) is kept, because on an SSH server it can select the repository.
+
+The `remote-url` check, at stage 4 and again at step 10b, requires exactly one push URL, and **exact string equality** of both current values, with credentials removed the same way, with the recorded ones. There is no normalization: another scheme, host spelling, port, user, path or `.git` suffix is another URL. So a `pushInsteadOf` rewrite that existed at registration passes, and one added or changed since refuses.
+
+A row registered before P05 has neither field. It passes only when the current fetch and push values equal each other and the fetch value, stripped as §2 describes, equals the URL in the key. Registering the branch again records the two fields; a registration fills them only when they are absent.
+
+**Remote-branch effects.** Every command addresses the remote by its name, so git applies the user's URL rewrites exactly once, the same way the two commands of "Remote URLs" did. Step 10b compared both effective URLs immediately before.
+1. `GitFetchPinned` fetches the one ref into the one tracking ref and nothing else:
+   `git -c fetch.prune=false -c fetch.pruneTags=false fetch --refmap= --no-tags --no-recurse-submodules --no-auto-maintenance --no-write-commit-graph --no-write-fetch-head <remote> +refs/heads/<name>:refs/remotes/<remote>/<name>`.
+   `--refmap=` (empty) switches off the remote's configured `remote.<name>.fetch` mappings; the last three options stop the fetch from starting maintenance, writing a commit-graph and writing `FETCH_HEAD`.
    - The fetched SHA differs from the planned lease target: `BROT507`, release, report the new head.
    - The remote ref does not exist (git reports "couldn't find remote ref"): the branch is already deleted on the server. If a tracking ref exists, one `git update-ref --stdin` transaction creates the backup ref at its SHA and deletes `refs/remotes/<remote>/<name>` at that SHA (`option no-deref`). The clean then finishes as `cleaned`, with `detail` `already-absent`; with no tracking ref there is nothing local to keep, and `detail` says so.
    - Any other fetch failure: `BROT102`, release.
 2. `GitBackupRef` at the fetched SHA.
-3. `GitPushDeleteLeased` deletes the full ref name, so a same-named tag is never matched: `git push --force-with-lease=refs/heads/<name>:<sha> <url> :refs/heads/<name>`. A refused lease, including a branch that vanished on the server after the fetch, is `BROT507`, release, report the new head. FR-DEL-7's literal command is `git push --delete … <remote> <name>`; this form is a departure (§9.7).
-4. `GitTrackingRefDelete` deletes `refs/remotes/<remote>/<name>` at `<sha>` in one `git update-ref --stdin` transaction (`option no-deref`). A push to a URL does not touch tracking refs, and a single-branch clone keeps them anyway, so brot deletes it explicitly. This is after the point of no return: a failure (the tracking ref moved) is recorded in `detail`, and the clean still finishes.
+3. The marker `effect_started_at` is written. Then `GitPushDeleteLeased` deletes the full ref name, so a same-named tag is never matched: `git push --force-with-lease=refs/heads/<name>:<sha> <remote> :refs/heads/<name>`. A refused lease, including a branch that vanished on the server after the fetch, is `BROT507`, release, report the new head. FR-DEL-7's literal command is `git push --delete … <remote> <name>`; this form is a departure (§9.7).
+4. `GitTrackingRefDelete`. In an ordinary clone a push by name removes the tracking ref itself; a `--single-branch` clone keeps it. So brot reads whether `refs/remotes/<remote>/<name>` still exists and, only if it does, deletes it at `<sha>` in one `git update-ref --stdin` transaction (`option no-deref`). This is after the point of no return: a failure (the tracking ref moved) is recorded in `detail`, and the clean still finishes.
 
-Verified on Apple git 2.54.0 (2026-11-14, scratch repositories): with an extra mapping `+refs/heads/topic:refs/heads/saved`, a fetch of `topic` by remote name overwrote local branch `saved` (forced update); the same fetch with `--refmap=` and the URL changed no ref. With `refs/heads/v1` and `refs/tags/v1` on the remote, the full-ref push deleted only the branch; repeated after the branch had vanished on the server, it was rejected (`stale info`, exit 1) and the tag survived. After a push to a URL, the local tracking ref was still present. With `refs/heads/topicx` a symbolic ref to `refs/heads/valuable`, a plain `delete refs/heads/topicx <sha>` deleted `valuable`; with `option no-deref` it deleted only `topicx`.
+Observed on Apple git 2.54.0 (2026-11-14, scratch repositories):
+- With extra mappings `+refs/heads/topic:refs/heads/saved` and `+refs/heads/topic:refs/tags/t`, and `fetch.prune`, `fetch.pruneTags`, `remote.origin.prune` and `fetch.writeCommitGraph` all set, the command of item 1, by remote name, changed exactly one ref, the tracking ref, and wrote no `FETCH_HEAD` and no commit-graph. Without `--refmap=`, a fetch by name overwrote local branch `saved`.
+- With rewrites `a.example` → `b.example` and `b.example` → `c.example`, both query commands printed the `b.example` URL: git rewrites once, not in a chain.
+- After a successful push by name, the tracking ref was gone, and a transaction that deletes a missing ref fails; hence the existence test in item 4.
+- With `refs/heads/v1` and `refs/tags/v1` on the remote, the full-ref push deleted only the branch; repeated after the branch had vanished on the server, it was rejected (`stale info`, exit 1) and the tag survived.
+- With `refs/heads/topicx` a symbolic ref to `refs/heads/valuable`, a plain `delete refs/heads/topicx <sha>` deleted `valuable`; with `option no-deref` it deleted only `topicx`.
 
 **`GitCli` rules** (every call, every type):
 - It passes an argument vector with `-C <repo>`, never a shell.
 - It removes the repository-selection variables `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY` and `GIT_NAMESPACE` from the child's environment.
 - It sets `GIT_TERMINAL_PROMPT=0`, so git never waits for credentials, and `LC_ALL=C`, so messages that brot matches ("couldn't find remote ref") are stable.
+- It passes `-c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false`, so no call starts a daemon or background maintenance that outlives it.
 - Read-only calls also set `GIT_OPTIONAL_LOCKS=0` (the `--no-optional-locks` global option), so `git status` never rewrites the index. Every local-only call (everything except `GitFetchPinned` and `GitPushDeleteLeased`) sets `GIT_NO_LAZY_FETCH=1`, so a partial clone never fetches objects behind brot's back; a call that then fails for a missing object gives `unknown` (in `evaluate`) or `BROT103`.
-- Every mutating child inherits the object's lock file descriptor (§9 step 10a), with close-on-exec cleared through `rustix`, so the lock stays held while any such child lives, even if brot itself is killed.
-- Each child runs in its own process group. Network calls (`fetch`, `push`) and every `gh` call are killed after 120 s by signalling the whole group, which is `BROT102`; brot releases the claim only after the child has been reaped.
-- A call passes only on exit status 0 **and** the expected output. A non-zero exit is `BROT103`, never a pass: `git rev-list HEAD` on an unborn HEAD exits 128 with empty stdout.
+- No child inherits the object's lock. The lock says that a brot process is working on the object, and nothing else; what a git child that outlives brot may still do is handled by the phase markers (§8.3, §9.6).
+- Each child runs in its own process group and has a time limit: 120 s for every `git` and `gh` call, except `git worktree remove`, which gets 600 s because it deletes a whole tree. At the limit brot signals the whole group and waits for the child to be reaped before it does anything else. A network call that hits the limit is `BROT102`; a local one is `BROT103`.
+- A call passes only on exit status 0 **and** the expected output. A non-zero exit is `BROT103`, never a pass: `git rev-list HEAD` on an unborn HEAD exits 128 with empty stdout. The one outcome that is not read from the exit status is that of `git worktree remove` (above).
 
-**Recoverability.** A worktree is recoverable through its check (a clean tree and commits on a remote-tracking ref) and its HEAD backup ref. The check reads local tracking refs only, so a stale `origin/topic` can pass it; the backup ref is the guarantee, not the check (§9.6). **Ignored files** are listed in the plan (`git status --porcelain=v2 --ignored`). With working default option A of **Pending owner decision Q-B**, an ignored entry refuses (`BROT504:ignored-files`, overridable) unless some component of its path relative to the worktree root matches `delete.worktree-disposable` (default `["target/", "node_modules/", ".venv/", "build/", "dist/", "__pycache__/", ".DS_Store"]`; a trailing `/` matches directories only). The check runs again in the captured location (worktree effect 3 above), so an ignored file created after stage 4 is caught too. File and directory modes (quarantine, trash, hard) apply only to `file` and `directory`, as D-4 scopes them. T4 conflict C-4 asks for an archive mode (§15).
+**Modes.** File and directory modes (quarantine, trash, hard) apply only to `file` and `directory`, as D-4 scopes them (§9.5). T4 conflict C-4 asks for a worktree archive mode; it is out of scope (§15).
 
 As built (P03 review, D1): absence is proven only inside an existing directory. `locate` for `file`, `directory`, and `worktree` returns unknown ("the containing directory <dir> is missing") when the path's parent directory does not exist, and `path-absent` evaluates `unknown` with the same reason; a real `gone` or `true` needs an existing parent without the entry.
 
@@ -512,12 +580,12 @@ As built (P03 review, D1): absence is proven only inside an existing directory. 
 | C1 | `canonicalize` is deterministic and idempotent: `canonicalize(canonicalize(x)) == canonicalize(x)`. Property-tested (`proptest`) over generated paths and URLs. |
 | C2 | `canonicalize` and `locate` make no network call (the fake forge and `git fetch`/`push` panic). This supports FR-HOOK-7. |
 | C3 | `evaluate` never returns `Err`. A port failure becomes `Unknown`, and `Unknown` never satisfies a blocker. |
-| C4 | The footprint is exactly the plan's. **Moved:** every path an `execute` moves away is inside `plan.roots`, and moves only to its mapped item path (`plan.captures`: root → `<area>/<machine_id>/<obj-id>/<n>/<basename>`). **Removed:** only captured payloads at their item path or under `<n>.purging/`, the brot-owned quarantine directories of this attempt once empty, and, for `trash` only, the root itself. **Created:** only the quarantine directories of §9.5 and the item paths. **Git footprint** (`plan.git_admin`): the refs named in the plan (the backup ref, the branch or the one tracking ref), new objects written by `GitFetchPinned`, `FETCH_HEAD`, the worktree's administrative entry `<common-dir>/worktrees/<entry>/` (edited by `git worktree repair`, removed by `git worktree remove`), and the `branch.<name>` config section. No other ref, file or config key changes. Every effect executed is in `plan.effects`, in order. The recording fakes check all of this, and the real-adapter run compares `git for-each-ref` and the file tree before and after. |
+| C4 | The footprint is exactly the plan's. **Renames,** all exclusive; this is the complete list: (1) capture: a root in `plan.roots` to its item path (`plan.captures`: root → `<area>/<machine_id>/<obj-id>/<n>/item/<basename>`); (2) move back: that item path to the root's original path; (3) the last step of a transfer: `<n>.incoming/` to `<n>/` in the central area. **Copied:** a transfer's copy of the item into `<n>.incoming/item/`. **Removed:** the payload at its item path (`hard`); the source of a verified transfer; a transfer copy that is abandoned; the `record.json` and `manifest.json` of an attempt directory that holds no item; brot-owned quarantine directories once empty; for `trash` only, the root itself. **Created:** the quarantine directories of §9.5, `area.json`, `record.json`, `manifest.json` and the item paths. **Git footprint** (`plan.git_admin`): the refs named in the plan (the backup refs, the branch or the one tracking ref), new objects written by `GitFetchPinned`, the worktree's directory and its administrative entry `<common-dir>/worktrees/<entry>/` (both removed by `git worktree remove`), and the `branch.<name>` config section. No other ref, file or config key changes, and no `FETCH_HEAD` is written. Every effect executed is in `plan.effects`, in order. The recording fakes check all of this, and the real-adapter run compares `git for-each-ref` and the file tree before and after. `object restore` and `quarantine purge` are not `execute`: their renames and removals are in §9.5 and are checked by P05-TS05 and P05-TS29. |
 | C5 | `plan_clean` is pure with respect to mutation: running it twice yields equal plans, records no mutating fake call, and makes only read-only git calls with `GIT_OPTIONAL_LOCKS=0` and `GIT_NO_LAZY_FETCH=1`. `--dry-run` prints exactly that plan (FR-DEL-5), with the quarantine `<n>` shown as a placeholder (§9.3). |
 | C6 | `check` returning `Refuse` stops `object clean` unless an override names that refusal's key and the key is overridable (§9.2); the deny list stops it even then. This is asserted through the core clean service with each type plugged in. |
-| C7 | After a successful `execute`, the type's postcondition holds. `file`, `directory`, `worktree`, local `branch`: `locate` returns `Gone`. Remote `branch`: the push or the fetch reported the remote ref absent, and the local tracking ref is absent (deleted explicitly by `GitTrackingRefDelete`, so `locate` returns `Unknown`, as §2 defines) or, when that delete failed, moved past the leased commit and recorded in `detail`. `pr`: its state is closed or merged; `locate` still reports that it exists. `cloud`, `custom`: unchanged (`Unknown`). |
+| C7 | After a successful `execute`, the type's postcondition holds. `file`, `directory`, `worktree`, local `branch`: `locate` returns `Gone`. Remote `branch`: the push or the fetch reported the remote ref absent, and the local tracking ref is absent (removed by the push, or by `GitTrackingRefDelete` where the push left it, so `locate` returns `Unknown`, as §2 defines) or, when that delete failed, moved past the leased commit and recorded in `detail`. `pr`: its state is closed or merged; `locate` still reports that it exists. `cloud`, `custom`: unchanged (`Unknown`). |
 | C8 | A type that declares a condition in `conditions()` evaluates it, and never evaluates one it did not declare. |
-| C9 | `check` and `execute` agree. On an unchanged fixture where `check` passes, `execute` succeeds. For every overridable refusal key, `execute` with the effect variant that key selects (§9.2) succeeds. Fixtures include a submodule, a locked worktree, a branch pushed without an upstream, and a remote branch already deleted on the server. |
+| C9 | `check` and `execute` agree. On an unchanged fixture where `check` passes, `execute` succeeds. For every overridable refusal key, `execute` with the effect variant that key selects (§9.2) succeeds. Fixtures include a dirty tree and a submodule (each removed with `--force` once its key is cleared), a locked worktree (refused), a branch pushed without an upstream, and a remote branch already deleted on the server. |
 
 Real-adapter coverage: the same suite runs a second time for `file`, `directory`, `worktree`, and local `branch` against `SystemFs` and `GitCli` in temporary directories (`slow` class). Remote-branch and PR cases run against a local bare repository and a stub `gh` on `PATH` (`live` class only for real GitHub).
 
@@ -610,7 +678,8 @@ As built (P03): the scope is `blocker list`'s (`--mine`, the default, or `--all`
 4. **Sections beyond objects:**
    - attribution per harness, which checks whether recent agent-shell registrations arrived `unattributed` (FR-HOOK-5a, T4 DG-06);
    - hooks per harness: installed, trusted or approved, and last event seen, from `hook_events` and harness config (FR-HOOK-9; how trust is read per harness is in §10.5);
-   - objects in `cleaning`, and quarantine rows in `held`, recovered by the rules below.
+   - objects in `cleaning`, and quarantine rows in `held`, recovered by the rules below;
+   - what is left for a person: a row's `source_left_path`, and a brot-owned quarantine directory that is not empty and that no live row needs (§9.6);
    - `--discover` candidates (FR-STAT-3);
    - the database on a network filesystem (§3.1).
 5. **Network warning.** `--all` prints "evaluating N checked blockers; this makes network calls" before running (FR-STAT-10).
@@ -633,67 +702,77 @@ As built (P04-T05), the per-harness sections:
 - **Shape.** Both are machine-wide whatever the scope; with `--object`, `--type`, `--session` or `--all` each carries `scope_note` (`BROT_SESSION` reaches the same option, so it also adds the note). They are absent when the database was not checked (schema behind or missing), so no older-schema row is read. They never count in `changes`, a report-only run still writes only its `doctor` action, and `--fix` changes nothing for them. Two narrow store reads serve them (`hook_event_stats`, `registration_stats`); no network call and no migration. In the table they print before the closing changes line; `jsonl` adds one `hooks` and one `attribution` line per harness; `name` is unchanged (it lists objects with a fix, and nothing here is brot's to fix).
 - **Not reported:** the per-harness `harness_pid` capture of §10.4 (V8).
 
-**Claim recovery (`doctor --fix`).** Recovery never guesses, never acts on a live operation, and never deletes a captured item that was not verified.
-- **Lock first.** For each object, `doctor --fix` takes the object's lock (`<db-dir>/locks/obj_<id>.lock`, §9 step 10a) with `File::try_lock`. The lock is free only when brot and every mutating child that inherited its descriptor have exited. If it is held, a clean, restore or purge is running: report it and change nothing.
-- **Terms.** "Release" is §9's release path: the claim's prior status, re-derived, the claim row deleted. "Finish" writes the final status, appends a `clean` action with `detail` `{"outcome":"recovered"}`, and deletes the claim row. "Move back" is the exclusive rename of step 10c from the item path to the original path; for a worktree it is followed by `git worktree repair <original>`. Every recovery appends one `doctor-fix` action.
-- **When evidence is unavailable.** Each `pending` and `held` row records the mount root of the volume that holds its item (migration 4); for an item in a `.brot-quarantine/` area that volume also holds the original. While that mount root is not mounted (by the mount table, §9 step 6c), the row's evidence is unavailable: it is reported and not changed, and a later run recovers it. While the mount root is mounted, a missing directory is evidence: the path in it counts as absent. "Original present" alone proves that a capture never happened, whether or not the quarantine area was ever created.
-- **Every state ends.** Each row of the tables below ends the claim or the row, or names the commands that do. What normal recovery leaves (evidence unavailable for good, a capture whose original is occupied, a path outside the quarantine areas) is ended by `--assume-lost`, below.
+**Claim recovery (`doctor --fix`).** Recovery never guesses and never acts on a live operation. It decides from the **phase markers** in the database (§3.2), each of which is written before the step it announces, and it reads a quarantine directory only after the identity check of §9.5. No rule below concludes anything from the mere presence or absence of a path.
+
+- **Lock first.** For each object, `doctor --fix` takes the object's lock (`<db-dir>/locks/obj_<id>.lock`, §9 step 10a) with `File::try_lock`. Only brot processes hold that lock, so it is free exactly when no brot process is working on the object. If it is held, a clean, restore or purge is running: report it and change nothing. A claim group (step 10a) is recovered as one, through its leader and under the leader's lock; a member's own claim row is never recovered alone.
+- **Terms.** "Release" is §9's release path: every member of the claim group back to its prior status, re-derived, the claim rows deleted. "Finish" writes the final status, appends a `clean` action with `detail` `{"outcome":"recovered"}`, and deletes the claim rows. "Move back" is the exclusive rename of step 10c from the item path to the original path. Every recovery appends one `doctor-fix` action.
+- **Evidence.** "Evidence unavailable" means the identity check failed: the row's area is missing or holds another area ID, or the attempt directory holds another token. The row is then reported and nothing changes; a later run recovers it if the volume comes back.
+- **Every state ends.** Each row of the tables below ends the claim or the row, or names the commands that do. The last resort is `--assume-lost`, below.
 
 **Missing rows.** A claim row exists exactly while its object is `cleaning` (§3.2), so these come only from an outside edit or from step 10d's `BROT508`:
 
 | State | `--fix` |
 |---|---|
 | `cleaning`, claim row missing, `pending` row present | apply the capture table below with the row. Where it says "release", there is no prior status: end as `active` with `needs_validation` set, reason `cleaning without a claim row` |
-| `cleaning`, claim row present, `pending` row missing (a capture type) | original present: release. Original absent: end as `active` with `needs_validation` set, reason `claim without its quarantine row`. In both cases report every attempt directory under `<area>/<machine_id>/<obj-id>/`; they are never deleted |
+| `cleaning`, claim row present, `pending` row missing (a `quarantine` or `hard` claim) | nothing records where the item went: end as `active` with `needs_validation` set, reason `claim without its quarantine row`. Report every attempt directory under `<area>/<machine_id>/<obj-id>/` of both areas; they are never deleted |
 | `cleaning`, both missing | end as `active` with `needs_validation` set, reason `cleaning without a claim row` |
 
 `needs_validation` means no clean can run until an `agent` or `human` caller validates the object (stage 3, FR-OBJ-5b).
 
-**Captures** (`quarantine`, `hard`, `worktree`; the claim and its `pending` row present; the mount root mounted). Checked in this order:
+**Captures** (`quarantine` and `hard` claims; the claim and its `pending` row present). One row per phase:
 
-| Evidence | `--fix` |
-|---|---|
-| `<n>.purging/` present (a `hard` deletion was interrupted by a crash; the row was verified first) | finish deleting the payload as `quarantine purge` does (§9.5); row `purged`; finish as `cleaned`. If the deletion fails again, finish as `quarantined` with the row `held` over the remainder, as step 10c does |
-| original present, item path absent | the capture never happened (the area may never have been created): row `abandoned`; release |
-| item present, no `verified_at` | an unverified capture. Original absent: move back; row `abandoned`; release. Original present (occupied): change nothing and report both paths; it is ended by `object restore` once the original path is free, by a later `--fix`, or by `--assume-lost` |
-| item present, `verified_at` set, original absent, `quarantine` or `hard` | the capture completed: row `held` with `moved_at`; finish as `quarantined`. For `hard`, the report says the deletion did not start and the item is kept |
-| item present, `verified_at` set, original absent, `worktree` | nothing was deleted yet: move back; row `abandoned`; release. The user runs the clean again |
-| item present, `verified_at` set, original present | the original path was re-created after the capture. `quarantine`/`hard`: row `held`; finish as `quarantined`; report the re-created path; purge later decides (§9.5). `worktree`: change nothing and report; ended as the unverified row above |
-| both absent, `hard` | the deletion completed: row `purged`; finish as `cleaned` |
-| both absent, `worktree`, `verified_at` set | `git worktree remove` completed (it deletes the captured directory): drop a remaining administrative entry with `git worktree remove <captured>`; row `purged`; finish as `cleaned` |
-| both absent, `quarantine`, or `worktree` without `verified_at` | the item vanished outside brot: row `abandoned`; release; the next existence check makes it `gone`. Reported prominently |
-
-**Other claims** (no capture):
-
-| Claim | Evidence (local only) | `--fix` |
+| Phase recorded on the `pending` row | What it means | `--fix` |
 |---|---|---|
-| `trash` | `locate` returns `Gone` | finish as `cleaned` |
-| | otherwise | release |
-| stale entry of a `gone` worktree | the administrative entry is absent | finish as `cleaned` |
-| | otherwise | release |
-| local `branch` | the claim's `backup_ref` exists and `refs/heads/<name>` is absent | the ref transaction committed: finish as `cleaned` |
-| | otherwise | the transaction did not commit (it is atomic): release |
-| remote `branch` | the claim's `backup_ref` exists and the tracking ref is absent | the push and the tracking-ref delete completed, or the branch was already absent: finish as `cleaned` |
-| | the tracking ref is present, or no backup ref exists | release; the next clean fetches again and finishes an already-deleted branch as `cleaned` (§6.2) |
+| no `capture_started_at` | the capture rename was never attempted | row `abandoned`; release. No path is read |
+| `capture_started_at`, no `verified_at` | the rename may have run; the item was not verified | Evidence unavailable: no change. The item is in the row's attempt directory: move back; row `abandoned`; release. If the move back fails (the original path is occupied, its parent is gone, an I/O error): no change, both paths reported; ended by `object restore` once the path is usable, by a later `--fix`, or by `--assume-lost`. The item is not in the attempt directory, or that directory is absent in an available area: nothing of the item is in quarantine; row `abandoned`; release |
+| `verified_at`, no `destroy_started_at` | the item was captured and verified; step 10d did not commit | row `held` with `moved_at`; finish as `quarantined`. For a `hard` claim the report says the deletion did not start and the item is kept |
+| `destroy_started_at` | a `hard` deletion was started | Evidence unavailable: no change. Otherwise delete what is left of the payload, then the record and the directories, as `quarantine purge` does; row `purged`; finish as `cleaned`, whatever now exists at the original path. If the deletion fails again: finish as `quarantined` with the row `held`, as step 10c does |
+
+**Other claims.** The marker is `clean_claims.effect_started_at` (§9 step 10c).
+
+| Claim | Recorded evidence | `--fix` |
+|---|---|---|
+| `worktree`, including the stale-entry plan | no `effect_started_at` | `git worktree remove` was never started: release. Backup refs the attempt wrote stay; they are immutable and harmless |
+| | `effect_started_at`; git no longer lists the worktree (`git worktree list --porcelain`) | the removal passed its point of no return: finish as `cleaned`. A directory still at the path is reported as left over |
+| | `effect_started_at`; git still lists the worktree | **not released.** A `git worktree remove` child that outlived brot may still be running, and releasing would let another caller pin an object that is about to be deleted. Reported with the marker's time; no change. Ended by a later `--fix` once git no longer lists the worktree, or by `--assume-lost` |
+| `trash` | no `effect_started_at` | release |
+| | `effect_started_at`; `locate` returns `Gone` | finish as `cleaned` |
+| | `effect_started_at`; otherwise | the call did not finish, or the path was created again since: end as `active` with `needs_validation` set, reason `trash was started` |
+| local `branch` | the claim's `backup_ref` exists | the ref transaction committed (only that transaction creates this ref): finish as `cleaned`, whatever `refs/heads/<name>` is now |
+| | no such ref | the transaction did not commit (it is atomic): release |
+| remote `branch` | no `effect_started_at` | the push was never started: release |
+| | `effect_started_at`; the tracking ref is absent | the push deleted the branch and git removed the tracking ref with it, or the branch was already absent: finish as `cleaned` |
+| | `effect_started_at`; the tracking ref is present | release; the next clean fetches again and finishes an already-deleted branch as `cleaned` (§6.2) |
 | `pr`, `custom` | — | release; the next clean reads the PR state and only marks a closed PR |
 
-**`held` rows outside a claim** (an interrupted `object restore` or `quarantine purge`; the lock rule and the mount-root rule apply):
+**Rows in `held`** (an interrupted purge, restore or transfer; the lock rule applies). One row per phase:
 
-| Evidence | `--fix` |
-|---|---|
-| `<n>.purging/` present | finish the purge (§9.5): row `purged`, object `cleaned` unless a registration arrived after `moved_at` (§3.4 revival), `purge` action. If the deletion fails again, the row stays `held` and is reported; every `quarantine purge` retries it |
-| item path present | a normal quarantined item: no change |
-| item path absent, original present, no `<n>.purging/` | the restore's exclusive rename completed: row `restored` with `closed_at`, object `active` re-derived, `restore` action |
-| item path absent, original absent, no `<n>.purging/` | the item is missing: nothing is left to protect. Row `purged`, object `cleaned`; the `doctor-fix` action's `detail` records `{"missing":true}`. Reported prominently |
-| the row's item path outside `<area>/<machine_id>/<obj-id>/<n>/` of this registry | reported (`BROT509`), never changed automatically; ended by `--assume-lost` |
+| Phase recorded on the `held` row | What it means | `--fix` |
+|---|---|---|
+| no marker below; the item is in its attempt directory | a normal quarantined item | no change |
+| no marker below; evidence unavailable | the area cannot be identified | reported; no change; ended by `--assume-lost` |
+| no marker below; the item is not in its attempt directory (available area) | the item is missing and no recorded step explains it | reported prominently; no change. The object stays `quarantined` and is never made `active` here; ended by `--assume-lost` |
+| `destroy_started_at`, no `restore_started_at` | a purge, or a `hard` deletion that step 10d ended as `held`, was started | Evidence unavailable: no change. Otherwise finish the deletion (§9.5); row `purged`; object `cleaned` unless a registration arrived after `moved_at` (§3.4 revival); `purge` action. If the deletion fails again, the row stays `held` and is reported; every `quarantine purge` retries it |
+| `restore_started_at`, no `restore_publish_started_at` | a restore was started. A cross-volume restore has not published anything yet | Evidence unavailable: no change. First remove a `<n>.restoring/` staging directory that is the row's. Then: the item is in its attempt directory: nothing was restored; clear `restore_started_at`; the row stays `held`. The item is not there: the same-volume rename completed; row `restored` with `closed_at`, object `active` re-derived, `restore` action |
+| `restore_publish_started_at` | a cross-volume restore verified its staging copy and was about to publish it | The staging directory is not the row's, or its area is unavailable: no change; ended by `--assume-lost`. It holds the item: nothing was published; remove it; clear both restore markers; the row stays `held`. It holds no item: the publish completed; close as step R8 does (row `restored`, object `active`, `restore` action); nothing more is deleted, and the central attempt directory, when it still exists, is recorded in `source_left_path` |
+| `transfer_started_at`, no `source_delete_started_at` ("transfer started") | a copy to the central area was started; the source was not touched | The beside-item copy is the item. Remove the central copy (`<n>.incoming/` or `<n>/`) when it is the row's; a central directory that is not the row's is left and reported. Clear `transfer_started_at`, `transfer_area_id` and `manifest_sha256`; a `clean` action with outcome `transfer-abandoned`. The row stays `held` where the capture put it |
+| `source_delete_started_at` ("source deletion started") | the central copy was complete, flushed and verified before this marker; the source may be partly deleted | The central copy is the item. It is not the row's, or the central area is unavailable: no change; ended by `--assume-lost`. Otherwise close as step T11 does; nothing more is deleted, and the source attempt directory, unless it is known to be gone, is recorded in `source_left_path` |
 
-**Empty directories.** Every `doctor --fix` run removes, with `rmdir`, each empty brot-owned quarantine directory (§9.5 "Empty directories") that no `pending` or `held` row of this registry points into, including those a crash left after a restore or purge had committed. A non-empty brot-owned directory with no row is reported and never deleted.
+Recovery never continues a source deletion (T10, R7): after a kill the values recorded in T4 are gone, so the per-entry comparison that guards each `unlinkat` cannot be repeated. What is left is reported for a person.
 
-**`brot doctor --fix --assume-lost <id> --reason <text>`** ends what normal recovery cannot: a claim or `held` row whose evidence is unavailable for good (the volume is gone), a capture whose original path stays occupied, a `held` row whose `<n>.purging/` remainder purge cannot delete, or a row whose item path lies outside the quarantine areas.
-- Callers: `agent` or `human` only; others get `BROT402`, exit 4. `--reason` is required (`BROT201`, exit 2).
-- The object must be `cleaning` or `quarantined`, and a plain `doctor --fix` must have left it unchanged; otherwise `BROT503`, exit 5 ("normal recovery applies"). The lock rule applies (`BROT508`).
-- In one transaction: the live row to `abandoned`; the claim row deleted; the object's status from `locate` on the original path: present, `active` with `needs_validation`; absent or unknown, `gone`, reason `assumed lost: <reason>`. A `doctor-fix` action records `{"assume_lost":true}`, the caller, the reason and the item path.
-- It never deletes or moves a file. An item left in a brot-owned directory is named in the output, and is reported by later `doctor` runs until a person moves or deletes it.
+**Empty directories.** Every `doctor --fix` run applies §9.5 "Empty directories" to each quarantine directory that a row of this registry, in any state, names or named, including those a crash left after a restore, purge or transfer had committed. A brot-owned directory that is not empty and that no `pending` or `held` row needs is reported and never deleted.
+
+**`brot doctor --fix --assume-lost <id> --reason <text>`** ends what normal recovery reports and cannot end. It applies only to these states; for any other object it refuses with `BROT503`, exit 5 ("normal recovery applies"), so it cannot orphan a healthy quarantined item:
+- a `pending` or `held` row whose evidence is unavailable (the volume or the area is gone for good);
+- a `held` row whose item is missing with no marker that explains it;
+- a capture that cannot be moved back (the original path stays occupied or unusable);
+- a started deletion whose remainder cannot be deleted;
+- a worktree claim whose removal was started while git still lists the worktree. The caller asserts that no `git worktree remove` process is still running.
+
+Rules:
+- Callers: `agent` or `human` only; others get `BROT402`, exit 4. `--reason` is required (`BROT201`, exit 2). The lock rule applies (`BROT508`). For a claim group it is given the leader's ID.
+- In one transaction: the live row to `abandoned`; the group's claim rows deleted; each member's status from `locate` on its original path: present, `active` with `needs_validation`; absent or unknown, `gone`, reason `assumed lost: <reason>`. A `doctor-fix` action records `{"assume_lost":true}`, the caller, the reason and the item path.
+- It never deletes or moves a file. An item left in a brot-owned directory is named in the output, and is reported by later `doctor` runs until a person moves or deletes it; its `record.json` says where it came from.
 
 ---
 
@@ -705,48 +784,66 @@ brot object clean <id>… [--mode quarantine|trash|hard] [--dry-run]
                         [--yes] [--fail-fast]
 ```
 
-Each object goes through every stage on its own. With one ID, the command exits with that object's code from the table below. With several, it continues past a failed object and exits 1 if any failed (R6.3); `--fail-fast` stops at the first failure and exits with that object's code. Revised 2026-11-14 after review rounds 1 and 2 of P05-T00; the record and the finding-by-finding map are in `docs/reviews/2026-11-14-s9-*.md`.
+Each object goes through every stage on its own. With one ID, the command exits with that object's code from the table below. With several, it continues past a failed object and exits 1 if any failed (R6.3); `--fail-fast` stops at the first failure and exits with that object's code.
 
-**Identifiers.** `<obj-id>` in paths and ref names is the object's rowid without the `obj_` prefix: for `obj_9`, `refs/brot/backup/9/1` and `<db-dir>/locks/obj_9.lock`. `<db-dir>` is the directory that holds the database file (the default one, or the one `BROT_DB` names), where `migrate.lock` also lives (§4). `<machine_id>` is the database's `meta.machine_id` (§3.2): it names the registry, so two databases never share a quarantine directory.
+This is revision 3 (2026-11-14), written after three review rounds of P05-T00 and the owner decisions of that day. `docs/reviews/2026-11-14-s9-resolution.md` maps every review finding to the text that answers it.
 
-**Numbering.** Stages are numbered 1–10. A step inside a stage is the stage number plus a letter (`6d`, `10c`). Every reference in this document uses that form.
+What the clean of each type does is in §6.2. Modes and the quarantine area are in §9.5.
+
+**Identifiers.**
+- `<obj-id>`: the object's rowid without the `obj_` prefix. For `obj_9`: `refs/brot/backup/9/1`, `<db-dir>/locks/obj_9.lock`.
+- `<db-dir>`: the directory that holds the database file (the default one, or the one `BROT_DB` names). `migrate.lock`, the locks and the central quarantine area live there (§13).
+- `<machine_id>`: the database's `meta.machine_id` (§3.2). It names the registry, so two databases never share a quarantine directory.
+- `<uid>`: the numeric ID of the user who runs brot.
+- `<n>`: the `quarantine_items.id` of the row that step 10a writes; it names the attempt directory. `<k>`: the number of a backup-ref attempt (§6.2), unrelated to `<n>`.
+
+**Numbering.** Stages are numbered 1–10. A step inside a stage is the stage number plus a letter (`6d`, `10c`). Every reference in this document uses that form. The transfer of §9.5 runs between steps 10d and 10e and has no letter of its own.
 
 **Release.** Several stages below end with "release". Release is one path, defined under stage 10, that ends a claim without cleaning.
 
-### 9.0 Threat model
+### 9.0 Threat model and owner decisions
 
-**Pending owner decision Q-D** (what the pipeline defends against). Working default:
-
+**Threat model (owner decision D-A).**
 - **In scope.** brot must stay safe, and every state it leaves must have a command that ends it, under:
-  - a crash or a kill at any point, including SIGKILL;
-  - several brot processes at once, against one database or against several databases (`BROT_DB`);
-  - ordinary concurrent work by other tools and agents: commits, file writes, configuration that already exists (extra fetch mappings, `pushInsteadOf`, partial clones, sparse checkouts), bind mounts, symlinked directories, paused rebases.
+  - a crash or a kill of brot at any point, including SIGKILL;
+  - several brot processes at once, against one database or several (`BROT_DB`);
+  - ordinary concurrent work by other tools and agents: commits, file writes, configuration that already exists (extra fetch mappings, URL rewrites, partial clones, sparse checkouts), bind mounts, symlinked directories, paused rebases.
+- **What is promised.** Between brot's own processes: exclusion, through the per-object lock and the claim transaction of step 10a. Against other programs, which brot cannot lock out: **detection at defined points** (steps 6a and 10b, the verification after a capture, the checks of the copy stage) and **effects that can be undone where the platform allows** (quarantine, backup refs).
+- **Out of scope.** A program that deliberately races brot's checks, for example by swapping a branch for a symbolic ref of the same commit in the milliseconds before brot acts; and a hostile local user, who can edit the config and the database directly (D-5). Where one flag hardens against such a race, the design takes it (`option no-deref`).
+- **Limits.** A limit is closed when a small change closes it. §9.6 lists what remains.
 
-  For concurrent work by other programs, brot promises **detection at defined points** (steps 6a, 10b and the post-capture verification of step 10c) and **effects that can be undone where the platform allows** (capture into a quarantine area, backup refs), not exclusion: brot cannot lock other programs out of a repository or a directory.
-- **Out of scope.** A program that deliberately races brot's checks, for example by swapping a branch for a symbolic ref of the same commit, or repointing a remote, in the milliseconds between brot's last check and its action. Also out of scope: a hostile local user, who can edit the config and the database directly (D-5). Where one flag hardens against such a race, the design takes it (`option no-deref`, fetching from the validated URL value); the remaining windows are listed in §9.6 and are not gate blockers.
+**Owner decisions of 2026-11-14.** They are final; a reviewer treats them as given, not as findings.
+
+| ID | Decision | Where |
+|---|---|---|
+| D-A | The threat model above | §9.6 |
+| D-B | A worktree is deleted, not quarantined: `git worktree remove` after the checks. It is cleaned only when its work is finished or abandoned, and its commits can be had again from the remote. Three losses are accepted: the files git ignores, the worktree's own reflog, and a commit made on a detached HEAD after the backup ref was written | §6.2, §9.6 |
+| D-C | A cross-volume quarantine is a copy, then verify, then delete, as FR-DEL-14 says | §9.5 |
+| D-D | An override clears only the refusals it names; eight keys are never overridable; `--force-agent` requires `--reason`, a human `--force` does not | §9.2 |
+| D-E | Every quarantined item has a record file beside it that shows where it came from | §9.5 |
 
 ### 9.1 Stages
 
 | # | Stage | May write | Fails with |
 |---|---|---|---|
-| 1 | **Resolve.** The ID must be a registered object (FR-DEL-6). Its stored status must be `active`, `blocked` or `ready`, or it must be a `gone` worktree whose administrative entry remains (§6.2); §9.4 gives the refusal for every other status. | nothing | Not registered: `BROT301`, exit 3. `cleaning`: `BROT508`, exit 5. `keep`, `quarantined`, `cleaned`, `gone`: `BROT503`, exit 5 |
+| 1 | **Resolve.** The ID must be a registered object (FR-DEL-6). Its stored status must be `active`, `blocked` or `ready`, or it must be a `gone` worktree that git still lists (the stale-entry plan, §6.2); §9.4 gives the refusal for every other status. | nothing | Not registered: `BROT301`, exit 3. `cleaning`: `BROT508`, exit 5. `keep`, `quarantined`, `cleaned`, `gone`: `BROT503`, exit 5 |
 | 2 | **Fresh status (FR-OBJ-4c),** steps 2a–2g below. If the derived status differs from the stored one, write the correction and refuse. | the correction (2g), and blocker state changes; nothing under `--dry-run` | Locator form changed: `BROT509`, exit 5. Stale or unconfirmable status: `BROT502`, exit 5 |
 | 3 | **Cleanable?** No unresolved blocker (FR-OBJ-7c), not `needs_validation` (FR-OBJ-5b), not `keep`. | nothing | `BROT503`, exit 5 |
 | 4 | **Type check** (FR-DEL-4). Acts on the `ObjectType::check` result computed once in step 2e. Each refusal carries a refusal key (§9.2). An overridable refusal does not stop the run here: it is collected and decided in stage 7. | nothing | A non-overridable key: `BROT504`, exit 5, at once, listing every key found |
-| 5 | **Plan.** `plan_clean` produces the effects, the roots, the destinations brot will create, the git footprint (§6.3 C4), the backup ref name, and the lease target (§6.2). | nothing | The underlying code, exit 1: `BROT101` (I/O), `BROT102` (network, PR state only), `BROT103` (external tool) |
+| 5 | **Plan.** `plan_clean` produces the effects, the roots, the destinations brot will create, the git footprint (§6.3 C4), the backup ref names, and the lease target (§6.2). For a worktree it also lists the files the removal deletes that are not in a commit: ignored files always, modified and untracked files when there are any (§6.2). | nothing | The underlying code, exit 1: `BROT101` (I/O), `BROT102` (network, PR state only), `BROT103` (external tool) |
 | 6 | **Sanity pass** (FR-DEL-1–3a), steps 6a–6e below. | nothing | Deny list, mount point, unreadable mount table, nested linked worktree, brot-owned path: `BROT505`, exit 5 (never overridable). Escaping symlink: `BROT506` (overridable), collected for stage 7 like a stage-4 refusal. Registered object inside the set: `BROT503`, exit 5; one in `cleaning`: `BROT508`, exit 5 |
-| 7 | **Override gate (FR-DEL-9),** §9.2. Clears each collected refusal whose key an `--override` names; stops on the rest. | nothing (the override is persisted in step 10a) | An uncleared collected refusal: its code (`BROT504` or `BROT506`), exit 5, listing every uncleared key. `--force` without a TTY or from a non-human caller: `BROT402`, exit 4. Bad flag combination: `BROT201`, exit 2. Human reason not given: `BROT205`, exit 2 |
+| 7 | **Override gate (FR-DEL-9),** §9.2. Clears each collected refusal whose key an `--override` names; stops on the rest. | nothing (the override is persisted in step 10a) | An uncleared collected refusal: its code (`BROT504` or `BROT506`), exit 5, listing every uncleared key. `--force` without a TTY or from a non-human caller: `BROT402`, exit 4. A bad flag combination, including `--force-agent` without `--reason`: `BROT201`, exit 2 |
 | 8 | **Dry run** stops here (FR-DEL-5, R8.6) and prints the plan, the full path set, every collected refusal with its key, and which given `--override` keys clear which refusal. Under `--dry-run`, stage 7 does not stop on an uncleared refusal; stage 8 reports it. It never prompts. Read-only rules for the whole run are in §9.3. | nothing | Schema behind the binary: `BROT501`, exit 5. An uncleared collected refusal: its code, exit 5. A plan that would proceed exits 0 |
 | 9 | **Confirm (R8.1).** When stdin is a TTY, a stderr prompt lists the plan; `--yes` skips it. With no TTY there is no prompt (FR-DEL-8, D-3). If a harness gives an agent shell a TTY (V9), the T4 skill passes `--yes`, which supplies consent and overrides nothing. | nothing | `--no-input` without `--yes`, a declined prompt, or an empty answer: `BROT205`, exit 2 |
-| 10 | **Lock, claim, verify, execute, finish,** steps 10a–10e below. | the claim (10a); in step 10c, a `pending` row's new path after an `EXDEV` fallback and its `verified_at` after verification; the result (10d); or a release | Lock held or claim refused: `BROT508`, exit 5. Anything changed since stage 6: `BROT509`, exit 5. Effect: its own code (step 10c) |
+| 10 | **Lock, claim, verify, execute, finish,** steps 10a–10e below. | the claim (10a); the phase markers of step 10c; the result (10d), or a release; then, for an item quarantined outside the central area, the markers and the outcome of the transfer (§9.5) | Lock held or claim refused: `BROT508`, exit 5. Anything changed since stage 6: `BROT509`, exit 5. Effect: its own code (step 10c) |
 
 `depends_on` links (FR-OBJ-6) are informational and no stage consults them. To make one object wait for another, add an `object-cleaned` blocker.
 
 **Network (NFR-2).** Only these steps may use the network: blocker evaluation in step 2c (`gh` for `pr-merged-or-closed`), the PR state read in stage 5 (`gh pr view`), and the effects in step 10c (`git fetch`, `git push`, `gh pr close`). Every other step, and `canonicalize` and `locate` everywhere (C2), is local; local git calls set `GIT_NO_LAZY_FETCH=1` (§6.2), so a partial clone cannot reach the network through them.
 
 **Stage 2 steps.**
-- **2a. Locator form.** Re-run `canonicalize` on the stored locator. A different `locator_key` (for example, a parent directory replaced by a symlink) refuses with `BROT509` and writes nothing.
-- **2b. Existence.** Run `locate`. `Gone` gives the fresh status `gone`. For `file`, `directory` and `worktree`, a missing *containing* directory (the parent; an unmounted volume, a moved tree) reads as `unknown`, not `gone`: the clean refuses with `BROT502` and writes nothing. `doctor` applies the same rule (§8.3 step 1).
+- **2a. Locator form.** Re-run `canonicalize` on the stored locator. A different `locator_key` (for example, a parent directory replaced by a symlink) refuses with `BROT509` and writes nothing. A remote branch's key holds the remote's URL, so a `git remote set-url` since registration is caught here. A `gone` worktree's directory is expected to be absent: its parent is resolved and its final component compared as stored.
+- **2b. Existence.** Run `locate`. `Gone` gives the fresh status `gone`. For `file`, `directory` and `worktree`, a missing *containing* directory (the parent; an unmounted volume, a moved tree) reads as `unknown`, not `gone`: the clean refuses with `BROT502` and writes nothing. `doctor` applies the same rule (§8.3 step 1). A stored `gone` worktree that `locate` finds present again is corrected to `active` with `needs_validation` set (it came back without a registration) and refused with `BROT502`.
 - **2c. Blockers.** Re-evaluate every `checked` blocker that is `open` or `satisfied`, through the owning type's `evaluate`. A `satisfied` blocker that now evaluates false reopens (state `open`). `resolved` blockers (marked by `blocker resolve`) are not re-evaluated. Under `--dry-run`, a blocker whose evaluation would run a `CommandPort` check command is not evaluated and prints as `not evaluated`.
 - **2d. Validation.** Recompute `needs_validation` (§3.4).
 - **2e. Type check.** Run `ObjectType::check` once; stage 4 acts on this result. The correction is one-directional: a stored `ready` whose check now refuses has the fresh status `active` (FR-OBJ-4c). A passing check never moves `active` to `ready` here; that is `doctor`'s job (§8.3). So a first clean of an `active` object with passing checks is not refused at stage 2.
@@ -754,74 +851,77 @@ Each object goes through every stage on its own. With one ID, the command exits 
 - **2g. Compare.** Call `derive_status` with these facts. If the status differs from the stored one, write in one `BEGIN IMMEDIATE` transaction: the new status and reason, the blocker state changes (each with a `blocker-evaluate` action, FR-STAT-8), and an `update` action with `detail` `{"source":"clean-stage-2","from":…,"to":…}`; then refuse with `BROT502`. If only blocker states changed, they are written in their own short transaction and the pipeline continues. Under `--dry-run` all of this is reported, not written.
 
 **Stage 6 steps, the sanity pass** (FR-DEL-1–3a). It works over every root of the plan. The deny list applies to *deletion sources*: the paths an effect removes or moves away. The destinations brot creates (the quarantine item path) are brot-owned creations, not deletion sources.
-- **6a. Expand and capture.** Open each root's parent directory and record the root's identity `(st_dev, st_ino, file type)` from `fstatat` without following symlinks (plus, on Linux, its mount ID from `statx` `STATX_MNT_ID`), and the parent's identity too. Walk the root without following symlinks (`openat` with `O_NOFOLLOW`, relative to the open parent) and record a manifest: every entry's relative path, type, size, mtime, ctime and inode, plus each symlink's target text. This path set is the "full resolved set" that `--dry-run` prints.
+- **6a. Expand and record.** Open each root's parent directory and record the root's identity `(st_dev, st_ino, file type)` from `fstatat` without following symlinks (plus, on Linux, its mount ID from `statx` `STATX_MNT_ID`), and the parent's identity too. Walk the root without following symlinks (`openat` with `O_NOFOLLOW`, relative to the open parent) and record the **walk manifest**: every entry's relative path, type, size, mtime, ctime and inode, plus each symlink's target text. This path set is the "full resolved set" that `--dry-run` prints. A root that the plan requires to be absent (the stale-entry plan, §6.2) is not walked: step 6a records that `fstatat` finds nothing there.
 - **6b. Symlinks.** Resolve every symlink's target. A target outside the root's tree is flagged; a recursive delete containing a flagged link refuses with `BROT506` (key `BROT506:escaping-symlink`).
-- **6c. Mount points.** brot reads the mount table: `/proc/self/mountinfo` on Linux, `getmntinfo` (the `statfs` mount names) on macOS. The root, and every directory in the walk, must not be a mount point by the table, must have the root's `st_dev`, and on Linux must have the root's mount ID. Any of these failing refuses with `BROT505`, and the walk never descends across a mount; this catches a same-device bind mount, which `st_dev` alone misses. If the mount table cannot be read, a recursive effect refuses with `BROT505`. The same test runs again during every destructive traversal (`hard`, purge). This is a deny-list-class refusal: no override clears it.
+- **6c. Mount points.** brot reads the mount table: `/proc/self/mountinfo` on Linux, `getmntinfo` (the `statfs` mount names) on macOS. The root, and every entry in the walk, files included (a single file can be a bind mount), must not be a mount point by the table, must have the root's `st_dev`, and on Linux must have the root's mount ID. Any of these failing refuses with `BROT505`, and the walk never descends across a mount; this catches a same-device bind mount, which `st_dev` alone misses. If the mount table cannot be read, a recursive effect refuses with `BROT505`. The same test runs again during every traversal that deletes or copies (`hard`, purge, the copy stage). This is a deny-list-class refusal: no override clears it.
 - **6d. Deny list.** Every deletion source is matched, as walked and as its `realpath`, against both forms of every entry: the written form (after `~` and `$HOME` expansion) and the **fully resolved** form (`realpath`, final component included), so `/etc` also matches `/private/etc` on macOS and a symlinked `~/.ssh` matches through its target. Object locators keep their own rule (§2: the final component not followed); deny entries do not use it. A source matches an exact entry when it equals it, and a prefix entry when it equals it or lies under it. The effective list:
    - exact entries: `/`, `$HOME`;
    - every primary repository root in the set (a directory whose `.git` is a directory), and every path inside a primary repository's git directory;
-   - every linked-worktree root (a directory whose `.git` is a file) **below the root** of any plan, worktree plans included, so a nested worktree is never deleted with its container; and a `file`/`directory` object that is itself a linked worktree: a linked worktree is cleaned only as a `worktree` object, through its type check (FR-DEL-3a, FR-DEL-4);
+   - every linked-worktree root **below the root** of any plan, worktree plans included, so a nested worktree is never deleted with its container; and a `file`/`directory` object that is itself a linked worktree: a linked worktree is cleaned only as a `worktree` object, through its type check (FR-DEL-3a, FR-DEL-4). A linked-worktree root is a directory whose `.git` is a file naming a git directory that holds a `commondir` file. A submodule's git directory holds none, so a submodule is not one;
    - the default prefixes of FR-DEL-3a, plus every `deny.prefixes` entry;
-   - `brot`'s data dir (`$XDG_DATA_HOME/brot/`), the resolved database path (`BROT_DB` or the default) with its `-wal` and `-shm` files, and the `<db-dir>/backups/` and `<db-dir>/locks/` directories;
+   - `brot`'s data dir (`$XDG_DATA_HOME/brot/`), the resolved database path (`BROT_DB` or the default) with its `-wal` and `-shm` files, and the `<db-dir>/backups/`, `<db-dir>/locks/` and `<db-dir>/quarantine/` directories;
    - the config files: `$XDG_CONFIG_HOME/brot/`, each `$XDG_CONFIG_DIRS/brot/brot_config.toml`, the `BROT_CONFIG` file when set, and every project `.brot/` directory;
-   - every `.brot-quarantine/` directory (§9.5; **Pending owner decision Q-A**);
+   - every directory named `.brot-quarantine-<digits>` (a beside-item quarantine area of any user, §9.5);
    - every `deny.paths` entry.
 
-   Inside the quarantine areas, only `object restore`, `quarantine purge` and `doctor --fix` may remove entries, and only entries that the database records (FR-DEL-3a), plus `hard` mode removing the item it has just captured (§9.5, §9.7); for that removal the deletion source the deny list checked is the original root. That is a rule of the list, not an override. No flag or environment variable overrides the deny list (FR-DEL-3, D-15). The effective list is the built-in list, plus every `deny.paths`/`deny.prefixes` entry from every layer, minus the exact entries named in `deny.unprotect` in the **user or system** config file. A project config can only add (§13). `deny.unprotect` takes exact paths only, never a prefix or a pattern. Unprotecting a primary repository root also unprotects the paths inside its git directory, so the one-path edit works: for example `unprotect = ["/Users/s/c/old-clone"]` to clean an agent's clone. `brot` never writes config, so an agent can make that edit only by writing the file outside `brot`, which D-5 already accepts as possible.
-- **6e. Registered objects inside the set.** Find every other live registered path object (`file`, `directory`, `worktree`, and `branch` objects whose repository lies under a root) that lies inside the set. Matching is by identity as well as by path: each such object is located, and it is inside the set when its `(st_dev, st_ino)` is in the step-6a manifest or its canonical path lies under a root. So a child registered under another spelling (case, an earlier typed name) is still found. Then:
-   - A child that is not `cleaned` or `gone` refuses with `BROT503`, named: clean the children first (FR-OBJ-7c, §2 `keep`). A child in `cleaning` refuses with `BROT508`. No override clears either.
-   - Exception 1: a `quarantined` child whose item lies outside the plan's roots passes; only its original path is under the root, and that path is absent.
-   - Exception 2: an object of **another type at the same path** as the root (for example a `directory` object and a `worktree` object for one directory) passes when it is not `keep`, has no open blocker and is not `needs_validation`; it ends with this clean (step 10d). Otherwise it refuses with `BROT503` like any child.
+   Inside the quarantine areas brot removes only entries that the database records, in the operations §9.7 lists under FR-DEL-3a; that is a rule of the list, not an override. No flag or environment variable overrides the deny list (FR-DEL-3, D-15). The effective list is the built-in list, plus every `deny.paths`/`deny.prefixes` entry from every layer, minus the exact entries named in `deny.unprotect` in the **user or system** config file; a project config can only add (§13). `deny.unprotect` takes exact paths only. Unprotecting a primary repository root also unprotects the paths inside its git directory, so the one-path edit works: `unprotect = ["/Users/s/c/old-clone"]` to clean an agent's clone.
+- **6e. Registered objects inside the set.** Find every other live registered object that lies inside the set:
+   - a `file`, `directory` or `worktree` object, matched by identity as well as by path: it is located, and it is inside the set when its `(st_dev, st_ino)` is in the walk manifest or its canonical path lies under a root. So a child registered under another spelling (case, an earlier typed name) is still found;
+   - a `worktree` or `branch` object whose repository (its common git directory) lies under a root, wherever the worktree itself is.
+
+   Then:
+   - A child that is not `cleaned` or `gone` refuses with `BROT503`, named: clean the children first (FR-OBJ-7c, §2 `keep`). A `gone` child that `locate` finds present again refuses the same way. A child in `cleaning` refuses with `BROT508`. No override clears any of these.
+   - Exception 1: a `quarantined` child passes when all three hold: its item lies outside the plan's roots; `locate` on its original path returns `Gone`; no registration or blocker on it is newer than its row's `moved_at`. Otherwise `BROT503`: its path exists again, or something new was recorded about it.
+   - Exception 2: an object of **another type at the same path** as the root (a `directory` and a `worktree` object for one directory, registered before P05) passes when it is not `keep`, not `quarantined`, has no open blocker and is not `needs_validation`. It joins the claim of step 10a and ends with this clean. Otherwise `BROT503`.
 
 **Stage 10 steps.**
-- **10a. Lock and claim.** Take an exclusive advisory lock on `<db-dir>/locks/obj_<id>.lock` with `File::try_lock` (the safe std API already used for `migrate.lock`, §4). If another process holds it, refuse with `BROT508`. The lock's file descriptor is inherited by every mutating child process (§6.2 `GitCli` rules), so it stays held while any of them lives. Then, in one `BEGIN IMMEDIATE` transaction:
-  1. Re-read the facts that stage 3 and step 6e approved: stored status, unresolved blockers, `needs_validation`, `keep`, and the **set** of registered objects under the roots with their statuses. Refuse with `BROT508` if any changed, including an object registered under the roots since step 6e.
-  2. Refuse with `BROT508` if another `cleaning` object's locator path equals, contains, or lies under any root of this plan. This reserves overlapping resources atomically.
-  3. Write the status `cleaning`; a `clean_claims` row (§3.2, migration 4) with the prior status and reason, the calling session, the mode, the planned backup ref, and the time; any `override` action (§9.2); and, for `quarantine`, `hard` and `worktree` captures, a `quarantine_items` row in state `pending` with: the original path, the planned item path (`<n>` is the row's own ID), method `rename`, the original's parent directory and its identity, the expected identity of the item (`st_dev`, `st_ino`, and a SHA-256 of the step-6a manifest), and the mount root of the volume that will hold the item. The partial unique index `quarantine_items_one_live` refuses a second live row for the object (`BROT508`).
-- **10b. Verify.** Re-run the stage-4 `check` (for a remote branch this reads the push URL once and keeps the value, §6.2; a URL changed since stage 4 refuses here with `BROT509`), re-walk every root, and compare the full path set and every manifest field from step 6a, directories included. A check result with a refusal key that stage 7 did not clear, or any difference in the walk (a new, missing, replaced or modified entry), refuses with `BROT509` and releases.
-- **10c. Execute.** Run the plan's effects in order (C4). Each effect has a point of no return. Before it, a failure releases (moving a captured item back first, below). After it, the clean finishes in step 10d. Effect failures keep their domain codes: `BROT101` (I/O), `BROT102` (network), `BROT103` (external tool, including a `git` non-zero exit), `BROT401` (`gh` not authenticated), `BROT507` (lease refused), all exit 1 except `BROT401` (exit 4) and `BROT507` (exit 5).
+- **10a. Lock and claim.** Take an exclusive advisory lock on `<db-dir>/locks/obj_<id>.lock` with `File::try_lock` (the safe std API already used for `migrate.lock`, §4). If another process holds it, refuse with `BROT508`. Only the brot process holds the lock; no child process inherits it. Then, in one `BEGIN IMMEDIATE` transaction:
+  1. Re-read the facts that stage 3 and step 6e approved: stored status, unresolved blockers, `needs_validation`, `keep`, the **set** of registered objects under the roots with their statuses, and the three conditions of exception 1 for each child that passed it. Refuse with `BROT508` if any changed, including an object registered under the roots since step 6e.
+  2. Refuse with `BROT508` if another `cleaning` object's locator path equals, contains, or lies under any root of this plan, or if a `held` row whose restore has started (`restore_started_at`, §9.5) has its original path under a root. This reserves overlapping resources atomically.
+  3. Write, for the object and for every same-path object that exception 2 let through (the **claim group**): the status `cleaning` and a `clean_claims` row (§3.2, migration 4) with the prior status and reason, the calling session, the mode, the planned backup ref, the time, and `leader_id`, the ID of the object named on the command line. Every member is then `cleaning`, so a writer on any of them gets `BROT508` (§9.4). Also write any `override` action (§9.2) and, for `quarantine` and `hard`, a `quarantine_items` row in state `pending` with the original path, the planned item path, method `rename`, and a fresh random `attempt_token` (§9.5). The partial unique index `quarantine_items_one_live` refuses a second live row for the object (`BROT508`).
+- **10b. Verify.** Re-run the stage-4 `check` (for a remote branch this reads both effective URLs again, §6.2; a URL changed since stage 4 refuses here with `BROT509`), re-walk every root, and compare the full path set and every walk-manifest field from step 6a, directories included. A root that must be absent is checked with `fstatat` again. A check result with a refusal key that stage 7 did not clear, or any difference in the walk (a new, missing, replaced or modified entry), refuses with `BROT509` and releases.
+- **10c. Execute.** Run the plan's effects in order (C4). Each effect has a point of no return. Before it, a failure releases (moving a captured item back first, below). After it, the clean finishes in step 10d. An effect that can destroy something first writes a **phase marker**, in its own short transaction, so recovery after a kill reads what was started from the database and never infers it from which paths exist (§8.3). Effect failures keep their domain codes: `BROT101` (I/O), `BROT102` (network), `BROT103` (external tool, including a `git` non-zero exit), `BROT401` (`gh` not authenticated), `BROT507` (lease refused), all exit 1 except `BROT401` (exit 4) and `BROT507` (exit 5).
 
-  | Effect | Point of no return | Before it | After it |
-  |---|---|---|---|
-  | `Quarantine` (§9.5) | `verified_at` is committed for the `pending` row (the capture rename succeeded and the identity and manifest matched) | nothing moved: release, the row becomes `abandoned`. Moved but not verified, or verification failed: **move back**, then release | 10d: row `held`, object `quarantined` |
-  | `Unlink` (`hard`, §9.5) | the verified item is renamed to `<n>.purging/` | as `Quarantine`. A verified capture that could not be renamed to `<n>.purging/` ends in 10d as `held` + `quarantined` (nothing deleted) | the payload is deleted, then 10d: row `purged`, object `cleaned`. On an error or a signal mid-deletion, brot stops deleting and step 10d ends the claim as `quarantined`, with the row `held` over the `<n>.purging/` remainder; the command exits with the error's code (or 130 / 143). `quarantine purge` retries the remainder at once, without waiting for the retention window; `object restore` refuses a partial item (`BROT509`) |
-  | `GitWorktreeCapture` (§6.2) | `git worktree remove <captured>` exits 0 | move back and `git worktree repair <original>`, then release | 10d: row `purged`, object `cleaned` |
-  | `GitWorktreeRemove` (stale entry of a `gone` worktree) | `git worktree remove <path>` exits 0 | release (the HEAD backup ref stays; it is immutable and harmless) | 10d: `cleaned` |
-  | `Trash` | `trash::delete` returns success | release | 10d: `cleaned` |
-  | `GitBranchDeleteLocal` | the `git update-ref --stdin` transaction commits | release | 10d: `cleaned` |
-  | `GitPushDeleteLeased` | `git push` exits 0 | release | `GitTrackingRefDelete`, then 10d: `cleaned` |
-  | `GhPrClose` | `gh pr close` exits 0 | release | 10d: `cleaned` |
-  | `MarkOnly` | — | — | 10d: `cleaned` |
+  | Effect | Marker written before it | Point of no return | Before it | After it |
+  |---|---|---|---|---|
+  | `Quarantine` (§9.5) | `capture_started_at`, before the capture rename | `verified_at` is committed (the rename succeeded and the identity and walk manifest matched) | nothing moved: release, the row becomes `abandoned`. Moved but not verified, or verification failed: **move back**, then release | 10d: row `held`, object `quarantined`; then the transfer, when the item is outside the central area (§9.5) |
+  | `Unlink` (`hard`, §9.5) | as `Quarantine`, then `destroy_started_at`, before the first deletion | `destroy_started_at` is committed | as `Quarantine`. A verified capture whose `destroy_started_at` could not be written ends in 10d as `held` + `quarantined` (nothing deleted) | the payload is deleted, then 10d: row `purged`, object `cleaned`. On an error or a signal mid-deletion, brot stops deleting and step 10d ends the claim as `quarantined`, with the row `held` and its `destroy_started_at` kept; the command exits with the error's code (or 130 / 143). `quarantine purge` finishes such a row at once, without waiting for the retention window; `object restore` refuses it (`BROT509`) |
+  | `GitWorktreeRemove` (§6.2) | `effect_started_at`, before `git worktree remove` | git no longer lists the worktree | git still lists the worktree after the command returned: release with `BROT103` | 10d: `cleaned`. A directory still at the path is reported as left over (§6.2) |
+  | `Trash` | `effect_started_at`, before `trash::delete` | `trash::delete` returns success | release | 10d: `cleaned` |
+  | `GitBranchDeleteLocal` | none: the backup ref the transaction creates is the record | the `git update-ref --stdin` transaction commits | release | 10d: `cleaned` |
+  | `GitPushDeleteLeased` | `effect_started_at`, before `git push` | `git push` exits 0 | release | `GitTrackingRefDelete`, then 10d: `cleaned` |
+  | `GhPrClose` | none | `gh pr close` exits 0 | release | 10d: `cleaned` |
+  | `MarkOnly` | none | — | — | 10d: `cleaned` |
 
-  **Move back.** Any failure after a capture rename and before the effect's point of no return (for files and directories, before `verified_at` is committed: a mismatch, an I/O error during the re-walk, a signal; for a worktree, until `git worktree remove` exits 0) moves the item back to the original path with an exclusive rename, relative to the opened parent, and then releases with `BROT509` (or the failure's code). If the original path is occupied, nothing is deleted: the row stays `pending` (with or without `verified_at`), the claim stays, and the run unlocks (10e) and refuses with `BROT509`, naming both paths. The object stays `cleaning` until one of the commands that §8.3's capture table names for an occupied original ends it: `object restore` once the path is free, a later `doctor --fix`, or `doctor --fix --assume-lost`.
-- **10d. Finish.** In one transaction, which requires the object's `clean_claims` row and, for a capture, its `pending` row still to exist: the final status; the row to `held` with `moved_at`, or to `purged` with `closed_at` (`hard`, worktree); objects of another type at the same path that step 6e let through, to `cleaned` with the reason `cleaned with obj_<id>`; the `clean` action, whose `detail` records the mode, the effects, each backup ref with its SHA, and the cleared refusal keys; delete the claim row. If the claim or the `pending` row is missing, 10d refuses with `BROT508`, leaves the filesystem as it is, reports both paths, and leaves the object to `doctor --fix`'s missing-row rules (§8.3).
-- **10e. Unlock.** Remove the emptied quarantine directories this attempt created or left (§9.5 "Empty directories"), then release the lock. This runs on every exit path: after 10d, after a release, after a move back.
+  **Move back** (`Quarantine` and `hard` only). Any failure after a capture rename and before `verified_at` is committed (a mismatch, an I/O error during the re-walk, a signal) moves the item back to the original path with an exclusive rename, relative to the opened parent, and then releases with `BROT509` (or the failure's code). If the move back itself fails (the original path is occupied, its parent is gone, an I/O error), nothing is deleted: the row stays `pending`, the claim stays, and the run unlocks (10e) and refuses with `BROT509`, naming both paths. The object stays `cleaning` until one of the commands that §8.3 names for that row ends it: `object restore` once the path is usable, a later `doctor --fix`, or `doctor --fix --assume-lost`.
+- **10d. Finish.** In one transaction, which requires the group's `clean_claims` rows and, for `quarantine` and `hard`, the `pending` row still to exist: the final status; the row to `held` with `moved_at`, or to `purged` with `closed_at` (`hard`); every other member of the claim group to `cleaned` with the reason `cleaned with obj_<id>`; the `clean` action, whose `detail` records the mode, the effects, each backup ref with its SHA, and the cleared refusal keys; delete the group's claim rows. If a claim row or the `pending` row is missing, 10d refuses with `BROT508`, leaves the filesystem as it is, reports both paths, and leaves the object to `doctor --fix`'s missing-row rules (§8.3).
+- **10e. Unlock.** Remove the emptied quarantine directories this attempt created or left (§9.5 "Empty directories"), then release the lock. This runs on every exit path: after 10d and the transfer, after a release, after a move back.
 
-**Release** is the one way to end a claim without cleaning. A step-10b refusal, any effect failure before its point of no return (after a move back, when an item was captured), and SIGINT or SIGTERM before a point of no return all use it. In one transaction: set the status back to the claim's prior status and re-derive it with the facts in hand (§3.5); mark a `pending` row `abandoned` (nothing remains moved); append a `clean` action with `detail` `{"outcome":"released","code":…}`; delete the claim row. Then 10e. A second `object clean` after a release is not refused with `BROT508`.
+**Release** is the one way to end a claim without cleaning. A step-10b refusal, any effect failure before its point of no return (after a move back, when an item was captured), and SIGINT or SIGTERM before a point of no return all use it. In one transaction: set every member of the claim group back to its own prior status and re-derive it with the facts in hand (§3.5); mark a `pending` row `abandoned` (nothing remains moved); append a `clean` action with `detail` `{"outcome":"released","code":…}`; delete the group's claim rows. Then 10e. A second `object clean` after a release is not refused with `BROT508`.
 
-**Signals.** brot checks for a pending SIGINT or SIGTERM before each effect and during the post-capture verification. Before any point of no return it moves a captured item back, releases, and exits 130 or 143 (`BROT901` / `BROT902`). After one, it finishes step 10d and then exits 130 or 143; a `hard` deletion stops mid-way and ends as the effect table says. A crash or SIGKILL leaves the claim in place. The lock is freed by the operating system only when brot **and** every mutating child holding the inherited descriptor have exited, and `doctor --fix` then recovers from the claim row (§8.3).
+**Signals.** brot checks for a pending SIGINT or SIGTERM before each effect and during the post-capture verification. Before any point of no return it moves a captured item back, releases, and exits 130 or 143 (`BROT901` / `BROT902`). After one, it finishes step 10d and then exits 130 or 143; a `hard` deletion stops mid-way and ends as the effect table says. A crash or SIGKILL leaves the claim in place; the operating system frees the lock, and `doctor --fix` recovers from the claim row and the phase markers (§8.3).
 
-**While an object is `cleaning`,** every write that could make it uncleanable or change its plan refuses with `BROT508` (§9.4). The lock, not the status, is what tells a live clean from a crashed one: `doctor --fix`, `object restore` and `quarantine purge` must `try_lock` the same file first and only report when it is held.
+**While an object is `cleaning`,** every write that could make it uncleanable or change its plan refuses with `BROT508` (§9.4). The lock, not the status, tells a live clean from a crashed one: `doctor --fix`, `object restore` and `quarantine purge` `try_lock` the same file first and only report when it is held.
 
 ### 9.2 Override gate (stage 7)
 
-**Pending owner decision Q-C** (what an override clears). Working default: option A, below. This departs from FR-DEL-9's wording, under which `--force` and `--force-agent` alone "both override type-check and sanity-pass refusals" and only `--force-agent` needs `--reason`: here an override also needs `--override <key>`, eight type-check keys are not overridable, and a human `--force` needs a reason too (§9.7).
+An override clears only the refusals it names (owner decision D-D). This departs from FR-DEL-9's wording, under which `--force` and `--force-agent` alone "both override type-check and sanity-pass refusals" (§9.7).
 
-- An override clears only the refusals it names, with a repeatable `--override <key>` beside `--force` or `--force-agent`. A key is the refusal key printed with every overridable refusal, `<code>:<reason>`, for example `--override BROT504:dirty-tree`.
+- A refusal is named with a repeatable `--override <key>` beside `--force` or `--force-agent`. A key is the refusal key printed with every overridable refusal, `<code>:<reason>`, for example `--override BROT504:dirty-tree`.
 - `--force` only from a `human` caller with stdin on a TTY; otherwise `BROT402`, exit 4. `--force-agent` needs no TTY.
-- Both take `--reason <text>`. `--force-agent` without `--reason` is `BROT201`, exit 2. A human at a TTY without `--reason` is prompted for one line on stderr; under `--no-input`, or on an empty line, that is `BROT205`, exit 2. Under `--dry-run` there is no prompt and no reason is needed.
+- `--force-agent` requires `--reason <text>`; without it, `BROT201`, exit 2. A human `--force` needs no reason and is never prompted for one; `--reason` is accepted with it and recorded when given.
 - `--override` without `--force` or `--force-agent`, `--force` or `--force-agent` without any `--override`, and a key that is not overridable are each `BROT201`, exit 2. A key that matches no refusal of an object clears nothing there and is listed as unused.
-- An override is recorded in the plan here and persisted in step 10a as one `override` action with the session, trust, reason, each cleared key, and the effect variant it selected. A released attempt keeps its `override` action (history is append-only). `object list` shows `! overridden` on an object for as long as its row holds any `override` action.
+- An override is recorded in the plan here and persisted in step 10a as one `override` action with the session, trust level, reason (empty when a human gave none), each cleared key, and the effect variant it selected. A released attempt keeps its `override` action (history is append-only). `object list` shows `! overridden` on an object for as long as its row holds any `override` action.
 - No key clears the deny list (6c, 6d), the contained-object refusals (6e), or any refusal of stages 1, 2, 3 or 10.
 
 | Key | Raised in | When | Overridable | Effect variant when cleared |
 |---|---|---|---|---|
-| `BROT504:dirty-tree` | 4 | worktree `git status` lists changes or untracked files | yes | `git worktree remove --force` (one `--force`) |
-| `BROT504:submodules` | 4 | worktree has an initialized submodule | yes | `git worktree remove --force` |
-| `BROT504:ignored-files` | 4 | worktree has ignored entries outside `delete.worktree-disposable` (**Pending owner decision Q-B**) | yes | none: plain `git worktree remove` deletes ignored files |
-| `BROT504:unpushed-commits` | 4 | worktree HEAD has commits on no remote-tracking ref | yes | none: HEAD is always pinned by a backup ref |
-| `BROT504:unmerged` | 4 | local branch neither merged into its base nor on a remote | yes | none: the same `update-ref` transaction |
+| `BROT504:dirty-tree` | 4 | worktree `git status` lists modified or untracked files | yes | `git worktree remove --force` (one `--force`): git refuses a dirty tree without it. The plan lists the files that will be deleted |
+| `BROT504:submodules` | 4 | worktree has an initialized submodule | yes | `git worktree remove --force` (one `--force`): git refuses any worktree with a submodule without it |
+| `BROT504:unpushed-commits` | 4 | worktree HEAD has commits on no remote-tracking ref | yes | none: git removes the worktree without `--force`. A branch keeps its commits, and HEAD is under a backup ref |
+| `BROT504:unmerged` | 4 | local branch neither merged into its base nor on a remote | yes | none: the same `update-ref` transaction, which writes the backup ref |
 | `BROT504:no-check` | 4 | `custom` object with no check command | yes | none (`MarkOnly`) |
+| `BROT506:escaping-symlink` | 6b | a symlink in a recursive delete points outside the root | yes | none: the link is removed or moved, never its target |
 | `BROT504:locked` | 4 | worktree is locked | **no**: run `git worktree unlock` first; brot never passes `--force` twice | — |
 | `BROT504:hidden-changes` | 4 | worktree has an `assume-unchanged` entry, or a `skip-worktree` entry whose path exists on disk | **no**: clear the bits first | — |
 | `BROT504:unborn-head` | 4 | worktree HEAD has no commit | **no** | — |
@@ -829,8 +929,9 @@ Each object goes through every stage on its own. With one ID, the command exits 
 | `BROT504:checked-out` | 4 | local branch is checked out in a worktree, or named by a worktree's rebase or bisect | **no** | — |
 | `BROT504:symbolic-ref` | 4 | the branch or tracking ref is a symbolic ref | **no** | — |
 | `BROT504:partial-clone` | 4 | the repository is a partial clone (remote branch, worktree) | **no** | — |
-| `BROT504:remote-url` | 4 | the remote has other than one push URL, or its normalized push URL differs from the normalized recorded URL | **no** | — |
-| `BROT506:escaping-symlink` | 6b | a symlink in a recursive delete points outside the root | yes | none |
+| `BROT504:remote-url` | 4 | the remote has other than one push URL, or an effective URL differs from the recorded one (§6.2) | **no** | — |
+
+**Only two keys select `--force`:** `dirty-tree` and `submodules`. `--force` switches off git's own check of the working tree, so under either key brot repeats step 10b in full immediately before the command (§6.2); §9.6 lists what that leaves open. The other overridable refusals of a worktree, `unpushed-commits` and `escaping-symlink`, need no `--force`: git's plain removal accepts those states, and its own refusal of a modified or untracked file stays in force.
 
 ### 9.3 `--dry-run` changes nothing
 
@@ -838,22 +939,22 @@ A dry run changes nothing in the registry's contents, the action log, any git re
 - The database opens read-only. A database behind the binary's schema is reported and the run stops with `BROT501`, exit 5, like a report-only `doctor` (§4); it never migrates or writes a backup.
 - With no database file at all, nothing is registered: every ID is `BROT301`, exit 3, and no file or directory is created.
 - An unknown calling session is shown as unknown and not inserted (§10.2's auto-create is skipped).
-- Stage 2 reports its correction; stage 7 validates the override flags, does not prompt for a reason, and persists nothing.
+- Stage 2 reports its correction; stage 7 validates the override flags and persists nothing.
 - Blockers whose evaluation would run a check command are not evaluated (step 2c), so no `check-run` action is written.
 - Every read-only `git` call, in every run, uses `GIT_OPTIONAL_LOCKS=0`, so `git status` never refreshes the index, and every local call uses `GIT_NO_LAZY_FETCH=1`, so a partial clone never fetches objects.
 - The only fetch is in step 10c, after the dry-run exit.
 - The dry run exits at stage 8, before the confirm prompt, so it never prompts and never fails with `BROT205`.
-- The printed plan equals the plan a real run would execute except for the quarantine `<n>`, which is the row ID assigned in step 10a; the dry run prints it as `<n>`.
+- The printed plan equals the plan a real run would execute except for the quarantine `<n>`, which is the row ID assigned in step 10a; the dry run prints it as `<n>`. For an item outside the central area's volume the plan shows both places: the beside-item path of the capture and the central path of the transfer.
 
 ### 9.4 Commands by object status
 
-Each cell is what the command does for an object in that stored status. "Hook" means a registration that arrives through `brot hook`: hooks fail open (FR-HOOK-8), so where the CLI refuses, the hook records nothing, writes the refusal to `hook.log` with `outcome=error`, and exits 0.
+Each cell is what the command does for an object in that stored status. "Hook" means a registration that arrives through `brot hook`: hooks fail open (FR-HOOK-8), so where the CLI refuses, the hook records nothing, writes the refusal to `hook.log` with `outcome=error`, and exits 0. A member of a claim group (step 10a) is `cleaning` like its leader.
 
 | Command | `active` | `blocked` | `ready` | `keep` | `cleaning` | `quarantined` | `cleaned` | `gone` |
 |---|---|---|---|---|---|---|---|---|
-| `object clean` | pipeline | pipeline (stage 3 refuses while a blocker is open) | pipeline | `BROT503` | `BROT508` | `BROT503`: restore or purge it | `BROT503` | `BROT503`, except a worktree whose administrative entry remains: drops the entry (§6.2) |
-| `object restore` | `BROT301` (no `held` row) | `BROT301` | `BROT301` | `BROT301` | lock held: `BROT508`. Lock free with a `pending` row whose item is captured: moves the item back and releases (§9.5) | restores the `held` row (§9.5) | `BROT301` | `BROT301` |
-| `quarantine purge` (by age) | no `held` row | no `held` row | no `held` row | no `held` row | skipped and reported (row `pending`, never purged) | purges a `held` row past retention, and any `<n>.purging/` remainder at once; skipped and reported while its lock is held | no `held` row | no `held` row |
+| `object clean` | pipeline | pipeline (stage 3 refuses while a blocker is open) | pipeline | `BROT503` | `BROT508` | `BROT503`: restore or purge it | `BROT503` | `BROT503`, except a worktree that git still lists: the stale-entry plan (§6.2) |
+| `object restore` | `BROT301` (no `held` row) | `BROT301` | `BROT301` | `BROT301` | lock held: `BROT508`. Lock free with a `pending` row whose item is in its attempt directory: moves the item back and releases (§9.5) | restores the `held` row (§9.5). `BROT508` when its original path lies under the roots of an object in `cleaning`. `BROT509` when the row has an unfinished transfer, restore or deletion: run `doctor --fix` first | `BROT301` | `BROT301` |
+| `quarantine purge` (by age) | no `held` row | no `held` row | no `held` row | no `held` row | skipped and reported (row `pending`, never purged) | purges a `held` row past retention, and a row whose deletion has started at once; skipped and reported while its lock is held or its evidence is unavailable | no `held` row | no `held` row |
 | `quarantine purge <id>…` | `BROT301` (no `held` row) | `BROT301` | `BROT301` | `BROT301` | `BROT508` | purges the `held` row now, whatever its age (consent as for purge) | `BROT301` | `BROT301` |
 | `object mark-cleaned` | as built (§11; `BROT503` while still present) | as built | as built | `BROT503` | `BROT508` | `BROT503`: purge it instead | as built | as built |
 | `object update --status keep`, `object validate --keep` | pins | pins | pins | `BROT503` | `BROT508` | `BROT503` | `BROT503` | `BROT503` |
@@ -863,74 +964,261 @@ Each cell is what the command does for an object in that stored status. "Hook" m
 | `object register` (same locator, no blockers) | merges | merges | merges | merges | `BROT508` (hook: not recorded) | records the registration; status stays `quarantined` until purge or restore | revives to `active` (but see the next row) | revives to `active` (but see the next row) |
 | `object register` inside another `cleaning` object's roots: a new path, or a revival of a `cleaned`/`gone` object | — | — | — | — | — | — | `BROT508` (hook: not recorded) | `BROT508` (hook: not recorded) |
 | `blocker resolve`, `object note`, `object link` | allowed | allowed | allowed | allowed | allowed | allowed | allowed | allowed |
-| Existence reconciliation (`clean` stage 2, `doctor --fix`) | `gone` when missing; `unknown` (no change) when its containing directory is missing | same as `active` | same as `active` | stays `keep`; reported | never; claim recovery only (§8.3) | stays; reported | stays | — |
-| `doctor --fix` recovery | — | — | — | — | from the claim row, only when the lock is free (§8.3) | `held`-row rules (§8.3), only when the lock is free | — | — |
-| `doctor --fix --assume-lost <id>` (`agent`/`human` only) | `BROT503` | `BROT503` | `BROT503` | `BROT503` | ends the claim as lost when its evidence is unavailable or its capture is stuck (§8.3) | ends the `held` row as lost when its item is unavailable (§8.3) | `BROT503` | `BROT503` |
+| Existence reconciliation (`clean` stage 2, `doctor --fix`) | `gone` when missing; `unknown` (no change) when its containing directory is missing | same as `active` | same as `active` | stays `keep`; reported | never; claim recovery only (§8.3) | stays; reported | stays | stays; a `gone` worktree found present is corrected by `clean` step 2b |
+| `doctor --fix` recovery | — | — | — | — | from the claim row and its markers, only when the lock is free (§8.3) | `held`-row rules (§8.3), only when the lock is free | — | — |
+| `doctor --fix --assume-lost <id>` (`agent`/`human` only) | `BROT503` | `BROT503` | `BROT503` | `BROT503` | ends a claim that recovery reports and cannot end (§8.3); otherwise `BROT503` | ends a `held` row that recovery reports and cannot end (§8.3); otherwise `BROT503` | `BROT503` | `BROT503` |
 
 "As built" means the P02 behavior of `object mark-cleaned` described in §11 and §14 `BROT503`. P05 adds the `quarantined` refusal; today that command would overwrite `quarantined`.
 
+**Registration checks the type (from P05).** `object register` refuses with `BROT201` a path whose type on disk contradicts `--type`: a directory as `file`, a regular file as `directory`, a linked worktree (step 6d) as `directory`. A path that does not exist yet is accepted; a hook registration follows the same rule and records nothing. So two objects of different types can no longer be registered for one existing path, and exception 2 of step 6e serves only rows written before P05.
+
 ### 9.5 Modes and the quarantine area (FR-DEL-10–14)
 
-For `file` and `directory`, the mode is resolved in this order: the `--mode` flag, then the per-type config key, then the global config key, then the default `quarantine` (FR-DEL-10). A project config may not choose `hard` (§13). Worktrees always use the capture below, whatever the mode (§6.2).
+The mode applies to `file` and `directory` objects only (D-4). It is resolved in this order: the `--mode` flag, then the per-type config key, then the global config key, then the default `quarantine` (FR-DEL-10). A project config may not choose `hard` (§13). For every other type the flag is accepted, because a batch may mix types, and has no effect; the plan prints `mode: not applicable`.
 
-**Exclusive rename.** Every rename below is relative to an opened parent directory, never follows a symlink, and never replaces an existing entry: `renameat2(RENAME_NOREPLACE)` on Linux, `renameatx_np(RENAME_EXCL)` on macOS, through a safe wrapper crate (`rustix`), because the workspace forbids `unsafe` (R06). `EEXIST` means the destination is occupied; a dangling symlink counts as occupied. A filesystem that does not support the exclusive form refuses with `BROT509`; there is no fallback to a plain rename (V10).
+**Exclusive rename.** Every rename below is relative to an opened parent directory, never follows a symlink, and never replaces an existing entry: `renameat2(RENAME_NOREPLACE)` on Linux, `renameatx_np(RENAME_EXCL)` on macOS, through a safe wrapper crate (`rustix`), because the workspace forbids `unsafe` (R06). `EEXIST` means the destination is occupied; a dangling symlink and an empty directory count as occupied. A filesystem that does not support the exclusive form refuses with `BROT509`; there is no fallback to a plain rename (V10), which silently replaces an empty directory.
 
-**Quarantine areas.** **Pending owner decision Q-A** (cross-volume quarantine). Working default: option A, quarantine never copies. This departs from FR-DEL-14's "copy, then verify, then delete" (§9.7).
-- An item's path is `<area>/<machine_id>/<obj-id>/<n>/<basename>`. `<area>` is the central `<data>/brot/quarantine/` when the item's parent directory has the same `st_dev` as that directory, and otherwise `<parent>/.brot-quarantine/`, on the item's own volume. `<n>` is the `quarantine_items.id` of the row written in step 10a.
-- brot creates `<area>`, `<machine_id>/` and `<obj-id>/` with `mkdirat` when absent, and the attempt directory `<n>/` **exclusively** (`mkdirat`, failing with `EEXIST` when present: `BROT509`, release). Every component is opened without following symlinks and must be a real directory owned by the current user; otherwise `BROT509`, release. `<n>/` then holds only this attempt's payload.
-- A rename into the central area that fails with `EXDEV` (two mounts of one filesystem with equal `st_dev`) falls back to the beside-item area: a short transaction first updates the `pending` row's item path and mount root, then the rename runs there.
+**Quarantine areas.** There are two kinds.
+- The **central area** is `<db-dir>/quarantine/`, beside the database file, so `BROT_DB` moves it with the database, like the locks.
+- A **beside-item area** is `<parent>/.brot-quarantine-<uid>/`, where `<parent>` is the item's parent directory. It is on the item's own volume, and it is named per user, so two users cleaning in one shared directory (`/tmp`) never share an area.
 
-**Capture, then verify** (step 10c, every captured type). Check that the parent directory still has its step-6a identity; exclusive-rename the root into the item path; `fstatat` the item and re-walk it. Its identity `(st_dev, st_ino, file type)` and manifest must equal step 6a's, **except the root entry's ctime**, which the rename itself changes (descendants keep theirs; step 10b still compares the root's ctime). On a match, commit `verified_at` on the `pending` row in its own short transaction. Only a row with `verified_at` ever becomes `held`. Any failure before that takes the **move back** path of step 10c. Retention defaults to 14 days (FR-DEL-14). Nothing expires on its own.
+Both have the same layout:
+
+```
+<area>/<machine_id>/area.json                       the area marker: a random area ID
+<area>/<machine_id>/<obj-id>/<n>/                   the attempt directory of quarantine row <n>
+<area>/<machine_id>/<obj-id>/<n>/record.json        the record (below)
+<area>/<machine_id>/<obj-id>/<n>/item/<basename>    the quarantined item, under its own name: the item path
+<area>/<machine_id>/<obj-id>/<n>/manifest.json      only for an item that was copied (the transfer manifest)
+<area>/<machine_id>/<obj-id>/<n>.incoming/          central area only: a transfer's copy until it is verified
+<area>/<machine_id>/<obj-id>/<n>.restoring/         beside-item area only: a cross-volume restore's copy until it is published
+```
+
+- **Which area.** A capture uses the central area when the item's parent directory has the same `st_dev` as `<db-dir>/quarantine/`, and otherwise the beside-item area. A rename into the central area that fails with `EXDEV` (two mounts of one filesystem with equal `st_dev`) moves nothing; brot removes the unused attempt directory and repeats the capture in the beside-item area.
+- **Creation.** brot creates `<area>`, `<machine_id>/` and `<obj-id>/` with `mkdirat` when absent, and each attempt directory **exclusively** (`mkdirat`, failing with `EEXIST` when present: `BROT509`, release). Every component is opened without following symlinks and must be a real directory owned by the current user; otherwise `BROT509`, release. A new or empty `<machine_id>/` gets its `area.json`, created exclusively and flushed; a `<machine_id>/` that has entries and no readable `area.json` is not brot's: `BROT509`.
+- **Inside an attempt directory** are `record.json`, the directory `item/` with exactly one entry, and for a copied item `manifest.json`. The item keeps its own name inside `item/`, so no item name can collide with the record.
+
+**The record (owner decision D-E).** `record.json` lets a person who opens a quarantine folder see what each item is and where it came from, without the database:
+
+```json
+{
+  "format": 1,
+  "object_id": "obj_9",
+  "object_type": "directory",
+  "original_path": "/Users/s/tmp/job",
+  "captured_at": "2026-11-14T09:14:03.120Z",
+  "brot_version": "0.5.0",
+  "machine_id": "…",
+  "area_id": "…",
+  "attempt_token": "…",
+  "restore_command": "brot object restore obj_9"
+}
+```
+
+- It is created exclusively and flushed, with its directory, **before** the capture rename, so an item never sits in a quarantine area without it. A copy of the item (a transfer, a cross-volume restore) gets its own record, with the area ID of the place it is in, before any content is copied.
+- `original_path` is a JSON string. A registered path is always valid UTF-8: `canonicalize` refuses any other path with `BROT201` (as built). The format still defines the other case, so that it never needs a second version: a path that is not valid UTF-8 would be written with each invalid sequence replaced by U+FFFD, plus a field `original_path_hex` holding the exact bytes in lowercase hexadecimal, which is then the authoritative one.
+- **The database stays authoritative.** The record is for a person. brot reads exactly two things from the quarantine folders, for the identity check below: `area_id` from `area.json` and `attempt_token` from `record.json`. It never takes a path, a status or a command from them.
+- `hard` mode and purge delete the payload first, then `manifest.json`, then `record.json`, then `rmdir` the directories.
+
+**Identity check.** Recovery, `object restore`, `quarantine purge` and the copy stage act on a row's quarantine directory only when it proves it is the one the row means:
+- the row's **evidence is available** when the `area.json` of the row's area holds the row's `area_id`. A volume that is not mounted, another disk mounted at the same path, and a deleted area all fail this test;
+- an attempt directory is **the row's** when its `record.json` holds the row's `attempt_token`.
+
+When either test fails, the evidence is unavailable: the command refuses with `BROT509`, or skips and reports, and changes nothing. In an available area, an attempt directory that does not exist is absent; a rule may use that fact together with a phase marker (§8.3), never alone. A row whose evidence never comes back is ended by `doctor --fix --assume-lost` (§8.3).
+
+**Capture, then verify** (step 10c; `quarantine` and `hard`).
+1. Check that the parent directory still has its step-6a identity.
+2. Choose the area, create the attempt directory with its empty `item/`, and write and flush `record.json`.
+3. In one short transaction write `capture_started_at`, the area's `area_id`, and the item path.
+4. Exclusive-rename the root into the item path.
+5. `fstatat` the item and re-walk it. Its identity `(st_dev, st_ino, file type)` and walk manifest must equal step 6a's, **except the root entry's ctime**, which the rename itself changes (descendants keep theirs; step 10b still compares the root's ctime).
+6. On a match, commit `verified_at` in its own short transaction.
+
+Only a row with `verified_at` ever becomes `held`. Any failure before that takes the **move back** path of step 10c. Retention defaults to 14 days (FR-DEL-14). Nothing expires on its own.
 
 - **`trash`:** the `trash` crate (5.3.0; the README says "The library supports Windows, macOS, …"), compiled only for `target_os = "macos"`. Choosing it on Linux is `BROT203`, exit 2 (FR-DEL-12). `trash` skips the capture: the item stays recoverable from the Trash. Step 10b still runs.
-- **`hard`:** capture and verify exactly as `quarantine` does, then exclusive-rename the attempt directory `<n>/` to `<n>.purging/` and delete only the recorded payload `<n>.purging/<basename>`: recursively, from the opened directory, never following symlinks, and never crossing a mount (step 6c's test, repeated per directory). Then remove the emptied `<n>.purging/` with `rmdir`, which leaves anything unexpected in place and reports it. Step 10d marks the row `purged` and the object `cleaned` (FR-DEL-13). Deleting from the brot-owned location, instead of the original path, means a path swapped after verification is never what gets removed.
+- **`hard`:** capture and verify exactly as `quarantine` does, in whichever area the capture chose; then commit `destroy_started_at`; then delete the payload at its item path: recursively, from the opened directory, never following symlinks, and never crossing a mount (step 6c's test, repeated per entry); then the record and the directories. `rmdir` leaves anything unexpected in place and reports it. Step 10d marks the row `purged` and the object `cleaned` (FR-DEL-13). Deleting from the brot-owned location, instead of the original path, means a path swapped after verification is never what gets removed. A `hard` item is never transferred.
 
-**`brot object restore <id>`** (FR-DEL-11). Take the object's lock with `try_lock` (held: `BROT508`). It keys on the object's `held` row, or, when the object is `cleaning` with a crashed claim (lock free), on its `pending` row, verified or not. With neither: `BROT301`. The row's item path must lie inside `<area>/<machine_id>/<obj-id>/<n>/` of a quarantine area of this registry, and the item must not be in `<n>.purging/`; otherwise `BROT509`. A missing item path, or a row whose mount root is not mounted, refuses with `BROT509` and changes nothing; `doctor --fix` applies the §8.3 rules. Restore is one exclusive rename from the item path to the original path: `EEXIST`, or a missing parent directory, refuses with `BROT507`. Then one transaction: for a `held` row, the row to `restored` with `closed_at`, the object to `active` re-derived (§3.5), and a `restore` action; for a `pending` row, the row to `abandoned` and the claim released (prior status; with no claim row, `active` with `needs_validation`, as §8.3 says), after `git worktree repair <original>` for a worktree. Then 10e's empty-directory removal. No row with method `copy-verify-delete` is ever written (Pending owner decision Q-A).
+#### The transfer: copy, verify, delete (owner decision D-C)
 
-**`brot quarantine purge [--older-than D] [<id>…]`.** Without IDs, it acts on each `held` row whose `moved_at` is older than the window, and on every `held` row with a `<n>.purging/` remainder regardless of age. With IDs, it acts on those objects' `held` rows now, whatever their age; an ID with no `held` row is `BROT301`, a locked one `BROT508`. It never acts on a `pending` row. For each row: take the object's lock with `try_lock` (held: skip and report; the command then exits 1, R6.3); check containment as restore does (`BROT509`); a row whose mount root is not mounted is skipped and reported (`BROT509`), the row unchanged; with the mount root mounted, a missing item ends as §8.3's "item is missing" row (row `purged`, object `cleaned`, `detail` `missing`); exclusive-rename `<n>/` to `<n>.purging/` (unless already there); delete only the payload, as `hard` does (a mount stops the purge, leaves the remainder, and reports `BROT505`); then one transaction: the row to `purged` with `closed_at`; the object `cleaned`, unless a registration arrived after the row's `moved_at`, in which case §3.4's revival rule applies to that registration (`active`, with `needs_validation` when it came from a hook); and a `purge` action. Then the empty-directory removal.
+An item whose volume is not the central area's is first captured into the beside-item area, by the rename above. After step 10d it is `held` there, complete and restorable, and **the clean has succeeded** whatever happens next. The transfer then moves it to the central area. It is a separate stage with three rules:
+- **Copy, verify, then delete.** Nothing is deleted on the strength of a copy that was not flushed and verified.
+- **Refuse rather than copy with a loss.** Where the copy cannot carry something exactly, the transfer is refused and the item stays `held` where the capture put it.
+- **A failure never loses the item.** Until the marker of step T9, the beside-item copy is the item and the central copy is disposable. From that marker on, the central copy is the item.
 
-**Empty directories.** A brot-owned quarantine directory (`<n>/`, `<n>.purging/`, `<obj-id>/`, `<machine_id>/`, `.brot-quarantine/`) that is empty and that no `pending` or `held` row of this registry points into is removed with `rmdir`. That runs on every exit path of a clean (step 10e: success, release, move back, `hard`), after every restore and purge, and in every `doctor --fix` run, which also sweeps directories left by a crash. `rmdir` never removes a non-empty directory, so a co-resident entry of another registry or a stray file is left in place and reported. An empty quarantine directory therefore never keeps blocking a clean of its parent (step 6d).
+It runs once, in the same `object clean` command, after step 10d and before step 10e, under the object's lock. No later command retries it: an item it leaves in the beside-item area is an ordinary `held` item that `object restore` and `quarantine purge` handle there. Its outcome never changes the command's exit status. It is printed on stderr, is part of the object's result in every output format, and is recorded as a second `clean` action whose `detail.outcome` is `transferred`, `transferred-source-left`, `transfer-refused` or `transfer-abandoned`, with the reason.
+
+**Steps.** "The source" is the beside-item attempt directory; "the destination" is `<n>.incoming/` in the central area.
+
+| # | Step | On failure |
+|---|---|---|
+| T1 | **Walk the source item and build the transfer manifest** in memory (below). Each regular file is read once here for its SHA-256 | a refusal of the table below, or any error: nothing was written; the transfer is refused |
+| T2 | Make sure the central area exists (its `<machine_id>/` and `area.json`). **Record the start** in one transaction: `transfer_started_at`, `transfer_area_id` (the central area's ID) and `manifest_sha256` | the transfer is refused |
+| T3 | Create `<n>.incoming/` exclusively, with `item/`. Write `manifest.json` and the destination's `record.json`, each created exclusively. **Flush both files and the directory before any content is copied** | abandon |
+| T4 | **Copy** every entry, parents first, each created exclusively (below). brot hashes what it reads from the source; a hash that differs from the manifest means the source changed | abandon |
+| T5 | **Flush** every destination file and directory (below) | abandon |
+| T6 | **Verify:** re-read the destination and compare it with the manifest (below). This does not trust the copy | abandon |
+| T7 | **Second walk of the source:** every entry, and the set of names, must equal what brot recorded when it read the entry in T4 | abandon: the source changed, so it stays the item |
+| T8 | Exclusive-rename `<n>.incoming/` to `<n>/` and flush `<obj-id>/` | abandon |
+| T9 | **Commit the point of no return:** one transaction writes `source_delete_started_at` | abandon |
+| T10 | **Delete the source**, deepest entries first. Immediately before each `unlinkat`, `fstatat` the entry and compare it with the values recorded in T4. On the first difference or error, stop | the rest of the source is left (below) |
+| T11 | **Close** in one transaction: the row's item path and `area_id` now name the central copy; method `copy-verify-delete`; `transfer_started_at`, `transfer_area_id` and `source_delete_started_at` are cleared; `source_left_path` is set when part of the source remains; the `clean` action | the row is closed by `doctor --fix` (§8.3) |
+
+**Abandon** (T3–T9, and SIGINT or SIGTERM before T9): remove the destination (`<n>.incoming/`, or `<n>/` after T8); clear `transfer_started_at`, `transfer_area_id` and `manifest_sha256`; write the `clean` action. The item is `held` in the beside-item area as before. A signal after T9 lets T10 and T11 finish, then the command exits 130 or 143.
+
+**The transfer manifest.** `manifest.json` lists every entry of the item, the item's root included, sorted by path bytes. `manifest_sha256` is the SHA-256 of the file's bytes.
+
+| Field | For | Content |
+|---|---|---|
+| `path_hex` | every entry | the path relative to the item, as raw bytes in lowercase hexadecimal (a name inside a directory need not be UTF-8) |
+| `type` | every entry | `file`, `dir` or `symlink` |
+| `size` | files | length in bytes |
+| `mode`, `uid`, `gid` | every entry | permission bits and owner |
+| `mtime_ns` | every entry | modification time in nanoseconds |
+| `link_target_hex` | symlinks | the link's text, as raw bytes in hexadecimal; never resolved |
+| `hardlink_group` | files with more than one link | a number shared by the entries that are one inode |
+| `xattrs` | every entry | each extended-attribute name with the SHA-256 of its value (on macOS this includes the resource fork) |
+| `flags` | every entry | file flags (`st_flags` on macOS; the inode flags of `FS_IOC_GETFLAGS` on Linux) |
+| `sha256` | files | SHA-256 of the content |
+
+**Refusals.** Each one refuses the transfer and leaves the item `held` in the beside-item area.
+
+| Found | Why it refuses |
+|---|---|
+| A FIFO, socket or device anywhere in the item | A copy cannot carry it, and opening a FIFO blocks the reader. The type comes from `fstatat`; brot never opens such an entry. A regular file is opened with `O_NOFOLLOW` and `O_NONBLOCK`, and the open descriptor must show the same regular file, so a FIFO swapped in after the `fstatat` cannot block either |
+| A file whose link count is larger than the number of its names inside the item | It is hard-linked to a file outside the item; a copy would split the link |
+| An entry that cannot be read (the file, its attributes or its flags) | It could not be verified |
+| A mount point inside the item (step 6c) | The copy never crosses a mount |
+| A destination entry that already exists (`EEXIST`) | Two source names collide on the destination: its volume ignores case or normalizes Unicode. Every destination entry is created exclusively (`mkdirat`, `openat` with `O_CREAT` and `O_EXCL`, `symlinkat`, `linkat`), so a collision is an error and never a silent merge |
+| Metadata the destination does not hold | Setting a mode, owner, time, attribute or flag fails, or step T6 reads back another value (for example a volume with coarser timestamps) |
+| No space, or any I/O error | The copy is incomplete |
+
+**Copy (T4).** brot copies with its own loop over open descriptors; it uses no copy tool and not `std::fs::copy`, because no tool tried preserved everything (see "Tried and not tried"). A directory is made with `mkdirat`. A file's content is read from the source descriptor and written to the new descriptor. A symlink is made with `symlinkat` from the recorded text. The second and later members of a hard-link group are made with `linkat` to the first. Then mode, owner, attributes and times are set, a directory's times after its children, and flags last. When brot finishes reading an entry it records the entry's `(st_dev, st_ino, type, size, mtime, ctime, link count)` from the open descriptor; T7 and T10 compare against these values.
+
+**Flush (T3, T5, T8).** Every destination file is flushed through its descriptor, and every destination directory through a descriptor opened on it, deepest first, ending with `<n>.incoming/` and `<obj-id>/`. The call is `File::sync_all`. On macOS it issues `fcntl(F_FULLFSYNC)`, the only call there that asks the drive to persist; plain `fsync` on macOS does not. On Linux it issues `fsync`. What this does not guarantee: a drive or a virtual disk that reports a flush it did not perform; a network or FUSE filesystem that ignores the request; and step T6 may be served from the operating system's cache, so it proves what the kernel holds after the flush, not what a platter holds.
+
+**The marker is as durable as the copy.** The transactions that write `source_delete_started_at` (T9) and `restore_publish_started_at` (below) run with `PRAGMA fullfsync = ON`, so on macOS SQLite syncs its log with `F_FULLFSYNC` too; elsewhere `synchronous = FULL` (§3.1) already uses `fsync`. Without this, a power loss could keep the deletions of T10 and lose the marker that explains them. Hook connections never set the pragma.
+
+**Verify (T6).** brot walks the destination and requires the same set of entries as the manifest, no more and no fewer, and for each entry the same value in every manifest field, with `sha256` computed from the destination's content. One difference is accepted: an extended attribute on the destination that is not in the manifest and that brot did not write (the operating system added it). Such a name is listed in the `clean` action.
+
+**Source stability (T7, T10).** The source must not change between the copy and its removal. T7 catches any entry that was written, replaced, added or removed since it was read: a write changes mtime and ctime, a replacement changes the inode, an attribute or link change changes ctime. T10 repeats the comparison for each entry immediately before its `unlinkat`. A directory is removed with `unlinkat(AT_REMOVEDIR)`, which fails on a directory that is not empty, so a file created in the source after T7 is never deleted: it is left and reported. §9.6 states the window that remains.
+
+**A source that cannot be fully deleted.** An immutable flag, a directory without write permission, or a difference found in T10 stops the deletion partway. The verified central copy is the item. What is left of the source is not touched again: its attempt directory is recorded in `source_left_path`, reported by this command, by `quarantine list` and by every `doctor` run while it exists, and never removed automatically. A person removes it.
+
+**Requirements this stage answers.** The copy stage was removed in revision 1 because four round-1 findings showed the old text was unsafe. Each "Change/test" requirement of those findings, and the sentence that meets it:
+
+| Finding | Requirement | Met by |
+|---|---|---|
+| Codex round 1 #3 | "a source-stability guarantee spanning verification and removal" | T7 and T10, "Source stability" |
+| | "If that guarantee cannot be established, preserve the source and refuse" | T7's failure column; "Abandon" |
+| | "Apply the same rule when restore removes its quarantine source" | Cross-volume restore, steps R4 and R7 |
+| | test: writes and new entries during copying and immediately after verification | P05-TS28 |
+| Codex round 1 #4 | "a complete manifest" | "The transfer manifest" |
+| | "preservation requirements" | "Refusals" and "Verify (T6)" |
+| | "durable destination publication" | T5, T8, "Flush" |
+| | "ordering before source removal"; "Persist sufficient evidence before destructive work" | T3 (manifest flushed first), T2 (its digest in the row), T9 before T10, "The marker is as durable as the copy" |
+| | "SQLite `synchronous=FULL` does not provide these filesystem guarantees" | "Flush"; "The marker is as durable as the copy" |
+| | test: durability failures, corrupted or replaced destinations, missing entries, symlinks, resource forks | P05-TS28, P05-TS29 |
+| Second reviewer round 1 B5 | a marker and a manifest hash "written in their own transaction after verify and before the first unlink" | T9 (`source_delete_started_at`), T2 (`manifest_sha256`) |
+| | "Recovery then needs no human: no marker means discard the destination …; marker present means the destination is complete" | §8.3, rows "transfer started" and "source deletion started" |
+| | "Specify the manifest to cover entry set, symlink text, and directories, and refuse special files" | "The transfer manifest"; "Refusals" row 1 |
+| | Ctrl-C, a full disk and a verify mismatch have a defined path; leftovers are removed | "Abandon"; "Empty directories" |
+| | test: "Split P05-TS10 into mid-copy and mid-delete, asserting which side survives" | P05-TS29 |
+| Second reviewer round 1 B7 | a no-replace rename; occupancy tested by the rename itself | "Exclusive rename"; restore steps R6 and the same-volume restore |
+| | "Mark the row before deleting files in purge" | `destroy_started_at` (purge, `hard`) |
+| | `doctor` rules for `held` rows; a crash after the rename into place | §8.3 "Rows in `held`"; `restore_started_at`, `restore_publish_started_at` |
+| | "Refuse a row whose `quarantine_path` does not resolve inside the quarantine root" | "Identity check" |
+
+**Tried and not tried.** Observed on 2026-11-14 on macOS 27.2 (APFS) with Apple git 2.54.0, in scratch directories:
+- No stock copy tool preserved everything. `cp -a` split hard links. `rsync -a` and `rsync -aHE` lost extended attributes and resource forks. `ditto` blocked on a FIFO. Rust's `std::fs::copy` follows symlinks and blocks on a FIFO.
+- On a case-insensitive destination every tool merged `README` and `readme` into one file and exited 0.
+- A killed `cp` left a truncated file under its final name, and a partial tree looked like a valid smaller tree. Hence the `.incoming` name and the rule that only a recorded phase says a copy is complete.
+- A `uchg` flag or a mode-0500 directory made `rm -rf` fail partway with some files already deleted.
+- Plain `rename(2)` replaced an empty directory silently; only the exclusive form refused every collision.
+- The last step of a cross-volume restore, from a staging folder beside the original path to that path, is a same-volume rename.
+
+Not tried: **anything on Linux**, where `/tmp` is often a separate tmpfs volume, so the transfer is the common case there (`renameat2`, tmpfs, `fsync` behaviour, inode flags); `F_FULLFSYNC` on a directory descriptor; extended attributes that the operating system manages itself; access-control lists; a Unicode-normalization collision across the copy. §18 (V13–V16) says where each is closed, and P05-TS28 has a Linux case.
+
+#### Restore and purge
+
+**`brot object restore <id>`** (FR-DEL-11). Take the object's lock with `try_lock` (held: `BROT508`). It keys on the object's `held` row; with none, `BROT301`. The identity check must pass (`BROT509` otherwise). A row whose deletion has started (`destroy_started_at`), and a row with an unfinished transfer or restore, refuse with `BROT509`: `doctor --fix` settles them first. Then one transaction writes `restore_started_at`; it refuses with `BROT508` when the original path lies under the roots of an object in `cleaning`, which is the counterpart of step 10a item 2.
+
+- **Same volume** (the item and the original's parent have the same `st_dev`): one exclusive rename from the item path to the original path. `EEXIST`, or a missing parent directory, refuses with `BROT507` and clears `restore_started_at`. Then one transaction: the row to `restored` with `closed_at`, the object to `active` re-derived (§3.5), and a `restore` action. Then the record and the emptied directories are removed.
+- **Across volumes** (a different `st_dev`, or `EXDEV` from the rename): the copy stage in the other direction. "The source" is the central attempt directory.
+
+  | # | Step | On failure |
+  |---|---|---|
+  | R1 | `restore_started_at` is written (above) | — |
+  | R2 | The manifest. For a transferred item, `manifest.json` must have the row's `manifest_sha256`. For an item that arrived by rename, brot builds the manifest now, as T1 does, writes and flushes it into the attempt directory, and stores its digest | abandon; `BROT509` |
+  | R3 | Create the staging directory `<n>.restoring/` exclusively in the beside-item area of the original's parent, with its own `record.json`; copy the item into `<n>.restoring/item/<basename>` as T4 does; flush as T5; verify against the manifest as T6. A source file whose hash differs from the manifest refuses: the item changed inside quarantine | abandon; `BROT509`, or the refusal's code |
+  | R4 | Second walk of the source, as T7 | abandon; `BROT509` |
+  | R5 | One transaction writes `restore_publish_started_at` | abandon |
+  | R6 | **Publish:** exclusive-rename `<n>.restoring/item/<basename>` to the original path, a same-volume rename; flush the original's parent directory. `EEXIST` or a missing parent refuses with `BROT507` | abandon |
+  | R7 | Delete the source as T10 does, then its manifest, record and directories | what is left is recorded in `source_left_path`, as in the transfer |
+  | R8 | Close in one transaction: the row to `restored` with `closed_at`; the object to `active` re-derived; a `restore` action. Then remove the staging directory | closed by `doctor --fix` (§8.3) |
+
+  **Abandon:** remove the staging directory; clear `restore_started_at` and `restore_publish_started_at`; the row stays `held` and the central copy is untouched.
+
+A crashed clean is also ended by `object restore`: for an object in `cleaning` with the lock free and a `pending` row whose item is in its attempt directory, restore moves the item back with the exclusive rename and releases the claim (with no claim row, `active` with `needs_validation`, as §8.3 says).
+
+**`brot quarantine purge [--older-than D] [<id>…]`.** Without IDs, it acts on each `held` row whose `moved_at` is older than the window, and on every `held` row whose deletion has started (`destroy_started_at` without `restore_started_at`) regardless of age. With IDs, it acts on those objects' `held` rows now, whatever their age; an ID with no `held` row is `BROT301`, a locked one `BROT508`. It never acts on a `pending` row. For each row:
+1. take the object's lock with `try_lock` (held: skip and report; the command then exits 1, R6.3);
+2. run the identity check, and refuse a row with an unfinished transfer or restore (`BROT509`: skipped and reported, the row unchanged);
+3. commit `destroy_started_at`;
+4. delete the payload as `hard` does (a mount stops the purge, leaves the remainder, and reports `BROT505`), then the manifest, the record and the directories;
+5. in one transaction: the row to `purged` with `closed_at`; the object `cleaned`, unless a registration arrived after the row's `moved_at`, in which case §3.4's revival rule applies to that registration (`active`, with `needs_validation` when it came from a hook); and a `purge` action.
+
+A deletion that fails leaves the row `held` with `destroy_started_at`; every later purge retries it.
+
+**Empty directories.** A brot-owned quarantine directory that holds no item and that no `pending` or `held` row needs is removed. For an attempt directory (`<n>/`, `<n>.incoming/`, `<n>.restoring/`) that means it holds nothing but `record.json`, `manifest.json` and an empty `item/`: brot unlinks the two files and `rmdir`s. An empty `<obj-id>/` is removed with `rmdir`. A `<machine_id>/` that holds only `area.json` loses the marker and is removed, unless a `pending` or `held` row records that area ID. An empty `.brot-quarantine-<uid>/` is removed; `<db-dir>/quarantine/` is kept. That runs on every exit path of a clean (step 10e), after every restore, purge and transfer, and in every `doctor --fix` run, which also sweeps what a crash left. `rmdir` never removes a directory that is not empty, so an entry of another registry or a stray file is left in place and reported. An emptied quarantine directory therefore never keeps blocking a clean of its parent (step 6d).
 
 ### 9.6 Guarantees and limits
 
-Each item says which side of the §9.0 threat model (**Pending owner decision Q-D**) it is on.
+Each item says which side of the §9.0 threat model it is on.
 
 What the pipeline guarantees:
-- *(In scope.)* No path is deleted unless it was in the step-6a path set, unchanged at step 10b, and, for `quarantine`, `hard` and worktrees, captured with the same identity and manifest in step 10c.
-- *(In scope.)* No refusal deletes anything. Every refusal has a code.
-- *(In scope.)* A captured item that was not verified is never purged; it stays `pending` and only `object restore`, `doctor --fix` (move back) or `doctor --fix --assume-lost` (which leaves the file in place) end it.
-- *(In scope.)* Every claim and every row state has a command that ends it (§8.3 lists them, ending with `--assume-lost`).
-- *(In scope.)* Every git branch and worktree HEAD that brot removes stays reachable under an immutable `refs/brot/backup/<obj-id>/<n>` ref, which brot never deletes in v1; partial clones, where that is not true, refuse.
-- *(In scope.)* Restore never replaces an existing entry. Two registries never share a quarantine attempt directory.
+- *(In scope.)* No path is deleted or moved unless it was in the step-6a path set and unchanged at step 10b. For `quarantine` and `hard` it is also captured with the same identity and walk manifest first.
+- *(In scope.)* No refusal deletes anything, and every refusal has a code.
+- *(In scope.)* A captured item that was not verified is never purged. Nothing is deleted on the strength of a copy that was not flushed and verified against a manifest written before it; during a transfer or a cross-volume restore one complete copy exists at every moment, and the database says which.
+- *(In scope.)* Recovery after a kill reads recorded phase markers. No rule concludes that a step happened, or did not, from the mere presence or absence of a path. Every claim and every row state has a command that ends it (§8.3).
+- *(In scope.)* Every commit that a deleted branch, a removed worktree's HEAD or one of its private refs pointed at when brot checked stays reachable under an immutable `refs/brot/backup/…` ref, which brot never deletes in v1; partial clones, where that would not hold, refuse. Cleaning a worktree never deletes its branch.
+- *(In scope.)* Restore never replaces an existing entry. Two registries never share an attempt directory, and two brot processes never work on one object at once.
+
+Losses the owner accepted (decision D-B):
+- *(Owner-accepted.)* **Files git ignores are deleted with the worktree** (`.env`, build output, a local database). They are not on the remote. The plan lists them first; there is no refusal and no copy.
+- *(Owner-accepted.)* **The worktree's own reflog** is deleted with the administrative entry, and with it older versions of amended or reset commits that only the reflog held.
+- *(Owner-accepted.)* **A commit made on a detached HEAD after the backup refs are written,** and before git finishes removing the worktree, is on no ref afterwards. The backup ref holds the HEAD that brot checked.
 
 What it does **not** protect against:
-- *(In scope, residual.)* A process that holds a file open keeps writing to it after the capture. In `quarantine` mode the writes land in the quarantined item; in `hard` mode they are lost with it. The same holds for a process with a captured worktree's directory open during `git worktree remove`.
-- *(In scope, residual.)* Under a cleared `dirty-tree` or `submodules` override, `git worktree remove --force` refuses nothing: a change made inside the captured worktree after its verification is deleted.
-- *(In scope, residual.)* In `trash` mode there is no capture: a change between step 10b and `trash::delete` goes to the Trash with the item. It stays recoverable there.
-- *(In scope, residual.)* Ignored files under `delete.worktree-disposable` paths are deleted with a worktree without refusal (Pending owner decision Q-B), including one created after the verification in the captured location.
-- *(In scope, residual.)* The "commits on a remote" worktree check reads local remote-tracking refs, which can be stale (NFR-2 allows no extra network call). The real recoverability guarantee is the HEAD backup ref. Deleting `refs/brot/backup/*`, or the repository, removes it.
-- *(In scope, residual.)* Between the capture of a worktree and `git worktree repair`, `git worktree list` shows the entry as `prunable`; a `git worktree prune` run by another tool in that window removes the administrative entry. The directory and the backup ref survive; recovery moves the directory back, and the user re-creates the entry with `git worktree repair`.
-- *(In scope, residual.)* A `held` item is not re-verified at restore: content changed inside the quarantine area by another process is restored as it is.
-- *(In scope, residual.)* A `hard` or purge remainder that cannot be deleted (for example `EACCES`) stays `held` and is retried and reported on every purge until someone fixes the cause.
-- *(In scope, residual.)* A filesystem without an exclusive rename cannot use `quarantine`, `hard` or worktree cleaning (`BROT509`); `trash` remains on macOS.
-- *(In scope, residual.)* A `.brot-quarantine/` directory (Pending owner decision Q-A) is protected from brot only. Deleting it or its volume by other means loses those items; `--assume-lost` then records the loss.
-- *(In scope, residual.)* A hook registration refused while an object is `cleaning` is lost. A worktree or local branch is found again by `doctor --discover` (FR-STAT-3); a file or directory is not, and must be registered again.
+- *(In scope, residual.)* A worktree is removed by git, not captured. What git's own check does not see is deleted when it appears between step 10b and the end of `git worktree remove`: an ignored file, and a private ref created in that window. A modified or untracked file created then makes git refuse.
+- *(In scope, residual.)* Under a cleared `dirty-tree` or `submodules`, `git worktree remove --force` refuses nothing: a file created after brot's repeat of step 10b is deleted. With `submodules`, the submodule repositories git keeps under the worktree's administrative entry are deleted too, with any commit in them that is on no remote; brot does not look inside a submodule.
+- *(In scope, residual.)* brot does not kill its git child when brot itself is killed. A `git worktree remove` that outlives brot runs to its end, so recovery never releases that claim while git still lists the worktree (§8.3). A `git push` that outlives brot can delete the remote branch after recovery released the claim; the backup ref exists by then.
+- *(In scope, residual.)* A process that holds a file open keeps writing to it after a capture: into the quarantined item in `quarantine` mode, lost with it in `hard` mode. During a transfer or a cross-volume restore, a write to a source file after its last comparison (T10) is lost, and so is a write through a memory mapping that has not yet changed the file's times at T7.
+- *(In scope, residual.)* The transfer manifest does not cover inode numbers, ctime, birth time, access time, the layout of a sparse file, or macOS access-control lists (V15). A copied item has new values for the first four, a sparse file is stored in full, and an ACL is not carried.
+- *(In scope, residual.)* Power loss. A drive that reports a flush it did not perform can lose a transferred item between T9 and its real write. A capture rename is not flushed: it can be undone while its marker survives; the item is then back at its original path and the row is reported as missing its item.
+- *(In scope, residual.)* In `trash` mode there is no capture: a change between step 10b and `trash::delete` goes to the Trash with the item, and stays recoverable there.
+- *(In scope, residual.)* The "commits on a remote" worktree check reads local remote-tracking refs, which can be stale (NFR-2 allows no extra network call). The real guarantee is the backup refs; deleting `refs/brot/backup/*`, or the repository, removes it.
+- *(In scope, residual.)* A branch checked out in another worktree after step 10b is still deleted; the backup ref holds its commit. `keep`, blockers and registrations are per registry: what another database (`BROT_DB`) protects is unknown to this one.
+- *(In scope, residual.)* A `held` item that arrived by rename is not re-verified at restore: content changed inside the quarantine area is restored as it is. A byte-for-byte copy of a quarantine area (a cloned disk) passes the identity check; purging through it deletes the copy's item and leaves the original's unrecorded.
+- *(In scope, residual.)* Left for a person, each reported by every `doctor` run with its path: the remainder of a source that could not be fully deleted (`source_left_path`); a directory `git worktree remove` could not finish deleting; a quarantine directory that is not empty and that no live row needs; a remainder purge cannot delete (for example `EACCES`), which stays `held` and is retried.
+- *(In scope, residual.)* A filesystem without an exclusive rename cannot use `quarantine` or `hard` (`BROT509`); `trash` remains on macOS.
+- *(In scope, residual.)* A beside-item area is protected from brot only. Deleting it or its volume by other means loses its items (on Linux, a reboot clears a tmpfs `/tmp`); `--assume-lost` then records the loss. The transfer exists to move items out of such places.
+- *(In scope, residual.)* A hook registration refused while an object is `cleaning` is lost. A worktree or local branch is found again by `doctor --discover` (FR-STAT-3); a file or directory must be registered again.
 - *(In scope, residual.)* Retention is not backup: a `held` item is removed by `quarantine purge` after the window.
-- *(Out of scope.)* A program that deliberately swaps a ref, a remote URL or a path in the window between brot's last check and its action. The design narrows these windows (`option no-deref`, fetching from and pushing to the validated URL value, capture-then-verify) but does not close them.
+- *(Out of scope.)* A program that deliberately swaps a ref, a remote's URL or a path between brot's last check and its action: repointing a remote between step 10b and the push; creating a directory at a stale worktree entry's path before `git worktree remove`; replacing a lock file. The design narrows these windows (`option no-deref`, the URL comparison at step 10b, capture-then-verify) but does not close them.
 - *(Out of scope.)* A hostile process running as the same user. It can edit the config and the database directly (D-5).
 
-### 9.7 Departures from the requirements (pending owner approval)
+### 9.7 Departures from the requirements
 
-`docs/requirements.md` is unchanged. These resolutions depart from a requirement's literal wording:
+`docs/requirements.md` is unchanged. FR-DEL-14 is followed as written (owner decision D-C). These resolutions depart from a requirement's literal wording:
 
-| Requirement | Literal wording | Design | Why | Decision |
+| Requirement | Literal wording | Design | Why | Status |
 |---|---|---|---|---|
-| FR-DEL-3a | "only `brot restore` and `brot purge` may remove entries of the quarantine area" | `object clean --mode hard` also removes the item it has just captured, by the purge procedure; `doctor --fix` finishes an interrupted purge and removes empty brot-owned directories (§9.5) | Deleting from the brot-owned location after capture-then-verify, not from the original path, is what makes a swapped path harmless (Codex round 1 #1); crash leftovers need an owner (Codex round 2 M3) | owner approval |
-| FR-DEL-7 | backup ref `refs/brot/backup/<object-id>` | `refs/brot/backup/<object-id>/<n>`, one immutable ref per attempt, created only if absent, recorded with its SHA in the `clean` action (§6.2) | A re-registered object cleaned twice would overwrite the first backup (Codex round 1 #12, Claude round 1 B8) | owner approval |
-| FR-DEL-7 | `git push --delete --force-with-lease=refs/heads/<name>:<sha> <remote> <name>` | `git push --force-with-lease=refs/heads/<name>:<sha> <url> :refs/heads/<name>`: the full ref name, to the validated URL value (§6.2) | The short name also matches a same-named tag, which the command deleted once the branch had vanished (Claude round 2 B3); the remote name can be repointed after the last check (Codex round 2 B6) | owner approval |
-| FR-DEL-9 | `--force` and `--force-agent` "both override type-check and sanity-pass refusals"; `--reason` required for `--force-agent` | An override clears only the refusals named with `--override <key>`; eight type-check keys are not overridable (`locked`, `hidden-changes`, `unborn-head`, `operation-in-progress`, `checked-out`, `symbolic-ref`, `partial-clone`, `remote-url`); a human `--force` also needs a reason, prompted at a TTY (§9.2) | One flag cleared refusals the caller never saw and selected `git worktree remove --force` (Claude round 1 B3); a human override had no reason source (Codex round 1 #18) | **Q-C** |
-| FR-DEL-14 | "A cross-volume quarantine is a copy, then verify, then delete" | Quarantine never copies: the item goes to `.brot-quarantine/` on its own volume (§9.5) | The copy path cannot be made loss-free (Codex round 1 #3, #4; Claude round 1 B5) | **Q-A** |
-| FR-DEL-4 (`worktree`) | refuses on uncommitted or untracked changes and unreachable commits | also refuses on ignored files outside a disposable list, a locked worktree, initialized submodules, hidden index entries, an unborn HEAD, an operation in progress and a partial clone (§6.2) | Stricter than the requirement, so not a contradiction; listed because ignored files is an owner decision | **Q-B** for ignored files |
+| FR-DEL-3a | "only `brot restore` and `brot purge` may remove entries of the quarantine area" | Four more operations remove entries the database records: `object clean --mode hard` deletes the item it has just captured; the copy stage deletes the source of a verified copy and an unfinished copy it abandons; `doctor --fix` finishes a started deletion and removes an unfinished copy; every command removes emptied brot-owned directories (§9.5) | Deleting from the brot-owned location after capture-then-verify, not from the original path, is what makes a swapped path harmless (Codex round 1 #1). FR-DEL-14's "then delete" needs the copy stage's removals. Crash leftovers need an owner (Codex round 2 M3) | awaits the owner's sign-off with P05-T00 |
+| FR-DEL-7 | backup ref `refs/brot/backup/<object-id>` | `refs/brot/backup/<object-id>/<k>`, one immutable ref per attempt, created only if absent, recorded with its SHA in the `clean` action; a removed worktree's private refs go under `refs/brot/backup/<object-id>/<k>.private/` (§6.2) | A re-registered object cleaned twice would overwrite the first backup (Codex round 1 #12, second reviewer round 1 B8). Private refs are deleted with the worktree (Codex round 3 B3) | awaits the owner's sign-off with P05-T00 |
+| FR-DEL-7 | `git push --delete --force-with-lease=refs/heads/<name>:<sha> <remote> <name>` | `git push --force-with-lease=refs/heads/<name>:<sha> <remote> :refs/heads/<name>`: the full ref name (§6.2) | The short name also matches a same-named tag, which the command deleted once the branch had vanished (second reviewer round 2 B3) | awaits the owner's sign-off with P05-T00 |
+| FR-DEL-9 | `--force` and `--force-agent` "both override type-check and sanity-pass refusals" | An override clears only the refusals named with `--override <key>`; eight type-check keys are not overridable (`locked`, `hidden-changes`, `unborn-head`, `operation-in-progress`, `checked-out`, `symbolic-ref`, `partial-clone`, `remote-url`) (§9.2). The reason rule is the requirement's own: `--force-agent` requires `--reason`, a human `--force` does not | One flag cleared refusals the caller never saw and selected `git worktree remove --force` (second reviewer round 1 B3) | owner decision D-D |
+| FR-DEL-4 (`worktree`) | refuses on uncommitted or untracked changes and unreachable commits | also refuses on a locked worktree, initialized submodules, hidden index entries, an unborn HEAD, an operation in progress and a partial clone (§6.2) | Stricter than the requirement, so not a contradiction; listed for completeness. Ignored files raise no refusal, as the requirement says (owner decision D-B) | no decision needed |
 
 ---
 
@@ -1170,7 +1458,7 @@ Per the `cli-standards` skill (plan mode), this section is the interface spec, a
 | `brot session list` / `view <id>` | Sessions with liveness and cleanup state | FR-SES-1–5 |
 | `brot session adopt <id>` | Adopt every related object of a dead session | FR-SES-7 |
 | `brot session link <src> --continues\|--forked-from\|--spawned <dst>` | Human-only manual link | FR-SES-3 |
-| `brot quarantine list` / `purge [--older-than D] [<id>…]` | Quarantine area; with IDs, purges those objects' held items now (§9.5) | FR-DEL-11 |
+| `brot quarantine list` / `purge [--older-than D] [<id>…]` | Quarantine areas. `list` shows each held item with the area it is in, and any source directory a transfer left (§9.5). With IDs, `purge` purges those objects' held items now | FR-DEL-11, FR-DEL-14 |
 | `brot db export [--output-file P]` / `import --file P` / `prune --cleaned-before D` | Backup and pruning. As built (P03): the export is one JSON document (`format = "brot-export"`, `format_version = 1`, `schema_version`, `brot_version`, `exported_at`, `machine_id`, and every table as rows of column → value, so a column no service reads yet still round-trips). `import` loads only into a database whose tables other than `meta` are empty; the export's schema version may be older, back to the oldest version whose rows still fit unchanged (v1, since migrations 2 and 3 add only a trigger and indexes), but never newer; it keeps the target's `meta` and appends an `import` action. `prune` takes objects that are `cleaned` or `gone` with a newest action before the date (no action: not taken), except those a surviving object depends on, those an open `object-cleaned` blocker names, and those with a `pending` or `held` quarantine item; at delete time it also spares any object whose rows changed since the export. A real prune needs `--yes` (else `BROT205`) and an agent or human caller (else `BROT402`), saves a full export to `backups/brot-export-<ts>-<pid>.json` beside the database first, and deletes in one transaction that sets and clears `prune_in_progress`. IDs are never reused: before deleting, prune records the highest ID of `objects`, `blockers`, `sessions`, `registrations`, `notes`, and `action_log` under `meta` keys `id_floor.<table>`, and every insert into those tables assigns `max(MAX(id), floor) + 1`. `import` carries the `id_floor.*` keys (the only `meta` keys it imports); an export without them still loads | NFR-STO-4, 7 |
 | `brot doctor [--fix] [--discover] [scope flags]` | Recompute and reconcile; the R9.10 diagnostics command | FR-STAT-3, 9, 10 |
 | `brot doctor --fix --assume-lost <id> --reason <text>` | End a claim or held quarantine row that normal recovery cannot (§8.3); `agent`/`human` only | FR-DEL-11, FR-STAT-9 |
@@ -1196,7 +1484,7 @@ Every flag is long-form kebab-case (R3.3). Short letters are only the reserved o
 
 | Command | Flag | Type / default | Notes |
 |---|---|---|---|
-| `object register` | `--type` | `file\|directory\|worktree\|branch\|pr\|cloud\|custom`, required | — |
+| `object register` | `--type` | `file\|directory\|worktree\|branch\|pr\|cloud\|custom`, required | From P05, refused with `BROT201` when it contradicts the path's type on disk (§9.4) |
 | | `--subtype` | string | `custom` only |
 | | `--repo`, `--remote` | path, name | `branch`; the remote URL is read from git |
 | | `--note` | string | Appends a note in the same action |
@@ -1207,9 +1495,9 @@ Every flag is long-form kebab-case (R3.3). Short letters are only the reserved o
 | | `--sort-by` | `id\|status\|updated` (default `id`) | R7.11 |
 | `object update` | `--status keep\|active` | enum | Other statuses are set only by `brot` |
 | `object validate` | `--keep` | bool | — |
-| `object clean` | `--mode` | `quarantine\|trash\|hard` | Defaults from config (§13) |
-| | `--dry-run`, `-y/--yes`, `-f/--force`, `--force-agent`, `--reason <text>`, `--fail-fast` | bool / string | §9 stages 7–9; R6.3. `--reason` goes with either override; a human `--force` without it is prompted (§9.2) |
-| | `--override <key>` | repeatable string, `<code>:<reason>` | Names one refusal an override clears; required with `--force` or `--force-agent` (§9.2, **Pending owner decision Q-C**) |
+| `object clean` | `--mode` | `quarantine\|trash\|hard` | Defaults from config (§13). Applies to `file` and `directory` objects only (§9.5) |
+| | `--dry-run`, `-y/--yes`, `-f/--force`, `--force-agent`, `--reason <text>`, `--fail-fast` | bool / string | §9 stages 7–9; R6.3. `--reason` is required with `--force-agent` and optional with `--force` (§9.2) |
+| | `--override <key>` | repeatable string, `<code>:<reason>` | Names one refusal an override clears; required with `--force` or `--force-agent` (§9.2) |
 | `object mark-cleaned` | `--note` | string | — |
 | `blocker add` | `--condition`, `--ref`, `--text`, `--base` | §12.1 | `--condition` with `--ref` gives a checked blocker; `--text` gives an agent blocker. As built (P03): references are canonical (FR-OBJ-7). `branch-merged` resolves `--ref` like `object register --type branch` (repository from the cwd, a local branch only) and stores `<ref> at <tip-sha> [(already merged)] into <base> in <common-git-dir>`: the branch must exist, its tip is recorded, and `(already merged)` marks a tip the base already contained when the blocker was added, which also prints a `warning:` line on stderr and a `hints[]` entry `{"kind": "branch-not-ahead", "message": …}` in `blocker add --json`, absent when there is no hint (`-q` drops the stderr line). References without ` at <tip-sha>` still parse and evaluate by ancestry alone; `--base <branch>` (`branch-merged` only) names the base, else git's recorded `refs/remotes/origin/HEAD`, else `BROT201`. The base is resolved once, at add time. `cloud-gone` must be a cloud locator (`BROT201` otherwise) |
 | `blocker list` | `--mine`, `--all`, `--session <id>` | scope | — |
@@ -1259,8 +1547,8 @@ R2.1 allows a domain verb when no core verb fits. Each verb below is either indu
 | Item | Location |
 |---|---|
 | Database | `$XDG_DATA_HOME/brot/brot.db` (default `~/.local/share/brot/brot.db`); `BROT_DB` overrides |
-| Quarantine | `$XDG_DATA_HOME/brot/quarantine/<machine_id>/…`; items on another volume go to `<parent>/.brot-quarantine/<machine_id>/…` beside them (§9.5, Pending owner decision Q-A) |
-| Migration backups and locks | beside the database file: `<db-dir>/backups/`, `<db-dir>/migrate.lock`, `<db-dir>/locks/obj_<id>.lock` (§4, §9 step 10a), so `BROT_DB` moves them with the database |
+| Quarantine | The central area `<db-dir>/quarantine/<machine_id>/…`, beside the database file. An item on another volume is first captured into `<parent>/.brot-quarantine-<uid>/<machine_id>/…` beside it, then copied to the central area (§9.5) |
+| Migration backups and locks | beside the database file: `<db-dir>/backups/`, `<db-dir>/migrate.lock`, `<db-dir>/locks/obj_<id>.lock` (§4, §9 step 10a). `BROT_DB` moves them, and the central quarantine area, with the database |
 | User config | `$XDG_CONFIG_HOME/brot/brot_config.toml` |
 | System config | each `$XDG_CONFIG_DIRS/brot/brot_config.toml` |
 | Project config | nearest `.brot/brot_config.toml` walking up from cwd, stopping at the repository root (R5.2) |
@@ -1277,13 +1565,12 @@ Environment variables are a curated set (R5.4): `BROT_DB`, `BROT_CONFIG`, `BROT_
 - A project config file may not weaken deletion or cause network calls, because a cloned repository can carry one. Each of these keys in a project file is `BROT203`, exit 2:
   - `delete.mode = "hard"`, and `hard` for any type under `[delete.mode-by-type]`;
   - `delete.quarantine-retention` (any value: a short window would let the default `quarantine purge` remove every held item);
-  - `delete.worktree-disposable` (it decides which ignored files a worktree clean deletes; Pending owner decision Q-B);
   - `evaluate.triggers`;
   - `deny.unprotect` (already never read from project config, flags or the environment; rejected, not ignored).
 - A project config may not set `recognize.cloud` (as built, P04): a cloned repository may not add recognizers. Such a key is `BROT203`.
 - `recognize.file-exclude-prefixes` concatenates across every layer, like `deny.prefixes` (as built, P04), so a project file cannot empty the user's list. Each entry must be an absolute path, `~` or `~/…`; anything else (`$HOME/x`, a relative path, `~other/x`) is `BROT203`, naming the entry.
-- **What the deny list protects** (§9 step 6d). Every entry keeps two forms: the written path (after `~` and `$HOME` expansion) and the fully resolved path (`realpath`, final component included). A source matching either form is denied, so `/etc` also matches `/private/etc` on macOS and a symlinked `~/.ssh` matches through its target. Object locators keep their own rule (§2). Besides the FR-DEL-3a defaults, the list always holds the resolved database path (`BROT_DB` or the default) with its `-wal` and `-shm` files, the data dir, `<db-dir>/backups/` and `<db-dir>/locks/`, the config directory and files of every layer (including `BROT_CONFIG` and every project `.brot/`), every path inside a primary repository's git directory, every linked-worktree root below a plan's root, and every `.brot-quarantine/` directory. Unprotecting a primary repository root with `deny.unprotect` also unprotects the paths inside its git directory.
-- **Mount points** are treated as deny entries: a clean refuses when a root or any directory in its tree is a mount point by the mount table (`/proc/self/mountinfo` on Linux, `getmntinfo` on macOS), has another `st_dev`, or on Linux another mount ID (`statx` `STATX_MNT_ID`); a same-device bind mount is caught by the table and the mount ID. When the mount table cannot be read, recursive effects refuse. All of these are `BROT505` (§9 step 6c), and no override clears them.
+- **What the deny list protects** (§9 step 6d). Every entry keeps two forms: the written path (after `~` and `$HOME` expansion) and the fully resolved path (`realpath`, final component included). A source matching either form is denied, so `/etc` also matches `/private/etc` on macOS and a symlinked `~/.ssh` matches through its target. Object locators keep their own rule (§2). Besides the FR-DEL-3a defaults, the list always holds the resolved database path (`BROT_DB` or the default) with its `-wal` and `-shm` files, the data dir, `<db-dir>/backups/`, `<db-dir>/locks/` and `<db-dir>/quarantine/`, the config directory and files of every layer (including `BROT_CONFIG` and every project `.brot/`), every path inside a primary repository's git directory, every linked-worktree root below a plan's root, and every directory named `.brot-quarantine-<digits>`. Unprotecting a primary repository root with `deny.unprotect` also unprotects the paths inside its git directory.
+- **Mount points** are treated as deny entries: a clean refuses when a root or any entry in its tree, files included, is a mount point by the mount table (`/proc/self/mountinfo` on Linux, `getmntinfo` on macOS), has another `st_dev`, or on Linux another mount ID (`statx` `STATX_MNT_ID`); a same-device bind mount is caught by the table and the mount ID. When the mount table cannot be read, recursive effects refuse. All of these are `BROT505` (§9 step 6c), and no override clears them.
 - A project config **may** set `delete.mode` to `quarantine` or `trash`, per type. This is T4 C-3 (a project-level default mode), met by R5.1's mandatory project layer rather than by a requirement change.
 
 As built (P03):
@@ -1297,7 +1584,6 @@ As built (P03):
 [delete]
 mode = "quarantine"                 # quarantine | trash | hard
 quarantine-retention = "14d"         # user/system config only
-worktree-disposable = ["target/", "node_modules/", ".venv/", "build/", "dist/", "__pycache__/", ".DS_Store"]  # user/system only; Q-B
 [delete.mode-by-type]               # e.g. directory = "trash"
 [deny]
 paths = []                          # added to the built-in list
@@ -1324,13 +1610,13 @@ stale-after = "6h"
 | `BROT000` | 1 | Unexpected (crash record written) |
 | `BROT101` | 1 | I/O failure during an effect |
 | `BROT102` | 1 | Network or transport failure (`git fetch`/`push`, `gh`) |
-| `BROT103` | 1 | External tool failed (`git`, `gh`, check command) |
+| `BROT103` | 1 | External tool failed (`git`, `gh`, check command), including a local `git` call stopped at its time limit and a `git worktree remove` that left part of its directory (§6.2) |
 | `BROT104` | 1 | Config unreadable, or migration backup failed |
-| `BROT201` | 2 | Usage or parse error |
+| `BROT201` | 2 | Usage or parse error. From P05 also: `--force-agent` without `--reason`, an override flag without a key or with a key that is not overridable (§9.2), and an `object register` whose `--type` contradicts the path's type on disk (§9.4) |
 | `BROT202` | 2 | Config does not parse |
 | `BROT203` | 2 | Config value invalid or not allowed at that layer |
-| `BROT205` | 2 | Consent or a required answer not given: prompting unavailable (`--no-input`, no TTY), a declined confirmation, or an empty override reason (§9 stages 7 and 9) |
-| `BROT301` | 3 | Object, session, or blocker not found; also `object restore` on an object with no `held` quarantine row |
+| `BROT205` | 2 | Consent or a required answer not given: prompting unavailable (`--no-input`, no TTY), or a declined or empty confirmation (§9 stage 9) |
+| `BROT301` | 3 | Object, session, or blocker not found; also `object restore`, or `quarantine purge <id>`, on an object with no `held` quarantine row |
 | `BROT401` | 4 | `gh` not authenticated |
 | `BROT402` | 4 | Trust level not allowed for this action (check command, `--as-human`, `--force` without TTY, `object validate` or unpin from a `hook`/`unattributed` caller, and from P05 `doctor --fix --assume-lost` from one) |
 | `BROT501` | 5 | Database schema newer than this binary; also, from P05, a schema behind the binary under a read-only run that may not migrate (`object clean --dry-run`, §9.3). The as-built variant is named `SchemaTooNew` and its hint says "upgrade brot"; P05 gives the behind case its own hint, "run `brot doctor --fix`". The code is not renumbered |
@@ -1340,8 +1626,8 @@ stale-after = "6h"
 | `BROT505` | 5 | Deny list, including a mount point (by the mount table, `st_dev` or mount ID), an unreadable mount table under a recursive effect, a linked worktree below a plan's root, and a brot-owned path (never overridable) |
 | `BROT506` | 5 | Sanity pass refused: an escaping symlink (overridable with `BROT506:escaping-symlink`) |
 | `BROT507` | 5 | Remote branch moved (fetched head differs from the plan, or the lease failed), or restore target occupied (including a dangling symlink) or its parent directory missing |
-| `BROT508` | 5 | Object is being cleaned, restored or purged (its lock is held, or it is `cleaning`), or its cleanability changed between check and claim, or an overlapping object is `cleaning`, or step 10d found its claim or `pending` row missing (§9 steps 6e, 10a, 10d, §9.4) |
-| `BROT509` | 5 | Target changed, or could not be bound to its record, between check and act: locator form (step 2a), path set or manifest (step 10b), identity after capture (step 10c), a backup ref or HEAD that moved, a remote URL changed since stage 4, a quarantine directory that is not brot's or an attempt directory that already exists, a quarantine path outside the quarantine areas, a partial or missing quarantined item, or a filesystem without an exclusive rename (§9) |
+| `BROT508` | 5 | Object is being cleaned, restored or purged (its lock is held, or it is `cleaning`), or its cleanability changed between check and claim, or an overlapping object is `cleaning` or being restored, or step 10d found its claim or `pending` row missing (§9 steps 6e, 10a, 10d, §9.4, §9.5) |
+| `BROT509` | 5 | Target changed, or could not be bound to its record, between check and act: locator form (step 2a), path set or walk manifest (step 10b), identity after capture (step 10c), a backup ref, HEAD or private ref that moved, a remote URL changed since stage 4, something present at a stale worktree entry's path, a quarantine directory that is not brot's or an attempt directory that already exists, a quarantine directory that fails the identity check, a quarantined item with an unfinished transfer, restore or deletion, an item that differs from its manifest, or a filesystem without an exclusive rename (§9) |
 | `BROT901` / `BROT902` | 130 / 143 | SIGINT / SIGTERM (`signal-hook`) |
 
 - **Signals.** A pending SIGINT or SIGTERM ends a blocked wait and aborts a write before it commits, so the transaction rolls back and the command exits 130 or 143 (`BROT901` / `BROT902`). Once a write has committed, or when the command otherwise succeeds, the signal is ignored and the normal exit status stands. `object clean` adds one rule: a signal during stage 10 releases the claim, or finishes it after a point of no return, before exiting (§9.1 "Signals").
@@ -1369,7 +1655,7 @@ T4 is owned by its own session and is not edited here. These are the points its 
 | Session-start background refresh (P04) | With `session-start` in `evaluate.triggers`, a session-start hook may leave a detached `brot blocker evaluate` child that calls `gh`; it stops at 120 s and exits by 125 s, one per session (§5). |
 | OpenCode root session start (P04) | OpenCode does not deliver the root's `session.created` (D8), so the plugin sends a minimal `{"data":{"sessionID":…}}` as `session-created` itself; without it a root OpenCode session gets no session-start context and no refresh (§10.3). A repeat is harmless. |
 | Command spellings | Use §12.2's canonical paths. |
-| Override surface (§9.2, Pending owner decision Q-C) | An agent override is `--force-agent --override <key>… --reason <text>`; the skill must pass each refusal key it means to clear, as printed by `--dry-run`. |
+| Override surface (§9.2) | An agent override is `--force-agent --override <key>… --reason <text>`; the skill must pass each refusal key it means to clear, as printed by `--dry-run`. Before it clears `dirty-tree`, the skill reads the list of files the plan says will be deleted. |
 
 ---
 
@@ -1476,7 +1762,7 @@ Milestones: **P01** scaffold · **P02** core registry · **P03** status, blocker
 | FR-DEL-11 | §9.5, §3.2 `quarantine_items` and migration 4, §8.3 recovery | P05 |
 | FR-DEL-12 | §9.5 `trash` | P05 |
 | FR-DEL-13 | §9.5 `hard` | P05 |
-| FR-DEL-14 | §9.5 `quarantine`, §9.7 | P05 |
+| FR-DEL-14 | §9.5 (`quarantine`, retention, "The transfer", the restore across volumes), §8.3 recovery | P05 |
 | FR-CLOUD-1 | §2, §11 | P02 (record), P06 |
 | FR-CLOUD-2 | §11 | P06 |
 | FR-CLOUD-3 | §6.2, §11 | P06 |
@@ -1514,7 +1800,10 @@ Row count check: 27 FR-OBJ + 7 FR-SES + 21 FR-HOOK + 10 FR-STAT + 15 FR-DEL + 7 
 | V7 | `rusqlite` 0.41.1 builds `bundled` on macOS arm64 and Linux x86_64 at MSRV 1.96 | P01 CI |
 | V8 | The hook's parent (or grandparent, through a shell) is the harness process, for every harness. The same-process `continues` rule and PID liveness depend on it. | **Captured for Claude Code and Muse (P04-TS01, D11):** the direct parent is `claude` or `muse-bin-<version>`, with no shell between, for simple hook commands (`parent_chain` in the `.env.json` fixtures). Muse's binary name is versioned, so match the `muse-bin-` prefix. OpenCode runs no hook process (the plugin is in the server). Codex unknown. Fallback: `harness_pid` NULL, no same-process links, liveness from transcript and native lists only (§10.4); `doctor` reports it |
 | V9 | Whether any harness gives its agent shell a TTY on stdin. D-14 trust (`human` vs `unattributed`) and the R8.1 prompt both depend on it. | P02 manual check in all four harnesses. If one does, attribution must come from its session variable (FR-HOOK-5), and the skill passes `--yes` |
-| V10 | `rustix` exposes the exclusive rename (`renameat2(RENAME_NOREPLACE)` on Linux, `renameatx_np(RENAME_EXCL)` on macOS) through a safe API, and each platform's test filesystem supports it (§9.5) | P05-T01 spike, before the capture code. If either is missing, `quarantine` and `hard` refuse with `BROT509` on that platform; no plain-rename fallback |
-| V11 | `git fetch --refmap=` from a URL with the explicit refspec and `-c …prune=false` settings changes no other ref under a user's `fetch.prune=true` and extra `remote.<name>.fetch` mappings (§6.2) | Checked once on macOS with Apple git 2.54.0 (§6.2); P05-TS06 real-git test on both CI platforms |
-| V12 | On Linux, `/proc/self/mountinfo` plus `statx` `STATX_MNT_ID` detect a same-device bind mount under a root, and are reachable through `rustix` without `unsafe` (§9 step 6c) | P05-TS03 Linux fixture inside `unshare -Urm`; not yet run |
-| V13 | A lock file descriptor with close-on-exec cleared through `rustix` stays held by a spawned `git` child after the parent is killed (§9 step 10a) | P05-TS15 real-process test |
+| V10 | `rustix` exposes the exclusive rename (`renameat2(RENAME_NOREPLACE)` on Linux, `renameatx_np(RENAME_EXCL)` on macOS) through a safe API, and each platform's test filesystem supports it (§9.5). Supported on the two APFS volumes tried on 2026-11-14; Linux not tried | P05-T01 spike, before the capture code. If either is missing, `quarantine` and `hard` refuse with `BROT509` on that platform; no plain-rename fallback |
+| V11 | `git fetch --refmap=` by remote name, with the explicit refspec and the options of §6.2, changes no other ref and writes no `FETCH_HEAD` or commit-graph under a user's `fetch.prune=true`, `fetch.writeCommitGraph=true` and extra `remote.<name>.fetch` mappings | Checked once on macOS with Apple git 2.54.0 (§6.2); P05-TS06 real-git test on both CI platforms |
+| V12 | On Linux, `/proc/self/mountinfo` plus `statx` `STATX_MNT_ID` detect a same-device bind mount under a root, of a directory or of a single file, and are reachable through `rustix` without `unsafe` (§9 step 6c) | P05-TS03 Linux fixture inside `unshare -Urm`; not yet run |
+| V13 | The copy stage's primitives are reachable without `unsafe` on both platforms, through `rustix` and std: extended attributes, file flags (`st_flags` on macOS, `FS_IOC_GETFLAGS` on Linux), `linkat`, times on a symlink, a non-blocking open; and `File::sync_all` on a directory descriptor issues `F_FULLFSYNC` on macOS (§9.5) | P05-T01 spike, before the copy code. An entry that needs a missing primitive refuses the transfer; the item stays held beside its original |
+| V14 | Extended attributes that the operating system manages itself (for example `com.apple.provenance` on macOS, `security.*` on Linux) can be read from the source and written to the copy, so that a transfer does not refuse on every item (§9.5 "Verify") | P05-TS28 on both CI platforms. If they refuse every transfer, the stage is still safe (items stay held beside their originals) and the result goes to the owner |
+| V15 | macOS access-control lists: no safe call to read them is known, so a copied item does not carry them (§9.6) | P05-T01 spike looks for one. If one exists, the ACL joins the manifest; otherwise the limit stays listed |
+| V16 | All of §9.5 on Linux: the exclusive rename on tmpfs and ext4, a transfer from a tmpfs `/tmp` to the central area, `fsync`, inode flags. Every observation behind §9.5 was made on macOS | P05-TS28 (Linux case), P05-TS03 (Linux fixture) |
