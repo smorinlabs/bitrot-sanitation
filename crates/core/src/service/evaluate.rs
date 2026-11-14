@@ -216,7 +216,7 @@ impl Services<'_> {
         let total = candidates.len();
         let results = self.evaluate_timed(candidates, forge, &cloud);
         let left = total - results.len();
-        if forge.cancelled() {
+        if forge.cancelled() || cloud.interrupted() {
             return Err(BrotError::new(
                 ErrorCode::Interrupted,
                 "interrupted; nothing was written",
@@ -269,7 +269,7 @@ impl Services<'_> {
         for b in candidates {
             // A pending signal or the refresh deadline stops between
             // blockers (review E3, X2).
-            if forge.cancelled() || forge.expired() {
+            if forge.cancelled() || forge.expired() || cloud.interrupted() {
                 break;
             }
             let at = self.now();

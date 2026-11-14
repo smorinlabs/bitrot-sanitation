@@ -669,3 +669,48 @@ fn a_stored_relative_program_never_runs() {
         assert!(r["error"].as_str().unwrap().contains("absolute"), "{r}");
     }
 }
+
+/// P06 review F5: a check run a signal interrupted stops the operation;
+/// it is never "no answer", which would let mark-cleaned clean the object.
+/// The run is logged once.
+#[test]
+fn an_interrupted_check_run_aborts_and_is_logged_once() {
+    let w = World::new();
+    w.command
+        .answer("/opt/stub/check", CommandExit::Interrupted);
+    let id = w.cloud(API, Some(&["/opt/stub/check"]));
+    let e = w
+        .svc()
+        .object_mark_cleaned(&agent(), id, None, w.run())
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Interrupted);
+    assert_eq!(w.status(id), Status::Active);
+    assert_eq!(w.check_runs(id).len(), 1);
+    assert_eq!(w.check_runs(id)[0]["exit"], "interrupted");
+
+    let (forge, live, config) = (
+        FakeForge::new(),
+        FakeLiveness::new(),
+        crate::fakes::FakeHarnessConfig::new(),
+    );
+    let e = w
+        .svc()
+        .doctor(
+            &human(),
+            &doctor_request(&forge, &live, &config, w.run(), true),
+        )
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Interrupted);
+    assert_eq!(w.status(id), Status::Active);
+    assert_eq!(
+        w.check_runs(id).len(),
+        2,
+        "one more row, for the doctor run"
+    );
+    let doctor_actions = store::read(&w.store, |r| r.actions(None))
+        .unwrap()
+        .iter()
+        .filter(|a| matches!(a.action, Action::Doctor | Action::DoctorFix))
+        .count();
+    assert_eq!(doctor_actions, 0, "doctor wrote nothing else");
+}

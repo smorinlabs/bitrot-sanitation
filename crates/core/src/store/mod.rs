@@ -430,6 +430,22 @@ pub trait Store: Send + Sync {
     /// # Errors
     /// The closure's error (after rollback), or a storage failure.
     fn write(&self, f: &mut dyn FnMut(&mut dyn StoreTx) -> StoreResult<()>) -> StoreResult<()>;
+
+    /// [`Store::write`] for the record of something that already happened
+    /// outside the database: the `check-run` entry of a check command that
+    /// ran (FR-CLOUD-7f). A pending signal does not refuse it, and it does
+    /// not count as the command's committed write, so the command still
+    /// ends with the signal's status (P06 review F5). Nothing else may use
+    /// it.
+    ///
+    /// # Errors
+    /// The closure's error (after rollback), or a storage failure.
+    fn write_record(
+        &self,
+        f: &mut dyn FnMut(&mut dyn StoreTx) -> StoreResult<()>,
+    ) -> StoreResult<()> {
+        self.write(f)
+    }
 }
 
 fn no_result() -> BrotError {
@@ -447,6 +463,22 @@ pub fn read<T>(
     let mut out = None;
     store.read(&mut |r| {
         out = Some(f(r)?);
+        Ok(())
+    })?;
+    out.ok_or_else(no_result)
+}
+
+/// [`Store::write_record`] returning a value.
+///
+/// # Errors
+/// The closure's error (after rollback), or a storage failure.
+pub fn write_record<T>(
+    store: &dyn Store,
+    mut f: impl FnMut(&mut dyn StoreTx) -> StoreResult<T>,
+) -> StoreResult<T> {
+    let mut out = None;
+    store.write_record(&mut |tx| {
+        out = Some(f(tx)?);
         Ok(())
     })?;
     out.ok_or_else(no_result)

@@ -1,8 +1,9 @@
 //! `brot` entry point: the process boundary (R67; design §1.3, §14).
 //!
-//! Signals (design §14): a SIGINT or SIGTERM ends a blocked wait, and a
-//! write transaction that has not committed rolls back; the command then
-//! exits 130 or 143. A signal that arrives once a write has committed, or
+//! Signals (design §14): a SIGINT, SIGTERM or SIGHUP ends a blocked wait,
+//! and a write transaction that has not committed rolls back; the command
+//! then exits 130, 143 or 129. The `check-run` entry of a check command a
+//! signal interrupted is still written ([`Store::write_record`]). A signal that arrives once a write has committed, or
 //! during a command that otherwise succeeds, is ignored: the command keeps
 //! its normal exit status. Otherwise the precedence is a broken result
 //! pipe, then a classified failure, then anything unexpected.
@@ -38,6 +39,7 @@ use bitrot_sanitation_core::{BrotError, ErrorCode};
 struct Signals {
     interrupt: Arc<AtomicBool>,
     terminate: Arc<AtomicBool>,
+    hangup: Arc<AtomicBool>,
 }
 
 impl Signals {
@@ -45,13 +47,17 @@ impl Signals {
         let signals = Self {
             interrupt: Arc::new(AtomicBool::new(false)),
             terminate: Arc::new(AtomicBool::new(false)),
+            hangup: Arc::new(AtomicBool::new(false)),
         };
         #[cfg(unix)]
         {
-            use signal_hook::consts::{SIGINT, SIGTERM};
+            use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
             // Registration failure leaves the default disposition in place.
             let _ = signal_hook::flag::register(SIGINT, Arc::clone(&signals.interrupt));
             let _ = signal_hook::flag::register(SIGTERM, Arc::clone(&signals.terminate));
+            // SIGHUP is handled like SIGTERM (P06 review F5): a check
+            // command's group is killed and its run recorded.
+            let _ = signal_hook::flag::register(SIGHUP, Arc::clone(&signals.hangup));
         }
         signals
     }
@@ -61,6 +67,8 @@ impl Signals {
             Some(ErrorCode::Interrupted)
         } else if self.terminate.load(Ordering::Relaxed) {
             Some(ErrorCode::Terminated)
+        } else if self.hangup.load(Ordering::Relaxed) {
+            Some(ErrorCode::HangUp)
         } else {
             None
         }
@@ -90,6 +98,15 @@ impl Store for Guarded {
         })?;
         self.committed.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Commits even with a signal pending, and is not the command's
+    /// committed write (see [`Store::write_record`]).
+    fn write_record(
+        &self,
+        f: &mut dyn FnMut(&mut dyn StoreTx) -> StoreResult<()>,
+    ) -> StoreResult<()> {
+        self.inner.write(f)
     }
 }
 
@@ -400,6 +417,7 @@ mod tests {
         Signals {
             interrupt: Arc::new(AtomicBool::new(false)),
             terminate: Arc::new(AtomicBool::new(false)),
+            hangup: Arc::new(AtomicBool::new(false)),
         }
     }
 

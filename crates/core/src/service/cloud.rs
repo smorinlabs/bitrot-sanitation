@@ -382,7 +382,9 @@ impl Services<'_> {
         let found = crate::cloud::existence(&run, check.timeout);
         let detail = crate::cloud::run_detail(&check.argv, &run, &found, purpose);
         let now = self.now();
-        store::write(self.store, |tx| {
+        // Written even with a signal pending, so every run is logged
+        // exactly once (FR-CLOUD-7f; P06 review F5).
+        store::write_record(self.store, |tx| {
             let actor = if create_session {
                 self.actor(tx, caller, &now)?
             } else {
@@ -390,6 +392,15 @@ impl Services<'_> {
             };
             self.log(tx, actor, Action::CheckRun, Some(id), &detail, &now)
         })?;
+        // A signal stopped the run: the operation stops too. It is not "no
+        // answer", which would let mark-cleaned clean the object.
+        if run.exit == crate::ports::CommandExit::Interrupted {
+            return Err(BrotError::new(
+                ErrorCode::Interrupted,
+                "interrupted while a check command ran; its check-run was recorded and \
+                 nothing else was written",
+            ));
+        }
         Ok(found)
     }
 }
@@ -404,6 +415,7 @@ pub(super) struct CloudChecks<'a> {
     purpose: &'static str,
     in_scope: BTreeMap<String, ObjectRow>,
     done: RefCell<BTreeMap<ObjectId, Existence>>,
+    interrupted: std::cell::Cell<bool>,
 }
 
 impl<'a> CloudChecks<'a> {
@@ -424,7 +436,14 @@ impl<'a> CloudChecks<'a> {
                 .map(|o| (o.locator_key.clone(), o.clone()))
                 .collect(),
             done: RefCell::new(BTreeMap::new()),
+            interrupted: std::cell::Cell::new(false),
         }
+    }
+
+    /// Whether a signal stopped a check command: the call must stop and
+    /// write nothing more (P06 review F5).
+    pub(super) fn interrupted(&self) -> bool {
+        self.interrupted.get()
     }
 
     /// Whether this call runs check commands.
@@ -455,9 +474,16 @@ impl<'a> CloudChecks<'a> {
         if let Some(found) = self.done.borrow().get(&row.id) {
             return Some(found.clone());
         }
+        if self.interrupted.get() {
+            return Some(Existence::Unknown("interrupted".to_owned()));
+        }
         let found = svc
             .run_check(port, self.caller, row.id, &check, self.purpose, false)
             .unwrap_or_else(|e| {
+                if e.code == ErrorCode::Interrupted {
+                    self.interrupted.set(true);
+                    return Existence::Unknown("interrupted".to_owned());
+                }
                 Existence::Unknown(format!(
                     "the check ran, but its check-run entry could not be written ({}); the \
                      answer is not used",

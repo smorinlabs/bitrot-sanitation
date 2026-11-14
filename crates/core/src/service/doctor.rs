@@ -541,6 +541,7 @@ impl Services<'_> {
                 // rules), and none after a signal.
                 if existence_checked(row.status)
                     && !req.forge.cancelled()
+                    && !cloud.interrupted()
                     && let Some(found) = cloud.existence(self, &row)
                 {
                     existence = found;
@@ -552,7 +553,7 @@ impl Services<'_> {
                 }
             })
             .collect();
-        if req.forge.cancelled() {
+        if req.forge.cancelled() || cloud.interrupted() {
             return Err(BrotError::new(
                 ErrorCode::Interrupted,
                 "interrupted; nothing was written",
@@ -699,7 +700,7 @@ impl Services<'_> {
             ));
         }
         let evaluated = self.evaluate_timed(candidates, req.forge, cloud);
-        if req.forge.cancelled() {
+        if req.forge.cancelled() || cloud.interrupted() {
             return Err(BrotError::new(
                 ErrorCode::Interrupted,
                 "interrupted; nothing was written",

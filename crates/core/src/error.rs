@@ -20,6 +20,8 @@ pub enum Exit {
     Interrupted = 130,
     /// Terminated by SIGTERM.
     Terminated = 143,
+    /// Hung up by SIGHUP (128 + 1).
+    HangUp = 129,
 }
 
 impl Exit {
@@ -79,6 +81,8 @@ pub enum ErrorCode {
     Interrupted,
     /// Terminated by SIGTERM.
     Terminated,
+    /// Hung up by SIGHUP (P06 review F5).
+    HangUp,
 }
 
 impl ErrorCode {
@@ -106,6 +110,7 @@ impl ErrorCode {
         ErrorCode::CleanClaimRefused,
         ErrorCode::Interrupted,
         ErrorCode::Terminated,
+        ErrorCode::HangUp,
     ];
 
     /// The stable code string, for example `BROT503`.
@@ -134,6 +139,7 @@ impl ErrorCode {
             ErrorCode::CleanClaimRefused => "BROT508",
             ErrorCode::Interrupted => "BROT901",
             ErrorCode::Terminated => "BROT902",
+            ErrorCode::HangUp => "BROT903",
         }
     }
 
@@ -162,6 +168,7 @@ impl ErrorCode {
             | ErrorCode::CleanClaimRefused => Exit::Conflict,
             ErrorCode::Interrupted => Exit::Interrupted,
             ErrorCode::Terminated => Exit::Terminated,
+            ErrorCode::HangUp => Exit::HangUp,
         }
     }
 }
@@ -231,6 +238,7 @@ mod tests {
         ("BROT508", 5),
         ("BROT901", 130),
         ("BROT902", 143),
+        ("BROT903", 129),
     ];
 
     #[test]
