@@ -339,22 +339,30 @@ obj_9  cleaned
 
 ---
 
-## [ ] Project P06: Cloud resources and check commands (v0.6.0)
+## [x] Project P06: Cloud resources and check commands (v0.6.0)
 **Goal/Requirement**: Cloud objects with printed delete commands and optional user-supplied check commands, under the FR-CLOUD-7 safety rules.
 - Requirements: FR-CLOUD-1 to FR-CLOUD-7; FR-OBJ-12 (with check); NFR-2a.
 - Design: §11.
+- As built: P06 was built before P05, which waits on an owner decision. Until P05, `object clean` handles only cloud objects (it prints their delete command) and refuses every other type with `BROT201`; no deletion, quarantine or git effect exists yet.
 
 **Out of Scope**
 - Built-in provider checks and executing cloud deletes (OOS-4, Q-EXT).
 
 ### Tests & Tasks
-- [ ] [P06-TS01] Only `human` trust can set or change a check command; others exit 4 with `BROT402`
-- [ ] [P06-TS02] Check command runs as argv with no shell, honors the timeout, and maps exit 0, 1, other, and timeout to exists, gone, unknown, unknown
-- [ ] [P06-TS03] No hook code path can reach `CommandPort` (FR-CLOUD-7d)
-- [ ] [P06-TS04] `object clean` on a cloud object prints `delete_command` and executes nothing
-- [ ] [P06-T01] Cloud registration flags (`--provider`, `--account`, `--region`, `--resource-type`, `--resource-id`, `--delete-command`, `--check-command`)
-- [ ] [P06-T02] `cloud-gone` condition, `doctor` and `mark-cleaned` integration, `check-run` logging
-- [ ] Regression Test Status
+- [x] [P06-TS01] Only `human` trust can set or change a check command; others exit 4 with `BROT402`
+      As built: `service/cloud/tests.rs` (every non-human trust, at registration, re-registration and `object update`, timeout included; nothing written), `tests_cloud.rs` and `tests/cli_cloud.rs` (no terminal: exit 4)
+- [x] [P06-TS02] Check command runs as argv with no shell, honors the timeout, and maps exit 0, 1, other, and timeout to exists, gone, unknown, unknown
+      As built: `tests/command_adapter.rs` against the real `SystemProcess` with stub scripts (shell metacharacters arrive literally and run nothing; the timeout kills the process group; output bounded; null stdin), plus the mapping in `core::cloud` and `mark-cleaned` in `service/cloud/tests.rs`
+- [x] [P06-TS03] No hook code path can reach `CommandPort` (FR-CLOUD-7d)
+      As built: structural, `tests/hook_no_commands.rs` (field-by-field destructuring of the hook's structs breaks the build if a port is added; a source scan of the hook-path modules; only `main` names `SystemProcess`); at run time, `tests/cli_cloud.rs` shows the session-start hook and refresh run no check command
+- [x] [P06-TS04] `object clean` on a cloud object prints `delete_command` and executes nothing
+      As built: the fake `CommandPort` records no call (`service/cloud/tests.rs`, `tests_cloud.rs`), and in `tests/cli_cloud.rs` neither the delete nor the check stub leaves its marker; status and action log unchanged
+- [x] [P06-T01] Cloud registration flags (`--provider`, `--account`, `--region`, `--resource-type`, `--resource-id`, `--delete-command`, `--check-command`)
+      As built: also `--check-timeout`; commands are JSON argv arrays (§12.1a); a new cloud object needs `--delete-command`; `object update` takes the command flags; `object view` shows them; store primitive `set_commands` in both stores (design §11)
+- [x] [P06-T02] `cloud-gone` condition, `doctor` and `mark-cleaned` integration, `check-run` logging
+      As built: `CommandPort` passed as `Checks::Run` to on-demand `blocker evaluate`, `doctor --fix` and `mark-cleaned` only; the session-start refresh and a report-only `doctor` run none; in-scope objects only, once per call; each run logged at once; `db import` drops check commands (design §11)
+- [x] Regression Test Status
+      `make check`, `just all` (552 tests), `just test-slow` (4 tests, hook latency benchmark included) and `just msrv` pass
 
 ### Deliverable
 ```bash

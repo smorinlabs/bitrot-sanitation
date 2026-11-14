@@ -16,8 +16,8 @@ name = "brot"
 path = "src/main.rs"
 
 [dependencies]
-bitrot-sanitation-core = { path = "crates/core", version = "0.4.0" }
-bitrot-sanitation-cli = { path = "crates/cli", version = "0.4.0" }
+bitrot-sanitation-core = { path = "crates/core", version = "0.6.0" }
+bitrot-sanitation-cli = { path = "crates/cli", version = "0.6.0" }
 anyhow.workspace = true
 etcetera.workspace = true
 gethostname.workspace = true
@@ -52,7 +52,7 @@ workspace = true
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.96"
 
