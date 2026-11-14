@@ -298,6 +298,32 @@ no checked blockers to evaluate in scope
 
 ---
 
+## [ ] Project P09: P06 review follow-ups (v0.6.1)
+**Goal/Requirement**: Close the two P06 review findings that touch code released in `v0.4.1`, left out of the P06 pull request.
+- Every fix lands with a test that failed before it
+
+**Out of Scope**
+- Changes to who may set or change a delete or check command (owner decisions, P06 review F3, F4)
+
+### Tests & Tasks
+- [ ] [P09-T01] The database, its backups and export files are created with mode 0600 (P06 review F13: they hold every check command's argv and up to 4096 bytes of each output stream; `hook.log` is already 0600)
+- [ ] [P09-T02] The shared table row writer also replaces the invisible and direction-changing code points U+061C, U+200B to U+200F, U+2028, U+2029, U+202A to U+202E, U+2060 to U+2064, U+2066 to U+2069 and U+FEFF (P06 review F14; P06 command lines already refuse them)
+- [ ] Regression Test Status
+
+### Deliverable
+```bash
+$ stat -f '%Lp' "$BROT_DB"
+600
+```
+
+### Automated Verification
+- `just all` and `just test-slow` pass
+
+### Manual Verification
+- None
+
+---
+
 ## [ ] Project P05: Safe delete for local and git-remote types (v0.5.0)
 **Goal/Requirement**: The full sanity-pass and clean pipeline for files, directories, worktrees, local and remote branches, and PRs, with quarantine, trash, and hard modes.
 - Requirements: FR-OBJ-4c, 7c; FR-DEL-1 to FR-DEL-14 (including 3a); NFR-2 (git-remote cleanup).
@@ -348,7 +374,7 @@ obj_9  cleaned
 
 ## [x] Project P06: Cloud resources and check commands (v0.6.0)
 **Goal/Requirement**: Cloud objects with printed delete commands and optional user-supplied check commands, under the FR-CLOUD-7 safety rules.
-- Requirements: FR-CLOUD-1 to FR-CLOUD-7; FR-OBJ-12 (with check); NFR-2a.
+- Requirements: FR-CLOUD-1 to FR-CLOUD-7; FR-OBJ-12 (with check); NFR-2 clause (a).
 - Design: §11.
 - As built: P06 was built before P05, which waits on an owner decision. Until P05, `object clean` handles only cloud objects (it prints their delete command) and refuses every other type with `BROT201`; no deletion, quarantine or git effect exists yet.
 
@@ -368,14 +394,17 @@ obj_9  cleaned
       As built: also `--check-timeout`; commands are JSON argv arrays (§12.1a); a new cloud object needs `--delete-command`; `object update` takes the command flags; `object view` shows them; store primitive `set_commands` in both stores (design §11)
 - [x] [P06-T02] `cloud-gone` condition, `doctor` and `mark-cleaned` integration, `check-run` logging
       As built: `CommandPort` passed as `Checks::Run` to on-demand `blocker evaluate`, `doctor --fix` and `mark-cleaned` only; the session-start refresh and a report-only `doctor` run none; in-scope objects only, once per call; each run logged at once; `db import` drops check commands (design §11)
+- [x] [P06-T03] Review round (independent review of PR #11: 6 medium, 12 low findings)
+      As built: the printed delete command runs exactly the stored argv in sh, bash and zsh, and none is printed for an argument with a control or invisible character (F1); a check program must be an absolute path, a stored relative one never runs, and every `check-run` records `cwd` and `program` (F2); `object clean` and a line before each check run say who set the command, from the action log (F3, F4; limits of the human-only gate stated in design §11); SIGHUP is handled like SIGTERM (exit 129, `BROT903`), an interrupted run is logged once and aborts the operation (F5); the session-start test really starts a refresh (F6); lows F7–F10 and F15–F18 fixed with tests; F11 as designed, F12 documented; F13 and F14 deferred to P09
 - [x] Regression Test Status
-      `make check`, `just all` (552 tests), `just test-slow` (4 tests, hook latency benchmark included) and `just msrv` pass
+      `make check`, `just all` (578 tests), `just test-slow` (4 tests, hook latency benchmark included) and `just msrv` pass
 
 ### Deliverable
 ```bash
 $ brot object clean obj_12
 obj_12 is a cloud resource; brot does not delete it. Run:
   gcloud run services delete api --project my-proj --region us-central1
+set by: human at 2026-11-14T09:00:00.000Z
 then: brot object mark-cleaned obj_12
 ```
 
@@ -383,4 +412,5 @@ then: brot object mark-cleaned obj_12
 - `just all` passes
 
 ### Manual Verification
-- Register a real throwaway cloud resource with a check command, delete it by hand, and confirm `mark-cleaned` verifies it is gone
+- Register a real throwaway cloud resource with a check command, delete it by hand, and confirm `mark-cleaned` verifies it is gone. The check command must be a script (absolute path) that wraps the provider tool and exits 1 only when the resource is confirmed absent, never a raw `describe` call
+- With the provider login expired (or the network off), run `brot doctor --fix` and confirm the live resource is not marked `gone`: the wrapper must exit something other than 0 or 1, so the result is `unknown`
