@@ -588,3 +588,89 @@ fn a_fifo_does_not_hang() {
     assert_eq!(opencode.declaration, Declaration::Unknown, "{opencode:?}");
     assert!(opencode.reason.unwrap().contains("is not a regular file"));
 }
+
+/// P08-T03: a `brot` command in a form the rule cannot check is `unknown`,
+/// never `not-declared`; keywords and wrapper options before `brot` are
+/// command positions; a heredoc body, a redirection target and a logged
+/// string are not declarations.
+#[test]
+fn a_brot_command_brot_cannot_check_is_unknown() {
+    let dir = fixture_tree("hc-forms");
+    std::fs::remove_dir_all(dir.join("claude-code/plugins/cache/t4")).unwrap();
+    let settings = dir.join("claude-code/settings.json");
+    let base = std::fs::read_to_string(&settings).unwrap();
+    let with = |cmd: &str| {
+        std::fs::write(
+            &settings,
+            base.replace(
+                r#""afplay /System/Library/Sounds/Glass.aiff""#,
+                &serde_json::to_string(cmd).unwrap(),
+            ),
+        )
+        .unwrap();
+        check(&dir, Harness::ClaudeCode)
+    };
+    assert_eq!(
+        with("afplay /System/Library/Sounds/Glass.aiff").declaration,
+        Declaration::NotDeclared
+    );
+    for cmd in [
+        "if command -v brot >/dev/null; then brot hook claude-code session-start; fi",
+        "{ brot hook claude-code session-start; }",
+        "! brot hook claude-code session-start",
+        "env -i brot hook claude-code session-start",
+        "time -p brot hook claude-code session-start",
+    ] {
+        let c = with(cmd);
+        assert_eq!(c.declaration, Declaration::Declared, "{cmd}: {c:?}");
+        assert_eq!(c.sources[0].events, ["session-start"], "{cmd}");
+    }
+    for cmd in [
+        "cat <<EOF\nbrot hook claude-code session-start\nEOF",
+        "echo hi >& brot hook claude-code session-start",
+        "sudo brot hook claude-code session-start",
+        "env -u X brot hook claude-code session-start",
+    ] {
+        let c = with(cmd);
+        assert_eq!(c.declaration, Declaration::Unknown, "{cmd}: {c:?}");
+        let reason = c.reason.unwrap_or_default();
+        assert!(
+            reason.contains("a brot command is present but not in a form brot can check"),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains("session-start"),
+            "no command text: {reason}"
+        );
+    }
+
+    let plugin = dir.join("opencode/plugins/brot.js");
+    let opencode = |text: &str| {
+        std::fs::write(&plugin, text).unwrap();
+        check(&dir, Harness::OpenCode)
+    };
+    let c = opencode(
+        "const BIN = \"brot\";\nexport default { async setup() { spawn(BIN, [\"hook\", \"opencode\", \"x\"]) } };\n",
+    );
+    assert_eq!(c.declaration, Declaration::Unknown, "{c:?}");
+    for text in [
+        "export default { async setup(ctx) { console.log(\"brot hook opencode session-created\") } };\n",
+        "export default { async setup({ client }) { await client.app.log({ body: { message: \"brot hook opencode x\" } }) } };\n",
+    ] {
+        let c = opencode(text);
+        assert_eq!(c.declaration, Declaration::NotDeclared, "{text}: {c:?}");
+    }
+
+    let toml = dir.join("codex/config.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    std::fs::remove_file(dir.join("codex/hooks.json")).unwrap();
+    std::fs::write(
+        &toml,
+        format!(
+            "{text}\n[[hooks.SessionStart]]\nhooks = [{{ type = \"command\", command = [\"sudo\", \"brot\", \"hook\", \"codex\", \"x\"] }}]\n"
+        ),
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Codex);
+    assert_eq!(c.declaration, Declaration::Unknown, "{c:?}");
+}
