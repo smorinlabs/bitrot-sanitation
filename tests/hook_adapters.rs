@@ -673,3 +673,28 @@ fn a_missing_tool_name_or_an_array_command_is_ignored() {
         );
     }
 }
+
+/// H5: Codex is not captured, so its event name is compared leniently and
+/// a mismatch is ignored, not an error; Claude Code and Muse stay strict.
+#[test]
+fn codex_event_names_are_compared_leniently() {
+    let env = HookEnv::default();
+    for name in [
+        "SessionStart",
+        "session_start",
+        "SESSION-START",
+        "sessionstart",
+    ] {
+        let v = json!({"session_id": "s", "hook_event_name": name});
+        the_event(parsed(Harness::Codex, "session-start", &v, &env));
+    }
+    let v = json!({"session_id": "s", "hook_event_name": "SessionEnd"});
+    let p = parsed(Harness::Codex, "session-start", &v, &env);
+    assert!(
+        matches!(&p, Ok(Parsed::Ignored(i)) if i.reason == IgnoreReason::EventNameMismatch),
+        "{p:?}"
+    );
+    let v = json!({"session_id": "s", "hook_event_name": "session_start"});
+    assert!(parsed(Harness::ClaudeCode, "session-start", &v, &env).is_err());
+    assert!(parsed(Harness::Muse, "session-start", &v, &env).is_err());
+}

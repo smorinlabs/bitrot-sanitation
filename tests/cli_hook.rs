@@ -718,16 +718,28 @@ fn an_unclosed_stdin_ends_at_the_hook_deadline() {
 }
 
 #[test]
-fn an_unhandled_event_never_reads_stdin() {
-    let env = Env::new("hook-no-read").with_db();
-    let (child, stdin, spawned) = spawn_open_stdin(&env, &["claude-code", "pre-tool"], b"{");
+fn an_unhandled_event_drains_stdin_without_a_broken_pipe() {
+    // H4: a harness writing a large payload to an event brot does not
+    // handle must not get EPIPE; the bytes are discarded, nothing logged.
+    let env = Env::new("hook-drain").with_db();
+    let (child, mut stdin, _) = spawn_open_stdin(&env, &["claude-code", "pre-tool"], b"");
+    let writer = std::thread::spawn(move || {
+        use std::io::Write as _;
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut result = Ok(());
+        for _ in 0..64 {
+            result = stdin.write_all(&chunk);
+            if result.is_err() {
+                break;
+            }
+        }
+        result
+    });
     let _ = wait_quiet(child, Duration::from_secs(10));
-    let took = spawned.elapsed();
-    drop(stdin);
-    assert!(
-        took < Duration::from_millis(900),
-        "returned without reading: {took:?}"
-    );
+    writer
+        .join()
+        .unwrap()
+        .expect("4 MiB written with no broken pipe");
     assert!(env.log().is_empty(), "{:?}", env.log());
     assert_eq!(env.rows(), [row("claude-code", "pre-tool", "ignored")]);
 }
@@ -930,4 +942,184 @@ fn a_failed_context_render_keeps_the_session_its_pid_and_its_link() {
         !log[0].contains("from-a-future-version"),
         "code only: {log:?}"
     );
+}
+
+/// H1: every line is one line of fixed text, codes, the harness and event
+/// names and numbers: no path and nothing copied from a payload.
+fn assert_clean(log: &[String]) {
+    const MARK: &str = "EVIL";
+    for line in log {
+        assert!(!line.contains(MARK), "payload text in the log: {line}");
+        let allowed = |c: char| c.is_ascii_alphanumeric() || " _.,:;'\"()=<>-".contains(c);
+        let bad: String = line.chars().filter(|c| !allowed(*c)).collect();
+        assert!(bad.is_empty(), "unexpected characters {bad:?} in: {line}");
+    }
+}
+
+#[test]
+fn hostile_values_never_reach_the_log() {
+    let env = Env::new("hook-hostile").with_db();
+    let debug = |c: &mut assert_cmd::Command| {
+        c.env("BROT_LOG_LEVEL", "debug");
+    };
+    let mut runs = 0;
+    let mut run = |args: &[&str], payload: &[u8], f: &dyn Fn(&mut assert_cmd::Command)| {
+        env.hook_with(args, payload, |c| {
+            debug(c);
+            f(c);
+        });
+        runs += 1;
+    };
+    let none = |_: &mut assert_cmd::Command| {};
+    // (b) a hook_event_name holding a newline and a forged second line.
+    run(
+        &["claude-code", "post-tool-use"],
+        br#"{"session_id":"s","hook_event_name":"Post\nERROR EVIL /etc/forged","tool_name":"Bash"}"#,
+        &none,
+    );
+    // Invalid JSON, an oversized and a hostile ID, a control character.
+    run(&["claude-code", "session-start"], b"{EVIL /etc/x", &none);
+    let long = format!(r#"{{"session_id":"EVIL{}"}}"#, "/".repeat(300));
+    run(&["claude-code", "session-start"], long.as_bytes(), &none);
+    run(
+        &["muse", "session-start"],
+        b"{\"session_id\":\"EVIL\\n/x\"}",
+        &none,
+    );
+    // Hostile command-line names.
+    run(&["EVIL\n/x", "session-start"], b"{}", &none);
+    run(&["claude-code", "EVIL\n/y"], b"{}", &none);
+    // An unreadable configuration whose path is hostile.
+    let cfg = env.dir.join("EVIL dir/brot_config.toml");
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    std::fs::write(&cfg, "not = [valid").unwrap();
+    run(
+        &["claude-code", "session-start"],
+        br#"{"session_id":"s2","source":"startup"}"#,
+        &|c| {
+            c.env("BROT_CONFIG", &cfg);
+        },
+    );
+    // A panic.
+    run(
+        &["claude-code", "session-start"],
+        br#"{"session_id":"s3"}"#,
+        &|c| {
+            c.env("BROT_HOOK_TEST_PANIC", "1");
+        },
+    );
+    // (a) BROT_DB naming a directory.
+    let dir_db = env.dir.join("EVIL-db-dir");
+    std::fs::create_dir_all(&dir_db).unwrap();
+    run(
+        &["claude-code", "session-start"],
+        br#"{"session_id":"s4"}"#,
+        &|c| {
+            c.env("BROT_DB", &dir_db);
+        },
+    );
+    let log = env.log();
+    assert!(log.len() >= runs - 1, "{log:?}");
+    let dir = env.dir.to_string_lossy();
+    for line in &log {
+        assert!(!line.contains(dir.as_ref()), "a path: {line}");
+    }
+    assert_clean(&log);
+}
+
+#[test]
+fn the_deadline_fires_while_stdout_is_blocked() {
+    // H2: a session start with context to print, stdout a full pipe.
+    let env = Env::new("hook-full-stdout").with_db();
+    let file = env.dir.join("kept.txt");
+    std::fs::write(&file, "x").unwrap();
+    let session = "claude-code:full-1";
+    env.cmd()
+        .args(["--session", session, "object", "register"])
+        .arg(&file)
+        .args(["--type", "file"])
+        .assert()
+        .success();
+    env.cmd()
+        .args([
+            "--session",
+            session,
+            "blocker",
+            "add",
+            "obj_1",
+            "--text",
+            "wait",
+        ])
+        .assert()
+        .success();
+    let (reader, writer) = std::io::pipe().unwrap();
+    let filler = writer.try_clone().unwrap();
+    // Fill the pipe until a write blocks; the thread stays parked there.
+    std::thread::spawn(move || {
+        use std::io::Write as _;
+        let mut w = filler;
+        loop {
+            if w.write_all(&[b'f'; 512]).is_err() {
+                break;
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let bin = assert_cmd::cargo::cargo_bin!("brot");
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["hook", "claude-code", "session-start"])
+        .current_dir(support::isolated_cwd())
+        .env("BROT_DB", &env.db)
+        .env("HOME", &env.dir)
+        .env("XDG_STATE_HOME", env.dir.join("state"))
+        .env("XDG_DATA_HOME", env.dir.join("data"))
+        .env_remove("BROT_LOG_LEVEL")
+        .env_remove("BROT_CONFIG")
+        .envs(support::config_env())
+        .stdin(std::process::Stdio::piped())
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped());
+    for key in support::SESSION_ENV {
+        cmd.env_remove(key);
+    }
+    let started = Instant::now();
+    let mut child = cmd.spawn().unwrap();
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(br#"{"session_id":"full-1","source":"resume"}"#)
+            .unwrap();
+    }
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "still running with stdout blocked"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(reader);
+    assert_eq!(status.code(), Some(0));
+    let log = env.log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("incomplete"), "{log:?}");
+    assert_clean(&log);
+}
+
+#[test]
+fn a_deadline_line_names_the_harness_the_event_and_the_phase() {
+    // H3.
+    let env = Env::new("hook-deadline-line").with_db();
+    let (child, stdin, _) = spawn_open_stdin(&env, &["muse", "session-end"], b"{");
+    let _ = wait_quiet(child, Duration::from_secs(10));
+    drop(stdin);
+    let log = env.log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    for want in ["harness=\"muse\"", "event=\"session-end\"", "reading stdin"] {
+        assert!(log[0].contains(want), "{want}: {log:?}");
+    }
+    assert!(!log[0].contains("was stdin left open"), "{log:?}");
 }

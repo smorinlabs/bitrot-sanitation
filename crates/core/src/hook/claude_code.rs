@@ -53,7 +53,13 @@ pub(super) fn parse_shaped(
         return Ok(Ignored::parsed(IgnoreReason::UnknownEvent));
     }
     let v = json::object(payload)?;
-    json::check_event_name(&v, event)?;
+    if harness == Harness::Codex {
+        if !json::event_name_matches_leniently(&v, event) {
+            return Ok(Ignored::parsed(IgnoreReason::EventNameMismatch));
+        }
+    } else {
+        json::check_event_name(&v, event)?;
+    }
     let session = json::required_id(&v, "/session_id")?;
     let agent = json::opt_id(&v, "/agent_id")?;
     let kind = match event {
