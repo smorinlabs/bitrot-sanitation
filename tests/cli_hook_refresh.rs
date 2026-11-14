@@ -243,6 +243,7 @@ fn a_failed_refresh_logs_its_code_and_no_path() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("brot_config.toml"), "not = [valid").unwrap();
     env.cmd()
+        .env("BROT_HOOK_REFRESH", "1")
         .args([
             "blocker",
             "evaluate",
@@ -287,6 +288,7 @@ fn the_deadline_records_what_was_checked_and_stops_the_rest() {
     let t = Instant::now();
     let out = env
         .cmd()
+        .env("BROT_HOOK_REFRESH", "1")
         .env("BROT_REFRESH_TEST_DEADLINE_MS", "1000")
         .args([
             "blocker",
@@ -326,6 +328,9 @@ fn the_deadline_records_what_was_checked_and_stops_the_rest() {
         "{log}"
     );
     assert!(log.contains("1 checked, 1 left"), "{log}");
+    // P08-T02: a run by hand also sees its warnings.
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("warning: ") && err.contains("1 left"), "{err}");
 }
 
 /// Review X1: the child runs in a neutral directory, so a broken project
@@ -446,6 +451,7 @@ fn the_child_never_creates_a_database() {
     let missing = env.dir.join("gone/brot.db");
     let out = env
         .cmd()
+        .env("BROT_HOOK_REFRESH", "1")
         .env("BROT_DB", &missing)
         .args([
             "blocker",
@@ -465,6 +471,129 @@ fn the_child_never_creates_a_database() {
         log.contains("background refresh skipped: no database"),
         "{log}"
     );
+}
+
+/// P08-T01: a relative `BROT_CONFIG` is read against the payload `cwd` by
+/// the hook, and the child is given the file the hook loaded, wherever the
+/// hook process itself runs.
+#[test]
+fn a_relative_config_reaches_the_child_as_the_file_the_hook_loaded() {
+    let env = Env::new("refresh-relcfg").with_pr_blocker();
+    let project = env.dir.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("cfg.toml"),
+        "[evaluate]\ntriggers = [\"session-start\"]\n",
+    )
+    .unwrap();
+    let payload = format!(
+        r#"{{"session_id":"S1","source":"resume","cwd":"{}"}}"#,
+        project.display()
+    );
+    let out = env
+        .cmd()
+        .env("BROT_CONFIG", "cfg.toml")
+        .args(["hook", "claude-code", "session-start"])
+        .write_stdin(payload)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    env.wait_for_refresh();
+    let log = std::fs::read_to_string(env.dir.join("state/brot/hook.log")).unwrap_or_default();
+    assert!(!log.contains("BROT"), "the child failed: {log}");
+    assert_eq!(env.gh_calls(), 1, "the child evaluated");
+    assert_eq!(env.blocker_state(), "satisfied");
+}
+
+/// P08-T02: run by hand without `BROT_DB`, the refresh command evaluates
+/// the default database and prints its results.
+#[test]
+fn by_hand_without_brot_db_the_default_database_is_evaluated() {
+    let env = Env::new("refresh-default-db").with_pr_blocker();
+    let out = env
+        .cmd()
+        .env_remove("BROT_DB")
+        .args([
+            "blocker",
+            "evaluate",
+            "--session",
+            "ses_1",
+            "--trigger",
+            "session-start",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = stdout(&out);
+    assert!(
+        text.contains("blk_1") && text.contains("satisfied"),
+        "{text}"
+    );
+    assert_eq!(env.gh_calls(), 1);
+    assert_eq!(env.blocker_state(), "satisfied");
+}
+
+/// P08-T02: with no database at the default path, it says so and exits 0,
+/// as report-only `doctor` does for a missing database, and creates none.
+#[test]
+fn by_hand_without_a_database_it_says_so_and_creates_none() {
+    let env = Env::new("refresh-default-nodb");
+    let out = env
+        .cmd()
+        .env_remove("BROT_DB")
+        .args(["blocker", "evaluate", "--trigger", "session-start"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!("no database at {}", env.db.display())),
+        "{err}"
+    );
+    assert!(!env.db.exists(), "no database created");
+    assert!(!env.dir.join("data/brot").exists(), "no directory created");
+    // Not started by a hook: nothing in `hook.log`, no state directory.
+    assert!(
+        !env.dir.join("state").exists(),
+        "no state directory created"
+    );
+}
+
+/// The real hook marks the child it starts (`BROT_HOOK_REFRESH=1`, set by
+/// `SpawnRefresh::start`), so the child's own lines reach `hook.log`. The
+/// test does not set the marker: a deadline cut by the slow `gh` must be
+/// logged by the detached child.
+#[test]
+fn the_child_the_hook_starts_logs_to_hook_log() {
+    let env = Env::new("refresh-marker").with_pr_blocker();
+    let payload = format!(
+        r#"{{"session_id":"S1","source":"resume","cwd":"{}"}}"#,
+        env.dir.display()
+    );
+    let out = env
+        .cmd()
+        .env_remove("BROT_HOOK_REFRESH")
+        .env("BROT_REFRESH_TEST_DEADLINE_MS", "500")
+        .args(["hook", "claude-code", "session-start"])
+        .write_stdin(payload)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let log_path = env.dir.join("state/brot/hook.log");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut log = String::new();
+    while Instant::now() < deadline {
+        log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if log.contains("background refresh reached its deadline") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        log.contains("background refresh reached its deadline"),
+        "the child logged nothing: {log}"
+    );
+    env.wait_for_refresh();
 }
 
 fn walk(dir: &std::path::Path) -> Vec<PathBuf> {

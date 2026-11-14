@@ -36,6 +36,9 @@ pub(crate) struct Word {
     pub(crate) tilde: bool,
     /// It is a `NAME=value` word with an unquoted name: the name.
     pub(crate) assigns: Option<String>,
+    /// Some part of it was quoted or escaped, so it is never a shell
+    /// keyword.
+    pub(crate) quoted: bool,
 }
 
 /// One simple command, without its redirections.
@@ -45,6 +48,8 @@ pub(crate) struct SimpleCommand {
     pub(crate) words: Vec<Word>,
     /// It holds a construct the scanner does not model (a subshell).
     pub(crate) opaque: bool,
+    /// The text inside each of its subshells' parentheses, unscanned.
+    pub(crate) subshells: Vec<String>,
     /// One of its redirections sends standard output elsewhere (`>`,
     /// `>>`, `>|`, `&>`, `>&`, or any of them on fd 1).
     pub(crate) stdout_redirected: bool,
@@ -153,6 +158,7 @@ impl Scanner {
             unresolvable: w.unresolvable,
             tilde: w.tilde,
             assigns,
+            quoted: w.quoted,
         });
         Some(())
     }
@@ -237,6 +243,9 @@ impl Scanner {
                         self.word.unresolvable = true;
                     } else {
                         self.cmd.opaque = true;
+                        self.cmd
+                            .subshells
+                            .push(self.s[self.i + 1..end - 1].iter().collect());
                     }
                     self.i = end;
                 }

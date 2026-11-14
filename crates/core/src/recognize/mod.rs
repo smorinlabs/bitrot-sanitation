@@ -17,7 +17,7 @@
 
 mod filter;
 mod git;
-mod lex;
+pub(crate) mod lex;
 
 #[cfg(test)]
 mod tests;
