@@ -195,7 +195,7 @@ pub struct CloudClean {
     pub delete_command: Vec<String>,
     /// The same, as one line to paste into a shell that runs exactly
     /// `delete_command`; `null` when no such line can show it (an argument
-    /// holds a control or invisible character: P06 review F1).
+    /// holds a character outside printable ASCII: P06 review F1).
     pub command: Option<String>,
     /// Who set the current delete command (`null`: not recorded in the
     /// action log; P06 review F4).

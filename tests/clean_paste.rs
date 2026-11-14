@@ -3,7 +3,8 @@
 //! case registers a delete command `[STUB, <arg>]`, takes the printed line,
 //! runs it through `/bin/sh`, `/bin/bash` (history expansion on) and, on
 //! macOS or when present, `/bin/zsh`, and compares what the stub received.
-//! An argument no single line can carry (a control or invisible character)
+//! An argument no single line can carry (any character outside printable
+//! ASCII, 0x20 to 0x7E)
 //! gets no paste line, only a pointer to `-o json`, whose array stays exact.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
@@ -176,7 +177,6 @@ const PASTEABLE: &[&str] = &[
     "%1",
     "#c",
     "plain-1.2_3:4,5@6%7+8/9",
-    "ünïcode",
 ];
 
 #[test]
@@ -211,6 +211,14 @@ fn an_argument_no_line_can_carry_gets_no_paste_line() {
         "zw\u{200b}x",
         "ls\u{2028}x",
         "bom\u{feff}x",
+        // Round 2: any character outside printable ASCII, whatever the
+        // locale (N2, N3, the F14 additions).
+        "ünïcode",
+        "soft\u{ad}hyphen",
+        "hangul\u{3164}filler",
+        "tag\u{e0041}x",
+        "vs\u{fe0f}x",
+        "del\u{7f}x",
         "iso\u{2066}x",
     ];
     for (n, arg) in cases.iter().enumerate() {
@@ -225,7 +233,7 @@ fn an_argument_no_line_can_carry_gets_no_paste_line() {
             head,
             format!(
                 "{id} is a cloud resource; brot does not delete it. Its delete command cannot \
-                 be shown on one line (an argument holds a control or invisible character);\n  \
+                 be shown on one line (an argument holds a character outside printable ASCII);\n  \
                  see the exact argument vector with 'brot object clean {id} -o json'\n"
             ),
             "{arg:?}"

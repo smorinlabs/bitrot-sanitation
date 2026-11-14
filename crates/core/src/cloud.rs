@@ -104,23 +104,13 @@ pub fn argv_json(argv: &[String]) -> String {
     Value::from(argv.to_vec()).to_string()
 }
 
-/// Whether `c` would change what a pasted line means or shows without
-/// being seen: a control character (newline and tab included) or an
-/// invisible or direction-changing code point (P06 review F1).
+/// Whether `c` may not appear in a paste line: anything outside printable
+/// ASCII (0x20 to 0x7E). An allow-list, so no control, invisible,
+/// direction-changing or locale-dependent character reaches a shell or a
+/// terminal through a printed command (P06 review F1, round 2).
 #[must_use]
 pub fn unshowable(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
+    !(' '..='~').contains(&c)
 }
 
 /// One argument for a POSIX-like shell line: left bare only when it is
@@ -138,7 +128,7 @@ fn quote(arg: &str) -> String {
 
 /// An argument vector as one line a person can paste into a shell and
 /// that runs exactly that vector (FR-CLOUD-3). `None` when an argument
-/// holds a character no such line can carry visibly ([`unshowable`]):
+/// holds a character outside printable ASCII ([`unshowable`]):
 /// then no line is printed and the caller points to `-o json`, whose
 /// `delete_command` array is exact.
 #[must_use]
@@ -452,7 +442,18 @@ mod tests {
             display_command(&odd).as_deref(),
             Some(r"x '' 'it'\''s' 'svc{a,b}' '!!' '~' '=ls'")
         );
-        for bad in ["a\nb", "a\tb", "a\u{202e}b", "a\u{feff}b", "a\u{2069}b"] {
+        for bad in [
+            "a\nb",
+            "a\tb",
+            "a\u{202e}b",
+            "a\u{feff}b",
+            "a\u{2069}b",
+            "é",
+            "a\u{ad}b",
+            "a\u{3164}b",
+            "a\u{e0041}b",
+            "a\u{7f}b",
+        ] {
             assert_eq!(
                 display_command(&["x".to_owned(), bad.to_owned()]),
                 None,

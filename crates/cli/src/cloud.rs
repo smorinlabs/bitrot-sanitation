@@ -14,7 +14,7 @@ use crate::render::row;
 
 /// Why no line is printed for a command.
 const UNSHOWABLE: &str =
-    "cannot be shown on one line (an argument holds a control or invisible character)";
+    "cannot be shown on one line (an argument holds a character outside printable ASCII)";
 
 /// `object clean` for a cloud object: the command to run, then the
 /// follow-up (the P06 deliverable).

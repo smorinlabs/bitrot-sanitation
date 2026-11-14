@@ -939,3 +939,23 @@ fn a_setter_that_came_with_an_import_is_reported_as_imported() {
     );
     assert_eq!(w.check_runs(id)[0]["exit"], "refused");
 }
+
+/// Round 2: a check command with no showable line gets a notice with no
+/// raw control or non-ASCII character in it.
+#[test]
+fn the_notice_for_an_unshowable_command_is_plain_ascii() {
+    let w = World::new();
+    w.command.answer("/opt/stub/check", CommandExit::Code(1));
+    let id = w.cloud(API, Some(&["/opt/stub/check", "caf\u{e9}"]));
+    w.svc()
+        .object_mark_cleaned(&agent(), id, None, w.run())
+        .unwrap();
+    let notices = w.notices.lock().unwrap().clone();
+    assert_eq!(notices.len(), 1);
+    let n = &notices[0];
+    assert!(n.chars().all(|c| (' '..='~').contains(&c)), "{n:?}");
+    assert!(
+        n.contains("cannot be shown on one line; see 'brot object view obj_1 -o json'"),
+        "{n}"
+    );
+}
