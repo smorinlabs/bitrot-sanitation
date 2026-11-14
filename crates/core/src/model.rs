@@ -567,6 +567,38 @@ pub struct ActionRow {
     pub detail: String,
 }
 
+text_enum!(
+    /// What `brot hook` did with one event (design §10.1; `hook_events.outcome`).
+    HookOutcome {
+        /// Parsed and handled.
+        Ok => "ok",
+        /// Accepted and deliberately not acted on (an unknown event name,
+        /// an untracked tool, a Muse reminder observer).
+        Ignored => "ignored",
+        /// The payload could not be handled; the hook still exited 0.
+        Error => "error",
+    }
+);
+
+/// One `hook_events` row (design §3.2; FR-HOOK-9 "last event seen").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookEventRow {
+    /// Identity (`None` before it is inserted).
+    pub id: Option<i64>,
+    /// The brot session the event belongs to, when one is already stored.
+    pub session_id: Option<SessionId>,
+    /// The harness named on the command line.
+    pub harness: Harness,
+    /// The event named on the command line, as given (bounded).
+    pub event: String,
+    /// What happened.
+    pub outcome: HookOutcome,
+    /// The installed plugin's version, when it could be read.
+    pub plugin_version: Option<String>,
+    /// When the hook process received the event.
+    pub received_at: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

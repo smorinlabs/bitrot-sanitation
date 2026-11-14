@@ -3,8 +3,7 @@
 //! Rows use the SQLite column names. The fake models fewer columns than the
 //! schema (no `notes.id`, `session_links.created_at`, or the session columns
 //! no primitive writes, such as `end_reason`) and
-//! holds no `quarantine_items` or `hook_events`; it emits and accepts only
-//! what it models.
+//! holds no `quarantine_items`; it emits and accepts only what it models.
 
 use std::str::FromStr;
 
@@ -14,8 +13,8 @@ use super::{State, constraint};
 use crate::dbio::{ID_FLOOR_PREFIX, Row, Snapshot, TABLES, Tables, id_floor};
 use crate::error::BrotError;
 use crate::model::{
-    ActionId, ActionRow, BlockerId, BlockerRow, NoteRow, ObjectId, ObjectLinkRow, ObjectRow,
-    RegistrationId, RegistrationRow, SessionId, SessionLinkRow, SessionRow,
+    ActionId, ActionRow, BlockerId, BlockerRow, HookEventRow, NoteRow, ObjectId, ObjectLinkRow,
+    ObjectRow, RegistrationId, RegistrationRow, SessionId, SessionLinkRow, SessionRow,
 };
 use crate::store::StoreResult;
 
@@ -143,7 +142,20 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
             .collect(),
     );
     t.insert("quarantine_items".to_owned(), Vec::new());
-    t.insert("hook_events".to_owned(), Vec::new());
+    t.insert(
+        "hook_events".to_owned(),
+        s.hook_events
+            .iter()
+            .map(|x| {
+                row(json!({
+                    "id": x.id, "session_id": x.session_id.map(|i| i.0),
+                    "harness": x.harness.as_str(), "event": x.event,
+                    "outcome": x.outcome.as_str(), "plugin_version": x.plugin_version,
+                    "received_at": x.received_at,
+                }))
+            })
+            .collect(),
+    );
     t.insert(
         "action_log".to_owned(),
         s.actions
@@ -461,6 +473,31 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
             });
             Ok(())
         }
+        "hook_events" => {
+            c.check(&[
+                "id",
+                "session_id",
+                "harness",
+                "event",
+                "outcome",
+                "plugin_version",
+                "received_at",
+            ])?;
+            let id = c.int("id")?;
+            unique(s.hook_events.iter().any(|x| x.id == Some(id)), table)?;
+            let session_id = c.opt_int("session_id")?.map(SessionId);
+            s.require_session(session_id)?;
+            s.hook_events.push(HookEventRow {
+                id: Some(id),
+                session_id,
+                harness: c.parsed("harness")?,
+                event: c.str("event")?,
+                outcome: c.parsed("outcome")?,
+                plugin_version: c.opt_str("plugin_version")?,
+                received_at: c.str("received_at")?,
+            });
+            Ok(())
+        }
         _ => Err(constraint(format!(
             "the in-memory store holds no {table} rows"
         ))),
@@ -482,6 +519,7 @@ pub(super) fn import_tables(s: &mut State, tables: &Tables) -> StoreResult<()> {
     s.registrations.sort_by_key(|x| x.id);
     s.blockers.sort_by_key(|x| x.id);
     s.actions.sort_by_key(|x| x.id);
+    s.hook_events.sort_by_key(|x| x.id);
     Ok(())
 }
 

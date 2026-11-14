@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bitrot_sanitation_core::model::{
-    ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, Liveness, NewBlocker,
-    NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId, RegistrationRow,
-    SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
+    ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, HookEventRow, Liveness,
+    NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
+    RegistrationRow, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource,
+    StatusUpdate,
 };
 use bitrot_sanitation_core::store::{Store, StoreRead, StoreResult, StoreTx};
 use bitrot_sanitation_core::{BrotError, ErrorCode};
@@ -709,6 +710,25 @@ impl StoreRead for Db<'_> {
             object_row,
         )
     }
+
+    fn hook_events(&self) -> StoreResult<Vec<HookEventRow>> {
+        self.all(
+            "SELECT id, session_id, harness, event, outcome, plugin_version, received_at \
+             FROM hook_events ORDER BY id",
+            [],
+            |r| {
+                Ok(HookEventRow {
+                    id: Some(r.get(0)?),
+                    session_id: r.get::<_, Option<i64>>(1)?.map(SessionId),
+                    harness: parsed(r, 2)?,
+                    event: r.get(3)?,
+                    outcome: parsed(r, 4)?,
+                    plugin_version: r.get(5)?,
+                    received_at: r.get(6)?,
+                })
+            },
+        )
+    }
 }
 
 impl StoreTx for Db<'_> {
@@ -960,6 +980,21 @@ impl StoreTx for Db<'_> {
             params![id.0, orphaned, now],
         )?;
         one_row(n, || format!("no object {id}"))
+    }
+
+    fn insert_hook_event(&mut self, e: &HookEventRow) -> StoreResult<i64> {
+        self.insert(
+            "INSERT INTO hook_events (session_id, harness, event, outcome, plugin_version, \
+             received_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                e.session_id.map(|s| s.0),
+                e.harness.as_str(),
+                e.event,
+                e.outcome.as_str(),
+                e.plugin_version,
+                e.received_at,
+            ],
+        )
     }
 }
 

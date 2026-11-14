@@ -16,8 +16,8 @@ pub use memory::InMemoryStore;
 use crate::dbio::{Snapshot, Tables};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, Liveness,
-    NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
+    Action, ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, HookEventRow,
+    Liveness, NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
     RegistrationRow, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource,
     StatusUpdate,
 };
@@ -153,6 +153,12 @@ pub trait StoreRead {
     /// # Errors
     /// Storage failure.
     fn related_objects(&self, session: SessionId) -> StoreResult<Vec<ObjectRow>>;
+
+    /// Every `hook_events` row, ordered by ID (FR-HOOK-9).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn hook_events(&self) -> StoreResult<Vec<HookEventRow>>;
 }
 
 /// Writes, inside one write transaction. No primitive changes an
@@ -298,6 +304,12 @@ pub trait StoreTx: StoreRead {
     /// # Errors
     /// Storage failure, or the object does not exist.
     fn set_orphaned(&mut self, id: ObjectId, orphaned: bool, now: &str) -> StoreResult<()>;
+
+    /// Append one `hook_events` row (its `id` field is ignored).
+    ///
+    /// # Errors
+    /// Storage failure, or `session_id` names no session.
+    fn insert_hook_event(&mut self, event: &HookEventRow) -> StoreResult<i64>;
 }
 
 /// The persistence port: short read and write transactions.

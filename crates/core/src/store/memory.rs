@@ -11,8 +11,8 @@ mod dump;
 use super::{NON_SCOPING_ACTIONS, Store, StoreRead, StoreResult, StoreTx};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState, Harness, Liveness,
-    NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
+    ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState, Harness, HookEventRow,
+    Liveness, NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
     RegistrationRow, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource,
     StatusUpdate,
 };
@@ -28,6 +28,7 @@ struct State {
     object_links: Vec<ObjectLinkRow>,
     blockers: Vec<BlockerRow>,
     actions: Vec<ActionRow>,
+    hook_events: Vec<HookEventRow>,
     /// `id_floor.<table>` (see [`crate::dbio::ID_FLOOR_PREFIX`]).
     floors: std::collections::BTreeMap<String, i64>,
 }
@@ -228,6 +229,10 @@ impl StoreRead for State {
             })
             .cloned()
             .collect())
+    }
+
+    fn hook_events(&self) -> StoreResult<Vec<HookEventRow>> {
+        Ok(self.hook_events.clone())
     }
 }
 
@@ -531,6 +536,15 @@ impl StoreTx for State {
         o.orphaned = orphaned;
         o.updated_at = now.to_owned();
         Ok(())
+    }
+
+    fn insert_hook_event(&mut self, event: &HookEventRow) -> StoreResult<i64> {
+        self.require_session(event.session_id)?;
+        let id = next_id(self.hook_events.iter().filter_map(|e| e.id));
+        let mut row = event.clone();
+        row.id = Some(id);
+        self.hook_events.push(row);
+        Ok(id)
     }
 }
 
