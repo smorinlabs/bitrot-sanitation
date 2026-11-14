@@ -512,11 +512,15 @@ impl Services<'_> {
     }
 
     /// Recompute and write an object's status (design §3.5).
+    /// `status_checked_at` moves only when the status changes or `checked`
+    /// says this write confirmed it against the facts (design §2, FR-OBJ-4b);
+    /// `updated_at` moves on every write.
     fn refresh(
         tx: &mut dyn StoreTx,
         id: ObjectId,
         requested: Option<(Status, &str)>,
         needs_validation: Option<bool>,
+        checked: bool,
         now: &str,
     ) -> Result<ObjectSummary, BrotError> {
         let o = require_object(tx, id)?;
@@ -538,7 +542,11 @@ impl Services<'_> {
                 status,
                 reason,
                 needs_validation: needs_validation.unwrap_or(o.needs_validation),
-                checked_at: now.to_owned(),
+                checked_at: if checked || status != o.status {
+                    now.to_owned()
+                } else {
+                    o.status_checked_at.clone()
+                },
                 now: now.to_owned(),
             },
         )?;
@@ -695,7 +703,7 @@ impl Services<'_> {
                 self.insert_blocker(tx, actor, id, b, &now)?;
             }
             let requested = revive.then_some((Status::Active, "registered again"));
-            let object = Self::refresh(tx, id, requested, Some(nv), &now)?;
+            let object = Self::refresh(tx, id, requested, Some(nv), false, &now)?;
             Ok(Registered {
                 object,
                 created,
@@ -867,7 +875,7 @@ impl Services<'_> {
                 &json!({"status": status}),
                 &now,
             )?;
-            Self::refresh(tx, id, Some((status, reason)), None, &now)
+            Self::refresh(tx, id, Some((status, reason)), None, false, &now)
         })
     }
 
@@ -895,7 +903,7 @@ impl Services<'_> {
                 created_at: now.clone(),
             })?;
             self.log(tx, actor, Action::Note, Some(id), &json!({}), &now)?;
-            Self::refresh(tx, id, None, None, &now)
+            Self::refresh(tx, id, None, None, false, &now)
         })
     }
 
@@ -926,7 +934,7 @@ impl Services<'_> {
                 &json!({"depends_on": depends_on, "added": added}),
                 &now,
             )?;
-            Self::refresh(tx, id, None, None, &now)
+            Self::refresh(tx, id, None, None, false, &now)
         })
     }
 
@@ -965,7 +973,7 @@ impl Services<'_> {
                 &now,
             )?;
             let requested = keep.then_some((Status::Keep, "validated: keep"));
-            Self::refresh(tx, id, requested, Some(false), &now)
+            Self::refresh(tx, id, requested, Some(false), true, &now)
         })
     }
 
@@ -1017,7 +1025,7 @@ impl Services<'_> {
             let requested =
                 (verified != Verified::Exists).then_some((Status::Cleaned, why.as_str()));
             Ok(MarkCleaned {
-                object: Self::refresh(tx, id, requested, None, &now)?,
+                object: Self::refresh(tx, id, requested, None, true, &now)?,
                 verified,
             })
         })?;
@@ -1051,7 +1059,7 @@ impl Services<'_> {
             require_object(tx, object)?;
             let actor = self.actor(tx, caller, &now)?;
             let id = self.insert_blocker(tx, actor, object, &b, &now)?;
-            Self::refresh(tx, object, None, None, &now)?;
+            Self::refresh(tx, object, None, None, false, &now)?;
             tx.blocker(id)?
                 .map(Into::into)
                 .ok_or_else(|| not_found(format!("blocker {id}")))
@@ -1110,7 +1118,7 @@ impl Services<'_> {
                     &json!({"blocker": id, "note": note}),
                     &now,
                 )?;
-                Self::refresh(tx, b.object_id, None, None, &now)?;
+                Self::refresh(tx, b.object_id, None, None, false, &now)?;
             }
             tx.blocker(id)?
                 .map(Into::into)
@@ -1336,6 +1344,57 @@ mod tests {
         assert!(
             !w.register(Source::Agent).needs_validation,
             "explicit revival"
+        );
+    }
+
+    #[test]
+    fn only_status_changes_and_checks_confirm_the_status() {
+        let w = World::new();
+        let svc = w.svc();
+        let human = caller(Source::Human);
+        let first = w.register(Source::Human);
+        let other = svc
+            .register(
+                &human,
+                &RegisterRequest {
+                    type_key: "pr".to_owned(),
+                    raw: RawLocator::new("https://github.com/o/x/pull/12", "/Users/s"),
+                    origin: "test".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap()
+            .object;
+        let id = first.id;
+        let checked = first.status_checked_at.clone();
+
+        let o = svc.object_note(&human, id, "a note").unwrap();
+        assert_eq!(o.status_checked_at, checked, "note");
+        assert!(o.updated_at > first.updated_at, "note bumps updated_at");
+        let o = svc.object_link(&human, id, other.id).unwrap();
+        assert_eq!(o.status_checked_at, checked, "link");
+        let o = w.register(Source::Human);
+        assert_eq!(o.status_checked_at, checked, "re-register");
+
+        svc.blocker_add(
+            &human,
+            id,
+            &BlockerSpec::Agent {
+                text: "wait".to_owned(),
+                reference: None,
+            },
+            Path::new("/Users/s"),
+        )
+        .unwrap();
+        let after_block = w.object(id);
+        assert_eq!(after_block.status, Status::Blocked);
+        assert!(after_block.status_checked_at > checked, "status change");
+
+        let o = svc.object_validate(&human, id, false).unwrap();
+        assert!(
+            o.status_checked_at > after_block.status_checked_at,
+            "validate is a check"
         );
     }
 }

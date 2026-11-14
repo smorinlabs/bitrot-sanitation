@@ -13,7 +13,7 @@ expression: "json(&h.ok(&[\"brot\", \"object\", \"list\", \"-o\", \"json\"]))"
       "orphaned": false,
       "registrations": 1,
       "status": "blocked",
-      "status_checked_at": "2026-11-12T09:00:00.004Z",
+      "status_checked_at": "2026-11-12T09:00:00.002Z",
       "status_reason": "2 open blockers",
       "subtype": null,
       "trust": "human",

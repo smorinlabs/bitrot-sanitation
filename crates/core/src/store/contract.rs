@@ -89,6 +89,7 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     action_entries_carry_identity(&make());
     blockers_drive_status(&make());
     primitives_round_trip(&make());
+    status_checked_at_tracks_checks(&make());
 }
 
 fn idempotent_registration(store: &dyn Store) {
@@ -495,4 +496,25 @@ fn primitives_round_trip(store: &dyn Store) {
     let detail = svc.session_view(&SessionRef::Id(s)).expect("session view");
     assert_eq!(detail.summary.harness, Harness::Codex);
     assert!(detail.object_ids.is_empty());
+}
+
+/// FR-OBJ-4b, design §2: a write that neither changes the status nor checks
+/// it moves `updated_at` but leaves `status_checked_at` alone.
+fn status_checked_at_tracks_checks(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let human = caller(Source::Human, None);
+    let first = svc
+        .register(&human, &file("out.csv"))
+        .expect("register")
+        .object;
+    let noted = svc
+        .object_note(&human, first.id, "still here")
+        .expect("note");
+    assert_eq!(noted.status_checked_at, first.status_checked_at);
+    assert!(noted.updated_at > first.updated_at);
+    let validated = svc
+        .object_validate(&human, first.id, false)
+        .expect("validate");
+    assert!(validated.status_checked_at > first.status_checked_at);
 }
