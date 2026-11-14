@@ -456,6 +456,41 @@ fn require_explicit(caller: &Caller, verb: &str, id: ObjectId) -> Result<(), Bro
     .with_hint("run it from an agent session or a terminal"))
 }
 
+/// Refuse a write to an object that a clean has claimed (design §9 stage 10).
+fn refuse_cleaning(current: Status, verb: &str, id: ObjectId) -> Result<(), BrotError> {
+    if current != Status::Cleaning {
+        return Ok(());
+    }
+    Err(BrotError::new(
+        ErrorCode::CleanClaimRefused,
+        format!("{id} is being cleaned; cannot {verb} it"),
+    ))
+}
+
+/// Refuse a status change that does not apply to `current`: `BROT508` while
+/// cleaning, else `BROT503`.
+fn refuse_transition(
+    current: Status,
+    allowed: bool,
+    verb: &str,
+    id: ObjectId,
+) -> Result<(), BrotError> {
+    refuse_cleaning(current, verb, id)?;
+    if allowed {
+        return Ok(());
+    }
+    Err(BrotError::new(
+        ErrorCode::NotCleanable,
+        format!("cannot {verb} {id}: it is {current}"),
+    )
+    .with_hint(format!("run 'brot object view {id}'")))
+}
+
+/// Whether `keep` may pin an object in `current` status.
+const fn pinnable(current: Status) -> bool {
+    matches!(current, Status::Active | Status::Blocked | Status::Ready)
+}
+
 fn require_object(r: &dyn StoreRead, id: ObjectId) -> Result<ObjectRow, BrotError> {
     r.object(id)?
         .ok_or_else(|| not_found(format!("object {id}")))
@@ -868,27 +903,10 @@ impl Services<'_> {
         let now = self.now();
         store::write(self.store, |tx| {
             let current = require_object(tx, id)?.status;
-            let allowed = match status {
-                Status::Keep => matches!(current, Status::Active | Status::Blocked | Status::Ready),
-                _ => current == Status::Keep,
-            };
-            if current == Status::Cleaning {
-                return Err(BrotError::new(
-                    ErrorCode::CleanClaimRefused,
-                    format!("{id} is being cleaned; it cannot be updated"),
-                ));
-            }
-            if !allowed {
-                let verb = if status == Status::Keep {
-                    "pin"
-                } else {
-                    "unpin"
-                };
-                return Err(BrotError::new(
-                    ErrorCode::NotCleanable,
-                    format!("cannot {verb} {id}: it is {current}"),
-                )
-                .with_hint(format!("run 'brot object view {id}'")));
+            if status == Status::Keep {
+                refuse_transition(current, pinnable(current), "pin", id)?;
+            } else {
+                refuse_transition(current, current == Status::Keep, "unpin", id)?;
             }
             let actor = self.actor(tx, caller, &now)?;
             self.log(
@@ -965,9 +983,12 @@ impl Services<'_> {
     /// `object validate [--keep]` (FR-OBJ-5b): only an agent or a human
     /// validates, so a `hook` or `unattributed` caller is refused.
     ///
+    /// `--keep` follows the `object update --status keep` pin rule.
+    ///
     /// # Errors
-    /// `BROT402` for a `hook` or `unattributed` caller; `BROT301`; storage
-    /// failure.
+    /// `BROT402` for a `hook` or `unattributed` caller; `BROT301`; `BROT508`
+    /// for a `cleaning` object; `BROT503` for `--keep` on an object that is
+    /// not `active`, `blocked`, or `ready`; storage failure.
     pub fn object_validate(
         &self,
         caller: &Caller,
@@ -977,7 +998,12 @@ impl Services<'_> {
         require_explicit(caller, "validate", id)?;
         let now = self.now();
         store::write(self.store, |tx| {
-            require_object(tx, id)?;
+            let current = require_object(tx, id)?.status;
+            if keep {
+                refuse_transition(current, pinnable(current), "validate --keep", id)?;
+            } else {
+                refuse_cleaning(current, "validate", id)?;
+            }
             let actor = self.actor(tx, caller, &now)?;
             self.log(
                 tx,
@@ -1060,7 +1086,8 @@ impl Services<'_> {
     /// `blocker add` (FR-OBJ-6, 7, 7a).
     ///
     /// # Errors
-    /// `BROT201` for an invalid spec; `BROT301`; storage failure.
+    /// `BROT201` for an invalid spec; `BROT301`; `BROT508` for a `cleaning`
+    /// object; storage failure.
     pub fn blocker_add(
         &self,
         caller: &Caller,
@@ -1071,7 +1098,11 @@ impl Services<'_> {
         let b = self.new_blocker(spec, cwd)?;
         let now = self.now();
         store::write(self.store, |tx| {
-            require_object(tx, object)?;
+            refuse_cleaning(
+                require_object(tx, object)?.status,
+                "add a blocker to",
+                object,
+            )?;
             let actor = self.actor(tx, caller, &now)?;
             let id = self.insert_blocker(tx, actor, object, &b, &now)?;
             Self::refresh(tx, object, None, None, false, &now)?;
@@ -1441,5 +1472,55 @@ mod tests {
                 .unwrap();
             assert_eq!(o.status, Status::Active, "{source}");
         }
+    }
+
+    #[test]
+    fn validate_keep_follows_the_pin_rule() {
+        for &current in Status::ALL {
+            let w = World::new();
+            let id = w.register(Source::Hook).id;
+            seed_status(&w, id, current);
+            let result = w.svc().object_validate(&caller(Source::Human), id, true);
+            if matches!(current, Status::Active | Status::Blocked | Status::Ready) {
+                assert_eq!(result.unwrap().status, Status::Keep, "{current}");
+            } else {
+                let want = if current == Status::Cleaning {
+                    ErrorCode::CleanClaimRefused
+                } else {
+                    ErrorCode::NotCleanable
+                };
+                assert_eq!(result.unwrap_err().code, want, "{current}");
+                let o = w.object(id);
+                assert_eq!(o.status, current, "{current}");
+                assert!(o.needs_validation, "{current}");
+            }
+        }
+    }
+
+    #[test]
+    fn validate_and_blocker_add_refuse_a_cleaning_object() {
+        let w = World::new();
+        let human = caller(Source::Human);
+        let id = w.register(Source::Hook).id;
+        seed_status(&w, id, Status::Cleaning);
+        let e = w.svc().object_validate(&human, id, false).unwrap_err();
+        assert_eq!(e.code, ErrorCode::CleanClaimRefused);
+        assert!(w.object(id).needs_validation);
+        let e = w
+            .svc()
+            .blocker_add(
+                &human,
+                id,
+                &BlockerSpec::Agent {
+                    text: "wait".to_owned(),
+                    reference: None,
+                },
+                Path::new("/Users/s"),
+            )
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::CleanClaimRefused);
+        let blockers = store::read(&w.store, |r| r.blockers(Some(id))).unwrap();
+        assert!(blockers.is_empty());
+        assert_eq!(w.object(id).status, Status::Cleaning);
     }
 }
