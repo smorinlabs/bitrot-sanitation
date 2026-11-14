@@ -809,7 +809,7 @@ stale-after = "6h"
 | `BROT402` | 4 | Trust level not allowed for this action (check command, `--as-human`, `--force` without TTY, `object validate` or unpin from a `hook`/`unattributed` caller) |
 | `BROT501` | 5 | Database schema newer than this binary |
 | `BROT502` | 5 | Stored status was stale; corrected (only reported under `--dry-run`), clean refused (FR-OBJ-4c) |
-| `BROT503` | 5 | Not cleanable: blockers, `needs_validation`, or `keep`; also `object mark-cleaned` finding the object still present (the check is recorded), and a pin or unpin from a status that does not allow it (§2) |
+| `BROT503` | 5 | Not cleanable: blockers, `needs_validation`, or `keep`; also `object mark-cleaned` finding the object still present (the check is recorded), a pin or unpin from a status that does not allow it (§2), and `object mark-cleaned` on a `keep` object (unpin it first) |
 | `BROT504` | 5 | Type check refused (overridable) |
 | `BROT505` | 5 | Deny list (never overridable) |
 | `BROT506` | 5 | Sanity pass refused (overridable) |
