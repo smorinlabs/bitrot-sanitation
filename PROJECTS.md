@@ -158,14 +158,15 @@ error[BROT201]: 'brot object' requires a subcommand
 - Session-start triggers and FYI (P04), cleaning (P05).
 
 ### Tests & Tasks
-- [ ] [P03-TS01] Scope tests on the §7 worked example (A, B, S, F): default scopes {1}, {1,2}, {2}, {3} plus the hint; missing link falls back to D-7; cycles terminate; `proptest` equivalence of both stores' scope walks
+- [x] [P03-TS01] Scope tests on the §7 worked example (A, B, S, F): default scopes {1}, {1,2}, {2}, {3} plus the hint; missing link falls back to D-7; cycles terminate; `proptest` equivalence of both stores' scope walks
 - [ ] [P03-TS02] `doctor` report-only writes exactly one action row and no other change (FR-STAT-9); `--fix` writes the corrections
 - [ ] [P03-TS03] Evaluation contract (C3, C8): port failure gives `unknown`, never satisfies a blocker; types evaluate only declared conditions
-- [ ] [P03-TS04] Liveness: PID gone plus stale transcript gives `presumed-dead`; objects become `orphaned`; `session adopt` clears it
+- [x] [P03-TS04] Liveness: PID gone plus stale transcript gives `presumed-dead`; objects become `orphaned`; `session adopt` clears it
 - [ ] [P03-TS05] `db export` then `db import` round-trips; `db prune --dry-run` lists only `cleaned`/`gone` rows past the date; prune exports first
 - [ ] [P03-T01] `evaluate` for `path-absent`, `branch-merged`, `pr-merged-or-closed` (via `GhCli`), `object-cleaned`
-- [ ] [P03-T02] D-21 recursive scope query and fork hint; FR-SES-5 cleanup state
-- [ ] [P03-T03] Liveness checks and `orphaned` flag; `object adopt`, `session adopt`, `session link` (human only)
+- [x] [P03-T02] D-21 recursive scope query and fork hint; FR-SES-5 cleanup state
+- [x] [P03-T03] Liveness checks and `orphaned` flag; `object adopt`, `session adopt`, `session link` (human only)
+      As built: the scope walk ignores evaluation-type actions (`blocker-evaluate`, `doctor`, `doctor-fix`, `check-run`, `import`, `prune`); a `presumed-dead` session that acts again is `active` again; `blocker list` also lists objects that need validation (FR-OBJ-5c). Liveness for Muse and OpenCode sessions is not checked yet (their native session lists are unverified), so those sessions are never presumed dead; `liveness.stale-after` is fixed at 6 h.
 - [ ] [P03-T04] `doctor` with `--fix`, `--discover`, and scope flags; the `--all` network warning
 - [ ] [P03-T05] `blocker evaluate`; `evaluate.triggers` config, with `scheduled` reserved
 - [ ] [P03-T06] `db export|import|prune`
