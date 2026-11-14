@@ -274,6 +274,7 @@ fn write_rolls_back_on_error(store: &dyn Store) {
     req.blockers.push(BlockerSpec::Checked {
         condition: ConditionKind::ObjectCleaned,
         reference: "obj_999".to_owned(),
+        base: None,
     });
     let err = svc
         .register(&caller(Source::Human, None), &req)
@@ -392,6 +393,7 @@ fn blockers_drive_status(store: &dyn Store) {
     let pr = BlockerSpec::Checked {
         condition: ConditionKind::PrMergedOrClosed,
         reference: "HTTPS://GitHub.com/o/x/pull/7/files".to_owned(),
+        base: None,
     };
     let b1 = svc.blocker_add(&human, o, &pr, "/w".as_ref()).expect("add");
     assert_eq!(

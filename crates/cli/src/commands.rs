@@ -283,6 +283,10 @@ pub enum BlockerCmd {
         /// Free-text condition brot lists but never evaluates
         #[arg(long)]
         text: Option<String>,
+        /// branch-merged: the branch it must be merged into (default: the
+        /// remote default branch git recorded, refs/remotes/origin/HEAD)
+        #[arg(long, value_name = "BRANCH", requires = "condition")]
+        base: Option<String>,
     },
     /// List unresolved blockers in scope, agent blockers first
     List {
@@ -342,6 +346,7 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                 refs.into_iter().map(move |reference| BlockerSpec::Checked {
                     condition,
                     reference,
+                    base: None,
                 })
             };
             let blockers = checked(ConditionKind::PrMergedOrClosed, a.blocked_by_pr)
@@ -399,11 +404,13 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             condition,
             reference,
             text,
+            base,
         }) => {
             let spec = match (condition, text) {
                 (Some(c), _) => BlockerSpec::Checked {
                     condition: c.into(),
                     reference: reference.unwrap_or_default(),
+                    base,
                 },
                 (None, Some(text)) => BlockerSpec::Agent { text, reference },
                 (None, None) => {

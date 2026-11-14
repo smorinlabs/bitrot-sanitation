@@ -320,3 +320,60 @@ fn failures_map_to_codes() {
         "BROT402"
     );
 }
+
+/// P03-T07: `blocker add` stores canonical branch and cloud references,
+/// and `blocker list` shows them readably.
+#[test]
+fn checked_references_are_canonical() {
+    use bitrot_sanitation_core::fakes::FakeRepo;
+    let mut h = scenario();
+    h.fs.dir("/Users/s/r/x/.git").dir("/Users/s/r/x/src");
+    h.git.repo(FakeRepo {
+        common_dir: "/Users/s/r/x/.git".into(),
+        worktrees: vec!["/Users/s/r/x".into()],
+        remotes: std::collections::BTreeMap::new(),
+        refs: ["refs/heads/main".to_owned(), "refs/heads/feat".to_owned()].into(),
+    });
+    h.env.cwd = Some("/Users/s/r/x/src".into());
+    let add = |h: &Harness, extra: &[&str]| {
+        let mut args = vec!["brot", "blocker", "add", "obj_2"];
+        args.extend_from_slice(extra);
+        h.ok(&args)
+    };
+    assert_eq!(
+        add(
+            &h,
+            &[
+                "--condition",
+                "branch-merged",
+                "--ref",
+                "feat",
+                "--base",
+                "main"
+            ]
+        ),
+        "blk_3  obj_2  checked  open  branch-merged refs/heads/feat into refs/heads/main in /Users/s/r/x/.git\n"
+    );
+    assert_eq!(
+        add(
+            &h,
+            &[
+                "--condition",
+                "cloud-gone",
+                "--ref",
+                "gcp/p/us-central1/run.service/api"
+            ]
+        ),
+        "blk_4  obj_2  checked  open  cloud-gone gcp/p/us-central1/run.service/api\n"
+    );
+    for bad in [
+        &["--condition", "branch-merged", "--ref", "feat"][..],
+        &["--condition", "cloud-gone", "--ref", "api"],
+        &["--condition", "path-absent", "--ref", "x", "--base", "main"],
+        &["--text", "wait", "--base", "main"],
+    ] {
+        let mut args = vec!["brot", "blocker", "add", "obj_2"];
+        args.extend_from_slice(bad);
+        assert_eq!(h.err(&args), "BROT201", "{bad:?}");
+    }
+}

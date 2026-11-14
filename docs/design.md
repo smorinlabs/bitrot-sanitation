@@ -703,7 +703,7 @@ Every flag is long-form kebab-case (R3.3). Short letters are only the reserved o
 | `object clean` | `--mode` | `quarantine\|trash\|hard` | Defaults from config (§13) |
 | | `--dry-run`, `-y/--yes`, `-f/--force`, `--force-agent`, `--reason <text>`, `--fail-fast` | bool / string | §9 stages 7–9; R6.3 |
 | `object mark-cleaned` | `--note` | string | — |
-| `blocker add` | `--condition`, `--ref`, `--text` | §12.1 | `--condition` with `--ref` gives a checked blocker; `--text` gives an agent blocker |
+| `blocker add` | `--condition`, `--ref`, `--text`, `--base` | §12.1 | `--condition` with `--ref` gives a checked blocker; `--text` gives an agent blocker. As built (P03): references are canonical (FR-OBJ-7). `branch-merged` resolves `--ref` like `object register --type branch` (repository from the cwd, a local branch only) and stores `<ref> into <base> in <common-git-dir>`; `--base <branch>` (`branch-merged` only) names the base, else git's recorded `refs/remotes/origin/HEAD`, else `BROT201`. The base is resolved once, at add time. `cloud-gone` must be a cloud locator (`BROT201` otherwise) |
 | `blocker list` | `--mine`, `--all`, `--session <id>` | scope | — |
 | `blocker resolve` | `--note` | string | — |
 | `blocker evaluate` | `--session <id>`, `--all`, `--trigger <name>` | scope / enum | `--trigger` is set by the session-start child |

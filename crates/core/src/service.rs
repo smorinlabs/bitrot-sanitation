@@ -24,6 +24,8 @@ use crate::types::{
     Existence, Locator, RawLocator, TypeRegistry, canonical_pr_url, display_locator,
 };
 
+mod evaluate;
+
 /// Facts about this machine and binary, recorded on every action
 /// (FR-OBJ-11, FR-HOOK-5b). The facade gathers them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +68,8 @@ pub enum BlockerSpec {
         condition: ConditionKind,
         /// The reference (URL, path, object ID, …).
         reference: String,
+        /// `branch-merged` only: the base branch (`--base`).
+        base: Option<String>,
     },
     /// Free text, with an optional exact reference.
     Agent {
@@ -622,10 +626,16 @@ impl Services<'_> {
             BlockerSpec::Checked {
                 condition,
                 reference,
+                base,
             } => {
                 let r = reference.trim();
                 if r.is_empty() {
                     return Err(usage(format!("condition {condition} needs a --ref")));
+                }
+                if base.is_some() && *condition != ConditionKind::BranchMerged {
+                    return Err(usage(format!(
+                        "--base applies only to branch-merged, not {condition}"
+                    )));
                 }
                 let exact = match condition {
                     ConditionKind::PrMergedOrClosed => canonical_pr_url(r)?,
@@ -637,7 +647,9 @@ impl Services<'_> {
                     ConditionKind::ObjectCleaned => {
                         r.parse::<ObjectId>().map_err(usage)?.to_string()
                     }
-                    ConditionKind::BranchMerged | ConditionKind::CloudGone => r.to_owned(),
+                    ConditionKind::BranchMerged | ConditionKind::CloudGone => {
+                        self.checked_reference(*condition, r, base.as_deref(), cwd)?
+                    }
                 };
                 Ok(NewBlocker {
                     kind: BlockerKind::Checked,
