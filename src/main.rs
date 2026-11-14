@@ -85,7 +85,7 @@ fn runtime_parts() -> Parts {
         codex_thread_id: var("CODEX_THREAD_ID"),
         muse_session_id: var("MUSE_SESSION_ID"),
         stdin_tty: io::stdin().is_terminal(),
-        cwd: std::env::current_dir().unwrap_or_else(|_| "/".into()),
+        cwd: std::env::current_dir().ok(),
     };
     let open = Box::new(|| -> Result<Arc<dyn Store>, BrotError> {
         let dirs = Dirs::from_process_env().map_err(|e| {

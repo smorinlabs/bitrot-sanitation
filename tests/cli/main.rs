@@ -201,3 +201,74 @@ fn group_without_subcommand_is_usage_error_with_group_help() {
         }
     }
 }
+
+/// Run the binary from `dir` after removing `dir`, so the process starts
+/// with a working directory that no longer exists.
+#[cfg(unix)]
+fn brot_in_removed_dir(dir: &std::path::Path, db: &std::path::Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("sh");
+    cmd.timeout(Duration::from_secs(10))
+        .env_remove("BROT_OUTPUT")
+        .env("BROT_DB", db)
+        .arg("-c")
+        .arg(r#"cd "$1" && rmdir "$1" && shift 2 && exec "$BROT_BIN" "$@""#)
+        .arg("sh")
+        .arg(dir)
+        .arg("unused")
+        .args(args)
+        .env("BROT_BIN", env!("CARGO_BIN_EXE_brot"));
+    cmd
+}
+
+/// A deleted working directory fails the command instead of resolving
+/// relative locators against `/`; help and version still work.
+#[cfg(unix)]
+#[test]
+fn removed_cwd_fails_instead_of_resolving_against_root() {
+    let root = support::temp_dir("gone-cwd");
+    let db = root.join("db").join("brot.db");
+    let gone = |name: &str| {
+        let d = root.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    };
+    brot_in_removed_dir(
+        &gone("a"),
+        &db,
+        &["object", "register", "notes.txt", "--type", "file"],
+    )
+    .assert()
+    .code(1)
+    .stdout("")
+    .stderr(starts_with("error[BROT101]: "))
+    .stderr(contains("current directory"));
+    let out = brot_in_removed_dir(
+        &gone("b"),
+        &db,
+        &[
+            "object",
+            "register",
+            "notes.txt",
+            "--type",
+            "file",
+            "--json",
+        ],
+    )
+    .assert()
+    .code(1)
+    .stdout("")
+    .get_output()
+    .stderr
+    .clone();
+    let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(value["error"]["code"], "BROT101");
+    assert!(!db.exists(), "no database should be created");
+    brot_in_removed_dir(&gone("c"), &db, &["--help"])
+        .assert()
+        .success()
+        .stdout(contains("Usage: brot"));
+    brot_in_removed_dir(&gone("d"), &db, &["--version"])
+        .assert()
+        .success()
+        .stdout(starts_with("brot "));
+}
