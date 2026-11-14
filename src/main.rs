@@ -293,6 +293,9 @@ fn main() -> ExitCode {
     let committed = Arc::new(AtomicBool::new(false));
     let refresh_child = is_refresh_child(&args);
     let expired = Arc::new(AtomicBool::new(false));
+    if refresh_child && !bitrot_sanitation::refresh::child_may_run() {
+        return ExitCode::SUCCESS;
+    }
     if refresh_child {
         // The session-start refresh (design §5) is bounded in time. At its
         // deadline the watchdog sets the expiry flag, which is not an

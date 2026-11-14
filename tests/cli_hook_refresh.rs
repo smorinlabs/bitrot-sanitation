@@ -401,3 +401,81 @@ fn a_repeated_opencode_session_created_starts_one_refresh() {
         .unwrap();
     assert_eq!(n, 1);
 }
+
+/// Review X5: relative `BROT_DB` and `BROT_CONFIG` mean what they meant to
+/// the hook, although the child runs in `/`: it evaluates the hook's
+/// database with the hook's configuration and creates no other database.
+#[test]
+fn relative_database_and_config_paths_follow_the_hook() {
+    let env = Env::new("refresh-relative").with_pr_blocker();
+    let cfg = env.dir.join("cfg/brot_config.toml");
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    std::fs::write(&cfg, "[evaluate]\ntriggers = [\"session-start\"]\n").unwrap();
+    let payload = format!(
+        r#"{{"session_id":"S1","source":"resume","cwd":"{}"}}"#,
+        env.dir.display()
+    );
+    let out = env
+        .cmd()
+        .current_dir(&env.dir)
+        .env("BROT_DB", "data/brot/brot.db")
+        .env("BROT_CONFIG", "cfg/brot_config.toml")
+        .args(["hook", "claude-code", "session-start"])
+        .write_stdin(payload)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    env.wait_for_refresh();
+    let log = std::fs::read_to_string(env.dir.join("state/brot/hook.log")).unwrap_or_default();
+    assert!(!log.contains("BROT"), "the child failed: {log}");
+    assert_eq!(env.gh_calls(), 1, "the child evaluated");
+    assert_eq!(env.blocker_state(), "satisfied", "in the hook's database");
+    assert!(!std::path::Path::new("/data/brot/brot.db").exists());
+    let dbs: Vec<_> = walk(&env.dir)
+        .into_iter()
+        .filter(|p| p.file_name().is_some_and(|n| n == "brot.db"))
+        .collect();
+    assert_eq!(dbs, std::slice::from_ref(&env.db), "no second database");
+}
+
+/// Review X5: the child never creates a database. Started for a database
+/// that is gone, it logs and exits without creating one.
+#[test]
+fn the_child_never_creates_a_database() {
+    let env = Env::new("refresh-nodb");
+    let missing = env.dir.join("gone/brot.db");
+    let out = env
+        .cmd()
+        .env("BROT_DB", &missing)
+        .args([
+            "blocker",
+            "evaluate",
+            "--session",
+            "ses_1",
+            "--trigger",
+            "session-start",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(!missing.exists(), "no database created");
+    assert!(!missing.parent().unwrap().exists(), "no directory created");
+    let log = std::fs::read_to_string(env.dir.join("state/brot/hook.log")).unwrap();
+    assert!(
+        log.contains("background refresh skipped: no database"),
+        "{log}"
+    );
+}
+
+fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}

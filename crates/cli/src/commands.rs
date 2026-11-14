@@ -625,7 +625,7 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                     done.len()
                 ));
             }
-            Rendered::Evaluations(done)
+            Rendered::Evaluations(done, left)
         }
         Command::Blocker(BlockerCmd::Resolve { id, note }) => {
             Rendered::Blocker(svc.blocker_resolve(caller, id, note.as_deref())?)

@@ -558,6 +558,32 @@ fn blocker_evaluate_with_the_session_start_trigger_follows_that_trigger() {
     );
 }
 
+/// Review X6: a refresh the deadline cut before any check finished says so,
+/// not "no checked blockers"; JSON carries `left` only when non-zero.
+#[test]
+fn a_refresh_cut_by_its_deadline_says_how_many_were_left() {
+    use bitrot_sanitation_core::config::Trigger;
+    let child = ["brot", "blocker", "evaluate", "--trigger", "session-start"];
+    let mut h = scenario();
+    h.config.evaluate.triggers = vec![Trigger::SessionStart];
+    h.forge.expire_after(0);
+    assert_eq!(
+        h.ok(&child),
+        "0 checked, 1 left: the refresh deadline stopped evaluation\n"
+    );
+    let json: serde_json::Value = serde_json::from_str(&h.ok(&[
+        "brot",
+        "blocker",
+        "evaluate",
+        "--trigger",
+        "session-start",
+        "-o",
+        "json",
+    ]))
+    .unwrap();
+    assert_eq!(json["left"], 1, "{json}");
+}
+
 /// P03 F1: a `branch-merged` blocker on a branch its base already contains
 /// warns on stderr and carries the hint in JSON; `--quiet` drops the
 /// stderr line only.

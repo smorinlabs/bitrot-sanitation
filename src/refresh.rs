@@ -121,6 +121,56 @@ impl ForgePort for DeadlineForge {
     }
 }
 
+/// The path-valued settings the child reads, made absolute exactly as the
+/// hook resolved them (review X5): the child runs in `/`, so a relative
+/// value would name another file there.
+///
+/// - `BROT_DB`: always set, to the database path the hook used
+///   (`BROT_DB`, else `$XDG_DATA_HOME/brot/brot.db`).
+/// - `BROT_CONFIG`: when set and not empty.
+/// - `HOME`: when relative, since every default directory derives from it.
+///   (`XDG_*` values that are relative are ignored by both processes, so
+///   they need nothing.)
+///
+/// A relative value with no readable working directory is passed on
+/// unchanged; the child then refuses on a missing database.
+fn child_env(cwd: Option<&Path>) -> Vec<(&'static str, PathBuf)> {
+    let absolute = |p: PathBuf| match cwd {
+        Some(d) if p.is_relative() => d.join(p),
+        _ => p,
+    };
+    let set = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+    let mut out = Vec::new();
+    if let Some(home) = set("HOME").map(PathBuf::from).filter(|p| p.is_relative()) {
+        out.push(("HOME", absolute(home)));
+    }
+    if let Ok(dirs) = crate::paths::Dirs::from_process_env() {
+        out.push((
+            "BROT_DB",
+            absolute(crate::database_path(&dirs, set("BROT_DB"))),
+        ));
+    }
+    if let Some(cfg) = set("BROT_CONFIG") {
+        out.push(("BROT_CONFIG", absolute(PathBuf::from(cfg))));
+    }
+    out
+}
+
+/// Run first in the refresh child: whether it may go on. The child never
+/// creates a database (review X5): when `BROT_DB`, set by the hook to the
+/// path it used, is missing, relative, or names no file, it logs that and
+/// the caller exits 0 without opening anything.
+#[must_use]
+pub fn child_may_run() -> bool {
+    let ok = std::env::var_os("BROT_DB")
+        .map(PathBuf::from)
+        .is_some_and(|p| p.is_absolute() && p.is_file());
+    if !ok {
+        log_line("background refresh skipped: no database at the path the hook used");
+    }
+    ok
+}
+
 /// Starts the refresh child (see the module docs).
 #[derive(Debug, Clone)]
 pub struct SpawnRefresh {
@@ -164,6 +214,7 @@ impl RefreshPort for SpawnRefresh {
         // refresh reads depends on a project file: `evaluate.triggers` may
         // not be set there (design §13).
         .current_dir("/")
+        .envs(child_env(std::env::current_dir().ok().as_deref()))
         .stdin(Stdio::from(lock))
         .stdout(Stdio::null())
         .stderr(Stdio::null());
