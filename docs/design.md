@@ -575,7 +575,7 @@ Every other git behaviour this section relies on was observed the same day on th
 
 - **No answer is a stop.** A command of this table that fails stops the clean with `BROT103`. brot removes nothing on an answer it did not get.
 
-No `git worktree prune` is ever run: it acts on every worktree in the repository (FR-DEL-6).
+brot itself never runs `git worktree prune`: it acts on every worktree in the repository (FR-DEL-6).
 
 **Remote branches in P05.** brot does not delete a remote branch in P05; that part of FR-DEL-7 is deferred (§9.7). For a remote branch, `brot object clean` runs stages 1 to 5 as for every type and then does what it does for a `cloud` object (§11): it runs nothing, takes no claim, writes no status, and prints on stdout, as the result:
 1. the leased command for a person to run, `git push --force-with-lease=refs/heads/<name>:<sha> <remote> :refs/heads/<name>`. `<sha>` is the SHA of the tracking ref `refs/remotes/<remote>/<name>` that stage 5 read. The lease makes the push fail when the branch has moved on the server. The full ref name keeps a same-named tag from being matched (§9.7);
