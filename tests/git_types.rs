@@ -85,6 +85,31 @@ fn worktree_and_branch_canonicalize_and_locate_with_real_git() {
     );
     assert!(matches!(locate("branch", &remote), Existence::Unknown(_)));
 
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "tok",
+            "https://user:ghp_SECRET@example.invalid/o/x.git",
+        ],
+    );
+    let mut tok = RawLocator::new("main", &repo);
+    tok.remote = Some("tok".into());
+    let tok = canon("branch", &tok);
+    assert_eq!(
+        tok.key,
+        format!("branch:{common}#refs/heads/main@tok=https://example.invalid/o/x.git")
+    );
+    assert!(!format!("{tok:?}").contains("SECRET"));
+
+    // The clone is deleted: every branch recorded in it is gone.
+    std::fs::remove_dir_all(&wt).unwrap();
+    std::fs::remove_dir_all(&repo).unwrap();
+    let reg_branch = reg.get("branch").unwrap();
+    assert_eq!(reg_branch.locate(&fix, &ports).unwrap(), Existence::Gone);
+    assert_eq!(reg_branch.locate(&remote, &ports).unwrap(), Existence::Gone);
+
     // Not-a-repo errors are covered against FakeGit: the temp root here
     // lives under target/, which is itself inside a git work tree.
 }
