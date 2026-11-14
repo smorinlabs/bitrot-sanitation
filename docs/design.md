@@ -472,6 +472,14 @@ No cwd or time correlation is used. When no link exists, the walk returns only t
 - `--all` and `--session <id>` keep their meaning. `--session <id>` applies the same D-21 walk from `<id>`.
 - With no calling session, the default is all objects (FR-OBJ-13a).
 
+As built (P03):
+- The walk is two store reads, `related_sessions` and `related_objects`; results are ordered by ID.
+- The fork hint counts the parent's outstanding objects (not `cleaned` or `gone`), whatever `--status` filter the listing used.
+- `object list` and `blocker list` print one hint per `forked_from` parent. Under `-o json`, the document gains a `hints` array (`kind`, `message`, `session`, `objects`) only when there is a hint. `jsonl` and `name` carry no hint.
+- The inferred-link marker appears on `object list` rows only, as `via_inferred_link` in JSON, omitted when unset.
+- An object is marked when every session that brings it into scope is reached only through an `inferred` link. The rule shown is that of the first inferred link on the path to the lowest such session ID.
+- FR-SES-5: `blocked` when any related object is `blocked`; else `outstanding` when any related object has a status other than `cleaned` or `gone` (so `keep` counts); else `clean`.
+
 ---
 
 ## 8. Status, blockers, and `doctor` (FR-STAT)
@@ -612,6 +620,15 @@ A session is `presumed-dead` when all of these hold:
   - OpenCode: `session_v2` in its DB, read-only.
 
 Liveness is checked by `doctor`, by `object clean`, and by `session list`. Hooks never check it. Presumed-dead sessions mark their related objects `orphaned`. Nothing is auto-cleaned or reassigned. `object adopt` / `session adopt` append `adopt` actions (FR-SES-7).
+
+As built (P03):
+- `LivenessPort` reports a process's start time, a file's mtime, and whether a harness's native list names a session. `liveness_check` computes without writing (for `doctor`); `liveness_apply` writes. `session list` runs `liveness_apply` first.
+- Only `active` sessions are checked. `liveness.stale-after` is the 6 h default until configuration lands.
+- A failed check, a recorded PID without a recorded start time, a missing transcript path, or a missing transcript file keeps the session `active`. A session with no recorded PID is judged by the transcript and the native list alone, as above.
+- The native lists for Muse and OpenCode are not read yet (formats ❓), so those checks fail and their sessions stay `active`.
+- Objects are flagged `orphaned` only when a session goes from `active` to `presumed-dead`, and only those that are outstanding and in no remaining `active` session's scope. A later pass never flags them again, so adoption sticks. Flagging writes no action row, because an action would put the objects in the caller's scope.
+- `object adopt` and `session adopt` need a calling session (`BROT201` without one). Each appends one `adopt` action per object, attributed to the caller, and clears `orphaned`. `session adopt` takes every object in the source session's D-21 scope, whatever its liveness, and refuses the caller's own session.
+- `session link` needs a `human` caller (`BROT402` otherwise), which already requires a terminal on stdin (§10.2). It writes `link_source=human, rule='brot session link'`, is idempotent, and logs a `link` action with no object.
 
 ### 10.5 Hook presence and trust (FR-HOOK-9, 17)
 
