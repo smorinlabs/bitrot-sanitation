@@ -127,3 +127,95 @@ pub(crate) fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         _ => Ok(()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::tests_support::Harness;
+
+    /// Two cleaned objects (their files never existed) and one live file.
+    fn seeded() -> Harness {
+        let h = Harness::new();
+        for name in ["gone-a.txt", "gone-b.txt"] {
+            h.ok(&["brot", "object", "register", name, "--type", "file"]);
+        }
+        h.ok(&["brot", "object", "mark-cleaned", "obj_1"]);
+        h.ok(&["brot", "object", "mark-cleaned", "obj_2"]);
+        h.ok(&[
+            "brot",
+            "object",
+            "register",
+            "tmp/out.csv",
+            "--type",
+            "file",
+        ]);
+        h
+    }
+
+    const DRY: [&str; 6] = [
+        "brot",
+        "db",
+        "prune",
+        "--cleaned-before",
+        "2026-11-13",
+        "--dry-run",
+    ];
+
+    #[test]
+    fn prune_dry_run_table() {
+        insta::assert_snapshot!(seeded().ok(&DRY));
+    }
+
+    #[test]
+    fn prune_dry_run_json() {
+        let h = seeded();
+        let mut args = DRY.to_vec();
+        args.push("--json");
+        insta::assert_snapshot!(h.ok(&args));
+    }
+
+    #[test]
+    fn prune_json() {
+        let h = seeded();
+        insta::assert_snapshot!(h.ok(&[
+            "brot",
+            "db",
+            "prune",
+            "--cleaned-before",
+            "2026-11-13",
+            "--yes",
+            "--json"
+        ]));
+        assert_eq!(h.files.backups.lock().expect("lock").len(), 1);
+    }
+
+    #[test]
+    fn export_to_file_and_import_json() {
+        let h = seeded();
+        insta::assert_snapshot!(
+            "export_to_file_json",
+            h.ok(&[
+                "brot",
+                "db",
+                "export",
+                "--output-file",
+                "/x/e.json",
+                "--json"
+            ])
+        );
+        let bytes = h.files.files.lock().expect("lock")[std::path::Path::new("/x/e.json")].clone();
+        let to = Harness::new();
+        to.files
+            .files
+            .lock()
+            .expect("lock")
+            .insert("/in.json".into(), bytes);
+        insta::assert_snapshot!(
+            "import_json",
+            to.ok(&["brot", "db", "import", "--file", "/in.json", "--json"])
+        );
+        assert_eq!(
+            to.ok(&["brot", "object", "list", "--all", "-o", "name"]),
+            "obj_3\n"
+        );
+    }
+}

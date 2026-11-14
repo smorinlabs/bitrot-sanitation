@@ -231,6 +231,25 @@ mod tests {
     }
 
     #[test]
+    fn the_first_xdg_config_dir_wins() {
+        let root = temp("system-order");
+        let first = root.join("first/brot").join(FILE_NAME);
+        let second = root.join("second/brot").join(FILE_NAME);
+        write(&first, "[liveness]\nstale-after = \"1h\"\n");
+        write(
+            &second,
+            "[liveness]\nstale-after = \"2h\"\n[delete]\nmode = \"trash\"\n",
+        );
+        let c = load(&dirs(&root), &[first, second], None, &root).unwrap();
+        assert_eq!(c.liveness.stale_after.text, "1h");
+        assert_eq!(
+            c.delete.mode,
+            DeleteMode::Trash,
+            "a lower file still contributes"
+        );
+    }
+
+    #[test]
     fn missing_default_files_are_skipped() {
         let root = temp("missing");
         let c = load(&dirs(&root), &[root.join("nope.toml")], None, &root).unwrap();
