@@ -15,9 +15,9 @@ pub use memory::InMemoryStore;
 
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    ActionId, ActionRow, BlockerId, BlockerRow, Harness, NewBlocker, NewObject, NoteRow, ObjectId,
-    ObjectLinkRow, ObjectRow, RegistrationId, RegistrationRow, SessionId, SessionLinkRow,
-    SessionRow, Source, StartSource, StatusUpdate,
+    ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, NewBlocker, NewObject,
+    NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId, RegistrationRow, SessionId,
+    SessionLinkRow, SessionRow, Source, StartSource, StatusUpdate,
 };
 
 /// Result alias for store calls.
@@ -192,6 +192,19 @@ pub trait StoreTx: StoreRead {
         id: BlockerId,
         session: Option<SessionId>,
         note: Option<&str>,
+        now: &str,
+    ) -> StoreResult<()>;
+
+    /// Record one evaluation of a checked blocker (FR-STAT-8): its result
+    /// (`true`, `false`, or `unknown`), the time, and its state after it.
+    ///
+    /// # Errors
+    /// Storage failure, an invalid result, or the blocker does not exist.
+    fn record_evaluation(
+        &mut self,
+        id: BlockerId,
+        result: &str,
+        state: BlockerState,
         now: &str,
     ) -> StoreResult<()>;
 

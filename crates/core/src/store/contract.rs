@@ -92,6 +92,7 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     primitives_round_trip(&make());
     primitives_enforce_constraints(&make());
     status_checked_at_tracks_checks(&make());
+    blocker_evaluations_round_trip(&make());
 }
 
 fn idempotent_registration(store: &dyn Store) {
@@ -738,4 +739,93 @@ fn status_checked_at_tracks_checks(store: &dyn Store) {
         .expect("validate");
     assert_eq!(validated.status_checked_at, first.status_checked_at);
     assert!(validated.updated_at > noted.updated_at);
+}
+
+/// P03-T05 (FR-STAT-8): `record_evaluation` stores the result, the time,
+/// and the state, and refuses a missing blocker or an invalid result.
+fn blocker_evaluations_round_trip(store: &dyn Store) {
+    const NOW: &str = "2026-11-12T09:00:00.000Z";
+    const LATER: &str = "2026-11-12T10:00:00.000Z";
+    let (blocker, other) = write(store, |tx| {
+        let o = tx.insert_object(&NewObject {
+            type_key: "file".to_owned(),
+            subtype: None,
+            locator_key: "file:/w/e".to_owned(),
+            locator_json: "{\"path\":\"/w/e\"}".to_owned(),
+            status: Status::Active,
+            needs_validation: false,
+            status_reason: "registered".to_owned(),
+            now: NOW.to_owned(),
+        })?;
+        let checked = |r: &str| NewBlocker {
+            kind: BlockerKind::Checked,
+            condition: Some(ConditionKind::PathAbsent),
+            reference: Some(r.to_owned()),
+            text: None,
+        };
+        Ok((
+            tx.insert_blocker(o, &checked("/w/e"), None, NOW)?,
+            tx.insert_blocker(o, &checked("/w/f"), None, NOW)?,
+        ))
+    })
+    .expect("seed");
+    write(store, |tx| {
+        tx.record_evaluation(blocker, "false", BlockerState::Open, NOW)
+    })
+    .expect("record false");
+    let b = read(store, |r| r.blocker(blocker))
+        .expect("read")
+        .expect("row");
+    assert_eq!(
+        (
+            b.state,
+            b.last_result.as_deref(),
+            b.last_evaluated_at.as_deref()
+        ),
+        (BlockerState::Open, Some("false"), Some(NOW))
+    );
+    write(store, |tx| {
+        tx.record_evaluation(blocker, "true", BlockerState::Satisfied, LATER)
+    })
+    .expect("record true");
+    let b = read(store, |r| r.blocker(blocker))
+        .expect("read")
+        .expect("row");
+    assert_eq!(
+        (
+            b.state,
+            b.last_result.as_deref(),
+            b.last_evaluated_at.as_deref()
+        ),
+        (BlockerState::Satisfied, Some("true"), Some(LATER))
+    );
+    assert_eq!(
+        (b.resolved_at, b.resolved_by_session, b.resolved_note),
+        (None, None, None),
+        "satisfied is not resolved"
+    );
+    let untouched = read(store, |r| r.blocker(other))
+        .expect("read")
+        .expect("row");
+    assert_eq!(
+        (untouched.last_result, untouched.last_evaluated_at),
+        (None, None)
+    );
+
+    let before = read(store, |r| r.blockers(None)).expect("snapshot");
+    for (label, id, result) in [
+        ("missing blocker", BlockerId(999), "true"),
+        ("invalid result", other, "maybe"),
+    ] {
+        let got = write(store, |tx| {
+            tx.record_evaluation(id, result, BlockerState::Open, LATER)
+        })
+        .map_err(|e| e.code);
+        assert_eq!(got, Err(ErrorCode::Io), "{label}");
+    }
+    assert_eq!(
+        read(store, |r| r.blockers(None)).expect("snapshot"),
+        before,
+        "refused writes change nothing"
+    );
 }

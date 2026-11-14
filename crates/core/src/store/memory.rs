@@ -346,6 +346,29 @@ impl StoreTx for State {
         Ok(())
     }
 
+    fn record_evaluation(
+        &mut self,
+        id: BlockerId,
+        result: &str,
+        state: BlockerState,
+        now: &str,
+    ) -> StoreResult<()> {
+        if !matches!(result, "true" | "false" | "unknown") {
+            return Err(constraint(
+                "CHECK constraint failed: last_result IN ('true','false','unknown')",
+            ));
+        }
+        let b = self
+            .blockers
+            .iter_mut()
+            .find(|b| b.id == id)
+            .ok_or_else(|| constraint(format!("no blocker {id}")))?;
+        b.state = state;
+        b.last_result = Some(result.to_owned());
+        b.last_evaluated_at = Some(now.to_owned());
+        Ok(())
+    }
+
     fn append_action(&mut self, action: &ActionRow) -> StoreResult<ActionId> {
         if let Some(o) = action.object_id {
             self.require_object(o)?;

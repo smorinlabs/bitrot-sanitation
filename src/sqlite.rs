@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bitrot_sanitation_core::model::{
-    ActionId, ActionRow, BlockerId, BlockerRow, Harness, NewBlocker, NewObject, NoteRow, ObjectId,
-    ObjectLinkRow, ObjectRow, RegistrationId, RegistrationRow, SessionId, SessionLinkRow,
-    SessionRow, Source, StartSource, StatusUpdate,
+    ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, NewBlocker, NewObject,
+    NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId, RegistrationRow, SessionId,
+    SessionLinkRow, SessionRow, Source, StartSource, StatusUpdate,
 };
 use bitrot_sanitation_core::store::{Store, StoreRead, StoreResult, StoreTx};
 use bitrot_sanitation_core::{BrotError, ErrorCode};
@@ -742,6 +742,25 @@ impl StoreTx for Db<'_> {
             "UPDATE blockers SET state = 'resolved', resolved_by_session = ?2, \
              resolved_note = ?3, resolved_at = ?4 WHERE id = ?1",
             params![id.0, session.map(|s| s.0), note, now],
+        )?;
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(BrotError::new(ErrorCode::Io, format!("no blocker {id}")))
+        }
+    }
+
+    fn record_evaluation(
+        &mut self,
+        id: BlockerId,
+        result: &str,
+        state: BlockerState,
+        now: &str,
+    ) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE blockers SET state = ?2, last_result = ?3, last_evaluated_at = ?4 \
+             WHERE id = ?1",
+            params![id.0, state.as_str(), result, now],
         )?;
         if n == 1 {
             Ok(())
