@@ -538,8 +538,9 @@ fn is_logging_call(name: &str) -> bool {
 
 /// For each token, whether it is inside the arguments of a logging call:
 /// its innermost enclosing call (a `(` right after a word) is one, through
-/// any object, array or grouping brackets in between. A call inside a
-/// logging call's arguments is not logged.
+/// any object, array or grouping brackets in between. A call or a
+/// function body (`) {`, `=> {`) inside a logging call's arguments is not
+/// logged; an arrow function's expression body (`() => expr`) is.
 fn logged(tokens: &[Js]) -> Vec<bool> {
     let mut stack: Vec<bool> = Vec::new();
     let mut out = Vec::with_capacity(tokens.len());
@@ -551,6 +552,16 @@ fn logged(tokens: &[Js]) -> Vec<bool> {
                 Some(Js::Word(w)) => is_logging_call(w),
                 _ => inside,
             }),
+            // A function body (`) {`, `=> {`) runs code, not a logged
+            // value.
+            Js::Punct('{')
+                if i.checked_sub(1).map(|k| &tokens[k]) == Some(&Js::Punct(')'))
+                    || (i >= 2
+                        && tokens[i - 1] == Js::Punct('>')
+                        && tokens[i - 2] == Js::Punct('=')) =>
+            {
+                stack.push(false);
+            }
             Js::Punct('[' | '{') => stack.push(inside),
             Js::Punct(')' | ']' | '}') => {
                 stack.pop();
@@ -942,6 +953,8 @@ mod tests {
             r#"console.log(spawn("brot", ["hook", "opencode", e]))"#,
             r#"if (ok) { Bun.spawn(["brot", "hook", "opencode", e]) }"#,
             "await $`brot hook opencode tool-after`; console.log('brot')",
+            "logger.debug(() => { $`brot hook opencode x` })",
+            "log(function () { spawn('brot', ['hook', 'opencode', e]) })",
         ];
         for t in still {
             assert_eq!(opencode_plugin_match(t), SourceMatch::Declares, "{t}");
