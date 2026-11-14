@@ -210,26 +210,34 @@ proptest! {
         assert_idempotent("branch", &raw)?;
     }
 
-    /// Stripping credentials is idempotent and leaves no userinfo behind.
+    /// Stripping credentials is idempotent and removes the userinfo, token
+    /// included, from a scheme URL; an scp-like URL is left as it is.
     #[test]
     fn credential_stripping_is_idempotent(
         scheme in "(https?|ssh|git)://",
-        user in "([a-z%0-9]{1,6}(:[a-zA-Z%0-9_@]{0,8})?@)?",
+        user in prop::option::of("[a-z%0-9]{1,6}"),
+        token in prop::option::of("[a-zA-Z%0-9_@]{0,8}"),
         host in "([a-z0-9.-]{1,8}|\\[[0-9a-f:]{2,8}\\])(:[0-9]{1,4})?",
         path in "(/[a-z0-9@._-]{0,6}){0,3}",
         scp in any::<bool>(),
     ) {
         let url = if scp {
-            format!("{}{host}:{}", user.replace(':', "x"), path.trim_start_matches('/'))
+            let login = user.map(|u| format!("{u}@")).unwrap_or_default();
+            format!("{login}{host}:{}", path.trim_start_matches('/'))
         } else {
-            format!("{scheme}{user}{host}{path}")
+            let userinfo = match (user, token) {
+                (None, None) => String::new(),
+                (u, None) => format!("{}@", u.unwrap_or_default()),
+                (u, Some(t)) => format!("{}:SECRET{t}@", u.unwrap_or_default()),
+            };
+            format!("{scheme}{userinfo}{host}{path}")
         };
         let once = git::strip_credentials(&url);
         prop_assert_eq!(git::strip_credentials(&once), once.clone());
-        prop_assert!(!once.contains("SECRET"));
         if scp {
             prop_assert_eq!(&once, &url);
         } else {
+            prop_assert!(!once.contains("SECRET"), "{url} -> {once}");
             let authority = once.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
             prop_assert!(!authority.contains('@'), "{url} -> {once}");
         }
