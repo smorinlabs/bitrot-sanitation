@@ -74,6 +74,63 @@ fn gh_cli_kills_a_hung_gh() {
     );
 }
 
+#[cfg(unix)]
+fn script(dir: &Path, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let gh = dir.join("gh");
+    std::fs::write(&gh, format!("#!/bin/sh\n{body}")).expect("write the stub gh");
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755))
+        .expect("make the stub gh executable");
+    gh
+}
+
+/// Review E3: a `gh` that leaves a background child holding its output
+/// pipe open still returns as soon as `gh` itself exits.
+#[cfg(unix)]
+#[test]
+fn gh_cli_does_not_wait_for_a_grandchild_holding_the_pipe() {
+    use std::time::{Duration, Instant};
+    let dir = support::temp_dir("grandchild-gh");
+    let gh = script(&dir, "sleep 10 &\necho '{\"state\":\"MERGED\"}'\n");
+    let start = Instant::now();
+    let got = GhCli::with_program(&gh).pr_state("https://github.com/o/x/pull/1");
+    assert_eq!(got.unwrap(), PrState::Merged);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// Review E3: a pending signal stops the wait and kills `gh`.
+#[cfg(unix)]
+#[test]
+fn gh_cli_stops_waiting_when_cancelled() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let dir = support::temp_dir("cancel-gh");
+    let gh = script(&dir, "exec sleep 10\n");
+    let flag = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&flag);
+    let cli = GhCli::with_program(&gh).with_cancel(Arc::new(move || seen.load(Ordering::SeqCst)));
+    let setter = Arc::clone(&flag);
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        setter.store(true, Ordering::SeqCst);
+    });
+    let start = Instant::now();
+    let e = cli.pr_state("https://github.com/o/x/pull/1").unwrap_err();
+    t.join().unwrap();
+    assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "{e}");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(cli.cancelled());
+}
+
 #[test]
 fn gh_cli_without_gh_is_an_error() {
     let dir = support::temp_dir("nogh");

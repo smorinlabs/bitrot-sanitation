@@ -176,6 +176,12 @@ pub trait ForgePort: Send + Sync {
     /// # Errors
     /// The forge tool is missing, not authenticated, or failed.
     fn pr_state(&self, url: &str) -> io::Result<PrState>;
+
+    /// Whether the user asked to stop (SIGINT or SIGTERM): evaluation
+    /// checks it between blockers and then writes nothing.
+    fn cancelled(&self) -> bool {
+        false
+    }
 }
 
 /// The ports `evaluate` may use: the local ones plus the network-capable

@@ -8,7 +8,7 @@ use serde_json::json;
 
 use super::{Actor, BlockerView, Scope, Services};
 use crate::context::Caller;
-use crate::error::BrotError;
+use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     Action, BlockerKind, BlockerRow, BlockerState, ConditionKind, ObjectId, ObjectRow, Status,
 };
@@ -171,6 +171,12 @@ impl Services<'_> {
             return Ok(Vec::new());
         }
         let results = self.evaluate_timed(candidates, forge);
+        if forge.cancelled() {
+            return Err(BrotError::new(
+                ErrorCode::Interrupted,
+                "interrupted; nothing was written",
+            ));
+        }
         let now = self.now();
         let mut out = store::write(self.store, |tx| {
             // Read-only, like doctor: evaluating revives or creates no
@@ -198,18 +204,21 @@ impl Services<'_> {
             forge,
         };
         candidates.sort_by_key(|b| (b.condition != Some(ConditionKind::PrMergedOrClosed), b.id));
-        candidates
-            .into_iter()
-            .map(|b| {
-                let at = self.now();
-                let tri = self.evaluate_one(&b, &ports);
-                Timed {
-                    blocker: b,
-                    tri,
-                    at,
-                }
-            })
-            .collect()
+        let mut out = Vec::new();
+        for b in candidates {
+            // A pending signal stops between blockers (review E3).
+            if forge.cancelled() {
+                break;
+            }
+            let at = self.now();
+            let tri = self.evaluate_one(&b, &ports);
+            out.push(Timed {
+                blocker: b,
+                tri,
+                at,
+            });
+        }
+        out
     }
 
     /// Evaluate each candidate outside any transaction (NFR-2a: a
@@ -1043,5 +1052,43 @@ mod tests {
         );
         let last = store::read(&w.store, |r| r.actions(None)).unwrap();
         assert_eq!(last.last().unwrap().session_id, None);
+    }
+
+    /// A forge that reports a pending signal once it has been called.
+    struct CancelsAfterOneCall(std::sync::atomic::AtomicBool);
+
+    impl crate::ports::ForgePort for CancelsAfterOneCall {
+        fn pr_state(&self, _url: &str) -> std::io::Result<PrState> {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(PrState::Merged)
+        }
+        fn cancelled(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// Review E3: a signal noticed between blockers stops the evaluation,
+    /// which then writes nothing and fails with BROT901.
+    #[test]
+    fn a_cancelled_evaluation_writes_nothing() {
+        let w = World::new();
+        let a = w.object();
+        let pr = w.block(a, ConditionKind::PrMergedOrClosed, PR);
+        let path = w.block(a, ConditionKind::PathAbsent, "/r/x/src/never.rs");
+        let forge = CancelsAfterOneCall(std::sync::atomic::AtomicBool::new(false));
+        let before = store::read(&w.store, |r| r.actions(None)).unwrap().len();
+        let e = w
+            .svc()
+            .blocker_evaluate(&human(), Scope::All, &forge)
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Interrupted);
+        for id in [pr, path] {
+            let r = w.row(id);
+            assert_eq!((r.state, r.last_result), (BlockerState::Open, None), "{id}");
+        }
+        assert_eq!(
+            store::read(&w.store, |r| r.actions(None)).unwrap().len(),
+            before
+        );
     }
 }
