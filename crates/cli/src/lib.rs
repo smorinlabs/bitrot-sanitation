@@ -106,7 +106,8 @@ pub struct CallEnv {
     /// Whether stdin is a terminal.
     pub stdin_tty: bool,
     /// The working directory; `None` when it cannot be read (for
-    /// example, it was deleted). Commands then fail with `BROT101`.
+    /// example, it was deleted). Only resolving a relative path then fails,
+    /// with `BROT101`.
     pub cwd: Option<PathBuf>,
 }
 
@@ -341,12 +342,6 @@ where
         on_behalf_of: g.on_behalf_of.clone(),
     })
     .map_err(fail)?;
-    let cwd = rt.env.cwd.as_deref().ok_or_else(|| {
-        fail(
-            BrotError::new(ErrorCode::Io, "the current directory cannot be read")
-                .with_hint("it may have been deleted; cd to an existing directory and retry"),
-        )
-    })?;
     let store = (rt.open_store)().map_err(fail)?;
     let svc = Services {
         store: store.as_ref(),
@@ -368,7 +363,7 @@ where
     let origin = origin_from_argv(&argv);
     let call = Call {
         caller: &caller,
-        cwd,
+        cwd: rt.env.cwd.as_deref(),
         origin: &origin,
     };
     let result = commands::execute(command, &svc, &call).map_err(fail)?;

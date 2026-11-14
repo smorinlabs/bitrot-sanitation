@@ -118,7 +118,7 @@ obj_1  file  /Users/s/tmp/out.csv  active  (human, 2 registrations)
 - [x] [P07-T01] Refuse `INSERT OR REPLACE` onto existing `action_log` rows (migration 2, `action_log_no_replace`) — finding 1
 - [x] [P07-T02] `object validate` and unpin need an `agent` or `human` caller (`BROT402`) — finding 2
 - [x] [P07-T03] Strip userinfo from `scheme://` remote URLs before storing; leave scp-style addresses as is — finding 3
-- [x] [P07-T04] Fail with `BROT101` when the working directory cannot be read, instead of resolving against `/` — finding 4
+- [x] [P07-T04] When the working directory cannot be read, fail with `BROT101` only where a relative path must be resolved (a relative locator, a relative or omitted `--repo`, a relative blocker `--ref`), instead of resolving against `/`; absolute paths, URLs and commands that need no cwd still work — finding 4
 - [x] [P07-T05] An existing final path component takes its on-disk case, so `F.TXT` and `f.txt` are one object (owner decision Q1.A) — finding 5
 - [x] [P07-T06] A local branch whose repository is deleted is `gone`, not a git error; a remote branch is `unknown`, because it may still exist on the server — finding 6
 - [x] [P07-T07] Pin only from `active`/`blocked`/`ready`, unpin only from `keep`; `validate --keep` follows the same rule; `cleaning` refuses with `BROT508` — finding 7
