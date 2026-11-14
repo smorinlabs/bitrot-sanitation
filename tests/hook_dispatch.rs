@@ -1167,8 +1167,8 @@ fn d3_an_ended_session_that_acts_is_active_again() {
     let s = w.session(Harness::ClaudeCode, CC_ID);
     assert_eq!(s.liveness, Liveness::Ended);
 
-    // A subagent stop ends the child and does not reopen it; the parent,
-    // which the stop also names, is active again.
+    // A subagent stop ends the child and reopens nothing: neither the
+    // child nor the ended parent it names (N3).
     w.fixture(
         Harness::ClaudeCode,
         "subagent-stop",
@@ -1184,7 +1184,7 @@ fn d3_an_ended_session_that_acts_is_active_again() {
     assert_eq!(child.end_reason.as_deref(), Some("subagent-stop"));
     assert_eq!(
         w.session(Harness::ClaudeCode, CC_ID).liveness,
-        Liveness::Active
+        Liveness::Ended
     );
 
     // Compaction from an ended session reopens it too.
@@ -1209,6 +1209,77 @@ fn d3_an_ended_session_that_acts_is_active_again() {
     assert_eq!(r.problem, None);
     assert_eq!(
         w.session(Harness::ClaudeCode, CC_ID).liveness,
+        Liveness::Active
+    );
+}
+
+#[test]
+fn n1_a_relative_workdir_registers_nothing_from_the_outer_repository() {
+    let w = World::new().with_repo();
+    let bash = |input: Value| {
+        serde_json::json!({
+            "session_id": "m", "cwd": DEMO, "tool_name": "bash", "tool_input": input,
+            "tool_response": "{\"exit_code\":0,\"output\":\"\"}",
+        })
+        .to_string()
+    };
+    let r = w.hook(
+        Harness::Muse,
+        "post-tool-use",
+        bash(serde_json::json!({"command": "git branch x-fix", "workdir": "proj"})).as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!((r.outcome, r.problem), (HookOutcome::Ok, None));
+    assert!(
+        w.objects().is_empty(),
+        "the outer repository's branch is not registered"
+    );
+
+    // Without a workdir the session directory is the starting directory.
+    w.hook(
+        Harness::Muse,
+        "post-tool-use",
+        bash(serde_json::json!({"command": "git branch x-fix"})).as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(w.objects().len(), 1);
+}
+
+#[test]
+fn n3_a_subagent_stop_never_reopens_its_ended_parent() {
+    let w = World::new().under_claude();
+    start(&w, Harness::ClaudeCode, "A", "startup");
+    end(&w, Harness::ClaudeCode, "A", "clear");
+    w.hook(
+        Harness::ClaudeCode,
+        "subagent-stop",
+        br#"{"session_id":"A","agent_id":"ag1"}"#,
+        &HookEnv::default(),
+    );
+    let a = w.session(Harness::ClaudeCode, "A");
+    assert_eq!(a.liveness, Liveness::Ended);
+    assert_eq!(a.end_reason.as_deref(), Some("clear"));
+    assert!(a.ended_at.is_some());
+    start(&w, Harness::ClaudeCode, "N", "clear");
+    assert_eq!(
+        continues(&w),
+        [tuple(
+            "N",
+            "continues",
+            "A",
+            "inferred",
+            "same-process-clear"
+        )]
+    );
+    // A subagent start from the parent still reopens it.
+    w.hook(
+        Harness::ClaudeCode,
+        "subagent-start",
+        br#"{"session_id":"A","agent_id":"ag2"}"#,
+        &HookEnv::default(),
+    );
+    assert_eq!(
+        w.session(Harness::ClaudeCode, "A").liveness,
         Liveness::Active
     );
 }

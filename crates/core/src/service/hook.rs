@@ -328,7 +328,16 @@ impl HookHandler<'_> {
         child_stopping: bool,
         now: &str,
     ) -> StoreResult<(SessionRow, SessionRow)> {
-        let p = self.touch(tx, harness, parent, StartSource::Unknown, false, now)?;
+        // A `SubagentStop` reopens nothing: neither the child it ends nor
+        // the parent it names, whose end facts the same-process rule reads.
+        let p = self.touch(
+            tx,
+            harness,
+            parent,
+            StartSource::Unknown,
+            child_stopping,
+            now,
+        )?;
         let c = self.touch(
             tx,
             harness,

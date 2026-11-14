@@ -556,6 +556,57 @@ fn payload_ids_are_bounded_and_directories_must_be_absolute() {
     ));
 }
 
+/// N1: a relative shell `workdir` is unknown even when the session
+/// directory is absolute; it never falls back to the session directory.
+/// An absent `workdir` still does.
+#[test]
+fn a_relative_workdir_does_not_fall_back_to_the_session_directory() {
+    let env = HookEnv::default();
+    let shell_cwd =
+        |h: Harness, event: &str, payload: Value| match the_event(parsed(h, event, &payload, &env))
+            .kind
+        {
+            EventKind::ToolUsed {
+                tool: ToolUse::Shell { cwd, .. },
+            } => cwd,
+            other => panic!("{other:?}"),
+        };
+    let muse = |workdir: Option<&str>| {
+        let mut input = json!({"command": "git branch foo"});
+        if let Some(w) = workdir {
+            input["workdir"] = json!(w);
+        }
+        shell_cwd(
+            Harness::Muse,
+            "post-tool-use",
+            json!({"session_id": "s", "cwd": "/w/outer", "tool_name": "bash",
+                   "tool_input": input, "tool_response": "{\"exit_code\":0}"}),
+        )
+    };
+    let opencode = |workdir: Option<&str>| {
+        let mut input = json!({"command": "git branch foo"});
+        if let Some(w) = workdir {
+            input["workdir"] = json!(w);
+        }
+        shell_cwd(
+            Harness::OpenCode,
+            "tool-after",
+            json!({"tool": "shell", "sessionID": "s", "status": "completed",
+                   "directory": "/w/outer", "input": input,
+                   "result": {"output": {"output": "", "exitCode": 0}}}),
+        )
+    };
+    for f in [&muse as &dyn Fn(Option<&str>) -> Option<PathBuf>, &opencode] {
+        assert_eq!(f(Some("proj")), None, "relative workdir: unknown");
+        assert_eq!(f(Some("/w/abs")), Some(PathBuf::from("/w/abs")));
+        assert_eq!(
+            f(None),
+            Some(PathBuf::from("/w/outer")),
+            "absent: session dir"
+        );
+    }
+}
+
 /// E5: a `post-tool-use` without a `tool_response` object is a failed
 /// command; a `hook_event_name` that disagrees with the event is an error.
 #[test]
