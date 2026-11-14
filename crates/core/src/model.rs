@@ -440,6 +440,20 @@ pub struct SessionRow {
     pub harness_pid_started: Option<String>,
     /// When liveness was last checked (design §10.4).
     pub liveness_checked_at: Option<String>,
+    /// The harness's reason for ending it (`clear` drives the same-process
+    /// `continues` rule, design §10.3).
+    pub end_reason: Option<String>,
+    /// When a hook last wrote for it.
+    pub last_event_at: Option<String>,
+}
+
+/// How a session ended (design §10.3), written with `liveness = ended`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEnd {
+    /// The harness's reason, as sent.
+    pub reason: String,
+    /// When.
+    pub at: String,
 }
 
 /// The process facts liveness reads (design §10.4), written together.

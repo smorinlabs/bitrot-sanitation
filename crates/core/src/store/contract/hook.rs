@@ -1,13 +1,19 @@
 //! Contract cases for the `hook_events` primitives (P04-T01):
-//! `insert_hook_event` and `hook_events`, and their export round trip.
+//! `insert_hook_event` and `hook_events`, and their export round trip;
+//! and the session primitives the hook dispatcher writes (P04-T03):
+//! `set_session_start`, `set_session_end`, `set_last_event`.
 
-use crate::model::{Harness, HookEventRow, HookOutcome, SessionId, StartSource};
+use crate::model::{
+    Harness, HookEventRow, HookOutcome, Liveness, SessionEnd, SessionId, StartSource,
+};
 use crate::store::{Store, read, write};
 
 pub(super) fn run<S: Store>(make: &impl Fn() -> S) {
     hook_events_round_trip(&make());
     hook_events_refuse_an_unknown_session(&make());
     hook_events_export_and_import(&make(), &make());
+    session_hook_primitives_round_trip(&make());
+    session_hook_columns_export_and_import(&make(), &make());
 }
 
 fn row(session: Option<SessionId>, event: &str, outcome: HookOutcome) -> HookEventRow {
@@ -88,5 +94,98 @@ fn hook_events_export_and_import(from: &dyn Store, to: &dyn Store) {
     assert_eq!(
         read(from, |r| r.hook_events()).expect("from"),
         read(to, |r| r.hook_events()).expect("to")
+    );
+}
+
+const T1: &str = "2026-11-14T09:01:00.000Z";
+const T2: &str = "2026-11-14T09:02:00.000Z";
+
+fn session_hook_primitives_round_trip(store: &dyn Store) {
+    let s = seed(store);
+    let row = read(store, |r| r.session(s))
+        .expect("read")
+        .expect("session");
+    assert_eq!(
+        (row.end_reason, row.last_event_at, row.start_cwd),
+        (None, None, None)
+    );
+    write(store, |tx| {
+        tx.set_session_start(s, StartSource::Clear, Some("/w/repo"))?;
+        tx.set_last_event(s, T1)?;
+        tx.set_session_end(
+            s,
+            Some(&SessionEnd {
+                reason: "clear".to_owned(),
+                at: T2.to_owned(),
+            }),
+        )
+    })
+    .expect("writes");
+    let row = read(store, |r| r.session(s))
+        .expect("read")
+        .expect("session");
+    assert_eq!(row.start_source, Some(StartSource::Clear));
+    assert_eq!(row.start_cwd.as_deref(), Some("/w/repo"));
+    assert_eq!(row.last_event_at.as_deref(), Some(T1));
+    assert_eq!(row.liveness, Liveness::Ended);
+    assert_eq!(row.end_reason.as_deref(), Some("clear"));
+    assert_eq!(row.ended_at.as_deref(), Some(T2));
+
+    // Reopening (a resumed session keeps its ID) clears the end facts.
+    write(store, |tx| {
+        tx.set_session_end(s, None)?;
+        tx.set_session_start(s, StartSource::Resume, None)
+    })
+    .expect("reopen");
+    let row = read(store, |r| r.session(s))
+        .expect("read")
+        .expect("session");
+    assert_eq!(row.liveness, Liveness::Active);
+    assert_eq!((row.end_reason, row.ended_at), (None, None));
+    assert_eq!(row.start_source, Some(StartSource::Resume));
+    assert_eq!(row.start_cwd, None, "start_cwd is written as given");
+
+    let missing = SessionId(99);
+    assert!(
+        write(store, |tx| tx.set_session_start(
+            missing,
+            StartSource::Startup,
+            None
+        ))
+        .is_err()
+    );
+    assert!(write(store, |tx| tx.set_last_event(missing, T1)).is_err());
+    assert!(write(store, |tx| tx.set_session_end(missing, None)).is_err());
+}
+
+fn session_hook_columns_export_and_import(from: &dyn Store, to: &dyn Store) {
+    let s = seed(from);
+    write(from, |tx| {
+        tx.set_session_start(s, StartSource::Startup, Some("/w/repo"))?;
+        tx.set_last_event(s, T1)?;
+        tx.set_session_end(
+            s,
+            Some(&SessionEnd {
+                reason: "logout".to_owned(),
+                at: T2.to_owned(),
+            }),
+        )
+    })
+    .expect("writes");
+    let snap = read(from, |r| r.snapshot()).expect("snapshot");
+    let exported = &snap.tables["sessions"][0];
+    assert_eq!(exported["end_reason"], "logout");
+    assert_eq!(exported["last_event_at"], T1);
+    assert_eq!(exported["start_cwd"], "/w/repo");
+    let tables: crate::dbio::Tables = snap
+        .tables
+        .iter()
+        .filter(|(k, _)| k.as_str() != "meta")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    write(to, |tx| tx.import_tables(&tables)).expect("import");
+    assert_eq!(
+        read(from, |r| r.session(s)).expect("from"),
+        read(to, |r| r.session(s)).expect("to")
     );
 }

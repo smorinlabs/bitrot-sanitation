@@ -2,7 +2,7 @@
 //!
 //! Rows use the SQLite column names. The fake models fewer columns than the
 //! schema (no `notes.id`, `session_links.created_at`, or the session columns
-//! no primitive writes, such as `end_reason`) and
+//! no primitive writes, such as `last_fyi_at`) and
 //! holds no `quarantine_items`; it emits and accepts only what it models.
 
 use std::str::FromStr;
@@ -54,6 +54,7 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
                     "started_at": x.started_at, "ended_at": x.ended_at,
                     "harness_pid": x.harness_pid, "harness_pid_started": x.harness_pid_started,
                     "liveness_checked_at": x.liveness_checked_at,
+                    "end_reason": x.end_reason, "last_event_at": x.last_event_at,
                 }))
             })
             .collect(),
@@ -274,6 +275,8 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 "harness_pid",
                 "harness_pid_started",
                 "liveness_checked_at",
+                "end_reason",
+                "last_event_at",
             ])?;
             let id = SessionId(c.int("id")?);
             unique(s.sessions.iter().any(|x| x.id == id), table)?;
@@ -290,6 +293,8 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 harness_pid: c.opt_int("harness_pid")?,
                 harness_pid_started: c.opt_str("harness_pid_started")?,
                 liveness_checked_at: c.opt_str("liveness_checked_at")?,
+                end_reason: c.opt_str("end_reason")?,
+                last_event_at: c.opt_str("last_event_at")?,
             });
             Ok(())
         }

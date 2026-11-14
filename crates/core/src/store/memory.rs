@@ -13,8 +13,8 @@ use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState, Harness, HookEventRow,
     Liveness, NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
-    RegistrationRow, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource,
-    StatusUpdate,
+    RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
+    StartSource, StatusUpdate,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -344,6 +344,8 @@ impl StoreTx for State {
             harness_pid: None,
             harness_pid_started: None,
             liveness_checked_at: None,
+            end_reason: None,
+            last_event_at: None,
         });
         Ok(id)
     }
@@ -524,6 +526,35 @@ impl StoreTx for State {
         s.harness_pid = process.harness_pid;
         s.harness_pid_started
             .clone_from(&process.harness_pid_started);
+        Ok(())
+    }
+
+    fn set_session_start(
+        &mut self,
+        id: SessionId,
+        source: StartSource,
+        cwd: Option<&str>,
+    ) -> StoreResult<()> {
+        let s = self.session_mut(id)?;
+        s.start_source = Some(source);
+        s.start_cwd = cwd.map(str::to_owned);
+        Ok(())
+    }
+
+    fn set_session_end(&mut self, id: SessionId, end: Option<&SessionEnd>) -> StoreResult<()> {
+        let s = self.session_mut(id)?;
+        s.liveness = if end.is_some() {
+            Liveness::Ended
+        } else {
+            Liveness::Active
+        };
+        s.end_reason = end.map(|e| e.reason.clone());
+        s.ended_at = end.map(|e| e.at.clone());
+        Ok(())
+    }
+
+    fn set_last_event(&mut self, id: SessionId, at: &str) -> StoreResult<()> {
+        self.session_mut(id)?.last_event_at = Some(at.to_owned());
         Ok(())
     }
 

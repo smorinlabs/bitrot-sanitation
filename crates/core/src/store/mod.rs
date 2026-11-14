@@ -18,8 +18,8 @@ use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     Action, ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, HookEventRow,
     Liveness, NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
-    RegistrationRow, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource,
-    StatusUpdate,
+    RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
+    StartSource, StatusUpdate,
 };
 
 /// Action kinds that do not relate a session to an object by intent, so
@@ -298,6 +298,31 @@ pub trait StoreTx: StoreRead {
     /// # Errors
     /// Storage failure, or the session does not exist.
     fn set_session_process(&mut self, id: SessionId, process: &SessionProcess) -> StoreResult<()>;
+
+    /// Write how a session started and its starting directory, as given.
+    ///
+    /// # Errors
+    /// Storage failure, or the session does not exist.
+    fn set_session_start(
+        &mut self,
+        id: SessionId,
+        source: StartSource,
+        cwd: Option<&str>,
+    ) -> StoreResult<()>;
+
+    /// `Some`: mark the session `ended` with its reason and time. `None`:
+    /// make it `active` again and clear both (a resumed session keeps its
+    /// ID).
+    ///
+    /// # Errors
+    /// Storage failure, or the session does not exist.
+    fn set_session_end(&mut self, id: SessionId, end: Option<&SessionEnd>) -> StoreResult<()>;
+
+    /// Write `last_event_at`.
+    ///
+    /// # Errors
+    /// Storage failure, or the session does not exist.
+    fn set_last_event(&mut self, id: SessionId, at: &str) -> StoreResult<()>;
 
     /// Set or clear the `orphaned` flag (FR-OBJ-4d); moves `updated_at`.
     ///

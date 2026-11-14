@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use bitrot_sanitation_core::model::{
     ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, HookEventRow, Liveness,
     NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
-    RegistrationRow, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource,
-    StatusUpdate,
+    RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
+    StartSource, StatusUpdate,
 };
 use bitrot_sanitation_core::store::{Store, StoreRead, StoreResult, StoreTx};
 use bitrot_sanitation_core::{BrotError, ErrorCode};
@@ -396,7 +396,7 @@ fn object_row(r: &Row<'_>) -> rusqlite::Result<ObjectRow> {
 
 const SESSION_COLS: &str = "id, harness, harness_session_id, start_cwd, start_source, \
      transcript_path, liveness, started_at, ended_at, harness_pid, harness_pid_started, \
-     liveness_checked_at";
+     liveness_checked_at, end_reason, last_event_at";
 
 fn session_row(r: &Row<'_>) -> rusqlite::Result<SessionRow> {
     Ok(SessionRow {
@@ -412,6 +412,8 @@ fn session_row(r: &Row<'_>) -> rusqlite::Result<SessionRow> {
         harness_pid: r.get(9)?,
         harness_pid_started: r.get(10)?,
         liveness_checked_at: r.get(11)?,
+        end_reason: r.get(12)?,
+        last_event_at: r.get(13)?,
     })
 }
 
@@ -970,6 +972,45 @@ impl StoreTx for Db<'_> {
                 p.harness_pid,
                 p.harness_pid_started
             ],
+        )?;
+        one_row(n, || format!("no session {id}"))
+    }
+
+    fn set_session_start(
+        &mut self,
+        id: SessionId,
+        source: StartSource,
+        cwd: Option<&str>,
+    ) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE sessions SET start_source = ?2, start_cwd = ?3 WHERE id = ?1",
+            params![id.0, source.as_str(), cwd],
+        )?;
+        one_row(n, || format!("no session {id}"))
+    }
+
+    fn set_session_end(&mut self, id: SessionId, end: Option<&SessionEnd>) -> StoreResult<()> {
+        let liveness = if end.is_some() {
+            Liveness::Ended
+        } else {
+            Liveness::Active
+        };
+        let n = self.exec(
+            "UPDATE sessions SET liveness = ?2, end_reason = ?3, ended_at = ?4 WHERE id = ?1",
+            params![
+                id.0,
+                liveness.as_str(),
+                end.map(|e| e.reason.as_str()),
+                end.map(|e| e.at.as_str())
+            ],
+        )?;
+        one_row(n, || format!("no session {id}"))
+    }
+
+    fn set_last_event(&mut self, id: SessionId, at: &str) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE sessions SET last_event_at = ?2 WHERE id = ?1",
+            params![id.0, at],
         )?;
         one_row(n, || format!("no session {id}"))
     }
