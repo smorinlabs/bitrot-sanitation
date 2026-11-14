@@ -114,6 +114,13 @@ pub fn blocker_hints(b: &BlockerView) -> Vec<String> {
         .collect()
 }
 
+/// One check's result and the time it ran (review E2).
+pub(super) struct Timed {
+    blocker: BlockerRow,
+    tri: Option<Tri>,
+    at: String,
+}
+
 /// One blocker evaluated by `blocker evaluate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BlockerEvaluation {
@@ -163,11 +170,46 @@ impl Services<'_> {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        let results = self.evaluate_all(candidates, forge);
+        let results = self.evaluate_timed(candidates, forge);
         let now = self.now();
-        store::write(self.store, |tx| {
-            self.record_evaluations(tx, caller, &results, &mut None, &now)
-        })
+        let mut out = store::write(self.store, |tx| {
+            // Read-only, like doctor: evaluating revives or creates no
+            // session (review E4).
+            let actor = super::doctor::observed_actor(tx, caller)?;
+            self.record_timed(tx, actor, &results, &now)
+        })?;
+        out.sort_by_key(|e| e.blocker.id);
+        Ok(out)
+    }
+
+    /// Evaluate each candidate outside any transaction, network checks
+    /// (`pr-merged-or-closed`) first and local ones last, so a local result
+    /// is as fresh as possible when written. Each result carries the time
+    /// taken just before its own check (review E2), so "as of" is never
+    /// later than what the check saw. `None` marks `object-cleaned`, which
+    /// is read from the store when recorded.
+    pub(super) fn evaluate_timed(
+        &self,
+        mut candidates: Vec<BlockerRow>,
+        forge: &dyn ForgePort,
+    ) -> Vec<Timed> {
+        let ports = EvalPorts {
+            local: self.ports,
+            forge,
+        };
+        candidates.sort_by_key(|b| (b.condition != Some(ConditionKind::PrMergedOrClosed), b.id));
+        candidates
+            .into_iter()
+            .map(|b| {
+                let at = self.now();
+                let tri = self.evaluate_one(&b, &ports);
+                Timed {
+                    blocker: b,
+                    tri,
+                    at,
+                }
+            })
+            .collect()
     }
 
     /// Evaluate each candidate outside any transaction (NFR-2a: a
@@ -178,16 +220,9 @@ impl Services<'_> {
         candidates: Vec<BlockerRow>,
         forge: &dyn ForgePort,
     ) -> Vec<(BlockerRow, Option<Tri>)> {
-        let ports = EvalPorts {
-            local: self.ports,
-            forge,
-        };
-        candidates
+        self.evaluate_timed(candidates, forge)
             .into_iter()
-            .map(|b| {
-                let tri = self.evaluate_one(&b, &ports);
-                (b, tri)
-            })
+            .map(|t| (t.blocker, t.tri))
             .collect()
     }
 
@@ -203,8 +238,37 @@ impl Services<'_> {
         actor: &mut Option<Actor>,
         now: &str,
     ) -> Result<Vec<BlockerEvaluation>, BrotError> {
+        let actor = match *actor {
+            Some(a) => a,
+            None => *actor.insert(self.actor(tx, caller, now)?),
+        };
+        let timed: Vec<Timed> = results
+            .iter()
+            .map(|(b, tri)| Timed {
+                blocker: b.clone(),
+                tri: tri.clone(),
+                at: now.to_owned(),
+            })
+            .collect();
+        self.record_timed(tx, actor, &timed, now)
+    }
+
+    /// [`Services::record_evaluations`] with each result's own check time
+    /// as its `last_evaluated_at`; `object-cleaned`, read here, gets `now`.
+    pub(super) fn record_timed(
+        &self,
+        tx: &mut dyn StoreTx,
+        actor: Actor,
+        results: &[Timed],
+        now: &str,
+    ) -> Result<Vec<BlockerEvaluation>, BrotError> {
         let mut out = Vec::new();
-        for (b, tri) in results {
+        for Timed {
+            blocker: b,
+            tri,
+            at,
+        } in results
+        {
             let Some(current) = tx.blocker(b.id)? else {
                 continue;
             };
@@ -214,21 +278,17 @@ impl Services<'_> {
             if current.state == BlockerState::Resolved || skipped {
                 continue;
             }
-            let tri = match tri {
-                Some(t) => t.clone(),
-                None => object_cleaned(tx, current.reference.as_deref())?,
+            let (tri, at) = match tri {
+                Some(t) => (t.clone(), at.as_str()),
+                None => (object_cleaned(tx, current.reference.as_deref())?, now),
             };
             let state = next_state(&tri, current.state);
-            tx.record_evaluation(b.id, tri.as_str(), state, now)?;
+            tx.record_evaluation(b.id, tri.as_str(), state, at)?;
             let changed = state != current.state;
             if changed {
-                let a = match *actor {
-                    Some(a) => a,
-                    None => *actor.insert(self.actor(tx, caller, now)?),
-                };
                 self.log(
                     tx,
-                    a,
+                    actor,
                     Action::BlockerEvaluate,
                     Some(b.object_id),
                     &json!({
@@ -871,5 +931,117 @@ mod tests {
         })
         .unwrap();
         assert!(listed.is_empty());
+    }
+
+    /// A forge whose call re-creates a path, like a file put back while a
+    /// slow `gh` call runs.
+    struct RecreatingForge<'a> {
+        fs: &'a FakeFs,
+        path: &'static str,
+    }
+
+    impl crate::ports::ForgePort for RecreatingForge<'_> {
+        fn pr_state(&self, _url: &str) -> std::io::Result<PrState> {
+            self.fs.file(self.path);
+            Ok(PrState::Merged)
+        }
+    }
+
+    /// Review E2: network checks run first and each result carries the
+    /// time its own check ran, so a path re-created during a `gh` call is
+    /// seen, not stamped absent as of the end of the run.
+    #[test]
+    fn each_result_carries_the_time_its_check_ran() {
+        let w = World::new();
+        let a = w.object();
+        let path = w.block(a, ConditionKind::PathAbsent, "/r/x/src/later.rs");
+        let pr = w.block(a, ConditionKind::PrMergedOrClosed, PR);
+        let forge = RecreatingForge {
+            fs: &w.fs,
+            path: "/r/x/src/later.rs",
+        };
+        let out = w
+            .svc()
+            .blocker_evaluate(&human(), Scope::All, &forge)
+            .unwrap();
+        let result = |id| out.iter().find(|e| e.blocker.id == id).unwrap().result;
+        assert_eq!(result(pr), "true");
+        assert_eq!(
+            result(path),
+            "false",
+            "the path was back before it was checked"
+        );
+        let (p, q) = (w.row(pr), w.row(path));
+        assert!(
+            p.last_evaluated_at < q.last_evaluated_at,
+            "{:?} then {:?}",
+            p.last_evaluated_at,
+            q.last_evaluated_at
+        );
+        assert_eq!(
+            out.iter().map(|e| e.blocker.id).collect::<Vec<_>>(),
+            vec![path, pr],
+            "output stays in blocker order"
+        );
+    }
+
+    /// Review E4: evaluation resolves the caller read-only: it neither
+    /// revives a presumed-dead session nor creates one.
+    #[test]
+    fn evaluation_does_not_revive_or_create_the_caller_session() {
+        use crate::model::Liveness;
+        let w = World::new();
+        let dead = Caller {
+            session: Some(SessionRef::Harness(Harness::ClaudeCode, "dead".to_owned())),
+            source: Source::Agent,
+        };
+        let a = w.register_file(&dead, OTHER);
+        w.block(a, ConditionKind::PathAbsent, "/r/x/src/never.rs");
+        let sid = store::write(&w.store, |tx| {
+            let s = tx
+                .session_by_harness(Harness::ClaudeCode, "dead")?
+                .expect("session")
+                .id;
+            tx.set_session_liveness(s, Liveness::PresumedDead, "2026-11-12T09:30:00.000Z")?;
+            tx.set_orphaned(a, true, "2026-11-12T09:30:00.000Z")?;
+            Ok(s)
+        })
+        .unwrap();
+        let out = w.evaluate(&dead, Scope::Caller);
+        assert!(out[0].changed, "the blocker flipped");
+        let (session, orphaned) = store::read(&w.store, |r| {
+            Ok((
+                r.session(sid)?.expect("session"),
+                r.object(a)?.expect("object").orphaned,
+            ))
+        })
+        .unwrap();
+        assert_eq!(session.liveness, Liveness::PresumedDead, "not revived");
+        assert!(orphaned, "not adopted");
+        let actions = store::read(&w.store, |r| r.actions(None)).unwrap();
+        let last = actions.last().unwrap();
+        assert_eq!(last.action, Action::BlockerEvaluate);
+        assert_eq!(
+            last.session_id,
+            Some(sid),
+            "attributed to the existing session"
+        );
+
+        // An unseen caller session is not created.
+        let b = w.object();
+        w.block(b, ConditionKind::PathAbsent, "/r/x/src/also-never.rs");
+        let before = store::read(&w.store, |r| r.sessions()).unwrap().len();
+        let stranger = Caller {
+            session: Some(SessionRef::Harness(Harness::Codex, "unseen".to_owned())),
+            source: Source::Agent,
+        };
+        let out = w.evaluate(&stranger, Scope::All);
+        assert!(out.iter().any(|e| e.changed));
+        assert_eq!(
+            store::read(&w.store, |r| r.sessions()).unwrap().len(),
+            before
+        );
+        let last = store::read(&w.store, |r| r.actions(None)).unwrap();
+        assert_eq!(last.last().unwrap().session_id, None);
     }
 }
