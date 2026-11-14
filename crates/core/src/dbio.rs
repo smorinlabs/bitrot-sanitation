@@ -82,10 +82,10 @@ pub fn check_ids(tables: &Tables) -> Result<(), BrotError> {
                     Some((_, floor)) if floor <= MAX_ID => {}
                     _ => return Err(bad(key.to_owned())),
                 }
-            } else if let Some(v) = r.get("id").filter(|v| !v.is_null()) {
-                if !v.as_i64().is_some_and(|i| (1..=MAX_ID).contains(&i)) {
-                    return Err(bad(format!("{table}.id {v}")));
-                }
+            } else if let Some(v) = r.get("id").filter(|v| !v.is_null())
+                && !v.as_i64().is_some_and(|i| (1..=MAX_ID).contains(&i))
+            {
+                return Err(bad(format!("{table}.id {v}")));
             }
         }
     }
