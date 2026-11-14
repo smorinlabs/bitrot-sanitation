@@ -625,7 +625,8 @@ Liveness is checked by `doctor`, by `object clean`, and by `session list`. Hooks
 
 As built (P03):
 - `LivenessPort` reports a process's start time, a file's mtime, and whether a harness's native list names a session. `liveness_check` computes without writing (for `doctor`); `liveness_apply` writes. `session list` runs `liveness_apply` first.
-- Only `active` sessions are checked, so `presumed-dead` is not revived by a later pass. `liveness.stale-after` is the 6 h default until configuration lands.
+- Only `active` sessions are checked. `liveness.stale-after` is the 6 h default until configuration lands.
+- A `presumed-dead` session that acts again is alive. Any write whose caller resolves to it sets it `active` in the same transaction and clears `orphaned` on the objects in its scope, which now have an active session. A liveness pass never revives a session by itself.
 - A failed check, a recorded PID without a recorded start time, a missing transcript path, or a missing transcript file keeps the session `active`. A session with no recorded PID is judged by the transcript and the native list alone, as above.
 - The native lists for Muse and OpenCode are not read yet (formats ❓), so those checks fail and their sessions stay `active`.
 - Objects are flagged `orphaned` only when a session goes from `active` to `presumed-dead`, and only those that are outstanding and in no remaining `active` session's scope. A later pass never flags them again, so adoption sticks. Flagging writes no action row, because an action would put the objects in the caller's scope.

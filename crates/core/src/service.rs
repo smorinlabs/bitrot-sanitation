@@ -530,7 +530,8 @@ impl Services<'_> {
     }
 
     /// Resolve the caller's session, creating it on first use when it is
-    /// named by harness identity (design §10.2).
+    /// named by harness identity (design §10.2), and revive it if it was
+    /// presumed dead (design §10.4).
     fn actor(&self, tx: &mut dyn StoreTx, caller: &Caller, now: &str) -> Result<Actor, BrotError> {
         let session = match &caller.session {
             None => None,
@@ -545,6 +546,9 @@ impl Services<'_> {
                 None => Some((tx.insert_session(*h, hid, StartSource::Unknown, now)?, *h)),
             },
         };
+        if let Some((id, _)) = session {
+            liveness::revive(tx, id, now)?;
+        }
         Ok(Actor {
             session,
             source: caller.source,

@@ -152,6 +152,22 @@ fn orphans(r: &dyn StoreRead, dead: &BTreeSet<SessionId>) -> Result<Vec<ObjectId
     Ok(out.into_iter().collect())
 }
 
+/// A `presumed-dead` session that acts again is alive: set it `active` and
+/// clear `orphaned` on the objects in its scope, which now have an active
+/// session. Runs inside the acting write (`Services::actor`).
+pub(super) fn revive(tx: &mut dyn StoreTx, session: SessionId, now: &str) -> Result<(), BrotError> {
+    if tx.session(session)?.map(|s| s.liveness) != Some(Liveness::PresumedDead) {
+        return Ok(());
+    }
+    tx.set_session_liveness(session, Liveness::Active, now)?;
+    for o in tx.related_objects(session)? {
+        if o.orphaned {
+            tx.set_orphaned(o.id, false, now)?;
+        }
+    }
+    Ok(())
+}
+
 fn resolve_session(r: &dyn StoreRead, s: &SessionRef) -> Result<SessionRow, BrotError> {
     match s {
         SessionRef::Id(id) => r.session(*id)?,
@@ -646,6 +662,31 @@ mod tests {
         let report = w.apply();
         assert_eq!(report.orphaned, vec![only]);
         assert!(!w.orphaned(shared));
+    }
+
+    /// A `presumed-dead` session that acts again is alive: the action's
+    /// write sets it `active` and clears `orphaned` in its scope only.
+    #[test]
+    fn a_dead_session_that_acts_again_is_revived() {
+        let w = World::new();
+        let (s, o) = w.session("back", Some(101), true);
+        let (other, oo) = w.session("gone", Some(102), true);
+        w.live
+            .modified_at("/w/back.jsonl", hours_ago(7))
+            .modified_at("/w/gone.jsonl", hours_ago(7));
+        w.apply();
+        assert!(w.orphaned(o) && w.orphaned(oo));
+
+        w.svc()
+            .object_note(&agent("back"), o, "still here")
+            .unwrap();
+        assert_eq!(w.liveness(s), Liveness::Active);
+        assert!(!w.orphaned(o), "its own object has an active session again");
+        assert_eq!(w.liveness(other), Liveness::PresumedDead);
+        assert!(w.orphaned(oo), "objects outside its scope keep the flag");
+
+        let ro = w.register("back", "fresh");
+        assert!(!w.orphaned(ro));
     }
 
     #[test]
