@@ -303,11 +303,15 @@ no checked blockers to evaluate in scope
 - Every fix lands with a test that failed before it
 
 **Out of Scope**
-- Changes to who may set or change a delete or check command (owner decisions, P06 review F3, F4)
+- Changes to who may set or change a delete command, and the pseudo-terminal route past the human-only gate (owner decisions and a D-14 limit, P06 review F3, F4); unrecorded check commands are already refused in P06
 
 ### Tests & Tasks
 - [ ] [P09-T01] The database, its backups and export files are created with mode 0600 (P06 review F13: they hold every check command's argv and up to 4096 bytes of each output stream; `hook.log` is already 0600)
-- [ ] [P09-T02] The shared table row writer also replaces the invisible and direction-changing code points U+061C, U+200B to U+200F, U+2028, U+2029, U+202A to U+202E, U+2060 to U+2064, U+2066 to U+2069 and U+FEFF (P06 review F14; P06 command lines already refuse them)
+- [ ] [P09-T02] The shared table row writer also replaces the invisible and direction-changing code points U+00AD, U+034F, U+061C, U+115F, U+1160, U+180E, U+200B to U+200F, U+2028, U+2029, U+202A to U+202E, U+2060 to U+2069, U+206A to U+206F, U+3164, U+FE00 to U+FE0F, U+FEFF, U+FFA0 and U+E0000 to U+E0FFF (P06 review F14; P06 command lines already print only printable ASCII)
+- [ ] [P09-T03] Error and warning lines on stderr replace control characters as table rows do (P06 review F8 on stderr: a `BROT503` message can carry a stored locator's newline and escape sequence)
+- [ ] [P09-T04] Decide whether check commands run with a fixed working directory (P06 review F2 residual: an interpreter's script argument or `/usr/bin/env name` still resolves against the caller's directory and `PATH`)
+- [x] [P09-T05] The forbidden-name scan in `tests/hook_no_commands.rs` also covers `std::process` in the core-side hook modules, and keeps the facade exceptions explicit (P06 review F17)
+      As built in P06 (`afc46b2`): `NO_PROCESS` is checked in every hook-path module except `src/hook.rs` and `src/refresh.rs`; adding `use std::process::Command;` to `crates/core/src/service/hook.rs` fails the test (checked in round 2)
 - [ ] Regression Test Status
 
 ### Deliverable
@@ -395,9 +399,9 @@ obj_9  cleaned
 - [x] [P06-T02] `cloud-gone` condition, `doctor` and `mark-cleaned` integration, `check-run` logging
       As built: `CommandPort` passed as `Checks::Run` to on-demand `blocker evaluate`, `doctor --fix` and `mark-cleaned` only; the session-start refresh and a report-only `doctor` run none; in-scope objects only, once per call; each run logged at once; `db import` drops check commands (design §11)
 - [x] [P06-T03] Review round (independent review of PR #11: 6 medium, 12 low findings)
-      As built: the printed delete command runs exactly the stored argv in sh, bash and zsh, and none is printed for an argument with a control or invisible character (F1); a check program must be an absolute path, a stored relative one never runs, and every `check-run` records `cwd` and `program` (F2); `object clean` and a line before each check run say who set the command, from the action log (F3, F4; limits of the human-only gate stated in design §11); SIGHUP is handled like SIGTERM (exit 129, `BROT903`), an interrupted run is logged once and aborts the operation (F5); the session-start test really starts a refresh (F6); lows F7–F10 and F15–F18 fixed with tests; F11 as designed, F12 documented; F13 and F14 deferred to P09
+      As built: the printed delete command runs exactly the stored argv in sh, bash and zsh, and none is printed for an argument with a control or invisible character (F1); a check program must be an absolute path, a stored relative one never runs, and every `check-run` records `cwd` and `program` (F2); `object clean` and a line before each check run say who set the command, from the action log (F3, F4; limits of the human-only gate stated in design §11); SIGHUP is handled like SIGTERM (exit 129, `BROT903`), an interrupted run is logged once and aborts the operation (F5); the session-start test really starts a refresh (F6); lows F7–F10 and F15–F18 fixed with tests; F11 as designed, F12 documented; F13 and F14 deferred to P09. Round 2: no legitimate operation reads "not recorded" (contract case matrix, both stores), so a check command no action on this machine set (a direct database write, or one matching only an imported action) never runs and is logged as refused (F3); `-q` drops the pre-run notice in all three commands; command lines print only printable ASCII (F14 for command lines, N2, N3); an unattributed re-registration of an existing cloud object is accepted again (N6); a run never started writes no row (N7); an imported setter is reported as imported (N5); the pseudo-terminal route stays a D-14 limit
 - [x] Regression Test Status
-      `make check`, `just all` (578 tests), `just test-slow` (4 tests, hook latency benchmark included) and `just msrv` pass
+      `make check`, `just all` (584 tests), `just test-slow` (4 tests, hook latency benchmark included) and `just msrv` pass
 
 ### Deliverable
 ```bash
