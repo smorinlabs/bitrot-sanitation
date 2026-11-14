@@ -169,9 +169,12 @@ impl Services<'_> {
         scope: Scope,
         forge: &dyn ForgePort,
     ) -> Result<Vec<BlockerEvaluation>, BrotError> {
-        let candidates = store::read(self.store, |r| {
+        // Resolve the caller first, read-only, so an unknown session fails
+        // before any check (and any network call) runs (review N5).
+        let (actor, candidates) = store::read(self.store, |r| {
+            let actor = super::doctor::observed_actor(r, caller)?;
             let objects = Self::scoped_objects(r, caller, scope)?;
-            evaluation_candidates(r, &objects)
+            Ok((actor, evaluation_candidates(r, &objects)?))
         })?;
         if candidates.is_empty() {
             return Ok(Vec::new());
@@ -184,10 +187,9 @@ impl Services<'_> {
             ));
         }
         let now = self.now();
+        // The actor was resolved read-only, like doctor's: evaluating
+        // revives or creates no session (review E4).
         let mut out = store::write(self.store, |tx| {
-            // Read-only, like doctor: evaluating revives or creates no
-            // session (review E4).
-            let actor = super::doctor::observed_actor(tx, caller)?;
             self.record_timed(tx, actor, &results, &now)
         })?;
         out.sort_by_key(|e| e.blocker.id);
@@ -1078,5 +1080,24 @@ mod tests {
             "{why}"
         );
         assert!(!why.contains("<blocker>"), "{why}");
+    }
+
+    /// Review N5: an unknown `--session ses_N` fails before any check runs.
+    #[test]
+    fn an_unknown_session_fails_before_any_check() {
+        let w = World::new();
+        w.forge.pr(PR, PrState::Merged);
+        let a = w.object();
+        w.block(a, ConditionKind::PrMergedOrClosed, PR);
+        let ghost = Caller {
+            session: Some(SessionRef::Id(crate::model::SessionId(999))),
+            source: Source::Agent,
+        };
+        let e = w
+            .svc()
+            .blocker_evaluate(&ghost, Scope::All, &w.forge)
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotFound);
+        assert!(w.forge.calls().is_empty(), "no network check ran");
     }
 }
