@@ -3,12 +3,182 @@
 
 use std::path::Path;
 
-use super::Services;
+use serde::Serialize;
+use serde_json::json;
+
+use super::{BlockerView, Scope, Services};
+use crate::context::Caller;
 use crate::error::BrotError;
-use crate::model::ConditionKind;
-use crate::types::{RawLocator, branch_merged_reference};
+use crate::model::{
+    Action, BlockerKind, BlockerRow, BlockerState, ConditionKind, ObjectId, Status,
+};
+use crate::ports::{EvalPorts, ForgePort};
+use crate::store::{self, StoreRead};
+use crate::types::{
+    Condition, RawLocator, Tri, branch_merged_reference, condition_owner, evaluate_declared,
+};
+
+/// `object-cleaned`: true only when the target's stored status is
+/// `cleaned` (design §6.2); a missing target is unknown.
+fn object_cleaned(r: &dyn StoreRead, reference: Option<&str>) -> Result<Tri, BrotError> {
+    let Some(id) = reference.and_then(|s| s.parse::<ObjectId>().ok()) else {
+        return Ok(Tri::Unknown(format!(
+            "'{}' is not an object ID",
+            reference.unwrap_or("")
+        )));
+    };
+    Ok(match r.object(id)? {
+        Some(o) if o.status == Status::Cleaned => Tri::True,
+        Some(_) => Tri::False,
+        None => Tri::Unknown(format!("no object {id}")),
+    })
+}
+
+/// One blocker evaluated by `blocker evaluate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BlockerEvaluation {
+    /// The blocker after the evaluation was recorded.
+    pub blocker: BlockerView,
+    /// `true`, `false`, or `unknown`.
+    pub result: &'static str,
+    /// Why the result is `unknown`.
+    pub reason: Option<String>,
+    /// Whether the blocker's state changed (and a `blocker-evaluate`
+    /// action was appended).
+    pub changed: bool,
+}
 
 impl Services<'_> {
+    /// `blocker evaluate` (design §8.2; FR-STAT-5, 8).
+    ///
+    /// # Errors
+    /// Storage failure.
+    ///
+    /// Evaluates every open `checked` blocker on the objects in scope, the
+    /// same objects `blocker list` covers, through the type that owns each
+    /// condition (`object-cleaned` from the store). Evaluation runs outside
+    /// any transaction, since `pr-merged-or-closed` makes a network call
+    /// (NFR-2a). One short write then stores each result and time
+    /// (FR-STAT-8); a `true` result satisfies the blocker, appends a
+    /// `blocker-evaluate` action, and recomputes the object's status in the
+    /// same transaction (FR-OBJ-4a). `false` and `unknown` leave the
+    /// blocker open. A blocker that stopped being open in between is left
+    /// as it is.
+    ///
+    /// The forge is passed in rather than held by [`Services`], so only the
+    /// evaluating commands can reach the network.
+    ///
+    /// # Errors
+    /// Storage failure.
+    pub fn blocker_evaluate(
+        &self,
+        caller: &Caller,
+        scope: Scope,
+        forge: &dyn ForgePort,
+    ) -> Result<Vec<BlockerEvaluation>, BrotError> {
+        let candidates = store::read(self.store, |r| {
+            let objects: Vec<ObjectId> = Self::scoped_objects(r, caller, scope)?
+                .iter()
+                .filter(|o| !matches!(o.status, Status::Cleaned | Status::Gone | Status::Cleaning))
+                .map(|o| o.id)
+                .collect();
+            Ok(r.blockers(None)?
+                .into_iter()
+                .filter(|b| {
+                    b.state == BlockerState::Open
+                        && b.kind == BlockerKind::Checked
+                        && objects.contains(&b.object_id)
+                })
+                .collect::<Vec<_>>())
+        })?;
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ports = EvalPorts {
+            local: self.ports,
+            forge,
+        };
+        let results: Vec<(BlockerRow, Option<Tri>)> = candidates
+            .into_iter()
+            .map(|b| {
+                let tri = self.evaluate_one(&b, &ports);
+                (b, tri)
+            })
+            .collect();
+        let now = self.now();
+        store::write(self.store, |tx| {
+            let mut actor = None;
+            let mut out = Vec::new();
+            for (b, tri) in &results {
+                let Some(current) = tx.blocker(b.id)? else {
+                    continue;
+                };
+                if current.state != BlockerState::Open {
+                    continue;
+                }
+                let tri = match tri {
+                    Some(t) => t.clone(),
+                    None => object_cleaned(tx, current.reference.as_deref())?,
+                };
+                let state = if tri == Tri::True {
+                    BlockerState::Satisfied
+                } else {
+                    BlockerState::Open
+                };
+                tx.record_evaluation(b.id, tri.as_str(), state, &now)?;
+                let changed = state != current.state;
+                if changed {
+                    let a = match actor {
+                        Some(a) => a,
+                        None => *actor.insert(self.actor(tx, caller, &now)?),
+                    };
+                    self.log(
+                        tx,
+                        a,
+                        Action::BlockerEvaluate,
+                        Some(b.object_id),
+                        &json!({
+                            "blocker": b.id,
+                            "condition": current.condition,
+                            "result": tri.as_str(),
+                            "from": current.state,
+                            "to": state,
+                        }),
+                        &now,
+                    )?;
+                    Self::refresh(tx, b.object_id, None, None, false, &now)?;
+                }
+                let blocker = tx
+                    .blocker(b.id)?
+                    .map(BlockerView::from)
+                    .ok_or_else(|| super::not_found(format!("blocker {}", b.id)))?;
+                out.push(BlockerEvaluation {
+                    blocker,
+                    result: tri.as_str(),
+                    reason: match tri {
+                        Tri::Unknown(r) => Some(r),
+                        _ => None,
+                    },
+                    changed,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Evaluate one blocker through its condition's owning type; `None` for
+    /// `object-cleaned`, which is read from the store inside the write.
+    fn evaluate_one(&self, b: &BlockerRow, ports: &EvalPorts<'_>) -> Option<Tri> {
+        let (Some(kind), Some(reference)) = (b.condition, b.reference.as_deref()) else {
+            return Some(Tri::Unknown("the blocker has no condition".to_owned()));
+        };
+        let owner = condition_owner(kind)?;
+        Some(match self.types.get(owner) {
+            Ok(t) => evaluate_declared(t, &Condition { kind, reference }, ports),
+            Err(e) => Tri::Unknown(e.message),
+        })
+    }
+
     /// The canonical stored reference of a `branch-merged` or `cloud-gone`
     /// blocker, made by the owning object type (FR-OBJ-7 "exact
     /// reference").
@@ -45,13 +215,15 @@ impl Services<'_> {
 mod tests {
     use std::path::Path;
 
-    use crate::context::Caller;
+    use crate::context::{Caller, SessionRef};
     use crate::error::ErrorCode;
-    use crate::fakes::{FakeFs, FakeGit, FakeRepo, FixedClock};
-    use crate::model::{ConditionKind, ObjectId, Source};
-    use crate::ports::Ports;
-    use crate::service::{BlockerSpec, HostFacts, RegisterRequest, Services};
-    use crate::store::InMemoryStore;
+    use crate::fakes::{FakeForge, FakeFs, FakeGit, FakeRepo, FixedClock};
+    use crate::model::{
+        Action, BlockerId, BlockerState, ConditionKind, Harness, ObjectId, Source, Status,
+    };
+    use crate::ports::{Ports, PrState};
+    use crate::service::{BlockerSpec, HostFacts, RegisterRequest, Scope, Services};
+    use crate::store::{self, InMemoryStore};
     use crate::types::{RawLocator, TypeRegistry, builtin_registry};
 
     const FILE: &str = "/r/x/src/a.rs";
@@ -63,6 +235,7 @@ mod tests {
         git: FakeGit,
         clock: FixedClock,
         host: HostFacts,
+        forge: FakeForge,
     }
 
     impl World {
@@ -92,6 +265,7 @@ mod tests {
                     os_user: "s".to_owned(),
                     brot_version: "0.3.0".to_owned(),
                 },
+                forge: FakeForge::new(),
             }
         }
 
@@ -200,5 +374,224 @@ mod tests {
             .add(ConditionKind::PathAbsent, FILE, Some("main"))
             .unwrap_err();
         assert_eq!(e.code, ErrorCode::Usage);
+    }
+
+    const PR: &str = "https://github.com/o/x/pull/12";
+    const OTHER: &str = "/r/x/src/b.rs";
+
+    impl World {
+        fn register_file(&self, caller: &Caller, path: &str) -> ObjectId {
+            self.fs.file(path);
+            self.svc()
+                .register(
+                    caller,
+                    &RegisterRequest {
+                        type_key: "file".to_owned(),
+                        raw: RawLocator::new(path, "/r/x"),
+                        origin: "test".to_owned(),
+                        note: None,
+                        blockers: Vec::new(),
+                    },
+                )
+                .unwrap()
+                .object
+                .id
+        }
+
+        fn block(&self, o: ObjectId, condition: ConditionKind, reference: &str) -> BlockerId {
+            self.svc()
+                .blocker_add(
+                    &human(),
+                    o,
+                    &BlockerSpec::Checked {
+                        condition,
+                        reference: reference.to_owned(),
+                        base: (condition == ConditionKind::BranchMerged).then(|| "main".to_owned()),
+                    },
+                    Path::new("/r/x/src"),
+                )
+                .unwrap()
+                .id
+        }
+
+        fn hold(&self, o: ObjectId) -> BlockerId {
+            self.svc()
+                .blocker_add(
+                    &human(),
+                    o,
+                    &BlockerSpec::Agent {
+                        text: "wait for the demo".to_owned(),
+                        reference: None,
+                    },
+                    Path::new("/r/x"),
+                )
+                .unwrap()
+                .id
+        }
+
+        fn evaluate(&self, caller: &Caller, scope: Scope) -> Vec<super::BlockerEvaluation> {
+            self.svc()
+                .blocker_evaluate(caller, scope, &self.forge)
+                .unwrap()
+        }
+
+        fn row(&self, id: BlockerId) -> crate::model::BlockerRow {
+            store::read(&self.store, |r| r.blocker(id))
+                .unwrap()
+                .unwrap()
+        }
+
+        fn status(&self, o: ObjectId) -> (Status, String) {
+            let o = store::read(&self.store, |r| r.object(o)).unwrap().unwrap();
+            (o.status, o.status_reason)
+        }
+
+        fn evaluate_actions(&self) -> usize {
+            store::read(&self.store, |r| r.actions(None))
+                .unwrap()
+                .iter()
+                .filter(|a| a.action == Action::BlockerEvaluate)
+                .count()
+        }
+    }
+
+    #[test]
+    fn true_results_satisfy_blockers_and_update_the_object() {
+        let w = World::new();
+        w.forge.pr(PR, PrState::Merged);
+        w.git.merged("refs/heads/feat", "refs/heads/main");
+        let a = w.object();
+        let pr = w.block(a, ConditionKind::PrMergedOrClosed, PR);
+        let gone = w.block(a, ConditionKind::PathAbsent, "/r/x/src/never.rs");
+        let present = w.block(a, ConditionKind::PathAbsent, FILE);
+        let hold = w.hold(a);
+        let b = w.register_file(&human(), OTHER);
+        let merged = w.block(b, ConditionKind::BranchMerged, "feat");
+        let cleaned = w.block(b, ConditionKind::ObjectCleaned, &a.to_string());
+
+        let out = w.evaluate(&human(), Scope::All);
+        let got: Vec<_> = out
+            .iter()
+            .map(|e| (e.blocker.id, e.result, e.changed, e.blocker.state))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (pr, "true", true, BlockerState::Satisfied),
+                (gone, "true", true, BlockerState::Satisfied),
+                (present, "false", false, BlockerState::Open),
+                (merged, "true", true, BlockerState::Satisfied),
+                (cleaned, "false", false, BlockerState::Open),
+            ],
+            "agent blockers are never evaluated"
+        );
+        assert!(out.iter().all(|e| e.reason.is_none()));
+        assert_eq!(w.row(hold).last_result, None);
+        let r = w.row(present);
+        assert_eq!(r.last_result.as_deref(), Some("false"));
+        assert!(r.last_evaluated_at.is_some(), "every result is stamped");
+        assert_eq!(w.row(pr).last_result.as_deref(), Some("true"));
+        assert_eq!(w.evaluate_actions(), 3, "one action per state change");
+        assert_eq!(w.status(a), (Status::Blocked, "2 open blockers".to_owned()));
+        assert_eq!(w.status(b), (Status::Blocked, "1 open blocker".to_owned()));
+
+        // object-cleaned turns true once its target is cleaned.
+        w.fs.remove(FILE);
+        w.svc().object_mark_cleaned(&human(), a, None).unwrap();
+        let out = w.evaluate(&human(), Scope::All);
+        assert_eq!(
+            out.iter()
+                .map(|e| (e.blocker.id, e.result))
+                .collect::<Vec<_>>(),
+            vec![(cleaned, "true")],
+            "a cleaned object's blockers are not evaluated"
+        );
+        assert_eq!(w.status(b), (Status::Active, "no open blockers".to_owned()));
+        assert_eq!(w.evaluate_actions(), 4);
+    }
+
+    #[test]
+    fn unknown_never_satisfies_and_appends_no_action() {
+        let w = World::new();
+        w.forge.fail();
+        let a = w.object();
+        let pr = w.block(a, ConditionKind::PrMergedOrClosed, PR);
+        let before = store::read(&w.store, |r| r.object(a)).unwrap().unwrap();
+        let out = w.evaluate(&human(), Scope::All);
+        let e = &out[0];
+        assert_eq!((e.blocker.id, e.result, e.changed), (pr, "unknown", false));
+        assert!(e.reason.as_deref().unwrap_or("").contains("not logged in"));
+        let r = w.row(pr);
+        assert_eq!(r.state, BlockerState::Open);
+        assert_eq!(r.last_result.as_deref(), Some("unknown"));
+        assert!(r.last_evaluated_at.is_some());
+        assert_eq!(w.evaluate_actions(), 0);
+        let after = store::read(&w.store, |r| r.object(a)).unwrap().unwrap();
+        assert_eq!(after.status, Status::Blocked);
+        assert_eq!(after.status_checked_at, before.status_checked_at);
+    }
+
+    #[test]
+    fn re_evaluation_without_a_change_only_restamps() {
+        let w = World::new();
+        let a = w.object();
+        let b = w.block(a, ConditionKind::PathAbsent, FILE);
+        w.evaluate(&human(), Scope::All);
+        let first = w.row(b).last_evaluated_at;
+        let out = w.evaluate(&human(), Scope::All);
+        assert!(!out[0].changed);
+        assert!(w.row(b).last_evaluated_at > first);
+        assert_eq!(w.evaluate_actions(), 0);
+        w.fs.remove(FILE);
+        let out = w.evaluate(&human(), Scope::All);
+        assert!(out[0].changed);
+        assert!(
+            w.evaluate(&human(), Scope::All).is_empty(),
+            "satisfied is done"
+        );
+        assert_eq!(w.evaluate_actions(), 1);
+    }
+
+    #[test]
+    fn scope_follows_blocker_list() {
+        let w = World::new();
+        w.forge.pr(PR, PrState::Open);
+        let mine = Caller {
+            session: Some(SessionRef::Harness(Harness::ClaudeCode, "s1".to_owned())),
+            source: Source::Agent,
+        };
+        let theirs = Caller {
+            session: Some(SessionRef::Harness(Harness::Codex, "s2".to_owned())),
+            source: Source::Agent,
+        };
+        let a = w.register_file(&mine, FILE);
+        let b = w.register_file(&theirs, OTHER);
+        w.block(a, ConditionKind::PrMergedOrClosed, PR);
+        w.block(
+            b,
+            ConditionKind::PrMergedOrClosed,
+            "https://github.com/o/x/pull/13",
+        );
+        let out = w.evaluate(&mine, Scope::Caller);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].blocker.object, a);
+        assert_eq!(w.forge.calls(), vec![PR.to_owned()]);
+        let unknown = Caller {
+            session: Some(SessionRef::Harness(Harness::Muse, "none".to_owned())),
+            source: Source::Agent,
+        };
+        assert!(w.evaluate(&unknown, Scope::Caller).is_empty());
+        assert_eq!(w.evaluate(&mine, Scope::All).len(), 2);
+    }
+
+    #[test]
+    fn resolved_blockers_are_not_evaluated() {
+        let w = World::new();
+        let a = w.object();
+        let b = w.block(a, ConditionKind::PathAbsent, "/r/x/src/never.rs");
+        w.svc().blocker_resolve(&human(), b, Some("done")).unwrap();
+        assert!(w.evaluate(&human(), Scope::All).is_empty());
+        assert_eq!(w.row(b).state, BlockerState::Resolved);
+        assert_eq!(w.row(b).last_result, None);
     }
 }

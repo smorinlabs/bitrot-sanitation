@@ -1,0 +1,50 @@
+---
+source: crates/cli/src/tests_support.rs
+expression: "json(&h.ok(&[\"brot\", \"blocker\", \"evaluate\", \"--all\", \"-o\", \"json\"]))"
+---
+{
+  "evaluations": [
+    {
+      "blocker": {
+        "condition": "pr-merged-or-closed",
+        "created_at": "2026-11-12T09:00:00.002Z",
+        "created_by_session": null,
+        "id": "blk_1",
+        "kind": "checked",
+        "last_evaluated_at": "2026-11-12T09:00:00.007Z",
+        "last_result": "true",
+        "object": "obj_1",
+        "reference": "https://github.com/o/x/pull/12",
+        "resolved_at": null,
+        "resolved_by_session": null,
+        "resolved_note": null,
+        "state": "satisfied",
+        "text": null
+      },
+      "changed": true,
+      "reason": null,
+      "result": "true"
+    },
+    {
+      "blocker": {
+        "condition": "path-absent",
+        "created_at": "2026-11-12T09:00:00.005Z",
+        "created_by_session": null,
+        "id": "blk_3",
+        "kind": "checked",
+        "last_evaluated_at": "2026-11-12T09:00:00.007Z",
+        "last_result": "false",
+        "object": "obj_1",
+        "reference": "/Users/s/tmp/out.csv",
+        "resolved_at": null,
+        "resolved_by_session": null,
+        "resolved_note": null,
+        "state": "open",
+        "text": null
+      },
+      "changed": false,
+      "reason": null,
+      "result": "false"
+    }
+  ]
+}

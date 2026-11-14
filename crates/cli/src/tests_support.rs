@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use bitrot_sanitation_core::fakes::{FakeFs, FakeGit, FixedClock};
+use bitrot_sanitation_core::fakes::{FakeForge, FakeFs, FakeGit, FixedClock};
 use bitrot_sanitation_core::service::HostFacts;
 use bitrot_sanitation_core::store::{InMemoryStore, Store};
 use bitrot_sanitation_core::types::{TypeRegistry, builtin_registry};
@@ -18,6 +18,7 @@ pub struct Harness {
     pub host: HostFacts,
     pub types: TypeRegistry,
     pub env: CallEnv,
+    pub forge: FakeForge,
 }
 
 impl Harness {
@@ -40,6 +41,7 @@ impl Harness {
                 cwd: Some("/Users/s".into()),
                 ..CallEnv::default()
             },
+            forge: FakeForge::new(),
         }
     }
 
@@ -56,6 +58,7 @@ impl Harness {
             host: &self.host,
             open_store: &open,
             init_logging: &|_| {},
+            forge: &self.forge,
         };
         let mut out = Vec::new();
         let result = crate::run(args.iter().copied(), &rt, &mut out);
@@ -376,4 +379,68 @@ fn checked_references_are_canonical() {
         args.extend_from_slice(bad);
         assert_eq!(h.err(&args), "BROT201", "{bad:?}");
     }
+}
+
+/// P03-T05: `blocker evaluate` in every format; a satisfied blocker leaves
+/// `blocker list`, and evaluated blockers show their "as of" time.
+#[test]
+fn blocker_evaluate_command() {
+    use bitrot_sanitation_core::ports::PrState;
+    let h = scenario();
+    h.ok(&[
+        "brot",
+        "blocker",
+        "add",
+        "obj_1",
+        "--condition",
+        "path-absent",
+        "--ref",
+        "/Users/s/tmp/out.csv",
+    ]);
+    h.forge.pr("https://github.com/o/x/pull/12", PrState::Open);
+    assert_eq!(
+        h.ok(&["brot", "blocker", "evaluate"]),
+        "blk_1  obj_1  pr-merged-or-closed https://github.com/o/x/pull/12  false\n\
+         blk_3  obj_1  path-absent /Users/s/tmp/out.csv  false\n"
+    );
+    assert_eq!(
+        h.ok(&["brot", "blocker", "list"]),
+        "blk_2  obj_1  agent  open  \"wait for the demo\"\n\
+         blk_1  obj_1  checked  open · as of 09:00Z  pr-merged-or-closed https://github.com/o/x/pull/12\n\
+         blk_3  obj_1  checked  open · as of 09:00Z  path-absent /Users/s/tmp/out.csv\n"
+    );
+    h.forge
+        .pr("https://github.com/o/x/pull/12", PrState::Merged);
+    insta::assert_json_snapshot!(
+        "blocker_evaluate",
+        json(&h.ok(&["brot", "blocker", "evaluate", "--all", "-o", "json"]))
+    );
+    assert_eq!(
+        h.ok(&["brot", "blocker", "list", "-o", "name"]),
+        "blk_2\nblk_3\n"
+    );
+    h.fs.remove("/Users/s/tmp/out.csv");
+    assert_eq!(
+        h.ok(&["brot", "blocker", "evaluate", "--mine", "-o", "name"]),
+        "blk_3\n"
+    );
+    assert_eq!(
+        h.ok(&["brot", "blocker", "evaluate"]),
+        "no checked blockers to evaluate in scope\n"
+    );
+    let forge_fails = scenario();
+    forge_fails.forge.fail();
+    let line = forge_fails.ok(&["brot", "blocker", "evaluate", "-o", "jsonl"]);
+    let v = json(line.trim_end());
+    assert_eq!(v["result"], "unknown");
+    assert_eq!(v["blocker"]["state"], "open");
+    assert_eq!(
+        forge_fails.ok(&["brot", "blocker", "evaluate"]),
+        "blk_1  obj_1  pr-merged-or-closed https://github.com/o/x/pull/12  unknown \
+         (checking https://github.com/o/x/pull/12: gh: not logged in)\n"
+    );
+    assert_eq!(
+        h.err(&["brot", "blocker", "evaluate", "--mine", "--all"]),
+        "BROT201"
+    );
 }

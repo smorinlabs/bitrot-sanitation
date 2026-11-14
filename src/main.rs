@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bitrot_sanitation::adapters::{GitCli, SystemClock, SystemFs, host_facts};
+use bitrot_sanitation::adapters::{GhCli, GitCli, SystemClock, SystemFs, host_facts};
 use bitrot_sanitation::paths::Dirs;
 use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore};
 use bitrot_sanitation::{BUILD_INFO, crash, database_path, logging};
@@ -109,6 +109,7 @@ fn fail(error: &BrotError, format: OutputFormat) -> ExitCode {
 /// The production adapters (design §1.1: constructed only here).
 struct Parts {
     env: CallEnv,
+    forge: GhCli,
     types: TypeRegistry,
     host: HostFacts,
     open: Box<dyn Fn() -> Result<Arc<dyn Store>, BrotError>>,
@@ -146,6 +147,7 @@ fn runtime_parts(signals: &Signals, committed: &Arc<AtomicBool>) -> Parts {
     });
     Parts {
         env,
+        forge: GhCli::default(),
         types,
         host: host_facts(BUILD_INFO.version),
         open,
@@ -164,6 +166,7 @@ impl Parts {
             host: &self.host,
             open_store: self.open.as_ref(),
             init_logging: &logging::init,
+            forge: &self.forge,
         }
     }
 }

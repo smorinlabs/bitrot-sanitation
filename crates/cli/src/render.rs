@@ -6,8 +6,8 @@ use std::io::{self, Write};
 
 use bitrot_sanitation_core::model::Source;
 use bitrot_sanitation_core::service::{
-    BlockerView, MarkCleaned, ObjectDetail, ObjectSummary, Registered, SessionDetail,
-    SessionSummary, Verified,
+    BlockerEvaluation, BlockerView, MarkCleaned, ObjectDetail, ObjectSummary, Registered,
+    SessionDetail, SessionSummary, Verified,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -35,6 +35,8 @@ pub enum Rendered {
     Sessions(Vec<SessionSummary>),
     /// `session view`.
     SessionDetail(Box<SessionDetail>),
+    /// `blocker evaluate`.
+    Evaluations(Vec<BlockerEvaluation>),
 }
 
 fn json_line(out: &mut dyn Write, v: &impl Serialize) -> io::Result<()> {
@@ -86,6 +88,34 @@ fn object_line(o: &ObjectSummary, fresh: bool) -> String {
     )
 }
 
+/// `pr-merged-or-closed https://…`, the condition and its reference.
+fn condition_text(b: &BlockerView) -> String {
+    match &b.condition {
+        Some(c) => format!("{c} {}", b.reference.as_deref().unwrap_or(""))
+            .trim_end()
+            .to_owned(),
+        None => String::new(),
+    }
+}
+
+/// `blk_1  obj_1  pr-merged-or-closed https://…  true · satisfied (why)`.
+fn evaluation_line(e: &BlockerEvaluation) -> String {
+    let mut line = format!(
+        "{}  {}  {}  {}",
+        e.blocker.id,
+        e.blocker.object,
+        condition_text(&e.blocker),
+        e.result
+    );
+    if e.changed {
+        line.push_str(&format!(" · {}", e.blocker.state));
+    }
+    if let Some(r) = &e.reason {
+        line.push_str(&format!(" ({r})"));
+    }
+    line
+}
+
 fn blocker_line(b: &BlockerView) -> String {
     let what = match (&b.condition, &b.text) {
         (Some(c), _) => format!("{c} {}", b.reference.as_deref().unwrap_or("")),
@@ -95,12 +125,16 @@ fn blocker_line(b: &BlockerView) -> String {
         },
         (None, None) => String::new(),
     };
+    let state = match &b.last_evaluated_at {
+        Some(ts) => format!("{} · as of {}Z", b.state, hhmm(ts)),
+        None => b.state.to_string(),
+    };
     format!(
         "{}  {}  {}  {}  {}",
         b.id,
         b.object,
         b.kind,
-        b.state,
+        state,
         what.trim_end()
     )
 }
@@ -179,6 +213,12 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Blockers(v) => v
             .iter()
             .try_for_each(|b| writeln!(out, "{}", blocker_line(b))),
+        Rendered::Evaluations(v) if v.is_empty() => {
+            writeln!(out, "no checked blockers to evaluate in scope")
+        }
+        Rendered::Evaluations(v) => v
+            .iter()
+            .try_for_each(|e| writeln!(out, "{}", evaluation_line(e))),
         Rendered::Sessions(v) if v.is_empty() => writeln!(out, "no sessions"),
         Rendered::Sessions(v) => v
             .iter()
@@ -212,6 +252,7 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Blockers(v) => v.iter().map(|b| b.id.to_string()).collect(),
         Rendered::Sessions(v) => v.iter().map(|s| s.id.to_string()).collect(),
         Rendered::SessionDetail(d) => vec![d.summary.id.to_string()],
+        Rendered::Evaluations(v) => v.iter().map(|e| e.blocker.id.to_string()).collect(),
     };
     ids.iter().try_for_each(|i| writeln!(out, "{i}"))
 }
@@ -229,6 +270,7 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::Blockers(v) => json!({ "blockers": v }),
         Rendered::Sessions(v) => json!({ "sessions": v }),
         Rendered::SessionDetail(d) => json!({ "session": d }),
+        Rendered::Evaluations(v) => json!({ "evaluations": v }),
     }
 }
 
@@ -245,6 +287,7 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
             Rendered::Objects(v) => v.iter().try_for_each(|o| json_line(out, o)),
             Rendered::Blockers(v) => v.iter().try_for_each(|b| json_line(out, b)),
             Rendered::Sessions(v) => v.iter().try_for_each(|s| json_line(out, s)),
+            Rendered::Evaluations(v) => v.iter().try_for_each(|e| json_line(out, e)),
             other => json_line(out, &json_document(other)),
         },
     }

@@ -486,6 +486,8 @@ The configuration key is `evaluate.triggers`, an array that defaults to `["on-de
 
 `brot blocker evaluate` evaluates every open `checked` blocker in scope through the owning type's `evaluate`. It writes `last_result`, `last_evaluated_at`, and the state change, plus a `blocker-evaluate` action when the state changes (FR-STAT-8).
 
+As built (P03): the scope is `blocker list`'s (`--mine`, the default, or `--all`), so blockers on `cleaned`, `gone`, and also `cleaning` objects are skipped. Each condition goes to the type that declares it (`path-absent` to `file`, `branch-merged` to `branch`, `pr-merged-or-closed` to `pr`, `cloud-gone` to `cloud`; `object-cleaned` is read from the store and is true only for a `cleaned` target). Evaluation runs outside any transaction; one write then stamps every result. Only `true` changes the state (`open` to `satisfied`); `false` and `unknown` leave the blocker open, and a satisfied blocker is never re-opened. `unknown` carries its reason in the output, never in `last_result`. A missing or unauthenticated `gh` is `unknown` with exit 0, not `BROT401` (contract C3). The network-capable `ForgePort` is passed to the evaluating service call, not held in `Services`, and `ObjectType::evaluate` receives `EvalPorts` (local ports plus the forge), so `canonicalize` and `locate` cannot reach it (C2). `branch-merged` is an ancestry check, so a squash- or rebase-merged branch evaluates `false`, and a branch deleted after merging is `unknown`.
+
 ### 8.3 `doctor` (FR-STAT-3, 9, 10; FR-HOOK-5a, 9; NFR-STO-3)
 
 1. **Compute in memory.** For each object in scope: re-evaluate blockers, check session liveness (§10.4), run `locate`, and call `derive_status`.

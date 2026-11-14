@@ -297,6 +297,15 @@ pub enum BlockerCmd {
         #[arg(long)]
         all: bool,
     },
+    /// Evaluate open checked blockers in scope (network calls for PR blockers)
+    Evaluate {
+        /// Only the calling session's objects (the default)
+        #[arg(long, conflicts_with = "all")]
+        mine: bool,
+        /// Blockers on every object on the machine
+        #[arg(long)]
+        all: bool,
+    },
     /// Mark a blocker resolved
     Resolve {
         /// Blocker ID (blk_<n>)
@@ -328,6 +337,8 @@ pub struct Call<'a> {
     pub cwd: &'a std::path::Path,
     /// The registration origin (argv).
     pub origin: &'a str,
+    /// The forge, for evaluating commands only (NFR-2a).
+    pub forge: &'a dyn bitrot_sanitation_core::ports::ForgePort,
 }
 
 /// Run one command.
@@ -425,6 +436,13 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
         Command::Blocker(BlockerCmd::List { mine: _, all }) => Rendered::Blockers(
             svc.blocker_list(caller, if all { Scope::All } else { Scope::Caller })?,
         ),
+        Command::Blocker(BlockerCmd::Evaluate { mine: _, all }) => {
+            Rendered::Evaluations(svc.blocker_evaluate(
+                caller,
+                if all { Scope::All } else { Scope::Caller },
+                call.forge,
+            )?)
+        }
         Command::Blocker(BlockerCmd::Resolve { id, note }) => {
             Rendered::Blocker(svc.blocker_resolve(caller, id, note.as_deref())?)
         }
