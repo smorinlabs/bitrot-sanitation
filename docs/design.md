@@ -644,6 +644,18 @@ As built (P04-T01):
 | `SessionEnd` | < 1 s (FR-HOOK-6) | One transaction; no process spawn. |
 | `SessionStart` | < 1 s, so it stays inside the shortest end budget as well | One transaction, one `ps` for the PID start time, a context render from stored rows, one detached spawn (§5). |
 
+As built (P04-TS05): `tests/hook_bench.rs` (`slow`) runs the built binary 200 times per case against a temporary database and asserts the budgets (`post-tool-use` p95 < 100 ms; `session-end` and `session-start` max < 1 s). Measured on macOS arm64, debug build, under `just test-slow` (beside the 16-process store test), 2026-11-14:
+
+| Case | p50 | p95 | max |
+|---|---|---|---|
+| `post-tool-use` `Write`, a new file in a 10,000-entry directory | 16.4 ms | 18.1 ms | 24.8 ms |
+| `post-tool-use` `git worktree add -b` (one combined `rev-parse`, one `show-ref`) | 28.2 ms | 33.4 ms | 94.4 ms |
+| `post-tool-use` `ls` (no candidate) | 4.5 ms | 5.0 ms | 8.6 ms |
+| `session-end` | 4.7 ms | 5.7 ms | 11.8 ms |
+| `session-start` (empty context, no refresh) | 7.5 ms | 8.0 ms | 9.8 ms |
+
+The debug build meets every budget, so V1's fallback (dropping the `rev-parse`) is not needed. `BROT_BENCH_BIN` points the test at another binary (for example the release build).
+
 As built (P04-T02, P04-T03), the spawns per event, outside the transaction:
 - Tool events: `git worktree add <path>` 1 `git` spawn; `git worktree add -b` 2; `git branch`, `git checkout -b`, `git switch -c` 2 each; `gh pr create` and file writes 0; any other command 0. Measured for all six git rules. The hook's `HookGit` answers `toplevel` and `common_dir` with one `git rev-parse --path-format=absolute --show-toplevel --git-common-dir`, kept per path for the process, so the branch that `git worktree add -b` makes reuses the worktree's query. A branch also needs its `show-ref`. When the combined query fails (a bare repository, a path inside `.git`), the single query runs, so no check weakens. Measured through a `PATH` shim in `tests/cli_hook.rs`.
 - `SessionStart`: one `ps -o ppid= -o comm=` for the parent, a second one when the parent is a shell, and `ps -o lstart=` (the liveness port's own query, so the stored start time compares equal) only when the process is the harness's binary: at most 3. Measured: 1 for a parent that is not a harness, 0 for `SessionEnd` and tool events; the harness and shell cases (2 and 3) are derived from the code. An OpenCode fork also reads OpenCode's database once (§10.3). `SessionEnd` and every other event: no spawn.
@@ -1110,7 +1122,7 @@ Row count check: 27 FR-OBJ + 7 FR-SES + 21 FR-HOOK + 10 FR-STAT + 15 FR-DEL + 7 
 
 | # | Risk or unverified fact | Where it is closed |
 |---|---|---|
-| V1 | Hook p95 under 100 ms with a fresh process, SQLite open, and one `git rev-parse` | P04 benchmark test; fallback: drop the `git rev-parse` and canonicalize lazily at `doctor` |
+| V1 | Hook p95 under 100 ms with a fresh process, SQLite open, and one `git rev-parse` | **Closed (P04-TS05)** on macOS arm64: debug-build p95 33.4 ms for `git worktree add -b`, 18.1 ms for a file in a 10,000-entry directory (§10.1). The Linux CI leg is not measured yet; the fallback (drop the `git rev-parse`, canonicalize lazily at `doctor`) stays available |
 | V2 | Codex `/clear` event order and the same-PID fact (same-process rule) | P04, before enabling the rule for Codex |
 | V3 | Claude Code `Write` response distinguishes create from edit | **Closed (P04-TS01):** `tool_response.type` is `create` or `update` (`tests/fixtures/hooks/claude-code/PostToolUse.write-{create,update}.json`). Muse and OpenCode do not report it; their writes are `unknown` and register nothing |
 | V4 | Muse payload fields (FR-HOOK-10) | **Closed (P04-TS01)** for session, tool, failure, subagent, and resume events, captured from a real `muse exec` run: `muse plugins hook test` only replays a fixture (D1). Fork, `/clear`, and compaction are still uncaptured |
