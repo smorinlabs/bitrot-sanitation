@@ -28,6 +28,7 @@ enum Node {
 pub struct FakeFs {
     nodes: Mutex<BTreeMap<PathBuf, Node>>,
     case_insensitive: bool,
+    unreadable: Mutex<BTreeSet<PathBuf>>,
 }
 
 /// Whether two entry names are the same name on a case-insensitive volume.
@@ -103,6 +104,16 @@ impl FakeFs {
         self
     }
 
+    /// Make listing the directory at `path` fail with `PermissionDenied`,
+    /// like a `--x` directory, while its entries stay reachable.
+    pub fn unreadable(&self, path: impl AsRef<Path>) -> &Self {
+        self.unreadable
+            .lock()
+            .expect("fake fs lock")
+            .insert(path.as_ref().to_path_buf());
+        self
+    }
+
     /// Remove an entry.
     pub fn remove(&self, path: impl AsRef<Path>) -> &Self {
         self.nodes
@@ -175,6 +186,12 @@ impl FsPort for FakeFs {
 
     fn dir_entries(&self, dir: &Path) -> io::Result<Vec<OsString>> {
         let dir = self.realpath(dir)?;
+        if self.unreadable.lock().expect("fake fs lock").contains(&dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{}: permission denied", dir.display()),
+            ));
+        }
         let nodes = self.nodes.lock().expect("fake fs lock");
         if dir != Path::new("/") && !matches!(nodes.get(&dir), Some(Node::Dir)) {
             return Err(io::Error::other(format!(

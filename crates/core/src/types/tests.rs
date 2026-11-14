@@ -328,6 +328,19 @@ fn final_component_takes_its_stored_case() {
 }
 
 #[test]
+fn unreadable_parent_keeps_the_typed_name() {
+    let (fs, git) = ci_world();
+    fs.unreadable("/w/real");
+    let ports = Ports { fs: &fs, git: &git };
+    let loc = builtin_registry()
+        .get("file")
+        .unwrap()
+        .canonicalize(&RawLocator::new("/w/real/F.TXT", "/"), &ports)
+        .unwrap();
+    assert_eq!(loc.key, "file:/w/real/F.TXT");
+}
+
+#[test]
 fn worktree_and_branch_keys_match_design_section_2() {
     let wt = canon("worktree", &RawLocator::new("/w/wt/sub", "/")).unwrap();
     assert_eq!(wt.key, "worktree:/r/x-fix?repo=/r/x/.git");
