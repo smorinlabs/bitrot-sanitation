@@ -89,3 +89,102 @@ These went in the safest direction (refuse, keep both copies, or change nothing)
 - Restore and purge `rmdir` emptied `<n>/`, `<obj-id>/` and `.brot-quarantine/` directories, so an empty quarantine directory never keeps blocking its parent (§9.5).
 - With no database file, a dry run reports `BROT301` and creates nothing (§9.3).
 - `GitCli` sets `LC_ALL=C` so the "couldn't find remote ref" match is stable (§6.2).
+
+---
+
+# Round 2 (reviews of `43a8531`)
+
+Resolutions follow `2026-11-14-s9-triage-round2.md`. Round 2 adds a fourth owner decision, Q-D (the threat model, design §9.0), written with its working default and marked "Pending owner decision Q-D". Every row of the round-2 triage is fixed in the text; the threat model only labels the residual limits in §9.6.
+
+## Codex review, round 2 (`2026-11-14-s9-codex-round2.md`)
+
+| # | Severity | Finding | Resolved at | Test |
+|---|---|---|---|---|
+| B1 | blocker | The pinned fetch follows `remote.<name>.fetch` mappings | §6.2 remote-branch effect 1: `--refmap=`, fetch from the URL into the one tracking ref; verified by experiment (§6.2) | P05-TS06 |
+| B2 | blocker | Two databases share a quarantine wrapper; `hard`/purge delete the whole wrapper | §9.5 "Quarantine areas" (`<area>/<machine_id>/<obj-id>/<n>/`, exclusive `<n>/`, component validation), `hard` and purge delete only the payload; §9 "Identifiers" | P05-TS05 |
+| B3 | blocker | Worktree removal detached from the approved files and HEAD | §6.2 "Worktree effects" (capture, verify in the captured location, repair, remove, move back); step 10c table `GitWorktreeCapture`; §8.3 capture table worktree rows; §9.6 residual; verified by experiment (§6.2) | P05-TS11, TS25, TS10 |
+| B4 | blocker | Backup ref in a partial clone lacks blobs | §6.2 "Partial clones" (`BROT504:partial-clone`, not overridable); §9.2 | P05-TS06, TS11 |
+| B5 | blocker | `update-ref` follows a symbolic ref | §6.2 "Symbolic refs" and "Ref transactions" (`option no-deref`, `BROT504:symbolic-ref` at stage 4 and step 10b); verified by experiment | P05-TS17 |
+| B6 | blocker | Remote addressed by name after its last check | §6.2 "Remote-branch effects" (push URL read once in step 10b, fetch and push to that value, never stored or logged); §9 step 10b | P05-TS06 |
+| B7 | blocker | Deny entries not fully resolved | §9 step 6d (written and fully resolved form); §13 "What the deny list protects" | P05-TS03 |
+| B8 | blocker | Same-device bind mount passes `st_dev` | §9 step 6c (mount table, `STATX_MNT_ID` on Linux, unreadable table refuses, repeated in destructive traversal); §13 "Mount points"; §18 V12 | P05-TS03, TS05 |
+| B9 | blocker | Recovery promotes an unverified capture to `held` | §3.2 migration 3 (`verified_at`, expected identity, manifest hash); §9.5 "Capture, then verify"; §8.3 capture table; §9.6 guarantee | P05-TS10, TS13 |
+| B10 | blocker | A free lock does not prove a destructive child has stopped | §6.2 `GitCli` rules (inherited lock descriptor, process-group kill, reap before release); §9 step 10a, "Signals"; §8.3 "Lock first"; §18 V13 | P05-TS15, TS10 |
+| B11 | blocker | Crash before the quarantine area exists leaves a permanent claim | §3.2 migration 3 (parent path and identity, mount root); §8.3 "When evidence is unavailable" ("original present" alone proves no capture) and capture-table row 2 | P05-TS10 |
+| M1 | major | A read-only SQLite open can create `-wal`/`-shm` | §9.3 restated (registry contents, action log, git, file tree; sidecars not counted) | P05-TS08 |
+| M2 | major | Local git calls can lazily fetch | §6.2 `GitCli` rules (`GIT_NO_LAZY_FETCH=1`); §9 "Network"; §9.3; C5 | P05-TS08, TS21, TS23 |
+| M3 | major | Crash after restore/purge commit leaves empty directories | §9.5 "Empty directories"; §8.3 "Empty directories" sweep; step 10e | P05-TS10, TS05 |
+| C1 | minor | C4 forbids paths the effects must touch | §6.3 C4 (captures mapping, removals, creations, git footprint) | P05-TS01 |
+| C2 | minor | Contradictory no-claim rules; "pending row missing" uncovered | §8.3 "Missing rows" table (three rows); the contradictory sentence removed; step 10d defers to it | P05-TS14, TS10 |
+| C3 | minor | P05-TS06 expects the wrong code | P05-TS06: `BROT504:remote-url` at stage 4, `BROT509` at step 10b | P05-TS06 |
+| — | coverage | Round-1 findings not fully resolved (11 rows) | each closed through B1–B11, M1–M3, C1 above | TS03 (bind mounts), TS10/TS13 (replacement + crash, fresh area), TS15 (orphan child), TS05/TS10 (wrapper collisions, post-commit cleanup), TS17 (symbolic substitution), TS06 (mappings, endpoint changes), TS11 (post-check `.env`, HEAD after backup), TS06 (filtered history), TS08 (`-shm`, lazy fetch), TS01 (footprint) |
+
+## Claude review, round 2 (`2026-11-14-s9-claude-round2.md`)
+
+| # | Severity | Finding | Resolved at | Test |
+|---|---|---|---|---|
+| B1 | blocker | "Evidence unavailable" never ends | §8.3 "When evidence is unavailable" (mount root recorded; missing directory on a mounted volume counts as absent; original's parent as the containing directory); `--assume-lost` (§8.3, §12, §9.4) | P05-TS10, TS26, TS05 |
+| B2 | blocker | Paused rebase passes; autostash destroyed | §6.2 worktree check `operation-in-progress` (not overridable); §9.2 | P05-TS11 |
+| B3 | blocker | Short-name push deletes a same-named tag | §6.2 remote-branch effect 3 (full-ref push); §9.7 departure from FR-DEL-7; verified by experiment | P05-TS06 |
+| B4 | blocker | Same-device bind mount | as Codex B8 | P05-TS03 |
+| M1 | major | Root ctime changes on rename | §9.5 "Capture, then verify" (root ctime excluded after capture; step 10b still compares it) | P05-TS13 |
+| M2 | major | Deny entries use the wrong function | as Codex B7 | P05-TS03 |
+| M3 | major | Failure between capture and verification releases with the item moved | step 10c "Move back"; effect table; §8.3 unverified-capture row | P05-TS13, TS10 |
+| M4 | major | Lock directory not tied to the database | §9 "Identifiers" and step 10a (`<db-dir>/locks/`); §13 paths table | P05-TS15 |
+| M5 | major | Children-first dead-ends; leftover directories; same-path deadlock; TS12 contradicts 6e | step 6e exceptions 1 and 2; step 10d (same-path objects end `cleaned`); `quarantine purge <id>…` (§9.5, §12, §9.4); "Empty directories" on every exit path; P05-TS12 corrected | P05-TS12, TS05 |
+| M6 | major | Step 6e matches stored strings | step 6e matching by `(st_dev, st_ino)` and canonical path | P05-TS12 |
+| M7 | major | Purge revives without a registration | §9.5 purge (`cleaned` unless a registration after `moved_at`); §2 diagram; §8.3 `held` table | P05-TS05 |
+| M8 | major | `checked-out` misses a rebase in another worktree | §6.2 local branch (`rebase-merge/head-name`, `rebase-apply/head-name`, `BISECT_START`) | P05-TS17 |
+| M9 | major | Nested linked worktree in a worktree plan | step 6d (every `.git` file below the root of any plan) | P05-TS03 |
+| M10 | major | `hidden-changes` refuses sparse checkouts; `remote-url` refuses `pushInsteadOf` | §6.2 (`skip-worktree` only for paths on disk; normalized host-and-path URL comparison) | P05-TS11, TS06 |
+| M11 | major | Fetch recurses into submodules; tracking ref survives in single-branch clones | §6.2 (`--no-recurse-submodules`; `GitTrackingRefDelete`); C7; verified by experiment that a push to a URL leaves the tracking ref | P05-TS06 |
+| M12 | major | `doctor --fix` marks unmounted objects `gone` | §8.3 step 1, §2 "Existence never overrides intent", §9.4 reconciliation row; PROJECTS.md P03-T04 (code fix in P03 separately) | P03-T04 (P03 test), P05-TS18 |
+| m1 | minor | Contradictory no-claim sentences | §8.3 "Missing rows" (one rule) | P05-TS14 |
+| m2 | minor | TS06 vs step 10b code | as Codex C3 | P05-TS06 |
+| m3 | minor | `<n>` in the dry-run plan | §9.3 last bullet; C5 | P05-TS08 |
+| m4 | minor | SQLite creates `-shm`/`-wal` on read-only open | as Codex M1 | P05-TS08 |
+| m5 | minor | Claim present, `pending` row missing has no rule; §14 `BROT508` omits 10d | §8.3 "Missing rows"; §14 `BROT508` | P05-TS14 |
+| m6 | minor | Purge has no branch for `<n>.purging/`; window delays the retry | §9.5 purge (remainders retried regardless of age; `<n>.purging/` handled); §9.4 | P05-TS05 |
+| m7 | minor | `doctor --discover` does not find files | §9.6 reworded (worktrees and local branches only) | review check |
+| m8 | minor | Unprotecting a repo root leaves its git dir denied | step 6d and §13 (unprotecting a root covers its git directory) | P05-TS03 |
+| m9 | minor | "Its base" undefined | §6.2 local branch "base" definition **(no triage decision)** | P05-TS17 |
+| m10 | minor | `BROT501`/`BROT502` widened meanings, hint | §14 rows (meaning from P05; separate hint for the behind case; no renumbering) | review check |
+| m11 | minor | `EXDEV` with equal `st_dev` can never quarantine | §9.5 "Quarantine areas" (fall back to the beside-item area after updating the `pending` row) | P05-TS05 |
+| m12 | minor | Limits missing (`--force` after 10b; ignored file after 10b) | §9.6 residual items | P05-TS27 |
+| m13 | minor | 10a does not catch an object registered since 6e | step 10a item 1 (set comparison) | P05-TS09 |
+| m14 | minor | Hand-deleted worktree has no pipeline path | §6.2 worktree row (stale-entry plan), step 10c `GitWorktreeRemove`, §9.4, stage 1, migration 3 `prior_status` `gone`, §8.3 "Other claims" | P05-TS25 |
+| m15 | minor | §17 NFR-2 row | §17 | review check |
+| — | coverage | Round-1 findings not fully resolved (15 rows) | each closed through the rows above | TS03, TS05, TS06, TS08, TS10–TS15, TS17 as listed in the rows |
+
+## Experiments run for round 2
+
+Run once on macOS with Apple git 2.54.0, in scratch repositories under the session scratchpad.
+
+| Claim | Command | Result |
+|---|---|---|
+| A moved linked worktree can be repaired and removed (branch checked out) | `mv wt q/m1/9/1/wt`; `git worktree repair q/m1/9/1/wt`; `git -c status.showUntrackedFiles=all worktree remove q/m1/9/1/wt` | repair exit 0 (prints `repair: gitdir incorrect: …`), `worktree list` shows the moved path, no longer `prunable`; remove exit 0; administrative entry gone; branch `wtb` kept |
+| Same, detached HEAD; moving back | the same with `--detach`; `mv` back; `git worktree repair <original>` | works; after a repair at the captured path, the entry reads `prunable` until a second repair at the original path |
+| Git works in the captured directory before `repair` | `git -C <captured> status --porcelain=v2 --untracked-files=all --ignored=matching` with `GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1` | exit 0; correct output |
+| A dirty captured worktree is still refused | `git worktree remove <captured>` with an untracked file | exit 128, "contains modified or untracked files" |
+| `--refmap=` disables extra mappings | extra `+refs/heads/topic:refs/heads/saved`; fetch by name, then `fetch --refmap= --no-tags --no-recurse-submodules <url> +refs/heads/topic:refs/remotes/origin/topic` | by name: `saved` force-updated; with `--refmap=` and the URL: no ref changed |
+| `option no-deref` | `refs/heads/topicx` symbolic to `refs/heads/valuable`; `delete refs/heads/topicx <sha>` with and without `option no-deref` | without: `valuable` deleted; with: only `topicx` deleted |
+| Full-ref push with a same-named tag | `git push --force-with-lease=refs/heads/v1:<sha> <url> :refs/heads/v1` with `refs/tags/v1` present; repeated after the branch vanished | deletes only the branch; second run rejected (`stale info`, exit 1), tag kept |
+| Push to a URL and the tracking ref | the push above | `refs/remotes/origin/v1` still present afterwards |
+
+## Resolved in round 2 without a triage decision
+
+- A new non-overridable key name, `BROT504:symbolic-ref`, for the triage's symbolic-ref refusal (§6.2, §9.2).
+- The local branch's base: the upstream remote's `HEAD` target, else the primary worktree's HEAD; with neither, only the "on a remote" test (§6.2).
+- A worktree capture that verified but was not yet removed is moved back and released by recovery, not finished (§8.3).
+- Same-path objects of another type pass step 6e only when not `keep`, blocked or `needs_validation` (§9 step 6e).
+- `--assume-lost` requires `--reason`, never deletes or moves a file, and sets the status from `locate` (`active` with `needs_validation`, or `gone`) (§8.3).
+- `object restore` also settles a crashed claim's `pending` row, verified or not (§9.5).
+- The stale-entry plan for a `gone` worktree checks only `locked` and `operation-in-progress` (§6.2).
+- A purge that finds an item missing on a mounted volume ends it as "missing" (§9.5).
+- `assume-unchanged` entries still always refuse; only `skip-worktree` is limited to existing paths (§6.2).
+
+## States that only a person can end
+
+- A non-empty brot-owned quarantine directory with no row (only possible after an outside edit) is reported by every `doctor` run and never deleted; while it exists, step 6d refuses a clean of its parent.
+- After `--assume-lost`, an item left in a brot-owned directory stays there, reported, until a person moves or deletes it.
+- A `<n>.purging/` remainder that cannot be deleted (for example `EACCES`) stays `held` and is retried; `--assume-lost` can end the row, but the files stay until a person fixes the cause.
