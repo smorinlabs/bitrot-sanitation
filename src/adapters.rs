@@ -613,7 +613,8 @@ fn parse_ps_info(line: &str) -> io::Result<ProcessInfo> {
 /// `-shm` when they are absent and cannot remove them, and any WAL reader
 /// writes its read marks into `-shm` (measured in
 /// `tests/opencode_records.rs`). So the database is read only when it has
-/// no `-wal`, `-shm`, or `-journal` beside it, through an `immutable=1`
+/// no `-wal`, `-shm`, or `-journal` beside its resolved path (symlinks
+/// followed), through an `immutable=1`
 /// read-only URI, which takes no lock and opens no side file; with side
 /// files present (OpenCode running, or a crash left them) the read is
 /// skipped and answers `None`.
@@ -626,14 +627,19 @@ pub struct HarnessRecords {
 
 impl HarnessRecordsPort for HarnessRecords {
     fn forked_from(&self, harness: Harness, id: &str) -> io::Result<Option<String>> {
-        let (Harness::OpenCode, Some(db)) = (harness, &self.opencode_db) else {
+        let (Harness::OpenCode, Some(given)) = (harness, &self.opencode_db) else {
             return Ok(None);
         };
-        if !db.is_file() || has_side_files(db) {
+        // SQLite keeps the side files beside the resolved file, so a
+        // symlinked path is resolved before the check and the open (E3).
+        let Ok(db) = std::fs::canonicalize(given) else {
+            return Ok(None);
+        };
+        if !db.is_file() || has_side_files(&db) {
             return Ok(None);
         }
         let conn = rusqlite::Connection::open_with_flags(
-            immutable_uri(db),
+            immutable_uri(&db),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                 | rusqlite::OpenFlags::SQLITE_OPEN_URI
                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,

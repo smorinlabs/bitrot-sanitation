@@ -183,6 +183,11 @@ pub enum IgnoreReason {
     /// A Muse subagent event without `MUSE_SESSION_ID`, so the parent is
     /// unknown (D2). No link is guessed.
     NoParentSession,
+    /// A tool event with no `tool_name`.
+    NoToolName,
+    /// A shell tool whose command is not a string (an argument array, or
+    /// absent).
+    UnreadableCommand,
 }
 
 impl Ignored {

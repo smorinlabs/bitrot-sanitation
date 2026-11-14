@@ -18,5 +18,5 @@
 | `SessionEnd.json` | `session-end` | session end, `other` |
 | `PostToolUse.bash-worktree.json` | `post-tool-use` | shell tool use, counted as failed: the string response gives no exit status, and the docs do not say `PostToolUse` fires only on success |
 | `PostToolUse.apply-patch.json` | `post-tool-use` | ignored: `apply_patch` is not mapped (one patch can touch several files, and its response is undocumented) |
-| `SubagentStart.json`, `SubagentStop.json` | `subagent-start`, `subagent-stop` | subagent start and stop; the parent is `session_id` |
+| `SubagentStart.json`, `SubagentStop.json` | `subagent-start`, `subagent-stop` | subagent start and stop; the docs say the parent is `session_id`. Link direction unverified; no link is recorded |
 | `PostCompact.json` | `post-compact` | compacted |

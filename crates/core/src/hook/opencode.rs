@@ -56,10 +56,10 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
         .or_else(|| path_at(&v, "/directory"));
     let (session, kind) = match event {
         "session-created" => {
-            let id = required(&v, "/data/sessionID")?.to_owned();
-            match str_at(&v, "/data/parentID") {
+            let id = json::required_id(&v, "/data/sessionID")?;
+            match json::opt_id(&v, "/data/parentID")? {
                 Some(parent) => (
-                    parent.to_owned(),
+                    parent,
                     EventKind::SubagentStart {
                         child: id,
                         agent_type: str_at(&v, "/data/agent").map(|a| bounded(a, MAX_NAME)),
@@ -75,26 +75,24 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
             }
         }
         "session-forked" => (
-            required(&v, "/sessionID")?.to_owned(),
+            json::required_id(&v, "/sessionID")?,
             EventKind::SessionStart {
                 source: StartSource::Fork,
                 // Used whole: a cut ID would name another session.
-                forked_from: str_at(&v, "/forkedFrom")
-                    .filter(|p| !p.is_empty())
-                    .map(str::to_owned),
+                forked_from: json::opt_id(&v, "/forkedFrom")?,
             },
         ),
         "session-deleted" => (
-            str_at(&v, "/data/sessionID")
-                .or_else(|| str_at(&v, "/data/info/id"))
-                .ok_or_else(|| json::bad("payload has no /data/sessionID"))?
-                .to_owned(),
+            match json::opt_id(&v, "/data/sessionID")? {
+                Some(id) => id,
+                None => json::required_id(&v, "/data/info/id")?,
+            },
             EventKind::SessionEnd {
                 reason: "deleted".to_owned(),
             },
         ),
         "execution-ended" => {
-            let session = required(&v, "/data/sessionID")?.to_owned();
+            let session = json::required_id(&v, "/data/sessionID")?;
             let ty = str_at(&v, "/type").unwrap_or_default();
             let suffix = ty.strip_prefix("session.execution.").unwrap_or(ty);
             let reason = str_at(&v, "/data/reason");
@@ -110,7 +108,7 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
             (session, kind)
         }
         _ => {
-            let session = required(&v, "/sessionID")?.to_owned();
+            let session = json::required_id(&v, "/sessionID")?;
             match tool(&v, directory.as_ref())? {
                 Ok(tool) => (session, EventKind::ToolUsed { tool }),
                 Err(reason) => return Ok(Ignored::parsed(reason)),
@@ -131,16 +129,23 @@ fn tool(
     v: &Value,
     directory: Option<&PathBuf>,
 ) -> Result<Result<ToolUse, IgnoreReason>, BrotError> {
-    let name = required(v, "/tool")?;
+    let name = match json::tool_name(v, "/tool") {
+        Ok(n) => n,
+        Err(reason) => return Ok(Err(reason)),
+    };
     let completed = str_at(v, "/status") == Some("completed");
-    Ok(match name {
+    Ok(match name.as_str() {
         "shell" => {
+            let command = match json::command(v, "/input/command") {
+                Ok(c) => c,
+                Err(reason) => return Ok(Err(reason)),
+            };
             let exit = v
                 .pointer("/result/output/exitCode")
                 .or_else(|| v.pointer("/result/metadata/exit"))
                 .and_then(Value::as_i64);
             Ok(ToolUse::Shell {
-                command: required(v, "/input/command")?.to_owned(),
+                command,
                 cwd: path_at(v, "/input/workdir").or_else(|| directory.cloned()),
                 failed: !completed || exit != Some(0),
                 output: str_at(v, "/result/output/output").map(str::to_owned),
@@ -151,6 +156,6 @@ fn tool(
             path: json::write_path(required(v, "/input/path")?, directory.map(PathBuf::as_path)),
             change: FileChange::Unknown,
         }),
-        other => Err(IgnoreReason::UntrackedTool(bounded(other, MAX_NAME))),
+        _ => Err(IgnoreReason::UntrackedTool(name)),
     })
 }

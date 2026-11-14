@@ -442,3 +442,183 @@ fn stdout_is_harness_correct() {
     }
     insta::assert_json_snapshot!("stdout_session_context", rendered);
 }
+
+fn parsed(h: Harness, event: &str, payload: &Value, env: &HookEnv) -> Result<Parsed, String> {
+    parse(h, event, payload.to_string().as_bytes(), env).map_err(|e| e.message)
+}
+
+fn the_event(p: Result<Parsed, String>) -> bitrot_sanitation_core::hook::HookEvent {
+    match p {
+        Ok(Parsed::Event(e)) => e,
+        other => panic!("not an event: {other:?}"),
+    }
+}
+
+/// E4: payload IDs are bounded and free of control characters; directories
+/// are used only when absolute.
+#[test]
+fn payload_ids_are_bounded_and_directories_must_be_absolute() {
+    let env = HookEnv::default();
+    let long = "a".repeat(257);
+    for bad in [long.as_str(), "a\u{0}b", "a\nb"] {
+        for (h, ev, v) in [
+            (
+                Harness::ClaudeCode,
+                "session-start",
+                json!({"session_id": bad}),
+            ),
+            (Harness::Codex, "session-start", json!({"session_id": bad})),
+            (Harness::Muse, "session-start", json!({"session_id": bad})),
+            (
+                Harness::ClaudeCode,
+                "subagent-start",
+                json!({"session_id": "p", "agent_id": bad}),
+            ),
+            (
+                Harness::OpenCode,
+                "session-created",
+                json!({"data": {"sessionID": bad}}),
+            ),
+            (
+                Harness::OpenCode,
+                "session-created",
+                json!({"data": {"sessionID": "c", "parentID": bad}}),
+            ),
+        ] {
+            assert!(
+                parsed(h, ev, &v, &env).is_err(),
+                "{h} {ev} {:?}",
+                &bad[..bad.len().min(8)]
+            );
+        }
+    }
+    let ok = "a".repeat(256);
+    the_event(parsed(
+        Harness::ClaudeCode,
+        "session-start",
+        &json!({"session_id": ok}),
+        &env,
+    ));
+    // A bad MUSE_SESSION_ID is treated as absent: no parent is guessed.
+    let muse = parsed(
+        Harness::Muse,
+        "subagent-start",
+        &json!({"session_id": "c", "child_session_id": "c", "subagent_id": "u"}),
+        &HookEnv {
+            muse_session_id: Some("p\nq".to_owned()),
+        },
+    );
+    assert!(
+        matches!(muse, Ok(Parsed::Ignored(ref i)) if i.reason == IgnoreReason::NoParentSession),
+        "{muse:?}"
+    );
+
+    let rel = the_event(parsed(
+        Harness::ClaudeCode,
+        "session-start",
+        &json!({"session_id": "s", "cwd": "rel/dir", "transcript_path": "t.jsonl"}),
+        &env,
+    ));
+    assert_eq!((rel.cwd, rel.transcript), (None, None));
+    let shell = the_event(parsed(
+        Harness::Muse,
+        "post-tool-use",
+        &json!({"session_id": "s", "cwd": "rel", "tool_name": "bash",
+                "tool_input": {"command": "ls", "workdir": "also/rel"},
+                "tool_response": "{\"exit_code\":0}"}),
+        &env,
+    ));
+    assert!(
+        matches!(
+            shell.kind,
+            EventKind::ToolUsed {
+                tool: ToolUse::Shell { cwd: None, .. }
+            }
+        ),
+        "{shell:?}"
+    );
+    let oc = the_event(parsed(
+        Harness::OpenCode,
+        "tool-after",
+        &json!({"tool": "write", "sessionID": "s", "status": "completed",
+                "directory": "rel", "input": {"path": "n.txt"}}),
+        &env,
+    ));
+    assert_eq!(oc.cwd, None);
+    assert!(matches!(
+        oc.kind,
+        EventKind::ToolUsed {
+            tool: ToolUse::FileWrite {
+                path: WritePath::Relative(_),
+                ..
+            }
+        }
+    ));
+}
+
+/// E5: a `post-tool-use` without a `tool_response` object is a failed
+/// command; a `hook_event_name` that disagrees with the event is an error.
+#[test]
+fn claude_code_needs_a_tool_response_and_a_matching_event_name() {
+    let env = HookEnv::default();
+    let pre_shaped = json!({"session_id": "s", "tool_name": "Bash",
+                            "tool_input": {"command": "git branch pre"}});
+    let e = the_event(parsed(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        &pre_shaped,
+        &env,
+    ));
+    assert!(
+        matches!(
+            e.kind,
+            EventKind::ToolUsed {
+                tool: ToolUse::Shell { failed: true, .. }
+            }
+        ),
+        "{e:?}"
+    );
+    let mut named = pre_shaped.clone();
+    named["hook_event_name"] = json!("PreToolUse");
+    assert!(parsed(Harness::ClaudeCode, "post-tool-use", &named, &env).is_err());
+    named["hook_event_name"] = json!("PostToolUse");
+    named["tool_response"] = json!({"stdout": ""});
+    let e = the_event(parsed(Harness::ClaudeCode, "post-tool-use", &named, &env));
+    assert!(matches!(
+        e.kind,
+        EventKind::ToolUsed {
+            tool: ToolUse::Shell { failed: false, .. }
+        }
+    ));
+    let mut muse = json!({"session_id": "s", "hook_event_name": "SessionEnd"});
+    assert!(parsed(Harness::Muse, "session-start", &muse, &env).is_err());
+    muse["hook_event_name"] = json!("SessionStart");
+    the_event(parsed(Harness::Muse, "session-start", &muse, &env));
+}
+
+/// E7: two noisy shapes are ignored, not errors.
+#[test]
+fn a_missing_tool_name_or_an_array_command_is_ignored() {
+    let env = HookEnv::default();
+    for h in [Harness::ClaudeCode, Harness::Codex, Harness::Muse] {
+        let no_tool = json!({"session_id": "s"});
+        assert!(
+            matches!(
+                parsed(h, "post-tool-use-failure", &no_tool, &env),
+                Ok(Parsed::Ignored(_))
+            ),
+            "{h}"
+        );
+        let tool = if h == Harness::Muse { "bash" } else { "Bash" };
+        let array = json!({"session_id": "s", "tool_name": tool,
+                           "tool_input": {"command": ["git", "status"]},
+                           "tool_response": {}});
+        assert!(
+            matches!(
+                parsed(h, "post-tool-use", &array, &env),
+                Ok(Parsed::Ignored(_))
+            ),
+            "{h}"
+        );
+    }
+}

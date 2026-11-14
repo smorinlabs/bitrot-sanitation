@@ -53,8 +53,9 @@ pub(super) fn parse_shaped(
         return Ok(Ignored::parsed(IgnoreReason::UnknownEvent));
     }
     let v = json::object(payload)?;
-    let session = required(&v, "/session_id")?.to_owned();
-    let agent = str_at(&v, "/agent_id").map(str::to_owned);
+    json::check_event_name(&v, event)?;
+    let session = json::required_id(&v, "/session_id")?;
+    let agent = json::opt_id(&v, "/agent_id")?;
     let kind = match event {
         "session-start" => EventKind::SessionStart {
             source: json::start_source(str_at(&v, "/source")),
@@ -64,11 +65,11 @@ pub(super) fn parse_shaped(
             reason: json::reason(str_at(&v, "/reason")),
         },
         "subagent-start" => EventKind::SubagentStart {
-            child: required(&v, "/agent_id")?.to_owned(),
+            child: json::required_id(&v, "/agent_id")?,
             agent_type: str_at(&v, "/agent_type").map(str::to_owned),
         },
         "subagent-stop" => EventKind::SubagentStop {
-            child: required(&v, "/agent_id")?.to_owned(),
+            child: json::required_id(&v, "/agent_id")?,
         },
         "post-compact" => EventKind::Compacted,
         _ => match tool_map(&v, event == "post-tool-use-failure")? {
@@ -91,12 +92,20 @@ pub(super) fn parse_shaped(
 }
 
 fn tool(v: &Value, failed: bool) -> Result<Result<ToolUse, IgnoreReason>, BrotError> {
-    let name = required(v, "/tool_name")?;
-    Ok(match name {
-        "Bash" => Ok(ToolUse::Shell {
-            command: required(v, "/tool_input/command")?.to_owned(),
+    let name = match json::tool_name(v, "/tool_name") {
+        Ok(n) => n,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    // A success carries a `tool_response` object; without one the exit
+    // status is unknown, which counts as failed (E5).
+    let responded = v.get("tool_response").is_some_and(Value::is_object);
+    Ok(match name.as_str() {
+        "Bash" => json::command(v, "/tool_input/command").map(|command| ToolUse::Shell {
+            command,
             cwd: path_at(v, "/cwd"),
-            failed: failed || v.pointer("/tool_response/interrupted") == Some(&Value::Bool(true)),
+            failed: failed
+                || !responded
+                || v.pointer("/tool_response/interrupted") == Some(&Value::Bool(true)),
             output: str_at(v, "/tool_response/stdout").map(str::to_owned),
         }),
         "Write" if failed => Err(IgnoreReason::FailedFileWrite),
@@ -111,10 +120,7 @@ fn tool(v: &Value, failed: bool) -> Result<Result<ToolUse, IgnoreReason>, BrotEr
                 },
             })
         }
-        other => Err(IgnoreReason::UntrackedTool(super::bounded(
-            other,
-            super::MAX_NAME,
-        ))),
+        _ => Err(IgnoreReason::UntrackedTool(name)),
     })
 }
 
@@ -133,7 +139,11 @@ mod tests {
         assert!(parse("session-start", b"{").is_err());
         assert!(parse("session-start", b"[]").is_err());
         assert!(parse("session-start", br#"{"source":"startup"}"#).is_err());
-        assert!(parse("post-tool-use", br#"{"session_id":"s","tool_name":"Bash"}"#).is_err());
+        // A command that is not a string is ignored, not an error (E7).
+        assert_eq!(
+            parse("post-tool-use", br#"{"session_id":"s","tool_name":"Bash"}"#).unwrap(),
+            Ignored::parsed(IgnoreReason::UnreadableCommand)
+        );
     }
 
     #[test]

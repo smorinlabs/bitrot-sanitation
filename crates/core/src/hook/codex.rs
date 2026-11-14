@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use super::claude_code::parse_shaped;
 use super::event::{IgnoreReason, Parsed, ToolUse};
-use super::json::{path_at, required, str_at};
+use super::json::{path_at, str_at};
 use crate::error::BrotError;
 use crate::model::Harness;
 
@@ -37,13 +37,17 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
 }
 
 fn tool(v: &Value, failed: bool) -> Result<Result<ToolUse, IgnoreReason>, BrotError> {
-    let name = required(v, "/tool_name")?;
+    let name = match super::json::tool_name(v, "/tool_name") {
+        Ok(n) => n,
+        Err(reason) => return Ok(Err(reason)),
+    };
     if name != "Bash" {
-        return Ok(Err(IgnoreReason::UntrackedTool(super::bounded(
-            name,
-            super::MAX_NAME,
-        ))));
+        return Ok(Err(IgnoreReason::UntrackedTool(name)));
     }
+    let command = match super::json::command(v, "/tool_input/command") {
+        Ok(c) => c,
+        Err(reason) => return Ok(Err(reason)),
+    };
     let response = v.get("tool_response");
     let output = match response {
         Some(Value::String(s)) => Some(s.clone()),
@@ -56,7 +60,7 @@ fn tool(v: &Value, failed: bool) -> Result<Result<ToolUse, IgnoreReason>, BrotEr
         .and_then(|r| r.get("exit_code"))
         .and_then(Value::as_i64);
     Ok(Ok(ToolUse::Shell {
-        command: required(v, "/tool_input/command")?.to_owned(),
+        command,
         cwd: path_at(v, "/cwd"),
         failed: failed || exit != Some(0),
         output,

@@ -10,8 +10,13 @@
 //! - Nothing is written to stderr. `tracing` writes to `hook.log`
 //!   (`$XDG_STATE_HOME/brot/hook.log`), a plain append-only file; when it
 //!   cannot be opened, log lines are dropped.
-//! - stdin is read only when it is not a terminal, and at most
-//!   [`MAX_PAYLOAD`] + 1 bytes are kept.
+//! - stdin is read only for an event the adapter handles and only when it
+//!   is not a terminal, and at most [`MAX_PAYLOAD`] + 1 bytes are kept.
+//! - One deadline, [`HOOK_DEADLINE`], bounds the whole of hook mode: a
+//!   watchdog thread logs one line and exits 0 when it expires, so a
+//!   payload pipe the plugin never closes cannot hang the harness.
+//! - `hook.log` is capped at [`LOG_CAP`] bytes: past it, the file becomes
+//!   the one rotated copy `hook.log.1`, replacing the previous one.
 //! - The database is opened with [`SqliteStore::open_unmigrated`] and the
 //!   250 ms hook busy wait: a missing database is not created, a schema
 //!   behind is not migrated, and the WAL mode is not converted. The event
@@ -52,6 +57,22 @@ use crate::{BUILD_INFO, config, crash, database_path, logging};
 /// The hook process's busy wait (design §5).
 pub const HOOK_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// The deadline for one whole hook run (E1): 1 s, the design's budget for
+/// the slowest hook paths (§10.1: `session-start` and `session-end` under
+/// 1 s). A normal run is far inside it (the 250 ms busy wait plus a
+/// measured `session-start` p95 of 8 ms), so the watchdog fires only on a
+/// run already over budget, such as a payload pipe left open, and the
+/// harness never waits more than about a second.
+pub const HOOK_DEADLINE: Duration = Duration::from_millis(1000);
+
+/// The size past which `hook.log` is rotated to `hook.log.1` (E6): 1 MiB,
+/// several thousand failure lines.
+pub const LOG_CAP: u64 = 1024 * 1024;
+
+/// Held while stdout is written, so the watchdog never exits halfway
+/// through the harness's output.
+static OUTPUT: Mutex<()> = Mutex::new(());
+
 /// Whether `args` is a hook invocation: `hook` is the first argument and no
 /// help was asked for (`brot hook --help` goes to the normal help).
 #[must_use]
@@ -73,6 +94,7 @@ pub fn run(args: &[OsString]) -> ExitCode {
 fn guarded(args: &[OsString]) {
     let dirs = Dirs::from_process_env().ok();
     install_log(dirs.as_ref().map(Dirs::hook_log));
+    start_watchdog(HOOK_DEADLINE);
     let arg = |i: usize| args.get(i).map(|a| bounded(&a.to_string_lossy(), MAX_NAME));
     let (harness, event) = (arg(2), arg(3));
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
@@ -116,7 +138,12 @@ fn body(harness: Option<&str>, event: Option<&str>, dirs: Option<&Dirs>) {
         tracing::warn!(harness = name, "no event given; nothing recorded");
         return;
     };
-    let payload = read_stdin();
+    // An event no adapter handles never reads stdin (E1).
+    let payload = if bitrot_sanitation_core::hook::reads_payload(harness, event) {
+        read_stdin()
+    } else {
+        Vec::new()
+    };
     #[cfg(debug_assertions)]
     if std::env::var_os("BROT_HOOK_TEST_PANIC").is_some() {
         panic!("injected test panic (BROT_HOOK_TEST_PANIC, debug builds only)");
@@ -143,9 +170,13 @@ fn body(harness: Option<&str>, event: Option<&str>, dirs: Option<&Dirs>) {
     };
     if report.needs_log() {
         log_report(harness, event, &report, store_problem.as_deref());
+    } else if report.ignored.is_some() {
+        // Its `ignored` row already exists (E6).
+        tracing::debug!(harness = harness.as_str(), event, "ignored");
     }
     if let Some(text) = render(harness, event, &report.output) {
         // A closed stdout loses the context, never the exit status.
+        let _held = OUTPUT.lock();
         let mut out = io::stdout().lock();
         let _ = writeln!(out, "{text}").and_then(|()| out.flush());
     }
@@ -304,10 +335,8 @@ fn open_store(dirs: Option<&Dirs>) -> Result<SqliteStore, String> {
     let path = database_path(dirs, std::env::var_os("BROT_DB"));
     match SqliteStore::open_unmigrated(&path, HOOK_BUSY_TIMEOUT, Arc::new(|| false)) {
         Ok(Unmigrated::Current(s)) => Ok(s),
-        Ok(Unmigrated::Missing) => Err(format!(
-            "no database at {}; a hook never creates one",
-            path.display()
-        )),
+        // No path: `hook.log` never holds one (E6).
+        Ok(Unmigrated::Missing) => Err("no database; a hook never creates one".to_owned()),
         Ok(Unmigrated::Behind(v)) => Err(format!(
             "database schema v{v} is behind; a hook never migrates (run 'brot doctor --fix')"
         )),
@@ -346,18 +375,63 @@ fn manifest_version(path: &Path) -> Option<String> {
 /// Install the `hook.log` subscriber (design §14): the same level ladder as
 /// stderr logging (`BROT_LOG_LEVEL`, default `warn`), no ANSI colors.
 fn install_log(path: Option<PathBuf>) {
-    let file = path.and_then(|p| open_log(&p).ok());
+    let file = path.and_then(|p| {
+        rotate(&p);
+        open_log(&p).ok()
+    });
     let env = std::env::var("BROT_LOG_LEVEL").ok();
     let filter = tracing_subscriber::EnvFilter::try_new(logging::directive(None, env.as_deref()))
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_ansi(false)
-        .with_target(false);
+        .with_target(false)
+        // A failed write (a full disk, a file-size limit) must not fall
+        // back to stderr (E2).
+        .log_internal_errors(false);
     let _ = match file {
         Some(f) => builder.with_writer(Mutex::new(f)).try_init(),
         None => builder.with_writer(io::sink).try_init(),
     };
+}
+
+/// End the process with status 0 once `deadline` passes, after one log
+/// line. Nothing is printed; an uncommitted write rolls back.
+fn start_watchdog(deadline: Duration) {
+    let _ = std::thread::Builder::new()
+        .name("hook-deadline".to_owned())
+        .spawn(move || {
+            std::thread::sleep(deadline);
+            let _held = OUTPUT.lock();
+            tracing::error!(
+                "the hook deadline of {} ms passed; exiting 0 (was stdin left open?)",
+                deadline.as_millis()
+            );
+            std::process::exit(0);
+        });
+}
+
+/// Rotate `hook.log` to `hook.log.1` once it is over [`LOG_CAP`]. Only one
+/// hook rotates at a time (an advisory lock on `hook.log.lock`, never
+/// waited for), and the size is checked again under the lock, so
+/// concurrent hooks rotate once. A hook that opened the file before the
+/// rename keeps writing into `hook.log.1`, so no line is lost. Any failure
+/// skips the rotation.
+fn rotate(path: &Path) {
+    let over = |p: &Path| fs::metadata(p).is_ok_and(|m| m.len() > LOG_CAP);
+    if !over(path) {
+        return;
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let Ok(lock) = options.open(path.with_extension("log.lock")) else {
+        return;
+    };
+    if lock.try_lock().is_ok() && over(path) {
+        let _ = fs::rename(path, path.with_extension("log.1"));
+    }
 }
 
 fn open_log(path: &Path) -> io::Result<File> {

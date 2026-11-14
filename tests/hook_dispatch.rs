@@ -822,11 +822,20 @@ fn a_presumed_dead_session_that_acts_again_is_active() {
         tx.set_session_liveness(s.id, Liveness::PresumedDead, "2026-11-14T10:00:00.000Z")
     })
     .unwrap();
-    w.fixture(
+    // A `PostCompact` payload: the session start's own fields, renamed (a
+    // mismatched `hook_event_name` is an error since E5).
+    let compact = serde_json::json!({
+        "session_id": CC_ID,
+        "hook_event_name": "PostCompact",
+        "trigger": "manual",
+    });
+    let r = w.hook(
         Harness::ClaudeCode,
         "post-compact",
-        "claude-code/SessionStart.json",
+        compact.to_string().as_bytes(),
+        &HookEnv::default(),
     );
+    assert_eq!(r.problem, None);
     assert_eq!(
         w.session(Harness::ClaudeCode, CC_ID).liveness,
         Liveness::Active

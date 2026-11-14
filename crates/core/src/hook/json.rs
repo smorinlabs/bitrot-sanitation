@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::event::WritePath;
-use super::{MAX_NAME, MAX_PAYLOAD, bounded};
+use super::event::{IgnoreReason, WritePath};
+use super::{MAX_ID, MAX_NAME, MAX_PAYLOAD, bounded};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::StartSource;
 
@@ -41,8 +41,81 @@ pub(super) fn required<'v>(v: &'v Value, path: &str) -> Result<&'v str, BrotErro
     str_at(v, path).ok_or_else(|| bad(format!("payload has no {path}")))
 }
 
+/// An absolute path at `path`; a relative one counts as absent (E4): it
+/// would be resolved against the hook process's own directory.
 pub(super) fn path_at(v: &Value, path: &str) -> Option<PathBuf> {
-    str_at(v, path).map(PathBuf::from)
+    str_at(v, path)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+/// Whether `id` is usable as a session or subagent ID: at most
+/// [`MAX_ID`] bytes and no control character (E4).
+pub(super) fn valid_id(id: &str) -> bool {
+    id.len() <= MAX_ID && !id.chars().any(char::is_control)
+}
+
+fn checked(id: &str, path: &str) -> Result<String, BrotError> {
+    if valid_id(id) {
+        Ok(id.to_owned())
+    } else {
+        Err(bad(format!(
+            "payload {path} is longer than {MAX_ID} bytes or holds a control character"
+        )))
+    }
+}
+
+/// A required session or subagent ID, checked whole: never cut, since a
+/// cut ID would name another session.
+pub(super) fn required_id(v: &Value, path: &str) -> Result<String, BrotError> {
+    checked(required(v, path)?, path)
+}
+
+/// An optional session or subagent ID, checked whole.
+pub(super) fn opt_id(v: &Value, path: &str) -> Result<Option<String>, BrotError> {
+    str_at(v, path).map(|id| checked(id, path)).transpose()
+}
+
+/// The payload's `hook_event_name`, when it has one, must name `event`
+/// (`PostToolUse` for `post-tool-use`; E5).
+pub(super) fn check_event_name(v: &Value, event: &str) -> Result<(), BrotError> {
+    let Some(name) = v.get("hook_event_name").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let mut kebab = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c.is_ascii_uppercase() {
+            if i > 0 {
+                kebab.push('-');
+            }
+            kebab.push(c.to_ascii_lowercase());
+        } else {
+            kebab.push(c);
+        }
+    }
+    if kebab == event {
+        Ok(())
+    } else {
+        Err(bad(format!(
+            "payload hook_event_name '{}' does not match the event '{event}'",
+            bounded(name, MAX_NAME)
+        )))
+    }
+}
+
+/// A shell command line: a string at `path`. Anything else (absent, an
+/// argument array) is not a command the recognizers can read (E7).
+pub(super) fn command(v: &Value, path: &str) -> Result<String, IgnoreReason> {
+    str_at(v, path)
+        .map(str::to_owned)
+        .ok_or(IgnoreReason::UnreadableCommand)
+}
+
+/// The tool name, or ignored when the payload has none (E7).
+pub(super) fn tool_name(v: &Value, path: &str) -> Result<String, IgnoreReason> {
+    str_at(v, path)
+        .map(|n| bounded(n, MAX_NAME))
+        .ok_or(IgnoreReason::NoToolName)
 }
 
 /// A harness `source` value; anything unrecognized is `unknown`.

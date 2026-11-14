@@ -39,6 +39,7 @@ mod slow {
         fn cmd(&self, args: &[&str]) -> Command {
             let mut c = Command::new(&self.bin);
             c.args(args)
+                .current_dir(support::isolated_cwd())
                 .env("BROT_DB", &self.db)
                 .env("HOME", self.dir.join("home"))
                 .env("XDG_STATE_HOME", self.dir.join("state"))
@@ -47,7 +48,11 @@ mod slow {
                 .env_remove("BROT_CONFIG")
                 .env_remove("BROT_OUTPUT")
                 .env_remove("BROT_LOG_LEVEL")
-                .env_remove("OPENCODE_DB");
+                .env_remove("OPENCODE_DB")
+                .env_remove("BROT_HOOK_TEST_PANIC")
+                .env_remove("MUSE_PLUGIN_ROOT")
+                .env_remove("CLAUDE_PLUGIN_ROOT")
+                .env_remove("PLUGIN_ROOT");
             for key in support::SESSION_ENV {
                 c.env_remove(key);
             }

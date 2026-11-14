@@ -33,6 +33,23 @@ pub const MAX_PAYLOAD: usize = 1024 * 1024;
 /// The longest event name or end reason stored (`hook_events.event`).
 pub const MAX_NAME: usize = 64;
 
+/// The longest session or subagent ID accepted from a payload. A longer
+/// one, or one holding a control character, is an `error` result (E4).
+pub const MAX_ID: usize = 256;
+
+/// Whether the adapter for `harness` handles `event`, and so reads the
+/// payload. The facade does not read stdin for any other event (E1).
+#[must_use]
+pub fn reads_payload(harness: Harness, event: &str) -> bool {
+    match harness {
+        Harness::ClaudeCode | Harness::Codex | Harness::Muse => {
+            claude_code::EVENTS.contains(&event)
+        }
+        Harness::OpenCode => opencode::EVENTS.contains(&event),
+        Harness::Other => false,
+    }
+}
+
 /// The small view of the hook process's environment an adapter may read.
 /// Inside `brot hook` the payload's session ID is authoritative (§10.2);
 /// the one exception is Muse's parent session, which only the environment

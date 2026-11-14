@@ -38,8 +38,13 @@ pub fn parse(event: &str, payload: &[u8], env: &HookEnv) -> Result<Parsed, BrotE
         return Ok(Ignored::parsed(IgnoreReason::UnknownEvent));
     }
     let v = json::object(payload)?;
-    let own = required(&v, "/session_id")?.to_owned();
-    let root = env.muse_session_id.clone().filter(|s| !s.is_empty());
+    json::check_event_name(&v, event)?;
+    let own = json::required_id(&v, "/session_id")?;
+    // The environment is not the payload: an unusable value is absent.
+    let root = env
+        .muse_session_id
+        .clone()
+        .filter(|s| !s.is_empty() && json::valid_id(s));
     let cwd = path_at(&v, "/cwd");
     let (session, subagent, kind) = match event {
         "session-start" => (
@@ -65,7 +70,7 @@ pub fn parse(event: &str, payload: &[u8], env: &HookEnv) -> Result<Parsed, BrotE
                     id, MAX_NAME,
                 ))));
             }
-            let child = str_at(&v, "/child_session_id").map_or(own, str::to_owned);
+            let child = json::opt_id(&v, "/child_session_id")?.unwrap_or(own);
             let Some(parent) = root.filter(|r| *r != child) else {
                 return Ok(Ignored::parsed(IgnoreReason::NoParentSession));
             };
@@ -106,16 +111,23 @@ fn tool(
     failed: bool,
     cwd: Option<&Path>,
 ) -> Result<Result<ToolUse, IgnoreReason>, BrotError> {
-    let name = required(v, "/tool_name")?;
-    Ok(match name {
+    let name = match json::tool_name(v, "/tool_name") {
+        Ok(n) => n,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    Ok(match name.as_str() {
         "bash" => {
+            let command = match json::command(v, "/tool_input/command") {
+                Ok(c) => c,
+                Err(reason) => return Ok(Err(reason)),
+            };
             let result = json::decoded(v.get(if failed { "error" } else { "tool_response" }));
             let exit = result
                 .as_ref()
                 .and_then(|r| r.get("exit_code"))
                 .and_then(Value::as_i64);
             Ok(ToolUse::Shell {
-                command: required(v, "/tool_input/command")?.to_owned(),
+                command,
                 cwd: path_at(v, "/tool_input/workdir").or_else(|| cwd.map(Path::to_path_buf)),
                 failed: failed || exit != Some(0),
                 output: result
@@ -135,6 +147,6 @@ fn tool(
                 change: FileChange::Unknown,
             })
         }
-        other => Err(IgnoreReason::UntrackedTool(bounded(other, MAX_NAME))),
+        _ => Err(IgnoreReason::UntrackedTool(name)),
     })
 }

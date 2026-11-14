@@ -319,6 +319,12 @@ impl HookHandler<'_> {
         if c.start_source == Some(StartSource::Unknown) {
             tx.set_session_start(c.id, StartSource::Subagent, c.start_cwd.as_deref())?;
         }
+        // Codex is documented, not captured: which side `session_id` names
+        // is unverified (Muse names the child there), so its sessions are
+        // recorded and no link is written (E7).
+        if harness == Harness::Codex {
+            return Ok((p, c));
+        }
         tx.insert_session_link(
             &SessionLinkRow {
                 src: p.id,

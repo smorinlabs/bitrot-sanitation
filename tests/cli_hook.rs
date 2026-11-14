@@ -30,6 +30,7 @@ impl Env {
     fn cmd(&self) -> assert_cmd::Command {
         let mut cmd = cargo_bin_cmd!("brot");
         cmd.timeout(Duration::from_secs(20))
+            .current_dir(support::isolated_cwd())
             .env("BROT_DB", &self.db)
             .env("HOME", &self.dir)
             .env("XDG_STATE_HOME", self.dir.join("state"))
@@ -161,7 +162,8 @@ fn an_unknown_event_is_accepted_as_ignored() {
     let env = Env::new("hook-pre-tool").with_db();
     env.hook(&["claude-code", "pre-tool"], b"anything");
     assert_eq!(env.rows(), [row("claude-code", "pre-tool", "ignored")]);
-    assert_eq!(env.log().len(), 1);
+    // The contract invites such declarations: the row is enough (E6).
+    assert!(env.log().is_empty(), "{:?}", env.log());
 }
 
 #[test]
@@ -249,6 +251,11 @@ fn a_missing_database_is_not_created() {
     let log = env.log();
     assert_eq!(log.len(), 1);
     assert!(log[0].contains("no database"), "{log:?}");
+    let dir = env.dir.to_string_lossy();
+    assert!(
+        !log[0].contains(dir.as_ref()),
+        "no path in the line: {log:?}"
+    );
 }
 
 #[test]
@@ -642,5 +649,180 @@ fn an_unreadable_config_fails_a_file_write_open_and_logs_no_paths() {
     assert!(
         !log[0].contains("secret-dir"),
         "no path in the log: {log:?}"
+    );
+}
+
+/// A `brot hook` child with stdin piped and held open by the test.
+fn spawn_open_stdin(
+    env: &Env,
+    args: &[&str],
+    payload: &[u8],
+) -> (std::process::Child, std::process::ChildStdin, Instant) {
+    use std::io::Write as _;
+    let bin = assert_cmd::cargo::cargo_bin!("brot");
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("hook")
+        .args(args)
+        .current_dir(support::isolated_cwd())
+        .env("BROT_DB", &env.db)
+        .env("HOME", &env.dir)
+        .env("XDG_STATE_HOME", env.dir.join("state"))
+        .env("XDG_DATA_HOME", env.dir.join("data"))
+        .env_remove("BROT_LOG_LEVEL")
+        .env_remove("BROT_CONFIG")
+        .envs(support::config_env())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for key in support::SESSION_ENV {
+        cmd.env_remove(key);
+    }
+    let started = Instant::now();
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(payload).unwrap();
+    (child, stdin, started)
+}
+
+fn wait_quiet(child: std::process::Child, limit: Duration) -> (Output, Duration, Instant) {
+    let started = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let out = rx
+        .recv_timeout(limit)
+        .expect("the hook must end on its own")
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+    (out, started.elapsed(), started)
+}
+
+#[test]
+fn an_unclosed_stdin_ends_at_the_hook_deadline() {
+    let env = Env::new("hook-deadline").with_db();
+    // The payload is written but the pipe is never closed (E1).
+    let (child, stdin, spawned) = spawn_open_stdin(
+        &env,
+        &["claude-code", "session-start"],
+        &fixture("claude-code/SessionStart.json"),
+    );
+    let _ = wait_quiet(child, Duration::from_secs(10));
+    let took = spawned.elapsed();
+    drop(stdin);
+    assert!(took >= Duration::from_millis(900), "{took:?}");
+    let log = env.log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("deadline"), "{log:?}");
+}
+
+#[test]
+fn an_unhandled_event_never_reads_stdin() {
+    let env = Env::new("hook-no-read").with_db();
+    let (child, stdin, spawned) = spawn_open_stdin(&env, &["claude-code", "pre-tool"], b"{");
+    let _ = wait_quiet(child, Duration::from_secs(10));
+    let took = spawned.elapsed();
+    drop(stdin);
+    assert!(
+        took < Duration::from_millis(900),
+        "returned without reading: {took:?}"
+    );
+    assert!(env.log().is_empty(), "{:?}", env.log());
+    assert_eq!(env.rows(), [row("claude-code", "pre-tool", "ignored")]);
+}
+
+#[test]
+fn a_log_that_cannot_be_written_prints_nothing() {
+    // A file-size limit of 0, with SIGXFSZ ignored, makes every write fail
+    // with EFBIG, as a full disk would (E2).
+    let env = Env::new("hook-unwritable").with_db();
+    let bin = assert_cmd::cargo::cargo_bin!("brot");
+    let out = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("trap '' XFSZ; ulimit -f 0; exec \"$0\" hook claude-code session-start")
+        .arg(bin)
+        .current_dir(support::isolated_cwd())
+        .env("BROT_DB", &env.db)
+        .env("HOME", &env.dir)
+        .env("XDG_STATE_HOME", env.dir.join("state"))
+        .env("XDG_DATA_HOME", env.dir.join("data"))
+        .env("BROT_LOG_LEVEL", "debug")
+        .envs(support::config_env())
+        .stdin(
+            std::fs::File::open(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/hooks/claude-code/SessionStart.json"),
+            )
+            .unwrap(),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        out.stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty(), "{out:?}");
+}
+
+#[test]
+fn hook_log_rotates_to_one_copy() {
+    let env = Env::new("hook-rotate").with_db();
+    let state = env.dir.join("state/brot");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("hook.log.1"), "older copy\n").unwrap();
+    let big = "x".repeat(1024 * 1024 + 1) + "\n";
+    std::fs::write(state.join("hook.log"), &big).unwrap();
+    env.hook(&["claude-code", "session-start"], b"{");
+    assert_eq!(
+        std::fs::read_to_string(state.join("hook.log.1")).unwrap(),
+        big,
+        "the full log became the one rotated copy, replacing the older one"
+    );
+    assert_eq!(env.log().len(), 1, "{:?}", env.log());
+}
+
+#[test]
+fn concurrent_hooks_lose_no_line_to_rotation() {
+    let env = Env::new("hook-rotate-many").with_db();
+    let state = env.dir.join("state/brot");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("hook.log"), "x".repeat(1024 * 1024 + 1) + "\n").unwrap();
+    let children: Vec<_> = (0..8)
+        .map(|_| {
+            let (c, stdin, _) = spawn_open_stdin(&env, &["claude-code", "session-start"], b"{");
+            drop(stdin);
+            c
+        })
+        .collect();
+    for c in children {
+        let _ = wait_quiet(c, Duration::from_secs(20));
+    }
+    let count = |name: &str| {
+        std::fs::read_to_string(state.join(name))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("not valid JSON"))
+            .count()
+    };
+    assert_eq!(count("hook.log") + count("hook.log.1"), 8);
+}
+
+#[test]
+fn a_codex_subagent_records_both_sessions_and_no_link() {
+    let env = Env::new("hook-codex-link").with_db();
+    env.hook(
+        &["codex", "subagent-start"],
+        &fixture("codex/documented/SubagentStart.json"),
+    );
+    let conn = Connection::open(&env.db).unwrap();
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(count("SELECT count(*) FROM sessions"), 2);
+    assert_eq!(
+        count("SELECT count(*) FROM session_links"),
+        0,
+        "direction unverified (E7)"
     );
 }

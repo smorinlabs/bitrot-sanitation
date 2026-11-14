@@ -145,3 +145,27 @@ fn stale_side_files_are_left_byte_identical() {
     assert!(d.is_empty(), "{d:?}");
     assert_eq!(got, None, "skipped: reading the WAL would write -shm");
 }
+
+/// E3: SQLite keeps the side files beside the resolved file, so a symlink
+/// to a live WAL database must be checked there, not beside the link.
+#[test]
+fn a_symlink_to_a_live_database_is_skipped() {
+    let dir = support::temp_dir("opencode-symlink");
+    let real = dir.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let (db, live) = opencode_db(&real);
+    let link = dir.join("opencode.db");
+    std::os::unix::fs::symlink(&db, &link).unwrap();
+    let before = listing(&real);
+    let got = read_fork(&link);
+    let after = listing(&real);
+    drop(live);
+    assert_eq!(
+        got, None,
+        "the WAL beside the target means OpenCode is running"
+    );
+    let d = delta(&before, &after);
+    assert!(d.is_empty(), "{d:?}");
+    // Closed, the same link is read through to the target.
+    assert_eq!(read_fork(&link).as_deref(), Some(ORIG));
+}

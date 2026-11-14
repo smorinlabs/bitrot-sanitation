@@ -136,15 +136,13 @@ pub struct HookReport {
 }
 
 impl HookReport {
-    /// Whether this invocation earns a `hook.log` line: an error, an event
-    /// name `brot` does not handle, or an event that could not be recorded.
-    /// Content-filtered events (untracked tools, reminder observers) are
-    /// recorded as `ignored` without a log line.
+    /// Whether this invocation earns a `hook.log` line: an error, or an
+    /// event that could not be recorded. Ignored events, including event
+    /// names `brot` does not handle (which the contract invites plugins to
+    /// declare), have their `ignored` row and no line (E6).
     #[must_use]
     pub fn needs_log(&self) -> bool {
-        self.outcome == HookOutcome::Error
-            || self.ignored == Some(IgnoreReason::UnknownEvent)
-            || !self.recorded
+        self.outcome == HookOutcome::Error || !self.recorded
     }
 }
 
@@ -274,7 +272,7 @@ mod tests {
         );
         assert_eq!(
             (ign.outcome, ign.recorded, ign.needs_log()),
-            (HookOutcome::Ignored, true, true)
+            (HookOutcome::Ignored, true, false)
         );
         assert_eq!(
             (err.outcome, err.recorded, err.needs_log()),
