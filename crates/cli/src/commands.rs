@@ -320,8 +320,8 @@ pub enum SessionCmd {
 pub struct Call<'a> {
     /// The resolved caller.
     pub caller: &'a Caller,
-    /// The working directory.
-    pub cwd: &'a std::path::Path,
+    /// The working directory; `None` when it cannot be read.
+    pub cwd: Option<&'a std::path::Path>,
     /// The registration origin (argv).
     pub origin: &'a str,
 }
@@ -334,7 +334,7 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
     let caller = call.caller;
     Ok(match cmd {
         Command::Object(ObjectCmd::Register(a)) => {
-            let mut raw = RawLocator::new(a.locator, call.cwd);
+            let mut raw = RawLocator::with_cwd(a.locator, call.cwd.map(Into::into));
             raw.subtype = a.subtype;
             raw.repo = a.repo;
             raw.remote = a.remote;

@@ -35,16 +35,16 @@ pub(crate) fn io_error(context: &str, e: &io::Error) -> BrotError {
     BrotError::new(ErrorCode::Io, format!("{context}: {e}"))
 }
 
-/// The input as an absolute path, relative to `cwd` when needed.
-pub(crate) fn absolute(input: &str, cwd: &Path) -> Result<PathBuf, BrotError> {
-    if input.is_empty() {
+/// The raw input as an absolute path, relative to its `cwd` when needed.
+pub(crate) fn absolute(raw: &RawLocator) -> Result<PathBuf, BrotError> {
+    if raw.input.is_empty() {
         return Err(usage("the locator is empty"));
     }
-    let p = Path::new(input);
+    let p = Path::new(&raw.input);
     Ok(if p.is_absolute() {
         p.to_path_buf()
     } else {
-        cwd.join(p)
+        raw.require_cwd()?.join(p)
     })
 }
 
@@ -100,33 +100,41 @@ pub(crate) fn canonical_path(p: &Path, fs: &dyn FsPort) -> io::Result<PathBuf> {
 }
 
 /// The spelling `parent` stores for its entry `name`. When `name` exists
-/// but is not an exact entry, the volume matched it case-insensitively, and
-/// the one entry equal to it ignoring case is the stored spelling. With no
-/// such single entry, when `name` is missing, or when `parent` cannot be
-/// listed for lack of permission, `name` is kept as given.
+/// but is not an exact entry, the volume matched it by its own rules (case
+/// folding, Unicode normalization), so the entry is found by identity: the
+/// one entry of `parent` whose inode is `name`'s. The typed name is kept
+/// when `name` is missing; when no entry, or more than one (hard links),
+/// has that inode; when `name` is on another device than `parent` (a mount
+/// point, whose directory entry holds the covered inode); and when `parent`
+/// cannot be searched or listed for lack of permission.
 fn stored_name(parent: &Path, name: &OsStr, fs: &dyn FsPort) -> io::Result<OsString> {
-    if fs.lstat(&parent.join(name))?.is_none() {
-        return Ok(name.to_owned());
+    fn or_typed<T>(r: io::Result<Option<T>>) -> io::Result<Option<T>> {
+        match r {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+            r => r,
+        }
     }
-    // A `--x` parent can be traversed but not listed; keep the typed name
-    // so the path still registers.
-    let entries = match fs.dir_entries(parent) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(name.to_owned()),
-        Err(e) => return Err(e),
+    let typed = name.to_owned();
+    let Some(id) = or_typed(fs.file_id(&parent.join(name)))? else {
+        return Ok(typed);
     };
-    if entries.iter().any(|e| e == name) {
-        return Ok(name.to_owned());
+    let Some(entries) = or_typed(fs.dir_entries(parent).map(Some))? else {
+        return Ok(typed);
+    };
+    if entries.iter().any(|(e, _)| e == name) {
+        return Ok(typed);
     }
-    let Some(lower) = name.to_str().map(str::to_lowercase) else {
-        return Ok(name.to_owned());
-    };
-    let mut matches = entries
+    match or_typed(fs.file_id(parent))? {
+        Some(p) if p.dev == id.dev => {}
+        _ => return Ok(typed),
+    }
+    let mut same = entries
         .into_iter()
-        .filter(|e| e.to_str().is_some_and(|e| e.to_lowercase() == lower));
-    Ok(match (matches.next(), matches.next()) {
+        .filter(|(_, ino)| *ino == id.ino)
+        .map(|(e, _)| e);
+    Ok(match (same.next(), same.next()) {
         (Some(stored), None) => stored,
-        _ => name.to_owned(),
+        _ => typed,
     })
 }
 
@@ -152,7 +160,7 @@ impl ObjectType for PathType {
     }
 
     fn canonicalize(&self, raw: &RawLocator, ports: &Ports<'_>) -> Result<Locator, BrotError> {
-        let abs = absolute(&raw.input, &raw.cwd)?;
+        let abs = absolute(raw)?;
         let canon = canonical_path(&abs, ports.fs).map_err(|e| io_error("resolving path", &e))?;
         let s = utf8(&canon)?;
         Ok(locator(self.key, None, &s, [("path", s.clone())]))
