@@ -1,0 +1,224 @@
+//! P02-TS01 (SQLite half) and P02-TS04: `SqliteStore` against the store
+//! contract, the append-only triggers, connection setup, and concurrency.
+mod support;
+
+use bitrot_sanitation::sqlite::SqliteStore;
+use bitrot_sanitation_core::store::contract::assert_store_contract;
+use bitrot_sanitation_core::store::{self, Store};
+use rusqlite::Connection;
+
+/// P02-TS01: the shared contract, one fresh database file per case.
+#[test]
+fn sqlite_store_meets_the_store_contract() {
+    assert_store_contract(|| SqliteStore::open(&support::fresh_db("contract")).unwrap());
+}
+
+/// P02-TS01: the triggers refuse raw UPDATE and DELETE on `action_log`
+/// (design §3.6); only an active prune may delete.
+#[test]
+fn action_log_triggers_refuse_update_and_delete() {
+    let db = support::fresh_db("triggers");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "INSERT INTO action_log (ts, action, trust, hostname, machine_id, os_user, brot_version) \
+         VALUES ('2026-11-12T09:00:00.000Z', 'doctor', 'human', 'h', 'm', 'u', '0.2.0')",
+        [],
+    )
+    .unwrap();
+
+    let update = conn.execute("UPDATE action_log SET hostname = 'x'", []);
+    assert!(
+        update
+            .unwrap_err()
+            .to_string()
+            .contains("action_log is append-only"),
+        "UPDATE must be refused"
+    );
+    let delete = conn.execute("DELETE FROM action_log", []);
+    assert!(
+        delete
+            .unwrap_err()
+            .to_string()
+            .contains("action_log is append-only"),
+        "DELETE must be refused"
+    );
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM action_log", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+
+    conn.execute("INSERT INTO meta VALUES ('prune_in_progress', '1')", [])
+        .unwrap();
+    assert_eq!(conn.execute("DELETE FROM action_log", []).unwrap(), 1);
+}
+
+/// Design §3.1 pragmas and the `meta` rows written by migration 1.
+#[test]
+fn connection_setup_and_meta() {
+    let db = support::fresh_db("meta");
+    let s = SqliteStore::open(&db).unwrap();
+    let id = store::read(&s, |r| r.machine_id()).unwrap();
+    let b = id.as_bytes();
+    assert_eq!(id.len(), 36, "{id}");
+    assert_eq!(
+        [b[8], b[13], b[14], b[18], b[23]],
+        [b'-', b'-', b'4', b'-', b'-'],
+        "UUIDv4 shape: {id}"
+    );
+    assert!(b"89ab".contains(&b[19]), "variant nibble: {id}");
+    assert!(id.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit()));
+    drop(s);
+
+    let again = SqliteStore::open(&db).unwrap();
+    assert_eq!(
+        store::read(&again, |r| r.machine_id()).unwrap(),
+        id,
+        "stable"
+    );
+
+    let conn = Connection::open(&db).unwrap();
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    let version: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'created_by_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    let created: String = conn
+        .query_row("SELECT value FROM meta WHERE key = 'created_at'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(created.len() == 24 && created.ends_with('Z'), "{created}");
+}
+
+/// A deferred read does not block on, or see, an uncommitted write.
+#[test]
+fn readers_do_not_block_on_writers() {
+    let db = support::fresh_db("wal");
+    let s = SqliteStore::open(&db).unwrap();
+    let writer = Connection::open(&db).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    writer
+        .execute(
+            "INSERT INTO sessions (harness, harness_session_id, started_at) \
+             VALUES ('codex', 'x', 'now')",
+            [],
+        )
+        .unwrap();
+    let seen = store::read(&s, |r| r.sessions()).unwrap();
+    assert!(seen.is_empty(), "uncommitted rows are invisible");
+    writer.execute_batch("COMMIT").unwrap();
+    assert_eq!(store::read(&s, |r| r.sessions()).unwrap().len(), 1);
+    let _: &dyn Store = &s;
+}
+
+mod slow {
+    use std::process::Command;
+
+    use bitrot_sanitation::adapters::{GitCli, SystemClock, SystemFs};
+    use bitrot_sanitation::sqlite::SqliteStore;
+    use bitrot_sanitation_core::context::Caller;
+    use bitrot_sanitation_core::model::Source;
+    use bitrot_sanitation_core::ports::Ports;
+    use bitrot_sanitation_core::service::{HostFacts, RegisterRequest, Services};
+    use bitrot_sanitation_core::types::{RawLocator, builtin_registry};
+    use rusqlite::Connection;
+
+    const WORKERS: usize = 16;
+    const EACH: usize = 200;
+    const CHILD: &str = "BROT_TS04_CHILD";
+    const DB: &str = "BROT_TS04_DB";
+
+    fn child(worker: &str, db: &str) {
+        let store = SqliteStore::open(db.as_ref()).expect("child opens the store");
+        let types = builtin_registry();
+        let host = HostFacts {
+            hostname: "ts04".into(),
+            os_user: "ts04".into(),
+            brot_version: "0.2.0".into(),
+        };
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports {
+                fs: &SystemFs,
+                git: &GitCli,
+            },
+            clock: &SystemClock,
+            host: &host,
+        };
+        let caller = Caller {
+            session: None,
+            source: Source::Human,
+        };
+        for i in 0..EACH {
+            let mut raw = RawLocator::new(format!("w{worker}-{i}"), "/");
+            raw.subtype = Some("ts04".into());
+            svc.register(
+                &caller,
+                &RegisterRequest {
+                    type_key: "custom".into(),
+                    raw,
+                    origin: "ts04".into(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap_or_else(|e| panic!("worker {worker} registration {i}: {e:?}"));
+        }
+    }
+
+    /// P02-TS04 (design §5): 16 processes × 200 registrations, no lost
+    /// writes, no `SQLITE_BUSY` surfaced. Each child is this test binary,
+    /// re-run with `BROT_TS04_CHILD` set.
+    #[test]
+    #[ignore = "slow: run with `just test-slow`"]
+    fn concurrent_registrations() {
+        if let (Ok(w), Ok(db)) = (std::env::var(CHILD), std::env::var(DB)) {
+            child(&w, &db);
+            return;
+        }
+        let db = super::support::fresh_db("ts04");
+        drop(SqliteStore::open(&db).unwrap());
+        let exe = std::env::current_exe().unwrap();
+        let children: Vec<_> = (0..WORKERS)
+            .map(|w| {
+                Command::new(&exe)
+                    .args([
+                        "slow::concurrent_registrations",
+                        "--exact",
+                        "--ignored",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, w.to_string())
+                    .env(DB, &db)
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for (w, c) in children.into_iter().enumerate() {
+            let out = c.wait_with_output().unwrap();
+            assert!(out.status.success(), "worker {w} failed: {:?}", out.status);
+        }
+        let conn = Connection::open(&db).unwrap();
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        let total = i64::try_from(WORKERS * EACH).unwrap();
+        assert_eq!(
+            count("SELECT count(*) FROM objects"),
+            total,
+            "no lost objects"
+        );
+        assert_eq!(count("SELECT count(*) FROM registrations"), total);
+        assert_eq!(
+            count("SELECT count(*) FROM action_log WHERE action = 'register'"),
+            total
+        );
+    }
+}

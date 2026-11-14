@@ -16,10 +16,11 @@ name = "brot"
 path = "src/main.rs"
 
 [dependencies]
-bitrot-sanitation-core = { path = "crates/core", version = "0.1.0" }
-bitrot-sanitation-cli = { path = "crates/cli", version = "0.1.0" }
+bitrot-sanitation-core = { path = "crates/core", version = "0.2.0" }
+bitrot-sanitation-cli = { path = "crates/cli", version = "0.2.0" }
 anyhow.workspace = true
 etcetera.workspace = true
+gethostname.workspace = true
 jiff.workspace = true
 rusqlite.workspace = true
 rusqlite_migration.workspace = true
@@ -36,6 +37,7 @@ jiff.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
+insta.workspace = true
 predicates.workspace = true
 serde_json.workspace = true
 
@@ -46,7 +48,7 @@ workspace = true
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.96"
 
@@ -57,7 +59,7 @@ assert_cmd = "2.2.2"
 clap = { version = "4.6.6", features = ["derive", "env", "wrap_help"] }
 clap_complete = "4.6.9"
 etcetera = "0.11.0"
-insta = "1.48.0"
+insta = { version = "1.48.0", features = ["json"] }
 predicates = "3.1.4"
 proptest = "1.11.0"
 serde = { version = "1", features = ["derive"] }
@@ -70,6 +72,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 rusqlite_migration = "2.7.0"
 # Chosen at P01 (P01-T02)
+gethostname = "1.1.0"  # P02: action_log.hostname (FR-HOOK-5b)
 jiff = "0.2.43"
 shell-words = "1.1.1"
 toml = "1.2.1"

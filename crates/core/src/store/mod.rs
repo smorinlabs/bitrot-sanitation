@@ -1,0 +1,256 @@
+//! The `Store` port (design §1.2, §3): all persistence.
+//!
+//! Stores implement primitive reads and writes only. Every rule (trust,
+//! `needs_validation`, status derivation, the action log entry for each
+//! fact) lives once, in [`crate::service`], and runs inside one
+//! [`Store::write`] transaction. Both stores therefore apply the same rules
+//! by construction; [`contract::assert_store_contract`] checks that their
+//! primitives behave alike.
+
+mod memory;
+
+pub mod contract;
+
+pub use memory::InMemoryStore;
+
+use crate::error::{BrotError, ErrorCode};
+use crate::model::{
+    ActionId, ActionRow, BlockerId, BlockerRow, Harness, NewBlocker, NewObject, NoteRow, ObjectId,
+    ObjectLinkRow, ObjectRow, RegistrationId, RegistrationRow, SessionId, SessionLinkRow,
+    SessionRow, Source, StartSource, StatusUpdate,
+};
+
+/// Result alias for store calls.
+pub type StoreResult<T> = Result<T, BrotError>;
+
+/// Reads, inside a read or write transaction.
+pub trait StoreRead {
+    /// The database's stable machine ID (FR-HOOK-5b).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn machine_id(&self) -> StoreResult<String>;
+
+    /// One object.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn object(&self, id: ObjectId) -> StoreResult<Option<ObjectRow>>;
+
+    /// The object with this (type, locator), if registered (FR-OBJ-8).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn object_by_locator(
+        &self,
+        type_key: &str,
+        locator_key: &str,
+    ) -> StoreResult<Option<ObjectRow>>;
+
+    /// Objects ordered by ID: all of them, or (D-7 base) those with at least
+    /// one action-log entry from `session`.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn objects(&self, session: Option<SessionId>) -> StoreResult<Vec<ObjectRow>>;
+
+    /// An object's registrations, oldest first.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn registrations(&self, object: ObjectId) -> StoreResult<Vec<RegistrationRow>>;
+
+    /// An object's notes, oldest first.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn notes(&self, object: ObjectId) -> StoreResult<Vec<NoteRow>>;
+
+    /// `depends_on` links where the object is either end, oldest first.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn object_links(&self, object: ObjectId) -> StoreResult<Vec<ObjectLinkRow>>;
+
+    /// One blocker.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn blocker(&self, id: BlockerId) -> StoreResult<Option<BlockerRow>>;
+
+    /// Blockers ordered by ID: of one object, or all.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn blockers(&self, object: Option<ObjectId>) -> StoreResult<Vec<BlockerRow>>;
+
+    /// Action-log entries ordered by ID: of one object, or all.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn actions(&self, object: Option<ObjectId>) -> StoreResult<Vec<ActionRow>>;
+
+    /// One session.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn session(&self, id: SessionId) -> StoreResult<Option<SessionRow>>;
+
+    /// The session with this harness identity.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn session_by_harness(
+        &self,
+        harness: Harness,
+        harness_session_id: &str,
+    ) -> StoreResult<Option<SessionRow>>;
+
+    /// All sessions ordered by ID.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn sessions(&self) -> StoreResult<Vec<SessionRow>>;
+
+    /// Links where the session is either end.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn session_links(&self, session: SessionId) -> StoreResult<Vec<SessionLinkRow>>;
+}
+
+/// Writes, inside one write transaction. There is deliberately no way to
+/// change or remove an action-log entry (FR-OBJ-11).
+pub trait StoreTx: StoreRead {
+    /// Insert an object; fails if (type, locator) exists.
+    ///
+    /// # Errors
+    /// Storage failure or constraint violation.
+    fn insert_object(&mut self, object: &NewObject) -> StoreResult<ObjectId>;
+
+    /// Write status, reason, `needs_validation`, and timestamps together.
+    ///
+    /// # Errors
+    /// Storage failure, or the object does not exist.
+    fn set_status(&mut self, id: ObjectId, update: &StatusUpdate) -> StoreResult<()>;
+
+    /// Append a registration.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn insert_registration(
+        &mut self,
+        object: ObjectId,
+        session: Option<SessionId>,
+        source: Source,
+        origin: &str,
+        now: &str,
+    ) -> StoreResult<RegistrationId>;
+
+    /// Insert a session; fails if (harness, harness session ID) exists.
+    ///
+    /// # Errors
+    /// Storage failure or constraint violation.
+    fn insert_session(
+        &mut self,
+        harness: Harness,
+        harness_session_id: &str,
+        start_source: StartSource,
+        now: &str,
+    ) -> StoreResult<SessionId>;
+
+    /// Append a note.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn insert_note(&mut self, note: &NoteRow) -> StoreResult<()>;
+
+    /// Add a `depends_on` link; `Ok(false)` when it already exists.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn insert_object_link(&mut self, src: ObjectId, dst: ObjectId, now: &str) -> StoreResult<bool>;
+
+    /// Add an open blocker.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn insert_blocker(
+        &mut self,
+        object: ObjectId,
+        blocker: &NewBlocker,
+        session: Option<SessionId>,
+        now: &str,
+    ) -> StoreResult<BlockerId>;
+
+    /// Mark a blocker resolved.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn resolve_blocker(
+        &mut self,
+        id: BlockerId,
+        session: Option<SessionId>,
+        note: Option<&str>,
+        now: &str,
+    ) -> StoreResult<()>;
+
+    /// Append an action-log entry (its `id` field is ignored).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn append_action(&mut self, action: &ActionRow) -> StoreResult<ActionId>;
+}
+
+/// The persistence port: short read and write transactions.
+///
+/// `write` commits when the closure returns `Ok` and rolls back otherwise.
+pub trait Store: Send + Sync {
+    /// Run `f` against a consistent read view.
+    ///
+    /// # Errors
+    /// The closure's error, or a storage failure.
+    fn read(&self, f: &mut dyn FnMut(&dyn StoreRead) -> StoreResult<()>) -> StoreResult<()>;
+
+    /// Run `f` in one write transaction (`BEGIN IMMEDIATE` for SQLite).
+    ///
+    /// # Errors
+    /// The closure's error (after rollback), or a storage failure.
+    fn write(&self, f: &mut dyn FnMut(&mut dyn StoreTx) -> StoreResult<()>) -> StoreResult<()>;
+}
+
+fn no_result() -> BrotError {
+    BrotError::new(ErrorCode::Unexpected, "store closure produced no result")
+}
+
+/// [`Store::read`] returning a value.
+///
+/// # Errors
+/// The closure's error, or a storage failure.
+pub fn read<T>(
+    store: &dyn Store,
+    mut f: impl FnMut(&dyn StoreRead) -> StoreResult<T>,
+) -> StoreResult<T> {
+    let mut out = None;
+    store.read(&mut |r| {
+        out = Some(f(r)?);
+        Ok(())
+    })?;
+    out.ok_or_else(no_result)
+}
+
+/// [`Store::write`] returning a value.
+///
+/// # Errors
+/// The closure's error (after rollback), or a storage failure.
+pub fn write<T>(
+    store: &dyn Store,
+    mut f: impl FnMut(&mut dyn StoreTx) -> StoreResult<T>,
+) -> StoreResult<T> {
+    let mut out = None;
+    store.write(&mut |tx| {
+        out = Some(f(tx)?);
+        Ok(())
+    })?;
+    out.ok_or_else(no_result)
+}

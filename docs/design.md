@@ -118,7 +118,7 @@ The library writes to no process stream and installs no signal handler (R67 laye
 
 | Statement | Why | Source |
 |---|---|---|
-| `PRAGMA journal_mode = WAL` | Readers do not block writers (NFR-STO-2). The mode persists in the file, so it is set once at create time and re-asserted cheaply. | sqlite.org/wal.html: "readers do not block writers and a writer does not block readers" |
+| `PRAGMA journal_mode = WAL` | Readers do not block writers (NFR-STO-2). The mode persists in the file, so it is set once at create time: a connection that reads a mode other than `wal` converts the file under `migrate.lock` (§4), because the conversion returns `SQLITE_BUSY` without consulting `busy_timeout` when another process has the new file open (found by the P02-TS03 race test). | sqlite.org/wal.html: "readers do not block writers and a writer does not block readers" |
 | `PRAGMA busy_timeout = 5000` | Waits up to 5 s for a lock instead of failing at once. Hook processes override it to 250 ms (§5). | sqlite.org/pragma.html#pragma_busy_timeout |
 | `PRAGMA foreign_keys = ON` | Enforces the references below. It is set before any transaction on every connection. | sqlite.org/foreignkeys.html: enforcement "must be enabled separately for each database connection"; pragma.html: it "is a no-op within a transaction" |
 | `PRAGMA synchronous = FULL` | FR-SES-6 asks for durable writes. `NORMAL` is the common WAL pairing, but a commit under it "might roll back following a power loss or system crash". `FULL` adds one WAL sync per commit; the P04 latency benchmark (V1) measures what that costs on the hook path. | sqlite.org/pragma.html#pragma_synchronous |
@@ -282,7 +282,7 @@ FR-OBJ-11's ten names are a subset, unchanged.
 
 ### 3.4 Trust is derived, never stored twice
 
-An object's trust is `max(registrations.source)` under the order `human > agent-requested > agent > hook > unattributed` (FR-OBJ-5a). `needs_validation` is set when every registration is `hook` or `unattributed`, or when an `unattributed` registration is the only non-hook one (FR-HOOK-5). It is cleared by `object validate` or by an explicit `agent`/`human` registration (FR-OBJ-5b). Both effects are written in the same transaction as the registration.
+An object's trust is `max(registrations.source)` under the order `human > agent-requested > agent > hook > unattributed` (FR-OBJ-5a). `needs_validation` is set when every registration is `hook` or `unattributed`, or when an `unattributed` registration is the only non-hook one (FR-HOOK-5). It is cleared by `object validate` or by an explicit `agent`/`human` registration (FR-OBJ-5b). Both effects are written in the same transaction as the registration. As built (P02): the flag is set only when a `hook` or `unattributed` registration *creates* the object; a later such registration leaves it unchanged, so a validated object stays valid. Re-registering a `cleaned` or `gone` object makes it `active` again.
 
 ### 3.5 Writers keep status current (FR-OBJ-4a)
 
@@ -309,6 +309,8 @@ A `proptest` (R33) generates random session-link graphs and asserts that both st
   2. Re-read `pending_migrations`. If it is now 0, another process migrated, so unlock and continue.
   3. Back up with `VACUUM INTO '<data>/brot/backups/brot-v<from>-<ts>-<pid>.db'`. SQLite documents that the output "is a consistent snapshot of the original database" and that the target must not already hold content. The PID in the name keeps names unique. `VACUUM` cannot run inside a transaction, which is why the backup comes before `to_latest`, under the file lock instead.
   4. Run `to_latest`, then unlock.
+
+  The backup is taken whenever a step is pending, including on a fresh install, where it is an empty `brot-v0-…` file; that is what makes "backup exists before the step" testable with one migration.
 
   If the backup fails, the migration does not run, and `brot` exits 1 with `BROT104`. `brot doctor` without `--fix` reports "schema behind (v N → v M)"; `brot doctor --fix` migrates.
 - **Hooks never migrate.** A migration plus backup cannot fit FR-HOOK-6/7. A hook that finds a pending migration, or cannot take the lock without waiting (`File::try_lock`), records nothing. It logs `schema-behind` and exits 0 (fail-open, FR-HOOK-8). The next session-start context tells the agent to run `brot doctor --fix`.
@@ -363,6 +365,8 @@ pub trait ObjectType: Send + Sync {
     fn execute(&self, plan: &ApprovedPlan, ports: &Ports) -> Result<CleanOutcome, TypeError>;
 }
 ```
+
+P02 declares only `key`, `canonicalize`, `locate`, and `conditions`, and returns `BrotError` in place of `TypeError`. The remaining methods arrive with the milestones that call them (P03, P05), because `todo!()` bodies fail the lint gate.
 
 The verbs map to D-20's list as follows:
 - "list/locate" is `canonicalize`, `locate`, and `discover`;
@@ -685,7 +689,7 @@ Every flag is long-form kebab-case (R3.3). Short letters are only the reserved o
 | | `--blocked-by-pr`, `--blocked-by-path`, `--blocked-by-object` | exact reference, repeatable | Shorthand for `blocker add` |
 | | `--provider`, `--account`, `--region`, `--resource-type`, `--resource-id`, `--delete-command`, `--check-command`, `--check-timeout` | cloud fields (P06) | Command flags take argv as a JSON array string, never a shell string |
 | `object list` | `--status`, `--type` | enum, repeatable | — |
-| | `--all`, `--session <id>` | scope (FR-OBJ-13) | Mutually exclusive |
+| | `--all`, `--session <id>` | scope (FR-OBJ-13) | `--session` is the global calling-session flag; `--all` widens past it (not rejected) |
 | | `--sort-by` | `id\|status\|updated` (default `id`) | R7.11 |
 | `object update` | `--status keep\|active` | enum | Other statuses are set only by `brot` |
 | `object validate` | `--keep` | bool | — |
@@ -798,7 +802,7 @@ stale-after = "6h"
 | `BROT402` | 4 | Trust level not allowed for this action (check command, `--as-human`, `--force` without TTY) |
 | `BROT501` | 5 | Database schema newer than this binary |
 | `BROT502` | 5 | Stored status was stale; corrected (only reported under `--dry-run`), clean refused (FR-OBJ-4c) |
-| `BROT503` | 5 | Not cleanable: blockers, `needs_validation`, or `keep` |
+| `BROT503` | 5 | Not cleanable: blockers, `needs_validation`, or `keep`; also `object mark-cleaned` finding the object still present (the check is recorded) |
 | `BROT504` | 5 | Type check refused (overridable) |
 | `BROT505` | 5 | Deny list (never overridable) |
 | `BROT506` | 5 | Sanity pass refused (overridable) |

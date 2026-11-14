@@ -57,7 +57,7 @@ $ brot --version -o json
 
 ---
 
-## [ ] Project P02: Core registry (v0.2.0)
+## [x] Project P02: Core registry (v0.2.0)
 **Goal/Requirement**: Durable objects, registrations, sessions, blockers, notes, and the append-only action log in SQLite, with migrations, concurrency settings, and the `ObjectType` seam.
 - Requirements: FR-OBJ-1, 2, 3, 4, 4a, 4b, 5, 5a, 5b, 6, 7, 7a, 7b, 8, 10, 11, 12 (manual record), 13 (D-7 base), 13a; FR-SES-1, 2, 3 (storage); FR-HOOK-5, 5b; FR-STAT-4; FR-CLOUD-1 (record only); NFR-STO-1, 2, 3, 5, 6.
 - Design: §2, §3, §4, §5, §6.1, §10.2, §12.1 (object, blocker, session register/list/view).
@@ -66,18 +66,27 @@ $ brot --version -o json
 - Blocker evaluation (P03), hooks (P04), clean (P05), cloud check commands (P06).
 
 ### Tests & Tasks
-- [ ] [P02-TS01] `assert_store_contract` against `InMemoryStore` and `SqliteStore`: idempotent register on (type, locator), trust derivation, `needs_validation` rules, append-only trigger refuses UPDATE and DELETE (§3.6)
-- [ ] [P02-TS02] `proptest`: locator canonicalization is idempotent for `file`, `directory`, `branch`, `pr`, `cloud`, `custom` (contract C1)
-- [ ] [P02-TS03] Migration test: a fresh database reaches `user_version` N; the backup file exists before the step runs; two racing processes write one backup and both succeed; a database newer than the binary exits 5 with `BROT501` (§4)
-- [ ] [P02-TS04] Concurrency test (`slow`): 16 processes × 200 registrations, no lost writes (§5)
-- [ ] [P02-TS05] Context resolution table test: flag → `BROT_SESSION` → harness variables; TTY gives `human`, no TTY gives `unattributed` (§10.2, FR-HOOK-5)
-- [ ] [P02-TS06] `insta` snapshots of the JSON output of `object list`, `object view`, `blocker list` (FR-STAT-4)
-- [ ] [P02-T01] Schema migration 1: all tables, triggers, and indexes in design §3.2–§3.3; `meta.machine_id`
-- [ ] [P02-T02] `Store` port, `InMemoryStore` fake, `SqliteStore` with connection pragmas and `BEGIN IMMEDIATE` writes
-- [ ] [P02-T03] `ObjectType` trait, `TypeRegistry`, `register_builtin_types`; `canonicalize` and `locate` for every built-in type
-- [ ] [P02-T04] `derive_status` and writer-side status maintenance (§3.5)
-- [ ] [P02-T05] Commands: `object register|list|view|update|note|link|validate|mark-cleaned` (manual record), `blocker add|list|resolve`, `session list|view`, with `-o json`
-- [ ] Regression Test Status
+- [x] [P02-TS01] `assert_store_contract` against `InMemoryStore` and `SqliteStore`: idempotent register on (type, locator), trust derivation, `needs_validation` rules, append-only trigger refuses UPDATE and DELETE (§3.6)
+      `crates/core/src/store/contract.rs`, run against `InMemoryStore` (core) and `SqliteStore` (`tests/sqlite_store.rs`); the raw-SQL trigger check is SQLite-only because the port exposes no way to change or remove an entry
+- [x] [P02-TS02] `proptest`: locator canonicalization is idempotent for `file`, `directory`, `branch`, `pr`, `cloud`, `custom` (contract C1)
+      `crates/core/src/types/tests.rs`; found and fixed a C1 violation (a lexical `..` after a missing component landing on a symlink), now resolved to a fixed point
+- [x] [P02-TS03] Migration test: a fresh database reaches `user_version` N; the backup file exists before the step runs; two racing processes write one backup and both succeed; a database newer than the binary exits 5 with `BROT501` (§4)
+      `tests/migrations.rs`; the race test found that `PRAGMA journal_mode = WAL` on a new file returns `SQLITE_BUSY` without consulting `busy_timeout`, so the WAL conversion now runs under `migrate.lock`
+- [x] [P02-TS04] Concurrency test (`slow`): 16 processes × 200 registrations, no lost writes (§5)
+      `tests/sqlite_store.rs` `slow::concurrent_registrations`, run with `just test-slow` (not in CI)
+- [x] [P02-TS05] Context resolution table test: flag → `BROT_SESSION` → harness variables; TTY gives `human`, no TTY gives `unattributed` (§10.2, FR-HOOK-5)
+      `crates/core/src/context.rs` `resolution_table`
+- [x] [P02-TS06] `insta` snapshots of the JSON output of `object list`, `object view`, `blocker list` (FR-STAT-4)
+      `crates/cli/src/snapshots/`
+- [x] [P02-T01] Schema migration 1: all tables, triggers, and indexes in design §3.2–§3.3; `meta.machine_id`
+- [x] [P02-T02] `Store` port, `InMemoryStore` fake, `SqliteStore` with connection pragmas and `BEGIN IMMEDIATE` writes
+- [x] [P02-T03] `ObjectType` trait, `TypeRegistry`, `register_builtin_types`; `canonicalize` and `locate` for every built-in type
+- [x] [P02-T04] `derive_status` and writer-side status maintenance (§3.5)
+      A hook or unattributed registration sets `needs_validation` only on a new object; an explicit registration clears it; a validated object stays valid
+- [x] [P02-T05] Commands: `object register|list|view|update|note|link|validate|mark-cleaned` (manual record), `blocker add|list|resolve`, `session list|view`, with `-o json`
+      `object mark-cleaned` on an object that still exists records the check and exits 5 with `BROT503`, status unchanged
+- [x] [P02-T06] Logging (design §14, R58): `tracing` stderr subscriber on the `-v`/`-q`/`--debug` ladder and `BROT_LOG_LEVEL`; the hook-mode file sink stays in P04
+- [x] Regression Test Status (CI green on ubuntu, macOS, and msrv-floor 1.96 for PR #6)
 
 ### Deliverable
 ```bash

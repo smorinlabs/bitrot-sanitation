@@ -3,6 +3,23 @@
 //! This crate writes to no process stream, installs no signal handler, and
 //! reads no environment (R67 layering; design §1.3).
 
+pub mod context;
 pub mod error;
+pub mod fakes;
+pub mod model;
+pub mod ports;
+pub mod service;
+pub mod status;
+pub mod store;
+pub mod types;
 
 pub use error::{BrotError, ErrorCode, Exit};
+
+#[cfg(test)]
+mod tests {
+    /// P02-TS01 against the shipped fake.
+    #[test]
+    fn in_memory_store_meets_the_store_contract() {
+        crate::store::contract::assert_store_contract(crate::store::InMemoryStore::new);
+    }
+}
