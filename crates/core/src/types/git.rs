@@ -533,11 +533,11 @@ fn branch_merged(reference: &str, ports: &EvalPorts<'_>) -> Tri {
 
 /// The branch already sat in its base when the blocker was added (review
 /// E1): only its own later commits, brought into the base by a merge
-/// commit, satisfy it. The tip must have moved, must not be the base tip,
-/// and must not be one of the base's own first-parent commits since the
-/// recorded tip, nor an ancestor of the recorded tip (a ref moved
-/// backwards). Work fast-forwarded into the base is indistinguishable
-/// from moving the branch onto the base, so it stays false.
+/// commit, satisfy it. An unmoved tip, or one moved behind the recorded
+/// tip, is false. A tip that moved onto the base tip or the base's own
+/// first-parent commits since the recorded tip is unknown (review N2):
+/// work fast-forwarded into the base and a branch synced to its base look
+/// the same.
 fn own_commits_merged(
     git: &dyn crate::ports::GitPort,
     repo: &Path,
@@ -552,17 +552,31 @@ fn own_commits_merged(
             r.reference, r.base
         ))
     };
-    if current == recorded || current == base {
+    // Not moved, or moved back to (or under) the recorded tip.
+    if current == recorded {
         return not_yet();
     }
-    // Moved back to (or onto something already under) the recorded tip.
     match git.is_ancestor(repo, current, recorded) {
         Ok(true) => return not_yet(),
         Ok(false) => {}
         Err(e) => return Tri::Unknown(format!("git merge-base: {e}")),
     }
+    // Moved into the base's own history (synced, pulled, fast-forwarded):
+    // merged work and a moved ref look the same, so it cannot be judged.
+    // Unknown keeps an open blocker open and a satisfied one satisfied
+    // (review N2).
+    let into_base = || {
+        Tri::Unknown(format!(
+            "{} now points into {}'s own history; whether its commits were merged \
+             cannot be told",
+            r.reference, r.base
+        ))
+    };
+    if current == base {
+        return into_base();
+    }
     match git.first_parent_commits(repo, recorded, base) {
-        Ok(chain) if chain.iter().any(|c| c == current) => not_yet(),
+        Ok(chain) if chain.iter().any(|c| c == current) => into_base(),
         Ok(_) => Tri::True,
         Err(e) => Tri::Unknown(format!("git rev-list: {e}")),
     }

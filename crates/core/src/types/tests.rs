@@ -1188,6 +1188,14 @@ mod evaluate {
         )
     }
 
+    fn into_base_history() -> Tri {
+        Tri::Unknown(
+            "refs/heads/feat now points into refs/heads/main's own history; whether its \
+             commits were merged cannot be told"
+                .to_owned(),
+        )
+    }
+
     fn no_own_commits() -> Tri {
         Tri::FalseBecause(
             "refs/heads/feat: no commits of its own were merged into refs/heads/main".to_owned(),
@@ -1202,17 +1210,19 @@ mod evaluate {
         // Not moved: R = C = B.
         let (fs, git) = sha_world("b0", "b0");
         assert_eq!(eval_feat(&git, &fs, "b0", true), no_own_commits());
-        // (a) main gained m1 and feat was forced (or pulled) to it.
+        // (a) main gained m1 and feat was forced (or pulled) to it: the
+        // tip moved into main's own history, which cannot be judged
+        // (review N2): unknown keeps the blocker's state.
         let (fs, git) = sha_world("m1", "m1");
         git.merged("b0", "m1");
-        assert_eq!(eval_feat(&git, &fs, "b0", true), no_own_commits());
+        assert_eq!(eval_feat(&git, &fs, "b0", true), into_base_history());
         // feat was moved to a main commit that main has since moved past.
         let (fs, git) = sha_world("m2", "m1");
         git.merged("b0", "m1")
             .merged("b0", "m2")
             .merged("m1", "m2")
             .first_parent("b0", "m2", &["m2", "m1"]);
-        assert_eq!(eval_feat(&git, &fs, "b0", true), no_own_commits());
+        assert_eq!(eval_feat(&git, &fs, "b0", true), into_base_history());
         // Its own commit f1, not merged yet.
         let (fs, git) = sha_world("b0", "f1");
         git.merged("b0", "f1");
@@ -1229,10 +1239,19 @@ mod evaluate {
         let (fs, git) = sha_world("b0", "a9");
         git.merged("a9", "b0");
         assert_eq!(eval_feat(&git, &fs, "b0", true), no_own_commits());
-        // Known limit: f1 fast-forwarded into main stays false.
+        // Known limit: f1 fast-forwarded into main cannot be told from a
+        // ref moved onto main: unknown, never true.
         let (fs, git) = sha_world("f1", "f1");
         git.merged("b0", "f1").first_parent("b0", "f1", &["f1"]);
-        assert_eq!(eval_feat(&git, &fs, "b0", true), no_own_commits());
+        assert_eq!(eval_feat(&git, &fs, "b0", true), into_base_history());
+        // Review N2: merged by mg (true), then feat synced to main, and
+        // main moved on: unknown, so the satisfied blocker stays satisfied.
+        let (fs, git) = sha_world("m3", "mg");
+        git.merged("f1", "mg")
+            .merged("b0", "mg")
+            .merged("mg", "m3")
+            .first_parent("b0", "m3", &["m3", "mg"]);
+        assert_eq!(eval_feat(&git, &fs, "b0", true), into_base_history());
     }
 
     /// Review E1: a branch with recorded work R is satisfied only when R

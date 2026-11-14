@@ -339,6 +339,10 @@ mod real_git {
         }
     }
 
+    fn is_unknown(t: &Tri) -> bool {
+        matches!(t, Tri::Unknown(_))
+    }
+
     fn is_false(t: &Tri) -> bool {
         matches!(t, Tri::False | Tri::FalseBecause(_))
     }
@@ -355,13 +359,13 @@ mod real_git {
         r.commit("m1");
         r.git(&["branch", "-f", "feat", "main"]);
         let got = r.eval(&reference);
-        assert!(is_false(&got), "branch -f: {got:?}");
+        assert!(is_unknown(&got), "branch -f: {got:?}");
         r.commit("m2");
         r.on("feat");
         r.git(&["rebase", "-q", "main"]);
         r.on("main");
         let got = r.eval(&reference);
-        assert!(is_false(&got), "rebased empty branch: {got:?}");
+        assert!(is_unknown(&got), "rebased empty branch: {got:?}");
     }
 
     /// An empty branch moved back to an older base commit is not merged
@@ -455,7 +459,8 @@ mod real_git {
         ff.commit("f1");
         ff.on("main");
         ff.git(&["merge", "-q", "--ff-only", "feat"]);
-        assert!(is_false(&ff.eval(&reference)), "fast-forward stays false");
+        let got = ff.eval(&reference);
+        assert!(is_unknown(&got), "fast-forward is never true: {got:?}");
     }
 
     #[test]
@@ -528,5 +533,32 @@ mod real_git {
                 .unwrap(),
             "an empty range proves nothing"
         );
+    }
+
+    /// Review N2: a fresh branch truthfully merged by a merge commit is not
+    /// reopened when it is later synced to its base (`branch -f`, a pull),
+    /// even as the base moves on.
+    #[test]
+    fn n2_syncing_a_merged_fresh_branch_keeps_it_satisfied() {
+        let r = Repo::new("n2");
+        r.git(&["branch", "feat"]);
+        let reference = r.reference();
+        r.on("feat");
+        r.commit("f1");
+        r.on("main");
+        r.commit("m1");
+        r.git(&["merge", "-q", "--no-ff", "--no-edit", "feat"]);
+        assert_eq!(r.eval(&reference), Tri::True);
+        r.git(&["branch", "-f", "feat", "main"]);
+        let got = r.eval(&reference);
+        assert!(is_unknown(&got), "synced: {got:?}");
+        r.commit("m2");
+        let got = r.eval(&reference);
+        assert!(is_unknown(&got), "base moved on: {got:?}");
+        r.on("feat");
+        r.git(&["merge", "-q", "--ff-only", "main"]);
+        r.on("main");
+        let got = r.eval(&reference);
+        assert!(is_unknown(&got), "pulled: {got:?}");
     }
 }
