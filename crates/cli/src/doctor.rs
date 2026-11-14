@@ -164,21 +164,16 @@ fn schema_line(d: &DatabaseCheck) -> Option<String> {
 }
 
 /// The table form. Every value in it can come from a database row, a
-/// harness file or the environment, so control characters (other than the
-/// line ends) are replaced by `?` before anything reaches the terminal.
+/// harness file or the environment, so each row is written with
+/// [`crate::render::write_row`]: every control character in it, a newline
+/// included, becomes `?`, and only doctor's own line ends are newlines.
 pub(crate) fn table(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
-    let mut buf = Vec::new();
-    table_raw(d, &mut buf)?;
-    let text: String = String::from_utf8_lossy(&buf)
-        .chars()
-        .map(|c| if c.is_control() && c != '\n' { '?' } else { c })
-        .collect();
-    out.write_all(text.as_bytes())
+    table_raw(d, out)
 }
 
 fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
     if d.database.network {
-        writeln!(
+        crate::render::row!(
             out,
             "warning: {} is on a network filesystem ({}); SQLite needs every process on one host",
             d.database.path,
@@ -186,25 +181,25 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
         )?;
     }
     if let Some(line) = schema_line(&d.database) {
-        writeln!(out, "{line}")?;
+        crate::render::row!(out, "{line}")?;
     }
     if !d.checked {
         return Ok(());
     }
     if let Some(why) = &d.evaluation.skipped {
-        writeln!(out, "blocker evaluation skipped: {why}")?;
+        crate::render::row!(out, "blocker evaluation skipped: {why}")?;
     }
     if d.objects.is_empty() {
-        writeln!(out, "no objects in scope")?;
+        crate::render::row!(out, "no objects in scope")?;
     }
     for o in &d.objects {
-        writeln!(out, "{}", object_line(o, d.fix))?;
+        crate::render::row!(out, "{}", object_line(o, d.fix))?;
         for n in &o.notes {
-            writeln!(out, "  note: {n}")?;
+            crate::render::row!(out, "  note: {n}")?;
         }
     }
     for s in d.sessions.iter().filter(|s| s.computed != s.stored) {
-        writeln!(
+        crate::render::row!(
             out,
             "{}  liveness {} → {}  ({})  {}",
             s.session,
@@ -216,7 +211,7 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
     }
     if !d.cleaning.objects.is_empty() {
         let ids: Vec<String> = d.cleaning.objects.iter().map(ToString::to_string).collect();
-        writeln!(
+        crate::render::row!(
             out,
             "{} stuck in cleaning ({}); {}",
             plural(ids.len(), "object"),
@@ -225,23 +220,26 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
         )?;
     }
     for b in &d.legacy_blockers {
-        writeln!(
+        crate::render::row!(
             out,
             "{} on {}: branch-merged '{}' {}",
-            b.id, b.object, b.reference, b.advice
+            b.id,
+            b.object,
+            b.reference,
+            b.advice
         )?;
     }
     if let Some(disc) = &d.discover {
         if disc.candidates.is_empty() {
-            writeln!(out, "discover: no unregistered candidates found")?;
+            crate::render::row!(out, "discover: no unregistered candidates found")?;
         } else {
-            writeln!(out, "discover: candidates (not registered):")?;
+            crate::render::row!(out, "discover: candidates (not registered):")?;
         }
         for c in &disc.candidates {
-            writeln!(out, "  {}  {}  {}", c.type_key, c.locator, c.register)?;
+            crate::render::row!(out, "  {}  {}  {}", c.type_key, c.locator, c.register)?;
         }
         for e in &disc.errors {
-            writeln!(out, "  could not list {e}")?;
+            crate::render::row!(out, "  could not list {e}")?;
         }
     }
     if let Some(h) = &d.hooks {
@@ -251,13 +249,13 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
         attribution_table(a, out)?;
     }
     match (d.changes, d.fix) {
-        (0, _) => writeln!(out, "no changes"),
-        (n, false) => writeln!(
+        (0, _) => crate::render::row!(out, "no changes"),
+        (n, false) => crate::render::row!(
             out,
             "{}; run 'brot doctor --fix' to apply",
             plural(n, "change")
         ),
-        (n, true) => writeln!(out, "{} applied", plural(n, "change")),
+        (n, true) => crate::render::row!(out, "{} applied", plural(n, "change")),
     }
 }
 
@@ -305,18 +303,19 @@ fn harness_line(e: &HarnessHooks, window: &str) -> String {
 }
 
 fn hooks_table(h: &HooksSection, out: &mut dyn Write) -> io::Result<()> {
-    writeln!(
+    crate::render::row!(
         out,
         "hooks per harness (machine-wide; events since {}, {}):",
-        h.since, h.window
+        h.since,
+        h.window
     )?;
     if let Some(note) = h.scope_note {
-        writeln!(out, "  note: {note}")?;
+        crate::render::row!(out, "  note: {note}")?;
     }
     for e in &h.harnesses {
-        writeln!(out, "{}", harness_line(e, &h.window))?;
+        crate::render::row!(out, "{}", harness_line(e, &h.window))?;
         if let Some(why) = &e.declaration_reason {
-            writeln!(out, "    {why}")?;
+            crate::render::row!(out, "    {why}")?;
         }
         for s in &e.sources {
             let mut from = format!("    from {}", s.path);
@@ -326,17 +325,17 @@ fn hooks_table(h: &HooksSection, out: &mut dyn Write) -> io::Result<()> {
                 _ => {}
             }
             from.push_str(&format!(": {}; {}", trust_label(s.trust), s.trust_reason));
-            writeln!(out, "{from}")?;
+            crate::render::row!(out, "{from}")?;
         }
         for a in &e.advice {
-            writeln!(out, "    to do: {a}")?;
+            crate::render::row!(out, "    to do: {a}")?;
         }
     }
     Ok(())
 }
 
 fn attribution_table(a: &AttributionSection, out: &mut dyn Write) -> io::Result<()> {
-    writeln!(
+    crate::render::row!(
         out,
         "attribution per harness (machine-wide; registrations since {}, {}): {} ({})",
         a.since,
@@ -345,10 +344,10 @@ fn attribution_table(a: &AttributionSection, out: &mut dyn Write) -> io::Result<
         a.note
     )?;
     if let Some(note) = a.scope_note {
-        writeln!(out, "  note: {note}")?;
+        crate::render::row!(out, "  note: {note}")?;
     }
     if let Some(causes) = &a.unattributed_causes {
-        writeln!(out, "  possible causes: {causes}")?;
+        crate::render::row!(out, "  possible causes: {causes}")?;
     }
     for e in &a.harnesses {
         let verdict = match e.verdict {
@@ -366,9 +365,9 @@ fn attribution_table(a: &AttributionSection, out: &mut dyn Write) -> io::Result<
                 plural(e.hook_events, "hook event")
             ));
         }
-        writeln!(out, "{line}")?;
+        crate::render::row!(out, "{line}")?;
         if let Some(m) = &e.meaning {
-            writeln!(out, "    {m}")?;
+            crate::render::row!(out, "    {m}")?;
         }
     }
     Ok(())

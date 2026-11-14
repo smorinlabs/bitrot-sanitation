@@ -92,7 +92,7 @@ fn total(rows: &BTreeMap<String, usize>) -> usize {
 pub(crate) fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
     match r {
         Rendered::Export(bytes) => out.write_all(bytes),
-        Rendered::Exported(e) => writeln!(
+        Rendered::Exported(e) => crate::render::row!(
             out,
             "exported {} rows from {} tables to {}",
             total(&e.rows),
@@ -100,7 +100,7 @@ pub(crate) fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
             e.path
         ),
         Rendered::Imported(i) => {
-            writeln!(
+            crate::render::row!(
                 out,
                 "imported {} rows into {} tables (export of {} at {})",
                 total(&i.rows),
@@ -109,7 +109,7 @@ pub(crate) fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
                 i.exported_at
             )?;
             for id in &i.check_commands_dropped {
-                writeln!(
+                crate::render::row!(
                     out,
                     "dropped the check command of {id}: an imported check command never runs; \
                      set it again with 'brot object update {id} --check-command …' (the \
@@ -121,10 +121,13 @@ pub(crate) fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Pruned(p) => {
             let verb = if p.dry_run { "would prune" } else { "pruned" };
             for o in &p.objects {
-                writeln!(
+                crate::render::row!(
                     out,
                     "{verb}  {}  {}  {}  {}",
-                    o.id, o.type_key, o.locator, o.status
+                    o.id,
+                    o.type_key,
+                    o.locator,
+                    o.status
                 )?;
             }
             for k in &p.kept {
@@ -132,18 +135,18 @@ pub(crate) fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
                     .ok()
                     .and_then(|v| v.as_str().map(str::to_owned))
                     .unwrap_or_default();
-                writeln!(out, "kept  {}  ({why})", k.id)?;
+                crate::render::row!(out, "kept  {}  ({why})", k.id)?;
             }
             let n = p.objects.len();
             let noun = if n == 1 { "object" } else { "objects" };
             match &p.export {
-                Some(path) => writeln!(out, "{n} {noun} pruned; export saved to {path}"),
-                None if p.dry_run => writeln!(
+                Some(path) => crate::render::row!(out, "{n} {noun} pruned; export saved to {path}"),
+                None if p.dry_run => crate::render::row!(
                     out,
                     "{n} {noun} would be pruned (cleaned or gone, last action before {}); nothing written",
                     p.cutoff
                 ),
-                None => writeln!(out, "nothing to prune before {}", p.cutoff),
+                None => crate::render::row!(out, "nothing to prune before {}", p.cutoff),
             }
         }
         _ => Ok(()),

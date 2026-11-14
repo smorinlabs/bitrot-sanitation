@@ -55,6 +55,9 @@ pub enum SourceMatch {
     /// The file could not be read with certainty (an unclosed string,
     /// comment or regular expression): brot cannot tell.
     Uncertain,
+    /// The file names `brot` in a string brot cannot check (`const BIN =
+    /// "brot"`): brot cannot tell.
+    Unclear,
 }
 
 impl Trust {
@@ -167,9 +170,40 @@ impl HookConfig {
     }
 }
 
-/// Programs that run the command after them unchanged; `env` may be
-/// followed by `NAME=value` assignments (`docs/hook-contract.md` §8).
-const WRAPPERS: &[&str] = &["command", "env", "exec", "nohup", "time"];
+/// What one hook command holds for the detection rule
+/// (`docs/hook-contract.md` §8; P08-T03).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandMatch {
+    /// A brot hook for the harness: the event, empty when none is named.
+    Hook(String),
+    /// `brot` is a word in it, but not in a form the rule matches (`sudo
+    /// brot …`, a heredoc body, `sh -c '…'`): brot cannot tell.
+    Unclear,
+    /// No brot hook and no `brot` word.
+    NoHook,
+}
+
+/// Programs that run the command after them unchanged, each with the
+/// options it may carry before that command: only options that take no
+/// argument and still run it (`command -v` looks the name up instead, and
+/// `env -u NAME` takes an argument, so neither is listed). `--` ends the
+/// options of any of them; `env` may also be followed by `NAME=value`
+/// assignments.
+const WRAPPERS: &[(&str, &[&str])] = &[
+    ("command", &["-p"]),
+    ("env", &["-i", "-", "--ignore-environment"]),
+    ("exec", &["-c", "-l", "-cl", "-lc"]),
+    ("nohup", &[]),
+    ("time", &["-p"]),
+];
+
+/// Shell reserved words after which a command starts, when unquoted.
+const KEYWORDS: &[&str] = &[
+    "if", "then", "else", "elif", "while", "until", "do", "{", "!",
+];
+
+/// How deep subshells are followed.
+const MAX_SUBSHELL_DEPTH: usize = 8;
 
 fn base(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or_default()
@@ -185,28 +219,62 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
-/// The rule over one simple command, as words: after any `NAME=value`
-/// prefix (when `assignments`) and any of [`WRAPPERS`], the program's last
-/// path component is exactly `brot`, followed by `hook` and the exact
-/// harness name. Returns the event, empty when none is named.
-fn simple_command_event(
-    words: &[(String, bool)],
-    harness: Harness,
-    assignments: bool,
-) -> Option<String> {
+/// Whether `brot` is a word in `text`: a run of letters, digits, `_`, `-`
+/// and `.` that is exactly `brot` (`/usr/bin/brot`, `"brot"`; not
+/// `brotli`, `notbrot` or `brot.js`).
+#[must_use]
+pub fn names_brot(text: &str) -> bool {
+    text.split(|c: char| !(c.is_alphanumeric() || "_-.".contains(c)))
+        .any(|w| w == "brot")
+}
+
+/// One word for the rule.
+struct RuleWord<'a> {
+    text: &'a str,
+    /// An unquoted `NAME=value`.
+    assigns: bool,
+    /// Unquoted, so it can be a shell keyword.
+    plain: bool,
+}
+
+/// The rule over one simple command: after any shell keywords (`shell`
+/// only), any `NAME=value` prefix (`shell` only, and after `env`) and any
+/// of [`WRAPPERS`] with their options, the program's last path component is
+/// exactly `brot`, followed by `hook` and the exact harness name. Returns
+/// the event, empty when none is named.
+fn simple_command_event(words: &[RuleWord<'_>], harness: Harness, shell: bool) -> Option<String> {
     let mut i = 0;
-    let mut assign = assignments;
-    while let Some((w, plain_eq)) = words.get(i) {
-        if assign && *plain_eq && is_assignment(w) {
+    if shell {
+        while words
+            .get(i)
+            .is_some_and(|w| w.plain && KEYWORDS.contains(&w.text))
+        {
             i += 1;
-        } else if WRAPPERS.contains(&base(w)) {
-            assign = base(w) == "env";
-            i += 1;
-        } else {
-            break;
         }
     }
-    let word = |k: usize| words.get(i + k).map(|(w, _)| w.as_str());
+    let mut assign = shell;
+    while let Some(w) = words.get(i) {
+        if assign && w.assigns {
+            i += 1;
+            continue;
+        }
+        let Some((name, options)) = WRAPPERS.iter().find(|(n, _)| *n == base(w.text)) else {
+            break;
+        };
+        assign = *name == "env";
+        i += 1;
+        while let Some(o) = words.get(i) {
+            if o.text == "--" {
+                i += 1;
+                break;
+            }
+            if !options.contains(&o.text) {
+                break;
+            }
+            i += 1;
+        }
+    }
+    let word = |k: usize| words.get(i + k).map(|w| w.text);
     (word(0).map(base) == Some("brot")
         && word(1) == Some("hook")
         && word(2) == Some(harness.as_str()))
@@ -216,110 +284,98 @@ fn simple_command_event(
 /// The detection rule (`docs/hook-contract.md` §8) over an argument vector
 /// (a Muse plugin hook, a JSON or TOML `command` array): the vector is one
 /// command, so `brot` must be its program, or follow one of [`WRAPPERS`].
-/// Returns the event (empty when none is named), or `None` when the vector
+/// [`CommandMatch::Unclear`] when it does not match but an element names
+/// `brot`.
+#[must_use]
+pub fn argv_match<S: AsRef<str>>(argv: &[S], harness: Harness) -> CommandMatch {
+    let words: Vec<RuleWord<'_>> = argv
+        .iter()
+        .map(|w| RuleWord {
+            text: w.as_ref(),
+            assigns: is_assignment(w.as_ref()),
+            plain: false,
+        })
+        .collect();
+    match simple_command_event(&words, harness, false) {
+        Some(e) => CommandMatch::Hook(e),
+        None if argv.iter().any(|w| names_brot(w.as_ref())) => CommandMatch::Unclear,
+        None => CommandMatch::NoHook,
+    }
+}
+
+/// [`argv_match`] as "declares?": the event, or `None` when the vector
 /// declares no brot hook for `harness`.
 #[must_use]
 pub fn brot_hook_event<S: AsRef<str>>(argv: &[S], harness: Harness) -> Option<String> {
-    let words: Vec<(String, bool)> = argv.iter().map(|w| (w.as_ref().to_owned(), true)).collect();
-    simple_command_event(&words, harness, false)
+    match argv_match(argv, harness) {
+        CommandMatch::Hook(e) => Some(e),
+        CommandMatch::Unclear | CommandMatch::NoHook => None,
+    }
 }
 
-/// A shell command split into simple commands of words. Each word carries
-/// whether an `=` in it appeared before any quoting (so it can be an
-/// assignment). `None` for an unclosed quote.
-fn shell_commands(command: &str) -> Option<Vec<Vec<(String, bool)>>> {
-    let mut commands: Vec<Vec<(String, bool)>> = vec![Vec::new()];
-    let mut word = String::new();
-    let (mut in_word, mut quoted, mut plain_eq) = (false, false, false);
-    let mut chars = command.chars().peekable();
-    let end_word = |commands: &mut Vec<Vec<(String, bool)>>,
-                    word: &mut String,
-                    in_word: &mut bool,
-                    plain_eq: bool| {
-        if *in_word {
-            if let Some(c) = commands.last_mut() {
-                c.push((std::mem::take(word), plain_eq));
-            }
-            *in_word = false;
-        }
-    };
-    while let Some(c) = chars.next() {
-        match c {
-            ' ' | '\t' => {
-                end_word(&mut commands, &mut word, &mut in_word, plain_eq);
-                (quoted, plain_eq) = (false, false);
-            }
-            '\n' | ';' | '&' | '|' | '(' | ')' => {
-                end_word(&mut commands, &mut word, &mut in_word, plain_eq);
-                (quoted, plain_eq) = (false, false);
-                if commands.last().is_some_and(|c| !c.is_empty()) {
-                    commands.push(Vec::new());
-                }
-            }
-            '#' if !in_word => {
-                for c in chars.by_ref() {
-                    if c == '\n' {
-                        break;
-                    }
-                }
-                if commands.last().is_some_and(|c| !c.is_empty()) {
-                    commands.push(Vec::new());
-                }
-            }
-            '\'' => {
-                (in_word, quoted) = (true, true);
-                loop {
-                    match chars.next()? {
-                        '\'' => break,
-                        c => word.push(c),
-                    }
-                }
-            }
-            '"' => {
-                (in_word, quoted) = (true, true);
-                loop {
-                    match chars.next()? {
-                        '"' => break,
-                        '\\' => word.push(chars.next()?),
-                        c => word.push(c),
-                    }
-                }
-            }
-            '\\' => {
-                (in_word, quoted) = (true, true);
-                if let Some(c) = chars.next() {
-                    word.push(c);
-                }
-            }
-            c => {
-                if c == '=' && !quoted && !word.contains('=') {
-                    plain_eq = true;
-                }
-                in_word = true;
-                word.push(c);
-            }
-        }
-    }
-    end_word(&mut commands, &mut word, &mut in_word, plain_eq);
-    Some(commands)
+/// The event of the first simple command of `command` that matches,
+/// following subshells; `None` when none does or the text is not shell the
+/// scanner can follow.
+fn shell_hook(command: &str, harness: Harness, depth: usize) -> Option<String> {
+    crate::recognize::lex::scan(command)?
+        .commands
+        .iter()
+        .find_map(|(cmd, _)| {
+            let words: Vec<RuleWord<'_>> = cmd
+                .words
+                .iter()
+                .map(|w| RuleWord {
+                    text: &w.text,
+                    assigns: w.assigns.is_some(),
+                    plain: !w.quoted,
+                })
+                .collect();
+            simple_command_event(&words, harness, true).or_else(|| {
+                (depth < MAX_SUBSHELL_DEPTH)
+                    .then(|| {
+                        cmd.subshells
+                            .iter()
+                            .find_map(|s| shell_hook(s, harness, depth + 1))
+                    })
+                    .flatten()
+            })
+        })
 }
 
 /// The detection rule over a shell command string (Claude Code, Codex and
-/// Muse settings hooks): `brot` at a command position, that is the first
-/// word of a simple command (the start, or after `;`, `&&`, `||`, `|`, `&`,
-/// a newline or a parenthesis), after any `NAME=value` prefix and any of
-/// [`WRAPPERS`]. A string with an unclosed quote declares nothing.
+/// Muse settings hooks). The string is scanned as shell, with the scanner
+/// the recognizers use: quoting, comments, operators, redirections (their
+/// targets are not words of the command) and heredocs (their bodies are
+/// not commands). `brot` must be at a command position: the first word of
+/// a simple command, inside a subshell too, after any unquoted shell
+/// keyword (`if`, `then`, `else`, `elif`, `while`, `until`, `do`, `{`,
+/// `!`), any `NAME=value` prefix and any of [`WRAPPERS`] with their listed
+/// options. A string that names `brot` as a word but does not match, or
+/// that the scanner cannot follow, is [`CommandMatch::Unclear`].
+#[must_use]
+pub fn command_match(command: &str, harness: Harness) -> CommandMatch {
+    match shell_hook(command, harness, 0) {
+        Some(e) => CommandMatch::Hook(e),
+        None if names_brot(command) => CommandMatch::Unclear,
+        None => CommandMatch::NoHook,
+    }
+}
+
+/// [`command_match`] as "declares?": the event, or `None`.
 #[must_use]
 pub fn command_hook_event(command: &str, harness: Harness) -> Option<String> {
-    shell_commands(command)?
-        .iter()
-        .find_map(|words| simple_command_event(words, harness, true))
+    match command_match(command, harness) {
+        CommandMatch::Hook(e) => Some(e),
+        CommandMatch::Unclear | CommandMatch::NoHook => None,
+    }
 }
 
 /// A token of JavaScript-like source.
 #[derive(Debug, PartialEq, Eq)]
 enum Js {
     Str(String),
+    /// A template literal (`` `…` ``), tagged or not.
+    Tpl(String),
     Word(String),
     Punct(char),
 }
@@ -410,13 +466,13 @@ fn js_tokens(text: &str) -> Option<Vec<Js>> {
                 }
                 i += 1;
             }
-            out.push(Js::Str(s));
+            out.push(Js::Tpl(s));
         } else if c == '/' {
             let regex = match out.last() {
                 None => true,
                 Some(Js::Punct(p)) => "(,=:[!&|?{};+-*%<>~^".contains(*p),
                 Some(Js::Word(w)) => REGEX_AFTER.contains(&w.as_str()),
-                Some(Js::Str(_)) => false,
+                Some(Js::Str(_) | Js::Tpl(_)) => false,
             };
             if regex {
                 let mut class = false;
@@ -464,7 +520,7 @@ fn js_tokens(text: &str) -> Option<Vec<Js>> {
 fn array_strings(tokens: &[Js]) -> Vec<&str> {
     let mut out = Vec::new();
     let mut k = 0;
-    while let Some(Js::Str(s)) = tokens.get(k) {
+    while let Some(Js::Str(s) | Js::Tpl(s)) = tokens.get(k) {
         out.push(s.as_str());
         if tokens.get(k + 1) != Some(&Js::Punct(',')) {
             break;
@@ -474,8 +530,81 @@ fn array_strings(tokens: &[Js]) -> Vec<&str> {
     out
 }
 
+/// Whether a template literal runs as a tagged template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tag {
+    /// Not a template, or a template right after an operator, a keyword
+    /// or the start: a plain value.
+    Untagged,
+    /// Right after a name (`` $`…` ``, `` sh`…` ``): the tag function runs
+    /// it, so it is code wherever it appears.
+    Tagged,
+    /// Right after `)` or `]` (`` $.cwd(d)`…` `` is tagged, `` if (x) `…` ``
+    /// is not): brot cannot tell.
+    Unsure,
+}
+
+/// The [`Tag`] of token `i`.
+fn tag(tokens: &[Js], i: usize) -> Tag {
+    if !matches!(tokens.get(i), Some(Js::Tpl(_))) {
+        return Tag::Untagged;
+    }
+    match i.checked_sub(1).map(|k| &tokens[k]) {
+        Some(Js::Word(w)) if w == "/regex/" => Tag::Unsure,
+        Some(Js::Word(w)) if REGEX_AFTER.contains(&w.as_str()) => Tag::Untagged,
+        Some(Js::Word(_)) => Tag::Tagged,
+        Some(Js::Punct(')' | ']') | Js::Str(_) | Js::Tpl(_)) => Tag::Unsure,
+        _ => Tag::Untagged,
+    }
+}
+
+/// Whether a call named `name` logs its arguments: its last `.` part is
+/// `log`, `info`, `warn`, `error`, `debug` or `trace` (`console.log`,
+/// `client.app.log`, `logger.info`, a bare `log`).
+fn is_logging_call(name: &str) -> bool {
+    let last = name.rsplit('.').next().unwrap_or_default();
+    matches!(last, "log" | "info" | "warn" | "error" | "debug" | "trace")
+}
+
+/// For each token, whether it is inside the arguments of a logging call:
+/// its innermost enclosing call (a `(` right after a word) is one, through
+/// any object, array or grouping brackets in between. A call or a
+/// function body (`) {`, `=> {`) inside a logging call's arguments is not
+/// logged; an arrow function's expression body (`() => expr`) is.
+fn logged(tokens: &[Js]) -> Vec<bool> {
+    let mut stack: Vec<bool> = Vec::new();
+    let mut out = Vec::with_capacity(tokens.len());
+    for (i, t) in tokens.iter().enumerate() {
+        let inside = stack.last().copied().unwrap_or(false);
+        out.push(inside);
+        match t {
+            Js::Punct('(') => stack.push(match i.checked_sub(1).map(|k| &tokens[k]) {
+                Some(Js::Word(w)) => is_logging_call(w),
+                _ => inside,
+            }),
+            // A function body (`) {`, `=> {`) runs code, not a logged
+            // value.
+            Js::Punct('{')
+                if i.checked_sub(1).map(|k| &tokens[k]) == Some(&Js::Punct(')'))
+                    || (i >= 2
+                        && tokens[i - 1] == Js::Punct('>')
+                        && tokens[i - 2] == Js::Punct('=')) =>
+            {
+                stack.push(false);
+            }
+            Js::Punct('[' | '{') => stack.push(inside),
+            Js::Punct(')' | ']' | '}') => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// The detection rule over an OpenCode plugin's source text, comments
-/// removed (`docs/hook-contract.md` §8): it declares the hook when
+/// removed (`docs/hook-contract.md` §8): it declares the hook when, outside
+/// the arguments of a logging call ([`logged`]),
 /// - a string literal is itself a shell command that matches
 ///   [`command_hook_event`] (`` $`brot hook opencode tool-after` ``,
 ///   `"brot hook opencode " + e`);
@@ -484,33 +613,67 @@ fn array_strings(tokens: &[Js]) -> Vec<&str> {
 /// - a call's first argument is a `brot` string and its second an array
 ///   starting `"hook", "opencode"` (`spawn("brot", ["hook", "opencode",
 ///   e])`).
+///
+/// The logging rule applies to plain string and untagged template
+/// literals only: a tagged template (`` $`…` ``, any `` tag`…` ``) runs its
+/// text, so it counts wherever it appears; one brot cannot tell is tagged
+/// (right after `)` or `]`) and that names brot gives
+/// [`SourceMatch::Unclear`] inside a logging call.
+///
+/// Otherwise, a string literal outside a logging call that names `brot`
+/// as a word ([`names_brot`]: `const BIN = "brot"`) gives
+/// [`SourceMatch::Unclear`]; a logged string counts for nothing.
 #[must_use]
-pub fn opencode_plugin_declares(text: &str) -> SourceMatch {
+pub fn opencode_plugin_match(text: &str) -> SourceMatch {
     let Some(tokens) = js_tokens(text) else {
         return SourceMatch::Uncertain;
     };
+    let logged = logged(&tokens);
     let h = Harness::OpenCode;
-    let found = tokens.iter().enumerate().any(|(i, t)| match t {
-        Js::Str(s) => {
-            command_hook_event(s, h).is_some()
-                || (i > 0
-                    && tokens[i - 1] == Js::Punct('(')
-                    && base(s) == "brot"
-                    && tokens.get(i + 1) == Some(&Js::Punct(','))
-                    && tokens.get(i + 2) == Some(&Js::Punct('['))
-                    && {
-                        let mut argv = vec![s.as_str()];
-                        argv.extend(array_strings(&tokens[i + 3..]));
-                        brot_hook_event(&argv, h).is_some()
-                    })
-        }
-        Js::Punct('[') => brot_hook_event(&array_strings(&tokens[i + 1..]), h).is_some(),
-        _ => false,
+    // A tagged template runs its text, so the logging rule skips it.
+    let code = |i: usize| !logged[i] || tag(&tokens, i) == Tag::Tagged;
+    let found = tokens.iter().enumerate().any(|(i, t)| {
+        code(i)
+            && match t {
+                Js::Str(s) | Js::Tpl(s) => {
+                    command_hook_event(s, h).is_some()
+                        || (i > 0
+                            && tokens[i - 1] == Js::Punct('(')
+                            && base(s) == "brot"
+                            && tokens.get(i + 1) == Some(&Js::Punct(','))
+                            && tokens.get(i + 2) == Some(&Js::Punct('['))
+                            && {
+                                let mut argv = vec![s.as_str()];
+                                argv.extend(array_strings(&tokens[i + 3..]));
+                                brot_hook_event(&argv, h).is_some()
+                            })
+                }
+                Js::Punct('[') => brot_hook_event(&array_strings(&tokens[i + 1..]), h).is_some(),
+                _ => false,
+            }
+    });
+    // A string brot can check only as a value, or a template it cannot
+    // tell is tagged, that names brot: unclear.
+    let unclear = tokens.iter().enumerate().any(|(i, t)| {
+        matches!(t, Js::Str(s) | Js::Tpl(s) if names_brot(s))
+            && (code(i) || tag(&tokens, i) == Tag::Unsure)
     });
     if found {
         SourceMatch::Declares
+    } else if unclear {
+        SourceMatch::Unclear
     } else {
         SourceMatch::DoesNot
+    }
+}
+
+/// [`opencode_plugin_match`] as "declares?": [`SourceMatch::Unclear`] is
+/// reported as [`SourceMatch::DoesNot`].
+#[must_use]
+pub fn opencode_plugin_declares(text: &str) -> SourceMatch {
+    match opencode_plugin_match(text) {
+        SourceMatch::Unclear => SourceMatch::DoesNot,
+        m => m,
     }
 }
 
@@ -723,6 +886,128 @@ mod tests {
             [Trust::Unknown, Trust::NotTrusted],
         ] {
             assert_eq!(config(&mix).trust(), Some(Trust::Mixed), "{mix:?}");
+        }
+    }
+
+    /// P08-T03(a): shell keywords and the listed wrappers' options before
+    /// `brot`, and a subshell, are command positions.
+    #[test]
+    fn keywords_wrapper_options_and_subshells_are_command_positions() {
+        let h = Harness::ClaudeCode;
+        let yes = [
+            (
+                "if command -v brot >/dev/null; then brot hook claude-code session-start; fi",
+                "session-start",
+            ),
+            ("{ brot hook claude-code x; }", "x"),
+            ("! brot hook claude-code x", "x"),
+            ("env -i brot hook claude-code x", "x"),
+            ("env -i X=1 brot hook claude-code x", "x"),
+            ("time -p brot hook claude-code x", "x"),
+            ("command -p brot hook claude-code x", "x"),
+            ("exec -c brot hook claude-code x", "x"),
+            ("nohup -- brot hook claude-code x", "x"),
+            ("while true; do brot hook claude-code x; done", "x"),
+            ("(cd /x && brot hook claude-code x)", "x"),
+            (">/dev/null brot hook claude-code x", "x"),
+            ("brot hook claude-code x 2>&1", "x"),
+        ];
+        for (c, e) in yes {
+            assert_eq!(command_hook_event(c, h).as_deref(), Some(e), "{c}");
+            assert_eq!(command_match(c, h), CommandMatch::Hook(e.to_owned()), "{c}");
+        }
+        assert_eq!(
+            brot_hook_event(&["env", "-i", "brot", "hook", "muse", "x"], Harness::Muse).as_deref(),
+            Some("x")
+        );
+    }
+
+    /// P08-T03: a `brot` word the rule does not match is unclear, never a
+    /// plain "no hook"; heredoc bodies and redirection targets are not
+    /// commands.
+    #[test]
+    fn a_brot_word_the_rule_does_not_match_is_unclear() {
+        let h = Harness::ClaudeCode;
+        let unclear = [
+            "cat <<EOF\nbrot hook claude-code x\nEOF",
+            "cat <<-'EOF'\n\tbrot hook claude-code x\n\tEOF",
+            "echo hi >& brot hook claude-code x",
+            "echo hi > brot hook claude-code x",
+            "command -v brot hook claude-code x",
+            "env -u X brot hook claude-code x",
+            "exec -a name brot hook claude-code x",
+            "sudo brot hook claude-code x",
+            "sh -c 'brot hook claude-code x'",
+            "echo brot hook claude-code is installed",
+            "'if' brot hook claude-code x",
+            "brot hook claude-code 'x",
+            "cat <<EOF\nbrot hook claude-code x\n",
+        ];
+        for c in unclear {
+            assert_eq!(command_hook_event(c, h), None, "{c}");
+            assert_eq!(command_match(c, h), CommandMatch::Unclear, "{c}");
+        }
+        for c in [
+            "afplay /x.aiff",
+            "brotli -d x",
+            "notbrot hook claude-code x",
+            "",
+        ] {
+            assert_eq!(command_match(c, h), CommandMatch::NoHook, "{c}");
+        }
+        assert_eq!(
+            argv_match(&["sudo", "brot", "hook", "muse", "x"], Harness::Muse),
+            CommandMatch::Unclear
+        );
+        assert_eq!(
+            argv_match(&["/opt/x/brot.sh", "hook", "muse"], Harness::Muse),
+            CommandMatch::NoHook
+        );
+    }
+
+    /// P08-T03: an OpenCode string brot cannot check is unclear; one that
+    /// is only logged is neither a declaration nor unclear.
+    #[test]
+    fn opencode_constants_are_unclear_and_logged_strings_do_not_count() {
+        let unclear = [
+            r#"const BIN = "brot"; spawn(BIN, ["hook", "opencode", e])"#,
+            "f('brot', 'hook', 'opencode')",
+            "const a = ['x', 'brot', 'hook', 'opencode']",
+            "execSync('sudo brot hook opencode ' + e)",
+        ];
+        for t in [
+            "console.log($.cwd(d)`brot hook opencode x`)",
+            "console.log(a[0]`brot hook opencode x`)",
+        ] {
+            assert_eq!(opencode_plugin_match(t), SourceMatch::Unclear, "{t}");
+        }
+        for t in unclear {
+            assert_eq!(opencode_plugin_match(t), SourceMatch::Unclear, "{t}");
+            assert_eq!(opencode_plugin_declares(t), SourceMatch::DoesNot, "{t}");
+        }
+        let logged = [
+            r#"console.log("brot hook opencode session-created")"#,
+            "log('brot'); log('hook'); log('opencode')",
+            r#"await client.app.log({ body: { message: "brot hook opencode " + e } })"#,
+            "logger.info(['brot', 'hook', 'opencode', e])",
+            r#"console.error("x", ("brot hook opencode x"))"#,
+            "console.log(`brot hook opencode x`)",
+            "console.log(await `brot hook opencode x`)",
+        ];
+        for t in logged {
+            assert_eq!(opencode_plugin_match(t), SourceMatch::DoesNot, "{t}");
+        }
+        let still = [
+            r#"console.log(spawn("brot", ["hook", "opencode", e]))"#,
+            r#"if (ok) { Bun.spawn(["brot", "hook", "opencode", e]) }"#,
+            "await $`brot hook opencode tool-after`; console.log('brot')",
+            "logger.debug(() => { $`brot hook opencode x` })",
+            "console.log(await $`brot hook opencode tool-after`)",
+            "console.log(sh`brot hook opencode tool-after`)",
+            "log(function () { spawn('brot', ['hook', 'opencode', e]) })",
+        ];
+        for t in still {
+            assert_eq!(opencode_plugin_match(t), SourceMatch::Declares, "{t}");
         }
     }
 }

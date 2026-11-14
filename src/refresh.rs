@@ -66,9 +66,25 @@ pub fn log_failure(code: ErrorCode) {
     log_line(&format!("background refresh failed: {code}"));
 }
 
-/// Append one `WARN` line to `hook.log`, best-effort. `text` must hold no
-/// path or payload text.
+/// The variable the hook sets for the refresh child (`1`), so the child
+/// knows a hook started it. A run by hand does not have it and writes
+/// nothing to `hook.log`.
+pub const CHILD_MARKER: &str = "BROT_HOOK_REFRESH";
+
+/// Whether a hook started this process ([`CHILD_MARKER`] is `1`).
+#[must_use]
+pub fn started_by_hook() -> bool {
+    std::env::var_os(CHILD_MARKER).is_some_and(|v| v == "1")
+}
+
+/// Append one `WARN` line to `hook.log`, best-effort, when a hook started
+/// this process ([`started_by_hook`]); a run by hand writes nothing there
+/// and creates no state directory. `text` must hold no path or payload
+/// text.
 pub fn log_line(text: &str) {
+    if !started_by_hook() {
+        return;
+    }
     let Ok(dirs) = crate::paths::Dirs::from_process_env() else {
         return;
     };
@@ -127,14 +143,17 @@ impl ForgePort for DeadlineForge {
 ///
 /// - `BROT_DB`: always set, to the database path the hook used
 ///   (`BROT_DB`, else `$XDG_DATA_HOME/brot/brot.db`).
-/// - `BROT_CONFIG`: when set and not empty.
+/// - `BROT_CONFIG`: `config`, the absolute path of the file the hook read
+///   for `BROT_CONFIG` (P08-T01: the hook reads a relative one against the
+///   payload's `cwd`, not its own directory); the caller removes the
+///   variable when it is `None`.
 /// - `HOME`: when relative, since every default directory derives from it.
 ///   (`XDG_*` values that are relative are ignored by both processes, so
 ///   they need nothing.)
 ///
 /// A relative value with no readable working directory is passed on
 /// unchanged; the child then refuses on a missing database.
-fn child_env(cwd: Option<&Path>) -> Vec<(&'static str, PathBuf)> {
+fn child_env(cwd: Option<&Path>, config: Option<&Path>) -> Vec<(&'static str, PathBuf)> {
     let absolute = |p: PathBuf| match cwd {
         Some(d) if p.is_relative() => d.join(p),
         _ => p,
@@ -150,25 +169,37 @@ fn child_env(cwd: Option<&Path>) -> Vec<(&'static str, PathBuf)> {
             absolute(crate::database_path(&dirs, set("BROT_DB"))),
         ));
     }
-    if let Some(cfg) = set("BROT_CONFIG") {
-        out.push(("BROT_CONFIG", absolute(PathBuf::from(cfg))));
+    if let Some(cfg) = config {
+        out.push(("BROT_CONFIG", absolute(cfg.to_path_buf())));
     }
     out
 }
 
-/// Run first in the refresh child: whether it may go on. The child never
-/// creates a database (review X5): when `BROT_DB`, set by the hook to the
-/// path it used, is missing, relative, or names no file, it logs that and
-/// the caller exits 0 without opening anything.
+/// Run first for `--trigger session-start`: whether it may go on. It never
+/// creates a database (review X5). The guard is on the database path the
+/// command would open (P08-T02): `BROT_DB`, which the hook always sets for
+/// its child, else the default `$XDG_DATA_HOME/brot/brot.db`, so a run by
+/// hand without `BROT_DB` evaluates the default database. When no file is
+/// there it logs that to `hook.log` (without the path; only when a hook
+/// started it), says so on stderr
+/// (the child's is null), and the caller exits 0, as report-only `doctor`
+/// does for a missing database, without opening anything.
 #[must_use]
 pub fn child_may_run() -> bool {
-    let ok = std::env::var_os("BROT_DB")
-        .map(PathBuf::from)
-        .is_some_and(|p| p.is_absolute() && p.is_file());
-    if !ok {
-        log_line("background refresh skipped: no database at the path the hook used");
+    let path = crate::paths::Dirs::from_process_env()
+        .ok()
+        .map(|dirs| crate::database_path(&dirs, std::env::var_os("BROT_DB")));
+    if path.as_ref().is_some_and(|p| p.is_file()) {
+        return true;
     }
-    ok
+    log_line("background refresh skipped: no database at the path the hook used");
+    let shown = path.map(|p| p.display().to_string()).unwrap_or_default();
+    // A broken stderr changes nothing.
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "warning: no database at {shown}; nothing evaluated, and none created"
+    );
+    false
 }
 
 /// Starts the refresh child (see the module docs).
@@ -178,6 +209,9 @@ pub struct SpawnRefresh {
     pub exe: PathBuf,
     /// `$XDG_STATE_HOME/brot/refresh`.
     pub lock_dir: PathBuf,
+    /// The configuration file the hook read for `BROT_CONFIG`, absolute;
+    /// `None` when it read none (the child then gets no `BROT_CONFIG`).
+    pub config: Option<PathBuf>,
 }
 
 fn io(what: &str, e: &std::io::Error) -> BrotError {
@@ -214,7 +248,12 @@ impl RefreshPort for SpawnRefresh {
         // refresh reads depends on a project file: `evaluate.triggers` may
         // not be set there (design §13).
         .current_dir("/")
-        .envs(child_env(std::env::current_dir().ok().as_deref()))
+        .env_remove("BROT_CONFIG")
+        .env(CHILD_MARKER, "1")
+        .envs(child_env(
+            std::env::current_dir().ok().as_deref(),
+            self.config.as_deref(),
+        ))
         .stdin(Stdio::from(lock))
         .stdout(Stdio::null())
         .stderr(Stdio::null());

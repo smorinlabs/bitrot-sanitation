@@ -28,6 +28,7 @@
 //!   never payload or command text (H1). A harness or event name that is
 //!   not plain `[A-Za-z0-9._-]` is logged as `invalid`.
 
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
@@ -258,9 +259,16 @@ fn dispatch(store: &SqliteStore, dirs: Option<&Dirs>, req: &HookRequest<'_>) -> 
     };
     // Read only at a session start. An unreadable configuration turns the
     // refresh off: no network call the configuration did not ask for.
+    // The configuration file the trigger was read from, handed to the
+    // refresh child (P08-T01): it runs elsewhere, so it must not resolve a
+    // relative `BROT_CONFIG` again.
+    let loaded_config: RefCell<Option<PathBuf>> = RefCell::new(None);
     let session_start_trigger = |cwd: Option<&Path>| -> bool {
         match recognize_config(dirs, cwd) {
-            Ok(c) => c.triggers_on(Trigger::SessionStart),
+            Ok(c) => {
+                *loaded_config.borrow_mut() = explicit_config(cwd);
+                c.triggers_on(Trigger::SessionStart)
+            }
             Err(e) => {
                 tracing::warn!(
                     "{}: the configuration could not be read; no background refresh",
@@ -270,12 +278,16 @@ fn dispatch(store: &SqliteStore, dirs: Option<&Dirs>, req: &HookRequest<'_>) -> 
             }
         }
     };
-    let refresh = LoggedRefresh(dirs.and_then(|d| {
-        Some(SpawnRefresh {
-            exe: std::env::current_exe().ok()?,
-            lock_dir: d.state_dir().join("refresh"),
-        })
-    }));
+    let refresh = LoggedRefresh(
+        dirs.and_then(|d| {
+            Some(SpawnRefresh {
+                exe: std::env::current_exe().ok()?,
+                lock_dir: d.state_dir().join("refresh"),
+                config: None,
+            })
+        }),
+        &loaded_config,
+    );
     let handler = HookHandler {
         svc: Services {
             store,
@@ -319,17 +331,36 @@ fn recognize_config(dirs: Option<&Dirs>, cwd: Option<&Path>) -> Result<Config, B
     config::load(dirs, &system, explicit.as_deref(), cwd)
 }
 
+/// The absolute path of the file [`recognize_config`] read for
+/// `BROT_CONFIG` with `cwd` ([`config::explicit_path`], then the process's
+/// directory for a path still relative); `None` when it is unset.
+fn explicit_config(cwd: Option<&Path>) -> Option<PathBuf> {
+    let p = config::explicit_path(
+        Path::new(&std::env::var_os("BROT_CONFIG").filter(|v| !v.is_empty())?),
+        cwd,
+    );
+    Some(match std::env::current_dir() {
+        Ok(d) if p.is_relative() => d.join(p),
+        _ => p,
+    })
+}
+
 /// [`SpawnRefresh`] that logs why a refresh did not start to `hook.log`
 /// (the dispatcher's `after_commit` cannot fail), with no path in the line.
-struct LoggedRefresh(Option<SpawnRefresh>);
+/// The second field is the configuration file the trigger was read from.
+struct LoggedRefresh<'a>(Option<SpawnRefresh>, &'a RefCell<Option<PathBuf>>);
 
-impl RefreshPort for LoggedRefresh {
+impl RefreshPort for LoggedRefresh<'_> {
     fn start(&self, session: SessionId) -> Result<bool, BrotError> {
         let Some(inner) = &self.0 else {
             tracing::warn!("no state directory or executable; no background refresh");
             return Ok(false);
         };
-        let result = inner.start(session);
+        let result = SpawnRefresh {
+            config: self.1.borrow().clone(),
+            ..inner.clone()
+        }
+        .start(session);
         match &result {
             Ok(true) => tracing::info!("background refresh started for {session}"),
             Ok(false) => {

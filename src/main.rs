@@ -267,8 +267,12 @@ impl Parts {
                 .map(|c| c as &dyn bitrot_sanitation_core::ports::CommandPort),
             warn: if self.refresh_child {
                 // The refresh child's stderr is null: its warnings (no
-                // paths) go to `hook.log`.
-                &|w| bitrot_sanitation::refresh::log_line(w)
+                // paths) go to `hook.log`, and to stderr too for a run by
+                // hand (P08-T02).
+                &|w| {
+                    bitrot_sanitation::refresh::log_line(w);
+                    let _ = writeln!(io::stderr().lock(), "warning: {w}");
+                }
             } else {
                 &|w| {
                     // A broken stderr does not fail the command.

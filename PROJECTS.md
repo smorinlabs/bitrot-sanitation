@@ -244,7 +244,7 @@ obj_4  stored=blocked  computed=ready  (blk_3 satisfied: PR merged)  fix recomme
       - `doctor` hook sections: a hook is declared only when `brot` is at a command position (comments, mentions and look-alikes do not count); a cap or an unparseable file gives `unknown`; mixed consent is shown as mixed; an unattributed registration is blamed on a harness only when it is the only one with events.
 - [x] Regression Test Status
       516 tests pass (`just all`), plus `just test-slow` (the latency benchmark included) and `just msrv`; CI green on macOS, Ubuntu and the MSRV floor. Both reviewers verified the fixes against their own reproductions.
-      Known limits: when a failing command is masked (for example `… 2>&1 | tail`) and the line exits 0, an object that already existed can be registered (it needs validation, like every hook registration); brot does not know whether Claude Code reports the directory before or after a command (see P04-TS01); table output of object locators is not yet stripped of terminal control characters (the doctor table is).
+      Known limits: when a failing command is masked (for example `… 2>&1 | tail`) and the line exits 0, an object that already existed can be registered (it needs validation, like every hook registration); brot does not know whether Claude Code reports the directory before or after a command (see P04-TS01). (Table output of stored values is stripped of terminal control characters since v0.4.1, P08-T04.)
       Open, owner steps only: the captures listed under P04-TS01, and the Manual Verification below. The milestone's code is complete and released as v0.4.0.
 
 ### Deliverable
@@ -263,7 +263,7 @@ obj_9  worktree  /Users/s/c/x-fix  active  auto-detected; verify before cleanup
 
 ---
 
-## [ ] Project P08: P04 review follow-ups (v0.4.1)
+## [x] Project P08: P04 review follow-ups (v0.4.1)
 **Goal/Requirement**: Close the low-severity items the last review pass of the P04 pull request left open. None can lose data or break a harness.
 - Every fix lands with a test that failed before it
 
@@ -271,11 +271,18 @@ obj_9  worktree  /Users/s/c/x-fix  active  auto-detected; verify before cleanup
 - The harness captures still owed for P04-TS01 (owner steps)
 
 ### Tests & Tasks
-- [ ] [P08-T01] A relative `BROT_CONFIG` is resolved the same way by the hook and by the refresh child: the hook passes the child the path it actually loaded (today the child joins it to the hook's process directory, the hook to the payload `cwd`)
-- [ ] [P08-T02] `brot blocker evaluate --trigger session-start` run by hand without `BROT_DB` uses the default database path; today it prints nothing, evaluates nothing and exits 0
-- [ ] [P08-T03] `doctor` hook detection reports `unknown`, not `not-declared`, when `brot` appears as a word in a hook command or plugin file and the rule does not match (for example `if command -v brot >/dev/null; then brot hook …; fi`, `{ brot hook …; }`, `env -i brot hook …`, or a plugin that names the binary through a constant), and no longer counts a heredoc body line, a redirection target or a logged string as a declaration
-- [ ] [P08-T04] Table output replaces terminal control characters in every value that came from a database row or a file (object locators, notes, blocker text), as the `doctor` table already does
-- [ ] Regression Test Status
+- [x] [P08-T01] A relative `BROT_CONFIG` is resolved the same way by the hook and by the refresh child: the hook passes the child the path it actually loaded (today the child joins it to the hook's process directory, the hook to the payload `cwd`)
+      As built: one resolver (`config::explicit_path`, the payload `cwd`, else the process directory); the hook gives the child the absolute path of the file it read for `BROT_CONFIG`, and removes the variable when it read none.
+- [x] [P08-T02] `brot blocker evaluate --trigger session-start` run by hand without `BROT_DB` uses the default database path; today it prints nothing, evaluates nothing and exits 0
+      As built: the never-create guard is on the resolved path (`BROT_DB`, else the default); with no file there it prints `warning: no database at <path>; nothing evaluated, and none created` on stderr and exits 0, as report-only `doctor` does for a missing database.
+- [x] [P08-T03] `doctor` hook detection reports `unknown`, not `not-declared`, when `brot` appears as a word in a hook command or plugin file and the rule does not match (for example `if command -v brot >/dev/null; then brot hook …; fi`, `{ brot hook …; }`, `env -i brot hook …`, or a plugin that names the binary through a constant), and no longer counts a heredoc body line, a redirection target or a logged string as a declaration
+      As built: hook commands are read with the recognizers' shell scanner (heredoc bodies and redirection targets are not commands); unquoted keywords, subshells and the listed wrappers' no-argument options count as command positions; a `brot` word the rule does not match gives `unknown`, and an OpenCode string inside a logging call's arguments counts for nothing (design §10.5, docs/hook-contract.md §8).
+- [x] [P08-T04] Table output replaces terminal control characters in every value that came from a database row or a file (object locators, notes, blocker text), as the `doctor` table already does
+      As built: every `table` row of `render.rs` and of the `db` commands has each control character, a newline included, replaced by `?` before its line end; JSON and JSONL keep the exact values, `name` prints IDs only.
+- [x] [P08-T05] Review round on the four fixes above (independent review of the pull request; nothing medium or above)
+      As built: a tagged template inside a logging call (`` console.log(await $`brot hook opencode x`) ``) counts as a declaration, and one brot cannot tell is tagged gives `unknown`; a newline inside a `doctor` table value no longer starts a row (every doctor row goes through the shared row writer); a by-hand `brot blocker evaluate --trigger session-start` writes nothing to `hook.log` and creates no state directory (the hook marks the child it starts with `BROT_HOOK_REFRESH=1`, and an end-to-end test proves the marked child still logs); the detection rule's known limits are listed in design §10.5 and docs/hook-contract.md §8.
+- [x] Regression Test Status
+      526 tests pass (`just all`), plus `just test-slow` (4 tests, the latency benchmark included) and `just msrv`. Each fix landed with a test that failed first.
 
 ### Deliverable
 ```bash
