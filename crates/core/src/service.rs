@@ -624,7 +624,9 @@ impl Services<'_> {
     ///
     /// `needs_validation` (FR-OBJ-5b, design §3.4): a new object gets it when
     /// the registration is `hook` or `unattributed`; an explicit `agent`,
-    /// `agent-requested`, or `human` registration clears it; any other
+    /// `agent-requested`, or `human` registration clears it; a `hook` or
+    /// `unattributed` registration that revives a `cleaned` or `gone` object
+    /// sets it, because the thing now at that locator is new; any other
     /// registration leaves it as it was, so a validated object stays valid.
     ///
     /// # Errors
@@ -646,12 +648,15 @@ impl Services<'_> {
             let actor = self.actor(tx, caller, &now)?;
             let explicit = caller.source.is_explicit();
             let (id, created, nv, revive) = match tx.object_by_locator(loc.type_key, &loc.key)? {
-                Some(o) => (
-                    o.id,
-                    false,
-                    if explicit { false } else { o.needs_validation },
-                    matches!(o.status, Status::Cleaned | Status::Gone),
-                ),
+                Some(o) => {
+                    let revive = matches!(o.status, Status::Cleaned | Status::Gone);
+                    let nv = if explicit {
+                        false
+                    } else {
+                        revive || o.needs_validation
+                    };
+                    (o.id, false, nv, revive)
+                }
                 None => {
                     let id = tx.insert_object(&NewObject {
                         type_key: loc.type_key.to_owned(),
@@ -1298,5 +1303,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn clean_and_recreate(w: &World, id: ObjectId) {
+        w.fs.remove(PATH);
+        w.svc()
+            .object_mark_cleaned(&caller(Source::Human), id, None)
+            .unwrap();
+        w.fs.file(PATH);
+    }
+
+    #[test]
+    fn a_hook_or_unattributed_revival_needs_validation_again() {
+        for source in [Source::Hook, Source::Unattributed] {
+            let w = World::new();
+            let id = w.register(Source::Human).id;
+            clean_and_recreate(&w, id);
+            let o = w.register(source);
+            assert_eq!(o.status, Status::Active, "{source}");
+            assert!(o.needs_validation, "{source}");
+        }
+    }
+
+    #[test]
+    fn other_re_registrations_keep_the_normal_validation_rule() {
+        let w = World::new();
+        let id = w.register(Source::Human).id;
+        assert!(!w.register(Source::Hook).needs_validation, "live object");
+        clean_and_recreate(&w, id);
+        assert!(
+            !w.register(Source::Agent).needs_validation,
+            "explicit revival"
+        );
     }
 }
