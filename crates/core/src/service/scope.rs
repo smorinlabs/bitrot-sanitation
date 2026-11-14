@@ -1,0 +1,528 @@
+//! The D-21 related-object scope (design §7; FR-OBJ-13, FR-SES-5).
+//!
+//! The walk itself is a store primitive ([`StoreRead::related_objects`]);
+//! this module adds what is derived from it: the fork hint, the marker for
+//! objects in scope only through an `inferred` link, and the session
+//! cleanup state.
+
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use serde::Serialize;
+
+use super::{Scope, Services};
+use crate::context::Caller;
+use crate::error::BrotError;
+use crate::model::{ObjectId, SessionId, SessionLinkRow, Status};
+use crate::store::{self, NON_SCOPING_ACTIONS, StoreRead};
+
+/// The link kinds the walk follows.
+const FOLLOWED: [&str; 2] = ["continues", "spawned"];
+
+/// A line printed after a listing, and a `hints[]` entry in JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Hint {
+    /// What the hint is about: `fork-parent`.
+    pub kind: &'static str,
+    /// The line as printed.
+    pub message: String,
+    /// The session the hint points to.
+    pub session: SessionId,
+    /// How many objects it counts.
+    pub objects: usize,
+}
+
+/// The label validation work carries (FR-OBJ-5c; design §10).
+pub const VALIDATION_LABEL: &str = "auto-detected; verify before cleanup";
+
+/// One object awaiting validation, as `blocker list` shows it (FR-OBJ-5c).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ValidationItem {
+    /// Always `needs-validation`, which tells these rows from blockers.
+    pub kind: &'static str,
+    /// The object.
+    #[serde(flatten)]
+    pub object: super::ObjectSummary,
+    /// [`VALIDATION_LABEL`].
+    pub label: &'static str,
+}
+
+/// A session's cleanup state over its related objects (FR-SES-5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CleanupState {
+    /// No related object is outstanding.
+    Clean,
+    /// Some related object is outstanding; none is blocked.
+    Outstanding,
+    /// Some related object is blocked.
+    Blocked,
+}
+
+impl std::fmt::Display for CleanupState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            CleanupState::Clean => "clean",
+            CleanupState::Outstanding => "outstanding",
+            CleanupState::Blocked => "blocked",
+        })
+    }
+}
+
+/// Links leaving `session`, in (dst, kind) order, so derived output does
+/// not depend on a store's row order.
+fn outgoing(r: &dyn StoreRead, session: SessionId) -> Result<Vec<SessionLinkRow>, BrotError> {
+    let mut links: Vec<SessionLinkRow> = r
+        .session_links(session)?
+        .into_iter()
+        .filter(|l| l.src == session)
+        .collect();
+    links.sort_by(|a, b| (a.dst, &a.kind).cmp(&(b.dst, &b.kind)));
+    Ok(links)
+}
+
+/// FR-SES-5 over `session`'s D-21 scope. `outstanding` uses the same test
+/// as `object list` (every status but `cleaned` and `gone`, so a `keep`
+/// object counts); `blocked` wins when any related object is `blocked`.
+pub(super) fn cleanup_state(
+    r: &dyn StoreRead,
+    session: SessionId,
+) -> Result<CleanupState, BrotError> {
+    let objects = r.related_objects(session)?;
+    Ok(if objects.iter().any(|o| o.status == Status::Blocked) {
+        CleanupState::Blocked
+    } else if objects.iter().any(|o| o.status.is_outstanding()) {
+        CleanupState::Outstanding
+    } else {
+        CleanupState::Clean
+    })
+}
+
+/// Objects in `session`'s scope only through an `inferred` link, each with
+/// the rule of the first inferred link on the path that reaches it.
+///
+/// A session reachable without any inferred link is unmarked, and an object
+/// is unmarked when any session it reaches the scope through is. When
+/// several qualify, the lowest session ID's rule is reported.
+pub(super) fn inferred_only(
+    r: &dyn StoreRead,
+    session: SessionId,
+) -> Result<BTreeMap<ObjectId, String>, BrotError> {
+    // `None`: reached without an inferred link. Seeded with the strict
+    // walk, so a later visit through an inferred edge cannot mark it.
+    let mut via: BTreeMap<SessionId, Option<String>> = BTreeMap::new();
+    let mut strict = VecDeque::from([session]);
+    via.insert(session, None);
+    let mut inferred = Vec::new();
+    while let Some(s) = strict.pop_front() {
+        for l in outgoing(r, s)? {
+            if !FOLLOWED.contains(&l.kind.as_str()) {
+                continue;
+            }
+            if l.link_source == "inferred" {
+                inferred.push((l.dst, l.rule));
+            } else if let Entry::Vacant(e) = via.entry(l.dst) {
+                e.insert(None);
+                strict.push_back(l.dst);
+            }
+        }
+    }
+    let mut queue: VecDeque<(SessionId, String)> = VecDeque::new();
+    for (dst, rule) in inferred {
+        if let Entry::Vacant(e) = via.entry(dst) {
+            e.insert(Some(rule.clone()));
+            queue.push_back((dst, rule));
+        }
+    }
+    while let Some((s, rule)) = queue.pop_front() {
+        for l in outgoing(r, s)? {
+            if FOLLOWED.contains(&l.kind.as_str())
+                && let Entry::Vacant(e) = via.entry(l.dst)
+            {
+                e.insert(Some(rule.clone()));
+                queue.push_back((l.dst, rule.clone()));
+            }
+        }
+    }
+    if via.values().all(Option::is_none) {
+        return Ok(BTreeMap::new());
+    }
+    let mut out = BTreeMap::new();
+    for o in r.related_objects(session)? {
+        let sessions: BTreeSet<SessionId> = r
+            .actions(Some(o.id))?
+            .iter()
+            .filter(|a| !NON_SCOPING_ACTIONS.contains(&a.action))
+            .filter_map(|a| a.session_id)
+            .filter(|s| via.contains_key(s))
+            .collect();
+        let rules: Vec<&Option<String>> = sessions.iter().filter_map(|s| via.get(s)).collect();
+        if rules.iter().all(|x| x.is_some())
+            && let Some(Some(rule)) = rules.first()
+        {
+            out.insert(o.id, rule.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// `7f3e…`: the first four characters of a harness session ID.
+fn short(id: &str) -> String {
+    let mut chars = id.chars();
+    let head: String = chars.by_ref().take(4).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+impl Services<'_> {
+    /// Validation work in scope (FR-OBJ-5c): objects with `needs_validation`
+    /// set, except `cleaned` and `gone` ones, ordered by ID.
+    ///
+    /// # Errors
+    /// Storage failure.
+    pub fn validation_work(
+        &self,
+        caller: &Caller,
+        scope: Scope,
+    ) -> Result<Vec<ValidationItem>, BrotError> {
+        store::read(self.store, |r| {
+            Self::scoped_objects(r, caller, scope)?
+                .iter()
+                .filter(|o| o.needs_validation && o.status.is_outstanding())
+                .map(|o| {
+                    Ok(ValidationItem {
+                        kind: "needs-validation",
+                        object: super::summary(r, o)?,
+                        label: VALIDATION_LABEL,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// The fork hint (design §7): for each `forked_from` parent of the
+    /// scoping session, one hint counting the outstanding objects in the
+    /// parent's scope that are not in the session's own. Empty for `--all`,
+    /// for no calling session, and for an unknown one.
+    ///
+    /// # Errors
+    /// Storage failure.
+    pub fn scope_hints(&self, caller: &Caller, scope: Scope) -> Result<Vec<Hint>, BrotError> {
+        store::read(self.store, |r| {
+            let Some(Some(session)) = Self::scope_session(r, caller, scope)? else {
+                return Ok(Vec::new());
+            };
+            let own: BTreeSet<ObjectId> =
+                r.related_objects(session)?.iter().map(|o| o.id).collect();
+            let mut hints = Vec::new();
+            for l in outgoing(r, session)? {
+                if l.kind != "forked_from" {
+                    continue;
+                }
+                let n = r
+                    .related_objects(l.dst)?
+                    .iter()
+                    .filter(|o| o.status.is_outstanding() && !own.contains(&o.id))
+                    .count();
+                if n == 0 {
+                    continue;
+                }
+                let who = r
+                    .session(l.dst)?
+                    .map(|p| format!(" ({} {})", p.harness, short(&p.harness_session_id)))
+                    .unwrap_or_default();
+                hints.push(Hint {
+                    kind: "fork-parent",
+                    message: format!(
+                        "{n} object{} in parent session {}{who}; use --session {}",
+                        if n == 1 { "" } else { "s" },
+                        l.dst,
+                        l.dst
+                    ),
+                    session: l.dst,
+                    objects: n,
+                });
+            }
+            Ok(hints)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::context::SessionRef;
+    use crate::fakes::{FakeFs, FakeGit, FixedClock};
+    use crate::model::{Harness, Source, StartSource};
+    use crate::ports::Ports;
+    use crate::service::{BlockerSpec, HostFacts, ListQuery, RegisterRequest};
+    use crate::store::InMemoryStore;
+    use crate::types::{RawLocator, TypeRegistry, builtin_registry};
+
+    struct World {
+        store: InMemoryStore,
+        types: TypeRegistry,
+        fs: FakeFs,
+        git: FakeGit,
+        clock: FixedClock,
+        host: HostFacts,
+    }
+
+    impl World {
+        fn new() -> Self {
+            let fs = FakeFs::new();
+            fs.dir("/w");
+            Self {
+                store: InMemoryStore::new(),
+                types: builtin_registry(),
+                fs,
+                git: FakeGit::new(),
+                clock: FixedClock::default_start(),
+                host: HostFacts {
+                    hostname: "h".to_owned(),
+                    os_user: "u".to_owned(),
+                    brot_version: "0.3.0".to_owned(),
+                },
+            }
+        }
+
+        fn svc(&self) -> Services<'_> {
+            Services {
+                store: &self.store,
+                types: &self.types,
+                ports: Ports {
+                    fs: &self.fs,
+                    git: &self.git,
+                },
+                clock: &self.clock,
+                host: &self.host,
+            }
+        }
+
+        fn sessions(&self, names: &[&str]) -> Vec<SessionId> {
+            store::write(&self.store, |tx| {
+                names
+                    .iter()
+                    .map(|n| tx.insert_session(Harness::ClaudeCode, n, StartSource::Startup, "t"))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap()
+        }
+
+        fn link(&self, src: SessionId, dst: SessionId, kind: &str, source: &str, rule: &str) {
+            store::write(&self.store, |tx| {
+                tx.insert_session_link(
+                    &SessionLinkRow {
+                        src,
+                        dst,
+                        kind: kind.to_owned(),
+                        link_source: source.to_owned(),
+                        rule: rule.to_owned(),
+                    },
+                    "t",
+                )
+            })
+            .unwrap();
+        }
+
+        fn register(&self, session: &str, path: &str) -> ObjectId {
+            self.svc()
+                .register(
+                    &agent(session),
+                    &RegisterRequest {
+                        type_key: "file".to_owned(),
+                        raw: RawLocator::new(path, "/w"),
+                        origin: "test".to_owned(),
+                        note: None,
+                        blockers: Vec::new(),
+                    },
+                )
+                .unwrap()
+                .object
+                .id
+        }
+
+        fn list(&self, session: &str) -> Vec<(ObjectId, Option<String>)> {
+            self.svc()
+                .object_list(&agent(session), &ListQuery::default())
+                .unwrap()
+                .into_iter()
+                .map(|o| (o.id, o.via_inferred_link))
+                .collect()
+        }
+    }
+
+    fn agent(session: &str) -> Caller {
+        Caller {
+            session: Some(SessionRef::Harness(Harness::ClaudeCode, session.to_owned())),
+            source: Source::Agent,
+        }
+    }
+
+    fn ids(v: &[(ObjectId, Option<String>)]) -> Vec<ObjectId> {
+        v.iter().map(|x| x.0).collect()
+    }
+
+    /// The §7 worked example, built with an `inferred` continues link (as
+    /// `/clear` gives, §10.3) to exercise the marker too.
+    fn worked_example() -> (World, [SessionId; 4], [ObjectId; 3]) {
+        let w = World::new();
+        let s = w.sessions(&["A", "B-7f3e9a", "S", "F"]);
+        let (a, b, sub, f) = (s[0], s[1], s[2], s[3]);
+        w.link(b, a, "continues", "inferred", "same-process-clear");
+        w.link(b, sub, "spawned", "hook", "payload.agent_id");
+        w.link(f, b, "forked_from", "hook", "payload.parent_session_id");
+        let o1 = w.register("A", "1");
+        let o2 = w.register("S", "2");
+        let o3 = w.register("F", "3");
+        (w, [a, b, sub, f], [o1, o2, o3])
+    }
+
+    /// P03-TS01: default scopes {1}, {1,2}, {2}, {3} plus the hint.
+    #[test]
+    fn worked_example_scopes_and_fork_hint() {
+        let (w, [_, b, ..], [o1, o2, o3]) = worked_example();
+        assert_eq!(ids(&w.list("A")), vec![o1]);
+        assert_eq!(ids(&w.list("B-7f3e9a")), vec![o1, o2]);
+        assert_eq!(ids(&w.list("S")), vec![o2]);
+        assert_eq!(ids(&w.list("F")), vec![o3]);
+
+        let hints = w.svc().scope_hints(&agent("F"), Scope::Caller).unwrap();
+        assert_eq!(
+            hints,
+            vec![Hint {
+                kind: "fork-parent",
+                message:
+                    "2 objects in parent session ses_2 (claude-code B-7f…); use --session ses_2"
+                        .to_owned(),
+                session: b,
+                objects: 2,
+            }]
+        );
+        for s in ["A", "B-7f3e9a", "S"] {
+            assert!(
+                w.svc()
+                    .scope_hints(&agent(s), Scope::Caller)
+                    .unwrap()
+                    .is_empty(),
+                "{s}"
+            );
+        }
+        assert!(
+            w.svc()
+                .scope_hints(&agent("F"), Scope::All)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// `blocker list --mine` uses the same walk.
+    #[test]
+    fn blocker_list_uses_the_walk() {
+        let (w, _, [o1, o2, _]) = worked_example();
+        for o in [o1, o2] {
+            w.svc()
+                .blocker_add(
+                    &agent("S"),
+                    o,
+                    &BlockerSpec::Agent {
+                        text: "wait".to_owned(),
+                        reference: None,
+                    },
+                    Path::new("/w"),
+                )
+                .unwrap();
+        }
+        let objects = |s: &str| {
+            w.svc()
+                .blocker_list(&agent(s), Scope::Caller)
+                .unwrap()
+                .iter()
+                .map(|b| b.object)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(objects("B-7f3e9a"), vec![o1, o2]);
+        assert_eq!(objects("A"), vec![o1]);
+        assert!(objects("F").is_empty());
+    }
+
+    /// Objects reached only through the inferred `continues` link carry
+    /// its rule; the same object reached another way does not.
+    #[test]
+    fn inferred_only_objects_are_marked() {
+        let (w, _, [o1, o2, _]) = worked_example();
+        let rule = Some("same-process-clear".to_owned());
+        assert_eq!(w.list("B-7f3e9a"), vec![(o1, rule), (o2, None)]);
+        assert_eq!(
+            w.list("A"),
+            vec![(o1, None)],
+            "A's own object is not marked"
+        );
+        w.svc().object_note(&agent("S"), o1, "seen from S").unwrap();
+        assert_eq!(
+            w.list("B-7f3e9a"),
+            vec![(o1, None), (o2, None)],
+            "an action through a strict path unmarks it"
+        );
+    }
+
+    /// FR-OBJ-13: a missing link means only the session's own objects.
+    #[test]
+    fn a_missing_link_falls_back_to_the_session_alone() {
+        let w = World::new();
+        w.sessions(&["old", "new"]);
+        let o = w.register("old", "1");
+        let n = w.register("new", "2");
+        assert_eq!(ids(&w.list("new")), vec![n]);
+        assert_eq!(ids(&w.list("old")), vec![o]);
+        assert!(
+            w.svc()
+                .scope_hints(&agent("new"), Scope::Caller)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// FR-SES-5 over the D-21 scope.
+    #[test]
+    fn cleanup_state_covers_the_related_objects() {
+        let (w, [a, b, sub, f], [o1, ..]) = worked_example();
+        let state = |s| store::read(&w.store, |r| cleanup_state(r, s)).unwrap();
+        assert_eq!(state(b), CleanupState::Outstanding);
+        w.svc()
+            .blocker_add(
+                &agent("A"),
+                o1,
+                &BlockerSpec::Agent {
+                    text: "wait".to_owned(),
+                    reference: None,
+                },
+                Path::new("/w"),
+            )
+            .unwrap();
+        assert_eq!(
+            state(b),
+            CleanupState::Blocked,
+            "o1 reaches B through continues"
+        );
+        assert_eq!(state(sub), CleanupState::Outstanding);
+        assert_eq!(state(f), CleanupState::Outstanding);
+        let lonely = w.sessions(&["lonely"])[0];
+        assert_eq!(state(lonely), CleanupState::Clean);
+        assert_eq!(state(a), CleanupState::Blocked);
+        let summary = w.svc().session_list().unwrap();
+        assert_eq!(summary[1].cleanup, CleanupState::Blocked);
+        assert_eq!(summary[4].cleanup, CleanupState::Clean);
+    }
+
+    #[test]
+    fn short_ids_are_cut_to_four_characters() {
+        assert_eq!(short("7f3e9a"), "7f3e…");
+        assert_eq!(short("7f3e"), "7f3e");
+    }
+}

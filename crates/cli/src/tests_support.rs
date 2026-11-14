@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use bitrot_sanitation_core::fakes::{FakeForge, FakeFs, FakeGit, FixedClock};
+use bitrot_sanitation_core::fakes::{FakeForge, FakeFs, FakeGit, FakeLiveness, FixedClock};
 use bitrot_sanitation_core::service::HostFacts;
 use bitrot_sanitation_core::store::{InMemoryStore, Store};
 use bitrot_sanitation_core::types::{TypeRegistry, builtin_registry};
@@ -20,6 +20,7 @@ pub struct Harness {
     pub env: CallEnv,
     pub forge: FakeForge,
     pub warnings: std::cell::RefCell<Vec<String>>,
+    pub live: FakeLiveness,
 }
 
 impl Harness {
@@ -44,6 +45,7 @@ impl Harness {
             },
             forge: FakeForge::new(),
             warnings: std::cell::RefCell::default(),
+            live: FakeLiveness::new(),
         }
     }
 
@@ -62,6 +64,7 @@ impl Harness {
             init_logging: &|_| {},
             forge: &self.forge,
             warn: &|w| self.warnings.borrow_mut().push(w.to_owned()),
+            liveness: &self.live,
         };
         let mut out = Vec::new();
         let result = crate::run(args.iter().copied(), &rt, &mut out);
@@ -242,6 +245,12 @@ fn object_commands_round_trip() {
     assert_eq!(v["blocker"]["state"], "resolved");
     assert_eq!(v["blocker"]["resolved_note"], "merged");
 
+    assert_eq!(
+        h.err(&["brot", "object", "mark-cleaned", "obj_2"]),
+        "BROT503",
+        "a pinned object must be unpinned first"
+    );
+    h.ok(&["brot", "object", "update", "obj_2", "--status", "active"]);
     assert_eq!(
         h.ok(&["brot", "object", "mark-cleaned", "obj_2"]),
         "obj_2  pr  https://github.com/o/x/pull/12  cleaned  (agent)  [not verifiable]\n"
@@ -505,7 +514,10 @@ fn a_fresh_branch_blocker_warns() {
     let v = json(&h.ok(&args(&["--json"])));
     assert_eq!(
         v["hints"],
-        serde_json::json!([hint.replace("blk_3", "blk_4")])
+        serde_json::json!([{
+            "kind": "branch-not-ahead",
+            "message": hint.replace("blk_3", "blk_4")
+        }])
     );
     assert_eq!(h.warnings.borrow().len(), 2);
     h.ok(&args(&["-q"]));
@@ -517,6 +529,283 @@ fn a_fresh_branch_blocker_warns() {
     let v = json(&h.ok(&[
         "brot", "blocker", "add", "obj_2", "--text", "wait", "--json",
     ]));
-    assert_eq!(v["hints"], serde_json::json!([]));
+    assert!(
+        v.get("hints").is_none(),
+        "no hints, no key (as for listings)"
+    );
     assert_eq!(h.warnings.borrow().len(), 2);
+}
+
+/// P03-TS01 at the CLI: the fork hint line and `hints[]`, and the
+/// inferred-link marker (design §7).
+#[test]
+fn fork_hint_and_inferred_marker() {
+    use bitrot_sanitation_core::model::{SessionId, SessionLinkRow};
+    use bitrot_sanitation_core::store;
+
+    let h = Harness::new();
+    for (session, path) in [("A", "/Users/s/tmp/a"), ("F", "/Users/s/tmp/f")] {
+        h.fs.file(path);
+        h.ok(&[
+            "brot",
+            "object",
+            "register",
+            path,
+            "--type",
+            "file",
+            "--session",
+            &format!("claude-code:{session}"),
+        ]);
+    }
+    let b = store::write(h.store.as_ref(), |tx| {
+        let b = tx.insert_session(
+            bitrot_sanitation_core::model::Harness::ClaudeCode,
+            "B-7f3e9a",
+            bitrot_sanitation_core::model::StartSource::Clear,
+            "2026-11-12T09:00:00.000Z",
+        )?;
+        let link = |src, dst, kind: &str, source: &str, rule: &str| SessionLinkRow {
+            src,
+            dst,
+            kind: kind.to_owned(),
+            link_source: source.to_owned(),
+            rule: rule.to_owned(),
+        };
+        tx.insert_session_link(
+            &link(
+                b,
+                SessionId(1),
+                "continues",
+                "inferred",
+                "same-process-clear",
+            ),
+            "2026-11-12T09:00:00.000Z",
+        )?;
+        tx.insert_session_link(
+            &link(
+                SessionId(2),
+                b,
+                "forked_from",
+                "hook",
+                "payload.parent_session_id",
+            ),
+            "2026-11-12T09:00:00.000Z",
+        )?;
+        Ok(b)
+    })
+    .unwrap();
+    assert_eq!(b, SessionId(3));
+
+    assert_eq!(
+        h.ok(&["brot", "object", "list", "--session", "ses_3"]),
+        "obj_1  file  /Users/s/tmp/a  active · as of 09:00Z  (agent)  \
+         (via inferred link: same-process-clear)\n"
+    );
+    assert_eq!(
+        h.ok(&["brot", "object", "list", "--session", "ses_2"]),
+        "obj_2  file  /Users/s/tmp/f  active · as of 09:00Z  (agent)\n\
+         1 object in parent session ses_3 (claude-code B-7f…); use --session ses_3\n"
+    );
+    let v = json(&h.ok(&["brot", "object", "list", "--session", "ses_2", "--json"]));
+    assert_eq!(v["objects"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        v["hints"],
+        serde_json::json!([{
+            "kind": "fork-parent",
+            "message": "1 object in parent session ses_3 (claude-code B-7f…); use --session ses_3",
+            "session": "ses_3",
+            "objects": 1
+        }])
+    );
+    let v = json(&h.ok(&["brot", "object", "list", "--session", "ses_3", "--json"]));
+    assert_eq!(v["objects"][0]["via_inferred_link"], "same-process-clear");
+    assert!(v.get("hints").is_none(), "no hints, no key");
+    assert_eq!(
+        h.ok(&["brot", "object", "list", "--session", "ses_2", "-o", "name"]),
+        "obj_2\n",
+        "name output carries no hint"
+    );
+    assert_eq!(
+        h.ok(&["brot", "blocker", "list", "--mine", "--session", "ses_2"]),
+        "no unresolved blockers in scope\n\
+         1 object in parent session ses_3 (claude-code B-7f…); use --session ses_3\n"
+    );
+    let sessions = json(&h.ok(&["brot", "session", "list", "--json"]));
+    assert_eq!(sessions["sessions"][2]["cleanup"], "outstanding");
+}
+
+/// P03-TS04 at the CLI: `session list` checks liveness and flags orphans;
+/// `session adopt` clears them; `session link` is human only.
+#[test]
+fn liveness_orphans_adopt_and_link() {
+    use bitrot_sanitation_core::model::{SessionId, SessionProcess};
+    use bitrot_sanitation_core::store;
+
+    let h = Harness::new();
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/out.csv",
+        "--type",
+        "file",
+        "--session",
+        "claude-code:dead",
+    ]);
+    store::write(h.store.as_ref(), |tx| {
+        tx.set_session_process(
+            SessionId(1),
+            &SessionProcess {
+                transcript_path: Some("/Users/s/.claude/t.jsonl".to_owned()),
+                harness_pid: Some(4242),
+                harness_pid_started: Some("Thu Nov 12 01:00:00 2026".to_owned()),
+            },
+        )
+    })
+    .unwrap();
+    h.live.modified_at(
+        "/Users/s/.claude/t.jsonl",
+        "2026-11-12T02:00:00Z".parse().unwrap(),
+    );
+
+    assert_eq!(
+        h.ok(&["brot", "session", "list"]),
+        "ses_1  claude-code  dead  presumed-dead  outstanding  1 object\n"
+    );
+    assert_eq!(
+        h.ok(&["brot", "object", "list"]),
+        "obj_1  file  /Users/s/tmp/out.csv  active · as of 09:00Z  (agent, orphaned)\n"
+    );
+    let v = json(&h.ok(&["brot", "object", "view", "obj_1", "--json"]));
+    assert_eq!(v["object"]["orphaned"], true);
+    assert_eq!(h.err(&["brot", "session", "adopt", "ses_1"]), "BROT201");
+    assert_eq!(
+        h.ok(&[
+            "brot",
+            "session",
+            "adopt",
+            "ses_1",
+            "--session",
+            "claude-code:heir"
+        ]),
+        "obj_1  file  /Users/s/tmp/out.csv  active · as of 09:00Z  (agent)\n"
+    );
+    assert_eq!(
+        h.ok(&[
+            "brot",
+            "object",
+            "list",
+            "--session",
+            "claude-code:heir",
+            "-o",
+            "name"
+        ]),
+        "obj_1\n",
+        "adopted objects are in the adopter's scope"
+    );
+    assert_eq!(
+        h.ok(&[
+            "brot",
+            "object",
+            "adopt",
+            "obj_1",
+            "--session",
+            "ses_2",
+            "-o",
+            "name"
+        ]),
+        "obj_1\n"
+    );
+
+    assert_eq!(
+        h.ok(&["brot", "session", "link", "ses_2", "--continues", "ses_1"]),
+        "ses_2  claude-code  heir  active  outstanding  1 object\n  \
+         started: 2026-11-12T09:00:00.003Z\n  \
+         ses_2 continues ses_1 (human: brot session link)\n  \
+         object: obj_1\n"
+    );
+    assert_eq!(
+        h.err(&[
+            "brot",
+            "session",
+            "link",
+            "ses_1",
+            "--spawned",
+            "ses_2",
+            "--session",
+            "ses_2"
+        ]),
+        "BROT402"
+    );
+    assert_eq!(h.err(&["brot", "session", "link", "ses_1"]), "BROT201");
+    let mut no_tty = Harness::new();
+    no_tty.env.stdin_tty = false;
+    assert_eq!(
+        no_tty.err(&["brot", "session", "link", "ses_1", "--spawned", "ses_2"]),
+        "BROT402"
+    );
+}
+
+/// FR-OBJ-5c: `blocker list` also lists validation work, after the
+/// blockers, in table, json, and jsonl; `name` lists blockers only.
+#[test]
+fn blocker_list_shows_validation_work() {
+    let mut h = Harness::new();
+    h.env.stdin_tty = false;
+    h.fs.file("/Users/s/tmp/gone.csv");
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/out.csv",
+        "--type",
+        "file",
+    ]);
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/gone.csv",
+        "--type",
+        "file",
+    ]);
+    h.ok(&[
+        "brot",
+        "blocker",
+        "add",
+        "obj_1",
+        "--text",
+        "wait for the demo",
+    ]);
+    h.fs.remove("/Users/s/tmp/gone.csv");
+    h.ok(&["brot", "object", "mark-cleaned", "obj_2"]);
+
+    assert_eq!(
+        h.ok(&["brot", "blocker", "list", "--mine"]),
+        "blk_1  obj_1  agent  open  \"wait for the demo\"\n\
+         obj_1  file  /Users/s/tmp/out.csv  blocked · as of 09:00Z  \
+         (unattributed, needs validation)  auto-detected; verify before cleanup\n"
+    );
+    let v = json(&h.ok(&["brot", "blocker", "list", "--json"]));
+    assert_eq!(v["blockers"].as_array().unwrap().len(), 1);
+    let nv = v["needs_validation"].as_array().unwrap();
+    assert_eq!(nv.len(), 1, "cleaned objects are hidden");
+    assert_eq!(nv[0]["id"], "obj_1");
+    assert_eq!(nv[0]["kind"], "needs-validation");
+    assert_eq!(nv[0]["label"], "auto-detected; verify before cleanup");
+    let lines = h.ok(&["brot", "blocker", "list", "-o", "jsonl"]);
+    let lines: Vec<_> = lines.lines().map(json).collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["kind"], "agent");
+    assert_eq!(lines[1]["kind"], "needs-validation");
+    assert_eq!(h.ok(&["brot", "blocker", "list", "-o", "name"]), "blk_1\n");
+
+    h.env.stdin_tty = true;
+    h.ok(&["brot", "object", "validate", "obj_1"]);
+    assert_eq!(
+        h.ok(&["brot", "blocker", "list"]),
+        "blk_1  obj_1  agent  open  \"wait for the demo\"\n"
+    );
+    let v = json(&h.ok(&["brot", "blocker", "list", "--json"]));
+    assert!(v.get("needs_validation").is_none(), "no work, no key");
 }

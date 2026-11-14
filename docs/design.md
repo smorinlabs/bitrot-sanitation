@@ -86,9 +86,9 @@ The library writes to no process stream and installs no signal handler (R67 laye
 
 | Type | Canonical locator | Example `locator_key` |
 |---|---|---|
-| `file`, `directory` | Absolute path, with the parent `realpath`-resolved and the final component not followed (so a symlink is registered as the link, not its target). As built (v0.2.1): an existing final component takes the spelling its parent directory stores when the typed name differs only by case and exactly one entry matches, so `F.TXT` and `f.txt` are one object on a case-insensitive volume. A missing component, an ambiguous match, or an unlistable parent keeps the typed name. Unicode normalization (NFC vs NFD) is not folded. | `file:/Users/s/tmp/out.csv` |
+| `file`, `directory` | Absolute path, with the parent `realpath`-resolved and the final component not followed (so a symlink is registered as the link, not its target). As built (v0.2.1): an existing final component that is not an exact entry of its parent takes the spelling of the one parent entry with the same inode (on the parent's device). Because the match is by identity, the volume's own rules decide: on APFS `F.TXT` and `f.txt`, `STRASSE.TXT` and `straße.txt`, and NFD and NFC spellings of one name are each one object. The typed name is kept when the component is missing, when no entry or several entries (hard links) have its inode, when it is a mount point, and when the parent cannot be searched or listed. Still not covered: a hard-linked file typed in a non-stored spelling, and filesystems whose directory-entry inode differs from `lstat`'s (some overlay filesystems), which keep the typed name. | `file:/Users/s/tmp/out.csv` |
 | `worktree` | `realpath` of the worktree root, plus the common git dir of its primary repo | `worktree:/Users/s/c/x-fix?repo=/Users/s/c/x/.git` |
-| `branch` | Primary repo common dir + full ref; a remote branch adds the remote name and the remote URL. As built (v0.2.1): userinfo is stripped from a `scheme://` URL before it is stored; scp-style addresses and query strings are kept as git returns them. Existence of a remote branch is read from the local remote-tracking ref only (no network): present means exists, and the `BROT503` refusal from `object mark-cleaned` hints at `git fetch --prune <remote>`; absent means unknown | `branch:/Users/s/c/x/.git#refs/heads/fix` · `branch:/Users/s/c/x/.git#refs/heads/fix@origin=https://github.com/o/x.git` |
+| `branch` | Primary repo common dir + full ref; a remote branch adds the remote name and the remote URL. As built (v0.2.1): userinfo is stripped from a `scheme://` URL before it is stored; scp-style addresses and query strings are kept as git returns them. Existence of a remote branch is read from the local remote-tracking ref only (no network): present means exists, and the `BROT503` refusal from `object mark-cleaned` hints at `git fetch --prune <remote>`; absent means unknown. When the stored repository is missing, a local branch is gone and a remote branch is unknown, because it may still exist on the server | `branch:/Users/s/c/x/.git#refs/heads/fix` · `branch:/Users/s/c/x/.git#refs/heads/fix@origin=https://github.com/o/x.git` |
 | `pr` | `https://<host>/<owner>/<repo>/pull/<n>`, lowercased host, no trailing parts | `pr:https://github.com/o/x/pull/12` |
 | `cloud` | provider / account-or-project / region / resource type / resource ID (FR-CLOUD-1) | `cloud:gcp/my-proj/us-central1/run.service/api` |
 | `custom` | subtype + caller-supplied exact string | `custom:fly-volume/vol_123` |
@@ -438,6 +438,8 @@ FROM action_log AS a
 WHERE a.session_id IN (SELECT sid FROM scope) AND a.object_id IS NOT NULL;
 ```
 
+As built (P03): the object selection also requires `a.action NOT IN ('blocker-evaluate', 'doctor', 'doctor-fix', 'check-run', 'import', 'prune')` (`NON_SCOPING_ACTIONS` in core). Those entries record checks and maintenance, not intent, so `blocker evaluate --all` or `doctor` run from a session does not pull every object it touched into that session's scope. Every other action kind counts, `adopt` included. The inferred-link marker ignores the same kinds.
+
 SQLite documents that "a recursive common table expression can be used to write a query that walks a tree or graph" (sqlite.org/lang_with.html). Edge direction follows §3.2: for both followed kinds, `src → dst` points from the scoping session toward the sessions whose objects it inherits.
 
 **Fork hint.** When the calling session has a `forked_from` edge, `brot` runs the same query from the parent. It prints one line for objects in the parent's scope that are not in the fork's own scope:
@@ -471,6 +473,14 @@ No cwd or time correlation is used. When no link exists, the walk returns only t
 - The session cleanup state (FR-SES-5) is `clean`, `outstanding`, or `blocked`, computed over the same set.
 - `--all` and `--session <id>` keep their meaning. `--session <id>` applies the same D-21 walk from `<id>`.
 - With no calling session, the default is all objects (FR-OBJ-13a).
+
+As built (P03):
+- The walk is two store reads, `related_sessions` and `related_objects`; results are ordered by ID.
+- The fork hint counts the parent's outstanding objects (not `cleaned` or `gone`), whatever `--status` filter the listing used.
+- `object list` and `blocker list` print one hint per `forked_from` parent. Under `-o json`, the document gains a `hints` array (`kind`, `message`, `session`, `objects`) only when there is a hint. `jsonl` and `name` carry no hint.
+- The inferred-link marker appears on `object list` rows only, as `via_inferred_link` in JSON, omitted when unset.
+- An object is marked when every session that brings it into scope is reached only through an `inferred` link. The rule shown is that of the first inferred link on the path to the lowest such session ID.
+- FR-SES-5: `blocked` when any related object is `blocked`; else `outstanding` when any related object has a status other than `cleaned` or `gone` (so `keep` counts); else `clean`.
 
 ---
 
@@ -615,6 +625,16 @@ A session is `presumed-dead` when all of these hold:
 
 Liveness is checked by `doctor`, by `object clean`, and by `session list`. Hooks never check it. Presumed-dead sessions mark their related objects `orphaned`. Nothing is auto-cleaned or reassigned. `object adopt` / `session adopt` append `adopt` actions (FR-SES-7).
 
+As built (P03):
+- `LivenessPort` reports a process's start time, a file's mtime, and whether a harness's native list names a session. `liveness_check` computes without writing (for `doctor`); `liveness_apply` writes. `session list` runs `liveness_apply` first.
+- Only `active` sessions are checked. `liveness.stale-after` is the 6 h default until configuration lands.
+- A `presumed-dead` session that acts again is alive. Any write whose caller resolves to it sets it `active` in the same transaction and clears `orphaned` on the objects in its scope, which now have an active session. A liveness pass never revives a session by itself.
+- A failed check, a recorded PID without a recorded start time, a missing transcript path, or a missing transcript file keeps the session `active`. A session with no recorded PID is judged by the transcript and the native list alone, as above.
+- The native lists for Muse and OpenCode are not read yet (formats ❓), so those checks fail and their sessions stay `active`.
+- Objects are flagged `orphaned` only when a session goes from `active` to `presumed-dead`, and only those that are outstanding and in no remaining `active` session's scope. A later pass never flags them again, so adoption sticks. Flagging writes no action row, because an action would put the objects in the caller's scope.
+- `object adopt` and `session adopt` need a calling session (`BROT201` without one). Each appends one `adopt` action per object, attributed to the caller, and clears `orphaned`. `session adopt` takes every object in the source session's D-21 scope, whatever its liveness, and refuses the caller's own session.
+- `session link` needs a `human` caller (`BROT402` otherwise), which already requires a terminal on stdin (§10.2). It writes `link_source=human, rule='brot session link'`, is idempotent, and logs a `link` action with no object, also when the link already existed (`added: false`).
+
 ### 10.5 Hook presence and trust (FR-HOOK-9, 17)
 
 `brot` never writes harness config. `doctor` reads it:
@@ -681,6 +701,12 @@ Per the `cli-standards` skill (plan mode), this section is the interface spec, a
 | `brot config view [--show-origin]` / `validate` | R5.7, R5.8 | NFR-3 |
 | `brot completion <shell>` | `clap_complete` (R60) | NFR-4 |
 
+As built (P03), FR-OBJ-5c: `blocker list` (default scope, `--mine`, `--session`, or `--all`) also lists validation work after the blockers. Validation work means objects in the same scope with `needs_validation` set, except `cleaned` or `gone` ones. Output by format:
+- table: one object line per object, followed by `auto-detected; verify before cleanup`;
+- `-o json`: a `needs_validation` array beside `blockers`, present only when non-empty; each entry is the object's fields plus `"kind": "needs-validation"` and `"label"`;
+- `jsonl`: the same entries as lines after the blocker lines, told apart by `kind`;
+- `name`: blocker IDs only.
+
 Global flags (R4.1, R4.4, R4.5): `-h/--help`, `-V/--version` (`-o json` gives `{"version","commit","built"}`, T4 DEP-08), `-v/--verbose` (repeatable), `-q/--quiet`, `--debug`, `--config <path>`, `-o/--output table|json|jsonl|name`, `--json`, `--no-input`, `--session <id>`, `--as-human`, `--on-behalf-of user`. Command-local safety flags are `--dry-run`, `-f/--force`, `--force-agent`, `--reason`, `-y/--yes`, and `--mode`.
 
 The machine formats `json`, `jsonl`, and `name` are stable within a major version (R7.2, FR-STAT-4). The JSON schemas are `insta` snapshots, so a change shows up in review.
@@ -705,7 +731,7 @@ Every flag is long-form kebab-case (R3.3). Short letters are only the reserved o
 | `object clean` | `--mode` | `quarantine\|trash\|hard` | Defaults from config (§13) |
 | | `--dry-run`, `-y/--yes`, `-f/--force`, `--force-agent`, `--reason <text>`, `--fail-fast` | bool / string | §9 stages 7–9; R6.3 |
 | `object mark-cleaned` | `--note` | string | — |
-| `blocker add` | `--condition`, `--ref`, `--text`, `--base` | §12.1 | `--condition` with `--ref` gives a checked blocker; `--text` gives an agent blocker. As built (P03): references are canonical (FR-OBJ-7). `branch-merged` resolves `--ref` like `object register --type branch` (repository from the cwd, a local branch only) and stores `<ref> at <tip-sha> [(already merged)] into <base> in <common-git-dir>`: the branch must exist, its tip is recorded, and `(already merged)` marks a tip the base already contained when the blocker was added, which also prints a `warning:` line on stderr and a `hints[]` entry in `blocker add --json` (`-q` drops the stderr line). References without ` at <tip-sha>` still parse and evaluate by ancestry alone; `--base <branch>` (`branch-merged` only) names the base, else git's recorded `refs/remotes/origin/HEAD`, else `BROT201`. The base is resolved once, at add time. `cloud-gone` must be a cloud locator (`BROT201` otherwise) |
+| `blocker add` | `--condition`, `--ref`, `--text`, `--base` | §12.1 | `--condition` with `--ref` gives a checked blocker; `--text` gives an agent blocker. As built (P03): references are canonical (FR-OBJ-7). `branch-merged` resolves `--ref` like `object register --type branch` (repository from the cwd, a local branch only) and stores `<ref> at <tip-sha> [(already merged)] into <base> in <common-git-dir>`: the branch must exist, its tip is recorded, and `(already merged)` marks a tip the base already contained when the blocker was added, which also prints a `warning:` line on stderr and a `hints[]` entry `{"kind": "branch-not-ahead", "message": …}` in `blocker add --json`, absent when there is no hint (`-q` drops the stderr line). References without ` at <tip-sha>` still parse and evaluate by ancestry alone; `--base <branch>` (`branch-merged` only) names the base, else git's recorded `refs/remotes/origin/HEAD`, else `BROT201`. The base is resolved once, at add time. `cloud-gone` must be a cloud locator (`BROT201` otherwise) |
 | `blocker list` | `--mine`, `--all`, `--session <id>` | scope | — |
 | `blocker resolve` | `--note` | string | — |
 | `blocker evaluate` | `--session <id>`, `--all`, `--trigger <name>` | scope / enum | `--trigger` is set by the session-start child |
@@ -811,7 +837,7 @@ stale-after = "6h"
 | `BROT402` | 4 | Trust level not allowed for this action (check command, `--as-human`, `--force` without TTY, `object validate` or unpin from a `hook`/`unattributed` caller) |
 | `BROT501` | 5 | Database schema newer than this binary |
 | `BROT502` | 5 | Stored status was stale; corrected (only reported under `--dry-run`), clean refused (FR-OBJ-4c) |
-| `BROT503` | 5 | Not cleanable: blockers, `needs_validation`, or `keep`; also `object mark-cleaned` finding the object still present (the check is recorded), and a pin or unpin from a status that does not allow it (§2) |
+| `BROT503` | 5 | Not cleanable: blockers, `needs_validation`, or `keep`; also `object mark-cleaned` finding the object still present (the check is recorded), a pin or unpin from a status that does not allow it (§2), and `object mark-cleaned` on a `keep` object (unpin it first) |
 | `BROT504` | 5 | Type check refused (overridable) |
 | `BROT505` | 5 | Deny list (never overridable) |
 | `BROT506` | 5 | Sanity pass refused (overridable) |
@@ -819,6 +845,7 @@ stale-after = "6h"
 | `BROT508` | 5 | Object is being cleaned, or its cleanability changed between check and claim (§9 stage 10a) |
 | `BROT901` / `BROT902` | 130 / 143 | SIGINT / SIGTERM (`signal-hook`) |
 
+- **Signals.** A pending SIGINT or SIGTERM ends a blocked wait and aborts a write before it commits, so the transaction rolls back and the command exits 130 or 143 (`BROT901` / `BROT902`). Once a write has committed, or when the command otherwise succeeds, the signal is ignored and the normal exit status stands.
 - **Envelope (R7.8).** Under a machine format, the error goes to stderr as `{"error":{"code":"BROT503","message":"…","hint":"run 'brot blocker list --mine'"}}`. stdout stays empty on error.
 - **Crates (R67).** `thiserror` in core; `anyhow` only in the facade binary.
 - **Logging (R58).** `tracing` 0.1.44 with `tracing-subscriber` 0.3.23 (`env-filter`), to stderr, on one `-v`/`-q`/`--debug` ladder. In `brot hook` mode, stderr output is suppressed (harnesses may surface it) and a plain append-only file writer to `hook.log` is installed instead. R58 leaves the file-sink slot to R59, which is not cited, so this is a recorded addition (§16).

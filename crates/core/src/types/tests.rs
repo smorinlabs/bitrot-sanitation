@@ -210,26 +210,34 @@ proptest! {
         assert_idempotent("branch", &raw)?;
     }
 
-    /// Stripping credentials is idempotent and leaves no userinfo behind.
+    /// Stripping credentials is idempotent and removes the userinfo, token
+    /// included, from a scheme URL; an scp-like URL is left as it is.
     #[test]
     fn credential_stripping_is_idempotent(
         scheme in "(https?|ssh|git)://",
-        user in "([a-z%0-9]{1,6}(:[a-zA-Z%0-9_@]{0,8})?@)?",
+        user in prop::option::of("[a-z%0-9]{1,6}"),
+        token in prop::option::of("[a-zA-Z%0-9_@]{0,8}"),
         host in "([a-z0-9.-]{1,8}|\\[[0-9a-f:]{2,8}\\])(:[0-9]{1,4})?",
         path in "(/[a-z0-9@._-]{0,6}){0,3}",
         scp in any::<bool>(),
     ) {
         let url = if scp {
-            format!("{}{host}:{}", user.replace(':', "x"), path.trim_start_matches('/'))
+            let login = user.map(|u| format!("{u}@")).unwrap_or_default();
+            format!("{login}{host}:{}", path.trim_start_matches('/'))
         } else {
-            format!("{scheme}{user}{host}{path}")
+            let userinfo = match (user, token) {
+                (None, None) => String::new(),
+                (u, None) => format!("{}@", u.unwrap_or_default()),
+                (u, Some(t)) => format!("{}:SECRET{t}@", u.unwrap_or_default()),
+            };
+            format!("{scheme}{userinfo}{host}{path}")
         };
         let once = git::strip_credentials(&url);
         prop_assert_eq!(git::strip_credentials(&once), once.clone());
-        prop_assert!(!once.contains("SECRET"));
         if scp {
             prop_assert_eq!(&once, &url);
         } else {
+            prop_assert!(!once.contains("SECRET"), "{url} -> {once}");
             let authority = once.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
             prop_assert!(!authority.contains('@'), "{url} -> {once}");
         }
@@ -309,22 +317,63 @@ fn final_component_takes_its_stored_case() {
         "file:/w/real/F.TXT"
     );
 
-    // Two stored entries match: the volume tells them apart, so the typed
-    // name is kept.
+    // The entry is found by identity, so the volume's own folding rules
+    // apply, not `to_lowercase`: `ß` folds to `ss`, and NFD matches NFC.
     let fs = FakeFs::case_insensitive();
-    fs.file("/d/a.txt").file("/d/A.txt");
+    fs.file("/d/straße.txt")
+        .file("/d/caf\u{e9}.txt")
+        .file("/d/a.txt")
+        .hard_link("/d/b.txt", "/d/a.txt");
     let git = FakeGit::new();
     let ports = Ports { fs: &fs, git: &git };
+    let reg = builtin_registry();
     let file = |input: &str| {
-        builtin_registry()
-            .get("file")
+        reg.get("file")
             .unwrap()
             .canonicalize(&RawLocator::new(input, "/"), &ports)
             .unwrap()
             .key
     };
-    assert_eq!(file("/d/A.txt"), "file:/d/A.txt");
-    assert_eq!(file("/d/a.TXT"), "file:/d/a.TXT");
+    assert_eq!(file("/d/STRASSE.TXT"), "file:/d/straße.txt");
+    assert_eq!(file("/d/cafe\u{301}.txt"), "file:/d/caf\u{e9}.txt");
+    // Hard links: two entries share the inode, so the typed name is kept.
+    assert_eq!(file("/d/A.TXT"), "file:/d/A.TXT");
+    assert_eq!(file("/d/a.txt"), "file:/d/a.txt");
+    assert_eq!(file("/d/b.txt"), "file:/d/b.txt");
+}
+
+#[test]
+fn case_insensitive_fake_keeps_one_entry_per_name() {
+    let fs = FakeFs::case_insensitive();
+    fs.file("/d/a.txt").file("/D/A.TXT");
+    let names: Vec<_> = fs
+        .dir_entries(Path::new("/d"))
+        .unwrap()
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(names, ["a.txt"]);
+    assert_eq!(
+        fs.file_id(Path::new("/d/A.TXT")).unwrap(),
+        fs.file_id(Path::new("/d/a.txt")).unwrap()
+    );
+    fs.remove("/D/A.Txt");
+    assert_eq!(fs.lstat(Path::new("/d/a.txt")).unwrap(), None);
+}
+
+#[test]
+fn unsearchable_parent_keeps_the_typed_name() {
+    let (fs, git) = ci_world();
+    fs.unsearchable("/w/real");
+    let ports = Ports { fs: &fs, git: &git };
+    let reg = builtin_registry();
+    let file = reg.get("file").unwrap();
+    for input in ["/w/real/F.TXT", "/w/real/f.txt"] {
+        let loc = file
+            .canonicalize(&RawLocator::new(input, "/"), &ports)
+            .unwrap();
+        assert_eq!(loc.key, format!("file:{input}"));
+    }
 }
 
 #[test]
@@ -338,6 +387,34 @@ fn unreadable_parent_keeps_the_typed_name() {
         .canonicalize(&RawLocator::new("/w/real/F.TXT", "/"), &ports)
         .unwrap();
     assert_eq!(loc.key, "file:/w/real/F.TXT");
+}
+
+#[test]
+fn only_relative_paths_need_the_cwd() {
+    let raw = |input: &str| RawLocator::with_cwd(input, None);
+    for (key, input) in [("file", "f.txt"), ("directory", "."), ("worktree", "sub")] {
+        let e = canon(key, &raw(input)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Io, "{key}");
+        assert_eq!(e.message, "the current directory cannot be read");
+    }
+    let mut branch = raw("fix");
+    assert_eq!(canon("branch", &branch).unwrap_err().code, ErrorCode::Io);
+    branch.repo = Some("x".into());
+    assert_eq!(canon("branch", &branch).unwrap_err().code, ErrorCode::Io);
+    branch.repo = Some("/r/x".into());
+    assert_eq!(
+        canon("branch", &branch).unwrap().key,
+        "branch:/r/x/.git#refs/heads/fix"
+    );
+    assert_eq!(
+        canon("file", &raw("/w/real/f.txt")).unwrap().key,
+        "file:/w/real/f.txt"
+    );
+    assert_eq!(
+        canon("worktree", &raw("/r/x-fix")).unwrap().key,
+        "worktree:/r/x-fix?repo=/r/x/.git"
+    );
+    assert!(canon("pr", &raw("https://github.com/o/x/pull/1")).is_ok());
 }
 
 #[test]
@@ -528,7 +605,7 @@ fn locate_reports_existence() {
 }
 
 #[test]
-fn branch_in_a_deleted_repo_is_gone() {
+fn deleted_repo_takes_local_branches_not_remote_ones() {
     let (fs, git) = world();
     let ports = Ports { fs: &fs, git: &git };
     let reg = builtin_registry();
@@ -543,7 +620,11 @@ fn branch_in_a_deleted_repo_is_gone() {
 
     fs.remove("/r/x/.git");
     assert_eq!(branch.locate(&local, &ports).unwrap(), Existence::Gone);
-    assert_eq!(branch.locate(&remote, &ports).unwrap(), Existence::Gone);
+    // The branch may still exist on the server.
+    assert_eq!(
+        branch.locate(&remote, &ports).unwrap(),
+        Existence::Unknown("the local clone is gone; checking the remote needs the network".into())
+    );
 }
 
 #[test]
@@ -722,7 +803,10 @@ mod evaluate {
         fn lstat(&self, _: &Path) -> io::Result<Option<FileKind>> {
             Err(broken())
         }
-        fn dir_entries(&self, _: &Path) -> io::Result<Vec<OsString>> {
+        fn dir_entries(&self, _: &Path) -> io::Result<Vec<(OsString, u64)>> {
+            Err(broken())
+        }
+        fn file_id(&self, _: &Path) -> io::Result<Option<crate::ports::FileId>> {
             Err(broken())
         }
     }
@@ -767,8 +851,11 @@ mod evaluate {
         fn lstat(&self, p: &Path) -> io::Result<Option<FileKind>> {
             panic!("lstat({}) called", p.display())
         }
-        fn dir_entries(&self, p: &Path) -> io::Result<Vec<OsString>> {
+        fn dir_entries(&self, p: &Path) -> io::Result<Vec<(OsString, u64)>> {
             panic!("dir_entries({}) called", p.display())
+        }
+        fn file_id(&self, p: &Path) -> io::Result<Option<crate::ports::FileId>> {
+            panic!("file_id({}) called", p.display())
         }
     }
 

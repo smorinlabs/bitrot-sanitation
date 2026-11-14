@@ -227,17 +227,23 @@ impl Services<'_> {
         condition: ConditionKind,
         reference: &str,
         base: Option<&str>,
-        cwd: &Path,
+        cwd: Option<&Path>,
     ) -> Result<String, BrotError> {
         match condition {
             ConditionKind::BranchMerged => {
                 let t = self.types.get("branch")?;
-                let loc = t.canonicalize(&RawLocator::new(reference, cwd), &self.ports)?;
+                let loc = t.canonicalize(
+                    &RawLocator::with_cwd(reference, cwd.map(Path::to_path_buf)),
+                    &self.ports,
+                )?;
                 branch_merged_reference(&loc, base, &self.ports)
             }
             ConditionKind::CloudGone => {
                 let t = self.types.get("cloud")?;
-                let loc = t.canonicalize(&RawLocator::new(reference, cwd), &self.ports)?;
+                let loc = t.canonicalize(
+                    &RawLocator::with_cwd(reference, cwd.map(Path::to_path_buf)),
+                    &self.ports,
+                )?;
                 Ok(loc.display().to_owned())
             }
             _ => Ok(reference.to_owned()),

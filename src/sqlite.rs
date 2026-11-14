@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bitrot_sanitation_core::model::{
-    ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, NewBlocker, NewObject,
-    NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId, RegistrationRow, SessionId,
-    SessionLinkRow, SessionRow, Source, StartSource, StatusUpdate,
+    ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, Liveness, NewBlocker,
+    NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId, RegistrationRow,
+    SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
 };
 use bitrot_sanitation_core::store::{Store, StoreRead, StoreResult, StoreTx};
 use bitrot_sanitation_core::{BrotError, ErrorCode};
@@ -334,7 +334,8 @@ fn object_row(r: &Row<'_>) -> rusqlite::Result<ObjectRow> {
 }
 
 const SESSION_COLS: &str = "id, harness, harness_session_id, start_cwd, start_source, \
-     transcript_path, liveness, started_at, ended_at";
+     transcript_path, liveness, started_at, ended_at, harness_pid, harness_pid_started, \
+     liveness_checked_at";
 
 fn session_row(r: &Row<'_>) -> rusqlite::Result<SessionRow> {
     Ok(SessionRow {
@@ -347,8 +348,22 @@ fn session_row(r: &Row<'_>) -> rusqlite::Result<SessionRow> {
         liveness: parsed(r, 6)?,
         started_at: r.get(7)?,
         ended_at: r.get(8)?,
+        harness_pid: r.get(9)?,
+        harness_pid_started: r.get(10)?,
+        liveness_checked_at: r.get(11)?,
     })
 }
+
+/// `NON_SCOPING_ACTIONS` as SQL text; the store contract checks they agree.
+const NON_SCOPING: &str =
+    "'blocker-evaluate', 'doctor', 'doctor-fix', 'check-run', 'import', 'prune'";
+
+/// The D-21 walk (design §7). `UNION`, not `UNION ALL`, so cycles end.
+const SCOPE_CTE: &str = "WITH RECURSIVE scope(sid) AS (\
+     SELECT ?1 \
+     UNION \
+     SELECT l.dst FROM session_links AS l JOIN scope AS s ON l.src = s.sid \
+     WHERE l.kind IN ('continues', 'spawned'))";
 
 const BLOCKER_COLS: &str = "id, object_id, kind, condition, reference, text, state, last_result, \
      last_evaluated_at, created_by_session, resolved_by_session, resolved_note, created_at, \
@@ -608,6 +623,28 @@ impl StoreRead for Db<'_> {
             },
         )
     }
+
+    fn related_sessions(&self, session: SessionId) -> StoreResult<Vec<SessionId>> {
+        self.all(
+            &format!("{SCOPE_CTE} SELECT sid FROM scope ORDER BY sid"),
+            [session.0],
+            |r| Ok(SessionId(r.get(0)?)),
+        )
+    }
+
+    fn related_objects(&self, session: SessionId) -> StoreResult<Vec<ObjectRow>> {
+        self.all(
+            &format!(
+                "{SCOPE_CTE} SELECT {OBJECT_COLS} FROM objects WHERE id IN \
+                 (SELECT a.object_id FROM action_log AS a \
+                  WHERE a.session_id IN (SELECT sid FROM scope) AND a.object_id IS NOT NULL \
+                  AND a.action NOT IN ({NON_SCOPING})) \
+                 ORDER BY id"
+            ),
+            [session.0],
+            object_row,
+        )
+    }
 }
 
 impl StoreTx for Db<'_> {
@@ -789,5 +826,57 @@ impl StoreTx for Db<'_> {
             ],
         )
         .map(ActionId)
+    }
+
+    fn insert_session_link(&mut self, l: &SessionLinkRow, now: &str) -> StoreResult<bool> {
+        self.exec(
+            "INSERT INTO session_links (src, dst, kind, link_source, rule, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (src, dst, kind) DO NOTHING",
+            params![l.src.0, l.dst.0, l.kind, l.link_source, l.rule, now],
+        )
+        .map(|n| n == 1)
+    }
+
+    fn set_session_liveness(
+        &mut self,
+        id: SessionId,
+        liveness: Liveness,
+        checked_at: &str,
+    ) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE sessions SET liveness = ?2, liveness_checked_at = ?3 WHERE id = ?1",
+            params![id.0, liveness.as_str(), checked_at],
+        )?;
+        one_row(n, || format!("no session {id}"))
+    }
+
+    fn set_session_process(&mut self, id: SessionId, p: &SessionProcess) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE sessions SET transcript_path = ?2, harness_pid = ?3, \
+             harness_pid_started = ?4 WHERE id = ?1",
+            params![
+                id.0,
+                p.transcript_path,
+                p.harness_pid,
+                p.harness_pid_started
+            ],
+        )?;
+        one_row(n, || format!("no session {id}"))
+    }
+
+    fn set_orphaned(&mut self, id: ObjectId, orphaned: bool, now: &str) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE objects SET orphaned = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id.0, orphaned, now],
+        )?;
+        one_row(n, || format!("no object {id}"))
+    }
+}
+
+fn one_row(n: usize, what: impl FnOnce() -> String) -> StoreResult<()> {
+    if n == 1 {
+        Ok(())
+    } else {
+        Err(BrotError::new(ErrorCode::Io, what()))
     }
 }

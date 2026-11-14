@@ -92,9 +92,11 @@ fn blocker_evaluate_uses_gh_from_path_and_records_the_result() {
     run(&bin, &["object", "list"])
         .success()
         .stdout(contains("active"));
-    run(&bin, &["blocker", "list"])
-        .success()
-        .stdout("no unresolved blockers in scope\n");
+    // The unattributed registration still shows as validation work.
+    run(&bin, &["blocker", "list"]).success().stdout(
+        predicates::str::starts_with("no unresolved blockers in scope\nobj_1  file")
+            .and(contains("auto-detected; verify before cleanup")),
+    );
     run(&bin, &["object", "view", "obj_1"])
         .success()
         .stdout(contains("blocker-evaluate"));

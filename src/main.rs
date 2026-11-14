@@ -14,7 +14,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bitrot_sanitation::adapters::{GhCli, GitCli, SystemClock, SystemFs, host_facts};
+use bitrot_sanitation::adapters::{
+    GhCli, GitCli, SystemClock, SystemFs, SystemLiveness, host_facts,
+};
 use bitrot_sanitation::paths::Dirs;
 use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore};
 use bitrot_sanitation::{BUILD_INFO, crash, database_path, logging};
@@ -171,6 +173,7 @@ impl Parts {
                 // A broken stderr does not fail the command.
                 let _ = writeln!(io::stderr().lock(), "warning: {w}");
             },
+            liveness: &SystemLiveness,
         }
     }
 }

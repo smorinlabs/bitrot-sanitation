@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bitrot_sanitation_core::context::{self, ContextInputs};
-use bitrot_sanitation_core::ports::{Clock, ForgePort, FsPort, GitPort, Ports};
+use bitrot_sanitation_core::ports::{Clock, ForgePort, FsPort, GitPort, LivenessPort, Ports};
 use bitrot_sanitation_core::service::{HostFacts, Services, origin_from_argv};
 use bitrot_sanitation_core::store::Store;
 use bitrot_sanitation_core::types::TypeRegistry;
@@ -106,7 +106,8 @@ pub struct CallEnv {
     /// Whether stdin is a terminal.
     pub stdin_tty: bool,
     /// The working directory; `None` when it cannot be read (for
-    /// example, it was deleted). Commands then fail with `BROT101`.
+    /// example, it was deleted). Only resolving a relative path then fails,
+    /// with `BROT101`.
     pub cwd: Option<PathBuf>,
 }
 
@@ -134,6 +135,8 @@ pub struct Runtime<'a> {
     pub forge: &'a dyn ForgePort,
     /// Writes one warning line to stderr (the library owns no stream).
     pub warn: &'a dyn Fn(&str),
+    /// Session liveness facts (design §10.4).
+    pub liveness: &'a dyn LivenessPort,
 }
 
 /// Global flags (design §12.1; R4.1, R4.4, R4.5).
@@ -345,12 +348,6 @@ where
         on_behalf_of: g.on_behalf_of.clone(),
     })
     .map_err(fail)?;
-    let cwd = rt.env.cwd.as_deref().ok_or_else(|| {
-        fail(
-            BrotError::new(ErrorCode::Io, "the current directory cannot be read")
-                .with_hint("it may have been deleted; cd to an existing directory and retry"),
-        )
-    })?;
     let store = (rt.open_store)().map_err(fail)?;
     let svc = Services {
         store: store.as_ref(),
@@ -372,9 +369,10 @@ where
     let origin = origin_from_argv(&argv);
     let call = Call {
         caller: &caller,
-        cwd,
+        cwd: rt.env.cwd.as_deref(),
         origin: &origin,
         forge: rt.forge,
+        liveness: rt.liveness,
     };
     let result = commands::execute(command, &svc, &call).map_err(fail)?;
     if let render::Rendered::BlockerAdded(_, hints) = &result

@@ -11,7 +11,7 @@ mod path;
 mod pr;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -30,8 +30,9 @@ pub use pr::{PrType, canonical_pr_url};
 pub struct RawLocator {
     /// The positional locator as given.
     pub input: String,
-    /// The caller's working directory, for relative paths.
-    pub cwd: PathBuf,
+    /// The caller's working directory, for relative paths; `None` when it
+    /// cannot be read (for example, it was deleted).
+    pub cwd: Option<PathBuf>,
     /// `--subtype` (custom).
     pub subtype: Option<String>,
     /// `--repo` (branch); defaults to `cwd`.
@@ -43,14 +44,35 @@ pub struct RawLocator {
 impl RawLocator {
     /// Raw input with no type-specific options.
     pub fn new(input: impl Into<String>, cwd: impl Into<PathBuf>) -> Self {
+        Self::with_cwd(input, Some(cwd.into()))
+    }
+
+    /// Raw input with no type-specific options and a working directory
+    /// that may be unreadable.
+    pub fn with_cwd(input: impl Into<String>, cwd: Option<PathBuf>) -> Self {
         Self {
             input: input.into(),
-            cwd: cwd.into(),
+            cwd,
             subtype: None,
             repo: None,
             remote: None,
         }
     }
+
+    /// The working directory, for resolving a relative path.
+    ///
+    /// # Errors
+    /// `BROT101` when it cannot be read.
+    pub fn require_cwd(&self) -> Result<&Path, BrotError> {
+        self.cwd.as_deref().ok_or_else(no_cwd)
+    }
+}
+
+/// `BROT101`: a relative path must be resolved, but the working directory
+/// cannot be read.
+fn no_cwd() -> BrotError {
+    BrotError::new(ErrorCode::Io, "the current directory cannot be read")
+        .with_hint("it may have been deleted; cd to an existing directory and retry")
 }
 
 /// A canonical, exact locator (FR-OBJ-2).
