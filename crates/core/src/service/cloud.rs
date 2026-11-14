@@ -62,8 +62,10 @@ pub struct CloudClean {
     pub object: ObjectSummary,
     /// The stored delete command.
     pub delete_command: Vec<String>,
-    /// The same, as one line to paste into a shell.
-    pub command: String,
+    /// The same, as one line to paste into a shell that runs exactly
+    /// `delete_command`; `null` when no such line can show it (an argument
+    /// holds a control or invisible character: P06 review F1).
+    pub command: Option<String>,
     /// The command that records the clean afterwards.
     pub then: String,
     /// Always `false`: nothing was run.

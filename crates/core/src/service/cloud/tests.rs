@@ -566,8 +566,8 @@ fn clean_prints_the_delete_command_and_runs_nothing() {
     let before = w.actions();
     let c = w.svc().object_clean(id).unwrap();
     assert_eq!(
-        c.command,
-        "gcloud run services delete api --project my-proj --region us-central1"
+        c.command.as_deref(),
+        Some("gcloud run services delete api --project my-proj --region us-central1")
     );
     assert_eq!(c.then, format!("brot object mark-cleaned {id}"));
     assert!(!c.executed);

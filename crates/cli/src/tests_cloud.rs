@@ -122,7 +122,13 @@ fn table_output_replaces_control_characters_in_commands() {
             !out.chars().any(|c| c.is_control() && c != '\n'),
             "{args:?}: {out:?}"
         );
-        assert!(out.contains("?[2Jdelete"), "{out}");
+        assert!(out.contains("cannot be shown on one line"), "{out}");
+        assert!(
+            out.lines()
+                .filter(|l| l.contains("delete command:") || l.contains("check command:"))
+                .all(|l| !l.contains("[2J")),
+            "no part of the command is shown: {out}"
+        );
     }
     let clean = h.ok(&["brot", "object", "clean", "obj_1"]);
     assert_eq!(

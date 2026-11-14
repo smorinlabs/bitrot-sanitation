@@ -98,11 +98,49 @@ pub fn argv_json(argv: &[String]) -> String {
     Value::from(argv.to_vec()).to_string()
 }
 
-/// An argument vector as one line a person can paste into a shell: each
-/// argument quoted only when it needs it.
+/// Whether `c` would change what a pasted line means or shows without
+/// being seen: a control character (newline and tab included) or an
+/// invisible or direction-changing code point (P06 review F1).
 #[must_use]
-pub fn display_command(argv: &[String]) -> String {
-    shell_words::join(argv)
+pub fn unshowable(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// One argument for a POSIX-like shell line: left bare only when it is
+/// non-empty and made of `A-Z a-z 0-9 _ @ % + : , . / -` alone, which no
+/// shell (sh, bash, zsh, history expansion included) expands; otherwise
+/// single-quoted, an embedded `'` written `'\''`.
+fn quote(arg: &str) -> String {
+    let bare = |c: char| c.is_ascii_alphanumeric() || "_@%+:,./-".contains(c);
+    if !arg.is_empty() && arg.chars().all(bare) {
+        arg.to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+/// An argument vector as one line a person can paste into a shell and
+/// that runs exactly that vector (FR-CLOUD-3). `None` when an argument
+/// holds a character no such line can carry visibly ([`unshowable`]):
+/// then no line is printed and the caller points to `-o json`, whose
+/// `delete_command` array is exact.
+#[must_use]
+pub fn display_command(argv: &[String]) -> Option<String> {
+    if argv.iter().any(|a| a.chars().any(unshowable)) {
+        return None;
+    }
+    Some(argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "))
 }
 
 /// A check command ready to run.
@@ -347,9 +385,23 @@ mod tests {
         .map(str::to_owned)
         .to_vec();
         assert_eq!(
-            display_command(&argv),
-            "gcloud run services delete api --project 'my proj'"
+            display_command(&argv).as_deref(),
+            Some("gcloud run services delete api --project 'my proj'")
         );
+        let odd: Vec<String> = ["x", "", "it's", "svc{a,b}", "!!", "~", "=ls"]
+            .map(str::to_owned)
+            .to_vec();
+        assert_eq!(
+            display_command(&odd).as_deref(),
+            Some(r"x '' 'it'\''s' 'svc{a,b}' '!!' '~' '=ls'")
+        );
+        for bad in ["a\nb", "a\tb", "a\u{202e}b", "a\u{feff}b", "a\u{2069}b"] {
+            assert_eq!(
+                display_command(&["x".to_owned(), bad.to_owned()]),
+                None,
+                "{bad:?}"
+            );
+        }
         assert_eq!(stored_argv(&argv_json(&argv)), Some(argv));
     }
 }
