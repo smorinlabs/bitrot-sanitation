@@ -161,7 +161,12 @@ fn dispatch(store: &SqliteStore, dirs: Option<&Dirs>, req: &HookRequest<'_>) -> 
         opencode_db: std::env::var_os("OPENCODE_DB")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| dirs.map(|d| d.data_dir().join("opencode").join("opencode.db"))),
+            .or_else(|| {
+                // `Dirs::data_dir` is brot's own; OpenCode's sits beside it.
+                etcetera::base_strategy::choose_base_strategy()
+                    .ok()
+                    .map(|s| etcetera::BaseStrategy::data_dir(&s).join("opencode/opencode.db"))
+            }),
     };
     let recognize = |cwd: Option<&Path>| -> Result<RecognizeConfig, BrotError> {
         let dirs = dirs.ok_or_else(|| BrotError::new(ErrorCode::Io, "no home directory"))?;

@@ -353,36 +353,40 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(out.status.success(), "git {args:?}: {:?}", out);
 }
 
-/// A `git` on `PATH` that logs each call to `<dir>/git.log` and runs the
-/// real one: the hook's git spawns, counted.
-fn git_shim(dir: &Path) -> PathBuf {
-    let real = std::process::Command::new("sh")
-        .args(["-c", "command -v git"])
-        .output()
-        .unwrap();
-    let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
+/// `git` and `ps` on `PATH` that log each call to `<dir>/<tool>.log` and
+/// run the real ones: the hook's spawns, counted.
+fn shims(dir: &Path) -> PathBuf {
     let bin = dir.join("shim");
     std::fs::create_dir_all(&bin).unwrap();
-    let script = bin.join("git");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{real}' \"$@\"\n",
-            dir.join("git.log").display()
-        ),
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&script).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    std::fs::set_permissions(&script, perms).unwrap();
+    for tool in ["git", "ps"] {
+        let real = std::process::Command::new("sh")
+            .args(["-c", &format!("command -v {tool}")])
+            .output()
+            .unwrap();
+        let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
+        let script = bin.join(tool);
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{real}' \"$@\"\n",
+                dir.join(format!("{tool}.log")).display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+    }
     bin
 }
 
-fn spawns(dir: &Path) -> usize {
-    let n = std::fs::read_to_string(dir.join("git.log"))
+/// The calls to `tool` since the last count.
+fn spawns(dir: &Path, tool: &str) -> usize {
+    let log = dir.join(format!("{tool}.log"));
+    let n = std::fs::read_to_string(&log)
         .map(|t| t.lines().count())
         .unwrap_or(0);
-    let _ = std::fs::remove_file(dir.join("git.log"));
+    let _ = std::fs::remove_file(&log);
     n
 }
 
@@ -399,7 +403,9 @@ fn a_real_worktree_add_registers_through_the_hook_with_bounded_git_spawns() {
         &["worktree", "add", "-q", "wt/plain", "main", "--force"],
     );
     git(&repo, &["branch", "topic"]);
-    let bin = git_shim(&env.dir);
+    git(&repo, &["branch", "co"]);
+    git(&repo, &["branch", "sw"]);
+    let bin = shims(&env.dir);
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let run = |command: &str| {
         let payload = serde_json::json!({
@@ -416,14 +422,38 @@ fn a_real_worktree_add_registers_through_the_hook_with_bounded_git_spawns() {
                 c.env("PATH", &path);
             },
         );
-        spawns(&env.dir)
+        assert_eq!(
+            spawns(&env.dir, "ps"),
+            0,
+            "{command}: no ps on the tool path"
+        );
+        spawns(&env.dir, "git")
     };
     // As built (design §10.1): one combined `rev-parse` per worktree, plus
     // one `show-ref` per branch; the new worktree's repository is reused.
     assert_eq!(run("git worktree add wt/x-fix -b x-fix"), 2);
     assert_eq!(run("git worktree add wt/plain main"), 1);
     assert_eq!(run("git branch topic"), 2);
+    assert_eq!(run("git checkout -b co"), 2);
+    assert_eq!(run("git switch -c sw"), 2);
     assert_eq!(run("ls"), 0);
+
+    // Session start: one `ps` for the parent, which is not a harness here
+    // (the test runner), so no start time is read; session end: none.
+    for (event, n) in [("session-start", 1), ("session-end", 0)] {
+        env.hook_with(
+            &["claude-code", event],
+            br#"{"session_id":"s-1","source":"startup","reason":"other"}"#,
+            |c| {
+                c.env("PATH", &path);
+            },
+        );
+        assert_eq!(
+            (spawns(&env.dir, "ps"), spawns(&env.dir, "git")),
+            (n, 0),
+            "{event}"
+        );
+    }
 
     let conn = Connection::open(&env.db).unwrap();
     let mut stmt = conn
@@ -445,7 +475,94 @@ fn a_real_worktree_add_registers_through_the_hook_with_bounded_git_spawns() {
             row("branch", "post-tool-use:git-worktree-add-branch"),
             row("worktree", "post-tool-use:git-worktree-add"),
             row("branch", "post-tool-use:git-branch"),
+            row("branch", "post-tool-use:git-checkout-b"),
+            row("branch", "post-tool-use:git-switch-c"),
         ]
     );
     assert!(env.log().is_empty(), "{:?}", env.log());
+}
+
+#[test]
+fn an_opencode_fork_reads_the_parent_from_the_live_opencode_database() {
+    let env = Env::new("hook-opencode").with_db();
+    let dir = env.dir.join("data/opencode");
+    std::fs::create_dir_all(&dir).unwrap();
+    // OpenCode keeps its database in WAL mode and open while it runs.
+    let live = Connection::open(dir.join("opencode.db")).unwrap();
+    live.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, fork_session_id TEXT);
+         INSERT INTO session_v2 VALUES ('ses_ORIG1000000000000000000000', NULL, NULL);
+         INSERT INTO session_v2 VALUES
+           ('ses_FORK2000000000000000000000', NULL, 'ses_ORIG1000000000000000000000');",
+    )
+    .unwrap();
+    env.hook_with(
+        &["opencode", "session-forked"],
+        &fixture("opencode/fork/session.hook.fork.json"),
+        |c| {
+            c.env_remove("OPENCODE_DB");
+        },
+    );
+    drop(live);
+    let conn = Connection::open(&env.db).unwrap();
+    let got: (String, String, String, String, String) = conn
+        .query_row(
+            "SELECT s.harness_session_id, l.kind, d.harness_session_id, l.link_source, l.rule \
+             FROM session_links l JOIN sessions s ON s.id = l.src JOIN sessions d ON d.id = l.dst",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        (
+            "ses_FORK2000000000000000000000".to_owned(),
+            "forked_from".to_owned(),
+            "ses_ORIG1000000000000000000000".to_owned(),
+            "inferred".to_owned(),
+            "opencode.session_v2.fork_session_id".to_owned(),
+        )
+    );
+    assert!(env.log().is_empty(), "{:?}", env.log());
+}
+
+#[test]
+fn an_unreadable_config_fails_a_file_write_open_and_logs_no_paths() {
+    let env = Env::new("hook-badcfg").with_db();
+    let config = env.dir.join("secret-dir/brot_config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "not = [valid").unwrap();
+    let file = env.dir.join("scratch/new.txt");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "x").unwrap();
+    let payload = serde_json::json!({
+        "session_id": "s-1",
+        "cwd": env.dir,
+        "tool_name": "Write",
+        "tool_input": {"file_path": file},
+        "tool_response": {"type": "create"},
+    });
+    env.hook_with(
+        &["claude-code", "post-tool-use"],
+        payload.to_string().as_bytes(),
+        |c| {
+            c.env("BROT_CONFIG", &config);
+        },
+    );
+    assert_eq!(env.rows(), [row("claude-code", "post-tool-use", "error")]);
+    let conn = Connection::open(&env.db).unwrap();
+    for table in ["sessions", "objects"] {
+        let n: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "{table}: the event rolled back");
+    }
+    let log = env.log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("BROT202"), "{log:?}");
+    assert!(
+        !log[0].contains("secret-dir"),
+        "no path in the log: {log:?}"
+    );
 }

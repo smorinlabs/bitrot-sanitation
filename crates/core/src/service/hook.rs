@@ -217,7 +217,17 @@ impl HookHandler<'_> {
         let configured = if candidates.iter().any(|c| c.type_key == "file") {
             match (self.recognize)(event.cwd.as_deref()) {
                 Ok(c) => c.file_exclude_prefixes,
-                Err(e) => return HookFacts::Failed(e),
+                // The message names the file, and a project file's path
+                // comes from the payload's directory: keep only the code.
+                Err(e) => {
+                    return HookFacts::Failed(BrotError::new(
+                        e.code,
+                        format!(
+                            "{}: the configuration could not be read, so no file is registered",
+                            e.code
+                        ),
+                    ));
+                }
             }
         } else {
             Vec::new()
