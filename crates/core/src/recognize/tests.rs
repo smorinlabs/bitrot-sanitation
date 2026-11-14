@@ -1330,6 +1330,12 @@ impl GitPort for NoPorts {
     fn local_branches(&self, _: &Path) -> io::Result<Vec<String>> {
         panic!("git called")
     }
+    fn has_unmerged_patches(&self, _: &Path, _: &str, _: &str) -> io::Result<bool> {
+        panic!("git called")
+    }
+    fn first_parent_commits(&self, _: &Path, _: &str, _: &str) -> io::Result<Vec<String>> {
+        panic!("git called")
+    }
 }
 
 #[test]

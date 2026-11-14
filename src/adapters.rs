@@ -178,6 +178,28 @@ impl GitPort for GitCli {
             .map(str::to_owned)
             .collect())
     }
+
+    fn has_unmerged_patches(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool> {
+        if [base, head].iter().any(|r| r.starts_with('-')) {
+            return Err(io::Error::other("a revision may not start with '-'"));
+        }
+        let text = Self::stdout_line(repo, &["cherry", base, head])?;
+        Ok(text.lines().any(|l| l.starts_with('+')))
+    }
+
+    fn first_parent_commits(
+        &self,
+        repo: &Path,
+        exclude: &str,
+        include: &str,
+    ) -> io::Result<Vec<String>> {
+        let range = format!("{exclude}..{include}");
+        let text = Self::stdout_line(
+            repo,
+            &["rev-list", "--first-parent", "--end-of-options", &range],
+        )?;
+        Ok(text.lines().map(str::to_owned).collect())
+    }
 }
 
 /// The linked worktree roots in `git worktree list --porcelain -z` output:
@@ -212,10 +234,24 @@ fn linked_worktrees_from_porcelain(text: &str) -> Vec<PathBuf> {
 /// The user's `gh`, spawned with an argument vector, never a shell, with
 /// null stdin and prompts disabled. It makes network calls, so only
 /// `evaluate` reaches it (NFR-2a, contract C2).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GhCli {
     program: PathBuf,
     timeout: Duration,
+    cancel: Option<Cancel>,
+}
+
+/// Whether a pending signal asks the command to stop.
+pub type Cancel = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+impl std::fmt::Debug for GhCli {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GhCli")
+            .field("program", &self.program)
+            .field("timeout", &self.timeout)
+            .field("cancellable", &self.cancel.is_some())
+            .finish()
+    }
 }
 
 /// How long one `gh` call may run before it is killed.
@@ -233,6 +269,7 @@ impl GhCli {
         Self {
             program: program.into(),
             timeout: GH_TIMEOUT,
+            cancel: None,
         }
     }
 
@@ -240,6 +277,13 @@ impl GhCli {
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Stop waiting for `gh` (and kill it) once `cancel` returns true.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: Cancel) -> Self {
+        self.cancel = Some(cancel);
         self
     }
 }
@@ -250,8 +294,11 @@ impl ForgePort for GhCli {
         cmd.args(["pr", "view", "--json", "state", "--", url])
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1");
-        let out = output_within(&mut cmd, self.timeout).map_err(|e| {
-            if e.kind() == io::ErrorKind::TimedOut {
+        let out = output_within(&mut cmd, self.timeout, &|| self.cancelled()).map_err(|e| {
+            if matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+            ) {
                 e
             } else {
                 io::Error::new(e.kind(), format!("running {}: {e}", self.program.display()))
@@ -272,26 +319,54 @@ impl ForgePort for GhCli {
             _ => Err(bad()),
         }
     }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c())
+    }
 }
 
+/// After the child exits, how long the pipe readers get to finish. A
+/// background grandchild can hold the pipes open for much longer; the
+/// output read so far is used then (review E3).
+const DRAIN_GRACE: Duration = Duration::from_millis(200);
+
 /// Run `cmd` with null stdin and captured output, killing it after
-/// `timeout` (no async runtime: poll `try_wait` with short sleeps). The
-/// pipes are drained on their own threads so a chatty child cannot stall;
-/// after a kill they are not waited for, since a grandchild may still hold
-/// them open.
-fn output_within(cmd: &mut Command, timeout: Duration) -> io::Result<std::process::Output> {
+/// `timeout` or once `cancelled` returns true (no async runtime: poll
+/// `try_wait` with short sleeps). The pipes are drained on their own
+/// threads so a chatty child cannot stall, and are never waited for past
+/// [`DRAIN_GRACE`] after the child exits, so the bound holds.
+fn output_within(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<std::process::Output> {
     use std::io::Read;
     use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
-    fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut buf);
+    type Sink = Arc<Mutex<Vec<u8>>>;
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> (Sink, std::thread::JoinHandle<()>) {
+        let sink: Sink = Arc::default();
+        let into = Arc::clone(&sink);
+        let handle = std::thread::spawn(move || {
+            let Some(mut p) = pipe else { return };
+            let mut chunk = [0_u8; 8192];
+            while let Ok(n) = p.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut buf) = into.lock() {
+                    buf.extend_from_slice(&chunk[..n]);
+                }
             }
-            buf
-        })
+        });
+        (sink, handle)
+    }
+    fn take(sink: &Sink) -> Vec<u8> {
+        sink.lock()
+            .map(|mut b| std::mem::take(&mut *b))
+            .unwrap_or_default()
     }
 
     let mut child = cmd
@@ -299,24 +374,35 @@ fn output_within(cmd: &mut Command, timeout: Duration) -> io::Result<std::proces
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
+    let (stdout, out_thread) = drain(child.stdout.take());
+    let (stderr, err_thread) = drain(child.stderr.take());
     let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if Instant::now() >= deadline {
+        let stop = if cancelled() {
+            Some(io::Error::new(io::ErrorKind::Interrupted, "interrupted"))
+        } else if Instant::now() >= deadline {
+            Some(io::Error::new(io::ErrorKind::TimedOut, "gh timed out"))
+        } else {
+            None
+        };
+        if let Some(e) = stop {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "gh timed out"));
+            return Err(e);
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    let grace = (Instant::now() + DRAIN_GRACE).min(deadline.max(Instant::now()));
+    while !(out_thread.is_finished() && err_thread.is_finished()) && Instant::now() < grace {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     Ok(std::process::Output {
         status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout: take(&stdout),
+        stderr: take(&stderr),
     })
 }
 
@@ -416,6 +502,19 @@ impl GitPort for HookGit {
 
     fn local_branches(&self, repo: &Path) -> io::Result<Vec<String>> {
         GitCli.local_branches(repo)
+    }
+
+    fn has_unmerged_patches(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool> {
+        GitCli.has_unmerged_patches(repo, base, head)
+    }
+
+    fn first_parent_commits(
+        &self,
+        repo: &Path,
+        exclude: &str,
+        include: &str,
+    ) -> io::Result<Vec<String>> {
+        GitCli.first_parent_commits(repo, exclude, include)
     }
 }
 
@@ -706,7 +805,10 @@ mod tests {
     #[test]
     fn a_local_temp_dir_is_on_a_known_local_filesystem() {
         let dir = std::env::temp_dir().join("brot-not-there").join("brot.db");
-        let t = filesystem_type(&dir).expect("the mount table is readable");
+        let Some(t) = filesystem_type(&dir) else {
+            println!("skipped: no readable mount table on this machine");
+            return;
+        };
         assert!(
             !bitrot_sanitation_core::service::is_network_filesystem(&t),
             "{t}"

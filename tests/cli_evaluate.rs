@@ -42,7 +42,8 @@ fn blocker_evaluate_uses_gh_from_path_and_records_the_result() {
             .env("HOME", &dir)
             .env_remove("BROT_OUTPUT")
             .env_remove("BROT_CONFIG")
-            .envs(support::config_env());
+            .envs(support::config_env())
+            .current_dir(support::isolated_cwd());
         for key in support::SESSION_ENV {
             cmd.env_remove(key);
         }
@@ -71,7 +72,7 @@ fn blocker_evaluate_uses_gh_from_path_and_records_the_result() {
         .stdout(contains("blk_1  obj_1  pr-merged-or-closed").and(contains("unknown (")));
     run(&empty, &["blocker", "list"])
         .success()
-        .stdout(contains("checked  open · as of"));
+        .stdout(contains("checked  open · last check unknown at"));
 
     stub_gh(&bin, "OPEN");
     run(&bin, &["blocker", "evaluate"])
@@ -111,6 +112,13 @@ fn blocker_add_on_a_branch_already_in_its_base_warns_on_stderr() {
             .args(args)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
+            // Never the user's or system git config (commit.gpgsign, hooks, …).
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
             .status()
             .unwrap()
             .success();
@@ -160,9 +168,92 @@ fn blocker_add_on_a_branch_already_in_its_base_warns_on_stderr() {
     .stdout(contains("(already merged) into refs/heads/main"))
     .stderr(
         "warning: refs/heads/feat has no commits beyond refs/heads/main yet; blk_1 stays \
-         open until the branch gets commits and they are merged\n",
+         open until the branch gets commits of its own and a merge commit brings them into \
+         refs/heads/main; work fast-forwarded into the base does not count: resolve it by \
+         hand, or use a pr-merged-or-closed blocker\n",
     );
     run(&["blocker", "evaluate"]).success().stdout(contains(
-        "false (refs/heads/feat has no commits beyond refs/heads/main since the blocker was added)",
+        "false (refs/heads/feat: no commits of its own were merged into refs/heads/main)",
     ));
+}
+
+/// Review E3 through the binary: SIGTERM during `blocker evaluate` stops
+/// the running `gh`, skips the remaining blockers, writes nothing, and
+/// exits 143 promptly.
+#[test]
+fn sigterm_stops_blocker_evaluate_promptly() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+    let dir = support::temp_dir("cli-sigterm");
+    let db = dir.join("brot.db");
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let gh = bin.join("gh");
+    std::fs::write(&gh, "#!/bin/sh\nsleep 4\necho '{\"state\":\"MERGED\"}'\n").unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let file = dir.join("out.csv");
+    std::fs::write(&file, "a\n").unwrap();
+    let brot = || {
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin!("brot"));
+        cmd.env("BROT_DB", &db)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", &dir)
+            .env_remove("BROT_OUTPUT")
+            .env_remove("BROT_CONFIG")
+            .envs(support::config_env());
+        for key in support::SESSION_ENV {
+            cmd.env_remove(key);
+        }
+        cmd
+    };
+    let ok = |args: &[&str]| {
+        let out = brot().args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    ok(&[
+        "object",
+        "register",
+        file.to_str().unwrap(),
+        "--type",
+        "file",
+    ]);
+    for n in 1..=3 {
+        let pr = format!("https://github.com/o/x/pull/{n}");
+        ok(&[
+            "blocker",
+            "add",
+            "obj_1",
+            "--condition",
+            "pr-merged-or-closed",
+            "--ref",
+            &pr,
+        ]);
+    }
+    let start = Instant::now();
+    let mut child = brot()
+        .args(["blocker", "evaluate"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let status = child.wait().unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(status.code(), Some(143), "{status:?}");
+    assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
+    let listed: serde_json::Value =
+        serde_json::from_str(&ok(&["blocker", "list", "--json"])).unwrap();
+    for b in listed["blockers"].as_array().unwrap() {
+        assert!(b["last_result"].is_null(), "nothing written: {b}");
+    }
 }

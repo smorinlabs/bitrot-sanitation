@@ -12,17 +12,19 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 use serde_json::json;
 
-use super::evaluate::{evaluation_candidates, next_state, object_cleaned};
+use super::evaluate::{
+    Timed, evaluation_candidates, legacy_branch_blockers, next_state, object_cleaned,
+};
 use super::{Actor, Scope, Services, SessionLiveness, not_found, require_object};
 use crate::context::{Caller, SessionRef};
-use crate::error::BrotError;
+use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     Action, BlockerId, BlockerRow, BlockerState, ConditionKind, ObjectId, ObjectRow, Status,
 };
 use crate::ports::{ForgePort, LivenessPort};
 use crate::status::{StatusFacts, derive_status};
 use crate::store::{self, StoreRead, StoreTx};
-use crate::types::{Existence, Locator, Tri, display_locator};
+use crate::types::{Existence, Locator, Tri, display_locator, is_location_missing};
 
 /// Filesystem types that are network filesystems (design §3.1: WAL needs
 /// every process on one host). Compared case-insensitively.
@@ -236,6 +238,41 @@ pub struct CleaningSection {
     pub recovery: &'static str,
 }
 
+/// A `branch-merged` blocker written before P03 (review D5): its stored
+/// reference is the raw `--ref` text, without the repository and base, so
+/// it evaluates `unknown` forever. Detected by the evaluation code's
+/// [`legacy_branch_blockers`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LegacyBlocker {
+    /// `blk_<n>`.
+    pub id: BlockerId,
+    /// The blocked object.
+    pub object: ObjectId,
+    /// The stored reference.
+    pub reference: String,
+    /// What to do about it.
+    pub advice: String,
+}
+
+/// The report rows for the legacy blockers the evaluation code detects
+/// ([`legacy_branch_blockers`]): one detector for both.
+fn legacy_rows(found: Vec<super::BlockerView>) -> Vec<LegacyBlocker> {
+    found
+        .into_iter()
+        .map(|b| LegacyBlocker {
+            id: b.id,
+            object: b.object,
+            advice: format!(
+                "written before P03 and never evaluated; resolve it with 'brot blocker \
+                 resolve {}' and add it again with 'brot blocker add {} --condition \
+                 branch-merged --ref <branch> --base <base>'",
+                b.id, b.object
+            ),
+            reference: b.reference.unwrap_or_default(),
+        })
+        .collect()
+}
+
 /// What `--fix` cannot do yet for objects stuck in `cleaning`.
 pub const CLEANING_RECOVERY: &str =
     "recovery of objects stuck in cleaning is not available yet (it arrives with clean, P05)";
@@ -266,6 +303,9 @@ pub struct DoctorReport {
     /// `--discover` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discover: Option<DiscoverSection>,
+    /// `branch-merged` blockers from before P03; absent when none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub legacy_blockers: Vec<LegacyBlocker>,
     /// Corrections recommended (or written, with `--fix`): objects plus
     /// sessions whose liveness changes.
     pub changes: usize,
@@ -293,6 +333,7 @@ impl DoctorReport {
                 recovery: CLEANING_RECOVERY,
             },
             discover: None,
+            legacy_blockers: Vec::new(),
             changes: 0,
         }
     }
@@ -352,7 +393,7 @@ const fn existence_label(e: &Existence) -> &'static str {
 /// (creating a first-seen session, reviving a presumed-dead one): a
 /// report-only run writes nothing but its one action (FR-STAT-9), and
 /// `--fix` writes only what its report showed.
-fn observed_actor(r: &dyn StoreRead, caller: &Caller) -> Result<Actor, BrotError> {
+pub(super) fn observed_actor(r: &dyn StoreRead, caller: &Caller) -> Result<Actor, BrotError> {
     let session = match &caller.session {
         None => None,
         Some(SessionRef::Id(id)) => Some(
@@ -373,14 +414,20 @@ fn register_command(loc: &Locator) -> String {
     let q = |s: &str| shell_words::quote(s).into_owned();
     match loc.type_key {
         "worktree" => format!("brot object register {} --type worktree", q(field("path"))),
+        // The full ref after `--`: a name that looks like a ref or an
+        // option registers as itself.
         "branch" => format!(
-            "brot object register {} --type branch --repo {}",
-            q(field("ref").trim_start_matches("refs/heads/")),
-            q(field("repo"))
+            "brot object register --type branch --repo {} -- {}",
+            q(field("repo")),
+            q(field("ref"))
         ),
         other => format!("brot object register {} --type {other}", q(loc.display())),
     }
 }
+
+/// What doctor's evaluation gives: the summary, the report's results in
+/// blocker order, and the timed results `--fix` records.
+type DoctorEvaluation = (EvaluationCheck, Vec<(BlockerRow, Tri)>, Vec<Timed>);
 
 /// One object's gathered facts, kept for the `--fix` write.
 struct Gathered {
@@ -421,7 +468,7 @@ impl Services<'_> {
         caller: &Caller,
         req: &DoctorRequest<'_>,
     ) -> Result<DoctorReport, BrotError> {
-        let (rows, blockers, whole_machine) = store::read(self.store, |r| {
+        let (rows, blockers, whole_machine, legacy) = store::read(self.store, |r| {
             if let Some(SessionRef::Id(id)) = &caller.session {
                 r.session(*id)?
                     .ok_or_else(|| not_found(format!("session {id}")))?;
@@ -441,10 +488,11 @@ impl Services<'_> {
                 .collect();
             let whole =
                 req.object.is_none() && Self::scope_session(r, caller, req.scope)?.is_none();
-            Ok((rows, blockers, whole))
+            let legacy = legacy_rows(legacy_branch_blockers(r, &rows)?);
+            Ok((rows, blockers, whole, legacy))
         })?;
 
-        let (evaluation, results) = self.doctor_evaluate(&rows, whole_machine, req)?;
+        let (evaluation, results, timed) = self.doctor_evaluate(&rows, whole_machine, req)?;
         let liveness = self.liveness_check(req.liveness, req.stale_after)?;
         let orphaned: BTreeSet<ObjectId> = liveness.orphaned.iter().copied().collect();
 
@@ -492,6 +540,7 @@ impl Services<'_> {
             sessions: liveness.sessions,
             cleaning,
             discover,
+            legacy_blockers: legacy,
             changes,
         };
         let detail = |report: &DoctorReport| {
@@ -515,16 +564,13 @@ impl Services<'_> {
             })?;
             return Ok(report);
         }
-        let recorded: Vec<(BlockerRow, Option<Tri>)> = results
-            .iter()
-            .map(|(b, t)| (b.clone(), Some(t.clone())))
-            .collect();
         store::write(self.store, |tx| {
             super::liveness::apply_judged(tx, &report.sessions, &now)?;
             // Read-only here too: reviving or creating the caller's
             // session would write facts the report did not show.
             let actor = observed_actor(tx, caller)?;
-            self.record_evaluations(tx, caller, &recorded, &mut Some(actor), &now)?;
+            // Each result with the time its own check ran (review E2).
+            self.record_timed(tx, actor, &timed, &now)?;
             for (check, g) in report.objects.iter_mut().zip(&gathered) {
                 check.fixed = self.fix_one(tx, actor, check, g, &now)?;
             }
@@ -535,14 +581,21 @@ impl Services<'_> {
     }
 
     /// Evaluate the checked blockers of `rows`, or skip it without the
-    /// `on-demand` trigger. `object-cleaned` is read from the store now, so
-    /// the report and `--fix` use one result.
+    /// `on-demand` trigger, through the shared [`Services::evaluate_timed`]
+    /// (network checks first, each result stamped with its own check
+    /// time). `object-cleaned` is read from the store now, so the report
+    /// and `--fix` use one result. Returns the report's results in blocker
+    /// order and the timed ones `--fix` records.
+    ///
+    /// # Errors
+    /// `BROT901` when a signal stopped the evaluation: a report from a
+    /// partial list is never shown or written. Storage failure.
     fn doctor_evaluate(
         &self,
         rows: &[ObjectRow],
         whole_machine: bool,
         req: &DoctorRequest<'_>,
-    ) -> Result<(EvaluationCheck, Vec<(BlockerRow, Tri)>), BrotError> {
+    ) -> Result<DoctorEvaluation, BrotError> {
         if !req.evaluate {
             return Ok((
                 EvaluationCheck {
@@ -555,6 +608,7 @@ impl Services<'_> {
                     ),
                 },
                 Vec::new(),
+                Vec::new(),
             ));
         }
         let candidates = store::read(self.store, |r| evaluation_candidates(r, rows))?;
@@ -565,21 +619,37 @@ impl Services<'_> {
                 if n == 1 { "" } else { "s" }
             ));
         }
-        let evaluated = self.evaluate_all(candidates, req.forge);
-        let results = store::read(self.store, |r| {
+        let evaluated = self.evaluate_timed(candidates, req.forge);
+        if req.forge.cancelled() {
+            return Err(BrotError::new(
+                ErrorCode::Interrupted,
+                "interrupted; nothing was written",
+            ));
+        }
+        let timed = store::read(self.store, |r| {
             evaluated
                 .iter()
-                .map(|(b, tri)| {
-                    Ok((
-                        b.clone(),
-                        match tri {
-                            Some(t) => t.clone(),
-                            None => object_cleaned(r, b.reference.as_deref())?,
+                .map(|t| {
+                    Ok(match &t.tri {
+                        Some(tri) => Timed {
+                            blocker: t.blocker.clone(),
+                            tri: Some(tri.clone()),
+                            at: t.at.clone(),
                         },
-                    ))
+                        None => Timed {
+                            at: self.now(),
+                            tri: Some(object_cleaned(r, t.blocker.reference.as_deref())?),
+                            blocker: t.blocker.clone(),
+                        },
+                    })
                 })
                 .collect::<Result<Vec<_>, BrotError>>()
         })?;
+        let mut results: Vec<(BlockerRow, Tri)> = timed
+            .iter()
+            .filter_map(|t| t.tri.clone().map(|tri| (t.blocker.clone(), tri)))
+            .collect();
+        results.sort_by_key(|(b, _)| b.id);
         Ok((
             EvaluationCheck {
                 ran: true,
@@ -587,6 +657,7 @@ impl Services<'_> {
                 skipped: None,
             },
             results,
+            timed,
         ))
     }
 
@@ -627,9 +698,11 @@ impl Services<'_> {
                 .cloned()
                 .collect();
             for key in self.types.keys() {
-                match self.types.get(key)?.discover(&group, &self.ports) {
-                    Ok(locs) => found.extend(locs),
-                    Err(e) => section.errors.push(format!("{repo}: {}", e.message)),
+                for item in self.types.get(key)?.discover(&group, &self.ports) {
+                    match item {
+                        Ok(loc) => found.push(loc),
+                        Err(e) => section.errors.push(format!("{repo}: {}", e.message)),
+                    }
                 }
             }
         }
@@ -759,6 +832,18 @@ fn object_check(
         changes.push("orphaned: no active session has it in scope".to_owned());
     }
     let mut notes: Vec<String> = note.into_iter().collect();
+    if let Existence::Unknown(why) = &g.existence
+        && is_location_missing(why)
+        && matches!(
+            o.status,
+            Status::Active | Status::Blocked | Status::Ready | Status::Keep
+        )
+    {
+        notes.push(format!(
+            "location missing ({why}); if you removed it, run `brot object mark-cleaned {}`",
+            o.id
+        ));
+    }
     if o.status == Status::Keep
         && let Some(b) = evaluated.iter().find(|b| b.computed != b.stored)
     {
@@ -996,6 +1081,243 @@ mod tests {
         );
     }
 
+    /// D1 reproduction: the directory holding every object is moved aside
+    /// (an unmounted volume), `doctor --fix` runs from an unattributed
+    /// caller, and the directory returns. Nothing becomes `gone`, the
+    /// blocker stays open and tracked, and the report says where to look.
+    #[test]
+    fn a_missing_containing_directory_proves_nothing() {
+        let w = World::new();
+        w.fs.file("/r/x/lock");
+        let mut raw = RawLocator::new("feat", "/r/x");
+        raw.repo = Some("/r/x".into());
+        let branch = w
+            .svc()
+            .register(
+                &human(),
+                &RegisterRequest {
+                    type_key: "branch".to_owned(),
+                    raw,
+                    origin: "test".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap()
+            .object
+            .id;
+        let worktree = w.register(&human(), "worktree", "/r/x-fix");
+        let file = w.register(&human(), "file", "/r/x/a");
+        w.svc()
+            .blocker_add(
+                &human(),
+                file,
+                &BlockerSpec::Checked {
+                    condition: ConditionKind::PathAbsent,
+                    reference: "/r/x/lock".to_owned(),
+                    base: None,
+                },
+                Path::new("/r/x"),
+            )
+            .unwrap();
+        let unattributed = Caller {
+            session: None,
+            source: Source::Unattributed,
+        };
+        let status = |id| {
+            store::read(&w.store, |r| r.object(id))
+                .unwrap()
+                .unwrap()
+                .status
+        };
+
+        w.fs.remove("/r");
+        let mut req = w.request(&|_| {});
+        req.scope = Scope::All;
+        req.fix = true;
+        let r = w.doctor(&unattributed, &req);
+        assert_eq!(r.changes, 0, "{:#?}", r.objects);
+        for (id, want) in [
+            (branch, Status::Active),
+            (worktree, Status::Active),
+            (file, Status::Blocked),
+        ] {
+            let c = r.objects.iter().find(|c| c.id == id).unwrap();
+            assert_eq!((c.existence, c.computed), ("unknown", want), "{id}");
+            assert_eq!(
+                c.notes,
+                vec![format!(
+                    "location missing ({}); if you removed it, run `brot object mark-cleaned {id}`",
+                    c.existence_reason.as_deref().unwrap()
+                )],
+                "{id}"
+            );
+            assert_eq!(status(id), want, "{id} unchanged");
+        }
+        let blk = &r.objects.iter().find(|c| c.id == file).unwrap().blockers[0];
+        assert_eq!(blk.result, "unknown");
+        assert_eq!(
+            blk.reason.as_deref(),
+            Some("the containing directory /r/x is missing")
+        );
+        assert_eq!(blk.computed, BlockerState::Open);
+
+        w.fs.dir("/r/x/.git").dir("/r/x-fix");
+        req.fix = false;
+        let r = w.doctor(&unattributed, &req);
+        assert_eq!(r.changes, 0, "{:#?}", r.objects);
+        assert!(
+            r.objects
+                .iter()
+                .all(|c| c.existence == "exists" && c.notes.is_empty())
+        );
+        assert_eq!(
+            status(file),
+            Status::Blocked,
+            "the blocker is still tracked"
+        );
+    }
+
+    /// D5: `branch-merged` blockers written before P03 (raw `--ref`
+    /// text, no ` into `) are listed with the advice to add them again.
+    #[test]
+    fn legacy_branch_merged_blockers_are_listed() {
+        let w = World::new();
+        let o = w.register(&human(), "file", "/r/x/a");
+        let legacy = store::write(&w.store, |tx| {
+            tx.insert_blocker(
+                o,
+                &crate::model::NewBlocker {
+                    kind: crate::model::BlockerKind::Checked,
+                    condition: Some(ConditionKind::BranchMerged),
+                    reference: Some("feat".to_owned()),
+                    text: None,
+                },
+                None,
+                "t",
+            )
+        })
+        .unwrap();
+        w.svc()
+            .blocker_add(
+                &human(),
+                o,
+                &BlockerSpec::Checked {
+                    condition: ConditionKind::BranchMerged,
+                    reference: "feat".to_owned(),
+                    base: Some("main".to_owned()),
+                },
+                Path::new("/r/x"),
+            )
+            .unwrap();
+        let r = w.doctor(&human(), &w.request(&|_| {}));
+        assert_eq!(
+            r.legacy_blockers,
+            vec![LegacyBlocker {
+                id: legacy,
+                object: o,
+                reference: "feat".to_owned(),
+                advice: format!(
+                    "written before P03 and never evaluated; resolve it with 'brot blocker \
+                     resolve {legacy}' and add it again with 'brot blocker add {o} --condition \
+                     branch-merged --ref <branch> --base <base>'"
+                ),
+            }]
+        );
+    }
+
+    /// A forge whose call re-creates a path, like a file put back while a
+    /// slow `gh` call runs.
+    struct RecreatingForge<'a> {
+        fs: &'a FakeFs,
+        path: &'static str,
+    }
+
+    impl ForgePort for RecreatingForge<'_> {
+        fn pr_state(&self, _url: &str) -> std::io::Result<PrState> {
+            self.fs.file(self.path);
+            Ok(PrState::Merged)
+        }
+    }
+
+    /// Follow-up 2 (review E2 on the doctor path): `--fix` writes each
+    /// blocker's `last_evaluated_at` from the time its own check ran,
+    /// network checks first.
+    #[test]
+    fn each_result_carries_the_time_its_check_ran() {
+        let w = World::new();
+        let o = w.register(&human(), "file", "/r/x/a");
+        let blocker = |condition, reference: &str| {
+            w.svc()
+                .blocker_add(
+                    &human(),
+                    o,
+                    &BlockerSpec::Checked {
+                        condition,
+                        reference: reference.to_owned(),
+                        base: None,
+                    },
+                    Path::new("/r/x"),
+                )
+                .unwrap()
+                .id
+        };
+        let path = blocker(ConditionKind::PathAbsent, "/r/x/later");
+        let pr = blocker(ConditionKind::PrMergedOrClosed, PR);
+        let forge = RecreatingForge {
+            fs: &w.fs,
+            path: "/r/x/later",
+        };
+        let mut req = w.request(&|_| {});
+        req.fix = true;
+        req.forge = &forge;
+        let r = w.doctor(&human(), &req);
+        let result = |id| {
+            r.objects[0]
+                .blockers
+                .iter()
+                .find(|b| b.id == id)
+                .unwrap()
+                .result
+        };
+        assert_eq!((result(pr), result(path)), ("true", "false"));
+        let row = |id| store::read(&w.store, |r| r.blocker(id)).unwrap().unwrap();
+        let (p, q) = (row(pr).last_evaluated_at, row(path).last_evaluated_at);
+        assert!(p.is_some() && p < q, "{p:?} then {q:?}");
+        let doctor_ts = store::read(&w.store, |r| r.actions(None))
+            .unwrap()
+            .into_iter()
+            .rfind(|a| a.action == Action::Doctor)
+            .unwrap()
+            .ts;
+        assert!(
+            q.as_deref() < Some(doctor_ts.as_str()),
+            "stamped before the write"
+        );
+    }
+
+    /// Follow-up 3: a signal during evaluation stops doctor before any
+    /// report or write; the command then exits 130 or 143.
+    #[test]
+    fn a_cancelled_doctor_reports_and_writes_nothing() {
+        let w = World::new();
+        let o = w.register(&human(), "file", "/r/x/a");
+        w.block_on_pr(o);
+        w.block_on_pr(w.register(&human(), "file", "/r/x/b"));
+        w.forge.pr(PR, PrState::Merged);
+        w.forge.cancel_after(1);
+        let before = store::read(&w.store, |r| r.snapshot()).unwrap().tables;
+        for fix in [false, true] {
+            let mut req = w.request(&|_| {});
+            req.scope = Scope::All;
+            req.fix = fix;
+            let e = w.svc().doctor(&human(), &req).unwrap_err();
+            assert_eq!(e.code, crate::ErrorCode::Interrupted, "fix={fix}");
+        }
+        let after = store::read(&w.store, |r| r.snapshot()).unwrap().tables;
+        assert_eq!(before, after, "nothing written");
+    }
+
     #[test]
     fn a_finished_object_found_again_is_reported_not_revived() {
         let w = World::new();
@@ -1177,6 +1499,45 @@ mod tests {
     /// FR-STAT-3: worktrees and local branches near registered objects,
     /// minus registered ones, the primary checkout, and the checked-out and
     /// default branches; nothing is registered, even with `--fix`.
+    /// D2: one item that cannot be canonicalized is reported and the rest
+    /// of its type is still listed.
+    #[test]
+    fn one_bad_candidate_does_not_hide_the_others() {
+        let w = World::new();
+        w.fs.dir("/q/y/.git")
+            .dir("/q/y-ok")
+            .symlink("/q/y-bad", "/q/nowhere");
+        w.git.repo(FakeRepo {
+            common_dir: "/q/y/.git".into(),
+            worktrees: vec!["/q/y".into(), "/q/y-bad".into(), "/q/y-ok".into()],
+            remotes: std::collections::BTreeMap::new(),
+            refs: ["refs/heads/a\u{a0}b", "refs/heads/other"]
+                .map(str::to_owned)
+                .into(),
+        });
+        let o = w.register(&human(), "worktree", "/q/y");
+        let mut req = w.request(&|_| {});
+        req.object = Some(o);
+        req.discover = true;
+        let d = w.doctor(&human(), &req).discover.unwrap();
+        let got: Vec<&str> = d.candidates.iter().map(|c| c.locator.as_str()).collect();
+        assert_eq!(
+            got,
+            vec!["/q/y/.git#refs/heads/other", "/q/y-ok?repo=/q/y/.git"]
+        );
+        assert_eq!(d.errors.len(), 2, "{:?}", d.errors);
+        assert!(
+            d.errors.iter().any(|e| e.contains("/q/y-bad")),
+            "{:?}",
+            d.errors
+        );
+        assert!(
+            d.errors.iter().any(|e| e.contains("a\u{a0}b")),
+            "{:?}",
+            d.errors
+        );
+    }
+
     #[test]
     fn discover_lists_candidates_and_registers_nothing() {
         let w = World::new();
@@ -1216,7 +1577,7 @@ mod tests {
             );
             assert_eq!(
                 d.candidates[0].register,
-                "brot object register fix --type branch --repo /r/x/.git"
+                "brot object register --type branch --repo /r/x/.git -- refs/heads/fix"
             );
             assert_eq!(
                 d.candidates[1].register,
@@ -1504,6 +1865,8 @@ mod fix_tests {
             .get("worktree")
             .unwrap()
             .discover(&[wt], &w.svc().ports)
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(
             found.iter().map(|l| l.key.as_str()).collect::<Vec<_>>(),

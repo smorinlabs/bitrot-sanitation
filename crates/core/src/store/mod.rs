@@ -62,7 +62,8 @@ pub trait StoreRead {
     ) -> StoreResult<Option<ObjectRow>>;
 
     /// Objects ordered by ID: all of them, or (D-7 base) those with at least
-    /// one action-log entry from `session`.
+    /// one action-log entry from `session` whose action is not in
+    /// [`NON_SCOPING_ACTIONS`].
     ///
     /// # Errors
     /// Storage failure.

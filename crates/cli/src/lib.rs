@@ -114,6 +114,9 @@ pub struct CallEnv {
     /// example, it was deleted). Only resolving a relative path then fails,
     /// with `BROT101`.
     pub cwd: Option<PathBuf>,
+    /// `BROT_CONFIG`, when set and not empty: the `--config` default. Read
+    /// here rather than by clap, so an empty value means unset.
+    pub brot_config: Option<PathBuf>,
 }
 
 /// Loads the effective configuration (design §13): the `--config` /
@@ -201,14 +204,8 @@ pub struct GlobalArgs {
     #[arg(long, global = true)]
     pub debug: bool,
 
-    /// Use this config file in place of the user config
-    #[arg(
-        long,
-        global = true,
-        value_name = "PATH",
-        env = "BROT_CONFIG",
-        hide_env_values = true
-    )]
+    /// Use this config file in place of the user config (or set BROT_CONFIG)
+    #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
     /// Output format
@@ -392,7 +389,8 @@ where
         on_behalf_of: g.on_behalf_of.clone(),
     })
     .map_err(fail)?;
-    let config = (rt.load_config)(g.config.as_deref(), rt.env.cwd.as_deref()).map_err(fail)?;
+    let explicit = g.config.as_deref().or(rt.env.brot_config.as_deref());
+    let config = (rt.load_config)(explicit, rt.env.cwd.as_deref()).map_err(fail)?;
     if let Command::Doctor(a) = &command {
         let report = doctor::run(a, rt, &caller, &config, g.quiet).map_err(fail)?;
         return render::render(&report, format, out).map_err(CliError::Stdout);

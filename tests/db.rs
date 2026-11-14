@@ -377,3 +377,23 @@ fn a_real_prune_needs_yes() {
         .assert()
         .code(2);
 }
+
+/// A row that breaks the schema is a usage error, like a bad header.
+#[test]
+fn an_import_row_that_breaks_the_schema_is_brot201() {
+    let s = Sandbox::new("db-badrow");
+    s.seed("a", 1);
+    let mut export: Value = serde_json::from_slice(&s.ok("a", &["db", "export"])).unwrap();
+    export["tables"]["objects"][0]["status"] = Value::from("bogus");
+    let out = s
+        .brot("b")
+        .args(["db", "import", "--file", "-", "--json"])
+        .write_stdin(serde_json::to_vec(&export).unwrap())
+        .assert()
+        .code(2)
+        .get_output()
+        .stderr
+        .clone();
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["error"]["code"], "BROT201");
+}

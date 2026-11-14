@@ -32,10 +32,10 @@ mod scope;
 
 pub use doctor::{
     BlockerCheck, CLEANING_RECOVERY, Candidate, CleaningSection, DatabaseCheck, DiscoverSection,
-    DoctorReport, DoctorRequest, EvaluationCheck, ObjectCheck, SchemaCheck, SchemaState,
-    is_network_filesystem,
+    DoctorReport, DoctorRequest, EvaluationCheck, LegacyBlocker, ObjectCheck, SchemaCheck,
+    SchemaState, is_network_filesystem,
 };
-pub use evaluate::{BlockerEvaluation, blocker_hints};
+pub use evaluate::{BlockerEvaluation, blocker_hints, legacy_branch_blockers};
 pub use liveness::{Adopted, DEFAULT_STALE_AFTER, LinkKind, LivenessReport, SessionLiveness};
 pub use scope::{CleanupState, Hint, VALIDATION_LABEL, ValidationItem};
 

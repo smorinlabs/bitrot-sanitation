@@ -42,7 +42,12 @@ pub fn system_files(xdg_config_dirs: Option<OsString>) -> Vec<PathBuf> {
 /// repository there is no project file.
 #[must_use]
 pub fn project_file(cwd: &Path) -> Option<PathBuf> {
-    let root = cwd.ancestors().find(|d| d.join(".git").exists())?;
+    project_file_under(cwd, &|d| d.join(".git").exists())
+}
+
+/// [`project_file`] with the repository-root test passed in.
+fn project_file_under(cwd: &Path, is_root: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let root = cwd.ancestors().find(|d| is_root(d))?;
     cwd.ancestors()
         .take_while(|d| d.starts_with(root))
         .map(|d| d.join(".brot").join(FILE_NAME))
@@ -82,8 +87,8 @@ pub fn load(
 }
 
 fn read_layer(layer: Layer, path: &Path, required: bool) -> Result<Option<LayerTable>, BrotError> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => return Ok(None),
         Err(e) => {
             return Err(BrotError::new(
@@ -92,6 +97,12 @@ fn read_layer(layer: Layer, path: &Path, required: bool) -> Result<Option<LayerT
             ));
         }
     };
+    let text = String::from_utf8(bytes).map_err(|_| {
+        BrotError::new(
+            ErrorCode::ConfigParse,
+            format!("config {} does not parse: it is not UTF-8", path.display()),
+        )
+    })?;
     let table: serde_json::Value = toml::from_str(&text).map_err(|e| {
         BrotError::new(
             ErrorCode::ConfigParse,
@@ -180,9 +191,12 @@ mod tests {
         let repo = root.join("repo");
         let deep = repo.join("a/b");
         fs::create_dir_all(&deep).unwrap();
-        // Outside a repository: none, even with a file in cwd.
+        // Outside a repository: none, even with a file in cwd. Roots above
+        // `root` are ignored, so this holds even when TMPDIR is itself
+        // inside a work tree.
         write(&deep.join(".brot").join(FILE_NAME), "");
-        assert_eq!(project_file(&deep), None);
+        let inside = |d: &Path| d.starts_with(&root) && d.join(".git").exists();
+        assert_eq!(project_file_under(&deep, &inside), None);
         fs::create_dir_all(repo.join(".git")).unwrap();
         assert_eq!(
             project_file(&deep),
@@ -283,6 +297,13 @@ mod tests {
         let e = load(&d, &[], None, Some(&root)).unwrap_err();
         assert_eq!(e.code, ErrorCode::ConfigParse);
         assert!(e.message.contains(FILE_NAME), "{}", e.message);
+        fs::write(d.user_config(), [0x5b, 0xff, 0xfe, 0x5d]).unwrap();
+        let e = load(&d, &[], None, Some(&root)).unwrap_err();
+        assert_eq!(
+            e.code,
+            ErrorCode::ConfigParse,
+            "not UTF-8 is a parse error: {e:?}"
+        );
         write(&d.user_config(), "[evaluate]\ntriggers = [\"scheduled\"]\n");
         let e = load(&d, &[], None, Some(&root)).unwrap_err();
         assert_eq!(e.code, ErrorCode::ConfigInvalid);

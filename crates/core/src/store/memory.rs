@@ -29,6 +29,9 @@ struct State {
     blockers: Vec<BlockerRow>,
     actions: Vec<ActionRow>,
     hook_events: Vec<HookEventRow>,
+    /// `session_links.created_at`, by `(src, dst, kind)`; the row type does
+    /// not carry it.
+    link_times: std::collections::BTreeMap<(SessionId, SessionId, String), String>,
     /// `id_floor.<table>` (see [`crate::dbio::ID_FLOOR_PREFIX`]).
     floors: std::collections::BTreeMap<String, i64>,
 }
@@ -52,6 +55,13 @@ const LINK_SOURCES: &[&str] = &["hook", "inferred", "human"];
 const FOLLOWED_KINDS: &[&str] = &["continues", "spawned"];
 
 impl State {
+    /// When `link` was recorded.
+    fn link_time(&self, link: &SessionLinkRow) -> &str {
+        self.link_times
+            .get(&(link.src, link.dst, link.kind.clone()))
+            .map_or("", String::as_str)
+    }
+
     /// `table`'s ID floor, if a prune or an import set one.
     fn floor(&self, table: &str) -> Option<i64> {
         self.floors.get(table).copied()
@@ -109,9 +119,11 @@ impl StoreRead for State {
             .iter()
             .filter(|o| {
                 session.is_none_or(|s| {
-                    self.actions
-                        .iter()
-                        .any(|a| a.session_id == Some(s) && a.object_id == Some(o.id))
+                    self.actions.iter().any(|a| {
+                        a.session_id == Some(s)
+                            && a.object_id == Some(o.id)
+                            && !super::NON_SCOPING_ACTIONS.contains(&a.action)
+                    })
                 })
             })
             .cloned()
@@ -188,12 +200,22 @@ impl StoreRead for State {
     }
 
     fn session_links(&self, session: SessionId) -> StoreResult<Vec<SessionLinkRow>> {
-        Ok(self
+        let mut links: Vec<SessionLinkRow> = self
             .session_links
             .iter()
             .filter(|l| l.src == session || l.dst == session)
             .cloned()
-            .collect())
+            .collect();
+        // SQLite's ORDER BY created_at, src, dst, kind.
+        links.sort_by(|a, b| {
+            (self.link_time(a), a.src, a.dst, &a.kind).cmp(&(
+                self.link_time(b),
+                b.src,
+                b.dst,
+                &b.kind,
+            ))
+        });
+        Ok(links)
     }
 
     fn snapshot(&self) -> StoreResult<crate::dbio::Snapshot> {
@@ -485,7 +507,7 @@ impl StoreTx for State {
         dump::prune_objects(self, ids)
     }
 
-    fn insert_session_link(&mut self, link: &SessionLinkRow, _now: &str) -> StoreResult<bool> {
+    fn insert_session_link(&mut self, link: &SessionLinkRow, now: &str) -> StoreResult<bool> {
         if !LINK_KINDS.contains(&link.kind.as_str()) {
             return Err(constraint("CHECK constraint failed: kind"));
         }
@@ -505,6 +527,8 @@ impl StoreTx for State {
             return Ok(false);
         }
         self.session_links.push(link.clone());
+        self.link_times
+            .insert((link.src, link.dst, link.kind.clone()), now.to_owned());
         Ok(true)
     }
 

@@ -21,8 +21,10 @@ use crate::ports::{EvalPorts, Ports};
 
 pub use cloud::CloudType;
 pub use custom::CustomType;
-pub use git::{BranchMergedRef, BranchType, WorktreeType, branch_merged_reference};
-pub use path::PathType;
+pub use git::{
+    BranchMergedRef, BranchType, WorktreeType, branch_merged_reference, is_legacy_branch_merged,
+};
+pub use path::{PathType, containing_directory_missing, is_location_missing};
 pub use pr::{PrType, canonical_pr_url};
 
 /// Raw user or hook input for one locator.
@@ -251,12 +253,11 @@ pub trait ObjectType: Send + Sync {
 
     /// Unregistered things of this type near the registered locators
     /// `near` (FR-STAT-3), as canonical locators. Local reads only; the
-    /// caller drops the ones already registered. Default: none.
-    ///
-    /// # Errors
-    /// A local tool or I/O failure.
-    fn discover(&self, _near: &[Locator], _ports: &Ports<'_>) -> Result<Vec<Locator>, BrotError> {
-        Ok(Vec::new())
+    /// caller drops the ones already registered. One result per item (or
+    /// per repository that cannot be listed), so a failure hides nothing
+    /// else. Default: none.
+    fn discover(&self, _near: &[Locator], _ports: &Ports<'_>) -> Vec<Result<Locator, BrotError>> {
+        Vec::new()
     }
 }
 

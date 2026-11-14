@@ -35,7 +35,12 @@ fn common_dir(repo: &Path, ports: &Ports<'_>) -> Result<PathBuf, BrotError> {
 
 /// The distinct `repo` fields of `near` whose repository still exists, in
 /// order (FR-STAT-3: repositories where `brot` has registered objects).
-fn repos_of(near: &[Locator], ports: &Ports<'_>) -> Result<Vec<String>, BrotError> {
+/// A repository that cannot be checked is reported in `errors`.
+fn repos_of(
+    near: &[Locator],
+    ports: &Ports<'_>,
+    errors: &mut Vec<Result<Locator, BrotError>>,
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for repo in near.iter().filter_map(|l| l.fields.get("repo")) {
         if out.contains(repo) {
@@ -44,10 +49,13 @@ fn repos_of(near: &[Locator], ports: &Ports<'_>) -> Result<Vec<String>, BrotErro
         match ports.fs.lstat(Path::new(repo)) {
             Ok(Some(_)) => out.push(repo.clone()),
             Ok(None) => {}
-            Err(e) => return Err(io_error("checking the repository", &e)),
+            Err(e) => errors.push(Err(io_error(
+                &format!("checking the repository {repo}"),
+                &e,
+            ))),
         }
     }
-    Ok(out)
+    out
 }
 
 /// A git worktree: the `realpath` of its root plus its common git dir.
@@ -78,11 +86,8 @@ impl ObjectType for WorktreeType {
 
     fn locate(&self, loc: &Locator, ports: &Ports<'_>) -> Result<Existence, BrotError> {
         let path = loc.fields.get("path").map_or("", String::as_str);
-        match ports.fs.lstat(Path::new(path)) {
-            Ok(Some(_)) => Ok(Existence::Exists),
-            Ok(None) => Ok(Existence::Gone),
-            Err(e) => Err(io_error("checking worktree", &e)),
-        }
+        super::path::locate_path(Path::new(path), ports.fs)
+            .map_err(|e| io_error("checking worktree", &e))
     }
 
     fn conditions(&self) -> &'static [ConditionKind] {
@@ -91,23 +96,38 @@ impl ObjectType for WorktreeType {
 
     /// The linked worktrees of every existing repository named by a
     /// locator in `near` (the primary checkout is never a candidate).
-    fn discover(&self, near: &[Locator], ports: &Ports<'_>) -> Result<Vec<Locator>, BrotError> {
+    fn discover(&self, near: &[Locator], ports: &Ports<'_>) -> Vec<Result<Locator, BrotError>> {
         let mut out = Vec::new();
-        for repo in repos_of(near, ports)? {
-            let roots = ports
-                .git
-                .linked_worktrees(Path::new(&repo))
-                .map_err(|e| git_error(&format!("listing the worktrees of {repo}"), &e))?;
+        for repo in repos_of(near, ports, &mut out) {
+            let roots = match ports.git.linked_worktrees(Path::new(&repo)) {
+                Ok(r) => r,
+                Err(e) => {
+                    out.push(Err(git_error(
+                        &format!("listing the worktrees of {repo}"),
+                        &e,
+                    )));
+                    continue;
+                }
+            };
             for root in roots {
                 // git still lists a worktree deleted without `git worktree
                 // remove`; there is nothing there to register.
                 if ports.fs.lstat(&root).ok().flatten().is_none() {
                     continue;
                 }
-                out.push(self.canonicalize(&RawLocator::new(utf8(&root)?, root.clone()), ports)?);
+                out.push(
+                    utf8(&root)
+                        .and_then(|r| self.canonicalize(&RawLocator::new(r, root.clone()), ports))
+                        .map_err(|e| {
+                            BrotError::new(
+                                e.code,
+                                format!("worktree {}: {}", root.display(), e.message),
+                            )
+                        }),
+                );
             }
         }
-        Ok(out)
+        out
     }
 
     fn evaluate(&self, cond: &Condition<'_>, ports: &EvalPorts<'_>) -> Tri {
@@ -204,8 +224,9 @@ impl ObjectType for BranchType {
     fn locate(&self, loc: &Locator, ports: &Ports<'_>) -> Result<Existence, BrotError> {
         let field = |k: &str| loc.fields.get(k).map_or("", String::as_str);
         let repo = Path::new(field("repo"));
-        // A deleted clone takes its local branches with it; a remote branch
-        // may still exist on the server.
+        // A missing repository proves nothing (D1): it may be moved aside
+        // or on an unmounted volume, and a remote branch may still exist on
+        // the server.
         match ports.fs.lstat(repo) {
             Ok(Some(_)) => {}
             Ok(None) if loc.fields.contains_key("remote") => {
@@ -213,7 +234,12 @@ impl ObjectType for BranchType {
                     "the local clone is gone; checking the remote needs the network".to_owned(),
                 ));
             }
-            Ok(None) => return Ok(Existence::Gone),
+            Ok(None) => {
+                return Ok(Existence::Unknown(format!(
+                    "the repository {} is missing",
+                    repo.display()
+                )));
+            }
             Err(e) => return Err(io_error("checking the repository", &e)),
         }
         let (check, remote) = match loc.fields.get("remote") {
@@ -240,37 +266,56 @@ impl ObjectType for BranchType {
     /// The local branches of every existing repository named by a locator
     /// in `near`, except the branch the primary checkout has out and the
     /// local twin of the remote default branch (`refs/remotes/origin/HEAD`).
-    fn discover(&self, near: &[Locator], ports: &Ports<'_>) -> Result<Vec<Locator>, BrotError> {
+    ///
+    /// The repository field is already canonical, so each branch's locator
+    /// is built from it and the listed full ref without spawning git per
+    /// branch; the ref goes through the same check as `canonicalize`.
+    fn discover(&self, near: &[Locator], ports: &Ports<'_>) -> Vec<Result<Locator, BrotError>> {
         let mut out = Vec::new();
-        for repo in repos_of(near, ports)? {
+        for repo in repos_of(near, ports, &mut out) {
             let dir = Path::new(&repo);
             let listing = |e: &io::Error| git_error(&format!("listing the branches of {repo}"), e);
             let mut skip = Vec::new();
-            if let Some(head) = ports
-                .git
-                .symbolic_ref(dir, "HEAD")
-                .map_err(|e| listing(&e))?
-            {
-                skip.push(head);
+            for name in ["HEAD", "refs/remotes/origin/HEAD"] {
+                match ports.git.symbolic_ref(dir, name) {
+                    Ok(Some(target)) => {
+                        skip.push(match target.strip_prefix("refs/remotes/origin/") {
+                            Some(b) => format!("refs/heads/{b}"),
+                            None => target,
+                        })
+                    }
+                    Ok(None) => {}
+                    Err(e) => out.push(Err(listing(&e))),
+                }
             }
-            if let Some(default) = ports
-                .git
-                .symbolic_ref(dir, "refs/remotes/origin/HEAD")
-                .map_err(|e| listing(&e))?
-                && let Some(name) = default.strip_prefix("refs/remotes/origin/")
-            {
-                skip.push(format!("refs/heads/{name}"));
-            }
-            for reference in ports.git.local_branches(dir).map_err(|e| listing(&e))? {
-                if skip.contains(&reference) {
+            let branches = match ports.git.local_branches(dir) {
+                Ok(b) => b,
+                Err(e) => {
+                    out.push(Err(listing(&e)));
                     continue;
                 }
-                let mut raw = RawLocator::with_cwd(reference, None);
-                raw.repo = Some(dir.to_path_buf());
-                out.push(self.canonicalize(&raw, ports)?);
+            };
+            for listed in branches {
+                if skip.contains(&listed) {
+                    continue;
+                }
+                out.push(
+                    full_ref(&listed)
+                        .map(|reference| {
+                            locator(
+                                "branch",
+                                None,
+                                &format!("{repo}#{reference}"),
+                                [("repo", repo.clone()), ("ref", reference)],
+                            )
+                        })
+                        .map_err(|e| {
+                            BrotError::new(e.code, format!("branch {listed}: {}", e.message))
+                        }),
+                );
             }
         }
-        Ok(out)
+        out
     }
 
     fn evaluate(&self, cond: &Condition<'_>, ports: &EvalPorts<'_>) -> Tri {
@@ -424,9 +469,25 @@ pub fn branch_merged_reference(
     .to_text())
 }
 
+/// Whether a stored `branch-merged` reference is the raw `--ref` text
+/// v0.2.1 wrote (review E5): no ` into <base> in <repo>` structure, so it
+/// names no repository or base and can never be evaluated.
+#[must_use]
+pub fn is_legacy_branch_merged(reference: &str) -> bool {
+    !reference.trim().is_empty()
+        && !reference.contains(" into ")
+        && BranchMergedRef::parse(reference).is_none()
+}
+
 /// Evaluate `branch-merged` with local git only (design §6.2).
 fn branch_merged(reference: &str, ports: &EvalPorts<'_>) -> Tri {
     let Some(r) = BranchMergedRef::parse(reference) else {
+        if is_legacy_branch_merged(reference) {
+            return Tri::Unknown(format!(
+                "written by an older brot; add it again with `brot blocker add <object> \
+                 --condition branch-merged --ref {reference} --base <base>` and resolve this one"
+            ));
+        }
         return Tri::Unknown(format!("malformed branch-merged reference '{reference}'"));
     };
     let (git, repo) = (ports.local.git, Path::new(&r.repo));
@@ -448,17 +509,88 @@ fn branch_merged(reference: &str, ports: &EvalPorts<'_>) -> Tri {
             Err(e) => return Tri::Unknown(format!("checking {full}: {e}")),
         }
     }
-    match git.is_ancestor(repo, &r.reference, &r.base) {
-        // Already in the base when the blocker was added and not moved
-        // since: the work it waits for has not happened yet (P03 F1).
-        Ok(true) if r.contained_at_add && r.tip.as_deref() == tips.first().map(String::as_str) => {
-            Tri::FalseBecause(format!(
-                "{} has no commits beyond {} since the blocker was added",
-                r.reference, r.base
-            ))
-        }
+    let (current, base) = (&tips[0], &tips[1]);
+    let Some(recorded) = r.tip.as_deref() else {
+        // A reference written before tips were recorded: ancestry alone.
+        return match git.is_ancestor(repo, &r.reference, &r.base) {
+            Ok(true) => Tri::True,
+            Ok(false) => Tri::False,
+            Err(e) => Tri::Unknown(format!("git merge-base: {e}")),
+        };
+    };
+    let unknown = |e: io::Error| Tri::Unknown(format!("git: {e}"));
+    match git.is_ancestor(repo, current, base) {
+        Ok(true) => {}
+        Ok(false) => return Tri::False,
+        Err(e) => return unknown(e),
+    }
+    if r.contained_at_add {
+        own_commits_merged(git, repo, &r, recorded, current, base)
+    } else {
+        recorded_work_merged(git, repo, &r, recorded)
+    }
+}
+
+/// The branch already sat in its base when the blocker was added (review
+/// E1): only its own later commits, brought into the base by a merge
+/// commit, satisfy it. The tip must have moved, must not be the base tip,
+/// and must not be one of the base's own first-parent commits since the
+/// recorded tip, nor an ancestor of the recorded tip (a ref moved
+/// backwards). Work fast-forwarded into the base is indistinguishable
+/// from moving the branch onto the base, so it stays false.
+fn own_commits_merged(
+    git: &dyn crate::ports::GitPort,
+    repo: &Path,
+    r: &BranchMergedRef,
+    recorded: &str,
+    current: &str,
+    base: &str,
+) -> Tri {
+    let not_yet = || {
+        Tri::FalseBecause(format!(
+            "{}: no commits of its own were merged into {}",
+            r.reference, r.base
+        ))
+    };
+    if current == recorded || current == base {
+        return not_yet();
+    }
+    // Moved back to (or onto something already under) the recorded tip.
+    match git.is_ancestor(repo, current, recorded) {
+        Ok(true) => return not_yet(),
+        Ok(false) => {}
+        Err(e) => return Tri::Unknown(format!("git merge-base: {e}")),
+    }
+    match git.first_parent_commits(repo, recorded, base) {
+        Ok(chain) if chain.iter().any(|c| c == current) => not_yet(),
+        Ok(_) => Tri::True,
+        Err(e) => Tri::Unknown(format!("git rev-list: {e}")),
+    }
+}
+
+/// The branch had commits of its own when the blocker was added (review
+/// E1): the recorded tip, or a patch-equivalent copy of each of its
+/// commits (a rebase), must be in the base.
+fn recorded_work_merged(
+    git: &dyn crate::ports::GitPort,
+    repo: &Path,
+    r: &BranchMergedRef,
+    recorded: &str,
+) -> Tri {
+    let in_base = match git.is_ancestor(repo, recorded, &r.base) {
+        Ok(true) => Ok(true),
+        Ok(false) => git
+            .has_unmerged_patches(repo, &r.base, recorded)
+            .map(|unmerged| !unmerged),
+        Err(e) => Err(e),
+    };
+    match in_base {
         Ok(true) => Tri::True,
-        Ok(false) => Tri::False,
-        Err(e) => Tri::Unknown(format!("git merge-base: {e}")),
+        Ok(false) => Tri::FalseBecause(format!(
+            "the commits recorded when the blocker was added ({}) are not in {}",
+            recorded.get(..12).unwrap_or(recorded),
+            r.base
+        )),
+        Err(e) => Tri::Unknown(format!("git: {e}")),
     }
 }

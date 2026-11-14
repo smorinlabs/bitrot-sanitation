@@ -26,7 +26,7 @@ Options:
   -v, --verbose...           More diagnostic output on stderr (repeatable)
   -q, --quiet                Only errors on stderr
       --debug                Full diagnostic output on stderr
-      --config <PATH>        Use this config file in place of the user config [env: BROT_CONFIG]
+      --config <PATH>        Use this config file in place of the user config (or set BROT_CONFIG)
   -o, --output <OUTPUT>      Output format [env: BROT_OUTPUT] [default: table] [possible values:
                              table, json, jsonl, name]
       --json                 Shorthand for `--output json`

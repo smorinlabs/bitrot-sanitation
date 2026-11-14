@@ -414,7 +414,10 @@ fn apply_delete(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), Brot
         let key = format!("delete.{k}");
         match k.as_str() {
             "mode" => config.delete.mode = cx.mode(&key, v)?,
-            "quarantine-retention" => config.delete.quarantine_retention = cx.duration(&key, v)?,
+            "quarantine-retention" => {
+                cx.not_in_project(&key, "a cloned repository may not shorten retention")?;
+                config.delete.quarantine_retention = cx.duration(&key, v)?;
+            }
             "mode-by-type" => {
                 for (type_key, mode) in cx.table(&key, v)? {
                     let key = format!("{key}.{type_key}");
@@ -682,6 +685,21 @@ mod tests {
         .unwrap();
         assert_eq!(c.delete.mode, DeleteMode::Trash);
         assert_eq!(c.deny.paths, vec!["/p".to_owned()]);
+    }
+
+    #[test]
+    fn a_project_file_may_not_shorten_quarantine_retention() {
+        let e = invalid(&[project(
+            json!({ "delete": { "quarantine-retention": "1h" } }),
+        )]);
+        assert!(
+            e.message.contains("delete.quarantine-retention"),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("project"), "{}", e.message);
+        let c = resolve(&[user(json!({ "delete": { "quarantine-retention": "30d" } }))]).unwrap();
+        assert_eq!(c.delete.quarantine_retention.text, "30d");
     }
 
     #[test]

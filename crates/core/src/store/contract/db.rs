@@ -18,6 +18,192 @@ pub(super) fn run<S: Store>(make: &impl Fn() -> S) {
     prune_removes_objects_and_their_rows(&make());
     prune_rolls_back_with_its_write(&make());
     ids_freed_by_a_prune_are_never_assigned_again(&make());
+    import_enforces_the_schema_rules(make);
+    session_links_sort_by_their_full_key(&make());
+}
+
+/// R5: both stores refuse the same bad rows on import, with `BROT201`, and
+/// load nothing; and both apply the schema's column defaults.
+fn import_enforces_the_schema_rules<S: Store>(make: &impl Fn() -> S) {
+    let from = make();
+    seed(&from);
+    let base = without_meta(&read(&from, |r| r.snapshot()).expect("snapshot").tables);
+    let row = |v: serde_json::Value| v.as_object().expect("a row").clone();
+    let first = |t: &str| base[t][0].clone();
+    let ts = "2026-11-12T09:00:00.000Z";
+    let objects = &base["objects"];
+    let (a, b) = (objects[0]["id"].clone(), objects[1]["id"].clone());
+    let sessions = &base["sessions"];
+    let s1 = sessions[0]["id"].clone();
+    let checked = base["blockers"]
+        .iter()
+        .find(|b| b["kind"] == "checked")
+        .expect("a checked blocker")
+        .clone();
+    let with = |mut r: crate::dbio::Row, pairs: &[(&str, serde_json::Value)]| {
+        for (k, v) in pairs {
+            r.insert((*k).to_owned(), v.clone());
+        }
+        r
+    };
+    let cases: Vec<(&str, &str, crate::dbio::Row)> = vec![
+        (
+            "object self-link",
+            "object_links",
+            row(serde_json::json!({ "src": a, "dst": a, "kind": "depends_on", "created_at": ts })),
+        ),
+        (
+            "object link kind",
+            "object_links",
+            row(serde_json::json!({ "src": a, "dst": b, "kind": "blocks", "created_at": ts })),
+        ),
+        (
+            "duplicate object link",
+            "object_links",
+            first("object_links"),
+        ),
+        (
+            "duplicate (type, locator_key)",
+            "objects",
+            with(first("objects"), &[("id", serde_json::json!(900))]),
+        ),
+        (
+            "duplicate (harness, harness_session_id)",
+            "sessions",
+            with(first("sessions"), &[("id", serde_json::json!(900))]),
+        ),
+        (
+            "last_result maybe",
+            "blockers",
+            with(
+                checked.clone(),
+                &[
+                    ("id", serde_json::json!(900)),
+                    ("last_result", serde_json::json!("maybe")),
+                ],
+            ),
+        ),
+        (
+            "checked blocker without reference",
+            "blockers",
+            with(
+                checked,
+                &[
+                    ("id", serde_json::json!(901)),
+                    ("reference", serde_json::Value::Null),
+                ],
+            ),
+        ),
+        (
+            "session self-link",
+            "session_links",
+            row(
+                serde_json::json!({ "src": s1, "dst": s1, "kind": "continues", "link_source": "human", "rule": "r", "created_at": ts }),
+            ),
+        ),
+        (
+            "session link kind",
+            "session_links",
+            row(
+                serde_json::json!({ "src": sessions[1]["id"], "dst": s1, "kind": "cousin", "link_source": "human", "rule": "r", "created_at": ts }),
+            ),
+        ),
+        (
+            "session link source",
+            "session_links",
+            row(
+                serde_json::json!({ "src": sessions[1]["id"], "dst": s1, "kind": "spawned", "link_source": "guess", "rule": "r", "created_at": ts }),
+            ),
+        ),
+        (
+            "duplicate session link",
+            "session_links",
+            first("session_links"),
+        ),
+        (
+            "id written as a real",
+            "objects",
+            with(
+                first("objects"),
+                &[
+                    ("id", serde_json::json!(902.0)),
+                    ("locator_key", serde_json::json!("/w/real")),
+                ],
+            ),
+        ),
+    ];
+    for (what, table, bad) in cases {
+        let mut t = base.clone();
+        t.get_mut(table).expect("table").push(bad);
+        let to = make();
+        let e = write(&to, |tx| tx.import_tables(&t)).expect_err(what);
+        assert_eq!(e.code, ErrorCode::Usage, "{what}: {e:?}");
+        assert!(
+            read(&to, |r| r.snapshot()).expect("snapshot").is_empty(),
+            "{what}: nothing loads"
+        );
+    }
+    // Columns with a schema default may be left out.
+    let mut t = base.clone();
+    let mut bare = first("objects");
+    for col in ["orphaned", "needs_validation"] {
+        bare.remove(col);
+    }
+    t.get_mut("objects").expect("objects")[0] = bare;
+    let to = make();
+    write(&to, |tx| tx.import_tables(&t)).expect("defaults apply");
+    let o = &read(&to, |r| r.snapshot()).expect("snapshot").tables["objects"][0];
+    assert_eq!(
+        (o["orphaned"].clone(), o["needs_validation"].clone()),
+        (serde_json::json!(0), serde_json::json!(0))
+    );
+}
+
+/// R5: `session_links` come back in `(created_at, src, dst, kind)` order on
+/// both stores, also when timestamps are equal.
+fn session_links_sort_by_their_full_key(store: &dyn Store) {
+    let ids = write(store, |tx| {
+        let mut ids = Vec::new();
+        for n in ["p", "c", "b", "a"] {
+            ids.push(tx.insert_session(
+                Harness::Codex,
+                n,
+                StartSource::Startup,
+                "2026-11-12T09:00:00.000Z",
+            )?);
+        }
+        Ok(ids)
+    })
+    .expect("sessions");
+    let p = ids[0];
+    write(store, |tx| {
+        let link = |src, kind: &str| SessionLinkRow {
+            src,
+            dst: p,
+            kind: kind.to_owned(),
+            link_source: "hook".to_owned(),
+            rule: "r".to_owned(),
+        };
+        // Inserted out of order; the first two share a timestamp.
+        tx.insert_session_link(&link(ids[3], "spawned"), "2026-11-12T09:00:01.000Z")?;
+        tx.insert_session_link(&link(ids[2], "forked_from"), "2026-11-12T09:00:01.000Z")?;
+        tx.insert_session_link(&link(ids[3], "continues"), "2026-11-12T09:00:01.000Z")?;
+        tx.insert_session_link(&link(ids[1], "continues"), "2026-11-12T09:00:02.000Z")?;
+        Ok(())
+    })
+    .expect("links");
+    let got: Vec<(i64, String)> = read(store, |r| r.session_links(p))
+        .expect("links")
+        .into_iter()
+        .map(|l| (l.src.0, l.kind))
+        .collect();
+    let want = vec![
+        (ids[2].0, "forked_from".to_owned()),
+        (ids[3].0, "continues".to_owned()),
+        (ids[3].0, "spawned".to_owned()),
+        (ids[1].0, "continues".to_owned()),
+    ];
+    assert_eq!(got, want);
 }
 
 /// Register a few objects with notes, links, blockers, and a session.
@@ -187,7 +373,7 @@ fn import_is_all_or_nothing(from: &dyn Store, to: &dyn Store) {
     write(to, |tx| tx.import_tables(&tables)).expect("first import");
     let once = read(to, |r| r.snapshot()).expect("snapshot");
     let again = write(to, |tx| tx.import_tables(&tables));
-    assert_eq!(again.expect_err("duplicate keys").code, ErrorCode::Io);
+    assert_eq!(again.expect_err("duplicate keys").code, ErrorCode::Usage);
     assert_eq!(read(to, |r| r.snapshot()).expect("snapshot"), once);
 
     let mut unknown = Tables::new();
@@ -228,8 +414,13 @@ fn prune_removes_objects_and_their_rows(store: &dyn Store) {
             .any(|m| m.get("key").and_then(|k| k.as_str()) == Some(crate::dbio::PRUNE_IN_PROGRESS)),
         "the prune key never outlives the prune"
     );
-    // The append-only rule still holds outside a prune.
-    assert!(write(store, |tx| tx.prune_objects(&[ObjectId(999)])).is_ok());
+    // Pruning an ID that does not exist removes no row of any table. (That
+    // nothing but a prune can remove an action-log entry is tested on
+    // SQLite in `tests/db_sqlite.rs`; the port offers no other delete.)
+    let before = without_meta(&read(store, |r| r.snapshot()).expect("snapshot").tables);
+    write(store, |tx| tx.prune_objects(&[ObjectId(999)])).expect("prune of a missing ID");
+    let after = without_meta(&read(store, |r| r.snapshot()).expect("snapshot").tables);
+    assert_eq!(after, before, "a prune of a missing ID deletes nothing");
 }
 
 /// The highest ID of every user-visible kind, from the typed reads.

@@ -10,7 +10,8 @@ fn brot() -> Command {
     cmd.timeout(Duration::from_secs(10))
         .env_remove("BROT_OUTPUT")
         .envs(support::config_env())
-        .env_remove("BROT_CONFIG");
+        .env_remove("BROT_CONFIG")
+        .current_dir(support::isolated_cwd());
     without_session_env(&mut cmd);
     cmd
 }
