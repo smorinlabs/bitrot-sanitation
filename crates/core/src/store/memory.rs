@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
-use super::{Store, StoreRead, StoreResult, StoreTx};
+use super::{NON_SCOPING_ACTIONS, Store, StoreRead, StoreResult, StoreTx};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState, Harness, Liveness,
@@ -206,7 +206,9 @@ impl StoreRead for State {
             .iter()
             .filter(|o| {
                 self.actions.iter().any(|a| {
-                    a.object_id == Some(o.id) && a.session_id.is_some_and(|s| scope.contains(&s))
+                    a.object_id == Some(o.id)
+                        && !NON_SCOPING_ACTIONS.contains(&a.action)
+                        && a.session_id.is_some_and(|s| scope.contains(&s))
                 })
             })
             .cloned()

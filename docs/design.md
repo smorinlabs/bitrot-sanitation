@@ -438,6 +438,8 @@ FROM action_log AS a
 WHERE a.session_id IN (SELECT sid FROM scope) AND a.object_id IS NOT NULL;
 ```
 
+As built (P03): the object selection also requires `a.action NOT IN ('blocker-evaluate', 'doctor', 'doctor-fix', 'check-run', 'import', 'prune')` (`NON_SCOPING_ACTIONS` in core). Those entries record checks and maintenance, not intent, so `blocker evaluate --all` or `doctor` run from a session does not pull every object it touched into that session's scope. Every other action kind counts, `adopt` included. The inferred-link marker ignores the same kinds.
+
 SQLite documents that "a recursive common table expression can be used to write a query that walks a tree or graph" (sqlite.org/lang_with.html). Edge direction follows §3.2: for both followed kinds, `src → dst` points from the scoping session toward the sessions whose objects it inherits.
 
 **Fork hint.** When the calling session has a `forked_from` edge, `brot` runs the same query from the parent. It prints one line for objects in the parent's scope that are not in the fork's own scope:

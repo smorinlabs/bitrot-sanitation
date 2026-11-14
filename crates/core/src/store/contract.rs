@@ -98,6 +98,7 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     session_primitives_round_trip(&make());
     session_link_constraints(&make());
     scope_and_liveness_services(&make());
+    only_intent_actions_widen_the_scope(&make());
 }
 
 fn idempotent_registration(store: &dyn Store) {
@@ -1080,4 +1081,44 @@ fn scope_and_liveness_services(store: &dyn Store) {
             .orphaned
             .is_empty()
     );
+}
+
+/// As built (P03): an evaluate, doctor, check, import, or prune entry by
+/// session X on session Y's object does not put it in X's scope; every
+/// other action kind does.
+fn only_intent_actions_widen_the_scope(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let y_obj = svc
+        .register(&caller(Source::Agent, Some("Y")), &file("y"))
+        .expect("y")
+        .object
+        .id;
+    for (i, action) in Action::ALL.iter().enumerate() {
+        let x = write(store, |tx| {
+            let x =
+                tx.insert_session(Harness::Codex, &format!("x{i}"), StartSource::Startup, T0)?;
+            let machine_id = tx.machine_id()?;
+            tx.append_action(&ActionRow {
+                id: None,
+                ts: T0.to_owned(),
+                action: *action,
+                object_id: Some(y_obj),
+                session_id: Some(x),
+                harness: Some(Harness::Codex),
+                trust: Source::Agent,
+                hostname: "h".to_owned(),
+                machine_id,
+                os_user: "u".to_owned(),
+                brot_version: "0.3.0".to_owned(),
+                detail: "{}".to_owned(),
+            })?;
+            Ok(x)
+        })
+        .expect("seed");
+        let excluded = super::NON_SCOPING_ACTIONS.contains(action);
+        let want = if excluded { vec![] } else { vec![y_obj] };
+        assert_eq!(related_ids(store, x), want, "{action}");
+    }
+    assert_eq!(super::NON_SCOPING_ACTIONS.len(), 6);
 }

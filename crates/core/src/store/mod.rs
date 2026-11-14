@@ -15,10 +15,22 @@ pub use memory::InMemoryStore;
 
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    ActionId, ActionRow, BlockerId, BlockerRow, Harness, Liveness, NewBlocker, NewObject, NoteRow,
-    ObjectId, ObjectLinkRow, ObjectRow, RegistrationId, RegistrationRow, SessionId, SessionLinkRow,
-    SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
+    Action, ActionId, ActionRow, BlockerId, BlockerRow, Harness, Liveness, NewBlocker, NewObject,
+    NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId, RegistrationRow, SessionId,
+    SessionLinkRow, SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
 };
+
+/// Action kinds that do not relate a session to an object by intent, so
+/// the D-21 scope ignores them (design §7, as built P03): a session that
+/// evaluates or reconciles another session's object does not take it on.
+pub const NON_SCOPING_ACTIONS: &[Action] = &[
+    Action::BlockerEvaluate,
+    Action::Doctor,
+    Action::DoctorFix,
+    Action::CheckRun,
+    Action::Import,
+    Action::Prune,
+];
 
 /// Result alias for store calls.
 pub type StoreResult<T> = Result<T, BrotError>;
@@ -128,6 +140,7 @@ pub trait StoreRead {
 
     /// Objects with an action-log entry from any of
     /// [`related_sessions`](Self::related_sessions)`(session)`, ordered by ID.
+    /// Entries whose action is in [`NON_SCOPING_ACTIONS`] do not count.
     ///
     /// # Errors
     /// Storage failure.

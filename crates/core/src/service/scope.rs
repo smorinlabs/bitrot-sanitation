@@ -14,7 +14,7 @@ use super::{Scope, Services};
 use crate::context::Caller;
 use crate::error::BrotError;
 use crate::model::{ObjectId, SessionId, SessionLinkRow, Status};
-use crate::store::{self, StoreRead};
+use crate::store::{self, NON_SCOPING_ACTIONS, StoreRead};
 
 /// The link kinds the walk follows.
 const FOLLOWED: [&str; 2] = ["continues", "spawned"];
@@ -137,6 +137,7 @@ pub(super) fn inferred_only(
         let sessions: BTreeSet<SessionId> = r
             .actions(Some(o.id))?
             .iter()
+            .filter(|a| !NON_SCOPING_ACTIONS.contains(&a.action))
             .filter_map(|a| a.session_id)
             .filter(|s| via.contains_key(s))
             .collect();

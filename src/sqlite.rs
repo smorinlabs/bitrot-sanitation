@@ -354,6 +354,10 @@ fn session_row(r: &Row<'_>) -> rusqlite::Result<SessionRow> {
     })
 }
 
+/// `NON_SCOPING_ACTIONS` as SQL text; the store contract checks they agree.
+const NON_SCOPING: &str =
+    "'blocker-evaluate', 'doctor', 'doctor-fix', 'check-run', 'import', 'prune'";
+
 /// The D-21 walk (design §7). `UNION`, not `UNION ALL`, so cycles end.
 const SCOPE_CTE: &str = "WITH RECURSIVE scope(sid) AS (\
      SELECT ?1 \
@@ -633,7 +637,8 @@ impl StoreRead for Db<'_> {
             &format!(
                 "{SCOPE_CTE} SELECT {OBJECT_COLS} FROM objects WHERE id IN \
                  (SELECT a.object_id FROM action_log AS a \
-                  WHERE a.session_id IN (SELECT sid FROM scope) AND a.object_id IS NOT NULL) \
+                  WHERE a.session_id IN (SELECT sid FROM scope) AND a.object_id IS NOT NULL \
+                  AND a.action NOT IN ({NON_SCOPING})) \
                  ORDER BY id"
             ),
             [session.0],

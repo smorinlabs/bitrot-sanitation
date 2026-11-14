@@ -1,5 +1,6 @@
 //! P03-TS01: both stores return the same D-21 scope (design §3.6, §7) for
-//! random session-link graphs, including cycles, forks, and inferred links.
+//! random session-link graphs, including cycles, forks, and inferred links,
+//! and random action kinds (some of which never widen the scope).
 mod support;
 
 use std::collections::BTreeSet;
@@ -9,7 +10,7 @@ use bitrot_sanitation_core::model::{
     Action, ActionRow, Harness, NewObject, ObjectId, SessionId, SessionLinkRow, Source,
     StartSource, Status,
 };
-use bitrot_sanitation_core::store::{self, InMemoryStore, Store};
+use bitrot_sanitation_core::store::{self, InMemoryStore, NON_SCOPING_ACTIONS, Store};
 use proptest::prelude::*;
 
 const T0: &str = "2026-11-12T09:00:00.000Z";
@@ -21,14 +22,14 @@ struct Graph {
     sessions: usize,
     objects: usize,
     links: Vec<(usize, usize, usize, usize)>,
-    actions: Vec<(usize, usize)>,
+    actions: Vec<(usize, usize, usize)>,
 }
 
 fn graph() -> impl Strategy<Value = Graph> {
     (1usize..=7, 1usize..=6).prop_flat_map(|(n, m)| {
         (
             proptest::collection::vec((0..n, 0..n, 0..3usize, 0..3usize), 0..=14),
-            proptest::collection::vec((0..n, 0..m), 0..=12),
+            proptest::collection::vec((0..n, 0..m, 0..Action::ALL.len()), 0..=12),
         )
             .prop_map(move |(links, actions)| Graph {
                 sessions: n,
@@ -75,11 +76,11 @@ fn seed(store: &dyn Store, g: &Graph) {
             }
         }
         let machine_id = tx.machine_id()?;
-        for &(s, o) in &g.actions {
+        for &(s, o, a) in &g.actions {
             tx.append_action(&ActionRow {
                 id: None,
                 ts: T0.to_owned(),
-                action: Action::Note,
+                action: Action::ALL[a],
                 object_id: Some(ObjectId(i64::try_from(o).expect("small index") + 1)),
                 session_id: Some(sid(s)),
                 harness: Some(Harness::Codex),
@@ -113,8 +114,8 @@ fn reference(g: &Graph, start: usize) -> (Vec<SessionId>, Vec<ObjectId>) {
     let objects: BTreeSet<usize> = g
         .actions
         .iter()
-        .filter(|(s, _)| scope.contains(s))
-        .map(|(_, o)| *o)
+        .filter(|(s, _, a)| scope.contains(s) && !NON_SCOPING_ACTIONS.contains(&Action::ALL[*a]))
+        .map(|(_, o, _)| *o)
         .collect();
     (
         scope.into_iter().map(sid).collect(),
