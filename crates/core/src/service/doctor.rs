@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 use serde_json::json;
 
+use super::doctor_hooks::{AttributionSection, HooksSection};
 use super::evaluate::{
     Timed, evaluation_candidates, legacy_branch_blockers, next_state, object_cleaned,
 };
@@ -21,7 +22,7 @@ use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     Action, BlockerId, BlockerRow, BlockerState, ConditionKind, ObjectId, ObjectRow, Status,
 };
-use crate::ports::{ForgePort, LivenessPort};
+use crate::ports::{ForgePort, HarnessConfigPort, LivenessPort};
 use crate::status::{StatusFacts, derive_status};
 use crate::store::{self, StoreRead, StoreTx};
 use crate::types::{Existence, Locator, Tri, display_locator, is_location_missing};
@@ -134,6 +135,11 @@ pub struct DoctorRequest<'a> {
     pub warn: &'a dyn Fn(&str),
     /// The database section, from the facade.
     pub database: DatabaseCheck,
+    /// The harnesses' own configuration, read-only (design §10.5).
+    pub harness_config: &'a dyn HarnessConfigPort,
+    /// Whether a scope flag was given: the hook and attribution sections
+    /// are machine-wide and say so.
+    pub scoped: bool,
 }
 
 /// Whether blockers were re-evaluated.
@@ -279,10 +285,9 @@ pub const CLEANING_RECOVERY: &str =
 
 /// The whole `doctor` report.
 ///
-/// Extension point (P04): the per-harness hook and attribution sections
-/// of design §8.3 (FR-HOOK-5a, 9) are added here as further fields, with
-/// the facts they need passed in [`DoctorRequest`]. Until then the report
-/// has no such keys.
+/// The per-harness hook and attribution sections of design §8.3
+/// (FR-HOOK-5a, 9) are machine-wide, absent when the database was not
+/// checked, and never count as changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DoctorReport {
     /// Whether this run wrote corrections (`--fix`).
@@ -306,6 +311,12 @@ pub struct DoctorReport {
     /// `branch-merged` blockers from before P03; absent when none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub legacy_blockers: Vec<LegacyBlocker>,
+    /// Hooks per harness (FR-HOOK-9); absent when not checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<HooksSection>,
+    /// Attribution per harness (FR-HOOK-5a); absent when not checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<AttributionSection>,
     /// Corrections recommended (or written, with `--fix`): objects plus
     /// sessions whose liveness changes.
     pub changes: usize,
@@ -334,6 +345,8 @@ impl DoctorReport {
             },
             discover: None,
             legacy_blockers: Vec::new(),
+            hooks: None,
+            attribution: None,
             changes: 0,
         }
     }
@@ -525,6 +538,10 @@ impl Services<'_> {
         } else {
             None
         };
+        let configs = super::doctor_hooks::gather(req.harness_config);
+        let (hooks, attribution) = store::read(self.store, |r| {
+            super::doctor_hooks::sections(r, &configs, self.clock.now(), req.scoped)
+        })?;
         let session_changes = liveness
             .sessions
             .iter()
@@ -541,6 +558,8 @@ impl Services<'_> {
             cleaning,
             discover,
             legacy_blockers: legacy,
+            hooks: Some(hooks),
+            attribution: Some(attribution),
             changes,
         };
         let detail = |report: &DoctorReport| {
@@ -893,6 +912,7 @@ mod tests {
         host: HostFacts,
         forge: FakeForge,
         live: FakeLiveness,
+        harness_config: crate::fakes::FakeHarnessConfig,
     }
 
     const PR: &str = "https://github.com/o/x/pull/12";
@@ -931,6 +951,7 @@ mod tests {
                 },
                 forge: FakeForge::new(),
                 live: FakeLiveness::new(),
+                harness_config: crate::fakes::FakeHarnessConfig::new(),
             }
         }
 
@@ -1000,6 +1021,8 @@ mod tests {
                         state: SchemaState::Current,
                     },
                 ),
+                harness_config: &self.harness_config,
+                scoped: false,
             }
         }
 
@@ -1637,6 +1660,7 @@ mod fix_tests {
         host: HostFacts,
         forge: FakeForge,
         live: FakeLiveness,
+        harness_config: crate::fakes::FakeHarnessConfig,
     }
 
     impl W {
@@ -1656,6 +1680,7 @@ mod fix_tests {
                 },
                 forge: FakeForge::new(),
                 live: FakeLiveness::new(),
+                harness_config: crate::fakes::FakeHarnessConfig::new(),
             }
         }
 
@@ -1714,6 +1739,8 @@ mod fix_tests {
                                 state: SchemaState::Current,
                             },
                         ),
+                        harness_config: &self.harness_config,
+                        scoped: false,
                     },
                 )
                 .unwrap()

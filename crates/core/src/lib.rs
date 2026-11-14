@@ -8,6 +8,7 @@ pub mod context;
 pub mod dbio;
 pub mod error;
 pub mod fakes;
+pub mod harness_config;
 pub mod hook;
 pub mod model;
 pub mod ports;

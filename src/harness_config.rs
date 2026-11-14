@@ -1,0 +1,663 @@
+//! The read-only harness configuration adapter for `doctor` (design §10.5;
+//! FR-HOOK-9, 17; V6).
+//!
+//! It reads only the files design §10.5 names for the installed versions
+//! (Claude Code 2.1.325, Codex 0.169.0, Muse 1.4.20, OpenCode 2.3.0), and in
+//! them looks only for a brot hook declaration, by the rule in
+//! [`bitrot_sanitation_core::harness_config`]. It runs no harness, opens
+//! every file read-only with a size bound, and writes, creates, and repairs
+//! nothing. A reason never quotes a file: a parse error's text can echo the
+//! line it failed on, and these files hold credentials, so only fixed text
+//! and paths are reported.
+
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use bitrot_sanitation_core::harness_config::{
+    Declaration, HookConfig, HookSource, Trust, brot_hook_event, command_hook_event,
+    opencode_plugin_declares,
+};
+use bitrot_sanitation_core::model::Harness;
+use bitrot_sanitation_core::ports::HarnessConfigPort;
+use serde_json::{Map, Value};
+
+/// The most bytes read from one configuration file.
+const MAX_FILE: u64 = 1024 * 1024;
+/// The most plugin installs (Claude Code, Muse) or plugin files (OpenCode)
+/// read.
+const MAX_PLUGINS: usize = 200;
+/// OpenCode plugin file extensions.
+const PLUGIN_EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "ts", "mts", "cts"];
+
+/// The harness configuration directories, resolved once from the
+/// environment. `None` when neither the harness's variable nor `HOME`
+/// gives one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessConfigFiles {
+    /// `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+    pub claude_code: Option<PathBuf>,
+    /// `CODEX_HOME`, else `~/.codex`.
+    pub codex: Option<PathBuf>,
+    /// `$XDG_CONFIG_HOME/muse`, else `~/.config/muse`.
+    pub muse_config: Option<PathBuf>,
+    /// `$XDG_DATA_HOME/muse`, else `~/.local/share/muse`.
+    pub muse_data: Option<PathBuf>,
+    /// `OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else
+    /// `~/.config/opencode`.
+    pub opencode: Option<PathBuf>,
+}
+
+impl HarnessConfigFiles {
+    /// Resolve from `var` (the process environment, or a test's table). An
+    /// empty value is unset.
+    pub fn from_env(var: impl Fn(&str) -> Option<OsString>) -> Self {
+        let get = |k: &str| var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let home = get("HOME");
+        let under_home = |rel: &str| home.as_ref().map(|h| h.join(rel));
+        let config_home = get("XDG_CONFIG_HOME").or_else(|| under_home(".config"));
+        let data_home = get("XDG_DATA_HOME").or_else(|| under_home(".local/share"));
+        Self {
+            claude_code: get("CLAUDE_CONFIG_DIR").or_else(|| under_home(".claude")),
+            codex: get("CODEX_HOME").or_else(|| under_home(".codex")),
+            muse_config: config_home.as_ref().map(|d| d.join("muse")),
+            muse_data: data_home.map(|d| d.join("muse")),
+            opencode: get("OPENCODE_CONFIG_DIR")
+                .or_else(|| config_home.map(|d| d.join("opencode"))),
+        }
+    }
+}
+
+impl HarnessConfigPort for HarnessConfigFiles {
+    fn hook_config(&self, harness: Harness) -> HookConfig {
+        let no_dir = |var: &str| {
+            HookConfig::unknown(
+                format!("no configuration directory: neither {var} nor HOME is set"),
+                Vec::new(),
+            )
+        };
+        match harness {
+            Harness::ClaudeCode => self
+                .claude_code
+                .as_deref()
+                .map_or_else(|| no_dir("CLAUDE_CONFIG_DIR"), claude_code),
+            Harness::Codex => self
+                .codex
+                .as_deref()
+                .map_or_else(|| no_dir("CODEX_HOME"), codex),
+            Harness::Muse => match (&self.muse_config, &self.muse_data) {
+                (Some(c), Some(d)) => muse(c, d),
+                _ => no_dir("XDG_CONFIG_HOME/XDG_DATA_HOME"),
+            },
+            Harness::OpenCode => self
+                .opencode
+                .as_deref()
+                .map_or_else(|| no_dir("OPENCODE_CONFIG_DIR"), opencode),
+            Harness::Other => {
+                HookConfig::not_declared("brot has no hook for this harness", Vec::new())
+            }
+        }
+    }
+}
+
+/// The findings for one harness, turned into a [`HookConfig`] at the end.
+#[derive(Default)]
+struct Scan {
+    read: Vec<String>,
+    sources: Vec<HookSource>,
+    failures: Vec<String>,
+}
+
+/// What a read gave: `Ok(None)` for a missing file; `Err(())` when it
+/// failed, the reason already noted.
+type Found<T> = Result<Option<T>, ()>;
+
+impl Scan {
+    /// Read `path` (at most [`MAX_FILE`] bytes, read-only), noting it.
+    fn bytes(&mut self, path: &Path) -> Found<Vec<u8>> {
+        self.read.push(path.display().to_string());
+        read_bounded(path).map_err(|why| self.failures.push(why))
+    }
+
+    /// Read and parse `path` as JSON.
+    fn json(&mut self, path: &Path) -> Found<Value> {
+        match self.bytes(path)? {
+            None => Ok(None),
+            Some(b) => match serde_json::from_slice::<Value>(&b) {
+                Ok(v) => Ok(Some(v)),
+                // The parse error's text is not kept: it can quote the file.
+                Err(_) => {
+                    self.fail(path, "is not valid JSON");
+                    Err(())
+                }
+            },
+        }
+    }
+
+    /// Read `path` as a JSON object.
+    fn object(&mut self, path: &Path) -> Found<Map<String, Value>> {
+        match self.json(path)? {
+            None => Ok(None),
+            Some(Value::Object(o)) => Ok(Some(o)),
+            Some(_) => {
+                self.shape(path, "not an object");
+                Err(())
+            }
+        }
+    }
+
+    fn fail(&mut self, path: &Path, what: &str) {
+        self.failures.push(format!("{} {what}", path.display()));
+    }
+
+    fn shape(&mut self, path: &Path, what: &str) {
+        self.fail(path, &format!("is not in the expected format ({what})"));
+    }
+
+    fn finish(self, none: String) -> HookConfig {
+        if !self.sources.is_empty() {
+            HookConfig {
+                declaration: Declaration::Declared,
+                reason: None,
+                sources: self.sources,
+                read: self.read,
+            }
+        } else if self.failures.is_empty() {
+            HookConfig::not_declared(none, self.read)
+        } else {
+            HookConfig::unknown(self.failures.join("; "), self.read)
+        }
+    }
+}
+
+fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let fail = |e: &std::io::Error| format!("{} could not be read ({})", path.display(), e.kind());
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(fail(&e)),
+    };
+    if !file.metadata().map_err(|e| fail(&e))?.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| fail(&e))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FILE {
+        return Err(format!("{} is larger than 1 MiB", path.display()));
+    }
+    Ok(Some(bytes))
+}
+
+/// The brot event of one `command` value: a shell string or an argument
+/// vector.
+fn command_event(command: Option<&Value>, harness: Harness) -> Option<String> {
+    match command? {
+        Value::String(c) => command_hook_event(c, harness),
+        Value::Array(argv) => {
+            let argv: Vec<&str> = argv.iter().filter_map(Value::as_str).collect();
+            brot_hook_event(&argv, harness)
+        }
+        _ => None,
+    }
+}
+
+/// Add a found event once. `Some("")` (no event named) counts as found and
+/// adds no name.
+fn push_event(events: &mut Vec<String>, found: &mut bool, hit: Option<String>) {
+    if let Some(e) = hit {
+        *found = true;
+        if !e.is_empty() && !events.contains(&e) {
+            events.push(e);
+        }
+    }
+}
+
+/// The brot events of a settings-style `hooks` object (Claude Code, Codex
+/// `hooks.json`, Muse settings): `{"<Event>": [{"matcher", "hooks":
+/// [{"type", "command"}]}]}`. `Ok(None)` when it holds no brot command;
+/// `Err` when its shape is not that.
+fn settings_hooks(hooks: &Value, harness: Harness) -> Result<Option<Vec<String>>, &'static str> {
+    let groups = hooks.as_object().ok_or("hooks is not an object")?;
+    let (mut events, mut found) = (Vec::new(), false);
+    for list in groups.values() {
+        for group in list.as_array().ok_or("an event is not a list")? {
+            let handlers = group
+                .get("hooks")
+                .and_then(Value::as_array)
+                .ok_or("an event entry has no hooks list")?;
+            for h in handlers {
+                push_event(
+                    &mut events,
+                    &mut found,
+                    command_event(h.get("command"), harness),
+                );
+            }
+        }
+    }
+    Ok(found.then_some(events))
+}
+
+fn source(
+    path: &Path,
+    plugin: Option<&str>,
+    version: Option<&str>,
+    mut events: Vec<String>,
+    trust: Trust,
+    why: String,
+) -> HookSource {
+    events.sort();
+    HookSource {
+        path: path.display().to_string(),
+        plugin: plugin.map(str::to_owned),
+        version: version.map(str::to_owned),
+        events,
+        trust,
+        trust_reason: why,
+    }
+}
+
+/// A settings file's own `hooks` (no consent step for settings hooks).
+fn settings_source(scan: &mut Scan, path: &Path, settings: &Map<String, Value>, harness: Harness) {
+    let Some(h) = settings.get("hooks") else {
+        return;
+    };
+    match settings_hooks(h, harness) {
+        Err(what) => scan.shape(path, what),
+        Ok(None) => {}
+        Ok(Some(events)) => scan.sources.push(source(
+            path,
+            None,
+            None,
+            events,
+            Trust::NotApplicable,
+            "settings hooks run without a consent step".to_owned(),
+        )),
+    }
+}
+
+/// Claude Code: `settings.json` (`hooks`, `enabledPlugins`), the plugin
+/// registry `plugins/installed_plugins.json` (`plugins.<name>[] = {scope,
+/// installPath, version, …}`), and each installed plugin's
+/// `hooks/hooks.json`. A plugin runs when `enabledPlugins.<name>` is true.
+fn claude_code(dir: &Path) -> HookConfig {
+    let mut scan = Scan::default();
+    let settings_path = dir.join("settings.json");
+    let registry_path = dir.join("plugins").join("installed_plugins.json");
+    let settings = scan.object(&settings_path);
+    if let Ok(Some(s)) = &settings {
+        settings_source(&mut scan, &settings_path, s, Harness::ClaudeCode);
+    }
+    let settings_name = settings_path.display().to_string();
+    let enabled = |name: &str| -> (Trust, String) {
+        match &settings {
+            Err(()) => (Trust::Unknown, format!("{settings_name} could not be read")),
+            Ok(None) => (Trust::Unknown, format!("there is no {settings_name}")),
+            Ok(Some(s)) => match s
+                .get("enabledPlugins")
+                .and_then(|m| m.get(name))
+                .and_then(Value::as_bool)
+            {
+                Some(true) => (
+                    Trust::Trusted,
+                    format!("enabled in {settings_name} enabledPlugins"),
+                ),
+                Some(false) => (
+                    Trust::NotTrusted,
+                    format!("disabled in {settings_name} enabledPlugins"),
+                ),
+                None => (
+                    Trust::Unknown,
+                    format!("not listed in {settings_name} enabledPlugins"),
+                ),
+            },
+        }
+    };
+    if let Ok(Some(registry)) = scan.object(&registry_path) {
+        let mut installs = Vec::new();
+        match registry.get("plugins").and_then(Value::as_object) {
+            None => scan.shape(&registry_path, "no plugins object"),
+            Some(plugins) => {
+                for (name, list) in plugins {
+                    match list.as_array() {
+                        None => scan.shape(&registry_path, "a plugin entry is not a list"),
+                        Some(list) => installs.extend(list.iter().map(|i| (name, i))),
+                    }
+                }
+            }
+        }
+        for (name, install) in installs.into_iter().take(MAX_PLUGINS) {
+            let Some(root) = install
+                .get("installPath")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+            else {
+                scan.shape(&registry_path, "an install has no absolute installPath");
+                continue;
+            };
+            let hooks_path = root.join("hooks").join("hooks.json");
+            let Ok(Some(hooks)) = scan.object(&hooks_path) else {
+                continue;
+            };
+            let Some(h) = hooks.get("hooks") else {
+                scan.shape(&hooks_path, "no hooks object");
+                continue;
+            };
+            let events = match settings_hooks(h, Harness::ClaudeCode) {
+                Err(what) => {
+                    scan.shape(&hooks_path, what);
+                    continue;
+                }
+                Ok(None) => continue,
+                Ok(Some(e)) => e,
+            };
+            let scope = install
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("user");
+            let (trust, why) = if scope == "user" {
+                enabled(name)
+            } else {
+                (
+                    Trust::Unknown,
+                    format!("installed for scope {scope}; that scope's settings are not read"),
+                )
+            };
+            let version = install.get("version").and_then(Value::as_str);
+            scan.sources
+                .push(source(&hooks_path, Some(name), version, events, trust, why));
+        }
+    }
+    let none = format!(
+        "no brot hook command (brot hook claude-code …) in {settings_name} or in the \
+         hooks/hooks.json of the plugins listed in {}",
+        registry_path.display()
+    );
+    scan.finish(none)
+}
+
+/// The brot events of a `config.toml` `[hooks]` table, and whether any
+/// `[hooks.state.*]` entry records a `trusted_hash`. `Err` when the shape
+/// is not the documented one.
+fn codex_toml(hooks: &toml::Table) -> Result<(Option<Vec<String>>, bool), &'static str> {
+    let (mut events, mut found, mut trusted) = (Vec::new(), false, false);
+    for (key, value) in hooks {
+        if key == "state" {
+            let state = value.as_table().ok_or("hooks.state is not a table")?;
+            trusted = state.values().any(|v| {
+                v.get("trusted_hash")
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|h| !h.is_empty())
+            });
+            continue;
+        }
+        for group in value.as_array().ok_or("a [hooks] event is not a list")? {
+            let handlers = group
+                .get("hooks")
+                .and_then(toml::Value::as_array)
+                .ok_or("a [hooks] entry has no hooks list")?;
+            for h in handlers {
+                let hit = match h.get("command") {
+                    Some(toml::Value::String(c)) => command_hook_event(c, Harness::Codex),
+                    Some(toml::Value::Array(a)) => {
+                        let argv: Vec<&str> = a.iter().filter_map(toml::Value::as_str).collect();
+                        brot_hook_event(&argv, Harness::Codex)
+                    }
+                    _ => None,
+                };
+                push_event(&mut events, &mut found, hit);
+            }
+        }
+    }
+    Ok((found.then_some(events), trusted))
+}
+
+/// Codex: `hooks.json` (settings shape) and `config.toml` (`[hooks]`, with
+/// trust in `[hooks.state."<path>:<event>:<n>:<n>"] trusted_hash`). Codex
+/// runs a non-managed hook only once its definition's hash is trusted;
+/// brot does not compute that hash, so trust is "not trusted" only when no
+/// trust is recorded at all, and otherwise unknown.
+fn codex(dir: &Path) -> HookConfig {
+    let mut scan = Scan::default();
+    let hooks_path = dir.join("hooks.json");
+    let config_path = dir.join("config.toml");
+    let mut found: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    if let Ok(Some(v)) = scan.object(&hooks_path) {
+        match v.get("hooks").map(|h| settings_hooks(h, Harness::Codex)) {
+            None => scan.shape(&hooks_path, "no hooks object"),
+            Some(Err(what)) => scan.shape(&hooks_path, what),
+            Some(Ok(None)) => {}
+            Some(Ok(Some(events))) => found.push((hooks_path.clone(), events)),
+        }
+    }
+    // `None`: the trust state could not be read.
+    let trusted: Option<bool> = match scan.bytes(&config_path) {
+        Err(()) => None,
+        Ok(None) => Some(false),
+        Ok(Some(b)) => match std::str::from_utf8(&b)
+            .ok()
+            .and_then(|t| t.parse::<toml::Table>().ok())
+        {
+            None => {
+                // The TOML error's text quotes the failing line: not kept.
+                scan.fail(&config_path, "is not valid TOML");
+                None
+            }
+            Some(table) => match table.get("hooks") {
+                None => Some(false),
+                Some(toml::Value::Table(hooks)) => match codex_toml(hooks) {
+                    Err(what) => {
+                        scan.shape(&config_path, what);
+                        None
+                    }
+                    Ok((events, trusted)) => {
+                        if let Some(events) = events {
+                            found.push((config_path.clone(), events));
+                        }
+                        Some(trusted)
+                    }
+                },
+                Some(_) => {
+                    scan.shape(&config_path, "hooks is not a table");
+                    None
+                }
+            },
+        },
+    };
+    let config_name = config_path.display();
+    let (trust, why) = match trusted {
+        None => (
+            Trust::Unknown,
+            format!("{config_name} could not be read, so its hook trust is unknown"),
+        ),
+        Some(false) => (
+            Trust::NotTrusted,
+            format!("{config_name} records no hook trust ([hooks.state])"),
+        ),
+        Some(true) => (
+            Trust::Unknown,
+            format!(
+                "Codex records trust as a hash of each hook definition ({config_name} \
+                 [hooks.state]); brot does not compute it"
+            ),
+        ),
+    };
+    for (path, events) in found {
+        scan.sources
+            .push(source(&path, None, None, events, trust, why.clone()));
+    }
+    let none = format!(
+        "no brot hook command (brot hook codex …) in {} or in {config_name} [hooks]",
+        hooks_path.display()
+    );
+    scan.finish(none)
+}
+
+/// Whether Muse records approval for plugin `id`'s hook `hook`:
+/// `runtime_capabilities."plugin:<id>:hook:<hook>"` is enabled with a
+/// trusted definition hash.
+fn muse_approved(caps: &Map<String, Value>, id: &str, hook: &str) -> bool {
+    caps.get(&format!("plugin:{id}:hook:{hook}"))
+        .is_some_and(|a| {
+            a.get("enabled").and_then(Value::as_bool) == Some(true)
+                && a.get("trusted_definition_hash")
+                    .and_then(Value::as_str)
+                    .is_some_and(|h| !h.is_empty())
+        })
+}
+
+/// Muse: `settings.json` (settings-style `hooks`, and plugin hook approval
+/// in `runtime_capabilities`), the plugin registry `plugins/installed.json`
+/// (`plugins.<id> = {enabled, version, cache_path}`, `cache_path` relative
+/// to the data directory), and each plugin's `.muse-plugin/plugin.json`
+/// (`capabilities.hooks[] = {id, event, command: [argv…]}`).
+fn muse(config: &Path, data: &Path) -> HookConfig {
+    let mut scan = Scan::default();
+    let settings_path = config.join("settings.json");
+    let registry_path = data.join("plugins").join("installed.json");
+    let settings = scan.object(&settings_path);
+    if let Ok(Some(s)) = &settings {
+        settings_source(&mut scan, &settings_path, s, Harness::Muse);
+    }
+    let settings_name = settings_path.display().to_string();
+    let empty = Map::new();
+    // `None`: the approvals could not be read.
+    let caps: Option<&Map<String, Value>> = match &settings {
+        Err(()) => None,
+        Ok(None) => Some(&empty),
+        Ok(Some(s)) => Some(
+            s.get("runtime_capabilities")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty),
+        ),
+    };
+    if let Ok(Some(registry)) = scan.object(&registry_path) {
+        let plugins = match registry.get("plugins").and_then(Value::as_object) {
+            Some(p) => p.clone(),
+            None => {
+                scan.shape(&registry_path, "no plugins object");
+                Map::new()
+            }
+        };
+        for (id, p) in plugins.iter().take(MAX_PLUGINS) {
+            let Some(cache) = p.get("cache_path").and_then(Value::as_str) else {
+                scan.shape(&registry_path, "a plugin has no cache_path");
+                continue;
+            };
+            let manifest_path = data.join(cache).join(".muse-plugin").join("plugin.json");
+            let Ok(Some(manifest)) = scan.object(&manifest_path) else {
+                continue;
+            };
+            let hooks = match manifest.get("capabilities").and_then(|c| c.get("hooks")) {
+                None => continue,
+                Some(Value::Array(h)) => h,
+                Some(_) => {
+                    scan.shape(&manifest_path, "capabilities.hooks is not a list");
+                    continue;
+                }
+            };
+            let (mut events, mut ids) = (Vec::new(), Vec::new());
+            for h in hooks {
+                let mut found = false;
+                push_event(
+                    &mut events,
+                    &mut found,
+                    command_event(h.get("command"), Harness::Muse),
+                );
+                if found {
+                    ids.push(h.get("id").and_then(Value::as_str).unwrap_or_default());
+                }
+            }
+            if ids.is_empty() {
+                continue;
+            }
+            let (trust, why) = if p.get("enabled").and_then(Value::as_bool) == Some(false) {
+                (
+                    Trust::NotTrusted,
+                    format!("the plugin is disabled in {}", registry_path.display()),
+                )
+            } else if let Some(caps) = caps {
+                let approved = ids.iter().filter(|h| muse_approved(caps, id, h)).count();
+                (
+                    Trust::of(approved, ids.len()),
+                    format!(
+                        "approval recorded for {approved} of {} brot hooks in {settings_name} \
+                         runtime_capabilities (the recorded hash is not checked)",
+                        ids.len()
+                    ),
+                )
+            } else {
+                (Trust::Unknown, format!("{settings_name} could not be read"))
+            };
+            let version = p.get("version").and_then(Value::as_str);
+            scan.sources.push(source(
+                &manifest_path,
+                Some(id),
+                version,
+                events,
+                trust,
+                why,
+            ));
+        }
+    }
+    let none = format!(
+        "no brot hook (brot hook muse …) in {settings_name} hooks or in the plugins listed in {}",
+        registry_path.display()
+    );
+    scan.finish(none)
+}
+
+/// OpenCode: the plugin files directly in `<config>/plugins/`. OpenCode has
+/// no command hooks: the plugin runs `brot` itself, so a file declares the
+/// hook when its text matches [`opencode_plugin_declares`]. A plugin listed
+/// by package name in `opencode.json` is not read.
+fn opencode(dir: &Path) -> HookConfig {
+    let mut scan = Scan::default();
+    let plugins = dir.join("plugins");
+    scan.read.push(plugins.display().to_string());
+    let none = format!(
+        "no plugin file in {} declares a brot hook (a plugin listed by package name in \
+         opencode.json is not checked)",
+        plugins.display()
+    );
+    let entries = match std::fs::read_dir(&plugins) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return scan.finish(none),
+        Err(e) => {
+            scan.failures.push(format!(
+                "{} could not be read ({})",
+                plugins.display(),
+                e.kind()
+            ));
+            return scan.finish(none);
+        }
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| PLUGIN_EXTENSIONS.contains(&x))
+        })
+        .collect();
+    files.sort();
+    for path in files.into_iter().take(MAX_PLUGINS) {
+        if let Ok(Some(b)) = scan.bytes(&path)
+            && opencode_plugin_declares(&String::from_utf8_lossy(&b))
+        {
+            let stem = path.file_stem().and_then(|s| s.to_str());
+            scan.sources.push(source(
+                &path,
+                stem,
+                None,
+                Vec::new(),
+                Trust::NotApplicable,
+                "OpenCode loads plugin files without a consent step".to_owned(),
+            ));
+        }
+    }
+    scan.finish(none)
+}

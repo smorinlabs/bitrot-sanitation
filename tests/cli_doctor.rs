@@ -33,6 +33,11 @@ impl Env {
     }
 
     fn run(&self, args: &[&str]) -> assert_cmd::assert::Assert {
+        self.run_env(args, &[])
+    }
+
+    /// `run` with extra environment variables, set after the removals.
+    fn run_env(&self, args: &[&str], vars: &[(&str, &Path)]) -> assert_cmd::assert::Assert {
         let mut cmd = cargo_bin_cmd!("brot");
         cmd.timeout(Duration::from_secs(20))
             .args(args)
@@ -43,9 +48,13 @@ impl Env {
             .env_remove("BROT_CONFIG")
             .envs(support::config_env())
             .current_dir(support::isolated_cwd());
-        for key in support::SESSION_ENV {
+        for key in support::SESSION_ENV
+            .into_iter()
+            .chain(support::HARNESS_CONFIG_ENV)
+        {
             cmd.env_remove(key);
         }
+        cmd.envs(vars.iter().copied());
         cmd.assert()
     }
 
@@ -173,9 +182,14 @@ fn report_only_appends_one_action_and_fix_writes_the_corrections() {
 
     let before = e.export_tables();
     e.run(&["doctor"]).success().stdout(
-        "obj_1  stored=active  computed=active  ok\n\
-         obj_2  stored=active  computed=gone  (found missing by doctor)  fix recommended\n\
-         1 change; run 'brot doctor --fix' to apply\n",
+        predicates::str::starts_with(
+            "obj_1  stored=active  computed=active  ok\n\
+             obj_2  stored=active  computed=gone  (found missing by doctor)  fix recommended\n\
+             hooks per harness (machine-wide; ",
+        )
+        .and(predicates::str::ends_with(
+            "1 change; run 'brot doctor --fix' to apply\n",
+        )),
     );
     let after = e.export_tables();
     for (table, rows) in before.as_object().unwrap() {
@@ -242,4 +256,150 @@ fn without_on_demand_evaluate_refuses_and_doctor_skips_evaluation() {
     e.run(&["doctor", "--all"]).success().stderr(contains(
         "warning: evaluating 1 checked blocker; this makes network calls",
     ));
+}
+
+/// Every file under `dir` (not following symlinks) with its bytes and mode:
+/// a created, removed or changed file shows up.
+fn tree(dir: &Path) -> std::collections::BTreeMap<PathBuf, (Vec<u8>, u32)> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let meta = std::fs::symlink_metadata(&p).unwrap();
+            let mode = meta.permissions().mode();
+            if meta.is_dir() {
+                out.insert(p.clone(), (Vec::new(), mode));
+                stack.push(p);
+            } else {
+                out.insert(p.clone(), (std::fs::read(&p).unwrap_or_default(), mode));
+            }
+        }
+    }
+    out
+}
+
+/// Copy `tests/fixtures/harness-config` under `dir`, with each harness's
+/// `{{ROOT}}` placeholder replaced by its copy's path.
+fn harness_fixtures(dir: &Path) -> PathBuf {
+    fn copy(from: &Path, to: &Path, root: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let dst = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy(&e.path(), &dst, root);
+            } else {
+                let text = std::fs::read_to_string(e.path()).unwrap();
+                std::fs::write(&dst, text.replace("{{ROOT}}", &root.display().to_string()))
+                    .unwrap();
+            }
+        }
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/harness-config");
+    let root = dir.join("harness-config");
+    for h in ["claude-code", "codex", "opencode"] {
+        copy(&src.join(h), &root.join(h), &root.join(h));
+    }
+    // Muse lives at `$XDG_CONFIG_HOME/muse` and `$XDG_DATA_HOME/muse`.
+    copy(
+        &src.join("muse/config"),
+        &root.join("xdg-config/muse"),
+        &root,
+    );
+    copy(&src.join("muse/data"), &root.join("xdg-data/muse"), &root);
+    root
+}
+
+/// P04-T05: a report-only `doctor` with the hook sections reads the
+/// fixture harness configuration, appends exactly one action row, and
+/// leaves every fixture file byte-identical; `--fix` changes none of them
+/// either. No network: `PATH` is empty.
+#[test]
+fn hook_sections_read_harness_config_and_write_nothing() {
+    let e = Env::new("doctor-hooks");
+    let root = harness_fixtures(&e.dir);
+    let (claude, codex, opencode) = (
+        root.join("claude-code"),
+        root.join("codex"),
+        root.join("opencode"),
+    );
+    let (xdg_config, xdg_data) = (root.join("xdg-config"), root.join("xdg-data"));
+    let vars: [(&str, &Path); 5] = [
+        ("CLAUDE_CONFIG_DIR", &claude),
+        ("CODEX_HOME", &codex),
+        ("OPENCODE_CONFIG_DIR", &opencode),
+        ("XDG_CONFIG_HOME", &xdg_config),
+        ("XDG_DATA_HOME", &xdg_data),
+    ];
+    e.run(&["object", "list"]).success();
+    Connection::open(&e.db)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO hook_events (harness, event, outcome, plugin_version, received_at) VALUES \
+             ('claude-code', 'session-start', 'ok', '0.4.0', strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour')), \
+             ('muse', 'post-tool-use', 'error', NULL, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-2 hours'));",
+        )
+        .unwrap();
+    let files = tree(&root);
+    let before = e.export_tables();
+
+    let out = e
+        .run_env(&["doctor", "-o", "json"], &vars)
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let hooks = v["doctor"]["hooks"]["harnesses"].as_array().unwrap();
+    let state: Vec<(&str, &str, &str)> = hooks
+        .iter()
+        .map(|h| {
+            (
+                h["harness"].as_str().unwrap(),
+                h["declaration"].as_str().unwrap(),
+                h["trust"].as_str().unwrap_or("-"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        state,
+        [
+            ("claude-code", "declared", "trusted"),
+            ("codex", "declared", "unknown"),
+            ("muse", "declared", "trusted"),
+            ("opencode", "declared", "not-applicable"),
+        ]
+    );
+    assert_eq!(hooks[0]["events"], 1);
+    assert_eq!(hooks[0]["plugin_version"], "0.4.0");
+    assert_eq!(hooks[2]["errors"], 1);
+    assert!(
+        !String::from_utf8_lossy(&out).contains("fixture-secret-do-not-print"),
+        "no file content in the report"
+    );
+
+    let after = e.export_tables();
+    for (table, rows) in before.as_object().unwrap() {
+        if table != "action_log" {
+            assert_eq!(rows, &after[table], "{table} changed");
+        }
+    }
+    let (old, new) = (
+        before["action_log"].as_array().unwrap(),
+        after["action_log"].as_array().unwrap(),
+    );
+    assert_eq!(new.len(), old.len() + 1, "exactly one new action row");
+    assert_eq!(new[old.len()]["action"], "doctor");
+    assert_eq!(tree(&root), files, "the harness configuration is unchanged");
+
+    // The table form, and `--fix`: still nothing written to the fixtures.
+    e.run_env(&["doctor"], &vars)
+        .success()
+        .stdout(contains("  claude-code  declared, trusted  last event "));
+    e.run_env(&["doctor", "--fix", "--all"], &vars)
+        .success()
+        .stdout(contains("  note: machine-wide: --object, --type, --session and --all do not apply to this section\n"));
+    assert_eq!(tree(&root), files, "--fix changes no harness configuration");
 }

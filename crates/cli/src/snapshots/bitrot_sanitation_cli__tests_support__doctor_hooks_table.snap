@@ -1,0 +1,32 @@
+---
+source: crates/cli/src/tests_support.rs
+assertion_line: 1151
+expression: "h.ok(&[\"brot\", \"doctor\"])"
+---
+obj_1  stored=blocked  computed=active  (blk_1 satisfied: pr-merged-or-closed true)  fix recommended
+obj_2  stored=active  computed=active  ok
+obj_3  stored=active  computed=gone  (found missing by doctor)  fix recommended
+obj_4  stored=active  computed=active  ok
+hooks per harness (machine-wide; events since 2026-11-11T09:00:00.010Z, 24h):
+  claude-code  declared, trusted  last event 2026-11-12T08:30:00.000Z post-tool-use (error)  24h: 2 events, 1 error  plugin 0.4.0
+    from /Users/s/.claude/plugins/cache/t4/brot/0.4.0/hooks/hooks.json (plugin brot@t4 0.4.0): trusted; enabled in /Users/s/.claude/settings.json enabledPlugins
+    to do: 1 event in the last 24h ended in error; see hook.log in brot's state directory
+  codex  declared, trust unknown  no event seen  24h: 0 events, 0 errors
+    from /Users/s/.codex/hooks.json: trust unknown; Codex records trust as a hash of each hook definition (/Users/s/.codex/config.toml [hooks.state]); brot does not compute it
+    to do: if no event arrives, trust the hook in Codex: run /hooks in a Codex session
+    to do: no event in the last 24h; start a new Codex session to check that the hook fires
+  muse  declared, partly trusted  last event 2026-11-10T08:00:00.000Z session-start (ok)  24h: 0 events, 0 errors
+    from /Users/s/.local/share/muse/plugins/cache/local/brot/0d1e/package/.muse-plugin/plugin.json (plugin brot 0.4.0): partly trusted; approval recorded for 1 of 2 brot hooks in /Users/s/.config/muse/settings.json runtime_capabilities (the recorded hash is not checked)
+    to do: approve the plugin's hooks: muse plugins approve brot
+    to do: no event in the last 24h; start a new Muse session to check that the hook fires
+  opencode  unknown  last event 2026-11-12T07:00:00.000Z tool-after (ok)  24h: 1 event, 0 errors
+    /Users/s/.config/opencode/plugins could not be read (permission denied)
+    to do: check OpenCode's configuration by hand against docs/hook-contract.md §2; brot did not change it
+attribution per harness (machine-wide; registrations since 2026-11-05T09:00:00.010Z, 7d): 1 unattributed registration (an unattributed registration names no session, so it cannot be assigned to a harness)
+  claude-code  working  1 resolved, 2 hook events
+  codex  no hook events
+  muse  suspect  0 resolved, 1 hook event
+    explicit brot calls from the agent's shell arrive unattributed: MUSE_SESSION_ID may not reach the shell
+  opencode  suspect  0 resolved, 1 hook event
+    explicit brot calls from the agent's shell arrive unattributed: OPENCODE_SESSION_ID may not reach the shell (OpenCode sets it from 2.3.0); otherwise the plugin must prefix each shell command with BROT_SESSION=opencode:<id> (design §10.2, docs/hook-contract.md §2)
+2 changes; run 'brot doctor --fix' to apply

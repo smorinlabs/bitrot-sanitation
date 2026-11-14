@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use bitrot_sanitation_core::fakes::{FakeForge, FakeFs, FakeGit, FakeLiveness, FixedClock};
+use bitrot_sanitation_core::fakes::{
+    FakeForge, FakeFs, FakeGit, FakeHarnessConfig, FakeLiveness, FixedClock,
+};
 use bitrot_sanitation_core::service::HostFacts;
 use bitrot_sanitation_core::store::{InMemoryStore, Store};
 use bitrot_sanitation_core::types::{TypeRegistry, builtin_registry};
@@ -30,6 +32,8 @@ pub struct Harness {
     pub filesystem: Option<String>,
     /// How many times the normal (migrating) open ran.
     pub opens: std::cell::Cell<usize>,
+    /// The harnesses' configuration, for `doctor`.
+    pub harness_config: FakeHarnessConfig,
 }
 
 impl Harness {
@@ -60,6 +64,7 @@ impl Harness {
             schema_behind: None,
             filesystem: Some("apfs".to_owned()),
             opens: std::cell::Cell::new(0),
+            harness_config: FakeHarnessConfig::new(),
         }
     }
 
@@ -107,6 +112,7 @@ impl Harness {
             liveness: &self.live,
             open_unmigrated: &open_unmigrated,
             database_facts: &database_facts,
+            harness_config: &self.harness_config,
         };
         let mut out = Vec::new();
         let result = crate::run(args.iter().copied(), &rt, &mut out);
@@ -959,6 +965,31 @@ fn doctor_scenario() -> Harness {
     h
 }
 
+/// The table without the machine-wide hook and attribution sections, which
+/// `doctor_reports_hook_sections_in_every_format` covers: from the
+/// `hooks per harness` header up to the closing changes line.
+fn without_hook_sections(out: &str) -> String {
+    let mut keep = true;
+    let mut lines: Vec<&str> = Vec::new();
+    for line in out.lines() {
+        if line.starts_with("hooks per harness") {
+            keep = false;
+        }
+        if !keep
+            && (line.starts_with("no changes")
+                || line.contains(" change; ")
+                || line.contains(" changes; ")
+                || line.ends_with(" applied"))
+        {
+            keep = true;
+        }
+        if keep {
+            lines.push(line);
+        }
+    }
+    lines.iter().map(|l| format!("{l}\n")).collect()
+}
+
 fn action_count(h: &Harness) -> usize {
     use bitrot_sanitation_core::store;
     store::read(h.store.as_ref(), |r| r.actions(None))
@@ -971,7 +1002,7 @@ fn action_count(h: &Harness) -> usize {
 fn doctor_reports_in_every_format() {
     let h = doctor_scenario();
     assert_eq!(
-        h.ok(&["brot", "doctor"]),
+        without_hook_sections(&h.ok(&["brot", "doctor"])),
         "obj_1  stored=blocked  computed=active  (blk_1 satisfied: pr-merged-or-closed true)  fix recommended\n\
          obj_2  stored=active  computed=active  ok\n\
          obj_3  stored=active  computed=gone  (found missing by doctor)  fix recommended\n\
@@ -983,10 +1014,18 @@ fn doctor_reports_in_every_format() {
         .lines()
         .map(|l| json(l)["kind"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(kinds, ["object", "object", "object", "session", "summary"]);
+    let hooks = ["hooks"; 4];
+    let attribution = ["attribution"; 4];
+    let want: Vec<&str> = ["object", "object", "object", "session"]
+        .into_iter()
+        .chain(hooks)
+        .chain(attribution)
+        .chain(["summary"])
+        .collect();
+    assert_eq!(kinds, want);
     assert_eq!(h.ok(&["brot", "doctor", "-o", "name"]), "obj_1\nobj_3\n");
     assert_eq!(
-        h.ok(&["brot", "doctor", "--object", "obj_2", "--type", "pr"]),
+        without_hook_sections(&h.ok(&["brot", "doctor", "--object", "obj_2", "--type", "pr"])),
         "obj_2  stored=active  computed=active  ok\nno changes\n"
     );
     assert_eq!(h.err(&["brot", "doctor", "--object", "obj_9"]), "BROT301");
@@ -994,6 +1033,147 @@ fn doctor_reports_in_every_format() {
         h.err(&["brot", "doctor", "--object", "obj_1", "--all"]),
         "BROT201"
     );
+}
+
+/// The hook configuration states the section snapshots show, one harness
+/// each: declared and trusted (Claude Code), declared with trust unknown
+/// (Codex), declared and partly approved (Muse), unreadable (OpenCode).
+fn hook_states(h: &Harness) {
+    use bitrot_sanitation_core::harness_config::{Declaration, HookConfig, HookSource, Trust};
+    use bitrot_sanitation_core::model::Harness as H;
+    let declared = |path: &str, plugin: Option<&str>, trust, why: &str| HookConfig {
+        declaration: Declaration::Declared,
+        reason: None,
+        sources: vec![HookSource {
+            path: path.to_owned(),
+            plugin: plugin.map(str::to_owned),
+            version: plugin.map(|_| "0.4.0".to_owned()),
+            events: vec!["post-tool-use".to_owned(), "session-start".to_owned()],
+            trust,
+            trust_reason: why.to_owned(),
+        }],
+        read: vec![path.to_owned()],
+    };
+    h.harness_config
+        .set(
+            H::ClaudeCode,
+            declared(
+                "/Users/s/.claude/plugins/cache/t4/brot/0.4.0/hooks/hooks.json",
+                Some("brot@t4"),
+                Trust::Trusted,
+                "enabled in /Users/s/.claude/settings.json enabledPlugins",
+            ),
+        )
+        .set(
+            H::Codex,
+            declared(
+                "/Users/s/.codex/hooks.json",
+                None,
+                Trust::Unknown,
+                "Codex records trust as a hash of each hook definition (/Users/s/.codex/config.toml [hooks.state]); brot does not compute it",
+            ),
+        )
+        .set(
+            H::Muse,
+            declared(
+                "/Users/s/.local/share/muse/plugins/cache/local/brot/0d1e/package/.muse-plugin/plugin.json",
+                Some("brot"),
+                Trust::PartlyTrusted,
+                "approval recorded for 1 of 2 brot hooks in /Users/s/.config/muse/settings.json runtime_capabilities (the recorded hash is not checked)",
+            ),
+        )
+        .set(
+            H::OpenCode,
+            HookConfig::unknown(
+                "/Users/s/.config/opencode/plugins could not be read (permission denied)",
+                vec!["/Users/s/.config/opencode/plugins".to_owned()],
+            ),
+        );
+    bitrot_sanitation_core::store::write(h.store.as_ref(), |tx| {
+        use bitrot_sanitation_core::model::{HookEventRow, HookOutcome};
+        let row = |harness, event: &str, outcome, version: Option<&str>, at: &str| HookEventRow {
+            id: None,
+            session_id: None,
+            harness,
+            event: event.to_owned(),
+            outcome,
+            plugin_version: version.map(str::to_owned),
+            received_at: at.to_owned(),
+        };
+        for r in [
+            row(
+                H::ClaudeCode,
+                "session-start",
+                HookOutcome::Ok,
+                Some("0.4.0"),
+                "2026-11-12T08:00:00.000Z",
+            ),
+            row(
+                H::ClaudeCode,
+                "post-tool-use",
+                HookOutcome::Error,
+                Some("0.4.0"),
+                "2026-11-12T08:30:00.000Z",
+            ),
+            row(
+                H::Muse,
+                "session-start",
+                HookOutcome::Ok,
+                None,
+                "2026-11-10T08:00:00.000Z",
+            ),
+            row(
+                H::OpenCode,
+                "tool-after",
+                HookOutcome::Ok,
+                None,
+                "2026-11-12T07:00:00.000Z",
+            ),
+        ] {
+            tx.insert_hook_event(&r)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// P04-T05 (FR-HOOK-5a, 9): the hook and attribution sections in every
+/// format; machine-wide, said so under a scope flag; `name` unchanged.
+#[test]
+fn doctor_reports_hook_sections_in_every_format() {
+    let mut h = doctor_scenario();
+    hook_states(&h);
+    // An explicit call with no session and no terminal: unattributed.
+    h.fs.file("/Users/s/tmp/u.txt");
+    h.env.stdin_tty = false;
+    h.ok(&["brot", "object", "register", "tmp/u.txt", "--type", "file"]);
+    h.env.stdin_tty = true;
+    insta::assert_snapshot!("doctor_hooks_table", h.ok(&["brot", "doctor"]));
+    insta::assert_json_snapshot!(
+        "doctor_hooks_json",
+        json(&h.ok(&["brot", "doctor", "-o", "json"]))["doctor"]
+            .as_object()
+            .map(|d| serde_json::json!({"hooks": d["hooks"], "attribution": d["attribution"]}))
+    );
+    let lines: Vec<serde_json::Value> = h
+        .ok(&["brot", "doctor", "-o", "jsonl"])
+        .lines()
+        .map(json)
+        .filter(|l| l["kind"] != "object" && l["kind"] != "session")
+        .collect();
+    insta::assert_json_snapshot!("doctor_hooks_jsonl", lines);
+    assert_eq!(
+        h.ok(&["brot", "doctor", "-o", "name"]),
+        "obj_1\nobj_3\n",
+        "name lists objects to fix; the hook sections have nothing brot may fix"
+    );
+    let scoped = h.ok(&["brot", "doctor", "--type", "file"]);
+    assert_eq!(
+        scoped.matches("  note: machine-wide: --object, --type, --session and --all do not apply to this section\n").count(),
+        2,
+        "{scoped}"
+    );
+    assert!(!h.ok(&["brot", "doctor"]).contains("note: machine-wide"));
 }
 
 /// P03-TS02 through the CLI: report-only appends one action row; `--fix`
@@ -1025,7 +1205,7 @@ fn doctor_fix_applies_what_the_report_recommends() {
     );
 
     assert_eq!(
-        h.ok(&["brot", "doctor", "--fix"]),
+        without_hook_sections(&h.ok(&["brot", "doctor", "--fix"])),
         "obj_1  stored=blocked  computed=active  (blk_1 satisfied: pr-merged-or-closed true)  fixed\n\
          obj_2  stored=active  computed=active  ok\n\
          obj_3  stored=active  computed=gone  (found missing by doctor)  fixed\n\
@@ -1169,7 +1349,7 @@ fn doctor_sessions_cleaning_and_discover_sections() {
         "2026-11-12T02:00:00Z".parse().unwrap(),
     );
     assert_eq!(
-        h.ok(&["brot", "doctor", "--discover"]),
+        without_hook_sections(&h.ok(&["brot", "doctor", "--discover"])),
         "obj_1  stored=active  computed=active  (orphaned: no active session has it)  fix recommended\n\
          obj_2  stored=cleaning  computed=cleaning  ok\n\
          \x20 note: stuck in cleaning; recovery of objects stuck in cleaning is not available yet (it arrives with clean, P05)\n\

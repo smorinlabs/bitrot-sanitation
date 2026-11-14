@@ -18,6 +18,7 @@ use bitrot_sanitation::adapters::{
     GhCli, GitCli, SystemClock, SystemFs, SystemLiveness, filesystem_type, host_facts,
 };
 use bitrot_sanitation::dbio::ExportFiles;
+use bitrot_sanitation::harness_config::HarnessConfigFiles;
 use bitrot_sanitation::paths::Dirs;
 use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore, Unmigrated, latest_version};
 use bitrot_sanitation::{BUILD_INFO, config, crash, database_path, logging};
@@ -121,6 +122,7 @@ struct Parts {
     open_unmigrated: Box<dyn Fn() -> Result<UnmigratedStore, BrotError>>,
     database_facts: Box<dyn Fn() -> DatabaseFacts>,
     files: ExportFiles,
+    harness_config: HarnessConfigFiles,
 }
 
 fn var(key: &str) -> Option<String> {
@@ -205,6 +207,7 @@ fn runtime_parts(signals: &Signals, committed: &Arc<AtomicBool>) -> Parts {
         open_unmigrated,
         database_facts,
         files: ExportFiles::new(db.as_deref()),
+        harness_config: HarnessConfigFiles::from_env(|k| std::env::var_os(k)),
     }
 }
 
@@ -241,6 +244,7 @@ impl Parts {
             liveness: &SystemLiveness,
             open_unmigrated: self.open_unmigrated.as_ref(),
             database_facts: self.database_facts.as_ref(),
+            harness_config: &self.harness_config,
         }
     }
 }

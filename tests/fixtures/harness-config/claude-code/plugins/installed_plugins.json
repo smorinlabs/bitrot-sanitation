@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "plugins": {
+    "brot@t4": [
+      {"scope": "user", "installPath": "{{ROOT}}/plugins/cache/t4/brot/0.4.0", "version": "0.4.0", "installedAt": "2026-11-14T09:00:00.000Z", "lastUpdated": "2026-11-14T09:00:00.000Z", "gitCommitSha": "0000000000000000000000000000000000000000"}
+    ],
+    "lint@other": [
+      {"scope": "user", "installPath": "{{ROOT}}/plugins/cache/other/lint/1.0.0", "version": "1.0.0", "installedAt": "2026-11-14T09:00:00.000Z", "lastUpdated": "2026-11-14T09:00:00.000Z"}
+    ]
+  }
+}

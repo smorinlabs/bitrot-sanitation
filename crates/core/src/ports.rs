@@ -311,3 +311,14 @@ pub trait RefreshPort {
     /// The refresh could not be started.
     fn start(&self, session: crate::model::SessionId) -> Result<bool, crate::BrotError>;
 }
+
+/// Reads a harness's own configuration for the brot hook (design §10.5;
+/// FR-HOOK-9, 17). Read-only: an adapter opens only the files design §10.5
+/// names, writes, creates and repairs nothing, and runs no harness.
+/// Infallible: a file it cannot read or understand gives
+/// [`Declaration::Unknown`](crate::harness_config::Declaration::Unknown)
+/// with a fixed reason that never quotes the file.
+pub trait HarnessConfigPort: Send + Sync {
+    /// What `harness`'s configuration says about the brot hook.
+    fn hook_config(&self, harness: crate::model::Harness) -> crate::harness_config::HookConfig;
+}

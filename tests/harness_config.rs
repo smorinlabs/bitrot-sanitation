@@ -1,0 +1,387 @@
+//! P04-T05: the read-only harness configuration adapter against fixture
+//! files under the test's temp directory, never the real home directory.
+//! Every state per harness: declared and trusted, declared and not trusted,
+//! not declared, unreadable, malformed. No file is written, and no
+//! reason quotes a file's content.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
+mod support;
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use bitrot_sanitation::harness_config::HarnessConfigFiles;
+use bitrot_sanitation_core::harness_config::{Declaration, HookConfig, Trust};
+use bitrot_sanitation_core::model::Harness;
+use bitrot_sanitation_core::ports::HarnessConfigPort;
+
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/harness-config");
+const SECRET: &str = "fixture-secret-do-not-print";
+
+/// Copy the fixture tree to a fresh temp dir, with `{{ROOT}}` replaced by
+/// each harness's directory there.
+fn fixture_tree(label: &str) -> PathBuf {
+    fn copy(from: &Path, to: &Path, root: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let dst = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy(&e.path(), &dst, root);
+            } else {
+                let text = std::fs::read_to_string(e.path()).unwrap();
+                std::fs::write(&dst, text.replace("{{ROOT}}", &root.display().to_string()))
+                    .unwrap();
+            }
+        }
+    }
+    let dir = support::temp_dir(label);
+    for h in ["claude-code", "codex", "muse", "opencode"] {
+        let to = dir.join(h);
+        copy(&Path::new(FIXTURES).join(h), &to, &to);
+    }
+    dir
+}
+
+/// The adapter over `dir`, with every location variable pointing into it.
+fn adapter(dir: &Path) -> HarnessConfigFiles {
+    let vars: BTreeMap<&str, OsString> = [
+        ("HOME", dir.join("home")),
+        ("CLAUDE_CONFIG_DIR", dir.join("claude-code")),
+        ("CODEX_HOME", dir.join("codex")),
+        ("XDG_CONFIG_HOME", dir.join("muse").join("config-root")),
+        ("XDG_DATA_HOME", dir.join("muse").join("data-root")),
+        ("OPENCODE_CONFIG_DIR", dir.join("opencode")),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k, v.into_os_string()))
+    .collect();
+    // Muse's directories are `$XDG_CONFIG_HOME/muse` and `$XDG_DATA_HOME/muse`.
+    let muse = dir.join("muse");
+    std::fs::create_dir_all(muse.join("config-root")).unwrap();
+    std::fs::create_dir_all(muse.join("data-root")).unwrap();
+    for (link, target) in [("config-root/muse", "config"), ("data-root/muse", "data")] {
+        let link = muse.join(link);
+        if std::fs::symlink_metadata(&link).is_err() {
+            std::os::unix::fs::symlink(muse.join(target), link).unwrap();
+        }
+    }
+    HarnessConfigFiles::from_env(|k| vars.get(k).cloned())
+}
+
+/// Every file under `dir` with its bytes and mode.
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, u32)> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            let mode = std::fs::symlink_metadata(&d).unwrap().permissions().mode();
+            out.insert(d, (Vec::new(), mode));
+            continue;
+        };
+        for e in entries {
+            let p = e.unwrap().path();
+            let meta = std::fs::symlink_metadata(&p).unwrap();
+            if meta.is_dir() {
+                stack.push(p);
+            } else if meta.is_file() {
+                let bytes = std::fs::read(&p).unwrap_or_default();
+                out.insert(p, (bytes, meta.permissions().mode()));
+            } else {
+                out.insert(p, (Vec::new(), meta.permissions().mode()));
+            }
+        }
+    }
+    out
+}
+
+fn no_secrets(c: &HookConfig) {
+    let text = serde_json::to_string(c).unwrap();
+    assert!(
+        !text.contains(SECRET),
+        "a reason quotes file content: {text}"
+    );
+    assert!(!text.contains("gpt-fixture"), "{text}");
+    assert!(!text.contains("FIXTURE_SECRET_DO_NOT_PRINT"), "{text}");
+}
+
+fn check(dir: &Path, h: Harness) -> HookConfig {
+    let a = adapter(dir);
+    let before = snapshot(dir);
+    let c = a.hook_config(h);
+    assert_eq!(snapshot(dir), before, "{h}: the adapter changed a file");
+    no_secrets(&c);
+    c
+}
+
+#[test]
+fn declared_and_trusted_per_harness() {
+    let dir = fixture_tree("hc-declared");
+    let claude = check(&dir, Harness::ClaudeCode);
+    assert_eq!(claude.declaration, Declaration::Declared, "{claude:?}");
+    assert_eq!(
+        claude.sources.len(),
+        1,
+        "the lint plugin declares no brot hook"
+    );
+    let s = &claude.sources[0];
+    assert_eq!(s.plugin.as_deref(), Some("brot@t4"));
+    assert_eq!(s.version.as_deref(), Some("0.4.0"));
+    assert_eq!(s.events, ["post-tool-use", "session-end", "session-start"]);
+    assert_eq!(s.trust, Trust::Trusted);
+    assert!(
+        s.path
+            .ends_with("claude-code/plugins/cache/t4/brot/0.4.0/hooks/hooks.json")
+    );
+
+    let muse = check(&dir, Harness::Muse);
+    assert_eq!(muse.declaration, Declaration::Declared, "{muse:?}");
+    assert_eq!(muse.sources[0].plugin.as_deref(), Some("brot"));
+    assert_eq!(muse.sources[0].version.as_deref(), Some("0.4.0"));
+    assert_eq!(muse.sources[0].events, ["post-tool-use", "session-start"]);
+    assert_eq!(muse.sources[0].trust, Trust::Trusted);
+
+    let opencode = check(&dir, Harness::OpenCode);
+    assert_eq!(opencode.declaration, Declaration::Declared, "{opencode:?}");
+    assert_eq!(opencode.sources.len(), 1);
+    assert!(
+        opencode.sources[0]
+            .path
+            .ends_with("opencode/plugins/brot.js")
+    );
+    assert_eq!(opencode.sources[0].trust, Trust::NotApplicable);
+
+    // Codex records trust as a hash brot does not compute: declared, trust
+    // unknown.
+    let codex = check(&dir, Harness::Codex);
+    assert_eq!(codex.declaration, Declaration::Declared, "{codex:?}");
+    assert_eq!(codex.sources[0].events, ["post-tool-use", "session-start"]);
+    assert_eq!(codex.sources[0].trust, Trust::Unknown);
+    assert!(codex.sources[0].trust_reason.contains("hash"));
+}
+
+#[test]
+fn declared_and_not_trusted_per_harness() {
+    let dir = fixture_tree("hc-untrusted");
+    let edit = |rel: &str, from: &str, to: &str| {
+        let p = dir.join(rel);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains(from), "{rel}");
+        std::fs::write(&p, text.replace(from, to)).unwrap();
+    };
+    edit(
+        "claude-code/settings.json",
+        r#""brot@t4": true"#,
+        r#""brot@t4": false"#,
+    );
+    // No trust recorded at all: Codex runs no non-managed hook.
+    std::fs::remove_file(dir.join("codex/config.toml")).unwrap();
+    // One of two Muse hooks approved.
+    edit(
+        "muse/config/settings.json",
+        r#""plugin:brot:hook:post-tool-use": {"enabled": true"#,
+        r#""plugin:brot:hook:post-tool-use": {"enabled": false"#,
+    );
+    assert_eq!(
+        check(&dir, Harness::ClaudeCode).sources[0].trust,
+        Trust::NotTrusted
+    );
+    assert_eq!(
+        check(&dir, Harness::Codex).sources[0].trust,
+        Trust::NotTrusted
+    );
+    let muse = check(&dir, Harness::Muse);
+    assert_eq!(muse.sources[0].trust, Trust::PartlyTrusted);
+    assert!(muse.sources[0].trust_reason.contains("1 of 2"), "{muse:?}");
+
+    // Not listed in enabledPlugins: unknown, never "trusted".
+    edit("claude-code/settings.json", r#""brot@t4": false, "#, "");
+    assert_eq!(
+        check(&dir, Harness::ClaudeCode).sources[0].trust,
+        Trust::Unknown
+    );
+    // Neither Muse hook approved.
+    edit(
+        "muse/config/settings.json",
+        r#""plugin:brot:hook:session-start": {"enabled": true"#,
+        r#""plugin:brot:hook:session-start": {"enabled": false"#,
+    );
+    assert_eq!(
+        check(&dir, Harness::Muse).sources[0].trust,
+        Trust::NotTrusted
+    );
+}
+
+#[test]
+fn not_declared_per_harness() {
+    let dir = fixture_tree("hc-none");
+    std::fs::remove_dir_all(dir.join("claude-code/plugins/cache/t4")).unwrap();
+    std::fs::remove_file(dir.join("codex/hooks.json")).unwrap();
+    std::fs::remove_dir_all(dir.join("muse/data/plugins/cache/local/brot")).unwrap();
+    std::fs::write(
+        dir.join("muse/data/plugins/installed.json"),
+        r#"{"version": 1, "plugins": {}}"#,
+    )
+    .unwrap();
+    std::fs::remove_file(dir.join("opencode/plugins/brot.js")).unwrap();
+    for h in [
+        Harness::ClaudeCode,
+        Harness::Codex,
+        Harness::Muse,
+        Harness::OpenCode,
+    ] {
+        let c = check(&dir, h);
+        assert_eq!(c.declaration, Declaration::NotDeclared, "{h}: {c:?}");
+        assert!(c.sources.is_empty());
+        assert!(c.reason.is_some());
+    }
+    // Nothing configured at all is also "not declared".
+    let empty = support::temp_dir("hc-empty");
+    for h in [
+        Harness::ClaudeCode,
+        Harness::Codex,
+        Harness::Muse,
+        Harness::OpenCode,
+    ] {
+        assert_eq!(
+            check(&empty, h).declaration,
+            Declaration::NotDeclared,
+            "{h}"
+        );
+    }
+}
+
+#[test]
+fn unreadable_is_unknown_never_installed() {
+    if nix_root() {
+        return;
+    }
+    let dir = fixture_tree("hc-unreadable");
+    let lock = |rel: &str| {
+        std::fs::set_permissions(dir.join(rel), std::fs::Permissions::from_mode(0o000)).unwrap();
+    };
+    lock("claude-code/plugins/cache/t4/brot/0.4.0/hooks/hooks.json");
+    lock("codex/hooks.json");
+    lock("codex/config.toml");
+    lock("muse/data/plugins/installed.json");
+    lock("opencode/plugins");
+    for h in [
+        Harness::ClaudeCode,
+        Harness::Codex,
+        Harness::Muse,
+        Harness::OpenCode,
+    ] {
+        let c = check(&dir, h);
+        assert_eq!(c.declaration, Declaration::Unknown, "{h}: {c:?}");
+        let reason = c.reason.unwrap();
+        assert!(reason.contains("could not be read"), "{h}: {reason}");
+    }
+    // An unreadable trust file leaves trust unknown, not "not trusted".
+    let dir = fixture_tree("hc-unreadable-trust");
+    std::fs::set_permissions(
+        dir.join("muse/config/settings.json"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let muse = check(&dir, Harness::Muse);
+    assert_eq!(muse.declaration, Declaration::Declared);
+    assert_eq!(muse.sources[0].trust, Trust::Unknown);
+}
+
+#[test]
+fn malformed_is_unknown_and_quotes_nothing() {
+    let dir = fixture_tree("hc-malformed");
+    let garble = |rel: &str| {
+        std::fs::write(dir.join(rel), format!("{{ \"token\": \"{SECRET}\" ,,, ")).unwrap();
+    };
+    garble("claude-code/plugins/installed_plugins.json");
+    garble("codex/config.toml");
+    garble("muse/data/plugins/cache/local/brot/0d1e/package/.muse-plugin/plugin.json");
+    for h in [Harness::ClaudeCode, Harness::Codex, Harness::Muse] {
+        let c = check(&dir, h);
+        // Codex still finds hooks.json's declaration; its trust is unknown.
+        if h == Harness::Codex {
+            assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+            assert_eq!(c.sources[0].trust, Trust::Unknown);
+            continue;
+        }
+        assert_eq!(c.declaration, Declaration::Unknown, "{h}: {c:?}");
+        assert!(c.reason.unwrap().contains("not"), "{h}");
+    }
+    // Valid JSON in an unexpected shape is also unknown.
+    let dir = fixture_tree("hc-shape");
+    std::fs::write(
+        dir.join("claude-code/plugins/installed_plugins.json"),
+        r#"{"version": 2, "plugins": ["brot@t4"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("codex/hooks.json"),
+        r#"{"hooks": {"SessionStart": "brot"}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("codex/config.toml"), "[hooks]\nSessionStart = 3\n").unwrap();
+    for h in [Harness::ClaudeCode, Harness::Codex] {
+        let c = check(&dir, h);
+        assert_eq!(c.declaration, Declaration::Unknown, "{h}: {c:?}");
+        assert!(c.reason.unwrap().contains("expected format"), "{h}");
+    }
+}
+
+/// The location variables: the documented defaults under `HOME`, and an
+/// empty value means unset.
+#[test]
+fn locations_follow_each_harness_variables() {
+    let dir = fixture_tree("hc-home");
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join(".config")).unwrap();
+    std::fs::create_dir_all(home.join(".local/share")).unwrap();
+    std::fs::rename(dir.join("claude-code"), home.join(".claude")).unwrap();
+    std::fs::rename(dir.join("codex"), home.join(".codex")).unwrap();
+    std::fs::rename(dir.join("muse/config"), home.join(".config/muse")).unwrap();
+    std::fs::rename(dir.join("muse/data"), home.join(".local/share/muse")).unwrap();
+    std::fs::rename(dir.join("opencode"), home.join(".config/opencode")).unwrap();
+    // Fix the installPath placeholders that pointed at the old location.
+    let registry = home.join(".claude/plugins/installed_plugins.json");
+    let text = std::fs::read_to_string(&registry).unwrap().replace(
+        &dir.join("claude-code").display().to_string(),
+        &home.join(".claude").display().to_string(),
+    );
+    std::fs::write(&registry, text).unwrap();
+    let vars: BTreeMap<&str, OsString> = [
+        ("HOME", home.clone().into_os_string()),
+        ("CLAUDE_CONFIG_DIR", OsString::new()),
+        ("CODEX_HOME", OsString::new()),
+    ]
+    .into_iter()
+    .collect();
+    let a = HarnessConfigFiles::from_env(|k| vars.get(k).cloned());
+    for h in [
+        Harness::ClaudeCode,
+        Harness::Codex,
+        Harness::Muse,
+        Harness::OpenCode,
+    ] {
+        let c = a.hook_config(h);
+        assert_eq!(c.declaration, Declaration::Declared, "{h}: {c:?}");
+        assert!(
+            c.read[0].starts_with(&home.display().to_string()),
+            "{h}: {:?}",
+            c.read
+        );
+    }
+    // No home directory and no variables: unknown, with a plain reason.
+    let none = HarnessConfigFiles::from_env(|_| None);
+    let c = none.hook_config(Harness::Codex);
+    assert_eq!(c.declaration, Declaration::Unknown);
+}
+
+/// Whether this process can read a mode-000 file (root can).
+fn nix_root() -> bool {
+    let probe = support::temp_dir("hc-root-probe").join("f");
+    std::fs::write(&probe, "x").unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::read(&probe).is_ok()
+}

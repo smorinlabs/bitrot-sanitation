@@ -1,0 +1,7 @@
+{
+  "hooks": {
+    "SessionStart": [{"matcher": "", "hooks": [{"type": "command", "command": "brot hook codex session-start", "timeout": 10}]}],
+    "PostToolUse": [{"matcher": "", "hooks": [{"type": "command", "command": "brot hook codex post-tool-use", "timeout": 10}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "notify --api-key fixture-secret-do-not-print"}]}]
+  }
+}
