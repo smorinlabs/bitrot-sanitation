@@ -137,6 +137,7 @@ fn runtime_parts(signals: &Signals, committed: &Arc<AtomicBool>) -> Parts {
         muse_session_id: var("MUSE_SESSION_ID"),
         stdin_tty: io::stdin().is_terminal(),
         cwd: std::env::current_dir().ok(),
+        brot_config: var("BROT_CONFIG").map(Into::into),
     };
     let db_path = || -> Result<std::path::PathBuf, BrotError> {
         let dirs = Dirs::from_process_env().map_err(|e| {

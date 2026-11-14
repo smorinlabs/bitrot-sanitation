@@ -87,8 +87,8 @@ pub fn load(
 }
 
 fn read_layer(layer: Layer, path: &Path, required: bool) -> Result<Option<LayerTable>, BrotError> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => return Ok(None),
         Err(e) => {
             return Err(BrotError::new(
@@ -97,6 +97,12 @@ fn read_layer(layer: Layer, path: &Path, required: bool) -> Result<Option<LayerT
             ));
         }
     };
+    let text = String::from_utf8(bytes).map_err(|_| {
+        BrotError::new(
+            ErrorCode::ConfigParse,
+            format!("config {} does not parse: it is not UTF-8", path.display()),
+        )
+    })?;
     let table: serde_json::Value = toml::from_str(&text).map_err(|e| {
         BrotError::new(
             ErrorCode::ConfigParse,
@@ -291,6 +297,13 @@ mod tests {
         let e = load(&d, &[], None, Some(&root)).unwrap_err();
         assert_eq!(e.code, ErrorCode::ConfigParse);
         assert!(e.message.contains(FILE_NAME), "{}", e.message);
+        fs::write(d.user_config(), [0x5b, 0xff, 0xfe, 0x5d]).unwrap();
+        let e = load(&d, &[], None, Some(&root)).unwrap_err();
+        assert_eq!(
+            e.code,
+            ErrorCode::ConfigParse,
+            "not UTF-8 is a parse error: {e:?}"
+        );
         write(&d.user_config(), "[evaluate]\ntriggers = [\"scheduled\"]\n");
         let e = load(&d, &[], None, Some(&root)).unwrap_err();
         assert_eq!(e.code, ErrorCode::ConfigInvalid);

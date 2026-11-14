@@ -258,3 +258,26 @@ fn test_directories_end_the_project_walk_inside_the_sandbox() {
         );
     }
 }
+
+/// An empty `BROT_CONFIG=` behaves as unset, for every command.
+#[test]
+fn an_empty_brot_config_is_unset() {
+    let s = Sandbox::new("cfg-empty-env");
+    s.brot(&s.root)
+        .arg("--version")
+        .env("BROT_CONFIG", "")
+        .assert()
+        .success();
+    s.brot(&s.root)
+        .args(["object", "list", "--all"])
+        .env("BROT_CONFIG", "")
+        .assert()
+        .success();
+    // The user file is still read in its place.
+    write(&s.user_config(), "[evaluate\n");
+    s.brot(&s.root)
+        .args(["object", "list", "--all"])
+        .env("BROT_CONFIG", "")
+        .assert()
+        .code(2);
+}

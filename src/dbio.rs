@@ -286,6 +286,12 @@ impl ExportFiles {
     }
 }
 
+/// Sync a directory, so a file just created or renamed in it survives a
+/// crash (the file's own `sync_all` does not cover its directory entry).
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
 impl DumpFiles for ExportFiles {
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         if path == Path::new("-") {
@@ -312,7 +318,8 @@ impl DumpFiles for ExportFiles {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(bytes)?;
             f.sync_all()?;
-            std::fs::rename(&tmp, path)
+            std::fs::rename(&tmp, path)?;
+            sync_dir(dir)
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -334,6 +341,7 @@ impl DumpFiles for ExportFiles {
             .open(&path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        sync_dir(dir)?;
         Ok(path)
     }
 }
