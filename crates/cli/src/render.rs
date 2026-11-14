@@ -73,6 +73,27 @@ pub(crate) fn json_line(out: &mut dyn Write, v: &impl Serialize) -> io::Result<(
     writeln!(out)
 }
 
+/// Write one table row (P08-T04): every control character in it, a newline
+/// included, becomes `?`, because its values come from database rows and
+/// files; a value can neither move the cursor nor forge a row. The row's
+/// own line end is written after.
+pub(crate) fn write_row(out: &mut dyn Write, args: std::fmt::Arguments<'_>) -> io::Result<()> {
+    let text: String = args
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    writeln!(out, "{text}")
+}
+
+/// [`write_row`] with `format!` arguments.
+macro_rules! row {
+    ($out:expr, $($arg:tt)*) => {
+        $crate::render::write_row($out, format_args!($($arg)*))
+    };
+}
+pub(crate) use row;
+
 fn trust_label(t: Option<Source>) -> String {
     match t {
         Some(Source::AgentRequested) => "agent-requested, self-reported".to_owned(),
@@ -192,50 +213,53 @@ fn session_line(s: &SessionSummary) -> String {
 
 fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
     match r {
-        Rendered::Registered(x) => writeln!(out, "{}", object_line(&x.object, false)),
-        Rendered::Object(o) => writeln!(out, "{}", object_line(o, false)),
-        Rendered::Objects(v) if v.is_empty() => writeln!(out, "no objects in scope"),
+        Rendered::Registered(x) => row!(out, "{}", object_line(&x.object, false)),
+        Rendered::Object(o) => row!(out, "{}", object_line(o, false)),
+        Rendered::Objects(v) if v.is_empty() => row!(out, "no objects in scope"),
         Rendered::Objects(v) => v
             .iter()
-            .try_for_each(|o| writeln!(out, "{}", object_line(o, true))),
+            .try_for_each(|o| row!(out, "{}", object_line(o, true))),
         Rendered::ObjectDetail(d) => {
             let s = &d.summary;
-            writeln!(out, "{}", object_line(s, true))?;
-            writeln!(out, "  reason: {}", s.status_reason)?;
+            row!(out, "{}", object_line(s, true))?;
+            row!(out, "  reason: {}", s.status_reason)?;
             if let Some(sub) = &s.subtype {
-                writeln!(out, "  subtype: {sub}")?;
+                row!(out, "  subtype: {sub}")?;
             }
-            writeln!(out, "  registrations:")?;
+            row!(out, "  registrations:")?;
             for g in &d.registration_list {
                 let ses = g.session.map(|s| format!(" {s}")).unwrap_or_default();
-                writeln!(
+                row!(
                     out,
                     "    {}  {}{ses}  {}  {}",
-                    g.id, g.source, g.created_at, g.origin
+                    g.id,
+                    g.source,
+                    g.created_at,
+                    g.origin
                 )?;
             }
             if !d.blockers.is_empty() {
-                writeln!(out, "  blockers:")?;
+                row!(out, "  blockers:")?;
                 for b in &d.blockers {
-                    writeln!(out, "    {}", blocker_line(b))?;
+                    row!(out, "    {}", blocker_line(b))?;
                 }
             }
             for dep in &d.depends_on {
-                writeln!(out, "  depends on: {dep}")?;
+                row!(out, "  depends on: {dep}")?;
             }
             for dep in &d.depended_on_by {
-                writeln!(out, "  depended on by: {dep}")?;
+                row!(out, "  depended on by: {dep}")?;
             }
             if !d.notes.is_empty() {
-                writeln!(out, "  notes:")?;
+                row!(out, "  notes:")?;
                 for n in &d.notes {
-                    writeln!(out, "    {}  {}", n.created_at, n.body)?;
+                    row!(out, "    {}  {}", n.created_at, n.body)?;
                 }
             }
-            writeln!(out, "  history:")?;
+            row!(out, "  history:")?;
             for a in &d.history {
                 let id = a.id.map(|i| i.to_string()).unwrap_or_default();
-                writeln!(out, "    {id}  {}  {}  {}", a.ts, a.action, a.trust)?;
+                row!(out, "    {id}  {}  {}  {}", a.ts, a.action, a.trust)?;
             }
             Ok(())
         }
@@ -245,23 +269,21 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
                 Verified::Unverifiable => "not verifiable",
                 Verified::Exists => "still exists",
             };
-            writeln!(out, "{}  [{how}]", object_line(&m.object, false))
+            row!(out, "{}  [{how}]", object_line(&m.object, false))
         }
         Rendered::Blocker(b) | Rendered::BlockerAdded(b, _) => {
-            writeln!(out, "{}", blocker_line(b))
+            row!(out, "{}", blocker_line(b))
         }
-        Rendered::Blockers(v) if v.is_empty() => writeln!(out, "no unresolved blockers in scope"),
-        Rendered::Blockers(v) => v
-            .iter()
-            .try_for_each(|b| writeln!(out, "{}", blocker_line(b))),
+        Rendered::Blockers(v) if v.is_empty() => row!(out, "no unresolved blockers in scope"),
+        Rendered::Blockers(v) => v.iter().try_for_each(|b| row!(out, "{}", blocker_line(b))),
         Rendered::Evaluations(v, 0) if v.is_empty() => {
-            writeln!(out, "no checked blockers to evaluate in scope")
+            row!(out, "no checked blockers to evaluate in scope")
         }
         Rendered::Evaluations(v, left) => {
             v.iter()
-                .try_for_each(|e| writeln!(out, "{}", evaluation_line(e)))?;
+                .try_for_each(|e| row!(out, "{}", evaluation_line(e)))?;
             if *left > 0 {
-                writeln!(
+                row!(
                     out,
                     "{} checked, {left} left: the refresh deadline stopped evaluation",
                     v.len()
@@ -269,22 +291,24 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
             }
             Ok(())
         }
-        Rendered::Sessions(v) if v.is_empty() => writeln!(out, "no sessions"),
-        Rendered::Sessions(v) => v
-            .iter()
-            .try_for_each(|s| writeln!(out, "{}", session_line(s))),
+        Rendered::Sessions(v) if v.is_empty() => row!(out, "no sessions"),
+        Rendered::Sessions(v) => v.iter().try_for_each(|s| row!(out, "{}", session_line(s))),
         Rendered::SessionDetail(d) => {
-            writeln!(out, "{}", session_line(&d.summary))?;
-            writeln!(out, "  started: {}", d.summary.started_at)?;
+            row!(out, "{}", session_line(&d.summary))?;
+            row!(out, "  started: {}", d.summary.started_at)?;
             for l in &d.links {
-                writeln!(
+                row!(
                     out,
                     "  {} {} {} ({}: {})",
-                    l.src, l.kind, l.dst, l.link_source, l.rule
+                    l.src,
+                    l.kind,
+                    l.dst,
+                    l.link_source,
+                    l.rule
                 )?;
             }
             for o in &d.object_ids {
-                writeln!(out, "  object: {o}")?;
+                row!(out, "  object: {o}")?;
             }
             Ok(())
         }
@@ -297,13 +321,11 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
             table(inner, out)?;
             items
                 .iter()
-                .try_for_each(|v| writeln!(out, "{}  {}", object_line(&v.object, true), v.label))
+                .try_for_each(|v| row!(out, "{}  {}", object_line(&v.object, true), v.label))
         }
         Rendered::Hinted(inner, hints) => {
             table(inner, out)?;
-            hints
-                .iter()
-                .try_for_each(|h| writeln!(out, "{}", h.message))
+            hints.iter().try_for_each(|h| row!(out, "{}", h.message))
         }
     }
 }

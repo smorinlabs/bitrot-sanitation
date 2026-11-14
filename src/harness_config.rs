@@ -15,8 +15,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use bitrot_sanitation_core::harness_config::{
-    Declaration, HookConfig, HookSource, SourceMatch, Trust, brot_hook_event, command_hook_event,
-    opencode_plugin_declares,
+    CommandMatch, Declaration, HookConfig, HookSource, SourceMatch, Trust, argv_match,
+    command_match, opencode_plugin_match,
 };
 use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::ports::HarnessConfigPort;
@@ -184,6 +184,12 @@ impl Scan {
         self.failures.push(format!("{} {what}", f.name));
     }
 
+    /// The file holds a `brot` command the detection rule cannot check
+    /// (P08-T03): fixed text, never the command.
+    fn unclear(&mut self, f: &Named<'_>) {
+        self.failures.push(format!("{}: {UNCLEAR}", f.name));
+    }
+
     fn shape(&mut self, f: &Named<'_>, what: &str) {
         self.fail(f, format!("is not in the expected format ({what})"));
     }
@@ -255,39 +261,58 @@ fn token(s: &str) -> Option<String> {
     .then(|| s.to_owned())
 }
 
-/// The brot event of one `command` value: a shell string or an argument
-/// vector.
-fn command_event(command: Option<&Value>, harness: Harness) -> Option<String> {
-    match command? {
-        Value::String(c) => command_hook_event(c, harness),
-        Value::Array(argv) => {
+/// Why a file with a `brot` command the rule cannot check is `unknown`.
+const UNCLEAR: &str = "a brot command is present but not in a form brot can check";
+
+/// The rule's result for one `command` value: a shell string or an
+/// argument vector.
+fn command_event(command: Option<&Value>, harness: Harness) -> CommandMatch {
+    match command {
+        Some(Value::String(c)) => command_match(c, harness),
+        Some(Value::Array(argv)) => {
             let argv: Vec<&str> = argv.iter().filter_map(Value::as_str).collect();
-            brot_hook_event(&argv, harness)
+            argv_match(&argv, harness)
         }
-        _ => None,
+        _ => CommandMatch::NoHook,
     }
 }
 
-/// Add a found event once. `Some("")` (no event named) counts as found and
-/// adds no name.
-fn push_event(events: &mut Vec<String>, found: &mut bool, hit: Option<String>) {
-    if let Some(e) = hit {
-        *found = true;
-        if let Some(e) = token(&e)
-            && !events.contains(&e)
-        {
-            events.push(e);
+/// What the `command` values of one file declare.
+#[derive(Default)]
+struct Commands {
+    /// The brot events, without repeats.
+    events: Vec<String>,
+    /// At least one brot hook was found.
+    found: bool,
+    /// At least one command names `brot` in a form the rule cannot check.
+    unclear: bool,
+}
+
+impl Commands {
+    /// Add one command's result. A hook with no event named counts as
+    /// found and adds no name.
+    fn push(&mut self, hit: CommandMatch) {
+        match hit {
+            CommandMatch::Hook(e) => {
+                self.found = true;
+                if let Some(e) = token(&e)
+                    && !self.events.contains(&e)
+                {
+                    self.events.push(e);
+                }
+            }
+            CommandMatch::Unclear => self.unclear = true,
+            CommandMatch::NoHook => {}
         }
     }
 }
 
-/// The brot events of a settings-style `hooks` object (Claude Code, Codex
-/// `hooks.json`, Muse settings): `{"<Event>": [{"matcher", "hooks":
-/// [{"type", "command"}]}]}`. `Ok(None)` when it holds no brot command;
-/// `Err` when its shape is not that.
-fn settings_hooks(hooks: &Value, harness: Harness) -> Result<Option<Vec<String>>, &'static str> {
+/// The brot commands of a settings-style `hooks` object (Claude Code,
+/// Codex `hooks.json`, Muse settings): `{"<Event>": [{"matcher", "hooks":
+/// [{"type", "command"}]}]}`. `Err` when its shape is not that.
+fn settings_hooks(hooks: &Value, harness: Harness) -> Result<Commands, &'static str> {
     let groups = hooks.as_object().ok_or("hooks is not an object")?;
-    let (mut events, mut found) = (Vec::new(), false);
+    let mut out = Commands::default();
     for list in groups.values() {
         for group in list.as_array().ok_or("an event is not a list")? {
             let handlers = group
@@ -295,15 +320,11 @@ fn settings_hooks(hooks: &Value, harness: Harness) -> Result<Option<Vec<String>>
                 .and_then(Value::as_array)
                 .ok_or("an event entry has no hooks list")?;
             for h in handlers {
-                push_event(
-                    &mut events,
-                    &mut found,
-                    command_event(h.get("command"), harness),
-                );
+                out.push(command_event(h.get("command"), harness));
             }
         }
     }
-    Ok(found.then_some(events))
+    Ok(out)
 }
 
 fn source(
@@ -332,15 +353,21 @@ fn settings_source(scan: &mut Scan, path: &Path, settings: &Map<String, Value>, 
     };
     match settings_hooks(h, harness) {
         Err(what) => scan.shape(&fixed(path), what),
-        Ok(None) => {}
-        Ok(Some(events)) => scan.sources.push(source(
-            path,
-            None,
-            None,
-            events,
-            Trust::NotApplicable,
-            "settings hooks run without a consent step".to_owned(),
-        )),
+        Ok(c) => {
+            if c.unclear {
+                scan.unclear(&fixed(path));
+            }
+            if c.found {
+                scan.sources.push(source(
+                    path,
+                    None,
+                    None,
+                    c.events,
+                    Trust::NotApplicable,
+                    "settings hooks run without a consent step".to_owned(),
+                ));
+            }
+        }
     }
 }
 
@@ -438,8 +465,15 @@ fn claude_code(dir: &Path) -> HookConfig {
                     scan.shape(&file, what);
                     continue;
                 }
-                Ok(None) => continue,
-                Ok(Some(e)) => e,
+                Ok(c) => {
+                    if c.unclear {
+                        scan.unclear(&file);
+                    }
+                    if !c.found {
+                        continue;
+                    }
+                    c.events
+                }
             };
             let scope = install
                 .get("scope")
@@ -473,11 +507,11 @@ fn claude_code(dir: &Path) -> HookConfig {
     scan.finish(none)
 }
 
-/// The brot events of a `config.toml` `[hooks]` table, and whether any
+/// The brot commands of a `config.toml` `[hooks]` table, and whether any
 /// `[hooks.state.*]` entry records a `trusted_hash`. `Err` when the shape
 /// is not the documented one.
-fn codex_toml(hooks: &toml::Table) -> Result<(Option<Vec<String>>, bool), &'static str> {
-    let (mut events, mut found, mut trusted) = (Vec::new(), false, false);
+fn codex_toml(hooks: &toml::Table) -> Result<(Commands, bool), &'static str> {
+    let (mut commands, mut trusted) = (Commands::default(), false);
     for (key, value) in hooks {
         if key == "state" {
             let state = value.as_table().ok_or("hooks.state is not a table")?;
@@ -494,19 +528,18 @@ fn codex_toml(hooks: &toml::Table) -> Result<(Option<Vec<String>>, bool), &'stat
                 .and_then(toml::Value::as_array)
                 .ok_or("a [hooks] entry has no hooks list")?;
             for h in handlers {
-                let hit = match h.get("command") {
-                    Some(toml::Value::String(c)) => command_hook_event(c, Harness::Codex),
+                commands.push(match h.get("command") {
+                    Some(toml::Value::String(c)) => command_match(c, Harness::Codex),
                     Some(toml::Value::Array(a)) => {
                         let argv: Vec<&str> = a.iter().filter_map(toml::Value::as_str).collect();
-                        brot_hook_event(&argv, Harness::Codex)
+                        argv_match(&argv, Harness::Codex)
                     }
-                    _ => None,
-                };
-                push_event(&mut events, &mut found, hit);
+                    _ => CommandMatch::NoHook,
+                });
             }
         }
     }
-    Ok((found.then_some(events), trusted))
+    Ok((commands, trusted))
 }
 
 /// Codex: `hooks.json` (settings shape) and `config.toml` (`[hooks]`, with
@@ -523,8 +556,14 @@ fn codex(dir: &Path) -> HookConfig {
         match v.get("hooks").map(|h| settings_hooks(h, Harness::Codex)) {
             None => scan.shape(&fixed(&hooks_path), "no hooks object"),
             Some(Err(what)) => scan.shape(&fixed(&hooks_path), what),
-            Some(Ok(None)) => {}
-            Some(Ok(Some(events))) => found.push((hooks_path.clone(), events)),
+            Some(Ok(c)) => {
+                if c.unclear {
+                    scan.unclear(&fixed(&hooks_path));
+                }
+                if c.found {
+                    found.push((hooks_path.clone(), c.events));
+                }
+            }
         }
     }
     // `None`: the trust state could not be read.
@@ -547,9 +586,12 @@ fn codex(dir: &Path) -> HookConfig {
                         scan.shape(&fixed(&config_path), what);
                         None
                     }
-                    Ok((events, trusted)) => {
-                        if let Some(events) = events {
-                            found.push((config_path.clone(), events));
+                    Ok((c, trusted)) => {
+                        if c.unclear {
+                            scan.unclear(&fixed(&config_path));
+                        }
+                        if c.found {
+                            found.push((config_path.clone(), c.events));
                         }
                         Some(trusted)
                     }
@@ -666,21 +708,21 @@ fn muse(config: &Path, data: &Path) -> HookConfig {
                     continue;
                 }
             };
-            let (mut events, mut ids) = (Vec::new(), Vec::new());
+            let (mut commands, mut ids) = (Commands::default(), Vec::new());
             for h in hooks {
-                let mut found = false;
-                push_event(
-                    &mut events,
-                    &mut found,
-                    command_event(h.get("command"), Harness::Muse),
-                );
-                if found {
+                let hit = command_event(h.get("command"), Harness::Muse);
+                if matches!(hit, CommandMatch::Hook(_)) {
                     ids.push(h.get("id").and_then(Value::as_str).unwrap_or_default());
                 }
+                commands.push(hit);
+            }
+            if commands.unclear {
+                scan.unclear(&file);
             }
             if ids.is_empty() {
                 continue;
             }
+            let events = commands.events;
             let (trust, why) = if p.get("enabled").and_then(Value::as_bool) == Some(false) {
                 (
                     Trust::NotTrusted,
@@ -719,7 +761,7 @@ fn muse(config: &Path, data: &Path) -> HookConfig {
 
 /// OpenCode: the plugin files directly in `<config>/plugins/`. OpenCode has
 /// no command hooks: the plugin runs `brot` itself, so a file declares the
-/// hook when its text matches [`opencode_plugin_declares`]. A plugin listed
+/// hook when its text matches [`opencode_plugin_match`]. A plugin listed
 /// by package name in `opencode.json` is not read.
 fn opencode(dir: &Path) -> HookConfig {
     let mut scan = Scan::default();
@@ -763,9 +805,10 @@ fn opencode(dir: &Path) -> HookConfig {
         let Ok(Some(b)) = scan.bytes(&file) else {
             continue;
         };
-        match opencode_plugin_declares(&String::from_utf8_lossy(&b)) {
+        match opencode_plugin_match(&String::from_utf8_lossy(&b)) {
             SourceMatch::DoesNot => {}
             SourceMatch::Uncertain => scan.fail(&file, "could not be parsed with certainty"),
+            SourceMatch::Unclear => scan.unclear(&file),
             SourceMatch::Declares => {
                 let stem = path.file_stem().and_then(|s| s.to_str());
                 scan.sources.push(source(
