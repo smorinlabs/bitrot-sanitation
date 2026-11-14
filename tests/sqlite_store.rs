@@ -141,6 +141,7 @@ fn a_raw_negative_id_does_not_block_appends() {
             [],
         )
     };
+    insert("NULL", "first").expect("a normal append");
     insert("-1", "neg").expect("raw row with id -1");
     insert("NULL", "a").expect("an auto-ID append still works");
     insert("NULL", "b").expect("a second auto-ID append still works");
@@ -176,7 +177,7 @@ fn a_raw_negative_id_does_not_block_appends() {
     let count: i64 = conn
         .query_row("SELECT count(*) FROM action_log", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(count, 3);
+    assert_eq!(count, 4);
 }
 
 /// Design §3.1 pragmas and the `meta` rows written by migration 1.
