@@ -898,16 +898,28 @@ impl Services<'_> {
         })
     }
 
-    /// `object validate [--keep]` (FR-OBJ-5b).
+    /// `object validate [--keep]` (FR-OBJ-5b): only an agent or a human
+    /// validates, so a `hook` or `unattributed` caller is refused.
     ///
     /// # Errors
-    /// `BROT301`; storage failure.
+    /// `BROT402` for a `hook` or `unattributed` caller; `BROT301`; storage
+    /// failure.
     pub fn object_validate(
         &self,
         caller: &Caller,
         id: ObjectId,
         keep: bool,
     ) -> Result<ObjectSummary, BrotError> {
+        if !caller.source.is_explicit() {
+            return Err(BrotError::new(
+                ErrorCode::TrustRefused,
+                format!(
+                    "a {} caller cannot validate {id}; an agent or a human must",
+                    caller.source
+                ),
+            )
+            .with_hint("run it from an agent session or a terminal"));
+        }
         let now = self.now();
         store::write(self.store, |tx| {
             require_object(tx, id)?;
@@ -1115,5 +1127,103 @@ impl Services<'_> {
                 summary: session_summary(r, row)?,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fakes::{FakeFs, FakeGit, FixedClock};
+    use crate::store::InMemoryStore;
+    use crate::types::builtin_registry;
+
+    const PATH: &str = "/Users/s/tmp/out.csv";
+
+    struct World {
+        store: InMemoryStore,
+        types: TypeRegistry,
+        fs: FakeFs,
+        git: FakeGit,
+        clock: FixedClock,
+        host: HostFacts,
+    }
+
+    impl World {
+        fn new() -> Self {
+            let fs = FakeFs::new();
+            fs.dir("/Users/s/tmp").file(PATH);
+            Self {
+                store: InMemoryStore::new(),
+                types: builtin_registry(),
+                fs,
+                git: FakeGit::new(),
+                clock: FixedClock::default_start(),
+                host: HostFacts {
+                    hostname: "host-a".to_owned(),
+                    os_user: "s".to_owned(),
+                    brot_version: "0.2.0".to_owned(),
+                },
+            }
+        }
+
+        fn svc(&self) -> Services<'_> {
+            Services {
+                store: &self.store,
+                types: &self.types,
+                ports: Ports {
+                    fs: &self.fs,
+                    git: &self.git,
+                },
+                clock: &self.clock,
+                host: &self.host,
+            }
+        }
+
+        fn register(&self, source: Source) -> ObjectSummary {
+            self.svc()
+                .register(
+                    &caller(source),
+                    &RegisterRequest {
+                        type_key: "file".to_owned(),
+                        raw: RawLocator::new(PATH, "/Users/s"),
+                        origin: "test".to_owned(),
+                        note: None,
+                        blockers: Vec::new(),
+                    },
+                )
+                .unwrap()
+                .object
+        }
+
+        fn object(&self, id: ObjectId) -> ObjectRow {
+            store::read(&self.store, |r| require_object(r, id)).unwrap()
+        }
+    }
+
+    fn caller(source: Source) -> Caller {
+        Caller {
+            session: None,
+            source,
+        }
+    }
+
+    #[test]
+    fn validate_refuses_hook_and_unattributed_callers() {
+        let w = World::new();
+        let id = w.register(Source::Hook).id;
+        for source in [Source::Unattributed, Source::Hook] {
+            let e = w
+                .svc()
+                .object_validate(&caller(source), id, false)
+                .unwrap_err();
+            assert_eq!(e.code, ErrorCode::TrustRefused, "{source}");
+            assert!(w.object(id).needs_validation, "{source}");
+        }
+        for source in [Source::Agent, Source::AgentRequested, Source::Human] {
+            let w = World::new();
+            let id = w.register(Source::Hook).id;
+            let o = w.svc().object_validate(&caller(source), id, false).unwrap();
+            assert!(!o.needs_validation, "{source}");
+        }
     }
 }

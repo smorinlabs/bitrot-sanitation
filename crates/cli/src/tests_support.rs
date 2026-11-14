@@ -315,4 +315,8 @@ fn failures_map_to_codes() {
         out,
         "obj_1  file  /Users/s/tmp/out.csv  active  (unattributed, needs validation)\n"
     );
+    assert_eq!(
+        no_tty.err(&["brot", "object", "validate", "obj_1"]),
+        "BROT402"
+    );
 }
