@@ -499,7 +499,8 @@ fn primitives_round_trip(store: &dyn Store) {
 }
 
 /// FR-OBJ-4b, design §2: a write that neither changes the status nor checks
-/// it moves `updated_at` but leaves `status_checked_at` alone.
+/// it (note, validate) moves `updated_at` but leaves `status_checked_at`
+/// alone.
 fn status_checked_at_tracks_checks(store: &dyn Store) {
     let w = World::new();
     let svc = w.services(store);
@@ -516,5 +517,6 @@ fn status_checked_at_tracks_checks(store: &dyn Store) {
     let validated = svc
         .object_validate(&human, first.id, false)
         .expect("validate");
-    assert!(validated.status_checked_at > first.status_checked_at);
+    assert_eq!(validated.status_checked_at, first.status_checked_at);
+    assert!(validated.updated_at > noted.updated_at);
 }

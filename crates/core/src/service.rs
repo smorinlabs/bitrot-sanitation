@@ -529,7 +529,8 @@ impl Services<'_> {
 
     /// Recompute and write an object's status (design §3.5).
     /// `status_checked_at` moves only when the status changes or `checked`
-    /// says this write confirmed it against the facts (design §2, FR-OBJ-4b);
+    /// says this write confirmed it against the facts by an existence check
+    /// (design §2, FR-OBJ-4b);
     /// `updated_at` moves on every write.
     fn refresh(
         tx: &mut dyn StoreTx,
@@ -987,7 +988,7 @@ impl Services<'_> {
                 &now,
             )?;
             let requested = keep.then_some((Status::Keep, "validated: keep"));
-            Self::refresh(tx, id, requested, Some(false), true, &now)
+            Self::refresh(tx, id, requested, Some(false), false, &now)
         })
     }
 
@@ -1406,10 +1407,11 @@ mod tests {
         assert!(after_block.status_checked_at > checked, "status change");
 
         let o = svc.object_validate(&human, id, false).unwrap();
-        assert!(
-            o.status_checked_at > after_block.status_checked_at,
-            "validate is a check"
+        assert_eq!(
+            o.status_checked_at, after_block.status_checked_at,
+            "validate runs no existence check"
         );
+        assert!(o.updated_at > after_block.updated_at, "validate is a write");
     }
 
     #[test]
