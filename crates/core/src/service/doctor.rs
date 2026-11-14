@@ -236,6 +236,47 @@ pub struct CleaningSection {
     pub recovery: &'static str,
 }
 
+/// A `branch-merged` blocker written before P03 (review D5): its stored
+/// reference is the raw `--ref` text, without the repository and base, so
+/// it evaluates `unknown` forever. Detected by the simple rule that the
+/// reference has no ` into `.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LegacyBlocker {
+    /// `blk_<n>`.
+    pub id: BlockerId,
+    /// The blocked object.
+    pub object: ObjectId,
+    /// The stored reference.
+    pub reference: String,
+    /// What to do about it.
+    pub advice: String,
+}
+
+fn legacy_blockers(blockers: &[BlockerRow]) -> Vec<LegacyBlocker> {
+    blockers
+        .iter()
+        .filter(|b| {
+            b.kind == crate::model::BlockerKind::Checked
+                && b.condition == Some(ConditionKind::BranchMerged)
+                && b.state != BlockerState::Resolved
+        })
+        .filter_map(|b| {
+            let reference = b.reference.clone().unwrap_or_default();
+            (!reference.contains(" into ")).then(|| LegacyBlocker {
+                id: b.id,
+                object: b.object_id,
+                advice: format!(
+                    "written before P03 and never evaluated; resolve it with 'brot blocker \
+                     resolve {}' and add it again with 'brot blocker add {} --condition \
+                     branch-merged --ref <branch> --base <base>'",
+                    b.id, b.object_id
+                ),
+                reference,
+            })
+        })
+        .collect()
+}
+
 /// What `--fix` cannot do yet for objects stuck in `cleaning`.
 pub const CLEANING_RECOVERY: &str =
     "recovery of objects stuck in cleaning is not available yet (it arrives with clean, P05)";
@@ -266,6 +307,9 @@ pub struct DoctorReport {
     /// `--discover` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discover: Option<DiscoverSection>,
+    /// `branch-merged` blockers from before P03; absent when none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub legacy_blockers: Vec<LegacyBlocker>,
     /// Corrections recommended (or written, with `--fix`): objects plus
     /// sessions whose liveness changes.
     pub changes: usize,
@@ -293,6 +337,7 @@ impl DoctorReport {
                 recovery: CLEANING_RECOVERY,
             },
             discover: None,
+            legacy_blockers: Vec::new(),
             changes: 0,
         }
     }
@@ -494,6 +539,7 @@ impl Services<'_> {
             sessions: liveness.sessions,
             cleaning,
             discover,
+            legacy_blockers: legacy_blockers(&blockers),
             changes,
         };
         let detail = |report: &DoctorReport| {
@@ -1106,6 +1152,54 @@ mod tests {
             status(file),
             Status::Blocked,
             "the blocker is still tracked"
+        );
+    }
+
+    /// D5: `branch-merged` blockers written before P03 (raw `--ref`
+    /// text, no ` into `) are listed with the advice to add them again.
+    #[test]
+    fn legacy_branch_merged_blockers_are_listed() {
+        let w = World::new();
+        let o = w.register(&human(), "file", "/r/x/a");
+        let legacy = store::write(&w.store, |tx| {
+            tx.insert_blocker(
+                o,
+                &crate::model::NewBlocker {
+                    kind: crate::model::BlockerKind::Checked,
+                    condition: Some(ConditionKind::BranchMerged),
+                    reference: Some("feat".to_owned()),
+                    text: None,
+                },
+                None,
+                "t",
+            )
+        })
+        .unwrap();
+        w.svc()
+            .blocker_add(
+                &human(),
+                o,
+                &BlockerSpec::Checked {
+                    condition: ConditionKind::BranchMerged,
+                    reference: "feat".to_owned(),
+                    base: Some("main".to_owned()),
+                },
+                Path::new("/r/x"),
+            )
+            .unwrap();
+        let r = w.doctor(&human(), &w.request(&|_| {}));
+        assert_eq!(
+            r.legacy_blockers,
+            vec![LegacyBlocker {
+                id: legacy,
+                object: o,
+                reference: "feat".to_owned(),
+                advice: format!(
+                    "written before P03 and never evaluated; resolve it with 'brot blocker \
+                     resolve {legacy}' and add it again with 'brot blocker add {o} --condition \
+                     branch-merged --ref <branch> --base <base>'"
+                ),
+            }]
         );
     }
 

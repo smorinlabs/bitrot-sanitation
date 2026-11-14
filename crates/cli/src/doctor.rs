@@ -202,6 +202,13 @@ pub(crate) fn table(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
             d.cleaning.recovery
         )?;
     }
+    for b in &d.legacy_blockers {
+        writeln!(
+            out,
+            "{} on {}: branch-merged '{}' {}",
+            b.id, b.object, b.reference, b.advice
+        )?;
+    }
     if let Some(disc) = &d.discover {
         if disc.candidates.is_empty() {
             writeln!(out, "discover: no unregistered candidates found")?;
