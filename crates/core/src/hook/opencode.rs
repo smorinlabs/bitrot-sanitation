@@ -146,7 +146,12 @@ fn tool(
                 .and_then(Value::as_i64);
             Ok(ToolUse::Shell {
                 command,
-                cwd: path_at(v, "/input/workdir").or_else(|| directory.cloned()),
+                // A relative `workdir` is unknown (design §10.3), never the
+                // session directory; only an absent one falls back to it.
+                cwd: match str_at(v, "/input/workdir") {
+                    Some(_) => path_at(v, "/input/workdir"),
+                    None => directory.cloned(),
+                },
                 failed: !completed || exit != Some(0),
                 output: str_at(v, "/result/output/output").map(str::to_owned),
             })

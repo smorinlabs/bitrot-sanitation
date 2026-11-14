@@ -128,7 +128,12 @@ fn tool(
                 .and_then(Value::as_i64);
             Ok(ToolUse::Shell {
                 command,
-                cwd: path_at(v, "/tool_input/workdir").or_else(|| cwd.map(Path::to_path_buf)),
+                // A relative `workdir` is unknown (design §10.3), never the
+                // session directory; only an absent one falls back to it.
+                cwd: match str_at(v, "/tool_input/workdir") {
+                    Some(_) => path_at(v, "/tool_input/workdir"),
+                    None => cwd.map(Path::to_path_buf),
+                },
                 failed: failed || exit != Some(0),
                 output: result
                     .as_ref()
