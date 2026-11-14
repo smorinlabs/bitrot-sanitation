@@ -157,6 +157,33 @@ pub enum Command {
     Db(DbCmd),
     /// Recompute statuses from the facts and report what is stale (`--fix` writes)
     Doctor(DoctorArgs),
+    /// Harness hook entry point (hidden; see `brot help hook`)
+    #[command(hide = true, long_about = HOOK_ABOUT)]
+    Hook(HookArgs),
+}
+
+const HOOK_ABOUT: &str = "Harness hook entry point (design §10). A harness plugin runs \
+`brot hook <HARNESS> <EVENT>` with the event's JSON payload (at most 1 MiB) on stdin. \
+`hook` must be the first argument.
+
+The hook never prompts and never writes to stderr. It prints to stdout only what the \
+harness expects for that event, and it always exits 0: a malformed payload, an unknown \
+event, a locked or outdated database, or a crash is appended to $XDG_STATE_HOME/brot/hook.log \
+instead. It never creates or migrates the database. Unknown event names, such as pre-tool, \
+are accepted and ignored.
+
+Events: claude-code, codex, muse: session-start, session-end, post-tool-use, \
+post-tool-use-failure, subagent-start, subagent-stop, post-compact. opencode: \
+session-created, session-forked, execution-ended, session-deleted, tool-after.";
+
+/// `brot hook` arguments. Free strings: an unknown harness or event is
+/// handled fail-open by the facade, never rejected by the parser.
+#[derive(Debug, Args)]
+pub struct HookArgs {
+    /// claude-code, codex, muse, or opencode
+    pub harness: String,
+    /// The harness event, for example session-start
+    pub event: String,
 }
 
 /// `brot doctor` arguments (design §12.1a; FR-STAT-3, 9, 10).
@@ -574,6 +601,12 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             return Err(BrotError::new(
                 bitrot_sanitation_core::ErrorCode::Unexpected,
                 "doctor is dispatched before the store is opened",
+            ));
+        }
+        Command::Hook(_) => {
+            return Err(BrotError::new(
+                bitrot_sanitation_core::ErrorCode::Usage,
+                "'hook' must be the first argument: brot hook <harness> <event>",
             ));
         }
         Command::Object(ObjectCmd::Adopt { id }) => Rendered::Object(svc.object_adopt(caller, id)?),

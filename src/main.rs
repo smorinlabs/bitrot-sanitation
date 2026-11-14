@@ -239,13 +239,19 @@ impl Parts {
 }
 
 fn main() -> ExitCode {
+    // `brot hook` is fail-open (FR-HOOK-8): it runs before anything below
+    // that could fail, print, or install a handler.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if bitrot_sanitation::hook::is_invocation(&args) {
+        return bitrot_sanitation::hook::run(&args);
+    }
     let signals = Signals::install();
     let committed = Arc::new(AtomicBool::new(false));
 
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut out = io::stdout().lock();
         let parts = runtime_parts(&signals, &committed);
-        bitrot_sanitation_cli::run(std::env::args_os(), &parts.runtime(), &mut out)
+        bitrot_sanitation_cli::run(args, &parts.runtime(), &mut out)
             .and_then(|()| out.flush().map_err(CliError::Stdout))
     }));
 

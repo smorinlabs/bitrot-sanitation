@@ -1,0 +1,273 @@
+//! The `brot hook <harness> <event>` process boundary (design §10.1, §5,
+//! §14; FR-HOOK-1, 8).
+//!
+//! `main` routes here before anything a normal command does (argument
+//! parsing, context resolution, configuration, the stderr logger), so none
+//! of those can fail a hook. Every path returns exit status 0:
+//!
+//! - The panic hook is replaced, so a panic prints nothing; it is caught,
+//!   logged, and written to `crash.jsonl`.
+//! - Nothing is written to stderr. `tracing` writes to `hook.log`
+//!   (`$XDG_STATE_HOME/brot/hook.log`), a plain append-only file; when it
+//!   cannot be opened, log lines are dropped.
+//! - stdin is read only when it is not a terminal, and at most
+//!   [`MAX_PAYLOAD`] + 1 bytes are kept.
+//! - The database is opened with [`SqliteStore::open_unmigrated`] and the
+//!   250 ms hook busy wait: a missing database is not created, a schema
+//!   behind is not migrated, and the WAL mode is not converted. The event
+//!   is then parsed and logged but not recorded.
+//! - Signals keep their default disposition: a harness that kills a slow
+//!   hook ends it, which loses at most one event.
+//! - Log lines carry the harness, event, outcome, and reason, never payload
+//!   or command text.
+
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, IsTerminal, Read, Write};
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bitrot_sanitation_core::hook::dispatch::{HookReport, HookRequest, RecordOnly, handle};
+use bitrot_sanitation_core::hook::output::render;
+use bitrot_sanitation_core::hook::{HookEnv, MAX_NAME, MAX_PAYLOAD, bounded};
+use bitrot_sanitation_core::model::{Harness, format_ts};
+use bitrot_sanitation_core::store::Store;
+
+use crate::paths::Dirs;
+use crate::sqlite::{SqliteStore, Unmigrated};
+use crate::{BUILD_INFO, crash, database_path, logging};
+
+/// The hook process's busy wait (design §5).
+pub const HOOK_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Whether `args` is a hook invocation: `hook` is the first argument and no
+/// help was asked for (`brot hook --help` goes to the normal help).
+#[must_use]
+pub fn is_invocation(args: &[OsString]) -> bool {
+    args.get(1).is_some_and(|a| a == "hook")
+        && !args.iter().skip(2).any(|a| a == "-h" || a == "--help")
+}
+
+/// Run one hook. Always exits 0.
+#[must_use]
+pub fn run(args: &[OsString]) -> ExitCode {
+    panic::set_hook(Box::new(|_| {}));
+    let dirs = Dirs::from_process_env().ok();
+    install_log(dirs.as_ref().map(Dirs::hook_log));
+    let arg = |i: usize| args.get(i).map(|a| bounded(&a.to_string_lossy(), MAX_NAME));
+    let (harness, event) = (arg(2), arg(3));
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+        body(harness.as_deref(), event.as_deref(), dirs.as_ref());
+    }));
+    if let Err(payload) = outcome {
+        let cause = payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic".to_owned());
+        tracing::error!(
+            harness = harness.as_deref().unwrap_or("-"),
+            event = event.as_deref().unwrap_or("-"),
+            "panic caught at the hook boundary: {cause}"
+        );
+        if let Some(d) = &dirs {
+            crash::record(
+                &d.crash_log(),
+                BUILD_INFO.version,
+                BUILD_INFO.commit,
+                &[cause],
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn body(harness: Option<&str>, event: Option<&str>, dirs: Option<&Dirs>) {
+    let Some(name) = harness else {
+        tracing::warn!("no harness given; nothing recorded");
+        return;
+    };
+    let harness = match name.parse::<Harness>() {
+        Ok(h) if h != Harness::Other => h,
+        _ => {
+            tracing::warn!(harness = name, "unknown harness; nothing recorded");
+            return;
+        }
+    };
+    let Some(event) = event else {
+        tracing::warn!(harness = name, "no event given; nothing recorded");
+        return;
+    };
+    let payload = read_stdin();
+    #[cfg(debug_assertions)]
+    if std::env::var_os("BROT_HOOK_TEST_PANIC").is_some() {
+        panic!("injected test panic (BROT_HOOK_TEST_PANIC, debug builds only)");
+    }
+    let env = HookEnv {
+        muse_session_id: var("MUSE_SESSION_ID"),
+    };
+    let (store, store_problem) = match open_store(dirs) {
+        Ok(s) => (Some(s), None),
+        Err(p) => (None, Some(p)),
+    };
+    let req = HookRequest {
+        harness,
+        event,
+        payload: &payload,
+        env: &env,
+        plugin_version: plugin_version(),
+        received_at: format_ts(jiff::Timestamp::now()),
+    };
+    let report = handle(store.as_ref().map(|s| s as &dyn Store), &RecordOnly, &req);
+    if report.needs_log() {
+        log_report(harness, event, &report, store_problem.as_deref());
+    }
+    if let Some(text) = render(harness, event, &report.output) {
+        // A closed stdout loses the context, never the exit status.
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "{text}").and_then(|()| out.flush());
+    }
+}
+
+fn log_report(harness: Harness, event: &str, report: &HookReport, store_problem: Option<&str>) {
+    let mut why: Vec<String> = Vec::new();
+    if let Some(r) = &report.ignored {
+        why.push(format!("ignored: {}", ignore_label(r)));
+    }
+    if let Some(p) = &report.problem {
+        why.push(p.clone());
+    }
+    if let Some(p) = store_problem {
+        why.push(format!("not recorded: {p}"));
+    }
+    tracing::warn!(
+        harness = harness.as_str(),
+        event,
+        outcome = report.outcome.as_str(),
+        "{}",
+        why.join("; ")
+    );
+}
+
+fn ignore_label(r: &bitrot_sanitation_core::hook::IgnoreReason) -> String {
+    serde_json::to_value(r)
+        .ok()
+        .and_then(|v| v["reason"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "ignored".to_owned())
+}
+
+fn var(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+/// At most [`MAX_PAYLOAD`] + 1 bytes of stdin; nothing from a terminal.
+/// The rest of an oversized payload is drained, so the harness's write
+/// does not fail on a closed pipe.
+fn read_stdin() -> Vec<u8> {
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    let mut lock = stdin.lock();
+    let limit = u64::try_from(MAX_PAYLOAD).unwrap_or(u64::MAX) + 1;
+    let _ = (&mut lock).take(limit).read_to_end(&mut buf);
+    if buf.len() > MAX_PAYLOAD {
+        let _ = io::copy(&mut lock, &mut io::sink());
+    }
+    buf
+}
+
+fn open_store(dirs: Option<&Dirs>) -> Result<SqliteStore, String> {
+    let dirs = dirs.ok_or_else(|| "no home directory".to_owned())?;
+    let path = database_path(dirs, std::env::var_os("BROT_DB"));
+    match SqliteStore::open_unmigrated(&path, HOOK_BUSY_TIMEOUT, Arc::new(|| false)) {
+        Ok(Unmigrated::Current(s)) => Ok(s),
+        Ok(Unmigrated::Missing) => Err(format!(
+            "no database at {}; a hook never creates one",
+            path.display()
+        )),
+        Ok(Unmigrated::Behind(v)) => Err(format!(
+            "database schema v{v} is behind; a hook never migrates (run 'brot doctor --fix')"
+        )),
+        Err(e) => Err(format!("{}: {}", e.code, e.message)),
+    }
+}
+
+/// The installed plugin's version (design §15 DEP-03): the manifest under
+/// the plugin root the harness exports to plugin hooks. Best-effort: any
+/// failure gives `None`.
+fn plugin_version() -> Option<String> {
+    const ROOTS: [&str; 3] = ["MUSE_PLUGIN_ROOT", "CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT"];
+    const MANIFESTS: [&str; 3] = [
+        ".claude-plugin/plugin.json",
+        ".muse-plugin/plugin.json",
+        ".codex-plugin/plugin.json",
+    ];
+    ROOTS.iter().filter_map(|k| var(k)).find_map(|root| {
+        MANIFESTS
+            .iter()
+            .find_map(|m| manifest_version(&Path::new(&root).join(m)))
+    })
+}
+
+fn manifest_version(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut text = String::new();
+    file.take(64 * 1024).read_to_string(&mut text).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v["version"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| bounded(s, MAX_NAME))
+}
+
+/// Install the `hook.log` subscriber (design §14): the same level ladder as
+/// stderr logging (`BROT_LOG_LEVEL`, default `warn`), no ANSI colors.
+fn install_log(path: Option<PathBuf>) {
+    let file = path.and_then(|p| open_log(&p).ok());
+    let env = std::env::var("BROT_LOG_LEVEL").ok();
+    let filter = tracing_subscriber::EnvFilter::try_new(logging::directive(None, env.as_deref()))
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_target(false);
+    let _ = match file {
+        Some(f) => builder.with_writer(Mutex::new(f)).try_init(),
+        None => builder.with_writer(io::sink).try_init(),
+    };
+}
+
+fn open_log(path: &Path) -> io::Result<File> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<OsString> {
+        v.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn only_a_leading_hook_without_help_is_a_hook() {
+        assert!(is_invocation(&args(&["brot", "hook", "claude-code", "x"])));
+        assert!(is_invocation(&args(&["brot", "hook"])));
+        assert!(!is_invocation(&args(&["brot", "hook", "--help"])));
+        assert!(!is_invocation(&args(&["brot", "-q", "hook", "a", "b"])));
+        assert!(!is_invocation(&args(&["brot", "help", "hook"])));
+        assert!(!is_invocation(&args(&["brot"])));
+    }
+}
