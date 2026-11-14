@@ -14,8 +14,12 @@ brot hook <harness> <event>
 
 - `hook` must be the first argument. `<harness>` is `claude-code`, `codex`, `muse` or `opencode`.
 - The payload is JSON on stdin, at most 1 MiB (1,048,576 bytes). A longer payload is drained and recorded as an error. stdin that is a terminal is not read.
+- **The plugin must close stdin after writing the payload.** brot reads stdin to end-of-file. If the pipe stays open, the hook waits until its deadline: **1 s** for the whole run, after which it writes one line to `hook.log` and exits 0 having recorded nothing, so the event is lost and the harness waited about a second. Claude Code, Codex and Muse close stdin themselves; the OpenCode plugin must end the stream it writes.
+- An event name brot does not handle is never read from stdin, so its payload may be anything, and an open pipe does not delay it.
+- Session and subagent IDs must be at most 256 bytes with no control character; otherwise the event is recorded as `error`. A directory (`cwd`, `transcript_path`, a tool's working directory, OpenCode's `directory`) is used only when absolute; a relative one is treated as absent.
+- Claude Code, Codex and Muse payloads carry `hook_event_name`; when it does not name the event on the command line (`PostToolUse` for `post-tool-use`), the event is recorded as `error`.
 - The process's working directory does not matter. brot takes the session's directory from the payload, and uses it to find a project configuration file.
-- An event name brot does not handle is accepted, recorded as `ignored`, and prints nothing. A plugin may therefore declare an event, such as `pre-tool`, before brot handles it (design §15, C-1).
+- An event name brot does not handle is accepted, recorded as `ignored`, prints nothing, and writes no `hook.log` line (it is logged only at `debug`). A plugin may therefore declare an event, such as `pre-tool`, before brot handles it (design §15, C-1).
 
 ## 2. Events to declare, per harness
 
@@ -51,6 +55,7 @@ Declare in `hooks.json` or `[hooks]` in `config.toml`, as `[[hooks.<Event>]]` wi
 
 No Codex payload has been captured (P04-TS01; `tests/fixtures/hooks/codex/README.md`). The adapter follows Codex's documentation, so these hold until a capture replaces them:
 
+- **Subagent events record both sessions and no link.** The documentation says `session_id` is the parent and `agent_id` the child, but Muse, which looks alike, puts the child in `session_id`. Link direction unverified; no link is recorded.
 - **Shell commands register nothing.** The `Bash` `tool_response` shape is undocumented, so a command counts as failed unless the response carries `exit_code: 0`. Session, subagent and compaction events are recorded normally.
 - **`apply_patch` is ignored.** One patch can touch several files, and its response is undocumented.
 - **No harness PID and no `/clear` link.** Codex's process chain and `/clear` event order (V2, V8) are unknown, so `harness_pid` stays empty and the same-process `continues` rule is off for Codex.
@@ -153,7 +158,8 @@ The text is at most 25 lines and 5,025 characters: at most 10 items per list, ea
 
 ## 5. Guarantees
 
-- **Exit status 0, always.** A malformed payload, an unknown harness or event, a missing, locked or older-schema database, an unreadable configuration and a panic all exit 0. Failures go to `$XDG_STATE_HOME/brot/hook.log`, which never holds payload or command text.
+- **Exit status 0, always.** A malformed payload, an unknown harness or event, a missing, locked or older-schema database, an unreadable configuration and a panic all exit 0. Failures go to `$XDG_STATE_HOME/brot/hook.log`, which never holds payload or command text, or a path. Past 1 MiB, `hook.log` is renamed to `hook.log.1`, replacing the previous copy, so the two files hold at most about 2 MiB; concurrent hooks rotate once and lose no line.
+- **A deadline of 1 s for the whole run** (above). It is the design's `session-start` and `session-end` budget; a normal run takes the 250 ms busy wait at most plus a few milliseconds.
 - **Nothing on stderr.**
 - **Nothing on stdout** except §4.
 - **No prompt, no terminal input.**
