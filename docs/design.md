@@ -86,9 +86,9 @@ The library writes to no process stream and installs no signal handler (R67 laye
 
 | Type | Canonical locator | Example `locator_key` |
 |---|---|---|
-| `file`, `directory` | Absolute path, with the parent `realpath`-resolved and the final component kept as given (so a symlink is registered as the link, not its target) | `file:/Users/s/tmp/out.csv` |
+| `file`, `directory` | Absolute path, with the parent `realpath`-resolved and the final component not followed (so a symlink is registered as the link, not its target). As built (v0.2.1): an existing final component takes the spelling its parent directory stores when the typed name differs only by case and exactly one entry matches, so `F.TXT` and `f.txt` are one object on a case-insensitive volume. A missing component, an ambiguous match, or an unlistable parent keeps the typed name. Unicode normalization (NFC vs NFD) is not folded. | `file:/Users/s/tmp/out.csv` |
 | `worktree` | `realpath` of the worktree root, plus the common git dir of its primary repo | `worktree:/Users/s/c/x-fix?repo=/Users/s/c/x/.git` |
-| `branch` | Primary repo common dir + full ref; a remote branch adds the remote name and the remote URL | `branch:/Users/s/c/x/.git#refs/heads/fix` · `branch:/Users/s/c/x/.git#refs/heads/fix@origin=https://github.com/o/x.git` |
+| `branch` | Primary repo common dir + full ref; a remote branch adds the remote name and the remote URL. As built (v0.2.1): userinfo is stripped from a `scheme://` URL before it is stored; scp-style addresses and query strings are kept as git returns them. Existence of a remote branch is read from the local remote-tracking ref only (no network): present means exists, and the `BROT503` refusal from `object mark-cleaned` hints at `git fetch --prune <remote>`; absent means unknown | `branch:/Users/s/c/x/.git#refs/heads/fix` · `branch:/Users/s/c/x/.git#refs/heads/fix@origin=https://github.com/o/x.git` |
 | `pr` | `https://<host>/<owner>/<repo>/pull/<n>`, lowercased host, no trailing parts | `pr:https://github.com/o/x/pull/12` |
 | `cloud` | provider / account-or-project / region / resource type / resource ID (FR-CLOUD-1) | `cloud:gcp/my-proj/us-central1/run.service/api` |
 | `custom` | subtype + caller-supplied exact string | `custom:fly-volume/vol_123` |
