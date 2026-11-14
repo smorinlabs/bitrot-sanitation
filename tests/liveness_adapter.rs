@@ -10,8 +10,26 @@ use bitrot_sanitation::adapters::SystemLiveness;
 use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::ports::LivenessPort;
 
+/// Whether `ps` and `sleep` can run here; the test skips otherwise.
+fn have_tools() -> bool {
+    let ok = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    ok("ps", &["-o", "pid=", "-p", &std::process::id().to_string()]) && ok("sleep", &["0"])
+}
+
 #[test]
 fn a_child_process_is_seen_running_then_gone() {
+    if !have_tools() {
+        println!("skipped: `ps` or `sleep` is not available");
+        return;
+    }
     let mut child = Command::new("sleep")
         .arg("30")
         .stdin(Stdio::null())
