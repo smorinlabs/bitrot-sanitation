@@ -7,13 +7,17 @@
 //!
 //! - **Detached.** `process_group(0)` puts the child in its own process
 //!   group, so a harness that waits on or signals the hook's group does not
-//!   reach it. It has no terminal: stdin is the lock file below, stdout is
-//!   null, and stderr is appended to `hook.log` (or null when that cannot
-//!   be opened), so it writes nothing to the harness's streams.
-//! - **Bounded.** Each `gh` call is bounded at 30 s (`GhCli`), and the child
-//!   exits after [`REFRESH_DEADLINE`] whatever it is doing (the CLI's
-//!   watchdog for `--trigger session-start`). An exit mid-write loses only
-//!   the uncommitted transaction.
+//!   reach it. It has no terminal: stdin is the lock file below, stdout and
+//!   stderr are null, so it writes nothing to the harness's streams. A
+//!   failure is logged to `hook.log` as its error code only
+//!   ([`log_failure`]): messages can carry configuration paths, which
+//!   `hook.log` never does.
+//! - **Bounded.** Each `gh` call is bounded at 30 s (`GhCli`). At
+//!   [`REFRESH_DEADLINE`] the child's watchdog (`main`, for `--trigger
+//!   session-start`) raises its termination flag, as SIGTERM would: a `gh`
+//!   call in flight is killed and nothing is written. After
+//!   [`REFRESH_GRACE`] more it exits regardless; an exit mid-write loses
+//!   only the uncommitted transaction.
 //! - **No pile-up.** A lock file per session,
 //!   `$XDG_STATE_HOME/brot/refresh/ses_<n>.lock`, is locked with
 //!   [`File::try_lock`] before the spawn. A held lock means a refresh for
@@ -23,6 +27,7 @@
 //!   gap between the hook's check and the child's run.
 
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -31,8 +36,30 @@ use bitrot_sanitation_core::model::SessionId;
 use bitrot_sanitation_core::ports::RefreshPort;
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 
-/// How long the refresh child may run before its watchdog ends it.
+/// How long the refresh child may run before its watchdog stops it.
 pub const REFRESH_DEADLINE: Duration = Duration::from_secs(120);
+/// How long the watchdog then waits for an orderly stop before exiting.
+pub const REFRESH_GRACE: Duration = Duration::from_secs(5);
+
+/// Append `refresh failed: <code>` to `hook.log`, best-effort: the refresh
+/// child's stderr is null, and only the code is logged.
+pub fn log_failure(code: ErrorCode) {
+    let Ok(dirs) = crate::paths::Dirs::from_process_env() else {
+        return;
+    };
+    let path = dirs.hook_log();
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    if let Ok(mut f) = options.open(&path) {
+        let ts = bitrot_sanitation_core::model::format_ts(jiff::Timestamp::now());
+        let _ = writeln!(f, "{ts}  WARN background refresh failed: {code}");
+    }
+}
 
 /// Starts the refresh child (see the module docs).
 #[derive(Debug, Clone)]
@@ -41,22 +68,10 @@ pub struct SpawnRefresh {
     pub exe: PathBuf,
     /// `$XDG_STATE_HOME/brot/refresh`.
     pub lock_dir: PathBuf,
-    /// `$XDG_STATE_HOME/brot/hook.log`, the child's stderr.
-    pub log: PathBuf,
 }
 
 fn io(what: &str, e: &std::io::Error) -> BrotError {
     BrotError::new(ErrorCode::Io, format!("{what}: {}", e.kind()))
-}
-
-impl SpawnRefresh {
-    fn stderr(&self) -> Stdio {
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log)
-            .map_or_else(|_| Stdio::null(), Stdio::from)
-    }
 }
 
 impl RefreshPort for SpawnRefresh {
@@ -86,7 +101,7 @@ impl RefreshPort for SpawnRefresh {
         ])
         .stdin(Stdio::from(lock))
         .stdout(Stdio::null())
-        .stderr(self.stderr());
+        .stderr(Stdio::null());
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         // The child is never waited for: the hook exits right after, and

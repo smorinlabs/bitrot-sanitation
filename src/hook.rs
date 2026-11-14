@@ -190,7 +190,6 @@ fn dispatch(store: &SqliteStore, dirs: Option<&Dirs>, req: &HookRequest<'_>) -> 
         Some(SpawnRefresh {
             exe: std::env::current_exe().ok()?,
             lock_dir: d.state_dir().join("refresh"),
-            log: d.hook_log(),
         })
     }));
     let handler = HookHandler {

@@ -276,10 +276,20 @@ fn a_cleared_blocker_appears_once_after_it_clears() {
         "open agent blocker: {first}"
     );
 
-    // `late` clears and the agent blocker is resolved after it.
+    // `late` clears, and the agent blocker is resolved from outside the
+    // scope (a human, no session) after it.
     w.fs.remove("/w/late");
     w.evaluate("A");
-    w.resolve("A", manual);
+    w.svc()
+        .blocker_resolve(
+            &Caller {
+                session: None,
+                source: Source::Human,
+            },
+            manual,
+            None,
+        )
+        .unwrap();
     let second = w.start("A").unwrap();
     assert!(
         !second.contains(&format!("{early} ")),
@@ -288,11 +298,21 @@ fn a_cleared_blocker_appears_once_after_it_clears() {
     assert!(second.contains(&format!("{late} ")), "{second}");
     assert!(
         second.contains(&format!("{manual} ")) && second.contains("resolved"),
-        "a resolved agent blocker is a cleared blocker: {second}"
+        "a blocker resolved elsewhere is a cleared blocker: {second}"
     );
 
     // Nothing new: nothing printed.
     assert_eq!(w.start("A"), None);
+}
+
+#[test]
+fn a_blocker_the_scope_resolved_itself_is_not_listed() {
+    let w = World::new();
+    let o = w.register("A", "/w/a.txt", Source::Agent);
+    let g = w.agent_blocker("A", o, "ask the owner");
+    assert!(w.start("A").unwrap().contains(&format!("{g} ")));
+    w.resolve("A", g);
+    assert_eq!(w.start("A"), None, "A resolved {g} itself");
 }
 
 #[test]

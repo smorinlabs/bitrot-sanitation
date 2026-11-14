@@ -264,12 +264,18 @@ fn main() -> ExitCode {
     }
     let signals = Signals::install();
     let committed = Arc::new(AtomicBool::new(false));
-    if is_refresh_child(&args) {
-        // The session-start refresh (design §5) is bounded in time: past
-        // its deadline the process ends wherever it is, which loses at
-        // most the uncommitted transaction.
-        std::thread::spawn(|| {
+    let refresh_child = is_refresh_child(&args);
+    if refresh_child {
+        // The session-start refresh (design §5) is bounded in time. At its
+        // deadline the watchdog raises the same flag SIGTERM does: a `gh`
+        // call in flight is killed, evaluation stops, nothing is written,
+        // and the command exits 143. Should that not happen within the
+        // grace period, the process exits anyway.
+        let terminate = Arc::clone(&signals.terminate);
+        std::thread::spawn(move || {
             std::thread::sleep(bitrot_sanitation::refresh::REFRESH_DEADLINE);
+            terminate.store(true, Ordering::SeqCst);
+            std::thread::sleep(bitrot_sanitation::refresh::REFRESH_GRACE);
             std::process::exit(i32::from(ErrorCode::Terminated.exit().code()));
         });
     }
@@ -297,7 +303,12 @@ fn main() -> ExitCode {
             &BrotError::new(ErrorCode::Io, format!("writing output: {e}")),
             OutputFormat::Table,
         ),
-        Ok(Err(CliError::Failure { error, format })) => fail(&error, format),
+        Ok(Err(CliError::Failure { error, format })) => {
+            if refresh_child {
+                bitrot_sanitation::refresh::log_failure(error.code);
+            }
+            fail(&error, format)
+        }
         Ok(Err(CliError::MissingSubcommand {
             error,
             format,

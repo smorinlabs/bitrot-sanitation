@@ -231,3 +231,26 @@ fn the_child_answers_only_to_the_session_start_trigger() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("BROT203"));
     assert_eq!(env.gh_calls(), 0);
 }
+
+#[test]
+fn a_failed_refresh_logs_its_code_and_no_path() {
+    let env = Env::new("refresh-badcfg").with_pr_blocker();
+    let dir = env.config_home.join("brot");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("brot_config.toml"), "not = [valid").unwrap();
+    env.cmd()
+        .args([
+            "blocker",
+            "evaluate",
+            "--session",
+            "ses_1",
+            "--trigger",
+            "session-start",
+        ])
+        .assert()
+        .code(2);
+    let log = std::fs::read_to_string(env.dir.join("state/brot/hook.log")).unwrap();
+    assert!(log.contains("background refresh failed: BROT202"), "{log}");
+    assert!(!log.contains("brot_config.toml"), "no path: {log}");
+    assert_eq!(env.gh_calls(), 0);
+}

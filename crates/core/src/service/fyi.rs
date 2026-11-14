@@ -7,7 +7,8 @@
 //! - blockers that cleared since the session last saw them: a blocker now
 //!   `satisfied` (the time of the `blocker-evaluate` action that satisfied
 //!   it) or `resolved` (its `resolved_at`), later than the session's
-//!   `last_fyi_at`;
+//!   `last_fyi_at`. A blocker resolved by a session in the scope is left
+//!   out: that session resolved it, so it has seen it;
 //! - the still-open `agent` blockers.
 //!
 //! Objects that are `cleaned` or `gone` are left out, as `blocker list`
@@ -91,11 +92,12 @@ fn cleared_at(r: &dyn StoreRead, b: &BlockerRow) -> Result<Option<String>, BrotE
 /// Storage failure.
 pub fn session_fyi(r: &dyn StoreRead, session: SessionId) -> Result<SessionFyi, BrotError> {
     let own = r.session(session)?.and_then(|s| s.last_fyi_at);
+    let related = r.related_sessions(session)?;
     let since = match own {
         Some(t) => Some(t),
         None => {
             let mut latest = None;
-            for s in r.related_sessions(session)? {
+            for s in related.iter().copied() {
                 let t = r.session(s)?.and_then(|s| s.last_fyi_at);
                 latest = latest.max(t);
             }
@@ -120,6 +122,12 @@ pub fn session_fyi(r: &dyn StoreRead, session: SessionId) -> Result<SessionFyi, 
                     object: o.clone(),
                     cleared_at: None,
                 });
+                continue;
+            }
+            // A blocker resolved from inside the scope was seen there.
+            if b.state == BlockerState::Resolved
+                && b.resolved_by_session.is_some_and(|s| related.contains(&s))
+            {
                 continue;
             }
             let Some(at) = cleared_at(r, &b)? else {

@@ -322,7 +322,7 @@ A `proptest` (R33) generates random session-link graphs and asserts that both st
   The backup is taken whenever a step is pending, including on a fresh install, where it is an empty `brot-v0-…` file; that is what makes "backup exists before the step" testable with one migration.
 
   If the backup fails, the migration does not run, and `brot` exits 1 with `BROT104`. `brot doctor` without `--fix` reports "schema behind (v N → v M)"; `brot doctor --fix` migrates.
-- **Hooks never migrate.** A migration plus backup cannot fit FR-HOOK-6/7. A hook that finds a pending migration, or cannot take the lock without waiting (`File::try_lock`), records nothing. It logs `schema-behind` and exits 0 (fail-open, FR-HOOK-8). The next session-start context tells the agent to run `brot doctor --fix`.
+- **Hooks never migrate.** A migration plus backup cannot fit FR-HOOK-6/7. A hook that finds a pending migration, or cannot take the lock without waiting (`File::try_lock`), records nothing. It logs `schema-behind` and exits 0 (fail-open, FR-HOOK-8). As built (P04-T04), amended: the session-start context does not mention it. A hook that cannot use the database has no stored rows to render, and FR-STAT-7 says nothing but the session's blockers appears; `hook.log` and `brot doctor` report the schema state, and the next ordinary command migrates.
 - **Newer file, older binary.** If `user_version` is ahead of the binary's list, every command refuses with `BROT501` (exit 5). The hook path fails open. Downgrades are never attempted.
 - **Tests.** Each migration ships with a fixture database at the previous version, plus an `insta` snapshot of the resulting `sqlite_schema`. A race test starts two migrating processes and asserts that exactly one backup is written and both succeed.
 
@@ -334,6 +334,13 @@ A `proptest` (R33) generates random session-link graphs and asserts that both st
 - **No network or process I/O inside a transaction.** Services gather facts first (git, `gh`, filesystem, check commands), then open a short transaction to record them. The status re-check inside `object clean` (§9) follows the same rule: evaluate, then write.
 - **Hook budget.** A hook process sets `busy_timeout = 250` ms. If the lock is not obtained in time, the event goes to the fail-open log and the hook exits 0 (FR-HOOK-8). A contended write lost from a hook is acceptable, because hooks are an aid (FR-OBJ-5d) and `doctor --discover` reconciles (FR-STAT-3).
 - **Background evaluation (FR-STAT-6).** The session-start hook first writes the cached FYI. It then spawns `brot blocker evaluate --session <id> --trigger session-start` detached, using `std::process::Command` with `process_group(0)` (a safe Unix API, so it complies with R06 `unsafe_code = "forbid"`) and null stdio. The child is an ordinary short-transaction writer.
+
+  As built (P04-T04), `RefreshPort` in core, `SpawnRefresh` in `src/refresh.rs`:
+  - **When.** After the session-start commit (`after_commit`), only when `session-start` is in `evaluate.triggers` (read from the configuration for the event's directory; an unreadable configuration means no refresh) and the session's D-21 scope has an open or `satisfied` checked blocker on an object that evaluation covers. Otherwise no process is started, so no network call happens that the configuration did not ask for (NFR-2).
+  - **What.** The same binary (`std::env::current_exe`): `brot blocker evaluate --session ses_<n> --trigger session-start`. `--trigger session-start` requires `session-start` in `evaluate.triggers` (`BROT203` otherwise), whatever `on-demand` says. It runs the ordinary evaluation path (`evaluate_timed`, `record_timed`): unknown never satisfies, each result carries its own check time, and the caller's session is resolved read-only.
+  - **Detached.** `process_group(0)`; stdin is the lock file below, stdout and stderr are null. A failure is appended to `hook.log` as `background refresh failed: <code>`, with no message, because messages can carry configuration paths.
+  - **Bounded.** Each `gh` call stays under its 30 s bound. A watchdog thread in the child raises the SIGTERM flag at 120 s (`REFRESH_DEADLINE`): the `gh` call in flight is killed, nothing is written, and the child exits 143. If it has not stopped 5 s later, it exits anyway.
+  - **No pile-up.** One lock file per session, `$XDG_STATE_HOME/brot/refresh/ses_<n>.lock`, is taken with `File::try_lock` before the spawn. When the lock is held, no child starts. The locked file becomes the child's stdin, so the child holds the lock until it exits, and no gap exists between the check and the run. The guard is per session ID, not per scope: after `/clear` the continuing session can refresh the same blockers while the earlier session's refresh runs. Lock files are left in place (empty, one per session that had a refresh).
 - **Test.** An integration test (`slow` class, R32 M5) runs 16 processes that each register 200 objects concurrently. It asserts no lost writes and no `SQLITE_BUSY` surfaced as an error outside hook mode.
 
 ---
@@ -593,6 +600,25 @@ As built (P04-T01), in `core::hook`:
 - **Dispatcher.** `HookDispatcher` has three phases, so no process I/O happens inside a transaction (§5): `gather` (ports, no store), `apply` (inside the one `BEGIN IMMEDIATE` transaction that also writes the `hook_events` row; returns the event's session and its `HookOutput`), and `after_commit` (never fails). If `apply` fails, the transaction rolls back and the event is recorded as `error` in a second transaction. P04-T01 ships `RecordOnly`, which links the row to a session only when one already exists and creates nothing. Later lanes implement session handling, registrations, and the session-start context through the same trait.
 - **Output.** Only session-start events have an output slot (`HookOutput::SessionContext`, filled in P04-T04). Every other event prints nothing, because Claude Code reads plain `SessionStart` stdout as context.
 
+As built (P04-T04), the session-start context (FR-STAT-7, FR-OBJ-5c), in `core::service::fyi`:
+- **Content.** Only the starting session's D-21 related objects (§7), rendered after the event's links are written, so a `/clear` continuation sees its inherited scope. Objects that are `cleaned` or `gone` are left out, as in `blocker list`. Two lists, nothing else:
+  - blockers that cleared since the session last saw them: a blocker now `satisfied` (cleared at the time of the `blocker-evaluate` action that satisfied it) or `resolved` (at `resolved_at`), later than "since". A blocker resolved by a session inside the scope is left out, because that session has seen it. A blocker that cleared and was reopened is open, so it is not listed;
+  - the still-open `agent` blockers, at every start.
+- **Since.** The session's own `last_fyi_at`; for a session that has none yet, the latest `last_fyi_at` among its related sessions (so `B continues A` starts where A last looked); otherwise no lower bound.
+- **Write.** `last_fyi_at` is set to the event time in the transaction that produced the text, also when the text is empty.
+- **Empty.** No item: nothing is printed at all.
+- **Text.** Plain lines, ordered by blocker ID:
+  ```
+  brot: blockers on this session's related objects (details: brot blocker list --mine)
+  Cleared since this session last saw them (1):
+  - blk_1 on obj_1 file /w/report.txt (auto-detected; verify before cleanup): path-absent /w/lockfile · satisfied 2026-11-12 09:00Z
+  Still-open agent blockers (1):
+  - blk_2 on obj_1 file /w/report.txt (auto-detected; verify before cleanup): "wait for design review"
+  ```
+  An object with `needs_validation` carries the FR-OBJ-5c label. Validation work is not listed on its own: FR-STAT-7 names only the two lists.
+- **Bound.** At most 10 items per list, then `- … and N more; run 'brot blocker list --mine'` (the Codex row of §10.3). Each line is cut at 200 characters and control characters become spaces, so the text is at most 25 lines and 5,025 characters (`fyi::MAX_CHARS`). The text holds IDs, types, locators, conditions, references and agent blocker text, all stored rows; it never holds file contents.
+- **Known limit.** A blocker evaluation takes its write time before its transaction begins. A session start that commits inside that window stamps a later `last_fyi_at`, and that clear is not reported to that session.
+
 **Fail-open (FR-HOOK-8).** Every path through `brot hook` exits 0, including:
 - a parse error;
 - an unknown event;
@@ -682,7 +708,7 @@ Inside a subagent, Claude Code tool events keep the parent `session_id` and add 
   - Same-process rule: Claude Code only (V2 is open for Codex; Muse `/clear` is uncaptured). The earlier session must be in the same harness, `ended` with reason `clear`, with the new session's PID and start time, and not already continued by another session. With none, or more than one, no link is made, so `A → B → C` in one process gives `B continues A` and `C continues B`.
   - FR-HOOK-3 readers: only OpenCode's, `SELECT fork_session_id FROM session_v2 WHERE id = ?` on `OPENCODE_DB` or `$XDG_DATA_HOME/opencode/opencode.db`, read-only, at a `session-forked` start (captured in the fork probe, D16; not documented by OpenCode). The Claude Code transcript's parent field, Codex's `forked_from_id` key and Muse's fork record are unverified (FR-HOOK-3 ❓), so those harnesses have no reader and link nothing. A failed read leaves the link out; the event still lands.
   - Atomicity: one event is one transaction. A candidate that does not canonicalize or fails a filter rule is dropped in `gather` and the others register (the event is `ok`); a store failure in `apply`, or an unreadable configuration when a file write is a candidate, rolls the whole event back and records it as `error`, logged with the error code only (a project file's path comes from the payload). The design names no partial success inside the transaction. Rejected candidates are not logged: their reasons carry paths, and `hook.log` carries no payload-derived text.
-  - Not built: a `CloudMatch` registers nothing (P06 adds the cloud locator). FR-HOOK-13 (a subagent stop derived from an OpenCode child's executions) is not derived: an execution end is not taken as the child's end. The session-start context stays `HookOutput::Nothing` until P04-T04.
+  - Not built: a `CloudMatch` registers nothing (P06 adds the cloud locator). FR-HOOK-13 (a subagent stop derived from an OpenCode child's executions) is not derived: an execution end is not taken as the child's end. The session-start context is P04-T04 (§10.1).
 - **OpenCode attribution (FR-HOOK-4).** The T4 plugin's `execute.before` hook prefixes the shell command with `BROT_SESSION=opencode:<sessionID> `. `brot` defines that exact format; T4 implements it. As captured (D7), OpenCode 2.3.0 already sets `OPENCODE_SESSION_ID` in the agent shell, and `brot` resolves it (§10.2), so the prefix is needed only for older OpenCode versions.
 
 ### 10.4 Liveness (FR-HOOK-2, FR-SES-4, FR-OBJ-4d)
