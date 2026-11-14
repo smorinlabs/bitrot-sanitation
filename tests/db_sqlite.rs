@@ -442,6 +442,11 @@ fn an_exhausted_id_space_fails_clearly() {
     })
     .unwrap_err();
     assert!(!e.message.contains("datatype mismatch"), "{}", e.message);
+    let hint = e.hint.clone().unwrap_or_default();
+    assert!(
+        !hint.contains("import"),
+        "an export carries the floor, so re-importing cannot help: {hint}"
+    );
     assert!(
         e.message.contains("objects") && e.message.contains("exhausted"),
         "{}",

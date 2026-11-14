@@ -112,7 +112,10 @@ pub(crate) fn next_id(conn: &Connection, table: &str) -> StoreResult<i64> {
         return Err(io_error(format!(
             "{table} IDs are exhausted: the next one would exceed 2^53"
         ))
-        .with_hint("export, then import into a new database"));
+        .with_hint(
+            "no ID above 2^53 is ever assigned, and an export carries the floor; \
+             an ID this high means the database was edited or damaged",
+        ));
     }
     Ok(top + 1)
 }

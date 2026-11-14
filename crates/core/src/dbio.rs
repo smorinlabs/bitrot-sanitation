@@ -54,8 +54,9 @@ pub const ID_TABLES: [&str; 6] = [
     "action_log",
 ];
 
-/// The largest ID or ID floor `brot` accepts or assigns: 2^53, the largest
-/// integer every JSON reader holds exactly.
+/// The largest ID `brot` assigns: 2^53, the largest integer every JSON
+/// reader holds exactly. An import accepts row IDs and ID floors only below
+/// it, so at least one more ID can always be assigned.
 pub const MAX_ID: i64 = 1 << 53;
 
 /// Refuse an import whose row IDs or ID floors are above [`MAX_ID`], or
@@ -68,7 +69,7 @@ pub fn check_ids(tables: &Tables) -> Result<(), BrotError> {
     let bad = |what: String| {
         BrotError::new(
             ErrorCode::Usage,
-            format!("the import file's {what} is not an ID from 1 to 2^53"),
+            format!("the import file's {what} is not an ID from 1 to 2^53 - 1"),
         )
         .with_hint("the export was edited or is damaged; use an unmodified export")
     };
@@ -79,11 +80,11 @@ pub fn check_ids(tables: &Tables) -> Result<(), BrotError> {
                     continue;
                 };
                 match id_floor(r) {
-                    Some((_, floor)) if floor <= MAX_ID => {}
+                    Some((_, floor)) if floor < MAX_ID => {}
                     _ => return Err(bad(key.to_owned())),
                 }
             } else if let Some(v) = r.get("id").filter(|v| !v.is_null())
-                && !v.as_i64().is_some_and(|i| (1..=MAX_ID).contains(&i))
+                && !v.as_i64().is_some_and(|i| (1..MAX_ID).contains(&i))
             {
                 return Err(bad(format!("{table}.id {v}")));
             }

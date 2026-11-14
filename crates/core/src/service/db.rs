@@ -447,13 +447,37 @@ mod tests {
             "id".to_owned(),
             serde_json::json!(9_007_199_254_740_993_i64),
         );
-        for (bad, what) in [(floor, "id_floor.objects"), (id, "objects.id")] {
+        // Exactly 2^53 is refused too: it would leave no room for one more ID.
+        let with_floor = |value: i64| {
+            let mut d = dump.clone();
+            d.tables.get_mut("meta").expect("meta").push(
+                serde_json::json!({ "key": "id_floor.objects", "value": value.to_string() })
+                    .as_object()
+                    .expect("row")
+                    .clone(),
+            );
+            d
+        };
+        let mut id_at_max = dump.clone();
+        id_at_max.tables.get_mut("objects").expect("objects")[0]
+            .insert("id".to_owned(), serde_json::json!(1_i64 << 53));
+        for (bad, what) in [
+            (floor, "id_floor.objects"),
+            (id, "objects.id"),
+            (with_floor(1 << 53), "id_floor.objects"),
+            (id_at_max, "objects.id"),
+        ] {
             let to = InMemoryStore::new();
             let e = w.svc(&to).db_import(&agent(), &bad).expect_err("refused");
             assert_eq!(e.code, ErrorCode::Usage, "{e:?}");
             assert!(e.message.contains(what), "{}", e.message);
             assert!(snap(&to).is_empty());
         }
+        // One below leaves room for exactly one more ID.
+        let to = InMemoryStore::new();
+        w.svc(&to)
+            .db_import(&agent(), &with_floor((1 << 53) - 1))
+            .expect("2^53 - 1 is accepted");
     }
 
     #[test]
