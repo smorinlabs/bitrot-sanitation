@@ -18,6 +18,13 @@ use crate::types::{
     Condition, RawLocator, Tri, branch_merged_reference, condition_owner, evaluate_declared,
 };
 
+/// Whether blockers on an object in `status` are evaluated: not on a
+/// finished object (as `blocker list` hides them) nor on one a clean has
+/// claimed (design §9).
+const fn evaluable(status: Status) -> bool {
+    !matches!(status, Status::Cleaned | Status::Gone | Status::Cleaning)
+}
+
 /// `object-cleaned`: true only when the target's stored status is
 /// `cleaned` (design §6.2); a missing target is unknown.
 fn object_cleaned(r: &dyn StoreRead, reference: Option<&str>) -> Result<Tri, BrotError> {
@@ -79,7 +86,7 @@ impl Services<'_> {
         let candidates = store::read(self.store, |r| {
             let objects: Vec<ObjectId> = Self::scoped_objects(r, caller, scope)?
                 .iter()
-                .filter(|o| !matches!(o.status, Status::Cleaned | Status::Gone | Status::Cleaning))
+                .filter(|o| evaluable(o.status))
                 .map(|o| o.id)
                 .collect();
             Ok(r.blockers(None)?
@@ -113,7 +120,10 @@ impl Services<'_> {
                 let Some(current) = tx.blocker(b.id)? else {
                     continue;
                 };
-                if current.state != BlockerState::Open {
+                // Re-check what the read saw: the blocker may have been
+                // resolved, or its object claimed or finished, meanwhile.
+                let skipped = tx.object(b.object_id)?.is_none_or(|o| !evaluable(o.status));
+                if current.state != BlockerState::Open || skipped {
                     continue;
                 }
                 let tri = match tri {
