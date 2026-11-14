@@ -883,7 +883,7 @@ mod evaluate {
         fn local_branches(&self, _: &Path) -> io::Result<Vec<String>> {
             Err(broken())
         }
-        fn has_unmerged_patches(&self, _: &Path, _: &str, _: &str) -> io::Result<bool> {
+        fn patches_in_base(&self, _: &Path, _: &str, _: &str) -> io::Result<bool> {
             Err(broken())
         }
         fn first_parent_commits(&self, _: &Path, _: &str, _: &str) -> io::Result<Vec<String>> {
@@ -943,7 +943,7 @@ mod evaluate {
         fn local_branches(&self, _: &Path) -> io::Result<Vec<String>> {
             panic!("git called")
         }
-        fn has_unmerged_patches(&self, _: &Path, _: &str, _: &str) -> io::Result<bool> {
+        fn patches_in_base(&self, _: &Path, _: &str, _: &str) -> io::Result<bool> {
             panic!("git called")
         }
         fn first_parent_commits(&self, _: &Path, _: &str, _: &str) -> io::Result<Vec<String>> {
@@ -1259,6 +1259,13 @@ mod evaluate {
         let (fs, git) = sha_world("x2", "x2");
         git.patch_equivalent("x1", "x2");
         assert_eq!(eval_feat(&git, &fs, "x1", false), Tri::True);
+        // Review N1: patch-equivalence proves nothing when the range holds
+        // a merge commit.
+        let (fs, git) = sha_world("b0", "b0");
+        git.merged("b0", "x1")
+            .patch_equivalent("x1", "b0")
+            .merge_commits_in("x1", "b0");
+        assert_eq!(eval_feat(&git, &fs, "x1", false), missing);
         // New unmerged commit y1 after the merge: false (reopens).
         let (fs, git) = sha_world("mg", "y1");
         git.merged("x1", "mg").merged("x1", "y1");

@@ -467,7 +467,7 @@ mod real_git {
         r.git(&["switch", "-q", "-c", "feat"]);
         r.commit("x1");
         assert!(
-            g.has_unmerged_patches(&common, "refs/heads/main", "refs/heads/feat")
+            !g.patches_in_base(&common, "refs/heads/main", "refs/heads/feat")
                 .unwrap()
         );
         r.on("main");
@@ -480,12 +480,53 @@ mod real_git {
         );
         r.git(&["cherry-pick", "feat"]);
         assert!(
-            !g.has_unmerged_patches(&common, "refs/heads/main", "refs/heads/feat")
+            g.patches_in_base(&common, "refs/heads/main", "refs/heads/feat")
                 .unwrap()
         );
         assert!(
-            g.has_unmerged_patches(&common, "refs/heads/main", "nope")
+            g.patches_in_base(&common, "refs/heads/main", "nope")
                 .is_err()
+        );
+    }
+
+    /// Review N1: `git cherry` cannot see merge commits. A branch whose
+    /// recorded tip is a merge with a hand-made resolution, then moved
+    /// onto a base that merged the same side branch its own way, must not
+    /// count as merged.
+    #[test]
+    fn n1_an_evil_merge_on_the_branch_is_not_proved_merged_by_cherry() {
+        let r = Repo::new("n1");
+        std::fs::write(r.dir.join("a.txt"), "base\n").unwrap();
+        r.git(&["add", "-A"]);
+        r.git(&["commit", "-q", "-m", "a"]);
+        r.git(&["switch", "-q", "-c", "side"]);
+        std::fs::write(r.dir.join("a.txt"), "side\n").unwrap();
+        r.git(&["commit", "-q", "-am", "side"]);
+        r.on("main");
+        r.git(&["switch", "-q", "-c", "feat"]);
+        r.git(&["merge", "-q", "--no-ff", "--no-commit", "side"]);
+        std::fs::write(r.dir.join("a.txt"), "hand-made resolution\n").unwrap();
+        r.git(&["commit", "-q", "-am", "merge side by hand"]);
+        r.on("main");
+        let reference = r.reference();
+        assert!(!reference.contains("(already merged)"), "{reference}");
+        r.git(&["merge", "-q", "--no-ff", "--no-edit", "side"]);
+        r.git(&["branch", "-f", "feat", "main"]);
+        let got = r.eval(&reference);
+        assert!(is_false(&got), "{got:?}");
+
+        let g = GitCli;
+        let common = r.dir.join(".git");
+        let recorded = reference.split(' ').nth(2).unwrap().to_owned();
+        assert!(
+            !g.patches_in_base(&common, "refs/heads/main", &recorded)
+                .unwrap(),
+            "a range holding a merge commit proves nothing"
+        );
+        assert!(
+            !g.patches_in_base(&common, "refs/heads/main", "refs/heads/main")
+                .unwrap(),
+            "an empty range proves nothing"
         );
     }
 }

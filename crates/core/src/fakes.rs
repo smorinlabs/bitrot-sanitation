@@ -383,6 +383,7 @@ pub struct FakeGit {
     failing: Mutex<bool>,
     tips: Mutex<BTreeMap<String, String>>,
     equivalent: Mutex<BTreeSet<(String, String)>>,
+    merges: Mutex<BTreeSet<(String, String)>>,
     first_parent: Mutex<BTreeMap<(String, String), Vec<String>>>,
 }
 
@@ -433,6 +434,16 @@ impl FakeGit {
     /// `base` (a rebased copy was merged). Names are refs or commit SHAs.
     pub fn patch_equivalent(&self, head: &str, base: &str) -> &Self {
         self.equivalent
+            .lock()
+            .expect("fake git lock")
+            .insert((self.resolve(head), self.resolve(base)));
+        self
+    }
+
+    /// Record that `base..head` holds a merge commit, which patch
+    /// equivalence cannot vouch for (review N1).
+    pub fn merge_commits_in(&self, head: &str, base: &str) -> &Self {
+        self.merges
             .lock()
             .expect("fake git lock")
             .insert((self.resolve(head), self.resolve(base)));
@@ -574,16 +585,17 @@ impl GitPort for FakeGit {
             .collect())
     }
 
-    fn has_unmerged_patches(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool> {
+    fn patches_in_base(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool> {
         if self.is_ancestor(repo, head, base)? {
             return Ok(false);
         }
         let key = (self.resolve(head), self.resolve(base));
-        Ok(!self
-            .equivalent
-            .lock()
-            .expect("fake git lock")
-            .contains(&key))
+        Ok(!self.merges.lock().expect("fake git lock").contains(&key)
+            && self
+                .equivalent
+                .lock()
+                .expect("fake git lock")
+                .contains(&key))
     }
 
     fn first_parent_commits(

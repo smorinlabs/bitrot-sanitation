@@ -579,9 +579,7 @@ fn recorded_work_merged(
 ) -> Tri {
     let in_base = match git.is_ancestor(repo, recorded, &r.base) {
         Ok(true) => Ok(true),
-        Ok(false) => git
-            .has_unmerged_patches(repo, &r.base, recorded)
-            .map(|unmerged| !unmerged),
+        Ok(false) => git.patches_in_base(repo, &r.base, recorded),
         Err(e) => Err(e),
     };
     match in_base {

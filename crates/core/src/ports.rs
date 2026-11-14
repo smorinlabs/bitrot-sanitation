@@ -120,12 +120,14 @@ pub trait GitPort: Send + Sync {
     /// `git` failed.
     fn local_branches(&self, repo: &Path) -> io::Result<Vec<String>>;
 
-    /// Whether some commit of `base..head` has no patch-equivalent commit
-    /// in `base` (`git cherry <base> <head>` prints a `+` line).
+    /// Whether patch-equivalence proves `base..head` is merged into `base`:
+    /// the range holds at least one commit, no merge commit (`git cherry`
+    /// cannot see merges), and every commit has a patch-equivalent in
+    /// `base` (`git cherry <base> <head>` prints no `+` line).
     ///
     /// # Errors
     /// Either revision does not resolve, or `git` failed.
-    fn has_unmerged_patches(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool>;
+    fn patches_in_base(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool>;
 
     /// The commits `git rev-list --first-parent <exclude>..<include>`
     /// lists, as full SHAs, newest first.

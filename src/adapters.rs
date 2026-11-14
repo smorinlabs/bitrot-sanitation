@@ -178,12 +178,20 @@ impl GitPort for GitCli {
             .collect())
     }
 
-    fn has_unmerged_patches(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool> {
+    fn patches_in_base(&self, repo: &Path, base: &str, head: &str) -> io::Result<bool> {
         if [base, head].iter().any(|r| r.starts_with('-')) {
             return Err(io::Error::other("a revision may not start with '-'"));
         }
+        // `git cherry` skips merge commits, so a range holding one (an
+        // evil merge, a hand-made resolution) is never proved (review N1).
+        let range = format!("{base}..{head}");
+        let merges =
+            Self::stdout_line(repo, &["rev-list", "--merges", "--end-of-options", &range])?;
+        if !merges.is_empty() {
+            return Ok(false);
+        }
         let text = Self::stdout_line(repo, &["cherry", base, head])?;
-        Ok(text.lines().any(|l| l.starts_with('+')))
+        Ok(text.lines().next().is_some() && !text.lines().any(|l| l.starts_with('+')))
     }
 
     fn first_parent_commits(
