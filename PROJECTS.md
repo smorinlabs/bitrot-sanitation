@@ -326,9 +326,9 @@ no checked blockers to evaluate in scope
       - C4, git: only the planned refs (the backup refs, the branch or the one tracking ref), fetched objects, the worktree's directory and administrative entry, and `branch.<name>` change; no `FETCH_HEAD` is written
       - C7: each type's postcondition holds, with open, closed and merged PR fixtures (a closed PR still `locate`s as existing)
       - C9: on every fixture whose `check` passes, `execute` succeeds
-      - C9: for every overridable refusal key, `execute` with the effect variant that key selects succeeds; a dirty tree and a submodule are removed with one `--force`; `submodule-unpushed-commits` selects none and is cleared together with `submodules`
+      - C9: for every overridable refusal key, `execute` with the effect variant that key selects succeeds; a dirty tree and a submodule are removed with one `--force`; `submodule-unpushed-commits` selects none and is cleared together with `submodules`; in the stale-entry plan no key selects `--force`, and `dirty-tree` and `submodule-unpushed-commits` are each cleared alone
 - [ ] [P05-TS02] The same contract suite against real `SystemFs`/`GitCli` in temporary repos (`slow`)
-      - C9 fixtures: a dirty tree, a submodule, a locked worktree (refused), a branch pushed without an upstream and not merged into HEAD, a remote branch already deleted on a local bare remote
+      - C9 fixtures: a dirty tree, a submodule, a stale entry with staged changes in its index, a stale entry with a submodule commit on no remote-tracking branch, a locked worktree (refused), a branch pushed without an upstream and not merged into HEAD, a remote branch already deleted on a local bare remote
       - `git for-each-ref` and the file tree, compared before and after, differ only by the plan's footprint
 - [ ] [P05-TS03] Sanity pass and deny list (steps 6b–6d)
       - an escaping symlink refuses a recursive delete with `BROT506:escaping-symlink`
@@ -579,6 +579,15 @@ no checked blockers to evaluate in scope
       - an unrelated worktree with a broken linking file is unchanged by the clean
       - the plan prints the command that brings the worktree back; running it gives a worktree at the backed-up commit
       - stale entry: a `gone` worktree that git still lists is cleaned by dropping the entry, after its HEAD and private refs are backed up from the entry
+      - stale entry, submodule commits (the second reviewer's confirmation case): a linked worktree with an initialized submodule `lib` whose commit c1 is on no remote-tracking branch, the worktree's own branch pushed, the directory then removed without git. The clean refuses with `BROT504:submodule-unpushed-commits` at stage 4, raised alone (no `submodules`), and the plan lists c1; the entry and `modules/lib` are unchanged, and c1 still resolves there. With that one key named, `git worktree remove <path>` runs without `--force` and the entry is gone
+      - stale entry, nested submodule: the same with the commit in a submodule inside `lib` (`modules/lib/modules/inner`) refuses the same way and names that repository
+      - stale entry: the submodule test is called with `--git-dir=<dir> --work-tree=<dir>` (recording `GitCli`); without the explicit `--work-tree` the call exits 128, and a call that fails stops the clean with `BROT103` and never passes
+      - stale entry, staged changes: an entry whose `index` holds a staged new file and a staged modification refuses with `BROT504:dirty-tree`, and the plan lists both paths; with the key named, the plain command runs without `--force`. An index that equals HEAD raises nothing. A staged file in a submodule repository's index under `modules/` refuses the same way, and the plan names the repository
+      - stale entry: a submodule whose commits are all on a remote-tracking branch and whose index equals HEAD raises nothing; the entry is removed with no override
+      - stale entry: an entry with a paused rebase (`rebase-merge/`, with an autostash) refuses with `BROT504:operation-in-progress`, and a locked one with `BROT504:locked`; neither can be overridden
+      - stale entry: a file under `modules/` that is in no repository, and a submodule repository that git cannot read, each stop the clean with `BROT103`; nothing is removed
+      - stale entry: the reflog (`logs/`), `ORIG_HEAD` and `COMMIT_EDITMSG` of the entry raise nothing and are gone after the clean (the owner-accepted loss of design §9.6, pinned here)
+      - stale entry: a change between stage 4 and step 10b (a file staged into the entry's index through `GIT_DIR`, or a new commit in a submodule repository) refuses in the step-10b repeat with `BROT509`
       - stale entry: a directory that is back at the path (moved away and back, with an ignored `.env`) refuses, with `BROT502` at step 2b or with `BROT509` when it returns after stage 2, and the directory survives
 - [ ] [P05-TS26] `doctor --fix --assume-lost <id> --reason <text>`
       - refused for a `hook` or `unattributed` caller (`BROT402`), without `--reason` (`BROT201`), and with the lock held (`BROT508`)
