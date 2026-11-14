@@ -18,6 +18,7 @@ use bitrot_sanitation_core::service::{HostFacts, Services, origin_from_argv};
 use bitrot_sanitation_core::store::Store;
 use bitrot_sanitation_core::types::TypeRegistry;
 use bitrot_sanitation_core::{BrotError, ErrorCode};
+use clap::error::{ContextKind, ContextValue};
 use clap::{ArgAction, Args, CommandFactory, Parser, ValueEnum};
 use serde::Serialize;
 
@@ -388,11 +389,17 @@ fn print_version(info: &BuildInfo, format: OutputFormat, out: &mut dyn Write) ->
 fn usage_error(e: &clap::Error) -> BrotError {
     let rendered = e.render().to_string();
     let first = rendered.lines().next().unwrap_or("invalid arguments");
-    let message = first
+    let mut message = first
         .strip_prefix("error: ")
         .unwrap_or(first)
         .trim()
         .to_owned();
+    // The missing arguments follow the first line; name them in it.
+    if e.kind() == clap::error::ErrorKind::MissingRequiredArgument
+        && let Some(ContextValue::Strings(missing)) = e.get(ContextKind::InvalidArg)
+    {
+        message = format!("{} {}", message, missing.join(", "));
+    }
     BrotError::new(ErrorCode::Usage, message).with_hint("run 'brot --help'")
 }
 

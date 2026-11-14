@@ -394,3 +394,30 @@ mod signals {
         assert_eq!(object_count(&db), 0);
     }
 }
+
+/// A missing required argument is named in the message, in every format.
+#[test]
+fn missing_required_argument_is_named() {
+    brot()
+        .args(["object", "register"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(starts_with(
+            "error[BROT201]: the following required arguments were not provided: \
+             --type <TYPE>, <LOCATOR>\n",
+        ));
+    let out = brot()
+        .args(["object", "view", "--json"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .get_output()
+        .stderr
+        .clone();
+    let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        value["error"]["message"],
+        "the following required arguments were not provided: <ID>"
+    );
+}
