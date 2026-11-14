@@ -23,22 +23,25 @@ pub const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 /// The embedded, forward-only migrations (design §4).
 #[must_use]
 pub fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![M::up_with_hook(
-        include_str!("migrations/001_init.sql"),
-        |tx: &rusqlite::Transaction<'_>| {
-            tx.execute(
-                "INSERT INTO meta (key, value) VALUES ('created_by_version', ?1)",
-                [env!("CARGO_PKG_VERSION")],
-            )?;
-            Ok(())
-        },
-    )])
+    Migrations::new(vec![
+        M::up_with_hook(
+            include_str!("migrations/001_init.sql"),
+            |tx: &rusqlite::Transaction<'_>| {
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES ('created_by_version', ?1)",
+                    [env!("CARGO_PKG_VERSION")],
+                )?;
+                Ok(())
+            },
+        ),
+        M::up(include_str!("migrations/002_action_log_no_replace.sql")),
+    ])
 }
 
 /// The schema version this binary migrates to.
 #[must_use]
 pub fn latest_version() -> usize {
-    1
+    2
 }
 
 fn db_error(e: &rusqlite::Error) -> BrotError {

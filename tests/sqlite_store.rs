@@ -53,6 +53,76 @@ fn action_log_triggers_refuse_update_and_delete() {
     assert_eq!(conn.execute("DELETE FROM action_log", []).unwrap(), 1);
 }
 
+/// Migration 2: REPLACE's implicit delete fires no delete trigger, so a
+/// BEFORE INSERT trigger refuses any insert onto an existing `action_log`
+/// ID (`INSERT OR REPLACE`, `REPLACE INTO`, and UPSERT alike).
+#[test]
+fn action_log_refuses_replace_and_upsert_of_an_existing_entry() {
+    let db = support::fresh_db("replace");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "INSERT INTO action_log (ts, action, trust, hostname, machine_id, os_user, brot_version) \
+         VALUES ('2026-11-12T09:00:00.000Z', 'doctor', 'human', 'h', 'm', 'u', '0.2.0')",
+        [],
+    )
+    .unwrap();
+    let row = |c: &Connection| -> (i64, String, String) {
+        c.query_row(
+            "SELECT count(*), group_concat(hostname), group_concat(action) FROM action_log",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    let original = row(&conn);
+    assert_eq!(original, (1, "h".to_owned(), "doctor".to_owned()));
+
+    let cols = "(id, ts, action, trust, hostname, machine_id, os_user, brot_version)";
+    let vals = "(1, '2027-01-01T00:00:00.000Z', 'import', 'human', 'forged', 'm', 'u', '0.2.0')";
+    for (label, sql) in [
+        (
+            "INSERT OR REPLACE",
+            format!("INSERT OR REPLACE INTO action_log {cols} VALUES {vals}"),
+        ),
+        (
+            "REPLACE INTO",
+            format!("REPLACE INTO action_log {cols} VALUES {vals}"),
+        ),
+        (
+            "UPSERT",
+            format!(
+                "INSERT INTO action_log {cols} VALUES {vals} \
+                 ON CONFLICT(id) DO UPDATE SET hostname = excluded.hostname"
+            ),
+        ),
+    ] {
+        let err = conn
+            .execute(&sql, [])
+            .expect_err(&format!("{label} must be refused"));
+        assert!(
+            err.to_string().contains("action_log is append-only"),
+            "{label}: {err}"
+        );
+        assert_eq!(row(&conn), original, "{label} left the entry unchanged");
+    }
+
+    conn.execute(
+        "INSERT INTO action_log (ts, action, trust, hostname, machine_id, os_user, brot_version) \
+         VALUES ('2026-11-12T09:00:01.000Z', 'doctor', 'human', 'h2', 'm', 'u', '0.2.0')",
+        [],
+    )
+    .expect("a plain append still works");
+    conn.execute(
+        "INSERT INTO action_log (id, ts, action, trust, hostname, machine_id, os_user, \
+         brot_version) VALUES (10, '2026-11-12T09:00:02.000Z', 'doctor', 'human', 'h3', 'm', \
+         'u', '0.2.0')",
+        [],
+    )
+    .expect("an append with a fresh explicit ID still works");
+    assert_eq!(row(&conn).0, 3);
+}
+
 /// Design §3.1 pragmas and the `meta` rows written by migration 1.
 #[test]
 fn connection_setup_and_meta() {
