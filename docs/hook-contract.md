@@ -180,3 +180,23 @@ brot stores the plugin's version with every event (`hook_events.plugin_version`)
 3. Otherwise none.
 
 Claude Code and Muse export these variables to plugin hooks; Codex documents `PLUGIN_ROOT` and `CLAUDE_PLUGIN_ROOT`. OpenCode exports none: an OpenCode plugin that wants its version recorded sets `PLUGIN_ROOT` in the environment of the `brot` process it starts, pointing at a directory with one of the three manifest paths.
+
+## 8. How `brot doctor` detects the declaration
+
+`brot doctor` reports, per harness, whether a brot hook is declared, whether the harness will run it, and the last event seen (design §8.3, §10.5). It reads harness files read-only and runs no harness. A declaration counts only if it matches this rule, so declare the hooks in this form:
+
+- **Claude Code, Codex, and Muse settings hooks:** a `command` string that, split as a POSIX shell splits it, holds three consecutive words `brot hook <harness>`, where the first word's last path component is `brot` (`brot`, `/opt/homebrew/bin/brot`). The next word is the event. `brot hook claude-code session-start` matches; `sh -c 'brot hook claude-code session-start'` does not, because the quoted text is one word.
+- **Muse plugin hooks:** a `command` argument vector with the same three consecutive arguments, for example `["brot", "hook", "muse", "session-start"]`.
+- **OpenCode:** a plugin file directly in `<config>/plugins/` (`.js`, `.mjs`, `.cjs`, `.ts`, `.mts` or `.cts`) whose text holds the literal `brot hook opencode`, or three consecutive string literals `"brot"`, `"hook"`, `"opencode"` outside comments, as in `Bun.spawn(["brot", "hook", "opencode", event])`. A plugin installed by package name in `opencode.json` is not checked.
+
+Where brot looks:
+
+| Harness | Declaration | Consent |
+|---|---|---|
+| Claude Code | `settings.json` `hooks`; each plugin's `hooks/hooks.json` from `plugins/installed_plugins.json` | `settings.json` `enabledPlugins.<name>@<marketplace>` |
+| Codex | `hooks.json`; `config.toml` `[hooks]` | `config.toml` `[hooks.state.*]` (brot cannot verify the hash, so it reports trust unknown when any is recorded) |
+| Muse | `settings.json` `hooks`; each plugin's `.muse-plugin/plugin.json` from `plugins/installed.json` | `settings.json` `runtime_capabilities."plugin:<id>:hook:<hook-id>"` |
+| OpenCode | `plugins/*.js` and the other extensions above | none: OpenCode loads plugin files without a consent step |
+
+The directories follow each harness's variables: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` (Muse), `OPENCODE_CONFIG_DIR`, each defaulting under `HOME`. brot never writes any of these files (FR-HOOK-17); `doctor` says what to do instead.
+
