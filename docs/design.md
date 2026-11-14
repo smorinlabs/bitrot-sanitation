@@ -493,7 +493,7 @@ For a worktree, `<sha>` is the HEAD checked in stage 4 and re-checked in step 10
    - Git still lists the worktree: git refused before deleting anything (it exits 128), or it was stopped. Release with `BROT103` and git's message. After a stop at the time limit, the report says that files may already be deleted.
    - Git no longer lists it: the removal is past its point of no return, and step 10d marks the object `cleaned`. Git deletes the directory first and its administrative entry last, and it drops the entry even when it could not delete every file; it then exits non-zero. In that case the `clean` action records the directory that is left, the command exits with `BROT103` after step 10d, and the leftover is a plain directory that a person removes.
 
-**What the plan shows for a worktree,** in `--dry-run` output and in the output of a real run, in every output format:
+**What the plan shows for a worktree,** in `--dry-run` output and in the output of a real run, in every output format that carries more than IDs (`table`, `json`, `jsonl`):
 - **The files git ignores,** from `git status --porcelain=v2 --ignored=matching --untracked-files=all` (the lines that start with `!`). A directory that an ignore pattern matches is one line ending in `/` and stands for everything under it; the full path set of step 6a is printed as for every type. The list is information only. It raises no refusal: ignored files are always deleted with the worktree (owner decision D-B).
 - **The modified and untracked files,** from the other lines of the same command, when there are any. They are the evidence of the `dirty-tree` refusal, and they are exactly what a cleared `dirty-tree` deletes. A caller who names that override has seen this list; that is the owner's "explicitly abandoned" case.
 - **The command that brings the worktree back:** `git worktree add <path> <branch>`, or for a detached HEAD `git worktree add --detach <path> refs/brot/backup/<obj-id>/<k>`. A private ref is put back with `git update-ref`, from its backup ref.
@@ -770,7 +770,7 @@ Recovery never continues a source deletion (T10, R7): after a kill the values re
 - a worktree claim whose removal was started while git still lists the worktree. The caller asserts that no `git worktree remove` process is still running.
 
 Rules:
-- Callers: `agent` or `human` only; others get `BROT402`, exit 4. `--reason` is required (`BROT201`, exit 2). The lock rule applies (`BROT508`). For a claim group it is given the leader's ID.
+- Callers: `agent` or `human` only; others get `BROT402`, exit 4. `--reason` is required (`BROT201`, exit 2). The lock rule applies (`BROT508`). For a claim group it is given the leader's ID; given another member, it refuses with `BROT503` and names the leader.
 - In one transaction: the live row to `abandoned`; the group's claim rows deleted; each member's status from `locate` on its original path: present, `active` with `needs_validation`; absent or unknown, `gone`, reason `assumed lost: <reason>`. A `doctor-fix` action records `{"assume_lost":true}`, the caller, the reason and the item path.
 - It never deletes or moves a file. An item left in a brot-owned directory is named in the output, and is reported by later `doctor` runs until a person moves or deletes it; its `record.json` says where it came from.
 

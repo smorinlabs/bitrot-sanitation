@@ -408,7 +408,7 @@ no checked blockers to evaluate in scope
       - a worktree with an escaping symlink and a dirty tree, overridden with only `BROT506:escaping-symlink`, still refuses with `BROT504:dirty-tree`, and the fake git records no `--force`
       - `--force` reaches `git worktree remove` only for a cleared `dirty-tree` or `submodules`, and exactly once
       - clearing `unpushed-commits`, `unmerged` or `escaping-symlink` selects no `--force`
-      - under a cleared `dirty-tree`, the plan lists the modified and untracked files that will be deleted, in the dry run and in the real run, in every output format
+      - under a cleared `dirty-tree`, the plan lists the modified and untracked files that will be deleted, in the dry run and in the real run, in `table`, `json` and `jsonl`
       - the `override` action records session, trust level, reason, every cleared key and the selected effect variant
       - a released attempt keeps its `override` action, and `object list` shows `! overridden` while any `override` action exists
 - [ ] [P05-TS08] `--dry-run` is read-only (C5, §9.3)
