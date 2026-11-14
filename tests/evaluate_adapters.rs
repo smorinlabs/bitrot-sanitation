@@ -1,5 +1,6 @@
 //! P03-T01 against the real adapters: `GhCli` through a stub `gh`, and
-//! `branch-merged` through `GitCli` on a throwaway repository (`slow`).
+//! `branch-merged` through `GitCli` on a throwaway repository. These run
+//! in the default profile: each takes well under a second.
 mod support;
 
 use std::path::Path;
@@ -81,7 +82,7 @@ fn gh_cli_without_gh_is_an_error() {
     assert!(e.to_string().contains("gh"), "{e}");
 }
 
-mod slow {
+mod real_git {
     use std::path::Path;
     use std::process::Command;
 
@@ -108,6 +109,13 @@ mod slow {
             .args(args)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
+            // Never the user's or system git config (commit.gpgsign, hooks, …).
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "brot-test")
+            .env("GIT_AUTHOR_EMAIL", "brot@example.invalid")
+            .env("GIT_COMMITTER_NAME", "brot-test")
+            .env("GIT_COMMITTER_EMAIL", "brot@example.invalid")
             .output()
             .expect("git runs");
         assert!(
@@ -118,7 +126,6 @@ mod slow {
     }
 
     #[test]
-    #[ignore = "slow: run with `just test-slow`"]
     fn branch_merged_evaluates_with_real_git() {
         let root = support::temp_dir("merge");
         let repo = root.join("x");
