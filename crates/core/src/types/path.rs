@@ -13,10 +13,10 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use super::{Existence, Locator, ObjectType, RawLocator, locator, usage};
+use super::{Condition, Existence, Locator, ObjectType, RawLocator, Tri, locator, usage};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::ConditionKind;
-use crate::ports::{FsPort, Ports};
+use crate::ports::{EvalPorts, FsPort, Ports};
 
 /// A filesystem path type: `file` or `directory`.
 #[derive(Debug, Clone, Copy)]
@@ -169,5 +169,26 @@ impl ObjectType for PathType {
 
     fn conditions(&self) -> &'static [ConditionKind] {
         &[ConditionKind::PathAbsent]
+    }
+
+    fn evaluate(&self, cond: &Condition<'_>, ports: &EvalPorts<'_>) -> Tri {
+        match cond.kind {
+            ConditionKind::PathAbsent => path_absent(cond.reference, ports),
+            other => super::not_declared(self.key, other),
+        }
+    }
+}
+
+/// Evaluate `path-absent`: nothing, not even a dangling symlink, at the
+/// stored absolute path.
+pub(crate) fn path_absent(reference: &str, ports: &EvalPorts<'_>) -> Tri {
+    let p = Path::new(reference);
+    if !p.is_absolute() {
+        return Tri::Unknown(format!("'{reference}' is not an absolute path"));
+    }
+    match ports.local.fs.lstat(p) {
+        Ok(None) => Tri::True,
+        Ok(Some(_)) => Tri::False,
+        Err(e) => Tri::Unknown(format!("checking {reference}: {e}")),
     }
 }

@@ -1,9 +1,9 @@
 //! `pr` (design §2, §6.2): `https://<host>/<owner>/<repo>/pull/<n>`.
 
-use super::{Existence, Locator, ObjectType, RawLocator, locator, usage};
+use super::{Condition, Existence, Locator, ObjectType, RawLocator, Tri, locator, usage};
 use crate::error::BrotError;
 use crate::model::ConditionKind;
-use crate::ports::Ports;
+use crate::ports::{EvalPorts, Ports, PrState};
 
 /// A pull request URL.
 #[derive(Debug, Clone, Copy)]
@@ -65,5 +65,17 @@ impl ObjectType for PrType {
 
     fn conditions(&self) -> &'static [ConditionKind] {
         &[ConditionKind::PrMergedOrClosed]
+    }
+
+    /// Asks the forge, which is a network call (NFR-2a).
+    fn evaluate(&self, cond: &Condition<'_>, ports: &EvalPorts<'_>) -> Tri {
+        if cond.kind != ConditionKind::PrMergedOrClosed {
+            return super::not_declared(self.key(), cond.kind);
+        }
+        match ports.forge.pr_state(cond.reference) {
+            Ok(PrState::Merged | PrState::Closed) => Tri::True,
+            Ok(PrState::Open) => Tri::False,
+            Err(e) => Tri::Unknown(format!("checking {}: {e}", cond.reference)),
+        }
     }
 }

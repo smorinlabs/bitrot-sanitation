@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use bitrot_sanitation_core::ports::{Clock, FileKind, FsPort, GitPort};
+use bitrot_sanitation_core::ports::{Clock, FileKind, ForgePort, FsPort, GitPort, PrState};
 use bitrot_sanitation_core::service::HostFacts;
 
 /// The real filesystem.
@@ -100,6 +100,90 @@ impl GitPort for GitCli {
             _ => Err(io::Error::other(
                 String::from_utf8_lossy(&out.stderr).trim().to_owned(),
             )),
+        }
+    }
+
+    fn is_ancestor(&self, repo: &Path, ancestor: &str, descendant: &str) -> io::Result<bool> {
+        let out = Self::run(
+            repo,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                "--end-of-options",
+                ancestor,
+                descendant,
+            ],
+        )?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(io::Error::other(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            )),
+        }
+    }
+
+    fn symbolic_ref(&self, repo: &Path, name: &str) -> io::Result<Option<String>> {
+        let out = Self::run(repo, &["symbolic-ref", "-q", "--", name])?;
+        match out.status.code() {
+            Some(0) => Ok(Some(
+                String::from_utf8_lossy(&out.stdout).trim_end().to_owned(),
+            )),
+            Some(1) => Ok(None),
+            _ => Err(io::Error::other(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            )),
+        }
+    }
+}
+
+/// The user's `gh`, spawned with an argument vector, never a shell, with
+/// null stdin and prompts disabled. It makes network calls, so only
+/// `evaluate` reaches it (NFR-2a, contract C2).
+#[derive(Debug, Clone)]
+pub struct GhCli {
+    program: PathBuf,
+}
+
+impl Default for GhCli {
+    fn default() -> Self {
+        Self::with_program("gh")
+    }
+}
+
+impl GhCli {
+    /// Run `program` in place of `gh` from `PATH`.
+    pub fn with_program(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+        }
+    }
+}
+
+impl ForgePort for GhCli {
+    fn pr_state(&self, url: &str) -> io::Result<PrState> {
+        let out = Command::new(&self.program)
+            .args(["pr", "view", "--json", "state", "--", url])
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| {
+                io::Error::new(e.kind(), format!("running {}: {e}", self.program.display()))
+            })?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(io::Error::other(
+                err.lines().next().unwrap_or("gh failed").to_owned(),
+            ));
+        }
+        let bad = || io::Error::other("gh printed no PR state");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| bad())?;
+        match v.get("state").and_then(serde_json::Value::as_str) {
+            Some("OPEN") => Ok(PrState::Open),
+            Some("MERGED") => Ok(PrState::Merged),
+            Some("CLOSED") => Ok(PrState::Closed),
+            _ => Err(bad()),
         }
     }
 }

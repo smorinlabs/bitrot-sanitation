@@ -5,10 +5,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::path::{absolute, io_error, utf8};
+use super::{Condition, Tri};
 use super::{Existence, Locator, ObjectType, RawLocator, locator, usage};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::ConditionKind;
-use crate::ports::Ports;
+use crate::ports::{EvalPorts, Ports};
 
 fn git_error(context: &str, e: &io::Error) -> BrotError {
     BrotError::new(ErrorCode::ExternalTool, format!("{context}: {e}"))
@@ -69,6 +70,13 @@ impl ObjectType for WorktreeType {
 
     fn conditions(&self) -> &'static [ConditionKind] {
         &[ConditionKind::PathAbsent]
+    }
+
+    fn evaluate(&self, cond: &Condition<'_>, ports: &EvalPorts<'_>) -> Tri {
+        match cond.kind {
+            ConditionKind::PathAbsent => super::path::path_absent(cond.reference, ports),
+            other => super::not_declared(self.key(), other),
+        }
     }
 }
 
@@ -183,5 +191,155 @@ impl ObjectType for BranchType {
 
     fn conditions(&self) -> &'static [ConditionKind] {
         &[ConditionKind::BranchMerged]
+    }
+
+    fn evaluate(&self, cond: &Condition<'_>, ports: &EvalPorts<'_>) -> Tri {
+        match cond.kind {
+            ConditionKind::BranchMerged => branch_merged(cond.reference, ports),
+            other => super::not_declared(self.key(), other),
+        }
+    }
+}
+
+/// The stored reference of a `branch-merged` blocker (P03-T07): the
+/// repository's common git dir, the branch's full ref, and the full ref of
+/// the base it must be merged into.
+///
+/// Text form: `<ref> into <base> in <repo>`. Git forbids spaces in ref
+/// names, so the first ` into ` ends the ref and the next ` in ` ends the
+/// base; the repository path comes last and may hold any character.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchMergedRef {
+    /// Absolute common git dir.
+    pub repo: String,
+    /// The branch, as a full ref.
+    pub reference: String,
+    /// The base, as a full ref.
+    pub base: String,
+}
+
+impl BranchMergedRef {
+    /// The stored text form.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        format!("{} into {} in {}", self.reference, self.base, self.repo)
+    }
+
+    /// Parse the stored text form.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let (reference, rest) = text.split_once(" into ")?;
+        let (base, repo) = rest.split_once(" in ")?;
+        let is_ref = |r: &str| r.starts_with("refs/") && !r.contains(char::is_whitespace);
+        (is_ref(reference) && is_ref(base) && repo.starts_with('/')).then(|| Self {
+            repo: repo.to_owned(),
+            reference: reference.to_owned(),
+            base: base.to_owned(),
+        })
+    }
+}
+
+/// The full ref of an existing base branch: a full ref as given, else
+/// `refs/heads/<name>`, else `refs/remotes/<name>`.
+fn canonical_base(repo: &Path, input: &str, ports: &Ports<'_>) -> Result<String, BrotError> {
+    let name = input.trim();
+    if name.is_empty() || name.chars().any(char::is_whitespace) {
+        return Err(usage(format!("invalid base branch '{input}'")));
+    }
+    let candidates = if name.starts_with("refs/") {
+        vec![name.to_owned()]
+    } else {
+        vec![format!("refs/heads/{name}"), format!("refs/remotes/{name}")]
+    };
+    for c in candidates {
+        if ports
+            .git
+            .ref_exists(repo, &c)
+            .map_err(|e| git_error("checking the base branch", &e))?
+        {
+            return Ok(c);
+        }
+    }
+    Err(usage(format!(
+        "base '{input}' is not a branch in {}",
+        repo.display()
+    )))
+}
+
+/// Canonicalize a `branch-merged` blocker reference from the canonical
+/// local `branch` locator and an optional base (P03-T07).
+///
+/// The base is resolved once, here, with local git only: the `--base`
+/// branch when given, else the remote default branch git recorded at
+/// clone time (`refs/remotes/origin/HEAD`). Nothing is guessed: with
+/// neither, the call fails.
+///
+/// # Errors
+/// `BROT201` for a remote branch, a base that does not resolve, or a base
+/// equal to the branch; `BROT103` when `git` fails.
+pub fn branch_merged_reference(
+    branch: &Locator,
+    base: Option<&str>,
+    ports: &Ports<'_>,
+) -> Result<String, BrotError> {
+    if branch.fields.contains_key("remote") {
+        return Err(usage(
+            "branch-merged takes a local branch; name the branch without a remote",
+        ));
+    }
+    let field = |k: &str| branch.fields.get(k).cloned().unwrap_or_default();
+    let (repo, reference) = (field("repo"), field("ref"));
+    let repo_path = Path::new(&repo);
+    let base = match base {
+        Some(b) => canonical_base(repo_path, b, ports)?,
+        None => ports
+            .git
+            .symbolic_ref(repo_path, "refs/remotes/origin/HEAD")
+            .map_err(|e| git_error("reading the default branch", &e))?
+            .ok_or_else(|| {
+                usage(format!(
+                    "no base branch: give --base, or record the remote default \
+                     branch with 'git -C {repo} remote set-head origin --auto'"
+                ))
+            })?,
+    };
+    if base == reference {
+        return Err(usage(format!("{reference} cannot be merged into itself")));
+    }
+    Ok(BranchMergedRef {
+        repo,
+        reference,
+        base,
+    }
+    .to_text())
+}
+
+/// Evaluate `branch-merged` with local git only (design §6.2).
+fn branch_merged(reference: &str, ports: &EvalPorts<'_>) -> Tri {
+    let Some(r) = BranchMergedRef::parse(reference) else {
+        return Tri::Unknown(format!("malformed branch-merged reference '{reference}'"));
+    };
+    let (git, repo) = (ports.local.git, Path::new(&r.repo));
+    match ports.local.fs.lstat(repo) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Tri::Unknown(format!("repository {} is gone", r.repo)),
+        Err(e) => return Tri::Unknown(format!("checking {}: {e}", r.repo)),
+    }
+    for full in [&r.reference, &r.base] {
+        match git.ref_exists(repo, full) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Tri::Unknown(format!(
+                    "{full} no longer exists in {}; cannot tell whether it was merged",
+                    r.repo
+                ));
+            }
+            Err(e) => return Tri::Unknown(format!("checking {full}: {e}")),
+        }
+    }
+    match git.is_ancestor(repo, &r.reference, &r.base) {
+        Ok(true) => Tri::True,
+        Ok(false) => Tri::False,
+        Err(e) => Tri::Unknown(format!("git merge-base: {e}")),
     }
 }

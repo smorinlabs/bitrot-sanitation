@@ -68,6 +68,20 @@ pub trait GitPort: Send + Sync {
     /// # Errors
     /// `git` failed for a reason other than a missing ref.
     fn ref_exists(&self, repo: &Path, full_ref: &str) -> io::Result<bool>;
+
+    /// Whether `ancestor` is an ancestor of (or equal to) `descendant` in
+    /// the repository at `repo` (`git merge-base --is-ancestor`).
+    ///
+    /// # Errors
+    /// Either ref does not resolve, or `git` failed.
+    fn is_ancestor(&self, repo: &Path, ancestor: &str, descendant: &str) -> io::Result<bool>;
+
+    /// The full ref a symbolic ref points to (`git symbolic-ref -q`);
+    /// `Ok(None)` when `name` is not a symbolic ref.
+    ///
+    /// # Errors
+    /// `git` failed.
+    fn symbolic_ref(&self, repo: &Path, name: &str) -> io::Result<Option<String>>;
 }
 
 /// Wall-clock time.
@@ -85,4 +99,36 @@ pub struct Ports<'a> {
     pub fs: &'a dyn FsPort,
     /// Local git queries.
     pub git: &'a dyn GitPort,
+}
+
+/// A pull request's state on its forge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrState {
+    /// Open (including draft).
+    Open,
+    /// Merged.
+    Merged,
+    /// Closed without merging.
+    Closed,
+}
+
+/// The code forge (design §1.2): network calls, reachable only from
+/// `evaluate` (contract C2).
+pub trait ForgePort: Send + Sync {
+    /// The state of the PR at the canonical `url`.
+    ///
+    /// # Errors
+    /// The forge tool is missing, not authenticated, or failed.
+    fn pr_state(&self, url: &str) -> io::Result<PrState>;
+}
+
+/// The ports `evaluate` may use: the local ones plus the network-capable
+/// forge. Kept apart from [`Ports`] so `canonicalize` and `locate` cannot
+/// reach the network (contract C2).
+#[derive(Clone, Copy)]
+pub struct EvalPorts<'a> {
+    /// Local ports.
+    pub local: Ports<'a>,
+    /// The forge.
+    pub forge: &'a dyn ForgePort,
 }

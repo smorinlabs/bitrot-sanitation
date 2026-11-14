@@ -1,10 +1,10 @@
 //! `cloud` (design §2, FR-CLOUD-1, record only in P02):
 //! `provider/account-or-project/region/resource-type/resource-id`.
 
-use super::{Existence, Locator, ObjectType, RawLocator, locator, usage};
+use super::{Condition, Existence, Locator, ObjectType, RawLocator, Tri, locator, usage};
 use crate::error::BrotError;
 use crate::model::ConditionKind;
-use crate::ports::Ports;
+use crate::ports::{EvalPorts, Ports};
 
 /// A cloud resource.
 #[derive(Debug, Clone, Copy)]
@@ -54,5 +54,13 @@ impl ObjectType for CloudType {
 
     fn conditions(&self) -> &'static [ConditionKind] {
         &[ConditionKind::CloudGone]
+    }
+
+    /// No check command runs before P06, so the answer is always unknown.
+    fn evaluate(&self, cond: &Condition<'_>, _ports: &EvalPorts<'_>) -> Tri {
+        if cond.kind != ConditionKind::CloudGone {
+            return super::not_declared(self.key(), cond.kind);
+        }
+        Tri::Unknown("no check command is registered".to_owned())
     }
 }

@@ -571,3 +571,388 @@ fn registry_knows_every_builtin_and_its_conditions() {
     );
     assert!(reg.get("custom").unwrap().conditions().is_empty());
 }
+
+// ---- P03: evaluate (T01), the evaluation contract (TS03), references (T07)
+
+mod evaluate {
+    use std::ffi::OsString;
+    use std::io;
+
+    use super::*;
+    use crate::fakes::FakeForge;
+    use crate::ports::{EvalPorts, FileKind, ForgePort, GitPort, PrState};
+
+    const PR: &str = "https://github.com/o/x/pull/12";
+
+    fn merge_world() -> (FakeFs, FakeGit) {
+        let fs = FakeFs::new();
+        fs.dir("/r/x/.git").dir("/r/x/src").file("/r/x/src/a.rs");
+        let git = FakeGit::new();
+        git.repo(FakeRepo {
+            common_dir: "/r/x/.git".into(),
+            worktrees: vec!["/r/x".into()],
+            remotes: BTreeMap::new(),
+            refs: [
+                "refs/heads/main".to_owned(),
+                "refs/heads/feat".to_owned(),
+                "refs/heads/wip".to_owned(),
+                "refs/remotes/origin/main".to_owned(),
+            ]
+            .into(),
+        });
+        git.merged("refs/heads/feat", "refs/heads/main");
+        (fs, git)
+    }
+
+    fn eval(
+        key: &str,
+        kind: ConditionKind,
+        reference: &str,
+        fs: &dyn FsPort,
+        git: &dyn GitPort,
+        forge: &dyn ForgePort,
+    ) -> Tri {
+        let reg = builtin_registry();
+        let t = reg.get(key).unwrap();
+        evaluate_declared(
+            t,
+            &Condition { kind, reference },
+            &EvalPorts {
+                local: Ports { fs, git },
+                forge,
+            },
+        )
+    }
+
+    fn merged_ref(r: &str, base: &str) -> String {
+        BranchMergedRef {
+            repo: "/r/x/.git".to_owned(),
+            reference: r.to_owned(),
+            base: base.to_owned(),
+        }
+        .to_text()
+    }
+
+    #[test]
+    fn path_absent_follows_lstat() {
+        let (fs, git) = merge_world();
+        let forge = FakeForge::new();
+        for key in ["file", "directory", "worktree"] {
+            let e = |p| eval(key, ConditionKind::PathAbsent, p, &fs, &git, &forge);
+            assert_eq!(e("/r/x/src/a.rs"), Tri::False, "{key} present");
+            assert_eq!(e("/r/x/src"), Tri::False, "{key} dir present");
+            assert_eq!(e("/r/x/src/gone.rs"), Tri::True, "{key} absent");
+            assert_eq!(e("/nowhere/at/all"), Tri::True, "{key} parent absent");
+        }
+    }
+
+    #[test]
+    fn branch_merged_uses_local_ancestry() {
+        let (fs, git) = merge_world();
+        let forge = FakeForge::new();
+        let e = |r: &str| eval("branch", ConditionKind::BranchMerged, r, &fs, &git, &forge);
+        assert_eq!(
+            e(&merged_ref("refs/heads/feat", "refs/heads/main")),
+            Tri::True
+        );
+        assert_eq!(
+            e(&merged_ref("refs/heads/wip", "refs/heads/main")),
+            Tri::False
+        );
+        assert!(matches!(
+            e(&merged_ref("refs/heads/deleted", "refs/heads/main")),
+            Tri::Unknown(r) if r.contains("no longer exists")
+        ));
+        assert!(matches!(e("garbage"), Tri::Unknown(_)));
+        fs.remove("/r/x/.git");
+        assert!(matches!(
+            e(&merged_ref("refs/heads/feat", "refs/heads/main")),
+            Tri::Unknown(r) if r.contains("/r/x/.git")
+        ));
+        assert!(forge.calls().is_empty(), "branch-merged is local only");
+    }
+
+    #[test]
+    fn pr_merged_or_closed_asks_the_forge() {
+        let (fs, git) = merge_world();
+        let forge = FakeForge::new();
+        let other = "https://github.com/o/x/pull/13";
+        let closed = "https://github.com/o/x/pull/14";
+        forge
+            .pr(PR, PrState::Merged)
+            .pr(other, PrState::Open)
+            .pr(closed, PrState::Closed);
+        let e = |r| eval("pr", ConditionKind::PrMergedOrClosed, r, &fs, &git, &forge);
+        assert_eq!(e(PR), Tri::True);
+        assert_eq!(e(closed), Tri::True);
+        assert_eq!(e(other), Tri::False);
+        assert!(matches!(
+            e("https://github.com/o/x/pull/99"),
+            Tri::Unknown(_)
+        ));
+        assert_eq!(forge.calls().len(), 4);
+    }
+
+    /// Ports that fail every call, the way a missing or broken tool does.
+    struct Failing;
+
+    fn broken() -> io::Error {
+        io::Error::other("tool failed")
+    }
+
+    impl FsPort for Failing {
+        fn realpath(&self, _: &Path) -> io::Result<PathBuf> {
+            Err(broken())
+        }
+        fn lstat(&self, _: &Path) -> io::Result<Option<FileKind>> {
+            Err(broken())
+        }
+        fn dir_entries(&self, _: &Path) -> io::Result<Vec<OsString>> {
+            Err(broken())
+        }
+    }
+
+    impl GitPort for Failing {
+        fn common_dir(&self, _: &Path) -> io::Result<PathBuf> {
+            Err(broken())
+        }
+        fn toplevel(&self, _: &Path) -> io::Result<PathBuf> {
+            Err(broken())
+        }
+        fn remote_url(&self, _: &Path, _: &str) -> io::Result<String> {
+            Err(broken())
+        }
+        fn ref_exists(&self, _: &Path, _: &str) -> io::Result<bool> {
+            Err(broken())
+        }
+        fn is_ancestor(&self, _: &Path, _: &str, _: &str) -> io::Result<bool> {
+            Err(broken())
+        }
+        fn symbolic_ref(&self, _: &Path, _: &str) -> io::Result<Option<String>> {
+            Err(broken())
+        }
+    }
+
+    impl ForgePort for Failing {
+        fn pr_state(&self, _: &str) -> io::Result<PrState> {
+            Err(broken())
+        }
+    }
+
+    /// Ports that panic on any call: proof that nothing was asked.
+    struct Untouchable;
+
+    impl FsPort for Untouchable {
+        fn realpath(&self, p: &Path) -> io::Result<PathBuf> {
+            panic!("realpath({}) called", p.display())
+        }
+        fn lstat(&self, p: &Path) -> io::Result<Option<FileKind>> {
+            panic!("lstat({}) called", p.display())
+        }
+        fn dir_entries(&self, p: &Path) -> io::Result<Vec<OsString>> {
+            panic!("dir_entries({}) called", p.display())
+        }
+    }
+
+    impl GitPort for Untouchable {
+        fn common_dir(&self, _: &Path) -> io::Result<PathBuf> {
+            panic!("git called")
+        }
+        fn toplevel(&self, _: &Path) -> io::Result<PathBuf> {
+            panic!("git called")
+        }
+        fn remote_url(&self, _: &Path, _: &str) -> io::Result<String> {
+            panic!("git called")
+        }
+        fn ref_exists(&self, _: &Path, _: &str) -> io::Result<bool> {
+            panic!("git called")
+        }
+        fn is_ancestor(&self, _: &Path, _: &str, _: &str) -> io::Result<bool> {
+            panic!("git called")
+        }
+        fn symbolic_ref(&self, _: &Path, _: &str) -> io::Result<Option<String>> {
+            panic!("git called")
+        }
+    }
+
+    impl ForgePort for Untouchable {
+        fn pr_state(&self, url: &str) -> io::Result<PrState> {
+            panic!("forge called for {url}")
+        }
+    }
+
+    /// A reference each condition accepts, so only the ports decide.
+    fn sample(kind: ConditionKind) -> String {
+        match kind {
+            ConditionKind::PathAbsent => "/r/x/src/a.rs".to_owned(),
+            ConditionKind::BranchMerged => merged_ref("refs/heads/feat", "refs/heads/main"),
+            ConditionKind::PrMergedOrClosed => PR.to_owned(),
+            ConditionKind::ObjectCleaned => "obj_1".to_owned(),
+            ConditionKind::CloudGone => "gcp/p/us-central1/run.service/api".to_owned(),
+        }
+    }
+
+    /// C3: a port failure is `Unknown`, never `True` or `False`.
+    #[test]
+    fn c3_port_failure_is_unknown() {
+        let reg = builtin_registry();
+        for key in reg.keys() {
+            let t = reg.get(key).unwrap();
+            for &kind in t.conditions() {
+                let reference = sample(kind);
+                let got = t.evaluate(
+                    &Condition {
+                        kind,
+                        reference: &reference,
+                    },
+                    &EvalPorts {
+                        local: Ports {
+                            fs: &Failing,
+                            git: &Failing,
+                        },
+                        forge: &Failing,
+                    },
+                );
+                assert!(matches!(got, Tri::Unknown(_)), "{key} {kind}: {got:?}");
+            }
+        }
+        // And with working local ports but a failing git merge query.
+        let (fs, git) = merge_world();
+        git.fail_merge_queries();
+        assert!(matches!(
+            eval(
+                "branch",
+                ConditionKind::BranchMerged,
+                &sample(ConditionKind::BranchMerged),
+                &fs,
+                &git,
+                &Failing,
+            ),
+            Tri::Unknown(_)
+        ));
+    }
+
+    /// C8: a type evaluates exactly the conditions it declares; any other
+    /// condition is `Unknown` and touches no port, even when called
+    /// directly rather than through `evaluate_declared`.
+    #[test]
+    fn c8_types_evaluate_only_declared_conditions() {
+        let reg = builtin_registry();
+        let ports = EvalPorts {
+            local: Ports {
+                fs: &Untouchable,
+                git: &Untouchable,
+            },
+            forge: &Untouchable,
+        };
+        let (fs, git) = merge_world();
+        let forge = FakeForge::new();
+        forge.pr(PR, PrState::Merged);
+        let live = EvalPorts {
+            local: Ports { fs: &fs, git: &git },
+            forge: &forge,
+        };
+        for key in reg.keys() {
+            let t = reg.get(key).unwrap();
+            for &kind in ConditionKind::ALL {
+                let reference = sample(kind);
+                let cond = Condition {
+                    kind,
+                    reference: &reference,
+                };
+                if t.conditions().contains(&kind) {
+                    let got = evaluate_declared(t, &cond, &live);
+                    assert_ne!(got, not_declared(key, kind), "{key} declares {kind}");
+                } else {
+                    assert_eq!(t.evaluate(&cond, &ports), not_declared(key, kind));
+                    assert_eq!(evaluate_declared(t, &cond, &ports), not_declared(key, kind));
+                }
+            }
+        }
+        for &kind in ConditionKind::ALL {
+            match condition_owner(kind) {
+                Some(owner) => assert!(
+                    reg.get(owner).unwrap().conditions().contains(&kind),
+                    "{owner} owns {kind}"
+                ),
+                None => assert_eq!(kind, ConditionKind::ObjectCleaned),
+            }
+        }
+    }
+
+    #[test]
+    fn branch_merged_reference_round_trips_hostile_paths() {
+        for repo in [
+            "/r/x/.git",
+            "/r/a b#c@d/.git",
+            "/r/x into y in z/.git",
+            "/r/ünï:code/.git",
+        ] {
+            let r = BranchMergedRef {
+                repo: repo.to_owned(),
+                reference: "refs/heads/feat/x".to_owned(),
+                base: "refs/remotes/origin/main".to_owned(),
+            };
+            let text = r.to_text();
+            assert_eq!(BranchMergedRef::parse(&text), Some(r), "{text}");
+        }
+        assert_eq!(
+            merged_ref("refs/heads/feat", "refs/heads/main"),
+            "refs/heads/feat into refs/heads/main in /r/x/.git"
+        );
+        for bad in [
+            "",
+            "feat",
+            "refs/heads/feat into",
+            "a into b",
+            "a into b in ",
+        ] {
+            assert_eq!(BranchMergedRef::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    fn branch_loc(git: &FakeGit, fs: &FakeFs, input: &str) -> Locator {
+        builtin_registry()
+            .get("branch")
+            .unwrap()
+            .canonicalize(&RawLocator::new(input, "/r/x/src"), &Ports { fs, git })
+            .unwrap()
+    }
+
+    #[test]
+    fn branch_merged_reference_resolves_the_base_locally() {
+        let (fs, git) = merge_world();
+        let ports = Ports { fs: &fs, git: &git };
+        let feat = branch_loc(&git, &fs, "feat");
+        let r = |base| branch_merged_reference(&feat, base, &ports);
+        let want = |base: &str| merged_ref("refs/heads/feat", base);
+        assert_eq!(r(Some("main")).unwrap(), want("refs/heads/main"));
+        assert_eq!(r(Some("refs/heads/main")).unwrap(), want("refs/heads/main"));
+        assert_eq!(
+            r(Some("origin/main")).unwrap(),
+            want("refs/remotes/origin/main")
+        );
+        for bad in ["nope", "refs/heads/nope", "", "feat", "refs/heads/feat"] {
+            let e = r(Some(bad)).unwrap_err();
+            assert_eq!(e.code, ErrorCode::Usage, "{bad:?}");
+        }
+        // No --base: the remote's recorded default branch, else a usage error.
+        let e = r(None).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage);
+        assert!(e.message.contains("--base"), "{}", e.message);
+        git.symbolic("refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+        assert_eq!(r(None).unwrap(), want("refs/remotes/origin/main"));
+    }
+
+    #[test]
+    fn branch_merged_reference_refuses_a_remote_branch() {
+        let (fs, git) = merge_world();
+        let ports = Ports { fs: &fs, git: &git };
+        let mut remote = branch_loc(&git, &fs, "main");
+        remote
+            .fields
+            .insert("remote".to_owned(), "origin".to_owned());
+        let e = branch_merged_reference(&remote, Some("main"), &ports).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage);
+    }
+}

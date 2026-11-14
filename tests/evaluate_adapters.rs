@@ -1,0 +1,179 @@
+//! P03-T01 against the real adapters: `GhCli` through a stub `gh`, and
+//! `branch-merged` through `GitCli` on a throwaway repository (`slow`).
+mod support;
+
+use std::path::Path;
+
+use bitrot_sanitation::adapters::GhCli;
+use bitrot_sanitation_core::ports::{ForgePort, PrState};
+
+#[cfg(unix)]
+fn stub_gh(dir: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let gh = dir.join("gh");
+    std::fs::write(
+        &gh,
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "$(dirname "$0")/args"
+printf '%s\n' "$GH_PROMPT_DISABLED" > "$(dirname "$0")/env"
+case "$6" in
+  */pull/1) echo '{"state":"MERGED"}' ;;
+  */pull/2) echo '{"state":"OPEN"}' ;;
+  */pull/3) echo '{"state":"CLOSED"}' ;;
+  */pull/4) echo 'not json' ;;
+  *) echo 'GraphQL: Could not resolve to a PullRequest' >&2; exit 1 ;;
+esac
+"#,
+    )
+    .expect("write the stub gh");
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755))
+        .expect("make the stub gh executable");
+    gh
+}
+
+#[cfg(unix)]
+#[test]
+fn gh_cli_reads_pr_state_from_an_argument_vector() {
+    let dir = support::temp_dir("gh");
+    let gh = GhCli::with_program(stub_gh(&dir));
+    let url = |n| format!("https://github.com/o/x/pull/{n}");
+    assert_eq!(gh.pr_state(&url(1)).unwrap(), PrState::Merged);
+    let args = std::fs::read_to_string(dir.join("args")).unwrap();
+    assert_eq!(
+        args.lines().collect::<Vec<_>>(),
+        ["pr", "view", "--json", "state", "--", &url(1)]
+    );
+    assert_eq!(std::fs::read_to_string(dir.join("env")).unwrap(), "1\n");
+    assert_eq!(gh.pr_state(&url(2)).unwrap(), PrState::Open);
+    assert_eq!(gh.pr_state(&url(3)).unwrap(), PrState::Closed);
+    assert!(gh.pr_state(&url(4)).is_err(), "unparseable output");
+    let e = gh.pr_state(&url(5)).unwrap_err();
+    assert!(e.to_string().contains("Could not resolve"), "{e}");
+}
+
+#[test]
+fn gh_cli_without_gh_is_an_error() {
+    let dir = support::temp_dir("nogh");
+    let gh = GhCli::with_program(dir.join("gh"));
+    let e = gh.pr_state("https://github.com/o/x/pull/1").unwrap_err();
+    assert!(e.to_string().contains("gh"), "{e}");
+}
+
+mod slow {
+    use std::path::Path;
+    use std::process::Command;
+
+    use bitrot_sanitation::adapters::{GitCli, SystemFs};
+    use bitrot_sanitation_core::fakes::FakeForge;
+    use bitrot_sanitation_core::model::ConditionKind;
+    use bitrot_sanitation_core::ports::{EvalPorts, GitPort, Ports};
+    use bitrot_sanitation_core::types::{
+        Condition, RawLocator, Tri, branch_merged_reference, builtin_registry, evaluate_declared,
+    };
+
+    use super::support;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.name=brot-test",
+                "-c",
+                "user.email=brot@example.invalid",
+            ])
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "slow: run with `just test-slow`"]
+    fn branch_merged_evaluates_with_real_git() {
+        let root = support::temp_dir("merge");
+        let repo = root.join("x");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(&repo, &["branch", "feat"]);
+        git(&repo, &["switch", "-q", "-c", "wip"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "wip"]);
+        git(&repo, &["switch", "-q", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "on main"]);
+
+        let common = repo.join(".git");
+        let g = GitCli;
+        assert!(
+            g.is_ancestor(&common, "refs/heads/feat", "refs/heads/main")
+                .unwrap()
+        );
+        assert!(
+            !g.is_ancestor(&common, "refs/heads/wip", "refs/heads/main")
+                .unwrap()
+        );
+        assert!(
+            g.is_ancestor(&common, "refs/heads/nope", "refs/heads/main")
+                .is_err()
+        );
+        assert_eq!(
+            g.symbolic_ref(&common, "refs/remotes/origin/HEAD").unwrap(),
+            None
+        );
+        assert_eq!(
+            g.symbolic_ref(&common, "HEAD").unwrap().as_deref(),
+            Some("refs/heads/main")
+        );
+
+        let reg = builtin_registry();
+        let local = Ports {
+            fs: &SystemFs,
+            git: &GitCli,
+        };
+        let branch = reg.get("branch").unwrap();
+        let reference = |name: &str| {
+            let loc = branch
+                .canonicalize(&RawLocator::new(name, &repo), &local)
+                .unwrap();
+            branch_merged_reference(&loc, Some("main"), &local).unwrap()
+        };
+        let forge = FakeForge::new();
+        let ports = EvalPorts {
+            local,
+            forge: &forge,
+        };
+        let eval = |r: &str| {
+            evaluate_declared(
+                branch,
+                &Condition {
+                    kind: ConditionKind::BranchMerged,
+                    reference: r,
+                },
+                &ports,
+            )
+        };
+        let feat = reference("feat");
+        assert_eq!(
+            feat,
+            format!(
+                "refs/heads/feat into refs/heads/main in {}",
+                common.display()
+            )
+        );
+        assert_eq!(eval(&feat), Tri::True);
+        let wip = reference("wip");
+        assert_eq!(eval(&wip), Tri::False);
+        git(&repo, &["merge", "-q", "--no-edit", "wip"]);
+        assert_eq!(eval(&wip), Tri::True);
+        git(&repo, &["branch", "-q", "-D", "feat"]);
+        assert!(matches!(eval(&feat), Tri::Unknown(_)));
+        assert!(forge.calls().is_empty());
+    }
+}

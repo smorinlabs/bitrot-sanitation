@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::ports::{Clock, FileKind, FsPort, GitPort};
+use crate::ports::{Clock, FileKind, ForgePort, FsPort, GitPort, PrState};
 
 fn not_found(path: &Path) -> io::Error {
     io::Error::new(
@@ -224,6 +224,9 @@ pub struct FakeRepo {
 #[derive(Debug, Default)]
 pub struct FakeGit {
     repos: Mutex<Vec<FakeRepo>>,
+    ancestry: Mutex<BTreeSet<(String, String)>>,
+    symbolic: Mutex<BTreeMap<String, String>>,
+    failing: Mutex<bool>,
 }
 
 impl FakeGit {
@@ -236,6 +239,31 @@ impl FakeGit {
     /// Add a repository.
     pub fn repo(&self, repo: FakeRepo) -> &Self {
         self.repos.lock().expect("fake git lock").push(repo);
+        self
+    }
+
+    /// Record that full ref `ancestor` is merged into full ref `descendant`
+    /// in every repository (both must still exist in the repository).
+    pub fn merged(&self, ancestor: &str, descendant: &str) -> &Self {
+        self.ancestry
+            .lock()
+            .expect("fake git lock")
+            .insert((ancestor.to_owned(), descendant.to_owned()));
+        self
+    }
+
+    /// Make symbolic ref `name` point to the full ref `target`.
+    pub fn symbolic(&self, name: &str, target: &str) -> &Self {
+        self.symbolic
+            .lock()
+            .expect("fake git lock")
+            .insert(name.to_owned(), target.to_owned());
+        self
+    }
+
+    /// Make every later merge query fail, like a broken `git`.
+    pub fn fail_merge_queries(&self) -> &Self {
+        *self.failing.lock().expect("fake git lock") = true;
         self
     }
 
@@ -283,6 +311,92 @@ impl GitPort for FakeGit {
     fn ref_exists(&self, repo: &Path, full_ref: &str) -> io::Result<bool> {
         let r = self.find(repo).ok_or_else(|| not_a_repo(repo))?;
         Ok(r.refs.contains(full_ref))
+    }
+
+    fn is_ancestor(&self, repo: &Path, ancestor: &str, descendant: &str) -> io::Result<bool> {
+        let r = self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        if *self.failing.lock().expect("fake git lock") {
+            return Err(io::Error::other("fatal: git failed"));
+        }
+        if let Some(missing) = [ancestor, descendant]
+            .into_iter()
+            .find(|x| !r.refs.contains(*x))
+        {
+            return Err(io::Error::other(format!(
+                "fatal: Not a valid object name {missing}"
+            )));
+        }
+        Ok(ancestor == descendant
+            || self
+                .ancestry
+                .lock()
+                .expect("fake git lock")
+                .contains(&(ancestor.to_owned(), descendant.to_owned())))
+    }
+
+    fn symbolic_ref(&self, repo: &Path, name: &str) -> io::Result<Option<String>> {
+        self.find(repo).ok_or_else(|| not_a_repo(repo))?;
+        Ok(self
+            .symbolic
+            .lock()
+            .expect("fake git lock")
+            .get(name)
+            .cloned())
+    }
+}
+
+/// An in-memory forge: PR states by canonical URL, with every call logged.
+#[derive(Debug, Default)]
+pub struct FakeForge {
+    states: Mutex<BTreeMap<String, PrState>>,
+    failing: Mutex<bool>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl FakeForge {
+    /// No PRs.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the state of the PR at `url`.
+    pub fn pr(&self, url: &str, state: PrState) -> &Self {
+        self.states
+            .lock()
+            .expect("fake forge lock")
+            .insert(url.to_owned(), state);
+        self
+    }
+
+    /// Make every later call fail, like `gh` without a login.
+    pub fn fail(&self) -> &Self {
+        *self.failing.lock().expect("fake forge lock") = true;
+        self
+    }
+
+    /// The URLs asked about, in order.
+    #[must_use]
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("fake forge lock").clone()
+    }
+}
+
+impl ForgePort for FakeForge {
+    fn pr_state(&self, url: &str) -> io::Result<PrState> {
+        self.calls
+            .lock()
+            .expect("fake forge lock")
+            .push(url.to_owned());
+        if *self.failing.lock().expect("fake forge lock") {
+            return Err(io::Error::other("gh: not logged in"));
+        }
+        self.states
+            .lock()
+            .expect("fake forge lock")
+            .get(url)
+            .copied()
+            .ok_or_else(|| io::Error::other(format!("no pull request found for {url}")))
     }
 }
 
