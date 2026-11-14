@@ -35,16 +35,16 @@ pub(crate) fn io_error(context: &str, e: &io::Error) -> BrotError {
     BrotError::new(ErrorCode::Io, format!("{context}: {e}"))
 }
 
-/// The input as an absolute path, relative to `cwd` when needed.
-pub(crate) fn absolute(input: &str, cwd: &Path) -> Result<PathBuf, BrotError> {
-    if input.is_empty() {
+/// The raw input as an absolute path, relative to its `cwd` when needed.
+pub(crate) fn absolute(raw: &RawLocator) -> Result<PathBuf, BrotError> {
+    if raw.input.is_empty() {
         return Err(usage("the locator is empty"));
     }
-    let p = Path::new(input);
+    let p = Path::new(&raw.input);
     Ok(if p.is_absolute() {
         p.to_path_buf()
     } else {
-        cwd.join(p)
+        raw.require_cwd()?.join(p)
     })
 }
 
@@ -160,7 +160,7 @@ impl ObjectType for PathType {
     }
 
     fn canonicalize(&self, raw: &RawLocator, ports: &Ports<'_>) -> Result<Locator, BrotError> {
-        let abs = absolute(&raw.input, &raw.cwd)?;
+        let abs = absolute(raw)?;
         let canon = canonical_path(&abs, ports.fs).map_err(|e| io_error("resolving path", &e))?;
         let s = utf8(&canon)?;
         Ok(locator(self.key, None, &s, [("path", s.clone())]))

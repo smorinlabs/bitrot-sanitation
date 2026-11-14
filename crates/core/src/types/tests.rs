@@ -390,6 +390,34 @@ fn unreadable_parent_keeps_the_typed_name() {
 }
 
 #[test]
+fn only_relative_paths_need_the_cwd() {
+    let raw = |input: &str| RawLocator::with_cwd(input, None);
+    for (key, input) in [("file", "f.txt"), ("directory", "."), ("worktree", "sub")] {
+        let e = canon(key, &raw(input)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Io, "{key}");
+        assert_eq!(e.message, "the current directory cannot be read");
+    }
+    let mut branch = raw("fix");
+    assert_eq!(canon("branch", &branch).unwrap_err().code, ErrorCode::Io);
+    branch.repo = Some("x".into());
+    assert_eq!(canon("branch", &branch).unwrap_err().code, ErrorCode::Io);
+    branch.repo = Some("/r/x".into());
+    assert_eq!(
+        canon("branch", &branch).unwrap().key,
+        "branch:/r/x/.git#refs/heads/fix"
+    );
+    assert_eq!(
+        canon("file", &raw("/w/real/f.txt")).unwrap().key,
+        "file:/w/real/f.txt"
+    );
+    assert_eq!(
+        canon("worktree", &raw("/r/x-fix")).unwrap().key,
+        "worktree:/r/x-fix?repo=/r/x/.git"
+    );
+    assert!(canon("pr", &raw("https://github.com/o/x/pull/1")).is_ok());
+}
+
+#[test]
 fn worktree_and_branch_keys_match_design_section_2() {
     let wt = canon("worktree", &RawLocator::new("/w/wt/sub", "/")).unwrap();
     assert_eq!(wt.key, "worktree:/r/x-fix?repo=/r/x/.git");

@@ -606,7 +606,7 @@ impl Services<'_> {
     }
 
     /// Canonicalize a blocker's reference outside any transaction.
-    fn new_blocker(&self, spec: &BlockerSpec, cwd: &Path) -> Result<NewBlocker, BrotError> {
+    fn new_blocker(&self, spec: &BlockerSpec, cwd: Option<&Path>) -> Result<NewBlocker, BrotError> {
         match spec {
             BlockerSpec::Agent { text, reference } => {
                 if text.trim().is_empty() {
@@ -631,7 +631,8 @@ impl Services<'_> {
                     ConditionKind::PrMergedOrClosed => canonical_pr_url(r)?,
                     ConditionKind::PathAbsent => {
                         let t = self.types.get("file")?;
-                        let loc = t.canonicalize(&RawLocator::new(r, cwd), &self.ports)?;
+                        let raw = RawLocator::with_cwd(r, cwd.map(Path::to_path_buf));
+                        let loc = t.canonicalize(&raw, &self.ports)?;
                         loc.fields.get("path").cloned().unwrap_or_default()
                     }
                     ConditionKind::ObjectCleaned => {
@@ -702,7 +703,7 @@ impl Services<'_> {
         let blockers = req
             .blockers
             .iter()
-            .map(|b| self.new_blocker(b, &req.raw.cwd))
+            .map(|b| self.new_blocker(b, req.raw.cwd.as_deref()))
             .collect::<Result<Vec<_>, _>>()?;
         let now = self.now();
         store::write(self.store, |tx| {
@@ -1092,16 +1093,17 @@ impl Services<'_> {
     /// `blocker add` (FR-OBJ-6, 7, 7a).
     ///
     /// # Errors
-    /// `BROT201` for an invalid spec; `BROT301`; `BROT508` for a `cleaning`
-    /// object; storage failure.
-    pub fn blocker_add(
+    /// `BROT201` for an invalid spec; `BROT101` for a relative path with no
+    /// readable `cwd`; `BROT301`; `BROT508` for a `cleaning` object; storage
+    /// failure.
+    pub fn blocker_add<'c>(
         &self,
         caller: &Caller,
         object: ObjectId,
         spec: &BlockerSpec,
-        cwd: &Path,
+        cwd: impl Into<Option<&'c Path>>,
     ) -> Result<BlockerView, BrotError> {
-        let b = self.new_blocker(spec, cwd)?;
+        let b = self.new_blocker(spec, cwd.into())?;
         let now = self.now();
         store::write(self.store, |tx| {
             refuse_cleaning(
