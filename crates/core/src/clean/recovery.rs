@@ -1,2 +1,473 @@
 //! The recovery rules of `doctor --fix` (design §8.3): one pure function
 //! from recorded facts to an action, one case per table row. Lane E.
+//!
+//! [`decide`] reads only [`Facts`]. A fact that needs a path or a git call
+//! (the identity check, `git worktree list`, the backup ref, `locate`) is
+//! `None` until the executor has gathered it: [`decide`] then answers
+//! [`Decision::Need`], so the rows that say "no path is read" or "needs no
+//! repository" are decided without it. [`Action::on_failure`] gives the
+//! action that follows a failed move back or deletion, and
+//! [`assume_lost`] is the one `--assume-lost` rule.
+//!
+//! The order is fixed: the lock, then the claim group's leader, then the
+//! tables. A combination no table lists is [`Action::Anomaly`]: reported,
+//! nothing changed.
+
+use crate::config::DeleteMode;
+use crate::model::{ObjectId, Status};
+
+pub use super::quarantine::identity::Evidence;
+
+/// What a claim's effect is, from its object's type and the claim's mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimKind {
+    /// `quarantine` or `hard` of a `file` or `directory`: a capture with a
+    /// `pending` row.
+    Capture {
+        /// `hard`.
+        hard: bool,
+    },
+    /// `git worktree remove` (the stale-entry plan included).
+    Worktree,
+    /// `trash` of a `file` or `directory`.
+    Trash,
+    /// A local branch's `update-ref` transaction.
+    LocalBranch,
+    /// `pr` (`gh pr close`) and `custom` (`MarkOnly`): no marker.
+    MarkOrClose,
+}
+
+/// The kind of claim an object of `type_key` with `mode` holds; `None` for
+/// a plan that takes no claim (`cloud`, a remote branch: `PrintCommand`)
+/// and for a `file` or `directory` claim without a mode.
+#[must_use]
+pub fn claim_kind(
+    type_key: &str,
+    mode: Option<DeleteMode>,
+    remote_branch: bool,
+) -> Option<ClaimKind> {
+    match (type_key, mode) {
+        ("file" | "directory", Some(DeleteMode::Quarantine)) => {
+            Some(ClaimKind::Capture { hard: false })
+        }
+        ("file" | "directory", Some(DeleteMode::Hard)) => Some(ClaimKind::Capture { hard: true }),
+        ("file" | "directory", Some(DeleteMode::Trash)) => Some(ClaimKind::Trash),
+        ("worktree", _) => Some(ClaimKind::Worktree),
+        ("branch", _) if !remote_branch => Some(ClaimKind::LocalBranch),
+        ("pr" | "custom", _) => Some(ClaimKind::MarkOrClose),
+        _ => None,
+    }
+}
+
+/// The recorded claim row (`clean_claims`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClaimFacts {
+    /// `leader_id`.
+    pub leader: ObjectId,
+    /// [`claim_kind`] of the object; `None` when no plan takes a claim.
+    pub kind: Option<ClaimKind>,
+    /// `effect_started_at` is set.
+    pub effect_started: bool,
+    /// `backup_ref` is set (the planned `refs/brot/backup/<obj-id>/<k>`).
+    pub has_backup_ref: bool,
+}
+
+/// The state of the object's live quarantine row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowState {
+    /// `pending`: a capture in progress.
+    Pending,
+    /// `held`: a quarantined item.
+    Held,
+}
+
+/// The object's live (`pending` or `held`) quarantine row and its phase
+/// markers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per phase marker of design §3.2"
+)]
+pub struct RowFacts {
+    /// Its state.
+    pub state: RowState,
+    /// `capture_started_at` is set.
+    pub capture_started: bool,
+    /// `verified_at` is set.
+    pub verified: bool,
+    /// `destroy_started_at` is set.
+    pub destroy_started: bool,
+    /// `restore_started_at` is set.
+    pub restore_started: bool,
+}
+
+/// A fact read in the repository: yes, no, or the repository cannot be
+/// read (its directory is missing or unreadable, or `git` fails in it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoProbe {
+    /// It holds.
+    Yes,
+    /// It does not.
+    No,
+    /// The repository cannot be read.
+    Unreadable,
+}
+
+/// `locate` on the original path, reduced to what the `trash` row asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Located {
+    /// `Gone`.
+    Gone,
+    /// `Exists` or `Unknown` ("otherwise").
+    NotGone,
+}
+
+/// Everything recovery decides from, for one object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Facts {
+    /// The object.
+    pub object: ObjectId,
+    /// Its stored status.
+    pub status: Status,
+    /// `try_lock` on its lock file succeeded.
+    pub lock_free: bool,
+    /// Its claim row.
+    pub claim: Option<ClaimFacts>,
+    /// Its live quarantine row.
+    pub row: Option<RowFacts>,
+    /// The identity check (design §9.5), once gathered.
+    pub evidence: Option<Evidence>,
+    /// Whether git still lists the worktree, once gathered.
+    pub worktree_listed: Option<RepoProbe>,
+    /// Whether the claim's backup ref exists, once gathered.
+    pub backup_ref: Option<RepoProbe>,
+    /// `locate`, once gathered.
+    pub located: Option<Located>,
+}
+
+/// A fact [`decide`] needs before it can choose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    /// The identity check of the live row.
+    Evidence,
+    /// `git worktree list --porcelain` in the claim's repository.
+    WorktreeListed,
+    /// Whether the claim's backup ref exists.
+    BackupRef,
+    /// `locate` on the original path.
+    Locate,
+}
+
+/// Where a release ends each member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseTo {
+    /// Its prior status from the claim row, re-derived.
+    Prior,
+    /// No prior status is recorded: `active` with `needs_validation`, with
+    /// this reason.
+    NeedsValidation(&'static str),
+}
+
+/// `cleaning without a claim row` (design §8.3 "Missing rows").
+pub const NO_CLAIM_ROW: &str = "cleaning without a claim row";
+/// `claim without its quarantine row`.
+pub const NO_QUARANTINE_ROW: &str = "claim without its quarantine row";
+/// `trash was started`.
+pub const TRASH_STARTED: &str = "trash was started";
+
+/// What normal recovery reports and cannot end: the `--assume-lost`
+/// states of design §8.3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stuck {
+    /// A `pending` or `held` row whose evidence is unavailable.
+    EvidenceUnavailable,
+    /// A `held` row whose item is missing, with no marker that explains it.
+    HeldItemMissing,
+    /// A capture that cannot be moved back.
+    CannotMoveBack,
+    /// A started deletion whose remainder cannot be deleted.
+    DeletionRemainder,
+    /// A worktree claim whose removal was started while git still lists
+    /// the worktree.
+    WorktreeStillListed,
+    /// A local-branch claim, or a worktree claim with `effect_started_at`,
+    /// whose repository cannot be read.
+    RepositoryUnreadable,
+}
+
+/// What recovery does for one object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// The lock is held: a live operation; reported, nothing changed.
+    LockHeld,
+    /// A member of a claim group: recovered only through its leader.
+    NotLeader(ObjectId),
+    /// Nothing to recover (a healthy quarantined item; no claim, no row).
+    Nothing,
+    /// Reported, nothing changed; `--assume-lost` applies.
+    Report(Stuck),
+    /// No table row covers this combination: reported, nothing changed.
+    Anomaly(&'static str),
+    /// Release the claim; a `pending` row becomes `abandoned`.
+    Release {
+        /// Where the members end.
+        to: ReleaseTo,
+    },
+    /// Move the item back (exclusive rename), the row `abandoned`, release.
+    MoveBackThenRelease {
+        /// Where the members end.
+        to: ReleaseTo,
+    },
+    /// Row `held` with `moved_at`; finish as `quarantined`.
+    FinishQuarantined {
+        /// A `hard` claim: the report says the deletion did not start and
+        /// the item is kept.
+        hard_not_started: bool,
+    },
+    /// Delete what is left of the payload, record and directories; row
+    /// `purged`; finish as `cleaned`, whatever is at the original path.
+    FinishCaptureDeletion,
+    /// The deletion of [`Action::FinishCaptureDeletion`] failed again:
+    /// finish as `quarantined`, the row `held` with `destroy_started_at`
+    /// kept, as step 10c does.
+    FinishQuarantinedAfterFailedDeletion,
+    /// Finish as `cleaned`.
+    FinishCleaned,
+    /// End as `active` with `needs_validation`, the claim rows deleted.
+    EndNeedsValidation {
+        /// The reason.
+        reason: &'static str,
+        /// Report every attempt directory of both areas (never deleted).
+        report_attempt_dirs: bool,
+    },
+    /// Finish a `held` row's deletion (§9.5); row `purged`; object
+    /// `cleaned` unless a registration arrived after `moved_at`; `purge`
+    /// action.
+    FinishHeldPurge,
+    /// Nothing was restored: clear `restore_started_at`; the row stays
+    /// `held`.
+    ClearRestoreMarker,
+    /// The restore rename completed: row `restored`, object `active`
+    /// re-derived, `restore` action.
+    CompleteRestore,
+}
+
+impl Action {
+    /// The action that follows when this one's move back or deletion
+    /// fails; `None` for an action that has no such step.
+    #[must_use]
+    pub const fn on_failure(self) -> Option<Action> {
+        match self {
+            Action::MoveBackThenRelease { .. } => Some(Action::Report(Stuck::CannotMoveBack)),
+            Action::FinishCaptureDeletion => Some(Action::FinishQuarantinedAfterFailedDeletion),
+            Action::FinishHeldPurge => Some(Action::Report(Stuck::DeletionRemainder)),
+            _ => None,
+        }
+    }
+
+    /// Whether the action changes nothing.
+    #[must_use]
+    pub const fn changes_nothing(self) -> bool {
+        matches!(
+            self,
+            Action::LockHeld
+                | Action::NotLeader(_)
+                | Action::Nothing
+                | Action::Report(_)
+                | Action::Anomaly(_)
+        )
+    }
+}
+
+/// [`decide`]'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// Gather this fact and decide again.
+    Need(Probe),
+    /// Do this.
+    Act(Action),
+}
+
+use Decision::{Act, Need};
+
+/// The recovery rules of design §8.3.
+#[must_use]
+pub fn decide(f: &Facts) -> Decision {
+    if !f.lock_free {
+        return Act(Action::LockHeld);
+    }
+    if let Some(c) = f.claim
+        && c.leader != f.object
+    {
+        return Act(Action::NotLeader(c.leader));
+    }
+    match f.status {
+        Status::Cleaning => cleaning(f),
+        Status::Quarantined => match (f.claim, f.row) {
+            (None, Some(r)) if r.state == RowState::Held => held(f, r),
+            (Some(_), _) => Act(Action::Anomaly("a quarantined object with a claim row")),
+            (None, _) => Act(Action::Anomaly("a quarantined object without a held row")),
+        },
+        _ if f.claim.is_some() => Act(Action::Anomaly("a claim row on an object not in cleaning")),
+        _ if f.row.is_some() => Act(Action::Anomaly(
+            "a live quarantine row on an object neither cleaning nor quarantined",
+        )),
+        _ => Act(Action::Nothing),
+    }
+}
+
+/// An object in `cleaning`: "Missing rows", "Captures", "Other claims".
+fn cleaning(f: &Facts) -> Decision {
+    let pending = match f.row {
+        Some(r) if r.state == RowState::Pending => Some(r),
+        Some(_) => return Act(Action::Anomaly("a held row on an object in cleaning")),
+        None => None,
+    };
+    let no_plan = Action::Anomaly("a claim on an object whose plan takes none");
+    match (f.claim, pending) {
+        (Some(c), Some(r)) => match c.kind {
+            Some(ClaimKind::Capture { hard }) => capture(f, r, ReleaseTo::Prior, hard),
+            Some(_) => Act(Action::Anomaly(
+                "a pending row on a claim that captures nothing",
+            )),
+            None => Act(no_plan),
+        },
+        (Some(c), None) => match c.kind {
+            Some(ClaimKind::Capture { .. }) => Act(Action::EndNeedsValidation {
+                reason: NO_QUARANTINE_ROW,
+                report_attempt_dirs: true,
+            }),
+            Some(kind) => other(f, c, kind),
+            None => Act(no_plan),
+        },
+        (None, Some(r)) => capture(f, r, ReleaseTo::NeedsValidation(NO_CLAIM_ROW), false),
+        (None, None) => Act(Action::EndNeedsValidation {
+            reason: NO_CLAIM_ROW,
+            report_attempt_dirs: false,
+        }),
+    }
+}
+
+/// The "Captures" table, one row per phase of the `pending` row.
+fn capture(f: &Facts, r: RowFacts, to: ReleaseTo, hard: bool) -> Decision {
+    if r.restore_started {
+        return Act(Action::Anomaly("a pending row with restore_started_at"));
+    }
+    if r.destroy_started {
+        return match f.evidence {
+            None => Need(Probe::Evidence),
+            Some(Evidence::Unavailable(_)) => Act(Action::Report(Stuck::EvidenceUnavailable)),
+            Some(_) => Act(Action::FinishCaptureDeletion),
+        };
+    }
+    if r.verified {
+        return Act(Action::FinishQuarantined {
+            hard_not_started: hard,
+        });
+    }
+    if !r.capture_started {
+        return Act(Action::Release { to });
+    }
+    match f.evidence {
+        None => Need(Probe::Evidence),
+        Some(Evidence::Unavailable(_)) => Act(Action::Report(Stuck::EvidenceUnavailable)),
+        Some(Evidence::ItemPresent) => Act(Action::MoveBackThenRelease { to }),
+        Some(Evidence::Absent | Evidence::RecordOnly) => Act(Action::Release { to }),
+    }
+}
+
+/// The "Other claims" table.
+fn other(f: &Facts, c: ClaimFacts, kind: ClaimKind) -> Decision {
+    let release = Act(Action::Release {
+        to: ReleaseTo::Prior,
+    });
+    match kind {
+        ClaimKind::Worktree if !c.effect_started => release,
+        ClaimKind::Worktree => match f.worktree_listed {
+            None => Need(Probe::WorktreeListed),
+            Some(RepoProbe::Unreadable) => Act(Action::Report(Stuck::RepositoryUnreadable)),
+            Some(RepoProbe::Yes) => Act(Action::Report(Stuck::WorktreeStillListed)),
+            Some(RepoProbe::No) => Act(Action::FinishCleaned),
+        },
+        ClaimKind::Trash if !c.effect_started => release,
+        ClaimKind::Trash => match f.located {
+            None => Need(Probe::Locate),
+            Some(Located::Gone) => Act(Action::FinishCleaned),
+            Some(Located::NotGone) => Act(Action::EndNeedsValidation {
+                reason: TRASH_STARTED,
+                report_attempt_dirs: false,
+            }),
+        },
+        ClaimKind::LocalBranch if !c.has_backup_ref => Act(Action::Anomaly(
+            "a branch claim without a planned backup ref",
+        )),
+        ClaimKind::LocalBranch => match f.backup_ref {
+            None => Need(Probe::BackupRef),
+            Some(RepoProbe::Unreadable) => Act(Action::Report(Stuck::RepositoryUnreadable)),
+            Some(RepoProbe::Yes) => Act(Action::FinishCleaned),
+            Some(RepoProbe::No) => release,
+        },
+        ClaimKind::MarkOrClose => release,
+        ClaimKind::Capture { .. } => Act(Action::Anomaly("a capture claim without its row")),
+    }
+}
+
+/// The "Rows in `held`" table. Every row of it reads the evidence first.
+fn held(f: &Facts, r: RowFacts) -> Decision {
+    if r.destroy_started && r.restore_started {
+        return Act(Action::Anomaly(
+            "a held row with both a deletion and a restore started",
+        ));
+    }
+    let Some(evidence) = &f.evidence else {
+        return Need(Probe::Evidence);
+    };
+    let present = *evidence == Evidence::ItemPresent;
+    Act(if matches!(evidence, Evidence::Unavailable(_)) {
+        Action::Report(Stuck::EvidenceUnavailable)
+    } else if r.destroy_started {
+        Action::FinishHeldPurge
+    } else if r.restore_started {
+        if present {
+            Action::ClearRestoreMarker
+        } else {
+            Action::CompleteRestore
+        }
+    } else if present {
+        Action::Nothing
+    } else {
+        Action::Report(Stuck::HeldItemMissing)
+    })
+}
+
+/// What `--assume-lost` does, given the action normal recovery ended with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssumeLost {
+    /// It applies: end the live row and the claim rows, and set each
+    /// member's status from `locate`.
+    Applies(Stuck),
+    /// `BROT508`: the lock is held.
+    LockHeld,
+    /// `BROT503`, naming the leader.
+    NotLeader(ObjectId),
+    /// `BROT503`: normal recovery applies, or there is nothing to end.
+    NormalRecoveryApplies,
+}
+
+/// The one `--assume-lost` rule (design §8.3): it applies exactly when
+/// normal recovery, under the same lock, reports the object under a row of
+/// the recovery tables and changes nothing. `outcome` is the action normal
+/// recovery ended with: after a failed move back or deletion, the
+/// [`Action::on_failure`] of the action it attempted.
+#[must_use]
+pub const fn assume_lost(outcome: Action) -> AssumeLost {
+    match outcome {
+        Action::Report(s) => AssumeLost::Applies(s),
+        Action::LockHeld => AssumeLost::LockHeld,
+        Action::NotLeader(l) => AssumeLost::NotLeader(l),
+        _ => AssumeLost::NormalRecoveryApplies,
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -377,8 +377,7 @@ fn compute_status(
     open: usize,
     existence: &Existence,
 ) -> (Status, String, Option<String>) {
-    let live = matches!(stored, Status::Active | Status::Blocked | Status::Ready);
-    let requested = (live && *existence == Existence::Gone).then_some(Status::Gone);
+    let requested = gone_request(stored, existence);
     let (status, why) = derive_status(&StatusFacts {
         current: stored,
         current_reason: reason,
@@ -397,6 +396,14 @@ fn compute_status(
         _ => None,
     };
     (status, why, note)
+}
+
+/// The one existence rule (design §2, §8.3 step 1; P05-TS18): only an
+/// `active`, `blocked` or `ready` object found `Gone` becomes `gone`.
+/// `doctor` and `object clean` stage 2 both use it.
+pub(super) fn gone_request(stored: Status, existence: &Existence) -> Option<Status> {
+    let live = matches!(stored, Status::Active | Status::Blocked | Status::Ready);
+    (live && *existence == Existence::Gone).then_some(Status::Gone)
 }
 
 const fn existence_label(e: &Existence) -> &'static str {
