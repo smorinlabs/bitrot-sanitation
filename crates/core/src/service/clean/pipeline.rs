@@ -601,11 +601,9 @@ impl Run<'_, '_> {
         }
         // Stage 7's freshness rule for what step 2c left out, judged again
         // now: a prompt left open can make a fresh answer stale (P09-T13).
-        // The override clears it here too: one stage 7 used, or one given
-        // for it that stage 7 did not need.
-        let key = RefusalKey::UnevaluatedBlocker;
-        if !p.approved.cleared.contains(&key)
-            && !self.req.overrides.contains(&key)
+        // Only an override stage 7 used, and so recorded, clears it here; a
+        // rerun raises the key at stage 7 (P09-T13).
+        if !p.approved.cleared.contains(&RefusalKey::UnevaluatedBlocker)
             && let Some(r) = unevaluated(&p.view.not_evaluated, self.svc.clock.now())
         {
             return Err(self.release(

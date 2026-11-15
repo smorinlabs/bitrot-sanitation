@@ -945,7 +945,7 @@ obj_12 printed
 - [x] [P09-T12] `interrupted()` in `src/sqlite.rs` (the busy-wait) still returns `BROT901` for any signal; give it the pending signal's own code (P06 integration review, m3 follow-up)
       As built (`5f28f17`): `sqlite::Cancelled` returns the pending signal's code, and the `migrate.lock` wait ends with it. `tests/sqlite_interrupt.rs::the_migrate_lock_wait_ends_with_the_pending_signals_code`; mutation: a fixed `Interrupted` fails with `Interrupted` != `Terminated`
 - [x] [P09-T13] The 10-minute freshness of an unevaluated `cloud-gone` blocker is judged once, at stage 7; a confirmation prompt left open longer can reach stage 10 on a stale answer. Re-check the age in step 10b (P06 confirmation review)
-      As built (`8f5a324`): step 10b applies the `UNEVALUATED_FRESH_FOR` rule again at its own time and releases with `BROT509` (naming `BROT503:unevaluated-blocker`) unless the key was cleared at stage 7 or given with `--override`. `clean::tests::t13_step_10b_refuses_an_answer_that_went_stale_during_the_prompt` (`FixedClock::advance`, 2 minutes at the prompt); before the fix the clean succeeded
+      As built (`8f5a324`): step 10b applies the `UNEVALUATED_FRESH_FOR` rule again at its own time and releases with `BROT509` (naming `BROT503:unevaluated-blocker`) unless stage 7 cleared (and recorded) the key with `--override`; an override stage 7 did not need is not honoured there, so the rerun raises, clears and records it (`8f5a324`, corrected in a follow-up). `clean::tests::t13_step_10b_refuses_an_answer_that_went_stale_during_the_prompt` (`FixedClock::advance`, 2 minutes at the prompt); before the fix the clean succeeded
 - [x] Regression Test Status
 
 ### Deliverable

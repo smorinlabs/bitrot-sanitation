@@ -1618,8 +1618,8 @@ fn m1_a_stale_unevaluated_blocker_refuses_unless_overridden() {
 /// P09-T13 (P06 confirmation review): the 10-minute freshness is judged
 /// again in step 10b. A stored answer 9 minutes old passes stage 7, but a
 /// prompt left open 2 minutes makes it stale: step 10b releases the claim
-/// with `BROT509` and nothing is cleaned. Cleared with `--override`, the
-/// same run passes.
+/// with `BROT509` and nothing is cleaned. Only an override that stage 7
+/// used (and recorded) clears it there.
 #[test]
 fn t13_step_10b_refuses_an_answer_that_went_stale_during_the_prompt() {
     use crate::model::BlockerState::Satisfied;
@@ -1640,20 +1640,32 @@ fn t13_step_10b_refuses_an_answer_that_went_stale_during_the_prompt() {
     assert_eq!(w.row(id).status, Status::Active, "released, not cleaned");
     assert_eq!(w.claims(), 0);
 
+    // An override given before stage 7 needed it clears nothing and is not
+    // recorded, so step 10b refuses that run too; the rerun raises the key
+    // at stage 7, where the override clears it and the `override` action
+    // records it.
     let (w, id) = unevaluated(Satisfied, Some(9 * 60));
     *w.answer.lock().unwrap() = Some(true);
     *w.prompt_takes.lock().unwrap() = Some(jiff::SignedDuration::from_secs(120));
-    let r = w
-        .clean_one(
-            id,
-            &Flags {
-                tty: true,
-                ..cleared(&[UNEVALUATED])
-            },
-        )
-        .unwrap();
+    let forced = Flags {
+        tty: true,
+        ..cleared(&[UNEVALUATED])
+    };
+    let e = match w.clean_one(id, &forced) {
+        Err(e) => e,
+        Ok(r) => r.error.expect("refused"),
+    };
+    assert_eq!(e.code, ErrorCode::TargetChanged, "{e:?}");
+    assert_eq!(w.row(id).status, Status::Active);
+    let r = w.clean_one(id, &forced).unwrap();
     assert!(r.error.is_none(), "{r:?}");
     assert_eq!(w.row(id).status, Status::Quarantined);
+    let o = w.actions(id, Action::Override);
+    assert_eq!(o.len(), 1);
+    assert_eq!(
+        o[0]["cleared"],
+        serde_json::json!(["BROT503:unevaluated-blocker"])
+    );
 }
 
 /// P06 review M1: an open blocker of that kind still refuses at stage 3,
