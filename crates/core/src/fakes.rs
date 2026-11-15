@@ -66,6 +66,22 @@ impl FakeGit {
         self
     }
 
+    /// Remove the full ref `full_ref` from the repository whose common git
+    /// dir is `common_dir` (what a ref transaction through `FakeGitRun`
+    /// deleted). An unknown repository or ref is ignored.
+    pub fn remove_ref(&self, common_dir: impl AsRef<Path>, full_ref: &str) -> &Self {
+        for r in self
+            .repos
+            .lock()
+            .expect("fake git lock")
+            .iter_mut()
+            .filter(|r| r.common_dir == common_dir.as_ref())
+        {
+            r.refs.remove(full_ref);
+        }
+        self
+    }
+
     /// Record that full ref `ancestor` is merged into full ref `descendant`
     /// in every repository (both must still exist in the repository).
     pub fn merged(&self, ancestor: &str, descendant: &str) -> &Self {
