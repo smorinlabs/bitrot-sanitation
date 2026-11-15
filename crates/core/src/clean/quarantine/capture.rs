@@ -205,24 +205,24 @@ pub(crate) fn capture<'a>(
         };
         let attempt = {
             // Capture steps 2 and 3 under the shared area-marker lock.
-            let guard = ports
-                .locks
-                .try_lock(LockName::Areas, LockMode::Shared)
-                .map_err(|e| release(io_err(&ports.env.locks_dir(), &e)))?
-                .ok_or_else(|| {
-                    release(BrotError::new(
-                        ErrorCode::CleanClaimRefused,
-                        "another brot process is sweeping the quarantine areas; try again",
-                    ))
-                })?;
-            let a =
-                make_attempt(cx, &area, kind, &parent, root, machine_id, item).map_err(release)?;
+            let mut hold =
+                AreaHold::take_shared(ports.locks, &ports.env.locks_dir()).map_err(release)?;
+            let a = make_attempt(
+                cx,
+                (&area, kind),
+                &parent,
+                root,
+                machine_id,
+                item,
+                &mut hold,
+            )
+            .map_err(release)?;
             let item_path = a.place.item_path();
             if let Err(e) = cx.host.capture_started(&a.area_id, &item_path) {
                 a.discard(fs);
                 return Err(release(e));
             }
-            drop(guard);
+            drop(hold);
             a
         };
         cx.host.checkpoint(Checkpoint::AfterCaptureStarted);
@@ -281,32 +281,48 @@ fn baseline(root: &Path, cx: &ExecCx<'_>) -> Result<WalkManifest, BrotError> {
 /// `record.json`, flushed with its directory.
 fn make_attempt<'a>(
     cx: &ExecCx<'a>,
-    area: &Path,
-    kind: AreaKind,
+    (area, kind): (&Path, AreaKind),
     parent: &OpenDir<'a>,
     root: &Path,
     machine_id: &str,
     item: crate::types::ClaimedItem<'_>,
+    hold: &mut AreaHold<'_>,
 ) -> Result<Attempt<'a>, BrotError> {
     let (n, token) = (item.id, item.attempt_token);
     let ports = cx.ports;
     let fs = ports.fs;
-    let at: &'a dyn FsAtPort = ports.fs;
     let uid = ports.env.uid;
     if machine_id.is_empty() {
         return Err(changed("the plan names no machine_id; nothing was moved"));
     }
-    let area_dir = match kind {
-        AreaKind::Central => {
-            let db =
-                OpenDir::open(at, &ports.env.db_dir).map_err(|e| io_err(&ports.env.db_dir, &e))?;
-            ensure_dir(fs, &db, area, uid)?
-        }
-        AreaKind::BesideItem => ensure_dir(fs, parent, area, uid)?,
-    };
     let machine_path = area.join(machine_id);
-    let machine = ensure_dir(fs, &area_dir, &machine_path, uid)?;
-    let area_id = area_marker(cx, &machine, &machine_path)?;
+    let marked = || -> Result<Option<(OpenDir<'a>, String)>, BrotError> {
+        open_marked(cx, area, kind, parent, &machine_path)
+    };
+    // Opening an initialized area needs only the shared hold. A missing
+    // area, `<machine_id>/` or marker is initialized as one serialized
+    // step under the exclusive hold, so nobody reads a marker while it is
+    // written and no two captures initialize one area at once.
+    let mut found = marked()?;
+    for _ in 0..3 {
+        if found.is_some() {
+            break;
+        }
+        hold.exclusive()?;
+        let made = init_area(cx, area, kind, parent, &machine_path);
+        hold.shared()?;
+        made?;
+        found = marked()?;
+    }
+    let (machine, area_id) = found.ok_or_else(|| {
+        BrotError::new(
+            ErrorCode::CleanClaimRefused,
+            format!(
+                "{} keeps changing under a sweep; try again",
+                machine_path.display()
+            ),
+        )
+    })?;
     // The window the shared area lock exists for: `<machine_id>/` and its
     // marker exist, and no row records the area ID yet.
     cx.host.checkpoint(Checkpoint::AreaOpened);
@@ -405,46 +421,176 @@ fn ensure_dir<'a>(
         .ok_or_else(|| changed(format!("{} vanished", path.display())))
 }
 
-/// The area ID of `<machine_id>/`: read from `area.json`, or, for a new
-/// or empty directory, created exclusively and flushed. A directory with
-/// entries and no readable marker is not brot's.
-fn area_marker(cx: &ExecCx<'_>, machine: &OpenDir<'_>, path: &Path) -> Result<String, BrotError> {
+/// `<db-dir>`, opened, for the central area.
+fn open_db<'a>(cx: &ExecCx<'a>) -> Result<OpenDir<'a>, BrotError> {
+    let at: &'a dyn FsAtPort = cx.ports.fs;
+    OpenDir::open(at, &cx.ports.env.db_dir).map_err(|e| io_err(&cx.ports.env.db_dir, &e))
+}
+
+/// An initialized area, opened without creating anything: `<machine_id>/`
+/// and its area ID. `None` when the area, `<machine_id>/` or the marker
+/// is missing. A marker that is there and cannot be read, and a
+/// `<machine_id>/` with entries and no marker, are not brot's (`BROT509`):
+/// a marker is written only under the exclusive hold, so it is never seen
+/// half-written.
+fn open_marked<'a>(
+    cx: &ExecCx<'a>,
+    area: &Path,
+    kind: AreaKind,
+    parent: &OpenDir<'a>,
+    machine_path: &Path,
+) -> Result<Option<(OpenDir<'a>, String)>, BrotError> {
+    let at: &'a dyn FsAtPort = cx.ports.fs;
+    let uid = cx.ports.env.uid;
+    let db;
+    let holder = match kind {
+        AreaKind::Central => {
+            db = open_db(cx)?;
+            &db
+        }
+        AreaKind::BesideItem => parent,
+    };
+    let Some(area_dir) =
+        layout::open_component(holder, area.file_name().unwrap_or_default(), area, uid)?
+    else {
+        return Ok(None);
+    };
+    let name = machine_path.file_name().unwrap_or_default();
+    let Some(machine) = layout::open_component(&area_dir, name, machine_path, uid)? else {
+        return Ok(None);
+    };
+    let marker = machine_path.join(layout::AREA_FILE);
+    if at
+        .stat_at(machine.id(), OsStr::new(layout::AREA_FILE))
+        .map_err(|e| io_err(&marker, &e))?
+        .is_none()
+    {
+        if at
+            .list(machine.id())
+            .map_err(|e| io_err(machine_path, &e))?
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        return Err(changed(format!(
+            "{} has entries and no area.json: it is not brot's",
+            machine_path.display()
+        )));
+    }
+    let id = record::area_id(at, machine.id())
+        .map_err(|e| io_err(&marker, &e))?
+        .ok_or_else(|| {
+            changed(format!(
+                "{} cannot be read: it is not brot's",
+                marker.display()
+            ))
+        })?;
+    Ok(Some((machine, id)))
+}
+
+/// First use of an area, under the exclusive hold: the area,
+/// `<machine_id>/` and a marker written and flushed completely. What
+/// another capture initialized meanwhile is kept.
+fn init_area<'a>(
+    cx: &ExecCx<'a>,
+    area: &Path,
+    kind: AreaKind,
+    parent: &OpenDir<'a>,
+    machine_path: &Path,
+) -> Result<(), BrotError> {
     let fs = cx.ports.fs;
     let at: &dyn FsAtPort = fs;
-    if let Some(id) = record::area_id(at, machine.id()).map_err(|e| io_err(path, &e))? {
-        return Ok(id);
+    let uid = cx.ports.env.uid;
+    let db;
+    let holder = match kind {
+        AreaKind::Central => {
+            db = open_db(cx)?;
+            &db
+        }
+        AreaKind::BesideItem => parent,
+    };
+    let area_dir = ensure_dir(fs, holder, area, uid)?;
+    let machine = ensure_dir(fs, &area_dir, machine_path, uid)?;
+    if at
+        .stat_at(machine.id(), OsStr::new(layout::AREA_FILE))
+        .map_err(|e| io_err(machine_path, &e))?
+        .is_some()
+    {
+        return Ok(());
     }
     if !at
         .list(machine.id())
-        .map_err(|e| io_err(path, &e))?
+        .map_err(|e| io_err(machine_path, &e))?
         .is_empty()
     {
         return Err(changed(format!(
-            "{} has entries and no readable area.json: it is not brot's",
-            path.display()
+            "{} has entries and no area.json: it is not brot's",
+            machine_path.display()
         )));
     }
     let id = cx.ports.tokens.token();
-    match fs.create_file_at(
+    fs.create_file_at(
         machine.id(),
         OsStr::new(layout::AREA_FILE),
         &record::area_json(&id),
-    ) {
-        Ok(()) => {
-            fs.sync_dir(machine.id()).map_err(|e| io_err(path, &e))?;
-            Ok(id)
+    )
+    .map_err(|e| io_err(&machine_path.join(layout::AREA_FILE), &e))?;
+    fs.sync_dir(machine.id())
+        .map_err(|e| io_err(machine_path, &e))
+}
+
+/// The area-marker lock as one capture holds it: shared, and exclusive
+/// for the first-use initialization of an area.
+pub(crate) struct AreaHold<'l> {
+    locks: &'l dyn crate::ports::LockPort,
+    path: std::path::PathBuf,
+    guard: Option<Box<dyn crate::ports::LockGuard>>,
+}
+
+impl<'l> AreaHold<'l> {
+    /// Take the lock shared, waiting a short while for an exclusive holder.
+    pub(crate) fn take_shared(
+        locks: &'l dyn crate::ports::LockPort,
+        path: &Path,
+    ) -> Result<Self, BrotError> {
+        let mut h = Self {
+            locks,
+            path: path.to_path_buf(),
+            guard: None,
+        };
+        h.shared()?;
+        Ok(h)
+    }
+
+    fn take(&mut self, mode: LockMode) -> Result<(), BrotError> {
+        self.guard = None;
+        // Another capture initializes an area, or a sweep removes one, for
+        // a few milliseconds at a time.
+        for _ in 0..400 {
+            if let Some(g) = self
+                .locks
+                .try_lock(LockName::Areas, mode)
+                .map_err(|e| io_err(&self.path, &e))?
+            {
+                self.guard = Some(g);
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        // Another capture created the marker at the same moment: use its
-        // ID. A marker that is there and cannot be read stays an error.
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => record::area_id(at, machine.id())
-            .map_err(|e| io_err(path, &e))?
-            .ok_or_else(|| {
-                changed(format!(
-                    "{} holds an area.json that cannot be read: it is not brot's",
-                    path.display()
-                ))
-            }),
-        Err(e) => Err(io_err(&path.join(layout::AREA_FILE), &e)),
+        Err(BrotError::new(
+            ErrorCode::CleanClaimRefused,
+            "another brot process holds the quarantine area lock; try again",
+        ))
+    }
+
+    /// Hold it shared again.
+    pub(crate) fn shared(&mut self) -> Result<(), BrotError> {
+        self.take(LockMode::Shared)
+    }
+
+    /// Hold it exclusively.
+    pub(crate) fn exclusive(&mut self) -> Result<(), BrotError> {
+        self.take(LockMode::Exclusive)
     }
 }
 
