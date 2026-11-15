@@ -435,11 +435,8 @@ pub fn run_bounded(
     let writer = match (stdin, child.stdin.take()) {
         (Some(bytes), Some(mut pipe)) => {
             let bytes = bytes.to_vec();
-            // A child that exits without reading gives EPIPE: its exit
-            // status, not the write, is the outcome.
-            Some(std::thread::spawn(move || {
-                let _ = pipe.write_all(&bytes);
-            }))
+            // Dropping the pipe at the end closes the child's stdin.
+            Some(std::thread::spawn(move || pipe.write_all(&bytes)))
         }
         _ => None,
     };
@@ -491,16 +488,33 @@ pub fn run_bounded(
             open_pipes -= 1;
         }
     }
-    if let Some(w) = writer
-        && w.is_finished()
-    {
-        let _ = w.join();
+    let out = finish(end, take(&stdout), take(&stderr))?;
+    if out.end == GitEnd::TimedOut {
+        return Ok(out);
     }
-    Ok(GitOutput {
-        end,
-        stdout: take(&stdout),
-        stderr: take(&stderr),
-    })
+    // The child exited: its stdin is closed, so the writer ends at once
+    // (a grandchild that holds it open is waited for up to the limit). A
+    // child that exited 0 without taking the whole stdin never passes; a
+    // non-zero exit is a failure already and keeps its message.
+    if let Some(w) = writer
+        && out.success()
+    {
+        while !w.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let written = if w.is_finished() {
+            w.join()
+                .unwrap_or_else(|_| Err(io::Error::other("the stdin writer panicked")))
+        } else {
+            Err(io::Error::other(
+                "stdin was not taken before the time limit",
+            ))
+        };
+        written.map_err(|e| {
+            io::Error::new(e.kind(), format!("writing the child's stdin failed: {e}"))
+        })?;
+    }
+    Ok(out)
 }
 
 impl GitRunPort for BoundedGit {
@@ -516,33 +530,88 @@ impl GitRunPort for BoundedGit {
     }
 }
 
-type Sink = Arc<Mutex<Vec<u8>>>;
+/// What one pipe reader leaves: `None` until it has finished.
+type Slot = Arc<Mutex<Option<io::Result<Vec<u8>>>>>;
 
-/// Read `pipe` to end of file on its own thread, then signal `done`.
-fn drain(pipe: Option<impl Read + Send + 'static>, done: mpsc::Sender<()>) -> Sink {
-    let sink: Sink = Arc::default();
-    let into = Arc::clone(&sink);
+/// Read `reader` to end of file. `Interrupted` is retried; any other read
+/// error is returned, so a short read is never taken for the whole output.
+///
+/// # Errors
+/// The first read error that is not `Interrupted`.
+pub fn collect(mut reader: impl Read) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(out),
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Read `pipe` with [`collect`] on its own thread, put the result in the
+/// slot, then signal `done`.
+fn drain(pipe: Option<impl Read + Send + 'static>, done: mpsc::Sender<()>) -> Slot {
+    let slot: Slot = Arc::default();
+    let into = Arc::clone(&slot);
     std::thread::spawn(move || {
-        if let Some(mut p) = pipe {
-            let mut chunk = [0_u8; 8192];
-            while let Ok(n) = p.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                if let Ok(mut buf) = into.lock() {
-                    buf.extend_from_slice(&chunk[..n]);
-                }
-            }
+        let result = match pipe {
+            Some(p) => collect(p),
+            None => Err(io::Error::other("the output pipe was not opened")),
+        };
+        // A poisoned slot stays empty, which `finish` refuses.
+        if let Ok(mut s) = into.lock() {
+            *s = Some(result);
         }
         let _ = done.send(());
     });
-    sink
+    slot
 }
 
-fn take(sink: &Sink) -> Vec<u8> {
-    sink.lock()
-        .map(|mut b| std::mem::take(&mut *b))
-        .unwrap_or_default()
+/// What a reader left: its result, or `None` when it has not finished or
+/// its slot is poisoned.
+fn take(slot: &Slot) -> Option<io::Result<Vec<u8>>> {
+    slot.lock().ok().and_then(|mut s| s.take())
+}
+
+/// The call's result from how the child ended and what each reader left
+/// (design §6.2: "a call passes only on exit status 0 and the expected
+/// output"). A child that exited counts only when both readers reached end
+/// of file cleanly; otherwise the call fails, so a short read is never
+/// returned as a normal output. A stop at the time limit is reported as
+/// such, with whatever output was read whole.
+///
+/// # Errors
+/// A reader that failed or did not finish, for a child that exited.
+pub fn finish(
+    end: GitEnd,
+    stdout: Option<io::Result<Vec<u8>>>,
+    stderr: Option<io::Result<Vec<u8>>>,
+) -> io::Result<GitOutput> {
+    if end == GitEnd::TimedOut {
+        return Ok(GitOutput {
+            end,
+            stdout: stdout.and_then(Result::ok).unwrap_or_default(),
+            stderr: stderr.and_then(Result::ok).unwrap_or_default(),
+        });
+    }
+    let whole = |r: Option<io::Result<Vec<u8>>>, which: &str| match r {
+        Some(Ok(bytes)) => Ok(bytes),
+        Some(Err(e)) => Err(io::Error::new(
+            e.kind(),
+            format!("reading the child's {which} failed: {e}"),
+        )),
+        None => Err(io::Error::other(format!(
+            "the child's {which} was not read to its end"
+        ))),
+    };
+    Ok(GitOutput {
+        end,
+        stdout: whole(stdout, "stdout")?,
+        stderr: whole(stderr, "stderr")?,
+    })
 }
 
 /// The exit code; a death by signal `n` reads as `128 + n`, never 0.
@@ -566,8 +635,13 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 fn kill_group(child: &std::process::Child) {
     #[cfg(unix)]
     {
-        use rustix::process::{Pid, Signal, kill_process_group};
-        let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+        use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+        let pid = Pid::from_child(child);
+        // If the group cannot be signalled, at least the child itself is,
+        // so the wait that follows cannot outlast the limit.
+        if kill_process_group(pid, Signal::KILL).is_err() {
+            let _ = kill_process(pid, Signal::KILL);
+        }
     }
     #[cfg(not(unix))]
     {
@@ -796,5 +870,73 @@ mod tests {
         }
         assert!(v(2, 44, 9) < MIN_GIT_VERSION);
         assert!(v(2, 45, 0) >= MIN_GIT_VERSION);
+    }
+
+    /// A reader that answers each `read` from a script, then end of file.
+    struct Scripted(std::collections::VecDeque<io::Result<Vec<u8>>>);
+
+    impl Read for Scripted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.pop_front() {
+                None => Ok(0),
+                Some(Err(e)) => Err(e),
+                Some(Ok(bytes)) => {
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(bytes.len())
+                }
+            }
+        }
+    }
+
+    fn scripted(steps: Vec<io::Result<&[u8]>>) -> Scripted {
+        Scripted(steps.into_iter().map(|r| r.map(<[u8]>::to_vec)).collect())
+    }
+
+    fn broken() -> io::Error {
+        io::Error::other("read failed")
+    }
+
+    /// A read error before the first byte, or after one complete line of a
+    /// two-line listing, is an error, never a short output.
+    #[test]
+    fn a_failed_read_is_an_error_not_end_of_file() {
+        assert!(collect(scripted(vec![Err(broken())])).is_err());
+        let after_a_line = scripted(vec![Ok(b"worktree /r\n"), Err(broken())]);
+        assert!(collect(after_a_line).is_err());
+    }
+
+    /// `Interrupted` is retried and the output is whole.
+    #[test]
+    fn an_interrupted_read_is_retried() {
+        let r = scripted(vec![
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Ok(b"line one\n"),
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Ok(b"line two\n"),
+        ]);
+        assert_eq!(collect(r).unwrap(), b"line one\nline two\n");
+    }
+
+    /// A child that exited 0 passes only when both readers reached end of
+    /// file: a reader error, or a reader that did not finish, on stdout or
+    /// on stderr, fails the call.
+    #[test]
+    fn exit_zero_with_a_broken_reader_fails_the_call() {
+        let ok = || Some(Ok(b"x".to_vec()));
+        let bad = || Some(Err(broken()));
+        for (stdout, stderr) in [(bad(), ok()), (ok(), bad()), (None, ok()), (ok(), None)] {
+            assert!(finish(GitEnd::Exit(0), stdout, stderr).is_err());
+        }
+        // The same through the readers themselves: an error after a
+        // complete-looking first line, on each pipe.
+        let partial = || collect(scripted(vec![Ok(b"refs/a\n"), Err(broken())]));
+        assert!(finish(GitEnd::Exit(0), Some(partial()), ok()).is_err());
+        assert!(finish(GitEnd::Exit(0), ok(), Some(partial())).is_err());
+        let out = finish(GitEnd::Exit(0), ok(), Some(Ok(Vec::new()))).unwrap();
+        assert!(out.success());
+        assert_eq!(out.stdout, b"x");
+        // A stop at the limit stays a stop, whatever the readers did.
+        let out = finish(GitEnd::TimedOut, bad(), None).unwrap();
+        assert_eq!(out.end, GitEnd::TimedOut);
     }
 }

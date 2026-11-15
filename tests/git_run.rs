@@ -858,3 +858,17 @@ fn ts17_an_unreadable_list_refuses_and_an_old_git_is_brot103() {
     assert_eq!(e.code, bitrot_sanitation_core::ErrorCode::ExternalTool);
     assert!(e.message.contains("2.45.0"), "{}", e.message);
 }
+
+/// A child that exits 0 without reading its stdin does not pass: the
+/// transaction it was given was not taken whole.
+#[test]
+fn a_child_that_ignores_its_stdin_does_not_pass() {
+    let stub = Stub::new("gr-nostdin", &[]);
+    let big = "x".repeat(1 << 20);
+    let c = GitCall {
+        stdin: Some(big.as_bytes()),
+        ..call(&stub.dir, GitClass::Write, &["update-ref", "--stdin"])
+    };
+    let e = stub.runner().run(&c).unwrap_err();
+    assert!(e.to_string().contains("stdin"), "{e}");
+}
