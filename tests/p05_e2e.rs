@@ -642,7 +642,7 @@ mod slow {
         assert!(o.text().contains(".brot"), "{}", o.text());
         assert!(
             o.text().contains(
-                "run it from outside the worktree (its .brot/ is this run's project config)"
+                "run it from outside this project directory (its .brot/ is this run's project config)"
             ),
             "{}",
             o.text()

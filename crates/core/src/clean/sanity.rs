@@ -52,7 +52,9 @@ fn denied(path: &Path, why: &str) -> BrotError {
 fn denial(path: &Path, d: &Denial) -> BrotError {
     let e = denied(path, &d.why);
     if d.project_config {
-        e.with_hint("run it from outside the worktree (its .brot/ is this run's project config)")
+        e.with_hint(
+            "run it from outside this project directory (its .brot/ is this run's project config)",
+        )
     } else {
         e
     }
@@ -635,7 +637,9 @@ mod tests {
         );
         assert_eq!(
             e.hint.as_deref(),
-            Some("run it from outside the worktree (its .brot/ is this run's project config)")
+            Some(
+                "run it from outside this project directory (its .brot/ is this run's project config)"
+            )
         );
         let mut c = Config::default();
         c.deny.prefixes = vec!["/Users/s/tmp/job/.brot".to_owned()];
