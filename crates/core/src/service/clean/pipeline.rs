@@ -592,6 +592,26 @@ impl Run<'_, '_> {
         if let Err(e) = host.verify() {
             return Err(self.release(id, e));
         }
+        // Stage 7's freshness rule for what step 2c left out, judged again
+        // now: a prompt left open can make a fresh answer stale (P09-T13).
+        // The override clears it here too: one stage 7 used, or one given
+        // for it that stage 7 did not need.
+        let key = RefusalKey::UnevaluatedBlocker;
+        if !p.approved.cleared.contains(&key)
+            && !self.req.overrides.contains(&key)
+            && let Some(r) = unevaluated(&p.view.not_evaluated, self.svc.clock.now())
+        {
+            return Err(self.release(
+                id,
+                BrotError::new(
+                    ErrorCode::TargetChanged,
+                    format!(
+                        "{id} changed since it was checked: {}: {}; the claim was released",
+                        r.key, r.message
+                    ),
+                ),
+            ));
+        }
         ports.checkpoints.reach(Checkpoint::AfterReverify);
         // Step 10c.
         let cx = ExecCx {

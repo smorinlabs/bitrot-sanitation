@@ -449,6 +449,17 @@ impl FixedClock {
     }
 }
 
+impl FixedClock {
+    /// Move the clock `by` forward, as time passing while a prompt is up.
+    ///
+    /// # Panics
+    /// When the clock would leave jiff's range.
+    pub fn advance(&self, by: jiff::SignedDuration) {
+        let mut next = self.next.lock().expect("clock lock");
+        *next = next.checked_add(by).expect("fixed clock in range");
+    }
+}
+
 impl Clock for FixedClock {
     fn now(&self) -> jiff::Timestamp {
         let mut next = self.next.lock().expect("clock lock");

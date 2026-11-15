@@ -189,6 +189,8 @@ struct World {
     prompts: Mutex<Vec<String>>,
     /// Run inside the prompt: after stage 7, before step 10a.
     on_prompt: Mutex<Option<PromptHook>>,
+    /// How far the clock moves while the prompt is up.
+    prompt_takes: Mutex<Option<jiff::SignedDuration>>,
 }
 
 /// The flags of one run.
@@ -260,6 +262,7 @@ impl World {
             answer: Mutex::new(None),
             prompts: Mutex::new(Vec::new()),
             on_prompt: Mutex::new(None),
+            prompt_takes: Mutex::new(None),
         }
     }
 
@@ -334,6 +337,9 @@ impl World {
             self.prompts.lock().unwrap().push(text.to_owned());
             if let Some(hook) = self.on_prompt.lock().unwrap().as_ref() {
                 hook(&self.store);
+            }
+            if let Some(by) = *self.prompt_takes.lock().unwrap() {
+                self.cw.clock.advance(by);
             }
             Ok(self
                 .answer
@@ -1607,6 +1613,47 @@ fn m1_a_stale_unevaluated_blocker_refuses_unless_overridden() {
             serde_json::json!(["BROT503:unevaluated-blocker"])
         );
     }
+}
+
+/// P09-T13 (P06 confirmation review): the 10-minute freshness is judged
+/// again in step 10b. A stored answer 9 minutes old passes stage 7, but a
+/// prompt left open 2 minutes makes it stale: step 10b releases the claim
+/// with `BROT509` and nothing is cleaned. Cleared with `--override`, the
+/// same run passes.
+#[test]
+fn t13_step_10b_refuses_an_answer_that_went_stale_during_the_prompt() {
+    use crate::model::BlockerState::Satisfied;
+    let tty = Flags {
+        tty: true,
+        ..Flags::default()
+    };
+    let (w, id) = unevaluated(Satisfied, Some(9 * 60));
+    *w.answer.lock().unwrap() = Some(true);
+    *w.prompt_takes.lock().unwrap() = Some(jiff::SignedDuration::from_secs(120));
+    let e = match w.clean_one(id, &tty) {
+        Err(e) => e,
+        Ok(r) => r.error.expect("refused"),
+    };
+    assert_eq!(e.code, ErrorCode::TargetChanged, "{e:?}");
+    assert!(e.message.contains("BROT503:unevaluated-blocker"), "{e:?}");
+    assert!(e.message.contains("evaluated 11 min ago"), "{e:?}");
+    assert_eq!(w.row(id).status, Status::Active, "released, not cleaned");
+    assert_eq!(w.claims(), 0);
+
+    let (w, id) = unevaluated(Satisfied, Some(9 * 60));
+    *w.answer.lock().unwrap() = Some(true);
+    *w.prompt_takes.lock().unwrap() = Some(jiff::SignedDuration::from_secs(120));
+    let r = w
+        .clean_one(
+            id,
+            &Flags {
+                tty: true,
+                ..cleared(&[UNEVALUATED])
+            },
+        )
+        .unwrap();
+    assert!(r.error.is_none(), "{r:?}");
+    assert_eq!(w.row(id).status, Status::Quarantined);
 }
 
 /// P06 review M1: an open blocker of that kind still refuses at stage 3,
