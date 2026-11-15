@@ -816,7 +816,7 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
 ---
 
 ## [?] Project P14: P05 follow-ups (version not assigned)
-**Goal/Requirement**: Close what the P05 build and its two code reviews (2026-11-14) left open. None of it can delete data the caller did not agree to lose: both reviewers found no such path in the merged code. The items are listed here so that none is lost; they are not scoped yet.
+**Goal/Requirement**: Close what the P05 build and its code reviews (two full passes by two independent reviewers and two confirmation passes, 2026-11-14) left open. None of it can delete data the caller did not agree to lose: the reviewers found no such path in the merged code. The items are listed here so that none is lost; they are not scoped yet.
 - **Owner questions** (decisions, not tasks):
   - Does a directory named `.brot` anywhere block a clean? As built, any path with a component named `.brot` refuses with `BROT505`, which nothing lifts, so a worktree or clone of a project that checks in `.brot/brot_config.toml` can never be cleaned. The narrower reading protects only the project config directories the run loaded. The coordinator recommends the narrower reading (design §9.1 "As built (P05)", stage 6).
   - Should claim recovery be machine-wide? As built, `doctor --fix` recovers only the objects in the caller's scope; another session's claim needs `--object <id>` or `--all`, and every hint names `brot doctor --fix --object <id>` (design §8.3 "As built (P05)").
@@ -826,7 +826,8 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
   - A type contradiction, or a `BROT508` refusal, on one candidate of a hook event drops every candidate of that event (plan choice O9; design §9.4 "As built (P05)"). A per-candidate skip would record the others.
   - Report-only `doctor` finds what is left for a person with its own read-only walk (`left_for_a_person` in `service/recover.rs`), beside the sweep of `clean/quarantine/sweep.rs`. A read-only mode of the sweep would give both one rule.
   - The fail-closed `git::worktree_listed` is used only by two tests since every caller moved to `worktree_listing`; remove it.
-  - The `--assume-lost` refusal for a caller of the wrong kind reads "a unattributed caller".
+  - Three refusals older than P05 read "a unattributed caller": `crates/core/src/service.rs` (validate and the other object writes), `service/liveness.rs` (linking sessions) and `service/db.rs` (prune). The `--assume-lost` refusal was corrected in P05.
+  - A work tree set through git's `core.worktree` holds no `.git`, so a `directory` object there is planned like any directory (design §9.6 "As built (P05)"). Decide whether brot should look for such a work tree.
 - **Tests that do not exist** (the behaviour is built; design §9.6 "As built (P05)" lists the ones through the binary):
   - Through the binary: a kill between a capture and its verification; contract case C6 for `cloud`; the no-tracking-ref refusal of a remote branch (`BROT502`, exit 5), its fetch-then-print and already-deleted flows, `mark-cleaned` in a `--single-branch` clone, and the stage-3 gates on a remote branch; `--mode` on a worktree, branch or PR; a human `--force` at a TTY; "evidence unavailable" by an unmounted volume instead of an edited `area.json`.
   - Missing lines of the P05 tests marked `[~]`: P05-TS01, TS02 (`pr` against real `gh`), TS05, TS07, TS08, TS11, TS12, TS14, TS15, TS17, TS19, TS21, TS22, TS30. Each P05 entry names what it misses.
