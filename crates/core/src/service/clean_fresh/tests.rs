@@ -10,7 +10,7 @@ use crate::context::Caller;
 use crate::dbio::Snapshot;
 use crate::fakes::{FakeLiveness, FakeRepo};
 use crate::model::{NewObject, ObjectId, Source};
-use crate::ports::{Ports, PrState};
+use crate::ports::{GitOutput, Ports, PrState};
 use crate::service::{BlockerSpec, HostFacts, Scope};
 use crate::store::InMemoryStore;
 use crate::types::contract::ContractWorld;
@@ -470,13 +470,15 @@ fn ts04_a_gone_worktree_found_present_is_corrected_and_untouched() {
 
 /// Step 2a for a `gone` worktree whose directory is absent: the parent is
 /// resolved and the final component compared as stored, so the run
-/// reaches the type check (lane C2's; `BROT000` until it is built).
+/// reaches the type check. The check asks git for its worktrees; git lists
+/// none here, which is a `BROT103`, not a locator-form refusal.
 #[test]
 fn ts04_a_gone_worktree_still_absent_passes_the_locator_form() {
     let w = World::new();
     let loc = w.locator("worktree", &RawLocator::new("/r/x-wt", "/w"));
     let id = w.insert(&loc, Status::Gone);
     w.cw.fs.remove("/r/x-wt");
+    w.cw.git_run.on(&["worktree", "list"], GitOutput::ok(""));
     let r = w.fresh(id, false);
     if let Err(e) = &r {
         assert!(!matches!(e.code.as_str(), "BROT509" | "BROT502"), "{e:?}");
