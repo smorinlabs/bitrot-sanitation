@@ -485,7 +485,11 @@ while b"[y/N]" not in buf and time.time() < end:
         except OSError:
             break
 prompted = b"[y/N]" in buf
-os.kill(pid, signal.SIGINT)
+send = os.environ.get("PTY_SEND_HEX")
+if send is None:
+    os.kill(pid, signal.SIGINT)
+else:
+    os.write(fd, bytes.fromhex(send))
 end = time.time() + 5
 while True:
     p, st = os.waitpid(pid, os.WNOHANG)
@@ -499,28 +503,37 @@ while True:
     r, _, _ = select.select([fd], [], [], 0.05)
     if r:
         try:
-            os.read(fd, 4096)
+            buf += os.read(fd, 4096)
         except OSError:
             pass
+while True:
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if not r:
+        break
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    buf += chunk
 code = os.WEXITSTATUS(st) if os.WIFEXITED(st) else 128 + os.WTERMSIG(st)
-print("EXIT", code, prompted)
+print("EXIT", code, prompted, "BROT205" if b"BROT205" in buf else "-")
 "#;
 
-    /// Review 2, R2-N4: Ctrl-C at the confirmation prompt ends the command
-    /// at once (exit 130) with nothing written, without Enter.
-    #[test]
-    #[ignore = "slow: a pseudo-terminal through python3"]
-    fn r2n4_sigint_at_the_prompt_exits_130_at_once() {
-        let _serial = shared();
+    /// `brot object clean` of a fresh object at a pseudo-terminal: `send`
+    /// is typed at the prompt (`None`: SIGINT instead). The report line, and
+    /// whether anything was written (status, claims, actions unchanged).
+    fn at_prompt(label: &str, send: Option<&[u8]>) -> Option<(String, bool)> {
         if std::process::Command::new("python3")
             .arg("--version")
             .output()
             .is_err()
         {
             eprintln!("skipped: python3 is not available for the pseudo-terminal");
-            return;
+            return None;
         }
-        let s = Sandbox::new("clean-pty");
+        let s = Sandbox::new(label);
         let id = register(&s, "job-pty");
         let before = count(&s, "SELECT count(*) FROM action_log");
         let mut args = vec![
@@ -530,8 +543,8 @@ print("EXIT", code, prompted)
             id.clone(),
         ];
         args.extend(CLEAR.iter().map(|a| (*a).to_owned()));
-        let out = std::process::Command::new("python3")
-            .arg("-c")
+        let mut cmd = std::process::Command::new("python3");
+        cmd.arg("-c")
             .arg(PTY)
             .args(&args)
             .env("HOME", &s.dir)
@@ -548,13 +561,64 @@ print("EXIT", code, prompted)
             .env_remove("MUSE_SESSION_ID")
             .env_remove("OPENCODE_SESSION_ID")
             .env("CODEX_THREAD_ID", "lane-d-test")
-            .current_dir(&s.dir)
-            .output()
-            .expect("run python3");
-        let report = String::from_utf8_lossy(&out.stdout);
-        assert_eq!(report.trim(), "EXIT 130 True", "{report}");
-        assert_eq!(status(&s, &id), "active");
-        assert_eq!(count(&s, "SELECT count(*) FROM clean_claims"), 0);
-        assert_eq!(count(&s, "SELECT count(*) FROM action_log"), before);
+            .current_dir(&s.dir);
+        match send {
+            Some(bytes) => {
+                let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                cmd.env("PTY_SEND_HEX", hex);
+            }
+            None => {
+                cmd.env_remove("PTY_SEND_HEX");
+            }
+        }
+        let out = cmd.output().expect("run python3");
+        let report = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let unchanged = status(&s, &id) == "active"
+            && count(&s, "SELECT count(*) FROM clean_claims") == 0
+            && count(&s, "SELECT count(*) FROM action_log") == before;
+        Some((report, unchanged))
+    }
+
+    /// Review 2, R2-N4: Ctrl-C at the confirmation prompt ends the command
+    /// at once (exit 130) with nothing written, without Enter.
+    #[test]
+    #[ignore = "slow: a pseudo-terminal through python3"]
+    fn r2n4_sigint_at_the_prompt_exits_130_at_once() {
+        let _serial = shared();
+        let Some((report, unchanged)) = at_prompt("clean-pty", None) else {
+            return;
+        };
+        assert_eq!(report, "EXIT 130 True -", "{report}");
+        assert!(unchanged, "nothing was written");
+    }
+
+    /// Review 3, "Tests" item 6: every way the person's answer can end
+    /// without a yes is a declined confirmation (`BROT205`, exit 2), with
+    /// nothing written. Ctrl-D (`0x04`) is the end of input at a terminal:
+    /// at once, after `ye`, and after a `y` with no newline (an answer is a
+    /// whole line); also an empty line and a line that is no answer.
+    #[test]
+    #[ignore = "slow: a pseudo-terminal through python3"]
+    fn r3_an_answer_that_is_not_yes_is_declined_and_writes_nothing() {
+        let _serial = shared();
+        for (label, send) in [
+            ("eof", &b"\x04"[..]),
+            ("ye-eof", b"ye\x04\x04"),
+            ("y-eof", b"y\x04\x04"),
+            ("empty", b"\n"),
+            ("maybe", b"maybe\n"),
+        ] {
+            let Some((report, unchanged)) = at_prompt(&format!("clean-pty-{label}"), Some(send))
+            else {
+                return;
+            };
+            assert_eq!(report, "EXIT 2 True BROT205", "{label}: {report}");
+            assert!(unchanged, "{label}: nothing was written");
+        }
+        // And a whole `y` line consents: the harness can tell the two apart.
+        let Some((report, _)) = at_prompt("clean-pty-yes", Some(b"y\n")) else {
+            return;
+        };
+        assert_eq!(report, "EXIT 0 True -", "{report}");
     }
 }

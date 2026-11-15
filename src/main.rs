@@ -357,6 +357,13 @@ fn prompt(question: &str, signals: &Signals) -> Result<bool, BrotError> {
 /// again.
 const PROMPT_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// Whether `line`, as `read_line` returned it, consents: a whole line (it
+/// ends with a newline) that is `y` or `yes`. Text cut off by the end of
+/// input (`y` then Ctrl-D) is not an answer, so it never consents.
+fn consents(line: &str) -> bool {
+    line.ends_with('\n') && matches!(line.trim(), "y" | "Y" | "yes" | "YES" | "Yes")
+}
+
 /// [`prompt`] with its stream, its reader and its signal check given.
 fn ask(
     question: &str,
@@ -383,18 +390,23 @@ fn ask(
             return Err(interrupted(code));
         }
         match rx.recv_timeout(PROMPT_SLICE) {
-            Ok(Ok(answer)) => {
-                return Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes"));
-            }
+            Ok(Ok(answer)) => return Ok(consents(&answer)),
+            // Fail closed: no answer is never consent (BROT205, design §14:
+            // "a required answer not given").
             Ok(Err(e)) => {
                 return Err(BrotError::new(
-                    ErrorCode::Io,
-                    format!("reading the answer: {e}"),
+                    ErrorCode::ConsentUnavailable,
+                    format!("the answer could not be read ({e}); nothing was cleaned"),
                 ));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             // The reader ended without an answer: no consent.
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(BrotError::new(
+                    ErrorCode::ConsentUnavailable,
+                    "the prompt ended without an answer; nothing was cleaned",
+                ));
+            }
         }
     }
 }
@@ -644,6 +656,40 @@ mod tests {
         });
         assert_eq!(r.unwrap_err().code, ErrorCode::Interrupted);
         assert!(err.is_empty());
+    }
+
+    /// Review 3, "Tests" item 6: an answer that is not a whole `y` or
+    /// `yes` line never consents: end of input at once, text cut off by the
+    /// end of input (`ye`, and `y` or `yes` with no newline), an empty line,
+    /// a blank line, a line that is no answer.
+    #[test]
+    fn an_answer_cut_off_or_not_yes_is_no_consent() {
+        let none = || None;
+        for cut in ["", "y", "yes", "ye", "\n", "maybe\n", "  \n"] {
+            let a = cut.to_owned();
+            assert_eq!(
+                ask("q", &mut Vec::new(), move || Ok(a), &none),
+                Ok(false),
+                "{cut:?}"
+            );
+        }
+    }
+
+    /// Review 3: a read error is no consent; it refuses with `BROT205`.
+    #[test]
+    fn a_read_error_is_no_consent() {
+        let failed = || Err(io::Error::other("input/output error"));
+        let e = ask("q", &mut Vec::new(), failed, &|| None).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ConsentUnavailable, "{}", e.message);
+    }
+
+    /// Review 3: a reader that ends without sending an answer is no
+    /// consent; it refuses with `BROT205` (the `Disconnected` arm).
+    #[test]
+    fn a_reader_that_ends_without_an_answer_is_no_consent() {
+        let died = || -> io::Result<String> { panic!("the reader died") };
+        let e = ask("q", &mut Vec::new(), died, &|| None).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ConsentUnavailable, "{}", e.message);
     }
 
     #[test]
