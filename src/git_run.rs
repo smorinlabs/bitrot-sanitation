@@ -1,24 +1,799 @@
-//! `GitRunner`: the bounded git child of design §6.2 ("GitCli rules":
-//! environment, `-c` options, process group, time limit, reaping). Lane C1
-//! builds it and moves the existing `GitCli` calls onto it.
+//! `GitRunner`: the bounded git child of design §6.2 ("GitCli rules").
+//!
+//! Every git child that brot starts goes through [`BoundedGit`]:
+//! - an argument vector, never a shell; the working directory is the
+//!   call's `cwd` and `git_dir` is passed as `--git-dir=<dir>`;
+//! - the environment of [`child_spec`]: the six repository-selection
+//!   variables removed, `GIT_TERMINAL_PROMPT=0`, `LC_ALL=C` and
+//!   `GIT_NO_LAZY_FETCH=1` set, `GIT_OPTIONAL_LOCKS=0` for read-only
+//!   classes, and for class `Completeness` every name that
+//!   `git rev-parse --local-env-vars` prints removed and
+//!   `GIT_NO_REPLACE_OBJECTS=1` set;
+//! - `-c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false`
+//!   before the call's own `-c` options;
+//! - its own process group, and a time limit per class (120 s; 600 s for
+//!   `git worktree remove`). At the limit the whole group is killed while
+//!   the child is still unreaped, and the child is then reaped before
+//!   anything else happens. A call ends only when the child has exited and
+//!   both output pipes reached end of file, so no output is cut short;
+//! - no inherited descriptor: std opens every file with `O_CLOEXEC`, so the
+//!   object lock (and every other descriptor brot holds) closes at `exec`.
+//!
+//! A call through [`GitRunPort`] also requires git [`MIN_GIT_VERSION`]
+//! (plan choice O10): an older or unrecognised git is refused before the
+//! first clean call runs. The semantic `GitCli` reads of P02 (and the hook)
+//! run through [`BoundedGit::run_legacy`], which applies the same rules but
+//! no version floor.
 
-use std::io;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use bitrot_sanitation_core::ports::{GitCall, GitOutput, GitRunPort};
+use bitrot_sanitation_core::ports::{GitCall, GitClass, GitEnd, GitOutput, GitRunPort};
 
-/// Runs git children.
+/// The variables that select a repository, removed from every child
+/// (design §6.2). `GIT_ALTERNATE_OBJECT_DIRECTORIES` is deliberately kept.
+pub const REPO_SELECTION_VARS: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_NAMESPACE",
+];
+
+/// The `-c` options every call carries, before the call's own.
+pub const COMMON_CONFIG: [(&str, &str); 3] = [
+    ("core.fsmonitor", "false"),
+    ("gc.auto", "0"),
+    ("maintenance.auto", "false"),
+];
+
+/// The time limit of every `git` call but `git worktree remove`.
+pub const CALL_LIMIT: Duration = Duration::from_secs(120);
+
+/// The time limit of `git worktree remove`, which deletes a whole tree.
+pub const WORKTREE_REMOVE_LIMIT: Duration = Duration::from_secs(600);
+
+/// A git version, `major.minor.patch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GitVersion {
+    /// The major number.
+    pub major: u32,
+    /// The minor number.
+    pub minor: u32,
+    /// The patch number (0 when git prints none).
+    pub patch: u32,
+}
+
+impl std::fmt::Display for GitVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// The oldest git a clean runs with (plan choice O10). The binding
+/// requirement is `GIT_NO_LAZY_FETCH`, which every git from 2.45.0 on
+/// honours (commit `e6d5479e7a`, "git: extend --no-lazy-fetch to work
+/// across subprocesses"). Every other command of design §6.2 is older:
+/// `rev-list --missing=error` 2.16, `rev-parse --path-format` 2.31,
+/// `worktree list -z` 2.36, `update-ref --stdin` `start`/`prepare`/
+/// `commit` 2.27.
+pub const MIN_GIT_VERSION: GitVersion = GitVersion {
+    major: 2,
+    minor: 45,
+    patch: 0,
+};
+
+/// Parse the first line of `git --version` (`git version 2.54.0 (Apple
+/// Git-157)`, `git version 2.45.0.windows.1`, `git version 2.46.0.rc0`).
+/// `None` for anything else.
+#[must_use]
+pub fn parse_git_version(text: &str) -> Option<GitVersion> {
+    let rest = text.lines().next()?.trim().strip_prefix("git version ")?;
+    let word = rest.split_whitespace().next()?;
+    let mut parts = word.split('.');
+    let number = |p: Option<&str>| -> Option<u32> {
+        let digits: String = p?.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    };
+    let major = number(parts.next())?;
+    let minor = number(parts.next())?;
+    let patch = number(parts.next()).unwrap_or(0);
+    Some(GitVersion {
+        major,
+        minor,
+        patch,
+    })
+}
+
+/// The time limits of the classes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Every class but `WorktreeRemove`.
+    pub call: Duration,
+    /// `WorktreeRemove`.
+    pub worktree_remove: Duration,
+}
+
+impl Limits {
+    /// The limits of design §6.2.
+    pub const DESIGN: Self = Self {
+        call: CALL_LIMIT,
+        worktree_remove: WORKTREE_REMOVE_LIMIT,
+    };
+
+    /// The limit of a call of `class`.
+    #[must_use]
+    pub fn for_class(self, class: GitClass) -> Duration {
+        match class {
+            GitClass::WorktreeRemove => self.worktree_remove,
+            GitClass::Read | GitClass::Completeness | GitClass::Write => self.call,
+        }
+    }
+}
+
+/// The argument vector (after the program) and the complete environment of
+/// one git child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildSpec {
+    /// The arguments after `git`.
+    pub args: Vec<OsString>,
+    /// The child's whole environment (the parent's is not inherited).
+    pub env: BTreeMap<OsString, OsString>,
+}
+
+/// The child of `call` under a parent environment (design §6.2 "GitCli
+/// rules"). `local_env_vars` is what `git rev-parse --local-env-vars`
+/// printed; it is used only for class `Completeness`, whose caller must
+/// have read it.
+pub fn child_spec(
+    call: &GitCall<'_>,
+    parent_env: impl IntoIterator<Item = (OsString, OsString)>,
+    local_env_vars: &[String],
+) -> ChildSpec {
+    let mut env: BTreeMap<OsString, OsString> = parent_env.into_iter().collect();
+    for name in REPO_SELECTION_VARS {
+        env.remove(OsStr::new(name));
+    }
+    if call.class == GitClass::Completeness {
+        for name in local_env_vars {
+            env.remove(OsStr::new(name));
+        }
+        env.insert("GIT_NO_REPLACE_OBJECTS".into(), "1".into());
+    }
+    env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    env.insert("LC_ALL".into(), "C".into());
+    env.insert("GIT_NO_LAZY_FETCH".into(), "1".into());
+    if matches!(call.class, GitClass::Read | GitClass::Completeness) {
+        env.insert("GIT_OPTIONAL_LOCKS".into(), "0".into());
+    }
+
+    let mut args: Vec<OsString> = Vec::new();
+    if let Some(dir) = call.git_dir {
+        let mut flag = OsString::from("--git-dir=");
+        flag.push(dir.as_os_str());
+        args.push(flag);
+    }
+    for (key, value) in COMMON_CONFIG.iter().chain(call.config) {
+        args.push("-c".into());
+        args.push(format!("{key}={value}").into());
+    }
+    args.extend(call.args.iter().map(OsString::from));
+    ChildSpec { args, env }
+}
+
+/// The configurable runner behind [`GitRunner`] and `GitCli`: a program, a
+/// parent environment and the time limits. Tests point it at a stub `git`.
+#[derive(Debug)]
+pub struct BoundedGit {
+    program: Option<PathBuf>,
+    env: Option<Vec<(OsString, OsString)>>,
+    limits: Limits,
+    local_env_vars: OnceLock<Vec<String>>,
+    version: OnceLock<GitVersion>,
+}
+
+impl Default for BoundedGit {
+    fn default() -> Self {
+        Self::system()
+    }
+}
+
+impl BoundedGit {
+    /// `git` from `PATH`, the process environment, the design's limits.
+    #[must_use]
+    pub const fn system() -> Self {
+        Self {
+            program: None,
+            env: None,
+            limits: Limits::DESIGN,
+            local_env_vars: OnceLock::new(),
+            version: OnceLock::new(),
+        }
+    }
+
+    /// Run `program` in place of `git` from `PATH`.
+    #[must_use]
+    pub fn with_program(mut self, program: impl Into<PathBuf>) -> Self {
+        self.program = Some(program.into());
+        self
+    }
+
+    /// Use `env` as the parent environment in place of the process's
+    /// (`PATH` in it also decides which `git` runs).
+    #[must_use]
+    pub fn with_env(mut self, env: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+        self.env = Some(env.into_iter().collect());
+        self
+    }
+
+    /// Use other time limits.
+    #[must_use]
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    fn parent_env(&self) -> Vec<(OsString, OsString)> {
+        self.env
+            .clone()
+            .unwrap_or_else(|| std::env::vars_os().collect())
+    }
+
+    /// One child under the §6.2 rules, without the version floor.
+    ///
+    /// # Errors
+    /// The child could not start or be waited for, or (class
+    /// `Completeness`) git's `--local-env-vars` list could not be read.
+    pub fn run_unchecked(&self, call: &GitCall<'_>) -> io::Result<GitOutput> {
+        let local = if call.class == GitClass::Completeness {
+            self.local_env_vars(call.cwd)?
+        } else {
+            Vec::new()
+        };
+        let spec = child_spec(call, self.parent_env(), &local);
+        self.spawn(
+            &spec,
+            Some(call.cwd),
+            call.stdin,
+            self.limits.for_class(call.class),
+        )
+    }
+
+    /// A read-only call spelled `git -C <dir> <args>`, for the semantic
+    /// `GitCli` reads (P02, the hook): the §6.2 rules of class `Read`, no
+    /// version floor, and git itself reports a missing `<dir>`.
+    ///
+    /// # Errors
+    /// The child could not start or be waited for.
+    pub fn run_legacy(&self, dir: &Path, args: &[&str]) -> io::Result<GitOutput> {
+        let call = GitCall {
+            cwd: dir,
+            git_dir: None,
+            config: &[],
+            args,
+            stdin: None,
+            class: GitClass::Read,
+        };
+        let mut spec = child_spec(&call, self.parent_env(), &[]);
+        spec.args
+            .splice(0..0, [OsString::from("-C"), dir.as_os_str().to_owned()]);
+        self.spawn(&spec, None, None, self.limits.call)
+    }
+
+    /// The installed git's version, read once.
+    ///
+    /// # Errors
+    /// `git --version` failed or printed something unrecognised.
+    pub fn version(&self) -> io::Result<GitVersion> {
+        if let Some(v) = self.version.get() {
+            return Ok(*v);
+        }
+        let call = GitCall {
+            cwd: Path::new("/"),
+            git_dir: None,
+            config: &[],
+            args: &["--version"],
+            stdin: None,
+            class: GitClass::Read,
+        };
+        let out = self.run_unchecked(&call)?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let version = out
+            .success()
+            .then(|| parse_git_version(&text))
+            .flatten()
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "cannot tell the git version: `git --version` printed {:?}",
+                    text.trim()
+                ))
+            })?;
+        Ok(*self.version.get_or_init(|| version))
+    }
+
+    /// Refuse a git older than [`MIN_GIT_VERSION`].
+    fn check_version(&self) -> io::Result<()> {
+        let v = self.version()?;
+        if v < MIN_GIT_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "git {v} is older than {MIN_GIT_VERSION}, the oldest git brot cleans with \
+                     (it needs GIT_NO_LAZY_FETCH)"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// What `git rev-parse --local-env-vars` prints, read once per runner
+    /// and never cached on failure.
+    fn local_env_vars(&self, cwd: &Path) -> io::Result<Vec<String>> {
+        if let Some(list) = self.local_env_vars.get() {
+            return Ok(list.clone());
+        }
+        let call = GitCall {
+            cwd,
+            git_dir: None,
+            config: &[],
+            args: &["rev-parse", "--local-env-vars"],
+            stdin: None,
+            class: GitClass::Read,
+        };
+        let out = self.run_unchecked(&call)?;
+        let cannot = |why: &str| {
+            io::Error::other(format!(
+                "cannot read git's repository-local variables \
+                 (`git rev-parse --local-env-vars`): {why}"
+            ))
+        };
+        match out.end {
+            GitEnd::Exit(0) => {}
+            GitEnd::Exit(code) => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                return Err(cannot(&format!(
+                    "exit {code}: {}",
+                    err.lines().next().unwrap_or("")
+                )));
+            }
+            GitEnd::TimedOut => return Err(cannot("it did not finish")),
+        }
+        let text = String::from_utf8(out.stdout).map_err(|_| cannot("not UTF-8"))?;
+        let list: Vec<String> = text.lines().map(str::to_owned).collect();
+        let valid = |n: &String| {
+            !n.is_empty()
+                && n.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        };
+        if list.is_empty() || !list.iter().all(valid) {
+            return Err(cannot("unexpected output"));
+        }
+        Ok(self.local_env_vars.get_or_init(|| list).clone())
+    }
+
+    /// Start the child, feed stdin, drain stdout and stderr to end of file,
+    /// and wait, all within `limit`. At the limit the child's process group
+    /// is killed while the child is unreaped, then the child is reaped.
+    fn spawn(
+        &self,
+        spec: &ChildSpec,
+        cwd: Option<&Path>,
+        stdin: Option<&[u8]>,
+        limit: Duration,
+    ) -> io::Result<GitOutput> {
+        let program = self.program.as_deref().unwrap_or(Path::new("git"));
+        let mut cmd = Command::new(program);
+        cmd.args(&spec.args)
+            .env_clear()
+            .envs(&spec.env)
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let start = Instant::now();
+        let mut child = cmd.spawn().map_err(|e| {
+            let at = cwd
+                .map(|d| format!(" in {}", d.display()))
+                .unwrap_or_default();
+            io::Error::new(e.kind(), format!("running {}{at}: {e}", program.display()))
+        })?;
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let stdout = drain(child.stdout.take(), tx.clone());
+        let stderr = drain(child.stderr.take(), tx);
+        let writer = match (stdin, child.stdin.take()) {
+            (Some(bytes), Some(mut pipe)) => {
+                let bytes = bytes.to_vec();
+                // A child that exits without reading gives EPIPE: its exit
+                // status, not the write, is the outcome.
+                Some(std::thread::spawn(move || {
+                    let _ = pipe.write_all(&bytes);
+                }))
+            }
+            _ => None,
+        };
+
+        let deadline = start + limit;
+        let mut open_pipes = 2_u8;
+        let mut status = None;
+        let mut nap = Duration::from_micros(100);
+        let end = loop {
+            if status.is_none() {
+                match child.try_wait() {
+                    Ok(s) => status = s,
+                    Err(e) => {
+                        kill_group(&child);
+                        let _ = child.wait();
+                        return Err(e);
+                    }
+                }
+            }
+            if let Some(s) = status
+                && open_pipes == 0
+            {
+                break GitEnd::Exit(exit_code(s));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                // Either the leader is unreaped, or its group still has
+                // members (they hold the pipes): the group ID cannot have
+                // been reused.
+                kill_group(&child);
+                if status.is_none() {
+                    child.wait()?;
+                }
+                break GitEnd::TimedOut;
+            }
+            if open_pipes == 0 {
+                // Both pipes closed; the exit follows within moments.
+                std::thread::sleep(nap.min(deadline - now));
+                nap = (nap * 2).min(Duration::from_millis(5));
+                continue;
+            }
+            // Woken at each end of file; while the child runs, also every
+            // 50 ms, to see an exit whose pipes a grandchild holds.
+            let wait = if status.is_none() {
+                Duration::from_millis(50)
+            } else {
+                Duration::MAX
+            };
+            match rx.recv_timeout(wait.min(deadline - now)) {
+                Ok(()) => open_pipes -= 1,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => open_pipes = 0,
+            }
+        };
+        if end == GitEnd::TimedOut {
+            // The group is dead; give the readers a moment to see the end.
+            let grace = Instant::now() + Duration::from_millis(200);
+            while open_pipes > 0 {
+                let now = Instant::now();
+                if now >= grace || rx.recv_timeout(grace - now).is_err() {
+                    break;
+                }
+                open_pipes -= 1;
+            }
+        }
+        if let Some(w) = writer
+            && w.is_finished()
+        {
+            let _ = w.join();
+        }
+        Ok(GitOutput {
+            end,
+            stdout: take(&stdout),
+            stderr: take(&stderr),
+        })
+    }
+}
+
+impl GitRunPort for BoundedGit {
+    fn run(&self, call: &GitCall<'_>) -> io::Result<GitOutput> {
+        self.check_version()?;
+        self.run_unchecked(call)
+    }
+
+    fn alternates_env_set(&self) -> bool {
+        self.parent_env()
+            .iter()
+            .any(|(k, v)| k == "GIT_ALTERNATE_OBJECT_DIRECTORIES" && !v.is_empty())
+    }
+}
+
+type Sink = Arc<Mutex<Vec<u8>>>;
+
+/// Read `pipe` to end of file on its own thread, then signal `done`.
+fn drain(pipe: Option<impl Read + Send + 'static>, done: mpsc::Sender<()>) -> Sink {
+    let sink: Sink = Arc::default();
+    let into = Arc::clone(&sink);
+    std::thread::spawn(move || {
+        if let Some(mut p) = pipe {
+            let mut chunk = [0_u8; 8192];
+            while let Ok(n) = p.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut buf) = into.lock() {
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+            }
+        }
+        let _ = done.send(());
+    });
+    sink
+}
+
+fn take(sink: &Sink) -> Vec<u8> {
+    sink.lock()
+        .map(|mut b| std::mem::take(&mut *b))
+        .unwrap_or_default()
+}
+
+/// The exit code; a death by signal `n` reads as `128 + n`, never 0.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        128 + status.signal().unwrap_or(0)
+    }
+    #[cfg(not(unix))]
+    {
+        128
+    }
+}
+
+/// SIGKILL the child's process group (its ID is the child's PID, from
+/// `process_group(0)`).
+fn kill_group(child: &std::process::Child) {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child;
+    }
+}
+
+/// The process-wide runner of `GitRunner` and `GitCli`.
+static SYSTEM: BoundedGit = BoundedGit::system();
+
+/// The process-wide [`BoundedGit`] (`git` from `PATH`, the process
+/// environment, the design's limits).
+#[must_use]
+pub fn system() -> &'static BoundedGit {
+    &SYSTEM
+}
+
+/// The clean pipeline's git: [`BoundedGit::system`] with the version floor.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GitRunner;
 
 impl GitRunPort for GitRunner {
-    fn run(&self, _call: &GitCall<'_>) -> io::Result<GitOutput> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the clean git runner is not built yet (P05)",
-        ))
+    fn run(&self, call: &GitCall<'_>) -> io::Result<GitOutput> {
+        SYSTEM.run(call)
     }
 
     fn alternates_env_set(&self) -> bool {
-        std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES").is_some_and(|v| !v.is_empty())
+        SYSTEM.alternates_env_set()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call<'a>(class: GitClass, args: &'a [&'a str]) -> GitCall<'a> {
+        GitCall {
+            cwd: Path::new("/repo"),
+            git_dir: None,
+            config: &[],
+            args,
+            stdin: None,
+            class,
+        }
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+            .collect()
+    }
+
+    fn get<'a>(spec: &'a ChildSpec, key: &str) -> Option<&'a str> {
+        spec.env.get(OsStr::new(key)).and_then(|v| v.to_str())
+    }
+
+    const ALL: [GitClass; 4] = [
+        GitClass::Read,
+        GitClass::Completeness,
+        GitClass::Write,
+        GitClass::WorktreeRemove,
+    ];
+
+    /// P05-TS23: the six repository-selection variables never reach the
+    /// child, and the classes other than `Completeness` remove no more.
+    #[test]
+    fn ts23_repo_selection_variables_are_removed_and_no_more() {
+        let mut parent: Vec<(&str, &str)> =
+            REPO_SELECTION_VARS.iter().map(|k| (*k, "/x")).collect();
+        parent.extend([
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "/alt"),
+            ("GIT_GRAFT_FILE", "/g"),
+            ("HOME", "/home/u"),
+        ]);
+        for class in ALL {
+            let spec = child_spec(
+                &call(class, &["status"]),
+                env(&parent),
+                &["GIT_GRAFT_FILE".into()],
+            );
+            for k in REPO_SELECTION_VARS {
+                assert_eq!(get(&spec, k), None, "{class:?} {k}");
+            }
+            if class == GitClass::Completeness {
+                continue;
+            }
+            for k in [
+                "GIT_CONFIG_COUNT",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_GRAFT_FILE",
+                "HOME",
+            ] {
+                assert!(get(&spec, k).is_some(), "{class:?} keeps {k}");
+            }
+        }
+    }
+
+    /// P05-TS23: prompt, locale and lazy fetch are set on every call, over
+    /// the parent's values; `GIT_OPTIONAL_LOCKS=0` on read-only classes.
+    #[test]
+    fn ts23_fixed_variables_on_every_class() {
+        let parent = env(&[
+            ("LC_ALL", "fr_FR.UTF-8"),
+            ("GIT_NO_LAZY_FETCH", "0"),
+            ("GIT_TERMINAL_PROMPT", "1"),
+        ]);
+        for class in ALL {
+            let spec = child_spec(&call(class, &["x"]), parent.clone(), &[]);
+            assert_eq!(get(&spec, "GIT_TERMINAL_PROMPT"), Some("0"), "{class:?}");
+            assert_eq!(get(&spec, "LC_ALL"), Some("C"), "{class:?}");
+            assert_eq!(get(&spec, "GIT_NO_LAZY_FETCH"), Some("1"), "{class:?}");
+            let read_only = matches!(class, GitClass::Read | GitClass::Completeness);
+            assert_eq!(
+                get(&spec, "GIT_OPTIONAL_LOCKS"),
+                read_only.then_some("0"),
+                "{class:?}"
+            );
+        }
+    }
+
+    /// P05-TS17: the environment of the four tests: every name of
+    /// `--local-env-vars` is removed, then `GIT_NO_REPLACE_OBJECTS=1` set.
+    #[test]
+    fn ts17_completeness_removes_the_local_env_vars() {
+        let local: Vec<String> = [
+            "GIT_CONFIG_COUNT",
+            "GIT_GRAFT_FILE",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_SHALLOW_FILE",
+            "GIT_FUTURE",
+        ]
+        .map(String::from)
+        .to_vec();
+        let parent = env(&[
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_GRAFT_FILE", "/g"),
+            ("GIT_NO_REPLACE_OBJECTS", "0"),
+            ("GIT_SHALLOW_FILE", "/dev/null"),
+            ("GIT_FUTURE", "x"),
+            ("PATH", "/bin"),
+        ]);
+        let spec = child_spec(&call(GitClass::Completeness, &["rev-list"]), parent, &local);
+        for k in [
+            "GIT_CONFIG_COUNT",
+            "GIT_GRAFT_FILE",
+            "GIT_SHALLOW_FILE",
+            "GIT_FUTURE",
+        ] {
+            assert_eq!(get(&spec, k), None, "{k}");
+        }
+        assert_eq!(get(&spec, "GIT_NO_REPLACE_OBJECTS"), Some("1"));
+        assert_eq!(get(&spec, "GIT_NO_LAZY_FETCH"), Some("1"));
+        assert_eq!(get(&spec, "PATH"), Some("/bin"));
+    }
+
+    /// P05-TS23 and TS17: `--git-dir`, the three fixed options, the call's
+    /// own `-c` options, then its arguments.
+    #[test]
+    fn ts23_argument_vector_order() {
+        let c = GitCall {
+            cwd: Path::new("/repo"),
+            git_dir: Some(Path::new("/repo/.git/worktrees/w")),
+            config: &[("core.commitGraph", "false")],
+            args: &["rev-list", "--objects", "--missing=error", "abc"],
+            stdin: None,
+            class: GitClass::Completeness,
+        };
+        let spec = child_spec(&c, Vec::new(), &[]);
+        let args: Vec<&str> = spec.args.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "--git-dir=/repo/.git/worktrees/w",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "core.commitGraph=false",
+                "rev-list",
+                "--objects",
+                "--missing=error",
+                "abc"
+            ]
+        );
+    }
+
+    #[test]
+    fn limits_per_class() {
+        let two_minutes = Duration::from_secs(120);
+        for class in [GitClass::Read, GitClass::Write, GitClass::Completeness] {
+            assert_eq!(Limits::DESIGN.for_class(class), two_minutes);
+        }
+        assert_eq!(
+            Limits::DESIGN.for_class(GitClass::WorktreeRemove),
+            Duration::from_secs(600)
+        );
+    }
+
+    /// Plan choice O10: version strings.
+    #[test]
+    fn o10_git_version_parses() {
+        let v = |major, minor, patch| GitVersion {
+            major,
+            minor,
+            patch,
+        };
+        let cases = [
+            ("git version 2.54.0 (Apple Git-157)\n", Some(v(2, 54, 0))),
+            ("git version 2.43.0", Some(v(2, 43, 0))),
+            ("git version 2.45.0.windows.1", Some(v(2, 45, 0))),
+            ("git version 2.46.0.rc0", Some(v(2, 46, 0))),
+            ("git version 2.46", Some(v(2, 46, 0))),
+            ("git version 3.0.0-rc1", Some(v(3, 0, 0))),
+            ("git version x", None),
+            ("git version 2", None),
+            ("hub version 2.54.0", None),
+            ("", None),
+        ];
+        for (text, want) in cases {
+            assert_eq!(parse_git_version(text), want, "{text:?}");
+        }
+        assert!(v(2, 44, 9) < MIN_GIT_VERSION);
+        assert!(v(2, 45, 0) >= MIN_GIT_VERSION);
     }
 }
