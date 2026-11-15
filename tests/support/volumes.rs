@@ -156,13 +156,10 @@ pub struct Real {
     clock: FixedClock,
     host: HostFacts,
     types: TypeRegistry,
-    hooks: Mutex<
-        Vec<(
-            bitrot_sanitation_core::clean::Checkpoint,
-            Box<dyn Fn() + Send>,
-        )>,
-    >,
+    hooks: Mutex<Vec<(bitrot_sanitation_core::clean::Checkpoint, Box<Hook>)>>,
 }
+
+type Hook = dyn Fn() + Send;
 
 /// A human caller.
 #[must_use]

@@ -585,6 +585,8 @@ fn ts05_the_captured_tree_is_unchanged() {
     );
 }
 
+type Prepare = dyn Fn(&World);
+
 fn refused_capture(prepare: impl FnOnce(&World)) -> (World, ObjectId, ExecFailure) {
     let w = World::new();
     w.fs.write("/w/f.txt", b"x");
@@ -600,7 +602,7 @@ fn refused_capture(prepare: impl FnOnce(&World)) -> (World, ObjectId, ExecFailur
 /// `BROT509`; nothing moves and the claim is released.
 #[test]
 fn ts05_foreign_or_occupied_quarantine_paths_refuse() {
-    let cases: Vec<(&str, Box<dyn Fn(&World)>)> = vec![
+    let cases: Vec<(&str, Box<Prepare>)> = vec![
         (
             "attempt exists",
             Box::new(|w| {
@@ -1365,7 +1367,7 @@ fn ts13_a_change_after_the_check_is_moved_back() {
         let w = World::new();
         w.fs.dir("/w/job").write("/w/job/a", b"a");
         let id = w.register("directory", "/w/job");
-        w.fs.before(FsOp::RenameExcl, "/w/job", move |fs| change(fs));
+        w.fs.before(FsOp::RenameExcl, "/w/job", change);
         let e = w.clean(id, DeleteMode::Quarantine).unwrap_err();
         assert_eq!(e.error.code, ErrorCode::TargetChanged, "{label}");
         assert!(!e.keep_claim);

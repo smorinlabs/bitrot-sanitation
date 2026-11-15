@@ -19,23 +19,33 @@ use support::volumes::{Real, purge, restore};
 #[test]
 fn ts05_restore_on_the_real_filesystem() {
     let base = support::temp_dir("q-restore");
-    std::fs::create_dir_all(base.join("w/job/sub")).unwrap();
-    std::fs::write(base.join("w/job/sub/x"), b"x").unwrap();
-    let ino = std::fs::metadata(base.join("w/job")).unwrap().ino();
+    std::fs::create_dir_all(base.join("w/job/sub")).expect("test step");
+    std::fs::write(base.join("w/job/sub/x"), b"x").expect("test step");
+    let ino = std::fs::metadata(base.join("w/job"))
+        .expect("test step")
+        .ino();
     let w = Real::new(&base);
     let (id, out) = w.clean(&base.join("w/job"), "directory", DeleteMode::Quarantine);
-    out.unwrap();
-    let n = w.live(id).unwrap().id;
-    let r = restore(&w, id).unwrap();
+    out.expect("test step");
+    let n = w.live(id).expect("test step").id;
+    let r = restore(&w, id).expect("test step");
     assert_eq!(PathBuf::from(r.original_path), base.join("w/job"));
-    assert_eq!(std::fs::metadata(base.join("w/job")).unwrap().ino(), ino);
-    assert_eq!(std::fs::read(base.join("w/job/sub/x")).unwrap(), b"x");
+    assert_eq!(
+        std::fs::metadata(base.join("w/job"))
+            .expect("test step")
+            .ino(),
+        ino
+    );
+    assert_eq!(
+        std::fs::read(base.join("w/job/sub/x")).expect("test step"),
+        b"x"
+    );
     assert!(w.live(id).is_none());
     assert_eq!(w.status(id), Status::Active);
     let q = base.join("db/quarantine");
     assert!(q.is_dir());
     assert_eq!(
-        std::fs::read_dir(&q).unwrap().count(),
+        std::fs::read_dir(&q).expect("test step").count(),
         0,
         "nothing of row {n} is left"
     );
@@ -45,19 +55,19 @@ fn ts05_restore_on_the_real_filesystem() {
 #[test]
 fn ts05_restore_refuses_an_occupied_path_on_the_real_filesystem() {
     let base = support::temp_dir("q-occupied");
-    std::fs::create_dir_all(base.join("w")).unwrap();
+    std::fs::create_dir_all(base.join("w")).expect("test step");
     let f = base.join("w/f");
-    std::fs::write(&f, b"x").unwrap();
+    std::fs::write(&f, b"x").expect("test step");
     let w = Real::new(&base);
     let (id, out) = w.clean(&f, "file", DeleteMode::Quarantine);
-    out.unwrap();
-    std::os::unix::fs::symlink("/nonexistent-target", &f).unwrap();
+    out.expect("test step");
+    std::os::unix::fs::symlink("/nonexistent-target", &f).expect("test step");
     assert_eq!(restore(&w, id).unwrap_err().code, ErrorCode::TargetMoved);
     assert_eq!(
-        std::fs::read_link(&f).unwrap(),
+        std::fs::read_link(&f).expect("test step"),
         PathBuf::from("/nonexistent-target")
     );
-    let row = w.live(id).unwrap();
+    let row = w.live(id).expect("test step");
     assert_eq!(row.state, QuarantineState::Held);
     assert!(row.restore_started_at.is_none());
 }
@@ -67,19 +77,19 @@ fn ts05_restore_refuses_an_occupied_path_on_the_real_filesystem() {
 #[test]
 fn ts05_purge_on_the_real_filesystem() {
     let base = support::temp_dir("q-purge");
-    std::fs::create_dir_all(base.join("w/job")).unwrap();
-    std::fs::write(base.join("w/job/a"), b"a").unwrap();
+    std::fs::create_dir_all(base.join("w/job")).expect("test step");
+    std::fs::write(base.join("w/job/a"), b"a").expect("test step");
     let w = Real::new(&base);
     let (id, out) = w.clean(&base.join("w/job"), "directory", DeleteMode::Quarantine);
-    out.unwrap();
-    let item = PathBuf::from(w.live(id).unwrap().quarantine_path);
+    out.expect("test step");
+    let item = PathBuf::from(w.live(id).expect("test step").quarantine_path);
     let r = purge(&w, &[]);
     assert_eq!(r.purged.len(), 1, "{r:?}");
     assert!(!item.exists());
     assert_eq!(w.status(id), Status::Cleaned);
     assert_eq!(
         std::fs::read_dir(base.join("db/quarantine"))
-            .unwrap()
+            .expect("test step")
             .count(),
         0
     );
@@ -88,11 +98,11 @@ fn ts05_purge_on_the_real_filesystem() {
 fn sandboxed_item(label: &str) -> (Sandbox, Real, bitrot_sanitation_core::model::ObjectId) {
     let sb = Sandbox::new(label);
     let w = Real::new(&sb.dir);
-    std::fs::create_dir_all(sb.dir.join("w")).unwrap();
+    std::fs::create_dir_all(sb.dir.join("w")).expect("test step");
     let f = sb.dir.join("w/f");
-    std::fs::write(&f, b"x").unwrap();
+    std::fs::write(&f, b"x").expect("test step");
     let (id, out) = w.clean(&f, "file", DeleteMode::Quarantine);
-    out.unwrap();
+    out.expect("test step");
     (sb, w, id)
 }
 
@@ -108,18 +118,18 @@ fn ts05_list_and_dry_run_through_the_binary() {
         .env("BROT_DB", &db)
         .assert()
         .success();
-    let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let text = String::from_utf8(out.get_output().stdout.clone()).expect("test step");
     assert!(
         text.contains(&id.to_string()) && text.contains("central area"),
         "{text}"
     );
-    let item = PathBuf::from(w.live(id).unwrap().quarantine_path);
+    let item = PathBuf::from(w.live(id).expect("test step").quarantine_path);
     let out = sb
         .cmd(&["quarantine", "purge", "--dry-run", "--older-than", "1s"])
         .env("BROT_DB", &db)
         .assert()
         .success();
-    let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let text = String::from_utf8(out.get_output().stdout.clone()).expect("test step");
     assert!(text.contains("would purge"), "{text}");
     assert!(item.exists());
     let other = w.register("file", &sb.dir.join("w/none"));
@@ -127,7 +137,7 @@ fn ts05_list_and_dry_run_through_the_binary() {
         .env("BROT_DB", &db)
         .assert()
         .code(3);
-    assert_eq!(w.live(id).unwrap().state, QuarantineState::Held);
+    assert_eq!(w.live(id).expect("test step").state, QuarantineState::Held);
 }
 
 /// P05-TS05 through the binary: `object restore` and `quarantine purge

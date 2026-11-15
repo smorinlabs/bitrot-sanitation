@@ -23,15 +23,15 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, (u64, bool, Option<PathBuf>)> {
     let mut out = BTreeMap::new();
     let mut todo = vec![root.to_path_buf()];
     while let Some(d) = todo.pop() {
-        for e in std::fs::read_dir(&d).unwrap() {
-            let p = e.unwrap().path();
-            let m = std::fs::symlink_metadata(&p).unwrap();
+        for e in std::fs::read_dir(&d).expect("test step") {
+            let p = e.expect("test step").path();
+            let m = std::fs::symlink_metadata(&p).expect("test step");
             let link = m
                 .file_type()
                 .is_symlink()
-                .then(|| std::fs::read_link(&p).unwrap());
+                .then(|| std::fs::read_link(&p).expect("test step"));
             out.insert(
-                p.strip_prefix(root).unwrap().to_path_buf(),
+                p.strip_prefix(root).expect("test step").to_path_buf(),
                 (m.ino(), m.is_dir(), link),
             );
             if m.is_dir() {
@@ -44,12 +44,12 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, (u64, bool, Option<PathBuf>)> {
 
 fn build(base: &Path) -> PathBuf {
     let job = base.join("w/job");
-    std::fs::create_dir_all(job.join("sub/empty")).unwrap();
-    std::fs::write(job.join("a"), b"a").unwrap();
-    std::fs::write(job.join("sub/b"), b"bb").unwrap();
-    std::os::unix::fs::symlink("../a", job.join("sub/l")).unwrap();
-    std::fs::write(base.join("w/f.txt"), b"file").unwrap();
-    std::fs::write(base.join("w/bystander"), b"keep").unwrap();
+    std::fs::create_dir_all(job.join("sub/empty")).expect("test step");
+    std::fs::write(job.join("a"), b"a").expect("test step");
+    std::fs::write(job.join("sub/b"), b"bb").expect("test step");
+    std::os::unix::fs::symlink("../a", job.join("sub/l")).expect("test step");
+    std::fs::write(base.join("w/f.txt"), b"file").expect("test step");
+    std::fs::write(base.join("w/bystander"), b"keep").expect("test step");
     job
 }
 
@@ -85,7 +85,7 @@ fn ts02_path_types_change_only_their_footprint_on_the_real_filesystem() {
             match mode {
                 DeleteMode::Quarantine => {
                     assert_eq!(out.end, Some(End::Quarantined));
-                    let item = PathBuf::from(w.live(id).unwrap().quarantine_path);
+                    let item = PathBuf::from(w.live(id).expect("test step").quarantine_path);
                     assert!(item.starts_with(base.join("db/quarantine")));
                     if item.is_dir() {
                         assert_eq!(tree(&item), before_root, "the captured tree is unchanged");
@@ -95,7 +95,7 @@ fn ts02_path_types_change_only_their_footprint_on_the_real_filesystem() {
                     assert_eq!(out.end, Some(End::Purged));
                     assert!(w.live(id).is_none());
                     let mid = std::fs::read_dir(base.join("db/quarantine"))
-                        .unwrap()
+                        .expect("test step")
                         .count();
                     assert!(mid <= 1, "only <machine_id>/ may remain until the sweep");
                 }
@@ -111,14 +111,14 @@ fn ts02_path_types_change_only_their_footprint_on_the_real_filesystem() {
 fn ts05_xattrs_and_resource_forks_survive_the_capture() {
     let base = support::temp_dir("real-xattr");
     let f = base.join("w/f.txt");
-    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-    std::fs::write(&f, b"data").unwrap();
+    std::fs::create_dir_all(f.parent().expect("test step")).expect("test step");
+    std::fs::write(&f, b"data").expect("test step");
     let x = |args: &[&str], p: &Path| {
         let o = std::process::Command::new("xattr")
             .args(args)
             .arg(p)
             .output()
-            .unwrap();
+            .expect("test step");
         assert!(o.status.success(), "{o:?}");
         o.stdout
     };
@@ -126,8 +126,8 @@ fn ts05_xattrs_and_resource_forks_survive_the_capture() {
     x(&["-w", "com.apple.ResourceFork", "fork"], &f);
     let w = Real::new(&base);
     let (id, out) = w.clean(&f, "file", DeleteMode::Quarantine);
-    out.unwrap();
-    let item = PathBuf::from(w.live(id).unwrap().quarantine_path);
+    out.expect("test step");
+    let item = PathBuf::from(w.live(id).expect("test step").quarantine_path);
     assert_eq!(x(&["-p", "user.brot"], &item), b"kept\n");
     assert_eq!(x(&["-p", "com.apple.ResourceFork"], &item), b"fork\n");
 }
@@ -142,14 +142,14 @@ fn ts13_a_change_after_the_check_is_moved_back_on_the_real_filesystem() {
     let w = Real::new(&base);
     let a = job.join("a");
     w.on(Checkpoint::AfterCaptureStarted, move || {
-        std::fs::write(&a, b"changed after the check").unwrap();
+        std::fs::write(&a, b"changed after the check").expect("test step");
     });
     let (id, out) = w.clean(&job, "directory", DeleteMode::Quarantine);
     let e = out.unwrap_err();
     assert_eq!(e.error.code, ErrorCode::TargetChanged, "{e:?}");
     assert!(!e.keep_claim);
     assert_eq!(
-        std::fs::read(job.join("a")).unwrap(),
+        std::fs::read(job.join("a")).expect("test step"),
         b"changed after the check"
     );
     assert_eq!(w.status(id), Status::Active);
@@ -160,17 +160,20 @@ fn ts13_a_change_after_the_check_is_moved_back_on_the_real_filesystem() {
 #[test]
 fn ts27_a_writer_with_an_open_file_writes_into_the_item() {
     let base = support::temp_dir("real-writer");
-    std::fs::create_dir_all(base.join("w")).unwrap();
+    std::fs::create_dir_all(base.join("w")).expect("test step");
     let f = base.join("w/log");
-    std::fs::write(&f, b"before\n").unwrap();
-    let mut open = std::fs::OpenOptions::new().append(true).open(&f).unwrap();
+    std::fs::write(&f, b"before\n").expect("test step");
+    let mut open = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&f)
+        .expect("test step");
     let w = Real::new(&base);
     let (id, out) = w.clean(&f, "file", DeleteMode::Quarantine);
-    out.unwrap();
-    writeln!(open, "after").unwrap();
+    out.expect("test step");
+    writeln!(open, "after").expect("test step");
     drop(open);
-    let item = PathBuf::from(w.live(id).unwrap().quarantine_path);
-    assert_eq!(std::fs::read(&item).unwrap(), b"before\nafter\n");
+    let item = PathBuf::from(w.live(id).expect("test step").quarantine_path);
+    assert_eq!(std::fs::read(&item).expect("test step"), b"before\nafter\n");
     assert!(!f.exists());
 }
 
@@ -182,7 +185,7 @@ fn set_flags(p: &Path, uchg: bool) {
         } else {
             nix::sys::stat::FileFlag::empty()
         };
-        nix::unistd::chflags(p, flags).unwrap();
+        nix::unistd::chflags(p, flags).expect("test step");
     }
     #[cfg(not(target_os = "macos"))]
     let _ = (p, uchg);
@@ -196,13 +199,14 @@ fn ts05_read_only_and_flagged_entries_are_deleted_inside_the_item() {
     for hard in [true, false] {
         let base = support::temp_dir("real-relax");
         let job = base.join("w/job");
-        std::fs::create_dir_all(job.join("ro/deep")).unwrap();
-        std::fs::write(job.join("ro/deep/f"), b"f").unwrap();
-        std::fs::create_dir_all(job.join("lockdir")).unwrap();
-        std::fs::write(job.join("lockdir/x"), b"x").unwrap();
-        std::fs::write(job.join("locked"), b"l").unwrap();
+        std::fs::create_dir_all(job.join("ro/deep")).expect("test step");
+        std::fs::write(job.join("ro/deep/f"), b"f").expect("test step");
+        std::fs::create_dir_all(job.join("lockdir")).expect("test step");
+        std::fs::write(job.join("lockdir/x"), b"x").expect("test step");
+        std::fs::write(job.join("locked"), b"l").expect("test step");
         for d in ["ro/deep", "ro"] {
-            std::fs::set_permissions(job.join(d), std::fs::Permissions::from_mode(0o500)).unwrap();
+            std::fs::set_permissions(job.join(d), std::fs::Permissions::from_mode(0o500))
+                .expect("test step");
         }
         set_flags(&job.join("locked"), true);
         set_flags(&job.join("lockdir"), true);
@@ -213,7 +217,7 @@ fn ts05_read_only_and_flagged_entries_are_deleted_inside_the_item() {
             DeleteMode::Quarantine
         };
         let (id, out) = w.clean(&job, "directory", mode);
-        let out = out.unwrap();
+        let out = out.expect("test step");
         if !hard {
             let r = support::volumes::purge(&w, &[id]);
             assert_eq!(r.purged.len(), 1, "{r:?}");
@@ -223,7 +227,7 @@ fn ts05_read_only_and_flagged_entries_are_deleted_inside_the_item() {
         assert!(!job.exists());
         assert_eq!(w.status(id), Status::Cleaned);
         let left = std::fs::read_dir(base.join("db/quarantine"))
-            .unwrap()
+            .expect("test step")
             .count();
         assert!(left <= 1);
     }
@@ -236,19 +240,19 @@ fn ts05_read_only_and_flagged_entries_are_deleted_inside_the_item() {
 fn ts05_a_flagged_file_with_an_outside_link_stops_the_purge() {
     let base = support::temp_dir("real-outside");
     let job = base.join("w/job");
-    std::fs::create_dir_all(&job).unwrap();
-    std::fs::write(job.join("f"), b"f").unwrap();
-    std::fs::hard_link(job.join("f"), base.join("w/outside")).unwrap();
+    std::fs::create_dir_all(&job).expect("test step");
+    std::fs::write(job.join("f"), b"f").expect("test step");
+    std::fs::hard_link(job.join("f"), base.join("w/outside")).expect("test step");
     set_flags(&job.join("f"), true);
     let w = Real::new(&base);
     let (id, out) = w.clean(&job, "directory", DeleteMode::Quarantine);
-    out.unwrap();
+    out.expect("test step");
     let r = support::volumes::purge(&w, &[id]);
     assert_eq!(r.skipped.len(), 1, "{r:?}");
-    assert_eq!(w.live(id).unwrap().state, QuarantineState::Held);
+    assert_eq!(w.live(id).expect("test step").state, QuarantineState::Held);
     let outside = base.join("w/outside");
     assert_ne!(
-        std::fs::metadata(&outside).unwrap().st_flags() & 2,
+        std::fs::metadata(&outside).expect("test step").st_flags() & 2,
         0,
         "the flag is kept"
     );

@@ -27,12 +27,12 @@ mod slow {
         };
         let w = Real::new(&base);
         let dir = vol.root.join("w");
-        std::fs::create_dir_all(dir.join("job/sub")).unwrap();
-        std::fs::write(dir.join("job/sub/x"), b"x").unwrap();
+        std::fs::create_dir_all(dir.join("job/sub")).expect("test step");
+        std::fs::write(dir.join("job/sub/x"), b"x").expect("test step");
         let (id, out) = w.clean(&dir.join("job"), "directory", DeleteMode::Quarantine);
-        let out = out.unwrap();
+        let out = out.expect("test step");
         assert_eq!(out.detail["effects"][0]["detail"]["area"], "beside-item");
-        let row = w.live(id).unwrap();
+        let row = w.live(id).expect("test step");
         let area = dir.join(w.env.beside_area_name());
         assert!(
             PathBuf::from(&row.quarantine_path).starts_with(&area),
@@ -46,28 +46,31 @@ mod slow {
                 .unwrap_or(0),
             0
         );
-        let list = w.svc().quarantine_list(&w.ports()).unwrap();
+        let list = w.svc().quarantine_list(&w.ports()).expect("test step");
         assert_eq!(list[0].area, AreaKind::BesideItem);
-        let r = restore(&w, id).unwrap();
+        let r = restore(&w, id).expect("test step");
         assert_eq!(r.area, AreaKind::BesideItem);
-        assert_eq!(std::fs::read(dir.join("job/sub/x")).unwrap(), b"x");
+        assert_eq!(
+            std::fs::read(dir.join("job/sub/x")).expect("test step"),
+            b"x"
+        );
         assert!(!area.exists(), "the emptied beside-item area goes");
 
         let (id, out) = w.clean(&dir.join("job"), "directory", DeleteMode::Quarantine);
-        out.unwrap();
+        out.expect("test step");
         let r = purge(&w, &[id]);
         assert_eq!(r.purged.len(), 1, "{r:?}");
         assert_eq!(w.status(id), Status::Cleaned);
         assert!(!area.exists());
 
-        std::fs::write(dir.join("f"), b"f").unwrap();
+        std::fs::write(dir.join("f"), b"f").expect("test step");
         let (id, out) = w.clean(&dir.join("f"), "file", DeleteMode::Hard);
-        out.unwrap();
+        out.expect("test step");
         assert!(!dir.join("f").exists());
         let row = bitrot_sanitation_core::store::read(&w.store, |r| {
             r.quarantine_items(&[QuarantineState::Purged])
         })
-        .unwrap();
+        .expect("test step");
         assert!(row.iter().any(|r| r.object_id == id));
         drop(vol);
     }
@@ -87,11 +90,11 @@ mod slow {
         };
         let w = Real::new(&base);
         let dir = vol.root.join("w");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).expect("test step");
         let target = dir.join("target.txt");
-        std::fs::write(&target, b"keep me").unwrap();
-        std::os::unix::fs::symlink(&target, dir.join("link")).unwrap();
-        std::fs::write(dir.join("plain"), b"p").unwrap();
+        std::fs::write(&target, b"keep me").expect("test step");
+        std::os::unix::fs::symlink(&target, dir.join("link")).expect("test step");
+        std::fs::write(dir.join("plain"), b"p").expect("test step");
         for name in ["link", "plain"] {
             let (id, out) = w.clean(&dir.join(name), "file", DeleteMode::Trash);
             out.unwrap_or_else(|e| panic!("{name}: {e:?}"));
@@ -102,7 +105,7 @@ mod slow {
             assert_eq!(w.status(id), Status::Cleaned);
         }
         assert_eq!(
-            std::fs::read(&target).unwrap(),
+            std::fs::read(&target).expect("test step"),
             b"keep me",
             "the link's target stays"
         );
