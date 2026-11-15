@@ -159,7 +159,7 @@ expression: lines
     "checked": true,
     "cleaning": {
       "objects": [],
-      "recovery": "no object in this run's scope is in cleaning; 'brot doctor --fix --object <id>' recovers one from any session"
+      "recovery": "no object is in cleaning; 'brot doctor --fix' recovers every one on this machine, from any session"
     },
     "database": {
       "filesystem": "apfs",

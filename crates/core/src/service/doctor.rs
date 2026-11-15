@@ -298,10 +298,10 @@ pub const CLEANING_RECOVERY: &str = "'brot doctor --fix' would recover them from
 const CLEANING_RECOVERED: &str = "this run applied claim recovery to them; see the recovery lines for what it did \
      (design §8.3)";
 
-/// No object in this run's scope is in `cleaning` (review R2-N2: claim
-/// recovery follows the scope).
-const NO_CLEANING: &str = "no object in this run's scope is in cleaning; \
-     'brot doctor --fix --object <id>' recovers one from any session";
+/// No object is in `cleaning`: claim recovery covers the whole machine
+/// (owner decision 2026-11-15, P14), or the one `--object`.
+const NO_CLEANING: &str = "no object is in cleaning; 'brot doctor --fix' recovers every one \
+     on this machine, from any session";
 
 /// Why this run cannot recover them: the clean environment (`<db-dir>`)
 /// could not be resolved.
@@ -686,14 +686,28 @@ impl Services<'_> {
                 }
             }
         }
+        // Claim recovery is machine-wide (owner decision 2026-11-15, P14):
+        // without `--object` it covers every `cleaning` and `quarantined`
+        // object on the machine, whatever the caller's scope; `--type`
+        // still narrows it. Each recovery acts only under a free lock.
+        let claimed: Vec<ObjectRow> = match req.object {
+            Some(_) => gathered.iter().map(|g| g.row.clone()).collect::<Vec<_>>(),
+            None => store::read(self.store, |r| r.objects(None))?
+                .into_iter()
+                .filter(|o| req.types.is_empty() || req.types.contains(&o.type_key))
+                .collect(),
+        }
+        .into_iter()
+        .filter(|o| matches!(o.status, Status::Cleaning | Status::Quarantined))
+        .collect();
         let cleaning = CleaningSection {
-            objects: gathered
+            objects: claimed
                 .iter()
-                .filter(|g| g.row.status == Status::Cleaning)
-                .map(|g| g.row.id)
+                .filter(|o| o.status == Status::Cleaning)
+                .map(|o| o.id)
                 .collect(),
             recovery: match (
-                gathered.iter().any(|g| g.row.status == Status::Cleaning),
+                claimed.iter().any(|o| o.status == Status::Cleaning),
                 req.clean.is_some(),
                 req.fix,
             ) {
@@ -705,7 +719,7 @@ impl Services<'_> {
         };
         let mut quarantine_left = Vec::new();
         if let Some(ports) = req.clean {
-            self.recover_all(caller, &gathered, req.fix, ports, &mut recovery)?;
+            self.recover_all(caller, &claimed, req.fix, ports, &mut recovery)?;
             // Design §9.6: every `doctor` run lists what is left for a
             // person; only `--fix` sweeps (review R2-N5).
             let left = if req.fix {
@@ -909,8 +923,8 @@ impl Services<'_> {
         Ok(fixed)
     }
 
-    /// Claim recovery for every object in `cleaning` and every
-    /// `quarantined` object in scope, through each claim group's leader:
+    /// Claim recovery for every object of `claimed` (each in `cleaning` or
+    /// `quarantined`), through each claim group's leader:
     /// with `fix` it recovers, otherwise it reports what `--fix` would do.
     /// An object already handled (by `--assume-lost`) is skipped, and so
     /// is a healthy `held` row. One object's failure is reported and the
@@ -921,18 +935,14 @@ impl Services<'_> {
     fn recover_all(
         &self,
         caller: &Caller,
-        gathered: &[Gathered],
+        claimed: &[ObjectRow],
         fix: bool,
         ports: &crate::ports::CleanPorts<'_>,
         out: &mut Vec<super::Recovered>,
     ) -> Result<(), BrotError> {
         let mut leaders: Vec<ObjectId> = Vec::new();
-        for g in gathered {
-            if !matches!(g.row.status, Status::Cleaning | Status::Quarantined) {
-                continue;
-            }
-            let leader =
-                store::read(self.store, |r| r.claim(g.row.id))?.map_or(g.row.id, |c| c.leader_id);
+        for o in claimed {
+            let leader = store::read(self.store, |r| r.claim(o.id))?.map_or(o.id, |c| c.leader_id);
             if !leaders.contains(&leader) && !out.iter().any(|r| r.leader == leader) {
                 leaders.push(leader);
             }

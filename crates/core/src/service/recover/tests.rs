@@ -1234,6 +1234,16 @@ fn doctor(
     fix: bool,
     assume_lost: Option<(ObjectId, &str)>,
 ) -> Result<DoctorReport, BrotError> {
+    doctor_as(w, fix, assume_lost, &human(), Scope::All)
+}
+
+fn doctor_as(
+    w: &World,
+    fix: bool,
+    assume_lost: Option<(ObjectId, &str)>,
+    caller: &Caller,
+    scope: Scope,
+) -> Result<DoctorReport, BrotError> {
     let (forge, live, hc) = (
         FakeForge::new(),
         FakeLiveness::new(),
@@ -1242,7 +1252,7 @@ fn doctor(
     let ports = w.ports();
     let req = DoctorRequest {
         checks: crate::service::NO_CHECKS,
-        scope: Scope::All,
+        scope,
         object: None,
         types: Vec::new(),
         fix,
@@ -1266,7 +1276,72 @@ fn doctor(
         clean: Some(&ports),
         assume_lost,
     };
-    w.svc().doctor(&human(), &req)
+    w.svc().doctor(caller, &req)
+}
+
+/// A caller in session `name`, with one file of its own registered so the
+/// session exists and its scope is that file alone.
+fn session_with_a_file(w: &World, name: &str) -> Caller {
+    let caller = Caller {
+        session: Some(crate::service::SessionRef::Harness(
+            crate::model::Harness::ClaudeCode,
+            name.to_owned(),
+        )),
+        source: Source::Agent,
+    };
+    let path = format!("/elsewhere/{name}.txt");
+    w.fs.dir("/elsewhere").write(&path, b"x");
+    w.svc()
+        .register(
+            &caller,
+            &RegisterRequest {
+                type_key: "file".into(),
+                raw: RawLocator::new(&path, "/elsewhere"),
+                origin: "test".into(),
+                note: None,
+                blockers: Vec::new(),
+            },
+        )
+        .unwrap();
+    caller
+}
+
+/// Owner decision 2026-11-15 (P14-T02): `doctor --fix` without
+/// `--object` recovers every `cleaning` and `quarantined` object on the
+/// machine, whatever the caller's scope; report-only shows the same set.
+#[test]
+fn claim_recovery_is_machine_wide_whatever_the_scope() {
+    let w = World::new();
+    let id = crashed(&w, Checkpoint::AfterCaptureRename, DeleteMode::Quarantine);
+    let elsewhere = session_with_a_file(&w, "another-session");
+    let r = doctor_as(&w, false, None, &elsewhere, Scope::Caller).unwrap();
+    assert!(
+        r.objects.iter().all(|o| o.id != id),
+        "not in the caller's scope: {:?}",
+        r.objects
+    );
+    assert_eq!(r.cleaning.objects, [id]);
+    assert_eq!(r.recovery.len(), 1, "{r:?}");
+    assert_eq!(r.recovery[0].action, "moved-back-and-released");
+    assert_eq!(w.object(id).status, Status::Cleaning);
+    let r = doctor_as(&w, true, None, &elsewhere, Scope::Caller).unwrap();
+    assert!(r.recovery[0].changed, "{r:?}");
+    assert_eq!(w.object(id).status, Status::Active);
+    assert!(w.exists("/w/job/a"));
+}
+
+/// Machine-wide recovery still acts only on a free lock: another
+/// process's live clean is reported and left, and the run does not fail.
+#[test]
+fn machine_wide_recovery_leaves_a_claim_whose_lock_is_held() {
+    let w = World::new();
+    let id = crashed(&w, Checkpoint::AfterCaptureRename, DeleteMode::Quarantine);
+    w.locks.held_elsewhere(LockName::Object(id));
+    let elsewhere = session_with_a_file(&w, "another-session");
+    let r = doctor_as(&w, true, None, &elsewhere, Scope::Caller).unwrap();
+    assert!(r.recovery.iter().all(|x| x.failure.is_none()), "{r:?}");
+    assert_eq!(w.object(id).status, Status::Cleaning);
+    assert!(!w.exists("/w/job/a"), "nothing moved back");
 }
 
 /// `doctor` reports what `--fix` would do and writes only its `doctor`
@@ -1676,15 +1751,18 @@ fn report_only_doctor_lists_what_is_left_for_a_person() {
     assert!(!w.locks.held(LockName::Object(id)));
 }
 
-/// Review R2-N2: over a scope with nothing in `cleaning`, the text says so
-/// and names the form that works from any session.
+/// Review R2-N2, as changed by the owner's decision of 2026-11-15: with
+/// nothing in `cleaning`, the text says so and that a plain
+/// `doctor --fix` recovers from any session.
 #[test]
 fn doctor_says_what_it_did_over_an_empty_scope() {
     let w = World::new();
     let r = doctor(&w, true, None).unwrap();
     assert!(r.cleaning.objects.is_empty());
     assert!(
-        r.cleaning.recovery.contains("--object <id>"),
+        r.cleaning
+            .recovery
+            .contains("'brot doctor --fix' recovers every one on this machine"),
         "{}",
         r.cleaning.recovery
     );
