@@ -663,3 +663,198 @@ fn ts23_brot_git_calls_follow_the_rules_with_a_stub_on_path() {
         assert_eq!(c.pgid, c.pid);
     }
 }
+
+/// A `gh` for one test: a wrapper in the test's own directory that sets
+/// the stub's variables and runs `tests/fixtures/bin/gh`.
+fn gh_stub(label: &str, vars: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+    let dir = support::temp_dir(label);
+    let log = dir.join("gh.log");
+    let mut text = String::from("#!/bin/sh\n");
+    for (k, v) in vars {
+        text.push_str(&format!("{k}='{v}'; export {k}\n"));
+    }
+    text.push_str(&format!(
+        "STUB_GH_LOG='{}'; export STUB_GH_LOG\nexec '{}' \"$@\"\n",
+        log.display(),
+        stub_dir().join("gh").display()
+    ));
+    let wrapper = dir.join("gh");
+    std::fs::write(&wrapper, text).expect("gh stub fixture");
+    std::fs::set_permissions(
+        &wrapper,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .expect("gh stub fixture");
+    (wrapper, log)
+}
+
+fn gh_log(log: &Path) -> Vec<(i32, i32, Vec<String>, Option<i32>)> {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let mut out: Vec<(i32, i32, Vec<String>, Option<i32>)> = Vec::new();
+    for line in text.lines() {
+        let (tag, rest) = line.split_once(' ').unwrap_or((line, ""));
+        match tag {
+            "call" => out.push((0, 0, Vec::new(), None)),
+            "pid" => {
+                out.last_mut().expect("gh stub fixture").0 = rest.parse().expect("gh stub fixture")
+            }
+            "pgid" => {
+                out.last_mut().expect("gh stub fixture").1 = rest.parse().expect("gh stub fixture")
+            }
+            "arg" => out
+                .last_mut()
+                .expect("gh stub fixture")
+                .2
+                .push(rest.to_owned()),
+            "grandchild" => out.last_mut().expect("gh stub fixture").3 = rest.parse().ok(),
+            _ => {}
+        }
+    }
+    out
+}
+
+const PR: &str = "https://github.com/o/r/pull/7";
+
+/// The clean's `gh pr view` and `gh pr close`: their argument vectors, the
+/// three states, and each call in its own process group.
+#[test]
+fn ts23_gh_effects_read_and_close() {
+    use bitrot_sanitation::adapters::GhCli;
+    use bitrot_sanitation_core::ports::{ForgeEffects, PrState};
+    for (state, want) in [
+        ("OPEN", PrState::Open),
+        ("MERGED", PrState::Merged),
+        ("CLOSED", PrState::Closed),
+    ] {
+        let (gh, log) = gh_stub("gh-state", &[("STUB_GH_STATE", state)]);
+        assert_eq!(GhCli::with_program(&gh).pr_view(PR).unwrap(), want);
+        let calls = gh_log(&log);
+        assert_eq!(calls[0].2, ["pr", "view", "--json", "state", "--", PR]);
+        assert_eq!(calls[0].0, calls[0].1, "gh leads its own process group");
+    }
+    let (gh, log) = gh_stub("gh-close", &[]);
+    GhCli::with_program(&gh).pr_close(PR).unwrap();
+    assert_eq!(gh_log(&log)[0].2, ["pr", "close", "--", PR]);
+
+    let (gh, _) = gh_stub("gh-nostate", &[]);
+    let e = GhCli::with_program(&gh).pr_view(PR).unwrap_err();
+    assert_eq!(e.code(), bitrot_sanitation_core::ErrorCode::ExternalTool);
+}
+
+/// P05-TS23: a `gh` call that exceeds its time limit is killed with its
+/// whole process group and is `BROT102`; a login request is `BROT401`; a
+/// connection failure `BROT102`; any other failure `BROT103`.
+#[test]
+fn ts23_gh_failures_and_the_time_limit() {
+    use bitrot_sanitation::adapters::GhCli;
+    use bitrot_sanitation_core::ErrorCode;
+    use bitrot_sanitation_core::ports::ForgeEffects;
+
+    let (gh, log) = gh_stub("gh-slow", &[("STUB_GH_SLEEP", "30")]);
+    let started = Instant::now();
+    let e = GhCli::with_program(&gh)
+        .with_effects_timeout(Duration::from_millis(300))
+        .pr_close(PR)
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(e.code(), ErrorCode::Transport, "{e:?}");
+    let call = &gh_log(&log)[0];
+    assert!(!alive(call.0), "gh is reaped");
+    let grandchild = call.3.unwrap();
+    let gone_by = Instant::now() + Duration::from_secs(5);
+    while alive(grandchild) && Instant::now() < gone_by {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!alive(grandchild), "the whole group was killed");
+
+    for (vars, code) in [
+        (
+            vec![
+                ("STUB_GH_EXIT", "4"),
+                (
+                    "STUB_GH_STDERR",
+                    "To get started with GitHub CLI, please run:  gh auth login",
+                ),
+            ],
+            ErrorCode::GhUnauthenticated,
+        ),
+        (
+            vec![
+                ("STUB_GH_EXIT", "1"),
+                ("STUB_GH_STDERR", "error connecting to api.github.com"),
+            ],
+            ErrorCode::Transport,
+        ),
+        (
+            vec![
+                ("STUB_GH_EXIT", "1"),
+                (
+                    "STUB_GH_STDERR",
+                    "GraphQL: Could not resolve to a PullRequest",
+                ),
+            ],
+            ErrorCode::ExternalTool,
+        ),
+    ] {
+        let (gh, _) = gh_stub("gh-fail", &vars);
+        let cli = GhCli::with_program(&gh);
+        assert_eq!(cli.pr_view(PR).unwrap_err().code(), code, "{vars:?}");
+        assert_eq!(cli.pr_close(PR).unwrap_err().code(), code, "{vars:?}");
+    }
+}
+
+/// P05-TS17: when git's `--local-env-vars` list cannot be read, the
+/// completeness check refuses with `partial-clone` (not `BROT103`); a git
+/// below the version floor is `BROT103`.
+#[test]
+fn ts17_an_unreadable_list_refuses_and_an_old_git_is_brot103() {
+    use bitrot_sanitation::adapters::{GitCli, SystemFs};
+    use bitrot_sanitation::fs::SystemFsAt;
+    use bitrot_sanitation::mounts::SystemMounts;
+    use bitrot_sanitation_core::clean::git::completeness;
+    use bitrot_sanitation_core::clean::{CleanEnv, RefusalKey};
+    use bitrot_sanitation_core::ports::Ports;
+    use bitrot_sanitation_core::types::CheckPorts;
+
+    let check = |stub: &Stub| {
+        std::fs::create_dir_all(stub.dir.join("objects")).expect("objects dir");
+        let at = SystemFsAt::new();
+        let env = CleanEnv {
+            db_dir: "/nonexistent/db".into(),
+            db_file: "/nonexistent/db/brot.db".into(),
+            uid: 0,
+            home: "/nonexistent/home".into(),
+            data_dir: "/nonexistent/data".into(),
+            config_paths: Vec::new(),
+        };
+        let git = stub.runner();
+        let ports = CheckPorts {
+            local: Ports {
+                fs: &SystemFs,
+                git: &GitCli,
+            },
+            at: &at,
+            mounts: &SystemMounts,
+            git: &git,
+            env: &env,
+        };
+        completeness::check(&stub.dir, &["a".repeat(40).as_str()], &ports)
+    };
+
+    let stub = Stub::new(
+        "gr-c-nolist",
+        &[("STUB_GIT_EXIT", "1"), ("STUB_GIT_LOCAL_VARS_FAIL", "1")],
+    );
+    let r = check(&stub).unwrap().expect("refused");
+    assert_eq!(r.key, RefusalKey::PartialClone);
+    assert!(r.message.contains("--local-env-vars"), "{}", r.message);
+    assert!(stub.calls_of(&["rev-list"]).is_empty());
+
+    let stub = Stub::new(
+        "gr-c-old",
+        &[("STUB_GIT_EXIT", "1"), ("STUB_GIT_VERSION", "2.44.0")],
+    );
+    let e = check(&stub).unwrap_err();
+    assert_eq!(e.code, bitrot_sanitation_core::ErrorCode::ExternalTool);
+    assert!(e.message.contains("2.45.0"), "{}", e.message);
+}

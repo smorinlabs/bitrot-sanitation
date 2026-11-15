@@ -377,6 +377,33 @@ mod slow {
         assert!(!gone.success());
     }
 
+    /// `option no-deref` before a branch's `verify`, on real git: it passes
+    /// at the branch's SHA and is `BROT509` at another one.
+    #[test]
+    #[ignore = "slow: run with `just test-slow`"]
+    fn a_branch_verify_with_no_deref_runs_on_real_git() {
+        let repo = Repo::init("cb-verify");
+        let head = repo.head();
+        repo.git(&["branch", "kept"]);
+        let at = |sha: &str| {
+            [
+                RefUpdate::Verify {
+                    name: "refs/heads/kept".into(),
+                    old: sha.to_owned(),
+                },
+                RefUpdate::Create {
+                    name: "refs/brot/backup/3/1".into(),
+                    new: head.clone(),
+                },
+            ]
+        };
+        let e =
+            refs::transaction(&repo.common_dir(), &at(&"1".repeat(40)), &GitRunner).unwrap_err();
+        assert_eq!(e.code, ErrorCode::TargetChanged, "{}", e.message);
+        refs::transaction(&repo.common_dir(), &at(&head), &GitRunner).unwrap();
+        assert_eq!(repo.git(&["rev-parse", "refs/brot/backup/3/1"]), head);
+    }
+
     /// The transaction runs in the directory it is given: in a worktree,
     /// `verify HEAD` is that worktree's HEAD.
     #[test]
@@ -400,5 +427,296 @@ mod slow {
         assert_eq!(repo.git(&["rev-parse", "refs/brot/backup/2/1"]), wt_head);
         let e = refs::transaction(&repo.path, &tx[..1], &GitRunner).unwrap_err();
         assert_eq!(e.code, ErrorCode::TargetChanged);
+    }
+
+    // ---- the local branch end to end (P05-TS02 for `branch`, TS17) ----
+
+    use bitrot_sanitation_core::clean::{CleanOutcome, CleanPlan, ExecFailure, TypeCheck};
+    use bitrot_sanitation_core::fakes::{
+        FakeCheckpoints, FakeForgeEffects, FakeLocks, FakeSignals, FakeTrash, FixedTokens,
+        RecordingHost,
+    };
+    use bitrot_sanitation_core::model::Status;
+    use bitrot_sanitation_core::ports::CleanPorts;
+    use bitrot_sanitation_core::types::{
+        BranchType, ExecCx, Locator, ObjectType, ObjectView, PlanPorts, RawLocator,
+    };
+
+    /// Every port of a clean: the real file system and git, fakes for the
+    /// rest (no branch clean touches them).
+    struct Real {
+        at: SystemFsAt,
+        env: CleanEnv,
+        forge: FakeForgeEffects,
+        trash: FakeTrash,
+        locks: FakeLocks,
+        signals: FakeSignals,
+        tokens: FixedTokens,
+        checkpoints: FakeCheckpoints,
+        clock: bitrot_sanitation_core::fakes::FixedClock,
+    }
+
+    impl Real {
+        fn new() -> Self {
+            Self {
+                at: SystemFsAt::new(),
+                env: env(),
+                forge: FakeForgeEffects::new(),
+                trash: FakeTrash::new(),
+                locks: FakeLocks::new(),
+                signals: FakeSignals::new(),
+                tokens: FixedTokens::new(),
+                checkpoints: FakeCheckpoints::new(),
+                clock: bitrot_sanitation_core::fakes::FixedClock::default_start(),
+            }
+        }
+
+        fn local(&self) -> Ports<'_> {
+            Ports {
+                fs: &SystemFs,
+                git: &GitCli,
+            }
+        }
+
+        fn check_ports(&self) -> CheckPorts<'_> {
+            CheckPorts {
+                local: self.local(),
+                at: &self.at,
+                mounts: &SystemMounts,
+                git: &GitRunner,
+                env: &self.env,
+            }
+        }
+
+        fn locator(&self, repo: &Repo, name: &str) -> Locator {
+            BranchType
+                .canonicalize(&RawLocator::new(name, &repo.path), &self.local())
+                .expect("canonicalize")
+        }
+
+        fn check(&self, loc: &Locator) -> TypeCheck {
+            BranchType
+                .check(&view(loc), &self.check_ports())
+                .expect("check runs")
+        }
+
+        fn plan(&self, loc: &Locator) -> CleanPlan {
+            let ports = PlanPorts {
+                check: self.check_ports(),
+                forge: &self.forge,
+                machine_id: "m1",
+            };
+            BranchType
+                .plan_clean(
+                    &view(loc),
+                    bitrot_sanitation_core::config::DeleteMode::Quarantine,
+                    &ports,
+                )
+                .expect("plan")
+        }
+
+        fn execute(&self, plan: CleanPlan) -> Result<CleanOutcome, ExecFailure> {
+            let ports = CleanPorts {
+                at: &self.at,
+                fs: &self.at,
+                mounts: &SystemMounts,
+                git: &GitRunner,
+                forge: &self.forge,
+                trash: &self.trash,
+                locks: &self.locks,
+                signals: &self.signals,
+                tokens: &self.tokens,
+                checkpoints: &self.checkpoints,
+                env: &self.env,
+            };
+            let host = RecordingHost::new();
+            let cx = ExecCx {
+                ports: &ports,
+                host: &host,
+                object: ObjectId(7),
+                type_key: "branch",
+                item: None,
+                clock: &self.clock,
+                brot_version: "0.5.0",
+                manifests: &[],
+            };
+            BranchType.execute(&plan.approve(&[]), &cx)
+        }
+    }
+
+    fn view(loc: &Locator) -> ObjectView<'_> {
+        ObjectView {
+            id: ObjectId(7),
+            locator: loc,
+            stored: Status::Active,
+        }
+    }
+
+    /// A repository with a local bare remote `origin` that holds `main`.
+    fn with_remote(label: &str) -> Repo {
+        let repo = Repo::init(label);
+        repo.add_bare_remote("origin");
+        repo.push("origin", "main");
+        repo.git(&["fetch", "-q", "origin"]);
+        repo
+    }
+
+    /// P05-TS02 (`branch` C9 fixture) and TS17: a branch pushed without an
+    /// upstream and not merged into HEAD passes brot's check and is
+    /// deleted with its backup ref; `branch.<name>` is removed; refs differ
+    /// only by the plan's footprint.
+    #[test]
+    #[ignore = "slow: run with `just test-slow`"]
+    fn ts17_a_pushed_branch_without_upstream_is_deleted_with_its_backup_ref() {
+        let repo = with_remote("cb-e2e");
+        repo.git(&["switch", "-q", "-c", "topic"]);
+        let tip = repo.commit("t", "t\n", "topic work");
+        repo.git(&["push", "-q", "origin", "topic"]);
+        repo.git(&["switch", "-q", "main"]);
+        repo.git(&["config", "branch.topic.description", "work"]);
+        let real = Real::new();
+        let loc = real.locator(&repo, "topic");
+        assert!(real.check(&loc).passes(), "{:?}", real.check(&loc));
+        let before = refs_of(&repo);
+        let plan = real.plan(&loc);
+        assert_eq!(refs_of(&repo), before, "plan_clean changes nothing");
+        let restore = plan
+            .lists
+            .restore_command
+            .clone()
+            .expect("a restore command");
+        let out = real.execute(plan).expect("execute");
+        assert!(out.exit.is_none());
+        let after = refs_of(&repo);
+        let mut want: Vec<String> = before
+            .lines()
+            .filter(|l| !l.starts_with("refs/heads/topic "))
+            .map(str::to_owned)
+            .collect();
+        want.push(format!("refs/brot/backup/7/1 {tip}"));
+        want.sort();
+        let mut got: Vec<String> = after.lines().map(str::to_owned).collect();
+        got.sort();
+        assert_eq!(got, want);
+        let section = support::repo::git_cmd(&repo.path)
+            .args(["config", "--get-regexp", "^branch\\.topic\\."])
+            .output()
+            .expect("git runs");
+        assert!(section.stdout.is_empty(), "branch.topic is removed");
+        assert_eq!(
+            BranchType.locate(&loc, &real.local()).unwrap(),
+            bitrot_sanitation_core::types::Existence::Gone
+        );
+
+        // The printed restore command brings the branch back at its tip.
+        let words = split_command(&restore);
+        assert_eq!(words[0], "git");
+        let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+        support::repo::git(&repo.root, &args);
+        assert_eq!(repo.git(&["rev-parse", "refs/heads/topic"]), tip);
+    }
+
+    /// A command line as `sh` would split it (single quotes and plain
+    /// words; what `shell_words::join` prints).
+    fn split_command(line: &str) -> Vec<String> {
+        let script = format!("set -- {line}; for a in \"$@\"; do printf '%s\\0' \"$a\"; done");
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .expect("sh runs");
+        String::from_utf8(out.stdout)
+            .expect("UTF-8")
+            .split('\0')
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// P05-TS17: checked out in a worktree refuses `checked-out`; a
+    /// symbolic `refs/heads/<name>` refuses `symbolic-ref`; a branch on no
+    /// remote and not merged refuses `unmerged`.
+    #[test]
+    #[ignore = "slow: run with `just test-slow`"]
+    fn ts17_real_refusals() {
+        let repo = with_remote("cb-refuse");
+        let real = Real::new();
+        repo.add_worktree("wt", "busy");
+        let busy = real.locator(&repo, "busy");
+        assert!(real.check(&busy).keys().contains(&RefusalKey::CheckedOut));
+
+        repo.git(&["branch", "valuable"]);
+        repo.git(&["symbolic-ref", "refs/heads/alias", "refs/heads/valuable"]);
+        let alias = real.locator(&repo, "alias");
+        assert_eq!(real.check(&alias).keys(), [RefusalKey::SymbolicRef]);
+
+        repo.git(&["switch", "-q", "-c", "lonely"]);
+        repo.commit("l", "l\n", "local only");
+        repo.git(&["switch", "-q", "main"]);
+        let lonely = real.locator(&repo, "lonely");
+        assert_eq!(real.check(&lonely).keys(), [RefusalKey::Unmerged]);
+
+        // Merged into the primary HEAD (no upstream): passes.
+        repo.git(&["branch", "done"]);
+        let done = real.locator(&repo, "done");
+        assert!(real.check(&done).passes());
+    }
+
+    /// P05-TS17: brot plans at A, another process advances the branch to B
+    /// before the transaction: no backup ref, nothing deleted, `BROT509`.
+    #[test]
+    #[ignore = "slow: run with `just test-slow`"]
+    fn ts17_a_branch_moved_after_the_plan_is_brot509() {
+        let repo = with_remote("cb-race");
+        repo.git(&["branch", "topic"]);
+        let real = Real::new();
+        let loc = real.locator(&repo, "topic");
+        let plan = real.plan(&loc);
+        repo.git(&["switch", "-q", "topic"]);
+        repo.commit("b", "b\n", "moved on");
+        repo.git(&["switch", "-q", "main"]);
+        let before = refs_of(&repo);
+        let e = real.execute(plan).unwrap_err();
+        assert_eq!(e.error.code, ErrorCode::TargetChanged, "{:?}", e.error);
+        assert_eq!(refs_of(&repo), before);
+    }
+
+    /// P05-TS21 (real partial clone): the git calls of a branch check make
+    /// no connection and write no object. The remote's `uploadpack` is a
+    /// script that logs any connection; the object count is compared.
+    #[test]
+    #[ignore = "slow: run with `just test-slow`"]
+    fn ts21_a_partial_clone_is_never_fetched_from() {
+        let src = source("cb-net");
+        for configured in [true, false] {
+            let f = if configured {
+                let p = src.clone_as("partial", &["--filter=blob:none", "--no-checkout"]);
+                p.git(&["branch", "topic", "origin/topic"]);
+                p
+            } else {
+                filtered(&src)
+            };
+            let log = f.root.join(format!("connections-{configured}.log"));
+            let logger = f.root.join(format!("upload-pack-{configured}"));
+            std::fs::write(
+                &logger,
+                format!("#!/bin/sh\necho \"$@\" >>'{}'\nexit 1\n", log.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&logger, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+            f.git(&[
+                "config",
+                "remote.origin.uploadpack",
+                logger.to_str().unwrap(),
+            ]);
+            let count = || f.git(&["count-objects", "-v"]);
+            let objects = count();
+            let real = Real::new();
+            let loc = real.locator(&f, "topic");
+            let c = real.check(&loc);
+            assert!(c.keys().contains(&RefusalKey::PartialClone), "{c:?}");
+            assert!(!log.exists(), "no connection was made");
+            assert_eq!(count(), objects, "no object was written");
+        }
     }
 }

@@ -390,102 +390,117 @@ impl BoundedGit {
     ) -> io::Result<GitOutput> {
         let program = self.program.as_deref().unwrap_or(Path::new("git"));
         let mut cmd = Command::new(program);
-        cmd.args(&spec.args)
-            .env_clear()
-            .envs(&spec.env)
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(&spec.args).env_clear().envs(&spec.env);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let start = Instant::now();
-        let mut child = cmd.spawn().map_err(|e| {
+        run_bounded(&mut cmd, stdin, limit).map_err(|e| {
             let at = cwd
                 .map(|d| format!(" in {}", d.display()))
                 .unwrap_or_default();
             io::Error::new(e.kind(), format!("running {}{at}: {e}", program.display()))
-        })?;
-
-        let (tx, rx) = mpsc::channel::<()>();
-        let stdout = drain(child.stdout.take(), tx.clone());
-        let stderr = drain(child.stderr.take(), tx);
-        let writer = match (stdin, child.stdin.take()) {
-            (Some(bytes), Some(mut pipe)) => {
-                let bytes = bytes.to_vec();
-                // A child that exits without reading gives EPIPE: its exit
-                // status, not the write, is the outcome.
-                Some(std::thread::spawn(move || {
-                    let _ = pipe.write_all(&bytes);
-                }))
-            }
-            _ => None,
-        };
-
-        let deadline = start + limit;
-        let mut open_pipes = 2_u8;
-        let mut nap = Duration::from_micros(100);
-        // The child is reaped only after both pipes reached end of file, so
-        // at the limit the leader is always unreaped (running or a zombie)
-        // and its process group ID cannot have been reused.
-        let end = loop {
-            let now = Instant::now();
-            if open_pipes == 0 {
-                match child.try_wait() {
-                    Ok(Some(s)) => break GitEnd::Exit(exit_code(s)),
-                    Ok(None) => {}
-                    Err(e) => {
-                        kill_group(&child);
-                        let _ = child.wait();
-                        return Err(e);
-                    }
-                }
-            }
-            if now >= deadline {
-                kill_group(&child);
-                child.wait()?;
-                break GitEnd::TimedOut;
-            }
-            if open_pipes == 0 {
-                // Both pipes closed; the exit follows within moments.
-                std::thread::sleep(nap.min(deadline - now));
-                nap = (nap * 2).min(Duration::from_millis(5));
-                continue;
-            }
-            match rx.recv_timeout(deadline - now) {
-                Ok(()) => open_pipes -= 1,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => open_pipes = 0,
-            }
-        };
-        if end == GitEnd::TimedOut {
-            // The group is dead; give the readers a moment to see the end.
-            let grace = Instant::now() + Duration::from_millis(200);
-            while open_pipes > 0 {
-                let now = Instant::now();
-                if now >= grace || rx.recv_timeout(grace - now).is_err() {
-                    break;
-                }
-                open_pipes -= 1;
-            }
-        }
-        if let Some(w) = writer
-            && w.is_finished()
-        {
-            let _ = w.join();
-        }
-        Ok(GitOutput {
-            end,
-            stdout: take(&stdout),
-            stderr: take(&stderr),
         })
     }
+}
+
+/// Run `cmd` bounded (design §6.2): in its own process group, stdin fed
+/// from `stdin` (or null), stdout and stderr drained to end of file, and
+/// within `limit`. At the limit the whole group is killed while the child
+/// is unreaped, then the child is reaped before this returns `TimedOut`.
+/// `cmd`'s program, arguments, environment and directory are the
+/// caller's; this sets its stdio and process group.
+///
+/// # Errors
+/// The child could not start or be waited for.
+pub fn run_bounded(
+    cmd: &mut Command,
+    stdin: Option<&[u8]>,
+    limit: Duration,
+) -> io::Result<GitOutput> {
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    let start = Instant::now();
+    let mut child = cmd.spawn()?;
+
+    let (tx, rx) = mpsc::channel::<()>();
+    let stdout = drain(child.stdout.take(), tx.clone());
+    let stderr = drain(child.stderr.take(), tx);
+    let writer = match (stdin, child.stdin.take()) {
+        (Some(bytes), Some(mut pipe)) => {
+            let bytes = bytes.to_vec();
+            // A child that exits without reading gives EPIPE: its exit
+            // status, not the write, is the outcome.
+            Some(std::thread::spawn(move || {
+                let _ = pipe.write_all(&bytes);
+            }))
+        }
+        _ => None,
+    };
+
+    let deadline = start + limit;
+    let mut open_pipes = 2_u8;
+    let mut nap = Duration::from_micros(100);
+    // The child is reaped only after both pipes reached end of file, so
+    // at the limit the leader is always unreaped (running or a zombie)
+    // and its process group ID cannot have been reused.
+    let end = loop {
+        let now = Instant::now();
+        if open_pipes == 0 {
+            match child.try_wait() {
+                Ok(Some(s)) => break GitEnd::Exit(exit_code(s)),
+                Ok(None) => {}
+                Err(e) => {
+                    kill_group(&child);
+                    let _ = child.wait();
+                    return Err(e);
+                }
+            }
+        }
+        if now >= deadline {
+            kill_group(&child);
+            child.wait()?;
+            break GitEnd::TimedOut;
+        }
+        if open_pipes == 0 {
+            // Both pipes closed; the exit follows within moments.
+            std::thread::sleep(nap.min(deadline - now));
+            nap = (nap * 2).min(Duration::from_millis(5));
+            continue;
+        }
+        match rx.recv_timeout(deadline - now) {
+            Ok(()) => open_pipes -= 1,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => open_pipes = 0,
+        }
+    };
+    if end == GitEnd::TimedOut {
+        // The group is dead; give the readers a moment to see the end.
+        let grace = Instant::now() + Duration::from_millis(200);
+        while open_pipes > 0 {
+            let now = Instant::now();
+            if now >= grace || rx.recv_timeout(grace - now).is_err() {
+                break;
+            }
+            open_pipes -= 1;
+        }
+    }
+    if let Some(w) = writer
+        && w.is_finished()
+    {
+        let _ = w.join();
+    }
+    Ok(GitOutput {
+        end,
+        stdout: take(&stdout),
+        stderr: take(&stderr),
+    })
 }
 
 impl GitRunPort for BoundedGit {
