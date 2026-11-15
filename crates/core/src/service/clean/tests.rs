@@ -1099,6 +1099,38 @@ fn ts08_the_dry_run_plan_equals_the_executed_one_but_for_n() {
     assert_eq!(real, d);
 }
 
+/// Review m2 (P14, owner decision: no rule change): a walk holding a
+/// `.brot/brot_config.toml` this run did not load says so in a plan note,
+/// in the dry run, in the stage-9 prompt and in the real run's plan; a
+/// walk without one has no note. The JSON has no `notes` key when empty.
+#[test]
+fn an_unloaded_project_config_in_the_walk_is_noted() {
+    let note = "note: /w/tree/.brot/brot_config.toml is a brot project config this run \
+                did not load; it will be cleaned with the object";
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.plan_with_root(Effect::MarkOnly, false);
+    let d = w.clean_one(id, &dry()).unwrap().plan.unwrap();
+    assert!(d.notes.is_empty());
+    assert!(serde_json::to_value(&d).unwrap().get("notes").is_none());
+    w.cw.fs
+        .dir("/w/tree/.brot")
+        .file("/w/tree/.brot/brot_config.toml");
+    let d = w.clean_one(id, &dry()).unwrap().plan.unwrap();
+    assert!(
+        crate::clean::plan_view::lines(&d).contains(&format!("  {note}")),
+        "{:?}",
+        crate::clean::plan_view::lines(&d)
+    );
+    *w.answer.lock().unwrap() = Some(true);
+    let r = w.clean_one(id, &tty()).unwrap();
+    let prompts = w.prompts.lock().unwrap().clone();
+    assert!(prompts.iter().any(|p| p.contains(note)), "{prompts:?}");
+    assert!(
+        crate::clean::plan_view::lines(r.plan.as_ref().unwrap()).contains(&format!("  {note}"))
+    );
+}
+
 /// P05-TS15: a lock held by another process refuses with `BROT508`; a lock
 /// directory that is not the resolved database's refuses before any lock.
 #[test]
