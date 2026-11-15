@@ -111,6 +111,12 @@ fn s9_the_area_lock_is_shared() {
 /// Spike S9, P05-TS15 and P05-TS23 ("no child inherits the lock file's
 /// descriptor"): a child started while the lock is held, and still running
 /// after the guard drops, does not keep the lock.
+///
+/// The retake polls for up to 5 s, far less than the child's 30 s. On
+/// macOS, `posix_spawnp` can return before the kernel has finished closing
+/// the child's `O_CLOEXEC` descriptors, so under load the lock can read as
+/// held for a few milliseconds after the drop; an inherited lock would stay
+/// held for the child's whole life.
 #[test]
 fn s9_no_child_inherits_the_lock() {
     let _serial = serial();
@@ -125,7 +131,15 @@ fn s9_no_child_inherits_the_lock() {
         .spawn()
         .expect("start sleep");
     drop(g);
-    let again = l.try_lock(a, LockMode::Exclusive);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let again = loop {
+        match l.try_lock(a, LockMode::Exclusive) {
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            other => break other,
+        }
+    };
     let alive = child.try_wait().expect("child status").is_none();
     let _ = child.kill();
     let _ = child.wait();
