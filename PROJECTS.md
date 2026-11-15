@@ -186,6 +186,7 @@ error[BROT201]: 'brot object' requires a subcommand
       - Second round, found when the reviewers verified the fixes: patch equivalence can no longer prove a merge when the recorded work is a merge commit; a satisfied fresh-branch blocker stays satisfied when its branch is synced to the base (the result is `unknown`); amended or squashed work that was then merged stays unsatisfied, with advice to resolve by hand (known limit); a recorded commit that no longer exists gives `unknown` with a plain reason. Migration 3 adds indexes on `notes(object_id)`, `object_links(dst)` and `quarantine_items(object_id)`, so `db prune` stays fast when notes and links survive (24,000 objects: 55 s before, 2.6 s after). Report-only `doctor` leaves a schema-behind database file byte-identical.
 - [-] [P03-T09] Known limit, not carried into P05: revision 3 of the deletion design records no volume identity, so after a parent directory is deleted (for example `rm -rf` of a temp directory) the objects inside read as `unknown` and stay in their status until `brot object mark-cleaned <id>`. Telling a deleted directory from an unmounted volume needs a volume identity recorded at registration; a later project would have to record one.
 - [x] Regression Test Status
+      2026-11-15, review round 3 (P14-T12), on head `c3ff6b4`, macOS arm64: `make check`; `just all` (1160 tests run: 1160 passed, 139 skipped); `just msrv` (1.96); the Linux cross-check `lint-linux.sh`; and a fully green `just test-slow`, started at a load average of 9: `Summary [  36.334s] 139 tests run: 139 passed, 1160 skipped`
       307 tests pass (`just all`), plus `just test-slow` and `just msrv`; CI green on macOS, Ubuntu and the MSRV floor. Two independent reviewers verified every fix against their own reproductions and reported nothing above nit level on the final head.
 
 ### Deliverable
@@ -858,6 +859,8 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
       As built: `c6_cloud_has_no_refusal_to_clear_and_a_never_overridable_key_is_a_usage_error` (`tests/cli_cloud.rs`): another type's overridable key is listed as unused and the delete command is printed; a never-overridable key is `BROT201`, exit 2, nothing written. Mutations: removing the never-overridable gate, or the unused-override line, fails it
 - [x] [P14-TS04] Through the binary, the no-tracking-ref refusal of a remote branch (`8306707`)
       As built: `p14_a_remote_branch_without_its_tracking_ref_refuses_with_brot502` (`tests/p05_e2e.rs`, slow): `BROT502`, exit 5, nothing run, pushed or written. Stage 2 refuses (existence unknown), so the plan's own refusal with its `git fetch` command is not reached: the message names no fetch command, which design §6.2 and P05-TS30 promise. Mutation: dropping the stage-2 guard reaches the plan's refusal instead and fails the test
+- [x] [P14-T12] Review round 3 of P14: the findings M1, m1 to m9 and the coordinator's three loose ends (`8fc3746` to `c3ff6b4`)
+      As built: the configuration load records the files it used in `Config::sources` (system files, the `--config` / `BROT_CONFIG` file resolved against the working directory, the project file of its one lookup), and `DenyList::build` protects those, so a `--config` file inside a directory object refuses with `BROT505` and a relative `BROT_CONFIG` no longer fails every clean with `BROT000` (M1, m1, m3; `8fc3746`); a non-slow binary test of the project-file wiring (m8; `a5e47ed`); a refusal on the run's own project `.brot/` says so and hints `run it from outside the worktree (its .brot/ is this run's project config)` (loose end 1; `9ab12cd`); stage 2b of a remote branch with no tracking ref gives the `git -C <repo> fetch …` hint of stage 5, quoted by `cloud::display_command` (loose end 2; `5045679`); `doctor --fix` reports a blocker change only for what `record_timed` wrote (m5; `907ab2f`); a plan note for a walked `.brot/brot_config.toml` the run did not load, in the dry run and the stage-9 prompt (m2; `8932240`); `type_checked` tests for two candidates (a contradiction kept apart; `BROT101` fails the event) (m7; `67f94ce`); design §9.1 stage 6, the `.brot` rule and §13 (m9, M1; `5fa0308`, `60621d1`), §9.7's lock-test limit (m4; `0b78a5b`), §8.3's `--type` and claim groups (m6; `d3cc56a`), §6.2's fetch hint (`258fc4c`), and P10, P11 and P12 marked retired in §6.2, D-C, §17 and V11 to V15 (loose end 3; `c3ff6b4`). Each fix was proven by mutation: with the guard removed, its test fails
 - [-] [P14-T09] Computing `ready` in `doctor`
       Decided not to do: it would run every type check, the git history walk included, for every object on every run
 - [-] [P14-T10] A read-only mode of the quarantine sweep for report-only `doctor`
@@ -873,12 +876,14 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
 The binary in a sandbox (`$S` is the scratch directory; isolated `HOME`, XDG directories and `BROT_DB`); `proj` and its worktree `proj-fix2` both check in `.brot/brot_config.toml`:
 ```bash
 $ cd $S/proj-fix2 && brot object clean obj_2     # this run loads proj-fix2/.brot
-error[BROT505]: $S/proj-fix2/.brot: protected by the deny list (the deny prefix $S/proj-fix2/.brot and everything under it); no override clears it
+error[BROT505]: $S/proj-fix2/.brot: protected by the deny list ($S/proj-fix2/.brot is the .brot/ directory of this run's project config); no override clears it
+hint: run it from outside the worktree (its .brot/ is this run's project config)
 $ cd $S/proj && brot object clean obj_2          # this run loads proj/.brot, not the worktree's
 obj_2 cleaned
   mode: not applicable
   effect: GitBackupRefs common_dir=$S/proj-fix2 refs=["refs/brot/backup/2/1 -> da4c9610895a3446471168fb6dad87b5ffb1d8d5"]
   …                                              (the removal, the paths with proj-fix2/.brot among them, the backup ref and the undo line)
+  note: $S/proj-fix2/.brot/brot_config.toml is a brot project config this run did not load; it will be cleaned with the object
 ```
 
 ### Automated Verification
