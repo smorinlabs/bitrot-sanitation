@@ -437,7 +437,10 @@ fn ts15_a_paused_clean_holds_off_the_other_commands() {
         .expect("start brot");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while count(&s, "SELECT count(*) FROM clean_claims") == 0 {
-        assert!(std::time::Instant::now() < deadline, "the clean never claimed");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the clean never claimed"
+        );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let checks = || {
@@ -448,7 +451,9 @@ fn ts15_a_paused_clean_holds_off_the_other_commands() {
             .assert()
             .code(5)
             .stderr(contains("BROT508"));
-        cmd(&s, &["quarantine", "purge", "--yes"]).assert().success();
+        cmd(&s, &["quarantine", "purge", "--yes"])
+            .assert()
+            .success();
     };
     let before = count(&s, "SELECT count(*) FROM action_log");
     checks();

@@ -219,5 +219,8 @@ fn ts08_the_dry_run_plan_matches_the_real_run_of_a_file() {
     assert_eq!(detail["mode"], "quarantine", "{detail}");
     assert_eq!(detail["cleared"], serde_json::json!([]), "{detail}");
     assert!(detail["backup_refs"].is_array(), "{detail}");
-    assert!(detail.as_object().unwrap().len() > 3, "the effect's record: {detail}");
+    assert!(
+        detail.as_object().unwrap().len() > 3,
+        "the effect's record: {detail}"
+    );
 }
