@@ -293,7 +293,8 @@ mod slow {
         let wt = repo.worktree(name);
         git(&wt, &["update-ref", "refs/worktree/saved", "HEAD"]);
         let loc = World::default().locator(&wt);
-        std::fs::rename(&wt, repo.root.join(format!("{name}.away"))).expect("move the worktree away");
+        std::fs::rename(&wt, repo.root.join(format!("{name}.away")))
+            .expect("move the worktree away");
         (wt, loc)
     }
 
