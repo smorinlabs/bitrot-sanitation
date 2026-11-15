@@ -654,7 +654,7 @@ impl Services<'_> {
             .collect();
         if let Some(why) = cloud.skipped() {
             for (check, g) in objects.iter_mut().zip(&gathered) {
-                if g.row.commands.check_command.is_some() && existence_checked(g.row.status) {
+                if super::cloud::has_check(&g.row) && existence_checked(g.row.status) {
                     check
                         .notes
                         .push(format!("its check command was not run: {why}"));
@@ -856,7 +856,7 @@ impl Services<'_> {
         // per call (design §11), and the race this lock closes (an item
         // moved back from quarantine) cannot happen to a cloud resource,
         // which no clean ever claims.
-        let again = if g.from_check {
+        let again = if g.from_check && g.row.type_key == "cloud" {
             g.existence.clone()
         } else {
             self.locate_row(&g.row).0
@@ -970,7 +970,7 @@ impl Services<'_> {
         let n = candidates.len();
         let commands = if cloud.runs() {
             rows.iter()
-                .filter(|o| existence_checked(o.status) && o.commands.check_command.is_some())
+                .filter(|o| existence_checked(o.status) && super::cloud::has_check(o))
                 .count()
         } else {
             0

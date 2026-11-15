@@ -1219,7 +1219,12 @@ impl Services<'_> {
         // A cloud object with a check command is verified by running it
         // first (FR-CLOUD-5, 6; FR-OBJ-12); its `check-run` is logged in
         // its own write.
-        let found = match crate::cloud::CheckCommand::from_stored(&row.commands) {
+        let stored = if cloud::has_check(&row) {
+            crate::cloud::CheckCommand::from_stored(&row.commands)
+        } else {
+            None
+        };
+        let found = match stored {
             None => t.locate(&loc, &self.ports)?,
             Some(Err(why)) => Existence::Unknown(why),
             Some(Ok(check)) => match checks {

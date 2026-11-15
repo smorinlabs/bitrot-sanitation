@@ -563,6 +563,15 @@ impl Services<'_> {
     }
 }
 
+/// Whether `row` is a cloud object with a check command: only those have
+/// one that runs (FR-CLOUD-5). A check command on a row of another type
+/// can only come from editing the database; it is never run, and that
+/// object's existence comes from its type's `locate` (P06 review m2).
+#[must_use]
+pub(super) fn has_check(row: &ObjectRow) -> bool {
+    row.type_key == "cloud" && row.commands.check_command.is_some()
+}
+
 /// The cloud objects one evaluation may check (design §11, as built P06):
 /// a check command runs only for a cloud object inside the evaluated
 /// scope, at most once per call, and only when the call was handed a
@@ -635,6 +644,11 @@ impl<'a> CloudChecks<'a> {
     /// none (the type's own `locate` applies then). Never fails: a run
     /// that could not be logged is unknown.
     pub(super) fn existence(&self, svc: &Services<'_>, row: &ObjectRow) -> Option<Existence> {
+        // Only a cloud object has a check command (P06 review m2): one on
+        // any other row got there by editing the database and never runs.
+        if !has_check(row) {
+            return None;
+        }
         let check = match CheckCommand::from_stored(&row.commands)? {
             Ok(c) => c,
             Err(why) => return Some(Existence::Unknown(why)),

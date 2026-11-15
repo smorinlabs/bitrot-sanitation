@@ -595,3 +595,42 @@ fn a_check_command_written_into_the_database_never_runs() {
         "{runs:?}"
     );
 }
+
+/// P06 review m2: a check command on an object that is not `cloud`
+/// (reachable only by editing the database) never runs. A `file` row whose
+/// file exists keeps its status under `doctor --fix` (its existence comes
+/// from `locate`, read again under its lock) and `object mark-cleaned`
+/// refuses it as existing; no `check-run` row is written.
+#[test]
+fn a_check_command_on_a_non_cloud_object_never_runs() {
+    let env = Env::new("cloud-non-cloud-check");
+    let file = env.dir.join("kept.txt");
+    std::fs::write(&file, "x").unwrap();
+    let out = env.agent(&[
+        "object",
+        "register",
+        file.to_str().unwrap(),
+        "--type",
+        "file",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    // It says "gone" if it ever runs.
+    let check = env.tracer("check", 1);
+    env.set_check(1, &[&check]);
+    let out = env.agent(&["doctor", "--fix", "--all"]);
+    assert!(out.status.success(), "{out:?}");
+    let status = || -> String {
+        Connection::open(&env.db)
+            .unwrap()
+            .query_row("SELECT status FROM objects WHERE id = 1", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(status(), "active", "doctor --fix did not mark it gone");
+    let out = env.agent(&["object", "mark-cleaned", "obj_1"]);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    assert!(text(&out.stderr).contains("BROT503"), "{out:?}");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!env.marker("check").exists(), "the check command never ran");
+    assert!(env.check_runs().is_empty(), "no check-run action");
+    assert_eq!(status(), "active");
+}
