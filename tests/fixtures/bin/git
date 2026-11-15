@@ -1,0 +1,107 @@
+#!/bin/sh
+# A stub `git` for the P05 tests (lane C1), put first on PATH.
+#
+# With STUB_GIT_LOG set, each call appends one block to that file:
+#   call / pid N / pgid N / cwd DIR / arg A (one per argument) /
+#   env K=V (one per variable, sorted) / end
+# and later `fd open|fd closed` and `grandchild N` lines (below).
+# STUB_GIT_FD and STUB_GIT_FD_TOKEN (commands other than the two answered
+# below): whether descriptor N is open on a file that holds that token (a
+# comparison of inodes through /dev/fd does not work on macOS).
+#
+# With STUB_GIT_REAL set, it then runs that git with the same arguments.
+# Otherwise it answers:
+#   --version                   "git version $STUB_GIT_VERSION" (2.54.0)
+#   rev-parse --local-env-vars  git 2.54.0's list plus $STUB_GIT_EXTRA_LOCAL_VAR;
+#                               exit 128 with STUB_GIT_LOCAL_VARS_FAIL set
+#   anything else               stdin to $STUB_GIT_STDIN (if set), then
+#                               $STUB_GIT_STDOUT, STUB_GIT_STDOUT_BYTES=N
+#                               bytes of `x` (a large output: one environment
+#                               string is limited to 128 KiB on Linux),
+#                               $STUB_GIT_STDERR and exit
+#                               $STUB_GIT_EXIT (0). STUB_GIT_SLEEP=S sleeps S
+#                               seconds first beside a grandchild sleeper that
+#                               holds the output pipes; STUB_GIT_HOLD=S starts
+#                               that grandchild and exits at once;
+#                               STUB_GIT_LINGER=S starts a grandchild with its
+#                               output closed; STUB_GIT_SIGNAL=SIG kills itself.
+set -u
+if [ -n "${STUB_GIT_LOG:-}" ]; then
+  {
+    echo "call"
+    echo "pid $$"
+    echo "pgid $(ps -o pgid= -p $$ | tr -d ' ')"
+    echo "cwd $(pwd -P)"
+    for a in "$@"; do echo "arg $a"; done
+    env | LC_ALL=C sort | sed 's/^/env /'
+    echo "end"
+  } >>"$STUB_GIT_LOG"
+fi
+
+if [ -n "${STUB_GIT_REAL:-}" ]; then
+  exec "$STUB_GIT_REAL" "$@"
+fi
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -c | -C) shift 2 ;;
+    --git-dir=*) shift ;;
+    *) break ;;
+  esac
+done
+
+case "$*" in
+  --version)
+    echo "git version ${STUB_GIT_VERSION:-2.54.0}"
+    exit 0
+    ;;
+  "rev-parse --local-env-vars")
+    if [ -n "${STUB_GIT_LOCAL_VARS_FAIL:-}" ]; then
+      echo "fatal: stub cannot list" >&2
+      exit 128
+    fi
+    for v in GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG GIT_CONFIG_PARAMETERS \
+      GIT_CONFIG_COUNT GIT_OBJECT_DIRECTORY GIT_DIR GIT_WORK_TREE \
+      GIT_IMPLICIT_WORK_TREE GIT_GRAFT_FILE GIT_INDEX_FILE GIT_NO_REPLACE_OBJECTS \
+      GIT_REPLACE_REF_BASE GIT_PREFIX GIT_SHALLOW_FILE GIT_COMMON_DIR; do
+      echo "$v"
+    done
+    if [ -n "${STUB_GIT_EXTRA_LOCAL_VAR:-}" ]; then echo "$STUB_GIT_EXTRA_LOCAL_VAR"; fi
+    exit 0
+    ;;
+esac
+
+if [ -n "${STUB_GIT_FD:-}" ]; then
+  # Reading moves a shared offset, so only this branch reads it, once.
+  if grep -q -- "${STUB_GIT_FD_TOKEN:-no token}" "/dev/fd/$STUB_GIT_FD" 2>/dev/null; then
+    echo "fd open" >>"${STUB_GIT_LOG:-/dev/null}"
+  else
+    echo "fd closed" >>"${STUB_GIT_LOG:-/dev/null}"
+  fi
+fi
+if [ -n "${STUB_GIT_SLEEP:-}" ]; then
+  sleep "$STUB_GIT_SLEEP" &
+  echo "grandchild $!" >>"${STUB_GIT_LOG:-/dev/null}"
+  sleep "$STUB_GIT_SLEEP"
+fi
+if [ -n "${STUB_GIT_HOLD:-}" ]; then
+  sleep "$STUB_GIT_HOLD" &
+  echo "grandchild $!" >>"${STUB_GIT_LOG:-/dev/null}"
+  exit 0
+fi
+if [ -n "${STUB_GIT_LINGER:-}" ]; then
+  sleep "$STUB_GIT_LINGER" </dev/null >/dev/null 2>&1 &
+  echo "grandchild $!" >>"${STUB_GIT_LOG:-/dev/null}"
+fi
+if [ -n "${STUB_GIT_SIGNAL:-}" ]; then
+  kill -s "$STUB_GIT_SIGNAL" $$
+fi
+if [ -n "${STUB_GIT_STDIN:-}" ]; then
+  cat >"$STUB_GIT_STDIN"
+fi
+printf '%s' "${STUB_GIT_STDOUT:-}"
+if [ -n "${STUB_GIT_STDOUT_BYTES:-}" ]; then
+  head -c "$STUB_GIT_STDOUT_BYTES" /dev/zero | tr '\0' x
+fi
+printf '%s' "${STUB_GIT_STDERR:-}" >&2
+exit "${STUB_GIT_EXIT:-0}"

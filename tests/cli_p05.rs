@@ -1,16 +1,15 @@
 //! The P05 command surface through the binary (plan §1.3): `object clean`,
 //! `object restore`, `quarantine list|purge` and `doctor --fix
-//! --assume-lost` parse, and answer "not built" until the lanes build them.
+//! --assume-lost` parse. What each one answers is tested by its lane.
 mod support;
 
-use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
 use support::brot::Sandbox;
 
-const NOT_BUILT: &str = "is not built yet (P05)";
-
+/// Each command line is accepted by the parser: whatever the command then
+/// answers in an empty sandbox, it is not a usage error.
 #[test]
-fn the_new_commands_parse_and_answer_not_built() {
+fn the_new_commands_parse() {
     let s = Sandbox::new("p05-surface");
     for args in [
         &["object", "clean", "obj_1"][..],
@@ -47,10 +46,10 @@ fn the_new_commands_parse_and_answer_not_built() {
             "volume gone",
         ],
     ] {
-        s.cmd(args)
-            .assert()
-            .code(1)
-            .stderr(contains("error[BROT000]").and(contains(NOT_BUILT)));
+        let out = s.cmd(args).output().expect("run brot");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_ne!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(!stderr.contains("error[BROT201]"), "{args:?}: {stderr}");
     }
 }
 
