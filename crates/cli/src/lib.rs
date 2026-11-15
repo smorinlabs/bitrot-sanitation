@@ -608,8 +608,18 @@ struct EnvelopeBody<'a> {
     hint: Option<&'a str>,
 }
 
+/// One `warning:` line on `err`, with [`render::safe_text`]'s replacements:
+/// a warning can carry stored values, and must stay one line (P09-T03).
+///
+/// # Errors
+/// Any error from writing to `err`.
+pub fn write_warning(err: &mut dyn Write, warning: &str) -> io::Result<()> {
+    writeln!(err, "warning: {}", render::safe_text(warning))
+}
+
 /// Render a failure to `err`: the R7.8 JSON envelope for machine formats,
-/// `error[CODE]: message` plus an optional `hint:` line otherwise.
+/// `error[CODE]: message` plus an optional `hint:` line otherwise, each
+/// with [`render::safe_text`]'s replacements.
 ///
 /// # Errors
 /// Any error from writing to `err`.
@@ -629,9 +639,16 @@ pub fn render_failure(
         serde_json::to_writer(&mut *err, &envelope).map_err(io::Error::other)?;
         writeln!(err)
     } else {
-        writeln!(err, "error[{}]: {}", error.code, error.message)?;
+        // The message and hint can carry stored values (a locator, a
+        // path), so they are shown as table rows are (P09-T03).
+        writeln!(
+            err,
+            "error[{}]: {}",
+            error.code,
+            render::safe_text(&error.message)
+        )?;
         if let Some(hint) = &error.hint {
-            writeln!(err, "hint: {hint}")?;
+            writeln!(err, "hint: {}", render::safe_text(hint))?;
         }
         Ok(())
     }
@@ -738,5 +755,46 @@ mod tests {
             String::from_utf8(buf).unwrap(),
             "{\"error\":{\"code\":\"BROT301\",\"message\":\"no such object\"}}\n"
         );
+    }
+
+    /// P09-T03: a warning line replaces what table rows replace, so it
+    /// stays one line.
+    #[test]
+    fn a_warning_line_replaces_control_characters() {
+        let mut buf = Vec::new();
+        write_warning(
+            &mut buf,
+            "no database at /d/x\nwarning: forged\u{1b}[0m\u{2066}",
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "warning: no database at /d/x?warning: forged?[0m?\n"
+        );
+    }
+
+    /// P09-T03 (P06 review F8 on stderr): the table form of an error
+    /// replaces control characters (and the code points table rows replace)
+    /// in its message and hint, so a stored locator's newline and escape
+    /// sequence cannot add a line or reach the terminal; JSON keeps them.
+    #[test]
+    fn a_table_error_line_replaces_control_characters() {
+        let e = BrotError::new(
+            ErrorCode::NotCleanable,
+            "obj_1 at /w/a\nerror[BROT000]: forged\u{1b}[2J\u{202e} is pinned keep",
+        )
+        .with_hint("run 'brot object update /w/a\r\nb'");
+        let mut buf = Vec::new();
+        render_failure(&e, OutputFormat::Table, &mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert_eq!(
+            text,
+            "error[BROT503]: obj_1 at /w/a?error[BROT000]: forged?[2J? is pinned keep\n\
+             hint: run 'brot object update /w/a??b'\n"
+        );
+        let mut buf = Vec::new();
+        render_failure(&e, OutputFormat::Json, &mut buf).unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(doc["error"]["message"], e.message.as_str());
     }
 }

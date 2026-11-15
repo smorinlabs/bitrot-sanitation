@@ -3,6 +3,7 @@
 //! never through a shell.
 //!
 //! - stdin is null, so the command cannot prompt;
+//! - the working directory is [`CHECK_CWD`] (`/`), whatever the caller's;
 //! - stdout and stderr are drained on their own threads and only the first
 //!   [`CHECK_OUTPUT_LIMIT`] bytes of each are kept, for the action log;
 //! - on Unix the command leads a new process group, and at the timeout (or
@@ -25,6 +26,12 @@ use bitrot_sanitation_core::ErrorCode;
 use bitrot_sanitation_core::ports::{CHECK_OUTPUT_LIMIT, CommandExit, CommandPort, CommandRun};
 
 use crate::adapters::Cancel;
+
+/// The working directory every check command runs in (P09-T04): fixed, so
+/// a relative script argument (`["/bin/sh", "./check.sh"]`) never
+/// resolves against the caller's directory. `PATH` and the rest of the
+/// environment stay the caller's (design §11).
+pub const CHECK_CWD: &str = "/";
 
 /// After the command exits, how long the pipe readers get to finish: a
 /// background grandchild may hold the pipes open much longer.
@@ -182,9 +189,7 @@ fn signal_of(_status: std::process::ExitStatus) -> Option<i32> {
 impl CommandPort for SystemProcess {
     fn run(&self, argv: &[String], timeout: Duration) -> CommandRun {
         let start = Instant::now();
-        let cwd = std::env::current_dir()
-            .ok()
-            .map(|d| d.display().to_string());
+        let cwd = Some(CHECK_CWD.to_owned());
         let resolved = argv.first().map(|p| {
             std::fs::canonicalize(p).map_or_else(|_| p.clone(), |r| r.display().to_string())
         });
@@ -209,6 +214,7 @@ impl CommandPort for SystemProcess {
         }
         let mut cmd = Command::new(program);
         cmd.args(args)
+            .current_dir(CHECK_CWD)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

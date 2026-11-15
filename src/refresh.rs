@@ -199,9 +199,9 @@ pub fn child_may_run() -> bool {
     log_line("background refresh skipped: no database at the path the hook used");
     let shown = path.map(|p| p.display().to_string()).unwrap_or_default();
     // A broken stderr changes nothing.
-    let _ = writeln!(
-        std::io::stderr().lock(),
-        "warning: no database at {shown}; nothing evaluated, and none created"
+    let _ = bitrot_sanitation_cli::write_warning(
+        &mut std::io::stderr().lock(),
+        &format!("no database at {shown}; nothing evaluated, and none created"),
     );
     false
 }

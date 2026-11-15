@@ -470,21 +470,37 @@ pub(super) fn observed_actor(r: &dyn StoreRead, caller: &Caller) -> Result<Actor
     })
 }
 
-/// The command that registers a discovered candidate.
+/// The command that registers a discovered candidate, quoted as every other
+/// paste line is (`cloud::display_command`) and withheld by the same rule
+/// (P09 review m2).
 fn register_command(loc: &Locator) -> String {
     let field = |k: &str| loc.fields.get(k).map_or("", String::as_str);
-    let q = |s: &str| shell_words::quote(s).into_owned();
-    match loc.type_key {
-        "worktree" => format!("brot object register {} --type worktree", q(field("path"))),
+    let argv: Vec<&str> = match loc.type_key {
+        "worktree" => vec![field("path"), "--type", "worktree"],
         // The full ref after `--`: a name that looks like a ref or an
         // option registers as itself.
-        "branch" => format!(
-            "brot object register --type branch --repo {} -- {}",
-            q(field("repo")),
-            q(field("ref"))
-        ),
-        other => format!("brot object register {} --type {other}", q(loc.display())),
-    }
+        "branch" => vec![
+            "--type",
+            "branch",
+            "--repo",
+            field("repo"),
+            "--",
+            field("ref"),
+        ],
+        other => vec![loc.display(), "--type", other],
+    };
+    let argv: Vec<String> = ["brot", "object", "register"]
+        .into_iter()
+        .chain(argv)
+        .map(str::to_owned)
+        .collect();
+    crate::cloud::display_command(&argv).unwrap_or_else(|| {
+        format!(
+            "brot object register of this {} ({})",
+            loc.type_key,
+            crate::cloud::WITHHELD
+        )
+    })
 }
 
 /// What doctor's evaluation gives: the summary, the report's results in
@@ -652,6 +668,15 @@ impl Services<'_> {
             .iter()
             .map(|g| object_check(g, &blockers, &results, orphaned.contains(&g.row.id)))
             .collect();
+        // A check command brot refused to run is said on screen too, not
+        // only in `existence_reason` (P09-T07).
+        for (check, g) in objects.iter_mut().zip(&gathered) {
+            if let Some(why) = cloud.refused(g.row.id) {
+                check
+                    .notes
+                    .push(format!("its check command was refused: {why}"));
+            }
+        }
         if let Some(why) = cloud.skipped() {
             for (check, g) in objects.iter_mut().zip(&gathered) {
                 if super::cloud::has_check(&g.row) && existence_checked(g.row.status) {
@@ -2016,6 +2041,46 @@ mod tests {
             },
         );
         assert!(d.network);
+    }
+
+    /// P09 review m2: the register paste line of a discovered candidate is
+    /// quoted as every other paste line is (`cloud::display_command`), and
+    /// withheld by the same rule when an argument is not printable ASCII.
+    #[test]
+    fn the_register_line_uses_the_paste_line_quoting() {
+        let loc = |type_key: &'static str, key: &str, fields: &[(&str, &str)]| Locator {
+            type_key,
+            subtype: None,
+            key: key.to_owned(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        };
+        // `!` is left bare by `shell_words` but expands in an interactive
+        // bash or zsh (history expansion).
+        let wt = loc("worktree", "worktree:/r/x!y", &[("path", "/r/x!y")]);
+        assert_eq!(
+            register_command(&wt),
+            "brot object register '/r/x!y' --type worktree"
+        );
+        let branch = loc(
+            "branch",
+            "branch:/r/.git#refs/heads/a!b",
+            &[("repo", "/r/.git"), ("ref", "refs/heads/a!b")],
+        );
+        assert_eq!(
+            register_command(&branch),
+            "brot object register --type branch --repo /r/.git -- 'refs/heads/a!b'"
+        );
+        let esc = loc(
+            "worktree",
+            "worktree:/r/a\u{1b}[2Jb",
+            &[("path", "/r/a\u{1b}[2Jb")],
+        );
+        let line = register_command(&esc);
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+        assert!(line.contains(crate::cloud::WITHHELD), "{line}");
     }
 }
 

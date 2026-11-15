@@ -104,17 +104,48 @@ pub(crate) fn json_line(out: &mut dyn Write, v: &impl Serialize) -> io::Result<(
     writeln!(out)
 }
 
-/// Write one table row (P08-T04): every control character in it, a newline
-/// included, becomes `?`, because its values come from database rows and
-/// files; a value can neither move the cursor nor forge a row. The row's
-/// own line end is written after.
+/// Whether a table row or a stderr line shows `c` as `?`: a control
+/// character (P08-T04), or an invisible or direction-changing code point
+/// that could hide text or reorder what a reader sees (P09-T02, P06 review
+/// F14).
+#[must_use]
+pub fn replaced(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
+/// `text` with every [`replaced`] character as `?`.
+#[must_use]
+pub fn safe_text(text: &str) -> String {
+    text.chars()
+        .map(|c| if replaced(c) { '?' } else { c })
+        .collect()
+}
+
+/// Write one table row (P08-T04): every [`replaced`] character in it, a
+/// newline included, becomes `?`, because its values come from database
+/// rows and files; a value can neither move the cursor, forge a row nor
+/// hide or reorder text. The row's own line end is written after.
 pub(crate) fn write_row(out: &mut dyn Write, args: std::fmt::Arguments<'_>) -> io::Result<()> {
-    let text: String = args
-        .to_string()
-        .chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect();
-    writeln!(out, "{text}")
+    writeln!(out, "{}", safe_text(&args.to_string()))
 }
 
 /// [`write_row`] with `format!` arguments.
@@ -135,7 +166,13 @@ fn trust_label(t: Option<Source>) -> String {
 
 /// `(human, 2 registrations, needs validation)`.
 fn tags(o: &ObjectSummary) -> String {
-    let mut parts = vec![trust_label(o.trust)];
+    // An imported registration's trust is no evidence: such an object
+    // reads `imported by <importer>`, as `set by:` does (P09-T09).
+    let mut parts = match (&o.imported_by, o.trust) {
+        (Some(by), None) => vec![by.describe()],
+        (Some(by), Some(t)) => vec![trust_label(Some(t)), by.describe()],
+        (None, t) => vec![trust_label(t)],
+    };
     if o.registrations > 1 {
         parts.push(format!("{} registrations", o.registrations));
     }
@@ -304,7 +341,11 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
                 Verified::Unverifiable => "not verifiable",
                 Verified::Exists => "still exists",
             };
-            row!(out, "{}  [{how}]", object_line(&m.object, false))
+            row!(out, "{}  [{how}]", object_line(&m.object, false))?;
+            if let Some(why) = &m.check_refused {
+                row!(out, "  note: its check command was refused: {why}")?;
+            }
+            Ok(())
         }
         Rendered::Blocker(b) | Rendered::BlockerAdded(b, _) => {
             row!(out, "{}", blocker_line(b))

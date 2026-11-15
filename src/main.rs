@@ -32,6 +32,7 @@ use bitrot_sanitation::trash::MacTrash;
 use bitrot_sanitation::{BUILD_INFO, config, crash, database_path, logging};
 use bitrot_sanitation_cli::{
     CallEnv, CliError, DatabaseFacts, OutputFormat, Runtime, UnmigratedStore, render_failure,
+    write_warning,
 };
 use bitrot_sanitation_core::clean::CleanEnv;
 use bitrot_sanitation_core::ports::{CleanPorts, SignalDeferral, SignalPort};
@@ -259,7 +260,7 @@ fn runtime_parts(
         let signals = signals.clone();
         move || -> bitrot_sanitation::sqlite::Cancelled {
             let watch = signals.clone();
-            Arc::new(move || watch.blocking().is_some())
+            Arc::new(move || watch.blocking())
         }
     };
     let open = {
@@ -409,6 +410,13 @@ fn ask(
     if let Some(code) = pending() {
         return Err(interrupted(code));
     }
+    // The plan lines show stored values (P09 review M2): each line goes
+    // through the table rows' replacement, and only the line breaks stay.
+    let question = question
+        .split('\n')
+        .map(bitrot_sanitation_cli::render::safe_text)
+        .collect::<Vec<_>>()
+        .join("\n");
     write!(err, "{question} [y/N] ")
         .and_then(|()| err.flush())
         .map_err(|e| BrotError::new(ErrorCode::Io, format!("writing the prompt: {e}")))?;
@@ -499,12 +507,12 @@ impl Parts {
                 // hand (P08-T02).
                 &|w| {
                     bitrot_sanitation::refresh::log_line(w);
-                    let _ = writeln!(io::stderr().lock(), "warning: {w}");
+                    let _ = write_warning(&mut io::stderr().lock(), w);
                 }
             } else {
                 &|w| {
                     // A broken stderr does not fail the command.
-                    let _ = writeln!(io::stderr().lock(), "warning: {w}");
+                    let _ = write_warning(&mut io::stderr().lock(), w);
                 }
             },
             load_config: &load_config,
@@ -698,6 +706,22 @@ mod tests {
         });
         assert_eq!(r.unwrap_err().code, ErrorCode::Interrupted);
         assert!(err.is_empty());
+    }
+
+    /// P09 review M2: the prompt shows stored paths, so each of its lines
+    /// goes through `render::safe_text`; an ESC in a registered path cannot
+    /// rewrite the plan lines above it. The line breaks stay.
+    #[test]
+    fn the_prompt_replaces_control_characters_and_keeps_its_lines() {
+        let mut err = Vec::new();
+        let question = "clean obj_1:\n  remove /w/a\u{1b}[1A\u{1b}[2Kb\rc\nproceed?";
+        let r = ask(question, &mut err, || Ok("n\n".to_owned()), &|| None);
+        assert_eq!(r, Ok(false));
+        let shown = String::from_utf8(err).unwrap();
+        assert_eq!(
+            shown,
+            "clean obj_1:\n  remove /w/a?[1A?[2Kb?c\nproceed? [y/N] "
+        );
     }
 
     /// Review 3, "Tests" item 6: an answer that is not a whole `y` or

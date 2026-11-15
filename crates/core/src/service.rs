@@ -185,8 +185,16 @@ pub struct ObjectSummary {
     pub orphaned: bool,
     /// Needs-validation flag.
     pub needs_validation: bool,
-    /// Highest registration trust (FR-OBJ-5a).
+    /// Highest registration trust (FR-OBJ-5a), of the registrations made
+    /// on this machine: one that came in with `db import` is no evidence
+    /// (P09-T09), so an object every registration of which was imported
+    /// has none here and is labelled by [`Self::imported_by`].
     pub trust: Option<Source>,
+    /// Who ran the `db import` that brought in some of the object's
+    /// registrations (`imported by …`, as `set by:` says); absent when none
+    /// came in with one (P09-T09).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imported_by: Option<cloud::SetBy>,
     /// Number of registrations.
     pub registrations: usize,
     /// Number of open blockers.
@@ -392,6 +400,10 @@ pub struct MarkCleaned {
     pub object: ObjectSummary,
     /// The verification result.
     pub verified: Verified,
+    /// Why brot refused to run the object's check command, when it did; the
+    /// result is then `unverifiable` (P09-T07). Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_refused: Option<String>,
 }
 
 /// One session.
@@ -456,8 +468,23 @@ fn usage(message: impl Into<String>) -> BrotError {
     BrotError::new(ErrorCode::Usage, message)
 }
 
+/// The status reason of a `gone` cloud object that `object mark-cleaned`
+/// returned to its computed status (P09-T10).
+const REVIVED: &str = "mark-cleaned: its check command says it exists";
+
 fn summary(r: &dyn StoreRead, o: &ObjectRow) -> Result<ObjectSummary, BrotError> {
+    summary_with(r, o, r.newest_action(Action::Import)?.as_ref())
+}
+
+/// [`summary`] with the newest `import` action already read: a listing
+/// reads it once, not once per object (the query has no index to use).
+fn summary_with(
+    r: &dyn StoreRead,
+    o: &ObjectRow,
+    import: Option<&ActionRow>,
+) -> Result<ObjectSummary, BrotError> {
     let regs = r.registrations(o.id)?;
+    let (local, imported_by) = cloud::registration_provenance(r, o.id, &regs, import)?;
     let open = r
         .blockers(Some(o.id))?
         .iter()
@@ -473,7 +500,8 @@ fn summary(r: &dyn StoreRead, o: &ObjectRow) -> Result<ObjectSummary, BrotError>
         status_checked_at: o.status_checked_at.clone(),
         orphaned: o.orphaned,
         needs_validation: o.needs_validation,
-        trust: trust_of(regs.iter().map(|g| g.source)),
+        trust: trust_of(local),
+        imported_by,
         registrations: regs.len(),
         open_blockers: open,
         created_at: o.created_at.clone(),
@@ -945,6 +973,7 @@ impl Services<'_> {
         q: &ListQuery,
     ) -> Result<Vec<ObjectSummary>, BrotError> {
         let mut rows = store::read(self.store, |r| {
+            let import = r.newest_action(Action::Import)?;
             let marks = match Self::scope_session(r, caller, q.scope)? {
                 Some(Some(s)) => scope::inferred_only(r, s)?,
                 _ => std::collections::BTreeMap::new(),
@@ -960,7 +989,7 @@ impl Services<'_> {
                 })
                 .filter(|o| q.types.is_empty() || q.types.contains(&o.type_key))
                 .map(|o| {
-                    let mut s = summary(r, o)?;
+                    let mut s = summary_with(r, o, import.as_ref())?;
                     s.via_inferred_link = marks.get(&o.id).cloned();
                     Ok(s)
                 })
@@ -1180,8 +1209,11 @@ impl Services<'_> {
     }
 
     /// `object mark-cleaned` (FR-OBJ-12): verify where possible, record the
-    /// result either way. An object found still present keeps its status
-    /// and the call fails with `BROT503` after the check is recorded. A
+    /// result either way. An object found still present keeps its status,
+    /// except a `gone` cloud object whose check command says it exists,
+    /// which returns to its computed status (P09-T10; needing validation
+    /// when the caller is unattributed); either way the call fails with
+    /// `BROT503` after the check is recorded. A
     /// pinned (`keep`) or `cleaning` object is refused before anything is
     /// written, whoever the caller is, so mark-cleaned cannot drop a pin.
     ///
@@ -1224,14 +1256,15 @@ impl Services<'_> {
         } else {
             None
         };
-        let found = match stored {
-            None => t.locate(&loc, &self.ports)?,
-            Some(Err(why)) => Existence::Unknown(why),
+        let ran_check = matches!(stored, Some(Ok(_))) && matches!(checks, Checks::Run(..));
+        let (found, check_refused) = match stored {
+            None => (t.locate(&loc, &self.ports)?, None),
+            Some(Err(why)) => (Existence::Unknown(why), None),
             Some(Ok(check)) => match checks {
                 Checks::Run(port, notice) => {
                     self.run_check((port, notice), caller, id, &check, "mark-cleaned", true)?
                 }
-                Checks::Skip(why) => Existence::Unknown(why.to_owned()),
+                Checks::Skip(why) => (Existence::Unknown(why.to_owned()), None),
             },
         };
         let (verified, why) = match found {
@@ -1240,6 +1273,7 @@ impl Services<'_> {
             Existence::Exists => (Verified::Exists, String::new()),
         };
         let now = self.now();
+        let was_revived = std::cell::Cell::new(false);
         let outcome = store::write(self.store, |tx| {
             let current = require_object(tx, id)?.status;
             refuse_cleaning(current, "mark-cleaned", id)?;
@@ -1273,20 +1307,54 @@ impl Services<'_> {
                 &json!({"verified": verified}),
                 &now,
             )?;
-            let requested =
-                (verified != Verified::Exists).then_some((Status::Cleaned, why.as_str()));
+            // A `gone` cloud object whose check command says it exists was
+            // marked gone wrongly: it returns to its computed status, so
+            // `object clean` takes it again (P09-T10). Only that answer
+            // revives it.
+            let revived = verified == Verified::Exists && current == Status::Gone && ran_check;
+            was_revived.set(revived);
+            let requested = if revived {
+                Some((Status::Active, REVIVED))
+            } else {
+                (verified != Verified::Exists).then_some((Status::Cleaned, why.as_str()))
+            };
             // The check stamps `status_checked_at` only when it confirms
             // the stored status; a change to `cleaned` stamps it anyway.
-            let confirms = match verified {
-                Verified::Gone => true,
-                Verified::Exists => !matches!(current, Status::Cleaned | Status::Gone),
-                Verified::Unverifiable => false,
-            };
+            let confirms = revived
+                || match verified {
+                    Verified::Gone => true,
+                    Verified::Exists => !matches!(current, Status::Cleaned | Status::Gone),
+                    Verified::Unverifiable => false,
+                };
+            // A revival by an unattributed caller needs validation, as any
+            // write by such a caller does (design §5; P09 review m4).
+            let flag = (revived && caller.source == Source::Unattributed).then_some(true);
             Ok(MarkCleaned {
-                object: Self::refresh(tx, id, requested, None, confirms, &now)?,
+                object: Self::refresh(tx, id, requested, flag, confirms, &now)?,
                 verified,
+                check_refused: check_refused.clone(),
             })
         })?;
+        if was_revived.get() {
+            return Err(BrotError::new(
+                ErrorCode::NotCleanable,
+                format!(
+                    "{id} was marked gone, but its check command says it exists; it is {} \
+                     again and the check was recorded",
+                    outcome.object.status
+                ),
+            )
+            .with_hint(if outcome.object.needs_validation {
+                // An unattributed revival needs validation first, which
+                // only an agent or a human may give.
+                format!(
+                    "from an agent session or a terminal, run 'brot object validate {id}', then \
+                     delete it with the command 'brot object clean {id}' prints, then retry"
+                )
+            } else {
+                format!("delete it with the command 'brot object clean {id}' prints, then retry")
+            }));
+        }
         if verified == Verified::Exists {
             return Err(BrotError::new(
                 ErrorCode::NotCleanable,

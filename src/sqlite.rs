@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bitrot_sanitation_core::model::{
-    ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, ClaimRow, Harness, HookEventRow,
-    Liveness, NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands, ObjectId,
-    ObjectLinkRow, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState,
-    RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess,
-    SessionRow, Source, StartSource, StatusUpdate,
+    Action, ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, ClaimRow, Harness,
+    HookEventRow, Liveness, NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands,
+    ObjectId, ObjectLinkRow, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow,
+    QuarantineState, RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow,
+    SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
 };
 use bitrot_sanitation_core::store::{
     HookEventStats, RegistrationStats, Store, StoreRead, StoreResult, StoreTx, claim_taken,
@@ -26,18 +26,17 @@ use rusqlite_migration::{M, Migrations};
 /// The default `busy_timeout` (design §3.1).
 pub const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
-/// Asks whether the caller wants to stop waiting (a pending SIGINT,
-/// SIGTERM or SIGHUP); checked while waiting on `migrate.lock` or a busy database.
-pub type Cancelled = Arc<dyn Fn() -> bool + Send + Sync>;
+/// Asks whether the caller wants to stop waiting: the code of a pending
+/// SIGINT, SIGTERM or SIGHUP (`BROT901` to `BROT903`), checked while
+/// waiting on `migrate.lock` or a busy database.
+pub type Cancelled = Arc<dyn Fn() -> Option<ErrorCode> + Send + Sync>;
 
 /// How often a blocked lock or busy wait re-checks [`Cancelled`].
 const WAIT_SLICE: Duration = Duration::from_millis(10);
 
-fn interrupted(what: &str) -> BrotError {
-    BrotError::new(
-        ErrorCode::Interrupted,
-        format!("interrupted while waiting for {what}"),
-    )
+/// The pending signal's own code (P09-T12), with what was being waited for.
+fn interrupted(code: ErrorCode, what: &str) -> BrotError {
+    BrotError::new(code, format!("interrupted while waiting for {what}"))
 }
 
 /// The embedded, forward-only migrations (design §4).
@@ -57,18 +56,19 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!("migrations/002_action_log_no_replace.sql")),
         M::up(include_str!("migrations/003_fk_indexes.sql")),
         M::up(include_str!("migrations/004_clean_claims.sql")),
+        M::up(include_str!("migrations/005_action_log_action_id.sql")),
     ])
 }
 
 /// The schema version this binary migrates to.
 #[must_use]
 pub fn latest_version() -> usize {
-    4
+    5
 }
 
 /// The oldest schema version whose rows fit the latest unchanged:
-/// migrations 2 and 3 add only a trigger and indexes, and migration 4 adds
-/// a table and nullable columns, so an export from v1, v2 or v3 imports as
+/// migrations 2, 3 and 5 add only a trigger and indexes, and migration 4
+/// adds a table and nullable columns, so an export from v1 to v4 imports as
 /// it is.
 pub const ROWS_FIT_FROM: i64 = 1;
 
@@ -137,6 +137,8 @@ fn migrate(conn: &mut Connection, db: &Path, cancelled: &Cancelled) -> Result<()
         let backup = backup_path(&backups, from);
         tracing::info!(from, to = latest_version(), backup = %backup.display(), "migrating database");
         fs::create_dir_all(&backups)
+            // `VACUUM INTO` accepts an existing empty file.
+            .and_then(|()| create_private(&backup))
             .and_then(|()| {
                 let target = backup
                     .to_str()
@@ -182,8 +184,8 @@ fn lock_beside(db: &Path, cancelled: &Cancelled) -> Result<File, BrotError> {
                 ));
             }
         }
-        if cancelled() {
-            return Err(interrupted("migrate.lock"));
+        if let Some(code) = cancelled() {
+            return Err(interrupted(code, "migrate.lock"));
         }
         std::thread::sleep(WAIT_SLICE);
     }
@@ -203,7 +205,7 @@ fn set_busy_handler(
             start = Instant::now();
         }
         let waited = start.elapsed();
-        if waited >= busy || cancelled() {
+        if waited >= busy || cancelled().is_some() {
             return false;
         }
         std::thread::sleep(WAIT_SLICE.min(busy - waited));
@@ -231,6 +233,37 @@ fn ensure_wal(conn: &Connection, db: &Path, cancelled: &Cancelled) -> Result<(),
         .map_err(|e| db_error_at("journal_mode", &e))?;
     drop(lock);
     Ok(())
+}
+
+/// Create `path` empty with mode 0600 if it does not exist (P09-T01, P06
+/// review F13): SQLite would create it 0644, and the database and its
+/// backups hold every check command's argument vector and bounded output.
+/// SQLite gives `-wal` and `-shm` the database file's own mode. An
+/// existing file is left as it is and never opened for writing here, so a
+/// read-only database still opens (P09 review M1).
+fn create_private(path: &Path) -> std::io::Result<()> {
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match options.open(path) {
+        Ok(_) => Ok(()),
+        // `O_EXCL` does not follow a symlink: a link whose target does not
+        // exist yet also answers "exists". Create the target 0600 through
+        // the link then (P09 confirmation review); an existing target is
+        // still never opened for writing.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match std::fs::metadata(path) {
+            Err(m) if m.kind() == std::io::ErrorKind::NotFound => {
+                let mut through = File::options();
+                through.write(true).create(true).truncate(false);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut through, 0o600);
+                through.open(path).map(drop)
+            }
+            _ => Ok(()),
+        },
+        Err(e) => Err(e),
+    }
 }
 
 fn backup_path(dir: &Path, from: i64) -> PathBuf {
@@ -261,16 +294,17 @@ impl SqliteStore {
     /// # Errors
     /// As [`Self::open`].
     pub fn open_with_timeout(path: &Path, busy: Duration) -> Result<Self, BrotError> {
-        Self::open_interruptible(path, busy, Arc::new(|| false))
+        Self::open_interruptible(path, busy, Arc::new(|| None))
     }
 
     /// [`Self::open_with_timeout`] whose waits on `migrate.lock` and on a
-    /// busy database end early once `cancelled` returns true; the busy
-    /// wait then fails as `SQLITE_BUSY` would, and the lock wait with
-    /// `BROT901`.
+    /// busy database end early once `cancelled` returns a signal's code;
+    /// the busy wait then fails as `SQLITE_BUSY` would, and the lock wait
+    /// with that code.
     ///
     /// # Errors
-    /// As [`Self::open`], plus `BROT901` when cancelled waiting for the lock.
+    /// As [`Self::open`], plus `BROT901`, `BROT902` or `BROT903` (the
+    /// pending signal's) when cancelled waiting for the lock.
     pub fn open_interruptible(
         path: &Path,
         busy: Duration,
@@ -280,6 +314,8 @@ impl SqliteStore {
             fs::create_dir_all(dir)
                 .map_err(|e| BrotError::new(ErrorCode::Io, format!("{}: {e}", dir.display())))?;
         }
+        create_private(path)
+            .map_err(|e| BrotError::new(ErrorCode::Io, format!("{}: {e}", path.display())))?;
         let mut conn = Connection::open(path).map_err(|e| db_error(&e))?;
         set_busy_handler(&mut conn, busy, &cancelled).map_err(|e| db_error(&e))?;
         ensure_wal(&conn, path, &cancelled)?;
@@ -841,6 +877,16 @@ impl StoreRead for Db<'_> {
                 action_row,
             ),
         }
+    }
+
+    fn newest_action(&self, kind: Action) -> StoreResult<Option<ActionRow>> {
+        self.one(
+            &format!(
+                "SELECT {ACTION_COLS} FROM action_log WHERE action = ?1 ORDER BY id DESC LIMIT 1"
+            ),
+            [kind.as_str()],
+            action_row,
+        )
     }
 
     fn session(&self, id: SessionId) -> StoreResult<Option<SessionRow>> {

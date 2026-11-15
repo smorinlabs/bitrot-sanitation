@@ -8,6 +8,10 @@ use bitrot_sanitation::sqlite::{SqliteStore, latest_version};
 use bitrot_sanitation_core::ErrorCode;
 use rusqlite::Connection;
 
+/// What migration 5 adds, taken away again: turns a fresh database into a
+/// v4 one (design §3.2 "Migration 5").
+const UNDO_V5: &str = "DROP INDEX action_log_action_id;";
+
 /// What migration 4 adds, taken away again: turns a fresh database into a
 /// v3 one (design §3.2 "Migration 4").
 const UNDO_V4: &str = "DROP INDEX quarantine_items_one_live; DROP TABLE clean_claims; \
@@ -60,6 +64,7 @@ fn a_v1_database_upgrades_to_latest() {
     let db = support::fresh_db("v1");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V5).unwrap();
     conn.execute_batch(UNDO_V4).unwrap();
     conn.execute_batch(
         "DROP TRIGGER action_log_no_replace; DROP INDEX notes_object_id; \
@@ -100,6 +105,7 @@ fn a_v2_database_upgrades_to_v3_with_a_backup() {
     let db = support::fresh_db("v2");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V5).unwrap();
     conn.execute_batch(UNDO_V4).unwrap();
     conn.execute_batch(
         "DROP INDEX IF EXISTS notes_object_id; DROP INDEX IF EXISTS object_links_dst; \
@@ -216,6 +222,7 @@ fn a_v3_database_upgrades_to_v4_with_a_backup() {
     let db = support::fresh_db("v3");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V5).unwrap();
     conn.execute_batch(UNDO_V4).unwrap();
     conn.execute_batch(
         "INSERT INTO objects VALUES (1,'file',NULL,'file:/w/a','{\"path\":\"/w/a\"}','cleaned',\
@@ -229,7 +236,7 @@ fn a_v3_database_upgrades_to_v4_with_a_backup() {
     drop(conn);
 
     drop(SqliteStore::open(&db).unwrap());
-    assert_eq!(user_version(&db), 4);
+    assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
     let conn = Connection::open(&db).unwrap();
     let columns = |table: &str| -> Vec<String> {
         let mut stmt = conn
@@ -294,6 +301,52 @@ fn a_v3_database_upgrades_to_v4_with_a_backup() {
     );
 }
 
+/// The plan of the query `newest_action` runs (src/sqlite.rs), joined.
+fn newest_action_plan(conn: &Connection) -> String {
+    conn.prepare(
+        "EXPLAIN QUERY PLAN SELECT * FROM action_log \
+         WHERE action = 'import' ORDER BY id DESC LIMIT 1",
+    )
+    .expect("prepare the plan")
+    .query_map([], |r| r.get::<_, String>(3))
+    .expect("run the plan")
+    .collect::<Result<Vec<_>, _>>()
+    .expect("read the plan")
+    .join("; ")
+}
+
+/// P09 review m1: a v4 database (as released in 0.6.0) gains migration 5,
+/// the `action_log_action_id` index, with a v4 backup taken first; the
+/// newest action of a kind is then a seek, not a scan of the action log.
+#[test]
+fn a_v4_database_upgrades_to_v5_with_a_backup() {
+    let db = support::fresh_db("v4");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V5).unwrap();
+    conn.execute_batch("PRAGMA user_version = 4;").unwrap();
+    assert_eq!(newest_action_plan(&conn), "SCAN action_log");
+    drop(conn);
+
+    drop(SqliteStore::open(&db).unwrap());
+    assert_eq!(user_version(&db), 5);
+    let conn = Connection::open(&db).unwrap();
+    assert_eq!(
+        newest_action_plan(&conn),
+        "SEARCH action_log USING INDEX action_log_action_id (action=?)"
+    );
+    let backups = support::files_in(&db.parent().unwrap().join("backups"));
+    assert!(
+        backups.iter().any(|b| b
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("brot-v4-")),
+        "{backups:?}"
+    );
+}
+
 /// P05-TS24: the one-live index refuses a second `pending` or `held` row
 /// for one object at the SQL level, and allows any number of ended ones.
 #[test]
@@ -340,7 +393,7 @@ fn the_read_only_open_never_creates_migrates_or_writes() {
     use bitrot_sanitation_core::store::{self, Store};
     use std::sync::Arc;
     use std::time::Duration;
-    let never: Cancelled = Arc::new(|| false);
+    let never: Cancelled = Arc::new(|| None);
     let open = |db: &std::path::Path| {
         SqliteStore::open_read_only(db, Duration::from_millis(100), Arc::clone(&never))
     };
@@ -406,7 +459,7 @@ fn the_unmigrated_open_never_creates_or_migrates() {
     use bitrot_sanitation::sqlite::{Cancelled, Unmigrated};
     use std::sync::Arc;
     use std::time::Duration;
-    let never: Cancelled = Arc::new(|| false);
+    let never: Cancelled = Arc::new(|| None);
     let open = |db: &std::path::Path| {
         SqliteStore::open_unmigrated(db, Duration::from_millis(100), Arc::clone(&never))
     };
@@ -453,7 +506,7 @@ fn side_files(db: &std::path::Path) -> Vec<String> {
 #[test]
 fn the_unmigrated_open_treats_a_dangling_symlink_as_missing() {
     use bitrot_sanitation::sqlite::{Cancelled, Unmigrated};
-    let never: Cancelled = std::sync::Arc::new(|| false);
+    let never: Cancelled = std::sync::Arc::new(|| None);
     let dir = support::temp_dir("unmigrated-link");
     let db = dir.join("brot.db");
     std::os::unix::fs::symlink(dir.join("nowhere.db"), &db).unwrap();
@@ -469,7 +522,7 @@ fn the_unmigrated_open_treats_a_dangling_symlink_as_missing() {
 fn the_unmigrated_open_never_removes_existing_side_files() {
     use bitrot_sanitation::sqlite::{Cancelled, Unmigrated};
     use bitrot_sanitation_core::store::{self, Store};
-    let never: Cancelled = std::sync::Arc::new(|| false);
+    let never: Cancelled = std::sync::Arc::new(|| None);
     for behind in [false, true] {
         let db = support::fresh_db("unmigrated-side");
         drop(SqliteStore::open(&db).unwrap());
@@ -545,7 +598,7 @@ fn the_unmigrated_open_never_removes_existing_side_files() {
 #[test]
 fn the_unmigrated_open_does_not_checkpoint_on_close() {
     use bitrot_sanitation::sqlite::{Cancelled, Unmigrated};
-    let never: Cancelled = std::sync::Arc::new(|| false);
+    let never: Cancelled = std::sync::Arc::new(|| None);
     let db = support::fresh_db("unmigrated-ckpt");
     drop(SqliteStore::open(&db).unwrap());
     // Another process writes and exits without checkpointing.
@@ -588,7 +641,7 @@ fn the_unmigrated_open_does_not_checkpoint_on_close() {
 #[test]
 fn the_unmigrated_open_finds_side_files_through_a_symlink() {
     use bitrot_sanitation::sqlite::{Cancelled, Unmigrated};
-    let never: Cancelled = std::sync::Arc::new(|| false);
+    let never: Cancelled = std::sync::Arc::new(|| None);
     let real = support::fresh_db("unmigrated-real");
     drop(SqliteStore::open(&real).unwrap());
     // Leftovers beside the real file, as a crashed process leaves them.

@@ -392,7 +392,20 @@ fn ts23_no_child_inherits_the_lock_descriptor() {
     assert!(alive(grandchild));
     drop(lock);
     let again = std::fs::File::open(&lock_path).unwrap();
-    again.try_lock().expect("no git descendant holds the lock");
+    // A sibling test in this process may fork a child while `lock` is
+    // open; that child keeps a copy of the close-on-exec descriptor, and so
+    // the lock, until its exec. Retry for up to 2 s, below the grandchild's
+    // 5 s `STUB_GIT_LINGER` (P09 review m7).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while let Err(e) = again.try_lock() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a git descendant holds the lock: {e:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Retaken while the grandchild still runs: it does not hold the lock.
+    assert!(alive(grandchild), "the grandchild ended before the retake");
     let _ = rustix::process::kill_process(
         rustix::process::Pid::from_raw(grandchild).unwrap(),
         rustix::process::Signal::KILL,

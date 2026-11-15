@@ -42,6 +42,9 @@ struct State {
     link_times: std::collections::BTreeMap<(SessionId, SessionId, String), String>,
     /// `id_floor.<table>` (see [`crate::dbio::ID_FLOOR_PREFIX`]).
     floors: std::collections::BTreeMap<String, i64>,
+    /// How many times the whole action log was read (`actions(None)`),
+    /// shared by every copy of this state (P09-T06).
+    whole_log_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The next key after the highest in use, as SQLite assigns a rowid; a
@@ -186,12 +189,25 @@ impl StoreRead for State {
     }
 
     fn actions(&self, object: Option<ObjectId>) -> StoreResult<Vec<ActionRow>> {
+        if object.is_none() {
+            self.whole_log_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(self
             .actions
             .iter()
             .filter(|a| object.is_none_or(|o| a.object_id == Some(o)))
             .cloned()
             .collect())
+    }
+
+    fn newest_action(&self, kind: Action) -> StoreResult<Option<ActionRow>> {
+        Ok(self
+            .actions
+            .iter()
+            .filter(|a| a.action == kind)
+            .max_by_key(|a| a.id.map(|i| i.0))
+            .cloned())
     }
 
     fn session(&self, id: SessionId) -> StoreResult<Option<SessionRow>> {
@@ -882,6 +898,19 @@ impl InMemoryStore {
                 ..State::default()
             }),
         }
+    }
+}
+
+impl InMemoryStore {
+    /// How many times the whole action log has been read
+    /// (`actions(None)`), for tests that a call uses a targeted query.
+    #[must_use]
+    pub fn whole_action_log_reads(&self) -> usize {
+        self.state
+            .lock()
+            .expect("in-memory store lock")
+            .whole_log_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

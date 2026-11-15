@@ -2,6 +2,9 @@
 source: tests/migrations.rs
 expression: "rows.join(\"\\n\\n\")"
 ---
+-- index action_log_action_id
+CREATE INDEX action_log_action_id ON action_log(action, id);
+
 -- index action_log_object_ts
 CREATE INDEX action_log_object_ts ON action_log(object_id, ts);
 

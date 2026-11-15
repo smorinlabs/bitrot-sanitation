@@ -20,8 +20,8 @@ use crate::config::DeleteMode;
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    BlockerState, NewQuarantineItem, ObjectId, ObjectRow, QuarantineItemId, QuarantineState,
-    Source, Status,
+    BlockerId, BlockerState, NewQuarantineItem, ObjectId, ObjectRow, QuarantineItemId,
+    QuarantineState, Source, Status,
 };
 use crate::ports::{CleanPorts, EvalPorts, LockMode, LockName};
 use crate::service::clean_tx::ClaimSpec;
@@ -80,6 +80,10 @@ pub(super) struct Planned {
     pub plan_mode: DeleteMode,
     /// The registry's `machine_id`.
     pub machine_id: String,
+    /// The blockers whose stale answer stage 7's override of
+    /// `unevaluated-blocker` cleared, as the `override` action records
+    /// them; step 10b honours the override for these only (P09 review m5).
+    pub cleared_unevaluated: Vec<BlockerId>,
 }
 
 impl Run<'_, '_> {
@@ -230,14 +234,20 @@ impl Run<'_, '_> {
         // Stage 3's rule for what step 2c left out (P06 review M1), raised
         // here because only stage 5 says whether the plan claims: a print
         // changes nothing, so it trusts a stored answer of any age.
-        if plan.claims()
-            && let Some(r) = unevaluated(&fresh.not_evaluated, svc.clock.now())
-        {
-            collected.push(r);
-        }
+        let stale = if plan.claims() {
+            stale_unevaluated(&fresh.not_evaluated, svc.clock.now())
+        } else {
+            Vec::new()
+        };
+        collected.extend(unevaluated_refusal(&stale));
         let gate = overrides::gate(&collected, self.req.overrides);
         let stage5 = plan.clone();
         let approved = plan.approve(&gate.cleared);
+        let cleared_unevaluated = if approved.cleared.contains(&RefusalKey::UnevaluatedBlocker) {
+            stale.iter().map(|(b, _)| *b).collect()
+        } else {
+            Vec::new()
+        };
         let mut view = plan_view::build(&ViewInput {
             object: id,
             plan: &approved.plan,
@@ -268,6 +278,7 @@ impl Run<'_, '_> {
             stage5,
             plan_mode: mode.unwrap_or(DeleteMode::Quarantine),
             machine_id,
+            cleared_unevaluated,
         })
     }
 
@@ -299,6 +310,13 @@ impl Run<'_, '_> {
                     ))),
                     crate::clean::git::Listing::CannotTell(e) => Err(e),
                 }
+            }
+            // A way out for one wrongly marked gone (P09-T10).
+            Status::Gone if crate::service::cloud::has_check(row) => {
+                Err(not_cleanable(format!("{id} is gone")).with_hint(format!(
+                    "if it still exists, run 'brot object mark-cleaned {id}': it runs the check \
+                     command again, and an answer of exists makes it active again"
+                )))
             }
             Status::Quarantined => Err(not_cleanable(format!(
                 "{id} is quarantined; restore it ('brot object restore {id}') or purge it"
@@ -503,12 +521,22 @@ impl Run<'_, '_> {
             }
             let actor = svc.actor(tx, self.caller, &now)?;
             let detail: Option<Value> = (!p.gate.cleared.is_empty()).then(|| {
-                overrides::detail(
+                let mut d = overrides::detail(
                     &p.approved,
                     &self.flags,
                     actor.session_id().map(|s| s.to_string()),
                     self.caller.source.as_str(),
-                )
+                );
+                // Which blockers `unevaluated-blocker` cleared (P09 review m5).
+                if let (false, Some(m)) = (p.cleared_unevaluated.is_empty(), d.as_object_mut()) {
+                    let ids: Vec<String> = p
+                        .cleared_unevaluated
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect();
+                    m.insert("unevaluated_blockers".to_owned(), json!(ids));
+                }
+                d
             });
             let backup_ref = plan.backup_refs.first().map(|r| r.name.as_str());
             svc.claim_tx(
@@ -568,6 +596,35 @@ impl Run<'_, '_> {
         Ok(())
     }
 
+    /// Step 10b's stale unevaluated blockers: each blocker step 2c left out,
+    /// with its state and last evaluation read from the store now, not from
+    /// the stage-2 snapshot, less those stage 7's override cleared (P09
+    /// review m5).
+    fn unevaluated_now(
+        &self,
+        id: ObjectId,
+        p: &Planned,
+    ) -> Result<Vec<(BlockerId, String)>, BrotError> {
+        let rows = store::read(self.svc.store, |r| r.blockers(Some(id)))?;
+        let now: Vec<NotEvaluated> = p
+            .view
+            .not_evaluated
+            .iter()
+            .filter_map(|b| {
+                let row = rows.iter().find(|r| r.id == b.blocker)?;
+                Some(NotEvaluated {
+                    state: row.state,
+                    last_evaluated_at: row.last_evaluated_at.clone(),
+                    last_result: row.last_result.clone(),
+                    ..b.clone()
+                })
+            })
+            .collect();
+        let mut stale = stale_unevaluated(&now, self.svc.clock.now());
+        stale.retain(|(b, _)| !p.cleared_unevaluated.contains(b));
+        Ok(stale)
+    }
+
     /// Steps 10b to 10d, with the release path on every failure before a
     /// point of no return.
     fn after_claim(
@@ -590,6 +647,32 @@ impl Run<'_, '_> {
         }
         // Step 10b.
         if let Err(e) = host.verify() {
+            return Err(self.release(id, e));
+        }
+        // Stage 7's freshness rule for what step 2c left out, judged again
+        // now, on each blocker's state and evaluation as stored now: a
+        // prompt left open can make a fresh answer stale (P09-T13). Stage
+        // 7's override clears only the blockers it recorded; a rerun raises
+        // the key at stage 7 for any other (P09 review m5).
+        let stale = match self.unevaluated_now(id, p) {
+            Ok(stale) => stale,
+            Err(e) => return Err(self.release(id, e)),
+        };
+        if let Some(r) = unevaluated_refusal(&stale) {
+            let mut e = BrotError::new(
+                ErrorCode::TargetChanged,
+                format!(
+                    "{id} changed since it was checked: {}: {}; the claim was released",
+                    r.key, r.message
+                ),
+            );
+            // The override was given but stage 7 did not need it, so it was
+            // not recorded; the rerun raises the key there (P09 review m6).
+            if self.req.overrides.contains(&RefusalKey::UnevaluatedBlocker) {
+                e = e.with_hint(
+                    "run the same command again: the override is recorded when it is needed",
+                );
+            }
             return Err(self.release(id, e));
         }
         ports.checkpoints.reach(Checkpoint::AfterReverify);
@@ -703,14 +786,13 @@ impl Run<'_, '_> {
 /// not a setting (P06 review M1, owner decision A).
 pub const UNEVALUATED_FRESH_FOR: jiff::SignedDuration = jiff::SignedDuration::from_secs(600);
 
-/// `BROT503:unevaluated-blocker` for every `satisfied` blocker of
-/// `skipped` whose last evaluation is not an answer (`true`) within
-/// [`UNEVALUATED_FRESH_FOR`] of `now`: never evaluated, one that gave no
-/// answer (an `unknown` keeps the state but proves nothing), older,
-/// unreadable, or in the future (fail closed). `None` when every one is
-/// fresh.
-fn unevaluated(skipped: &[NotEvaluated], now: jiff::Timestamp) -> Option<Refusal> {
-    let stale: Vec<String> = skipped
+/// Every `satisfied` blocker of `skipped` whose last evaluation is not an
+/// answer (`true`) within [`UNEVALUATED_FRESH_FOR`] of `now`: never
+/// evaluated, one that gave no answer (an `unknown` keeps the state but
+/// proves nothing), older, unreadable, or in the future (fail closed). Each
+/// with its line for [`unevaluated_refusal`].
+fn stale_unevaluated(skipped: &[NotEvaluated], now: jiff::Timestamp) -> Vec<(BlockerId, String)> {
+    skipped
         .iter()
         .filter(|b| b.state == BlockerState::Satisfied)
         .filter_map(|b| {
@@ -737,13 +819,19 @@ fn unevaluated(skipped: &[NotEvaluated], now: jiff::Timestamp) -> Option<Refusal
                     }
                 },
             };
-            Some(format!(
-                "{} ({}, {}, {when})",
-                b.blocker, b.condition, b.state
+            Some((
+                b.blocker,
+                format!("{} ({}, {}, {when})", b.blocker, b.condition, b.state),
             ))
         })
-        .collect();
+        .collect()
+}
+
+/// `BROT503:unevaluated-blocker` naming every blocker of `stale`; `None`
+/// when there is none.
+fn unevaluated_refusal(stale: &[(BlockerId, String)]) -> Option<Refusal> {
     (!stale.is_empty()).then(|| {
+        let stale: Vec<&str> = stale.iter().map(|(_, line)| line.as_str()).collect();
         Refusal::new(
             RefusalKey::UnevaluatedBlocker,
             format!(

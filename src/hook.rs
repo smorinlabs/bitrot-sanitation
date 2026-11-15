@@ -438,7 +438,7 @@ fn drain_stdin() {
 fn open_store(dirs: Option<&Dirs>) -> Result<SqliteStore, String> {
     let dirs = dirs.ok_or_else(|| "no home directory".to_owned())?;
     let path = database_path(dirs, std::env::var_os("BROT_DB"));
-    match SqliteStore::open_unmigrated(&path, HOOK_BUSY_TIMEOUT, Arc::new(|| false)) {
+    match SqliteStore::open_unmigrated(&path, HOOK_BUSY_TIMEOUT, Arc::new(|| None)) {
         Ok(Unmigrated::Current(s)) => Ok(s),
         // No path: `hook.log` never holds one (E6).
         Ok(Unmigrated::Missing) => Err("no database; a hook never creates one".to_owned()),

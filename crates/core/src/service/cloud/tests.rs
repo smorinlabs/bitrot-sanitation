@@ -872,6 +872,315 @@ fn a_notice_names_the_check_command_and_its_setter_before_it_runs() {
     assert_eq!(w.check_runs(other)[0]["exit"], "refused");
 }
 
+/// P09-T08: when a signal is already pending, no "running the check
+/// command" notice is given, nothing runs and no row is written, in
+/// `object mark-cleaned`, `doctor --fix` and `blocker evaluate` alike; the
+/// operation stops with that signal's code.
+#[test]
+fn no_notice_when_a_pending_signal_cancels_the_start() {
+    let w = World::new();
+    w.command
+        .answer("/opt/stub/check", CommandExit::Cancelled)
+        .with_pending_signal(ErrorCode::Terminated);
+    let id = w.cloud(API, Some(&["/opt/stub/check"]));
+    let e = w
+        .svc()
+        .object_mark_cleaned(&agent(), id, None, w.run())
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Terminated, "mark-cleaned");
+    let (forge, live, config) = (
+        FakeForge::new(),
+        FakeLiveness::new(),
+        crate::fakes::FakeHarnessConfig::new(),
+    );
+    let e = w
+        .svc()
+        .doctor(
+            &human(),
+            &doctor_request(&forge, &live, &config, w.run(), true),
+        )
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Terminated, "doctor --fix");
+    let b = w.cloud("gcp/p/r/t/b", None);
+    block_on_cloud(&w, b, API);
+    let e = w
+        .svc()
+        .blocker_evaluate(&human(), Scope::All, &forge, w.run())
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Terminated, "blocker evaluate");
+    assert_eq!(*w.notices.lock().unwrap(), Vec::<String>::new());
+    assert!(w.check_runs(id).is_empty());
+    assert_eq!(w.status(id), Status::Active);
+}
+
+/// P09-T06: who set a command is read with a targeted query for the newest
+/// `import` action; `object clean` and a check run never read the whole
+/// action log for it.
+#[test]
+fn who_set_a_command_never_reads_the_whole_action_log() {
+    let w = World::new();
+    w.command.answer("/opt/stub/check", CommandExit::Code(2));
+    let printed = w.cloud("gcp/p/r/t/printed", Some(&["/opt/stub/check"]));
+    let checked = w.cloud(API, Some(&["/opt/stub/check"]));
+    let before = w.store.whole_action_log_reads();
+    w.clean(printed).unwrap();
+    w.svc()
+        .object_mark_cleaned(&agent(), checked, None, w.run())
+        .unwrap();
+    assert_eq!(w.command.calls().len(), 1, "the check ran");
+    assert_eq!(w.store.whole_action_log_reads(), before);
+}
+
+/// P09-T09 (owner decision via the coordinator): after `db import` the
+/// object's source reads `imported by <importer>`, as `set by:` does, never
+/// the imported registration row's own trust (here edited to `human`). A
+/// registration made on this machine afterwards counts with its own trust.
+#[test]
+fn an_imported_object_reads_imported_by_its_importer() {
+    let mut src = World::new();
+    src.store = InMemoryStore::with_machine_id("source-machine");
+    let id = src
+        .svc()
+        .register_with(&agent(), &cloud_req(API), &update(true, None, None))
+        .unwrap()
+        .object
+        .id;
+    let mut dump = src.svc().db_export().unwrap();
+    for table in ["registrations", "action_log"] {
+        for row in dump.tables.get_mut(table).unwrap() {
+            let key = if table == "registrations" {
+                "source"
+            } else {
+                "trust"
+            };
+            row.insert(key.to_owned(), serde_json::json!("human"));
+        }
+    }
+    let w = World::new();
+    w.svc().db_import(&agent(), &dump).unwrap();
+    let o = w.svc().object_view(id).unwrap().summary;
+    assert_eq!(o.trust, None, "an imported row's trust is no evidence");
+    let by = o.imported_by.expect("imported");
+    assert!(by.imported);
+    assert_eq!((by.trust, by.session.is_some()), (Source::Agent, true));
+    assert!(
+        by.describe().starts_with("imported by agent, session"),
+        "{by:?}"
+    );
+    let listed = w
+        .svc()
+        .object_list(
+            &agent(),
+            &crate::service::ListQuery {
+                scope: Scope::All,
+                statuses: Vec::new(),
+                types: Vec::new(),
+                sort: crate::service::SortBy::default(),
+            },
+        )
+        .unwrap();
+    assert_eq!(listed[0].imported_by.as_ref(), Some(&by));
+
+    // A registration on this machine after the import counts as itself.
+    let other = Caller {
+        session: Some(SessionRef::Harness(Harness::ClaudeCode, "s-2".to_owned())),
+        source: Source::Agent,
+    };
+    w.svc()
+        .register_with(&other, &cloud_req(API), &CommandsUpdate::default())
+        .unwrap();
+    let o = w.svc().object_view(id).unwrap().summary;
+    assert_eq!(o.trust, Some(Source::Agent));
+    assert_eq!(o.imported_by, Some(by));
+    assert_eq!(o.registrations, 2);
+
+    // An object never imported has no such field.
+    let fresh = World::new();
+    let id = fresh.cloud(API, None);
+    let o = fresh.svc().object_view(id).unwrap().summary;
+    assert_eq!((o.trust, o.imported_by), (Some(Source::Human), None));
+}
+
+/// P09-T10 (P06 integration review m6): a cloud object wrongly marked
+/// `gone` gets out through `object mark-cleaned`. When its check command
+/// answers "exists" (exit 0), the same write returns it to its computed
+/// status (`active`, or `blocked` with an open blocker) and the call still
+/// fails with `BROT503`, whose hint now points to `object clean`, which
+/// takes it again. Any other answer revives nothing: gone (exit 1) cleans
+/// it, unknown or a refused command records it unverifiable, a signal
+/// writes nothing.
+#[test]
+fn a_gone_cloud_object_whose_check_says_it_exists_is_active_again() {
+    let w = World::new();
+    let gone = |id: ObjectId| {
+        store::write(&w.store, |tx| {
+            tx.set_status(
+                id,
+                &crate::model::StatusUpdate {
+                    status: Status::Gone,
+                    reason: "doctor: the check command says it is gone".to_owned(),
+                    needs_validation: false,
+                    checked_at: "2026-11-12T09:00:00.000Z".to_owned(),
+                    now: "2026-11-12T09:00:00.000Z".to_owned(),
+                },
+            )
+        })
+        .unwrap();
+    };
+    w.command
+        .answer("/opt/stub/exists", CommandExit::Code(0))
+        .answer("/opt/stub/unknown", CommandExit::Code(2));
+    let id = w.cloud(API, Some(&["/opt/stub/exists"]));
+    gone(id);
+    assert!(
+        w.clean(id)
+            .unwrap_err()
+            .hint
+            .unwrap()
+            .contains("brot object mark-cleaned")
+    );
+    let e = w
+        .svc()
+        .object_mark_cleaned(&agent(), id, None, w.run())
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotCleanable);
+    assert!(e.message.contains("active again"), "{e:?}");
+    assert!(e.hint.unwrap().contains(&format!("brot object clean {id}")));
+    assert_eq!(w.status(id), Status::Active);
+    let row = store::read(&w.store, |r| r.object(id)).unwrap().unwrap();
+    assert_eq!(
+        row.status_reason,
+        "mark-cleaned: its check command says it exists"
+    );
+    assert_eq!(
+        w.clean(id).unwrap().outcome,
+        "printed",
+        "object clean takes it again"
+    );
+
+    // With an open blocker it comes back blocked.
+    let b = w.cloud("gcp/p/r/t/b", Some(&["/opt/stub/exists"]));
+    w.svc()
+        .blocker_add(
+            &agent(),
+            b,
+            &BlockerSpec::Agent {
+                text: "wait".to_owned(),
+                reference: None,
+            },
+            None,
+        )
+        .unwrap();
+    gone(b);
+    let e = w
+        .svc()
+        .object_mark_cleaned(&agent(), b, None, w.run())
+        .unwrap_err();
+    assert!(e.message.contains("it is blocked again"), "{e:?}");
+    assert_eq!(w.status(b), Status::Blocked);
+
+    // No answer revives nothing.
+    let u = w.cloud("gcp/p/r/t/u", Some(&["/opt/stub/unknown"]));
+    gone(u);
+    let m = w
+        .svc()
+        .object_mark_cleaned(&agent(), u, None, w.run())
+        .unwrap();
+    assert_eq!(
+        (m.verified, w.status(u)),
+        (Verified::Unverifiable, Status::Cleaned)
+    );
+}
+
+/// Put `id` in `status`, as a write by `doctor` or an earlier mark-cleaned
+/// would have.
+fn set_status(w: &World, id: ObjectId, status: Status) {
+    store::write(&w.store, |tx| {
+        tx.set_status(
+            id,
+            &crate::model::StatusUpdate {
+                status,
+                reason: format!("test: {status}"),
+                needs_validation: false,
+                checked_at: "2026-11-12T09:00:00.000Z".to_owned(),
+                now: "2026-11-12T09:00:00.000Z".to_owned(),
+            },
+        )
+    })
+    .unwrap();
+}
+
+/// P09 review m3: only a check command's answer revives, and only a `gone`
+/// object. A `gone` file found present again by `locate` is not revived
+/// (it is `still exists`, and stays `gone`); a `cleaned` cloud object whose
+/// check command says it exists is not revived either.
+#[test]
+fn only_a_gone_cloud_objects_check_command_revives_it() {
+    let w = World::new();
+    w.fs.file("/w/f");
+    let mut file = cloud_req("/w/f");
+    file.type_key = "file".to_owned();
+    let f = w.svc().register(&agent(), &file).unwrap().object.id;
+    set_status(&w, f, Status::Gone);
+    let e = w
+        .svc()
+        .object_mark_cleaned(&agent(), f, None, w.run())
+        .unwrap_err();
+    assert!(e.message.contains("still exists"), "{e:?}");
+    assert_eq!(w.status(f), Status::Gone);
+
+    w.command.answer("/opt/stub/exists", CommandExit::Code(0));
+    let c = w.cloud(API, Some(&["/opt/stub/exists"]));
+    set_status(&w, c, Status::Cleaned);
+    let e = w
+        .svc()
+        .object_mark_cleaned(&agent(), c, None, w.run())
+        .unwrap_err();
+    assert!(e.message.contains("still exists"), "{e:?}");
+    assert_eq!(w.status(c), Status::Cleaned);
+}
+
+/// P09 review m4 (coordinator decision): a revival by an unattributed
+/// caller (no session, no terminal) sets `needs_validation`, as any write
+/// by such a caller does (design §5); an agent's revival leaves it clear.
+#[test]
+fn an_unattributed_revival_needs_validation() {
+    let w = World::new();
+    w.command.answer("/opt/stub/exists", CommandExit::Code(0));
+    let unattributed = Caller {
+        session: None,
+        source: Source::Unattributed,
+    };
+    let needs = |id: ObjectId| {
+        store::read(&w.store, |r| r.object(id))
+            .unwrap()
+            .unwrap()
+            .needs_validation
+    };
+    for (caller, flagged, locator) in [
+        (unattributed, true, "gcp/p/r/t/u"),
+        (agent(), false, "gcp/p/r/t/a"),
+    ] {
+        let id = w.cloud(locator, Some(&["/opt/stub/exists"]));
+        set_status(&w, id, Status::Gone);
+        let e = w
+            .svc()
+            .object_mark_cleaned(&caller, id, None, w.run())
+            .unwrap_err();
+        assert!(e.message.contains("active again"), "{e:?}");
+        assert_eq!(w.status(id), Status::Active);
+        assert_eq!(needs(id), flagged, "{:?}", caller.source);
+        // The hint leads somewhere the caller can go: validation first
+        // when the revival needs it.
+        let hint = e.hint.clone().unwrap_or_default();
+        assert_eq!(
+            hint.contains(&format!("brot object validate {id}")),
+            flagged,
+            "{hint}"
+        );
+    }
+}
+
 /// Review F9 (first question): a cloud object with no delete command (one
 /// registered before P06) is refused by `object clean` with `BROT503`,
 /// whose hint says how to set one.
