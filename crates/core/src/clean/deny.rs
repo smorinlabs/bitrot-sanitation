@@ -40,6 +40,28 @@ pub struct DenyList {
     /// with the paths inside its git directory, for a root they name in
     /// either form.
     pub unprotected: Vec<PathBuf>,
+    /// The `.brot/` directory of the project file this run loaded, also
+    /// one of `prefixes`: a match on it says so (P14 loose end 1).
+    pub project_config: Option<PathBuf>,
+}
+
+/// Why a path is protected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Denial {
+    /// The entry or rule that matched, for a person.
+    pub why: String,
+    /// Whether it matched the `.brot/` directory of this run's project
+    /// config, which a run started elsewhere does not load.
+    pub project_config: bool,
+}
+
+impl Denial {
+    fn new(why: String) -> Self {
+        Self {
+            why,
+            project_config: false,
+        }
+    }
 }
 
 /// The prefixes of FR-DEL-3a under `/`.
@@ -327,6 +349,7 @@ pub(crate) struct Resolved {
     exact: Vec<(PathBuf, Vec<Key>)>,
     prefixes: Vec<(PathBuf, Vec<Key>)>,
     unprotected: Vec<PathBuf>,
+    project_config: Option<PathBuf>,
 }
 
 impl DenyList {
@@ -381,6 +404,7 @@ impl DenyList {
         ]);
         prefixes.extend(env.config_paths.iter().cloned());
         prefixes.extend(loaded);
+        let project_config = config.sources.project_dir().map(normalize);
         for e in &config.deny.prefixes {
             prefixes.push(expand(e, home)?);
         }
@@ -389,6 +413,7 @@ impl DenyList {
             exact,
             prefixes,
             unprotected,
+            project_config,
         })
     }
 
@@ -418,6 +443,7 @@ impl DenyList {
             exact: both(&self.exact)?,
             prefixes: both(&self.prefixes)?,
             unprotected,
+            project_config: self.project_config.clone(),
         })
     }
 
@@ -426,7 +452,7 @@ impl DenyList {
     ///
     /// # Errors
     /// `BROT101` when `realpath` fails for a reason other than not-found.
-    pub fn matches(&self, path: &Path, fs: &dyn FsPort) -> Result<Option<String>, BrotError> {
+    pub fn matches(&self, path: &Path, fs: &dyn FsPort) -> Result<Option<Denial>, BrotError> {
         self.resolve(fs)?.matches(path, fs)
     }
 }
@@ -447,7 +473,7 @@ impl Resolved {
         &self,
         path: &Path,
         fs: &dyn FsPort,
-    ) -> Result<Option<String>, BrotError> {
+    ) -> Result<Option<Denial>, BrotError> {
         let path = normalize(path);
         let mut sources = vec![path.clone()];
         // The source's own realpath: its directory components resolved,
@@ -473,21 +499,43 @@ impl Resolved {
         Ok(None)
     }
 
-    fn matches_one(&self, source: &Path, fs: &dyn FsPort) -> Result<Option<String>, BrotError> {
+    fn matches_one(&self, source: &Path, fs: &dyn FsPort) -> Result<Option<Denial>, BrotError> {
         let k = key(source);
         for (entry, forms) in &self.exact {
             if forms.contains(&k) {
-                return Ok(Some(format!("the deny entry {}", entry.display())));
+                return Ok(Some(Denial::new(format!(
+                    "the deny entry {}",
+                    entry.display()
+                ))));
             }
         }
         for (entry, forms) in &self.prefixes {
             if forms.iter().any(|f| k.starts_with(f)) {
-                return Ok(Some(format!(
+                if self.project_config.as_ref() == Some(entry) {
+                    return Ok(Some(Denial {
+                        why: format!(
+                            "{} is the .brot/ directory of this run's project config",
+                            entry.display()
+                        ),
+                        project_config: true,
+                    }));
+                }
+                return Ok(Some(Denial::new(format!(
                     "the deny prefix {} and everything under it",
                     entry.display()
-                )));
+                ))));
             }
         }
+        Ok(self.matches_rule(source, &k, fs)?.map(Denial::new))
+    }
+
+    /// The rules checked on the path itself.
+    fn matches_rule(
+        &self,
+        source: &Path,
+        k: &Key,
+        fs: &dyn FsPort,
+    ) -> Result<Option<String>, BrotError> {
         if k.iter().any(|c| is_beside_area(c)) {
             return Ok(Some("a .brot-quarantine-<uid> area".to_owned()));
         }

@@ -640,6 +640,13 @@ mod slow {
         let o = lab.run_in(&f.wt, &["object", "clean", &id]);
         o.assert_code(5, "BROT505");
         assert!(o.text().contains(".brot"), "{}", o.text());
+        assert!(
+            o.text().contains(
+                "run it from outside the worktree (its .brot/ is this run's project config)"
+            ),
+            "{}",
+            o.text()
+        );
         lab.snapshot().assert_same(&before, "the refused clean");
         assert!(f.wt.join(".brot/brot_config.toml").exists());
         // From the primary checkout: an ordinary tracked directory.
