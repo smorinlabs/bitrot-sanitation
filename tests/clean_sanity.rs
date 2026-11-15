@@ -388,3 +388,49 @@ fn a_separate_git_dir_work_tree_refuses_in_every_mode() {
         "the git directory is untouched"
     );
 }
+
+/// Review 3 (R3-M1), on real git: a live linked worktree with a checked-out
+/// submodule, itself holding a nested submodule, raises nothing from the
+/// submodules in stage 6 (their git directories live under the worktree's
+/// administrative entry, `<common>/worktrees/<wt>/modules/`), as a
+/// worktree plan and as a directory plan of the submodule checkout.
+#[test]
+fn r3_a_worktree_with_checked_out_submodules_passes_stage_6() {
+    let w = World::new("sanity-wt-sub");
+    let inner = w.base.join("inner");
+    repo(&inner);
+    let lib = w.base.join("lib");
+    repo(&lib);
+    git(
+        &lib,
+        &["submodule", "add", "-q", inner.to_str().unwrap(), "inner"],
+    );
+    git(&lib, &["commit", "-q", "-m", "add inner"]);
+    let app = w.base.join("app");
+    repo(&app);
+    git(
+        &app,
+        &["submodule", "add", "-q", lib.to_str().unwrap(), "lib"],
+    );
+    git(&app, &["commit", "-q", "-m", "add lib"]);
+    let wt = w.base.join("wt");
+    git(&app, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+    git(&wt, &["submodule", "update", "-q", "--init", "--recursive"]);
+    assert!(wt.join("lib/.git").is_file());
+    assert!(wt.join("lib/inner/.git").is_file());
+
+    let none = Config::default();
+    let r = w
+        .run(&worktree_plan(&wt, &app.join(".git")), &none)
+        .unwrap();
+    assert!(r.refusals.is_empty(), "{r:?}");
+    for root in [wt.join("lib"), wt.join("lib/inner")] {
+        assert!(w.run(&plan(&root), &none).is_ok(), "{root:?}");
+    }
+    // The same submodule checkout in the primary work tree, for contrast.
+    git(
+        &app,
+        &["submodule", "update", "-q", "--init", "--recursive"],
+    );
+    assert!(w.run(&plan(&app.join("lib")), &none).is_ok());
+}
