@@ -795,8 +795,14 @@ impl Services<'_> {
             .iter()
             .map(|g| req.clean.is_some() && gone_request(g.row.status, &g.existence).is_some())
             .collect();
-        store::write(self.store, |tx| {
-            super::liveness::apply_judged(tx, &report.sessions, &now)?;
+        let flagged = store::write(self.store, |tx| {
+            // The objects this run flags `orphaned` (review R4-N2: only a
+            // change this run made is its fix).
+            let flagged: BTreeSet<ObjectId> =
+                super::liveness::apply_judged(tx, &report.sessions, &now)?
+                    .orphaned
+                    .into_iter()
+                    .collect();
             // Read-only here too: reviving or creating the caller's
             // session would write facts the report did not show.
             let actor = observed_actor(tx, caller)?;
@@ -809,10 +815,10 @@ impl Services<'_> {
                 check.fixed = recovered.contains(&g.row.id)
                     || (!*later
                         && g.row.status != Status::Cleaning
-                        && self.fix_one(tx, actor, check, g, &now)?);
+                        && self.fix_one(tx, actor, check, g, flagged.contains(&g.row.id), &now)?);
             }
             self.log(tx, actor, Action::Doctor, None, &detail(&report), &now)?;
-            Ok(())
+            Ok(flagged)
         })?;
         if let Some(ports) = req.clean {
             for ((check, g), later) in report
@@ -822,7 +828,8 @@ impl Services<'_> {
                 .zip(&deferred)
             {
                 if *later {
-                    check.fixed = self.fix_gone_locked(caller, ports, check, g, &now)?;
+                    let flagged = flagged.contains(&g.row.id);
+                    check.fixed = self.fix_gone_locked(caller, ports, check, g, flagged, &now)?;
                 }
             }
         }
@@ -843,6 +850,7 @@ impl Services<'_> {
         ports: &crate::ports::CleanPorts<'_>,
         check: &mut ObjectCheck,
         g: &mut Gathered,
+        flagged: bool,
         now: &str,
     ) -> Result<bool, BrotError> {
         let id = g.row.id;
@@ -873,7 +881,7 @@ impl Services<'_> {
                 g.existence = Existence::Unknown("busy".to_owned());
                 return store::write(self.store, |tx| {
                     let actor = observed_actor(tx, caller)?;
-                    self.fix_one(tx, actor, check, g, now)
+                    self.fix_one(tx, actor, check, g, flagged, now)
                 });
             }
         };
@@ -894,7 +902,7 @@ impl Services<'_> {
         g.existence = again;
         let fixed = store::write(self.store, |tx| {
             let actor = observed_actor(tx, caller)?;
-            self.fix_one(tx, actor, check, g, now)
+            self.fix_one(tx, actor, check, g, flagged, now)
         })?;
         // Released only after the commit.
         drop(guard);
@@ -1116,13 +1124,18 @@ impl Services<'_> {
     /// Write one object's corrections inside the `--fix` transaction, after
     /// liveness and evaluations were recorded; re-checks the stored status,
     /// so the gone rule applies to what is stored now. Appends a
-    /// `doctor-fix` action and returns `true` when anything changed.
+    /// `doctor-fix` action and returns `true` when this run changed
+    /// anything: the status against the one read here, not at the start
+    /// (review R4-N2: another process may have written it in between),
+    /// and `orphaned` when this run flagged it (`flagged`) or this write
+    /// changed it.
     fn fix_one(
         &self,
         tx: &mut dyn StoreTx,
         actor: Actor,
         check: &ObjectCheck,
         g: &Gathered,
+        flagged: bool,
         now: &str,
     ) -> Result<bool, BrotError> {
         let Some(row) = tx.object(g.row.id)? else {
@@ -1140,7 +1153,7 @@ impl Services<'_> {
         }
         let after = require_object(tx, row.id)?;
         let blockers_changed = check.blockers.iter().any(|b| b.computed != b.stored);
-        let changed = after.status != g.row.status || after.orphaned != g.row.orphaned;
+        let changed = after.status != row.status || after.orphaned != row.orphaned || flagged;
         if !(changed || blockers_changed) {
             return Ok(false);
         }
@@ -1150,7 +1163,7 @@ impl Services<'_> {
             Action::DoctorFix,
             Some(row.id),
             &json!({
-                "from": g.row.status,
+                "from": row.status,
                 "to": after.status,
                 "reason": after.status_reason,
                 "orphaned": after.orphaned,
@@ -2262,6 +2275,107 @@ mod fix_tests {
             .is_none(),
             "doctor creates no session"
         );
+    }
+
+    /// Changes an object's stored status the first time doctor reads the
+    /// harness configurations: after the run read its rows and located
+    /// them, before its write transaction (as another process would).
+    struct ChangesStatusMeanwhile<'a> {
+        store: &'a InMemoryStore,
+        object: ObjectId,
+        to: Status,
+        done: std::sync::atomic::AtomicBool,
+        inner: crate::fakes::FakeHarnessConfig,
+    }
+
+    impl crate::ports::HarnessConfigPort for ChangesStatusMeanwhile<'_> {
+        fn hook_config(&self, harness: Harness) -> crate::harness_config::HookConfig {
+            if !self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                store::write(self.store, |tx| {
+                    tx.set_status(
+                        self.object,
+                        &StatusUpdate {
+                            status: self.to,
+                            reason: "another process".to_owned(),
+                            needs_validation: false,
+                            checked_at: "t".to_owned(),
+                            now: "t".to_owned(),
+                        },
+                    )
+                })
+                .unwrap();
+            }
+            self.inner.hook_config(harness)
+        }
+    }
+
+    /// Review R4-N2: a status another process wrote between the run's
+    /// read and its transaction is not this run's fix: no `fixed`, no
+    /// `doctor-fix` row.
+    #[test]
+    fn a_status_written_meanwhile_by_another_process_is_not_reported_fixed() {
+        let w = W::new();
+        let human = Caller {
+            session: None,
+            source: Source::Human,
+        };
+        let o = w.register(&human, "/w/a");
+        w.fs.remove("/w/a");
+        let meanwhile = ChangesStatusMeanwhile {
+            store: &w.store,
+            object: o,
+            to: Status::Gone,
+            done: std::sync::atomic::AtomicBool::new(false),
+            inner: crate::fakes::FakeHarnessConfig::new(),
+        };
+        let r = w
+            .svc()
+            .doctor(
+                &human,
+                &DoctorRequest {
+                    checks: crate::service::NO_CHECKS,
+                    scope: Scope::All,
+                    object: None,
+                    types: Vec::new(),
+                    fix: true,
+                    discover: false,
+                    evaluate: true,
+                    stale_after: DEFAULT_STALE_AFTER,
+                    forge: &w.forge,
+                    liveness: &w.live,
+                    warn: &|_| {},
+                    database: DatabaseCheck::new(
+                        "/d",
+                        None,
+                        SchemaCheck {
+                            found: 2,
+                            latest: 2,
+                            state: SchemaState::Current,
+                        },
+                    ),
+                    harness_config: &meanwhile,
+                    scoped: false,
+                    clean: None,
+                    assume_lost: None,
+                },
+            )
+            .unwrap();
+        assert!(meanwhile.done.load(std::sync::atomic::Ordering::SeqCst));
+        let check = r.objects.iter().find(|c| c.id == o).unwrap();
+        assert!(check.fix_recommended, "the run saw active, found missing");
+        assert!(!check.fixed, "the other process made the change");
+        let fixes = store::read(&w.store, |r| r.actions(Some(o)))
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.action == Action::DoctorFix)
+            .count();
+        assert_eq!(fixes, 0);
+        // The same run with nothing in between does report it.
+        let w = W::new();
+        let o = w.register(&human, "/w/a");
+        w.fs.remove("/w/a");
+        let r = w.run(&human, true);
+        assert!(r.objects.iter().find(|c| c.id == o).unwrap().fixed);
     }
 
     /// The binding status rules, as `--fix` writes them.
