@@ -156,7 +156,13 @@ pub fn build(v: &ViewInput<'_>) -> PlanView {
             Some(m) => m
                 .entries
                 .iter()
-                .map(|e| d(&root.join(&e.rel)))
+                .map(|e| {
+                    if e.rel.as_os_str().is_empty() {
+                        d(root)
+                    } else {
+                        d(&root.join(&e.rel))
+                    }
+                })
                 .collect::<Vec<_>>(),
             None => vec![format!("{} (must be absent)", d(root))],
         })
@@ -215,6 +221,18 @@ pub fn lines(p: &PlanView) -> Vec<String> {
     let mut out = vec![format!("  mode: {}", p.mode)];
     for e in &p.effects {
         let name = e["effect"].as_str().unwrap_or_default();
+        if name == "PrintCommand" {
+            // brot runs nothing: the quoted command, then what to do after
+            // it, one line each (the `then` text may hold several).
+            out.push(format!(
+                "  run: {}",
+                e["command"].as_str().unwrap_or_default()
+            ));
+            for l in e["then"].as_str().unwrap_or_default().lines() {
+                out.push(format!("  then: {l}"));
+            }
+            continue;
+        }
         let rest: Vec<String> = e
             .as_object()
             .into_iter()
