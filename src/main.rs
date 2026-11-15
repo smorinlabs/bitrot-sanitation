@@ -32,6 +32,7 @@ use bitrot_sanitation::trash::MacTrash;
 use bitrot_sanitation::{BUILD_INFO, config, crash, database_path, logging};
 use bitrot_sanitation_cli::{
     CallEnv, CliError, DatabaseFacts, OutputFormat, Runtime, UnmigratedStore, render_failure,
+    write_warning,
 };
 use bitrot_sanitation_core::clean::CleanEnv;
 use bitrot_sanitation_core::ports::{CleanPorts, SignalDeferral, SignalPort};
@@ -499,12 +500,12 @@ impl Parts {
                 // hand (P08-T02).
                 &|w| {
                     bitrot_sanitation::refresh::log_line(w);
-                    let _ = writeln!(io::stderr().lock(), "warning: {w}");
+                    let _ = write_warning(&mut io::stderr().lock(), w);
                 }
             } else {
                 &|w| {
                     // A broken stderr does not fail the command.
-                    let _ = writeln!(io::stderr().lock(), "warning: {w}");
+                    let _ = write_warning(&mut io::stderr().lock(), w);
                 }
             },
             load_config: &load_config,
