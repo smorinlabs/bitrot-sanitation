@@ -144,3 +144,48 @@ fn a_refused_check_command_is_reported_on_screen() {
         "{marked}"
     );
 }
+
+/// P09-T04 (decision): a check command runs with its working directory
+/// fixed to `/`, so a relative script argument never resolves against the
+/// caller's directory. Here `./check.sh` in the caller's directory would
+/// exit 1 ("gone"); from `/` it is not found, so the result is unknown,
+/// and the `check-run` row records `cwd: "/"`.
+#[test]
+fn a_check_command_runs_in_the_root_directory() {
+    let s = Sandbox::new("p09-cwd");
+    let caller_dir = s.dir.join("caller");
+    std::fs::create_dir_all(&caller_dir).unwrap();
+    std::fs::write(caller_dir.join("check.sh"), "exit 1\n").unwrap();
+    let mut c = s.cmd(&[
+        "object",
+        "register",
+        "gcp/p/r/t/x",
+        "--type",
+        "cloud",
+        "--delete-command",
+        r#"["/bin/echo","delete"]"#,
+    ]);
+    c.env("CLAUDE_CODE_SESSION_ID", "s-1").assert().success();
+    support::set_check_as_human(&s.db, 1, r#"["/bin/sh","./check.sh"]"#);
+    let out = s
+        .cmd_in(Some(&caller_dir))
+        .args(["object", "mark-cleaned", "obj_1", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(doc["verified"], "unverifiable", "{doc}");
+    let conn = rusqlite::Connection::open(&s.db).unwrap();
+    let detail: String = conn
+        .query_row(
+            "SELECT detail FROM action_log WHERE action = 'check-run'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let run: serde_json::Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(run["cwd"], "/", "{run}");
+    assert_eq!(run["exit"], 127, "{run}");
+}
