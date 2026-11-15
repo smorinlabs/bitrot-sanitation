@@ -164,19 +164,37 @@ fn ts09_every_guarded_writer_refuses_a_cleaning_object() {
 }
 
 /// A fresh directory outside every git work tree: the hook registers no
-/// file inside one (FR-OBJ-9a), and the test sandbox is one. Nothing in it
-/// is moved or deleted.
-fn outside_repo(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "brot-lane-a-{label}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::canonicalize(&dir).unwrap()
+/// file inside one (FR-OBJ-9a), and the test sandbox is one. The test
+/// creates it and removes it again when the guard drops; nothing else in
+/// it is moved or deleted.
+struct OutsideRepo(PathBuf);
+
+impl OutsideRepo {
+    fn new(label: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "brot-lane-a-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(std::fs::canonicalize(&dir).unwrap())
+    }
+}
+
+impl Drop for OutsideRepo {
+    fn drop(&mut self) {
+        // Only the directory this test made, by its unique name.
+        if self
+            .0
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("brot-lane-a-"))
+        {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 }
 
 fn hook(sb: &Sandbox, file: &Path) {
@@ -205,7 +223,8 @@ fn hook_log(sb: &Sandbox) -> String {
 #[test]
 fn ts09_a_hook_registration_inside_a_cleaning_root_records_nothing() {
     let sb = Sandbox::new("guards-hook");
-    let base = outside_repo("hook");
+    let guard = OutsideRepo::new("hook");
+    let base = guard.0.clone();
     let job = base.join("job");
     std::fs::create_dir_all(&job).unwrap();
     assert_eq!(register(&sb, &job, "directory").0, 0);
@@ -251,7 +270,8 @@ fn ts12_registration_checks_the_type_on_disk() {
     assert_eq!(register(&sb, &file, "directory").0, 2);
     assert_eq!(register(&sb, &sb.dir.join("work/later"), "directory").0, 0);
     // Through the hook: a file write whose path is a directory.
-    let base = outside_repo("type");
+    let guard = OutsideRepo::new("type");
+    let base = guard.0.clone();
     hook(&sb, &base);
     assert_eq!(count(&sb.db, "SELECT count(*) FROM objects"), 1);
     assert!(hook_log(&sb).contains("BROT201"), "{}", hook_log(&sb));

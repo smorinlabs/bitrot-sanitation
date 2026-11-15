@@ -22,7 +22,10 @@ use super::deny::{Key, key};
 use super::model::CleanPlan;
 use super::sanity::SanityReport;
 use crate::error::{BrotError, ErrorCode};
-use crate::model::{BlockerState, ObjectId, ObjectRow, QuarantineState, Status};
+use crate::model::{
+    Action, BlockerState, ObjectId, ObjectRow, QuarantineRow, QuarantineState, RegistrationId,
+    Source, Status,
+};
 use crate::ports::Ports;
 use crate::store::StoreRead;
 use crate::types::{Existence, Locator, TypeRegistry};
@@ -99,12 +102,97 @@ fn locate(o: &ObjectRow, types: &TypeRegistry, ports: &Ports<'_>) -> Result<Exis
     t.locate(&loc, ports)
 }
 
-/// Whether nothing about `o` was recorded after `moved_at`.
-fn nothing_newer(read: &dyn StoreRead, o: ObjectId, moved_at: &str) -> Result<bool, BrotError> {
-    let regs = read.registrations(o).map_err(storage)?;
-    let blockers = read.blockers(Some(o)).map_err(storage)?;
-    Ok(regs.iter().all(|r| r.created_at.as_str() <= moved_at)
-        && blockers.iter().all(|b| b.created_at.as_str() <= moved_at))
+/// What was recorded about a quarantined object after its row became
+/// `held` (exception 1 of step 6e, and the purge's "nothing newer" rule).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AfterHold {
+    /// Each registration recorded after the hold, oldest first, with its
+    /// source (`None` for a registration ID the action does not name).
+    pub registrations: Vec<(Option<RegistrationId>, Source)>,
+    /// The number of blockers added after the hold.
+    pub blockers: usize,
+}
+
+impl AfterHold {
+    /// Whether nothing was recorded after the hold.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.registrations.is_empty() && self.blockers == 0
+    }
+}
+
+/// Which registrations and blockers were recorded about `row`'s object
+/// after `row` became `held`, by the action log's own order, never by a
+/// clock.
+///
+/// The order is exact because:
+/// - only `finish_tx` (step 10d, and the recovery that ends a claim as
+///   `quarantined`) moves a row to `held`, and in the same transaction it
+///   appends the object's `clean` action; while the row stays `held` no
+///   other `clean` action is written for the object (a quarantined object
+///   cannot be claimed), so the object's newest `clean` action is the
+///   hold's watermark;
+/// - every registration (`record_registration`, CLI and hook) appends a
+///   `register` action, and every blocker (`insert_blocker`, `blocker add`
+///   and `register --blocked-by-*`) a `blocker-add` action, in its own
+///   write transaction;
+/// - write transactions are serialized and `action_log.id` grows with
+///   each append (`INTEGER PRIMARY KEY`, append-only), so an action
+///   committed after the hold has a larger ID than the watermark. An
+///   import copies the IDs with the rows, so the order survives it.
+///
+/// # Errors
+/// `BROT000` when the row is not `held` or no `clean` action marks its
+/// hold (the order cannot be told, so the caller must refuse); storage
+/// failure.
+pub fn recorded_after_hold(
+    read: &dyn StoreRead,
+    row: &QuarantineRow,
+) -> Result<AfterHold, BrotError> {
+    let unknown = |why: &str| {
+        BrotError::new(
+            ErrorCode::Unexpected,
+            format!(
+                "{}: what was recorded after its hold cannot be told: {why}",
+                row.object_id
+            ),
+        )
+    };
+    if row.state != QuarantineState::Held {
+        return Err(unknown("its quarantine row is not held"));
+    }
+    let actions = read.actions(Some(row.object_id)).map_err(storage)?;
+    let id = |a: &crate::model::ActionRow| a.id.map_or(i64::MIN, |i| i.0);
+    let watermark = actions
+        .iter()
+        .filter(|a| a.action == Action::Clean)
+        .map(id)
+        .max()
+        .ok_or_else(|| unknown("no clean action marks the hold"))?;
+    let mut after: Vec<&crate::model::ActionRow> =
+        actions.iter().filter(|a| id(a) > watermark).collect();
+    after.sort_by_key(|a| id(a));
+    let rows = read.registrations(row.object_id).map_err(storage)?;
+    let mut out = AfterHold::default();
+    for a in after {
+        match a.action {
+            Action::Register => {
+                let reg: Option<RegistrationId> =
+                    serde_json::from_str::<serde_json::Value>(&a.detail)
+                        .ok()
+                        .and_then(|d| d.get("registration")?.as_str()?.parse().ok());
+                // The registration row's own source; the action's trust
+                // level (the same actor) when the row is not named.
+                let source = reg
+                    .and_then(|id| rows.iter().find(|r| r.id == id))
+                    .map_or(a.trust, |r| r.source);
+                out.registrations.push((reg, source));
+            }
+            Action::BlockerAdd => out.blockers += 1,
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 /// Exception 1: the `held` row's `moved_at` when the child passes.
@@ -131,7 +219,9 @@ fn exception_one(
     if locate(o, types, ports)? != Existence::Gone {
         return Ok(None);
     }
-    Ok(nothing_newer(read, o.id, &moved_at)?.then_some(moved_at))
+    Ok(recorded_after_hold(read, &row)?
+        .is_empty()
+        .then_some(moved_at))
 }
 
 /// Step 6e for the object `object` and its plan.
@@ -258,11 +348,17 @@ pub fn recheck(
         ));
     }
     for (id, moved_at) in &before.passed_quarantined {
-        let row = read.live_quarantine_item(*id).map_err(storage)?;
-        let same = row.is_some_and(|r| {
-            r.state == QuarantineState::Held && r.moved_at.as_deref() == Some(moved_at)
-        });
-        if !same || !nothing_newer(read, *id, moved_at)? {
+        let row = read
+            .live_quarantine_item(*id)
+            .map_err(storage)?
+            .filter(|r| {
+                r.state == QuarantineState::Held && r.moved_at.as_deref() == Some(moved_at)
+            });
+        let unchanged = match row {
+            Some(r) => recorded_after_hold(read, &r)?.is_empty(),
+            None => false,
+        };
+        if !unchanged {
             return Err(changed(&format!(
                 "{id} changed since it passed exception 1"
             )));
@@ -431,8 +527,24 @@ mod tests {
                     },
                     None,
                     at,
+                )?;
+                log(tx, id, Action::BlockerAdd, "{}", at)
+            })
+            .unwrap();
+        }
+
+        /// A registration as `record_registration` writes it: the row and
+        /// its `register` action, stamped `at`.
+        fn reregister(&self, id: ObjectId, source: Source, at: &str) {
+            store::write(&self.store, |tx| {
+                let reg = tx.insert_registration(id, None, source, "test", at)?;
+                log(
+                    tx,
+                    id,
+                    Action::Register,
+                    &serde_json::json!({ "registration": reg }).to_string(),
+                    at,
                 )
-                .map(|_| ())
             })
             .unwrap();
         }
@@ -447,7 +559,9 @@ mod tests {
                     now: T0.to_owned(),
                 })?;
                 tx.set_quarantine_marker(q, QuarantineMarker::Verified, Some(T1))?;
-                tx.set_quarantine_state(q, QuarantineState::Held, T1)
+                tx.set_quarantine_state(q, QuarantineState::Held, T1)?;
+                // Step 10d's `clean` action, in the same transaction.
+                log(tx, id, Action::Clean, "{}", T1)
             })
             .unwrap();
         }
@@ -506,6 +620,31 @@ mod tests {
             let (plan, _) = self.plan();
             store::read(&self.store, |r| Ok(recheck(r, leader, &plan, before))).unwrap()
         }
+    }
+
+    fn log(
+        tx: &mut dyn StoreTx,
+        id: ObjectId,
+        action: Action,
+        detail: &str,
+        at: &str,
+    ) -> store::StoreResult<()> {
+        let machine_id = tx.machine_id()?;
+        tx.append_action(&crate::model::ActionRow {
+            id: None,
+            ts: at.to_owned(),
+            action,
+            object_id: Some(id),
+            session_id: None,
+            harness: None,
+            trust: Source::Human,
+            hostname: "h".to_owned(),
+            machine_id,
+            os_user: "u".to_owned(),
+            brot_version: "0".to_owned(),
+            detail: detail.to_owned(),
+        })
+        .map(|_| ())
     }
 
     fn leader(w: &World) -> ObjectId {
@@ -593,6 +732,77 @@ mod tests {
         let c = w.add("file", &[("path", "/w/job/out.csv")], Status::Quarantined);
         w.held(c, "/w/job/out.csv", "/q/item");
         assert_eq!(w.find(l).unwrap_err().code, ErrorCode::NotCleanable);
+    }
+
+    fn held_row(w: &World, id: ObjectId) -> QuarantineRow {
+        store::read(&w.store, |r| r.live_quarantine_item(id))
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Review finding 2: "after the hold" is the action log's order, not
+    /// the clock. Registrations stamped equal to and earlier than
+    /// `moved_at` but recorded after the hold count; one recorded before
+    /// does not.
+    #[test]
+    fn recorded_after_hold_orders_by_the_action_log() {
+        let w = World::new();
+        let c = w.add("file", &[("path", "/w/job/moved.csv")], Status::Quarantined);
+        w.reregister(c, Source::Agent, T0);
+        w.held(c, "/w/job/moved.csv", "/q/item");
+        let row = held_row(&w, c);
+        let none = store::read(&w.store, |r| Ok(recorded_after_hold(r, &row)))
+            .unwrap()
+            .unwrap();
+        assert!(none.is_empty(), "{none:?}");
+        w.reregister(c, Source::Hook, T1);
+        w.reregister(c, Source::Agent, T0);
+        w.blocker(c, T0);
+        let row = held_row(&w, c);
+        let after = store::read(&w.store, |r| Ok(recorded_after_hold(r, &row)))
+            .unwrap()
+            .unwrap();
+        let sources: Vec<Source> = after.registrations.iter().map(|r| r.1).collect();
+        assert_eq!(sources, [Source::Hook, Source::Agent]);
+        assert!(after.registrations.iter().all(|r| r.0.is_some()));
+        assert_eq!(after.blockers, 1);
+        // Exception 1 sees them too.
+        let l = leader(&w);
+        assert_eq!(w.find(l).unwrap_err().code, ErrorCode::NotCleanable);
+    }
+
+    /// A row that is not `held`, or a hold without its `clean` action,
+    /// cannot be ordered: an error, never "nothing newer".
+    #[test]
+    fn recorded_after_hold_refuses_what_it_cannot_order() {
+        let w = World::new();
+        let c = w.add("file", &[("path", "/w/job/moved.csv")], Status::Quarantined);
+        store::write(&w.store, |tx| {
+            let q = tx.insert_quarantine_item(&NewQuarantineItem {
+                object_id: c,
+                original_path: "/w/job/moved.csv".to_owned(),
+                quarantine_path: "/q/item".to_owned(),
+                attempt_token: "tok".to_owned(),
+                now: T0.to_owned(),
+            })?;
+            tx.set_quarantine_marker(q, QuarantineMarker::Verified, Some(T1))?;
+            Ok(())
+        })
+        .unwrap();
+        let pending = held_row(&w, c);
+        let e = store::read(&w.store, |r| Ok(recorded_after_hold(r, &pending)))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Unexpected);
+        store::write(&w.store, |tx| {
+            tx.set_quarantine_state(pending.id, QuarantineState::Held, T1)
+        })
+        .unwrap();
+        let row = held_row(&w, c);
+        let e = store::read(&w.store, |r| Ok(recorded_after_hold(r, &row)))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Unexpected);
     }
 
     /// P05-TS12: a `keep` worktree located elsewhere whose repository lies
