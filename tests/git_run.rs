@@ -298,11 +298,11 @@ fn ts23_nonzero_exit_with_empty_stdout_is_not_a_pass() {
 fn stdin_and_output_pass_through() {
     let stub = Stub::new("gr-stdin", &[]);
     let got = stub.dir.join("stdin");
-    let big = "x".repeat(200_000);
+    let big = 200_000;
     let mut env = stub.env.clone();
     env.extend([
         ("STUB_GIT_STDIN".into(), got.clone().into()),
-        ("STUB_GIT_STDOUT".into(), big.clone().into()),
+        ("STUB_GIT_STDOUT_BYTES".into(), big.to_string().into()),
         ("STUB_GIT_STDERR".into(), "warn".into()),
     ]);
     let runner = BoundedGit::system().with_env(env);
@@ -313,7 +313,8 @@ fn stdin_and_output_pass_through() {
     };
     let out = runner.run(&c).unwrap();
     assert!(out.success());
-    assert_eq!(out.stdout.len(), big.len());
+    assert_eq!(out.stdout.len(), big);
+    assert!(out.stdout.iter().all(|b| *b == b'x'));
     assert_eq!(out.stderr, b"warn");
     assert_eq!(std::fs::read_to_string(&got).unwrap(), text);
 }
