@@ -187,7 +187,11 @@ fn a_check_command_runs_in_the_root_directory() {
         .unwrap();
     let run: serde_json::Value = serde_json::from_str(&detail).unwrap();
     assert_eq!(run["cwd"], "/", "{run}");
-    assert_eq!(run["exit"], 127, "{run}");
+    // The script is not found from `/`. The shell's status for that differs
+    // (127 from macOS's sh, 2 from dash, Linux's /bin/sh); what matters is
+    // that it is not 1 ("gone") and the answer is unknown.
+    assert_ne!(run["exit"], 1, "{run}");
+    assert_eq!(run["result"], "unknown", "{run}");
 }
 
 fn mode(path: &std::path::Path) -> u32 {
