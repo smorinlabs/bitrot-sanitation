@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::deny::{DenyList, Resolved, is_linked_worktree, normalize};
+use super::deny::{DenyList, Resolved, is_linked_worktree, normalize, separate_git_dir};
 use super::model::{CleanPlan, Effect, Refusal, RefusalKey, Root, WalkManifest};
 use super::walk::{MountTable, walk};
 use crate::error::{BrotError, ErrorCode};
@@ -205,6 +205,17 @@ fn check_entries(
                 ),
             ));
         }
+        if let Some(git_dir) = separate_git_dir(&ports.local, &dir)?
+            && !resolved.unprotects(&dir, fs)?
+        {
+            return Err(denied(
+                &dir,
+                &format!(
+                    "a primary repository root, with its git directory at {}",
+                    git_dir.display()
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -306,6 +317,11 @@ mod tests {
         fn run_with(&self, plan: &CleanPlan, config: &Config) -> Result<SanityReport, BrotError> {
             let deny = DenyList::build(&self.env, config).unwrap();
             run(plan, &self.ports(), &deny)
+        }
+
+        fn fs_realpath_kind(&self, p: &str) -> Option<std::io::ErrorKind> {
+            use crate::ports::FsPort;
+            self.fs.realpath(Path::new(p)).err().map(|e| e.kind())
         }
 
         fn run(&self, plan: &CleanPlan) -> Result<SanityReport, BrotError> {
@@ -480,6 +496,49 @@ mod tests {
             .symlink("/Users/s/tmp/job/l", "../JOB/secret");
         let r = w.run(&plan(&["/Users/s/tmp/job"])).unwrap();
         assert!(r.refusals.is_empty(), "{r:?}");
+    }
+
+    /// Review 2, item 2: a link whose target cannot be resolved for a
+    /// reason other than "missing" (here a symlink loop inside the tree,
+    /// whose lexical targets lie inside it) counts as escaping.
+    #[test]
+    fn an_unresolvable_link_target_counts_as_escaping() {
+        let w = World::new();
+        w.fs.dir("/Users/s/tmp/job")
+            .symlink("/Users/s/tmp/job/a", "b")
+            .symlink("/Users/s/tmp/job/b", "a");
+        let e = std::io::Error::from(std::io::ErrorKind::NotFound).kind();
+        let got = w.fs_realpath_kind("/Users/s/tmp/job/a");
+        assert_ne!(got, Some(e), "the loop must not read as missing");
+        let r = w.run(&plan(&["/Users/s/tmp/job"])).unwrap();
+        assert_eq!(r.refusals.len(), 1, "{r:?}");
+        assert_eq!(r.refusals[0].evidence.len(), 2, "{r:?}");
+    }
+
+    /// Coordinator's decision: the work tree of a `--separate-git-dir`
+    /// repository is a primary repository root, as a root and inside a
+    /// tree; unprotecting it by exact path lets it through.
+    #[test]
+    fn a_separate_git_dir_work_tree_is_a_repository_root() {
+        let w = World::new();
+        w.fs.write("/Users/s/gitdata/HEAD", b"ref: refs/heads/main")
+            .dir("/Users/s/gitdata/objects")
+            .dir("/Users/s/gitdata/refs")
+            .write("/Users/s/tmp/holder/repo/.git", b"gitdir: /Users/s/gitdata")
+            .file("/Users/s/tmp/holder/repo/README");
+        w.git.repo(FakeRepo {
+            common_dir: PathBuf::from("/Users/s/gitdata"),
+            worktrees: vec![PathBuf::from("/Users/s/tmp/holder/repo")],
+            ..FakeRepo::default()
+        });
+        for root in ["/Users/s/tmp/holder", "/Users/s/tmp/holder/repo"] {
+            let e = w.run(&plan(&[root])).unwrap_err();
+            assert_eq!(e.code, ErrorCode::DenyList, "{root}");
+            assert!(e.message.contains("primary repository root"), "{e:?}");
+        }
+        let mut c = Config::default();
+        c.deny.unprotect = vec!["/Users/s/tmp/holder/repo".into()];
+        assert!(w.run_with(&plan(&["/Users/s/tmp/holder"]), &c).is_ok());
     }
 
     /// Coordinator's decision: a bare repository is a repository root. A

@@ -202,6 +202,44 @@ pub fn is_linked_worktree(ports: &Ports<'_>, dir: &Path) -> Result<bool, BrotErr
     ))
 }
 
+/// The git directory of a primary work tree whose `.git` is a file
+/// (`git init --separate-git-dir`), when `dir` is one (coordinator's
+/// decision: such a work tree is a primary repository root for step 6d).
+/// That is: `.git` is a file (or symlink) naming a git directory that is a
+/// repository of its own (a `HEAD` file, `objects` and `refs`
+/// directories), holds no `commondir` (not a linked worktree), and is not
+/// a submodule's git directory (no `modules` component of its path whose
+/// parent is a git directory). `None` for anything else, including a
+/// `.git` whose git directory `git` cannot name (that case is a linked
+/// worktree for [`is_linked_worktree`], which refuses already).
+///
+/// # Errors
+/// `BROT101` when a path on the way cannot be read.
+pub fn separate_git_dir(ports: &Ports<'_>, dir: &Path) -> Result<Option<PathBuf>, BrotError> {
+    if !matches!(
+        kind(ports.fs, &dir.join(".git"))?,
+        Some(FileKind::File | FileKind::Symlink)
+    ) {
+        return Ok(None);
+    }
+    let Ok(git_dir) = ports.git.git_dir(dir) else {
+        return Ok(None);
+    };
+    if kind(ports.fs, &git_dir.join("commondir"))?.is_some() || !is_git_dir(ports.fs, &git_dir)? {
+        return Ok(None);
+    }
+    for a in git_dir.ancestors().skip(1) {
+        let parent = a.parent();
+        if a.file_name().is_some_and(|n| n == "modules")
+            && let Some(parent) = parent
+            && (parent.file_name().is_some_and(|n| n == ".git") || is_git_dir(ports.fs, parent)?)
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(git_dir))
+}
+
 /// The registration type check (design §9.4, from P05): a directory as
 /// `file`, a regular file as `directory`, or a linked worktree as
 /// `directory` is `BROT201`. A path that does not exist yet passes, and so
@@ -347,6 +385,11 @@ impl DenyList {
 }
 
 impl Resolved {
+    /// Whether `deny.unprotect` names `path` exactly, in either form.
+    pub(crate) fn unprotects(&self, path: &Path, fs: &dyn FsPort) -> Result<bool, BrotError> {
+        Ok(self.is_unprotected(&exact_forms(path, fs)?))
+    }
+
     /// Exact comparison: lifting a protection never ignores case.
     fn is_unprotected(&self, forms: &[PathBuf]) -> bool {
         forms.iter().any(|f| self.unprotected.contains(f))
