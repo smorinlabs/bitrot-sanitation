@@ -22,6 +22,7 @@ struct Script {
     existence: Option<Existence>,
     refusals: Vec<RefusalKey>,
     checks: usize,
+    locate_fails: bool,
 }
 
 /// A test double whose `locate` and `check` the test scripts.
@@ -41,6 +42,9 @@ impl ObjectType for Scripted {
     }
     fn locate(&self, _: &Locator, _: &Ports<'_>) -> Result<Existence, BrotError> {
         let s = self.0.lock().unwrap();
+        if s.locate_fails {
+            return Err(BrotError::new(ErrorCode::Io, "checking: permission denied"));
+        }
         Ok(s.existence.clone().unwrap_or(Existence::Exists))
     }
     fn check(&self, _: &ObjectView<'_>, _: &CheckPorts<'_>) -> Result<TypeCheck, BrotError> {
@@ -542,4 +546,60 @@ fn reraw_round_trips_every_builtin_type() {
         let again = w.locator(key, &reraw(&loc));
         assert_eq!(again, loc, "{key}");
     }
+}
+
+/// Step 2c: an evaluation cut short (the refresh deadline) refuses with
+/// `BROT502` and writes nothing; an unchecked blocker proves nothing.
+#[test]
+fn ts04_an_evaluation_cut_short_refuses() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.block_on_pr(id);
+    w.cw.forge.pr(PR, PrState::Merged).expire_after(0);
+    let before = w.snapshot();
+    assert_eq!(code(w.fresh(id, false)), "BROT502");
+    assert_eq!(w.snapshot(), before);
+}
+
+/// Step 2b: a `locate` error refuses with `BROT502` for every type; only
+/// an `Ok(Unknown)` consults [`UNKNOWN_BY_NATURE`].
+#[test]
+fn ts04_a_locate_error_refuses() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script.lock().unwrap().locate_fails = true;
+    let before = w.snapshot();
+    assert_eq!(code(w.fresh(id, false)), "BROT502");
+    assert_eq!(w.snapshot(), before);
+}
+
+/// TS18 through stage 2: "a `keep` object whose path is moved away stays
+/// `keep` ..., and is still `keep` when the path returns"; a
+/// `quarantined` object with its original absent stays `quarantined`.
+#[test]
+fn ts18_pinned_and_quarantined_objects_are_never_made_gone_by_stage_2() {
+    let w = World::new();
+    for status in [Status::Keep, Status::Quarantined, Status::Cleaned] {
+        let loc = w.locator("scripted", &RawLocator::new(status.to_string(), "/w"));
+        let id = w.insert(&loc, status);
+        for e in [Existence::Gone, Existence::Exists] {
+            w.script.lock().unwrap().existence = Some(e);
+            let before = w.snapshot();
+            assert_eq!(w.fresh(id, false).unwrap().status, status);
+            assert_eq!(w.snapshot(), before, "{status}");
+        }
+    }
+}
+
+/// Step 2a's path fallback with a correction: an `active` worktree whose
+/// directory was deleted refuses with `BROT502` and is corrected to
+/// `gone`.
+#[test]
+fn ts04_an_active_worktree_whose_directory_is_gone_becomes_gone() {
+    let w = World::new();
+    let loc = w.locator("worktree", &RawLocator::new("/r/x-wt", "/w"));
+    let id = w.insert(&loc, Status::Active);
+    w.cw.fs.remove("/r/x-wt");
+    assert_eq!(code(w.fresh(id, false)), "BROT502");
+    assert_eq!(w.row(id).status, Status::Gone);
 }

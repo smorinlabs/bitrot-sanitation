@@ -110,9 +110,12 @@ impl Services<'_> {
             &row.locator_json,
         )?;
         // 2b gathers first: 2a needs to know whether the thing is there.
-        let existence = t
-            .locate(&stored, &self.ports)
-            .unwrap_or_else(|e| Existence::Unknown(e.message));
+        let existence = t.locate(&stored, &self.ports).map_err(|e| {
+            stale(format!(
+                "{}: its existence cannot be confirmed: {}; nothing was written",
+                row.id, e.message
+            ))
+        })?;
         self.locator_form(t, &stored, &existence)?;
         if let Existence::Unknown(why) = &existence
             && !UNKNOWN_BY_NATURE.contains(&t.key())
@@ -127,12 +130,21 @@ impl Services<'_> {
         let candidates = store::read(self.store, |r| {
             evaluation_candidates(r, std::slice::from_ref(row))
         })?;
+        let wanted = candidates.len();
         let timed = self.evaluate_timed(candidates, deps.eval.forge);
         if deps.eval.forge.cancelled() {
             return Err(BrotError::new(
                 ErrorCode::Interrupted,
                 "interrupted; nothing was written",
             ));
+        }
+        if timed.len() < wanted {
+            // A blocker left unchecked proves nothing about its state.
+            return Err(stale(format!(
+                "{}: {} of {wanted} blockers could not be evaluated; nothing was written",
+                row.id,
+                wanted - timed.len()
+            )));
         }
         let (open, blockers_changed) = store::read(self.store, |r| {
             let mut open = 0;
