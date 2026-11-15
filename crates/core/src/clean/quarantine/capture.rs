@@ -207,8 +207,16 @@ pub(crate) fn capture<'a>(
             // Capture steps 2 and 3 under the shared area-marker lock.
             let mut hold =
                 AreaHold::take_shared(ports.locks, &ports.env.locks_dir()).map_err(release)?;
-            let a = make_attempt(cx, &area, kind, &parent, root, machine_id, item, &mut hold)
-                .map_err(release)?;
+            let a = make_attempt(
+                cx,
+                (&area, kind),
+                &parent,
+                root,
+                machine_id,
+                item,
+                &mut hold,
+            )
+            .map_err(release)?;
             let item_path = a.place.item_path();
             if let Err(e) = cx.host.capture_started(&a.area_id, &item_path) {
                 a.discard(fs);
@@ -273,8 +281,7 @@ fn baseline(root: &Path, cx: &ExecCx<'_>) -> Result<WalkManifest, BrotError> {
 /// `record.json`, flushed with its directory.
 fn make_attempt<'a>(
     cx: &ExecCx<'a>,
-    area: &Path,
-    kind: AreaKind,
+    (area, kind): (&Path, AreaKind),
     parent: &OpenDir<'a>,
     root: &Path,
     machine_id: &str,
