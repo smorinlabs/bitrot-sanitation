@@ -9,24 +9,28 @@
 //! `types/tests.rs`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::{
     CheckPorts, ClaimedItem, Condition, ExecCx, Existence, ObjectType, ObjectView, PlanPorts,
     RawLocator, Tri,
 };
-use crate::clean::{CleanEnv, CleanPlan, Effect, RefusalKey};
+use crate::clean::walk::{MountTable, walk};
+use crate::clean::{CleanEnv, CleanPlan, Effect, RefusalKey, WalkManifest};
 use crate::config::DeleteMode;
 use crate::fakes::{
     FakeCheckpoints, FakeForge, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun, FakeLocks,
     FakeSignals, FakeTrash, FixedClock, FixedTokens, FsOp, RecordingHost,
 };
 use crate::model::{ObjectId, QuarantineItemId, Status};
-use crate::ports::{CleanPorts, EvalPorts, GitClass, Ports};
+use crate::ports::{CleanPorts, EvalPorts, GitClass, OpenDir, Ports};
 
 /// Every fake one contract case runs against.
 pub struct ContractWorld {
-    /// Filesystem (every filesystem port and the mount table).
-    pub fs: FakeFs,
+    /// Filesystem (every filesystem port and the mount table). Shared, so
+    /// a fixture's hook can change it: `FakeGitRun::then` for what a git
+    /// command does to the tree, `FakeTrash::then` for the Trash.
+    pub fs: Arc<FakeFs>,
     /// Semantic git.
     pub git: FakeGit,
     /// Argument-level git.
@@ -53,15 +57,21 @@ pub struct ContractWorld {
 
 impl Default for ContractWorld {
     fn default() -> Self {
-        let fs = FakeFs::new();
+        let fs = Arc::new(FakeFs::new());
         fs.dir("/db/quarantine").dir("/home/u").dir("/w");
+        // The Trash takes the entry away, as the real one does.
+        let trash = FakeTrash::new();
+        let gone = Arc::clone(&fs);
+        trash.then(move |path| {
+            gone.remove(path);
+        });
         Self {
             fs,
             git: FakeGit::new(),
             git_run: FakeGitRun::new(),
             forge: FakeForge::new(),
             forge_effects: FakeForgeEffects::new(),
-            trash: FakeTrash::new(),
+            trash,
             locks: FakeLocks::new(),
             signals: FakeSignals::new(),
             tokens: FixedTokens::new(),
@@ -80,11 +90,35 @@ impl Default for ContractWorld {
 }
 
 impl ContractWorld {
+    /// The `machine_id` every contract case plans with.
+    pub const MACHINE_ID: &'static str = "m1";
+
+    /// The step-6a walk manifest of each root of `plan`, as the pipeline
+    /// hands them to `execute`.
+    ///
+    /// # Panics
+    /// When a root that must exist cannot be walked.
+    #[must_use]
+    pub fn manifests(&self, plan: &CleanPlan) -> Vec<(PathBuf, Option<WalkManifest>)> {
+        let mounts = MountTable::read(&*self.fs);
+        plan.roots
+            .iter()
+            .map(|r| {
+                let manifest = (!r.must_be_absent).then(|| {
+                    let parent = r.path.parent().expect("a root has a parent");
+                    let dir = OpenDir::open(&*self.fs, parent).expect("open the root's parent");
+                    walk(&*self.fs, &dir, &r.path, &mounts).expect("walk the root")
+                });
+                (r.path.clone(), manifest)
+            })
+            .collect()
+    }
+
     /// The P02 local ports.
     #[must_use]
     pub fn ports(&self) -> Ports<'_> {
         Ports {
-            fs: &self.fs,
+            fs: &*self.fs,
             git: &self.git,
         }
     }
@@ -103,8 +137,8 @@ impl ContractWorld {
     pub fn check_ports(&self) -> CheckPorts<'_> {
         CheckPorts {
             local: self.ports(),
-            at: &self.fs,
-            mounts: &self.fs,
+            at: &*self.fs,
+            mounts: &*self.fs,
             git: &self.git_run,
             env: &self.env,
         }
@@ -116,6 +150,7 @@ impl ContractWorld {
         PlanPorts {
             check: self.check_ports(),
             forge: &self.forge_effects,
+            machine_id: Self::MACHINE_ID,
         }
     }
 
@@ -123,9 +158,9 @@ impl ContractWorld {
     #[must_use]
     pub fn clean_ports(&self) -> CleanPorts<'_> {
         CleanPorts {
-            at: &self.fs,
-            fs: &self.fs,
-            mounts: &self.fs,
+            at: &*self.fs,
+            fs: &*self.fs,
+            mounts: &*self.fs,
             git: &self.git_run,
             forge: &self.forge_effects,
             trash: &self.trash,
@@ -417,6 +452,7 @@ fn clean_case(label: &str, t: &dyn ObjectType, case: &CleanCase) {
         .effects
         .iter()
         .any(|e| matches!(e, Effect::Quarantine { .. } | Effect::Unlink { .. }));
+    let manifests = w.manifests(&p1);
     let cx = ExecCx {
         ports: &ports,
         host: &host,
@@ -428,6 +464,7 @@ fn clean_case(label: &str, t: &dyn ObjectType, case: &CleanCase) {
         }),
         clock: &w.clock,
         brot_version: "0.5.0",
+        manifests: &manifests,
     };
     let outcome = t
         .execute(&approved, &cx)

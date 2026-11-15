@@ -74,6 +74,18 @@ impl Rendered {
             Rendered::Hinted(Box::new(inner), hints)
         }
     }
+
+    /// The failure a command still exits with after its results were
+    /// printed (R6.3): one object of a batch refused, `quarantine purge`
+    /// skipped a row, a worktree directory was left over. `None`: exit 0.
+    #[must_use]
+    pub fn exit_error(&self) -> Option<bitrot_sanitation_core::BrotError> {
+        match self {
+            Rendered::Clean(c) => crate::clean::exit_error(c),
+            Rendered::Purged(p) => crate::quarantine::exit_error(p),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn json_line(out: &mut dyn Write, v: &impl Serialize) -> io::Result<()> {

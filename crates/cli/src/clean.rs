@@ -105,3 +105,9 @@ pub(crate) fn jsonl(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
         .iter()
         .try_for_each(|o| crate::render::json_line(out, o))
 }
+
+/// The failure `object clean` exits with after printing its results
+/// (R6.3): `None` when every object succeeded. Lane D.
+pub(crate) fn exit_error(_report: &CleanReport) -> Option<BrotError> {
+    None
+}

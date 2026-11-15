@@ -435,8 +435,7 @@ where
         // Before the store opens: `--dry-run` may not create or migrate
         // anything (design §9.3).
         let report = clean::run(a, rt, &caller, &config, g.no_input).map_err(fail)?;
-        return render::render(&render::Rendered::Clean(Box::new(report)), format, out)
-            .map_err(CliError::Stdout);
+        return finish(&render::Rendered::Clean(Box::new(report)), format, out);
     }
     let store = (rt.open_store)().map_err(fail)?;
     let svc = Services {
@@ -477,7 +476,21 @@ where
     {
         hints.iter().for_each(|h| (rt.warn)(h));
     }
-    render::render(&result, format, out).map_err(CliError::Stdout)
+    finish(&result, format, out)
+}
+
+/// Print `result`; a result that carries a failure (R6.3) still ends the
+/// command with that failure's code.
+fn finish(
+    result: &render::Rendered,
+    format: OutputFormat,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    render::render(result, format, out).map_err(CliError::Stdout)?;
+    match result.exit_error() {
+        Some(error) => Err(CliError::Reported { error, format }),
+        None => Ok(()),
+    }
 }
 
 fn print_version(info: &BuildInfo, format: OutputFormat, out: &mut dyn Write) -> io::Result<()> {

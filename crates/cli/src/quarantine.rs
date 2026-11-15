@@ -99,3 +99,9 @@ pub(crate) fn purge_table(r: &PurgeReport, out: &mut dyn Write) -> io::Result<()
     }
     Ok(())
 }
+
+/// The failure `quarantine purge` exits with after printing its results
+/// (R6.3): `None` when no row was skipped. Lane B.
+pub(crate) fn exit_error(_report: &PurgeReport) -> Option<BrotError> {
+    None
+}
