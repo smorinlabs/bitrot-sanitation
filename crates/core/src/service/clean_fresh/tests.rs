@@ -686,3 +686,39 @@ fn ts04_the_correction_rereads_the_row_before_writing() {
     assert_eq!(w.snapshot(), before);
     assert_eq!(w.row(id).status, Status::Keep);
 }
+
+/// Review "Tests" item 5 for stage 2: the object's lock is held over the
+/// write of the `gone` correction, and released before stage 2 returns.
+#[test]
+fn ts04_the_gone_correction_is_written_under_the_lock() {
+    use crate::service::recover::tests::{CountingLocks, LockChecked};
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script.lock().unwrap().existence = Some(Existence::Gone);
+    let locks = CountingLocks::default();
+    let checked = LockChecked {
+        inner: &w.store,
+        locks: &locks,
+        unlocked_gone: Mutex::new(Vec::new()),
+    };
+    let svc = Services {
+        store: &checked,
+        ..w.svc()
+    };
+    let deps = FreshDeps {
+        caller: &w.caller,
+        eval: w.cw.eval_ports(),
+        check: w.cw.check_ports(),
+        liveness: &w.live,
+        config: &w.config,
+        locks: &locks,
+    };
+    let e = svc.fresh_status(&w.row(id), &deps, false).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT502");
+    assert_eq!(w.row(id).status, Status::Gone);
+    assert!(
+        checked.unlocked_gone.lock().unwrap().is_empty(),
+        "gone written without the lock"
+    );
+    assert!(!locks.holds(id), "released before stage 2 returns");
+}

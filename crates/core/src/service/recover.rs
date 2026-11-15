@@ -361,8 +361,13 @@ impl Services<'_> {
                 return Err(BrotError::new(
                     ErrorCode::TrustRefused,
                     format!(
-                        "--assume-lost needs an agent or human caller; a {} caller cannot \
+                        "--assume-lost needs an agent or human caller; {} {} caller cannot \
                          declare {id} lost",
+                        if caller.source == crate::model::Source::Unattributed {
+                            "an"
+                        } else {
+                            "a"
+                        },
                         caller.source
                     ),
                 ));
@@ -907,4 +912,4 @@ impl Services<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

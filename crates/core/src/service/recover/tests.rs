@@ -1642,6 +1642,12 @@ fn doctor_fix_skips_a_gone_correction_while_the_lock_is_held() {
 fn report_only_doctor_lists_what_is_left_for_a_person() {
     let w = World::new();
     let id = quarantined(&w);
+    // Not left for a person: a live row's attempt directory (another
+    // object, held) ...
+    w.fs.dir("/w/other").write("/w/other/x", b"x");
+    let other = w.register("directory", "/w/other");
+    w.clean(other, DeleteMode::Quarantine).unwrap();
+    assert_eq!(w.object(other).status, Status::Quarantined);
     let row = w.live(id).unwrap();
     w.svc().restore(&human(), id, &w.ports()).unwrap();
     let attempt = Path::new(&row.quarantine_path)
@@ -1651,6 +1657,11 @@ fn report_only_doctor_lists_what_is_left_for_a_person() {
         .unwrap()
         .to_path_buf();
     w.fs.dir(&attempt).write(attempt.join("stray"), b"s");
+    // ... and an attempt directory holding only `record.json` and an
+    // empty `item/`.
+    let shell = attempt.parent().unwrap().join("99");
+    w.fs.dir(shell.join("item"))
+        .write(shell.join("record.json"), b"{}");
     let mutations = w.fs.mutations().len();
     let r = doctor(&w, false, None).unwrap();
     assert_eq!(
@@ -1699,4 +1710,196 @@ fn a_failed_recovery_carries_its_error_under_fix_only() {
         assert_eq!(e.action, "error", "{r:?}");
         assert_eq!(e.failure.is_some(), fix, "only --fix fails on it");
     }
+}
+
+/// A lock port that counts the object locks held at once and which.
+#[derive(Default)]
+pub(crate) struct CountingLocks(Arc<Mutex<Counting>>);
+
+#[derive(Default)]
+pub(crate) struct Counting {
+    held: std::collections::BTreeSet<ObjectId>,
+    max: usize,
+    taken: usize,
+}
+
+struct CountingGuard(Arc<Mutex<Counting>>, ObjectId);
+
+impl crate::ports::LockGuard for CountingGuard {}
+
+impl Drop for CountingGuard {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().held.remove(&self.1);
+    }
+}
+
+impl CountingLocks {
+    pub(crate) fn holds(&self, id: ObjectId) -> bool {
+        self.0.lock().unwrap().held.contains(&id)
+    }
+    fn max(&self) -> usize {
+        self.0.lock().unwrap().max
+    }
+    fn taken(&self) -> usize {
+        self.0.lock().unwrap().taken
+    }
+}
+
+impl crate::ports::LockPort for CountingLocks {
+    fn try_lock(
+        &self,
+        name: LockName,
+        _mode: LockMode,
+    ) -> std::io::Result<Option<Box<dyn crate::ports::LockGuard>>> {
+        let LockName::Object(id) = name else {
+            return Ok(None);
+        };
+        let mut c = self.0.lock().unwrap();
+        if !c.held.insert(id) {
+            return Ok(None);
+        }
+        c.taken += 1;
+        c.max = c.max.max(c.held.len());
+        Ok(Some(Box::new(CountingGuard(Arc::clone(&self.0), id))))
+    }
+
+    fn held_elsewhere(&self, _name: LockName) -> std::io::Result<bool> {
+        Ok(false)
+    }
+}
+
+/// A store that records every object a write transaction made `gone`
+/// while its lock was not held (the lock must be held over the write).
+pub(crate) struct LockChecked<'a> {
+    pub(crate) inner: &'a dyn crate::store::Store,
+    pub(crate) locks: &'a CountingLocks,
+    pub(crate) unlocked_gone: Mutex<Vec<ObjectId>>,
+}
+
+impl crate::store::Store for LockChecked<'_> {
+    fn read(
+        &self,
+        f: &mut dyn FnMut(&dyn crate::store::StoreRead) -> crate::store::StoreResult<()>,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.read(f)
+    }
+
+    fn write(
+        &self,
+        f: &mut dyn FnMut(&mut dyn StoreTx) -> crate::store::StoreResult<()>,
+    ) -> crate::store::StoreResult<()> {
+        let gone = |s: &dyn crate::store::Store| {
+            store::read(s, |r| r.objects(None))
+                .unwrap()
+                .into_iter()
+                .filter(|o| o.status == Status::Gone)
+                .map(|o| o.id)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = gone(self.inner);
+        self.inner.write(f)?;
+        for id in gone(self.inner).difference(&before) {
+            if !self.locks.holds(*id) {
+                self.unlocked_gone.lock().unwrap().push(*id);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Review R3-N1 and "Tests" item 5: `doctor --fix` with 300 pending
+/// `gone` corrections holds at most one object lock at a time, marks all
+/// 300, and holds each lock over the write that marks it.
+#[test]
+fn doctor_fix_marks_gone_one_lock_at_a_time_and_under_it() {
+    let w = World::new();
+    let ids: Vec<ObjectId> = (0..300)
+        .map(|n| {
+            w.insert(
+                "file",
+                serde_json::json!({ "path": format!("/w/f{n}") }),
+                Status::Active,
+            )
+        })
+        .collect();
+    let locks = CountingLocks::default();
+    let checked = LockChecked {
+        inner: &w.store,
+        locks: &locks,
+        unlocked_gone: Mutex::new(Vec::new()),
+    };
+    let svc = Services {
+        store: &checked,
+        ..w.svc()
+    };
+    let ports = CleanPorts {
+        locks: &locks,
+        ..w.ports()
+    };
+    let (forge, live, hc) = (
+        FakeForge::new(),
+        FakeLiveness::new(),
+        FakeHarnessConfig::new(),
+    );
+    let req = DoctorRequest {
+        scope: Scope::All,
+        object: None,
+        types: Vec::new(),
+        fix: true,
+        discover: false,
+        evaluate: false,
+        stale_after: DEFAULT_STALE_AFTER,
+        forge: &forge,
+        liveness: &live,
+        warn: &|_| {},
+        database: DatabaseCheck::new(
+            "/db/brot.db",
+            None,
+            SchemaCheck {
+                found: 4,
+                latest: 4,
+                state: SchemaState::Current,
+            },
+        ),
+        harness_config: &hc,
+        scoped: false,
+        clean: Some(&ports),
+        assume_lost: None,
+    };
+    svc.doctor(&human(), &req).unwrap();
+    for id in &ids {
+        assert_eq!(w.object(*id).status, Status::Gone, "{id}");
+    }
+    assert_eq!(locks.taken(), 300);
+    assert_eq!(locks.max(), 1, "never more than one object lock at once");
+    assert!(
+        checked.unlocked_gone.lock().unwrap().is_empty(),
+        "gone written without its lock: {:?}",
+        checked.unlocked_gone.lock().unwrap()
+    );
+}
+
+/// Review R3-N1: a lock that cannot be taken is reported as that error,
+/// not blamed on another process.
+#[test]
+fn doctor_fix_names_a_lock_error_as_such() {
+    let w = World::new();
+    w.fs.write("/w/f", b"f");
+    let id = w.register("file", "/w/f");
+    w.fs.remove("/w/f");
+    w.locks.fail(LockName::Object(id));
+    let r = doctor(&w, true, None).unwrap();
+    let check = r.objects.iter().find(|o| o.id == id).unwrap();
+    assert!(
+        check.notes.iter().any(|n| n.contains("cannot be taken")),
+        "{check:?}"
+    );
+    assert!(
+        !check
+            .notes
+            .iter()
+            .any(|n| n.contains("another brot process")),
+        "{check:?}"
+    );
+    assert_eq!(w.object(id).status, Status::Active);
 }
