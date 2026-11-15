@@ -589,7 +589,9 @@ mod slow {
     fn ts27_a_commit_only_the_worktree_reflog_held_is_unreachable_after() {
         let _v = GitVersionOnFailure;
         let repo = Repo::new("ts27-reflog");
-        let wt = repo.worktree("topic");
+        // Detached: a branch's reflog (`logs/refs/heads/..`, shared) would
+        // hold the commit too; the worktree's HEAD reflog alone must.
+        let wt = repo.detached("det", "main");
         let lost = commit_all(&wt, "only in the reflog");
         git(&wt, &["reset", "-q", "--hard", "HEAD~1"]);
         let w = World::default();
