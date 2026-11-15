@@ -74,7 +74,3 @@ const fn effect_end(effect: &Effect) -> Option<super::End> {
         _ => Some(super::End::Cleaned),
     }
 }
-
-fn lane(what: &str) -> ExecFailure {
-    ExecFailure::release(super::not_built(what))
-}
