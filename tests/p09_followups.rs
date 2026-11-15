@@ -249,3 +249,46 @@ fn the_database_its_backups_and_exports_are_private() {
         assert_eq!(mode(path), 0o600, "{}", path.display());
     }
 }
+
+/// P09-T10 through the binary: a cloud object wrongly marked `gone` gets
+/// out. `object clean` refuses it and names `object mark-cleaned`;
+/// `mark-cleaned` runs the check command, which says it exists, so the
+/// object is active again (`BROT503`, exit 5, pointing to `object clean`);
+/// `object clean` then prints its plan.
+#[test]
+fn a_cloud_object_wrongly_marked_gone_gets_out() {
+    let s = Sandbox::new("p09-gone");
+    let mut c = s.cmd(&[
+        "object",
+        "register",
+        "gcp/p/r/t/x",
+        "--type",
+        "cloud",
+        "--delete-command",
+        r#"["/bin/echo","delete"]"#,
+    ]);
+    c.env("CLAUDE_CODE_SESSION_ID", "s-1").assert().success();
+    support::set_check_as_human(&s.db, 1, r#"["/usr/bin/true"]"#);
+    rusqlite::Connection::open(&s.db)
+        .unwrap()
+        .execute("UPDATE objects SET status = 'gone' WHERE id = 1", [])
+        .unwrap();
+    let stderr = |args: &[&str], code: i32| {
+        let out = s.cmd(args).assert().code(code).get_output().clone();
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let (_, err) = stderr(&["object", "clean", "obj_1"], 5);
+    assert!(err.contains("obj_1 is gone"), "{err}");
+    assert!(
+        err.contains("hint: if it still exists, run 'brot object mark-cleaned obj_1'"),
+        "{err}"
+    );
+    let (_, err) = stderr(&["object", "mark-cleaned", "obj_1"], 5);
+    assert!(err.contains("it is active again"), "{err}");
+    assert!(err.contains("brot object clean obj_1"), "{err}");
+    let (out, _) = stderr(&["object", "clean", "obj_1"], 0);
+    assert!(out.contains("run: /bin/echo delete"), "{out}");
+}
