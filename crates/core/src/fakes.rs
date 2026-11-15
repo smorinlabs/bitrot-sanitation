@@ -804,14 +804,24 @@ pub struct FakeCommand {
     exits: Mutex<BTreeMap<String, crate::ports::CommandExit>>,
     calls: Mutex<Vec<(Vec<String>, std::time::Duration)>>,
     signal: Mutex<Option<crate::ErrorCode>>,
+    /// Whether [`Self::signal`] is pending before any run starts, rather
+    /// than arriving during the first one.
+    pending_before: std::sync::atomic::AtomicBool,
 }
 
 impl FakeCommand {
-    /// Report `code` as the pending signal (what a run ended
-    /// `Interrupted` or `Cancelled` stops with).
+    /// A signal `code` that arrives during the first run: pending from
+    /// then on (what a run ended `Interrupted` or `Cancelled` stops with).
     pub fn with_signal(&self, code: crate::ErrorCode) -> &Self {
         *self.signal.lock().expect("fake command lock") = Some(code);
         self
+    }
+
+    /// A signal `code` already pending before any run starts.
+    pub fn with_pending_signal(&self, code: crate::ErrorCode) -> &Self {
+        self.pending_before
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.with_signal(code)
     }
 
     /// No programs scripted.
@@ -880,6 +890,15 @@ impl crate::ports::CommandPort for FakeCommand {
     }
 
     fn signal(&self) -> Option<crate::ErrorCode> {
-        *self.signal.lock().expect("fake command lock")
+        let started = !self.calls.lock().expect("fake command lock").is_empty();
+        if started
+            || self
+                .pending_before
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            *self.signal.lock().expect("fake command lock")
+        } else {
+            None
+        }
     }
 }

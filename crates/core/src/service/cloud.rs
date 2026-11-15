@@ -501,8 +501,20 @@ impl Services<'_> {
         });
         // A program that is not an absolute path never runs (F2); either
         // refusal is logged like a run.
+        // A signal already pending: nothing starts, nothing is logged and
+        // no "running" notice is given; the operation stops (round 2, N7;
+        // P09-T08).
+        let cancelled = |code: ErrorCode| {
+            BrotError::new(
+                code,
+                "interrupted before a check command started; nothing was written",
+            )
+        };
         let run = match crate::cloud::program_refusal(&check.argv).or(unrecorded) {
             None => {
+                if let Some(code) = port.signal() {
+                    return Err(cancelled(code));
+                }
                 // Say what is about to run and who set it (F3).
                 let shown = display_command(&check.argv).unwrap_or_else(|| {
                     format!("(cannot be shown on one line; see 'brot object view {id} -o json')")
@@ -532,10 +544,7 @@ impl Services<'_> {
         // logged; the operation stops (round 2, N7).
         let signal = || port.signal().unwrap_or(ErrorCode::Interrupted);
         if run.exit == crate::ports::CommandExit::Cancelled {
-            return Err(BrotError::new(
-                signal(),
-                "interrupted before a check command started; nothing was written",
-            ));
+            return Err(cancelled(signal()));
         }
         let found = crate::cloud::existence(&run, check.timeout);
         let detail = crate::cloud::run_detail(&check.argv, &run, &found, purpose);

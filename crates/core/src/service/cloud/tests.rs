@@ -872,6 +872,47 @@ fn a_notice_names_the_check_command_and_its_setter_before_it_runs() {
     assert_eq!(w.check_runs(other)[0]["exit"], "refused");
 }
 
+/// P09-T08: when a signal is already pending, no "running the check
+/// command" notice is given, nothing runs and no row is written, in
+/// `object mark-cleaned`, `doctor --fix` and `blocker evaluate` alike; the
+/// operation stops with that signal's code.
+#[test]
+fn no_notice_when_a_pending_signal_cancels_the_start() {
+    let w = World::new();
+    w.command
+        .answer("/opt/stub/check", CommandExit::Cancelled)
+        .with_pending_signal(ErrorCode::Terminated);
+    let id = w.cloud(API, Some(&["/opt/stub/check"]));
+    let e = w
+        .svc()
+        .object_mark_cleaned(&agent(), id, None, w.run())
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Terminated, "mark-cleaned");
+    let (forge, live, config) = (
+        FakeForge::new(),
+        FakeLiveness::new(),
+        crate::fakes::FakeHarnessConfig::new(),
+    );
+    let e = w
+        .svc()
+        .doctor(
+            &human(),
+            &doctor_request(&forge, &live, &config, w.run(), true),
+        )
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Terminated, "doctor --fix");
+    let b = w.cloud("gcp/p/r/t/b", None);
+    block_on_cloud(&w, b, API);
+    let e = w
+        .svc()
+        .blocker_evaluate(&human(), Scope::All, &forge, w.run())
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Terminated, "blocker evaluate");
+    assert_eq!(*w.notices.lock().unwrap(), Vec::<String>::new());
+    assert!(w.check_runs(id).is_empty());
+    assert_eq!(w.status(id), Status::Active);
+}
+
 /// Review F9 (first question): a cloud object with no delete command (one
 /// registered before P06) is refused by `object clean` with `BROT503`,
 /// whose hint says how to set one.
