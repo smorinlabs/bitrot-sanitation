@@ -947,7 +947,7 @@ As built (P06, merged onto P05), step 2c and check commands. Step 2c above limit
    - every linked-worktree root **below the root** of any plan, worktree plans included, so a nested worktree is never deleted with its container; and a `file`/`directory` object that is itself a linked worktree: a linked worktree is cleaned only as a `worktree` object, through its type check (FR-DEL-3a, FR-DEL-4). A linked-worktree root is a directory whose `.git` is a file naming a git directory that holds a `commondir` file. A submodule's git directory holds none, so a submodule is not one;
    - the default prefixes of FR-DEL-3a, plus every `deny.prefixes` entry;
    - `brot`'s data dir (`$XDG_DATA_HOME/brot/`), the resolved database path (`BROT_DB` or the default) with its `-wal` and `-shm` files, and the `<db-dir>/backups/`, `<db-dir>/locks/` and `<db-dir>/quarantine/` directories;
-   - the config files: `$XDG_CONFIG_HOME/brot/`, each `$XDG_CONFIG_DIRS/brot/brot_config.toml`, the `BROT_CONFIG` file when set, and every project `.brot/` directory;
+   - the config files: `$XDG_CONFIG_HOME/brot/`, each `$XDG_CONFIG_DIRS/brot/brot_config.toml`, the `--config` / `BROT_CONFIG` file this run loaded (a relative one resolved against the working directory, as the load reads it), and the `.brot/` directory of the project file this run loaded; no other `.brot/` directory (the `.brot` rule, below);
    - every directory named `.brot-quarantine-<digits>` (a beside-item quarantine area of any user, §9.5);
    - every `deny.paths` entry.
 
