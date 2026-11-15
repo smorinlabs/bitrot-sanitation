@@ -487,7 +487,9 @@ fn main() -> ExitCode {
             fail(&error, format)
         }
         // The results were printed; only the status remains.
-        Ok(Err(CliError::Reported { error, .. })) => exit_for(error.code),
+        Ok(Err(CliError::Reported { error, exit, .. })) => {
+            exit.map_or_else(|| exit_for(error.code), ExitCode::from)
+        }
         Ok(Err(CliError::MissingSubcommand {
             error,
             format,

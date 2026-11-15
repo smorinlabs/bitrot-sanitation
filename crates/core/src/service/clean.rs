@@ -112,10 +112,12 @@ pub struct CleanReport {
 }
 
 impl CleanReport {
-    /// The failure the command exits with after its results were printed
+    /// The failure the command ends with after its results were printed
     /// (R6.3; design §9 head): a signal outranks everything; one object, or
-    /// `--fail-fast`, exits with that object's code; several exit 1 when
-    /// any failed. `None` when every object succeeded.
+    /// `--fail-fast`, ends with that object's error; several end with the
+    /// first failed object's error. `None` when every object succeeded.
+    /// The exit status is [`CleanReport::exit_status`]'s when that is set,
+    /// otherwise the error's own.
     #[must_use]
     pub fn exit_error(&self) -> Option<BrotError> {
         let failed: Vec<&BrotError> = self
@@ -133,16 +135,18 @@ impl CleanReport {
         if !self.batch || self.fail_fast {
             return Some((*last).clone());
         }
-        // No code of its own exits 1; only the status is observable, as
-        // `CliError::Reported` prints nothing more.
-        Some(BrotError::new(
-            ErrorCode::Unexpected,
-            format!(
-                "{} of {} objects were not cleaned",
-                failed.len(),
-                self.objects.len()
-            ),
-        ))
+        failed.first().map(|e| (*e).clone())
+    }
+
+    /// The exit status that replaces the error's own: 1 for a batch in
+    /// which any object failed (design §9 head: "exits 1 if any failed"),
+    /// unless a signal ended it or `--fail-fast` stopped at one object.
+    #[must_use]
+    pub fn exit_status(&self) -> Option<u8> {
+        let failed = || self.objects.iter().filter_map(|o| o.error.as_ref());
+        let signalled =
+            failed().any(|e| matches!(e.code, ErrorCode::Interrupted | ErrorCode::Terminated));
+        (self.batch && !self.fail_fast && !signalled && failed().next().is_some()).then_some(1)
     }
 }
 

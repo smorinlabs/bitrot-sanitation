@@ -315,13 +315,16 @@ pub enum CliError {
     },
     /// Writing the result stream failed.
     Stdout(io::Error),
-    /// The results were printed; the command still exits with `error`'s
-    /// code (R6.3 batches, purge skips, a worktree directory left over).
+    /// The results were printed; the command still fails (R6.3 batches,
+    /// purge skips, a worktree directory left over).
     Reported {
         /// Why the command fails.
         error: BrotError,
         /// The format the results were printed in.
         format: OutputFormat,
+        /// The exit status, when it is not `error`'s own (1 when some of
+        /// several items failed).
+        exit: Option<u8>,
     },
 }
 
@@ -488,7 +491,11 @@ fn finish(
 ) -> Result<(), CliError> {
     render::render(result, format, out).map_err(CliError::Stdout)?;
     match result.exit_error() {
-        Some(error) => Err(CliError::Reported { error, format }),
+        Some(render::ReportedExit { error, status }) => Err(CliError::Reported {
+            error,
+            format,
+            exit: status,
+        }),
         None => Ok(()),
     }
 }

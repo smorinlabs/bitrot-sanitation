@@ -79,13 +79,23 @@ impl Rendered {
     /// printed (R6.3): one object of a batch refused, `quarantine purge`
     /// skipped a row, a worktree directory was left over. `None`: exit 0.
     #[must_use]
-    pub fn exit_error(&self) -> Option<bitrot_sanitation_core::BrotError> {
+    pub fn exit_error(&self) -> Option<ReportedExit> {
         match self {
             Rendered::Clean(c) => crate::clean::exit_error(c),
             Rendered::Purged(p) => crate::quarantine::exit_error(p),
             _ => None,
         }
     }
+}
+
+/// How a command ends after it printed its results (R6.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportedExit {
+    /// Why the command fails.
+    pub error: bitrot_sanitation_core::BrotError,
+    /// The exit status, when it is not the error code's own: 1 for a batch
+    /// or a purge in which some of several items failed.
+    pub status: Option<u8>,
 }
 
 pub(crate) fn json_line(out: &mut dyn Write, v: &impl Serialize) -> io::Result<()> {

@@ -115,20 +115,18 @@ pub(crate) fn purge_table(r: &PurgeReport, out: &mut dyn Write) -> io::Result<()
 /// The failure `quarantine purge` exits with after printing its results
 /// (R6.3): `None` when no row was skipped. Lane B.
 /// One named object exits with its row's own code (`BROT508` for a locked
-/// one); otherwise any skip exits 1 (R6.3).
-pub(crate) fn exit_error(report: &PurgeReport) -> Option<BrotError> {
+/// one); otherwise any skip exits 1 (R6.3), carrying the first skipped
+/// row's own error.
+pub(crate) fn exit_error(report: &PurgeReport) -> Option<crate::render::ReportedExit> {
     let (_, code, why) = report.skipped.first()?;
-    let own = ErrorCode::ALL.iter().copied().find(|c| c.as_str() == *code);
-    match own {
-        Some(c) if report.single && report.skipped.len() == 1 => {
-            Some(BrotError::new(c, why.clone()))
-        }
-        _ => Some(BrotError::new(
-            ErrorCode::Io,
-            format!(
-                "{} quarantine row(s) were skipped; see the report",
-                report.skipped.len()
-            ),
-        )),
-    }
+    let own = ErrorCode::ALL
+        .iter()
+        .copied()
+        .find(|c| c.as_str() == *code)
+        .unwrap_or(ErrorCode::Io);
+    let alone = report.single && report.skipped.len() == 1;
+    Some(crate::render::ReportedExit {
+        error: BrotError::new(own, why.clone()),
+        status: (!alone).then_some(1),
+    })
 }

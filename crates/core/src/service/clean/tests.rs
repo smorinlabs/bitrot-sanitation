@@ -1003,7 +1003,10 @@ fn ts20_a_batch_goes_past_a_failure() {
     assert_eq!(r.objects.len(), 2);
     assert_eq!(r.objects[0].code, Some("BROT503"));
     assert_eq!(r.objects[1].outcome, "cleaned");
-    assert_eq!(r.exit_error().unwrap().code.exit().code(), 1);
+    // The batch ends with the first failed object's own error and exit 1,
+    // never with a code of its own.
+    assert_eq!(r.exit_error().unwrap().code.as_str(), "BROT503");
+    assert_eq!(r.exit_status(), Some(1));
 }
 
 /// P05-TS30 (pipeline side): a print-only plan takes no lock, no claim and

@@ -26,27 +26,6 @@ pub(super) struct PipelineHost<'h, 'r, 'a> {
     claimed: Option<Claimed<'h>>,
 }
 
-/// Whether a root the plan requires to be absent is absent: nothing at
-/// `name` in `parent`, or a `parent` that does not exist at any depth
-/// (`NotFound` opening it). Every other error is an error (permission
-/// denied, not a directory, a symlink loop): the absence is not proved.
-/// The same rule as lane A's stage 6 for a `must_be_absent` root.
-///
-/// # Errors
-/// The I/O error that keeps the absence unproved.
-pub(super) fn root_absent(
-    at: &dyn crate::ports::FsAtPort,
-    parent: &Path,
-    name: &std::ffi::OsStr,
-) -> std::io::Result<bool> {
-    let dir = match OpenDir::open(at, parent) {
-        Ok(d) => d,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-        Err(e) => return Err(e),
-    };
-    Ok(at.stat_at(dir.id(), name)?.is_none())
-}
-
 fn changed(message: String) -> BrotError {
     BrotError::new(ErrorCode::TargetChanged, message)
 }
@@ -144,16 +123,16 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
         for (root, before) in manifests {
             let gone =
                 |why: String| changed(format!("{}: {why}; the claim was released", root.display()));
-            let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
-                return Err(gone("no parent directory".to_owned()));
-            };
             let Some(before) = before else {
-                // A root the plan requires to be absent (the stale entry).
-                match root_absent(at, parent, name) {
-                    Ok(true) => continue,
-                    Ok(false) => return Err(gone("it must be absent and now exists".to_owned())),
-                    Err(e) => return Err(gone(format!("reading it: {e}"))),
+                // A root the plan requires to be absent (the stale entry):
+                // the same proof as step 6a, so the two cannot disagree.
+                match crate::clean::sanity::prove_absent(at, root) {
+                    Ok(()) => continue,
+                    Err(e) => return Err(gone(e.message)),
                 }
+            };
+            let Some(parent) = root.parent() else {
+                return Err(gone("no parent directory".to_owned()));
             };
             let dir =
                 OpenDir::open(at, parent).map_err(|e| gone(format!("opening its parent: {e}")))?;
@@ -217,42 +196,5 @@ impl ExecHost for PipelineHost<'_, '_, '_> {
 
     fn checkpoint(&self, at: Checkpoint) {
         self.run.ports.checkpoints.reach(at);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::ffi::OsStr;
-    use std::path::Path;
-
-    use super::root_absent;
-    use crate::fakes::FakeFs;
-
-    /// The absence rule of step 10b for a `must_be_absent` root: a missing
-    /// parent or grandparent proves absence; an unreadable parent does not;
-    /// a root that exists is not absent.
-    #[test]
-    fn ts25_a_missing_parent_at_any_depth_means_absent() {
-        let fs = FakeFs::new();
-        fs.dir("/s/batch").dir("/s/locked").dir("/s/here/wt");
-        let wt = OsStr::new("wt");
-        assert!(root_absent(&fs, Path::new("/s/batch"), wt).unwrap());
-        assert!(
-            root_absent(&fs, Path::new("/s/gone"), wt).unwrap(),
-            "parent missing"
-        );
-        assert!(
-            root_absent(&fs, Path::new("/s/gone/deeper"), wt).unwrap(),
-            "grandparent missing"
-        );
-        assert!(
-            !root_absent(&fs, Path::new("/s/here"), wt).unwrap(),
-            "present"
-        );
-        fs.unsearchable("/s/locked");
-        assert!(
-            root_absent(&fs, Path::new("/s/locked"), wt).is_err(),
-            "unreadable refuses"
-        );
     }
 }

@@ -119,6 +119,11 @@ pub(crate) fn jsonl(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
 /// (R6.3): one object of a batch refused, a dry run's uncleared refusal,
 /// a worktree directory left over, a signal after step 10d. `None` when
 /// every object succeeded.
-pub(crate) fn exit_error(report: &CleanReport) -> Option<BrotError> {
-    report.exit_error()
+pub(crate) fn exit_error(report: &CleanReport) -> Option<crate::render::ReportedExit> {
+    report
+        .exit_error()
+        .map(|error| crate::render::ReportedExit {
+            error,
+            status: report.exit_status(),
+        })
 }
