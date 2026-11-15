@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::ports::{
-    Clock, FileId, FileKind, ForgePort, FsPort, GitPort, HarnessRecordsPort, LivenessPort, PrState,
-    ProcessInfo, ProcessPort,
+    Clock, FileId, FileKind, ForgePort, FsPort, GitEnd, GitOutput, GitPort, HarnessRecordsPort,
+    LivenessPort, PrState, ProcessInfo, ProcessPort,
 };
 use bitrot_sanitation_core::service::HostFacts;
 
@@ -62,28 +62,40 @@ impl FsPort for SystemFs {
 }
 
 /// The user's `git`, spawned with `-C <path>` and an argument vector, never
-/// a shell. Repository-selecting environment variables are cleared so the
-/// path alone decides the repository.
+/// a shell, through the bounded runner (`crate::git_run`): the "GitCli
+/// rules" of design §6.2 for a read-only call (the six repository-selecting
+/// variables removed, so the path alone decides the repository; the fixed
+/// `-c` options and variables; its own process group; a 120 s limit).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GitCli;
 
 impl GitCli {
-    fn run(dir: &Path, args: &[&str]) -> io::Result<std::process::Output> {
-        Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_INDEX_FILE")
-            .stdin(std::process::Stdio::null())
-            .output()
+    fn run(dir: &Path, args: &[&str]) -> io::Result<GitOutput> {
+        let out = crate::git_run::system().run_legacy(dir, args)?;
+        if out.end == GitEnd::TimedOut {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "git {} did not finish within {} s",
+                    args.first().unwrap_or(&""),
+                    crate::git_run::CALL_LIMIT.as_secs()
+                ),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// The exit status of a finished call.
+    fn code(out: &GitOutput) -> Option<i32> {
+        match out.end {
+            GitEnd::Exit(c) => Some(c),
+            GitEnd::TimedOut => None,
+        }
     }
 
     fn stdout_line(dir: &Path, args: &[&str]) -> io::Result<String> {
         let out = Self::run(dir, args)?;
-        if !out.status.success() {
+        if !out.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             return Err(io::Error::other(
                 err.lines().next().unwrap_or("git failed").to_owned(),
@@ -116,7 +128,7 @@ impl GitPort for GitCli {
 
     fn ref_exists(&self, repo: &Path, full_ref: &str) -> io::Result<bool> {
         let out = Self::run(repo, &["show-ref", "--verify", "--quiet", "--", full_ref])?;
-        match out.status.code() {
+        match Self::code(&out) {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
             _ => Err(io::Error::other(
@@ -136,7 +148,7 @@ impl GitPort for GitCli {
                 descendant,
             ],
         )?;
-        match out.status.code() {
+        match Self::code(&out) {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
             _ => Err(io::Error::other(
@@ -155,7 +167,7 @@ impl GitPort for GitCli {
 
     fn symbolic_ref(&self, repo: &Path, name: &str) -> io::Result<Option<String>> {
         let out = Self::run(repo, &["symbolic-ref", "-q", "--", name])?;
-        match out.status.code() {
+        match Self::code(&out) {
             Some(0) => Ok(Some(
                 String::from_utf8_lossy(&out.stdout).trim_end().to_owned(),
             )),
@@ -195,7 +207,7 @@ impl GitPort for GitCli {
                 &spec,
             ],
         )?;
-        match out.status.code() {
+        match Self::code(&out) {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
             _ => Err(io::Error::other(
@@ -505,7 +517,7 @@ impl HookGit {
             ],
         )
         .ok()
-        .filter(|o| o.status.success())?;
+        .filter(GitOutput::success)?;
         let text = String::from_utf8(out.stdout).ok()?;
         let [top, common, git_dir] = text.lines().collect::<Vec<_>>()[..] else {
             return None;
