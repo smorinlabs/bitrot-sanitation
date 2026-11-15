@@ -157,6 +157,9 @@ fn fail(error: &BrotError, format: OutputFormat) -> ExitCode {
     exit_for(error.code)
 }
 
+/// Stage 9's prompt as the runtime takes it.
+type Prompt = dyn Fn(&str) -> Result<bool, BrotError>;
+
 /// The production adapters (design §1.1: constructed only here).
 struct Parts {
     env: CallEnv,
@@ -180,6 +183,8 @@ struct Parts {
     /// Stands in for `clean_env` in the ports when it failed; never used,
     /// because the commands that read it refuse first.
     no_clean_env: CleanEnv,
+    /// Stage 9's prompt, ended by a signal.
+    prompt: Box<Prompt>,
 }
 
 fn var(key: &str) -> Option<String> {
@@ -324,21 +329,74 @@ fn runtime_parts(
         checkpoints: EnvCheckpoints::from_env(),
         clean_env,
         no_clean_env: CleanEnv::default(),
+        prompt: {
+            let signals = signals.clone();
+            Box::new(move |q: &str| prompt(q, &signals))
+        },
     }
 }
 
 /// Stage 9's prompt (design §9.1; R8.1): the question on stderr, one line
-/// from stdin; only `y` or `yes` consents.
-fn prompt(question: &str) -> Result<bool, BrotError> {
-    let mut err = io::stderr().lock();
+/// from stdin; only `y` or `yes` consents. A SIGINT or SIGTERM ends it at
+/// once (review 2, R2-N4): `read_line` restarts after a signal, so the line
+/// is read on a helper thread and the wait for it checks the signal flag in
+/// short slices. The thread stays blocked on stdin; the process exits soon.
+fn prompt(question: &str, signals: &Signals) -> Result<bool, BrotError> {
+    ask(
+        question,
+        &mut io::stderr().lock(),
+        || {
+            let mut answer = String::new();
+            io::stdin().read_line(&mut answer).map(|_| answer)
+        },
+        &|| signals.pending(),
+    )
+}
+
+/// How long one wait for the answer lasts before the signal flag is read
+/// again.
+const PROMPT_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// [`prompt`] with its stream, its reader and its signal check given.
+fn ask(
+    question: &str,
+    err: &mut dyn Write,
+    read: impl FnOnce() -> io::Result<String> + Send + 'static,
+    pending: &dyn Fn() -> Option<ErrorCode>,
+) -> Result<bool, BrotError> {
+    let interrupted =
+        |code: ErrorCode| BrotError::new(code, "interrupted at the prompt; nothing was cleaned");
+    if let Some(code) = pending() {
+        return Err(interrupted(code));
+    }
     write!(err, "{question} [y/N] ")
         .and_then(|()| err.flush())
         .map_err(|e| BrotError::new(ErrorCode::Io, format!("writing the prompt: {e}")))?;
-    let mut answer = String::new();
-    io::stdin()
-        .read_line(&mut answer)
-        .map_err(|e| BrotError::new(ErrorCode::Io, format!("reading the answer: {e}")))?;
-    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes"))
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read());
+    });
+    loop {
+        if let Some(code) = pending() {
+            // A newline, so the shell's next prompt starts on its own line.
+            let _ = writeln!(err);
+            return Err(interrupted(code));
+        }
+        match rx.recv_timeout(PROMPT_SLICE) {
+            Ok(Ok(answer)) => {
+                return Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes"));
+            }
+            Ok(Err(e)) => {
+                return Err(BrotError::new(
+                    ErrorCode::Io,
+                    format!("reading the answer: {e}"),
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            // The reader ended without an answer: no consent.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
+        }
+    }
 }
 
 /// Load the configuration layers (design §13) from the process environment.
@@ -407,7 +465,7 @@ impl Parts {
             database_facts: self.database_facts.as_ref(),
             harness_config: &self.harness_config,
             clean,
-            prompt: &prompt,
+            prompt: self.prompt.as_ref(),
             open_read_only: self.open_read_only.as_ref(),
             clean_error: self.clean_env.as_ref().err(),
         }
@@ -532,6 +590,60 @@ mod tests {
             terminate: Arc::new(AtomicBool::new(false)),
             deferred: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Review 2, R2-N4: a signal ends the prompt at once, while the read
+    /// still blocks, with the signal's code and no consent; an answer read
+    /// before any signal decides as before.
+    #[test]
+    fn a_signal_ends_the_prompt_while_the_read_blocks() {
+        for code in [ErrorCode::Interrupted, ErrorCode::Terminated] {
+            let flag = Arc::new(AtomicBool::new(false));
+            let (f2, mut err) = (Arc::clone(&flag), Vec::new());
+            let raise = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                f2.store(true, Ordering::SeqCst);
+            });
+            let started = std::time::Instant::now();
+            let r = ask(
+                "clean obj_1?",
+                &mut err,
+                // A person who never presses Enter.
+                || {
+                    std::thread::sleep(std::time::Duration::from_secs(600));
+                    Ok("y\n".to_owned())
+                },
+                &|| flag.load(Ordering::SeqCst).then_some(code),
+            );
+            raise.join().unwrap();
+            assert_eq!(r.unwrap_err().code, code);
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            assert!(String::from_utf8_lossy(&err).starts_with("clean obj_1? [y/N] "));
+        }
+        let none = || None;
+        for (answer, yes) in [
+            ("y\n", true),
+            ("yes\n", true),
+            ("\n", false),
+            ("n\n", false),
+        ] {
+            let a = answer.to_owned();
+            assert_eq!(
+                ask("q", &mut Vec::new(), move || Ok(a), &none),
+                Ok(yes),
+                "{answer:?}"
+            );
+        }
+        // End of input: no consent.
+        let eof = || Ok(String::new());
+        assert_eq!(ask("q", &mut Vec::new(), eof, &none), Ok(false));
+        // A signal already pending: not even asked.
+        let mut err = Vec::new();
+        let r = ask("q", &mut err, || Ok("y\n".to_owned()), &|| {
+            Some(ErrorCode::Interrupted)
+        });
+        assert_eq!(r.unwrap_err().code, ErrorCode::Interrupted);
+        assert!(err.is_empty());
     }
 
     #[test]

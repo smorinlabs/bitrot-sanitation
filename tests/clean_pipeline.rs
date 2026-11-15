@@ -464,3 +464,97 @@ fn ts15_a_paused_clean_holds_off_the_other_commands() {
     assert_eq!(after, before, "nothing was written");
     assert_eq!(still, "cleaning");
 }
+
+mod slow {
+    use super::{CLEAR, Sandbox, count, register, shared, status};
+
+    /// Run `brot <args>` on a pseudo-terminal, wait for the stage-9
+    /// prompt, send SIGINT without pressing Enter, and report how it ended.
+    const PTY: &str = r#"
+import os, pty, select, signal, sys, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[1], sys.argv[1:])
+buf = b""
+end = time.time() + 20
+while b"[y/N]" not in buf and time.time() < end:
+    r, _, _ = select.select([fd], [], [], 0.1)
+    if r:
+        try:
+            buf += os.read(fd, 4096)
+        except OSError:
+            break
+prompted = b"[y/N]" in buf
+os.kill(pid, signal.SIGINT)
+end = time.time() + 5
+while True:
+    p, st = os.waitpid(pid, os.WNOHANG)
+    if p:
+        break
+    if time.time() > end:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        print("HUNG", prompted)
+        sys.exit(0)
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if r:
+        try:
+            os.read(fd, 4096)
+        except OSError:
+            pass
+code = os.WEXITSTATUS(st) if os.WIFEXITED(st) else 128 + os.WTERMSIG(st)
+print("EXIT", code, prompted)
+"#;
+
+    /// Review 2, R2-N4: Ctrl-C at the confirmation prompt ends the command
+    /// at once (exit 130) with nothing written, without Enter.
+    #[test]
+    #[ignore = "slow: a pseudo-terminal through python3"]
+    fn r2n4_sigint_at_the_prompt_exits_130_at_once() {
+        let _serial = shared();
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipped: python3 is not available for the pseudo-terminal");
+            return;
+        }
+        let s = Sandbox::new("clean-pty");
+        let id = register(&s, "job-pty");
+        let before = count(&s, "SELECT count(*) FROM action_log");
+        let mut args = vec![
+            env!("CARGO_BIN_EXE_brot").to_owned(),
+            "object".to_owned(),
+            "clean".to_owned(),
+            id.clone(),
+        ];
+        args.extend(CLEAR.iter().map(|a| (*a).to_owned()));
+        let out = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(PTY)
+            .args(&args)
+            .env("HOME", &s.dir)
+            .env("XDG_CONFIG_HOME", s.dir.join("config"))
+            .env("XDG_CONFIG_DIRS", s.dir.join("config-dirs"))
+            .env("XDG_DATA_HOME", s.dir.join("xdg-data"))
+            .env("XDG_STATE_HOME", s.dir.join("state"))
+            .env("XDG_CACHE_HOME", s.dir.join("cache"))
+            .env("BROT_DB", &s.db)
+            .env_remove("BROT_CONFIG")
+            .env_remove("BROT_OUTPUT")
+            .env_remove("BROT_SESSION")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("MUSE_SESSION_ID")
+            .env_remove("OPENCODE_SESSION_ID")
+            .env("CODEX_THREAD_ID", "lane-d-test")
+            .current_dir(&s.dir)
+            .output()
+            .expect("run python3");
+        let report = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(report.trim(), "EXIT 130 True", "{report}");
+        assert_eq!(status(&s, &id), "active");
+        assert_eq!(count(&s, "SELECT count(*) FROM clean_claims"), 0);
+        assert_eq!(count(&s, "SELECT count(*) FROM action_log"), before);
+    }
+}
