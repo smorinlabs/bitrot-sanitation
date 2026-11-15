@@ -258,11 +258,17 @@ impl BoundedGit {
             Vec::new()
         };
         let spec = child_spec(call, self.parent_env(), &local);
+        let stdout = if discards_stdout(call) {
+            Keep::Discard
+        } else {
+            Keep::All
+        };
         self.spawn(
             &spec,
             Some(call.cwd),
             call.stdin,
             self.limits.for_class(call.class),
+            stdout,
         )
     }
 
@@ -284,7 +290,7 @@ impl BoundedGit {
         let mut spec = child_spec(&call, self.parent_env(), &[]);
         spec.args
             .splice(0..0, [OsString::from("-C"), dir.as_os_str().to_owned()]);
-        self.spawn(&spec, None, None, self.limits.call)
+        self.spawn(&spec, None, None, self.limits.call, Keep::All)
     }
 
     /// The installed git's version, read once.
@@ -387,6 +393,7 @@ impl BoundedGit {
         cwd: Option<&Path>,
         stdin: Option<&[u8]>,
         limit: Duration,
+        stdout: Keep,
     ) -> io::Result<GitOutput> {
         let program = self.program.as_deref().unwrap_or(Path::new("git"));
         let mut cmd = Command::new(program);
@@ -394,7 +401,7 @@ impl BoundedGit {
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
-        run_bounded(&mut cmd, stdin, limit).map_err(|e| {
+        run_bounded_keeping(&mut cmd, stdin, limit, stdout).map_err(|e| {
             let at = cwd
                 .map(|d| format!(" in {}", d.display()))
                 .unwrap_or_default();
@@ -417,6 +424,39 @@ pub fn run_bounded(
     stdin: Option<&[u8]>,
     limit: Duration,
 ) -> io::Result<GitOutput> {
+    run_bounded_keeping(cmd, stdin, limit, Keep::All)
+}
+
+/// Whether a child's stdout is kept or only read to its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    /// Every byte is returned.
+    All,
+    /// Read to end of file and dropped (a read error still fails the
+    /// call); the returned stdout is empty.
+    Discard,
+}
+
+/// Whether the runner drops `call`'s stdout: only the completeness walk
+/// (class `Completeness`, `rev-list`), whose outcome is its exit status
+/// alone and whose output grows with the history (design §6.2 "the
+/// direct check … reads only the exit status"). Its stderr is kept: it
+/// carries git's missing-object line.
+#[must_use]
+pub fn discards_stdout(call: &GitCall<'_>) -> bool {
+    call.class == GitClass::Completeness && call.args.first() == Some(&"rev-list")
+}
+
+/// [`run_bounded`], keeping stdout or only draining it.
+///
+/// # Errors
+/// As [`run_bounded`].
+pub fn run_bounded_keeping(
+    cmd: &mut Command,
+    stdin: Option<&[u8]>,
+    limit: Duration,
+    keep_stdout: Keep,
+) -> io::Result<GitOutput> {
     cmd.stdin(if stdin.is_some() {
         Stdio::piped()
     } else {
@@ -430,8 +470,8 @@ pub fn run_bounded(
     let mut child = cmd.spawn()?;
 
     let (tx, rx) = mpsc::channel::<()>();
-    let stdout = drain(child.stdout.take(), tx.clone());
-    let stderr = drain(child.stderr.take(), tx);
+    let stdout = drain(child.stdout.take(), keep_stdout, tx.clone());
+    let stderr = drain(child.stderr.take(), Keep::All, tx);
     let writer = match (stdin, child.stdin.take()) {
         (Some(bytes), Some(mut pipe)) => {
             let bytes = bytes.to_vec();
@@ -538,13 +578,25 @@ type Slot = Arc<Mutex<Option<io::Result<Vec<u8>>>>>;
 ///
 /// # Errors
 /// The first read error that is not `Interrupted`.
-pub fn collect(mut reader: impl Read) -> io::Result<Vec<u8>> {
+pub fn collect(reader: impl Read) -> io::Result<Vec<u8>> {
+    collect_keeping(reader, Keep::All)
+}
+
+/// [`collect`], keeping the bytes or dropping them as they are read.
+///
+/// # Errors
+/// As [`collect`].
+pub fn collect_keeping(mut reader: impl Read, keep: Keep) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut chunk = [0_u8; 8192];
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => return Ok(out),
-            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                if keep == Keep::All {
+                    out.extend_from_slice(&chunk[..n]);
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
@@ -553,12 +605,12 @@ pub fn collect(mut reader: impl Read) -> io::Result<Vec<u8>> {
 
 /// Read `pipe` with [`collect`] on its own thread, put the result in the
 /// slot, then signal `done`.
-fn drain(pipe: Option<impl Read + Send + 'static>, done: mpsc::Sender<()>) -> Slot {
+fn drain(pipe: Option<impl Read + Send + 'static>, keep: Keep, done: mpsc::Sender<()>) -> Slot {
     let slot: Slot = Arc::default();
     let into = Arc::clone(&slot);
     std::thread::spawn(move || {
         let result = match pipe {
-            Some(p) => collect(p),
+            Some(p) => collect_keeping(p, keep),
             None => Err(io::Error::other("the output pipe was not opened")),
         };
         // A poisoned slot stays empty, which `finish` refuses.
@@ -938,5 +990,32 @@ mod tests {
         // A stop at the limit stays a stop, whatever the readers did.
         let out = finish(GitEnd::TimedOut, bad(), None).unwrap();
         assert_eq!(out.end, GitEnd::TimedOut);
+    }
+
+    /// A discarded pipe is still read to its end, returns nothing, and a
+    /// read error still fails it.
+    #[test]
+    fn a_discarded_pipe_is_read_to_its_end() {
+        let r = scripted(vec![Ok(b"aaa\n"), Ok(b"bbb\n")]);
+        assert_eq!(collect_keeping(r, Keep::Discard).unwrap(), b"");
+        let r = scripted(vec![Ok(b"aaa\n"), Err(broken())]);
+        assert!(collect_keeping(r, Keep::Discard).is_err());
+    }
+
+    /// Only the completeness walk drops its stdout.
+    #[test]
+    fn only_the_walk_discards_stdout() {
+        assert!(discards_stdout(&call(
+            GitClass::Completeness,
+            &["rev-list", "--objects"]
+        )));
+        assert!(!discards_stdout(&call(
+            GitClass::Completeness,
+            &["rev-parse", "--is-shallow-repository"]
+        )));
+        assert!(!discards_stdout(&call(
+            GitClass::Read,
+            &["rev-list", "HEAD"]
+        )));
     }
 }

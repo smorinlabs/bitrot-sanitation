@@ -602,7 +602,10 @@ fn real_git_passes_the_floor_and_lists_local_vars() {
     };
     let out = GitRunner.run(&walk).unwrap();
     assert!(out.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(!out.stdout.is_empty());
+    assert!(
+        out.stdout.is_empty(),
+        "the walk's stdout is drained, not kept"
+    );
     let v = bitrot_sanitation::git_run::system().version().unwrap();
     assert!(v >= bitrot_sanitation::git_run::MIN_GIT_VERSION, "{v}");
 }
@@ -871,4 +874,45 @@ fn a_child_that_ignores_its_stdin_does_not_pass() {
     };
     let e = stub.runner().run(&c).unwrap_err();
     assert!(e.to_string().contains("stdin"), "{e}");
+}
+
+/// The completeness walk's stdout is read to its end but not kept: 50 MB
+/// of output comes back empty and the call passes; git's stderr is kept,
+/// and a walk that prints and then fails still fails.
+#[test]
+fn the_walk_output_is_drained_not_kept() {
+    let stub = Stub::new("gr-drain", &[("STUB_GIT_STDOUT_BYTES", "50000000")]);
+    let walk = call(
+        &stub.dir,
+        GitClass::Completeness,
+        &["rev-list", "--objects"],
+    );
+    let out = stub.runner().run(&walk).unwrap();
+    assert!(out.success());
+    assert!(out.stdout.is_empty());
+
+    // Another class keeps it.
+    let read = call(&stub.dir, GitClass::Read, &["rev-list", "--objects"]);
+    assert_eq!(stub.runner().run(&read).unwrap().stdout.len(), 50_000_000);
+
+    let stub = Stub::new(
+        "gr-drain-fail",
+        &[
+            ("STUB_GIT_STDOUT_BYTES", "1000000"),
+            ("STUB_GIT_STDERR", "fatal: missing blob object 'abc'"),
+            ("STUB_GIT_EXIT", "128"),
+        ],
+    );
+    let out = stub.runner().run(&walk_in(&stub)).unwrap();
+    assert_eq!(out.end, GitEnd::Exit(128));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"fatal: missing blob object 'abc'");
+}
+
+fn walk_in(stub: &Stub) -> GitCall<'_> {
+    call(
+        &stub.dir,
+        GitClass::Completeness,
+        &["rev-list", "--objects"],
+    )
 }
