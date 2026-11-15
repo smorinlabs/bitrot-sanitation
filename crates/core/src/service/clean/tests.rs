@@ -1637,6 +1637,7 @@ fn t13_step_10b_refuses_an_answer_that_went_stale_during_the_prompt() {
     assert_eq!(e.code, ErrorCode::TargetChanged, "{e:?}");
     assert!(e.message.contains("BROT503:unevaluated-blocker"), "{e:?}");
     assert!(e.message.contains("evaluated 11 min ago"), "{e:?}");
+    assert_eq!(e.hint, None, "no override was given");
     assert_eq!(w.row(id).status, Status::Active, "released, not cleaned");
     assert_eq!(w.claims(), 0);
 
@@ -1656,6 +1657,12 @@ fn t13_step_10b_refuses_an_answer_that_went_stale_during_the_prompt() {
         Ok(r) => r.error.expect("refused"),
     };
     assert_eq!(e.code, ErrorCode::TargetChanged, "{e:?}");
+    // P09 review m6: the rerun succeeds, and the hint says so.
+    assert_eq!(
+        e.hint.as_deref(),
+        Some("run the same command again: the override is recorded when it is needed"),
+        "{e:?}"
+    );
     assert_eq!(w.row(id).status, Status::Active);
     let r = w.clean_one(id, &forced).unwrap();
     assert!(r.error.is_none(), "{r:?}");

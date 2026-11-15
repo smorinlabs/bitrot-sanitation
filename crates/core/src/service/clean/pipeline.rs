@@ -659,13 +659,20 @@ impl Run<'_, '_> {
             Err(e) => return Err(self.release(id, e)),
         };
         if let Some(r) = unevaluated_refusal(&stale) {
-            let e = BrotError::new(
+            let mut e = BrotError::new(
                 ErrorCode::TargetChanged,
                 format!(
                     "{id} changed since it was checked: {}: {}; the claim was released",
                     r.key, r.message
                 ),
             );
+            // The override was given but stage 7 did not need it, so it was
+            // not recorded; the rerun raises the key there (P09 review m6).
+            if self.req.overrides.contains(&RefusalKey::UnevaluatedBlocker) {
+                e = e.with_hint(
+                    "run the same command again: the override is recorded when it is needed",
+                );
+            }
             return Err(self.release(id, e));
         }
         ports.checkpoints.reach(Checkpoint::AfterReverify);
