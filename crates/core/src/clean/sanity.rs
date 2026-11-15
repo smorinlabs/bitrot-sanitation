@@ -19,7 +19,7 @@ use super::deny::{DenyList, Resolved, is_linked_worktree, key, normalize};
 use super::model::{CleanPlan, Effect, Refusal, RefusalKey, Root, WalkManifest};
 use super::walk::{MountTable, walk};
 use crate::error::{BrotError, ErrorCode};
-use crate::ports::{FileKind, OpenDir};
+use crate::ports::{FileKind, FsAtPort, OpenDir};
 use crate::types::CheckPorts;
 
 /// What steps 6a–6d found for one plan.
@@ -108,26 +108,55 @@ fn expand(
             format!("{}: a root without a parent", root.path.display()),
         )
     })?;
-    let parent = OpenDir::open(ports.at, parent_path).map_err(|e| io(parent_path, &e))?;
     if root.must_be_absent {
-        let name = root.path.file_name().unwrap_or_default();
-        if ports
-            .at
-            .stat_at(parent.id(), name)
-            .map_err(|e| io(&root.path, &e))?
-            .is_some()
-        {
-            return Err(BrotError::new(
-                ErrorCode::TargetChanged,
-                format!(
-                    "{}: the plan requires it to be absent, and it exists",
-                    root.path.display()
-                ),
-            ));
-        }
+        prove_absent(ports.at, &root.path)?;
         return Ok(None);
     }
+    let parent = OpenDir::open(ports.at, parent_path).map_err(|e| io(parent_path, &e))?;
     walk(ports.at, &parent, &root.path, mounts).map(Some)
+}
+
+/// Prove that nothing is at the absolute path `path` (step 6a for a root
+/// the plan requires to be absent, and its step-10b repeat). The deepest
+/// existing ancestor is opened, climbing only past ancestors that are
+/// `NotFound`, and the next component must then be absent by `fstatat`
+/// (no symlink followed). So a missing parent or grandparent proves the
+/// root absent, while every other error (permission denied, a file where a
+/// directory should be, a symlink loop, a dangling symlink component) is
+/// an error: absence is proven, never assumed.
+///
+/// # Errors
+/// `BROT509` when something is at `path`, or at the first missing-looking
+/// component; `BROT101` for any other I/O error.
+pub fn prove_absent(at: &dyn FsAtPort, path: &Path) -> Result<(), BrotError> {
+    let present = |p: &Path| {
+        BrotError::new(
+            ErrorCode::TargetChanged,
+            format!(
+                "{}: the plan requires {} to be absent, and {} exists",
+                path.display(),
+                path.display(),
+                p.display()
+            ),
+        )
+    };
+    let mut child = path;
+    loop {
+        let Some(dir) = child.parent() else {
+            return Err(present(child));
+        };
+        match OpenDir::open(at, dir) {
+            Ok(open) => {
+                let name = child.file_name().unwrap_or_default();
+                return match at.stat_at(open.id(), name).map_err(|e| io(child, &e))? {
+                    None => Ok(()),
+                    Some(_) => Err(present(child)),
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => child = dir,
+            Err(e) => return Err(io(dir, &e)),
+        }
+    }
 }
 
 /// Step 6d for every entry below the root, and the linked-worktree rule.
@@ -335,6 +364,51 @@ mod tests {
         // A root that must be absent but exists is a change: BROT509.
         w.fs.dir("/Users/s/tmp/gone");
         assert_eq!(code(w.run(&p)), ErrorCode::TargetChanged);
+    }
+
+    fn absent_plan(path: &str) -> CleanPlan {
+        CleanPlan {
+            roots: vec![Root {
+                path: PathBuf::from(path),
+                must_be_absent: true,
+            }],
+            ..CleanPlan::default()
+        }
+    }
+
+    /// Review finding 1: a root that must be absent is absent when its
+    /// parent or grandparent is missing; an unreadable parent, a file in
+    /// place of the parent, and a present root still refuse.
+    #[test]
+    fn a_missing_ancestor_proves_a_root_absent() {
+        let w = World::new();
+        for p in [
+            "/Users/s/tmp/gone",
+            "/Users/s/tmp/batch/wt",
+            "/Users/s/tmp/a/batch/wt",
+        ] {
+            let r = w.run(&absent_plan(p)).unwrap();
+            assert_eq!(r.manifests, vec![(PathBuf::from(p), None)], "{p}");
+        }
+        w.fs.dir("/Users/s/tmp/locked")
+            .unsearchable("/Users/s/tmp/locked");
+        assert_eq!(
+            code(w.run(&absent_plan("/Users/s/tmp/locked/wt"))),
+            ErrorCode::Io
+        );
+        w.fs.file("/Users/s/tmp/plain");
+        assert_eq!(
+            code(w.run(&absent_plan("/Users/s/tmp/plain/wt"))),
+            ErrorCode::Io
+        );
+        w.fs.dir("/Users/s/tmp/here/wt");
+        assert_eq!(
+            code(w.run(&absent_plan("/Users/s/tmp/here/wt"))),
+            ErrorCode::TargetChanged
+        );
+        // A dangling symlink in place of the parent is not proof.
+        w.fs.symlink("/Users/s/tmp/dangling", "/nowhere");
+        assert!(w.run(&absent_plan("/Users/s/tmp/dangling/wt")).is_err());
     }
 
     /// P05-TS03: an escaping symlink is collected as `BROT506`; a link to
