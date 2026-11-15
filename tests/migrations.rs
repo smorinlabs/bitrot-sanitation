@@ -340,7 +340,7 @@ fn the_read_only_open_never_creates_migrates_or_writes() {
     use bitrot_sanitation_core::store::{self, Store};
     use std::sync::Arc;
     use std::time::Duration;
-    let never: Cancelled = Arc::new(|| false);
+    let never: Cancelled = Arc::new(|| None);
     let open = |db: &std::path::Path| {
         SqliteStore::open_read_only(db, Duration::from_millis(100), Arc::clone(&never))
     };
@@ -406,7 +406,7 @@ fn the_unmigrated_open_never_creates_or_migrates() {
     use bitrot_sanitation::sqlite::{Cancelled, Unmigrated};
     use std::sync::Arc;
     use std::time::Duration;
-    let never: Cancelled = Arc::new(|| false);
+    let never: Cancelled = Arc::new(|| None);
     let open = |db: &std::path::Path| {
         SqliteStore::open_unmigrated(db, Duration::from_millis(100), Arc::clone(&never))
     };
@@ -453,7 +453,7 @@ fn side_files(db: &std::path::Path) -> Vec<String> {
 #[test]
 fn the_unmigrated_open_treats_a_dangling_symlink_as_missing() {
     use bitrot_sanitation::sqlite::{Cancelled, Unmigrated};
-    let never: Cancelled = std::sync::Arc::new(|| false);
+    let never: Cancelled = std::sync::Arc::new(|| None);
     let dir = support::temp_dir("unmigrated-link");
     let db = dir.join("brot.db");
     std::os::unix::fs::symlink(dir.join("nowhere.db"), &db).unwrap();
@@ -469,7 +469,7 @@ fn the_unmigrated_open_treats_a_dangling_symlink_as_missing() {
 fn the_unmigrated_open_never_removes_existing_side_files() {
     use bitrot_sanitation::sqlite::{Cancelled, Unmigrated};
     use bitrot_sanitation_core::store::{self, Store};
-    let never: Cancelled = std::sync::Arc::new(|| false);
+    let never: Cancelled = std::sync::Arc::new(|| None);
     for behind in [false, true] {
         let db = support::fresh_db("unmigrated-side");
         drop(SqliteStore::open(&db).unwrap());
@@ -545,7 +545,7 @@ fn the_unmigrated_open_never_removes_existing_side_files() {
 #[test]
 fn the_unmigrated_open_does_not_checkpoint_on_close() {
     use bitrot_sanitation::sqlite::{Cancelled, Unmigrated};
-    let never: Cancelled = std::sync::Arc::new(|| false);
+    let never: Cancelled = std::sync::Arc::new(|| None);
     let db = support::fresh_db("unmigrated-ckpt");
     drop(SqliteStore::open(&db).unwrap());
     // Another process writes and exits without checkpointing.
@@ -588,7 +588,7 @@ fn the_unmigrated_open_does_not_checkpoint_on_close() {
 #[test]
 fn the_unmigrated_open_finds_side_files_through_a_symlink() {
     use bitrot_sanitation::sqlite::{Cancelled, Unmigrated};
-    let never: Cancelled = std::sync::Arc::new(|| false);
+    let never: Cancelled = std::sync::Arc::new(|| None);
     let real = support::fresh_db("unmigrated-real");
     drop(SqliteStore::open(&real).unwrap());
     // Leftovers beside the real file, as a crashed process leaves them.

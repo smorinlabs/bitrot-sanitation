@@ -26,18 +26,17 @@ use rusqlite_migration::{M, Migrations};
 /// The default `busy_timeout` (design §3.1).
 pub const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
-/// Asks whether the caller wants to stop waiting (a pending SIGINT,
-/// SIGTERM or SIGHUP); checked while waiting on `migrate.lock` or a busy database.
-pub type Cancelled = Arc<dyn Fn() -> bool + Send + Sync>;
+/// Asks whether the caller wants to stop waiting: the code of a pending
+/// SIGINT, SIGTERM or SIGHUP (`BROT901` to `BROT903`), checked while
+/// waiting on `migrate.lock` or a busy database.
+pub type Cancelled = Arc<dyn Fn() -> Option<ErrorCode> + Send + Sync>;
 
 /// How often a blocked lock or busy wait re-checks [`Cancelled`].
 const WAIT_SLICE: Duration = Duration::from_millis(10);
 
-fn interrupted(what: &str) -> BrotError {
-    BrotError::new(
-        ErrorCode::Interrupted,
-        format!("interrupted while waiting for {what}"),
-    )
+/// The pending signal's own code (P09-T12), with what was being waited for.
+fn interrupted(code: ErrorCode, what: &str) -> BrotError {
+    BrotError::new(code, format!("interrupted while waiting for {what}"))
 }
 
 /// The embedded, forward-only migrations (design §4).
@@ -182,8 +181,8 @@ fn lock_beside(db: &Path, cancelled: &Cancelled) -> Result<File, BrotError> {
                 ));
             }
         }
-        if cancelled() {
-            return Err(interrupted("migrate.lock"));
+        if let Some(code) = cancelled() {
+            return Err(interrupted(code, "migrate.lock"));
         }
         std::thread::sleep(WAIT_SLICE);
     }
@@ -203,7 +202,7 @@ fn set_busy_handler(
             start = Instant::now();
         }
         let waited = start.elapsed();
-        if waited >= busy || cancelled() {
+        if waited >= busy || cancelled().is_some() {
             return false;
         }
         std::thread::sleep(WAIT_SLICE.min(busy - waited));
@@ -261,16 +260,17 @@ impl SqliteStore {
     /// # Errors
     /// As [`Self::open`].
     pub fn open_with_timeout(path: &Path, busy: Duration) -> Result<Self, BrotError> {
-        Self::open_interruptible(path, busy, Arc::new(|| false))
+        Self::open_interruptible(path, busy, Arc::new(|| None))
     }
 
     /// [`Self::open_with_timeout`] whose waits on `migrate.lock` and on a
-    /// busy database end early once `cancelled` returns true; the busy
-    /// wait then fails as `SQLITE_BUSY` would, and the lock wait with
-    /// `BROT901`.
+    /// busy database end early once `cancelled` returns a signal's code;
+    /// the busy wait then fails as `SQLITE_BUSY` would, and the lock wait
+    /// with that code.
     ///
     /// # Errors
-    /// As [`Self::open`], plus `BROT901` when cancelled waiting for the lock.
+    /// As [`Self::open`], plus `BROT901`, `BROT902` or `BROT903` (the
+    /// pending signal's) when cancelled waiting for the lock.
     pub fn open_interruptible(
         path: &Path,
         busy: Duration,

@@ -259,7 +259,7 @@ fn runtime_parts(
         let signals = signals.clone();
         move || -> bitrot_sanitation::sqlite::Cancelled {
             let watch = signals.clone();
-            Arc::new(move || watch.blocking().is_some())
+            Arc::new(move || watch.blocking())
         }
     };
     let open = {

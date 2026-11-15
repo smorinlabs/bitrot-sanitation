@@ -13,9 +13,17 @@ use bitrot_sanitation_core::{BrotError, ErrorCode};
 use rusqlite::Connection;
 
 fn flag() -> (Arc<AtomicBool>, Cancelled) {
+    flag_with(ErrorCode::Interrupted)
+}
+
+/// A flag that, once raised, reports the signal `code`.
+fn flag_with(code: ErrorCode) -> (Arc<AtomicBool>, Cancelled) {
     let flag = Arc::new(AtomicBool::new(false));
     let watch = Arc::clone(&flag);
-    (flag, Arc::new(move || watch.load(Ordering::SeqCst)))
+    (
+        flag,
+        Arc::new(move || watch.load(Ordering::SeqCst).then_some(code)),
+    )
 }
 
 /// A write (`BEGIN IMMEDIATE`) against a held write lock, returning how
@@ -82,4 +90,20 @@ fn cancellation_ends_the_migrate_lock_wait() {
     raise.join().unwrap();
     assert_eq!(err.code, ErrorCode::Interrupted);
     assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+/// P09-T12: the wait on `migrate.lock` ends with the pending signal's own
+/// code, not `BROT901` for every signal.
+#[test]
+fn the_migrate_lock_wait_ends_with_the_pending_signals_code() {
+    for code in [ErrorCode::Terminated, ErrorCode::HangUp] {
+        let db = support::fresh_db(&format!("lock-code-{}", code.as_str()));
+        let lock = std::fs::File::create(db.with_file_name("migrate.lock")).unwrap();
+        lock.lock().unwrap();
+        let (flag, cancelled) = flag_with(code);
+        flag.store(true, Ordering::SeqCst);
+        let err =
+            SqliteStore::open_interruptible(&db, Duration::from_secs(30), cancelled).unwrap_err();
+        assert_eq!(err.code, code, "{err:?}");
+    }
 }
