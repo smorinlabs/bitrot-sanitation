@@ -1166,6 +1166,96 @@ fn ts05_purge_revives_an_object_registered_again() {
     }
 }
 
+/// Review finding: "registered again after the hold" is decided by the
+/// action log, not the clock. A registration recorded after the hold but
+/// stamped equal to `moved_at`, or earlier, still revives the object.
+#[test]
+fn ts05_purge_revival_is_ordered_by_the_log_not_the_clock() {
+    for earlier_ms in [0_i64, 5_000] {
+        let w = World::new();
+        let id = quarantined_file(&w, "/w/f.txt");
+        let moved: jiff::Timestamp = w.live(id).unwrap().moved_at.unwrap().parse().unwrap();
+        let clock = FixedClock::new(moved - jiff::SignedDuration::from_millis(earlier_ms));
+        let svc = Services {
+            clock: &clock,
+            ..w.svc()
+        };
+        svc.register(
+            &Caller {
+                session: None,
+                source: Source::Hook,
+            },
+            &RegisterRequest {
+                type_key: "file".into(),
+                raw: RawLocator::new("/w/f.txt", "/w"),
+                origin: "test".into(),
+                note: None,
+                blockers: Vec::new(),
+            },
+        )
+        .unwrap();
+        w.purge(&[id], None);
+        let o = w.object(id);
+        assert_eq!(
+            o.status,
+            Status::Active,
+            "stamped {earlier_ms} ms before the hold"
+        );
+        assert!(o.needs_validation);
+    }
+}
+
+/// Review finding / design §9.4: `quarantine purge <id>` on a `cleaning`
+/// object is `BROT508`, never `BROT301`: a running capture (lock held), a
+/// crashed capture (`pending` row, lock free), and a `cleaning` object
+/// with no quarantine row.
+#[test]
+fn ts05_purge_of_a_cleaning_object_by_id_is_brot508() {
+    fn purge_id(w: &World, id: ObjectId) -> ErrorCode {
+        let confirm = |_: &str| Ok(true);
+        let ids = [id];
+        w.svc()
+            .quarantine_purge(
+                &human(),
+                &PurgeRequest {
+                    older_than: None,
+                    dry_run: false,
+                    yes: true,
+                    no_input: false,
+                    stdin_tty: false,
+                    ids: &ids,
+                    retention: jiff::SignedDuration::from_hours(24),
+                    confirm: &confirm,
+                },
+                &w.ports(),
+            )
+            .unwrap_err()
+            .code
+    }
+    // Running: the capture is paused with its lock held.
+    let w = World::new();
+    w.fs.write("/w/f.txt", b"x");
+    let id = w.register("file", "/w/f.txt");
+    let seen: Arc<Mutex<Option<ErrorCode>>> = Arc::default();
+    let s = Arc::clone(&seen);
+    w.on(Checkpoint::AfterCaptureRename, move |w2| {
+        w2.locks.held_elsewhere(LockName::Object(id));
+        *s.lock().unwrap() = Some(purge_id(w2, id));
+        w2.locks.released_elsewhere(LockName::Object(id));
+    });
+    w.clean(id, DeleteMode::Quarantine).unwrap();
+    assert_eq!(*seen.lock().unwrap(), Some(ErrorCode::CleanClaimRefused));
+    // Crashed with a pending row.
+    let w = World::new();
+    let id = crashed(&w, Checkpoint::AfterCaptureRename, DeleteMode::Quarantine);
+    assert_eq!(purge_id(&w, id), ErrorCode::CleanClaimRefused);
+    // Cleaning with no quarantine row (a trash clean).
+    let w = World::new();
+    let id = crashed(&w, Checkpoint::AfterEffectStarted, DeleteMode::Trash);
+    assert!(w.live(id).is_none());
+    assert_eq!(purge_id(&w, id), ErrorCode::CleanClaimRefused);
+}
+
 /// P05-TS05: `quarantine purge <id>` purges one held item regardless of
 /// age, refuses an ID with no `held` row (`BROT301`), and skips a locked
 /// one (`BROT508`, the command's exit code for one ID).

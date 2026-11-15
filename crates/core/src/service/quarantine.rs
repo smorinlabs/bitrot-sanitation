@@ -14,7 +14,7 @@ use crate::clean::quarantine::delete::{self, Hooks, delete_attempt};
 use crate::clean::quarantine::identity::{self, Evidence};
 use crate::clean::quarantine::layout::{ITEM_DIR, Place, changed, io_err};
 use crate::clean::quarantine::sweep::{self, SweepScope};
-use crate::clean::{AreaKind, Checkpoint};
+use crate::clean::{AreaKind, Checkpoint, contained};
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
@@ -22,7 +22,7 @@ use crate::model::{
     Status,
 };
 use crate::ports::{CleanPorts, FsAtPort, LockGuard, LockMode, LockName, OpenDir};
-use crate::store::{self, StoreRead, StoreTx};
+use crate::store::{self, StoreTx};
 
 /// One `held` row, as `quarantine list` shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -115,31 +115,11 @@ fn lock<'p>(ports: &CleanPorts<'p>, id: ObjectId) -> Result<Option<Box<dyn LockG
         .map_err(|e| io_err(&ports.env.locks_dir(), &e))
 }
 
-/// Whether `a` and `b` are equal or one lies under the other.
-fn overlaps(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
-}
-
-/// The paths of every object in `cleaning` (their roots), read from their
-/// locators. Design §9.5: a restore refuses with `BROT508` when its
-/// original path lies under the roots of an object in `cleaning`.
-fn cleaning_paths(r: &dyn StoreRead) -> Result<Vec<(ObjectId, PathBuf)>, BrotError> {
-    let mut out = Vec::new();
-    for c in r.claims(None)? {
-        let Some(o) = r.object(c.object_id)? else {
-            continue;
-        };
-        let fields: serde_json::Value = serde_json::from_str(&o.locator_json).unwrap_or_default();
-        if let Some(p) = fields.get("path").and_then(|v| v.as_str()) {
-            out.push((o.id, PathBuf::from(p)));
-        }
-    }
-    Ok(out)
-}
-
-/// The areas a sweep of `row` looks in: the one its item path names, and
-/// the beside-item area of its original path's parent.
-fn areas_of(row: &QuarantineRow, env: &crate::clean::CleanEnv) -> Vec<PathBuf> {
+/// The areas a sweep of `row` looks in (design §9.5 "Empty directories",
+/// §8.3): the central area, the area its item path names, and the
+/// beside-item area of its original path's parent. Reads and writes
+/// nothing; pass the result as [`SweepScope::areas`].
+pub(super) fn areas_of(row: &QuarantineRow, env: &crate::clean::CleanEnv) -> Vec<PathBuf> {
     let mut v = vec![env.central_area()];
     if let Ok(p) = Place::parse(Path::new(&row.quarantine_path), row.object_id, row.id, env) {
         v.push(p.area);
@@ -277,16 +257,14 @@ impl Services<'_> {
         let _defer = ports.signals.defer();
         let now = self.now();
         store::write(self.store, |tx| {
-            for (other, root) in cleaning_paths(tx)? {
-                if overlaps(&original, &root) {
-                    return Err(BrotError::new(
-                        ErrorCode::CleanClaimRefused,
-                        format!(
-                            "{} lies under the roots of {other}, which is cleaning",
-                            original.display()
-                        ),
-                    ));
-                }
+            if let Some(other) = contained::lies_under(&original, &contained::cleaning_roots(tx)?) {
+                return Err(BrotError::new(
+                    ErrorCode::CleanClaimRefused,
+                    format!(
+                        "{} lies under the roots of {other}, which is cleaning",
+                        original.display()
+                    ),
+                ));
             }
             tx.set_quarantine_marker(row.id, QuarantineMarker::RestoreStarted, Some(&now))
         })?;
@@ -518,6 +496,17 @@ impl Services<'_> {
         } else {
             let mut v = Vec::new();
             for id in req.ids {
+                let cleaning = store::read(self.store, |r| {
+                    Ok(r.object(*id)?.is_some_and(|o| o.status == Status::Cleaning))
+                })?;
+                if cleaning || pending.iter().any(|p| p.object_id == *id) {
+                    return Err(BrotError::new(
+                        ErrorCode::CleanClaimRefused,
+                        format!(
+                            "{id} is cleaning; nothing of it is purged (run 'brot doctor --fix' if no clean is running)"
+                        ),
+                    ));
+                }
                 let row = rows.iter().find(|r| r.object_id == *id).ok_or_else(|| {
                     BrotError::new(
                         ErrorCode::NotFound,
@@ -639,10 +628,21 @@ impl Services<'_> {
         Ok(left)
     }
 
-    /// Step 5 of a purge: the row `purged`, the object `cleaned` unless a
-    /// registration arrived after `moved_at` (design §3.4 revival), and a
-    /// `purge` action.
-    fn purged_tx(
+    /// Step 5 of a purge (design §9.5, §3.4), inside the caller's write
+    /// transaction: the row `purged` with `closed_at`; the object `cleaned`,
+    /// unless a registration was recorded after the hold, by the action
+    /// log's order (`contained::recorded_after_hold`), never by a clock;
+    /// then `active`, with `needs_validation` when every such registration
+    /// came from a hook or was unattributed; and one `purge` action.
+    ///
+    /// The caller holds the object's lock, has deleted the payload, and
+    /// passes the row as it read it; the row must still be `held` in `tx`
+    /// (it is read again there before it is set `purged`).
+    ///
+    /// # Errors
+    /// `BROT000` when the row is not `held` or no `clean` action marks its
+    /// hold; storage failure.
+    pub(super) fn purged_tx(
         &self,
         tx: &mut dyn StoreTx,
         caller: &Caller,
@@ -650,14 +650,17 @@ impl Services<'_> {
         now: &str,
     ) -> Result<(), BrotError> {
         let actor: Actor = self.actor(tx, caller, now)?;
-        tx.set_quarantine_state(row.id, QuarantineState::Purged, now)?;
-        let moved = row.moved_at.as_deref().unwrap_or("");
-        let newer: Vec<Source> = tx
-            .registrations(row.object_id)?
+        // Ordered by the action log, never by a clock: read while the row is
+        // still `held`.
+        let held = tx
+            .quarantine_item(row.id)?
+            .ok_or_else(|| changed(format!("quarantine row {} vanished", row.id)))?;
+        let newer: Vec<Source> = contained::recorded_after_hold(tx, &held)?
+            .registrations
             .into_iter()
-            .filter(|r| r.created_at.as_str() > moved)
-            .map(|r| r.source)
+            .map(|(_, source)| source)
             .collect();
+        tx.set_quarantine_state(row.id, QuarantineState::Purged, now)?;
         if newer.is_empty() {
             Self::refresh(
                 tx,
