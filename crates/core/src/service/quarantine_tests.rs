@@ -45,6 +45,41 @@ struct World {
     host: HostFacts,
     env: CleanEnv,
     hooks: Mutex<Vec<(Checkpoint, Arc<Hook>)>>,
+    /// How many more `Areas` lock attempts are refused, as if another
+    /// process held the lock (`usize::MAX`: for good).
+    areas_held_elsewhere: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::ports::LockPort for World {
+    fn try_lock(
+        &self,
+        name: LockName,
+        mode: crate::ports::LockMode,
+    ) -> std::io::Result<Option<Box<dyn crate::ports::LockGuard>>> {
+        use std::sync::atomic::Ordering;
+        if name == LockName::Areas {
+            let left = self.areas_held_elsewhere.load(Ordering::SeqCst);
+            if left > 0 {
+                if left != usize::MAX {
+                    self.areas_held_elsewhere.store(left - 1, Ordering::SeqCst);
+                }
+                return Ok(None);
+            }
+        }
+        self.locks.try_lock(name, mode)
+    }
+
+    fn held_elsewhere(&self, name: LockName) -> std::io::Result<bool> {
+        if name == LockName::Areas
+            && self
+                .areas_held_elsewhere
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
+        {
+            return Ok(true);
+        }
+        crate::ports::LockPort::held_elsewhere(&self.locks, name)
+    }
 }
 
 type Hook = dyn Fn(&World) + Send + Sync;
@@ -91,6 +126,7 @@ impl World {
                 config_paths: Vec::new(),
             },
             hooks: Mutex::new(Vec::new()),
+            areas_held_elsewhere: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -120,7 +156,7 @@ impl World {
             git: &self.git_run,
             forge: &self.forge,
             trash: &self.trash,
-            locks: &self.locks,
+            locks: self,
             signals: &self.signals,
             tokens: &self.tokens,
             checkpoints: &self.checkpoints,
@@ -2050,11 +2086,11 @@ fn ts15_a_sweep_never_removes_an_area_a_capture_is_creating() {
     // Capture A stops after it created the area, before `<machine_id>/`.
     w.fs.before(FsOp::MkdirAt, area.join(MID), move |_| {
         g.set(1);
-        g.wait_for(2);
+        g.wait_for(2, "the test's sweep (go-ahead to the capture)");
     });
     let (result, rep) = std::thread::scope(|sc| {
         let t = sc.spawn(|| w.clean(id, DeleteMode::Quarantine).map(|_| ()));
-        gate.wait_for(1);
+        gate.wait_for(1, "the capture (it never created the area)");
         let scope = SweepScope {
             object: None,
             areas: vec![area.clone()],
@@ -2073,6 +2109,60 @@ fn ts15_a_sweep_never_removes_an_area_a_capture_is_creating() {
     );
 }
 
+/// Run `f` on its own (detached) thread and fail, not hang, when it takes
+/// longer than 10 s; a thread that never ends is left behind.
+fn within_10s<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap_or_else(|_| panic!("{what} did not end within 10 s"))
+}
+
+/// Review item: a capture waits a bounded time for the area lock. Held
+/// elsewhere for longer than the bound, the capture refuses with
+/// `BROT508`, moves nothing and writes no marker.
+#[test]
+fn ts15_a_capture_gives_up_on_a_held_area_lock() {
+    let w = Arc::new(World::new());
+    w.fs.write("/w/f", b"x");
+    let id = w.register("file", "/w/f");
+    w.areas_held_elsewhere
+        .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+    let w2 = Arc::clone(&w);
+    let e = within_10s("the capture", move || w2.clean(id, DeleteMode::Quarantine))
+        .expect_err("the capture must refuse");
+    assert_eq!(e.error.code, ErrorCode::CleanClaimRefused, "{e:?}");
+    assert!(!e.keep_claim);
+    assert!(w.exists("/w/f"), "nothing moved");
+    assert!(
+        !w.exists(format!("/db/quarantine/{MID}")),
+        "no marker written"
+    );
+    assert_eq!(w.object(id).status, Status::Active, "released");
+}
+
+/// Review item: a capture whose area lock is released inside the bound
+/// proceeds and succeeds.
+#[test]
+fn ts15_a_capture_waits_for_an_area_lock_released_in_time() {
+    let w = Arc::new(World::new());
+    w.fs.write("/w/f", b"x");
+    let id = w.register("file", "/w/f");
+    w.areas_held_elsewhere
+        .store(50, std::sync::atomic::Ordering::SeqCst);
+    let w2 = Arc::clone(&w);
+    within_10s("the capture", move || w2.clean(id, DeleteMode::Quarantine)).unwrap();
+    assert_eq!(w.object(id).status, Status::Quarantined);
+    assert_eq!(
+        w.areas_held_elsewhere
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the capture did wait"
+    );
+}
+
 /// A gate one test thread opens for another.
 #[derive(Default)]
 struct Gate {
@@ -2086,10 +2176,15 @@ impl Gate {
         self.cv.notify_all();
     }
 
-    fn wait_for(&self, v: u8) {
+    /// Wait until the gate reaches `v`, at most 10 s; past that the test
+    /// fails, naming the side (`who`) that never arrived.
+    fn wait_for(&self, v: u8, who: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut g = self.state.lock().unwrap();
         while *g < v {
-            g = self.cv.wait(g).unwrap();
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "{who} never arrived (gate {} of {v})", *g);
+            g = self.cv.wait_timeout(g, left).unwrap().0;
         }
     }
 }
@@ -2141,13 +2236,16 @@ fn ts15_a_capture_between_lookup_and_listing_shares_the_new_marker() {
     let g = Arc::clone(&gate);
     w.fs.before(FsOp::List, format!("/db/quarantine/{MID}"), move |_| {
         g.set(1);
-        g.wait_for(2);
+        g.wait_for(2, "the test (go-ahead to capture A after B)");
     });
     std::thread::scope(|s| {
         let ta = s.spawn(|| {
             w.clean(a, DeleteMode::Quarantine).unwrap();
         });
-        gate.wait_for(1);
+        gate.wait_for(
+            1,
+            "capture A (it never reached its listing of <machine_id>/)",
+        );
         let before = refused_areas(&w);
         let tb = s.spawn(|| {
             w.clean(b, DeleteMode::Quarantine).unwrap();
@@ -2180,14 +2278,14 @@ fn ts15_a_marker_being_written_is_never_read() {
         // The name is published, the content not yet written.
         fs.write(&m, b"");
         g.set(1);
-        g.wait_for(2);
+        g.wait_for(2, "the test (go-ahead to capture B after A)");
         fs.remove(&m);
     });
     std::thread::scope(|s| {
         let tb = s.spawn(|| {
             w.clean(b, DeleteMode::Quarantine).unwrap();
         });
-        gate.wait_for(1);
+        gate.wait_for(1, "capture B (it never created area.json)");
         let before = refused_areas(&w);
         let ta = s.spawn(|| {
             w.clean(a, DeleteMode::Quarantine).unwrap();
