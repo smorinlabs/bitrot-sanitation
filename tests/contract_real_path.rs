@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use bitrot_sanitation_core::clean::{Checkpoint, End};
 use bitrot_sanitation_core::config::DeleteMode;
 use bitrot_sanitation_core::error::ErrorCode;
-use bitrot_sanitation_core::model::{QuarantineState, Status};
+#[cfg(target_os = "macos")]
+use bitrot_sanitation_core::model::QuarantineState;
+use bitrot_sanitation_core::model::Status;
 use support::volumes::Real;
 
 /// Every entry under `root` (no symlink followed): relative path to
