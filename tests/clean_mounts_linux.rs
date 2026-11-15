@@ -9,6 +9,10 @@
 //! `unshare` itself is refused (unprivileged user namespaces restricted),
 //! the test fails with a message that says so: it never passes silently.
 #![cfg(target_os = "linux")]
+#![allow(
+    clippy::unwrap_used,
+    reason = "the child's helpers panic on setup failure"
+)]
 
 mod support;
 
@@ -124,10 +128,19 @@ mod slow {
         // refuse the walk of both trees.
         let blind = MountTable::new(Vec::<PathBuf>::new(), true);
         for tree in [&tree_d, &tree_f] {
-            for (label, table) in [("table", &real), ("mount ID", &blind)] {
+            for (label, table, why) in [
+                ("table", &real, "it is a mount point"),
+                ("mount ID", &blind, "it is on another mount"),
+            ] {
                 let e = walk(&fs, &parent, tree, table).unwrap_err();
                 assert_eq!(e.code, ErrorCode::DenyList, "{label}: {e:?}");
+                assert!(e.message.contains(why), "{label}: {e:?}");
             }
         }
+        // A root that is itself a bind-mount point refuses too.
+        let top = OpenDir::open(&fs, &tree_d).unwrap();
+        let e = walk(&fs, &top, &tree_d.join("d"), &real).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList, "{e:?}");
+        assert!(e.message.contains("it is a mount point"), "{e:?}");
     }
 }
