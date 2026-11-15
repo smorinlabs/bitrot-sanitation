@@ -1375,3 +1375,115 @@ fn recovery_defers_signals_only_around_one_object() {
     assert_eq!(*seen.lock().unwrap(), 1);
     assert_eq!(w.signals.deferrals(), 0);
 }
+
+/// A signal during a held row's deletion is never read as a remainder
+/// that cannot be deleted, so `--assume-lost` cannot follow from it.
+#[test]
+fn ts26_a_signal_never_turns_into_assumed_lost() {
+    let w = World::new();
+    let id = quarantined(&w);
+    let row = w.live(id).unwrap();
+    store::write(&w.store, |tx| {
+        tx.set_quarantine_marker(row.id, QuarantineMarker::DestroyStarted, Some("t"))
+    })
+    .unwrap();
+    w.signals.raise(ErrorCode::Interrupted);
+    let e = w.assume(id).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Interrupted, "{e:?}");
+    assert_eq!(w.row(row.id).state, QuarantineState::Held);
+    assert_ne!(w.object(id).status, Status::Gone);
+}
+
+/// TS26: the two remaining anomaly states (a quarantined object with a
+/// claim row; a live row on an object neither cleaning nor quarantined)
+/// are reported by `--fix` and ended by `--assume-lost`.
+#[test]
+fn ts26_assume_lost_ends_the_other_anomalies() {
+    let w = World::new();
+    let id = quarantined(&w);
+    store::write(&w.store, |tx| {
+        tx.insert_claim(&ClaimRow {
+            object_id: id,
+            leader_id: id,
+            prior_status: Status::Active,
+            prior_reason: "x".into(),
+            session_id: None,
+            mode: Some(DeleteMode::Quarantine),
+            backup_ref: None,
+            effect_started_at: None,
+            created_at: "t".into(),
+        })
+    })
+    .unwrap();
+    assert_eq!(w.fix(id).action, "anomaly");
+    assert_eq!(w.assume(id).unwrap().action, "assumed-lost");
+    assert_eq!(w.claims(id), 0);
+    assert!(w.live(id).is_none());
+
+    let w = World::new();
+    let id = quarantined(&w);
+    store::write(&w.store, |tx| {
+        Services::refresh(tx, id, Some((Status::Active, "edited")), None, true, "t").map(drop)
+    })
+    .unwrap();
+    assert_eq!(w.fix(id).action, "anomaly");
+    assert_eq!(w.assume(id).unwrap().action, "assumed-lost");
+    assert!(w.live(id).is_none());
+}
+
+/// TS10: "`trash`: ... marker and path present" through a run stopped at
+/// the real boundary (after `effect_started_at`, before `trash::delete`).
+#[test]
+fn ts10_trash_stopped_after_its_marker() {
+    let w = World::new();
+    let id = crashed(&w, Checkpoint::AfterEffectStarted, DeleteMode::Trash);
+    assert_eq!(w.fix(id).action, "ended-needing-validation");
+    let o = w.object(id);
+    assert_eq!(o.status_reason, TRASH_STARTED);
+    assert!(o.needs_validation);
+}
+
+/// `--assume-lost` with an unknown `--object`: refused before anything is
+/// written.
+#[test]
+fn doctor_assume_lost_writes_nothing_when_the_scope_is_refused() {
+    let w = World::new();
+    let id = quarantined(&w);
+    let row = w.live(id).unwrap();
+    w.fs.remove(&row.quarantine_path);
+    let (forge, live, hc) = (
+        FakeForge::new(),
+        FakeLiveness::new(),
+        FakeHarnessConfig::new(),
+    );
+    let ports = w.ports();
+    let before = w.snapshot();
+    let req = DoctorRequest {
+        scope: Scope::All,
+        object: Some(ObjectId(99)),
+        types: Vec::new(),
+        fix: true,
+        discover: false,
+        evaluate: false,
+        stale_after: DEFAULT_STALE_AFTER,
+        forge: &forge,
+        liveness: &live,
+        warn: &|_| {},
+        database: DatabaseCheck::new(
+            "/db/brot.db",
+            None,
+            SchemaCheck {
+                found: 4,
+                latest: 4,
+                state: SchemaState::Current,
+            },
+        ),
+        harness_config: &hc,
+        scoped: false,
+        clean: Some(&ports),
+        assume_lost: Some((id, "gone")),
+    };
+    let e = w.svc().doctor(&human(), &req).unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotFound);
+    assert_eq!(w.snapshot(), before);
+}

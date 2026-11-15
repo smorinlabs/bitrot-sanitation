@@ -519,20 +519,11 @@ impl Services<'_> {
         req: &DoctorRequest<'_>,
     ) -> Result<DoctorReport, BrotError> {
         let mut recovery = Vec::new();
-        if let Some((id, reason)) = req.assume_lost {
-            if !req.fix {
-                return Err(BrotError::new(
-                    ErrorCode::Usage,
-                    "--assume-lost needs --fix",
-                ));
-            }
-            let ports = req.clean.ok_or_else(|| {
-                BrotError::new(
-                    ErrorCode::Io,
-                    format!("{id} cannot be recovered: {NO_RECOVERY}"),
-                )
-            })?;
-            recovery.push(self.recover(caller, id, ports, Some(reason))?);
+        if req.assume_lost.is_some() && !req.fix {
+            return Err(BrotError::new(
+                ErrorCode::Usage,
+                "--assume-lost needs --fix",
+            ));
         }
         let (rows, blockers, whole_machine, legacy) = store::read(self.store, |r| {
             if let Some(SessionRef::Id(id)) = &caller.session {
@@ -561,6 +552,33 @@ impl Services<'_> {
         let (evaluation, results, timed) = self.doctor_evaluate(&rows, whole_machine, req)?;
         let liveness = self.liveness_check(req.liveness, req.stale_after)?;
         let orphaned: BTreeSet<ObjectId> = liveness.orphaned.iter().copied().collect();
+
+        // `--assume-lost` runs once the scope, the evaluation and liveness
+        // are known (so a refusal there has written nothing), and before
+        // the objects are located and recovered. Its refusal fails the
+        // command; the rows it changed are read again.
+        let mut rows = rows;
+        if let Some((id, reason)) = req.assume_lost {
+            let ports = req.clean.ok_or_else(|| {
+                BrotError::new(
+                    ErrorCode::Io,
+                    format!("{id} cannot be recovered: {NO_RECOVERY}"),
+                )
+            })?;
+            let done = self.recover(caller, id, ports, Some(reason))?;
+            let members: Vec<ObjectId> = done.detail["members"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m.as_str()?.parse().ok())
+                .collect();
+            recovery.push(done);
+            for row in &mut rows {
+                if members.contains(&row.id) || row.id == id {
+                    *row = store::read(self.store, |r| require_object(r, row.id))?;
+                }
+            }
+        }
 
         let gathered: Vec<Gathered> = rows
             .into_iter()
@@ -675,9 +693,12 @@ impl Services<'_> {
             // Each result with the time its own check ran (review E2).
             self.record_timed(tx, actor, &timed, &now)?;
             for (check, g) in report.objects.iter_mut().zip(&gathered) {
-                // A recovered object has its own `doctor-fix` action.
-                check.fixed =
-                    recovered.contains(&g.row.id) || self.fix_one(tx, actor, check, g, &now)?;
+                // Claim recovery owns objects in `cleaning` (every member
+                // of a group); a recovered object has its own `doctor-fix`
+                // action.
+                check.fixed = recovered.contains(&g.row.id)
+                    || (g.row.status != Status::Cleaning
+                        && self.fix_one(tx, actor, check, g, &now)?);
             }
             self.log(tx, actor, Action::Doctor, None, &detail(&report), &now)?;
             Ok(())

@@ -122,6 +122,11 @@ fn io(context: &Path, e: &std::io::Error) -> BrotError {
     BrotError::new(ErrorCode::Io, format!("{}: {e}", context.display()))
 }
 
+/// A pending SIGINT or SIGTERM, as a seam reports it.
+fn is_signal(e: &BrotError) -> bool {
+    matches!(e.code, ErrorCode::Interrupted | ErrorCode::Terminated)
+}
+
 fn not_cleanable(message: String) -> BrotError {
     BrotError::new(ErrorCode::NotCleanable, message)
 }
@@ -403,6 +408,12 @@ impl Services<'_> {
                 "normal recovery applies: {id} has nothing that recovery reports and cannot end"
             ))),
             AssumeLost::Applies(_) | AssumeLost::AppliesToAnomaly(_) => {
+                if let Some(code) = ports.signals.pending() {
+                    return Err(BrotError::new(
+                        code,
+                        format!("interrupted; {id} was not declared lost"),
+                    ));
+                }
                 self.assume_lost_tx(actor, &g, done, reason)
             }
         }
@@ -488,6 +499,9 @@ impl Services<'_> {
                             self.fixed(tx, actor, id, a, Some(r), &now)
                         })?;
                     }
+                    // A signal stopped the deletion: it is not a remainder that
+                    // cannot be deleted, so it ends nothing.
+                    Err(e) if is_signal(&e) => return Err(e),
                     Err(e) => {
                         notes.push(format!("the deletion failed again: {}", e.message));
                         return Ok(Act::Report(Stuck::DeletionRemainder));
