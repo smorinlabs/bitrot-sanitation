@@ -115,7 +115,7 @@ impl Services<'_> {
         let claims = tx.claims(Some(leader))?;
         if !claims.iter().any(|c| c.object_id == leader) {
             return Err(claim_refused(format!(
-                "{leader} has no claim row; nothing is changed, run 'brot doctor --fix'"
+                "{leader} has no claim row; nothing is changed, run 'brot doctor --fix --object {leader}'"
             )));
         }
         let pending = tx
@@ -134,7 +134,7 @@ impl Services<'_> {
                 .ok_or_else(|| {
                     claim_refused(format!(
                         "{leader} has no pending quarantine row; nothing is changed, \
-                         run 'brot doctor --fix'"
+                         run 'brot doctor --fix --object {leader}'"
                     ))
                 })?;
             let state = if end == End::Quarantined {
@@ -176,7 +176,7 @@ impl Services<'_> {
         let claims = tx.claims(Some(leader))?;
         if claims.is_empty() {
             return Err(claim_refused(format!(
-                "{leader} has no claim to release; run 'brot doctor --fix'"
+                "{leader} has no claim to release; run 'brot doctor --fix --object {leader}'"
             )));
         }
         for c in &claims {
