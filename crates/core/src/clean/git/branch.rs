@@ -11,7 +11,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{call, completeness, parse, refs};
+use super::{call, completeness, parse, refs, worktree_checks};
 use crate::clean::model::{
     BackupRef, CleanPlan, Effect, GitFootprint, PlanLists, Refusal, RefusalKey, TypeCheck,
 };
@@ -158,29 +158,32 @@ fn in_use(message: String, evidence: String) -> Option<Refusal> {
 /// `checked-out`: a worktree has the branch out, or a paused rebase or a
 /// bisect in any worktree's git directory names it.
 fn checked_out(b: &LocalBranch, ports: &CheckPorts<'_>) -> Result<Option<Refusal>, BrotError> {
-    let listing = call::read(
-        ports.git,
-        &b.common_dir,
-        &["worktree", "list", "--porcelain", "-z"],
-    )?;
-    let records = parse::worktree_records(&listing);
-    if records.is_empty() {
-        // git always lists the primary worktree: an empty answer proves
-        // nothing, least of all that the branch is checked out nowhere.
+    // Lane C2's listing (an empty answer is `BROT103`) and its identity
+    // proof: only a listing that starts with this repository's primary
+    // worktree can show that the branch is checked out nowhere.
+    let list = worktree_checks::list_worktrees(ports.git, &b.common_dir)?;
+    let primary = worktree_checks::primary_first(ports.at, &list, &b.common_dir).map_err(|e| {
+        BrotError::new(
+            ErrorCode::Io,
+            format!("reading the worktrees of {}: {e}", b.common_dir.display()),
+        )
+    })?;
+    if !primary {
         return Err(BrotError::new(
             ErrorCode::ExternalTool,
             format!(
-                "git worktree list printed no worktree for {}",
-                b.common_dir.display()
+                "git worktree list for {} does not start with this repository's primary \
+                 worktree, so brot cannot tell where {} is checked out",
+                b.common_dir.display(),
+                b.full_ref
             ),
         ));
     }
-    for r in records {
+    for r in &list {
         if r.branch.as_deref() == Some(b.full_ref.as_str()) {
-            let path = r.path.display().to_string();
             return Ok(in_use(
-                format!("{} is checked out in {path}", b.full_ref),
-                path,
+                format!("{} is checked out in {}", b.full_ref, r.path),
+                r.path.clone(),
             ));
         }
     }
@@ -941,7 +944,7 @@ mod tests {
     }
 
     /// An uncertain transaction whose backup ref cannot be read keeps the
-    /// claim, with `BROT103`, for `doctor --fix`.
+    /// claim, with `BROT103`, for `brot doctor --fix --object <id>`.
     #[test]
     fn an_uncertain_transaction_with_an_unreadable_repository_keeps_the_claim() {
         let w = merged_world();
@@ -954,6 +957,14 @@ mod tests {
         let e = execute_with(&w, plan, &git).unwrap_err();
         assert!(e.keep_claim);
         assert_eq!(e.error.code, ErrorCode::ExternalTool);
+        assert!(
+            e.error
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("brot doctor --fix --object obj_1")),
+            "{:?}",
+            e.error.hint
+        );
     }
 
     /// A plain non-zero exit proves nothing committed: release, and the
@@ -971,5 +982,80 @@ mod tests {
                 .iter()
                 .all(|c| c.args.get(..2) != Some(&BACKUP_READ.map(str::to_owned)[..]))
         );
+    }
+
+    /// git always lists the primary worktree: an empty `worktree list`
+    /// answer is `BROT103`, never "checked out nowhere", and no ref
+    /// transaction runs.
+    #[test]
+    fn an_empty_worktree_listing_is_an_error_not_a_pass() {
+        let w = ContractWorld::default();
+        w.fs.dir("/r/.git/objects");
+        let g = &w.git_run;
+        g.on(&["symbolic-ref", "-q", REF], exit(1));
+        g.on(
+            &["rev-parse", "--verify", "--quiet"],
+            GitOutput::ok(sha('a')),
+        );
+        g.on(&["config", "--get", "extensions.partialclone"], exit(1));
+        g.on(&["config", "--type=bool"], exit(1));
+        g.on(
+            &["rev-parse", "--is-shallow-repository"],
+            GitOutput::ok("false"),
+        );
+        g.on(&["rev-list"], GitOutput::ok(""));
+        g.on(&["worktree", "list"], GitOutput::ok(""));
+        g.on(&["config", "--get", "branch.topic.remote"], exit(1));
+        g.on(
+            &["symbolic-ref", "-q", "HEAD"],
+            GitOutput::ok("refs/heads/main"),
+        );
+        g.on(&["merge-base"], exit(0));
+        let loc = locator();
+        let obj = ObjectView {
+            id: ObjectId(1),
+            locator: &loc,
+            stored: Status::Active,
+        };
+        let e = check(&obj, &w.check_ports()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ExternalTool);
+        assert!(e.message.contains("printed no worktree"), "{}", e.message);
+        assert!(g.calls().iter().all(|c| c.args[0] != "update-ref"));
+    }
+
+    /// A listing whose first record is not this repository's primary
+    /// worktree (lane C2's identity proof) is `BROT103`, not "checked out
+    /// nowhere", and no ref transaction runs.
+    #[test]
+    fn a_listing_that_starts_elsewhere_is_an_error() {
+        let w2 = ContractWorld::default();
+        w2.fs.dir("/r/.git/objects").dir("/elsewhere");
+        let g = &w2.git_run;
+        g.on(&["symbolic-ref", "-q", REF], exit(1));
+        g.on(
+            &["rev-parse", "--verify", "--quiet"],
+            GitOutput::ok(sha('a')),
+        );
+        g.on(&["config", "--get", "extensions.partialclone"], exit(1));
+        g.on(&["config", "--type=bool"], exit(1));
+        g.on(
+            &["rev-parse", "--is-shallow-repository"],
+            GitOutput::ok("false"),
+        );
+        g.on(&["rev-list"], GitOutput::ok(""));
+        g.on(
+            &["worktree", "list"],
+            GitOutput::ok("worktree /elsewhere\0HEAD x\0branch refs/heads/main\0\0"),
+        );
+        let loc = locator();
+        let obj = ObjectView {
+            id: ObjectId(1),
+            locator: &loc,
+            stored: Status::Active,
+        };
+        let e = check(&obj, &w2.check_ports()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ExternalTool);
+        assert!(e.message.contains("primary worktree"), "{}", e.message);
+        assert!(g.calls().iter().all(|c| c.args[0] != "update-ref"));
     }
 }
