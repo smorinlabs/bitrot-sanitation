@@ -154,6 +154,7 @@ impl Services<'_> {
                 ),
                 state: b.state,
                 last_evaluated_at: b.last_evaluated_at.clone(),
+                last_result: b.last_result.clone(),
                 reason: CLEAN_SKIPS_CHECKS.to_owned(),
             })
             .collect();

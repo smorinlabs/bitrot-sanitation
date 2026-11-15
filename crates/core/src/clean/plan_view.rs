@@ -112,6 +112,8 @@ pub struct NotEvaluated {
     /// When it was last evaluated (`null`: never, for example a state set
     /// by hand or by an import).
     pub last_evaluated_at: Option<String>,
+    /// That evaluation's result (`true`, `false`, `unknown`).
+    pub last_result: Option<String>,
     /// Why it was not evaluated.
     pub reason: String,
 }

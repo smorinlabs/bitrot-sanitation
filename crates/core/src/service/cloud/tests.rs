@@ -1420,3 +1420,69 @@ fn a_signal_stops_a_check_with_its_own_code() {
         assert_eq!(e.code, code, "a check that never started");
     }
 }
+
+/// P06 review M1: only an evaluation that answered makes a stored
+/// `satisfied` fresh. After a real `blocker evaluate` whose check command
+/// gave no answer (exit 2: an expired login, say) the blocker stays
+/// `satisfied` with a new evaluation time, and a claiming clean still
+/// refuses; after one that says gone, the clean is no longer refused for it.
+#[test]
+fn only_an_answered_evaluation_makes_an_unevaluated_blocker_fresh() {
+    let w = World::new();
+    w.cloud(API, Some(&["/opt/stub/check", "api"]));
+    let mut req = cloud_req("JIRA-2");
+    req.type_key = "custom".to_owned();
+    req.raw.subtype = Some("ticket".to_owned());
+    let t = w.svc().register(&human(), &req).unwrap().object.id;
+    block_on_cloud(&w, t, API);
+    let refused = |w: &World| -> bool {
+        let ports = w.cw.clean_ports();
+        let config = crate::config::Config::default();
+        let (forge, live) = (FakeForge::new(), FakeLiveness::new());
+        let report = w
+            .svc()
+            .object_clean(
+                &human(),
+                &crate::service::CleanRequest {
+                    ids: &[t],
+                    mode: None,
+                    dry_run: true,
+                    force: false,
+                    force_agent: false,
+                    overrides: &[],
+                    reason: None,
+                    yes: false,
+                    fail_fast: false,
+                    no_input: false,
+                    stdin_tty: false,
+                    config: &config,
+                    confirm: &|_| panic!("a dry run never prompts"),
+                    forge: &forge,
+                    liveness: &live,
+                },
+                &ports,
+            )
+            .unwrap();
+        report.objects[0]
+            .plan
+            .as_ref()
+            .unwrap()
+            .refusals
+            .iter()
+            .any(|r| r.key == crate::clean::RefusalKey::UnevaluatedBlocker)
+    };
+    let evaluate = |w: &World, exit: i32| {
+        w.command.answer("/opt/stub/check", CommandExit::Code(exit));
+        w.svc()
+            .blocker_evaluate(&human(), Scope::All, &FakeForge::new(), w.run())
+            .unwrap();
+    };
+    evaluate(&w, 1);
+    assert!(!refused(&w), "a fresh answer");
+    evaluate(&w, 2);
+    let b = store::read(&w.store, |r| r.blockers(Some(t))).unwrap();
+    assert_eq!(b[0].state, BlockerState::Satisfied, "an unknown keeps it");
+    assert!(refused(&w), "no answer is not a fresh answer");
+    evaluate(&w, 1);
+    assert!(!refused(&w), "answered again");
+}

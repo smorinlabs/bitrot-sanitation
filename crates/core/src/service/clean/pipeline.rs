@@ -704,9 +704,11 @@ impl Run<'_, '_> {
 pub const UNEVALUATED_FRESH_FOR: jiff::SignedDuration = jiff::SignedDuration::from_secs(600);
 
 /// `BROT503:unevaluated-blocker` for every `satisfied` blocker of
-/// `skipped` whose last evaluation is not within [`UNEVALUATED_FRESH_FOR`]
-/// of `now`: never evaluated, older, unreadable, or in the future (fail
-/// closed). `None` when every one is fresh.
+/// `skipped` whose last evaluation is not an answer (`true`) within
+/// [`UNEVALUATED_FRESH_FOR`] of `now`: never evaluated, one that gave no
+/// answer (an `unknown` keeps the state but proves nothing), older,
+/// unreadable, or in the future (fail closed). `None` when every one is
+/// fresh.
 fn unevaluated(skipped: &[NotEvaluated], now: jiff::Timestamp) -> Option<Refusal> {
     let stale: Vec<String> = skipped
         .iter()
@@ -719,10 +721,19 @@ fn unevaluated(skipped: &[NotEvaluated], now: jiff::Timestamp) -> Option<Refusal
                     Ok(t) if t > now => format!("evaluated at {at}, in the future"),
                     Ok(t) => {
                         let age = now.duration_since(t);
-                        if age < UNEVALUATED_FRESH_FOR {
+                        let answered = b.last_result.as_deref() == Some("true");
+                        if age < UNEVALUATED_FRESH_FOR && answered {
                             return None;
                         }
-                        format!("evaluated {} at {at}", ago(age))
+                        let result = b.last_result.as_deref().unwrap_or("none");
+                        if answered {
+                            format!("evaluated {} at {at}", ago(age))
+                        } else {
+                            format!(
+                                "evaluated {} at {at} with no answer (result {result})",
+                                ago(age)
+                            )
+                        }
                     }
                 },
             };
