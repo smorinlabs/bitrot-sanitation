@@ -787,3 +787,52 @@ then: brot object mark-cleaned obj_12
 
 ### Manual Verification
 - Register a real throwaway cloud resource with a check command, delete it by hand, and confirm `mark-cleaned` verifies it is gone
+
+---
+
+## [ ] Project P13: Muse PR reviews once public (version not assigned)
+**Goal/Requirement**: Install Muse Spark PR reviews via muse-github-setup once the repo is public.
+- **Start condition: the repository is public.** Check with `gh api repos/smorinlabs/bitrot-sanitation --jq .visibility`. Until it returns `public`, do not start: the chosen model tier lets Meta train on every diff it is sent. The owner decided this on 2026-11-14, after a T8 install was stopped because the repo was private.
+- Skill: `muse-github-setup` (source `smorinlabs-skills/plugins/muse-github/skills/muse-github-setup`), driven by `~/c/prompts/T8-muse-review-installs.md` with "Target repo: smorinlabs/bitrot-sanitation only".
+- Owner decisions (2026-11-14):
+  - Model: the default `muse-spark-1.3-contributor` once public (no `--model` flag).
+  - Scope: automatic PR reviews **and** the manual fix workflow (`--with-fixes`).
+  - Code owner: `@smorin` (`--codeowner @smorin`).
+- Precedent reused from `smorinlabs/lost-sessions` (installed 2026-11-14): the org has no teams, so the execution policy actor is the `User` `smorin` (id 124719), never a repository role (lost-sessions policy 13975). The members check uses the org App `muse-ci-members-smorinlabs`. Its token is minted with `owner: smorinlabs`, so the App's repository selection does not matter.
+- State checked on 2026-11-14 (re-check at start; it goes stale):
+  - Visibility `private`; org plan `team`; default branch `main`.
+  - Writers: only `smorin` (admin). The org's 3 outside collaborators have no access to this repo.
+  - `rules/branches/main`: org ruleset `19331474` (deletion, non_fast_forward, pull_request with 0 approvals, admin bypass).
+  - No Actions secrets, variables, or execution policies. No existing `MUSE_CI_ENABLED` consumers.
+  - Installer plan (review only): 8 new files, no conflicts. It creates `AGENTS.md`, `opencode.json` and `.github/CODEOWNERS`, which do not exist yet.
+  - Rust repo: there are no Python lint hooks and no bun or commitlint hooks, so the ruff exclusion and `bun install` steps do not apply.
+- Gotcha log for this repo: `~/c/prompts/T8-output/muse-skill-gotchas.md`, section `smorinlabs/bitrot-sanitation` (G15, G16, G17).
+
+**Out of Scope**
+- Any Muse install while the repository is private.
+- Merging or approving a PR that the fix workflow creates.
+- Comment-triggered `/oc` commands, issue triage, and other OpenCode features outside the two templates.
+
+### Tests & Tasks
+- [ ] [P13-TS01] Before any change, re-read the state listed above. The start condition holds. Workflow writers are still trusted org members only, and no open PR changes `.github/workflows/`. Record any difference.
+- [ ] [P13-T01] In a worktree from `origin/main`, run `install.py <worktree> --organization smorinlabs --codeowner @smorin --with-fixes`, review the plan, then `--apply`. Run `actionlint` and `just all`. Keep `.github/scripts/muse_ci.py` byte-identical to the template.
+- [ ] [P13-T02] **Blocker for the fix workflow; needs an owner decision.** The helper's `sensitive()` treats any filename containing `.env` as a credential (`muse_ci.py:124`). This repo tracks 89 fixtures named `*.env.json` (`tests/fixtures/hooks/**`), so preparing a fix always refuses (`muse_ci.py:140`). A review also refuses any PR that changes one of them (`muse_ci.py:232`). Options: rename the fixtures; change the skill's predicate upstream (for example, match `.env` only as a basename prefix, `name == ".env" or name.startswith(".env.")`); or drop `--with-fixes`. Do not edit the vendored helper in this repo. Then review the remaining secret-file conventions.
+- [ ] [P13-T03] Open the setup PR and merge it with a merge commit. Keep `MUSE_CI_ENABLED` unset.
+- [ ] [P13-T04] Secrets: `META_MUSE_CI_API_KEY` (via `repo-secrets --app muse-ci`, `--dry-run` first), plus `MUSE_CI_MEMBERS_APP_CLIENT_ID` and `MUSE_CI_MEMBERS_APP_PRIVATE_KEY` (via `repo-secrets --app muse-ci-members`, after the merge). Read back names only.
+- [ ] [P13-T05] Create two active repository execution policies for the `User` 124719. One covers `.github/workflows/opencode-pr-review.yml` with `pull_request` only. The other covers `.github/workflows/opencode-fix-pr.yml` with `workflow_dispatch` only. Record both policy IDs and the read-back.
+- [ ] [P13-T06] Enable the repository setting that lets GitHub Actions create pull requests; the fix workflow needs it.
+- [ ] [P13-T07] Set `MUSE_CI_ENABLED=true`.
+- [ ] [P13-TS02] Live review: on a small same-repo test PR, the review run succeeds and its comment names the PR head SHA. Close the test PR unmerged.
+- [ ] [P13-TS03] Live fix: one `workflow_dispatch` run of the fix workflow creates an `opencode/dispatch-...` branch and PR. Record the PR's check state, then close it unmerged.
+- [ ] [P13-T08] Add the result to the T8 gotcha log, with any new skill gotchas.
+- [ ] Regression Test Status
+
+### Deliverable
+A Muse review comment on a test PR whose first line is `Reviewed commit: <head SHA>`, and one fix PR created by `opencode-fix-pr.yml`, both closed unmerged.
+
+### Automated Verification
+- `actionlint` passes on both rendered workflows
+- `just all` passes on the setup PR
+
+### Manual Verification
+- The review and fix runs, their comments or PRs, and both policy IDs are recorded, each as a separate status: authored, installed, live review verified, live fix verified
