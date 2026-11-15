@@ -437,6 +437,26 @@ fn ts04_a_remote_url_changed_since_registration_refuses_with_brot509() {
     assert_eq!(w.snapshot(), before);
 }
 
+/// P14-T05: a branch stored before P14 under a name that is not a valid
+/// git ref name no longer canonicalizes, so step 2a cannot confirm its
+/// locator: `BROT502`, nothing written. The row itself is not touched.
+#[test]
+fn a_stored_branch_whose_name_is_no_valid_ref_refuses_at_step_2a() {
+    let w = World::new();
+    let mut raw = RawLocator::new("main", "/r/x");
+    raw.repo = Some("/r/x".into());
+    let mut loc = w.locator("branch", &raw);
+    loc.key = loc.key.replace("refs/heads/main", "refs/heads/a:b");
+    loc.fields
+        .insert("ref".to_owned(), "refs/heads/a:b".to_owned());
+    let id = w.insert(&loc, Status::Active);
+    let before = w.snapshot();
+    let e = w.fresh(id, false).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT502", "{e:?}");
+    assert!(e.message.contains("not a valid git ref name"), "{e:?}");
+    assert_eq!(w.snapshot(), before);
+}
+
 /// TS04: "a missing parent directory (unmounted volume) refuses with
 /// `BROT502` and writes nothing".
 #[test]

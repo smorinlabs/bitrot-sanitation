@@ -1244,6 +1244,17 @@ fn doctor_as(
     caller: &Caller,
     scope: Scope,
 ) -> Result<DoctorReport, BrotError> {
+    doctor_typed(w, fix, assume_lost, caller, scope, Vec::new())
+}
+
+fn doctor_typed(
+    w: &World,
+    fix: bool,
+    assume_lost: Option<(ObjectId, &str)>,
+    caller: &Caller,
+    scope: Scope,
+    types: Vec<String>,
+) -> Result<DoctorReport, BrotError> {
     let (forge, live, hc) = (
         FakeForge::new(),
         FakeLiveness::new(),
@@ -1254,7 +1265,7 @@ fn doctor_as(
         checks: crate::service::NO_CHECKS,
         scope,
         object: None,
-        types: Vec::new(),
+        types,
         fix,
         discover: false,
         evaluate: false,
@@ -1328,6 +1339,37 @@ fn claim_recovery_is_machine_wide_whatever_the_scope() {
     assert!(r.recovery[0].changed, "{r:?}");
     assert_eq!(w.object(id).status, Status::Active);
     assert!(w.exists("/w/job/a"));
+}
+
+/// Machine-wide recovery still honours `--type`: a run for another type
+/// leaves the crashed claim; a run for its type recovers it.
+#[test]
+fn machine_wide_recovery_is_narrowed_by_type() {
+    let w = World::new();
+    let id = crashed(&w, Checkpoint::AfterCaptureRename, DeleteMode::Quarantine);
+    let elsewhere = session_with_a_file(&w, "another-session");
+    let r = doctor_typed(
+        &w,
+        true,
+        None,
+        &elsewhere,
+        Scope::Caller,
+        vec!["file".to_owned()],
+    )
+    .unwrap();
+    assert!(r.recovery.is_empty(), "{r:?}");
+    assert_eq!(w.object(id).status, Status::Cleaning);
+    let r = doctor_typed(
+        &w,
+        true,
+        None,
+        &elsewhere,
+        Scope::Caller,
+        vec!["directory".to_owned()],
+    )
+    .unwrap();
+    assert!(r.recovery[0].changed, "{r:?}");
+    assert_eq!(w.object(id).status, Status::Active);
 }
 
 /// Machine-wide recovery still acts only on a free lock: another
