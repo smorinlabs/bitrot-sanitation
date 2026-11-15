@@ -1,2 +1,486 @@
 //! Second-volume fixtures for the P05 quarantine tests: a disk image on
 //! macOS, a tmpfs on Linux (design §9.5). Lane B owns it.
+//!
+//! Also [`Real`], the quarantine world on the real filesystem adapter
+//! (`SystemFsAt`, `SystemMounts`) and a real SQLite store, with the core
+//! fakes for locks, signals and checkpoints; it plays step 10 with the
+//! store primitives, as the pipeline would, so restore and purge can be
+//! tested before the pipeline exists.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+
+use bitrot_sanitation::adapters::SystemFs;
+use bitrot_sanitation::fs::SystemFsAt;
+use bitrot_sanitation::mounts::SystemMounts;
+use bitrot_sanitation::sqlite::SqliteStore;
+use bitrot_sanitation::trash::MacTrash;
+use bitrot_sanitation_core::BrotError;
+use bitrot_sanitation_core::clean::walk::{MountTable, walk};
+use bitrot_sanitation_core::clean::{
+    CleanEnv, CleanOutcome, End, ExecFailure, PhaseMarker, TypeCheck,
+};
+use bitrot_sanitation_core::config::DeleteMode;
+use bitrot_sanitation_core::context::Caller;
+use bitrot_sanitation_core::error::ErrorCode;
+use bitrot_sanitation_core::fakes::{
+    FakeCheckpoints, FakeForgeEffects, FakeGit, FakeGitRun, FakeLocks, FakeSignals, FixedClock,
+    FixedTokens,
+};
+use bitrot_sanitation_core::model::{
+    NewQuarantineItem, ObjectId, QuarantineItemId, QuarantineMarker, QuarantineRow,
+    QuarantineState, Source, Status, StatusUpdate, format_ts,
+};
+use bitrot_sanitation_core::ports::{CleanPorts, Clock, OpenDir, Ports, TrashPort};
+use bitrot_sanitation_core::service::{HostFacts, RegisterRequest, Services};
+use bitrot_sanitation_core::store;
+use bitrot_sanitation_core::types::{
+    CheckPorts, ClaimedItem, ExecCx, ExecHost, ObjectView, PlanPorts, RawLocator, TypeRegistry,
+    builtin_registry,
+};
+
+/// A second volume under the test's own directory: an 8 MB APFS disk
+/// image attached at `<dir>/mnt` on macOS (no `sudo`), a folder of
+/// `/dev/shm` on Linux. Dropping it detaches the image (forced) and
+/// removes everything, so a failing test leaves nothing mounted.
+pub struct SecondVolume {
+    /// The volume's root, `realpath`-resolved.
+    pub root: PathBuf,
+    #[cfg(target_os = "macos")]
+    image: PathBuf,
+}
+
+impl SecondVolume {
+    /// A fresh volume; `None` when the platform has none to offer.
+    #[must_use]
+    pub fn new(dir: &Path) -> Option<Self> {
+        Self::make(dir)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn make(dir: &Path) -> Option<Self> {
+        let image = dir.join("vol.dmg");
+        let mnt = dir.join("mnt");
+        std::fs::create_dir_all(&mnt).ok()?;
+        let ok = |c: &mut Command| c.status().is_ok_and(|s| s.success());
+        if !ok(Command::new("hdiutil")
+            .args([
+                "create", "-quiet", "-size", "8m", "-fs", "APFS", "-volname", "brotq", "-o",
+            ])
+            .arg(&image))
+        {
+            return None;
+        }
+        let mut v = Self {
+            root: mnt.clone(),
+            image,
+        };
+        if !ok(Command::new("hdiutil")
+            .args(["attach", "-quiet", "-nobrowse", "-noverify", "-mountpoint"])
+            .arg(&mnt)
+            .arg(&v.image))
+        {
+            return None;
+        }
+        v.root = std::fs::canonicalize(&mnt).ok()?;
+        Some(v)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn make(_dir: &Path) -> Option<Self> {
+        let shm = Path::new("/dev/shm");
+        if !shm.is_dir() {
+            return None;
+        }
+        let root = shm.join(format!(
+            "brot-quarantine-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        std::fs::create_dir_all(&root).ok()?;
+        Some(Self { root })
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn make(_dir: &Path) -> Option<Self> {
+        None
+    }
+}
+
+impl Drop for SecondVolume {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("hdiutil")
+                .args(["detach", "-force", "-quiet"])
+                .arg(&self.root)
+                .status();
+            let _ = std::fs::remove_file(&self.image);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = Command::new("chmod")
+                .arg("-R")
+                .arg("u+rwx")
+                .arg(&self.root)
+                .status();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+/// The quarantine world on the real filesystem.
+pub struct Real {
+    /// The test's directory; the database lives in `<dir>/db/`.
+    pub dir: PathBuf,
+    /// The store.
+    pub store: SqliteStore,
+    /// The real handle-relative filesystem.
+    pub fs: SystemFsAt,
+    /// Locks (lane D's `FileLocks` is not used here).
+    pub locks: FakeLocks,
+    /// Signals.
+    pub signals: FakeSignals,
+    /// Checkpoints.
+    pub checkpoints: FakeCheckpoints,
+    /// What the facade resolves.
+    pub env: CleanEnv,
+    sysfs: SystemFs,
+    git: FakeGit,
+    git_run: FakeGitRun,
+    forge: FakeForgeEffects,
+    mounts: SystemMounts,
+    trash: MacTrash,
+    tokens: FixedTokens,
+    clock: FixedClock,
+    host: HostFacts,
+    types: TypeRegistry,
+    hooks: Mutex<Vec<(bitrot_sanitation_core::clean::Checkpoint, Box<Hook>)>>,
+}
+
+type Hook = dyn Fn() + Send;
+
+/// A human caller.
+#[must_use]
+pub fn human() -> Caller {
+    Caller {
+        session: None,
+        source: Source::Human,
+    }
+}
+
+impl Real {
+    /// A world whose database is `<dir>/db/brot.db`.
+    #[must_use]
+    pub fn new(dir: &Path) -> Self {
+        let db_dir = dir.join("db");
+        std::fs::create_dir_all(&db_dir).expect("db dir");
+        Self {
+            dir: dir.to_path_buf(),
+            store: SqliteStore::open(&db_dir.join("brot.db")).expect("open store"),
+            fs: SystemFsAt::new(),
+            locks: FakeLocks::new(),
+            signals: FakeSignals::new(),
+            checkpoints: FakeCheckpoints::new(),
+            env: CleanEnv {
+                db_file: db_dir.join("brot.db"),
+                db_dir,
+                uid: nix_uid(),
+                home: dir.to_path_buf(),
+                data_dir: dir.join("data"),
+                config_paths: Vec::new(),
+            },
+            sysfs: SystemFs,
+            git: FakeGit::new(),
+            git_run: FakeGitRun::new(),
+            forge: FakeForgeEffects::new(),
+            mounts: SystemMounts,
+            trash: MacTrash,
+            tokens: FixedTokens::new(),
+            clock: FixedClock::default_start(),
+            host: HostFacts {
+                hostname: "h".into(),
+                os_user: "u".into(),
+                brot_version: "0.5.0".into(),
+            },
+            types: builtin_registry(),
+            hooks: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The services.
+    #[must_use]
+    pub fn svc(&self) -> Services<'_> {
+        Services {
+            store: &self.store,
+            types: &self.types,
+            ports: Ports {
+                fs: &self.sysfs,
+                git: &self.git,
+            },
+            clock: &self.clock,
+            host: &self.host,
+        }
+    }
+
+    /// The clean ports.
+    #[must_use]
+    pub fn ports(&self) -> CleanPorts<'_> {
+        CleanPorts {
+            at: &self.fs,
+            fs: &self.fs,
+            mounts: &self.mounts,
+            git: &self.git_run,
+            forge: &self.forge,
+            trash: &self.trash,
+            locks: &self.locks,
+            signals: &self.signals,
+            tokens: &self.tokens,
+            checkpoints: &self.checkpoints,
+            env: &self.env,
+        }
+    }
+
+    /// Run `f` when the capture reaches `at`.
+    pub fn on(&self, at: bitrot_sanitation_core::clean::Checkpoint, f: impl Fn() + Send + 'static) {
+        self.hooks.lock().expect("hooks").push((at, Box::new(f)));
+    }
+
+    /// Register `path` as `type_key`.
+    pub fn register(&self, type_key: &str, path: &Path) -> ObjectId {
+        self.svc()
+            .register(
+                &human(),
+                &RegisterRequest {
+                    type_key: type_key.into(),
+                    raw: RawLocator::new(path.to_str().expect("utf-8"), "/"),
+                    origin: "test".into(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .expect("register")
+            .object
+            .id
+    }
+
+    /// The object's live row.
+    #[must_use]
+    pub fn live(&self, id: ObjectId) -> Option<QuarantineRow> {
+        store::read(&self.store, |r| r.live_quarantine_item(id)).expect("read")
+    }
+
+    /// The object's status.
+    #[must_use]
+    pub fn status(&self, id: ObjectId) -> Status {
+        store::read(&self.store, |r| r.object(id))
+            .expect("read")
+            .expect("object")
+            .status
+    }
+
+    /// Step 10 for one object with the store primitives: plan, a `pending`
+    /// row, `execute`, then `held` + `quarantined` or `purged` + `cleaned`
+    /// (or `abandoned` and back to `active`).
+    pub fn clean(
+        &self,
+        path: &Path,
+        type_key: &str,
+        mode: DeleteMode,
+    ) -> (ObjectId, Result<CleanOutcome, ExecFailure>) {
+        let id = self.register(type_key, path);
+        let t = self.types.get(type_key).expect("type");
+        let loc = t
+            .canonicalize(
+                &RawLocator::new(path.to_str().expect("utf-8"), "/"),
+                &self.svc().ports,
+            )
+            .expect("canonicalize");
+        let mid = store::read(&self.store, |r| r.machine_id()).expect("machine id");
+        let plan = t
+            .plan_clean(
+                &ObjectView {
+                    id,
+                    locator: &loc,
+                    stored: Status::Active,
+                },
+                mode,
+                &PlanPorts {
+                    check: CheckPorts {
+                        local: self.svc().ports,
+                        at: &self.fs,
+                        mounts: &self.mounts,
+                        git: &self.git_run,
+                        env: &self.env,
+                    },
+                    forge: &self.forge,
+                    machine_id: &mid,
+                },
+            )
+            .expect("plan");
+        let table = MountTable::read(&self.mounts);
+        let manifests: Vec<_> = plan
+            .roots
+            .iter()
+            .map(|r| {
+                let parent =
+                    OpenDir::open(&self.fs, r.path.parent().expect("parent")).expect("open parent");
+                (
+                    r.path.clone(),
+                    Some(walk(&self.fs, &parent, &r.path, &table).expect("walk")),
+                )
+            })
+            .collect();
+        let token = format!("{:032x}", id.0 + 4242);
+        let now = format_ts(self.clock.now());
+        let n = (mode != DeleteMode::Trash).then(|| {
+            store::write(&self.store, |tx| {
+                tx.insert_quarantine_item(&NewQuarantineItem {
+                    object_id: id,
+                    original_path: path.to_string_lossy().into_owned(),
+                    quarantine_path: plan.captures[0]
+                        .item_path_placeholder(id)
+                        .to_string_lossy()
+                        .into_owned(),
+                    attempt_token: token.clone(),
+                    now: now.clone(),
+                })
+            })
+            .expect("pending row")
+        });
+        let host = PrimHost { w: self, n };
+        let ports = self.ports();
+        let cx = ExecCx {
+            ports: &ports,
+            host: &host,
+            object: id,
+            type_key,
+            item: n.map(|n| ClaimedItem {
+                id: n,
+                attempt_token: &token,
+            }),
+            clock: &self.clock,
+            brot_version: "0.5.0",
+            manifests: &manifests,
+        };
+        let out = t.execute(&plan.approve(&[]), &cx);
+        let now = format_ts(self.clock.now());
+        store::write(&self.store, |tx| {
+            let (row_state, status) = match &out {
+                Ok(o) => match o.end {
+                    Some(End::Quarantined) => (Some(QuarantineState::Held), Status::Quarantined),
+                    Some(End::Purged) => (Some(QuarantineState::Purged), Status::Cleaned),
+                    _ => (None, Status::Cleaned),
+                },
+                Err(f) if f.keep_claim => return Ok(()),
+                Err(_) => (Some(QuarantineState::Abandoned), Status::Active),
+            };
+            if let (Some(s), Some(n)) = (row_state, n) {
+                tx.set_quarantine_state(n, s, &now)?;
+            }
+            tx.set_status(
+                id,
+                &StatusUpdate {
+                    status,
+                    reason: "test".into(),
+                    needs_validation: false,
+                    checked_at: now.clone(),
+                    now: now.clone(),
+                },
+            )
+        })
+        .expect("finish");
+        (id, out)
+    }
+
+    /// Whether the Trash is offered here.
+    #[must_use]
+    pub fn trash_supported(&self) -> bool {
+        self.trash.supported()
+    }
+}
+
+fn nix_uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+struct PrimHost<'w> {
+    w: &'w Real,
+    n: Option<QuarantineItemId>,
+}
+
+impl ExecHost for PrimHost<'_> {
+    fn mark(&self, marker: PhaseMarker) -> Result<(), BrotError> {
+        let now = format_ts(self.w.clock.now());
+        let Some(n) = self.n else { return Ok(()) };
+        let m = match marker {
+            PhaseMarker::Verified => QuarantineMarker::Verified,
+            PhaseMarker::DestroyStarted => QuarantineMarker::DestroyStarted,
+            PhaseMarker::EffectStarted => return Ok(()),
+        };
+        store::write(&self.w.store, |tx| {
+            tx.set_quarantine_marker(n, m, Some(&now))
+        })
+    }
+
+    fn capture_started(&self, area_id: &str, item_path: &Path) -> Result<(), BrotError> {
+        let now = format_ts(self.w.clock.now());
+        let n = self
+            .n
+            .ok_or_else(|| BrotError::new(ErrorCode::Unexpected, "no row"))?;
+        store::write(&self.w.store, |tx| {
+            tx.set_quarantine_place(n, area_id, &item_path.to_string_lossy())?;
+            tx.set_quarantine_marker(n, QuarantineMarker::CaptureStarted, Some(&now))
+        })
+    }
+
+    fn reverify(&self) -> Result<TypeCheck, BrotError> {
+        Ok(TypeCheck::pass())
+    }
+
+    fn interrupted(&self) -> Option<ErrorCode> {
+        bitrot_sanitation_core::ports::SignalPort::pending(&self.w.signals)
+    }
+
+    fn checkpoint(&self, at: bitrot_sanitation_core::clean::Checkpoint) {
+        for (c, f) in self.w.hooks.lock().expect("hooks").iter() {
+            if *c == at {
+                f();
+            }
+        }
+    }
+}
+
+/// `quarantine purge <ids>` (or by age with no IDs, window zero) with
+/// consent given.
+pub fn purge(w: &Real, ids: &[ObjectId]) -> bitrot_sanitation_core::service::PurgeReport {
+    let confirm = |_: &str| Ok(true);
+    w.svc()
+        .quarantine_purge(
+            &human(),
+            &bitrot_sanitation_core::service::PurgeRequest {
+                older_than: Some(jiff::SignedDuration::ZERO),
+                dry_run: false,
+                yes: true,
+                no_input: true,
+                stdin_tty: false,
+                ids,
+                retention: jiff::SignedDuration::from_hours(24 * 14),
+                confirm: &confirm,
+            },
+            &w.ports(),
+        )
+        .expect("purge")
+}
+
+/// `object restore`.
+///
+/// # Errors
+/// The service's refusal.
+pub fn restore(
+    w: &Real,
+    id: ObjectId,
+) -> Result<bitrot_sanitation_core::service::Restored, BrotError> {
+    w.svc().object_restore(&human(), id, &w.ports())
+}

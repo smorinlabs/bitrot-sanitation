@@ -15,7 +15,10 @@
 #   rev-parse --local-env-vars  git 2.54.0's list plus $STUB_GIT_EXTRA_LOCAL_VAR;
 #                               exit 128 with STUB_GIT_LOCAL_VARS_FAIL set
 #   anything else               stdin to $STUB_GIT_STDIN (if set), then
-#                               $STUB_GIT_STDOUT, $STUB_GIT_STDERR and exit
+#                               $STUB_GIT_STDOUT, STUB_GIT_STDOUT_BYTES=N
+#                               bytes of `x` (a large output: one environment
+#                               string is limited to 128 KiB on Linux),
+#                               $STUB_GIT_STDERR and exit
 #                               $STUB_GIT_EXIT (0). STUB_GIT_SLEEP=S sleeps S
 #                               seconds first beside a grandchild sleeper that
 #                               holds the output pipes; STUB_GIT_HOLD=S starts
@@ -97,5 +100,8 @@ if [ -n "${STUB_GIT_STDIN:-}" ]; then
   cat >"$STUB_GIT_STDIN"
 fi
 printf '%s' "${STUB_GIT_STDOUT:-}"
+if [ -n "${STUB_GIT_STDOUT_BYTES:-}" ]; then
+  head -c "$STUB_GIT_STDOUT_BYTES" /dev/zero | tr '\0' x
+fi
 printf '%s' "${STUB_GIT_STDERR:-}" >&2
 exit "${STUB_GIT_EXIT:-0}"
