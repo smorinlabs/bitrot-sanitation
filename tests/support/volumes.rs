@@ -181,18 +181,124 @@ mod hdiutil {
     }
 
     fn bounded(cmd: &mut Command) -> Result<bool, String> {
-        let mut child = cmd.spawn().map_err(|e| format!("cannot start: {e}"))?;
+        use std::os::unix::process::CommandExt;
+        // Its own process group, so the time limit kills hdiutil and every
+        // child it started in that group.
+        let mut child = cmd
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("cannot start: {e}"))?;
         let start = Instant::now();
         loop {
             if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
                 return Ok(status.success());
             }
             if start.elapsed() > LIMIT {
-                let _ = child.kill();
+                if let Some(pid) = i32::try_from(child.id())
+                    .ok()
+                    .and_then(rustix::process::Pid::from_raw)
+                {
+                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                }
                 let _ = child.wait();
+                if let Some(name) = volume_of(cmd) {
+                    kill_formatters(|n| n == name);
+                }
                 return Err(format!("killed after {} s", LIMIT.as_secs()));
             }
             std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The `-volname` of an `hdiutil create` call.
+    fn volume_of(cmd: &Command) -> Option<String> {
+        let args: Vec<_> = cmd.get_args().collect();
+        let i = args.iter().position(|a| *a == "-volname")?;
+        args.get(i + 1)?.to_str().map(str::to_owned)
+    }
+
+    /// Whether `name` is one of this fixture's volume names whose run is
+    /// over: the old fixed name `brotq`, or `brotq-<pid>-<n>` with a dead
+    /// `<pid>`.
+    fn stale_name(name: &str) -> bool {
+        if name == "brotq" {
+            return true;
+        }
+        let Some(rest) = name.strip_prefix("brotq-") else {
+            return false;
+        };
+        let mut parts = rest.split('-');
+        match (
+            parts.next().and_then(|p| p.parse::<i32>().ok()),
+            parts.next(),
+            parts.next(),
+        ) {
+            (Some(pid), Some(n), None) if n.bytes().all(|b| b.is_ascii_digit()) => !alive(pid),
+            _ => false,
+        }
+    }
+
+    /// Kill every `newfs_apfs -i -v <name> …` whose `<name>` passes
+    /// `ours`, and a `diskimages-helper` parent of one. Observed on macOS
+    /// 27.2: after a group kill of `hdiutil create`, `newfs_apfs` survives
+    /// in its own process group with launchd (PID 1) as its parent, and no
+    /// helper remains; older releases left a `diskimages-helper` between
+    /// them; when only the test was killed, the orphaned `hdiutil create`
+    /// (parent launchd) is its parent and is killed with it. Nothing else
+    /// is touched: the command must be `newfs_apfs`
+    /// with `-v` and a name of this fixture.
+    fn kill_formatters(ours: impl Fn(&str) -> bool) {
+        let Ok(out) = Command::new("ps")
+            .args(["-axo", "pid=,ppid=,command="])
+            .output()
+        else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let procs: Vec<(i32, i32, &str)> = text
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim_start();
+                let (pid, rest) = l.split_once(char::is_whitespace)?;
+                let rest = rest.trim_start();
+                let (ppid, cmd) = rest.split_once(char::is_whitespace)?;
+                Some((pid.parse().ok()?, ppid.parse().ok()?, cmd.trim_start()))
+            })
+            .collect();
+        for &(pid, ppid, cmd) in &procs {
+            let words: Vec<&str> = cmd.split_whitespace().collect();
+            if !words.first().is_some_and(|w| w.ends_with("/newfs_apfs")) {
+                continue;
+            }
+            let Some(name) = words
+                .iter()
+                .position(|w| *w == "-v")
+                .and_then(|i| words.get(i + 1))
+            else {
+                continue;
+            };
+            if !ours(name) {
+                continue;
+            }
+            let helper = procs.iter().find(|(p, pp, c)| {
+                *p == ppid
+                    && *pp == 1
+                    && (c.contains("diskimages-helper") || c.contains("hdiutil create"))
+            });
+            if ppid != 1 && helper.is_none() {
+                continue;
+            }
+            eprintln!("killing an orphaned format of {name} (newfs_apfs {pid})");
+            kill(pid);
+            if let Some((h, _, _)) = helper {
+                kill(*h);
+            }
+        }
+    }
+
+    fn kill(pid: i32) {
+        if let Some(p) = rustix::process::Pid::from_raw(pid) {
+            let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
         }
     }
 
@@ -239,6 +345,7 @@ mod hdiutil {
     /// Detach every image of this fixture whose maker process is gone (a
     /// killed run): recognized by its image path, never by device alone.
     pub(super) fn detach_leftovers() {
+        kill_formatters(stale_name);
         let Ok(out) = Command::new("hdiutil").arg("info").output() else {
             return;
         };

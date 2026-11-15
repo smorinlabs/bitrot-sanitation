@@ -115,9 +115,11 @@ fn lock<'p>(ports: &CleanPorts<'p>, id: ObjectId) -> Result<Option<Box<dyn LockG
         .map_err(|e| io_err(&ports.env.locks_dir(), &e))
 }
 
-/// The areas a sweep of `row` looks in: the one its item path names, and
-/// the beside-item area of its original path's parent.
-fn areas_of(row: &QuarantineRow, env: &crate::clean::CleanEnv) -> Vec<PathBuf> {
+/// The areas a sweep of `row` looks in (design §9.5 "Empty directories",
+/// §8.3): the central area, the area its item path names, and the
+/// beside-item area of its original path's parent. Reads and writes
+/// nothing; pass the result as [`SweepScope::areas`].
+pub(super) fn areas_of(row: &QuarantineRow, env: &crate::clean::CleanEnv) -> Vec<PathBuf> {
     let mut v = vec![env.central_area()];
     if let Ok(p) = Place::parse(Path::new(&row.quarantine_path), row.object_id, row.id, env) {
         v.push(p.area);
@@ -626,10 +628,21 @@ impl Services<'_> {
         Ok(left)
     }
 
-    /// Step 5 of a purge: the row `purged`, the object `cleaned` unless a
-    /// registration arrived after `moved_at` (design §3.4 revival), and a
-    /// `purge` action.
-    fn purged_tx(
+    /// Step 5 of a purge (design §9.5, §3.4), inside the caller's write
+    /// transaction: the row `purged` with `closed_at`; the object `cleaned`,
+    /// unless a registration was recorded after the hold, by the action
+    /// log's order (`contained::recorded_after_hold`), never by a clock;
+    /// then `active`, with `needs_validation` when every such registration
+    /// came from a hook or was unattributed; and one `purge` action.
+    ///
+    /// The caller holds the object's lock, has deleted the payload, and
+    /// passes the row as it read it; the row must still be `held` in `tx`
+    /// (it is read again there before it is set `purged`).
+    ///
+    /// # Errors
+    /// `BROT000` when the row is not `held` or no `clean` action marks its
+    /// hold; storage failure.
+    pub(super) fn purged_tx(
         &self,
         tx: &mut dyn StoreTx,
         caller: &Caller,
