@@ -144,16 +144,14 @@ mod tests {
             w.forge_effects.fail(f.clone());
             assert_eq!(plan(&w).unwrap_err().code, code);
 
-            // The fake fails the state read too: only a login request
-            // releases; any other failure keeps the claim.
+            // The fake fails the state read too: every case releases.
             let w = ContractWorld::default();
             w.forge_effects.pr(URL, PrState::Open);
             let p = plan(&w).unwrap();
-            let login = matches!(f, ForgeFailure::Unauthenticated(_));
             w.forge_effects.fail(f);
             let e = execute(&w, p, &RecordingHost::new()).unwrap_err();
             assert_eq!(e.error.code, code);
-            assert_eq!(e.keep_claim, !login);
+            assert!(!e.keep_claim);
         }
     }
 
@@ -197,7 +195,7 @@ mod tests {
 
     /// An uncertain `gh pr close` failure is settled by the state: closed
     /// or merged finishes as cleaned and exits with the error; open
-    /// releases; a state that cannot be read keeps the claim.
+    /// releases; a state that cannot be read releases too.
     #[test]
     fn an_uncertain_close_is_settled_by_the_state() {
         let stopped = || ForgeFailure::Network("gh pr close did not finish".into());
@@ -222,12 +220,13 @@ mod tests {
             after: Err(ForgeFailure::Network("offline".into())),
         })
         .unwrap_err();
-        assert!(e.keep_claim);
+        assert!(!e.keep_claim, "an unreadable state releases");
+        assert!(e.error.message.contains("may or may not be closed"));
         assert!(
             e.error
                 .hint
                 .as_deref()
-                .is_some_and(|h| h.contains("brot doctor --fix --object obj_3"))
+                .is_some_and(|h| h.contains("brot object clean obj_3"))
         );
         // A login request proves nothing ran: release without a read.
         let e = close_with(&CloseFails {
