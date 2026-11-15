@@ -803,6 +803,37 @@ mod slow {
         assert_eq!(lab.status(&pid), "cleaned");
     }
 
+    // ---- P14: a remote branch whose tracking ref is gone ----------------
+
+    /// P05-TS30's no-tracking-ref line through the binary: a remote branch
+    /// registered while `refs/remotes/origin/fix` existed, whose tracking
+    /// ref was then deleted, refuses with `BROT502` (exit 5). Stage 2
+    /// reads its existence as unknown (checking the remote needs the
+    /// network), so the plan's own no-tracking-ref refusal is not reached;
+    /// nothing is run, pushed or written.
+    #[test]
+    #[ignore = "slow: real git, several runs of the binary"]
+    fn p14_a_remote_branch_without_its_tracking_ref_refuses_with_brot502() {
+        let f = fixture("e2e-no-tracking");
+        let lab = Lab::new("e2e-no-tracking");
+        let x = f.x.to_str().unwrap();
+        let id = lab.register("fix", "branch", &["--repo", x, "--remote", "origin"]);
+        git(&f.x, &["update-ref", "-d", "refs/remotes/origin/fix"]);
+        let origin_refs = refs(&f.origin);
+        let before = lab.snapshot();
+        let o = lab.run(&["object", "clean", &id]);
+        o.assert_code(5, "BROT502");
+        assert!(o.text().contains("no remote-tracking ref"), "{}", o.text());
+        lab.snapshot().assert_same(&before, "the refused clean");
+        assert_eq!(refs(&f.origin), origin_refs, "nothing was pushed");
+        assert!(
+            git(&f.x, &["for-each-ref", "refs/brot"]).is_empty(),
+            "no backup ref"
+        );
+        assert_eq!(lab.claims(&id), 0);
+        assert_eq!(lab.status(&id), "active");
+    }
+
     // ---- R3-M1: a live worktree with a checked-out submodule -------------
 
     /// A primary clone whose `main` has a submodule `lib` (a local bare
