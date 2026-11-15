@@ -13,6 +13,8 @@
 #[path = "support/p05.rs"]
 mod p05;
 mod support;
+#[path = "worktree_support/mod.rs"]
+mod wts;
 
 use std::path::{Path, PathBuf};
 
@@ -762,5 +764,238 @@ mod slow {
         );
         assert_eq!(o.code, Some(0), "{}", o.text());
         assert_eq!(lab.status(&pid), "cleaned");
+    }
+
+    // ---- R3-M1: a live worktree with a checked-out submodule -------------
+
+    /// A primary clone whose `main` has a submodule `lib` (a local bare
+    /// remote), initialized in the primary work tree too, and a linked
+    /// worktree `wt` on its own pushed branch with `lib` initialized
+    /// there: git keeps that copy at `<common>/worktrees/wt/modules/lib`
+    /// and `wt/lib/.git` is a file naming it. With `nested`, `lib` itself
+    /// has a submodule `inner`, initialized recursively in both.
+    fn submodule_fixture(label: &str, nested: bool) -> (wts::Repo, PathBuf) {
+        let r = wts::Repo::new(label);
+        let lib = r.sub_remote("lib");
+        if nested {
+            let inner = r.sub_remote("inner");
+            let src = r.root.join("lib-src");
+            wts::git(
+                &src,
+                &["submodule", "add", "-q", inner.to_str().unwrap(), "inner"],
+            );
+            wts::commit_all(&src, "add inner");
+            wts::git(&src, &["push", "-q", "origin", "main"]);
+        }
+        wts::git(
+            &r.main,
+            &["submodule", "add", "-q", lib.to_str().unwrap(), "lib"],
+        );
+        wts::git(
+            &r.main,
+            &["submodule", "update", "-q", "--init", "--recursive"],
+        );
+        wts::commit_all(&r.main, "add lib");
+        wts::git(&r.main, &["push", "-q", "origin", "main"]);
+        let wt = r.worktree("wt");
+        wts::git(&wt, &["submodule", "update", "-q", "--init", "--recursive"]);
+        assert!(wt.join("lib/.git").is_file(), "lib is checked out in wt");
+        if nested {
+            assert!(
+                wt.join("lib/inner/.git").is_file(),
+                "inner is checked out in wt/lib"
+            );
+        }
+        assert!(
+            wts::git(&wt, &["status", "--porcelain"]).is_empty(),
+            "the worktree is clean"
+        );
+        (r, wt)
+    }
+
+    fn submodule_override() -> [&'static str; 5] {
+        [
+            "--force-agent",
+            "--override",
+            "BROT504:submodules",
+            "--reason",
+            "R3-M1",
+        ]
+    }
+
+    /// Cases 1, 2 and 4 of the R3-M1 brief: a live worktree with a
+    /// checked-out submodule (and, nested, a submodule inside it) is
+    /// refused with `BROT504` naming `submodules`, never `BROT505`, and
+    /// nothing is removed; with `--override BROT504:submodules` the dry
+    /// run is `planned` and the real run removes the worktree, ends
+    /// `cleaned` with its backup ref, and leaves the primary work tree's
+    /// own submodule repositories (`.git/modules/lib`) untouched.
+    #[test]
+    #[ignore = "slow: real git with submodules"]
+    fn r3m1_a_worktree_with_a_checked_out_submodule_is_cleaned_under_its_key() {
+        for nested in [false, true] {
+            let (r, wt) = submodule_fixture(&format!("e2e-sub-{nested}"), nested);
+            let lab = Lab::new("e2e-sub");
+            let id = lab.register_path(&wt, "worktree");
+            let modules = r.main.join(".git/modules");
+            let modules_before = wts::tree(&modules);
+            assert!(
+                modules_before.iter().any(|p| p == "lib"),
+                "{modules_before:?}"
+            );
+
+            let before = lab.snapshot();
+            let o = lab.run(&["object", "clean", &id]);
+            assert!(
+                !o.stderr.contains("BROT505"),
+                "nested={nested}: never the deny list\n{}",
+                o.text()
+            );
+            o.assert_code(5, "BROT504:submodules");
+            lab.snapshot().assert_same(&before, "the refused clean");
+            assert!(wt.join("lib/.git").is_file());
+
+            let mut dry = vec!["object", "clean", id.as_str(), "--dry-run"];
+            dry.extend(submodule_override());
+            let o = lab.run(&dry);
+            assert_eq!(o.code, Some(0), "nested={nested}\n{}", o.text());
+            assert!(o.stdout.contains(&format!("{id} planned")), "{}", o.text());
+
+            let mut real = vec!["object", "clean", id.as_str()];
+            real.extend(submodule_override());
+            let o = lab.run(&real);
+            assert_eq!(o.code, Some(0), "nested={nested}\n{}", o.text());
+            assert_eq!(lab.status(&id), "cleaned");
+            assert!(!wt.exists(), "nested={nested}: the worktree is removed");
+            let n = p05::num(&id);
+            let backups = wts::git(
+                &r.main,
+                &["for-each-ref", "--format=%(refname)", "refs/brot/backup/"],
+            );
+            assert!(
+                backups
+                    .lines()
+                    .any(|l| l == format!("refs/brot/backup/{n}/1")),
+                "{backups}"
+            );
+            assert_eq!(
+                wts::tree(&modules),
+                modules_before,
+                "the primary's submodule repositories"
+            );
+            assert!(r.main.join("lib/.git").is_file() && r.main.join("lib/s.txt").is_file());
+        }
+    }
+
+    /// Case 3: the submodule holds a commit on no remote-tracking branch
+    /// (the superproject committed and pushed, so it stays clean).
+    /// Design §9.2: `submodule-unpushed-commits` is overridable, raised
+    /// only beside `submodules`, which selects the `--force`, "so both keys
+    /// must be named". Without overrides both keys refuse; with only
+    /// `submodules` the clean still refuses, naming the other key, and
+    /// nothing is removed; with both the worktree is removed.
+    #[test]
+    #[ignore = "slow: real git with submodules"]
+    fn r3m1_a_submodule_commit_on_no_remote_needs_its_own_key() {
+        let (_r, wt) = submodule_fixture("e2e-sub-unpushed", false);
+        let lib = wt.join("lib");
+        wts::git(&lib, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        wts::commit_all(&wt, "move lib");
+        wts::git(&wt, &["push", "-q"]);
+        let lab = Lab::new("e2e-sub-unpushed");
+        let id = lab.register_path(&wt, "worktree");
+        let before = lab.snapshot();
+        let o = lab.run(&["object", "clean", &id]);
+        o.assert_code(5, "BROT504:submodule-unpushed-commits");
+        assert!(o.stderr.contains("BROT504:submodules"), "{}", o.text());
+        assert!(!o.stderr.contains("BROT505"), "{}", o.text());
+        let mut one = vec!["object", "clean", id.as_str()];
+        one.extend(submodule_override());
+        let o = lab.run(&one);
+        o.assert_code(5, "BROT504:submodule-unpushed-commits");
+        lab.snapshot().assert_same(&before, "the refused cleans");
+        assert!(lib.join(".git").is_file());
+        let o = lab.run(&[
+            "object",
+            "clean",
+            &id,
+            "--force-agent",
+            "--override",
+            "BROT504:submodules",
+            "--override",
+            "BROT504:submodule-unpushed-commits",
+            "--reason",
+            "R3-M1",
+        ]);
+        assert_eq!(o.code, Some(0), "{}", o.text());
+        assert_eq!(lab.status(&id), "cleaned");
+        assert!(!wt.exists());
+    }
+
+    /// Case 5: a `directory` object at `wt/lib`, the submodule checkout
+    /// inside the worktree. Design §9.1 step 6d: a primary repository root
+    /// is a directory whose `.git` is a directory; a linked-worktree root
+    /// has a `.git` file naming a git directory with `commondir`, "a
+    /// submodule's git directory holds none, so a submodule is not one";
+    /// and the as-built repository roots (§9.1 "As built (P05)") add a
+    /// `--separate-git-dir` work tree only when its repository "is not a
+    /// submodule's git directory". So no deny rule names `wt/lib`, and its
+    /// dry run is `planned`.
+    #[test]
+    #[ignore = "slow: real git with submodules"]
+    fn r3m1_a_directory_object_at_a_submodule_checkout_is_not_a_repository_root() {
+        let (_r, wt) = submodule_fixture("e2e-sub-dir", false);
+        let lab = Lab::new("e2e-sub-dir");
+        let id = lab.register_path(&wt.join("lib"), "directory");
+        let o = lab.run(&["object", "clean", &id, "--dry-run"]);
+        assert!(!o.stderr.contains("BROT505"), "{}", o.text());
+        assert_eq!(o.code, Some(0), "{}", o.text());
+        assert!(o.stdout.contains(&format!("{id} planned")), "{}", o.text());
+    }
+
+    /// Case 6, the neighbours the fix must not open: a `--separate-git-dir`
+    /// work tree inside a directory object, and a bare repository inside
+    /// one, each still refuse with `BROT505`, override or not.
+    #[test]
+    #[ignore = "slow: real git"]
+    fn r3m1_separate_git_dir_and_bare_repositories_stay_protected() {
+        let lab = Lab::new("e2e-sep");
+        let root = support::temp_dir("e2e-sep-repos");
+        let sep = lab.dir("sep");
+        git(
+            &root,
+            &[
+                "init",
+                "-q",
+                "--separate-git-dir",
+                root.join("sep.git").to_str().unwrap(),
+                sep.join("work").to_str().unwrap(),
+            ],
+        );
+        std::fs::write(sep.join("work/x"), "x").unwrap();
+        let bare = lab.dir("bare");
+        git(&bare, &["init", "-q", "--bare", "b.git"]);
+        for (d, inner) in [(&sep, "sep/work"), (&bare, "bare/b.git")] {
+            let id = lab.register_path(d, "directory");
+            let before = lab.snapshot();
+            let o = lab.run(&["object", "clean", &id]);
+            o.assert_code(5, "BROT505");
+            assert!(
+                o.stderr.contains(inner),
+                "refused for {inner}\n{}",
+                o.text()
+            );
+            let mut args = vec!["object", "clean", id.as_str()];
+            args.extend([
+                "--force-agent",
+                "--override",
+                "BROT506:escaping-symlink",
+                "--reason",
+                "r",
+            ]);
+            lab.run(&args).assert_code(5, "BROT505");
+            lab.snapshot()
+                .assert_same(&before, "a protected repository");
+        }
     }
 }
