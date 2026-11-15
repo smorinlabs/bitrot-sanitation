@@ -1640,6 +1640,26 @@ fn ts09_restore_ends_a_crashed_clean() {
     assert!(e.message.contains("doctor --fix"));
 }
 
+/// P05-TS09 with the coordinator's rule: the restore of a crashed clean
+/// whose row has `verified_at` clears it before the move back, so a kill
+/// after the move back leaves `capture_started_at` without `verified_at`.
+#[test]
+fn ts09_restore_of_a_crashed_clean_clears_verified_first() {
+    let w = World::new();
+    let id = crashed(&w, Checkpoint::AfterVerified, DeleteMode::Quarantine);
+    let before = w.live(id).unwrap();
+    assert!(before.verified_at.is_some());
+    w.checkpoints
+        .at(Checkpoint::AfterMoveBack, || panic!("killed"));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.restore(id)));
+    assert!(r.is_err());
+    let row = w.live(id).unwrap();
+    assert_eq!(row.state, QuarantineState::Pending);
+    assert!(row.capture_started_at.is_some() && row.verified_at.is_none());
+    assert!(w.exists("/w/job/a"), "the item is back");
+    assert_eq!(w.object(id).status, Status::Cleaning);
+}
+
 // ---------------------------------------------------------------- TS15
 
 /// P05-TS15 (area markers): a process held between creating a

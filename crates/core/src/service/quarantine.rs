@@ -415,8 +415,19 @@ impl Services<'_> {
                 "its item is not in its attempt directory",
             ));
         }
-        capture::move_back(&row, ports)?;
+        // Coordinator's rule: clear `verified_at` before the move back, so
+        // a kill between the move back and the release leaves the
+        // recovery row "`capture_started_at`, no `verified_at`", which
+        // moves back or abandons and releases (never `held` over an item
+        // that is back at its original path).
         let _defer = ports.signals.defer();
+        if row.verified_at.is_some() {
+            store::write(self.store, |tx| {
+                tx.set_quarantine_marker(row.id, QuarantineMarker::Verified, None)
+            })?;
+        }
+        capture::move_back(&row, ports)?;
+        ports.checkpoints.reach(Checkpoint::AfterMoveBack);
         let now = self.now();
         store::write(self.store, |tx| {
             let actor = self.actor(tx, caller, &now)?;
