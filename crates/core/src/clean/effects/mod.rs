@@ -46,7 +46,7 @@ pub fn run(plan: &ApprovedPlan, cx: &ExecCx<'_>) -> Result<CleanOutcome, ExecFai
             Effect::Unlink { root } => unlink::run(root, plan, cx)?,
             Effect::Trash { root } => trash::run(root, plan, cx)?,
             Effect::GitBackupRefs { .. } => git_refs::run(effect, cx)?,
-            Effect::GitWorktreeRemove { .. } => worktree::run(effect, cx)?,
+            Effect::GitWorktreeRemove { .. } => worktree::run(effect, plan, cx)?,
             Effect::GitBranchDeleteLocal { .. } => branch::run(effect, cx)?,
             Effect::GhPrClose { url } => pr::run(url, cx)?,
         };

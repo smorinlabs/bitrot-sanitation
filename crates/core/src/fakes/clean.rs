@@ -205,12 +205,24 @@ impl TokenPort for FixedTokens {
     }
 }
 
+/// What a test runs when the fake Trash takes a path.
+type TrashHook = Box<dyn Fn(&Path) + Send + Sync>;
+
 /// A Trash that records what it was given.
-#[derive(Debug)]
 pub struct FakeTrash {
     supported: bool,
     trashed: Mutex<Vec<PathBuf>>,
     failing: Mutex<bool>,
+    hooks: Mutex<Vec<TrashHook>>,
+}
+
+impl std::fmt::Debug for FakeTrash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeTrash")
+            .field("supported", &self.supported)
+            .field("trashed", &self.trashed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for FakeTrash {
@@ -219,6 +231,7 @@ impl Default for FakeTrash {
             supported: true,
             trashed: Mutex::new(Vec::new()),
             failing: Mutex::new(false),
+            hooks: Mutex::new(Vec::new()),
         }
     }
 }
@@ -245,6 +258,14 @@ impl FakeTrash {
         self
     }
 
+    /// Run `f` with each path the Trash accepts: what the real Trash does
+    /// besides answering (the entry leaves its place in the test's file
+    /// system).
+    pub fn then(&self, f: impl Fn(&Path) + Send + Sync + 'static) -> &Self {
+        self.hooks.lock().expect("fake trash").push(Box::new(f));
+        self
+    }
+
     /// The paths given, in order.
     #[must_use]
     pub fn trashed(&self) -> Vec<PathBuf> {
@@ -268,6 +289,9 @@ impl TrashPort for FakeTrash {
             .lock()
             .expect("fake trash")
             .push(path.to_path_buf());
+        for f in self.hooks.lock().expect("fake trash").iter() {
+            f(path);
+        }
         Ok(())
     }
 }

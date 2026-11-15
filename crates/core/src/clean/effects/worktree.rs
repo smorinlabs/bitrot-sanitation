@@ -10,7 +10,7 @@ use crate::clean::git::worktree_checks::{
     failed, find_listed, list_worktrees, same_worktree, stat_path,
 };
 use crate::clean::model::{
-    CleanOutcome, Effect, End, ExecFailure, PhaseMarker, RefusalKey, TypeCheck,
+    ApprovedPlan, CleanOutcome, Effect, End, ExecFailure, PhaseMarker, RefusalKey, TypeCheck,
 };
 use crate::clean::Checkpoint;
 use crate::error::{BrotError, ErrorCode};
@@ -25,7 +25,11 @@ fn changed(msg: String) -> ExecFailure {
     release(BrotError::new(ErrorCode::TargetChanged, msg))
 }
 
-pub(super) fn run(effect: &Effect, cx: &ExecCx<'_>) -> Result<Step, ExecFailure> {
+pub(super) fn run(
+    effect: &Effect,
+    plan: &ApprovedPlan,
+    cx: &ExecCx<'_>,
+) -> Result<Step, ExecFailure> {
     let Effect::GitWorktreeRemove {
         common_dir,
         path,
@@ -55,7 +59,7 @@ pub(super) fn run(effect: &Effect, cx: &ExecCx<'_>) -> Result<Step, ExecFailure>
     let mut force = *force && !*stale_entry;
     if force {
         let again = cx.host.reverify().map_err(release)?;
-        force = force_after_repeat(&again).map_err(release)?;
+        force = force_after_repeat(&again, &plan.cleared).map_err(release)?;
     }
     if let Some(code) = cx.host.interrupted() {
         return Err(release(BrotError::new(
@@ -177,29 +181,26 @@ pub(super) fn run(effect: &Effect, cx: &ExecCx<'_>) -> Result<Step, ExecFailure>
 
 /// After the repeat of step 10b under `--force`: whether `--force` stays.
 ///
-/// A key outside the two that select `--force` refuses with `BROT509`:
-/// the effect does not see which keys stage 7 cleared, so it allows only
-/// the keys that select `--force` (fail closed; lane C2 hand-back). When
-/// the repeat raises neither, `--force` is dropped and git's own check of
-/// the working tree applies.
-fn force_after_repeat(again: &TypeCheck) -> Result<bool, BrotError> {
+/// Every key the repeat raises must be one stage 7 cleared, otherwise
+/// `BROT509` (the host already refuses that; the effect checks again).
+/// When the repeat raises no key that selects `--force`, `--force` is
+/// dropped and git's own check of the working tree applies (§6.2 item 2).
+fn force_after_repeat(again: &TypeCheck, cleared: &[RefusalKey]) -> Result<bool, BrotError> {
     let keys = again.keys();
-    let unexpected: Vec<String> = keys
+    let uncleared: Vec<String> = keys
         .iter()
-        .filter(|k| !k.selects_force())
+        .filter(|k| !cleared.contains(k))
         .map(ToString::to_string)
         .collect();
-    if !unexpected.is_empty() {
+    if !uncleared.is_empty() {
         return Err(BrotError::new(
             ErrorCode::TargetChanged,
             format!(
-                "the repeat of the checks before git worktree remove --force raised {}; nothing \
-                 was removed",
-                unexpected.join(", ")
+                "the repeat of the checks before git worktree remove --force raised {}, which \
+                 no override cleared; nothing was removed",
+                uncleared.join(", ")
             ),
         ));
     }
-    Ok(keys
-        .iter()
-        .any(|k| matches!(k, RefusalKey::DirtyTree | RefusalKey::Submodules)))
+    Ok(keys.iter().any(|k| k.selects_force()))
 }
