@@ -29,8 +29,8 @@ use bitrot_sanitation_core::fakes::{
     FixedTokens,
 };
 use bitrot_sanitation_core::model::{
-    NewQuarantineItem, ObjectId, QuarantineItemId, QuarantineMarker, QuarantineRow,
-    QuarantineState, Source, Status, StatusUpdate, format_ts,
+    Action, ActionRow, NewQuarantineItem, ObjectId, QuarantineItemId, QuarantineMarker,
+    QuarantineRow, QuarantineState, Source, Status, StatusUpdate, format_ts,
 };
 use bitrot_sanitation_core::ports::{CleanPorts, Clock, OpenDir, Ports, TrashPort};
 use bitrot_sanitation_core::service::{HostFacts, RegisterRequest, Services};
@@ -62,28 +62,30 @@ impl SecondVolume {
     fn make(dir: &Path) -> Option<Self> {
         let image = dir.join("vol.dmg");
         let mnt = dir.join("mnt");
-        std::fs::create_dir_all(&mnt).ok()?;
-        let ok = |c: &mut Command| c.status().is_ok_and(|s| s.success());
-        if !ok(Command::new("hdiutil")
-            .args([
-                "create", "-quiet", "-size", "8m", "-fs", "APFS", "-volname", "brotq", "-o",
-            ])
-            .arg(&image))
-        {
-            return None;
-        }
+        std::fs::create_dir_all(&mnt).expect("create the mount point");
+        let _lock = hdiutil::lock();
+        hdiutil::detach_leftovers();
+        let name = hdiutil::volume_name();
+        hdiutil::run(
+            &image,
+            Command::new("hdiutil")
+                .args([
+                    "create", "-quiet", "-size", "8m", "-fs", "APFS", "-volname", &name, "-o",
+                ])
+                .arg(&image),
+        );
         let mut v = Self {
             root: mnt.clone(),
             image,
         };
-        if !ok(Command::new("hdiutil")
-            .args(["attach", "-quiet", "-nobrowse", "-noverify", "-mountpoint"])
-            .arg(&mnt)
-            .arg(&v.image))
-        {
-            return None;
-        }
-        v.root = std::fs::canonicalize(&mnt).ok()?;
+        hdiutil::run(
+            &v.image,
+            Command::new("hdiutil")
+                .args(["attach", "-quiet", "-nobrowse", "-noverify", "-mountpoint"])
+                .arg(&mnt)
+                .arg(&v.image),
+        );
+        v.root = std::fs::canonicalize(&mnt).expect("canonicalize the mount point");
         Some(v)
     }
 
@@ -126,6 +128,141 @@ impl Drop for SecondVolume {
                 .arg(&self.root)
                 .status();
             let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+/// Every `hdiutil` call of the fixture: one lock across processes and
+/// worktrees, a unique volume name, a time limit per call, and the
+/// detach of images an earlier killed run left attached.
+#[cfg(target_os = "macos")]
+mod hdiutil {
+    use std::fs::File;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// How long one `hdiutil` call may take.
+    const LIMIT: Duration = Duration::from_secs(60);
+
+    /// The advisory lock every `hdiutil` call of the fixture holds, at a
+    /// fixed path outside any worktree.
+    pub(super) fn lock() -> File {
+        let path = std::env::temp_dir().join("brot-test-hdiutil.lock");
+        let f = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .expect("open the hdiutil lock");
+        f.lock().expect("take the hdiutil lock");
+        f
+    }
+
+    /// `brotq-<pid>-<n>`: no two images share a volume name.
+    pub(super) fn volume_name() -> String {
+        static N: AtomicU32 = AtomicU32::new(0);
+        format!(
+            "brotq-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    /// Run one `hdiutil` call under the time limit; a failure or a
+    /// timeout fails the test, naming the image.
+    pub(super) fn run(image: &Path, cmd: &mut Command) {
+        match bounded(cmd) {
+            Ok(true) => {}
+            Ok(false) => panic!("hdiutil failed for {}: {cmd:?}", image.display()),
+            Err(why) => panic!("hdiutil for {}: {why}: {cmd:?}", image.display()),
+        }
+    }
+
+    fn bounded(cmd: &mut Command) -> Result<bool, String> {
+        let mut child = cmd.spawn().map_err(|e| format!("cannot start: {e}"))?;
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                return Ok(status.success());
+            }
+            if start.elapsed() > LIMIT {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("killed after {} s", LIMIT.as_secs()));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Detach the image at `image` (mounted at `mnt`), forced.
+    pub(super) fn detach(image: &Path, mnt: &Path) {
+        let _ = bounded(
+            Command::new("hdiutil")
+                .args(["detach", "-force", "-quiet"])
+                .arg(mnt),
+        );
+        let _ = image;
+    }
+
+    /// Whether `image` is an image of this fixture: `vol.dmg` in a
+    /// `q-*` test directory under `target/tmp/sandbox/` of a brot
+    /// worktree.
+    fn ours(image: &Path) -> bool {
+        let dir = image.parent();
+        image.file_name().is_some_and(|n| n == "vol.dmg")
+            && dir
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("q-"))
+            && dir
+                .and_then(Path::parent)
+                .is_some_and(|p| p.ends_with("target/tmp/sandbox"))
+            && image
+                .to_str()
+                .is_some_and(|s| s.contains("/bitrot-sanitation"))
+    }
+
+    /// The process that made the test directory `q-<label>-<pid>-<n>-<ts>`.
+    fn maker(image: &Path) -> Option<i32> {
+        let name = image.parent()?.file_name()?.to_str()?;
+        let parts: Vec<&str> = name.rsplitn(4, '-').collect();
+        parts.get(2)?.parse().ok()
+    }
+
+    fn alive(pid: i32) -> bool {
+        rustix::process::Pid::from_raw(pid)
+            .is_some_and(|p| rustix::process::test_kill_process(p).is_ok())
+    }
+
+    /// Detach every image of this fixture whose maker process is gone (a
+    /// killed run): recognized by its image path, never by device alone.
+    pub(super) fn detach_leftovers() {
+        let Ok(out) = Command::new("hdiutil").arg("info").output() else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        for block in text.split("================================================") {
+            let Some(image) = block
+                .lines()
+                .find_map(|l| l.strip_prefix("image-path"))
+                .and_then(|l| l.split_once(':'))
+                .map(|(_, p)| PathBuf::from(p.trim()))
+            else {
+                continue;
+            };
+            if !ours(&image) || maker(&image).is_none_or(alive) {
+                continue;
+            }
+            let device = block
+                .lines()
+                .find(|l| l.starts_with("/dev/disk"))
+                .and_then(|l| l.split_whitespace().next());
+            if let Some(dev) = device {
+                eprintln!("detaching {} left by a killed run ({dev})", image.display());
+                let _ = bounded(Command::new("hdiutil").args(["detach", "-force", "-quiet", dev]));
+            }
         }
     }
 }
@@ -379,6 +516,24 @@ impl Real {
             if let (Some(s), Some(n)) = (row_state, n) {
                 tx.set_quarantine_state(n, s, &now)?;
             }
+            // `finish_tx` appends the `clean` action in the same
+            // transaction; the purge's revival rule reads it as the hold's
+            // watermark.
+            let machine_id = tx.machine_id()?;
+            tx.append_action(&ActionRow {
+                id: None,
+                ts: now.clone(),
+                action: Action::Clean,
+                object_id: Some(id),
+                session_id: None,
+                harness: None,
+                trust: Source::Human,
+                hostname: "h".into(),
+                machine_id,
+                os_user: "u".into(),
+                brot_version: "0.5.0".into(),
+                detail: "{}".into(),
+            })?;
             tx.set_status(
                 id,
                 &StatusUpdate {
