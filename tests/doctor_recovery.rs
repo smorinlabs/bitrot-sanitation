@@ -212,3 +212,49 @@ fn report_only_doctor_creates_no_lock_file() {
     assert_eq!(w.status(id), Status::Active);
     assert_eq!(w.status(held), Status::Quarantined);
 }
+
+/// Review item 4: a `doctor --fix` whose recovery of an object ends in
+/// `error` prints its report, then exits with that error's code; a
+/// report-only `doctor` over the same state exits 0; a state recovery
+/// reports and leaves (a `held` item missing) keeps exit 0.
+#[test]
+fn doctor_fix_exits_with_a_failed_recoverys_code() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("dr-exit");
+    let w = Real::new(&sb.dir);
+    std::fs::create_dir_all(sb.dir.join("w/job")).expect("test step");
+    std::fs::write(sb.dir.join("w/job/a"), b"a").expect("test step");
+    let (id, out) = w.clean(&sb.dir.join("w/job"), "directory", DeleteMode::Quarantine);
+    out.expect("test step");
+    let db = w.env.db_file.clone();
+    let mid = {
+        use bitrot_sanitation_core::store;
+        store::read(&w.store, |r| r.machine_id()).expect("machine id")
+    };
+    let area_json = w.env.db_dir.join("quarantine").join(mid).join("area.json");
+    let set = |mode| {
+        std::fs::set_permissions(&area_json, std::fs::Permissions::from_mode(mode))
+            .expect("test step");
+    };
+    set(0o000);
+    let report = sb.cmd(&["doctor"]).env("BROT_DB", &db).assert().success();
+    assert!(stdout(&report).contains("recovery: error"));
+    let fixed = sb
+        .cmd(&["doctor", "--fix"])
+        .env("BROT_DB", &db)
+        .assert()
+        .code(1);
+    let text = stdout(&fixed);
+    set(0o644);
+    assert!(text.contains(&format!("{id}  recovery: error")), "{text}");
+    assert!(text.contains("BROT101"), "{text}");
+
+    let row = w.live(id).expect("test step");
+    std::fs::remove_dir_all(&row.quarantine_path).expect("test step");
+    let left = sb
+        .cmd(&["doctor", "--fix"])
+        .env("BROT_DB", &db)
+        .assert()
+        .success();
+    assert!(stdout(&left).contains("held-item-missing"));
+}

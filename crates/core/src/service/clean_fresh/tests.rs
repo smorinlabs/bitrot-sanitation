@@ -20,6 +20,8 @@ use crate::types::{TypeRegistry, builtin_registry};
 #[derive(Default)]
 struct Script {
     existence: Option<Existence>,
+    /// Answers given before `existence`, one per `locate` call.
+    then: Vec<Existence>,
     refusals: Vec<RefusalKey>,
     checks: usize,
     locate_fails: bool,
@@ -41,9 +43,12 @@ impl ObjectType for Scripted {
         })
     }
     fn locate(&self, _: &Locator, _: &Ports<'_>) -> Result<Existence, BrotError> {
-        let s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap();
         if s.locate_fails {
             return Err(BrotError::new(ErrorCode::Io, "checking: permission denied"));
+        }
+        if !s.then.is_empty() {
+            return Ok(s.then.remove(0));
         }
         Ok(s.existence.clone().unwrap_or(Existence::Exists))
     }
@@ -87,6 +92,7 @@ struct World {
     types: TypeRegistry,
     host: HostFacts,
     live: FakeLiveness,
+    locks: crate::fakes::FakeLocks,
     config: Config,
     script: Arc<Mutex<Script>>,
     caller: Caller,
@@ -120,6 +126,7 @@ impl World {
                 brot_version: "0.5.0".to_owned(),
             },
             live: FakeLiveness::new(),
+            locks: crate::fakes::FakeLocks::new(),
             config: Config::default(),
             script,
             caller: Caller {
@@ -179,6 +186,7 @@ impl World {
             check: self.cw.check_ports(),
             liveness: &self.live,
             config: &self.config,
+            locks: &self.locks,
         };
         self.svc().fresh_status(&self.row(id), &deps, dry_run)
     }
@@ -604,4 +612,77 @@ fn ts04_an_active_worktree_whose_directory_is_gone_becomes_gone() {
     w.cw.fs.remove("/r/x-wt");
     assert_eq!(code(w.fresh(id, false)), "BROT502");
     assert_eq!(w.row(id).status, Status::Gone);
+}
+
+/// Review R2-N7: the item was away (in another process's quarantine) at
+/// the first `locate`, then moved back before the write. Read again under
+/// the object's lock, it exists: nothing is written and the object stays
+/// `active`.
+#[test]
+fn ts04_a_gone_correction_is_read_again_under_the_lock() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script.lock().unwrap().then = vec![Existence::Gone];
+    let before = w.snapshot();
+    let e = w.fresh(id, false).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT502");
+    assert!(e.message.contains("changed while it was checked"), "{e:?}");
+    assert_eq!(w.snapshot(), before);
+    assert_eq!(w.row(id).status, Status::Active);
+    assert!(
+        !w.locks.held(crate::ports::LockName::Object(id)),
+        "released"
+    );
+    // Still gone under the lock: the correction is written.
+    w.script.lock().unwrap().existence = Some(Existence::Gone);
+    assert_eq!(code(w.fresh(id, false)), "BROT502");
+    assert_eq!(w.row(id).status, Status::Gone);
+}
+
+/// Review R2-N7: with the lock held by another process, stage 2 refuses
+/// with `BROT508` and writes no `gone`; a dry run asks the same without
+/// taking the lock.
+#[test]
+fn ts04_a_gone_correction_waits_for_a_held_lock() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script.lock().unwrap().existence = Some(Existence::Gone);
+    w.locks.held_elsewhere(crate::ports::LockName::Object(id));
+    let before = w.snapshot();
+    assert_eq!(code(w.fresh(id, false)), "BROT508");
+    assert_eq!(code(w.fresh(id, true)), "BROT508");
+    assert_eq!(w.snapshot(), before);
+    w.locks
+        .released_elsewhere(crate::ports::LockName::Object(id));
+    let e = w.fresh(id, true).unwrap_err();
+    assert!(e.message.contains("dry run"), "{e:?}");
+    assert!(!w.locks.held(crate::ports::LockName::Object(id)));
+}
+
+/// Review "Tests" item 7: step 2g's re-read. The row the pipeline read is
+/// stale (another writer pinned the object meanwhile): the correction
+/// refuses and writes nothing.
+#[test]
+fn ts04_the_correction_rereads_the_row_before_writing() {
+    let w = World::new();
+    let id = w.scripted(Status::Ready);
+    w.script.lock().unwrap().refusals = vec![RefusalKey::DirtyTree];
+    let stale_row = w.row(id);
+    store::write(&w.store, |tx| {
+        Services::refresh(tx, id, Some((Status::Keep, "pinned")), None, true, "t").map(drop)
+    })
+    .unwrap();
+    let before = w.snapshot();
+    let deps = FreshDeps {
+        caller: &w.caller,
+        eval: w.cw.eval_ports(),
+        check: w.cw.check_ports(),
+        liveness: &w.live,
+        config: &w.config,
+        locks: &w.locks,
+    };
+    let e = w.svc().fresh_status(&stale_row, &deps, false).unwrap_err();
+    assert!(e.message.contains("changed while it was checked"), "{e:?}");
+    assert_eq!(w.snapshot(), before);
+    assert_eq!(w.row(id).status, Status::Keep);
 }

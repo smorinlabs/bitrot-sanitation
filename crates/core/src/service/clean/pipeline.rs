@@ -149,6 +149,7 @@ impl Run<'_, '_> {
             check: self.check_ports(),
             liveness: self.req.liveness,
             config: self.req.config,
+            locks: self.ports.locks,
         };
         let fresh = svc.fresh_status(&row, &deps, self.req.dry_run)?;
 

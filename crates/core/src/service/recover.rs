@@ -46,6 +46,10 @@ pub struct Recovered {
     /// What a person should know: paths, the reason a step failed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// The error a recovery ended in (action `error`): the command prints
+    /// its report, then exits with it.
+    #[serde(skip)]
+    pub failure: Option<BrotError>,
 }
 
 /// The recorded facts of one object, read under its leader's lock.
@@ -84,7 +88,7 @@ fn label(a: Act) -> &'static str {
 }
 
 /// One sentence for a person about an action.
-fn explain(a: Act) -> String {
+fn explain(id: ObjectId, a: Act) -> String {
     match a {
         Act::LockHeld => "a clean, restore or purge is running; nothing was changed".into(),
         Act::NotLeader(l) => format!("member of the claim group led by {l}; recovered with it"),
@@ -105,15 +109,18 @@ fn explain(a: Act) -> String {
                 Stuck::RepositoryUnreadable => "the repository cannot be read",
             };
             format!(
-                "{what}; nothing was changed; a later 'brot doctor --fix' or \
-                 'brot doctor --fix --assume-lost <id> --reason <text>' ends it"
+                "{what}; nothing was changed; a later 'brot doctor --fix --object {id}' or \
+                 'brot doctor --fix --assume-lost {id} --reason <text>' ends it"
             )
         }
         Act::Anomaly(why) => format!(
             "{why}: no recovery rule covers this; nothing was changed; \
-             'brot doctor --fix --assume-lost <id> --reason <text>' ends it"
+             'brot doctor --fix --assume-lost {id} --reason <text>' ends it"
         ),
-        other => format!("'brot doctor --fix' would end it: {}", label(other)),
+        other => format!(
+            "'brot doctor --fix --object {id}' would end it: {}",
+            label(other)
+        ),
     }
 }
 
@@ -329,7 +336,8 @@ impl Services<'_> {
             action: label(a).to_owned(),
             detail: json!({ "recovery": label(a), "would_change": !a.changes_nothing() }),
             changed: false,
-            notes: vec![explain(a)],
+            notes: vec![explain(id, a)],
+            failure: None,
         })
     }
 
@@ -387,7 +395,7 @@ impl Services<'_> {
         if changed {
             self.sweep_rows(&g, ports, &mut notes);
         } else {
-            notes.push(explain(done));
+            notes.push(explain(id, done));
         }
         let out = Recovered {
             leader: id,
@@ -395,6 +403,7 @@ impl Services<'_> {
             detail: json!({ "recovery": label(done) }),
             changed,
             notes,
+            failure: None,
         };
         let Some(reason) = assume_lost else {
             return Ok(out);
@@ -765,6 +774,62 @@ impl Services<'_> {
         left
     }
 
+    /// What a sweep would leave for a person, read only (report-only
+    /// `doctor`, design §9.6): in every area a row of this registry can
+    /// have used, each attempt directory under `<machine_id>/<obj-id>/`
+    /// that no live row needs and that holds more than `record.json` and an
+    /// empty `item/`. Takes no lock, creates and removes nothing.
+    pub(super) fn left_for_a_person(&self, ports: &CleanPorts<'_>) -> Vec<PathBuf> {
+        use crate::clean::quarantine::layout::{AREA_FILE, ITEM_DIR, RECORD_FILE};
+        let Ok((rows, live, mid)) = store::read(self.store, |r| {
+            Ok((
+                r.quarantine_items(&[])?,
+                r.quarantine_items(&[QuarantineState::Pending, QuarantineState::Held])?,
+                r.machine_id()?,
+            ))
+        }) else {
+            return Vec::new();
+        };
+        let fs = self.ports.fs;
+        let names = |dir: &Path| -> Vec<std::ffi::OsString> {
+            FsPort::dir_entries(fs, dir)
+                .map(|v| v.into_iter().map(|(n, _)| n).collect())
+                .unwrap_or_default()
+        };
+        let mut areas: Vec<PathBuf> = vec![ports.env.central_area()];
+        for r in &rows {
+            areas.extend(areas_of(r, ports.env));
+        }
+        areas.sort();
+        areas.dedup();
+        let mut left = Vec::new();
+        for area in areas {
+            let machine = area.join(&mid);
+            for obj in names(&machine) {
+                if obj == AREA_FILE {
+                    continue;
+                }
+                let obj_dir = machine.join(&obj);
+                for n in names(&obj_dir) {
+                    let attempt = obj_dir.join(&n);
+                    if live
+                        .iter()
+                        .any(|r| Path::new(&r.quarantine_path).starts_with(&attempt))
+                    {
+                        continue;
+                    }
+                    let only_shell = names(&attempt).iter().all(|e| {
+                        e == RECORD_FILE || (e == ITEM_DIR && names(&attempt.join(e)).is_empty())
+                    });
+                    if !only_shell {
+                        left.push(attempt);
+                    }
+                }
+            }
+        }
+        left
+    }
+
     /// The `--assume-lost` transaction (design §8.3): the live row
     /// `abandoned`; the group's claim rows deleted; each member's status
     /// from `locate`; one `doctor-fix` action with `{"assume_lost":true}`.
@@ -823,7 +888,7 @@ impl Services<'_> {
             self.log(tx, actor, Action::DoctorFix, Some(id), &detail, &now)
                 .map(drop)
         })?;
-        let mut notes = vec![explain(reported)];
+        let mut notes = vec![explain(id, reported)];
         if let Some(p) = item {
             notes.push(format!(
                 "the item is left where it is: {p}; its record.json says where it came from; \
@@ -836,6 +901,7 @@ impl Services<'_> {
             detail,
             changed: true,
             notes,
+            failure: None,
         })
     }
 }

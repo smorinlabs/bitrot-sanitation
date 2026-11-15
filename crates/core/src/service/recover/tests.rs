@@ -1376,10 +1376,28 @@ fn recovery_defers_signals_only_around_one_object() {
     assert_eq!(w.signals.deferrals(), 0);
 }
 
-/// A signal during a held row's deletion is never read as a remainder
-/// that cannot be deleted, so `--assume-lost` cannot follow from it.
+/// A signal pending when `--assume-lost` would write ends nothing: normal
+/// recovery reports the object (a held item missing; no step of it checks
+/// signals), and the guard before the assume-lost transaction refuses
+/// with the signal's code.
 #[test]
 fn ts26_a_signal_never_turns_into_assumed_lost() {
+    let w = World::new();
+    let id = quarantined(&w);
+    let row = w.live(id).unwrap();
+    w.fs.remove(&row.quarantine_path);
+    w.signals.raise(ErrorCode::Interrupted);
+    let before = w.snapshot();
+    let e = w.assume(id).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Interrupted, "{e:?}");
+    assert!(e.message.contains("not declared lost"), "{e:?}");
+    assert_eq!(w.snapshot(), before);
+}
+
+/// A signal stopping a held row's deletion is not a remainder that cannot
+/// be deleted: it propagates, and nothing is declared lost.
+#[test]
+fn ts26_a_signal_inside_a_deletion_is_not_a_remainder() {
     let w = World::new();
     let id = quarantined(&w);
     let row = w.live(id).unwrap();
@@ -1388,10 +1406,25 @@ fn ts26_a_signal_never_turns_into_assumed_lost() {
     })
     .unwrap();
     w.signals.raise(ErrorCode::Interrupted);
-    let e = w.assume(id).unwrap_err();
+    let e = w.svc().recover(&human(), id, &w.ports(), None).unwrap_err();
     assert_eq!(e.code, ErrorCode::Interrupted, "{e:?}");
     assert_eq!(w.row(row.id).state, QuarantineState::Held);
-    assert_ne!(w.object(id).status, Status::Gone);
+}
+
+/// Trash recovery: an unknown existence (the parent directory is gone) is
+/// "otherwise", never `Gone`: the object ends `active` with
+/// `needs_validation`, not `cleaned`.
+#[test]
+fn ts10_trash_started_with_an_unknown_existence_is_not_cleaned() {
+    let w = World::new();
+    w.fs.dir("/w/sub").write("/w/sub/t", b"t");
+    let id = w.register("file", "/w/sub/t");
+    w.claim(id, id, Some(DeleteMode::Trash), None, true);
+    w.fs.remove("/w/sub");
+    assert_eq!(w.fix(id).action, "ended-needing-validation");
+    let o = w.object(id);
+    assert_eq!(o.status, Status::Active);
+    assert!(o.needs_validation);
 }
 
 /// TS26: the two remaining anomaly states (a quarantined object with a
@@ -1527,4 +1560,143 @@ fn report_only_recovery_takes_no_lock() {
         w.svc().recovery_plan(id, &w.ports()).unwrap().action,
         "lock-held"
     );
+}
+
+/// Review R2-N7 in `doctor --fix`: the item was away (another process's
+/// clean had it in quarantine) when `doctor` located it, and back before
+/// the write. Read again under the object's lock it exists, so the object
+/// stays `active`.
+#[test]
+fn doctor_fix_reads_a_gone_correction_again_under_the_lock() {
+    let mut w = World::new();
+    let answers = Arc::new(Mutex::new(vec![Existence::Gone, Existence::Exists]));
+    w.types.register(Box::new(Seq(Arc::clone(&answers))));
+    let id = w.insert("seq", serde_json::json!({"value": "s"}), Status::Active);
+    let r = doctor(&w, true, None).unwrap();
+    assert!(answers.lock().unwrap().is_empty(), "located twice");
+    assert_eq!(w.object(id).status, Status::Active);
+    let check = r.objects.iter().find(|o| o.id == id).unwrap();
+    assert!(
+        check.notes.iter().any(|n| n.contains("present again")),
+        "{check:?}"
+    );
+    assert!(
+        !w.locks.held(LockName::Object(id)),
+        "released after the write"
+    );
+}
+
+/// A type whose `locate` answers from a script, one answer per call.
+struct Seq(Arc<Mutex<Vec<Existence>>>);
+
+impl crate::types::ObjectType for Seq {
+    fn key(&self) -> &'static str {
+        "seq"
+    }
+    fn canonicalize(
+        &self,
+        raw: &RawLocator,
+        _: &Ports<'_>,
+    ) -> Result<crate::types::Locator, BrotError> {
+        Ok(crate::types::Locator {
+            type_key: "seq",
+            subtype: None,
+            key: format!("seq:{}", raw.input),
+            fields: std::collections::BTreeMap::new(),
+        })
+    }
+    fn locate(&self, _: &crate::types::Locator, _: &Ports<'_>) -> Result<Existence, BrotError> {
+        let mut a = self.0.lock().unwrap();
+        Ok(if a.is_empty() {
+            Existence::Exists
+        } else {
+            a.remove(0)
+        })
+    }
+}
+
+/// Review R2-N7: a held lock skips the `gone` correction, reports the
+/// object as busy, and never refuses the run; a free lock writes it.
+#[test]
+fn doctor_fix_skips_a_gone_correction_while_the_lock_is_held() {
+    let w = World::new();
+    w.fs.write("/w/f", b"f");
+    let id = w.register("file", "/w/f");
+    w.fs.remove("/w/f");
+    w.locks.held_elsewhere(LockName::Object(id));
+    let r = doctor(&w, true, None).unwrap();
+    assert_eq!(w.object(id).status, Status::Active);
+    let check = r.objects.iter().find(|o| o.id == id).unwrap();
+    assert!(
+        check.notes.iter().any(|n| n.contains("--object")),
+        "{check:?}"
+    );
+    w.locks.released_elsewhere(LockName::Object(id));
+    doctor(&w, true, None).unwrap();
+    assert_eq!(w.object(id).status, Status::Gone);
+}
+
+/// Review R2-N5: a report-only `doctor` lists what is left for a person,
+/// reading only (no removal, no lock).
+#[test]
+fn report_only_doctor_lists_what_is_left_for_a_person() {
+    let w = World::new();
+    let id = quarantined(&w);
+    let row = w.live(id).unwrap();
+    w.svc().restore(&human(), id, &w.ports()).unwrap();
+    let attempt = Path::new(&row.quarantine_path)
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    w.fs.dir(&attempt).write(attempt.join("stray"), b"s");
+    let mutations = w.fs.mutations().len();
+    let r = doctor(&w, false, None).unwrap();
+    assert_eq!(
+        r.quarantine_left,
+        vec![attempt.display().to_string()],
+        "{r:?}"
+    );
+    assert_eq!(w.fs.mutations().len(), mutations, "nothing removed");
+    assert!(!w.locks.held(LockName::Object(id)));
+}
+
+/// Review R2-N2: over a scope with nothing in `cleaning`, the text says so
+/// and names the form that works from any session.
+#[test]
+fn doctor_says_what_it_did_over_an_empty_scope() {
+    let w = World::new();
+    let r = doctor(&w, true, None).unwrap();
+    assert!(r.cleaning.objects.is_empty());
+    assert!(
+        r.cleaning.recovery.contains("--object <id>"),
+        "{}",
+        r.cleaning.recovery
+    );
+}
+
+/// Item 4: a recovery that ends in `error` carries the error under
+/// `--fix` only.
+#[test]
+fn a_failed_recovery_carries_its_error_under_fix_only() {
+    for fix in [false, true] {
+        let w = World::new();
+        let id = quarantined(&w);
+        // `area.json` cannot be read: an I/O error, not unavailable
+        // evidence.
+        let area_json = PathBuf::from("/db/quarantine").join(MID).join("area.json");
+        for nth in 1..=8 {
+            w.fs.fail(
+                FsOp::ReadFileAt,
+                &area_json,
+                std::io::ErrorKind::PermissionDenied,
+                nth,
+            );
+        }
+        let r = doctor(&w, fix, None).unwrap();
+        let e = r.recovery.iter().find(|x| x.leader == id).unwrap();
+        assert_eq!(e.action, "error", "{r:?}");
+        assert_eq!(e.failure.is_some(), fix, "only --fix fails on it");
+    }
 }
