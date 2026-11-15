@@ -2033,6 +2033,46 @@ fn ts15_a_sweep_leaves_a_marker_another_process_relies_on() {
     assert_eq!(w.live(g).unwrap().area_id, row.area_id);
 }
 
+/// Review item: a sweep never removes a beside-item area without the
+/// exclusive area lock. A capture initializing a new beside-item area (it
+/// has created the area, not yet `<machine_id>/`) runs a sweep of that
+/// area; the empty area survives and the capture succeeds. Fails when the
+/// sweep removes an empty area without the lock (checked by mutation).
+#[test]
+fn ts15_a_sweep_never_removes_an_area_a_capture_is_creating() {
+    let w = World::new();
+    w.fs.volume("/v", 9);
+    w.fs.write("/v/f", b"x");
+    let id = w.register("file", "/v/f");
+    let area = PathBuf::from("/v/.brot-quarantine-501");
+    let gate = Arc::new(Gate::default());
+    let g = Arc::clone(&gate);
+    // Capture A stops after it created the area, before `<machine_id>/`.
+    w.fs.before(FsOp::MkdirAt, area.join(MID), move |_| {
+        g.set(1);
+        g.wait_for(2);
+    });
+    let (result, rep) = std::thread::scope(|sc| {
+        let t = sc.spawn(|| w.clean(id, DeleteMode::Quarantine).map(|_| ()));
+        gate.wait_for(1);
+        let scope = SweepScope {
+            object: None,
+            areas: vec![area.clone()],
+        };
+        let rep = store::read(&w.store, |r| sweep::run(&scope, &w.ports(), r)).unwrap();
+        gate.set(2);
+        (t.join().unwrap(), rep)
+    });
+    assert!(rep.removed.is_empty(), "{rep:?}");
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        w.live(id)
+            .unwrap()
+            .quarantine_path
+            .starts_with(area.to_str().unwrap())
+    );
+}
+
 /// A gate one test thread opens for another.
 #[derive(Default)]
 struct Gate {
