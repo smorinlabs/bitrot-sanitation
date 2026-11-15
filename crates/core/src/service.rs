@@ -185,8 +185,16 @@ pub struct ObjectSummary {
     pub orphaned: bool,
     /// Needs-validation flag.
     pub needs_validation: bool,
-    /// Highest registration trust (FR-OBJ-5a).
+    /// Highest registration trust (FR-OBJ-5a), of the registrations made
+    /// on this machine: one that came in with `db import` is no evidence
+    /// (P09-T09), so an object every registration of which was imported
+    /// has none here and is labelled by [`Self::imported_by`].
     pub trust: Option<Source>,
+    /// Who ran the `db import` that brought in some of the object's
+    /// registrations (`imported by …`, as `set by:` says); absent when none
+    /// came in with one (P09-T09).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imported_by: Option<cloud::SetBy>,
     /// Number of registrations.
     pub registrations: usize,
     /// Number of open blockers.
@@ -458,6 +466,7 @@ fn usage(message: impl Into<String>) -> BrotError {
 
 fn summary(r: &dyn StoreRead, o: &ObjectRow) -> Result<ObjectSummary, BrotError> {
     let regs = r.registrations(o.id)?;
+    let (local, imported_by) = cloud::registration_provenance(r, o.id, &regs)?;
     let open = r
         .blockers(Some(o.id))?
         .iter()
@@ -473,7 +482,8 @@ fn summary(r: &dyn StoreRead, o: &ObjectRow) -> Result<ObjectSummary, BrotError>
         status_checked_at: o.status_checked_at.clone(),
         orphaned: o.orphaned,
         needs_validation: o.needs_validation,
-        trust: trust_of(regs.iter().map(|g| g.source)),
+        trust: trust_of(local),
+        imported_by,
         registrations: regs.len(),
         open_blockers: open,
         created_at: o.created_at.clone(),

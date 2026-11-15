@@ -931,6 +931,76 @@ fn who_set_a_command_never_reads_the_whole_action_log() {
     assert_eq!(w.store.whole_action_log_reads(), before);
 }
 
+/// P09-T09 (owner decision via the coordinator): after `db import` the
+/// object's source reads `imported by <importer>`, as `set by:` does, never
+/// the imported registration row's own trust (here edited to `human`). A
+/// registration made on this machine afterwards counts with its own trust.
+#[test]
+fn an_imported_object_reads_imported_by_its_importer() {
+    let mut src = World::new();
+    src.store = InMemoryStore::with_machine_id("source-machine");
+    let id = src
+        .svc()
+        .register_with(&agent(), &cloud_req(API), &update(true, None, None))
+        .unwrap()
+        .object
+        .id;
+    let mut dump = src.svc().db_export().unwrap();
+    for table in ["registrations", "action_log"] {
+        for row in dump.tables.get_mut(table).unwrap() {
+            let key = if table == "registrations" {
+                "source"
+            } else {
+                "trust"
+            };
+            row.insert(key.to_owned(), serde_json::json!("human"));
+        }
+    }
+    let w = World::new();
+    w.svc().db_import(&agent(), &dump).unwrap();
+    let o = w.svc().object_view(id).unwrap().summary;
+    assert_eq!(o.trust, None, "an imported row's trust is no evidence");
+    let by = o.imported_by.expect("imported");
+    assert!(by.imported);
+    assert_eq!((by.trust, by.session.is_some()), (Source::Agent, true));
+    assert!(
+        by.describe().starts_with("imported by agent, session"),
+        "{by:?}"
+    );
+    let listed = w
+        .svc()
+        .object_list(
+            &agent(),
+            &crate::service::ListQuery {
+                scope: Scope::All,
+                statuses: Vec::new(),
+                types: Vec::new(),
+                sort: crate::service::SortBy::default(),
+            },
+        )
+        .unwrap();
+    assert_eq!(listed[0].imported_by.as_ref(), Some(&by));
+
+    // A registration on this machine after the import counts as itself.
+    let other = Caller {
+        session: Some(SessionRef::Harness(Harness::ClaudeCode, "s-2".to_owned())),
+        source: Source::Agent,
+    };
+    w.svc()
+        .register_with(&other, &cloud_req(API), &CommandsUpdate::default())
+        .unwrap();
+    let o = w.svc().object_view(id).unwrap().summary;
+    assert_eq!(o.trust, Some(Source::Agent));
+    assert_eq!(o.imported_by, Some(by));
+    assert_eq!(o.registrations, 2);
+
+    // An object never imported has no such field.
+    let fresh = World::new();
+    let id = fresh.cloud(API, None);
+    let o = fresh.svc().object_view(id).unwrap().summary;
+    assert_eq!((o.trust, o.imported_by), (Some(Source::Human), None));
+}
+
 /// Review F9 (first question): a cloud object with no delete command (one
 /// registered before P06) is refused by `object clean` with `BROT503`,
 /// whose hint says how to set one.

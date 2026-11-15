@@ -123,6 +123,48 @@ impl Provenance {
     }
 }
 
+/// Which of `regs` (object `id`'s registrations) were made on this
+/// machine, by their sources, and who imported the others (P09-T09). A
+/// registration is local only when a `register` action newer than the
+/// newest `import` action, written on this machine, names it; every other
+/// one came in with the import, whose loading into an empty database
+/// leaves only its own action newer. With no import, all are local.
+///
+/// # Errors
+/// Storage failure.
+pub(super) fn registration_provenance(
+    r: &dyn crate::store::StoreRead,
+    id: ObjectId,
+    regs: &[crate::model::RegistrationRow],
+) -> Result<(Vec<Source>, Option<SetBy>), BrotError> {
+    let Some(import) = r.newest_action(Action::Import)? else {
+        return Ok((regs.iter().map(|g| g.source).collect(), None));
+    };
+    let machine_id = r.machine_id()?;
+    let named: Vec<Value> = r
+        .actions(Some(id))?
+        .iter()
+        .filter(|a| a.action == Action::Register && a.id > import.id)
+        .filter(|a| a.machine_id == machine_id)
+        .filter_map(|a| {
+            serde_json::from_str::<Value>(&a.detail)
+                .ok()?
+                .get("registration")
+                .cloned()
+        })
+        .collect();
+    let (local, imported): (Vec<_>, Vec<_>) =
+        regs.iter().partition(|g| named.contains(&json!(g.id)));
+    let by = (!imported.is_empty()).then(|| SetBy {
+        trust: import.trust,
+        session: import.session_id,
+        at: import.ts.clone(),
+        action: import.id,
+        imported: true,
+    });
+    Ok((local.iter().map(|g| g.source).collect(), by))
+}
+
 /// Who set an object's current `field` (`delete_command` or
 /// `check_command`), from the action log alone (no column records it):
 /// the newest `update` action naming the field, when the value it set is

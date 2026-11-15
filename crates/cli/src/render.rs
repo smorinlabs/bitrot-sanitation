@@ -166,7 +166,13 @@ fn trust_label(t: Option<Source>) -> String {
 
 /// `(human, 2 registrations, needs validation)`.
 fn tags(o: &ObjectSummary) -> String {
-    let mut parts = vec![trust_label(o.trust)];
+    // An imported registration's trust is no evidence: such an object
+    // reads `imported by <importer>`, as `set by:` does (P09-T09).
+    let mut parts = match (&o.imported_by, o.trust) {
+        (Some(by), None) => vec![by.describe()],
+        (Some(by), Some(t)) => vec![trust_label(Some(t)), by.describe()],
+        (None, t) => vec![trust_label(t)],
+    };
     if o.registrations > 1 {
         parts.push(format!("{} registrations", o.registrations));
     }
