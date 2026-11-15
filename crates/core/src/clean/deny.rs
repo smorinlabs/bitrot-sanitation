@@ -1,11 +1,27 @@
 //! The effective deny list (design §9.1 step 6d, §13). Lane A.
+//!
+//! Every entry has two forms: the written one (after `~` and `$HOME`
+//! expansion) and the fully resolved one (`realpath`, final component
+//! followed). A source is matched as walked and as its own `realpath`
+//! against both forms of every entry. Comparison ignores ASCII case on
+//! every platform: a match the file system would not make only refuses
+//! more.
+//!
+//! Besides the stored entries, four rules are checked on the path itself:
+//! a component named `.brot` (a project `.brot/` directory) or
+//! `.brot-quarantine-<digits>` (a beside-item quarantine area), a primary
+//! repository root (its `.git` is a directory), and any path inside such
+//! a `.git` directory. `deny.unprotect` lifts an exact entry, and for a
+//! primary repository root also the paths inside its git directory; it
+//! never lifts `/`, `$HOME` or the database files.
 
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::{Component, Path, PathBuf};
 
 use super::env::CleanEnv;
 use crate::config::Config;
-use crate::error::BrotError;
-use crate::ports::FsPort;
+use crate::error::{BrotError, ErrorCode};
+use crate::ports::{FileKind, FsPort, Ports};
 
 /// The built-in list plus every layer's `deny.paths`/`deny.prefixes`,
 /// minus the user or system `deny.unprotect` entries.
@@ -15,15 +31,239 @@ pub struct DenyList {
     pub exact: Vec<PathBuf>,
     /// Entries matched as themselves or anything under them.
     pub prefixes: Vec<PathBuf>,
+    /// The `deny.unprotect` entries, expanded. [`DenyList::build`] already
+    /// removed the configured exact entries they name (written form);
+    /// matching uses them only to lift the primary-repository-root rule,
+    /// with the paths inside its git directory, for a root they name in
+    /// either form.
+    pub unprotected: Vec<PathBuf>,
+}
+
+/// The prefixes of FR-DEL-3a under `/`.
+const SYSTEM_PREFIXES: &[&str] = &["/System", "/usr", "/bin", "/sbin", "/etc", "/Library"];
+
+/// The prefixes of FR-DEL-3a under `$HOME`.
+const HOME_PREFIXES: &[&str] = &[".ssh", ".gnupg"];
+
+fn config_error(entry: &str, why: &str) -> BrotError {
+    BrotError::new(
+        ErrorCode::ConfigInvalid,
+        format!("deny entry '{entry}': {why}"),
+    )
+    .with_hint("write an absolute path, '~', '~/…', '$HOME' or '$HOME/…'")
+}
+
+fn io_error(path: &Path, e: &io::Error) -> BrotError {
+    BrotError::new(ErrorCode::Io, format!("{}: {e}", path.display()))
+}
+
+/// Remove `.` and resolve `..` lexically.
+pub(crate) fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// `~`, `~/…`, `$HOME` and `$HOME/…` expanded; anything else must be
+/// absolute.
+fn expand(entry: &str, home: &Path) -> Result<PathBuf, BrotError> {
+    let rest = |r: &str| -> Result<PathBuf, BrotError> {
+        if r.is_empty() {
+            Ok(home.to_path_buf())
+        } else if let Some(tail) = r.strip_prefix('/') {
+            Ok(home.join(tail))
+        } else {
+            Err(config_error(
+                entry,
+                "only '~' and '~/…' name the home directory",
+            ))
+        }
+    };
+    let path = if let Some(r) = entry.strip_prefix("$HOME") {
+        rest(r)?
+    } else if let Some(r) = entry.strip_prefix('~') {
+        rest(r)?
+    } else if entry.starts_with('/') {
+        PathBuf::from(entry)
+    } else {
+        return Err(config_error(entry, "not an absolute path"));
+    };
+    if !path.is_absolute() {
+        return Err(config_error(entry, "the home directory is not absolute"));
+    }
+    Ok(normalize(&path))
+}
+
+/// The comparison key: each normal component, ASCII-lowercased.
+pub(crate) type Key = Vec<Vec<u8>>;
+
+/// The comparison key of `path`.
+pub(crate) fn key(path: &Path) -> Key {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.as_encoded_bytes().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_absent(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// The written form's key and, when the path exists, the resolved one's.
+fn forms(path: &Path, fs: &dyn FsPort) -> Result<Vec<Key>, BrotError> {
+    let written = normalize(path);
+    let mut out = vec![key(&written)];
+    match fs.realpath(&written) {
+        Ok(real) => {
+            let k = key(&real);
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        Err(e) if is_absent(&e) => {}
+        Err(e) => return Err(io_error(path, &e)),
+    }
+    Ok(out)
+}
+
+/// `lstat`, with a missing path or a file in place of a directory read as
+/// absent.
+fn kind(fs: &dyn FsPort, path: &Path) -> Result<Option<FileKind>, BrotError> {
+    match fs.lstat(path) {
+        Ok(k) => Ok(k),
+        Err(e) if is_absent(&e) => Ok(None),
+        Err(e) => Err(io_error(path, &e)),
+    }
+}
+
+fn is_beside_area(name: &[u8]) -> bool {
+    name.strip_prefix(b".brot-quarantine-")
+        .is_some_and(|d| !d.is_empty() && d.iter().all(u8::is_ascii_digit))
+}
+
+/// Whether the directory `dir` is a linked-worktree root (design §9.1 step
+/// 6d): its `.git` is a file naming a git directory that holds `commondir`.
+/// A `.git` file (or symlink) whose git directory cannot be told counts as
+/// one, so an unconfirmed worktree is never let through. A submodule's git
+/// directory holds no `commondir`, so a submodule is not one.
+///
+/// # Errors
+/// `BROT101` when `.git` cannot be read.
+pub fn is_linked_worktree(ports: &Ports<'_>, dir: &Path) -> Result<bool, BrotError> {
+    if !matches!(
+        kind(ports.fs, &dir.join(".git"))?,
+        Some(FileKind::File | FileKind::Symlink)
+    ) {
+        return Ok(false);
+    }
+    let Ok(git_dir) = ports.git.git_dir(dir) else {
+        return Ok(true);
+    };
+    Ok(!matches!(
+        ports.fs.lstat(&git_dir.join("commondir")),
+        Ok(None)
+    ))
+}
+
+/// A deny list with every entry's forms resolved once, for matching many
+/// sources in one run.
+#[derive(Debug, Clone)]
+pub(crate) struct Resolved {
+    exact: Vec<(PathBuf, Vec<Key>)>,
+    prefixes: Vec<(PathBuf, Vec<Key>)>,
+    unprotected: Vec<Key>,
 }
 
 impl DenyList {
     /// Build the effective list for one run.
     ///
     /// # Errors
-    /// An entry cannot be expanded.
-    pub fn build(_env: &CleanEnv, _config: &Config) -> Result<Self, BrotError> {
-        Err(super::not_built("the deny list"))
+    /// An entry cannot be expanded (`BROT203`).
+    pub fn build(env: &CleanEnv, config: &Config) -> Result<Self, BrotError> {
+        let home = &env.home;
+        let unprotected = config
+            .deny
+            .unprotect
+            .iter()
+            .map(|e| expand(e, home))
+            .collect::<Result<Vec<_>, _>>()?;
+        let lifted: Vec<Key> = unprotected.iter().map(|p| key(p)).collect();
+        let mut exact: Vec<PathBuf> = config
+            .deny
+            .paths
+            .iter()
+            .map(|e| expand(e, home))
+            .collect::<Result<_, _>>()?;
+        exact.retain(|p| !lifted.contains(&key(p)));
+        // Never lifted by `deny.unprotect`.
+        exact.splice(0..0, Self::fixed_exact(env));
+
+        let mut prefixes: Vec<PathBuf> = SYSTEM_PREFIXES.iter().map(PathBuf::from).collect();
+        prefixes.extend(HOME_PREFIXES.iter().map(|p| home.join(p)));
+        prefixes.extend([
+            env.data_dir.clone(),
+            env.backups_dir(),
+            env.locks_dir(),
+            env.central_area(),
+        ]);
+        prefixes.extend(env.config_paths.iter().cloned());
+        for e in &config.deny.prefixes {
+            prefixes.push(expand(e, home)?);
+        }
+        let prefixes = prefixes
+            .into_iter()
+            .filter(|p| p.is_absolute())
+            .map(|p| normalize(&p))
+            .collect();
+        Ok(Self {
+            exact,
+            prefixes,
+            unprotected,
+        })
+    }
+
+    /// `/`, `$HOME`, and the database file with its `-wal` and `-shm`.
+    fn fixed_exact(env: &CleanEnv) -> Vec<PathBuf> {
+        let mut out = vec![PathBuf::from("/"), normalize(&env.home)];
+        if env.db_file.is_absolute() {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut name = normalize(&env.db_file).into_os_string();
+                name.push(suffix);
+                out.push(PathBuf::from(name));
+            }
+        }
+        out
+    }
+
+    /// Resolve every entry's forms once.
+    pub(crate) fn resolve(&self, fs: &dyn FsPort) -> Result<Resolved, BrotError> {
+        let both = |list: &[PathBuf]| -> Result<Vec<(PathBuf, Vec<Key>)>, BrotError> {
+            list.iter()
+                .map(|p| Ok((p.clone(), forms(p, fs)?)))
+                .collect()
+        };
+        let mut unprotected = Vec::new();
+        for p in &self.unprotected {
+            unprotected.extend(forms(p, fs)?);
+        }
+        Ok(Resolved {
+            exact: both(&self.exact)?,
+            prefixes: both(&self.prefixes)?,
+            unprotected,
+        })
     }
 
     /// The entry `path` matches, as walked and as its `realpath`, against
@@ -31,7 +271,312 @@ impl DenyList {
     ///
     /// # Errors
     /// `BROT101` when `realpath` fails for a reason other than not-found.
-    pub fn matches(&self, _path: &Path, _fs: &dyn FsPort) -> Result<Option<String>, BrotError> {
-        Err(super::not_built("the deny list"))
+    pub fn matches(&self, path: &Path, fs: &dyn FsPort) -> Result<Option<String>, BrotError> {
+        self.resolve(fs)?.matches(path, fs)
+    }
+}
+
+impl Resolved {
+    fn is_unprotected(&self, forms: &[Key]) -> bool {
+        forms.iter().any(|f| self.unprotected.contains(f))
+    }
+
+    /// [`DenyList::matches`] against the resolved entries.
+    pub(crate) fn matches(
+        &self,
+        path: &Path,
+        fs: &dyn FsPort,
+    ) -> Result<Option<String>, BrotError> {
+        let path = normalize(path);
+        let mut sources = vec![path.clone()];
+        // The source's own realpath: its directory components resolved,
+        // the entry itself not followed (coordinator's reading of 6d; a
+        // walked symlink that points elsewhere is step 6b's case).
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            match fs.realpath(parent) {
+                Ok(real) => {
+                    let real = real.join(name);
+                    if real != path {
+                        sources.push(real);
+                    }
+                }
+                Err(e) if is_absent(&e) => {}
+                Err(e) => return Err(io_error(parent, &e)),
+            }
+        }
+        for source in &sources {
+            if let Some(why) = self.matches_one(source, fs)? {
+                return Ok(Some(why));
+            }
+        }
+        Ok(None)
+    }
+
+    fn matches_one(&self, source: &Path, fs: &dyn FsPort) -> Result<Option<String>, BrotError> {
+        let k = key(source);
+        for (entry, forms) in &self.exact {
+            if forms.contains(&k) {
+                return Ok(Some(format!("the deny entry {}", entry.display())));
+            }
+        }
+        for (entry, forms) in &self.prefixes {
+            if forms.iter().any(|f| k.starts_with(f)) {
+                return Ok(Some(format!(
+                    "the deny prefix {} and everything under it",
+                    entry.display()
+                )));
+            }
+        }
+        if k.iter().any(|c| c.as_slice() == b".brot") {
+            return Ok(Some("a project .brot/ directory".to_owned()));
+        }
+        if k.iter().any(|c| is_beside_area(c)) {
+            return Ok(Some("a .brot-quarantine-<uid> area".to_owned()));
+        }
+        for ancestor in source.ancestors() {
+            let named_git = ancestor
+                .file_name()
+                .is_some_and(|n| n.as_encoded_bytes().eq_ignore_ascii_case(b".git"));
+            if !named_git || kind(fs, ancestor)? != Some(FileKind::Dir) {
+                continue;
+            }
+            let repo = ancestor.parent().unwrap_or(ancestor);
+            if !self.is_unprotected(&forms(repo, fs)?) {
+                return Ok(Some(format!(
+                    "the git directory of the repository {}",
+                    repo.display()
+                )));
+            }
+        }
+        if kind(fs, &source.join(".git"))? == Some(FileKind::Dir)
+            && !self.is_unprotected(&forms(source, fs)?)
+        {
+            return Ok(Some("a primary repository root".to_owned()));
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::fakes::{FakeFs, FakeGit, FakeRepo};
+
+    const HOME: &str = "/Users/s";
+
+    pub(crate) fn env() -> CleanEnv {
+        CleanEnv {
+            db_dir: PathBuf::from("/Users/s/.local/share/brot"),
+            db_file: PathBuf::from("/Users/s/.local/share/brot/brot.db"),
+            uid: 501,
+            home: PathBuf::from(HOME),
+            data_dir: PathBuf::from("/Users/s/.local/share/brot"),
+            config_paths: vec![
+                PathBuf::from("/Users/s/.config/brot"),
+                PathBuf::from("/etc/xdg/brot/brot_config.toml"),
+                PathBuf::from("/Users/s/alt-config.toml"),
+            ],
+        }
+    }
+
+    fn config(paths: &[&str], prefixes: &[&str], unprotect: &[&str]) -> Config {
+        let mut c = Config::default();
+        let v = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect();
+        c.deny.paths = v(paths);
+        c.deny.prefixes = v(prefixes);
+        c.deny.unprotect = v(unprotect);
+        c
+    }
+
+    fn denied(list: &DenyList, fs: &FakeFs, p: &str) -> bool {
+        list.matches(Path::new(p), fs).unwrap().is_some()
+    }
+
+    /// P05-TS03: every built-in entry refuses, by exact path or prefix.
+    #[test]
+    fn ts03_built_in_entries_refuse() {
+        let fs = FakeFs::new();
+        fs.dir("/Users/s/tmp/job");
+        let list = DenyList::build(&env(), &Config::default()).unwrap();
+        for p in [
+            "/",
+            HOME,
+            "/Users/s/.local/share/brot",
+            "/Users/s/.local/share/brot/brot.db",
+            "/Users/s/.local/share/brot/brot.db-wal",
+            "/Users/s/.local/share/brot/brot.db-shm",
+            "/Users/s/.local/share/brot/quarantine",
+            "/Users/s/.local/share/brot/quarantine/m/9/1/item/job",
+            "/Users/s/.local/share/brot/locks/obj_1.lock",
+            "/Users/s/.local/share/brot/backups/x",
+            "/Users/s/.config/brot",
+            "/Users/s/.config/brot/brot_config.toml",
+            "/etc/xdg/brot/brot_config.toml",
+            "/Users/s/alt-config.toml",
+            "/Users/s/proj/.brot",
+            "/Users/s/proj/.brot/brot_config.toml",
+            "/Users/s/tmp/.brot-quarantine-501",
+            "/Volumes/x/.brot-quarantine-0/m/1/2/item/f",
+            "/System",
+            "/usr/local/bin/x",
+            "/bin",
+            "/sbin/mount",
+            "/etc/hosts",
+            "/Library/Preferences",
+            "/Users/s/.ssh",
+            "/Users/s/.ssh/id_ed25519",
+            "/Users/s/.gnupg/x",
+            "/USR/local",
+        ] {
+            assert!(denied(&list, &fs, p), "{p}");
+        }
+        for p in [
+            "/Users/s/tmp/job",
+            "/Users/s/tmp/job/out.csv",
+            "/Users/s/.brot-quarantine-x",
+            "/Users/s/.brotx",
+            "/Users/s/.local/share/brot.db",
+            "/Users/s/etc",
+        ] {
+            assert!(!denied(&list, &fs, p), "{p}");
+        }
+    }
+
+    /// P05-TS03: configured entries from every layer add; a bad entry is
+    /// `BROT203`.
+    #[test]
+    fn ts03_configured_entries_add_and_bad_ones_are_config_errors() {
+        let fs = FakeFs::new();
+        let list = DenyList::build(
+            &env(),
+            &config(&["~/keep.txt", "/srv/one"], &["$HOME/archive"], &[]),
+        )
+        .unwrap();
+        assert!(denied(&list, &fs, "/Users/s/keep.txt"));
+        assert!(!denied(&list, &fs, "/Users/s/keep.txt/x"));
+        assert!(denied(&list, &fs, "/srv/one"));
+        assert!(denied(&list, &fs, "/Users/s/archive/2024"));
+        for bad in ["relative/x", "~other/x", "$HOMEX"] {
+            let e = DenyList::build(&env(), &config(&[bad], &[], &[])).unwrap_err();
+            assert_eq!(e.code, ErrorCode::ConfigInvalid, "{bad}");
+        }
+    }
+
+    /// P05-TS03: both forms of an entry match: a symlinked `/etc`, a
+    /// symlinked `~/.ssh`, and a `deny.paths` entry whose final component
+    /// is a symlink.
+    #[test]
+    fn ts03_entries_match_in_written_and_resolved_form() {
+        let fs = FakeFs::new();
+        fs.dir("/private/etc")
+            .symlink("/etc", "/private/etc")
+            .dir("/Volumes/keys/ssh")
+            .dir(HOME)
+            .symlink("/Users/s/.ssh", "/Volumes/keys/ssh")
+            .dir("/data/real")
+            .symlink("/Users/s/link", "/data/real");
+        let list = DenyList::build(&env(), &config(&["~/link"], &[], &[])).unwrap();
+        assert!(denied(&list, &fs, "/private/etc/hosts"));
+        assert!(denied(&list, &fs, "/Volumes/keys/ssh/id"));
+        assert!(denied(&list, &fs, "/data/real"));
+        assert!(!denied(&list, &fs, "/data/real/inside"));
+        // A source whose directory components resolve under an entry is
+        // denied; a symlink source is matched where it lies, not where it
+        // points (that is step 6b's escaping-symlink case).
+        fs.dir("/Users/s/tmp")
+            .symlink("/Users/s/tmp/etclink", "/private/etc")
+            .file("/private/etc/hosts")
+            .symlink("/Users/s/tmp/hosts", "/etc/hosts");
+        assert!(denied(&list, &fs, "/Users/s/tmp/etclink/hosts"));
+        assert!(!denied(&list, &fs, "/Users/s/tmp/hosts"));
+        assert!(!denied(&list, &fs, "/Users/s/tmp/etclink"));
+    }
+
+    /// P05-TS03: a primary repository root and every path in its git
+    /// directory, including `<repo>/.git` itself; a linked worktree, whose
+    /// `.git` is a file, is not a repository root.
+    #[test]
+    fn ts03_primary_repositories_and_their_git_directories() {
+        let fs = FakeFs::new();
+        fs.dir("/Users/s/c/app/.git/objects")
+            .file("/Users/s/c/app/README")
+            .dir("/Users/s/c/wt")
+            .file("/Users/s/c/wt/.git");
+        let list = DenyList::build(&env(), &Config::default()).unwrap();
+        for p in [
+            "/Users/s/c/app",
+            "/Users/s/c/app/.git",
+            "/Users/s/c/app/.git/objects",
+            "/Users/s/c/app/.git/HEAD",
+        ] {
+            assert!(denied(&list, &fs, p), "{p}");
+        }
+        assert!(!denied(&list, &fs, "/Users/s/c/app/README"));
+        assert!(!denied(&list, &fs, "/Users/s/c/wt"));
+        assert!(!denied(&list, &fs, "/Users/s/c/wt/.git"));
+    }
+
+    /// P05-TS03: `deny.unprotect` removes one exact entry; unprotecting a
+    /// primary repository root also unprotects its git directory; it never
+    /// lifts a prefix, `/`, `$HOME` or the database.
+    #[test]
+    fn ts03_unprotect_lifts_one_exact_entry_and_a_repository() {
+        let fs = FakeFs::new();
+        fs.dir("/Users/s/c/old-clone/.git/refs")
+            .dir("/Users/s/c/other/.git");
+        let list = DenyList::build(
+            &env(),
+            &config(
+                &["/srv/a", "/srv/b"],
+                &[],
+                &[
+                    "/srv/a",
+                    "/Users/s/c/old-clone",
+                    "/",
+                    "~",
+                    "/usr",
+                    "/Users/s/.local/share/brot/brot.db",
+                ],
+            ),
+        )
+        .unwrap();
+        assert!(!denied(&list, &fs, "/srv/a"));
+        assert!(denied(&list, &fs, "/srv/b"));
+        assert!(!denied(&list, &fs, "/Users/s/c/old-clone"));
+        assert!(!denied(&list, &fs, "/Users/s/c/old-clone/.git/refs"));
+        assert!(denied(&list, &fs, "/Users/s/c/other"));
+        for p in ["/", HOME, "/usr/bin", "/Users/s/.local/share/brot/brot.db"] {
+            assert!(denied(&list, &fs, p), "{p}");
+        }
+    }
+
+    /// P05-TS03: a linked worktree is a directory whose `.git` file names a
+    /// git directory with `commondir`; a submodule's has none.
+    #[test]
+    fn ts03_linked_worktree_detection() {
+        let fs = FakeFs::new();
+        fs.dir("/r/.git/worktrees/wt")
+            .file("/r/.git/worktrees/wt/commondir")
+            .dir("/r/.git/modules/sub")
+            .dir("/r/sub")
+            .file("/r/sub/.git")
+            .dir("/wt")
+            .file("/wt/.git")
+            .dir("/plain")
+            .dir("/broken")
+            .file("/broken/.git");
+        let git = FakeGit::new();
+        git.repo(FakeRepo {
+            common_dir: PathBuf::from("/r/.git"),
+            worktrees: vec![PathBuf::from("/r"), PathBuf::from("/wt")],
+            ..FakeRepo::default()
+        });
+        let ports = Ports { fs: &fs, git: &git };
+        assert!(is_linked_worktree(&ports, Path::new("/wt")).unwrap());
+        assert!(!is_linked_worktree(&ports, Path::new("/r")).unwrap());
+        assert!(!is_linked_worktree(&ports, Path::new("/r/sub")).unwrap());
+        assert!(!is_linked_worktree(&ports, Path::new("/plain")).unwrap());
+        // Not a repository git knows: unconfirmed, so it counts.
+        assert!(is_linked_worktree(&ports, Path::new("/broken")).unwrap());
     }
 }

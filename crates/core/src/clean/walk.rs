@@ -135,6 +135,15 @@ pub fn walk(
         .map_err(|e| io(root, &e))?
         .ok_or_else(|| io(root, &std::io::Error::from(std::io::ErrorKind::NotFound)))?;
     check_mount(root, &stat, &stat, mounts, true)?;
+    // A root on another device or mount than its own parent is a mount
+    // point, whatever the table says: this also catches a bind-mounted
+    // file root on Linux when the table cannot be read.
+    if stat.id.dev != parent_stat.id.dev || stat.mount_id != parent_stat.mount_id {
+        return Err(mount_refusal(
+            root,
+            "it is a mount point (its parent is on another mount)",
+        ));
+    }
     let root_stat = stat.clone();
     let mut entries = vec![entry(fs, parent, name, PathBuf::new(), stat, root)?];
     if root_stat.kind == FileKind::Dir {
@@ -255,4 +264,108 @@ pub fn diff(before: &WalkManifest, after: &WalkManifest, ignore_root_ctime: bool
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fakes::FakeFs;
+
+    fn manifest(fs: &FakeFs, root: &str) -> WalkManifest {
+        let root = Path::new(root);
+        let parent = OpenDir::open(fs, root.parent().unwrap()).unwrap();
+        walk(fs, &parent, root, &MountTable::read(fs)).unwrap()
+    }
+
+    fn tree() -> FakeFs {
+        let fs = FakeFs::new();
+        fs.write("/t/job/a", b"one")
+            .write("/t/job/d/b", b"two")
+            .symlink("/t/job/l", "a");
+        fs
+    }
+
+    /// P05-TS13 (walk-compare line): a path modified, added, removed or
+    /// replaced after step 6a is a difference; an unchanged tree has none.
+    #[test]
+    fn ts13_every_change_after_step_6a_is_a_difference() {
+        let fs = tree();
+        let before = manifest(&fs, "/t/job");
+        assert!(diff(&before, &manifest(&fs, "/t/job"), false).is_empty());
+
+        fs.write("/t/job/a", b"one, longer");
+        let d = diff(&before, &manifest(&fs, "/t/job"), false);
+        assert!(
+            d.contains(&WalkDiff::Changed {
+                rel: PathBuf::from("a"),
+                field: "size"
+            }),
+            "{d:?}"
+        );
+
+        let fs = tree();
+        let before = manifest(&fs, "/t/job");
+        fs.file("/t/job/new");
+        assert!(
+            diff(&before, &manifest(&fs, "/t/job"), false)
+                .contains(&WalkDiff::Added(PathBuf::from("new")))
+        );
+
+        let fs = tree();
+        let before = manifest(&fs, "/t/job");
+        fs.remove("/t/job/d/b");
+        assert!(
+            diff(&before, &manifest(&fs, "/t/job"), false)
+                .contains(&WalkDiff::Missing(PathBuf::from("d/b")))
+        );
+
+        let fs = tree();
+        let before = manifest(&fs, "/t/job");
+        fs.remove("/t/job/a").write("/t/job/a", b"one");
+        assert!(
+            diff(&before, &manifest(&fs, "/t/job"), false).contains(&WalkDiff::Changed {
+                rel: PathBuf::from("a"),
+                field: "id"
+            })
+        );
+
+        let fs = tree();
+        let before = manifest(&fs, "/t/job");
+        fs.remove("/t/job/l").symlink("/t/job/l", "d/b");
+        let d = diff(&before, &manifest(&fs, "/t/job"), false);
+        assert!(
+            d.contains(&WalkDiff::Changed {
+                rel: PathBuf::from("l"),
+                field: "link_target"
+            }),
+            "{d:?}"
+        );
+    }
+
+    /// P05-TS13: a replaced parent directory is a difference.
+    #[test]
+    fn ts13_a_replaced_parent_is_a_difference() {
+        let fs = tree();
+        let before = manifest(&fs, "/t/job/d");
+        fs.dir("/t/job");
+        assert!(
+            diff(&before, &manifest(&fs, "/t/job/d"), false).contains(&WalkDiff::ParentReplaced)
+        );
+    }
+
+    /// P05-TS03: a root on another device or mount than its parent is a
+    /// mount point even when the table does not list it.
+    #[test]
+    fn ts03_a_root_on_another_mount_than_its_parent_refuses() {
+        let fs = FakeFs::new();
+        fs.linux_mount_ids().write("/t/f", b"x").bind_mount("/t/f");
+        let parent = OpenDir::open(&fs, Path::new("/t")).unwrap();
+        let blind = MountTable::new(Vec::new(), true);
+        let e = walk(&fs, &parent, Path::new("/t/f"), &blind).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(
+            e.message.contains("its parent is on another mount"),
+            "{e:?}"
+        );
+    }
 }
