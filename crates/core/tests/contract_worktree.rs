@@ -139,7 +139,7 @@ fn case(label: &'static str, world: fn() -> ContractWorld, cleared: Vec<RefusalK
     }
 }
 
-const SUB_STAGE: &str = "100644 aaaa 0\ta\0160000 bbbb 0\tsub\0";
+const SUB_STAGE: &str = "100644 aaaa 0\ta\x00160000 bbbb 0\tsub\0";
 
 #[test]
 fn worktree_meets_the_object_type_contract() {
@@ -231,14 +231,14 @@ fn worktree_meets_the_object_type_contract() {
 fn check_of(w: &ContractWorld) -> bitrot_sanitation_core::clean::TypeCheck {
     let loc = WorktreeType
         .canonicalize(&RawLocator::new(WT, "/w"), &w.ports())
-        .unwrap();
+        .expect("canonicalize");
     let _ = WorktreeType.locate(&loc, &w.ports());
     let obj = ObjectView {
         id: ObjectId(1),
         locator: &loc,
         stored: Status::Active,
     };
-    WorktreeType.check(&obj, &w.check_ports()).unwrap()
+    WorktreeType.check(&obj, &w.check_ports()).expect("check")
 }
 
 /// C9, the fixtures the contract cannot run: a stale entry whose

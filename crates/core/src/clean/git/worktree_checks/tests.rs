@@ -266,7 +266,7 @@ fn ts11_hidden_index_bits_refuse_and_an_absent_sparse_path_passes() {
 
 #[test]
 fn ts11_an_initialized_submodule_refuses_and_its_unpushed_commits_beside_it() {
-    let stage = || GitOutput::ok(format!("100644 aaaa 0\ta\0160000 {H} 0\tsub\0"));
+    let stage = || GitOutput::ok(format!("100644 aaaa 0\ta\x00160000 {H} 0\tsub\0"));
     // Initialized, all pushed: only `submodules`.
     let w = live_with(&[
         (&["ls-files", "--stage"], stage()),
