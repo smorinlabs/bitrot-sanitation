@@ -9,6 +9,12 @@ use crate::clean::model::{CleanPlan, Effect, Refusal, RefusalKey, TypeCheck};
 use crate::error::{BrotError, ErrorCode};
 use crate::types::{CheckPorts, ObjectView, PlanPorts};
 
+/// Why a paste line is not printed. Every paste line of this plan is
+/// quoted as `run:` is, by `cloud::display_command`, and withheld by the
+/// same rule (design §11; P06 review m1).
+const WITHHELD: &str = "cannot be shown on one line: an argument holds a character outside \
+     printable ASCII";
+
 /// The remote branch an object names.
 struct RemoteBranch {
     common_dir: PathBuf,
@@ -86,7 +92,7 @@ pub fn plan_clean(obj: &ObjectView<'_>, ports: &PlanPorts<'_>) -> Result<CleanPl
         .with_hint(format!(
             "run: {fetch}; if the remote has no such branch, it is already deleted there: \
              run brot object mark-cleaned {id}",
-            fetch = shell_words::join([
+            fetch = crate::cloud::display_command(&[
                 "git".to_owned(),
                 "-C".to_owned(),
                 b.common_dir.display().to_string(),
@@ -97,7 +103,8 @@ pub fn plan_clean(obj: &ObjectView<'_>, ports: &PlanPorts<'_>) -> Result<CleanPl
                     n = b.name,
                     r = b.remote
                 ),
-            ]),
+            ])
+            .unwrap_or_else(|| format!("git fetch of the branch from its remote ({WITHHELD})")),
             id = obj.id
         )));
     };
@@ -109,15 +116,25 @@ pub fn plan_clean(obj: &ObjectView<'_>, ports: &PlanPorts<'_>) -> Result<CleanPl
         format!(":refs/heads/{}", b.name),
     ];
     let repo = b.common_dir.display().to_string();
-    let drop_tracking =
-        shell_words::join(["git", "-C", &repo, "update-ref", "-d", &tracking, &sha]);
+    let drop_tracking = crate::cloud::display_command(&[
+        "git".to_owned(),
+        "-C".to_owned(),
+        repo.clone(),
+        "update-ref".to_owned(),
+        "-d".to_owned(),
+        tracking,
+        sha,
+    ])
+    .unwrap_or_else(|| format!("git update-ref -d of the tracking ref ({WITHHELD})"));
+    let quoted = crate::cloud::display_command(std::slice::from_ref(&repo)).unwrap_or_else(|| {
+        "the repository brot registered (its path cannot be shown on one line)".to_owned()
+    });
     let then = format!(
         "brot object mark-cleaned {id}\n\
          brot writes no backup ref for a remote branch and keeps nothing of its commits. \
          Run the push in {quoted}. In a --single-branch clone the tracking ref stays after \
          the push; remove it with: {drop_tracking}",
         id = obj.id,
-        quoted = shell_words::quote(&repo),
     );
     Ok(CleanPlan::only(Effect::PrintCommand { argv, then }))
 }
@@ -234,5 +251,69 @@ mod tests {
                 .unwrap()
                 .contains("git -C /r/.git fetch origin refs/heads/fix:refs/remotes/origin/fix")
         );
+    }
+
+    fn named(name: &str) -> Locator {
+        let mut loc = locator();
+        loc.fields
+            .insert("ref".to_owned(), format!("refs/heads/{name}"));
+        loc
+    }
+
+    /// P06 review m1: every paste line of a remote branch's plan (the
+    /// `then:` update-ref line and the fetch hint, beside `run:`) uses the
+    /// quoting of `cloud::display_command`, and is withheld, as `run:` is,
+    /// when an argument holds a character outside printable ASCII.
+    #[test]
+    fn every_paste_line_uses_one_quoting_and_one_withholding_rule() {
+        let sha = "c".repeat(40);
+        let w = ContractWorld::default();
+        w.git_run.on(&["symbolic-ref", "-q"], exit1());
+        w.git_run.on(
+            &["rev-parse", "--verify", "--quiet"],
+            GitOutput::ok(format!("{sha}\n")),
+        );
+        let loc = named("we!rd");
+        let plan = plan_clean(&view(&loc), &w.plan_ports()).unwrap();
+        let Effect::PrintCommand { then, .. } = &plan.effects[0] else {
+            panic!("{plan:?}");
+        };
+        assert!(
+            then.contains(&format!(
+                "remove it with: git -C /r/.git update-ref -d 'refs/remotes/origin/we!rd' {sha}"
+            )),
+            "{then}"
+        );
+
+        let loc = named("caf\u{e9}");
+        let plan = plan_clean(&view(&loc), &w.plan_ports()).unwrap();
+        let Effect::PrintCommand { argv, then } = &plan.effects[0] else {
+            panic!("{plan:?}");
+        };
+        assert_eq!(
+            crate::cloud::display_command(argv),
+            None,
+            "run: is withheld"
+        );
+        assert!(then.is_ascii(), "{then}");
+        assert!(!then.contains("update-ref -d refs"), "{then}");
+        assert!(then.contains("cannot be shown on one line"), "{then}");
+
+        let w = ContractWorld::default();
+        w.git_run.on(&["rev-parse", "--verify", "--quiet"], exit1());
+        let hint = |name: &str| {
+            plan_clean(&view(&named(name)), &w.plan_ports())
+                .unwrap_err()
+                .hint
+                .unwrap()
+        };
+        let h = hint("we!rd");
+        assert!(
+            h.contains("git -C /r/.git fetch origin 'refs/heads/we!rd:refs/remotes/origin/we!rd'"),
+            "{h}"
+        );
+        let h = hint("caf\u{e9}");
+        assert!(h.is_ascii(), "{h}");
+        assert!(h.contains("cannot be shown on one line"), "{h}");
     }
 }
