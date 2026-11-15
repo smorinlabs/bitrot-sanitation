@@ -562,3 +562,87 @@ pub fn wait_until(bound: Duration, what: &str, mut cond: impl FnMut() -> bool) {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// `tests/fixtures/bin`: the stub `git` and `gh`.
+#[must_use]
+pub fn stub_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bin")
+}
+
+/// The real `git` on `PATH` (for `STUB_GIT_REAL`).
+#[must_use]
+pub fn real_git() -> String {
+    let out = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    assert!(!real.is_empty(), "no git on PATH");
+    real
+}
+
+/// `PATH` with `dir` first.
+#[must_use]
+pub fn path_with(dir: &Path) -> std::ffi::OsString {
+    let mut path = std::ffi::OsString::from(dir);
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    path
+}
+
+/// One call a stub logged: its arguments and environment.
+#[derive(Debug, Clone)]
+pub struct StubCall {
+    pub args: Vec<String>,
+    pub env: Vec<String>,
+}
+
+impl StubCall {
+    /// The arguments after the leading `-c k=v`, `-C dir` and
+    /// `--git-dir=…` options.
+    #[must_use]
+    pub fn command(&self) -> Vec<&str> {
+        let mut a: &[String] = &self.args;
+        loop {
+            match a.first().map(String::as_str) {
+                Some("-c" | "-C") => a = &a[2.min(a.len())..],
+                Some(s) if s.starts_with("--git-dir=") => a = &a[1..],
+                _ => break,
+            }
+        }
+        a.iter().map(String::as_str).collect()
+    }
+
+    /// The value of the variable `key` in the call's environment.
+    #[must_use]
+    pub fn var(&self, key: &str) -> Option<&str> {
+        self.env
+            .iter()
+            .find_map(|kv| kv.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
+    }
+}
+
+/// The calls in a `STUB_GIT_LOG` or `STUB_GH_LOG` file (none when absent).
+#[must_use]
+pub fn stub_calls(log: &Path) -> Vec<StubCall> {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let mut calls = Vec::new();
+    let mut cur: Option<StubCall> = None;
+    for line in text.lines() {
+        if line == "call" {
+            cur = Some(StubCall {
+                args: Vec::new(),
+                env: Vec::new(),
+            });
+        } else if line == "end" {
+            calls.extend(cur.take());
+        } else if let Some(c) = cur.as_mut() {
+            if let Some(a) = line.strip_prefix("arg ") {
+                c.args.push(a.to_owned());
+            } else if let Some(e) = line.strip_prefix("env ") {
+                c.env.push(e.to_owned());
+            }
+        }
+    }
+    calls
+}
