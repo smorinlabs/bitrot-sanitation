@@ -104,7 +104,7 @@ fn held_item(row: &QuarantineRow, env: &crate::clean::CleanEnv) -> HeldItem {
 fn cleaning_refused(id: ObjectId, why: &str) -> BrotError {
     BrotError::new(
         ErrorCode::CleanClaimRefused,
-        format!("{id} is cleaning and {why}; run 'brot doctor --fix'"),
+        format!("{id} is cleaning and {why}; run 'brot doctor --fix --object {id}'"),
     )
 }
 
@@ -183,9 +183,15 @@ impl Services<'_> {
                     format!("{id} has nothing held in quarantine"),
                 )
             })?;
-        if row.destroy_started_at.is_some() || row.restore_started_at.is_some() {
+        if row.destroy_started_at.is_some() {
             return Err(changed(format!(
-                "quarantine row {} of {id} has an unfinished deletion or restore; run 'brot doctor --fix' first",
+                "the deletion of {id}'s quarantined item has started; it cannot be restored. \
+                 'brot doctor --fix --object {id}' or 'brot quarantine purge {id}' finishes it"
+            )));
+        }
+        if row.restore_started_at.is_some() {
+            return Err(changed(format!(
+                "quarantine row {} of {id} has an unfinished restore; run 'brot doctor --fix --object {id}' first",
                 row.id
             )));
         }
@@ -200,7 +206,7 @@ impl Services<'_> {
             }
             _ => {
                 return Err(changed(format!(
-                    "the item of {id} is not in its attempt directory {}; run 'brot doctor --fix'",
+                    "the item of {id} is not in its attempt directory {}; run 'brot doctor --fix --object {id}'",
                     proved.place.attempt_dir().display()
                 )));
             }
@@ -380,8 +386,8 @@ impl Services<'_> {
             .ok_or_else(|| cleaning_refused(id, "has no pending quarantine row"))?;
         if row.destroy_started_at.is_some() {
             return Err(changed(format!(
-                "{id} is cleaning and a hard deletion of its item had started; run 'brot doctor --fix' \
-                 to finish it"
+                "{id} is cleaning and the deletion of its item has started; it cannot be restored. \
+                 'brot doctor --fix --object {id}' finishes it"
             )));
         }
         let at: &dyn FsAtPort = ports.fs;
@@ -390,11 +396,23 @@ impl Services<'_> {
         } else {
             Evidence::Absent
         };
-        if evidence != Evidence::ItemPresent {
-            return Err(cleaning_refused(
-                id,
-                "its item is not in its attempt directory",
-            ));
+        match evidence {
+            Evidence::ItemPresent => {}
+            Evidence::Unavailable(why) => {
+                return Err(cleaning_refused(
+                    id,
+                    &format!(
+                        "its quarantine area cannot be read or identified ({why}), so where its item is \
+                         cannot be told"
+                    ),
+                ));
+            }
+            _ => {
+                return Err(cleaning_refused(
+                    id,
+                    "its item is not in its attempt directory",
+                ));
+            }
         }
         // Coordinator's rule: clear `verified_at` before the move back, so
         // a kill between the move back and the release leaves the
@@ -503,7 +521,7 @@ impl Services<'_> {
                     return Err(BrotError::new(
                         ErrorCode::CleanClaimRefused,
                         format!(
-                            "{id} is cleaning; nothing of it is purged (run 'brot doctor --fix' if no clean is running)"
+                            "{id} is cleaning; nothing of it is purged (run 'brot doctor --fix --object {id}' if no clean is running)"
                         ),
                     ));
                 }
@@ -592,8 +610,8 @@ impl Services<'_> {
             .ok_or_else(|| changed(format!("quarantine row {} is no longer held", row.id)))?;
         if row.restore_started_at.is_some() {
             return Err(changed(format!(
-                "row {} has an unfinished restore; run 'brot doctor --fix' first",
-                row.id
+                "row {} has an unfinished restore; run 'brot doctor --fix --object {}' first",
+                row.id, row.object_id
             )));
         }
         match identity::check(&row, ports)? {

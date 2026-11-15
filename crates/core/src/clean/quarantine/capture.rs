@@ -675,12 +675,13 @@ fn verify<'a>(
         }
         Err(e) => Err(ExecFailure {
             error: changed(format!(
-                "{} ({}); moving {} back to {} failed: {e}. Nothing was deleted; run 'brot doctor --fix' or \
+                "{} ({}); moving {} back to {} failed: {e}. Nothing was deleted; run 'brot doctor --fix --object {}' or \
                  'brot object restore {}' once the path is usable",
                 why.message,
                 why.code,
                 item_path.display(),
                 root.display(),
+                cx.object,
                 cx.object
             )),
             keep_claim: true,

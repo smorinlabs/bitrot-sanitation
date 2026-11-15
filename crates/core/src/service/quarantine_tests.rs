@@ -1796,6 +1796,100 @@ fn ts14_marker_failures_and_a_stop_mid_hard() {
     assert_eq!(w.object(id).status, Status::Cleaned);
 }
 
+/// Review R2-N3: a signal between `verified_at` and `destroy_started_at`
+/// stops a `hard` clean before its point of no return: the row is `held`
+/// without `destroy_started_at`, nothing is deleted, and `object restore`
+/// brings the item back.
+#[test]
+fn ts14_a_signal_after_verified_stops_hard_before_the_marker() {
+    let mut w = World::new();
+    w.fs.dir("/w/job").write("/w/job/a", b"a");
+    let id = w.register("directory", "/w/job");
+    w.on(Checkpoint::AfterVerified, |w2| {
+        w2.signals.raise(ErrorCode::Terminated);
+    });
+    let out = w.clean(id, DeleteMode::Hard).unwrap();
+    assert_eq!(out.end, Some(End::Quarantined));
+    assert_eq!(out.exit.as_ref().unwrap().code, ErrorCode::Terminated);
+    let row = w.live(id).unwrap();
+    assert_eq!(row.state, QuarantineState::Held);
+    assert!(row.destroy_started_at.is_none());
+    assert!(w.exists(item_path(&w, id).join("a")), "nothing deleted");
+    w.signals = FakeSignals::new();
+    w.restore(id).unwrap();
+    assert_eq!(read(&w.fs, "/w/job/a"), b"a");
+}
+
+/// Review item: when the `effect_started_at` commit fails, the Trash is
+/// never called (checked by mutation).
+#[test]
+fn ts19_trash_is_not_called_when_its_marker_fails() {
+    let w = World::new();
+    w.fs.write("/w/f", b"x");
+    let host = crate::fakes::RecordingHost::new();
+    host.refuse(PhaseMarker::EffectStarted);
+    let ports = w.ports();
+    let cx = ExecCx {
+        ports: &ports,
+        host: &host,
+        object: ObjectId(1),
+        type_key: "file",
+        item: None,
+        clock: &w.clock,
+        brot_version: "0.5.0",
+        manifests: &[],
+    };
+    let plan = crate::clean::CleanPlan::only(crate::clean::Effect::Trash {
+        root: "/w/f".into(),
+    });
+    let e = crate::clean::effects::run(&plan.approve(&[]), &cx).unwrap_err();
+    assert!(!e.keep_claim);
+    assert!(w.trash.trashed().is_empty(), "the Trash was called");
+    assert!(w.exists("/w/f"));
+}
+
+/// Review item: a crashed clean whose quarantine area cannot be identified
+/// says so (not "not in its attempt directory"), and every refusal names
+/// `brot doctor --fix --object <id>`; a started deletion says it cannot be
+/// restored and what finishes it.
+#[test]
+fn ts09_restore_refusals_say_what_is_known_and_what_works() {
+    let w = World::new();
+    let id = crashed(&w, Checkpoint::AfterCaptureRename, DeleteMode::Quarantine);
+    w.fs.remove(format!("/db/quarantine/{MID}/{AREA_FILE}"));
+    let e = w.restore(id).unwrap_err();
+    assert_eq!(e.code, ErrorCode::CleanClaimRefused);
+    assert!(e.message.contains("cannot be read or identified"), "{e:?}");
+    assert!(
+        e.message
+            .contains(&format!("brot doctor --fix --object {id}")),
+        "{e:?}"
+    );
+
+    let w = World::new();
+    let id = quarantined_file(&w, "/w/f.txt");
+    let n = w.live(id).unwrap().id;
+    store::write(&w.store, |tx| {
+        tx.set_quarantine_marker(
+            n,
+            QuarantineMarker::DestroyStarted,
+            Some("2026-11-12T09:00:00.000Z"),
+        )
+    })
+    .unwrap();
+    let e = w.restore(id).unwrap_err();
+    assert!(e.message.contains("cannot be restored"), "{e:?}");
+    assert!(
+        e.message
+            .contains(&format!("brot doctor --fix --object {id}")),
+        "{e:?}"
+    );
+    assert!(
+        e.message.contains(&format!("brot quarantine purge {id}")),
+        "{e:?}"
+    );
+}
+
 // ---------------------------------------------------------------- TS09
 
 fn crashed(w: &World, at: Checkpoint, mode: DeleteMode) -> ObjectId {
@@ -1832,7 +1926,11 @@ fn ts09_restore_ends_a_crashed_clean() {
     let id = crashed(&w, Checkpoint::AfterDestroyStarted, DeleteMode::Hard);
     let e = w.restore(id).unwrap_err();
     assert_eq!(e.code, ErrorCode::TargetChanged);
-    assert!(e.message.contains("doctor --fix"));
+    assert!(
+        e.message
+            .contains(&format!("brot doctor --fix --object {id}")),
+        "{e:?}"
+    );
 
     let w = World::new();
     let id = crashed(&w, Checkpoint::AfterCaptureStarted, DeleteMode::Quarantine);
@@ -1842,13 +1940,21 @@ fn ts09_restore_ends_a_crashed_clean() {
         ErrorCode::CleanClaimRefused,
         "the item was never moved"
     );
-    assert!(e.message.contains("doctor --fix"));
+    assert!(
+        e.message
+            .contains(&format!("brot doctor --fix --object {id}")),
+        "{e:?}"
+    );
 
     let w = World::new();
     let id = crashed(&w, Checkpoint::AfterEffectStarted, DeleteMode::Trash);
     let e = w.restore(id).unwrap_err();
     assert_eq!(e.code, ErrorCode::CleanClaimRefused, "no pending row");
-    assert!(e.message.contains("doctor --fix"));
+    assert!(
+        e.message
+            .contains(&format!("brot doctor --fix --object {id}")),
+        "{e:?}"
+    );
 }
 
 /// P05-TS09 with the coordinator's rule: the restore of a crashed clean
