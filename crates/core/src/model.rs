@@ -616,6 +616,158 @@ pub struct HookEventRow {
     pub received_at: String,
 }
 
+/// A `quarantine_items` row, the `<n>` of design §9 "Identifiers": it names
+/// the attempt directory `<area>/<machine_id>/<obj-id>/<n>/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct QuarantineItemId(pub i64);
+
+impl fmt::Display for QuarantineItemId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+text_enum!(
+    /// `quarantine_items.state` (design §3.2, §9.5).
+    QuarantineState {
+        /// Written by the step-10a claim; the item may not have moved yet.
+        Pending => "pending",
+        /// Captured and verified; only a row with `verified_at` is ever held.
+        Held => "held",
+        /// Ended without anything remaining moved.
+        Abandoned => "abandoned",
+        /// Moved back to its original path by `object restore`.
+        Restored => "restored",
+        /// Deleted (`hard`, `quarantine purge`, recovery).
+        Purged => "purged",
+    }
+);
+
+impl QuarantineState {
+    /// `pending` or `held`: the states the one-live index covers (design
+    /// §3.2 `quarantine_items_one_live`).
+    #[must_use]
+    pub const fn is_live(self) -> bool {
+        matches!(self, QuarantineState::Pending | QuarantineState::Held)
+    }
+}
+
+/// The phase markers of a `quarantine_items` row (design §3.2, §8.3). Each
+/// is committed in its own transaction before the step it permits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuarantineMarker {
+    /// `capture_started_at`: before the capture rename.
+    CaptureStarted,
+    /// `verified_at`: after the post-capture verification.
+    Verified,
+    /// `destroy_started_at`: before the first deletion of `hard` or a purge.
+    DestroyStarted,
+    /// `restore_started_at`: before a restore's rename.
+    RestoreStarted,
+}
+
+impl QuarantineMarker {
+    /// The column that holds the marker.
+    #[must_use]
+    pub const fn column(self) -> &'static str {
+        match self {
+            QuarantineMarker::CaptureStarted => "capture_started_at",
+            QuarantineMarker::Verified => "verified_at",
+            QuarantineMarker::DestroyStarted => "destroy_started_at",
+            QuarantineMarker::RestoreStarted => "restore_started_at",
+        }
+    }
+}
+
+/// A stored `quarantine_items` row (design §3.2, migration 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantineRow {
+    /// Identity, the `<n>` of the attempt directory.
+    pub id: QuarantineItemId,
+    /// The object it holds.
+    pub object_id: ObjectId,
+    /// Where the item came from.
+    pub original_path: String,
+    /// The item path (planned at the claim, set again at capture step 3).
+    pub quarantine_path: String,
+    /// Lifecycle state.
+    pub state: QuarantineState,
+    /// The step-10a claim time.
+    pub created_at: String,
+    /// When it became `held`.
+    pub moved_at: Option<String>,
+    /// When it became `restored` or `purged`.
+    pub closed_at: Option<String>,
+    /// The random token also written in the attempt's `record.json`.
+    pub attempt_token: Option<String>,
+    /// The ID in the `area.json` of the area that holds the item.
+    pub area_id: Option<String>,
+    /// Phase marker: before the capture rename.
+    pub capture_started_at: Option<String>,
+    /// Phase marker: after the post-capture verification.
+    pub verified_at: Option<String>,
+    /// Phase marker: before the first deletion.
+    pub destroy_started_at: Option<String>,
+    /// Phase marker: before a restore's rename.
+    pub restore_started_at: Option<String>,
+}
+
+impl QuarantineRow {
+    /// The value of one phase marker.
+    #[must_use]
+    pub fn marker(&self, marker: QuarantineMarker) -> Option<&str> {
+        match marker {
+            QuarantineMarker::CaptureStarted => self.capture_started_at.as_deref(),
+            QuarantineMarker::Verified => self.verified_at.as_deref(),
+            QuarantineMarker::DestroyStarted => self.destroy_started_at.as_deref(),
+            QuarantineMarker::RestoreStarted => self.restore_started_at.as_deref(),
+        }
+    }
+}
+
+/// A new `pending` row, written by the step-10a claim (method `rename`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewQuarantineItem {
+    /// The object being cleaned.
+    pub object_id: ObjectId,
+    /// The root's path.
+    pub original_path: String,
+    /// The planned item path.
+    pub quarantine_path: String,
+    /// A fresh random token (design §9.5 "Identity check").
+    pub attempt_token: String,
+    /// The claim time (`created_at`).
+    pub now: String,
+}
+
+/// A stored `clean_claims` row (design §3.2, migration 4): it exists
+/// exactly while its object is `cleaning`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimRow {
+    /// The claimed object.
+    pub object_id: ObjectId,
+    /// The object named on the command line; its own ID for that object.
+    pub leader_id: ObjectId,
+    /// The status a release restores: `active`, `ready` or `gone`.
+    pub prior_status: Status,
+    /// The reason that went with it.
+    pub prior_reason: String,
+    /// The claiming session; `None` for a human or unattributed caller.
+    pub session_id: Option<SessionId>,
+    /// The delete mode; `None` for types without one.
+    pub mode: Option<crate::config::DeleteMode>,
+    /// The planned `refs/brot/backup/<obj-id>/<k>`, for git types.
+    pub backup_ref: Option<String>,
+    /// Phase marker: before `git worktree remove` or `trash::delete`.
+    pub effect_started_at: Option<String>,
+    /// The claim time.
+    pub created_at: String,
+}
+
+/// The statuses a claim row may record as its prior status (the
+/// `clean_claims.prior_status` CHECK).
+pub const CLAIM_PRIOR_STATUSES: &[Status] = &[Status::Active, Status::Ready, Status::Gone];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,6 +801,9 @@ mod tests {
             assert_eq!(a.as_str().parse::<Action>(), Ok(*a));
         }
         assert_eq!(Action::ALL.len(), 19);
+        for q in QuarantineState::ALL {
+            assert_eq!(q.as_str().parse::<QuarantineState>(), Ok(*q));
+        }
     }
 
     #[test]

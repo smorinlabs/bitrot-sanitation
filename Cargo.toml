@@ -31,7 +31,12 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+rustix.workspace = true
 signal-hook.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nix.workspace = true
+trash.workspace = true
 
 [build-dependencies]
 jiff.workspace = true
@@ -81,6 +86,10 @@ libc = "0.2.191"  # P04-T05 review: O_NONBLOCK for doctor's harness-config reads
 jiff = "0.2.43"
 shell-words = "1.1.1"
 toml = "1.2.1"
+# Chosen at P05 (design §9.5; plan O3, O4, S1–S4)
+nix = { version = "0.31.3", default-features = false, features = ["fs"] }  # chflags on macOS (V13)
+rustix = { version = "1.1.6", features = ["fs", "process"] }  # handle-relative fs calls, exclusive rename (V10)
+trash = { version = "5.3.0", default-features = false }  # `trash` mode, macOS only (FR-DEL-12)
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -136,6 +136,23 @@ impl ObjectType for WorktreeType {
             other => super::not_declared(self.key(), other),
         }
     }
+
+    fn check(
+        &self,
+        obj: &super::ObjectView<'_>,
+        ports: &super::CheckPorts<'_>,
+    ) -> Result<crate::clean::TypeCheck, BrotError> {
+        crate::clean::git::worktree_checks::check(obj, ports)
+    }
+
+    fn plan_clean(
+        &self,
+        obj: &super::ObjectView<'_>,
+        _mode: crate::config::DeleteMode,
+        ports: &super::PlanPorts<'_>,
+    ) -> Result<crate::clean::CleanPlan, BrotError> {
+        crate::clean::git::removal::plan_clean(obj, ports)
+    }
 }
 
 /// A local or remote branch: common git dir plus full ref; a remote branch
@@ -322,6 +339,31 @@ impl ObjectType for BranchType {
         match cond.kind {
             ConditionKind::BranchMerged => branch_merged(cond.reference, ports),
             other => super::not_declared(self.key(), other),
+        }
+    }
+
+    fn check(
+        &self,
+        obj: &super::ObjectView<'_>,
+        ports: &super::CheckPorts<'_>,
+    ) -> Result<crate::clean::TypeCheck, BrotError> {
+        if obj.locator.fields.contains_key("remote") {
+            crate::clean::git::remote::check(obj, ports)
+        } else {
+            crate::clean::git::branch::check(obj, ports)
+        }
+    }
+
+    fn plan_clean(
+        &self,
+        obj: &super::ObjectView<'_>,
+        _mode: crate::config::DeleteMode,
+        ports: &super::PlanPorts<'_>,
+    ) -> Result<crate::clean::CleanPlan, BrotError> {
+        if obj.locator.fields.contains_key("remote") {
+            crate::clean::git::remote::plan_clean(obj, ports)
+        } else {
+            crate::clean::git::branch::plan_clean(obj, ports)
         }
     }
 }

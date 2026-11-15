@@ -181,6 +181,23 @@ impl ObjectType for PathType {
             other => super::not_declared(self.key, other),
         }
     }
+
+    fn check(
+        &self,
+        obj: &super::ObjectView<'_>,
+        ports: &super::CheckPorts<'_>,
+    ) -> Result<crate::clean::TypeCheck, BrotError> {
+        crate::clean::path_type::check(obj, ports)
+    }
+
+    fn plan_clean(
+        &self,
+        obj: &super::ObjectView<'_>,
+        mode: crate::config::DeleteMode,
+        ports: &super::PlanPorts<'_>,
+    ) -> Result<crate::clean::CleanPlan, BrotError> {
+        crate::clean::path_type::plan_clean(obj, mode, ports)
+    }
 }
 
 /// Evaluate `path-absent`: nothing, not even a dangling symlink, at the
