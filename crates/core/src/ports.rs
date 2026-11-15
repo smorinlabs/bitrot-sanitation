@@ -727,7 +727,7 @@ pub trait TrashPort: Send + Sync {
 }
 
 /// Which advisory lock under `<db-dir>/locks/` (design §9.1 step 10a, §9.5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum LockName {
     /// `obj_<id>.lock`.
     Object(crate::model::ObjectId),
