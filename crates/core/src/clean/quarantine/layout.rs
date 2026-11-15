@@ -90,15 +90,23 @@ impl Place {
             return Err(bad("too short"));
         }
         let k = parts.len();
-        let (machine, obj, num, item, base) =
-            (parts[k - 5], parts[k - 4], parts[k - 3], parts[k - 2], parts[k - 1]);
+        let (machine, obj, num, item, base) = (
+            parts[k - 5],
+            parts[k - 4],
+            parts[k - 3],
+            parts[k - 2],
+            parts[k - 1],
+        );
         if item != ITEM_DIR {
             return Err(bad("no item/ directory"));
         }
         if obj != OsStr::new(&object.0.to_string()) || num != OsStr::new(&n.0.to_string()) {
             return Err(bad("another object or row"));
         }
-        if machine.is_empty() || base.is_empty() || [machine, base].iter().any(|c| *c == ".." || *c == ".") {
+        if machine.is_empty()
+            || base.is_empty()
+            || [machine, base].iter().any(|c| *c == ".." || *c == ".")
+        {
             return Err(bad("an empty or relative component"));
         }
         let area: PathBuf = parts[..k - 5].iter().collect();
@@ -171,7 +179,11 @@ pub fn require_owned(dir: &OpenDir<'_>, path: &Path, uid: u32) -> Result<(), Bro
 /// # Errors
 /// `BROT509` for a symlink, a non-directory or another owner; `BROT101`
 /// for an I/O error.
-pub fn open_area<'a>(fs: &'a dyn FsAtPort, path: &Path, uid: u32) -> Result<Option<OpenDir<'a>>, BrotError> {
+pub fn open_area<'a>(
+    fs: &'a dyn FsAtPort,
+    path: &Path,
+    uid: u32,
+) -> Result<Option<OpenDir<'a>>, BrotError> {
     match OpenDir::open(fs, path) {
         Ok(d) => {
             require_owned(&d, path, uid)?;
@@ -212,6 +224,29 @@ fn absent_or<T>(path: &Path, e: &io::Error) -> Result<Option<T>, BrotError> {
     }
 }
 
+/// The area a capture of `root` uses: the central area when `root`'s
+/// parent has the `st_dev` of `<db-dir>`, the beside-item area otherwise.
+///
+/// # Errors
+/// `BROT101` when the parent cannot be read.
+pub fn area_for(
+    fs: &dyn FsAtPort,
+    env: &CleanEnv,
+    root: &Path,
+) -> Result<(AreaKind, PathBuf), BrotError> {
+    let parent = root.parent().unwrap_or(root);
+    let dev = |p: &Path| -> io::Result<u64> {
+        let d = OpenDir::open(fs, p)?;
+        Ok(fs.stat_dir(d.id())?.id.dev)
+    };
+    let pdev = dev(parent).map_err(|e| io_err(parent, &e))?;
+    if dev(&env.db_dir).ok() == Some(pdev) {
+        Ok((AreaKind::Central, env.central_area()))
+    } else {
+        Ok((AreaKind::BesideItem, parent.join(env.beside_area_name())))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,7 +278,8 @@ mod tests {
             "/db/quarantine/../9/4/item/job",
             "9/4/item/job",
         ] {
-            let e = Place::parse(Path::new(bad), ObjectId(9), QuarantineItemId(4), &env()).unwrap_err();
+            let e =
+                Place::parse(Path::new(bad), ObjectId(9), QuarantineItemId(4), &env()).unwrap_err();
             assert_eq!(e.code, ErrorCode::TargetChanged, "{bad}");
         }
     }

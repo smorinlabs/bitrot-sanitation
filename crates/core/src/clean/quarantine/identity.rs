@@ -61,7 +61,14 @@ pub(crate) fn prove<'a>(
         Ok(p) => p,
         Err(e) => {
             return Ok(Proved {
-                place: Place::new(Path::new("/").into(), crate::clean::AreaKind::Central, "", row.object_id, row.id, OsStr::new("")),
+                place: Place::new(
+                    Path::new("/").into(),
+                    crate::clean::AreaKind::Central,
+                    "",
+                    row.object_id,
+                    row.id,
+                    OsStr::new(""),
+                ),
                 evidence: Evidence::Unavailable(e.message),
                 object: None,
                 attempt: None,
@@ -79,11 +86,21 @@ pub(crate) fn prove<'a>(
     };
     let area = match soft(layout::open_area(fs, &place.area, uid))? {
         Ok(Some(d)) => d,
-        Ok(None) => return unavailable(place.clone(), format!("{} is missing", place.area.display())),
+        Ok(None) => {
+            return unavailable(
+                place.clone(),
+                format!("{} is missing", place.area.display()),
+            );
+        }
         Err(why) => return unavailable(place, why),
     };
     let machine_path = place.machine_dir();
-    let machine = match soft(layout::open_component(&area, &place.machine_id, &machine_path, uid))? {
+    let machine = match soft(layout::open_component(
+        &area,
+        &place.machine_id,
+        &machine_path,
+        uid,
+    ))? {
         Ok(Some(d)) => d,
         Ok(None) => return unavailable(place, format!("{} is missing", machine_path.display())),
         Err(why) => return unavailable(place, why),
@@ -99,22 +116,51 @@ pub(crate) fn prove<'a>(
         );
     }
     let object_path = place.object_dir();
-    let obj = match soft(layout::open_component(&machine, OsStr::new(&place.object.0.to_string()), &object_path, uid))? {
+    let obj = match soft(layout::open_component(
+        &machine,
+        OsStr::new(&place.object.0.to_string()),
+        &object_path,
+        uid,
+    ))? {
         Ok(Some(d)) => d,
-        Ok(None) => return Ok(Proved { place, evidence: Evidence::Absent, object: None, attempt: None }),
+        Ok(None) => {
+            return Ok(Proved {
+                place,
+                evidence: Evidence::Absent,
+                object: None,
+                attempt: None,
+            });
+        }
         Err(why) => return unavailable(place, why),
     };
     let attempt_path = place.attempt_dir();
-    let attempt = match soft(layout::open_component(&obj, OsStr::new(&place.n.0.to_string()), &attempt_path, uid))? {
+    let attempt = match soft(layout::open_component(
+        &obj,
+        OsStr::new(&place.n.0.to_string()),
+        &attempt_path,
+        uid,
+    ))? {
         Ok(Some(d)) => d,
-        Ok(None) => return Ok(Proved { place, evidence: Evidence::Absent, object: Some(obj), attempt: None }),
+        Ok(None) => {
+            return Ok(Proved {
+                place,
+                evidence: Evidence::Absent,
+                object: Some(obj),
+                attempt: None,
+            });
+        }
         Err(why) => return unavailable(place, why),
     };
     let has_record = fs
         .stat_at(attempt.id(), OsStr::new(RECORD_FILE))
         .map_err(|e| io_err(&attempt_path, &e))?
         .is_some();
-    let item_dir = soft(layout::open_component(&attempt, OsStr::new(layout::ITEM_DIR), &place.item_dir(), uid));
+    let item_dir = soft(layout::open_component(
+        &attempt,
+        OsStr::new(layout::ITEM_DIR),
+        &place.item_dir(),
+        uid,
+    ));
     let has_item = match item_dir? {
         Ok(Some(d)) => fs
             .stat_at(d.id(), &place.basename)
@@ -124,7 +170,8 @@ pub(crate) fn prove<'a>(
         Err(why) => return unavailable(place, why),
     };
     if has_record {
-        let token = record::attempt_token(fs, attempt.id()).map_err(|e| io_err(&attempt_path, &e))?;
+        let token =
+            record::attempt_token(fs, attempt.id()).map_err(|e| io_err(&attempt_path, &e))?;
         if token.as_deref() != row.attempt_token.as_deref() || token.is_none() {
             return unavailable(
                 place,

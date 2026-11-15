@@ -20,7 +20,7 @@ use crate::clean::walk::{self, MountTable};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::QuarantineRow;
 use crate::ports::{
-    CleanPorts, EntryStat, FileId, FileKind, FsAtPort, FsMutPort, OpenDir, UF_APPEND, UF_IMMUTABLE,
+    CleanPorts, EntryStat, FileKind, FsAtPort, FsMutPort, OpenDir, UF_APPEND, UF_IMMUTABLE,
 };
 
 /// What a deletion left.
@@ -44,7 +44,10 @@ pub(crate) struct Hooks<'h> {
 /// `BROT509` when the evidence is unavailable; `BROT505` at a mount;
 /// `BROT101` when an entry cannot be deleted (the deletion stops there and
 /// the row stays as it is); `BROT901`/`BROT902` on a signal.
-pub fn delete_payload(row: &QuarantineRow, ports: &CleanPorts<'_>) -> Result<DeleteReport, BrotError> {
+pub fn delete_payload(
+    row: &QuarantineRow,
+    ports: &CleanPorts<'_>,
+) -> Result<DeleteReport, BrotError> {
     let at: &dyn FsAtPort = ports.fs;
     let proved = identity::prove(row, at, ports.env)?;
     if let Evidence::Unavailable(why) = &proved.evidence {
@@ -129,17 +132,21 @@ pub(crate) fn delete_item(
 ) -> Result<(), BrotError> {
     let at: &dyn FsAtPort = fs;
     let name = item_path.file_name().unwrap_or_default();
-    if at.stat_at(item_dir.id(), name).map_err(|e| io_err(item_path, &e))?.is_none() {
+    if at
+        .stat_at(item_dir.id(), name)
+        .map_err(|e| io_err(item_path, &e))?
+        .is_none()
+    {
         return Ok(());
     }
     let table = MountTable::read(mounts);
     // Count each entry's names inside the item before anything is
     // deleted: a flag is cleared only when all its links are here.
     let manifest = walk::walk(at, item_dir, item_path, &table)?;
-    let mut names: BTreeMap<FileId, u64> = BTreeMap::new();
+    let mut names: BTreeMap<(u64, u64), u64> = BTreeMap::new();
     for e in &manifest.entries {
         if e.stat.kind != FileKind::Dir {
-            *names.entry(e.stat.id).or_default() += 1;
+            *names.entry((e.stat.id.dev, e.stat.id.ino)).or_default() += 1;
         }
     }
     let Some(root) = manifest.root().map(|e| e.stat.clone()) else {
@@ -160,7 +167,7 @@ struct Deletion<'d> {
     fs: &'d dyn FsMutPort,
     table: MountTable,
     root: EntryStat,
-    names: BTreeMap<FileId, u64>,
+    names: BTreeMap<(u64, u64), u64>,
     hooks: &'d Hooks<'d>,
     started: bool,
 }
@@ -180,7 +187,10 @@ impl Deletion<'_> {
         let refuse = |why: &str| {
             Err(BrotError::new(
                 ErrorCode::DenyList,
-                format!("{}: {why}; brot never deletes across a mount", path.display()),
+                format!(
+                    "{}: {why}; brot never deletes across a mount",
+                    path.display()
+                ),
             ))
         };
         match self.table.is_mount_point(path) {
@@ -207,7 +217,10 @@ impl Deletion<'_> {
         if let Some(code) = (self.hooks.interrupted)() {
             return Err(BrotError::new(
                 code,
-                format!("interrupted while deleting {}; the rest stays in quarantine", path.display()),
+                format!(
+                    "interrupted while deleting {}; the rest stays in quarantine",
+                    path.display()
+                ),
             ));
         }
         let at: &dyn FsAtPort = self.fs;
@@ -216,7 +229,11 @@ impl Deletion<'_> {
         };
         self.mount_check(path, &st, path_is_root(&st, &self.root))?;
         if st.flags & (UF_IMMUTABLE | UF_APPEND) != 0 {
-            let inside = self.names.get(&st.id).copied().unwrap_or(0);
+            let inside = self
+                .names
+                .get(&(st.id.dev, st.id.ino))
+                .copied()
+                .unwrap_or(0);
             if st.kind != FileKind::Dir && inside != st.nlink {
                 return Err(BrotError::new(
                     ErrorCode::Io,
@@ -235,7 +252,10 @@ impl Deletion<'_> {
             let sub = dir.open_at(name).map_err(|e| blocked(path, &e))?;
             let now = at.stat_dir(sub.id()).map_err(|e| io_err(path, &e))?;
             if now.id != st.id {
-                return Err(changed(format!("{} was replaced during the deletion", path.display())));
+                return Err(changed(format!(
+                    "{} was replaced during the deletion",
+                    path.display()
+                )));
             }
             if now.mode & 0o300 != 0o300 {
                 self.fs

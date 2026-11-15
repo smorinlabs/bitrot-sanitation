@@ -89,12 +89,24 @@ impl Record<'_> {
 ///
 /// # Errors
 /// An I/O error other than not-found or bad data.
-pub fn read_field(fs: &dyn FsAtPort, dir: DirId, file: &str, field: &str) -> io::Result<Option<String>> {
+pub fn read_field(
+    fs: &dyn FsAtPort,
+    dir: DirId,
+    file: &str,
+    field: &str,
+) -> io::Result<Option<String>> {
     match fs.read_file_at(dir, OsStr::new(file), MAX) {
         Ok(bytes) => Ok(serde_json::from_slice::<Value>(&bytes)
             .ok()
             .and_then(|v| v.get(field).and_then(Value::as_str).map(str::to_owned))),
-        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => Ok(None),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(None)
+        }
         Err(e) => Err(e),
     }
 }

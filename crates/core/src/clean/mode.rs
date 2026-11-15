@@ -26,7 +26,9 @@ pub fn resolve(
     if mode == DeleteMode::Trash && !trash_supported {
         return Err(BrotError::new(
             ErrorCode::ConfigInvalid,
-            format!("{from} is 'trash', which is supported on macOS only; use 'quarantine' or 'hard'"),
+            format!(
+                "{from} is 'trash', which is supported on macOS only; use 'quarantine' or 'hard'"
+            ),
         ));
     }
     Ok(Some(mode))
@@ -49,11 +51,17 @@ mod tests {
     #[test]
     fn ts19_mode_precedence_is_flag_type_key_global_default() {
         let d = Config::default();
-        assert_eq!(resolve(None, "file", &d, true), Ok(Some(DeleteMode::Quarantine)));
+        assert_eq!(
+            resolve(None, "file", &d, true),
+            Ok(Some(DeleteMode::Quarantine))
+        );
         let c = config(DeleteMode::Hard, &[]);
         assert_eq!(resolve(None, "file", &c, true), Ok(Some(DeleteMode::Hard)));
         let c = config(DeleteMode::Hard, &[("directory", DeleteMode::Trash)]);
-        assert_eq!(resolve(None, "directory", &c, true), Ok(Some(DeleteMode::Trash)));
+        assert_eq!(
+            resolve(None, "directory", &c, true),
+            Ok(Some(DeleteMode::Trash))
+        );
         assert_eq!(resolve(None, "file", &c, true), Ok(Some(DeleteMode::Hard)));
         assert_eq!(
             resolve(Some(DeleteMode::Quarantine), "directory", &c, true),
