@@ -73,6 +73,13 @@ pub(super) struct Planned {
     pub view: PlanView,
     pub collected_view: Vec<crate::clean::Refusal>,
     pub orphaned: bool,
+    /// The plan as stage 5 returned it (before `approve`), which step 10b
+    /// compares a new plan with for a plan with a git footprint.
+    pub stage5: crate::clean::CleanPlan,
+    /// The mode stage 5 planned with.
+    pub plan_mode: DeleteMode,
+    /// The registry's `machine_id`.
+    pub machine_id: String,
 }
 
 impl Run<'_, '_> {
@@ -203,6 +210,7 @@ impl Run<'_, '_> {
         let mut collected = fresh.check.refusals.clone();
         collected.extend(sanity.refusals.iter().cloned());
         let gate = overrides::gate(&collected, self.req.overrides);
+        let stage5 = plan.clone();
         let approved = plan.approve(&gate.cleared);
         let view = plan_view::build(&ViewInput {
             object: id,
@@ -223,6 +231,9 @@ impl Run<'_, '_> {
             view,
             collected_view: collected,
             orphaned: fresh.orphaned,
+            stage5,
+            plan_mode: mode.unwrap_or(DeleteMode::Quarantine),
+            machine_id,
         })
     }
 
