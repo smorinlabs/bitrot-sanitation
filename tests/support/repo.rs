@@ -119,6 +119,16 @@ impl Repo {
         repo
     }
 
+    /// A repository the test made by other means at `path` (inside
+    /// `root`).
+    pub fn at(root: &Path, path: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            path: std::fs::canonicalize(path).expect("canonicalize repo"),
+            _version: VersionOnFailure,
+        }
+    }
+
     /// `git <args>` in the primary work tree.
     pub fn git(&self, args: &[&str]) -> String {
         git(&self.path, args)
