@@ -908,7 +908,7 @@ obj_12 printed
 
 ---
 
-## [x] Project P09: P06 review follow-ups (v0.6.1)
+## [x] Project P09: P06 review follow-ups (v0.7.0)
 **Goal/Requirement**: Close the two P06 review findings that touch code released in `v0.4.1`, left out of the P06 pull request.
 - Every fix lands with a test that failed before it
 
@@ -949,13 +949,13 @@ obj_12 printed
 - [x] [P09-T14] Review round on the P09 branch: M1, M2 and m1 to m8 fixed, each with a test that fails with its guard removed
       As built: M1 (`0c769a3`) an existing database is never opened for writing to pre-create it (`create_new`, `AlreadyExists` is done), so a 0400 database is listed again (`tests/p09_followups.rs::a_read_only_database_is_still_listed`); M2 (`b96c009`) each stage-9 prompt line goes through `render::safe_text`; m1 (`9c7d30f`) migration 5, index `action_log(action, id)`, schema v5, `newest_action` plan `SCAN action_log` to `SEARCH action_log USING INDEX action_log_action_id (action=?)`; m2 (`c5e7add`) the `doctor --discover` register line uses `cloud::display_command` and `WITHHELD`; m3 (`2c63f94`) negative tests for both revive guards; m4 (`4b3cfd5`) an unattributed revival sets `needs_validation`; m5 (`79b7402`) the `override` action records `unevaluated_blockers` and step 10b re-reads each blocker from the store, refusing for any stale one not in that set; m6 (`e92dafd`) that refusal hints a rerun when the override was given; m7 (`766fd96`) `ts23` retries the lock retake for 2 s, 5 of 10 full `cargo test --workspace` runs failed before, 0 of 10 after; m8 (`acceb37`) design §3.4 trust and the `object_mark_cleaned` doc comment
 - [x] [P09-T15] The hint after an unattributed revival names `brot object validate <id>` first (coordinator, from the review round's decision 3)
-      Known limits left after P09: a read-only v4 database cannot be opened by 0.6.1 (migration 5 needs a write; every migration so far has had this property); step 10b re-reads only the blockers step 2c skipped (one added during the prompt is caught by the 10a claim's open-blocker refusal); `cli_hook_refresh::a_repeated_opencode_session_created_starts_one_refresh` failed once in 10 full runs, not investigated
+      Known limits left after P09: a read-only v4 database cannot be opened by 0.7.0 (migration 5 needs a write; every migration so far has had this property); step 10b re-reads only the blockers step 2c skipped (one added during the prompt is caught by the 10a claim's open-blocker refusal); `cli_hook_refresh::a_repeated_opencode_session_created_starts_one_refresh` failed once in 10 full runs, not investigated
 - [x] Regression Test Status
 
 ### Deliverable
 ```bash
 $ brot --version
-brot 0.6.1
+brot 0.7.0
 $ brot doctor --fix >/dev/null 2>&1
 $ stat -f '%Lp' "$BROT_DB"
 600
