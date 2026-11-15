@@ -759,16 +759,23 @@ impl Services<'_> {
     /// sets it, because the thing now at that locator is new; any other
     /// registration leaves it as it was, so a validated object stays valid.
     ///
+    /// From P05 (design §9.4): a path whose type on disk contradicts the
+    /// type is `BROT201`; an object in `cleaning`, and a new object or a
+    /// revival inside a `cleaning` object's roots, is `BROT508`.
+    ///
     /// # Errors
-    /// Canonicalization, blocker, session, or storage failures.
+    /// Canonicalization, blocker, session, or storage failures; the guards
+    /// above.
     pub fn register(
         &self,
         caller: &Caller,
         req: &RegisterRequest,
     ) -> Result<Registered, BrotError> {
         let t = self.types.get(&req.type_key)?;
+        let loc = t.canonicalize(&req.raw, &self.ports)?;
+        crate::clean::deny::check_registration_type(&loc, &self.ports)?;
         let prepared = Prepared {
-            loc: t.canonicalize(&req.raw, &self.ports)?,
+            loc,
             origin: &req.origin,
             note: req.note.as_deref(),
             blockers: req
@@ -796,7 +803,30 @@ impl Services<'_> {
     ) -> Result<Registered, BrotError> {
         let (loc, now) = (&req.loc, now.to_owned());
         let explicit = actor.source.is_explicit();
-        let (id, created, nv, revive) = match tx.object_by_locator(loc.type_key, &loc.key)? {
+        let existing = tx.object_by_locator(loc.type_key, &loc.key)?;
+        if let Some(o) = &existing {
+            refuse_cleaning(o.status, "register", o.id)?;
+        }
+        if existing
+            .as_ref()
+            .is_none_or(|o| matches!(o.status, Status::Cleaned | Status::Gone))
+        {
+            let path = loc.fields.get("path").map(std::path::PathBuf::from);
+            let roots = crate::clean::contained::claimed_roots(tx)?;
+            if let Some(owner) = path
+                .as_deref()
+                .and_then(|p| crate::clean::contained::lies_under(p, &roots))
+            {
+                return Err(BrotError::new(
+                    ErrorCode::CleanClaimRefused,
+                    format!(
+                        "{} lies inside {owner}, which is being cleaned; it cannot be registered now",
+                        loc.display()
+                    ),
+                ));
+            }
+        }
+        let (id, created, nv, revive) = match existing {
             Some(o) => {
                 let revive = matches!(o.status, Status::Cleaned | Status::Gone);
                 let nv = if explicit {
@@ -1120,7 +1150,8 @@ impl Services<'_> {
     ///
     /// # Errors
     /// `BROT301`; `BROT508` for a `cleaning` object; `BROT503` for a `keep`
-    /// object or when the object still exists; storage failure.
+    /// or `quarantined` object or when the object still exists; storage
+    /// failure.
     pub fn object_mark_cleaned(
         &self,
         caller: &Caller,
@@ -1144,6 +1175,15 @@ impl Services<'_> {
         let outcome = store::write(self.store, |tx| {
             let current = require_object(tx, id)?.status;
             refuse_cleaning(current, "mark-cleaned", id)?;
+            if current == Status::Quarantined {
+                return Err(BrotError::new(
+                    ErrorCode::NotCleanable,
+                    format!("{id} is quarantined; it cannot be marked cleaned"),
+                )
+                .with_hint(format!(
+                    "purge it instead with 'brot quarantine purge {id}', or restore it with 'brot object restore {id}'"
+                )));
+            }
             if current == Status::Keep {
                 return Err(BrotError::new(
                     ErrorCode::NotCleanable,
@@ -1904,5 +1944,192 @@ mod tests {
             "unverifiable"
         );
         assert!(again.object.updated_at > first.object.updated_at);
+    }
+
+    // Lane A (P05-T10): the registration and mark-cleaned guards.
+
+    fn register_at(
+        w: &World,
+        type_key: &str,
+        path: &str,
+        blockers: Vec<BlockerSpec>,
+    ) -> Result<Registered, BrotError> {
+        w.svc().register(
+            &caller(Source::Human),
+            &RegisterRequest {
+                type_key: type_key.to_owned(),
+                raw: RawLocator::new(path, "/Users/s"),
+                origin: "test".to_owned(),
+                note: None,
+                blockers,
+            },
+        )
+    }
+
+    /// Claim `id` the way step 10a does: `cleaning` plus its claim row.
+    fn claim(w: &World, id: ObjectId) {
+        store::write(&w.store, |tx| {
+            tx.insert_claim(&crate::model::ClaimRow {
+                object_id: id,
+                leader_id: id,
+                prior_status: Status::Active,
+                prior_reason: "registered".to_owned(),
+                session_id: None,
+                mode: None,
+                backup_ref: None,
+                effect_started_at: None,
+                created_at: "2026-11-12T08:00:00.000Z".to_owned(),
+            })
+        })
+        .unwrap();
+        seed_status(w, id, Status::Cleaning);
+    }
+
+    fn agent_blocker() -> BlockerSpec {
+        BlockerSpec::Agent {
+            text: "wait".to_owned(),
+            reference: None,
+        }
+    }
+
+    /// P05-TS09: every guarded writer refuses with `BROT508` against a
+    /// `cleaning` object, and writes nothing.
+    #[test]
+    fn ts09_guarded_writers_refuse_a_cleaning_object() {
+        let w = World::new();
+        let id = w.register(Source::Human).id;
+        claim(&w, id);
+        let human = caller(Source::Human);
+        let svc = w.svc();
+        let results: Vec<(&str, Result<(), BrotError>)> = vec![
+            (
+                "blocker add",
+                svc.blocker_add(&human, id, &agent_blocker(), None)
+                    .map(|_| ()),
+            ),
+            (
+                "validate",
+                svc.object_validate(&human, id, false).map(|_| ()),
+            ),
+            (
+                "validate --keep",
+                svc.object_validate(&human, id, true).map(|_| ()),
+            ),
+            (
+                "update keep",
+                svc.object_update(&human, id, Status::Keep).map(|_| ()),
+            ),
+            (
+                "update active",
+                svc.object_update(&human, id, Status::Active).map(|_| ()),
+            ),
+            (
+                "mark-cleaned",
+                svc.object_mark_cleaned(&human, id, None).map(|_| ()),
+            ),
+            (
+                "register",
+                register_at(&w, "file", PATH, Vec::new()).map(|_| ()),
+            ),
+            (
+                "register --blocked-by",
+                register_at(&w, "file", PATH, vec![agent_blocker()]).map(|_| ()),
+            ),
+        ];
+        for (what, r) in results {
+            assert_eq!(r.unwrap_err().code, ErrorCode::CleanClaimRefused, "{what}");
+        }
+        assert_eq!(w.object(id).status, Status::Cleaning);
+        let regs = store::read(&w.store, |r| r.registrations(id)).unwrap();
+        assert_eq!(regs.len(), 1, "no registration was recorded");
+    }
+
+    /// P05-TS09: a new path, and a revival of a `cleaned` object, inside a
+    /// `cleaning` object's roots refuse with `BROT508`; a path outside
+    /// does not.
+    #[test]
+    fn ts09_registration_inside_a_cleaning_root_refuses() {
+        let w = World::new();
+        w.fs.dir("/Users/s/tmp/job")
+            .file("/Users/s/tmp/job/a.txt")
+            .file("/Users/s/tmp/b.txt");
+        let old = register_at(&w, "file", "/Users/s/tmp/job/a.txt", Vec::new())
+            .unwrap()
+            .object
+            .id;
+        seed_status(&w, old, Status::Cleaned);
+        let dir = register_at(&w, "directory", "/Users/s/tmp/job", Vec::new())
+            .unwrap()
+            .object
+            .id;
+        claim(&w, dir);
+        w.fs.file("/Users/s/tmp/job/new.txt");
+        for p in ["/Users/s/tmp/job/new.txt", "/Users/s/tmp/job/a.txt"] {
+            let e = register_at(&w, "file", p, Vec::new()).unwrap_err();
+            assert_eq!(e.code, ErrorCode::CleanClaimRefused, "{p}");
+        }
+        assert_eq!(w.object(old).status, Status::Cleaned);
+        assert!(register_at(&w, "file", "/Users/s/tmp/b.txt", Vec::new()).is_ok());
+    }
+
+    /// P05-T10 (design §9.4): a registration of a `quarantined` object is
+    /// recorded and its status stays `quarantined`.
+    #[test]
+    fn t10_registering_a_quarantined_object_keeps_its_status() {
+        let w = World::new();
+        let id = w.register(Source::Human).id;
+        seed_status(&w, id, Status::Quarantined);
+        let r = register_at(&w, "file", PATH, vec![agent_blocker()]).unwrap();
+        assert_eq!(r.object.status, Status::Quarantined);
+        let regs = store::read(&w.store, |r| r.registrations(id)).unwrap();
+        assert_eq!(regs.len(), 2);
+    }
+
+    /// P05-T10 (design §9.4): `mark-cleaned` on a `quarantined` object is
+    /// `BROT503`, and names purge.
+    #[test]
+    fn t10_mark_cleaned_refuses_a_quarantined_object() {
+        let w = World::new();
+        let id = w.register(Source::Human).id;
+        seed_status(&w, id, Status::Quarantined);
+        w.fs.remove(PATH);
+        let e = w
+            .svc()
+            .object_mark_cleaned(&caller(Source::Human), id, None)
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotCleanable);
+        assert!(e.hint.unwrap_or_default().contains("quarantine purge"));
+        assert_eq!(w.object(id).status, Status::Quarantined);
+    }
+
+    /// P05-TS12: from P05, a directory as `file`, a file as `directory`
+    /// and a linked worktree as `directory` are `BROT201`; a path that does
+    /// not exist yet is accepted.
+    #[test]
+    fn ts12_registration_checks_the_type_on_disk() {
+        let w = World::new();
+        w.fs.dir("/Users/s/tmp/d")
+            .dir("/Users/s/c/app/.git/worktrees/wt")
+            .file("/Users/s/c/app/.git/worktrees/wt/commondir")
+            .dir("/Users/s/tmp/wt")
+            .file("/Users/s/tmp/wt/.git");
+        w.git.repo(crate::fakes::FakeRepo {
+            common_dir: "/Users/s/c/app/.git".into(),
+            worktrees: vec!["/Users/s/c/app".into(), "/Users/s/tmp/wt".into()],
+            ..crate::fakes::FakeRepo::default()
+        });
+        for (t, p) in [
+            ("file", "/Users/s/tmp/d"),
+            ("directory", PATH),
+            ("directory", "/Users/s/tmp/wt"),
+        ] {
+            let e = register_at(&w, t, p, Vec::new()).unwrap_err();
+            assert_eq!(e.code, ErrorCode::Usage, "{t} {p}");
+        }
+        assert!(register_at(&w, "file", "/Users/s/tmp/later.txt", Vec::new()).is_ok());
+        assert!(register_at(&w, "directory", "/Users/s/tmp/later-dir", Vec::new()).is_ok());
+        assert!(register_at(&w, "directory", "/Users/s/tmp/d", Vec::new()).is_ok());
+        let objects = store::read(&w.store, |r| r.objects(None)).unwrap();
+        assert_eq!(objects.len(), 3);
     }
 }
