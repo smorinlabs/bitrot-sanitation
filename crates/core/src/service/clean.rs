@@ -60,8 +60,9 @@ pub struct CleanRequest<'a> {
 pub struct CleanResult {
     /// The object.
     pub id: ObjectId,
-    /// `cleaned`, `quarantined`, `released`, `planned` (a dry run),
-    /// `printed` (a print-only plan), or `refused`.
+    /// `cleaned`, `quarantined`, `planned` (a dry run), `printed` (a
+    /// print-only plan), or `refused` (in a batch; a released attempt is
+    /// `refused` with the code it stopped with).
     pub outcome: String,
     /// The error code this object exits with, if it failed.
     #[serde(skip_serializing_if = "Option::is_none")]

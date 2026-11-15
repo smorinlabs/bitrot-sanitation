@@ -401,3 +401,61 @@ fn ts15_the_lock_follows_the_resolved_database_path() {
     assert!(lock_file(&s, &id).is_file());
     assert!(!Path::new(&links).join("locks").exists());
 }
+
+/// P05-TS15: while a clean is paused between steps 10a and 10c (another
+/// process, holding the lock and the claim), a second `object clean`,
+/// `object restore` and `quarantine purge` change nothing: the clean and
+/// the restore refuse with `BROT508`, the purge has nothing to do.
+#[test]
+fn ts15_a_paused_clean_holds_off_the_other_commands() {
+    let _serial = shared();
+    let s = Sandbox::new("clean-paused");
+    let id = register(&s, "job-p");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_brot"))
+        .args(["object", "clean", &id])
+        .args(CLEAR)
+        .env("HOME", &s.dir)
+        .env("XDG_CONFIG_HOME", s.dir.join("config"))
+        .env("XDG_CONFIG_DIRS", s.dir.join("config-dirs"))
+        .env("XDG_DATA_HOME", s.dir.join("xdg-data"))
+        .env("XDG_STATE_HOME", s.dir.join("state"))
+        .env("XDG_CACHE_HOME", s.dir.join("cache"))
+        .env("BROT_DB", &s.db)
+        .env_remove("BROT_CONFIG")
+        .env_remove("BROT_OUTPUT")
+        .env_remove("BROT_SESSION")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("MUSE_SESSION_ID")
+        .env_remove("OPENCODE_SESSION_ID")
+        .env("CODEX_THREAD_ID", "lane-d-test")
+        .env("BROT_TEST_CHECKPOINT", "after-claim:pause")
+        .current_dir(&s.dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start brot");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while count(&s, "SELECT count(*) FROM clean_claims") == 0 {
+        assert!(std::time::Instant::now() < deadline, "the clean never claimed");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let checks = || {
+        let mut args = vec!["object", "clean", id.as_str()];
+        args.extend(CLEAR);
+        cmd(&s, &args).assert().code(5).stderr(contains("BROT508"));
+        cmd(&s, &["object", "restore", &id])
+            .assert()
+            .code(5)
+            .stderr(contains("BROT508"));
+        cmd(&s, &["quarantine", "purge", "--yes"]).assert().success();
+    };
+    let before = count(&s, "SELECT count(*) FROM action_log");
+    checks();
+    let after = count(&s, "SELECT count(*) FROM action_log");
+    let still = status(&s, &id);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(after, before, "nothing was written");
+    assert_eq!(still, "cleaning");
+}

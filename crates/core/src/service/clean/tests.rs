@@ -45,6 +45,8 @@ struct Script {
     /// Each `check` call takes the next entry; the last one repeats.
     checks: VecDeque<Vec<RefusalKey>>,
     plan: CleanPlan,
+    /// `plan_clean` fails with this (stage 5).
+    plan_err: Option<BrotError>,
     exec: Exec,
     executed: usize,
 }
@@ -54,6 +56,7 @@ impl Default for Script {
         Self {
             checks: VecDeque::from([vec![]]),
             plan: CleanPlan::only(Effect::MarkOnly),
+            plan_err: None,
             exec: Exec::Default,
             executed: 0,
         }
@@ -99,7 +102,11 @@ impl ObjectType for Scripted {
         _: DeleteMode,
         _: &PlanPorts<'_>,
     ) -> Result<CleanPlan, BrotError> {
-        Ok(self.0.lock().unwrap().plan.clone())
+        let s = self.0.lock().unwrap();
+        match &s.plan_err {
+            Some(e) => Err(e.clone()),
+            None => Ok(s.plan.clone()),
+        }
     }
     fn execute(
         &self,
@@ -137,9 +144,39 @@ impl ObjectType for Scripted {
 
 type PromptHook = Box<dyn Fn(&InMemoryStore) + Send>;
 
+/// The store, with one commit that fails once armed: a busy database or an
+/// I/O error at that moment (P05-TS14 "a commit that fails").
+struct Failing {
+    inner: Arc<InMemoryStore>,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::store::Store for Failing {
+    fn read(
+        &self,
+        f: &mut dyn FnMut(&dyn crate::store::StoreRead) -> crate::store::StoreResult<()>,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.read(f)
+    }
+
+    fn write(
+        &self,
+        f: &mut dyn FnMut(&mut dyn crate::store::StoreTx) -> crate::store::StoreResult<()>,
+    ) -> crate::store::StoreResult<()> {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(BrotError::new(
+                ErrorCode::Io,
+                "database is locked (injected)",
+            ));
+        }
+        self.inner.write(f)
+    }
+}
+
 struct World {
     cw: ContractWorld,
     store: Arc<InMemoryStore>,
+    failing: Failing,
     types: TypeRegistry,
     host: HostFacts,
     live: FakeLiveness,
@@ -198,9 +235,14 @@ impl World {
         types.register(Box::new(Scripted(Arc::clone(&script))));
         let cw = ContractWorld::default();
         cw.fs.file("/db/brot.db").dir("/w/tree").file("/w/tree/a");
+        let store = Arc::new(InMemoryStore::new());
         Self {
             cw,
-            store: Arc::new(InMemoryStore::new()),
+            failing: Failing {
+                inner: Arc::clone(&store),
+                armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+            store,
             types,
             host: HostFacts {
                 hostname: "h".to_owned(),
@@ -222,7 +264,7 @@ impl World {
 
     fn svc(&self) -> Services<'_> {
         Services {
-            store: &*self.store,
+            store: &self.failing,
             types: &self.types,
             ports: self.cw.ports(),
             clock: &self.cw.clock,
@@ -350,6 +392,19 @@ impl World {
     fn at(&self, point: Checkpoint, f: impl Fn(&InMemoryStore) + Send + Sync + 'static) {
         let s = Arc::clone(&self.store);
         self.cw.checkpoints.at(point, move || f(&s));
+    }
+
+    /// Fail the next commit once the run reaches `point`, and keep the
+    /// snapshot taken there.
+    fn fail_commit_at(&self, point: Checkpoint) -> Arc<Mutex<Option<Snapshot>>> {
+        let armed = Arc::clone(&self.failing.armed);
+        let snap = Arc::new(Mutex::new(None));
+        let s2 = Arc::clone(&snap);
+        self.at(point, move |s| {
+            *s2.lock().unwrap() = Some(store::read(s, |r| r.snapshot()).unwrap());
+            armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        snap
     }
 
     fn on_prompt(&self, f: impl Fn(&InMemoryStore) + Send + 'static) {
@@ -1098,4 +1153,115 @@ fn ts08_a_dry_run_at_a_terminal_never_prompts() {
         .unwrap();
     assert_eq!(r.outcome, "planned");
     assert!(w.prompts.lock().unwrap().is_empty());
+}
+
+/// P05-TS14: a commit that fails at step 10d or at a release stops the run
+/// with the error's code, and the state equals the one a kill at that point
+/// leaves (the claim stays for `doctor --fix`).
+#[test]
+fn ts14_a_commit_that_fails_at_10d_or_at_the_release_stops_there() {
+    for at_release in [false, true] {
+        let w = World::new();
+        let id = w.scripted(Status::Active);
+        let point = if at_release {
+            w.script().exec = Exec::Fail(BrotError::new(ErrorCode::ExternalTool, "boom"), false);
+            Checkpoint::BeforeRelease
+        } else {
+            Checkpoint::BeforeFinish
+        };
+        let snap = w.fail_commit_at(point);
+        let e = w.clean_one(id, &Flags::default()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Io, "{point}");
+        if at_release {
+            assert!(e.hint.as_deref().unwrap_or("").contains("doctor --fix"));
+        }
+        assert_eq!(Some(w.snapshot()), snap.lock().unwrap().clone(), "{point}");
+        assert_eq!(w.row(id).status, Status::Cleaning);
+        assert_eq!(w.claims(), 1);
+    }
+}
+
+/// P05-TS14: a phase marker whose commit fails leaves its step unrun and
+/// takes the release path (`effect_started_at`).
+#[test]
+fn ts14_a_marker_whose_commit_fails_releases() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script().exec = Exec::Mark(PhaseMarker::EffectStarted);
+    w.fail_commit_at(Checkpoint::AfterReverify);
+    assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT101");
+    assert_eq!(w.row(id).status, Status::Active);
+    assert_eq!(w.claims(), 0);
+    assert_eq!(w.actions(id, Action::Clean)[0]["outcome"], "released");
+}
+
+/// P05-TS22, stages 5 and 6: a plan error, a root on the deny list and a
+/// registered child under the root refuse and write nothing.
+#[test]
+fn ts22_stages_5_and_6_write_nothing() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script().plan_err = Some(BrotError::new(ErrorCode::ExternalTool, "git failed"));
+    let before = w.snapshot();
+    assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT103");
+    assert_eq!(w.snapshot(), before);
+
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    let mut plan = CleanPlan::only(Effect::MarkOnly);
+    plan.roots = vec![Root {
+        path: PathBuf::from("/home/u"),
+        must_be_absent: false,
+    }];
+    w.script().plan = plan;
+    let before = w.snapshot();
+    assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT505");
+    assert_eq!(w.snapshot(), before);
+
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.insert(
+        "file",
+        "/w/tree/a",
+        &[("path", "/w/tree/a")],
+        Status::Active,
+    );
+    w.plan_with_root(Effect::MarkOnly, false);
+    let before = w.snapshot();
+    assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT503");
+    assert_eq!(w.snapshot(), before);
+    assert_eq!(w.script().executed, 0);
+}
+
+/// P05-TS09: a member of a claim group that is left `cleaning` refuses
+/// `blocker add` and `object validate --keep` with `BROT508`.
+#[test]
+fn ts09_a_claimed_member_refuses_writers_with_brot508() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    let member = w.insert(
+        "directory",
+        "/w/tree",
+        &[("path", "/w/tree")],
+        Status::Ready,
+    );
+    w.plan_with_root(Effect::MarkOnly, false);
+    w.script().exec = Exec::Fail(BrotError::new(ErrorCode::TargetChanged, "stuck"), true);
+    assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT509");
+    assert_eq!(w.row(member).status, Status::Cleaning);
+    let spec = BlockerSpec::Agent {
+        text: "wait".to_owned(),
+        reference: None,
+    };
+    assert_eq!(
+        code(
+            w.svc()
+                .blocker_add(&w.caller, member, &spec, Path::new("/w"))
+        ),
+        "BROT508"
+    );
+    assert_eq!(
+        code(w.svc().object_validate(&w.caller, member, true)),
+        "BROT508"
+    );
 }

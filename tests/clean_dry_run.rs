@@ -206,4 +206,18 @@ fn ts08_the_dry_run_plan_matches_the_real_run_of_a_file() {
     let mut real_plan = o["plan"].clone();
     real_plan["captures"][0]["item_path"] = Value::String(placeholder);
     assert_eq!(&real_plan, plan, "equal but for <n>");
+    // The `clean` action: the pipeline's keys beside the effect's own.
+    let detail: String = Connection::open(&s.db)
+        .unwrap()
+        .query_row(
+            "SELECT detail FROM action_log WHERE action = 'clean'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let detail: Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(detail["mode"], "quarantine", "{detail}");
+    assert_eq!(detail["cleared"], serde_json::json!([]), "{detail}");
+    assert!(detail["backup_refs"].is_array(), "{detail}");
+    assert!(detail.as_object().unwrap().len() > 3, "the effect's record: {detail}");
 }

@@ -565,22 +565,34 @@ impl Run<'_, '_> {
         };
         // Step 10d.
         let end = outcome.end.unwrap_or(End::Cleaned);
-        // The effects' own record (`{"effects": [...]}` from the shared
-        // interpreter) at the top level, beside what the pipeline adds.
-        let mut detail = json!({
-            "mode": p.approved.plan.mode.map(DeleteMode::as_str),
-            "backup_refs": p.approved.plan.backup_refs.iter()
-                .map(|r| json!({ "name": r.name, "sha": r.target }))
-                .collect::<Vec<_>>(),
-            "cleared": p.approved.cleared,
-        });
-        match (&mut detail, outcome.detail) {
-            (Value::Object(d), Value::Object(effects)) => d.extend(effects),
-            (Value::Object(d), other) => {
+        // The effects' own record at the top level (the shared interpreter
+        // gives `{"effects": [...]}`; an effect that ends the clean gives
+        // its own keys). The pipeline's `mode` and `cleared` win; an
+        // effect's own `backup_refs` (with the SHAs it wrote) is kept.
+        let mut detail = match outcome.detail {
+            Value::Object(d) => d,
+            other => {
+                let mut d = serde_json::Map::new();
                 d.insert("effects".to_owned(), other);
+                d
             }
-            _ => {}
-        }
+        };
+        detail.insert(
+            "mode".to_owned(),
+            json!(p.approved.plan.mode.map(DeleteMode::as_str)),
+        );
+        detail.insert("cleared".to_owned(), json!(p.approved.cleared));
+        detail.entry("backup_refs").or_insert_with(|| {
+            json!(
+                p.approved
+                    .plan
+                    .backup_refs
+                    .iter()
+                    .map(|r| json!({ "name": r.name, "sha": r.target }))
+                    .collect::<Vec<_>>()
+            )
+        });
+        let detail = Value::Object(detail);
         ports.checkpoints.reach(Checkpoint::BeforeFinish);
         let now = self.svc.now();
         store::write(self.svc.store, |tx| {
