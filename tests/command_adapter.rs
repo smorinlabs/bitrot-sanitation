@@ -132,14 +132,28 @@ fn a_signal_kills_the_command_and_a_pending_one_starts_none() {
         "slow",
         &format!("touch '{}'\nsleep 30", started.display()),
     );
-    let t0 = Instant::now();
+    // The "signal" arrives once the stub has started (its marker exists),
+    // however long a loaded machine takes to get there; the run's own
+    // timeout bounds the wait.
+    let marker = started.clone();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let at = std::sync::Arc::clone(&seen);
     let later = SystemProcess::with_cancel(std::sync::Arc::new(move || {
-        t0.elapsed() > Duration::from_millis(300)
+        let mut at = at.lock().unwrap();
+        if at.is_none() && marker.exists() {
+            *at = Some(Instant::now());
+        }
+        at.is_some()
     }));
-    let run = later.run(&argv(&[&p]), Duration::from_secs(30));
-    assert_eq!(run.exit, CommandExit::Interrupted);
-    assert!(run.duration < Duration::from_secs(5));
+    let run = later.run(&argv(&[&p]), Duration::from_secs(60));
+    let ended = Instant::now();
+    assert_eq!(run.exit, CommandExit::Interrupted, "{run:?}");
     assert!(started.exists(), "it ran until the signal");
+    let signalled = seen.lock().unwrap().expect("the signal was sent");
+    assert!(
+        ended - signalled < Duration::from_secs(5),
+        "killed soon after the signal"
+    );
 
     std::fs::remove_file(&started).unwrap();
     let pending = SystemProcess::with_cancel(std::sync::Arc::new(|| true));
