@@ -17,10 +17,9 @@ pub struct CleanEnv {
     pub home: PathBuf,
     /// brot's data directory (`$XDG_DATA_HOME/brot/`).
     pub data_dir: PathBuf,
-    /// The configuration paths the deny list protects: the user config
-    /// directory, every system config file, the `BROT_CONFIG` file, and
-    /// the project `.brot/` directory whose `brot_config.toml` this run
-    /// loaded.
+    /// Configuration paths the deny list protects besides the files the
+    /// run's configuration load used (`Config::sources`): the user config
+    /// directory.
     pub config_paths: Vec<PathBuf>,
 }
 

@@ -8,6 +8,7 @@
 //! section's `apply` function.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -230,6 +231,40 @@ pub struct Config {
     /// For each key a file set, the file that set it last (highest
     /// precedence). Keys left at their default are absent.
     pub origins: BTreeMap<String, String>,
+    /// The files the load used, which the deny list protects (design §9.1
+    /// stage 6); the facade's load fills it, [`resolve`] leaves it empty.
+    pub sources: ConfigSources,
+}
+
+/// The configuration files one load used (design §13): one lookup, whose
+/// result both the load and the deny list read (review M1, m1; P14).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConfigSources {
+    /// Every system file, read or not.
+    pub system: Vec<PathBuf>,
+    /// The `--config` / `BROT_CONFIG` file, resolved against the working
+    /// directory as the load read it.
+    pub explicit: Option<PathBuf>,
+    /// The project file the load read (`<dir>/.brot/brot_config.toml`).
+    pub project: Option<PathBuf>,
+}
+
+impl ConfigSources {
+    /// The project file's `.brot/` directory, when one was read.
+    #[must_use]
+    pub fn project_dir(&self) -> Option<&Path> {
+        self.project.as_deref().and_then(Path::parent)
+    }
+
+    /// The paths the deny list protects as prefixes: every system file,
+    /// the explicit file, and the project `.brot/` directory.
+    #[must_use]
+    pub fn protected(&self) -> Vec<PathBuf> {
+        let mut out = self.system.clone();
+        out.extend(self.explicit.clone());
+        out.extend(self.project_dir().map(Path::to_path_buf));
+        out
+    }
 }
 
 impl Default for Config {
@@ -249,6 +284,7 @@ impl Default for Config {
                 stale_after: DurationValue::default_of("6h"),
             },
             origins: BTreeMap::new(),
+            sources: ConfigSources::default(),
         }
     }
 }

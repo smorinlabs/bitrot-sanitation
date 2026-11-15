@@ -337,9 +337,12 @@ impl DenyList {
     /// absolute (`BROT000`), because a built-in entry would be lost.
     pub fn build(env: &CleanEnv, config: &Config) -> Result<Self, BrotError> {
         let required = [&env.home, &env.data_dir, &env.db_dir, &env.db_file];
+        // The files this run's configuration load used (review M1, P14).
+        let loaded = config.sources.protected();
         if let Some(p) = required
             .into_iter()
             .chain(&env.config_paths)
+            .chain(&loaded)
             .find(|p| !p.is_absolute())
         {
             return Err(BrotError::new(
@@ -377,6 +380,7 @@ impl DenyList {
             env.central_area(),
         ]);
         prefixes.extend(env.config_paths.iter().cloned());
+        prefixes.extend(loaded);
         for e in &config.deny.prefixes {
             prefixes.push(expand(e, home)?);
         }

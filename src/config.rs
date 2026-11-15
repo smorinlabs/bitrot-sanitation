@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use bitrot_sanitation_core::config::{self, Config, Layer, LayerTable};
+use bitrot_sanitation_core::config::{self, Config, ConfigSources, Layer, LayerTable};
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 
 use crate::paths::Dirs;
@@ -82,14 +82,26 @@ pub fn load(
     for path in system.iter().rev() {
         layers.extend(read_layer(Layer::System, path, false)?);
     }
-    match explicit.filter(|p| !p.as_os_str().is_empty()) {
-        Some(p) => layers.extend(read_layer(Layer::User, &explicit_path(p, cwd), true)?),
+    let explicit = explicit
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| explicit_path(p, cwd));
+    match &explicit {
+        Some(p) => layers.extend(read_layer(Layer::User, p, true)?),
         None => layers.extend(read_layer(Layer::User, &dirs.user_config(), false)?),
     }
-    if let Some(p) = cwd.and_then(project_file) {
-        layers.extend(read_layer(Layer::Project, &p, false)?);
+    // One lookup: the file read here is the one the deny list protects
+    // (review m1, P14).
+    let project = cwd.and_then(project_file);
+    if let Some(p) = &project {
+        layers.extend(read_layer(Layer::Project, p, false)?);
     }
-    config::resolve(&layers)
+    let mut config = config::resolve(&layers)?;
+    config.sources = ConfigSources {
+        system: system.to_vec(),
+        explicit,
+        project,
+    };
+    Ok(config)
 }
 
 fn read_layer(layer: Layer, path: &Path, required: bool) -> Result<Option<LayerTable>, BrotError> {
@@ -277,8 +289,42 @@ mod tests {
     #[test]
     fn missing_default_files_are_skipped() {
         let root = temp("missing");
-        let c = load(&dirs(&root), &[root.join("nope.toml")], None, Some(&root)).unwrap();
+        let mut c = load(&dirs(&root), &[root.join("nope.toml")], None, Some(&root)).unwrap();
+        assert_eq!(c.sources.system, [root.join("nope.toml")]);
+        c.sources = ConfigSources::default();
         assert_eq!(c, Config::default());
+    }
+
+    /// Review M1 and m1 (P14): the load records the files it used, for the
+    /// deny list: the system files, the explicit file resolved against
+    /// `cwd` as it was read, and the project file its one lookup found.
+    #[test]
+    fn the_load_records_the_files_it_used() {
+        let root = temp("sources");
+        let d = dirs(&root);
+        let system = root.join("etc/brot").join(FILE_NAME);
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let project = repo.join(".brot").join(FILE_NAME);
+        write(&project, "");
+        write(&repo.join("my.toml"), "");
+        let c = load(
+            &d,
+            std::slice::from_ref(&system),
+            Some(Path::new("my.toml")),
+            Some(&repo),
+        )
+        .unwrap();
+        assert_eq!(c.sources.system, std::slice::from_ref(&system));
+        assert_eq!(c.sources.explicit, Some(repo.join("my.toml")));
+        assert_eq!(c.sources.project, Some(project));
+        assert_eq!(
+            c.sources.protected(),
+            [system, repo.join("my.toml"), repo.join(".brot")]
+        );
+        // No explicit file, no project file: neither is recorded.
+        let c = load(&d, &[], None, Some(&root)).unwrap();
+        assert_eq!(c.sources, ConfigSources::default());
     }
 
     #[test]
