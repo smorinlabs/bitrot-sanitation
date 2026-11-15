@@ -3,6 +3,7 @@
 
 use bitrot_sanitation_core::clean::RefusalKey;
 use bitrot_sanitation_core::config::DeleteMode;
+use bitrot_sanitation_core::model::ConditionKind;
 use bitrot_sanitation_core::types::contract::{
     CleanCase, ContractWorld, Post, TypeFixtures, assert_object_type_contract,
 };
@@ -24,6 +25,7 @@ fn custom_meets_the_object_type_contract() {
         &TypeFixtures {
             world: ContractWorld::default,
             raws: vec![custom("JIRA-1"), custom("a b/c")],
+            references: Vec::new(),
             cleans: vec![CleanCase {
                 label: "no-check cleared",
                 world: ContractWorld::default,
@@ -49,6 +51,10 @@ fn cloud_meets_the_object_type_contract() {
                 raw(),
                 RawLocator::new("aws/1234/eu-west-1/s3/bucket/a/b", "/w"),
             ],
+            references: vec![(
+                ConditionKind::CloudGone,
+                "gcp/proj/us-central1/run.service/api".to_owned(),
+            )],
             cleans: vec![CleanCase {
                 label: "print only",
                 world: ContractWorld::default,

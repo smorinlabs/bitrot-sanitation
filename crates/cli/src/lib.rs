@@ -196,6 +196,10 @@ pub struct Runtime<'a> {
     /// Opens the store read-only for `object clean --dry-run`: no create,
     /// no conversion, no migration (design §9.3).
     pub open_read_only: &'a dyn Fn() -> Result<UnmigratedStore, BrotError>,
+    /// Why the clean environment could not be resolved (`<db-dir>`, design
+    /// §9 "Identifiers"); `clean` is then unusable, and every P05 command
+    /// fails with this error.
+    pub clean_error: Option<&'a BrotError>,
 }
 
 /// Global flags (design §12.1; R4.1, R4.4, R4.5).
@@ -418,6 +422,14 @@ where
         let scoped = g.session.is_some();
         let report = doctor::run(a, rt, &caller, &config, g.quiet, scoped).map_err(fail)?;
         return render::render(&report, format, out).map_err(CliError::Stdout);
+    }
+    let needs_clean = matches!(
+        &command,
+        Command::Object(commands::ObjectCmd::Clean(_) | commands::ObjectCmd::Restore { .. })
+            | Command::Quarantine(_)
+    );
+    if let (true, Some(e)) = (needs_clean, rt.clean_error) {
+        return Err(fail(e.clone()));
     }
     if let Command::Object(commands::ObjectCmd::Clean(a)) = &command {
         // Before the store opens: `--dry-run` may not create or migrate

@@ -57,6 +57,8 @@ pub struct Harness {
     pub prompts: std::cell::RefCell<Vec<String>>,
     /// P05: how many times the read-only open ran.
     pub read_only_opens: std::cell::Cell<usize>,
+    /// P05: why the clean environment could not be resolved.
+    pub clean_error: Option<bitrot_sanitation_core::BrotError>,
 }
 
 impl Harness {
@@ -106,6 +108,7 @@ impl Harness {
             answers: std::cell::RefCell::default(),
             prompts: std::cell::RefCell::default(),
             read_only_opens: std::cell::Cell::new(0),
+            clean_error: None,
         }
     }
 
@@ -191,6 +194,7 @@ impl Harness {
             clean: &clean,
             prompt: &prompt,
             open_read_only: &open_read_only,
+            clean_error: self.clean_error.as_ref(),
         };
         let mut out = Vec::new();
         let result = crate::run(args.iter().copied(), &rt, &mut out);
@@ -1780,4 +1784,24 @@ fn an_overridden_object_is_tagged() {
     let v = json(&h.ok(&["brot", "object", "list", "-o", "json"]));
     assert_eq!(v["objects"][1]["overridden"], true);
     assert!(v["objects"][0].get("overridden").is_none());
+}
+
+/// An unresolvable `<db-dir>` fails every P05 command, before any store
+/// opens, and leaves the other commands alone.
+#[test]
+fn an_unresolved_clean_env_fails_the_p05_commands() {
+    let mut h = Harness::new();
+    h.clean_error = Some(bitrot_sanitation_core::BrotError::new(
+        bitrot_sanitation_core::ErrorCode::Io,
+        "resolving the database directory: denied",
+    ));
+    for args in [
+        &["brot", "object", "clean", "obj_1", "--dry-run"][..],
+        &["brot", "object", "restore", "obj_1"],
+        &["brot", "quarantine", "list"],
+    ] {
+        assert_eq!(h.err(args), "BROT101", "{args:?}");
+    }
+    assert_eq!((h.opens.get(), h.read_only_opens.get()), (0, 0));
+    h.ok(&["brot", "object", "list"]);
 }

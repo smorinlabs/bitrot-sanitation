@@ -98,7 +98,7 @@ pub(crate) fn run(
             database,
             harness_config: rt.harness_config,
             scoped: session_flag || a.all || a.object.is_some() || !a.type_.is_empty(),
-            clean: Some(rt.clean),
+            clean: rt.clean_error.is_none().then_some(rt.clean),
             assume_lost: a.assume_lost.zip(a.reason.as_deref()),
         },
     )?;

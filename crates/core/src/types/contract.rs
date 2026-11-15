@@ -172,6 +172,9 @@ pub struct TypeFixtures {
     pub world: fn() -> ContractWorld,
     /// Inputs the type accepts (C1, C2).
     pub raws: Vec<RawLocator>,
+    /// A reference for each condition the type declares (C3: evaluated
+    /// against failing ports, each must be `Unknown`).
+    pub references: Vec<(crate::model::ConditionKind, String)>,
     /// End-to-end cleans (C4, C5, C7, C9).
     pub cleans: Vec<CleanCase>,
 }
@@ -187,6 +190,9 @@ pub fn assert_object_type_contract<T: ObjectType>(
 ) {
     for raw in &fixtures.raws {
         canonicalize_is_idempotent_and_local(label, &make(), &(fixtures.world)(), raw);
+    }
+    for (kind, reference) in &fixtures.references {
+        port_failures_are_unknown(label, &make(), *kind, reference);
     }
     only_declared_conditions(label, &make());
     for case in &fixtures.cleans {
@@ -227,6 +233,105 @@ fn canonicalize_is_idempotent_and_local(
     );
     assert!(w.git_run.calls().is_empty(), "{label}: C2 git run called");
     assert!(w.fs.mutations().is_empty(), "{label}: C2 a mutation");
+}
+
+/// Ports whose every call fails, for C3.
+struct Failing;
+
+fn broken() -> std::io::Error {
+    std::io::Error::other("port failed")
+}
+
+impl crate::ports::FsPort for Failing {
+    fn realpath(&self, _: &std::path::Path) -> std::io::Result<PathBuf> {
+        Err(broken())
+    }
+    fn lstat(&self, _: &std::path::Path) -> std::io::Result<Option<crate::ports::FileKind>> {
+        Err(broken())
+    }
+    fn file_id(&self, _: &std::path::Path) -> std::io::Result<Option<crate::ports::FileId>> {
+        Err(broken())
+    }
+    fn dir_entries(&self, _: &std::path::Path) -> std::io::Result<Vec<(std::ffi::OsString, u64)>> {
+        Err(broken())
+    }
+}
+
+impl crate::ports::GitPort for Failing {
+    fn common_dir(&self, _: &std::path::Path) -> std::io::Result<PathBuf> {
+        Err(broken())
+    }
+    fn toplevel(&self, _: &std::path::Path) -> std::io::Result<PathBuf> {
+        Err(broken())
+    }
+    fn remote_url(&self, _: &std::path::Path, _: &str) -> std::io::Result<String> {
+        Err(broken())
+    }
+    fn ref_exists(&self, _: &std::path::Path, _: &str) -> std::io::Result<bool> {
+        Err(broken())
+    }
+    fn is_ancestor(&self, _: &std::path::Path, _: &str, _: &str) -> std::io::Result<bool> {
+        Err(broken())
+    }
+    fn symbolic_ref(&self, _: &std::path::Path, _: &str) -> std::io::Result<Option<String>> {
+        Err(broken())
+    }
+    fn rev_parse(&self, _: &std::path::Path, _: &str) -> std::io::Result<Option<String>> {
+        Err(broken())
+    }
+    fn linked_worktrees(&self, _: &std::path::Path) -> std::io::Result<Vec<PathBuf>> {
+        Err(broken())
+    }
+    fn local_branches(&self, _: &std::path::Path) -> std::io::Result<Vec<String>> {
+        Err(broken())
+    }
+    fn patches_in_base(&self, _: &std::path::Path, _: &str, _: &str) -> std::io::Result<bool> {
+        Err(broken())
+    }
+    fn commit_exists(&self, _: &std::path::Path, _: &str) -> std::io::Result<bool> {
+        Err(broken())
+    }
+    fn first_parent_commits(
+        &self,
+        _: &std::path::Path,
+        _: &str,
+        _: &str,
+    ) -> std::io::Result<Vec<String>> {
+        Err(broken())
+    }
+}
+
+impl crate::ports::ForgePort for Failing {
+    fn pr_state(&self, _: &str) -> std::io::Result<crate::ports::PrState> {
+        Err(broken())
+    }
+}
+
+/// C3: `evaluate` never fails, and a port failure is `Unknown`.
+fn port_failures_are_unknown(
+    label: &str,
+    t: &dyn ObjectType,
+    kind: crate::model::ConditionKind,
+    reference: &str,
+) {
+    assert!(
+        t.conditions().contains(&kind),
+        "{label}: C3 fixture names {kind}, which the type does not declare"
+    );
+    let got = t.evaluate(
+        &Condition { kind, reference },
+        &EvalPorts {
+            local: Ports {
+                fs: &Failing,
+                git: &Failing,
+            },
+            forge: &Failing,
+        },
+    );
+    assert!(
+        matches!(got, Tri::Unknown(_)),
+        "{label}: C3 {kind}: {got:?}"
+    );
 }
 
 /// C8 for one type.
@@ -345,36 +450,29 @@ fn clean_case(label: &str, t: &dyn ObjectType, case: &CleanCase) {
     }
 }
 
-/// C4: every filesystem mutation is under a root, its parent, or a planned
-/// area; a rename is a capture or a move back; a git write needs a git
-/// footprint; a PR is closed only by `GhPrClose`; nothing is fetched or
-/// pushed.
+/// C4: every filesystem mutation is inside a planned quarantine area,
+/// except a rename between a root and its area (a capture or a move back)
+/// and the flush of a root's parent; a git write needs a git footprint; a
+/// PR is closed only by `GhPrClose`; nothing is fetched or pushed.
 fn footprint(label: &str, w: &ContractWorld, plan: &CleanPlan) {
-    let allowed: Vec<PathBuf> = plan
-        .roots
-        .iter()
-        .map(|r| r.path.clone())
-        .chain(plan.captures.iter().map(|c| c.area_dir.clone()))
-        .chain(
-            plan.roots
-                .iter()
-                .filter_map(|r| r.path.parent().map(PathBuf::from)),
-        )
-        .collect();
-    let inside = |p: &PathBuf| allowed.iter().any(|a| p.starts_with(a));
+    let in_area = |p: &PathBuf| plan.captures.iter().any(|c| p.starts_with(&c.area_dir));
+    let is_root = |p: &PathBuf| plan.roots.iter().any(|r| r.path == *p);
+    let is_root_parent = |p: &PathBuf| {
+        plan.roots
+            .iter()
+            .any(|r| r.path.parent() == Some(p.as_path()))
+    };
     for call in w.fs.mutations() {
-        assert!(
-            inside(&call.path) && call.to.as_ref().is_none_or(inside),
-            "{label}: C4 {call:?} outside the plan"
-        );
-        if call.op == FsOp::RenameExcl {
-            assert!(
-                plan.captures
-                    .iter()
-                    .any(|c| c.root == call.path || call.to.as_ref() == Some(&c.root)),
-                "{label}: C4 a rename that is not a capture or a move back: {call:?}"
-            );
-        }
+        let ok = match (call.op, &call.to) {
+            // A capture (root to item) or a move back (item to root).
+            (FsOp::RenameExcl, Some(to)) => {
+                (is_root(&call.path) && in_area(to)) || (in_area(&call.path) && is_root(to))
+            }
+            // Capture step 6 flushes the original's parent and `item/`.
+            (FsOp::SyncDir, _) => in_area(&call.path) || is_root_parent(&call.path),
+            _ => in_area(&call.path),
+        };
+        assert!(ok, "{label}: C4 {call:?} outside the plan");
     }
     let writes = w
         .git_run

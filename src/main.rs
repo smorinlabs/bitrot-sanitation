@@ -174,7 +174,12 @@ struct Parts {
     fs_at: SystemFsAt,
     locks: FileLocks,
     checkpoints: EnvCheckpoints,
-    clean_env: CleanEnv,
+    /// The clean environment, or why it could not be resolved: then every
+    /// P05 command fails with that error (`Runtime::clean_error`).
+    clean_env: Result<CleanEnv, BrotError>,
+    /// Stands in for `clean_env` in the ports when it failed; never used,
+    /// because the commands that read it refuse first.
+    no_clean_env: CleanEnv,
 }
 
 fn var(key: &str) -> Option<String> {
@@ -265,7 +270,7 @@ fn runtime_parts(
         .ok()
         .map(|dirs| database_path(&dirs, std::env::var_os("BROT_DB")));
     let clean_env = Dirs::from_process_env()
-        .ok()
+        .map_err(|e| e.to_string())
         .and_then(|dirs| {
             let db = database_path(&dirs, std::env::var_os("BROT_DB"));
             let home = std::env::var_os("HOME").map(Into::into).unwrap_or_default();
@@ -276,9 +281,14 @@ fn runtime_parts(
                 std::env::var_os("XDG_CONFIG_DIRS"),
                 env.brot_config.as_deref(),
             )
-            .ok()
+            .map_err(|e| format!("{}: {e}", db.display()))
         })
-        .unwrap_or_default();
+        .map_err(|e| {
+            BrotError::new(
+                ErrorCode::Io,
+                format!("resolving the database directory: {e}"),
+            )
+        });
     Parts {
         env,
         // `gh` is killed by a signal or by the refresh deadline; only the
@@ -306,10 +316,14 @@ fn runtime_parts(
         signals: signals.clone(),
         fs_at: SystemFsAt::new(),
         locks: FileLocks {
-            dir: clean_env.locks_dir(),
+            dir: clean_env
+                .as_ref()
+                .map(CleanEnv::locks_dir)
+                .unwrap_or_default(),
         },
         checkpoints: EnvCheckpoints::from_env(),
         clean_env,
+        no_clean_env: CleanEnv::default(),
     }
 }
 
@@ -356,7 +370,7 @@ impl Parts {
             signals: &self.signals,
             tokens: &TOKENS,
             checkpoints: &self.checkpoints,
-            env: &self.clean_env,
+            env: self.clean_env.as_ref().unwrap_or(&self.no_clean_env),
         }
     }
 
@@ -395,6 +409,7 @@ impl Parts {
             clean,
             prompt: &prompt,
             open_read_only: self.open_read_only.as_ref(),
+            clean_error: self.clean_env.as_ref().err(),
         }
     }
 }

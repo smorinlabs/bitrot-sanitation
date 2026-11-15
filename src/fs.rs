@@ -62,8 +62,19 @@ fn dir_open_error(e: Errno) -> io::Error {
     }
 }
 
+/// `mode` as the platform's `RawMode`: `u16` on macOS, `u32` on Linux,
+/// where the cast is the identity.
+#[allow(
+    clippy::unnecessary_cast,
+    clippy::cast_possible_truncation,
+    reason = "RawMode is u16 on macOS and u32 on Linux; permission bits fit both"
+)]
+const fn raw_mode(mode: u32) -> rustix::fs::RawMode {
+    mode as rustix::fs::RawMode
+}
+
 fn kind_of(mode: u32) -> FileKind {
-    match rustix::fs::FileType::from_raw_mode(mode as rustix::fs::RawMode) {
+    match rustix::fs::FileType::from_raw_mode(raw_mode(mode)) {
         rustix::fs::FileType::RegularFile => FileKind::File,
         rustix::fs::FileType::Directory => FileKind::Dir,
         rustix::fs::FileType::Symlink => FileKind::Symlink,
@@ -294,8 +305,7 @@ impl FsAtPort for SystemFsAt {
 impl FsMutPort for SystemFsAt {
     fn mkdir_at(&self, dir: DirId, name: &OsStr, mode: u32) -> io::Result<()> {
         self.with(dir, |d| {
-            rustix::fs::mkdirat(d, name, Mode::from_raw_mode(mode as rustix::fs::RawMode))
-                .map_err(io_err)
+            rustix::fs::mkdirat(d, name, Mode::from_raw_mode(raw_mode(mode))).map_err(io_err)
         })
     }
 
@@ -376,7 +386,7 @@ impl FsMutPort for SystemFsAt {
     fn add_owner_write_search(&self, dir: DirId) -> io::Result<()> {
         self.with(dir, |d| {
             let mode = stat_fd(d).map_err(io_err)?.mode | 0o300;
-            rustix::fs::fchmod(d, Mode::from_raw_mode(mode as rustix::fs::RawMode)).map_err(io_err)
+            rustix::fs::fchmod(d, Mode::from_raw_mode(raw_mode(mode))).map_err(io_err)
         })
     }
 

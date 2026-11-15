@@ -100,8 +100,9 @@ impl Services<'_> {
     ///
     /// # Errors
     /// `BROT508` when a claim row or the `pending` row is missing (the
-    /// caller leaves the filesystem as it is and reports both paths);
-    /// storage failure.
+    /// caller leaves the filesystem as it is and reports both paths), or
+    /// when `End::Cleaned` is asked over a `pending` row (a capture ends as
+    /// `quarantined` or `purged`); storage failure.
     pub(super) fn finish_tx(
         &self,
         tx: &mut dyn StoreTx,
@@ -115,6 +116,15 @@ impl Services<'_> {
         if !claims.iter().any(|c| c.object_id == leader) {
             return Err(claim_refused(format!(
                 "{leader} has no claim row; nothing is changed, run 'brot doctor --fix'"
+            )));
+        }
+        let pending = tx
+            .live_quarantine_item(leader)?
+            .filter(|q| q.state == QuarantineState::Pending);
+        if end == End::Cleaned && pending.is_some() {
+            return Err(claim_refused(format!(
+                "{leader} has a pending quarantine row; a capture ends as quarantined or \
+                 purged, never as cleaned"
             )));
         }
         if matches!(end, End::Quarantined | End::Purged) {
@@ -455,6 +465,15 @@ fn assert_invariants(store: &dyn Store, step: usize, op: &ClaimOp) {
             );
         }
         let live = r.quarantine_items(&[QuarantineState::Pending, QuarantineState::Held])?;
+        for q in live.iter().filter(|q| q.state == QuarantineState::Pending) {
+            let status = r.object(q.object_id)?.map(|o| o.status);
+            assert_eq!(
+                status,
+                Some(Status::Cleaning),
+                "step {step} ({op:?}): {} has a pending row while {status:?}",
+                q.object_id
+            );
+        }
         for q in &live {
             assert_eq!(
                 live.iter().filter(|x| x.object_id == q.object_id).count(),
