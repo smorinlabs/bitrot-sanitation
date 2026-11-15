@@ -275,11 +275,11 @@ pub(crate) fn prune_objects(conn: &Connection, ids: &[ObjectId]) -> StoreResult<
     deleted.and(cleared)
 }
 
-/// Export files on disk; pre-prune exports go to `backups/` beside the
-/// database, next to the migration backups (design §4).
+/// Export files on disk; pre-prune exports go to `<db-dir>/backups/`, next
+/// to the migration backups (design §4, §9 "Identifiers"; P05-T06).
 #[derive(Debug, Clone)]
 pub struct ExportFiles {
-    backups: Option<PathBuf>,
+    db: Option<PathBuf>,
 }
 
 impl ExportFiles {
@@ -287,7 +287,7 @@ impl ExportFiles {
     #[must_use]
     pub fn new(db: Option<&Path>) -> Self {
         Self {
-            backups: db.map(|d| d.parent().unwrap_or(Path::new(".")).join("backups")),
+            db: db.map(Path::to_path_buf),
         }
     }
 }
@@ -341,11 +341,14 @@ impl DumpFiles for ExportFiles {
     }
 
     fn save_backup(&self, bytes: &[u8]) -> io::Result<PathBuf> {
-        let dir = self
-            .backups
+        let db = self
+            .db
             .as_ref()
             .ok_or_else(|| io::Error::other("the database location is unknown"))?;
-        std::fs::create_dir_all(dir)?;
+        // Resolved now, not at construction: the database file exists by
+        // the time a prune saves its export.
+        let dir = crate::paths::db_dir(db)?.join("backups");
+        std::fs::create_dir_all(&dir)?;
         let ts = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%S%.3fZ");
         let path = dir.join(format!("brot-export-{ts}-{}.json", std::process::id()));
         let mut f = std::fs::File::options()
@@ -359,7 +362,7 @@ impl DumpFiles for ExportFiles {
             let _ = std::fs::remove_file(&path);
             return Err(e);
         }
-        sync_dir(dir);
+        sync_dir(&dir);
         Ok(path)
     }
 }
