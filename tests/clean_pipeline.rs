@@ -14,6 +14,25 @@ use rusqlite::Connection;
 use serde_json::Value;
 use support::brot::Sandbox;
 
+/// Tests that take an object lock in this process and drop it run alone:
+/// while another test's `spawn` is between `fork` and `exec`, the child
+/// briefly shares every open lock description of this process, so a lock
+/// just dropped could still read as held to the next `brot` (spike S9).
+/// Every other test holds the shared side for its whole run.
+static LOCKING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn shared() -> std::sync::RwLockReadGuard<'static, ()> {
+    LOCKING
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn exclusive() -> std::sync::RwLockWriteGuard<'static, ()> {
+    LOCKING
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 const CLEAR: [&str; 5] = [
     "--force-agent",
     "--override",
@@ -99,6 +118,7 @@ fn lock_file(s: &Sandbox, id: &str) -> std::path::PathBuf {
 /// `override` action and the `clean` action, and creates the lock file.
 #[test]
 fn t03_a_custom_object_is_cleaned_with_its_refusal_cleared_by_name() {
+    let _serial = shared();
     let s = Sandbox::new("clean-custom");
     let id = register(&s, "job-42");
     let mut args = vec!["object", "clean", id.as_str()];
@@ -133,6 +153,7 @@ fn t03_a_custom_object_is_cleaned_with_its_refusal_cleared_by_name() {
 /// written; flag errors are `BROT201`, exit 2.
 #[test]
 fn ts07_without_the_override_the_refusal_stops_and_writes_nothing() {
+    let _serial = shared();
     let s = Sandbox::new("clean-refused");
     let id = register(&s, "job-1");
     let before = count(&s, "SELECT count(*) FROM action_log");
@@ -188,6 +209,7 @@ fn ts07_without_the_override_the_refusal_stops_and_writes_nothing() {
 /// `--fail-fast` stops at the first failure with its code.
 #[test]
 fn ts20_batches_continue_past_a_failure_and_exit_1() {
+    let _serial = shared();
     let s = Sandbox::new("clean-batch");
     let a = register(&s, "job-a");
     let b = register(&s, "job-b");
@@ -202,6 +224,21 @@ fn ts20_batches_continue_past_a_failure_and_exit_1() {
         .code(1)
         .stdout(contains("obj_999 refused BROT301").and(contains(format!("{a} cleaned"))));
     assert_eq!(status(&s, &a), "cleaned");
+    // The batch's exit 1 carries no code of its own: nothing printed names
+    // BROT000 (stdout holds each object's code, stderr stays empty).
+    let c = register(&s, "job-c");
+    let mut args = vec!["object", "clean", "obj_997", c.as_str(), "-o", "json"];
+    args.extend(CLEAR);
+    let out = cmd(&s, &args).assert().code(1).get_output().clone();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        stdout.contains("BROT301") && !stdout.contains("BROT000"),
+        "{stdout}"
+    );
+    assert!(stderr.is_empty(), "{stderr}");
     let mut args = vec!["object", "clean", "--fail-fast", "obj_998", b.as_str()];
     args.extend(CLEAR);
     cmd(&s, &args)
@@ -217,6 +254,7 @@ fn ts20_batches_continue_past_a_failure_and_exit_1() {
 /// key and exits with its code.
 #[test]
 fn ts08_a_dry_run_prints_the_plan_and_writes_nothing() {
+    let _serial = shared();
     let s = Sandbox::new("clean-dry");
     let id = register(&s, "job-dry");
     let before = count(&s, "SELECT count(*) FROM action_log");
@@ -259,6 +297,7 @@ fn ts08_a_dry_run_prints_the_plan_and_writes_nothing() {
 /// (`after-lock`) writes nothing and exits 130.
 #[test]
 fn ts14_sigint_before_the_claim_writes_nothing() {
+    let _serial = shared();
     let s = Sandbox::new("clean-sig-lock");
     let id = register(&s, "job-s1");
     let before = count(&s, "SELECT count(*) FROM action_log");
@@ -278,6 +317,7 @@ fn ts14_sigint_before_the_claim_writes_nothing() {
 /// stays; a second clean is not `BROT508` and succeeds.
 #[test]
 fn ts14_a_signal_after_the_claim_releases() {
+    let _serial = shared();
     for (signal, code) in [("sigint", 130), ("sigterm", 143)] {
         let s = Sandbox::new("clean-sig-claim");
         let id = register(&s, "job-s2");
@@ -302,6 +342,7 @@ fn ts14_a_signal_after_the_claim_releases() {
 /// finishes step 10d and then exits 130.
 #[test]
 fn ts14_sigint_after_the_point_of_no_return_finishes_then_exits_130() {
+    let _serial = shared();
     let s = Sandbox::new("clean-sig-finish");
     let id = register(&s, "job-s3");
     let mut args = vec!["object", "clean", id.as_str()];
@@ -320,6 +361,7 @@ fn ts14_sigint_after_the_point_of_no_return_finishes_then_exits_130() {
 /// writing nothing.
 #[test]
 fn ts15_a_held_lock_refuses_with_brot508() {
+    let _serial = exclusive();
     use bitrot_sanitation::locks::FileLocks;
     use bitrot_sanitation_core::model::ObjectId;
     use bitrot_sanitation_core::ports::{LockMode, LockName, LockPort};
@@ -346,15 +388,79 @@ fn ts15_a_held_lock_refuses_with_brot508() {
 /// directory, when `BROT_DB` names the database through a symlink.
 #[test]
 fn ts15_the_lock_follows_the_resolved_database_path() {
+    let _serial = shared();
     let s = Sandbox::new("clean-link");
     let id = register(&s, "job-link");
     let links = s.dir.join("links");
     std::fs::create_dir_all(&links).unwrap();
-    let link = links.join("brot.db");
+    let link = links.join("registry-link.db");
     std::os::unix::fs::symlink(&s.db, &link).unwrap();
     let mut args = vec!["object", "clean", id.as_str()];
     args.extend(CLEAR);
     cmd(&s, &args).env("BROT_DB", &link).assert().success();
     assert!(lock_file(&s, &id).is_file());
     assert!(!Path::new(&links).join("locks").exists());
+}
+
+/// P05-TS15: while a clean is paused between steps 10a and 10c (another
+/// process, holding the lock and the claim), a second `object clean`,
+/// `object restore` and `quarantine purge` change nothing: the clean and
+/// the restore refuse with `BROT508`, the purge has nothing to do.
+#[test]
+fn ts15_a_paused_clean_holds_off_the_other_commands() {
+    let _serial = shared();
+    let s = Sandbox::new("clean-paused");
+    let id = register(&s, "job-p");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_brot"))
+        .args(["object", "clean", &id])
+        .args(CLEAR)
+        .env("HOME", &s.dir)
+        .env("XDG_CONFIG_HOME", s.dir.join("config"))
+        .env("XDG_CONFIG_DIRS", s.dir.join("config-dirs"))
+        .env("XDG_DATA_HOME", s.dir.join("xdg-data"))
+        .env("XDG_STATE_HOME", s.dir.join("state"))
+        .env("XDG_CACHE_HOME", s.dir.join("cache"))
+        .env("BROT_DB", &s.db)
+        .env_remove("BROT_CONFIG")
+        .env_remove("BROT_OUTPUT")
+        .env_remove("BROT_SESSION")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("MUSE_SESSION_ID")
+        .env_remove("OPENCODE_SESSION_ID")
+        .env("CODEX_THREAD_ID", "lane-d-test")
+        .env("BROT_TEST_CHECKPOINT", "after-claim:pause")
+        .current_dir(&s.dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start brot");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while count(&s, "SELECT count(*) FROM clean_claims") == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the clean never claimed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let checks = || {
+        let mut args = vec!["object", "clean", id.as_str()];
+        args.extend(CLEAR);
+        cmd(&s, &args).assert().code(5).stderr(contains("BROT508"));
+        cmd(&s, &["object", "restore", &id])
+            .assert()
+            .code(5)
+            .stderr(contains("BROT508"));
+        cmd(&s, &["quarantine", "purge", "--yes"])
+            .assert()
+            .success();
+    };
+    let before = count(&s, "SELECT count(*) FROM action_log");
+    checks();
+    let after = count(&s, "SELECT count(*) FROM action_log");
+    let still = status(&s, &id);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(after, before, "nothing was written");
+    assert_eq!(still, "cleaning");
 }

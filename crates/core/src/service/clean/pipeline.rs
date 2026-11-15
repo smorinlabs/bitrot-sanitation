@@ -3,7 +3,7 @@
 //! A's seams), override gate (7), dry run (8), confirm (9), and lock,
 //! claim, verify, execute, finish (10).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{Value, json};
 
@@ -13,74 +13,21 @@ use crate::clean::contained::{self, Contained};
 use crate::clean::deny::DenyList;
 use crate::clean::overrides::{self, Gate, OverrideFlags};
 use crate::clean::plan_view::{self, PlanView, ViewInput};
-use crate::clean::quarantine::sweep::{self, SweepReport, SweepScope};
+use crate::clean::quarantine::sweep::{self, SweepScope};
 use crate::clean::sanity::{self, SanityReport};
-use crate::clean::{
-    ApprovedPlan, Checkpoint, CleanEnv, CleanPlan, End, RefusalKey, TypeCheck, mode,
-};
-use crate::config::{Config, DeleteMode};
+use crate::clean::{ApprovedPlan, Checkpoint, End, RefusalKey, TypeCheck, mode};
+use crate::config::DeleteMode;
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     BlockerState, NewQuarantineItem, ObjectId, ObjectRow, QuarantineItemId, QuarantineState,
     Source, Status,
 };
-use crate::ports::{CleanPorts, EvalPorts, GitRunPort, LockMode, LockName, Ports};
+use crate::ports::{CleanPorts, EvalPorts, LockMode, LockName};
 use crate::service::clean_tx::ClaimSpec;
 use crate::service::{CleanRequest, FreshDeps, Services, require_object};
 use crate::store::{self, StoreRead};
-use crate::types::{
-    CheckPorts, ClaimedItem, ExecCx, Locator, ObjectType, ObjectView, PlanPorts, TypeRegistry,
-};
-
-/// `mode::resolve`'s shape.
-type ModeFn = fn(Option<DeleteMode>, &str, &Config, bool) -> Result<Option<DeleteMode>, BrotError>;
-/// `contained::find`'s shape.
-type FindFn = fn(
-    &dyn StoreRead,
-    ObjectId,
-    &CleanPlan,
-    &SanityReport,
-    &TypeRegistry,
-    &Ports<'_>,
-) -> Result<Contained, BrotError>;
-/// `contained::cleaning_roots`'s shape.
-type CleaningRootsFn = fn(&dyn StoreRead) -> Result<Vec<(ObjectId, PathBuf)>, BrotError>;
-
-/// The other lanes' seams the pipeline calls, as one table, so the core
-/// tests can drive the pipeline past seams that are not built yet.
-pub(in crate::service) struct Seams {
-    /// `mode::resolve` (lane B).
-    pub mode: ModeFn,
-    /// `DenyList::build` (lane A).
-    pub deny: fn(&CleanEnv, &Config) -> Result<DenyList, BrotError>,
-    /// `sanity::run`, steps 6a–6d (lane A).
-    pub sanity: fn(&CleanPlan, &CheckPorts<'_>, &DenyList) -> Result<SanityReport, BrotError>,
-    /// `contained::find`, step 6e (lane A).
-    pub find: FindFn,
-    /// `contained::recheck`, step 10a item 1 (lane A).
-    pub recheck: fn(&dyn StoreRead, ObjectId, &CleanPlan, &Contained) -> Result<(), BrotError>,
-    /// `contained::cleaning_roots`, step 10a item 2 (lane A).
-    pub cleaning_roots: CleaningRootsFn,
-    /// `sweep::run`, step 10e (lane B).
-    pub sweep: fn(&SweepScope, &CleanPorts<'_>, &dyn StoreRead) -> Result<SweepReport, BrotError>,
-    /// `git::worktree_listed`, stage 1 for a `gone` worktree (lane C2).
-    pub worktree_listed: fn(&Path, &Path, &dyn GitRunPort) -> Result<bool, BrotError>,
-}
-
-impl Seams {
-    /// The real seams.
-    pub(in crate::service) const REAL: Seams = Seams {
-        mode: mode::resolve,
-        deny: DenyList::build,
-        sanity: sanity::run,
-        find: contained::find,
-        recheck: contained::recheck,
-        cleaning_roots: contained::cleaning_roots,
-        sweep: sweep::run,
-        worktree_listed: crate::clean::git::worktree_listed,
-    };
-}
+use crate::types::{CheckPorts, ClaimedItem, ExecCx, Locator, ObjectType, ObjectView, PlanPorts};
 
 /// The stage-7 flags of one command.
 pub(super) fn flags<'a>(caller: &Caller, req: &CleanRequest<'a>) -> OverrideFlags<'a> {
@@ -106,18 +53,12 @@ pub(super) fn signal(code: ErrorCode, what: &str) -> BrotError {
     BrotError::new(code, format!("interrupted; {what}"))
 }
 
-/// Whether `a` equals, contains, or lies under `b`.
-fn overlaps(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
-}
-
 /// One object's run, with everything the stages share.
 pub(super) struct Run<'r, 'a> {
     pub svc: &'r Services<'a>,
     pub caller: &'r Caller,
     pub req: &'r CleanRequest<'r>,
     pub ports: &'r CleanPorts<'r>,
-    pub seams: &'r Seams,
     pub flags: OverrideFlags<'r>,
 }
 
@@ -229,7 +170,7 @@ impl Run<'_, '_> {
             stored: row.status,
         };
         let machine_id = store::read(svc.store, |r| r.machine_id())?;
-        let mode = (self.seams.mode)(
+        let mode = mode::resolve(
             self.req.mode,
             t.key(),
             self.req.config,
@@ -250,10 +191,10 @@ impl Run<'_, '_> {
         let (sanity, contained) = if plan.roots.is_empty() && plan.captures.is_empty() {
             (SanityReport::default(), Contained::default())
         } else {
-            let deny = (self.seams.deny)(self.ports.env, self.req.config)?;
-            let sanity = (self.seams.sanity)(&plan, &self.check_ports(), &deny)?;
+            let deny = DenyList::build(self.ports.env, self.req.config)?;
+            let sanity = sanity::run(&plan, &self.check_ports(), &deny)?;
             let contained = store::read(svc.store, |r| {
-                (self.seams.find)(r, id, &plan, &sanity, svc.types, &svc.ports)
+                contained::find(r, id, &plan, &sanity, svc.types, &svc.ports)
             })?;
             (sanity, contained)
         };
@@ -303,7 +244,7 @@ impl Run<'_, '_> {
                 let (Some(repo), Some(path)) = (field("repo"), field("path")) else {
                     return Err(not_cleanable(format!("{id} is gone")));
                 };
-                if (self.seams.worktree_listed)(repo, path, self.ports.git)? {
+                if crate::clean::git::worktree_listed(repo, path, self.ports.git)? {
                     Ok(())
                 } else {
                     Err(not_cleanable(format!(
@@ -387,6 +328,7 @@ impl Run<'_, '_> {
         // Plan risk 1: from step 10a to step 10e, a signal neither fails a
         // commit nor ends a busy wait; this run checks it at its own points.
         let _deferral = ports.signals.defer();
+        self.lock_dir_is_resolved(id)?;
         let lock = match ports
             .locks
             .try_lock(LockName::Object(id), LockMode::Exclusive)
@@ -435,10 +377,34 @@ impl Run<'_, '_> {
             };
             // Best effort: what is left is swept again by `doctor --fix`,
             // and the clean's own outcome is already decided.
-            let _ = store::read(self.svc.store, |r| (self.seams.sweep)(&scope, ports, r));
+            let _ = store::read(self.svc.store, |r| sweep::run(&scope, ports, r));
         }
         drop(lock);
         result
+    }
+
+    /// `<db-dir>` was resolved when the process started, possibly before
+    /// the database existed. The store is open now, so the database file
+    /// exists: prove that `<db-dir>` is still the directory of its
+    /// `realpath`, so two processes never take one object's lock in two
+    /// directories (design §9 "Identifiers"). Fail closed otherwise.
+    fn lock_dir_is_resolved(&self, id: ObjectId) -> Result<(), BrotError> {
+        let env = self.ports.env;
+        let fs = self.svc.ports.fs;
+        let dir = fs.realpath(&env.db_dir);
+        let file = fs.realpath(&env.db_file);
+        match (&dir, &file) {
+            (Ok(d), Ok(f)) if *d == env.db_dir && f.parent() == Some(env.db_dir.as_path()) => {
+                Ok(())
+            }
+            _ => Err(claim_refused(format!(
+                "{id} was not locked: the database directory {} is not the directory of \
+                 the resolved database {}; nothing was claimed",
+                env.db_dir.display(),
+                env.db_file.display()
+            ))
+            .with_hint("run the command again")),
+        }
     }
 
     /// Step 10a: the re-reads (items 1 and 2) and the claim (item 3), in
@@ -484,7 +450,7 @@ impl Run<'_, '_> {
                 )));
             }
             if has_roots {
-                (self.seams.recheck)(tx, id, plan, &p.contained)?;
+                contained::recheck(tx, id, plan, &p.contained)?;
                 self.reserved(tx, id, p)?;
             }
             let actor = svc.actor(tx, self.caller, &now)?;
@@ -527,8 +493,13 @@ impl Run<'_, '_> {
         let group: Vec<ObjectId> = std::iter::once(id)
             .chain(p.contained.joining.iter().copied())
             .collect();
-        for (other, path) in (self.seams.cleaning_roots)(r)? {
-            if !group.contains(&other) && roots.iter().any(|root| overlaps(&path, root)) {
+        for (other, path) in contained::cleaning_roots(r)? {
+            let one = [(other, path.clone())];
+            let overlap = roots.iter().any(|root| {
+                contained::lies_under(root, &one).is_some()
+                    || contained::lies_under(&path, &[(other, root.to_path_buf())]).is_some()
+            });
+            if !group.contains(&other) && overlap {
                 return Err(claim_refused(format!(
                     "{other} is being cleaned and overlaps {}; nothing was claimed",
                     path.display()
@@ -594,22 +565,34 @@ impl Run<'_, '_> {
         };
         // Step 10d.
         let end = outcome.end.unwrap_or(End::Cleaned);
-        // The effects' own record (`{"effects": [...]}` from the shared
-        // interpreter) at the top level, beside what the pipeline adds.
-        let mut detail = json!({
-            "mode": p.approved.plan.mode.map(DeleteMode::as_str),
-            "backup_refs": p.approved.plan.backup_refs.iter()
-                .map(|r| json!({ "name": r.name, "sha": r.target }))
-                .collect::<Vec<_>>(),
-            "cleared": p.approved.cleared,
-        });
-        match (&mut detail, outcome.detail) {
-            (Value::Object(d), Value::Object(effects)) => d.extend(effects),
-            (Value::Object(d), other) => {
+        // The effects' own record at the top level (the shared interpreter
+        // gives `{"effects": [...]}`; an effect that ends the clean gives
+        // its own keys). The pipeline's `mode` and `cleared` win; an
+        // effect's own `backup_refs` (with the SHAs it wrote) is kept.
+        let mut detail = match outcome.detail {
+            Value::Object(d) => d,
+            other => {
+                let mut d = serde_json::Map::new();
                 d.insert("effects".to_owned(), other);
+                d
             }
-            _ => {}
-        }
+        };
+        detail.insert(
+            "mode".to_owned(),
+            json!(p.approved.plan.mode.map(DeleteMode::as_str)),
+        );
+        detail.insert("cleared".to_owned(), json!(p.approved.cleared));
+        detail.entry("backup_refs").or_insert_with(|| {
+            json!(
+                p.approved
+                    .plan
+                    .backup_refs
+                    .iter()
+                    .map(|r| json!({ "name": r.name, "sha": r.target }))
+                    .collect::<Vec<_>>()
+            )
+        });
+        let detail = Value::Object(detail);
         ports.checkpoints.reach(Checkpoint::BeforeFinish);
         let now = self.svc.now();
         store::write(self.svc.store, |tx| {

@@ -60,8 +60,9 @@ pub struct CleanRequest<'a> {
 pub struct CleanResult {
     /// The object.
     pub id: ObjectId,
-    /// `cleaned`, `quarantined`, `released`, `planned` (a dry run),
-    /// `printed` (a print-only plan), or `refused`.
+    /// `cleaned`, `quarantined`, `planned` (a dry run), `printed` (a
+    /// print-only plan), or `refused` (in a batch; a released attempt is
+    /// `refused` with the code it stopped with).
     pub outcome: String,
     /// The error code this object exits with, if it failed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -175,16 +176,6 @@ impl Services<'_> {
         req: &CleanRequest<'_>,
         ports: &CleanPorts<'_>,
     ) -> Result<CleanReport, BrotError> {
-        self.object_clean_with(caller, req, ports, &pipeline::Seams::REAL)
-    }
-
-    fn object_clean_with(
-        &self,
-        caller: &Caller,
-        req: &CleanRequest<'_>,
-        ports: &CleanPorts<'_>,
-        seams: &pipeline::Seams,
-    ) -> Result<CleanReport, BrotError> {
         let flags = pipeline::flags(caller, req);
         crate::clean::overrides::validate(&flags)?;
         let batch = req.ids.len() > 1;
@@ -204,7 +195,6 @@ impl Services<'_> {
                 caller,
                 req,
                 ports,
-                seams,
                 flags,
             };
             let result = match run.clean_one(id) {

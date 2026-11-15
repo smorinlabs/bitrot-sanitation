@@ -23,9 +23,13 @@ pub fn clean_env(
     brot_config: Option<&Path>,
 ) -> std::io::Result<CleanEnv> {
     let db_dir = crate::paths::db_dir(db)?;
-    let name = db
-        .file_name()
-        .map_or_else(|| "brot.db".into(), OsString::from);
+    // The resolved file when it exists (a link may have another name than
+    // its target); before the first open, the name as given.
+    let name = std::fs::canonicalize(db)
+        .ok()
+        .and_then(|real| real.file_name().map(OsString::from))
+        .or_else(|| db.file_name().map(OsString::from))
+        .unwrap_or_else(|| "brot.db".into());
     let mut config_paths = vec![dirs.config_dir().to_path_buf()];
     config_paths.extend(crate::config::system_files(xdg_config_dirs));
     config_paths.extend(brot_config.map(Path::to_path_buf));

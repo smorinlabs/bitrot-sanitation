@@ -148,3 +148,26 @@ fn t06_migrate_lock_and_backups_follow_the_resolved_database_path() {
         "nothing is created beside the link"
     );
 }
+
+/// Two spellings of one lock directory, one through a symlinked ancestor,
+/// lock the same file: a `<db-dir>` resolved before and after its parent
+/// existed can never split an object's lock.
+#[test]
+fn t06_a_lock_spelled_through_a_symlinked_ancestor_is_the_same_lock() {
+    let _serial = serial();
+    let real = support::temp_dir("lock-real");
+    let link = support::temp_dir("lock-link").join("via");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let a = FileLocks {
+        dir: real.join("data/locks"),
+    };
+    let b = FileLocks {
+        dir: link.join("data/locks"),
+    };
+    let name = LockName::Object(ObjectId(5));
+    let held = a.try_lock(name, LockMode::Exclusive).unwrap();
+    assert!(held.is_some());
+    assert!(b.try_lock(name, LockMode::Exclusive).unwrap().is_none());
+    drop(held);
+    assert!(b.try_lock(name, LockMode::Exclusive).unwrap().is_some());
+}
