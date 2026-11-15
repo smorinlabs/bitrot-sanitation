@@ -2,4 +2,4 @@
 source: crates/cli/src/db.rs
 expression: "to.ok(&[\"brot\", \"db\", \"import\", \"--file\", \"/in.json\", \"--json\"])"
 ---
-{"import":{"action":"act_6","check_commands_dropped":[],"exported_at":"2026-11-12T09:00:00.005Z","rows":{"action_log":5,"blockers":0,"hook_events":0,"notes":0,"object_links":0,"objects":3,"quarantine_items":0,"registrations":3,"session_links":0,"sessions":0},"source_machine_id":"00000000-0000-4000-8000-000000000000"}}
+{"import":{"action":"act_6","check_commands_dropped":[],"exported_at":"2026-11-12T09:00:00.005Z","rows":{"action_log":5,"blockers":0,"clean_claims":0,"hook_events":0,"notes":0,"object_links":0,"objects":3,"quarantine_items":0,"registrations":3,"session_links":0,"sessions":0},"source_machine_id":"00000000-0000-4000-8000-000000000000"}}

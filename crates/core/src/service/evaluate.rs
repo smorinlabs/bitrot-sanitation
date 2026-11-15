@@ -191,7 +191,7 @@ impl Services<'_> {
     /// and last result stay as they are.
     ///
     /// # Errors
-    /// Storage failure; `BROT901`/`BROT902` after a signal.
+    /// Storage failure; `BROT901` to `BROT903` after a signal.
     pub fn blocker_refresh(
         &self,
         caller: &Caller,

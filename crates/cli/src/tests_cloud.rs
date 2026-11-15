@@ -48,14 +48,19 @@ fn deliverable_clean_prints_the_delete_command_and_runs_nothing() {
         register(&h, &["--check-command", CHECK]),
         "obj_1  cloud  gcp/my-proj/us-central1/run.service/api  active  (human)\n"
     );
-    let expected = "obj_1 is a cloud resource; brot does not delete it. Run:\n  \
-                    gcloud run services delete api --project my-proj --region us-central1\n\
-                    set by: human at 2026-11-12T09:00:00.000Z\n\
-                    then: brot object mark-cleaned obj_1\n";
-    assert_eq!(h.ok(&["brot", "object", "clean", "obj_1"]), expected);
+    // Through the P05 pipeline: a print-only plan, the same in a dry run
+    // but for the outcome (`planned`, not `printed`).
+    let plan = "  mode: not applicable\n  \
+                run: gcloud run services delete api --project my-proj --region us-central1\n  \
+                set by: human at 2026-11-12T09:00:00.000Z\n  \
+                then: brot object mark-cleaned obj_1\n";
+    assert_eq!(
+        h.ok(&["brot", "object", "clean", "obj_1"]),
+        format!("obj_1 printed\n{plan}")
+    );
     assert_eq!(
         h.ok(&["brot", "object", "clean", "obj_1", "--dry-run"]),
-        expected
+        format!("obj_1 planned\n{plan}")
     );
     assert_eq!(
         h.ok(&["brot", "object", "clean", "obj_1", "-o", "name"]),
@@ -65,7 +70,11 @@ fn deliverable_clean_prints_the_delete_command_and_runs_nothing() {
     insta::assert_json_snapshot!("cloud_clean", doc);
     let line = h.ok(&["brot", "object", "clean", "obj_1", "-o", "jsonl"]);
     assert_eq!(line.lines().count(), 1);
-    assert_eq!(json(&line), doc);
+    assert_eq!(
+        json(&line),
+        doc["clean"]["objects"][0],
+        "one line per object"
+    );
     assert!(h.command.calls().is_empty(), "nothing was run");
     let v = json(&h.ok(&["brot", "object", "view", "obj_1", "-o", "json"]));
     assert_eq!(v["object"]["status"], "active", "clean changed nothing");
@@ -136,7 +145,7 @@ fn table_output_replaces_control_characters_in_commands() {
     let clean = h.ok(&["brot", "object", "clean", "obj_1"]);
     assert_eq!(
         clean.lines().count(),
-        4,
+        5,
         "an argument's newline cannot add a line"
     );
 }
@@ -325,11 +334,6 @@ fn registration_and_update_flags_are_checked() {
         "--type",
         "file",
     ]);
-    assert_eq!(
-        h.err(&["brot", "object", "clean", "obj_1"]),
-        "BROT201",
-        "only cloud objects are cleaned before P05"
-    );
     assert_eq!(h.err(&["brot", "object", "update", "obj_1"]), "BROT201");
     register(&h, &[]);
     assert_eq!(

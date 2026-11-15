@@ -118,6 +118,8 @@ fn request<'a>(
         database: database(),
         harness_config: config(),
         scoped: false,
+        clean: None,
+        assume_lost: None,
     }
 }
 

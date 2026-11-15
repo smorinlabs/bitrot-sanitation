@@ -1,9 +1,10 @@
 //! `snapshot`, `import_tables`, and `prune_objects` for [`State`].
 //!
 //! Rows use the SQLite column names. The fake models fewer columns than the
-//! schema (no `notes.id`, `session_links.created_at`, or the session columns
-//! no primitive writes) and
-//! holds no `quarantine_items`; it emits and accepts only what it models.
+//! schema (no `notes.id`, `session_links.created_at`, the session columns
+//! no primitive writes, or a `quarantine_items.method` other than
+//! `rename`, the only one P05 writes); it emits and accepts only what it
+//! models.
 
 use std::str::FromStr;
 
@@ -13,8 +14,9 @@ use super::{State, constraint};
 use crate::dbio::{ID_FLOOR_PREFIX, Row, Snapshot, TABLES, Tables, id_floor};
 use crate::error::BrotError;
 use crate::model::{
-    ActionId, ActionRow, BlockerId, BlockerRow, HookEventRow, NoteRow, ObjectCommands, ObjectId,
-    ObjectRow, RegistrationId, RegistrationRow, SessionId, SessionLinkRow, SessionRow,
+    ActionId, ActionRow, BlockerId, BlockerRow, ClaimRow, HookEventRow, NoteRow, ObjectCommands,
+    ObjectId, ObjectRow, QuarantineItemId, QuarantineRow, RegistrationId, RegistrationRow,
+    SessionId, SessionLinkRow, SessionRow,
 };
 use crate::store::{StoreRead, StoreResult, StoreTx};
 
@@ -147,7 +149,40 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
             })
             .collect(),
     );
-    t.insert("quarantine_items".to_owned(), Vec::new());
+    t.insert(
+        "quarantine_items".to_owned(),
+        s.quarantine
+            .iter()
+            .map(|x| {
+                row(json!({
+                    "id": x.id.0, "object_id": x.object_id.0,
+                    "original_path": x.original_path, "quarantine_path": x.quarantine_path,
+                    "method": "rename", "state": x.state.as_str(), "created_at": x.created_at,
+                    "moved_at": x.moved_at, "closed_at": x.closed_at,
+                    "attempt_token": x.attempt_token, "area_id": x.area_id,
+                    "capture_started_at": x.capture_started_at, "verified_at": x.verified_at,
+                    "destroy_started_at": x.destroy_started_at,
+                    "restore_started_at": x.restore_started_at,
+                }))
+            })
+            .collect(),
+    );
+    t.insert(
+        "clean_claims".to_owned(),
+        s.claims
+            .iter()
+            .map(|x| {
+                row(json!({
+                    "object_id": x.object_id.0, "leader_id": x.leader_id.0,
+                    "prior_status": x.prior_status.as_str(), "prior_reason": x.prior_reason,
+                    "session_id": x.session_id.map(|i| i.0),
+                    "mode": x.mode.map(crate::config::DeleteMode::as_str),
+                    "backup_ref": x.backup_ref, "effect_started_at": x.effect_started_at,
+                    "created_at": x.created_at,
+                }))
+            })
+            .collect(),
+    );
     t.insert(
         "hook_events".to_owned(),
         s.hook_events
@@ -575,6 +610,84 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
             });
             Ok(())
         }
+        "quarantine_items" => {
+            c.check(&[
+                "id",
+                "object_id",
+                "original_path",
+                "quarantine_path",
+                "method",
+                "state",
+                "created_at",
+                "moved_at",
+                "closed_at",
+                "attempt_token",
+                "area_id",
+                "capture_started_at",
+                "verified_at",
+                "destroy_started_at",
+                "restore_started_at",
+            ])?;
+            if c.str("method")? != "rename" {
+                return Err(constraint(
+                    "the in-memory store holds only quarantine_items with method 'rename'",
+                ));
+            }
+            let id = QuarantineItemId(c.int("id")?);
+            unique(s.quarantine.iter().any(|x| x.id == id), table)?;
+            let object_id = ObjectId(c.int("object_id")?);
+            s.require_object(object_id)?;
+            let q = QuarantineRow {
+                id,
+                object_id,
+                original_path: c.str("original_path")?,
+                quarantine_path: c.str("quarantine_path")?,
+                state: c.parsed("state")?,
+                created_at: c.str("created_at")?,
+                moved_at: c.opt_str("moved_at")?,
+                closed_at: c.opt_str("closed_at")?,
+                attempt_token: c.opt_str("attempt_token")?,
+                area_id: c.opt_str("area_id")?,
+                capture_started_at: c.opt_str("capture_started_at")?,
+                verified_at: c.opt_str("verified_at")?,
+                destroy_started_at: c.opt_str("destroy_started_at")?,
+                restore_started_at: c.opt_str("restore_started_at")?,
+            };
+            if q.state.is_live()
+                && s.quarantine
+                    .iter()
+                    .any(|x| x.object_id == object_id && x.state.is_live())
+            {
+                return Err(crate::store::live_row_taken(object_id));
+            }
+            s.quarantine.push(q);
+            Ok(())
+        }
+        "clean_claims" => {
+            c.check(&[
+                "object_id",
+                "leader_id",
+                "prior_status",
+                "prior_reason",
+                "session_id",
+                "mode",
+                "backup_ref",
+                "effect_started_at",
+                "created_at",
+            ])?;
+            let claim = ClaimRow {
+                object_id: ObjectId(c.int("object_id")?),
+                leader_id: ObjectId(c.int("leader_id")?),
+                prior_status: c.parsed("prior_status")?,
+                prior_reason: c.str("prior_reason")?,
+                session_id: c.opt_int("session_id")?.map(SessionId),
+                mode: c.opt_parsed("mode")?,
+                backup_ref: c.opt_str("backup_ref")?,
+                effect_started_at: c.opt_str("effect_started_at")?,
+                created_at: c.str("created_at")?,
+            };
+            s.insert_claim(&claim)
+        }
         _ => Err(constraint(format!(
             "the in-memory store holds no {table} rows"
         ))),
@@ -615,6 +728,7 @@ fn import_all(s: &mut State, tables: &Tables) -> StoreResult<()> {
     s.blockers.sort_by_key(|x| x.id);
     s.actions.sort_by_key(|x| x.id);
     s.hook_events.sort_by_key(|x| x.id);
+    s.quarantine.sort_by_key(|x| x.id);
     Ok(())
 }
 
@@ -650,6 +764,9 @@ pub(super) fn prune_objects(s: &mut State, ids: &[ObjectId]) -> StoreResult<()> 
     s.notes.retain(|n| !gone(&n.object_id));
     s.object_links.retain(|l| !gone(&l.src) && !gone(&l.dst));
     s.blockers.retain(|b| !gone(&b.object_id));
+    s.quarantine.retain(|q| !gone(&q.object_id));
+    s.claims
+        .retain(|c| !gone(&c.object_id) && !gone(&c.leader_id));
     s.objects.retain(|o| !gone(&o.id));
     Ok(())
 }

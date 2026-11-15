@@ -78,4 +78,21 @@ impl ObjectType for PrType {
             Err(e) => Tri::Unknown(format!("checking {}: {e}", cond.reference)),
         }
     }
+
+    fn check(
+        &self,
+        obj: &super::ObjectView<'_>,
+        ports: &super::CheckPorts<'_>,
+    ) -> Result<crate::clean::TypeCheck, BrotError> {
+        crate::clean::forge::check(obj, ports)
+    }
+
+    fn plan_clean(
+        &self,
+        obj: &super::ObjectView<'_>,
+        _mode: crate::config::DeleteMode,
+        ports: &super::PlanPorts<'_>,
+    ) -> Result<crate::clean::CleanPlan, BrotError> {
+        crate::clean::forge::plan_clean(obj, ports)
+    }
 }

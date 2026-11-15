@@ -8,6 +8,16 @@ use bitrot_sanitation::sqlite::{SqliteStore, latest_version};
 use bitrot_sanitation_core::ErrorCode;
 use rusqlite::Connection;
 
+/// What migration 4 adds, taken away again: turns a fresh database into a
+/// v3 one (design §3.2 "Migration 4").
+const UNDO_V4: &str = "DROP INDEX quarantine_items_one_live; DROP TABLE clean_claims; \
+     ALTER TABLE quarantine_items DROP COLUMN attempt_token; \
+     ALTER TABLE quarantine_items DROP COLUMN area_id; \
+     ALTER TABLE quarantine_items DROP COLUMN capture_started_at; \
+     ALTER TABLE quarantine_items DROP COLUMN verified_at; \
+     ALTER TABLE quarantine_items DROP COLUMN destroy_started_at; \
+     ALTER TABLE quarantine_items DROP COLUMN restore_started_at;";
+
 fn user_version(db: &std::path::Path) -> i64 {
     Connection::open(db)
         .expect("open database")
@@ -50,6 +60,7 @@ fn a_v1_database_upgrades_to_latest() {
     let db = support::fresh_db("v1");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V4).unwrap();
     conn.execute_batch(
         "DROP TRIGGER action_log_no_replace; DROP INDEX notes_object_id; \
          DROP INDEX object_links_dst; DROP INDEX quarantine_items_object_id; \
@@ -89,6 +100,7 @@ fn a_v2_database_upgrades_to_v3_with_a_backup() {
     let db = support::fresh_db("v2");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V4).unwrap();
     conn.execute_batch(
         "DROP INDEX IF EXISTS notes_object_id; DROP INDEX IF EXISTS object_links_dst; \
          DROP INDEX IF EXISTS quarantine_items_object_id; PRAGMA user_version = 2;",
@@ -97,7 +109,7 @@ fn a_v2_database_upgrades_to_v3_with_a_backup() {
     drop(conn);
 
     drop(SqliteStore::open(&db).unwrap());
-    assert_eq!(user_version(&db), 3);
+    assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
     let indexes: Vec<String> = {
         let conn = Connection::open(&db).unwrap();
         let mut stmt = conn
@@ -194,6 +206,169 @@ fn racing_migrators_write_one_backup_and_both_succeed() {
         assert_eq!(backups.len(), 1, "round {round}: {backups:?}");
         assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
     }
+}
+
+/// P05-TS24: a v3 database (as released in 0.4.x) gains migration 4: the
+/// `clean_claims` table, the six `quarantine_items` columns and the
+/// one-live index, with a v3 backup taken first; its rows are kept.
+#[test]
+fn a_v3_database_upgrades_to_v4_with_a_backup() {
+    let db = support::fresh_db("v3");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V4).unwrap();
+    conn.execute_batch(
+        "INSERT INTO objects VALUES (1,'file',NULL,'file:/w/a','{\"path\":\"/w/a\"}','cleaned',\
+         0,0,'2026-11-01T00:00:00.000Z','marked cleaned',NULL,NULL,NULL,\
+         '2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z'); \
+         INSERT INTO quarantine_items VALUES (1,1,'/w/a','/q/a','rename','purged',\
+         '2026-11-01T00:00:00.000Z','2026-11-01T00:00:01.000Z','2026-11-02T00:00:00.000Z'); \
+         PRAGMA user_version = 3;",
+    )
+    .unwrap();
+    drop(conn);
+
+    drop(SqliteStore::open(&db).unwrap());
+    assert_eq!(user_version(&db), 4);
+    let conn = Connection::open(&db).unwrap();
+    let columns = |table: &str| -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+            .unwrap();
+        stmt.query_map([table], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        columns("clean_claims"),
+        [
+            "object_id",
+            "leader_id",
+            "prior_status",
+            "prior_reason",
+            "session_id",
+            "mode",
+            "backup_ref",
+            "effect_started_at",
+            "created_at",
+        ]
+    );
+    assert_eq!(
+        columns("quarantine_items")[9..],
+        [
+            "attempt_token",
+            "area_id",
+            "capture_started_at",
+            "verified_at",
+            "destroy_started_at",
+            "restore_started_at",
+        ]
+    );
+    let index: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'index' \
+             AND name = 'quarantine_items_one_live'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(index, 1);
+    let kept: (String, Option<String>) = conn
+        .query_row(
+            "SELECT state, attempt_token FROM quarantine_items WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(kept, ("purged".to_owned(), None));
+    let backups = support::files_in(&db.parent().unwrap().join("backups"));
+    assert!(
+        backups.iter().any(|b| b
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("brot-v3-")),
+        "{backups:?}"
+    );
+}
+
+/// P05-TS24: the one-live index refuses a second `pending` or `held` row
+/// for one object at the SQL level, and allows any number of ended ones.
+#[test]
+fn a_second_live_quarantine_row_is_refused_by_the_schema() {
+    let db = support::fresh_db("one-live");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO objects VALUES (1,'file',NULL,'file:/w/a','{}','cleaning',0,0,\
+         't','cleaning',NULL,NULL,NULL,'t','t');",
+    )
+    .unwrap();
+    let row = |state: &str| {
+        conn.execute(
+            "INSERT INTO quarantine_items (object_id, original_path, quarantine_path, method, \
+             state, created_at) VALUES (1, '/w/a', '/q/a', 'rename', ?1, 't')",
+            [state],
+        )
+    };
+    for ended in ["abandoned", "restored", "purged", "abandoned"] {
+        row(ended).unwrap();
+    }
+    row("pending").unwrap();
+    for live in ["pending", "held"] {
+        let err = row(live).unwrap_err().to_string();
+        assert!(err.contains("UNIQUE"), "{live}: {err}");
+    }
+    let err = conn
+        .execute(
+            "INSERT INTO clean_claims (object_id, leader_id, prior_status, prior_reason, \
+             created_at) VALUES (1, 1, 'blocked', 'r', 't')",
+            [],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("CHECK"), "{err}");
+}
+
+/// The dry-run open (design §9.3): nothing is created, a schema behind is
+/// reported, and every write fails.
+#[test]
+fn the_read_only_open_never_creates_migrates_or_writes() {
+    use bitrot_sanitation::sqlite::{Cancelled, Unmigrated};
+    use bitrot_sanitation_core::store::{self, Store};
+    use std::sync::Arc;
+    use std::time::Duration;
+    let never: Cancelled = Arc::new(|| false);
+    let open = |db: &std::path::Path| {
+        SqliteStore::open_read_only(db, Duration::from_millis(100), Arc::clone(&never))
+    };
+    let db = support::fresh_db("read-only");
+    assert!(matches!(open(&db), Ok(Unmigrated::Missing)));
+    assert!(!db.exists() && !db.parent().unwrap().join("backups").exists());
+    drop(SqliteStore::open(&db).unwrap());
+    let Ok(Unmigrated::Current(store)) = open(&db) else {
+        panic!("a current database opens");
+    };
+    assert!(store::read(&store, |r| r.machine_id()).is_ok());
+    let write = store.write(&mut |tx| {
+        tx.insert_session(
+            bitrot_sanitation_core::model::Harness::Codex,
+            "t",
+            bitrot_sanitation_core::model::StartSource::Unknown,
+            "t",
+        )
+        .map(drop)
+    });
+    assert!(write.is_err(), "a read-only store refuses writes");
+    drop(store);
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 3;")
+        .unwrap();
+    assert!(matches!(open(&db), Ok(Unmigrated::Behind(3))));
+    assert_eq!(user_version(&db), 3, "nothing migrated");
 }
 
 /// The migration fixture snapshot of `sqlite_schema` (P02 automated

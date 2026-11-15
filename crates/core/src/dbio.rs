@@ -21,7 +21,7 @@ pub const FORMAT: &str = "brot-export";
 pub const FORMAT_VERSION: u32 = 1;
 
 /// Every table, parents before children (the import order).
-pub const TABLES: [&str; 11] = [
+pub const TABLES: [&str; 12] = [
     "meta",
     "sessions",
     "session_links",
@@ -31,6 +31,7 @@ pub const TABLES: [&str; 11] = [
     "object_links",
     "blockers",
     "quarantine_items",
+    "clean_claims",
     "hook_events",
     "action_log",
 ];
@@ -279,6 +280,8 @@ pub enum KeepReason {
     BlockerReference,
     /// It has a `pending` or `held` quarantine item.
     Quarantined,
+    /// It has a `clean_claims` row, or leads a claim group (design §3.2).
+    Claimed,
     /// Its rows changed between the export and the delete, so the export
     /// would not hold what the delete removes.
     ChangedDuringPrune,
@@ -310,6 +313,8 @@ struct Index<'t> {
     last: HashMap<i64, &'t str>,
     /// Objects with a `pending` or `held` quarantine item.
     quarantined: HashSet<i64>,
+    /// Objects with a `clean_claims` row, as the claimed object or leader.
+    claimed: HashSet<i64>,
     /// `dst -> srcs` of `depends_on` links.
     depended_on_by: HashMap<i64, Vec<i64>>,
     /// `src -> dsts` of `depends_on` links.
@@ -330,6 +335,7 @@ impl<'t> Index<'t> {
             objects: Vec::new(),
             last: HashMap::new(),
             quarantined: HashSet::new(),
+            claimed: HashSet::new(),
             depended_on_by: HashMap::new(),
             depends_on: HashMap::new(),
             named_by: HashMap::new(),
@@ -356,6 +362,14 @@ impl<'t> Index<'t> {
                 && let Some(o) = int(q, "object_id")
             {
                 ix.quarantined.insert(o);
+            }
+        }
+        for c in rows_of(tables, "clean_claims") {
+            *visits += 1;
+            for col in ["object_id", "leader_id"] {
+                if let Some(o) = int(c, col) {
+                    ix.claimed.insert(o);
+                }
             }
         }
         for l in rows_of(tables, "object_links") {
@@ -431,7 +445,8 @@ impl<'t> Index<'t> {
 /// and its newest action-log entry is before `cutoff` (an object with no
 /// entry does not qualify). A qualifying object is kept when a surviving
 /// object depends on it, an open `object-cleaned` blocker names it, or it
-/// has a `pending` or `held` quarantine item.
+/// has a `pending` or `held` quarantine item or a `clean_claims` row
+/// (design §3.2).
 #[must_use]
 pub fn prune_plan(tables: &Tables, cutoff: &str) -> PrunePlan {
     prune_plan_counted(tables, cutoff, &mut 0)
@@ -450,7 +465,9 @@ pub fn prune_plan_counted(tables: &Tables, cutoff: &str, visits: &mut usize) -> 
         if !ix.last.get(&id).is_some_and(|ts| *ts < cutoff) {
             continue;
         }
-        if ix.quarantined.contains(&id) {
+        if ix.claimed.contains(&id) {
+            kept.push((ObjectId(id), KeepReason::Claimed));
+        } else if ix.quarantined.contains(&id) {
             kept.push((ObjectId(id), KeepReason::Quarantined));
         } else {
             set.insert(id);
@@ -465,13 +482,14 @@ pub fn prune_plan_counted(tables: &Tables, cutoff: &str, visits: &mut usize) -> 
 }
 
 /// The tables that hold an object's rows, and the columns that name it.
-const OBJECT_COLUMNS: [(&str, &[&str]); 7] = [
+const OBJECT_COLUMNS: [(&str, &[&str]); 8] = [
     ("objects", &["id"]),
     ("registrations", &["object_id"]),
     ("notes", &["object_id"]),
     ("object_links", &["src", "dst"]),
     ("blockers", &["object_id"]),
     ("quarantine_items", &["object_id"]),
+    ("clean_claims", &["object_id", "leader_id"]),
     ("action_log", &["object_id"]),
 ];
 
@@ -733,6 +751,25 @@ mod tests {
             } else {
                 assert_eq!(ids(&p.prune), [1, 2], "{state}");
             }
+        }
+    }
+
+    #[test]
+    fn plan_never_prunes_an_object_with_a_claim_row_or_leading_a_claim_group() {
+        for (col, kept) in [("object_id", 1), ("leader_id", 2)] {
+            let row = if col == "object_id" {
+                serde_json::json!([{ "object_id": 1, "leader_id": 3 }])
+            } else {
+                serde_json::json!([{ "object_id": 3, "leader_id": 2 }])
+            };
+            let t = plan_tables(&[("clean_claims", row)]);
+            let p = prune_plan(&t, "2026-11-01T00:00:00.000Z");
+            assert_eq!(
+                p.kept,
+                [(crate::model::ObjectId(kept), KeepReason::Claimed)],
+                "{col}"
+            );
+            assert!(!ids(&p.prune).contains(&kept), "{col}");
         }
     }
 

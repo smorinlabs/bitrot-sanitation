@@ -184,7 +184,7 @@ error[BROT201]: 'brot object' requires a subcommand
       - `doctor --discover` lists every candidate even when one is malformed, and prints register commands that work as printed. The fork hint survives a continued fork. Session object counts ignore objects a session only evaluated.
       - A project config file may not set `delete.quarantine-retention`.
       - Second round, found when the reviewers verified the fixes: patch equivalence can no longer prove a merge when the recorded work is a merge commit; a satisfied fresh-branch blocker stays satisfied when its branch is synced to the base (the result is `unknown`); amended or squashed work that was then merged stays unsatisfied, with advice to resolve by hand (known limit); a recorded commit that no longer exists gives `unknown` with a plain reason. Migration 3 adds indexes on `notes(object_id)`, `object_links(dst)` and `quarantine_items(object_id)`, so `db prune` stays fast when notes and links survive (24,000 objects: 55 s before, 2.6 s after). Report-only `doctor` leaves a schema-behind database file byte-identical.
-- [>] [P03-T09] Known limit, carried to P05 (the deletion design defines the volume identity it needs): after a parent directory is deleted (for example `rm -rf` of a temp directory), the objects inside read as `unknown` and stay in their status until `brot object mark-cleaned <id>`. Telling a deleted directory from an unmounted volume needs the volume identity recorded at registration, which the deletion design (P05) defines.
+- [-] [P03-T09] Known limit, not carried into P05: revision 3 of the deletion design records no volume identity, so after a parent directory is deleted (for example `rm -rf` of a temp directory) the objects inside read as `unknown` and stay in their status until `brot object mark-cleaned <id>`. Telling a deleted directory from an unmounted volume needs a volume identity recorded at registration; a later project would have to record one.
 - [x] Regression Test Status
       307 tests pass (`just all`), plus `just test-slow` and `just msrv`; CI green on macOS, Ubuntu and the MSRV floor. Two independent reviewers verified every fix against their own reproductions and reported nothing above nit level on the final head.
 
@@ -298,6 +298,614 @@ no checked blockers to evaluate in scope
 
 ---
 
+## [x] Project P05: Safe delete for local and git-remote types (v0.5.0)
+**Goal/Requirement**: The full sanity-pass and clean pipeline for files, directories, worktrees, local branches and PRs, with quarantine, trash, and hard modes. For a remote branch, `object clean` prints the leased push for a person to run.
+- Requirements: FR-OBJ-4c, 7c; FR-DEL-1 to FR-DEL-14 (including 3a); NFR-2 (git-remote cleanup). Two parts are deferred by the owner's decision of 2026-11-14 and are departures in design §9.7: the cross-volume copy of FR-DEL-14 (project P10) and the delete of a remote branch of FR-DEL-7 (project P11).
+- Design: §2 (status rules), §3.2 (migration 4), §6.2, §6.3, §8.3 (recovery by phase markers, `--assume-lost`), §9 (with the §9.0 threat model and owner decisions), §12 (`--assume-lost`, `quarantine purge <id>`), §13 (deny list, mounts, modes, quarantine areas, project-config limits), §14 (`BROT509`), §18 (V10, V12, V13, V16).
+- A file or directory is quarantined, trashed or hard-deleted. A quarantine is one exclusive rename on the item's own volume: into the central area when the item is on that volume, and otherwise into an area beside the item, where it stays held. Nothing is copied.
+- A worktree is deleted with `git worktree remove` after the checks and is never quarantined. Files git ignores are deleted with it (owner decision, 2026-11-14).
+- A local branch is deleted with a backup ref. A PR is closed. A remote branch is not deleted by brot: `object clean` runs nothing, prints the leased push, and asks for `brot object mark-cleaned <id>` afterwards, as for a cloud object.
+
+**Out of Scope**
+- Cloud deletion (OOS-4); worktree archive mode and a stored cleanup policy (T4 C-2, C-4; see design §15).
+- The cross-volume copy into the central area, FR-DEL-14's "copy, then verify, then delete": deferred to project P10. An item on another volume stays quarantined beside its original.
+- brot deleting a remote branch itself (FR-DEL-7), with the fetch, the backup ref and the leased push: deferred to project P11.
+- Cleaning a hand-deleted worktree whose administrative entry holds submodule repositories: deferred to project P12. brot refuses such an entry and names the git command that drops it.
+- A volume identity recorded at registration (P03-T09): the design records none, so an object under a deleted parent directory reads as `unknown` until `brot object mark-cleaned <id>`.
+
+### Tests & Tasks
+- [x] [P05-T00] Gate, run before any other P05 task: two independent reviews of design §9 must report no open blocker inside the threat model. Closed on 2026-11-14 by the owner's rule for the last confirmation pass: each part a reviewer did not confirm was deferred (projects P10, P11, P12) and P05 code starts on what remains.
+      - Round 1 (2026-11-14, against `7a4646d`) **blocked**: Codex 13 blockers, 5 majors, 1 minor; second reviewer 9 blockers, 4 majors, 12 minors (`docs/reviews/2026-11-14-s9-codex.md`, `-s9-claude.md`, triage `-s9-triage.md`).
+      - Round 2 (2026-11-14, against `43a8531`) **blocked**: Codex 11 blockers, 3 majors, 3 minors; second reviewer 4 blockers, 12 majors, 15 minors (`-s9-codex-round2.md`, `-s9-claude-round2.md`, triage `-s9-triage-round2.md`).
+      - Round 3 (2026-11-14, against `be857af`, with the threat model stated) **blocked**: Codex 8 blockers, 2 majors, 1 minor group; second reviewer 6 blockers, 7 majors, 11 minors. Seven of Codex's eight blockers were in mechanisms that revision 2 had added.
+      - Owner decisions, 2026-11-14 (design §9.0; final, and not review findings): the threat model; a worktree is deleted, not quarantined, and ignored files go with it; a cross-volume quarantine is copy, verify, delete (FR-DEL-14 as written); an override clears only named refusals, eight keys are never overridable, and only `--force-agent` needs `--reason`; every quarantined item has a record file beside it. The automatic endings below narrowed two of these: the copy is deferred, and seven of the eight keys remain.
+      - Revision 3 of the design (branch `docs/p05-s9-design-fixes`) applies those decisions and removes the round-2 mechanisms. `docs/reviews/2026-11-14-s9-resolution.md` maps every finding of rounds 1 to 3 to its disposition.
+      - Round 4 (2026-11-14, against `915b66c`) **blocked**: Codex 2 blockers; second reviewer 1 blocker, 4 majors, 14 minors. No blocker was found by both reviewers, and both confirmed the blockers of the earlier rounds resolved. It was the last full round.
+      - The owner chose "fix and confirm" on 2026-11-14. The three blockers, the four majors, the minors and the macOS `com.apple.provenance` issue are fixed in the text; `docs/reviews/2026-11-14-s9-resolution.md` maps each one. The confirmation is each reviewer checking only the fixes to its own findings. It is not a review round.
+      - Pass rule for round 4. Each reviewer labels every finding with a severity, a component (rename core, cross-volume copy, worktree removal, branch and remote branch, recovery, other) and whether it is inside the threat model. Pass means zero blockers inside the threat model from both reviewers. If the only blockers are in worktree removal or in branch and remote-branch cleaning, P05 is narrowed to files and folders. A blocker in the rename core, the copy stage or recovery goes back to the owner. A blocker labelled `other` goes back to the owner too. On a pass, the author fixes the majors, and each reviewer is asked to confirm only the fixes to its own findings; that is not a further review round.
+      - First confirmation pass (2026-11-14, against `ef951a2`) **not all closed**. The second reviewer closed 19 of its 20 items. Codex closed both of its original findings. Three of the fixes had a hole in them, one per mechanism: the rule for fresh entries in the copy stage assumed a clock that nothing enforced (Codex); the one git rule looked for signs of a partial clone and missed a filtered clone whose configuration had been removed (Codex); the stale-entry plan of worktree removal did not read the submodule repositories under the administrative entry (second reviewer). The second reviewer also raised seven minor points. Reports: `docs/reviews/2026-11-14-s9-codex-round4-confirm.md`, `-s9-claude-round4-confirm.md`.
+      - The owner chose, on 2026-11-14, one more fix-and-confirm pass with automatic endings: if the copy stage is still not confirmed after this pass it is deferred to a later project; if a git fix is not confirmed, the git cleanup it protects is deferred; P05 code starts after this pass in every case.
+      - The owner accepted one loss in the copy stage on 2026-11-14, with these words: a write by a program that still holds a file open, landing between brot's last comparison of that entry and its deletion (design §9.6).
+      - The second fix pass makes each of the three rules fail closed: it checks the property directly, or allows only what is known good and refuses the rest. The copy stage runs only on a named list of file systems (today `apfs`) and stops when the clock moves backward. The git rule walks the whole history of the commits it backs up. The stale-entry plan gives everything under the administrative entry one disposition. `docs/reviews/2026-11-14-s9-round4-fixes-2.md` lists what changed for each reviewer, and the resolution map has a section for the confirmation findings.
+      - P05-T01 starts after the second confirmation pass in every case, by the owner's choice above: with every fix confirmed, with the copy stage deferred to a later project, or with a git cleanup deferred. The owner approved the three other departures in design §9.7 (FR-DEL-3a, and FR-DEL-7's ref name and push command) on 2026-11-14.
+      - Second confirmation pass (2026-11-14, against `da7c3fc`) **not confirmed**. Codex confirmed neither of its items and reproduced three sequences. Copy stage: a write through a memory mapping leaves the file's times unchanged, so every comparison passes and the older copy replaces the newer source. Copy stage: a timestamp-preserving write to a later name of a hard-link group passes the reduced comparison made before that name is unlinked. Repository completeness: a repository whose `objects` directory is a symbolic link to another repository's passes all four tests, and the other repository's garbage collection then removes what the backup ref points at (shown with a remote-branch delete). The second reviewer closed everything it had raised and did not confirm the stale-entry table as a whole: a paused operation inside a submodule repository under the entry (a rebase with an autostash) is deleted with no refusal. Reports: `docs/reviews/2026-11-14-s9-codex-round4-confirm-2.md`, `-s9-claude-round4-confirm-2.md`.
+      - The automatic endings were applied, and nothing was fixed again. The cross-volume copy is deferred to project P10. The delete of a remote branch, which is the git cleanup that the completeness fix protected, is deferred to project P11. Cleaning a stale worktree entry whose `modules/` directory is not empty is deferred to project P12. Seven keys are never overridable: the eighth, `remote-url`, existed only for the remote-branch delete. The design text of the deferred parts is at commit `da7c3fc`.
+      - P05 code starts. In scope: quarantine by one rename on the item's own volume (the central area, or an area beside the item), restore, purge, `hard` and `trash`; worktree removal, including a stale entry that holds no submodule repositories; local-branch deletion with a backup ref; closing a PR; for a remote branch, the printed leased push.
+- [~] [P05-TS01] `assert_object_type_contract` (C1–C9) for every built-in type against recording fakes
+      Not covered: the fake-level suite does not clear `unmerged` or `escaping-symlink` (tested elsewhere), and checks which refs, directories and `branch.<name>` change only on real git (`tests/contract_real_git.rs`, `tests/clean_branch.rs`). Contract case C6 runs through the binary for every type but `cloud` (`tests/p05_e2e.rs`).
+      - C4, renames: only the two of design §6.3 C4 happen (capture, move back); any other rename fails the test, and nothing is copied
+      - C4, removals and creations: only those C4 lists; the root itself is removed only by `trash`
+      - C4, git: only the planned refs (the backup refs, the local branch), the worktree's directory and administrative entry, and `branch.<name>` change; the recording `GitCli` sees no `fetch` and no `push` for any type
+      - C7: each type's postcondition holds, with open, closed and merged PR fixtures (a closed PR still `locate`s as existing); a remote branch's `PrintCommand` plan changes nothing
+      - C9: on every fixture whose `check` passes, `execute` succeeds
+      - C9: for every overridable refusal key, `execute` with the effect variant that key selects succeeds; a dirty tree and a submodule are removed with one `--force`; `submodule-unpushed-commits` selects none and is cleared together with `submodules`; in the stale-entry plan no key selects `--force`, `dirty-tree` is cleared alone, and `submodules` cannot be cleared
+- [~] [P05-TS02] The same contract suite against real `SystemFs`/`GitCli` in temporary repos (`slow`)
+      Missing: type `pr` has no real-adapter run (its cases use a stub `gh`; no test reaches GitHub). The branch run compares refs and the config section, not the file tree.
+      - C9 fixtures: a dirty tree, a submodule, a stale entry with staged changes in its index, a stale entry whose `modules/` directory is not empty (refused), a locked worktree (refused), a branch pushed without an upstream and not merged into HEAD
+      - `git for-each-ref` and the file tree, compared before and after, differ only by the plan's footprint
+- [x] [P05-TS03] Sanity pass and deny list (steps 6b–6d)
+      As built: the Linux bind-mount line runs on Linux CI only (`tests/clean_mounts_linux.rs`, inside `unshare -Urm`). A deny entry with a human `--force` at a TTY is asserted at the override gate, not through the binary.
+      - an escaping symlink refuses a recursive delete with `BROT506:escaping-symlink`
+      - each of these refuses with `BROT505`, even with `--force`, `--force-agent` and any `--override`: `/`, `$HOME`, a primary repo root, a path inside a primary repo's `.git` (including a root of `<repo>/.git` itself), the data dir, the database moved by `BROT_DB` with its `-wal`/`-shm` files, `<db-dir>/quarantine/`, the user config dir, a system config file, the `BROT_CONFIG` file, a project `.brot/` directory, a `.brot-quarantine-<uid>/` directory, and every default prefix
+      - a deny entry reached through a symlink matches in its fully resolved form: `/etc` against `/private/etc` on macOS, a symlinked `~/.ssh`, a `deny.paths` entry whose final component is a symlink
+      - a root that is a mount point, and a tree with a mounted descendant, refuse with `BROT505`, and the walk does not descend
+      - on Linux inside `unshare -Urm`, a same-device bind mount under the root refuses with `BROT505`, for a directory and for a single file, and so does a root that is a bind-mount point (V12)
+      - an unreadable mount table refuses a recursive effect with `BROT505`
+      - a `directory` object that is itself a linked worktree (a row written before P05), a linked worktree contained in a `directory` plan, and one nested below the root of a `worktree` plan (under an ignored `.claude/worktrees/`) each refuse with `BROT505`
+      - a submodule below a root is not a linked worktree for the deny rule (its git directory holds no `commondir`)
+      - a linked worktree registered as `worktree` is not a repo root
+      - `deny.unprotect` in user config removes one exact entry, and unprotecting a primary repository root lets a clean of that root through, including the paths inside its git directory
+      - `deny.unprotect` in project config is rejected with `BROT203`
+      - the quarantine destination of a default-mode clean does not trip the deny list
+- [x] [P05-TS04] Fresh status (stage 2)
+      As built: most lines run against the fakes (`crates/core/src/service/clean_fresh/tests.rs`); the stale status, the parent symlink, the returned `gone` worktree and the stage-1 refusals also run through the binary. A missing parent refuses with `BROT502` for every type except `custom`, `cloud` and `pr` (design §9.1 "As built (P05)").
+      - a stale stored status refuses with `BROT502` and is corrected, with an `update` action whose `detail.source` is `clean-stage-2` (FR-OBJ-4c)
+      - a stored `ready` worktree that became dirty is corrected to `active` and refused with `BROT502`; the next clean refuses with `BROT504:dirty-tree`
+      - a stored `active` object whose checks pass is not refused at stage 2
+      - a `satisfied` blocker whose condition is false again is reopened and refuses
+      - a parent directory replaced by a symlink refuses with `BROT509` (locator form) and writes nothing
+      - a `git remote set-url` since registration refuses a remote branch at step 2a with `BROT509`
+      - a missing parent directory (unmounted volume) refuses with `BROT502` and writes nothing
+      - `needs_validation`, open blockers and `keep` refuse with `BROT503`
+      - `quarantined`, `cleaned` and `gone` inputs refuse with `BROT503` at stage 1
+      - a stored `gone` worktree whose directory is back is corrected to `active` with `needs_validation`, refused with `BROT502`, and its directory is untouched
+- [~] [P05-TS05] Quarantine by rename, the record, restore and purge on one volume
+      Missing: a real Linux bind mount inside a held item (fakes only); a test that the dry-run plan names the beside-item area. Extended attributes and resource forks are tested on macOS only.
+      - a same-volume item goes to `<db-dir>/quarantine/<machine_id>/<obj-id>/<n>/item/<basename>`, with `<n>` equal to the row ID, and nothing is copied
+      - `record.json` is written and flushed before the capture rename: a kill before the rename leaves an attempt directory with the record and no item
+      - the two directories the capture rename changed are flushed before `verified_at` is committed
+      - `record.json` holds the format version, object ID and type, original path, capture time, brot version, machine ID, area ID, attempt token and restore command
+      - editing `record.json` changes nothing brot does, apart from the identity check: the database is authoritative
+      - the captured item keeps its inode, symlinks (target text), empty directories, extended attributes and, on macOS, resource forks
+      - an attempt directory that already exists, a quarantine-path component that is a symlink or owned by another user, and a `<machine_id>/` with entries and no `area.json` each refuse with `BROT509`
+      - two databases (`BROT_DB`) with colliding object and row IDs quarantine into separate `<machine_id>/` directories, and a `hard` clean or purge in one never deletes the other's held item
+      - two users cleaning in one shared directory use different `.brot-quarantine-<uid>/` areas
+      - an `EXDEV` rename into the central area moves nothing and the capture is repeated in the beside-item area
+      - an item on another volume than the central area (a second volume: a disk image on macOS, a tmpfs on Linux) is captured into `<parent>/.brot-quarantine-<uid>/<machine_id>/<obj-id>/<n>/item/<basename>` on its own volume and stays `held` there: nothing is copied, nothing appears in the central area, and the plan, the result of the clean and `quarantine list` name the beside-item area
+      - restore, purge, `hard`, the identity check and recovery behave in a beside-item area as in the central area
+      - a same-volume restore is one exclusive rename
+      - restore refuses an occupied path with `BROT507`, including an occupant created after the last check and a dangling symlink, and the occupant survives byte-identical
+      - restore refuses a missing parent with `BROT507`
+      - restore refuses with `BROT509`, writes no `restore_started_at` and leaves the row `held` when the original path's parent is on another volume than the item (a `FakeFs` with another `st_dev` there); the message names the item path and both volumes. An `EXDEV` from the restore rename refuses with `BROT509` and clears the marker
+      - restore refuses with `BROT509`, and writes no `restore_started_at`, when the item is not in its attempt directory; an item that vanishes between that check and the rename (`ENOENT`) refuses with `BROT509` and the marker is cleared
+      - restore refuses with `BROT508` when its original path lies under the roots of a `cleaning` object, and a claim refuses with `BROT508` when a started restore's original path lies under its roots
+      - restore and purge change nothing and report `BROT509` when the identity check fails: the volume is unmounted, another disk is mounted at the same path, or `record.json` holds another token
+      - purge honors retention, writes `destroy_started_at` before the first deletion, and deletes the payload, then the record, then the directories
+      - purge and `hard` delete only the recorded payload; a stray co-resident file is left in place and reported
+      - `hard` and purge fully delete an item that holds a mode-0500 directory with children, a user-immutable (`uchg`) file and a `uchg` directory: brot adds owner write and search permission with `fchmod` and clears the flags first (design §9.5 "Deleting inside an attempt directory"). The flag cases run on macOS only: Linux has no user flags
+      - a `uchg` file that also has a link outside the item keeps its flag: the deletion stops, the row stays `held`, the remainder is reported, and the outside file is unchanged
+      - a blocker brot never relaxes: a system-immutable flag cannot be set without privileges on macOS or Linux, so this case is not testable on a real filesystem; the fault-injecting `FakeFs` returns `EPERM` from `unlinkat` in its place, and the row stays `held` with the remainder reported
+      - a same-device bind mount inside a held item stops the purge with `BROT505`, and nothing under the bind source is unlinked (Linux)
+      - purge sets the object `cleaned` unless a registration arrived after `moved_at` (then §3.4 revival, with `needs_validation` for a hook registration); a re-created path with no new registration stays `cleaned`
+      - `quarantine purge <id>` purges one held item regardless of age, and refuses an ID with no `held` row (`BROT301`) or a locked one (`BROT508`)
+      - a row with `destroy_started_at` is finished by the next purge without waiting for the window, and restore refuses it with `BROT509`
+      - purge never acts on a `pending` row
+      - restore and purge of the same item run concurrently: exactly one wins and the other refuses with `BROT508`
+      - restore and purge remove the emptied `<n>/`, `<obj-id>/`, `<machine_id>/` (with its `area.json`) and `.brot-quarantine-<uid>/`, after which the parent directory can be cleaned
+      - a process holding a file open that writes after the capture writes into the quarantined item (the §9.6 limit, asserted so a change is visible)
+      - a project `delete.quarantine-retention` is rejected with `BROT203`
+- [-] [P05-TS06] Remote branch against a local bare remote. Retired: brot deleting a remote branch is deferred to project P11 (design §9.7). The lines of this test are at commit `da7c3fc`. Its lines for the completeness rule moved to P05-TS17, and what P05 does for a remote branch is P05-TS30
+- [~] [P05-TS07] Override gate (§9.2)
+      Missing: the `jsonl` form of the modified-file list; a human `--force` at a TTY through the binary (asserted at the gate).
+      - `--force` without a TTY, or from a non-human caller, exits 4 with `BROT402`
+      - `--force-agent` without `--reason` exits 2 with `BROT201`
+      - a human `--force` without `--reason` is not prompted and proceeds; its `override` action has an empty reason
+      - `--override` without `--force`/`--force-agent`, and `--force` without `--override`, are `BROT201`
+      - each of the seven never-overridable keys given to `--override` is `BROT201`: `locked`, `hidden-changes`, `unborn-head`, `operation-in-progress`, `checked-out`, `symbolic-ref`, `partial-clone`
+      - a worktree with an escaping symlink and a dirty tree, overridden with only `BROT506:escaping-symlink`, still refuses with `BROT504:dirty-tree`, and the fake git records no `--force`
+      - `--force` reaches `git worktree remove` only for a cleared `dirty-tree` or `submodules`, and exactly once
+      - clearing `unpushed-commits`, `unmerged` or `escaping-symlink` selects no `--force`
+      - under a cleared `dirty-tree`, the plan lists the modified and untracked files that will be deleted, in the dry run and in the real run, in `table`, `json` and `jsonl`
+      - the `override` action records session, trust level, reason, every cleared key and the selected effect variant
+      - a released attempt keeps its `override` action, and `object list` shows `! overridden` while any `override` action exists
+- [~] [P05-TS08] `--dry-run` is read-only (C5, §9.3)
+      Missing: `not evaluated` and no `check-run` action (no check command exists before P06); a dry run of a real partial clone (the branch `check` is tested); a dry run that shows the beside-item area.
+      - its output equals the executed plan, except that the quarantine `<n>` is printed as a placeholder
+      - with a stale stored status, with `--force-agent --override …`, with an unknown calling session, with a pending migration (`BROT501`, no backup written), and at a TTY without `--yes` (no prompt, no `BROT205`), these are unchanged afterwards: the logical database content (every table, compared by query), the backups directory, `hook.log`, every git ref, and the worktree index file; no `FETCH_HEAD` exists
+      - SQLite's own `-wal` and `-shm` sidecar files may appear on the read-only open and are not counted
+      - with no database file at all, every ID is `BROT301` and no file or directory is created
+      - no `check-run` action is written, and check-command blockers print `not evaluated`
+      - every git call carries `GIT_OPTIONAL_LOCKS=0`, and no `git fetch` runs
+      - in a partial clone with promised objects missing, a dry run fetches nothing: every local git call carries `GIT_NO_LAZY_FETCH=1`, checked through the child environment and the object store
+      - for a worktree the dry run lists the files git ignores; for an item on another volume it shows the beside-item area as the place where the item will be held
+- [x] [P05-TS09] Claim race and `cleaning` guard
+      As built: no registration from `brot hook` carries a blocker, so the hook form of `--blocked-by-*` cannot occur. Both restore refusals name `brot doctor --fix --object <id>`. The claim-group lines run against the fakes.
+      - a blocker added after stage 3 makes step 10a refuse with `BROT508`
+      - an object registered under the roots between step 6e and step 10a makes the claim refuse with `BROT508` (set comparison)
+      - each of these refuses with `BROT508` against a `cleaning` object: `blocker add`, `object validate`, `object validate --keep`, `object update --status keep|active`, `object mark-cleaned`, `object restore` while the lock is held (the lock-free cases are the line after next), `object register` (with and without `--blocked-by-*`), a registration of a new path inside the object's roots, and a second `object clean`
+      - the same registrations through `brot hook` record nothing, log to `hook.log` with `outcome=error`, and exit 0
+      - `object restore` on a crashed clean (lock free): a `pending` row without `destroy_started_at` whose item is in its attempt directory is moved back and the claim released; a `pending` row with `destroy_started_at` refuses with `BROT509`, and `doctor --fix` then finishes the deletion; a `cleaning` object with no `pending` row, or whose item is not in its attempt directory, refuses with `BROT508`; both refusals name `doctor --fix`
+      - a same-path object that joined the claim group is `cleaning`: `object validate --keep` and `blocker add` on it refuse with `BROT508` after the claim
+      - step 10d marks every other member of the claim group `cleaned` with the reason `cleaned with obj_<id>`; a release returns each member to its own prior status
+- [x] [P05-TS10] Crash recovery by recorded phase (§8.3): kill the process at every marker boundary; `doctor --fix` reaches the table's row in each case and loses no data
+      As built: every row runs through the binary (`tests/p05_crash.rs`), except a kill between a capture and its verification after a replaced file (one checkpoint per run cannot place it; tested against the fakes). "Evidence unavailable" is made by rewriting `area.json`, not by unmounting a volume. `trash` rows run on macOS only.
+      - `pending` row without `capture_started_at`: released, row `abandoned`, whatever exists at either path, including when no quarantine area was ever created on a second volume
+      - killed after the capture rename, before `verified_at`: the item is moved back and the claim released; `quarantine purge` never touches the row
+      - the same with a file replaced after step 10b: the replacement is moved back, never purged
+      - a move back that cannot run (original occupied; parent removed): the row stays `pending`, both paths are reported, and `object restore` (once the path is usable) or `--assume-lost` ends it
+      - `verified_at` without step 10d: row `held`, object `quarantined`
+      - `hard` killed after `destroy_started_at`: the deletion is finished, row `purged`, object `cleaned`; this also holds when another file was created at the original path meanwhile, and that file is not revived into the old object
+      - a `hard` remainder whose deletion fails again: row `held`, object `quarantined`
+      - worktree, killed before `effect_started_at`: released
+      - worktree, killed after `effect_started_at`, git finished: `cleaned`
+      - worktree, killed after `effect_started_at` with the `git worktree remove` child paused: not released; guarded writes refuse with `BROT508`; after the child finishes, the next `--fix` ends it as `cleaned`
+      - worktree, killed after `effect_started_at`, git refused: it stays `cleaning` and reported until `--assume-lost`
+      - `trash`: no marker, released; marker and path gone, `cleaned`; marker and path present, `active` with `needs_validation`
+      - local branch: the backup ref exists, `cleaned`, also when the branch name was created again; no backup ref, released
+      - a local-branch claim, and a worktree claim with `effect_started_at`, whose repository directory is missing or unreadable: `doctor --fix` reports it and changes nothing; it recovers the claim after the repository returns, and `--assume-lost` ends it otherwise; a worktree claim without the marker is released even then
+      - restore killed after its same-volume rename: row `restored`, object `active`; killed before it: marker cleared, row `held`
+      - purge killed mid-deletion, and purge killed after the record was removed but before its directory was: finished, row `purged`
+      - a `held` row whose item is missing with no marker: reported, unchanged, never `active`; `--assume-lost` ends it
+      - evidence unavailable (the volume unmounted; another disk at the same mount point): reported, unchanged; recovered after the right volume returns
+      - claim row missing with `pending` row present, `pending` row missing with claim present, and both missing each reach their own row of the missing-rows table
+      - after each released recovery, a second `object clean` is not `BROT508`
+      - a crash after a restore or purge commits, before its directory removals: the next `doctor --fix` removes the emptied directories and the parent can be cleaned
+- [~] [P05-TS11] Worktree checks (§6.2)
+      Missing: the `jsonl` form of the ignored-file list; the table form is asserted for the dry run only.
+      - with `status.showUntrackedFiles=no` set, an untracked file still refuses with `BROT504:dirty-tree`
+      - a locked worktree refuses with `BROT504:locked`, and no override passes `--force` twice
+      - an initialized submodule refuses with `BROT504:submodules`
+      - an initialized submodule with a commit on no remote-tracking branch (the superproject clean and pushed) raises `BROT504:submodule-unpushed-commits` beside `submodules`, at stage 4 and again in the step-10b repeat; the plan lists the commit; with only `submodules` named the clean still refuses; with both keys named the worktree is removed; a submodule whose commits are all on a remote-tracking branch raises only `submodules`; a commit that the remote holds only under a tag is listed too
+      - a `skip-worktree` path that exists on disk and an `assume-unchanged` entry refuse with `BROT504:hidden-changes`; a sparse checkout whose `skip-worktree` paths are absent passes
+      - an unborn HEAD refuses with `BROT504:unborn-head` (not a pass from empty `rev-list` output)
+      - a worktree paused in `git rebase -i --autostash` (stopped at `break`), and worktrees with `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`, `sequencer/` or `MERGE_AUTOSTASH`, refuse with `BROT504:operation-in-progress` (not overridable), and the autostash commit still resolves
+      - a partial-clone repository refuses with `BROT504:partial-clone`
+      - a worktree of a depth-1 clone, and a worktree of a `git clone --shared` clone, each refuse with `BROT504:partial-clone` before any backup ref is written or anything is removed
+      - the direct check (design §6.2), on real git (`slow`): a worktree of the fixture of P05-TS17 (a filtered clone with its remote removed and added again) whose HEAD is at `topic` refuses with `BROT504:partial-clone` before any backup ref is written; so does a worktree whose HEAD has a complete history while a private ref (`refs/worktree/saved`) points at a commit with a missing blob; the same fixture with a replace ref for the tip still refuses; a repository with an `info/grafts` file refuses; a repository whose `objects` directory is a symbolic link refuses; a private ref that points at a tag, a tree or a blob is walked without an error
+      - an ignored `.env` and an ignored `build/` raise no refusal; the plan lists them in the dry run and in the real run, in `table`, `json` and `jsonl`; they are deleted with the worktree
+      - commits on no remote-tracking ref refuse with `BROT504:unpushed-commits`; with that override the worktree is removed without `--force`, and its branch still has the commits
+      - a detached HEAD whose commit is only on a stale `origin/topic` passes the check, and its HEAD is pinned under the backup ref, which still resolves after `git fetch --prune` and `git gc --prune=now`
+      - a private ref `refs/worktree/saved` at a commit on no other ref: after the clean and `git gc --prune=now`, the commit resolves from `refs/brot/backup/<obj-id>/<k>.private/worktree/saved`
+      - no other worktree's metadata changes
+- [~] [P05-TS12] Contained and overlapping objects (step 6e, step 10a)
+      Missing: the contained-child refusal run with `--force-agent` and every `--override`; the `deny.unprotect` and bare-repository-root variants of the repository-under-root line; a dirty registered worktree as the child.
+      - a directory containing a registered `keep` child, a child with an open blocker, a `needs_validation` child, a `quarantined` child whose item lies inside the roots, and a registered dirty worktree each refuses with `BROT503` naming the child, even with `--force-agent` and every `--override`
+      - a child that is `cleaned` or `gone` does not refuse; a `gone` child whose path exists again refuses with `BROT503`
+      - a child in `cleaning` refuses with `BROT508`
+      - a `quarantined` child whose item lies outside the roots passes while its original path is absent and nothing newer than `moved_at` is recorded on it
+      - that child, re-created and registered again with a blocker, refuses with `BROT503`; when that happens between step 6e and step 10a, the claim refuses with `BROT508`
+      - a registered `keep` worktree located elsewhere, whose repository lies under the root, refuses with `BROT503`, for a root unprotected with `deny.unprotect` and for a bare repository root
+      - a registered branch whose repository lies under the root refuses with `BROT503`
+      - a `keep` child registered under another spelling (`/private/tmp/Job/out.csv` before `/private/tmp/job` existed, case-insensitive volume) is found by `(st_dev, st_ino)` and refuses with `BROT503`
+      - an object of another type at the same path (rows written before P05) passes when it is not `keep`, `quarantined`, blocked or `needs_validation`, and ends `cleaned`; one that is `keep` or `quarantined` refuses with `BROT503`
+      - two concurrent cleans of a parent and its child let exactly one claim succeed and the other refuse with `BROT508`
+      - from P05, registering a directory as `file`, a file as `directory`, or a linked worktree as `directory` is `BROT201`; a path that does not exist yet is accepted
+- [x] [P05-TS13] Capture, then verify (steps 10b–10c) with a fault-injecting `FakeFs` and on real `SystemFs`
+      As built: every line runs against the fault-injecting `FakeFs`; on the real file system only the swapped entry is tested (`tests/contract_real_path.rs`).
+      - a path modified, added, removed or replaced after step 6a refuses with `BROT509`, releases, restores the prior status and calls no effect
+      - an ancestor replaced by a symlink after step 10b is caught by capture step 1 (the parent's identity) before anything moves, and refuses with `BROT509`
+      - an entry swapped between step 10b and the capture is caught after the capture, moved back by exclusive rename, and refuses with `BROT509`
+      - the root entry's ctime, changed by the capture rename, does not fail verification for a `file` or a `directory` object; a changed ctime of a descendant does
+      - an I/O error injected during the post-capture re-walk moves the item back before releasing (never `abandoned` with the item moved)
+      - when the move back fails because the original path is occupied again, nothing is deleted: the row stays `pending` without `verified_at`, the object stays `cleaning`, and no later purge deletes the item
+      - `hard` deletes from the item path in the quarantine area only, so a path swapped at the original location after verification survives
+- [~] [P05-TS14] Release path and signals
+      Missing: an injected I/O error (not a signal) in the middle of a `hard` deletion. The step-10d refusal and its §8.3 missing-rows row are tested in separate tests.
+      - each effect failure before its point of no return (`BROT101`, `BROT102`, `BROT103`, `BROT401`) restores the prior status, deletes the claim rows, marks a `pending` row `abandoned`, and appends a `clean` action with `outcome` `released`; a second clean is not `BROT508`
+      - SIGINT and SIGTERM before a point of no return release and exit 130 / 143; after one they finish step 10d and exit 130 / 143
+      - an error or signal mid-`hard`-deletion ends the claim as `quarantined` with the row `held` and its `destroy_started_at` kept; `object restore` then refuses with `BROT509` and the next purge finishes it
+      - a commit that fails at step 10d or at a release (a busy database, injected) stops the command with the error's code; the state equals the one a kill at that point leaves, and `doctor --fix` recovers it
+      - a phase marker that cannot be committed leaves its step unrun and takes that step's own failure path: a release for `capture_started_at` and `effect_started_at`; `held` + `quarantined` for `destroy_started_at`
+      - step 10d refuses with `BROT508` when its claim row or `pending` row is missing; removing only the `pending` row, only the claim row, and both are three cases, each asserted against its own row of the §8.3 missing-rows table
+      - `git worktree remove` exits non-zero and git still lists the worktree: released with `BROT103`, nothing deleted
+      - `git worktree remove` exits non-zero after dropping the administrative entry (a file inside a mode-0500 directory): the object is `cleaned`, the `clean` action names the directory left over, and the command exits with `BROT103`
+- [~] [P05-TS15] Per-object lock
+      Missing: a real `core.fsmonitor=true` and credential-cache-helper repository with a no-daemon check (the runner's `-c core.fsmonitor=false` and the lock descriptor are tested); the area-marker case across two real processes (tested in one process with a checkpoint).
+      - with a clean paused between steps 10a and 10c (a test hook in the fake), `doctor --fix`, `object restore`, `quarantine purge` and a second `object clean` change nothing: doctor reports a live operation, the others refuse with `BROT508` or skip and report
+      - after the paused process is killed, the OS frees the lock and `doctor --fix` recovers
+      - two processes with the same `BROT_DB` and different `XDG_DATA_HOME` take the same lock file `<db-dir>/locks/obj_<id>.lock` and use the same central quarantine area
+      - area markers, two processes: one process is held (a test hook) between creating a `<machine_id>/` and committing its row's `area_id`; a second process's sweep does not unlink `area.json` or remove `<machine_id>/`; when the first finishes, its captured item passes the identity check and a later capture in that area succeeds
+      - a `brot hook` process takes neither `areas.lock` nor an object lock
+      - a database opened through a symlink and by its real path uses one lock directory and one central quarantine area (`<db-dir>` comes from the resolved path)
+      - no git child holds the lock: with `core.fsmonitor=true` and a credential-cache helper configured, the lock is free as soon as brot exits, and no brot git call started a daemon
+      - a `git` or `gh` call that exceeds its time limit is killed with its whole process group and reaped before the claim is released
+      - a claim group is recovered through its leader: `doctor --fix` changes no member while the leader's lock is held
+- [x] [P05-TS16] Status-by-command table: one table-driven test per cell of design §9.4, for every command and every stored status, asserting the result or the exact code, and that a refusal changes nothing; the `object restore` cell for `cleaning` has four cases (lock held; `pending` row without `destroy_started_at`; with it; every other case)
+      As built: `tests/p05_status_table.rs`, through the binary, one test per row of design §9.4.
+- [~] [P05-TS17] Local branch
+      Missing: a blob removed between stage 4 and the step-10b repeat; a full clean and a dry run of the filtered-clone fixture for a local branch (the check is tested); a recording `FsPort` for the symbolic-link test (the refusal is tested on real git).
+      - brot plans at commit A, another process advances the branch to B before the `update-ref` transaction: the transaction fails, creates no backup ref, deletes nothing, and refuses with `BROT509` (real git, `slow`)
+      - a branch checked out in any worktree, or named by another worktree's `rebase-merge/head-name`, `rebase-apply/head-name` or `BISECT_START`, refuses with `BROT504:checked-out`
+      - a branch pushed without an upstream and not merged into HEAD passes brot's check and is deleted, with its backup ref
+      - the `branch.<name>` config section is removed, and a failure to remove it is recorded, not raised
+      - a symbolic `refs/heads/<name>` refuses at stage 4 with `BROT504:symbolic-ref`
+      - the completeness rule (design §6.2 "Partial clones …"), tested here for a local branch; P05-TS11 and P05-TS25 use the same fixtures for a worktree and a stale entry
+      - a local branch in a partial clone (blob filter, `extensions.partialclone`), in a depth-1 clone (`git rev-parse --is-shallow-repository` prints `true`) and in a `git clone --shared` clone (its `objects/info/alternates` lists the donor) refuses with `BROT504:partial-clone`, the message names the case, and no ref changes; a clean run with `GIT_ALTERNATE_OBJECT_DIRECTORIES` set refuses the same way
+      - the direct check, on real git (`slow`). The fixture of the first Codex confirmation: a clone made with `--filter=blob:none --no-checkout` that keeps a local `topic` branch, whose remote is then removed and added again, so that no partial-clone setting is left, the clone is not shallow and has no alternates, and a blob of `topic` is missing. Cleaning `topic` refuses with `BROT504:partial-clone` at stage 4, in a dry run too; no backup ref exists, no ref changes, and the message quotes git's line about the missing object
+      - the same fixture with a replace ref (`git replace`) that swaps the branch tip for a commit with an empty tree still refuses: the child environment of the walk carries `GIT_NO_REPLACE_OBJECTS=1` and `GIT_NO_LAZY_FETCH=1`, and the walk is given SHAs, not ref names
+      - the walk's exact command (recording `GitCli`): the argument vector is `-c core.commitGraph=false rev-list --objects --missing=error <sha>…` after the options `GitCli` gives every call. On real git, a repository with a commit-graph file and one older commit object removed by hand refuses with `BROT504:partial-clone`; a complete repository with a commit-graph file passes
+      - the environment of the four tests (the walk, the shallow test, the alternates test, the grafts test; recording `GitCli`): the child's environment holds none of the variables that `git rev-parse --local-env-vars` prints, except the `GIT_NO_REPLACE_OBJECTS=1` that brot sets, and it holds `GIT_NO_LAZY_FETCH=1`. The list is read from the installed git: with a fake git whose list has one more name, that name is removed too, and when the list cannot be read the clean refuses with `BROT504:partial-clone`
+      - on real git, with these set in brot's own environment, the result of the four tests does not change (the fixture above still refuses, and a full clone still passes): `GIT_GRAFT_FILE` naming a file that gives the branch tip no parents, with no `info/grafts` file in the repository; `GIT_SHALLOW_FILE=/dev/null`; `core.commitGraph=true` given through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` and `GIT_CONFIG_VALUE_0`
+      - every other git call of the same clean keeps the `GitCli` rules: it removes the six repository-selection variables and no more (recording `GitCli`)
+      - a full clone with an `info/grafts` file in its common git directory refuses with `BROT504:partial-clone`, and the message names the grafts file
+      - the symbolic-link refusal (not confirmed by any reviewer). The fixture of the second Codex confirmation: a repository whose `objects` directory is a symbolic link to another repository's `objects` directory, with separate refs, not shallow, with no alternates, no grafts and no partial-clone setting. The walk exits 0 there, and the clean still refuses with `BROT504:partial-clone`, the message names the link, and no ref changes. The same for a symbolic link in place of `objects/pack` and in place of one fan-out directory. The test is made with `fstatat` without following links (recording `FsPort`)
+      - a walk that is stopped at the time limit (a `GitCli` fake that stalls), and a walk that exits non-zero for a reason other than a missing object, each refuse with `BROT504:partial-clone`; the first message says that the walk did not finish
+      - the walk runs again in the step-10b repeat, so a blob removed from the store between stage 4 and step 10b refuses there with `BROT509`
+      - a full clone passes: the walk exits 0 and the clean goes on
+      - with the check bypassed in a fake, a symbolic ref to `refs/heads/valuable` substituted after step 10b at the same SHA: the `option no-deref` transaction deletes only the symbolic ref, and `valuable` survives
+      - the base is the upstream remote's `HEAD` target when present, else the primary worktree's HEAD; with neither, only the "on a remote" test passes
+- [x] [P05-TS18] Existence precedence (§2)
+      - a `keep` object whose path is moved away stays `keep` through `object clean` stage 2 and `doctor --fix`, and is still `keep` when the path returns
+      - a `quarantined` object with its original absent stays `quarantined`
+      - `cleaning` and `cleaned` objects are never changed to `gone`; only `active`, `blocked` and `ready` become `gone`
+- [~] [P05-TS19] Modes (FR-DEL-10, 12, 13)
+      Missing: `--mode` through the binary on a worktree, branch or PR (the mode resolver and the plan text are tested); a check that step 10b runs for `trash`; the `directory = "hard"` project key (the test uses `file`).
+      - mode precedence is flag, then per-type key, then global key, then `quarantine`
+      - `trash` on Linux is `BROT203`
+      - a project config with `delete.mode = "hard"`, `[delete.mode-by-type] directory = "hard"` or `evaluate.triggers` is rejected with `BROT203`
+      - `hard` removes the item immediately: no `held` row remains and the row is `purged`
+      - `trash` on macOS moves the item to the Trash and runs step 10b but no capture
+      - `trash` of a `file` object that is a symlink moves the link itself to the Trash; its target is untouched
+      - `--mode` on a worktree, a branch or a PR has no effect, and the plan prints `mode: not applicable`
+- [x] [P05-TS20] Confirmation and batches (FR-DEL-6, FR-DEL-8, R6.3, R8.1)
+      - an unregistered ID is `BROT301`, exit 3, nothing written
+      - with no TTY and every check passing, the clean runs with no prompt and succeeds
+      - at a TTY without `--yes` it prompts on stderr; `--no-input` without `--yes`, a declined prompt and an empty answer are `BROT205`
+      - with several IDs the command continues past a failed object and exits 1; with one ID it exits with that object's code; `--fail-fast` stops at the first failure with its code
+- [~] [P05-TS21] Network policy (NFR-2)
+      Missing: a worktree of a real partial clone with a connection log (the branch check is tested); a test that blocker evaluation is the only other network step.
+      - recording fakes assert that network calls happen only in step 2c (blocker evaluation), the stage-5 PR state read, and step 10c (`gh pr close`), per type; the recording `GitCli` sees no `fetch` and no `push` for any type
+      - none happens in `canonicalize`, `locate`, `check` or `plan_clean` for git types, and none after a refusal
+      - with a real partial clone, git calls in every stage make no network connection and write no object (`GIT_NO_LAZY_FETCH=1`), observed through the object store and a remote that logs connections
+- [~] [P05-TS22] Writes per refusal: for every refusal code of every stage, the database difference equals exactly the stage's "May write" column in design §9.1 (stage 2: the correction or blocker states only; stages 1 and 3–9: nothing; step 10b and effect failures: the `override` action that step 10a wrote, the phase markers already written, the quarantine row left `abandoned`, and the release, nothing else)
+      Missing: every refusal code of every stage. Each stage is covered through the binary with a whole-database diff (`tests/p05_writes.rs`), stage 4 with one key.
+- [x] [P05-TS23] `GitCli` rules (§6.2)
+      As built: the time-limit tests use 2 s and 20 s limits; the design limits are the constants of `src/git_run.rs`.
+      - `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY` and `GIT_NAMESPACE` set in the parent do not reach the child
+      - `GIT_TERMINAL_PROMPT=0` and `LC_ALL=C` are set on every call
+      - every call carries `-c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false`
+      - `GIT_NO_LAZY_FETCH=1` is set on every call
+      - a call that exits non-zero with empty stdout is `BROT103`, never a pass
+      - a call that exceeds its time limit (120 s; 600 s for `git worktree remove`) is killed with its whole process group: `BROT102` for a `gh` call, `BROT103` for a `git` call
+      - no child inherits the lock file's descriptor
+- [x] [P05-TS24] Migration 4
+      As built: the version-3 database is made by undoing migration 4 on a fresh one, not read from a stored fixture; the `insta` snapshot is of a freshly migrated database.
+      - a fixture database at version 3 migrates to the `clean_claims` table, the six new `quarantine_items` columns (`attempt_token`, `area_id`, `capture_started_at`, `verified_at`, `destroy_started_at`, `restore_started_at`) and the `quarantine_items_one_live` index (`insta` schema snapshot)
+      - a second `pending`/`held` row for one object is refused
+      - a `proptest` over random clean, release, recovery and crash sequences asserts that a `clean_claims` row exists exactly while its object is `cleaning`, and that the members of a claim group gain and lose their rows in one transaction
+- [x] [P05-TS25] Worktree removal, end to end on real git (`slow`)
+      As built: "no git call inside `modules/`" is asserted against the fakes; the real-git test asserts the refusal and the unchanged entry.
+      - the effects run in the §6.2 order: the backup-ref transaction, the repeat of step 10b when `--force` is selected, the marker, `git -c status.showUntrackedFiles=all worktree remove <path>`
+      - a worktree with its branch checked out and a detached one both end `cleaned`, with the administrative entry gone and the backup ref resolving
+      - an untracked file created after step 10b: git refuses, nothing is deleted, the claim is released with `BROT103`
+      - a commit made on the branch after the backup refs are written is still on the branch after the removal
+      - HEAD moved between step 10b and the backup transaction: the transaction fails, creates nothing, and the clean refuses with `BROT509`
+      - under a cleared `dirty-tree`, a file created after the plan was shown and before the repeat of step 10b refuses with `BROT509`; otherwise the listed files are deleted
+      - under a cleared `submodules`, the worktree is removed with one `--force`
+      - under a cleared `dirty-tree` and `unpushed-commits`, when another process commits the modified file before brot's repeat of step 10b (the tree is clean, the files and the walk are unchanged), brot runs the plain command without `--force`
+      - an unrelated worktree with a broken linking file is unchanged by the clean
+      - the plan prints the command that brings the worktree back; running it gives a worktree at the backed-up commit
+      - stale entry: a `gone` worktree that git still lists, whose entry has no `modules/` directory or an empty one, is cleaned by dropping the entry, after its HEAD and private refs are backed up from the entry
+      - stale entry: the whole `partial-clone` rule still applies: a stale entry in a depth-1 clone, in a `git clone --shared` clone, and in the fixture of P05-TS17 (a blob of HEAD's history missing) each refuse with `BROT504:partial-clone`, and the entry stays
+      - stale entry with submodule repositories (cleaning it is deferred to project P12): a linked worktree with an initialized submodule, its directory then removed without git, leaves an entry whose `modules/` directory is not empty. The clean refuses at stage 4 with `BROT504:submodules`, at once and not at stage 7; `--force` with `--override BROT504:submodules` clears nothing and the clean still refuses; the message says that the key cannot be cleared here and names `git worktree remove <path>` and `git worktree prune`; brot makes no git call inside `modules/` (recording `GitCli`); the entry and `modules/` are unchanged
+      - stale entry: the same refusal for each case of the two final confirmations: a submodule commit on no remote-tracking branch, a staged file in a submodule repository's index, and a submodule paused in `git rebase -i --autostash`, whose autostash commit still resolves afterwards
+      - stale entry: `<entry>/modules` that is a file, a symbolic link or a directory that cannot be listed refuses the same way; one that is an empty directory raises nothing
+      - stale entry, staged changes: an entry whose `index` holds a staged new file and a staged modification refuses with `BROT504:dirty-tree`, and the plan lists both paths; with the key named, the plain command runs without `--force`. An index that equals HEAD raises nothing. A `diff-index` call that fails stops the clean with `BROT103` and never passes
+      - stale entry: an entry with a paused rebase (`rebase-merge/`, with an autostash) refuses with `BROT504:operation-in-progress`, and a locked one with `BROT504:locked`; neither can be overridden
+      - stale entry: the reflog (`logs/`), `ORIG_HEAD` and `COMMIT_EDITMSG` of the entry raise nothing and are gone after the clean (the owner-accepted loss of design §9.6, pinned here)
+      - stale entry: a change between stage 4 and step 10b (a file staged into the entry's index through `GIT_DIR`, or a `modules/` directory that gains an entry) refuses in the step-10b repeat with `BROT509`
+      - stale entry: a directory that is back at the path (moved away and back, with an ignored `.env`) refuses, with `BROT502` at step 2b or with `BROT509` when it returns after stage 2, and the directory survives
+- [x] [P05-TS26] `doctor --fix --assume-lost <id> --reason <text>`
+      As built: the six states and the states no table lists run against the fakes; one state (a held row whose item is missing) also runs through the binary. `--assume-lost` runs normal recovery first and refuses with `BROT503` when that changed anything (design §8.3 "As built (P05)").
+      - refused for a `hook` or `unattributed` caller (`BROT402`), without `--reason` (`BROT201`), and with the lock held (`BROT508`)
+      - refused with `BROT503` for a healthy `held` row, for an object a plain `doctor --fix` can end, and for a member of a claim group that is not its leader
+      - for each state design §8.3 lists for `--assume-lost` (six today, each one that normal recovery reports and leaves unchanged), it ends the live row as `abandoned`, deletes the claim rows, sets the status from `locate` (`active` with `needs_validation`, or `gone`), records a `doctor-fix` action with `assume_lost`, and deletes or moves no file
+      - an item it leaves in a quarantine directory still has its `record.json`
+- [x] [P05-TS27] Limits and accepted losses (design §9.6) are asserted, not hidden; each test pins today's documented behavior so a change is visible
+      - a writer with a file open writes into the quarantined item after capture
+      - under a cleared `dirty-tree`, a file created after brot's repeat of step 10b is deleted by `git worktree remove --force`
+      - an ignored file created after step 10b is deleted with the worktree
+      - owner-accepted: a commit made on a detached HEAD after the backup transaction is on no ref after the removal
+      - owner-accepted: a commit that only the worktree's reflog held is unreachable after the removal
+      - an item quarantined beside its original shares that volume's fate: with the volume gone, the row's evidence is unavailable, `doctor` reports it, and `--assume-lost` records the loss
+      - in a live worktree, a submodule paused in `git rebase -i --autostash` raises only `submodules`; under that named override `git worktree remove --force` deletes the autostash commit unlisted (follow-up in project P12)
+- [-] [P05-TS28] The transfer: copy, verify, delete. Retired: the cross-volume copy is deferred to project P10 (design §9.7); the lines of this test are at commit `da7c3fc`. What P05 does for an item on another volume is tested in P05-TS05
+- [-] [P05-TS29] Restore across volumes. Retired with the cross-volume copy (project P10); the lines of this test are at commit `da7c3fc`. The refusal of a restore whose original path is on another volume is tested in P05-TS05
+- [~] [P05-TS30] Remote branch: `object clean` prints and runs nothing (design §6.2 "Remote branches in P05")
+      As built: the result prints `run: git push '--force-with-lease=refs/heads/<name>:<sha>' <remote> :refs/heads/<name>`, `then: brot object mark-cleaned <id>` and a `then:` line saying brot writes no backup ref; the words "brot does not delete a remote branch" are not printed. Missing: the no-tracking-ref refusal (`BROT502`, exit 5) through the binary, and the fetch-then-print and branch-already-deleted flows; `mark-cleaned` answering `BROT503` in a `--single-branch` clone; the stage-3 gates on a remote branch; a dry run compared with the real run.
+      - with a tracking ref: the command exits 0 and prints on stdout that brot does not delete a remote branch, the command `git push --force-with-lease=refs/heads/<name>:<sha> <remote> :refs/heads/<name>` with the tracking ref's SHA, and `brot object mark-cleaned <id>`; the wording follows the cloud case of P06
+      - nothing runs and nothing is written: the recording `GitCli` sees no `fetch`, no `push` and no `update-ref`; there is no claim row, no lock file, no backup ref and no status change, and the final status is not `cleaned`
+      - the printed command works: run by the test against a local bare remote, it deletes the branch, and it is refused when the branch has moved on the remote; with a same-named tag `refs/tags/<name>` only the branch is deleted
+      - with no tracking ref: step 2b refuses with `BROT502`, exit 5, writes nothing, prints no push command, and the message gives `git fetch <remote> refs/heads/<name>:refs/remotes/<remote>/<name>`; after that fetch the clean prints the leased command. When the branch is already deleted on the remote, that fetch fails, and `brot object mark-cleaned <id>` finishes the object, as the message says
+      - after the printed push in an ordinary clone the tracking ref is gone and `object mark-cleaned` finishes; in a `--single-branch` clone the tracking ref stays, `mark-cleaned` answers `BROT503`, and after the printed `git update-ref -d refs/remotes/<remote>/<name> <sha>` it finishes
+      - stages 1 to 5 still gate the print: an open blocker (`BROT503`), `needs_validation`, `keep`, a changed remote URL at step 2a (`BROT509`) and a symbolic tracking ref (`BROT504:symbolic-ref`) each refuse, and no command is printed
+      - a dry run prints the same plan; the printed text says that brot writes no backup ref for a remote branch
+- [x] [P05-T01] `check`, `plan_clean`, `execute` for `file`, `directory`, `worktree`, local `branch` and `pr`, and the print-only plan of a remote `branch`, per design §6.2. Starts with the spikes: the exclusive rename through `rustix` on Linux and macOS (V10), and the primitives of capture step 6 and of the deletion rule (V13: the flush of a directory, file flags, `fchmod` on an opened directory). The spikes run before the capture code, on Linux as well as macOS (V16)
+      As built: the spikes ran in the foundation (V10, V13) and on Linux CI (V12, V16); design §18 "As built (P05)" has the results.
+- [x] [P05-T02] Sanity-pass stage and deny-list merge rules (§9 stage 6, §13)
+- [x] [P05-T03] `object clean` pipeline, the stage-10 claim group and `BROT508`, TTY confirmation, overrides, per-item results (R6.3)
+- [x] [P05-T04] Delete modes, the same-volume `object restore`, `quarantine list|purge`, and `doctor --fix` recovery for `cleaning` objects and `held` rows; `trash` on macOS only
+- [x] [P05-T05] Migration 4 (`src/migrations/004_clean_claims.sql`): the `clean_claims` table (with `leader_id` and `effect_started_at`), the six `quarantine_items` columns and the `quarantine_items_one_live` index; store methods for the claim group, finish and the one release path (§9 stage 10)
+- [x] [P05-T06] Per-object advisory lock `<db-dir>/locks/obj_<id>.lock` (`File::try_lock`), taken by `object clean` (steps 10a–10e), `object restore`, `quarantine purge` and `doctor --fix`, and held by the brot process only; `<db-dir>` is taken from the resolved database path, for `migrate.lock` and `backups/` too
+- [x] [P05-T07] Capture, then verify: the step-6a identity and walk manifest, the step-10b re-walk, the exclusive rename through `rustix` (no fallback), capture and move back in step 10c, the beside-item area `.brot-quarantine-<uid>/`, and the `hard` deletion after `destroy_started_at`
+- [x] [P05-T08] Deny-list canonicalization (both forms of every entry), the extra protections (resolved database path, config files, `.git` internals, both kinds of quarantine area, linked worktrees in every plan), mount-point refusal, and the project-config restrictions of §13
+- [x] [P05-T09] Override surface (§9.2): refusal keys, collected overridable refusals, `--override <key>`, `--force` selected only by `dirty-tree` and `submodules`, no prompt for a human reason, and the `override` action's `detail`; update `CONFORMANCE.md` for the new flag
+      As built: `CONFORMANCE.md` records the new flags (2026-11-14 audit row).
+- [x] [P05-T10] Status-by-command table (§9.4): the `BROT508` and `BROT503` guards in every writer, including `object register`, `mark-cleaned` on `quarantined`, and the hook route; the type check at registration
+- [x] [P05-T11] Git effects: `git update-ref --stdin` transactions, per-attempt backup refs for HEAD and for a worktree's private refs, the worktree checks (locked, submodules, unpushed submodule commits, hidden changes, unborn HEAD, operation in progress), the stale-entry checks that read the administrative entry (its index, and the presence test for `modules/`; design §6.2 "Stale entry"), the printed leased push for a remote branch, and the `GitCli` environment, time limits and exit-status rules
+- [x] [P05-T12] Stage 2 freshness: locator re-canonicalization, re-evaluation of `satisfied` blockers, the one-directional type-check correction, missing-parent as unknown, a `gone` worktree found present, and the read-only database open under `--dry-run`
+- [x] [P05-T13] Worktree removal (design §6.2): the backup-ref transaction, the repeat of step 10b under `--force`, `effect_started_at`, `git worktree remove`, the outcome read from `git worktree list`, the plan's lists (ignored files, modified and untracked files, the command that brings it back), and the stale-entry plan
+- [x] [P05-T14] Quarantine layout and identity (§9.5): `<area>/<machine_id>/<obj-id>/<n>/`, `area.json` and the area-marker lock `<db-dir>/locks/areas.lock`, `record.json` and the attempt token, exclusive attempt directories, component validation without following symlinks, payload-only deletion with the rule for read-only directories and user-immutable flags, the `EXDEV` fallback, and the empty-directory sweep on every exit path and in `doctor --fix`
+- [x] [P05-T15] Phase markers and the §8.3 recovery tables (missing rows, captures, other claims, rows in `held`), and the one rule for `--assume-lost` with the states it covers
+- [x] [P05-T16] Git hardening (§6.2): `option no-deref` and the `symbolic-ref` refusal, the `partial-clone` refusal with its direct check (the history walk with `-c core.commitGraph=false` and `GIT_NO_REPLACE_OBJECTS=1`, the environment cleared of git's repository-local variables, the shallow, alternates and grafts tests, and the symbolic-link refusal), the `operation-in-progress` and wider `checked-out` refusals, `hidden-changes` for existing paths only, the branch base, `GIT_NO_LAZY_FETCH=1`, `-c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false`, and the process-group kill
+- [x] [P05-T17] Mount detection and deny-list resolution (§9 steps 6c–6d, §13): mount table plus `STATX_MNT_ID` on Linux (V12) for every entry, files included, refusal when the table is unreadable, deny entries in written and fully resolved form, nested linked worktrees in every plan, and `deny.unprotect` covering a root's git directory
+- [x] [P05-T18] New command surface (§12): `brot doctor --fix --assume-lost <id> --reason <text>` and `brot quarantine purge <id>…`, with their rows in the status-by-command table (§9.4) and `CONFORMANCE.md`
+      As built: `CONFORMANCE.md` records both commands; `--assume-lost` and `--reason` require each other and `--fix`.
+- [-] [P05-T19] The copy stage. Retired: the cross-volume copy is deferred to project P10 (design §9.7)
+- [~] Regression Test Status
+      2026-11-14, on the docs branch at v0.5.0 (macOS arm64): `make check`, `just all` (1024 tests), `just test-slow` (132 tests, the hook latency benchmark included) and `just msrv` pass, and the Linux cross-check is clean. By the coordinator's record, CI was green on all three jobs at `bbb6cb1`; CI of this head was not checked here. Two independent code reviews (Claude and Codex, two passes each) found no path that deletes data the caller did not agree to lose; every finding was fixed or recorded in design §9.6 and P14. Open: the owner's merge approval, the two owner questions of P14, and the Manual Verification below.
+
+### Deliverable
+Run on 2026-11-14 with the v0.5.0 debug binary in a sandbox (`BROT_DB`, `HOME` and every `XDG_*` variable in a scratch directory; caller: an agent session through `CODEX_THREAD_ID`), on the fixture of `tests/p05_e2e.rs`: a bare `origin.git`, a clone `x` whose `.gitignore` names `.env` and `target/`, and a linked worktree `x-fix` on branch `fix` with one commit pushed with its upstream, holding an ignored `.env` and `target/out`. Both objects were registered and validated first. The only change to the output: the scratch directory is shown as `<w>`.
+```bash
+$ brot object clean obj_1 --dry-run
+obj_1 planned
+  mode: not applicable
+  effect: GitBackupRefs common_dir=<w>/x-fix refs=["refs/brot/backup/1/1 -> de7ef2d462b0526d97b00d39d1e78fdec2cbe67f"]
+  effect: GitWorktreeRemove common_dir=<w>/x/.git force=false path=<w>/x-fix stale_entry=false
+  path: <w>/x-fix
+  path: <w>/x-fix/.env
+  path: <w>/x-fix/.git
+  path: <w>/x-fix/.gitignore
+  path: <w>/x-fix/a.txt
+  path: <w>/x-fix/fix.txt
+  path: <w>/x-fix/target
+  path: <w>/x-fix/target/out
+  backup ref: refs/brot/backup/1/1 -> de7ef2d462b0526d97b00d39d1e78fdec2cbe67f
+  ignored, deleted: .env
+  ignored, deleted: target/
+  undo: git -C <w>/x/.git worktree add <w>/x-fix fix
+$ brot object clean obj_1
+obj_1 cleaned
+  (the same plan lines as the dry run)
+$ git -C <w>/x rev-parse refs/brot/backup/1/1
+de7ef2d462b0526d97b00d39d1e78fdec2cbe67f
+$ brot object clean obj_2      # obj_2: branch fix on remote origin, with its tracking ref
+obj_2 printed
+  mode: not applicable
+  run: git push '--force-with-lease=refs/heads/fix:de7ef2d462b0526d97b00d39d1e78fdec2cbe67f' origin :refs/heads/fix
+  then: brot object mark-cleaned obj_2
+  then: brot writes no backup ref for a remote branch and keeps nothing of its commits. Run the push in <w>/x/.git. In a --single-branch clone the tracking ref stays after the push; remove it with: git -C <w>/x/.git update-ref -d refs/remotes/origin/fix de7ef2d462b0526d97b00d39d1e78fdec2cbe67f
+$ brot object mark-cleaned obj_2      # before the push
+error[BROT503]: obj_2 still exists at <w>/x/.git#refs/heads/fix@origin=<w>/origin.git; the check was recorded
+hint: the remote-tracking ref may be stale; run 'git fetch --prune origin' in <w>/x/.git, then retry
+$ git push '--force-with-lease=refs/heads/fix:de7ef2d462b0526d97b00d39d1e78fdec2cbe67f' origin :refs/heads/fix   # run by hand in <w>/x/.git
+To <w>/origin.git
+ - [deleted]         fix
+$ brot object mark-cleaned obj_2
+obj_2  branch  <w>/x/.git#refs/heads/fix@origin=<w>/origin.git  cleaned  (agent)  [not verifiable]
+```
+Each command exited 0, except the `mark-cleaned` before the push (exit 5). There is no confirmation prompt because stdin was not a TTY. The checks a plan passed are not listed: a plan that reaches the end of the dry run with exit 0 has passed them, and a refusal is printed with its key. `tests/p05_e2e.rs` (`slow::deliverable_*`) runs the same scenario and asserts it.
+
+### Automated Verification
+- Local gate: `make check && just all && just test-slow && just msrv`. `just all` is `fmt-check`, `lint` (clippy with `-D warnings`), `typecheck`, `test` (nextest), `deny` and `no-tokio`; `just test-slow` runs every `slow` test, the hook latency benchmark included
+- The Linux check: `cargo check --workspace --all-targets` for `x86_64-unknown-linux-gnu` with warnings as errors (a local cross-check; it runs no test)
+- CI on macOS and Ubuntu: `make check`, `just fmt-check lint typecheck deny no-tokio`, `just test --profile ci`, the release binary linked without a system SQLite; on Ubuntu also `just test-slow-p05 --profile ci` (the `slow` tests of the P05 binaries, the `unshare -Urm` bind-mount test among them); and the `msrv-floor` job (`cargo check` on Rust 1.96)
+
+### Manual Verification
+- Clean a real merged worktree and a local branch from an agent session with no TTY; confirm there is no prompt, that `brot object view <id>` shows the `clean` action, and that `refs/brot/backup/<id>/<k>` resolves
+- On Linux, with git 2.45.0 or newer, clean a file under a tmpfs `/tmp` in default mode, with the database on another volume. Confirm that it is quarantined beside its original, under `/tmp/.brot-quarantine-<uid>/`, with its `record.json`; that the result and `brot quarantine list` name that area; and that `brot object restore` brings it back
+- On macOS, clean a file with `--mode trash` from a session with no TTY; confirm that no dialog appears and that the file is in the Trash
+- Clean a remote branch: confirm that brot prints the leased push and runs nothing, run the push by hand, then run `brot object mark-cleaned <id>`
+
+---
+
+## [ ] Project P10: Cross-volume quarantine transfer (version not assigned)
+**Goal/Requirement**: Move an item that is quarantined beside its original, on another volume than the central area, into the central area, and restore such an item across volumes.
+- Requirement: FR-DEL-14, "A cross-volume quarantine is a copy, then verify, then delete." Design §9.7 records it as a departure, deferred by the owner's decision of 2026-11-14.
+- What was designed and reviewed: the copy stage of design §9.5 at commit `da7c3fc` ("The transfer: copy, verify, delete" and the restore across volumes). It has the transfer steps T1 to T11, the restore steps R1 to R8, the transfer manifest, a copy that creates every entry exclusively, the flush rules, the verification against the manifest, the stability snapshots of the source, the rule for fresh entries, the file-system list, the backward-clock test, the `PRAGMA fullfsync` markers, six columns of migration 4 and their §8.3 recovery rows. Its tests and task are P05-TS28, P05-TS29 and P05-T19 at that commit, and its verification rows are V13 to V16.
+- Why it was deferred: the second confirmation pass reproduced two ways, on APFS, for the copy to replace newer content with older (`docs/reviews/2026-11-14-s9-codex-round4-confirm-2.md`). (1) A program writes through a memory mapping; the file's times do not change, so every comparison passes. (2) A program writes to a file with several names through an open descriptor and restores its mtime; the comparison made before a later name is unlinked ignores ctime, so it passes.
+- The open problem: a way to know that a source did not change between its copy and its deletion that also covers writable memory mappings and writers that preserve timestamps. Another comparison of metadata does not close either sequence.
+- Until then (P05): an item on another volume stays quarantined beside its original, and shares that volume's fate (design §9.6).
+- As built in P05 (v0.5.0): the capture into `<parent>/.brot-quarantine-<uid>/` is tested on a macOS disk image and on Linux `/dev/shm` (`tests/quarantine_volumes.rs`); a restore whose original path's parent is on another volume than the item refuses with `BROT509` and names both volumes. Design §9.7 "As built (P05)" lists the three deferrals.
+
+**Out of Scope**
+- Anything P05 already does for such an item: capture, restore, purge and `hard` by rename on the item's own volume.
+
+### Tests & Tasks
+- [ ] [P10-T00] Gate: a source-stability mechanism that closes both reproduced sequences, reviewed before any code, with the P05 pass rule (no blocker inside the threat model of design §9.0)
+- [ ] [P10-TS01] The two reproduced sequences as tests: the mapped write and the timestamp-preserving write to a later hard-link name each leave the source intact and the item restorable
+- [ ] [P10-TS02] The retired P05-TS28 and P05-TS29, revised for the new mechanism
+- [ ] [P10-T01] The copy stage, starting from the design text at `da7c3fc`, with its migration, recovery rows and spikes (V13 to V16)
+- [ ] Regression Test Status
+
+### Deliverable
+```bash
+$ brot object clean obj_9      # a file under /tmp, with the database on another volume
+obj_9  quarantined  (moved to the central area)
+```
+
+### Automated Verification
+- `just all` passes on macOS and Linux
+
+### Manual Verification
+- On Linux, clean a file under a tmpfs `/tmp`; confirm it ends in the central quarantine area and that `brot object restore` brings it back
+
+---
+
+## [ ] Project P11: Remote-branch deletion (version not assigned)
+**Goal/Requirement**: brot deletes a remote branch itself, after keeping the branch's history where it can be restored from.
+- Requirement: FR-DEL-7, "`brot` executes git-remote cleanup itself: it deletes remote branches", after fetching the branch and keeping its history under a local backup ref, with the delete leased to the recorded SHA. Design §9.7 records the delete as a departure, deferred by the owner's decision of 2026-11-14. Closing a PR is in P05.
+- What was designed and reviewed: design §6.2 at commit `da7c3fc` ("Remote URLs" and "Remote-branch effects"). It has the effects `GitFetchPinned`, `GitBackupRef`, `GitPushDeleteLeased` and `GitTrackingRefDelete`, the never-overridable `remote-url` refusal with the recorded `fetch_url` and `push_url`, the direct history walk on the fetched tip, and the §8.3 recovery rows of a remote-branch claim. Its test is P05-TS06 at that commit, and its verification row is V11.
+- Why it was deferred: this is the one clean in which brot itself removes the last ref that kept the commits, so everything rests on brot's backup ref. That this repository's refs alone keep the backup's objects is not established when an object store is shared at the file-system level. The second confirmation pass reproduced it: a repository whose `objects` directory is a symbolic link to another repository's passed all four completeness tests, and the other repository's garbage collection then removed the objects behind the backup ref (`docs/reviews/2026-11-14-s9-codex-round4-confirm-2.md`).
+- The open problem: independent retention of the backup's objects. P05 adds a refusal for a symbolic link in place of `objects`, `objects/pack` or a fan-out directory; no reviewer has confirmed that it is enough.
+- Until then (P05): `brot object clean` on a remote branch runs nothing, prints the leased push for a person to run, and asks for `brot object mark-cleaned <id>` afterwards (design §6.2 "Remote branches in P05", P05-TS30).
+- As built in P05 (v0.5.0): the result is `printed`, exit 0, with a `run:` line holding the shell-quoted push, a `then: brot object mark-cleaned <id>` line, and a `then:` line saying brot writes no backup ref (P05 Deliverable). The lines of P05-TS30 that P05 left untested are listed in P05-TS30 and in P14.
+
+**Out of Scope**
+- Local branches, worktrees and PRs: P05.
+
+### Tests & Tasks
+- [ ] [P11-T00] Gate: a reviewed answer to the open problem, before any code, with the P05 pass rule
+- [ ] [P11-TS01] The reproduced sequence as a test: the repository with a symbolic link for its `objects` directory refuses, or the branch can still be restored after the other repository's garbage collection
+- [ ] [P11-TS02] The retired P05-TS06, revised
+- [ ] [P11-T01] The remote-branch effects, starting from the design text at `da7c3fc`, with the `remote-url` refusal (the eighth never-overridable key) and the recovery rows
+- [ ] Regression Test Status
+
+### Deliverable
+```bash
+$ brot object clean obj_14     # a remote branch
+obj_14  cleaned  (backup: refs/brot/backup/14/1)
+```
+
+### Automated Verification
+- `just all` passes; the remote-branch cases run against a local bare remote
+
+### Manual Verification
+- Delete a real merged remote branch with brot, then restore it from the backup ref
+
+---
+
+## [ ] Project P12: Hand-deleted worktrees with submodules, and submodule follow-ups (version not assigned)
+**Goal/Requirement**: Clean a worktree whose directory was removed by hand when its administrative entry still holds submodule repositories, and close the lesser points of the second reviewer's final confirmation (`docs/reviews/2026-11-14-s9-claude-round4-confirm-2.md`).
+- The deferred clean: a stale entry whose `modules/` directory is not empty. In P05 brot refuses it with `BROT504:submodules`, which cannot be cleared in that plan, does not look inside those repositories, and tells the person to drop the entry with git (design §6.2 "Stale entry").
+- Added during the P05 review (2026-11-14, review pass 1, B1/M2): a **live** worktree whose administrative entry's `modules/` holds a repository that no checked-out submodule accounts for, for example a submodule that was deinitialized or removed from the index while its repository stayed under the entry. Under a cleared `submodules`, `git worktree remove --force` would delete that repository, with whatever it holds, and nothing listed. In P05 the check fails with a `BROT504` error that no override clears, and the step-10b repeat stops the same way (`stale_entry::unaccounted_modules`; design §6.2 "As built (P05)"). Cleaning such a worktree needs the same `modules/` walk as the stale entry.
+- What was designed and reviewed: the stale-entry table of design §6.2 at commit `da7c3fc`, with its rows for the submodule repositories under `modules/` (their commits on no remote-tracking branch, their indexes), the walk that finds them, and the P05-TS25 lines of that commit. The reviewer confirmed those rows.
+- Why it was deferred: a paused operation inside a submodule repository under the entry had no test. A rebase with an autostash there is named only by `modules/<name>/rebase-merge/autostash`, and `git worktree remove` deleted it with no refusal (reproduced). The reviewer's smallest change: apply the operation-in-progress file tests to every repository the `modules/` walk finds.
+- The reviewer's four lesser points:
+  - In a live worktree, a paused operation inside a submodule raises only `submodules`; under that named override `git worktree remove --force` deletes its autostash unlisted. P05 lists this as a limit (design §9.6, P05-TS27).
+  - An entry made with `git worktree add --no-checkout` has no index file. The index row of the stale-entry table then prints every tracked path as deleted, so `dirty-tree` is raised with nothing staged. It can be cleared by name.
+  - A `BROT103` stop in the stale-entry plan leaves an entry that brot cannot clean; its message should name the git command that drops the entry.
+  - The submodule command needs its explicit `--work-tree`: without it the call exits 128. Keep the note when the walk returns.
+
+**Out of Scope**
+- The live-worktree rules that the reviewer confirmed (`submodules`, `submodule-unpushed-commits`, the two keys that select `--force`): unchanged.
+
+### Tests & Tasks
+- [ ] [P12-TS01] The reproduced sequence as a test: a stale entry whose submodule is paused in `git rebase -i --autostash` refuses with `operation-in-progress`, and the autostash commit still resolves
+- [ ] [P12-TS02] The retired stale-entry lines of P05-TS25 (submodule commits, nested submodules, submodule indexes, the walk's stops)
+- [ ] [P12-TS03] One test per lesser point above
+- [ ] [P12-TS04] A live worktree whose entry's `modules/` holds a repository no checked-out submodule accounts for: its commits on no remote-tracking branch, its staged content and a paused operation are listed or refused, as for a stale entry
+- [ ] [P12-T01] The `modules/` walk of the stale-entry plan with the operation-in-progress tests, starting from the design text at `da7c3fc`
+- [ ] [P12-T02] The four lesser points
+- [ ] [P12-T03] The live-worktree case of P12-TS04, through the same walk, replacing the P05 error
+- [ ] Regression Test Status
+
+### Deliverable
+```bash
+$ brot object clean obj_21     # a worktree removed by hand, with a submodule that holds an unpushed commit
+obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
+```
+
+### Automated Verification
+- `just all` passes; the stale-entry cases run on real git
+
+### Manual Verification
+- Remove a worktree directory that has an initialized submodule by hand, then clean it with brot
+
+---
+
+## [?] Project P14: P05 follow-ups (version not assigned)
+**Goal/Requirement**: Close what the P05 build and its code reviews (two full passes by two independent reviewers and two confirmation passes, 2026-11-14) left open. None of it can delete data the caller did not agree to lose: the reviewers found no such path in the merged code. The items are listed here so that none is lost; they are not scoped yet.
+- **Owner questions** (decisions, not tasks):
+  - Does a directory named `.brot` anywhere block a clean? As built, any path with a component named `.brot` refuses with `BROT505`, which nothing lifts, so a worktree or clone of a project that checks in `.brot/brot_config.toml` can never be cleaned. The narrower reading protects only the project config directories the run loaded. The coordinator recommends the narrower reading (design §9.1 "As built (P05)", stage 6).
+  - Should claim recovery be machine-wide? As built, `doctor --fix` recovers only the objects in the caller's scope; another session's claim needs `--object <id>` or `--all`, and every hint names `brot doctor --fix --object <id>` (design §8.3 "As built (P05)").
+- **Behaviour:**
+  - `doctor` never computes `ready`, so no command stores it (design §2 and §8.3 "As built (P05)"). Computing it means running every type check, the git history walk included, for every object on every run.
+  - `full_ref` in `crates/core/src/types/git.rs` accepts names that are not valid git ref names (`refs/heads//r/.git#refs/heads/topic`, names with `:`). This is registration behaviour from an earlier release.
+  - A type contradiction, or a `BROT508` refusal, on one candidate of a hook event drops every candidate of that event (plan choice O9; design §9.4 "As built (P05)"). A per-candidate skip would record the others.
+  - Report-only `doctor` finds what is left for a person with its own read-only walk (`left_for_a_person` in `service/recover.rs`), beside the sweep of `clean/quarantine/sweep.rs`. A read-only mode of the sweep would give both one rule.
+  - `doctor --fix` compares the status read at the start of the run with the one read inside a correction's transaction, so when another process changes a busy object's status in between, the run logs a `doctor-fix` row and reports `fixed` for a change it did not make (review pass 4, R4-N2). No decision reads that row.
+  - A worktree's backup-ref transaction that ends uncertain (git killed after it committed) releases the claim and leaves the backup ref behind; the next clean writes the next one. Nothing is lost; the stray ref keeps the commits (review pass 4).
+  - The fail-closed `git::worktree_listed` is used only by two tests since every caller moved to `worktree_listing`; remove it.
+  - Three refusals older than P05 read "a unattributed caller": `crates/core/src/service.rs` (validate and the other object writes), `service/liveness.rs` (linking sessions) and `service/db.rs` (prune). The `--assume-lost` refusal was corrected in P05.
+  - A work tree set through git's `core.worktree` holds no `.git`, so a `directory` object there is planned like any directory (design §9.6 "As built (P05)"). Decide whether brot should look for such a work tree.
+- **Tests that do not exist** (the behaviour is built; design §9.6 "As built (P05)" lists the ones through the binary):
+  - Through the binary: a kill between a capture and its verification; contract case C6 for `cloud`; the no-tracking-ref refusal of a remote branch (`BROT502`, exit 5), its fetch-then-print and already-deleted flows, `mark-cleaned` in a `--single-branch` clone, and the stage-3 gates on a remote branch; `--mode` on a worktree, branch or PR; a human `--force` at a TTY; "evidence unavailable" by an unmounted volume instead of an edited `area.json`.
+  - Review pass 4: no fixture pins the order of the tests in `deny::classify_git_file` (a linked worktree of a submodule's repository, whose git directory holds `commondir` and lies under `modules/`, must stay a linked worktree; checked by hand with real git); the R3-M1 tests through the binary are in the slow class; no test covers an uncertain backup-ref transaction of a worktree or stale entry.
+  - Missing lines of the P05 tests marked `[~]`: P05-TS01, TS02 (`pr` against real `gh`), TS05, TS07, TS08, TS11, TS12, TS14, TS15, TS17, TS19, TS21, TS22, TS30. Each P05 entry names what it misses.
+
+**Out of Scope**
+- The deferred parts of P05: P10, P11, P12.
+
+### Tests & Tasks
+- [ ] [P14-T00] Scope this project with the owner: answer the two questions, pick the items to build
+- [ ] Regression Test Status
+
+### Deliverable
+```bash
+$ brot object clean obj_3      # a worktree whose project checks in .brot/ (if the owner picks the narrower reading)
+obj_3 cleaned
+```
+
+### Automated Verification
+- `just all` and `just test-slow` pass
+
+### Manual Verification
+- None
+
+---
+
+## [x] Project P06: Cloud resources and check commands (v0.6.0)
+**Goal/Requirement**: Cloud objects with printed delete commands and optional user-supplied check commands, under the FR-CLOUD-7 safety rules.
+- Requirements: FR-CLOUD-1 to FR-CLOUD-7; FR-OBJ-12 (with check); NFR-2 clause (a).
+- Design: §11.
+- As built: P06 was built before P05 and then merged onto it (P05 released as `v0.5.0`). `object clean` of a cloud object runs the §9 pipeline and ends in a print-only plan: it prints the delete command, takes no claim, leaves the status unchanged, and runs no check command, in a real run or a dry run (design §9.1 "As built (P06, merged onto P05)", §11).
+
+**Out of Scope**
+- Built-in provider checks and executing cloud deletes (OOS-4, Q-EXT).
+
+### Tests & Tasks
+- [x] [P06-TS01] Only `human` trust can set or change a check command; others exit 4 with `BROT402`
+      As built: `service/cloud/tests.rs` (every non-human trust, at registration, re-registration and `object update`, timeout included; nothing written), `tests_cloud.rs` and `tests/cli_cloud.rs` (no terminal: exit 4)
+- [x] [P06-TS02] Check command runs as argv with no shell, honors the timeout, and maps exit 0, 1, other, and timeout to exists, gone, unknown, unknown
+      As built: `tests/command_adapter.rs` against the real `SystemProcess` with stub scripts (shell metacharacters arrive literally and run nothing; the timeout kills the process group; output bounded; null stdin), plus the mapping in `core::cloud` and `mark-cleaned` in `service/cloud/tests.rs`
+- [x] [P06-TS03] No hook code path can reach `CommandPort` (FR-CLOUD-7d)
+      As built: structural, `tests/hook_no_commands.rs` (field-by-field destructuring of the hook's structs breaks the build if a port is added; a source scan of the hook-path modules; only `main` names `SystemProcess`); at run time, `tests/cli_cloud.rs` shows the session-start hook and refresh run no check command
+- [x] [P06-TS04] `object clean` on a cloud object prints `delete_command` and executes nothing
+      As built: the fake `CommandPort` records no call (`service/cloud/tests.rs`, `tests_cloud.rs`), and in `tests/cli_cloud.rs` neither the delete nor the check stub leaves its marker; status and action log unchanged. Since the merge onto P05 this runs through the pipeline (`clean_of_a_cloud_object_runs_the_pipeline_and_prints_only`), in a dry run too
+- [x] [P06-TS05] After a cloud `PrintCommand` plan, the object's final status is not `cleaned`: printing the delete command proves nothing was deleted (design §6.2; Claude review "not assessed")
+      As built: the pipeline skips stages 9 and 10 for a print-only plan; the status stays `active` (`clean_of_a_cloud_object_runs_the_pipeline_and_prints_only`, `tests/cli_cloud.rs`)
+- [x] [P06-T01] Cloud registration flags (`--provider`, `--account`, `--region`, `--resource-type`, `--resource-id`, `--delete-command`, `--check-command`)
+      As built: also `--check-timeout`; commands are JSON argv arrays (§12.1a); a new cloud object needs `--delete-command`; `object update` takes the command flags; `object view` shows them; store primitive `set_commands` in both stores (design §11)
+- [x] [P06-T02] `cloud-gone` condition, `doctor` and `mark-cleaned` integration, `check-run` logging
+      As built: `CommandPort` passed as `Checks::Run` to on-demand `blocker evaluate`, `doctor --fix` and `mark-cleaned` only; the session-start refresh and a report-only `doctor` run none; in-scope objects only, once per call; each run logged at once; `db import` drops check commands (design §11)
+- [x] [P06-T03] Review round (independent review of PR #11: 6 medium, 12 low findings)
+      As built: the printed delete command runs exactly the stored argv in sh, bash and zsh, and none is printed for an argument with a control or invisible character (F1); a check program must be an absolute path, a stored relative one never runs, and every `check-run` records `cwd` and `program` (F2); `object clean` and a line before each check run say who set the command, from the action log (F3, F4; limits of the human-only gate stated in design §11); SIGHUP is handled like SIGTERM (exit 129, `BROT903`), an interrupted run is logged once and aborts the operation (F5); the session-start test really starts a refresh (F6); lows F7–F10 and F15–F18 fixed with tests; F11 as designed, F12 documented; F13 and F14 deferred to P09. Round 2: no legitimate operation reads "not recorded" (contract case matrix, both stores), so a check command no action on this machine set (a direct database write, or one matching only an imported action) never runs and is logged as refused (F3); `-q` drops the pre-run notice in all three commands; command lines print only printable ASCII (F14 for command lines, N2, N3); an unattributed re-registration of an existing cloud object is accepted again (N6); a run never started writes no row (N7); an imported setter is reported as imported (N5), recognised by being older than the `import` action and not only by the machine ID inside the export file, which can be edited; a command named again with an unchanged value is logged when nothing on this machine recorded it, so a person can confirm a refused check command; the pseudo-terminal route stays a D-14 limit
+- [x] [P06-T04] Merge onto P05 (`main` at `v0.5.0`)
+      As built: P06's own `object clean` is gone; the `cloud` type's `plan_clean` prints the stored delete command (`ObjectView.commands`) or refuses with `BROT503` when there is none; the plan view prints every `PrintCommand` with the F1 quoting and shows `set by:`; step 2c leaves `cloud-gone` blockers out and lists them as `not evaluated`, which closes the gap the P05-TS08 line records ("no check command exists before P06"); SIGHUP is a signal like SIGINT and SIGTERM in the pipeline, the prompt, the guarded store and the exit status (`ErrorCode::is_signal`); a `doctor --fix` `gone` from a check command is not read again under the object's lock
+- [x] Regression Test Status
+      `make check`, `just all` (585 tests), `just test-slow` (4 tests, hook latency benchmark included) and `just msrv` pass
+
+### Deliverable
+```bash
+$ brot object clean obj_12
+obj_12 printed
+  mode: not applicable
+  run: gcloud run services delete api --project my-proj --region us-central1
+  set by: human at 2026-11-14T09:00:00.000Z
+  then: brot object mark-cleaned obj_12
+```
+
+### Automated Verification
+- `just all` passes
+
+### Manual Verification
+- Register a real throwaway cloud resource with a check command, delete it by hand, and confirm `mark-cleaned` verifies it is gone. The check command must be a script (absolute path) that wraps the provider tool and exits 1 only when the resource is confirmed absent, never a raw `describe` call
+- With the provider login expired (or the network off), run `brot doctor --fix` and confirm the live resource is not marked `gone`: the wrapper must exit something other than 0 or 1, so the result is `unknown`
+
+---
+
 ## [ ] Project P09: P06 review follow-ups (v0.6.1)
 **Goal/Requirement**: Close the two P06 review findings that touch code released in `v0.4.1`, left out of the P06 pull request.
 - Every fix lands with a test that failed before it
@@ -332,93 +940,49 @@ $ stat -f '%Lp' "$BROT_DB"
 
 ---
 
-## [ ] Project P05: Safe delete for local and git-remote types (v0.5.0)
-**Goal/Requirement**: The full sanity-pass and clean pipeline for files, directories, worktrees, local and remote branches, and PRs, with quarantine, trash, and hard modes.
-- Requirements: FR-OBJ-4c, 7c; FR-DEL-1 to FR-DEL-14 (including 3a); NFR-2 (git-remote cleanup).
-- Design: §6.2, §6.3, §9, §13 (deny list, modes).
+## [ ] Project P13: Muse PR reviews once public (version not assigned)
+**Goal/Requirement**: Install Muse Spark PR reviews via muse-github-setup once the repo is public.
+- **Start condition: the repository is public.** Check with `gh api repos/smorinlabs/bitrot-sanitation --jq .visibility`. Until it returns `public`, do not start: the chosen model tier lets Meta train on every diff it is sent. The owner decided this on 2026-11-14, after a T8 install was stopped because the repo was private.
+- Skill: `muse-github-setup` (source `smorinlabs-skills/plugins/muse-github/skills/muse-github-setup`), driven by `~/c/prompts/T8-muse-review-installs.md` with "Target repo: smorinlabs/bitrot-sanitation only".
+- Owner decisions (2026-11-14):
+  - Model: the default `muse-spark-1.3-contributor` once public (no `--model` flag).
+  - Scope: automatic PR reviews **and** the manual fix workflow (`--with-fixes`).
+  - Code owner: `@smorin` (`--codeowner @smorin`).
+- Precedent reused from `smorinlabs/lost-sessions` (installed 2026-11-14): the org has no teams, so the execution policy actor is the `User` `smorin` (id 124719), never a repository role (lost-sessions policy 13975). The members check uses the org App `muse-ci-members-smorinlabs`. Its token is minted with `owner: smorinlabs`, so the App's repository selection does not matter.
+- State checked on 2026-11-14 (re-check at start; it goes stale):
+  - Visibility `private`; org plan `team`; default branch `main`.
+  - Writers: only `smorin` (admin). The org's 3 outside collaborators have no access to this repo.
+  - `rules/branches/main`: org ruleset `19331474` (deletion, non_fast_forward, pull_request with 0 approvals, admin bypass).
+  - No Actions secrets, variables, or execution policies. No existing `MUSE_CI_ENABLED` consumers.
+  - Installer plan (review only): 8 new files, no conflicts. It creates `AGENTS.md`, `opencode.json` and `.github/CODEOWNERS`, which do not exist yet.
+  - Rust repo: there are no Python lint hooks and no bun or commitlint hooks, so the ruff exclusion and `bun install` steps do not apply.
+- Gotcha log for this repo: `~/c/prompts/T8-output/muse-skill-gotchas.md`, section `smorinlabs/bitrot-sanitation` (G15–G18; fixes merged in smorinlabs-skills PRs #114 and #115).
 
 **Out of Scope**
-- Cloud deletion (OOS-4); worktree archive mode and a stored cleanup policy (T4 C-2, C-4; see design §15).
+- Any Muse install while the repository is private.
+- Merging or approving a PR that the fix workflow creates.
+- Comment-triggered `/oc` commands, issue triage, and other OpenCode features outside the two templates.
 
 ### Tests & Tasks
-- [ ] [P05-T00] Gate, run before any other P05 task: two independent reviews of the design §9 clean-pipeline fixes made in commit `95c9592` (PR #3). The fixes cover the stage-10a claim and `BROT508`, `pending` quarantine rows with `doctor --fix` recovery, cross-volume restore, read-only `--dry-run`, and the worktree checks (`--untracked-files=all`, no `git worktree prune`, `--force` only after an override). None of these fixes has been reviewed since PR #3 merged.
-      1. Codex (astra) adversarial review of §9 against `main`.
-      2. Claude (Fable) review of §9 against `main`.
-      Fix every verified finding in `docs/design.md` and in the P05 tests below before P05-T01 starts. Both reviews must report no open blocker.
-- [ ] [P05-TS01] `assert_object_type_contract` (C1–C8) for every built-in type against recording fakes
-- [ ] [P05-TS02] The same contract suite against real `SystemFs`/`GitCli` in temporary repos (`slow`)
-- [ ] [P05-TS03] Sanity pass: an escaping symlink refuses a recursive delete; `/`, `$HOME`, a primary repo root, the data dir, and every default prefix refuse even with `--force` and `--force-agent`; a linked worktree is not a repo root; `deny.unprotect` in user config removes one exact entry, and the same key in project config is rejected with `BROT203`
-- [ ] [P05-TS04] Stale stored status refuses with `BROT502` and is corrected (FR-OBJ-4c); `needs_validation` and open blockers refuse with `BROT503`
-- [ ] [P05-TS05] Quarantine: same-volume rename, cross-volume copy-verify-delete, restore of both (cross-volume restore copies, verifies, then removes the quarantine copy), restore refuses an occupied path, purge honors retention
-- [ ] [P05-TS06] Remote branch: backup ref created, leased delete refuses when the remote head moved (`BROT507`), using a local bare remote. The delete addresses the remote by its name, never by the stored URL: since v0.2.1 the stored URL has its userinfo stripped (P07-T03), so it may not be usable for a push
-- [ ] [P05-TS07] Override gate: `--force` without a TTY exits 4; `--force-agent` without `--reason` exits 2; every override is logged and marked in `object list`
-- [ ] [P05-TS08] `--dry-run` output equals the executed plan and has no side effects (C5): with a stale stored status and with `--force-agent`, the database file is byte-identical afterwards
-- [ ] [P05-TS09] Claim race: a blocker added after stage 3 makes stage 10a refuse with `BROT508`; `blocker add`, `object validate --keep`, and a second `object clean` against a `cleaning` object refuse with `BROT508`; so does `object register --blocked-by-*` on a `cleaning` object, which inserts blockers without going through `blocker add` (found in P07)
-- [ ] [P05-TS10] Crash recovery: kill the process after the claim, after a same-volume rename, and mid copy-verify-delete; `doctor --fix` reaches `abandoned`, `held`, or report-only respectively, and loses no data
-- [ ] [P05-TS11] Worktree: with `status.showUntrackedFiles=no` set, an untracked file still refuses (`BROT504`); ignored files appear in the plan; no other worktree's metadata changes; a `--force` override passes `--force` to `git worktree remove`
-- [ ] [P05-T01] `check`, `plan_clean`, `execute` for `file`, `directory`, `worktree`, `branch` (local and remote), `pr`
-- [ ] [P05-T02] Sanity-pass stage and deny-list merge rules (§9, §13)
-- [ ] [P05-T03] `object clean` pipeline, stage-10 claim and `BROT508`, TTY confirmation, overrides, per-item results (R6.3)
-- [ ] [P05-T04] Delete modes, `object restore` (both methods), `quarantine list|purge`, `doctor --fix` recovery for `cleaning`; `trash` on macOS only
+- [ ] [P13-TS01] Before any change, re-read the state listed above. The start condition holds. Workflow writers are still trusted org members only, and no open PR changes `.github/workflows/`. Record any difference.
+- [ ] [P13-T01] In a worktree from `origin/main`, run `install.py <worktree> --organization smorinlabs --codeowner @smorin --with-fixes`, review the plan, then `--apply`. Run `actionlint` and `just all`. Keep `.github/scripts/muse_ci.py` byte-identical to the template.
+- [x] [P13-T02] The `.env` fixture clash is resolved upstream. The old helper treated any filename containing `.env` as a credential, so this repo's 89 `*.env.json` fixtures made fix preparation always refuse, and a review refused any PR that touched one. smorinlabs-skills PR #115 (merged as `80646c4`, 2026-11-14) narrowed `sensitive()` to dotenv names (`.env`, `.env.*`, `*.env`, `*.env.*`) and exempts JSON/YAML/TOML/snapshot data files; it flags none of this repo's 377 tracked files. The fix model still cannot read or edit those fixtures (`fix.json` denies `*.env*`). No rename is needed. At start, still review the remaining secret-file conventions (P13-TS01).
+- [ ] [P13-T03] Open the setup PR and merge it with a merge commit. Keep `MUSE_CI_ENABLED` unset.
+- [ ] [P13-T04] Secrets: `META_MUSE_CI_API_KEY` (via `repo-secrets --app muse-ci`, `--dry-run` first), plus `MUSE_CI_MEMBERS_APP_CLIENT_ID` and `MUSE_CI_MEMBERS_APP_PRIVATE_KEY` (via `repo-secrets --app muse-ci-members`, after the merge). Read back names only.
+- [ ] [P13-T05] Create two active repository execution policies for the `User` 124719. One covers `.github/workflows/opencode-pr-review.yml` with `pull_request` only. The other covers `.github/workflows/opencode-fix-pr.yml` with `workflow_dispatch` only. Record both policy IDs and the read-back.
+- [ ] [P13-T06] Enable the repository setting that lets GitHub Actions create pull requests; the fix workflow needs it.
+- [ ] [P13-T07] Set `MUSE_CI_ENABLED=true`.
+- [ ] [P13-TS02] Live review: on a small same-repo test PR, the review run succeeds and its comment names the PR head SHA. Close the test PR unmerged.
+- [ ] [P13-TS03] Live fix: one `workflow_dispatch` run of the fix workflow creates an `opencode/dispatch-...` branch and PR. Record the PR's check state, then close it unmerged.
+- [ ] [P13-T08] Add the result to the T8 gotcha log, with any new skill gotchas.
 - [ ] Regression Test Status
 
 ### Deliverable
-```bash
-$ brot object clean obj_9 --dry-run
-plan for obj_9 (worktree /Users/s/c/x-fix):
-  git worktree remove /Users/s/c/x-fix
-checks: clean tree ✓  commits on remote ✓  blockers resolved ✓  deny list ✓
-$ brot object clean obj_9
-obj_9  cleaned
-```
+A Muse review comment on a test PR whose first line is `Reviewed commit: <head SHA>`, and one fix PR created by `opencode-fix-pr.yml`, both closed unmerged.
 
 ### Automated Verification
-- `just all` passes; contract suites pass on fakes and on real adapters
+- `actionlint` passes on both rendered workflows
+- `just all` passes on the setup PR
 
 ### Manual Verification
-- Clean a real merged worktree and branch from an agent session with no TTY; confirm no prompt, correct log entries, and a working `refs/brot/backup/<id>`
-
----
-
-## [x] Project P06: Cloud resources and check commands (v0.6.0)
-**Goal/Requirement**: Cloud objects with printed delete commands and optional user-supplied check commands, under the FR-CLOUD-7 safety rules.
-- Requirements: FR-CLOUD-1 to FR-CLOUD-7; FR-OBJ-12 (with check); NFR-2 clause (a).
-- Design: §11.
-- As built: P06 was built before P05, which waits on an owner decision. Until P05, `object clean` handles only cloud objects (it prints their delete command) and refuses every other type with `BROT201`; no deletion, quarantine or git effect exists yet.
-
-**Out of Scope**
-- Built-in provider checks and executing cloud deletes (OOS-4, Q-EXT).
-
-### Tests & Tasks
-- [x] [P06-TS01] Only `human` trust can set or change a check command; others exit 4 with `BROT402`
-      As built: `service/cloud/tests.rs` (every non-human trust, at registration, re-registration and `object update`, timeout included; nothing written), `tests_cloud.rs` and `tests/cli_cloud.rs` (no terminal: exit 4)
-- [x] [P06-TS02] Check command runs as argv with no shell, honors the timeout, and maps exit 0, 1, other, and timeout to exists, gone, unknown, unknown
-      As built: `tests/command_adapter.rs` against the real `SystemProcess` with stub scripts (shell metacharacters arrive literally and run nothing; the timeout kills the process group; output bounded; null stdin), plus the mapping in `core::cloud` and `mark-cleaned` in `service/cloud/tests.rs`
-- [x] [P06-TS03] No hook code path can reach `CommandPort` (FR-CLOUD-7d)
-      As built: structural, `tests/hook_no_commands.rs` (field-by-field destructuring of the hook's structs breaks the build if a port is added; a source scan of the hook-path modules; only `main` names `SystemProcess`); at run time, `tests/cli_cloud.rs` shows the session-start hook and refresh run no check command
-- [x] [P06-TS04] `object clean` on a cloud object prints `delete_command` and executes nothing
-      As built: the fake `CommandPort` records no call (`service/cloud/tests.rs`, `tests_cloud.rs`), and in `tests/cli_cloud.rs` neither the delete nor the check stub leaves its marker; status and action log unchanged
-- [x] [P06-T01] Cloud registration flags (`--provider`, `--account`, `--region`, `--resource-type`, `--resource-id`, `--delete-command`, `--check-command`)
-      As built: also `--check-timeout`; commands are JSON argv arrays (§12.1a); a new cloud object needs `--delete-command`; `object update` takes the command flags; `object view` shows them; store primitive `set_commands` in both stores (design §11)
-- [x] [P06-T02] `cloud-gone` condition, `doctor` and `mark-cleaned` integration, `check-run` logging
-      As built: `CommandPort` passed as `Checks::Run` to on-demand `blocker evaluate`, `doctor --fix` and `mark-cleaned` only; the session-start refresh and a report-only `doctor` run none; in-scope objects only, once per call; each run logged at once; `db import` drops check commands (design §11)
-- [x] [P06-T03] Review round (independent review of PR #11: 6 medium, 12 low findings)
-      As built: the printed delete command runs exactly the stored argv in sh, bash and zsh, and none is printed for an argument with a control or invisible character (F1); a check program must be an absolute path, a stored relative one never runs, and every `check-run` records `cwd` and `program` (F2); `object clean` and a line before each check run say who set the command, from the action log (F3, F4; limits of the human-only gate stated in design §11); SIGHUP is handled like SIGTERM (exit 129, `BROT903`), an interrupted run is logged once and aborts the operation (F5); the session-start test really starts a refresh (F6); lows F7–F10 and F15–F18 fixed with tests; F11 as designed, F12 documented; F13 and F14 deferred to P09. Round 2: no legitimate operation reads "not recorded" (contract case matrix, both stores), so a check command no action on this machine set (a direct database write, or one matching only an imported action) never runs and is logged as refused (F3); `-q` drops the pre-run notice in all three commands; command lines print only printable ASCII (F14 for command lines, N2, N3); an unattributed re-registration of an existing cloud object is accepted again (N6); a run never started writes no row (N7); an imported setter is reported as imported (N5), recognised by being older than the `import` action and not only by the machine ID inside the export file, which can be edited; a command named again with an unchanged value is logged when nothing on this machine recorded it, so a person can confirm a refused check command; the pseudo-terminal route stays a D-14 limit
-- [x] Regression Test Status
-      `make check`, `just all` (585 tests), `just test-slow` (4 tests, hook latency benchmark included) and `just msrv` pass
-
-### Deliverable
-```bash
-$ brot object clean obj_12
-obj_12 is a cloud resource; brot does not delete it. Run:
-  gcloud run services delete api --project my-proj --region us-central1
-set by: human at 2026-11-14T09:00:00.000Z
-then: brot object mark-cleaned obj_12
-```
-
-### Automated Verification
-- `just all` passes
-
-### Manual Verification
-- Register a real throwaway cloud resource with a check command, delete it by hand, and confirm `mark-cleaned` verifies it is gone. The check command must be a script (absolute path) that wraps the provider tool and exits 1 only when the resource is confirmed absent, never a raw `describe` call
-- With the provider login expired (or the network off), run `brot doctor --fix` and confirm the live resource is not marked `gone`: the wrapper must exit something other than 0 or 1, so the result is `unknown`
+- The review and fix runs, their comments or PRs, and both policy IDs are recorded, each as a separate status: authored, installed, live review verified, live fix verified

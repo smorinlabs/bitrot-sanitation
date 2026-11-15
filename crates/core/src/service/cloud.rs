@@ -1,6 +1,7 @@
 //! Cloud objects (design §11; FR-CLOUD-1 to 7, P06): their delete and check
-//! commands, who may set them, `object clean` (print, never run), and the
-//! one place a check command runs.
+//! commands, who may set them, who set them (for the plan `object clean`
+//! prints through the clean pipeline), and the one place a check command
+//! runs.
 //!
 //! A check command runs only through a [`CommandPort`] handed to the call
 //! as [`Checks::Run`]. Neither [`Services`] nor the hook's ports hold one,
@@ -21,8 +22,7 @@ use crate::cloud::{CheckCommand, CommandsUpdate, argv_json, display_command, sto
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, ActionId, ActionRow, BlockerState, ObjectCommands, ObjectId, ObjectRow, SessionId,
-    Source, Status,
+    Action, ActionId, ActionRow, ObjectCommands, ObjectId, ObjectRow, SessionId, Source,
 };
 use crate::ports::CommandPort;
 use crate::store::{self, StoreTx};
@@ -47,6 +47,12 @@ pub const NO_CHECKS: Checks<'static> = Checks::Skip("this command runs no check 
 /// refresh is not one of them (FR-CLOUD-7d).
 pub const REFRESH_SKIPS_CHECKS: &str =
     "check commands do not run from the session-start refresh (FR-CLOUD-6, 7d)";
+
+/// Why `object clean` runs no check command, in a real run or a dry run
+/// (design §9.1 step 2c, §9.3, §11): FR-CLOUD-6 names where one runs, and
+/// the clean pipeline is not one of those places.
+pub const CLEAN_SKIPS_CHECKS: &str = "object clean runs no check command; its stored state \
+     stands (run 'brot blocker evaluate' to evaluate it)";
 
 /// Why a report-only `doctor` runs no check command (design §8.3, §11):
 /// every run appends a `check-run` action (FR-CLOUD-7f), and a report-only
@@ -190,29 +196,25 @@ pub(super) fn setters(
     (latest, earlier)
 }
 
-/// What `object clean` prints for a cloud object (FR-CLOUD-3): brot never
-/// runs it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CloudClean {
-    /// The object, unchanged.
-    pub object: ObjectSummary,
-    /// The stored delete command.
-    pub delete_command: Vec<String>,
-    /// The same, as one line to paste into a shell that runs exactly
-    /// `delete_command`; `null` when no such line can show it (an argument
-    /// holds a character outside printable ASCII: P06 review F1).
-    pub command: Option<String>,
-    /// Who set the current delete command (`null`: not recorded in the
-    /// action log; P06 review F4).
-    pub set_by: Option<SetBy>,
-    /// When the current setter is not a human: the newest earlier `human`
-    /// setter of this object's delete command, if any.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub earlier_human_set_by: Option<SetBy>,
-    /// The command that records the clean afterwards.
-    pub then: String,
-    /// Always `false`: nothing was run.
-    pub executed: bool,
+/// Who set `row`'s current delete command, for the plan `object clean`
+/// prints (design §11, P06 review F3, F4).
+///
+/// # Errors
+/// Storage failure.
+pub(super) fn delete_command_source(
+    r: &dyn crate::store::StoreRead,
+    row: &ObjectRow,
+) -> Result<crate::clean::plan_view::CommandSource, BrotError> {
+    let (set_by, earlier_human_set_by) = setters(
+        &r.actions(Some(row.id))?,
+        "delete_command",
+        row.commands.delete_command.as_deref(),
+        &Provenance::read(r)?,
+    );
+    Ok(crate::clean::plan_view::CommandSource {
+        set_by,
+        earlier_human_set_by,
+    })
 }
 
 /// `BROT402` unless the caller may make this change (design §11): only a
@@ -457,94 +459,6 @@ impl Services<'_> {
             let actor = self.actor(tx, caller, &now)?;
             self.apply_commands(tx, actor, id, update, &now)?;
             summary(tx, &require_object(tx, id)?)
-        })
-    }
-
-    /// `object clean` (P06 scope; design §11): for a cloud object, return
-    /// the stored delete command to print. Nothing runs, nothing is
-    /// written, and the status stays as it is: the user runs the command,
-    /// then `object mark-cleaned`. Cleaning every other type arrives with
-    /// the clean pipeline (P05).
-    ///
-    /// # Errors
-    /// `BROT201` for another type; `BROT301`; `BROT508` for a `cleaning`
-    /// object; `BROT503` for a `cleaned`, `gone` or `keep` object, one with
-    /// open blockers or `needs_validation`, or one without a delete
-    /// command; storage failure.
-    pub fn object_clean(&self, id: ObjectId) -> Result<CloudClean, BrotError> {
-        store::read(self.store, |r| {
-            let row = require_object(r, id)?;
-            if row.type_key != "cloud" {
-                return Err(usage(format!(
-                    "cleaning {} objects is not available yet; this brot cleans only cloud \
-                     objects, by printing their delete command",
-                    row.type_key
-                ))
-                .with_hint(format!(
-                    "remove it yourself, then run 'brot object mark-cleaned {id}'"
-                )));
-            }
-            refuse_cleaning(row.status, "clean", id)?;
-            let refuse = |why: String, hint: String| {
-                Err(BrotError::new(ErrorCode::NotCleanable, why).with_hint(hint))
-            };
-            let view = format!("run 'brot object view {id}'");
-            match row.status {
-                Status::Cleaned | Status::Gone => {
-                    return refuse(format!("{id} is already {}", row.status), view);
-                }
-                Status::Keep => {
-                    return refuse(
-                        format!("{id} is pinned (keep)"),
-                        format!("unpin it first with 'brot object update {id} --status active'"),
-                    );
-                }
-                _ => {}
-            }
-            let open = r
-                .blockers(Some(id))?
-                .iter()
-                .filter(|b| b.state == BlockerState::Open)
-                .count();
-            if open > 0 {
-                return refuse(
-                    format!(
-                        "{id} has {open} open blocker{}",
-                        if open == 1 { "" } else { "s" }
-                    ),
-                    "run 'brot blocker list --mine'".to_owned(),
-                );
-            }
-            if row.needs_validation {
-                return refuse(
-                    format!("{id} was auto-detected and needs validation first"),
-                    format!("check it, then run 'brot object validate {id}'"),
-                );
-            }
-            let Some(argv) = row.commands.delete_command.as_deref().and_then(stored_argv) else {
-                return refuse(
-                    format!("{id} has no delete command recorded"),
-                    format!(
-                        "set one with 'brot object update {id} --delete-command \
-                         '[\"…\"]'', or delete it yourself and run 'brot object mark-cleaned {id}'"
-                    ),
-                );
-            };
-            let (set_by, earlier_human_set_by) = setters(
-                &r.actions(Some(id))?,
-                "delete_command",
-                row.commands.delete_command.as_deref(),
-                &Provenance::read(r)?,
-            );
-            Ok(CloudClean {
-                object: summary(r, &row)?,
-                command: display_command(&argv),
-                delete_command: argv,
-                set_by,
-                earlier_human_set_by,
-                then: format!("brot object mark-cleaned {id}"),
-                executed: false,
-            })
         })
     }
 

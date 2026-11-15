@@ -133,6 +133,80 @@ fn text(b: &[u8]) -> String {
     String::from_utf8(b.to_vec()).unwrap()
 }
 
+/// Design §9.3 through the binary (P05 could not test it before P06):
+/// `object clean`, in a dry run and in a real run, runs no check command.
+/// A `cloud-gone` blocker whose cloud object has a real check command is
+/// listed as `not evaluated` and keeps its state, no `check-run` row is
+/// written, and the cloud object's own clean runs none at step 2b either.
+#[test]
+fn object_clean_runs_no_check_command_and_says_not_evaluated() {
+    let env = Env::new("cloud-not-evaluated");
+    let delete = env.tracer("delete", 0);
+    env.register(&delete);
+    let check = env.tracer("check", 0);
+    env.set_check(1, &[&check]);
+    let out = env.agent(&[
+        "object",
+        "register",
+        "--type",
+        "cloud",
+        "gcp/my-proj/us-central1/run.service/b",
+        "--delete-command",
+        &format!(r#"["{delete}","b"]"#),
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let out = env.agent(&[
+        "blocker",
+        "add",
+        "obj_2",
+        "--condition",
+        "cloud-gone",
+        "--ref",
+        API,
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    for dry in [true, false] {
+        let mut args = vec!["object", "clean", "obj_2"];
+        if dry {
+            args.push("--dry-run");
+        }
+        let out = env.agent(&args);
+        assert_eq!(out.status.code(), Some(5), "{dry}: an open blocker refuses");
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains("BROT503"), "{stderr}");
+    }
+    // Satisfy the blocker by hand, as an on-demand evaluation would have.
+    let conn = Connection::open(&env.db).unwrap();
+    conn.execute("UPDATE blockers SET state = 'satisfied' WHERE id = 1", [])
+        .unwrap();
+    conn.execute("UPDATE objects SET status = 'active' WHERE id = 2", [])
+        .unwrap();
+    drop(conn);
+    for dry in [true, false] {
+        let mut args = vec!["object", "clean", "obj_2"];
+        if dry {
+            args.push("--dry-run");
+        }
+        let out = env.agent(&args);
+        assert!(out.status.success(), "{out:?}");
+        let stdout = text(&out.stdout);
+        assert!(
+            stdout.contains(&format!(
+                "  blocker blk_1 (cloud-gone {API}, satisfied): not evaluated: object clean runs \
+                 no check command"
+            )),
+            "{stdout}"
+        );
+        args[2] = "obj_1";
+        let out = env.agent(&args);
+        assert!(out.status.success(), "{out:?}");
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!env.marker("check").exists(), "no check command ran");
+    assert!(!env.marker("delete").exists(), "no delete command ran");
+    assert!(env.check_runs().is_empty(), "no check-run action");
+}
+
 /// P06-TS04: `object clean` prints the delete command and executes
 /// nothing: neither the delete stub nor the check stub runs, and the
 /// object stays `active`.
@@ -147,20 +221,22 @@ fn object_clean_prints_the_delete_command_and_runs_nothing() {
     assert!(out.status.success(), "{out:?}");
     let stdout = text(&out.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
+    // Through the P05 pipeline: a print-only plan.
     assert_eq!(
-        (lines[0], lines[1], lines[3]),
+        (lines[0], lines[1], lines[2], lines[4]),
         (
-            "obj_1 is a cloud resource; brot does not delete it. Run:",
-            format!("  {delete} run services delete api").as_str(),
-            "then: brot object mark-cleaned obj_1"
+            "obj_1 printed",
+            "  mode: not applicable",
+            format!("  run: {delete} run services delete api").as_str(),
+            "  then: brot object mark-cleaned obj_1"
         ),
         "{stdout}"
     );
     assert!(
-        lines[2].starts_with("set by: agent, session ses_1, at "),
+        lines[3].starts_with("  set by: agent, session ses_1, at "),
         "{stdout}"
     );
-    assert_eq!(lines.len(), 4);
+    assert_eq!(lines.len(), 5);
     assert!(out.stderr.is_empty(), "{out:?}");
     std::thread::sleep(Duration::from_millis(200));
     assert!(

@@ -13,20 +13,28 @@ use std::io::{self, IsTerminal, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bitrot_sanitation::adapters::{
     GhCli, GitCli, SystemClock, SystemFs, SystemLiveness, filesystem_type, host_facts,
 };
+use bitrot_sanitation::clean_env::{EnvCheckpoints, SystemTokens, clean_env};
 use bitrot_sanitation::dbio::ExportFiles;
+use bitrot_sanitation::fs::SystemFsAt;
+use bitrot_sanitation::git_run::GitRunner;
 use bitrot_sanitation::harness_config::HarnessConfigFiles;
+use bitrot_sanitation::locks::FileLocks;
+use bitrot_sanitation::mounts::SystemMounts;
 use bitrot_sanitation::paths::Dirs;
 use bitrot_sanitation::refresh::DeadlineForge;
 use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore, Unmigrated, latest_version};
+use bitrot_sanitation::trash::MacTrash;
 use bitrot_sanitation::{BUILD_INFO, config, crash, database_path, logging};
 use bitrot_sanitation_cli::{
     CallEnv, CliError, DatabaseFacts, OutputFormat, Runtime, UnmigratedStore, render_failure,
 };
+use bitrot_sanitation_core::clean::CleanEnv;
+use bitrot_sanitation_core::ports::{CleanPorts, SignalDeferral, SignalPort};
 use bitrot_sanitation_core::service::HostFacts;
 use bitrot_sanitation_core::store::{Store, StoreRead, StoreResult, StoreTx};
 use bitrot_sanitation_core::types::{TypeRegistry, register_builtin_types};
@@ -34,12 +42,37 @@ use bitrot_sanitation_core::{BrotError, ErrorCode};
 
 /// Cooperative cancellation flags: handlers only store a flag (R67), so
 /// destructors run and streams flush on every path. The store polls them
-/// while it waits, and [`Guarded`] checks them before each commit.
+/// while it waits, and [`Guarded`] checks them before each commit, except
+/// while a deferral is held (design §9.1 "Signals"; plan risk 1): then the
+/// clean pipeline checks [`SignalPort::pending`] at its own points.
 #[derive(Clone)]
 struct Signals {
     interrupt: Arc<AtomicBool>,
     terminate: Arc<AtomicBool>,
     hangup: Arc<AtomicBool>,
+    deferred: Arc<AtomicUsize>,
+}
+
+/// A held deferral; dropping it ends it.
+struct Deferral(Arc<AtomicUsize>);
+
+impl SignalDeferral for Deferral {}
+
+impl Drop for Deferral {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl SignalPort for Signals {
+    fn pending(&self) -> Option<ErrorCode> {
+        Signals::pending(self)
+    }
+
+    fn defer(&self) -> Box<dyn SignalDeferral> {
+        self.deferred.fetch_add(1, Ordering::SeqCst);
+        Box::new(Deferral(Arc::clone(&self.deferred)))
+    }
 }
 
 impl Signals {
@@ -48,6 +81,7 @@ impl Signals {
             interrupt: Arc::new(AtomicBool::new(false)),
             terminate: Arc::new(AtomicBool::new(false)),
             hangup: Arc::new(AtomicBool::new(false)),
+            deferred: Arc::new(AtomicUsize::new(0)),
         };
         #[cfg(unix)]
         {
@@ -60,6 +94,16 @@ impl Signals {
             let _ = signal_hook::flag::register(SIGHUP, Arc::clone(&signals.hangup));
         }
         signals
+    }
+
+    /// The pending signal, unless a deferral is held: what fails a commit
+    /// and ends a busy wait.
+    fn blocking(&self) -> Option<ErrorCode> {
+        if self.deferred.load(Ordering::SeqCst) > 0 {
+            None
+        } else {
+            self.pending()
+        }
     }
 
     fn pending(&self) -> Option<ErrorCode> {
@@ -91,7 +135,14 @@ impl Store for Guarded {
     fn write(&self, f: &mut dyn FnMut(&mut dyn StoreTx) -> StoreResult<()>) -> StoreResult<()> {
         self.inner.write(&mut |tx| {
             f(tx)?;
-            match self.signals.pending() {
+            match self.signals.blocking() {
+                // Review pass 4 (R4-N1): after an earlier write of this
+                // command committed, "nothing was written" would be false.
+                Some(code) if self.committed.load(Ordering::SeqCst) => Err(BrotError::new(
+                    code,
+                    "interrupted; this command's earlier writes were committed and this one \
+                     was not; run it again to finish",
+                )),
                 Some(code) => Err(BrotError::new(code, "interrupted; nothing was written")),
                 None => Ok(()),
             }
@@ -130,6 +181,9 @@ fn fail(error: &BrotError, format: OutputFormat) -> ExitCode {
     exit_for(error.code)
 }
 
+/// Stage 9's prompt as the runtime takes it.
+type Prompt = dyn Fn(&str) -> Result<bool, BrotError>;
+
 /// The production adapters (design §1.1: constructed only here).
 struct Parts {
     env: CallEnv,
@@ -145,6 +199,19 @@ struct Parts {
     database_facts: Box<dyn Fn() -> DatabaseFacts>,
     files: ExportFiles,
     harness_config: HarnessConfigFiles,
+    open_read_only: Box<dyn Fn() -> Result<UnmigratedStore, BrotError>>,
+    signals: Signals,
+    fs_at: SystemFsAt,
+    locks: FileLocks,
+    checkpoints: EnvCheckpoints,
+    /// The clean environment, or why it could not be resolved: then every
+    /// P05 command fails with that error (`Runtime::clean_error`).
+    clean_env: Result<CleanEnv, BrotError>,
+    /// Stands in for `clean_env` in the ports when it failed; never used,
+    /// because the commands that read it refuse first.
+    no_clean_env: CleanEnv,
+    /// Stage 9's prompt, ended by a signal.
+    prompt: Box<Prompt>,
 }
 
 fn var(key: &str) -> Option<String> {
@@ -192,7 +259,7 @@ fn runtime_parts(
         let signals = signals.clone();
         move || -> bitrot_sanitation::sqlite::Cancelled {
             let watch = signals.clone();
-            Arc::new(move || watch.pending().is_some())
+            Arc::new(move || watch.blocking().is_some())
         }
     };
     let open = {
@@ -200,6 +267,18 @@ fn runtime_parts(
         Box::new(move || -> Result<Arc<dyn Store>, BrotError> {
             let inner = SqliteStore::open_interruptible(&db_path()?, BUSY_TIMEOUT, cancelled())?;
             Ok(guard(Arc::new(inner)))
+        })
+    };
+    let open_read_only = {
+        let (guard, cancelled) = (guard.clone(), cancelled.clone());
+        Box::new(move || -> Result<UnmigratedStore, BrotError> {
+            Ok(
+                match SqliteStore::open_read_only(&db_path()?, BUSY_TIMEOUT, cancelled())? {
+                    Unmigrated::Current(s) => UnmigratedStore::Current(guard(Arc::new(s))),
+                    Unmigrated::Behind(v) => UnmigratedStore::Behind(v),
+                    Unmigrated::Missing => UnmigratedStore::Missing,
+                },
+            )
         })
     };
     let open_unmigrated = Box::new(move || -> Result<UnmigratedStore, BrotError> {
@@ -222,6 +301,26 @@ fn runtime_parts(
     let db = Dirs::from_process_env()
         .ok()
         .map(|dirs| database_path(&dirs, std::env::var_os("BROT_DB")));
+    let clean_env = Dirs::from_process_env()
+        .map_err(|e| e.to_string())
+        .and_then(|dirs| {
+            let db = database_path(&dirs, std::env::var_os("BROT_DB"));
+            let home = std::env::var_os("HOME").map(Into::into).unwrap_or_default();
+            clean_env(
+                &dirs,
+                &db,
+                home,
+                std::env::var_os("XDG_CONFIG_DIRS"),
+                env.brot_config.as_deref(),
+            )
+            .map_err(|e| format!("{}: {e}", db.display()))
+        })
+        .map_err(|e| {
+            BrotError::new(
+                ErrorCode::Io,
+                format!("resolving the database directory: {e}"),
+            )
+        });
     Parts {
         env,
         // `gh` is killed by a signal or by the refresh deadline; only the
@@ -251,6 +350,97 @@ fn runtime_parts(
         database_facts,
         files: ExportFiles::new(db.as_deref()),
         harness_config: HarnessConfigFiles::from_env(|k| std::env::var_os(k)),
+        open_read_only,
+        signals: signals.clone(),
+        fs_at: SystemFsAt::new(),
+        locks: FileLocks {
+            dir: clean_env
+                .as_ref()
+                .map(CleanEnv::locks_dir)
+                .unwrap_or_default(),
+        },
+        checkpoints: EnvCheckpoints::from_env(),
+        clean_env,
+        no_clean_env: CleanEnv::default(),
+        prompt: {
+            let signals = signals.clone();
+            Box::new(move |q: &str| prompt(q, &signals))
+        },
+    }
+}
+
+/// Stage 9's prompt (design §9.1; R8.1): the question on stderr, one line
+/// from stdin; only `y` or `yes` consents. A SIGINT, SIGTERM or SIGHUP ends it at
+/// once (review 2, R2-N4): `read_line` restarts after a signal, so the line
+/// is read on a helper thread and the wait for it checks the signal flag in
+/// short slices. The thread stays blocked on stdin; the process exits soon.
+fn prompt(question: &str, signals: &Signals) -> Result<bool, BrotError> {
+    ask(
+        question,
+        &mut io::stderr().lock(),
+        || {
+            let mut answer = String::new();
+            io::stdin().read_line(&mut answer).map(|_| answer)
+        },
+        &|| signals.pending(),
+    )
+}
+
+/// How long one wait for the answer lasts before the signal flag is read
+/// again.
+const PROMPT_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Whether `line`, as `read_line` returned it, consents: a whole line (it
+/// ends with a newline) that is `y` or `yes`. Text cut off by the end of
+/// input (`y` then Ctrl-D) is not an answer, so it never consents.
+fn consents(line: &str) -> bool {
+    line.ends_with('\n') && matches!(line.trim(), "y" | "Y" | "yes" | "YES" | "Yes")
+}
+
+/// [`prompt`] with its stream, its reader and its signal check given.
+fn ask(
+    question: &str,
+    err: &mut dyn Write,
+    read: impl FnOnce() -> io::Result<String> + Send + 'static,
+    pending: &dyn Fn() -> Option<ErrorCode>,
+) -> Result<bool, BrotError> {
+    let interrupted =
+        |code: ErrorCode| BrotError::new(code, "interrupted at the prompt; nothing was cleaned");
+    if let Some(code) = pending() {
+        return Err(interrupted(code));
+    }
+    write!(err, "{question} [y/N] ")
+        .and_then(|()| err.flush())
+        .map_err(|e| BrotError::new(ErrorCode::Io, format!("writing the prompt: {e}")))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read());
+    });
+    loop {
+        if let Some(code) = pending() {
+            // A newline, so the shell's next prompt starts on its own line.
+            let _ = writeln!(err);
+            return Err(interrupted(code));
+        }
+        match rx.recv_timeout(PROMPT_SLICE) {
+            Ok(Ok(answer)) => return Ok(consents(&answer)),
+            // Fail closed: no answer is never consent (BROT205, design §14:
+            // "a required answer not given").
+            Ok(Err(e)) => {
+                return Err(BrotError::new(
+                    ErrorCode::ConsentUnavailable,
+                    format!("the answer could not be read ({e}); nothing was cleaned"),
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            // The reader ended without an answer: no consent.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(BrotError::new(
+                    ErrorCode::ConsentUnavailable,
+                    "the prompt ended without an answer; nothing was cleaned",
+                ));
+            }
+        }
     }
 }
 
@@ -265,8 +455,29 @@ fn load_config(
     config::load(&dirs, &system, explicit, cwd)
 }
 
+static MOUNTS: SystemMounts = SystemMounts;
+static GIT_RUNNER: GitRunner = GitRunner;
+static TRASH: MacTrash = MacTrash;
+static TOKENS: SystemTokens = SystemTokens;
+
 impl Parts {
-    fn runtime(&self) -> Runtime<'_> {
+    fn clean_ports(&self) -> CleanPorts<'_> {
+        CleanPorts {
+            at: &self.fs_at,
+            fs: &self.fs_at,
+            mounts: &MOUNTS,
+            git: &GIT_RUNNER,
+            forge: &self.forge.inner,
+            trash: &TRASH,
+            locks: &self.locks,
+            signals: &self.signals,
+            tokens: &TOKENS,
+            checkpoints: &self.checkpoints,
+            env: self.clean_env.as_ref().unwrap_or(&self.no_clean_env),
+        }
+    }
+
+    fn runtime<'a>(&'a self, clean: &'a CleanPorts<'a>) -> Runtime<'a> {
         Runtime {
             info: &BUILD_INFO,
             env: &self.env,
@@ -302,6 +513,10 @@ impl Parts {
             open_unmigrated: self.open_unmigrated.as_ref(),
             database_facts: self.database_facts.as_ref(),
             harness_config: &self.harness_config,
+            clean,
+            prompt: self.prompt.as_ref(),
+            open_read_only: self.open_read_only.as_ref(),
+            clean_error: self.clean_env.as_ref().err(),
         }
     }
 }
@@ -351,7 +566,8 @@ fn main() -> ExitCode {
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut out = io::stdout().lock();
         let parts = runtime_parts(&signals, &committed, &expired, refresh_child);
-        bitrot_sanitation_cli::run(args, &parts.runtime(), &mut out)
+        let clean = parts.clean_ports();
+        bitrot_sanitation_cli::run(args, &parts.runtime(&clean), &mut out)
             .and_then(|()| out.flush().map_err(CliError::Stdout))
     }));
 
@@ -376,6 +592,10 @@ fn main() -> ExitCode {
                 bitrot_sanitation::refresh::log_failure(error.code);
             }
             fail(&error, format)
+        }
+        // The results were printed; only the status remains.
+        Ok(Err(CliError::Reported { error, exit, .. })) => {
+            exit.map_or_else(|| exit_for(error.code), ExitCode::from)
         }
         Ok(Err(CliError::MissingSubcommand {
             error,
@@ -418,20 +638,117 @@ mod tests {
             interrupt: Arc::new(AtomicBool::new(false)),
             terminate: Arc::new(AtomicBool::new(false)),
             hangup: Arc::new(AtomicBool::new(false)),
+            deferred: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Review 2, R2-N4: a signal ends the prompt at once, while the read
+    /// still blocks, with the signal's code and no consent; an answer read
+    /// before any signal decides as before.
+    #[test]
+    fn a_signal_ends_the_prompt_while_the_read_blocks() {
+        for code in [
+            ErrorCode::Interrupted,
+            ErrorCode::Terminated,
+            ErrorCode::HangUp,
+        ] {
+            let flag = Arc::new(AtomicBool::new(false));
+            let (f2, mut err) = (Arc::clone(&flag), Vec::new());
+            let raise = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                f2.store(true, Ordering::SeqCst);
+            });
+            let started = std::time::Instant::now();
+            let r = ask(
+                "clean obj_1?",
+                &mut err,
+                // A person who never presses Enter.
+                || {
+                    std::thread::sleep(std::time::Duration::from_secs(600));
+                    Ok("y\n".to_owned())
+                },
+                &|| flag.load(Ordering::SeqCst).then_some(code),
+            );
+            raise.join().unwrap();
+            assert_eq!(r.unwrap_err().code, code);
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            assert!(String::from_utf8_lossy(&err).starts_with("clean obj_1? [y/N] "));
+        }
+        let none = || None;
+        for (answer, yes) in [
+            ("y\n", true),
+            ("yes\n", true),
+            ("\n", false),
+            ("n\n", false),
+        ] {
+            let a = answer.to_owned();
+            assert_eq!(
+                ask("q", &mut Vec::new(), move || Ok(a), &none),
+                Ok(yes),
+                "{answer:?}"
+            );
+        }
+        // End of input: no consent.
+        let eof = || Ok(String::new());
+        assert_eq!(ask("q", &mut Vec::new(), eof, &none), Ok(false));
+        // A signal already pending: not even asked.
+        let mut err = Vec::new();
+        let r = ask("q", &mut err, || Ok("y\n".to_owned()), &|| {
+            Some(ErrorCode::Interrupted)
+        });
+        assert_eq!(r.unwrap_err().code, ErrorCode::Interrupted);
+        assert!(err.is_empty());
+    }
+
+    /// Review 3, "Tests" item 6: an answer that is not a whole `y` or
+    /// `yes` line never consents: end of input at once, text cut off by the
+    /// end of input (`ye`, and `y` or `yes` with no newline), an empty line,
+    /// a blank line, a line that is no answer.
+    #[test]
+    fn an_answer_cut_off_or_not_yes_is_no_consent() {
+        let none = || None;
+        for cut in ["", "y", "yes", "ye", "\n", "maybe\n", "  \n"] {
+            let a = cut.to_owned();
+            assert_eq!(
+                ask("q", &mut Vec::new(), move || Ok(a), &none),
+                Ok(false),
+                "{cut:?}"
+            );
+        }
+    }
+
+    /// Review 3: a read error is no consent; it refuses with `BROT205`.
+    #[test]
+    fn a_read_error_is_no_consent() {
+        let failed = || Err(io::Error::other("input/output error"));
+        let e = ask("q", &mut Vec::new(), failed, &|| None).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ConsentUnavailable, "{}", e.message);
+    }
+
+    /// Review 3: a reader that ends without sending an answer is no
+    /// consent; it refuses with `BROT205` (the `Disconnected` arm).
+    #[test]
+    fn a_reader_that_ends_without_an_answer_is_no_consent() {
+        let died = || -> io::Result<String> { panic!("the reader died") };
+        let e = ask("q", &mut Vec::new(), died, &|| None).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ConsentUnavailable, "{}", e.message);
     }
 
     #[test]
     fn signal_exit_only_replaces_an_uncommitted_failure() {
         let int = Some(ErrorCode::Interrupted);
         let term = Some(ErrorCode::Terminated);
+        let hup = Some(ErrorCode::HangUp);
         // Interrupted before any commit: the signal's status.
         assert_eq!(signal_exit(int, false, false), int);
         assert_eq!(signal_exit(term, false, false), term);
+        assert_eq!(signal_exit(hup, false, false), hup);
         // After a commit, or when the command succeeded: ignored.
         assert_eq!(signal_exit(int, false, true), None);
         assert_eq!(signal_exit(int, true, true), None);
         assert_eq!(signal_exit(term, true, false), None);
+        assert_eq!(signal_exit(hup, false, true), None);
+        assert_eq!(signal_exit(hup, true, false), None);
         // No signal: the command's own status.
         assert_eq!(signal_exit(None, false, false), None);
     }
@@ -478,15 +795,19 @@ mod tests {
 
     #[test]
     fn guarded_write_rolls_back_once_a_signal_is_pending() {
-        for (flag, code) in [(0, ErrorCode::Interrupted), (1, ErrorCode::Terminated)] {
+        for (flag, code) in [
+            (0, ErrorCode::Interrupted),
+            (1, ErrorCode::Terminated),
+            (2, ErrorCode::HangUp),
+        ] {
             let s = signals();
             let (store, committed) = guarded(&s);
             let err = store
                 .write(&mut |tx| {
-                    let flag = if flag == 0 {
-                        &s.interrupt
-                    } else {
-                        &s.terminate
+                    let flag = match flag {
+                        0 => &s.interrupt,
+                        1 => &s.terminate,
+                        _ => &s.hangup,
                     };
                     flag.store(true, Ordering::SeqCst);
                     add_session(tx)
@@ -496,5 +817,74 @@ mod tests {
             assert!(!committed.load(Ordering::SeqCst));
             assert_eq!(sessions(&store), 0, "the write must have rolled back");
         }
+    }
+
+    /// Review pass 4 (R4-N1): a signal after an earlier write committed
+    /// does not claim that nothing was written.
+    #[test]
+    fn guarded_write_after_a_commit_does_not_say_nothing_was_written() {
+        for (flag, code) in [(0, ErrorCode::Terminated), (1, ErrorCode::HangUp)] {
+            let s = signals();
+            guarded_write_after_a_commit(
+                &s,
+                if flag == 0 { &s.terminate } else { &s.hangup },
+                code,
+            );
+        }
+    }
+
+    fn guarded_write_after_a_commit(s: &Signals, flag: &AtomicBool, code: ErrorCode) {
+        let (store, committed) = guarded(s);
+        store.write(&mut add_session).unwrap();
+        flag.store(true, Ordering::SeqCst);
+        let err = store
+            .write(&mut |tx| {
+                tx.insert_session(
+                    Harness::Codex,
+                    "t2",
+                    StartSource::Unknown,
+                    "2026-11-13T00:00:00Z",
+                )
+                .map(drop)
+            })
+            .unwrap_err();
+        assert_eq!(err.code, code);
+        assert!(committed.load(Ordering::SeqCst));
+        assert!(
+            !err.message.contains("nothing was written"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("earlier writes were committed"),
+            "{}",
+            err.message
+        );
+        assert_eq!(sessions(&store), 1, "only the first write stays");
+    }
+
+    /// Plan risk 1: while a deferral is held, a pending signal does not
+    /// roll a write back; the pipeline checks it at its own points.
+    #[test]
+    fn guarded_write_commits_while_a_deferral_is_held() {
+        for (flag, code) in [(0, ErrorCode::Interrupted), (1, ErrorCode::HangUp)] {
+            let s = signals();
+            deferral_holds(&s, if flag == 0 { &s.interrupt } else { &s.hangup }, code);
+        }
+    }
+
+    fn deferral_holds(s: &Signals, flag: &AtomicBool, code: ErrorCode) {
+        let (store, committed) = guarded(s);
+        flag.store(true, Ordering::SeqCst);
+        let deferral = SignalPort::defer(s);
+        store.write(&mut add_session).unwrap();
+        assert!(committed.load(Ordering::SeqCst));
+        assert_eq!(SignalPort::pending(s), Some(code));
+        drop(deferral);
+        assert_eq!(s.deferred.load(Ordering::SeqCst), 0);
+        assert!(
+            store.write(&mut add_session).is_err(),
+            "after the deferral, as before"
+        );
     }
 }

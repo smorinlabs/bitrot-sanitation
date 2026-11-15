@@ -185,8 +185,10 @@ fn every_printed_line_runs_the_stored_argv_in_every_shell() {
     let shells = shells();
     for (n, arg) in PASTEABLE.iter().enumerate() {
         let out = env.clean(n + 1, arg);
-        let line = out.lines().nth(1).unwrap();
-        let line = line.strip_prefix("  ").unwrap_or_else(|| panic!("{out}"));
+        let line = out.lines().nth(2).unwrap();
+        let line = line
+            .strip_prefix("  run: ")
+            .unwrap_or_else(|| panic!("{out}"));
         for (name, program, args, stdin) in &shells {
             run_line(&env.dir, program, args, *stdin, line);
             assert_eq!(
@@ -224,17 +226,18 @@ fn an_argument_no_line_can_carry_gets_no_paste_line() {
     for (n, arg) in cases.iter().enumerate() {
         let id = format!("obj_{}", n + 1);
         let out = env.clean(n + 1, arg);
-        let (head, rest) = out.split_at(out.find("set by: agent, session ses_1, at ").unwrap_or(0));
+        let (head, rest) =
+            out.split_at(out.find("  set by: agent, session ses_1, at ").unwrap_or(0));
         assert!(
-            rest.ends_with(&format!("\nthen: brot object mark-cleaned {id}\n")),
+            rest.ends_with(&format!("\n  then: brot object mark-cleaned {id}\n")),
             "{out}"
         );
         assert_eq!(
             head,
             format!(
-                "{id} is a cloud resource; brot does not delete it. Its delete command cannot \
-                 be shown on one line (an argument holds a character outside printable ASCII);\n  \
-                 see the exact argument vector with 'brot object clean {id} -o json'\n"
+                "{id} printed\n  mode: not applicable\n  run: cannot be shown on one line \
+                 (an argument holds a character outside printable ASCII); the exact argument \
+                 vector is `argv` in -o json\n"
             ),
             "{arg:?}"
         );
@@ -242,7 +245,8 @@ fn an_argument_no_line_can_carry_gets_no_paste_line() {
         let json: serde_json::Value =
             serde_json::from_slice(&env.brot(&["object", "clean", &id, "-o", "json"]).stdout)
                 .unwrap();
-        assert_eq!(json["clean"]["delete_command"][1], *arg, "exact in JSON");
-        assert_eq!(json["clean"]["command"], serde_json::Value::Null);
+        let effect = &json["clean"]["objects"][0]["plan"]["effects"][0];
+        assert_eq!(effect["argv"][1], *arg, "exact in JSON");
+        assert_eq!(effect["command"], serde_json::Value::Null);
     }
 }

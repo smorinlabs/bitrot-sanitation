@@ -35,6 +35,18 @@ jobs:
       - run: make check
       - run: just fmt-check lint typecheck deny no-tokio
       - run: just test --profile ci
+      # P05: the `slow` tests of the P05 binaries (mount, tmpfs, git and
+      # crash tests) on Linux too; `just test` runs no `slow` test.
+      # The bind-mount test (design V12) runs inside `unshare -Urm`. Ubuntu
+      # 24.04 restricts unprivileged user namespaces through AppArmor, so
+      # the hosted runner must allow them first. The test fails with
+      # "S6 NOT RUN" when it cannot enter the namespace; it never skips.
+      - name: allow unprivileged user namespaces (Linux)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: P05 slow tests (Linux)
+        if: runner.os == 'Linux'
+        run: just test-slow-p05 --profile ci
       # V7: SQLite is compiled in, not linked from the system.
       - name: release binary links no system SQLite
         run: |

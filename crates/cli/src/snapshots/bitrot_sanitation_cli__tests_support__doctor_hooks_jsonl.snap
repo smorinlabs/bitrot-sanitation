@@ -1,6 +1,5 @@
 ---
 source: crates/cli/src/tests_support.rs
-assertion_line: 1173
 expression: lines
 ---
 [
@@ -160,7 +159,7 @@ expression: lines
     "checked": true,
     "cleaning": {
       "objects": [],
-      "recovery": "recovery of objects stuck in cleaning is not available yet (it arrives with clean, P05)"
+      "recovery": "no object in this run's scope is in cleaning; 'brot doctor --fix --object <id>' recovers one from any session"
     },
     "database": {
       "filesystem": "apfs",

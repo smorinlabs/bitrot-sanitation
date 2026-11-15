@@ -104,6 +104,8 @@ pub(crate) fn run(
             database,
             harness_config: rt.harness_config,
             scoped: session_flag || a.all || a.object.is_some() || !a.type_.is_empty(),
+            clean: rt.clean_error.is_none().then_some(rt.clean),
+            assume_lost: a.assume_lost.zip(a.reason.as_deref()),
         },
     )?;
     Ok(Rendered::Doctor(Box::new(report)))
@@ -217,6 +219,23 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
             plural(ids.len(), "object"),
             ids.join(", "),
             d.cleaning.recovery
+        )?;
+    }
+    for r in &d.recovery {
+        let state = match (r.changed, r.detail["would_change"] == true) {
+            (true, _) => "fixed",
+            (false, true) => "fix recommended",
+            (false, false) => "reported",
+        };
+        crate::render::row!(out, "{}  recovery: {}  {state}", r.leader, r.action)?;
+        for n in &r.notes {
+            crate::render::row!(out, "  note: {n}")?;
+        }
+    }
+    for p in &d.quarantine_left {
+        crate::render::row!(
+            out,
+            "left for a person (brot-owned, not empty, no row needs it): {p}"
         )?;
     }
     for b in &d.legacy_blockers {
@@ -373,13 +392,37 @@ fn attribution_table(a: &AttributionSection, out: &mut dyn Write) -> io::Result<
     Ok(())
 }
 
-/// The `name` form: objects with a recommended (or applied) fix.
+/// How a `doctor` run ends after printing its report: a claim recovery
+/// that ended in `error` makes it exit with that error's code (with
+/// several, the first error and exit status 1). A state that recovery
+/// reports and leaves is a finding, not a failure, and keeps exit 0.
+pub(crate) fn exit_error(d: &DoctorReport) -> Option<crate::render::ReportedExit> {
+    let mut failed = d.recovery.iter().filter_map(|r| r.failure.clone());
+    let first = failed.next()?;
+    let several = failed.next().is_some();
+    Some(crate::render::ReportedExit {
+        error: first,
+        status: several.then_some(1),
+    })
+}
+
+/// The `name` form: objects with a recommended (or applied) fix, then the
+/// recovered (or recoverable) claim leaders and `held` rows not already
+/// named.
 pub(crate) fn names(d: &DoctorReport) -> Vec<String> {
-    d.objects
+    let mut out: Vec<String> = d
+        .objects
         .iter()
         .filter(|o| o.fix_recommended)
         .map(|o| o.id.to_string())
-        .collect()
+        .collect();
+    for r in &d.recovery {
+        let id = r.leader.to_string();
+        if (r.changed || r.detail["would_change"] == true) && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 fn with_kind(kind: &str, v: &impl serde::Serialize) -> Value {
@@ -400,6 +443,9 @@ pub(crate) fn jsonl(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
     for s in &d.sessions {
         json_line(out, &with_kind("session", s))?;
     }
+    for r in &d.recovery {
+        json_line(out, &with_kind("recovery", r))?;
+    }
     if let Some(disc) = &d.discover {
         for c in &disc.candidates {
             json_line(out, &with_kind("candidate", c))?;
@@ -415,6 +461,7 @@ pub(crate) fn jsonl(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
     if let Some(map) = summary.as_object_mut() {
         map.remove("objects");
         map.remove("sessions");
+        map.remove("recovery");
         if let Some(disc) = map.get_mut("discover").and_then(Value::as_object_mut) {
             disc.remove("candidates");
         }

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::cloud::CommandsUpdate;
 use crate::context::{Caller, SessionRef};
-use crate::error::ErrorCode;
+use crate::error::{BrotError, ErrorCode};
 use crate::fakes::{FakeCommand, FakeForge, FakeFs, FakeGit, FakeLiveness, FixedClock};
 use crate::model::{Action, BlockerState, ConditionKind, Harness, ObjectId, Source, Status};
 use crate::ports::{CommandExit, Ports};
@@ -29,6 +29,8 @@ struct World {
     command: FakeCommand,
     notices: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     sink: Box<dyn Fn(&str)>,
+    /// The clean pipeline's ports (`object clean`, P05).
+    cw: crate::types::contract::ContractWorld,
 }
 
 impl World {
@@ -50,6 +52,7 @@ impl World {
             command: FakeCommand::new(),
             notices: std::sync::Arc::clone(&notices),
             sink: Box::new(move |l| notices.lock().unwrap().push(l.to_owned())),
+            cw: crate::types::contract::ContractWorld::default(),
         }
     }
 
@@ -64,6 +67,56 @@ impl World {
             clock: &self.clock,
             host: &self.host,
         }
+    }
+
+    /// `object clean <id>` through the P05 pipeline, as a human with no
+    /// terminal; a print-only plan never prompts.
+    fn clean_with(&self, id: ObjectId, dry_run: bool) -> Result<Printed, BrotError> {
+        let ports = self.cw.clean_ports();
+        let config = crate::config::Config::default();
+        let (forge, live) = (FakeForge::new(), FakeLiveness::new());
+        let report = self.svc().object_clean(
+            &human(),
+            &crate::service::CleanRequest {
+                ids: &[id],
+                mode: None,
+                dry_run,
+                force: false,
+                force_agent: false,
+                overrides: &[],
+                reason: None,
+                yes: false,
+                fail_fast: false,
+                no_input: false,
+                stdin_tty: false,
+                config: &config,
+                confirm: &|_| panic!("a print-only plan never prompts"),
+                forge: &forge,
+                liveness: &live,
+            },
+            &ports,
+        )?;
+        let r = &report.objects[0];
+        if let Some(e) = &r.error {
+            return Err(e.clone());
+        }
+        let plan = r.plan.clone().expect("a plan");
+        let e = &plan.effects[0];
+        let src = plan.command_source.clone().expect("who set it");
+        Ok(Printed {
+            outcome: r.outcome.clone(),
+            command: e["command"].as_str().map(str::to_owned),
+            argv: serde_json::from_value(e["argv"].clone()).unwrap(),
+            then: e["then"].as_str().unwrap().to_owned(),
+            set_by: src.set_by,
+            earlier_human_set_by: src.earlier_human_set_by,
+            lines: crate::clean::plan_view::lines(&plan),
+            not_evaluated: plan.not_evaluated,
+        })
+    }
+
+    fn clean(&self, id: ObjectId) -> Result<Printed, BrotError> {
+        self.clean_with(id, false)
     }
 
     fn run(&self) -> Checks<'_> {
@@ -103,6 +156,19 @@ impl World {
             .object
             .id
     }
+}
+
+/// What `object clean` printed for a cloud object.
+#[derive(Debug)]
+struct Printed {
+    outcome: String,
+    command: Option<String>,
+    argv: Vec<String>,
+    then: String,
+    set_by: Option<crate::service::SetBy>,
+    earlier_human_set_by: Option<crate::service::SetBy>,
+    lines: Vec<String>,
+    not_evaluated: Vec<crate::clean::plan_view::NotEvaluated>,
 }
 
 fn argv(words: &[&str]) -> Vec<String> {
@@ -520,6 +586,8 @@ fn doctor_request<'a>(
         ),
         harness_config: config,
         scoped: false,
+        clean: None,
+        assume_lost: None,
     }
 }
 
@@ -583,29 +651,21 @@ fn clean_prints_the_delete_command_and_runs_nothing() {
     let w = World::new();
     let id = w.cloud(API, Some(&["/opt/stub/check"]));
     let before = w.actions();
-    let c = w.svc().object_clean(id).unwrap();
+    let c = w.clean(id).unwrap();
     assert_eq!(
         c.command.as_deref(),
         Some("gcloud run services delete api --project my-proj --region us-central1")
     );
     assert_eq!(c.then, format!("brot object mark-cleaned {id}"));
-    assert!(!c.executed);
-    // `object_clean` is handed no port at all; what can be checked is that
-    // no run was recorded and nothing else was written either.
+    assert_eq!(c.outcome, "printed", "nothing was executed");
+    // The pipeline is handed no command port at all; what can be checked
+    // is that no run was recorded and nothing else was written either.
     assert!(w.check_runs(id).is_empty(), "no check-run");
     assert_eq!(w.actions(), before, "nothing was written");
     assert_eq!(w.status(id), Status::Active);
 
-    w.fs.file("/w/f");
-    let mut file = cloud_req("/w/f");
-    file.type_key = "file".to_owned();
-    let f = w.svc().register(&agent(), &file).unwrap().object.id;
-    assert_eq!(w.svc().object_clean(f).unwrap_err().code, ErrorCode::Usage);
     w.svc().object_update(&human(), id, Status::Keep).unwrap();
-    assert_eq!(
-        w.svc().object_clean(id).unwrap_err().code,
-        ErrorCode::NotCleanable
-    );
+    assert_eq!(w.clean(id).unwrap_err().code, ErrorCode::NotCleanable);
 }
 
 /// P06 review F2: a check command's program must be an absolute path, so
@@ -729,7 +789,7 @@ fn an_interrupted_check_run_aborts_and_is_logged_once() {
 fn clean_says_who_set_the_delete_command() {
     let w = World::new();
     let id = w.cloud(API, None);
-    let c = w.svc().object_clean(id).unwrap();
+    let c = w.clean(id).unwrap();
     let by = c.set_by.unwrap();
     assert_eq!((by.trust, by.session), (Source::Human, None));
     assert!(c.earlier_human_set_by.is_none());
@@ -744,13 +804,13 @@ fn clean_says_who_set_the_delete_command() {
             },
         )
         .unwrap();
-    let c = w.svc().object_clean(id).unwrap();
+    let c = w.clean(id).unwrap();
     let by = c.set_by.unwrap();
     assert_eq!(by.trust, Source::Agent);
     assert!(by.session.is_some());
     assert_eq!(c.earlier_human_set_by.unwrap().trust, Source::Human);
     assert_eq!(
-        c.object.trust,
+        w.svc().object_view(id).unwrap().summary.trust,
         Some(Source::Human),
         "the label alone would mislead"
     );
@@ -766,7 +826,7 @@ fn clean_says_who_set_the_delete_command() {
         )
     })
     .unwrap();
-    let c = w.svc().object_clean(id).unwrap();
+    let c = w.clean(id).unwrap();
     assert_eq!(c.set_by, None, "not recorded");
     assert_eq!(c.earlier_human_set_by.unwrap().trust, Source::Human);
 }
@@ -827,7 +887,7 @@ fn clean_refuses_a_cloud_object_without_a_delete_command() {
         )
     })
     .unwrap();
-    let e = w.svc().object_clean(id).unwrap_err();
+    let e = w.clean(id).unwrap_err();
     assert_eq!(e.code, ErrorCode::NotCleanable);
     assert!(e.message.contains("no delete command"), "{e:?}");
     assert!(e.hint.unwrap().contains("--delete-command"));
@@ -902,7 +962,7 @@ fn a_setter_that_came_with_an_import_is_reported_as_imported() {
     }
     let w = World::new();
     w.svc().db_import(&agent(), &dump).unwrap();
-    let c = w.svc().object_clean(id).unwrap();
+    let c = w.clean(id).unwrap();
     let by = c.set_by.unwrap();
     assert!(by.imported, "{by:?}");
     assert_eq!(
@@ -972,7 +1032,7 @@ fn an_export_edited_to_this_machines_id_is_still_imported() {
     }
     let w = World::new();
     w.svc().db_import(&agent(), &dump).unwrap();
-    let c = w.svc().object_clean(id).unwrap();
+    let c = w.clean(id).unwrap();
     let by = c.set_by.clone().unwrap();
     assert!(by.imported, "{by:?}");
     assert_eq!(by.trust, Source::Agent, "the importer's trust");
@@ -1021,7 +1081,7 @@ fn an_export_edited_to_this_machines_id_is_still_imported() {
     w.svc()
         .object_update_commands(&agent(), id, &update(true, None, None))
         .unwrap();
-    let by = w.svc().object_clean(id).unwrap().set_by.unwrap();
+    let by = w.clean(id).unwrap().set_by.unwrap();
     assert!(!by.imported, "{by:?}");
     assert_eq!(by.trust, Source::Agent);
     let recorded = count();
@@ -1119,4 +1179,179 @@ fn an_unattributed_re_registration_of_an_existing_cloud_object_is_accepted() {
         .unwrap()
         .is_none()
     );
+}
+
+/// How many `check-run` actions the whole log holds.
+fn all_check_runs(w: &World) -> usize {
+    store::read(&w.store, |r| r.actions(None))
+        .unwrap()
+        .iter()
+        .filter(|a| a.action == Action::CheckRun)
+        .count()
+}
+
+/// Merge of P05 and P06 (design §9.1 stages 1 to 10, §11): `object clean`
+/// of a cloud object goes through the pipeline and ends at a print-only
+/// plan. The dry run prints the same plan, and neither run writes
+/// anything, runs anything, or changes the status.
+#[test]
+fn clean_of_a_cloud_object_runs_the_pipeline_and_prints_only() {
+    let w = World::new();
+    w.command.answer("/opt/stub/check", CommandExit::Code(1));
+    let id = w.cloud(API, Some(&["/opt/stub/check"]));
+    let before = w.actions();
+    let dry = w.clean_with(id, true).unwrap();
+    let real = w.clean(id).unwrap();
+    assert_eq!(dry.outcome, "planned");
+    assert_eq!(real.outcome, "printed");
+    assert_eq!(dry.lines, real.lines, "the dry run prints the same text");
+    assert_eq!(
+        real.lines,
+        vec![
+            "  mode: not applicable".to_owned(),
+            "  run: gcloud run services delete api --project my-proj --region us-central1"
+                .to_owned(),
+            format!("  set by: {}", real.set_by.as_ref().unwrap().describe()),
+            format!("  then: brot object mark-cleaned {id}"),
+        ]
+    );
+    assert!(
+        w.command.calls().is_empty(),
+        "stage 2b runs no check command"
+    );
+    assert_eq!(all_check_runs(&w), 0);
+    assert_eq!(w.actions(), before, "nothing was written");
+    assert_eq!(w.status(id), Status::Active);
+}
+
+/// A delete command no single line can show: the plan prints no paste
+/// line, points to `-o json`, and keeps the exact vector in `argv` (P06
+/// review F1, round 2, through the pipeline's plan view).
+#[test]
+fn clean_prints_no_paste_line_for_an_unshowable_command() {
+    let w = World::new();
+    let id = w.cloud(API, None);
+    let odd = argv(&["/bin/rm", "caf\u{e9}", "a\u{202e}b"]);
+    w.svc()
+        .object_update_commands(
+            &human(),
+            id,
+            &CommandsUpdate {
+                delete_command: Some(odd.clone()),
+                ..CommandsUpdate::default()
+            },
+        )
+        .unwrap();
+    let c = w.clean(id).unwrap();
+    assert_eq!(c.command, None);
+    assert_eq!(c.argv, odd);
+    assert!(
+        c.lines
+            .iter()
+            .any(|l| l == &format!("  run: {}", crate::clean::plan_view::UNSHOWABLE)),
+        "{:?}",
+        c.lines
+    );
+    assert!(c.lines.iter().all(|l| l.is_ascii()), "{:?}", c.lines);
+}
+
+/// Design §9.3 (the lines P05 could not test before P06): step 2c never
+/// runs a check command, in a dry run or a real run. A `cloud-gone`
+/// blocker is not evaluated: the plan says so, its stored state stands,
+/// and no `check-run` action is written. An open one still refuses at
+/// stage 3; a satisfied one lets the clean go on.
+#[test]
+fn step_2c_runs_no_check_command_and_lists_cloud_gone_as_not_evaluated() {
+    let w = World::new();
+    w.command.answer("/opt/stub/check", CommandExit::Code(0));
+    let api = w.cloud(API, Some(&["/opt/stub/check", "api"]));
+    let b = w.cloud("gcp/p/r/t/b", None);
+    block_on_cloud(&w, b, API);
+    let before = w.actions();
+    for dry_run in [true, false] {
+        let e = w.clean_with(b, dry_run).unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotCleanable, "open: stage 3 refuses");
+    }
+    assert!(w.command.calls().is_empty());
+    assert_eq!(all_check_runs(&w), 0);
+    assert_eq!(w.actions(), before);
+
+    // Satisfied on demand (one run, one `check-run`), then cleaned.
+    w.command.answer("/opt/stub/check", CommandExit::Code(1));
+    w.svc()
+        .blocker_evaluate(&human(), Scope::All, &FakeForge::new(), w.run())
+        .unwrap();
+    assert_eq!(w.command.calls().len(), 1);
+    let (runs, actions) = (all_check_runs(&w), w.actions());
+    for dry_run in [true, false] {
+        let c = w.clean_with(b, dry_run).unwrap();
+        assert_eq!(c.not_evaluated.len(), 1, "{dry_run}");
+        assert_eq!(c.not_evaluated[0].state, BlockerState::Satisfied);
+        assert!(
+            c.lines
+                .iter()
+                .any(|l| l.contains("not evaluated") && l.contains(&format!("cloud-gone {API}"))),
+            "{:?}",
+            c.lines
+        );
+    }
+    // The cloud object's own check command is not run at step 2b either.
+    w.clean_with(api, true).unwrap();
+    w.clean(api).unwrap();
+    assert_eq!(w.command.calls().len(), 1, "no further run");
+    assert_eq!(all_check_runs(&w), runs, "no check-run action");
+    assert_eq!(w.actions(), actions, "nothing was written");
+}
+
+/// The same for a `cloud-gone` blocker on an object of another type: a
+/// `custom` object's dry run lists the blocker as not evaluated and runs
+/// nothing.
+#[test]
+fn a_cloud_gone_blocker_on_another_type_is_not_evaluated_either() {
+    let w = World::new();
+    w.command.answer("/opt/stub/check", CommandExit::Code(1));
+    w.cloud(API, Some(&["/opt/stub/check", "api"]));
+    let mut req = cloud_req("JIRA-1");
+    req.type_key = "custom".to_owned();
+    req.raw.subtype = Some("ticket".to_owned());
+    let t = w.svc().register(&human(), &req).unwrap().object.id;
+    block_on_cloud(&w, t, API);
+    w.svc()
+        .blocker_evaluate(&human(), Scope::All, &FakeForge::new(), w.run())
+        .unwrap();
+    let runs = w.command.calls().len();
+    let ports = w.cw.clean_ports();
+    let config = crate::config::Config::default();
+    let (forge, live) = (FakeForge::new(), FakeLiveness::new());
+    let report = w
+        .svc()
+        .object_clean(
+            &human(),
+            &crate::service::CleanRequest {
+                ids: &[t],
+                mode: None,
+                dry_run: true,
+                force: false,
+                force_agent: false,
+                overrides: &[],
+                reason: None,
+                yes: false,
+                fail_fast: false,
+                no_input: false,
+                stdin_tty: false,
+                config: &config,
+                confirm: &|_| panic!("a dry run never prompts"),
+                forge: &forge,
+                liveness: &live,
+            },
+            &ports,
+        )
+        .unwrap();
+    let plan = report.objects[0].plan.as_ref().unwrap();
+    assert_eq!(plan.not_evaluated.len(), 1);
+    assert!(
+        plan.command_source.is_none(),
+        "only a cloud plan says who set it"
+    );
+    assert_eq!(w.command.calls().len(), runs, "the dry run ran nothing");
 }

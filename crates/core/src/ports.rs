@@ -3,7 +3,7 @@
 //! P02 declares only the methods `canonicalize` and `locate` need. Later
 //! milestones add the effectful ones (rename, worktree remove, …).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -201,7 +201,7 @@ pub trait ForgePort: Send + Sync {
     /// The forge tool is missing, not authenticated, or failed.
     fn pr_state(&self, url: &str) -> io::Result<PrState>;
 
-    /// Whether the user asked to stop (SIGINT or SIGTERM): evaluation
+    /// Whether the user asked to stop (SIGINT, SIGTERM or SIGHUP): evaluation
     /// checks it between blockers and then writes nothing.
     fn cancelled(&self) -> bool {
         false
@@ -406,4 +406,494 @@ pub struct CommandRun {
 pub trait CommandPort: Send + Sync {
     /// Run `argv[0]` with the arguments `argv[1..]`.
     fn run(&self, argv: &[String], timeout: std::time::Duration) -> CommandRun;
+}
+
+// ---------------------------------------------------------------------------
+// P05: the ports of the safe-delete pipeline (design §9). Everything below
+// is reached only from `object clean`, `object restore`, `quarantine purge`
+// and `doctor --fix` recovery; `canonicalize` and `locate` keep [`Ports`].
+// ---------------------------------------------------------------------------
+
+/// An open directory handle of an [`FsAtPort`], bound to the inode it was
+/// opened on: a rename of the directory does not change what it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DirId(pub u64);
+
+/// An open directory that closes itself when dropped.
+pub struct OpenDir<'a> {
+    fs: &'a dyn FsAtPort,
+    id: DirId,
+}
+
+impl<'a> OpenDir<'a> {
+    /// Open the absolute path `path` (no final symlink is followed).
+    ///
+    /// # Errors
+    /// As [`FsAtPort::open_dir`].
+    pub fn open(fs: &'a dyn FsAtPort, path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            fs,
+            id: fs.open_dir(path)?,
+        })
+    }
+
+    /// Open the directory `name` inside this one, without following a
+    /// symlink.
+    ///
+    /// # Errors
+    /// As [`FsAtPort::open_dir_at`].
+    pub fn open_at(&self, name: &OsStr) -> io::Result<OpenDir<'a>> {
+        Ok(OpenDir {
+            fs: self.fs,
+            id: self.fs.open_dir_at(self.id, name)?,
+        })
+    }
+
+    /// The handle, for the port's own calls.
+    #[must_use]
+    pub const fn id(&self) -> DirId {
+        self.id
+    }
+
+    /// The port it was opened through.
+    #[must_use]
+    pub fn fs(&self) -> &'a dyn FsAtPort {
+        self.fs
+    }
+}
+
+impl Drop for OpenDir<'_> {
+    fn drop(&mut self) {
+        self.fs.close(self.id);
+    }
+}
+
+impl std::fmt::Debug for OpenDir<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("OpenDir").field(&self.id).finish()
+    }
+}
+
+/// What `fstatat(.., AT_SYMLINK_NOFOLLOW)` (or `statx` on Linux) found:
+/// the fields the walk manifest records (design §9.1 step 6a) and the
+/// deletion rule reads (§9.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryStat {
+    /// The file type; a symlink is never followed.
+    pub kind: FileKind,
+    /// `(st_dev, st_ino)`. On Linux `dev` is built from the `statx` major
+    /// and minor so it equals what [`FsPort::file_id`] returns.
+    pub id: FileId,
+    /// `st_size`.
+    pub size: u64,
+    /// Modification time, in nanoseconds since the epoch.
+    pub mtime_ns: i128,
+    /// Status-change time, in nanoseconds since the epoch.
+    pub ctime_ns: i128,
+    /// `st_mode` permission bits (`0o7777`), without the file type.
+    pub mode: u32,
+    /// `st_uid`.
+    pub uid: u32,
+    /// `st_nlink`.
+    pub nlink: u64,
+    /// `st_flags` (`UF_IMMUTABLE`, `UF_APPEND`, …); always 0 on Linux.
+    pub flags: u32,
+    /// The mount ID (`statx` `STATX_MNT_ID`) on Linux; `None` elsewhere,
+    /// and on a Linux kernel that does not report it.
+    pub mount_id: Option<u64>,
+}
+
+/// `UF_IMMUTABLE` (`uchg` on macOS).
+pub const UF_IMMUTABLE: u32 = 0x0000_0002;
+/// `UF_APPEND` (`uappnd` on macOS).
+pub const UF_APPEND: u32 = 0x0000_0004;
+
+/// Read-only, handle-relative filesystem calls (design §9.1 step 6a): every
+/// name is one component inside an open directory, and no call follows a
+/// symlink.
+pub trait FsAtPort: Send + Sync {
+    /// Open the absolute directory `path`. A final symlink is not followed:
+    /// it fails with `NotADirectory`, as does any other non-directory.
+    ///
+    /// # Errors
+    /// `NotFound`, `NotADirectory`, `PermissionDenied`, or another I/O error.
+    fn open_dir(&self, path: &Path) -> io::Result<DirId>;
+
+    /// `openat(dir, name, O_DIRECTORY | O_NOFOLLOW)`. A symlink or any
+    /// other non-directory at `name` fails with `NotADirectory`.
+    ///
+    /// # Errors
+    /// `NotFound`, `NotADirectory`, `PermissionDenied`, or another I/O error.
+    fn open_dir_at(&self, dir: DirId, name: &OsStr) -> io::Result<DirId>;
+
+    /// Close a handle; an unknown handle is ignored.
+    fn close(&self, dir: DirId);
+
+    /// `fstat` of the open directory itself.
+    ///
+    /// # Errors
+    /// The handle is unknown, or an I/O error.
+    fn stat_dir(&self, dir: DirId) -> io::Result<EntryStat>;
+
+    /// `fstatat(dir, name, AT_SYMLINK_NOFOLLOW)`; `Ok(None)` when absent.
+    ///
+    /// # Errors
+    /// Any I/O error other than not-found.
+    fn stat_at(&self, dir: DirId, name: &OsStr) -> io::Result<Option<EntryStat>>;
+
+    /// The entry names of the open directory, without `.` and `..`, sorted.
+    ///
+    /// # Errors
+    /// `PermissionDenied` or another I/O error.
+    fn list(&self, dir: DirId) -> io::Result<Vec<OsString>>;
+
+    /// The target text of the symlink `name`.
+    ///
+    /// # Errors
+    /// `NotFound`, `InvalidInput` when it is not a symlink, or an I/O error.
+    fn read_link_at(&self, dir: DirId, name: &OsStr) -> io::Result<OsString>;
+
+    /// A small regular file opened with `O_NOFOLLOW` (`area.json`,
+    /// `record.json`), at most `max` bytes.
+    ///
+    /// # Errors
+    /// `NotFound`; `InvalidData` when it is larger than `max` or not a
+    /// regular file (a symlink included); or an I/O error.
+    fn read_file_at(&self, dir: DirId, name: &OsStr, max: usize) -> io::Result<Vec<u8>>;
+}
+
+/// The mutations of design §9.5. Reached only from `execute`, `object
+/// restore`, `quarantine purge` and `doctor --fix` recovery.
+pub trait FsMutPort: FsAtPort {
+    /// `mkdirat`, exclusive: `AlreadyExists` when anything is at `name`.
+    ///
+    /// # Errors
+    /// `AlreadyExists`, `PermissionDenied`, or another I/O error.
+    fn mkdir_at(&self, dir: DirId, name: &OsStr, mode: u32) -> io::Result<()>;
+
+    /// `O_CREAT | O_EXCL | O_NOFOLLOW`, write `bytes`, then flush the file.
+    ///
+    /// # Errors
+    /// `AlreadyExists` when anything is at `name`, or an I/O error.
+    fn create_file_at(&self, dir: DirId, name: &OsStr, bytes: &[u8]) -> io::Result<()>;
+
+    /// The exclusive rename (design §9.5); it never replaces anything.
+    ///
+    /// # Errors
+    /// `AlreadyExists`: the destination is occupied (a dangling symlink and
+    /// an empty directory too). `CrossesDevices`: `EXDEV`. `Unsupported`:
+    /// the filesystem has no exclusive form (there is no fallback). `NotFound`:
+    /// the source is gone. Or another I/O error.
+    fn rename_excl(
+        &self,
+        from: DirId,
+        from_name: &OsStr,
+        to: DirId,
+        to_name: &OsStr,
+    ) -> io::Result<()>;
+
+    /// `unlinkat(dir, name, 0)` of a non-directory.
+    ///
+    /// # Errors
+    /// `NotFound`; `IsADirectory` for a directory; `PermissionDenied`; or
+    /// another I/O error.
+    fn unlink_at(&self, dir: DirId, name: &OsStr) -> io::Result<()>;
+
+    /// `unlinkat(dir, name, AT_REMOVEDIR)`.
+    ///
+    /// # Errors
+    /// `NotFound`; `NotADirectory`; `DirectoryNotEmpty`; `PermissionDenied`;
+    /// or another I/O error.
+    fn rmdir_at(&self, dir: DirId, name: &OsStr) -> io::Result<()>;
+
+    /// `fchmod` on the open directory: add owner write and search
+    /// permission (`u+wx`), keeping the other bits.
+    ///
+    /// # Errors
+    /// `PermissionDenied` (for example under `uchg`), or an I/O error.
+    fn add_owner_write_search(&self, dir: DirId) -> io::Result<()>;
+
+    /// Clear `UF_IMMUTABLE` and `UF_APPEND` on the entry `name`, which must
+    /// not be a symlink.
+    ///
+    /// # Errors
+    /// `Unsupported` where no safe call exists (Linux has no such flag);
+    /// `InvalidInput` for a symlink; `NotFound`; or another I/O error.
+    fn clear_user_flags_at(&self, dir: DirId, name: &OsStr) -> io::Result<()>;
+
+    /// Flush the open directory (`F_FULLFSYNC` on macOS, `fsync` on Linux;
+    /// design §9.5 "The flush").
+    ///
+    /// # Errors
+    /// The underlying I/O error.
+    fn sync_dir(&self, dir: DirId) -> io::Result<()>;
+}
+
+/// The mount table (design §9.1 step 6c).
+pub trait MountPort: Send + Sync {
+    /// Every mount point, as absolute paths.
+    ///
+    /// # Errors
+    /// The table cannot be read; a recursive effect then refuses with
+    /// `BROT505`.
+    fn mount_points(&self) -> io::Result<Vec<PathBuf>>;
+
+    /// Whether every walked entry must carry a mount ID (Linux, where
+    /// `statx` reports one); an entry without one is then refused like an
+    /// unreadable mount table. Default: no.
+    fn requires_mount_id(&self) -> bool {
+        false
+    }
+}
+
+/// How a git child is run (design §6.2 "GitCli rules").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitClass {
+    /// Read-only (`GIT_OPTIONAL_LOCKS=0`, `GIT_NO_LAZY_FETCH=1`).
+    Read,
+    /// The completeness walk (`--local-env-vars` cleared too).
+    Completeness,
+    /// A ref transaction or config write.
+    Write,
+    /// `git worktree remove`.
+    WorktreeRemove,
+}
+
+/// One git child, as core builds it; the adapter applies the §6.2 rules.
+#[derive(Debug, Clone, Copy)]
+pub struct GitCall<'a> {
+    /// Working directory (`-C` is never used).
+    pub cwd: &'a Path,
+    /// Passed as `--git-dir=<dir>`, when set (never as `GIT_DIR`, which
+    /// class `Completeness` removes with git's other local variables).
+    pub git_dir: Option<&'a Path>,
+    /// `-c key=value` options, in order.
+    pub config: &'a [(&'a str, &'a str)],
+    /// The arguments after `git` and the `-c` options.
+    pub args: &'a [&'a str],
+    /// Bytes for stdin (`update-ref --stdin`).
+    pub stdin: Option<&'a [u8]>,
+    /// The class of the call.
+    pub class: GitClass,
+}
+
+/// How a git child ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitEnd {
+    /// It exited with this status.
+    Exit(i32),
+    /// Its time limit passed; it was killed and reaped.
+    TimedOut,
+}
+
+/// A git child's result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitOutput {
+    /// How it ended.
+    pub end: GitEnd,
+    /// Its stdout.
+    pub stdout: Vec<u8>,
+    /// Its stderr.
+    pub stderr: Vec<u8>,
+}
+
+impl GitOutput {
+    /// Exit 0 with this stdout and no stderr (for fakes and tests).
+    #[must_use]
+    pub fn ok(stdout: impl Into<Vec<u8>>) -> Self {
+        Self {
+            end: GitEnd::Exit(0),
+            stdout: stdout.into(),
+            stderr: Vec::new(),
+        }
+    }
+
+    /// Whether it exited 0.
+    #[must_use]
+    pub fn success(&self) -> bool {
+        self.end == GitEnd::Exit(0)
+    }
+}
+
+/// Argument-level git (plan choice O1), beside the semantic [`GitPort`].
+pub trait GitRunPort: Send + Sync {
+    /// One git child under the "GitCli rules" of design §6.2.
+    ///
+    /// # Errors
+    /// The child could not start, or (class `Completeness`) git's
+    /// `--local-env-vars` list could not be read.
+    fn run(&self, call: &GitCall<'_>) -> io::Result<GitOutput>;
+
+    /// Whether `GIT_ALTERNATE_OBJECT_DIRECTORIES` is set for brot itself
+    /// (design §6.2, the alternates test).
+    fn alternates_env_set(&self) -> bool;
+}
+
+/// Why a forge effect failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForgeFailure {
+    /// `gh` is not authenticated (`BROT401`).
+    Unauthenticated(String),
+    /// A network or transport failure (`BROT102`).
+    Network(String),
+    /// The tool failed otherwise (`BROT103`).
+    Tool(String),
+}
+
+impl ForgeFailure {
+    /// The error code of design §9.1 step 10c.
+    #[must_use]
+    pub const fn code(&self) -> crate::ErrorCode {
+        match self {
+            ForgeFailure::Unauthenticated(_) => crate::ErrorCode::GhUnauthenticated,
+            ForgeFailure::Network(_) => crate::ErrorCode::Transport,
+            ForgeFailure::Tool(_) => crate::ErrorCode::ExternalTool,
+        }
+    }
+
+    /// The message.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        match self {
+            ForgeFailure::Unauthenticated(m) | ForgeFailure::Network(m) | ForgeFailure::Tool(m) => {
+                m
+            }
+        }
+    }
+}
+
+/// The forge calls of the clean pipeline (design §9.1 "Network").
+pub trait ForgeEffects: Send + Sync {
+    /// The PR's state, read in stage 5 (`gh pr view <url> --json state`).
+    ///
+    /// # Errors
+    /// As [`ForgeFailure`].
+    fn pr_view(&self, url: &str) -> Result<PrState, ForgeFailure>;
+
+    /// Close the PR, the one network effect of step 10c (`gh pr close`).
+    ///
+    /// # Errors
+    /// As [`ForgeFailure`].
+    fn pr_close(&self, url: &str) -> Result<(), ForgeFailure>;
+}
+
+/// The platform Trash (`trash` mode, macOS only; FR-DEL-12).
+pub trait TrashPort: Send + Sync {
+    /// Whether this platform has it; choosing `trash` elsewhere is
+    /// `BROT203`.
+    fn supported(&self) -> bool;
+
+    /// Move `path` (a symlink itself, never its target) to the Trash.
+    ///
+    /// # Errors
+    /// `Unsupported` where [`supported`](Self::supported) is false, or the
+    /// failure.
+    fn trash(&self, path: &Path) -> io::Result<()>;
+}
+
+/// Which advisory lock under `<db-dir>/locks/` (design §9.1 step 10a, §9.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum LockName {
+    /// `obj_<id>.lock`.
+    Object(crate::model::ObjectId),
+    /// `areas.lock`, the area-marker lock.
+    Areas,
+}
+
+impl LockName {
+    /// The lock file's name.
+    #[must_use]
+    pub fn file_name(self) -> String {
+        match self {
+            LockName::Object(id) => format!("{id}.lock"),
+            LockName::Areas => "areas.lock".to_owned(),
+        }
+    }
+}
+
+/// Exclusive or shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockMode {
+    /// One holder.
+    Exclusive,
+    /// Many holders, no exclusive one.
+    Shared,
+}
+
+/// A held lock; dropping it releases the lock.
+pub trait LockGuard: Send {}
+
+/// Advisory locks held by the brot process only (no child inherits them).
+pub trait LockPort: Send + Sync {
+    /// `File::try_lock` (or `try_lock_shared`) on the lock file, creating
+    /// it; `Ok(None)` when another holder has it.
+    ///
+    /// # Errors
+    /// The lock file cannot be created or locked.
+    fn try_lock(&self, name: LockName, mode: LockMode) -> io::Result<Option<Box<dyn LockGuard>>>;
+
+    /// Whether another holder has the lock, for a command that only
+    /// reports: the lock file is never created, and nothing stays held. A
+    /// lock file that does not exist is held by nobody, because every
+    /// holder creates it and no one removes it.
+    ///
+    /// # Errors
+    /// The lock file exists and cannot be opened or tested.
+    fn held_elsewhere(&self, name: LockName) -> io::Result<bool>;
+}
+
+/// A held signal deferral; dropping it ends the deferral.
+pub trait SignalDeferral {}
+
+/// SIGINT, SIGTERM and SIGHUP, as the process boundary records them (design §9.1
+/// "Signals").
+pub trait SignalPort: Send + Sync {
+    /// The pending signal's code (`BROT901`, `BROT902` or `BROT903`), if
+    /// any.
+    fn pending(&self) -> Option<crate::ErrorCode>;
+
+    /// Until the guard drops, a pending signal neither fails a commit nor
+    /// ends a busy wait: the caller checks [`pending`](Self::pending) at its
+    /// own points.
+    fn defer(&self) -> Box<dyn SignalDeferral>;
+}
+
+/// Random tokens: `attempt_token` and the area ID (plan choice O5).
+pub trait TokenPort: Send + Sync {
+    /// A fresh token of 32 lowercase hexadecimal digits.
+    fn token(&self) -> String;
+}
+
+/// Test boundaries of the crash tables (design §8.3); a no-op in release
+/// builds.
+pub trait CheckpointPort: Send + Sync {
+    /// The run reached `at`.
+    fn reach(&self, at: crate::clean::Checkpoint);
+}
+
+/// Every port of the clean pipeline and its recovery.
+#[derive(Clone, Copy)]
+pub struct CleanPorts<'a> {
+    /// Read-only, handle-relative filesystem calls.
+    pub at: &'a dyn FsAtPort,
+    /// Filesystem mutations.
+    pub fs: &'a dyn FsMutPort,
+    /// The mount table.
+    pub mounts: &'a dyn MountPort,
+    /// Argument-level git.
+    pub git: &'a dyn GitRunPort,
+    /// Forge effects.
+    pub forge: &'a dyn ForgeEffects,
+    /// The Trash.
+    pub trash: &'a dyn TrashPort,
+    /// Advisory locks.
+    pub locks: &'a dyn LockPort,
+    /// Signals.
+    pub signals: &'a dyn SignalPort,
+    /// Random tokens.
+    pub tokens: &'a dyn TokenPort,
+    /// Test boundaries.
+    pub checkpoints: &'a dyn CheckpointPort,
+    /// What the facade resolved once.
+    pub env: &'a crate::clean::CleanEnv,
 }

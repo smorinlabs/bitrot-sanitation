@@ -1,10 +1,12 @@
 //! The `ObjectType` seam (design §6, D-20).
 //!
-//! P02 declares the "list/locate" part of the trait: `key`, `canonicalize`,
-//! `locate`, and `conditions`. The check, plan, and execute methods arrive
-//! with the milestones that call them (P03 blocker evaluation, P05 clean).
+//! P02 declared the "list/locate" part of the trait: `key`, `canonicalize`,
+//! `locate`, and `conditions`; P03 added `evaluate` and `discover`. P05
+//! adds `check`, `plan_clean` and `execute`, each with a default body, so
+//! the clean code of every type lives under [`crate::clean`].
 
 mod cloud;
+pub mod contract;
 mod custom;
 mod git;
 mod path;
@@ -15,9 +17,15 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::clean::{
+    ApprovedPlan, CleanEnv, CleanOutcome, CleanPlan, ExecFailure, TypeCheck, WalkManifest,
+};
+use crate::config::DeleteMode;
 use crate::error::{BrotError, ErrorCode};
-use crate::model::ConditionKind;
-use crate::ports::{EvalPorts, Ports};
+use crate::model::{ConditionKind, ObjectId, QuarantineItemId, Status};
+use crate::ports::{
+    CleanPorts, Clock, EvalPorts, ForgeEffects, FsAtPort, GitRunPort, MountPort, Ports,
+};
 
 pub use cloud::CloudType;
 pub use custom::CustomType;
@@ -219,6 +227,118 @@ pub(crate) fn not_declared(key: &str, kind: ConditionKind) -> Tri {
     Tri::Unknown(format!("type {key} does not evaluate {kind}"))
 }
 
+/// The object a clean method works on (design §6.1).
+#[derive(Debug, Clone, Copy)]
+pub struct ObjectView<'a> {
+    /// Its ID.
+    pub id: ObjectId,
+    /// Its stored locator.
+    pub locator: &'a Locator,
+    /// Its stored status (stage 1 admitted it).
+    pub stored: Status,
+    /// Its stored commands (`cloud` only; [`ObjectCommands::NONE`]
+    /// elsewhere): the cloud plan prints the delete command (design §11).
+    pub commands: &'a crate::model::ObjectCommands,
+}
+
+/// The ports `check` may use: local reads only, no network (design §9.1
+/// "Network"; local git calls set `GIT_NO_LAZY_FETCH=1`).
+#[derive(Clone, Copy)]
+pub struct CheckPorts<'a> {
+    /// The P02 local ports.
+    pub local: Ports<'a>,
+    /// Handle-relative reads.
+    pub at: &'a dyn FsAtPort,
+    /// The mount table.
+    pub mounts: &'a dyn MountPort,
+    /// Argument-level git.
+    pub git: &'a dyn GitRunPort,
+    /// What the facade resolved once.
+    pub env: &'a CleanEnv,
+}
+
+/// The ports `plan_clean` may use: [`CheckPorts`] plus the forge, for the
+/// stage-5 PR state read only.
+#[derive(Clone, Copy)]
+pub struct PlanPorts<'a> {
+    /// The check ports.
+    pub check: CheckPorts<'a>,
+    /// The forge.
+    pub forge: &'a dyn ForgeEffects,
+    /// The registry's `machine_id` (`meta.machine_id`): part of a planned
+    /// capture's attempt path and of its `record.json`. The pipeline reads
+    /// it from the store.
+    pub machine_id: &'a str,
+}
+
+/// The quarantine row step 10a wrote for this clean (`quarantine`, `hard`).
+#[derive(Debug, Clone, Copy)]
+pub struct ClaimedItem<'a> {
+    /// The row, the `<n>` of the attempt directory.
+    pub id: QuarantineItemId,
+    /// Its `attempt_token`, also written in `record.json`.
+    pub attempt_token: &'a str,
+}
+
+/// What `execute` runs with (plan choice O2).
+#[derive(Clone, Copy)]
+pub struct ExecCx<'a> {
+    /// Every clean port.
+    pub ports: &'a CleanPorts<'a>,
+    /// The pipeline's callbacks: markers, the step-10b repeat, signals.
+    pub host: &'a dyn ExecHost,
+    /// The object being cleaned.
+    pub object: ObjectId,
+    /// Its type key (`record.json`'s `object_type`).
+    pub type_key: &'a str,
+    /// The `pending` row, for `quarantine` and `hard`.
+    pub item: Option<ClaimedItem<'a>>,
+    /// The clock (`record.json`'s `captured_at`).
+    pub clock: &'a dyn Clock,
+    /// brot's version (`record.json`'s `brot_version`).
+    pub brot_version: &'a str,
+    /// Each root with the walk manifest that step 6a recorded and step 10b
+    /// confirmed; `None` for a root that must be absent. A capture compares
+    /// against it (design §9.5 "Capture, then verify"). An effect that
+    /// finds no entry for its root refuses with `BROT509`.
+    pub manifests: &'a [(PathBuf, Option<WalkManifest>)],
+}
+
+/// The pipeline side of `execute` (plan choice O2): the store writes an
+/// effect needs between two of its steps, so `execute` itself never holds a
+/// store.
+pub trait ExecHost {
+    /// Commit a phase marker in its own transaction.
+    ///
+    /// # Errors
+    /// The commit failed: the step it permits must not run.
+    fn mark(&self, marker: crate::clean::PhaseMarker) -> Result<(), BrotError>;
+
+    /// Capture step 3: `capture_started_at`, the area ID and the item path,
+    /// in one transaction.
+    ///
+    /// # Errors
+    /// The commit failed: the capture rename must not run.
+    fn capture_started(&self, area_id: &str, item_path: &Path) -> Result<(), BrotError>;
+
+    /// Repeat step 10b in full (design §6.2 "Worktree removal", item 2):
+    /// the type check and the walk of every root, compared with step 10b.
+    /// `Ok` carries a check whose refusal keys stage 7 all cleared.
+    ///
+    /// # Errors
+    /// `BROT509` when the check raises a refusal key that stage 7 did not
+    /// clear, or the walk differs; another code when the check could not
+    /// run.
+    fn reverify(&self) -> Result<TypeCheck, BrotError>;
+
+    /// The pending signal's code (`BROT901`, `BROT902` or `BROT903`), if
+    /// any.
+    fn interrupted(&self) -> Option<ErrorCode>;
+
+    /// A test boundary of design §8.3.
+    fn checkpoint(&self, at: crate::clean::Checkpoint);
+}
+
 /// One object type (design §6.1).
 pub trait ObjectType: Send + Sync {
     /// The stable type key stored in `objects.type`.
@@ -258,6 +378,46 @@ pub trait ObjectType: Send + Sync {
     /// else. Default: none.
     fn discover(&self, _near: &[Locator], _ports: &Ports<'_>) -> Vec<Result<Locator, BrotError>> {
         Vec::new()
+    }
+
+    /// The type check (FR-DEL-4; stage 4 via step 2e, and step 10b). Local
+    /// reads only. Default: not built.
+    ///
+    /// # Errors
+    /// `BROT101`/`BROT103` when the check cannot run.
+    fn check(
+        &self,
+        _obj: &ObjectView<'_>,
+        _ports: &CheckPorts<'_>,
+    ) -> Result<TypeCheck, BrotError> {
+        Err(crate::clean::not_built(&format!(
+            "the {} type check",
+            self.key()
+        )))
+    }
+
+    /// The exact effects a clean would perform and the roots they may
+    /// touch (stage 5). Pure with respect to mutation (C5). Default: not
+    /// built.
+    ///
+    /// # Errors
+    /// `BROT101` (I/O), `BROT102` (network, PR state only), `BROT103`.
+    fn plan_clean(
+        &self,
+        _obj: &ObjectView<'_>,
+        _mode: DeleteMode,
+        _ports: &PlanPorts<'_>,
+    ) -> Result<CleanPlan, BrotError> {
+        Err(crate::clean::not_built(&format!("the {} plan", self.key())))
+    }
+
+    /// Execute an approved plan, performing only its effects (C4). Default:
+    /// the shared interpreter [`crate::clean::effects::run`].
+    ///
+    /// # Errors
+    /// A failure before a point of no return.
+    fn execute(&self, plan: &ApprovedPlan, cx: &ExecCx<'_>) -> Result<CleanOutcome, ExecFailure> {
+        crate::clean::effects::run(plan, cx)
     }
 }
 

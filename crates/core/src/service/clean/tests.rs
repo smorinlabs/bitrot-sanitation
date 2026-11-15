@@ -1,0 +1,1440 @@
+//! The pipeline against the fakes (lane D): P05-TS04 (stages 1 and 3),
+//! TS07, TS08, TS09 (claim race and claim group), TS13 (step 10b), TS14
+//! (release path, signals, failed markers and missing rows), TS15, TS20,
+//! TS22, TS30.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+
+use super::*;
+use crate::clean::{
+    AreaKind, Checkpoint, CleanOutcome, CleanPlan, Effect, End, ExecFailure, PhaseMarker,
+    PlannedCapture, Refusal, Root, TypeCheck,
+};
+use crate::dbio::Snapshot;
+use crate::error::ErrorCode;
+use crate::fakes::FakeLiveness;
+use crate::model::{Action, NewObject, ObjectRow, QuarantineState, Source, Status};
+use crate::ports::{LockMode, LockName, Ports};
+use crate::service::{BlockerSpec, HostFacts, Services};
+use crate::store::{self, InMemoryStore};
+use crate::types::contract::ContractWorld;
+use crate::types::{
+    CheckPorts, ExecCx, Existence, Locator, ObjectType, ObjectView, PlanPorts, RawLocator,
+    TypeRegistry, builtin_registry,
+};
+
+/// What `execute` does in a test.
+#[derive(Clone)]
+enum Exec {
+    /// The shared interpreter.
+    Default,
+    /// Fail before the point of no return; `true` keeps the claim.
+    Fail(BrotError, bool),
+    /// Ask the host for a marker, then run the interpreter; a refused
+    /// marker fails as the effect table says (release).
+    Mark(PhaseMarker),
+    /// End past the point of no return as this.
+    End(End),
+}
+
+/// What the scripted type answers.
+struct Script {
+    /// Each `check` call takes the next entry; the last one repeats.
+    checks: VecDeque<Vec<RefusalKey>>,
+    plan: CleanPlan,
+    /// `plan_clean` fails with this (stage 5).
+    plan_err: Option<BrotError>,
+    exec: Exec,
+    executed: usize,
+}
+
+impl Default for Script {
+    fn default() -> Self {
+        Self {
+            checks: VecDeque::from([vec![]]),
+            plan: CleanPlan::only(Effect::MarkOnly),
+            plan_err: None,
+            exec: Exec::Default,
+            executed: 0,
+        }
+    }
+}
+
+/// A type whose check, plan and execute the test scripts.
+struct Scripted(Arc<Mutex<Script>>);
+
+impl ObjectType for Scripted {
+    fn key(&self) -> &'static str {
+        "scripted"
+    }
+    fn canonicalize(&self, raw: &RawLocator, _: &Ports<'_>) -> Result<Locator, BrotError> {
+        Ok(Locator {
+            type_key: "scripted",
+            subtype: None,
+            key: format!("scripted:{}", raw.input),
+            fields: BTreeMap::from([("value".to_owned(), raw.input.clone())]),
+        })
+    }
+    fn locate(&self, _: &Locator, _: &Ports<'_>) -> Result<Existence, BrotError> {
+        Ok(Existence::Exists)
+    }
+    fn check(&self, _: &ObjectView<'_>, _: &CheckPorts<'_>) -> Result<TypeCheck, BrotError> {
+        let mut s = self.0.lock().unwrap();
+        let keys = if s.checks.len() > 1 {
+            s.checks.pop_front().unwrap_or_default()
+        } else {
+            s.checks.front().cloned().unwrap_or_default()
+        };
+        Ok(TypeCheck {
+            refusals: keys
+                .into_iter()
+                .map(|k| Refusal::new(k, "scripted"))
+                .collect(),
+            stale_entry: false,
+        })
+    }
+    fn plan_clean(
+        &self,
+        _: &ObjectView<'_>,
+        _: DeleteMode,
+        _: &PlanPorts<'_>,
+    ) -> Result<CleanPlan, BrotError> {
+        let s = self.0.lock().unwrap();
+        match &s.plan_err {
+            Some(e) => Err(e.clone()),
+            None => Ok(s.plan.clone()),
+        }
+    }
+    fn execute(
+        &self,
+        plan: &crate::clean::ApprovedPlan,
+        cx: &ExecCx<'_>,
+    ) -> Result<CleanOutcome, ExecFailure> {
+        let exec = {
+            let mut s = self.0.lock().unwrap();
+            s.executed += 1;
+            s.exec.clone()
+        };
+        match exec {
+            Exec::Default => crate::clean::effects::run(plan, cx),
+            Exec::Fail(error, keep_claim) => Err(ExecFailure { error, keep_claim }),
+            Exec::Mark(m) => {
+                cx.host.mark(m).map_err(ExecFailure::release)?;
+                crate::clean::effects::run(plan, cx)
+            }
+            Exec::End(end) => {
+                if end != End::Cleaned {
+                    // A capture is verified before it can end held.
+                    cx.host
+                        .mark(PhaseMarker::Verified)
+                        .map_err(ExecFailure::release)?;
+                }
+                Ok(CleanOutcome {
+                    end: Some(end),
+                    exit: None,
+                    detail: serde_json::json!({ "effects": [] }),
+                })
+            }
+        }
+    }
+}
+
+type PromptHook = Box<dyn Fn(&InMemoryStore) + Send>;
+
+/// The store, with one commit that fails once armed: a busy database or an
+/// I/O error at that moment (P05-TS14 "a commit that fails").
+struct Failing {
+    inner: Arc<InMemoryStore>,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::store::Store for Failing {
+    fn read(
+        &self,
+        f: &mut dyn FnMut(&dyn crate::store::StoreRead) -> crate::store::StoreResult<()>,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.read(f)
+    }
+
+    fn write(
+        &self,
+        f: &mut dyn FnMut(&mut dyn crate::store::StoreTx) -> crate::store::StoreResult<()>,
+    ) -> crate::store::StoreResult<()> {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(BrotError::new(
+                ErrorCode::Io,
+                "database is locked (injected)",
+            ));
+        }
+        self.inner.write(f)
+    }
+}
+
+struct World {
+    cw: ContractWorld,
+    store: Arc<InMemoryStore>,
+    failing: Failing,
+    types: TypeRegistry,
+    host: HostFacts,
+    live: FakeLiveness,
+    config: Config,
+    script: Arc<Mutex<Script>>,
+    caller: Caller,
+    /// What the stage-9 prompt answers; `None`: it must not be shown.
+    answer: Mutex<Option<bool>>,
+    prompts: Mutex<Vec<String>>,
+    /// Run inside the prompt: after stage 7, before step 10a.
+    on_prompt: Mutex<Option<PromptHook>>,
+}
+
+/// The flags of one run.
+#[derive(Clone)]
+struct Flags {
+    overrides: Vec<RefusalKey>,
+    dry_run: bool,
+    yes: bool,
+    no_input: bool,
+    tty: bool,
+    reason: Option<&'static str>,
+}
+
+impl Default for Flags {
+    fn default() -> Self {
+        Self {
+            overrides: Vec::new(),
+            dry_run: false,
+            yes: false,
+            no_input: false,
+            tty: false,
+            reason: Some("finished"),
+        }
+    }
+}
+
+fn dry() -> Flags {
+    Flags {
+        dry_run: true,
+        ..Flags::default()
+    }
+}
+
+fn cleared(keys: &[RefusalKey]) -> Flags {
+    Flags {
+        overrides: keys.to_vec(),
+        ..Flags::default()
+    }
+}
+
+impl World {
+    fn new() -> Self {
+        let script = Arc::new(Mutex::new(Script::default()));
+        let mut types = builtin_registry();
+        types.register(Box::new(Scripted(Arc::clone(&script))));
+        let cw = ContractWorld::default();
+        cw.fs.file("/db/brot.db").dir("/w/tree").file("/w/tree/a");
+        let store = Arc::new(InMemoryStore::new());
+        Self {
+            cw,
+            failing: Failing {
+                inner: Arc::clone(&store),
+                armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+            store,
+            types,
+            host: HostFacts {
+                hostname: "h".to_owned(),
+                os_user: "u".to_owned(),
+                brot_version: "0.5.0".to_owned(),
+            },
+            live: FakeLiveness::new(),
+            config: Config::default(),
+            script,
+            caller: Caller {
+                session: None,
+                source: Source::Agent,
+            },
+            answer: Mutex::new(None),
+            prompts: Mutex::new(Vec::new()),
+            on_prompt: Mutex::new(None),
+        }
+    }
+
+    fn svc(&self) -> Services<'_> {
+        Services {
+            store: &self.failing,
+            types: &self.types,
+            ports: self.cw.ports(),
+            clock: &self.cw.clock,
+            host: &self.host,
+        }
+    }
+
+    fn script(&self) -> std::sync::MutexGuard<'_, Script> {
+        self.script.lock().unwrap()
+    }
+
+    fn insert(
+        &self,
+        type_key: &str,
+        key: &str,
+        fields: &[(&str, &str)],
+        status: Status,
+    ) -> ObjectId {
+        let json: serde_json::Map<String, Value> = fields
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), Value::String((*v).to_owned())))
+            .collect();
+        store::write(&*self.store, |tx| {
+            tx.insert_object(&NewObject {
+                type_key: type_key.to_owned(),
+                subtype: None,
+                locator_key: format!("{type_key}:{key}"),
+                locator_json: Value::Object(json.clone()).to_string(),
+                status,
+                needs_validation: false,
+                status_reason: "seeded".to_owned(),
+                now: "2026-01-01T00:00:00Z".to_owned(),
+            })
+        })
+        .unwrap()
+    }
+
+    fn scripted(&self, status: Status) -> ObjectId {
+        self.insert("scripted", "s1", &[("value", "s1")], status)
+    }
+
+    /// A plan with the root `/w/tree` and `effect`; with a capture into the
+    /// central area when `capture`.
+    fn plan_with_root(&self, effect: Effect, capture: bool) {
+        let root = PathBuf::from("/w/tree");
+        let mut plan = CleanPlan::only(effect);
+        plan.roots = vec![Root {
+            path: root.clone(),
+            must_be_absent: false,
+        }];
+        if capture {
+            plan.captures = vec![PlannedCapture {
+                root,
+                area: AreaKind::Central,
+                area_dir: PathBuf::from("/db/quarantine"),
+                machine_id: ContractWorld::MACHINE_ID.to_owned(),
+            }];
+            plan.mode = Some(DeleteMode::Quarantine);
+        }
+        self.script().plan = plan;
+    }
+
+    fn clean(&self, ids: &[ObjectId], f: &Flags) -> Result<CleanReport, BrotError> {
+        let ports = self.cw.clean_ports();
+        let confirm = |text: &str| -> Result<bool, BrotError> {
+            self.prompts.lock().unwrap().push(text.to_owned());
+            if let Some(hook) = self.on_prompt.lock().unwrap().as_ref() {
+                hook(&self.store);
+            }
+            Ok(self
+                .answer
+                .lock()
+                .unwrap()
+                .expect("the prompt must not be shown"))
+        };
+        self.svc().object_clean(
+            &self.caller,
+            &CleanRequest {
+                ids,
+                mode: None,
+                dry_run: f.dry_run,
+                force: false,
+                force_agent: !f.overrides.is_empty(),
+                overrides: &f.overrides,
+                reason: f.reason,
+                yes: f.yes,
+                fail_fast: false,
+                no_input: f.no_input,
+                stdin_tty: f.tty,
+                config: &self.config,
+                confirm: &confirm,
+                forge: &self.cw.forge,
+                liveness: &self.live,
+            },
+            &ports,
+        )
+    }
+
+    fn clean_one(&self, id: ObjectId, f: &Flags) -> Result<CleanResult, BrotError> {
+        self.clean(&[id], f).map(|mut r| r.objects.remove(0))
+    }
+
+    fn row(&self, id: ObjectId) -> ObjectRow {
+        store::read(&*self.store, |r| crate::service::require_object(r, id)).unwrap()
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        store::read(&*self.store, |r| r.snapshot()).unwrap()
+    }
+
+    fn actions(&self, id: ObjectId, kind: Action) -> Vec<Value> {
+        store::read(&*self.store, |r| r.actions(Some(id)))
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.action == kind)
+            .map(|a| serde_json::from_str(&a.detail).unwrap())
+            .collect()
+    }
+
+    fn claims(&self) -> usize {
+        store::read(&*self.store, |r| r.claims(None)).unwrap().len()
+    }
+
+    /// Run `f` with the store when the run reaches `point`.
+    fn at(&self, point: Checkpoint, f: impl Fn(&InMemoryStore) + Send + Sync + 'static) {
+        let s = Arc::clone(&self.store);
+        self.cw.checkpoints.at(point, move || f(&s));
+    }
+
+    /// Fail the next commit once the run reaches `point`, and keep the
+    /// snapshot taken there.
+    fn fail_commit_at(&self, point: Checkpoint) -> Arc<Mutex<Option<Snapshot>>> {
+        let armed = Arc::clone(&self.failing.armed);
+        let snap = Arc::new(Mutex::new(None));
+        let s2 = Arc::clone(&snap);
+        self.at(point, move |s| {
+            *s2.lock().unwrap() = Some(store::read(s, |r| r.snapshot()).unwrap());
+            armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        snap
+    }
+
+    fn on_prompt(&self, f: impl Fn(&InMemoryStore) + Send + 'static) {
+        *self.answer.lock().unwrap() = Some(true);
+        *self.on_prompt.lock().unwrap() = Some(Box::new(f));
+    }
+}
+
+fn code<T: std::fmt::Debug>(r: Result<T, BrotError>) -> &'static str {
+    r.expect_err("refused").code.as_str()
+}
+
+fn tty() -> Flags {
+    Flags {
+        tty: true,
+        ..Flags::default()
+    }
+}
+
+/// The milestone path at fake level: cleaned, one `clean` action, no claim
+/// left, the lock released, one deferral held only during stage 10.
+#[test]
+fn t03_a_passing_plan_is_cleaned_and_the_lock_released() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    let sig = w.cw.signals.clone();
+    let during = Arc::new(Mutex::new(0));
+    let d2 = Arc::clone(&during);
+    w.cw.checkpoints.at(Checkpoint::AfterClaim, move || {
+        *d2.lock().unwrap() = sig.deferrals();
+    });
+    let r = w.clean_one(id, &Flags::default()).unwrap();
+    assert_eq!(r.outcome, "cleaned");
+    assert!(r.error.is_none());
+    assert_eq!(*during.lock().unwrap(), 1, "one deferral from 10a to 10e");
+    assert_eq!(w.cw.signals.deferrals(), 0);
+    assert_eq!(w.row(id).status, Status::Cleaned);
+    assert_eq!(w.claims(), 0);
+    let c = w.actions(id, Action::Clean);
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0]["effects"][0]["effect"], "MarkOnly");
+    assert!(w.actions(id, Action::Override).is_empty());
+    assert!(!w.cw.locks.held(LockName::Object(id)));
+    assert_eq!(
+        w.cw.locks.log(),
+        [(LockName::Object(id), LockMode::Exclusive, true)]
+    );
+}
+
+/// P05-TS04, stage 1: `quarantined`, `cleaned`, `gone` and `keep` refuse
+/// with `BROT503`, `cleaning` with `BROT508`, an unknown ID with
+/// `BROT301`; stage 3: an open blocker and `needs_validation` refuse with
+/// `BROT503`. None of them writes anything or takes a lock.
+#[test]
+fn ts04_stages_1_and_3_refuse_and_write_nothing() {
+    for (status, want) in [
+        (Status::Quarantined, "BROT503"),
+        (Status::Cleaned, "BROT503"),
+        (Status::Gone, "BROT503"),
+        (Status::Keep, "BROT503"),
+        (Status::Cleaning, "BROT508"),
+    ] {
+        let w = World::new();
+        let id = w.scripted(status);
+        let before = w.snapshot();
+        assert_eq!(code(w.clean_one(id, &Flags::default())), want, "{status}");
+        assert_eq!(w.snapshot(), before, "{status}");
+        assert!(w.cw.locks.log().is_empty());
+    }
+    let w = World::new();
+    assert_eq!(code(w.clean(&[ObjectId(77)], &Flags::default())), "BROT301");
+
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.svc()
+        .blocker_add(
+            &w.caller,
+            id,
+            &BlockerSpec::Agent {
+                text: "wait".to_owned(),
+                reference: None,
+            },
+            Path::new("/w"),
+        )
+        .unwrap();
+    let before = w.snapshot();
+    assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT503");
+    assert_eq!(w.snapshot(), before);
+
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    store::write(&*w.store, |tx| {
+        let o = crate::service::require_object(tx, id)?;
+        tx.set_status(
+            id,
+            &crate::model::StatusUpdate {
+                status: o.status,
+                reason: o.status_reason,
+                needs_validation: true,
+                checked_at: o.status_checked_at,
+                now: "2026-01-01T00:00:01Z".to_owned(),
+            },
+        )
+    })
+    .unwrap();
+    let before = w.snapshot();
+    let e = w.clean_one(id, &Flags::default()).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT503");
+    assert!(e.message.contains("validation"), "{}", e.message);
+    assert_eq!(w.snapshot(), before);
+}
+
+/// P05-TS04 and P05-TS22, stage 4: a never-overridable key stops at once
+/// with `BROT504`, listing every key, and writes nothing.
+#[test]
+fn ts04_a_never_overridable_key_stops_at_stage_4() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script().checks = VecDeque::from([vec![RefusalKey::Locked, RefusalKey::DirtyTree]]);
+    let before = w.snapshot();
+    let e = w
+        .clean_one(id, &cleared(&[RefusalKey::DirtyTree]))
+        .unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT504");
+    assert!(e.message.contains("BROT504:locked") && e.message.contains("BROT504:dirty-tree"));
+    assert_eq!(w.snapshot(), before);
+    assert_eq!(w.script().executed, 0);
+}
+
+/// P05-TS07: an uncleared collected refusal stops at stage 7 with its code;
+/// the dry run reports every refusal with its key, whether it is cleared,
+/// and the given keys that matched nothing.
+#[test]
+fn ts07_the_gate_and_the_dry_run_report() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script().checks = VecDeque::from([vec![RefusalKey::DirtyTree, RefusalKey::UnpushedCommits]]);
+    let before = w.snapshot();
+    assert_eq!(
+        code(w.clean_one(id, &cleared(&[RefusalKey::UnpushedCommits]))),
+        "BROT504"
+    );
+    let f = Flags {
+        dry_run: true,
+        ..cleared(&[RefusalKey::UnpushedCommits, RefusalKey::Unmerged])
+    };
+    let r = w.clean_one(id, &f).unwrap();
+    assert_eq!(r.outcome, "planned");
+    assert_eq!(r.code, Some("BROT504"));
+    let plan = r.plan.unwrap();
+    let state: Vec<(RefusalKey, bool)> = plan.refusals.iter().map(|v| (v.key, v.cleared)).collect();
+    assert_eq!(
+        state,
+        [
+            (RefusalKey::DirtyTree, false),
+            (RefusalKey::UnpushedCommits, true)
+        ]
+    );
+    assert_eq!(plan.unused_overrides, [RefusalKey::Unmerged]);
+    assert_eq!(w.snapshot(), before);
+    assert!(w.cw.locks.log().is_empty());
+}
+
+/// P05-TS09: a blocker added after stage 3 (here, while the prompt is up)
+/// makes step 10a refuse with `BROT508`; nothing is claimed.
+#[test]
+fn ts09_a_blocker_added_after_stage_3_refuses_the_claim() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.on_prompt(move |s| {
+        store::write(s, |tx| {
+            tx.insert_blocker(
+                id,
+                &crate::model::NewBlocker {
+                    kind: crate::model::BlockerKind::Agent,
+                    condition: None,
+                    reference: None,
+                    text: Some("late".to_owned()),
+                },
+                None,
+                "2026-01-01T00:00:02Z",
+            )
+            .map(drop)
+        })
+        .unwrap();
+    });
+    assert_eq!(code(w.clean_one(id, &tty())), "BROT508");
+    assert_eq!(w.row(id).status, Status::Active);
+    assert_eq!(w.claims(), 0);
+    assert!(w.actions(id, Action::Clean).is_empty());
+}
+
+/// P05-TS09: an object registered under the roots between step 6e and
+/// step 10a makes the claim refuse with `BROT508` (set comparison).
+#[test]
+fn ts09_a_registration_under_the_roots_after_6e_refuses_the_claim() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.plan_with_root(Effect::MarkOnly, false);
+    w.on_prompt(|s| {
+        store::write(s, |tx| {
+            tx.insert_object(&NewObject {
+                type_key: "file".to_owned(),
+                subtype: None,
+                locator_key: "file:/w/tree/a".to_owned(),
+                locator_json: r#"{"path":"/w/tree/a"}"#.to_owned(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "late".to_owned(),
+                now: "2026-01-01T00:00:02Z".to_owned(),
+            })
+            .map(drop)
+        })
+        .unwrap();
+    });
+    assert_eq!(code(w.clean_one(id, &tty())), "BROT508");
+    assert_eq!(w.row(id).status, Status::Active);
+    assert_eq!(w.claims(), 0);
+}
+
+/// P05-TS09: a same-path object of another type joins the claim group: it
+/// is `cleaning` while the claim stands, `cleaned` with `cleaned with
+/// obj_<id>` after step 10d, and back to its own prior status after a
+/// release.
+#[test]
+fn ts09_the_claim_group_is_cleaning_together_and_ends_together() {
+    for fail in [false, true] {
+        let w = World::new();
+        let id = w.scripted(Status::Active);
+        let member = w.insert(
+            "directory",
+            "/w/tree",
+            &[("path", "/w/tree")],
+            Status::Ready,
+        );
+        w.plan_with_root(Effect::MarkOnly, false);
+        if fail {
+            w.script().exec = Exec::Fail(BrotError::new(ErrorCode::ExternalTool, "boom"), false);
+        }
+        let seen = Arc::new(Mutex::new(None));
+        let s2 = Arc::clone(&seen);
+        w.at(Checkpoint::AfterClaim, move |s| {
+            let o = store::read(s, |r| crate::service::require_object(r, member)).unwrap();
+            *s2.lock().unwrap() = Some(o.status);
+        });
+        let r = w.clean_one(id, &Flags::default());
+        assert_eq!(*seen.lock().unwrap(), Some(Status::Cleaning), "fail={fail}");
+        let m = w.row(member);
+        if fail {
+            assert_eq!(code(r), "BROT103");
+            assert_eq!(m.status, Status::Ready, "its own prior status");
+            assert_eq!(w.row(id).status, Status::Active);
+        } else {
+            r.unwrap();
+            assert_eq!(m.status, Status::Cleaned);
+            assert_eq!(m.status_reason, format!("cleaned with {id}"));
+        }
+        assert_eq!(w.claims(), 0);
+    }
+}
+
+/// P05-TS14: each effect failure before its point of no return releases:
+/// the prior status, no claim rows, the `pending` row `abandoned`, a
+/// `clean` action with `outcome` `released` and the code; a second clean is
+/// not `BROT508`.
+#[test]
+fn ts14_an_effect_failure_releases() {
+    for c in [
+        ErrorCode::Io,
+        ErrorCode::Transport,
+        ErrorCode::ExternalTool,
+        ErrorCode::GhUnauthenticated,
+    ] {
+        let w = World::new();
+        let id = w.scripted(Status::Ready);
+        w.plan_with_root(Effect::MarkOnly, true);
+        w.script().exec = Exec::Fail(BrotError::new(c, "the effect failed"), false);
+        assert_eq!(code(w.clean_one(id, &Flags::default())), c.as_str());
+        assert_eq!(w.row(id).status, Status::Ready, "{c:?}");
+        assert_eq!(w.claims(), 0);
+        let rows = store::read(&*w.store, |r| r.quarantine_items(&[])).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, QuarantineState::Abandoned);
+        let released = w.actions(id, Action::Clean);
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0]["outcome"], "released");
+        assert_eq!(released[0]["code"], c.as_str());
+        w.script().exec = Exec::End(End::Cleaned);
+        w.script().plan = CleanPlan::only(Effect::MarkOnly);
+        w.clean_one(id, &Flags::default()).unwrap();
+        assert_eq!(w.row(id).status, Status::Cleaned);
+    }
+}
+
+/// P05-TS14: a failure that keeps the claim (a move back that failed)
+/// leaves the claim, `cleaning` and the `pending` row for `doctor --fix`;
+/// no release is written, and the lock is let go.
+#[test]
+fn ts14_a_failure_that_keeps_the_claim_writes_no_release() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.plan_with_root(Effect::MarkOnly, true);
+    w.script().exec = Exec::Fail(BrotError::new(ErrorCode::TargetChanged, "stuck"), true);
+    assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT509");
+    assert_eq!(w.row(id).status, Status::Cleaning);
+    assert_eq!(w.claims(), 1);
+    assert!(w.actions(id, Action::Clean).is_empty());
+    assert!(!w.cw.locks.held(LockName::Object(id)));
+}
+
+/// P05-TS14: a marker is committed in its own transaction before its step;
+/// a marker that cannot be committed leaves its step unrun and releases.
+#[test]
+fn ts14_markers_commit_or_their_step_does_not_run() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script().exec = Exec::Mark(PhaseMarker::EffectStarted);
+    let marked = Arc::new(Mutex::new(None));
+    let m2 = Arc::clone(&marked);
+    w.at(Checkpoint::BeforeFinish, move |s| {
+        let c = store::read(s, |r| r.claim(id)).unwrap();
+        *m2.lock().unwrap() = c.and_then(|c| c.effect_started_at);
+    });
+    w.clean_one(id, &Flags::default()).unwrap();
+    assert!(
+        marked.lock().unwrap().is_some(),
+        "effect_started_at committed"
+    );
+
+    // `verified_at` without a `pending` row cannot be committed.
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script().exec = Exec::Mark(PhaseMarker::Verified);
+    assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT508");
+    assert_eq!(w.row(id).status, Status::Active);
+    assert_eq!(w.actions(id, Action::Clean)[0]["outcome"], "released");
+}
+
+/// P05-TS14: step 10d refuses with `BROT508` when the claim row, the
+/// `pending` row, or both are missing, and changes nothing more.
+#[test]
+fn ts14_step_10d_refuses_when_its_rows_are_missing() {
+    for (drop_claim, drop_pending) in [(true, false), (false, true), (true, true)] {
+        let w = World::new();
+        let id = w.scripted(Status::Active);
+        w.plan_with_root(Effect::MarkOnly, true);
+        w.script().exec = Exec::End(End::Quarantined);
+        let snap = Arc::new(Mutex::new(None));
+        let s2 = Arc::clone(&snap);
+        w.at(Checkpoint::BeforeFinish, move |s| {
+            store::write(s, |tx| {
+                if drop_pending {
+                    let row = tx.live_quarantine_item(id)?.expect("pending");
+                    tx.set_quarantine_state(
+                        row.id,
+                        QuarantineState::Abandoned,
+                        "2026-01-02T00:00:00Z",
+                    )?;
+                }
+                if drop_claim {
+                    tx.delete_claims(id)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            *s2.lock().unwrap() = Some(store::read(s, |r| r.snapshot()).unwrap());
+        });
+        assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT508");
+        assert_eq!(w.row(id).status, Status::Cleaning, "left to doctor --fix");
+        assert!(w.actions(id, Action::Clean).is_empty());
+        assert_eq!(Some(w.snapshot()), snap.lock().unwrap().clone());
+    }
+}
+
+/// P05-TS14: a signal before the claim claims nothing; after the claim and
+/// before the point of no return it releases with `BROT901`, `BROT902` or
+/// (P06) `BROT903`;
+/// after the point of no return step 10d commits and the result still
+/// carries the signal.
+#[test]
+fn ts14_signals_before_and_after_the_point_of_no_return() {
+    for signal in [
+        ErrorCode::Interrupted,
+        ErrorCode::Terminated,
+        ErrorCode::HangUp,
+    ] {
+        for (point, claimed) in [
+            (Checkpoint::AfterLock, false),
+            (Checkpoint::AfterClaim, true),
+        ] {
+            let w = World::new();
+            let id = w.scripted(Status::Active);
+            let sig = w.cw.signals.clone();
+            w.cw.checkpoints.at(point, move || {
+                sig.raise(signal);
+            });
+            let before = w.snapshot();
+            assert_eq!(code(w.clean_one(id, &Flags::default())), signal.as_str());
+            assert_eq!(w.row(id).status, Status::Active);
+            assert_eq!(w.claims(), 0);
+            if claimed {
+                assert_eq!(w.actions(id, Action::Clean)[0]["code"], signal.as_str());
+            } else {
+                assert_eq!(w.snapshot(), before, "{point}");
+            }
+            assert!(!w.cw.locks.held(LockName::Object(id)));
+        }
+        let w = World::new();
+        let id = w.scripted(Status::Active);
+        let sig = w.cw.signals.clone();
+        w.cw.checkpoints.at(Checkpoint::BeforeFinish, move || {
+            sig.raise(signal);
+        });
+        let r = w.clean_one(id, &Flags::default()).unwrap();
+        assert_eq!(r.outcome, "cleaned");
+        assert_eq!(r.code, Some(signal.as_str()));
+        assert_eq!(w.row(id).status, Status::Cleaned);
+    }
+}
+
+/// P05-TS13 (step 10b): a refusal key the check raises now and stage 7 did
+/// not clear, or any difference in the walk, refuses with `BROT509` and
+/// releases; a key that was cleared passes.
+#[test]
+fn ts13_step_10b_refuses_a_new_key_or_a_changed_tree() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script().checks = VecDeque::from([vec![], vec![RefusalKey::UnpushedCommits]]);
+    assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT509");
+    assert_eq!(w.row(id).status, Status::Active);
+    assert_eq!(w.actions(id, Action::Clean)[0]["outcome"], "released");
+
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script().checks = VecDeque::from([vec![RefusalKey::NoCheck]]);
+    w.clean_one(id, &cleared(&[RefusalKey::NoCheck])).unwrap();
+    assert_eq!(w.row(id).status, Status::Cleaned);
+    let o = w.actions(id, Action::Override);
+    assert_eq!(o.len(), 1);
+    assert_eq!(o[0]["cleared"], serde_json::json!(["BROT504:no-check"]));
+    assert_eq!(o[0]["trust"], "agent");
+    assert_eq!(o[0]["reason"], "finished");
+
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.plan_with_root(Effect::MarkOnly, false);
+    let fs = Arc::clone(&w.cw.fs);
+    w.cw.checkpoints.at(Checkpoint::AfterClaim, move || {
+        fs.file("/w/tree/new");
+    });
+    let e = w.clean_one(id, &Flags::default()).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT509", "{}", e.message);
+    assert_eq!(w.row(id).status, Status::Active);
+}
+
+/// P05-TS07 and P05-TS22: a step-10b refusal keeps the `override` action
+/// and writes exactly the release besides it.
+#[test]
+fn ts22_a_step_10b_refusal_writes_the_override_and_the_release_only() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script().checks = VecDeque::from([
+        vec![RefusalKey::NoCheck],
+        vec![RefusalKey::NoCheck, RefusalKey::Unmerged],
+    ]);
+    let before = w.snapshot();
+    assert_eq!(
+        code(w.clean_one(id, &cleared(&[RefusalKey::NoCheck]))),
+        "BROT509"
+    );
+    let after = w.snapshot();
+    assert_eq!(w.row(id).status, Status::Active);
+    let table = |s: &Snapshot, t: &str| s.tables.get(t).cloned().unwrap_or_default();
+    let kinds = |s: &Snapshot| -> Vec<String> {
+        table(s, "action_log")
+            .iter()
+            .map(|a| a["action"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    let mut want = kinds(&before);
+    want.extend(["override".to_owned(), "clean".to_owned()]);
+    assert_eq!(kinds(&after), want);
+    assert!(table(&after, "clean_claims").is_empty());
+    assert!(table(&after, "quarantine_items").is_empty());
+    let statuses = |s: &Snapshot| -> Vec<Value> {
+        table(s, "objects")
+            .iter()
+            .map(|o| o["status"].clone())
+            .collect()
+    };
+    assert_eq!(
+        statuses(&after),
+        statuses(&before),
+        "the release restores it"
+    );
+}
+
+/// P05-TS22: stages 1, 4, 7 (gate and flags), 9 and a lock held elsewhere
+/// write nothing and run no effect.
+#[test]
+fn ts22_refusals_before_the_claim_write_nothing() {
+    type Case = Box<dyn Fn(&World) -> (ObjectId, Flags)>;
+    let cases: Vec<(&str, Case)> = vec![
+        (
+            "stage 1",
+            Box::new(|w| (w.scripted(Status::Cleaned), Flags::default())),
+        ),
+        (
+            "stage 4",
+            Box::new(|w| {
+                w.script().checks = VecDeque::from([vec![RefusalKey::CheckedOut]]);
+                (w.scripted(Status::Active), Flags::default())
+            }),
+        ),
+        (
+            "stage 7",
+            Box::new(|w| {
+                w.script().checks = VecDeque::from([vec![RefusalKey::Unmerged]]);
+                (w.scripted(Status::Active), Flags::default())
+            }),
+        ),
+        (
+            "stage 7 flags",
+            Box::new(|w| {
+                let f = Flags {
+                    reason: None,
+                    ..cleared(&[RefusalKey::NoCheck])
+                };
+                (w.scripted(Status::Active), f)
+            }),
+        ),
+        (
+            "stage 9",
+            Box::new(|w| {
+                let f = Flags {
+                    no_input: true,
+                    ..Flags::default()
+                };
+                (w.scripted(Status::Active), f)
+            }),
+        ),
+        (
+            "lock",
+            Box::new(|w| {
+                let id = w.scripted(Status::Active);
+                w.cw.locks.held_elsewhere(LockName::Object(id));
+                (id, Flags::default())
+            }),
+        ),
+    ];
+    for (what, case) in cases {
+        let w = World::new();
+        let (id, f) = case(&w);
+        let before = w.snapshot();
+        assert!(w.clean_one(id, &f).is_err(), "{what}");
+        assert_eq!(w.snapshot(), before, "{what}");
+        assert_eq!(w.script().executed, 0, "{what}");
+    }
+}
+
+/// P05-TS20: at a terminal without `--yes` the prompt lists the plan; a
+/// declined answer and `--no-input` are `BROT205`; `--yes` and no terminal
+/// show no prompt.
+#[test]
+fn ts20_the_confirmation() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    *w.answer.lock().unwrap() = Some(false);
+    assert_eq!(code(w.clean_one(id, &tty())), "BROT205");
+    let prompts = w.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts[0].contains("effect: MarkOnly") && prompts[0].contains("mode: not applicable"),
+        "{}",
+        prompts[0]
+    );
+    assert_eq!(w.row(id).status, Status::Active);
+    let no_input = Flags {
+        no_input: true,
+        ..tty()
+    };
+    assert_eq!(code(w.clean_one(id, &no_input)), "BROT205");
+    assert_eq!(w.prompts.lock().unwrap().len(), 1, "no prompt");
+    let yes = Flags { yes: true, ..tty() };
+    w.clean_one(id, &yes).unwrap();
+    assert_eq!(w.prompts.lock().unwrap().len(), 1);
+
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.clean_one(id, &Flags::default()).unwrap();
+    assert!(w.prompts.lock().unwrap().is_empty());
+}
+
+/// P05-TS20 and R6.3: a batch goes past a failed object and exits 1.
+#[test]
+fn ts20_a_batch_goes_past_a_failure() {
+    let w = World::new();
+    let a = w.scripted(Status::Active);
+    let gone = w.insert("scripted", "s2", &[("value", "s2")], Status::Gone);
+    let r = w.clean(&[gone, a], &Flags::default()).unwrap();
+    assert_eq!(r.objects.len(), 2);
+    assert_eq!(r.objects[0].code, Some("BROT503"));
+    assert_eq!(r.objects[1].outcome, "cleaned");
+    // The batch ends with the first failed object's own error and exit 1,
+    // never with a code of its own.
+    assert_eq!(r.exit_error().unwrap().code.as_str(), "BROT503");
+    assert_eq!(r.exit_status(), Some(1));
+}
+
+/// P05-TS30 (pipeline side): a print-only plan takes no lock, no claim and
+/// no prompt, changes no status and writes nothing; every line of its
+/// `then` is printed, and its dry run prints the same plan.
+#[test]
+fn ts30_a_print_only_plan_takes_no_claim_and_writes_nothing() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script().plan = CleanPlan::only(Effect::PrintCommand {
+        argv: [
+            "git",
+            "push",
+            "--force-with-lease=refs/heads/x:abc",
+            "my remote",
+            ":refs/heads/x",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        then: format!(
+            "brot object mark-cleaned {id}\nbrot writes no backup ref for a remote branch"
+        ),
+    });
+    let before = w.snapshot();
+    let r = w.clean_one(id, &tty()).unwrap();
+    assert_eq!(r.outcome, "printed");
+    assert!(r.error.is_none());
+    assert_eq!(w.snapshot(), before);
+    assert!(w.cw.locks.log().is_empty());
+    assert!(w.prompts.lock().unwrap().is_empty());
+    let lines = crate::clean::plan_view::lines(r.plan.as_ref().unwrap());
+    let has = |s: &str| lines.iter().any(|l| l.contains(s));
+    let argv = [
+        "git",
+        "push",
+        "--force-with-lease=refs/heads/x:abc",
+        "my remote",
+        ":refs/heads/x",
+    ];
+    assert!(
+        has(&format!("run: {}", shell_words::join(argv))),
+        "{lines:?}"
+    );
+    assert!(has("'my remote'"), "an argument with a space is quoted");
+    assert!(
+        has(&format!("then: brot object mark-cleaned {id}")),
+        "{lines:?}"
+    );
+    assert!(has("then: brot writes no backup ref"), "{lines:?}");
+    let d = w.clean_one(id, &dry()).unwrap();
+    assert_eq!(d.plan, r.plan);
+}
+
+/// P05-TS08: the dry run's plan equals the executed one except for `<n>`,
+/// lists the full path set, and takes no lock.
+#[test]
+fn ts08_the_dry_run_plan_equals_the_executed_one_but_for_n() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.plan_with_root(Effect::MarkOnly, true);
+    w.script().exec = Exec::End(End::Quarantined);
+    let d = w.clean_one(id, &dry()).unwrap();
+    assert!(w.cw.locks.log().is_empty());
+    let d = d.plan.unwrap();
+    assert!(
+        d.captures[0].item_path.contains("/<n>/"),
+        "{:?}",
+        d.captures
+    );
+    assert_eq!(d.paths, ["/w/tree", "/w/tree/a"]);
+    let real = w.clean_one(id, &Flags::default()).unwrap();
+    assert_eq!(real.outcome, "quarantined");
+    let mut real = real.plan.unwrap();
+    assert!(!real.captures[0].item_path.contains("<n>"));
+    real.captures[0]
+        .item_path
+        .clone_from(&d.captures[0].item_path);
+    assert_eq!(real, d);
+}
+
+/// P05-TS15: a lock held by another process refuses with `BROT508`; a lock
+/// directory that is not the resolved database's refuses before any lock.
+#[test]
+fn ts15_the_lock_and_its_directory() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.cw.locks.held_elsewhere(LockName::Object(id));
+    assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT508");
+    w.cw.locks.released_elsewhere(LockName::Object(id));
+    w.clean_one(id, &Flags::default()).unwrap();
+
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.cw.fs.remove("/db/brot.db");
+    assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT508");
+    assert!(w.cw.locks.log().is_empty());
+    assert_eq!(w.row(id).status, Status::Active);
+}
+
+/// P05-TS07: under a cleared `dirty-tree`, the plan lists the files that
+/// will be deleted in the dry run and in the real run alike (one
+/// `CleanResult.plan`, which `table`, `json` and `jsonl` all print).
+#[test]
+fn ts07_the_plan_lists_appear_in_the_dry_run_and_the_real_run() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    let mut plan = CleanPlan::only(Effect::MarkOnly);
+    plan.lists.dirty = vec!["src/new.rs".to_owned()];
+    plan.lists.ignored = vec!["target/".to_owned()];
+    w.script().plan = plan;
+    w.script().checks = VecDeque::from([vec![RefusalKey::DirtyTree]]);
+    let f = cleared(&[RefusalKey::DirtyTree]);
+    let d = w
+        .clean_one(
+            id,
+            &Flags {
+                dry_run: true,
+                ..f.clone()
+            },
+        )
+        .unwrap();
+    let r = w.clean_one(id, &f).unwrap();
+    for p in [d.plan.unwrap(), r.plan.unwrap()] {
+        assert_eq!(p.dirty, ["src/new.rs"]);
+        assert_eq!(p.ignored, ["target/"]);
+        let lines = crate::clean::plan_view::lines(&p);
+        assert!(lines.contains(&"  modified or untracked, deleted: src/new.rs".to_owned()));
+        let json = serde_json::to_value(&p).unwrap();
+        assert_eq!(json["dirty"], serde_json::json!(["src/new.rs"]));
+    }
+}
+
+/// P05-TS08: a dry run at a terminal without `--yes` never prompts and
+/// never fails with `BROT205`.
+#[test]
+fn ts08_a_dry_run_at_a_terminal_never_prompts() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    let r = w
+        .clean_one(
+            id,
+            &Flags {
+                dry_run: true,
+                ..tty()
+            },
+        )
+        .unwrap();
+    assert_eq!(r.outcome, "planned");
+    assert!(w.prompts.lock().unwrap().is_empty());
+}
+
+/// P05-TS14: a commit that fails at step 10d or at a release stops the run
+/// with the error's code, and the state equals the one a kill at that point
+/// leaves (the claim stays for `doctor --fix`).
+#[test]
+fn ts14_a_commit_that_fails_at_10d_or_at_the_release_stops_there() {
+    for at_release in [false, true] {
+        let w = World::new();
+        let id = w.scripted(Status::Active);
+        let point = if at_release {
+            w.script().exec = Exec::Fail(BrotError::new(ErrorCode::ExternalTool, "boom"), false);
+            Checkpoint::BeforeRelease
+        } else {
+            Checkpoint::BeforeFinish
+        };
+        let snap = w.fail_commit_at(point);
+        let e = w.clean_one(id, &Flags::default()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Io, "{point}");
+        if at_release {
+            let hint = e.hint.as_deref().unwrap_or("");
+            assert!(
+                hint.contains(&format!("brot doctor --fix --object {id}")),
+                "a form that works from any session: {hint}"
+            );
+        }
+        assert_eq!(Some(w.snapshot()), snap.lock().unwrap().clone(), "{point}");
+        assert_eq!(w.row(id).status, Status::Cleaning);
+        assert_eq!(w.claims(), 1);
+    }
+}
+
+/// P05-TS14: a phase marker whose commit fails leaves its step unrun and
+/// takes the release path (`effect_started_at`).
+#[test]
+fn ts14_a_marker_whose_commit_fails_releases() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script().exec = Exec::Mark(PhaseMarker::EffectStarted);
+    w.fail_commit_at(Checkpoint::AfterReverify);
+    assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT101");
+    assert_eq!(w.row(id).status, Status::Active);
+    assert_eq!(w.claims(), 0);
+    assert_eq!(w.actions(id, Action::Clean)[0]["outcome"], "released");
+}
+
+/// P05-TS22, stages 5 and 6: a plan error, a root on the deny list and a
+/// registered child under the root refuse and write nothing.
+#[test]
+fn ts22_stages_5_and_6_write_nothing() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script().plan_err = Some(BrotError::new(ErrorCode::ExternalTool, "git failed"));
+    let before = w.snapshot();
+    assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT103");
+    assert_eq!(w.snapshot(), before);
+
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    let mut plan = CleanPlan::only(Effect::MarkOnly);
+    plan.roots = vec![Root {
+        path: PathBuf::from("/home/u"),
+        must_be_absent: false,
+    }];
+    w.script().plan = plan;
+    let before = w.snapshot();
+    assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT505");
+    assert_eq!(w.snapshot(), before);
+
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.insert(
+        "file",
+        "/w/tree/a",
+        &[("path", "/w/tree/a")],
+        Status::Active,
+    );
+    w.plan_with_root(Effect::MarkOnly, false);
+    let before = w.snapshot();
+    assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT503");
+    assert_eq!(w.snapshot(), before);
+    assert_eq!(w.script().executed, 0);
+}
+
+/// P05-TS09: a member of a claim group that is left `cleaning` refuses
+/// `blocker add` and `object validate --keep` with `BROT508`.
+#[test]
+fn ts09_a_claimed_member_refuses_writers_with_brot508() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    let member = w.insert(
+        "directory",
+        "/w/tree",
+        &[("path", "/w/tree")],
+        Status::Ready,
+    );
+    w.plan_with_root(Effect::MarkOnly, false);
+    w.script().exec = Exec::Fail(BrotError::new(ErrorCode::TargetChanged, "stuck"), true);
+    assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT509");
+    assert_eq!(w.row(member).status, Status::Cleaning);
+    let spec = BlockerSpec::Agent {
+        text: "wait".to_owned(),
+        reference: None,
+    };
+    assert_eq!(
+        code(
+            w.svc()
+                .blocker_add(&w.caller, member, &spec, Path::new("/w"))
+        ),
+        "BROT508"
+    );
+    assert_eq!(
+        code(w.svc().object_validate(&w.caller, member, true)),
+        "BROT508"
+    );
+}
+
+/// Another object, of `type_key` at `path`, already `cleaning` (its own
+/// clean claimed it, or crashed).
+fn cleaning_elsewhere(w: &World, type_key: &str, path: &str) -> ObjectId {
+    let other = w.insert(type_key, path, &[("path", path)], Status::Active);
+    store::write(&*w.store, |tx| {
+        let o = crate::service::require_object(tx, other)?;
+        tx.set_status(
+            other,
+            &crate::model::StatusUpdate {
+                status: Status::Cleaning,
+                reason: "cleaning".to_owned(),
+                needs_validation: false,
+                checked_at: o.status_checked_at,
+                now: "2026-01-01T00:00:01Z".to_owned(),
+            },
+        )
+    })
+    .unwrap();
+    other
+}
+
+/// P05-TS09 and P05-TS12, step 10a item 2: another `cleaning` object whose
+/// path contains a root of this plan refuses the claim with `BROT508`.
+/// Stage 6e does not see it (it is no child of the root), so only this
+/// guard refuses.
+#[test]
+fn ts12_another_cleaning_object_that_contains_a_root_refuses_the_claim() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.plan_with_root(Effect::MarkOnly, false);
+    let other = cleaning_elsewhere(&w, "directory", "/w");
+    let e = w.clean_one(id, &Flags::default()).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT508", "{}", e.message);
+    assert!(e.message.contains(&other.to_string()), "{}", e.message);
+    assert_eq!(w.row(id).status, Status::Active);
+    assert_eq!(w.claims(), 0);
+    assert_eq!(w.script().executed, 0);
+}
+
+/// Step 10a item 2, the other directions: a `cleaning` object at a root's
+/// own path or under it refuses with `BROT508` (stage 6e refuses it first
+/// when it is there already; here it becomes `cleaning` after stage 7).
+#[test]
+fn ts12_another_cleaning_object_at_or_under_a_root_refuses_the_claim() {
+    for path in ["/w/tree", "/w/tree/a"] {
+        let w = World::new();
+        let id = w.scripted(Status::Active);
+        w.plan_with_root(Effect::MarkOnly, false);
+        let p = path.to_owned();
+        w.on_prompt(move |s| {
+            store::write(s, |tx| {
+                let other = tx.insert_object(&NewObject {
+                    type_key: "file".to_owned(),
+                    subtype: None,
+                    locator_key: format!("file:{p}"),
+                    locator_json: serde_json::json!({ "path": p }).to_string(),
+                    status: Status::Cleaning,
+                    needs_validation: false,
+                    status_reason: "cleaning".to_owned(),
+                    now: "2026-01-01T00:00:02Z".to_owned(),
+                })?;
+                let _ = other;
+                Ok(())
+            })
+            .unwrap();
+        });
+        assert_eq!(code(w.clean_one(id, &tty())), "BROT508", "{path}");
+        assert_eq!(w.claims(), 0, "{path}");
+        assert_eq!(w.script().executed, 0, "{path}");
+    }
+}
+
+/// P05-TS09, step 10a item 2: a `held` row whose restore has started and
+/// whose original path lies under a root refuses the claim with
+/// `BROT508`; the same row without `restore_started_at` does not.
+#[test]
+fn ts09_a_restore_in_progress_under_a_root_refuses_the_claim() {
+    for (original, started, refused) in [
+        ("/w/tree/b", true, true),
+        // An original path equal to the root exists again by definition:
+        // stage 6e refuses it (exception 1), before step 10a.
+        ("/w/tree/b", false, false),
+        ("/w/elsewhere", true, false),
+    ] {
+        let w = World::new();
+        let id = w.scripted(Status::Active);
+        w.plan_with_root(Effect::MarkOnly, false);
+        let q = w.insert("file", original, &[("path", original)], Status::Quarantined);
+        store::write(&*w.store, |tx| {
+            let n = tx.insert_quarantine_item(&crate::model::NewQuarantineItem {
+                object_id: q,
+                original_path: original.to_owned(),
+                quarantine_path: format!("/db/quarantine/m1/{}/1/item/b", q.0),
+                attempt_token: "t".repeat(32),
+                now: "2026-01-01T00:00:00Z".to_owned(),
+            })?;
+            let at = Some("2026-01-01T00:00:01Z");
+            tx.set_quarantine_marker(n, crate::model::QuarantineMarker::CaptureStarted, at)?;
+            tx.set_quarantine_marker(n, crate::model::QuarantineMarker::Verified, at)?;
+            tx.set_quarantine_state(n, QuarantineState::Held, "2026-01-01T00:00:01Z")?;
+            // The `clean` action that ended its own clean as held.
+            let machine_id = tx.machine_id()?;
+            tx.append_action(&crate::model::ActionRow {
+                id: None,
+                ts: "2026-01-01T00:00:01Z".to_owned(),
+                action: Action::Clean,
+                object_id: Some(q),
+                session_id: None,
+                harness: None,
+                trust: Source::Agent,
+                hostname: "h".to_owned(),
+                machine_id,
+                os_user: "u".to_owned(),
+                brot_version: "0.5.0".to_owned(),
+                detail: "{}".to_owned(),
+            })?;
+            if started {
+                tx.set_quarantine_marker(n, crate::model::QuarantineMarker::RestoreStarted, at)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let r = w.clean_one(id, &Flags::default());
+        if refused {
+            let e = r.unwrap_err();
+            assert_eq!(e.code.as_str(), "BROT508", "{original}: {}", e.message);
+            assert!(e.message.contains("restore"), "{original}: {}", e.message);
+            assert_eq!(w.claims(), 0);
+            assert_eq!(w.script().executed, 0);
+        } else {
+            assert!(r.is_ok(), "{original} started={started}: {r:?}");
+        }
+    }
+}
+
+/// Merge of P05 and P06: SIGHUP (`BROT903`, exit 129) is a signal like the
+/// other two in a batch: it stops the batch, outranks every other failure,
+/// and keeps its own exit status instead of the batch's 1.
+#[test]
+fn a_hangup_stops_a_batch_like_the_other_signals() {
+    for signal in [
+        ErrorCode::Interrupted,
+        ErrorCode::Terminated,
+        ErrorCode::HangUp,
+    ] {
+        let w = World::new();
+        let a = w.scripted(Status::Active);
+        let b = w.insert("scripted", "s2", &[("value", "s2")], Status::Active);
+        let c = w.insert("scripted", "s3", &[("value", "s3")], Status::Active);
+        let sig = w.cw.signals.clone();
+        w.cw.checkpoints.at(Checkpoint::AfterLock, move || {
+            sig.raise(signal);
+        });
+        let report = w.clean(&[a, b, c], &Flags::default()).unwrap();
+        assert_eq!(report.objects.len(), 1, "{signal:?}: the batch stopped");
+        assert_eq!(report.exit_error().unwrap().code, signal);
+        assert_eq!(report.exit_status(), None, "the signal's own status");
+    }
+}

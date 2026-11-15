@@ -1,0 +1,693 @@
+//! One object through the stages of design §9.1: resolve (1), fresh status
+//! (2, lane E), cleanable (3), type check (4), plan (5), sanity (6, lane
+//! A's seams), override gate (7), dry run (8), confirm (9), and lock,
+//! claim, verify, execute, finish (10).
+
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use super::CleanResult;
+use super::host::PipelineHost;
+use crate::clean::contained::{self, Contained};
+use crate::clean::deny::DenyList;
+use crate::clean::overrides::{self, Gate, OverrideFlags};
+use crate::clean::plan_view::{self, PlanView, ViewInput};
+use crate::clean::quarantine::sweep::{self, SweepScope};
+use crate::clean::sanity::{self, SanityReport};
+use crate::clean::{ApprovedPlan, Checkpoint, End, RefusalKey, TypeCheck, mode};
+use crate::config::DeleteMode;
+use crate::context::Caller;
+use crate::error::{BrotError, ErrorCode};
+use crate::model::{
+    BlockerState, NewQuarantineItem, ObjectId, ObjectRow, QuarantineItemId, QuarantineState,
+    Source, Status,
+};
+use crate::ports::{CleanPorts, EvalPorts, LockMode, LockName};
+use crate::service::clean_tx::ClaimSpec;
+use crate::service::{CleanRequest, FreshDeps, Services, require_object};
+use crate::store::{self, StoreRead};
+use crate::types::{CheckPorts, ClaimedItem, ExecCx, Locator, ObjectType, ObjectView, PlanPorts};
+
+/// The stage-7 flags of one command.
+pub(super) fn flags<'a>(caller: &Caller, req: &CleanRequest<'a>) -> OverrideFlags<'a> {
+    OverrideFlags {
+        force: req.force,
+        force_agent: req.force_agent,
+        overrides: req.overrides,
+        reason: req.reason,
+        stdin_tty: req.stdin_tty,
+        human: caller.source == Source::Human,
+    }
+}
+
+fn not_cleanable(message: String) -> BrotError {
+    BrotError::new(ErrorCode::NotCleanable, message)
+}
+
+fn claim_refused(message: String) -> BrotError {
+    BrotError::new(ErrorCode::CleanClaimRefused, message)
+}
+
+pub(super) fn signal(code: ErrorCode, what: &str) -> BrotError {
+    BrotError::new(code, format!("interrupted; {what}"))
+}
+
+/// One object's run, with everything the stages share.
+pub(super) struct Run<'r, 'a> {
+    pub svc: &'r Services<'a>,
+    pub caller: &'r Caller,
+    pub req: &'r CleanRequest<'r>,
+    pub ports: &'r CleanPorts<'r>,
+    pub flags: OverrideFlags<'r>,
+}
+
+/// What stages 1 to 7 produced for one object.
+pub(super) struct Planned {
+    pub row: ObjectRow,
+    pub stored: Locator,
+    pub approved: ApprovedPlan,
+    pub sanity: SanityReport,
+    pub contained: Contained,
+    pub gate: Gate,
+    pub view: PlanView,
+    pub collected_view: Vec<crate::clean::Refusal>,
+    pub orphaned: bool,
+    /// The plan as stage 5 returned it (before `approve`), which step 10b
+    /// compares a new plan with for a plan with a git footprint.
+    pub stage5: crate::clean::CleanPlan,
+    /// The mode stage 5 planned with.
+    pub plan_mode: DeleteMode,
+    /// The registry's `machine_id`.
+    pub machine_id: String,
+}
+
+impl Run<'_, '_> {
+    pub(super) fn check_ports(&self) -> CheckPorts<'_> {
+        CheckPorts {
+            local: self.svc.ports,
+            at: self.ports.at,
+            mounts: self.ports.mounts,
+            git: self.ports.git,
+            env: self.ports.env,
+        }
+    }
+
+    /// Every stage for object `id`. `Ok` carries a result that may still
+    /// hold a failure: a dry run's uncleared refusal, or an error the clean
+    /// exits with after step 10d.
+    pub(super) fn clean_one(&self, id: ObjectId) -> Result<CleanResult, BrotError> {
+        let p = self.plan(id)?;
+        let dry = self.req.dry_run;
+        // Stage 8.
+        if dry {
+            return Ok(CleanResult::new(
+                id,
+                "planned",
+                Some(p.view),
+                p.gate.error(),
+            ));
+        }
+        if let Some(e) = p.gate.error() {
+            return Err(e);
+        }
+        let t = self.svc.types.get(&p.row.type_key)?;
+        if !p.approved.plan.claims() {
+            return self.print_only(id, t, &p);
+        }
+        // Stage 9.
+        self.confirm(id, &p.view)?;
+        self.stage10(id, t, p)
+    }
+
+    /// Stages 1 to 7.
+    fn plan(&self, id: ObjectId) -> Result<Planned, BrotError> {
+        let svc = self.svc;
+        // Stage 1.
+        let row = store::read(svc.store, |r| r.object(id))?.ok_or_else(|| {
+            BrotError::new(
+                ErrorCode::NotFound,
+                format!("object {id} is not registered"),
+            )
+        })?;
+        let t = svc.types.get(&row.type_key)?;
+        let stored = Locator::from_stored(
+            t.key(),
+            row.subtype.clone(),
+            &row.locator_key,
+            &row.locator_json,
+        )?;
+        self.resolve(&row, t, &stored)?;
+
+        // Stage 2.
+        let deps = FreshDeps {
+            caller: self.caller,
+            eval: EvalPorts {
+                local: svc.ports,
+                forge: self.req.forge,
+            },
+            check: self.check_ports(),
+            liveness: self.req.liveness,
+            config: self.req.config,
+            locks: self.ports.locks,
+        };
+        let fresh = svc.fresh_status(&row, &deps, self.req.dry_run)?;
+
+        // Stage 3.
+        if fresh.status == Status::Blocked {
+            return Err(not_cleanable(format!(
+                "{id} has an unresolved blocker; resolve it or wait for it"
+            )));
+        }
+        if fresh.needs_validation {
+            return Err(not_cleanable(format!(
+                "{id} needs validation; run 'brot object validate {id}' first"
+            )));
+        }
+        if fresh.status == Status::Keep {
+            return Err(not_cleanable(format!("{id} is pinned keep")));
+        }
+
+        // Stage 4.
+        stage4(&fresh.check)?;
+
+        // Stage 5.
+        let view = ObjectView {
+            id,
+            locator: &stored,
+            stored: row.status,
+            commands: &row.commands,
+        };
+        let machine_id = store::read(svc.store, |r| r.machine_id())?;
+        let mode = mode::resolve(
+            self.req.mode,
+            t.key(),
+            self.req.config,
+            self.ports.trash.supported(),
+        )?;
+        let plan = t.plan_clean(
+            &view,
+            mode.unwrap_or(DeleteMode::Quarantine),
+            &PlanPorts {
+                check: self.check_ports(),
+                forge: self.ports.forge,
+                machine_id: &machine_id,
+            },
+        )?;
+
+        // Stage 6, over the plan's roots; a plan without roots (`MarkOnly`,
+        // a print, a PR close, a branch delete) has nothing to walk.
+        let (sanity, contained) = if plan.roots.is_empty() && plan.captures.is_empty() {
+            (SanityReport::default(), Contained::default())
+        } else {
+            let deny = DenyList::build(self.ports.env, self.req.config)?;
+            let sanity = sanity::run(&plan, &self.check_ports(), &deny)?;
+            let contained = store::read(svc.store, |r| {
+                contained::find(r, id, &plan, &sanity, svc.types, &svc.ports)
+            })?;
+            (sanity, contained)
+        };
+
+        // Stage 7.
+        let mut collected = fresh.check.refusals.clone();
+        collected.extend(sanity.refusals.iter().cloned());
+        let gate = overrides::gate(&collected, self.req.overrides);
+        let stage5 = plan.clone();
+        let approved = plan.approve(&gate.cleared);
+        let mut view = plan_view::build(&ViewInput {
+            object: id,
+            plan: &approved.plan,
+            manifests: &sanity.manifests,
+            collected: &collected,
+            gate: &gate,
+            orphaned: fresh.orphaned,
+            item: None,
+        });
+        view.not_evaluated = fresh.not_evaluated;
+        // A cloud object's printed delete command says who set it (design
+        // §11), in a dry run too.
+        if row.type_key == "cloud" && !approved.plan.claims() {
+            view.command_source = Some(store::read(svc.store, |r| {
+                crate::service::cloud::delete_command_source(r, &row)
+            })?);
+        }
+        Ok(Planned {
+            row,
+            stored,
+            approved,
+            sanity,
+            contained,
+            gate,
+            view,
+            collected_view: collected,
+            orphaned: fresh.orphaned,
+            stage5,
+            plan_mode: mode.unwrap_or(DeleteMode::Quarantine),
+            machine_id,
+        })
+    }
+
+    /// Stage 1: a registered object in a status the pipeline takes (§9.4).
+    fn resolve(
+        &self,
+        row: &ObjectRow,
+        t: &dyn ObjectType,
+        stored: &Locator,
+    ) -> Result<(), BrotError> {
+        let id = row.id;
+        match row.status {
+            Status::Active | Status::Blocked | Status::Ready => Ok(()),
+            Status::Cleaning => Err(claim_refused(format!(
+                "{id} is being cleaned, or a clean of it stopped; run 'brot doctor --fix --object {id}'"
+            ))),
+            Status::Gone if t.key() == "worktree" => {
+                let field = |k: &str| stored.fields.get(k).map(Path::new);
+                let (Some(repo), Some(path)) = (field("repo"), field("path")) else {
+                    return Err(not_cleanable(format!("{id} is gone")));
+                };
+                // One matcher for every caller; "cannot tell" refuses with
+                // its own error and is never read as "not listed".
+                match crate::clean::git::worktree_listing(repo, path, self.ports.git, self.ports.at)
+                {
+                    crate::clean::git::Listing::Listed => Ok(()),
+                    crate::clean::git::Listing::NotListed => Err(not_cleanable(format!(
+                        "{id} is gone and git no longer lists it"
+                    ))),
+                    crate::clean::git::Listing::CannotTell(e) => Err(e),
+                }
+            }
+            Status::Quarantined => Err(not_cleanable(format!(
+                "{id} is quarantined; restore it ('brot object restore {id}') or purge it"
+            ))),
+            other => Err(not_cleanable(format!(
+                "{id} is {other} and cannot be cleaned"
+            ))),
+        }
+    }
+
+    /// Stage 9 (R8.1): `--yes` consents; `--no-input` without it refuses;
+    /// at a terminal a prompt on stderr lists the plan; with no terminal
+    /// there is no prompt (FR-DEL-8).
+    fn confirm(&self, id: ObjectId, view: &PlanView) -> Result<(), BrotError> {
+        let refused = |why: &str| {
+            BrotError::new(
+                ErrorCode::ConsentUnavailable,
+                format!("{id} was not cleaned: {why}"),
+            )
+            .with_hint("pass --yes to consent without a prompt")
+        };
+        if self.req.yes {
+            return Ok(());
+        }
+        if self.req.no_input {
+            return Err(refused("--no-input was given without --yes"));
+        }
+        if !self.req.stdin_tty {
+            return Ok(());
+        }
+        let mut text = format!("clean {id}:\n");
+        for l in plan_view::lines(view) {
+            text.push_str(&l);
+            text.push('\n');
+        }
+        text.push_str("proceed?");
+        if (self.req.confirm)(&text)? {
+            Ok(())
+        } else {
+            Err(refused("the prompt was declined"))
+        }
+    }
+
+    /// A plan that takes no claim (`PrintCommand`, design §6.2): no lock,
+    /// no claim row, no status change; the effect returns what to print.
+    fn print_only(
+        &self,
+        id: ObjectId,
+        t: &dyn ObjectType,
+        p: &Planned,
+    ) -> Result<CleanResult, BrotError> {
+        let host = PipelineHost::print_only(self);
+        let cx = ExecCx {
+            ports: self.ports,
+            host: &host,
+            object: id,
+            type_key: t.key(),
+            item: None,
+            clock: self.svc.clock,
+            brot_version: &self.svc.host.brot_version,
+            manifests: &p.sanity.manifests,
+        };
+        t.execute(&p.approved, &cx).map_err(|f| f.error)?;
+        Ok(CleanResult::new(id, "printed", Some(p.view.clone()), None))
+    }
+
+    /// Stage 10: lock, claim, verify, execute, finish or release, unlock.
+    fn stage10(
+        &self,
+        id: ObjectId,
+        t: &dyn ObjectType,
+        p: Planned,
+    ) -> Result<CleanResult, BrotError> {
+        let ports = self.ports;
+        // Plan risk 1: from step 10a to step 10e, a signal neither fails a
+        // commit nor ends a busy wait; this run checks it at its own points.
+        let _deferral = ports.signals.defer();
+        self.lock_dir_is_resolved(id)?;
+        let lock = match ports
+            .locks
+            .try_lock(LockName::Object(id), LockMode::Exclusive)
+        {
+            Ok(Some(g)) => g,
+            Ok(None) => {
+                return Err(claim_refused(format!(
+                    "{id} is locked by another brot process"
+                )));
+            }
+            Err(e) => {
+                return Err(BrotError::new(
+                    ErrorCode::Io,
+                    format!("taking the lock of {id}: {e}"),
+                ));
+            }
+        };
+        ports.checkpoints.reach(Checkpoint::AfterLock);
+        if let Some(code) = ports.signals.pending() {
+            return Err(signal(code, "nothing was claimed"));
+        }
+        let item = self.claim(id, &p)?;
+        ports.checkpoints.reach(Checkpoint::AfterClaim);
+        let result = self.after_claim(id, t, &p, item.as_ref());
+        // Step 10e.
+        if !p.approved.plan.captures.is_empty() {
+            // Both areas a capture of this plan may have touched: the
+            // central one and the one beside each root (lane B's sweep).
+            let mut areas = vec![ports.env.central_area()];
+            for c in &p.approved.plan.captures {
+                for a in [
+                    c.area_dir.clone(),
+                    c.root
+                        .parent()
+                        .map(|d| d.join(ports.env.beside_area_name()))
+                        .unwrap_or_default(),
+                ] {
+                    if !a.as_os_str().is_empty() && !areas.contains(&a) {
+                        areas.push(a);
+                    }
+                }
+            }
+            let scope = SweepScope {
+                object: Some(id),
+                areas,
+            };
+            // Best effort: what is left is swept again by `doctor --fix`,
+            // and the clean's own outcome is already decided.
+            let _ = store::read(self.svc.store, |r| sweep::run(&scope, ports, r));
+        }
+        drop(lock);
+        result
+    }
+
+    /// `<db-dir>` was resolved when the process started, possibly before
+    /// the database existed. The store is open now, so the database file
+    /// exists: prove that `<db-dir>` is still the directory of its
+    /// `realpath`, so two processes never take one object's lock in two
+    /// directories (design §9 "Identifiers"). Fail closed otherwise.
+    fn lock_dir_is_resolved(&self, id: ObjectId) -> Result<(), BrotError> {
+        let env = self.ports.env;
+        let fs = self.svc.ports.fs;
+        let dir = fs.realpath(&env.db_dir);
+        let file = fs.realpath(&env.db_file);
+        match (&dir, &file) {
+            (Ok(d), Ok(f)) if *d == env.db_dir && f.parent() == Some(env.db_dir.as_path()) => {
+                Ok(())
+            }
+            _ => Err(claim_refused(format!(
+                "{id} was not locked: the database directory {} is not the directory of \
+                 the resolved database {}; nothing was claimed",
+                env.db_dir.display(),
+                env.db_file.display()
+            ))
+            .with_hint("run the command again")),
+        }
+    }
+
+    /// Step 10a: the re-reads (items 1 and 2) and the claim (item 3), in
+    /// one transaction.
+    fn claim(
+        &self,
+        id: ObjectId,
+        p: &Planned,
+    ) -> Result<Option<(QuarantineItemId, String)>, BrotError> {
+        let svc = self.svc;
+        let plan = &p.approved.plan;
+        let now = svc.now();
+        let token = (!plan.captures.is_empty()).then(|| self.ports.tokens.token());
+        let new_item =
+            plan.captures
+                .first()
+                .zip(token.as_ref())
+                .map(|(c, token)| NewQuarantineItem {
+                    object_id: id,
+                    original_path: c.root.display().to_string(),
+                    quarantine_path: c.item_path_placeholder(id).display().to_string(),
+                    attempt_token: token.clone(),
+                    now: now.clone(),
+                });
+        let has_roots = !(plan.roots.is_empty() && plan.captures.is_empty());
+        let item = store::write(svc.store, |tx| {
+            // Item 1: what stages 3 and 6e approved.
+            let cur = require_object(tx, id)?;
+            let open = tx
+                .blockers(Some(id))?
+                .iter()
+                .filter(|b| b.state == BlockerState::Open)
+                .count();
+            if cur.status != p.row.status
+                || cur.needs_validation
+                || cur.status == Status::Keep
+                || open > 0
+            {
+                return Err(claim_refused(format!(
+                    "{id} changed since it was checked (now {}, {open} open blockers); \
+                     nothing was claimed",
+                    cur.status
+                )));
+            }
+            if has_roots {
+                contained::recheck(tx, id, plan, &p.contained)?;
+                self.reserved(tx, id, p)?;
+            }
+            let actor = svc.actor(tx, self.caller, &now)?;
+            let detail: Option<Value> = (!p.gate.cleared.is_empty()).then(|| {
+                overrides::detail(
+                    &p.approved,
+                    &self.flags,
+                    actor.session_id().map(|s| s.to_string()),
+                    self.caller.source.as_str(),
+                )
+            });
+            let backup_ref = plan.backup_refs.first().map(|r| r.name.as_str());
+            svc.claim_tx(
+                tx,
+                actor,
+                &ClaimSpec {
+                    leader: id,
+                    members: &p.contained.joining,
+                    mode: plan.mode,
+                    backup_ref,
+                    quarantine: new_item.as_ref(),
+                    override_detail: detail.as_ref(),
+                },
+                &now,
+            )
+        })?;
+        Ok(item.zip(token))
+    }
+
+    /// Step 10a item 2: no other `cleaning` object overlaps a root, and no
+    /// restore in progress puts its item back under one.
+    fn reserved(&self, r: &dyn StoreRead, id: ObjectId, p: &Planned) -> Result<(), BrotError> {
+        let roots: Vec<&Path> = p
+            .approved
+            .plan
+            .roots
+            .iter()
+            .map(|r| r.path.as_path())
+            .collect();
+        let group: Vec<ObjectId> = std::iter::once(id)
+            .chain(p.contained.joining.iter().copied())
+            .collect();
+        for (other, path) in contained::cleaning_roots(r)? {
+            let one = [(other, path.clone())];
+            let overlap = roots.iter().any(|root| {
+                contained::lies_under(root, &one).is_some()
+                    || contained::lies_under(&path, &[(other, root.to_path_buf())]).is_some()
+            });
+            if !group.contains(&other) && overlap {
+                return Err(claim_refused(format!(
+                    "{other} is being cleaned and overlaps {}; nothing was claimed",
+                    path.display()
+                )));
+            }
+        }
+        for row in r.quarantine_items(&[QuarantineState::Held])? {
+            let original = Path::new(&row.original_path);
+            if row.restore_started_at.is_some()
+                && roots.iter().any(|root| original.starts_with(root))
+            {
+                return Err(claim_refused(format!(
+                    "a restore of {} into {} is in progress; nothing was claimed",
+                    row.object_id, row.original_path
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Steps 10b to 10d, with the release path on every failure before a
+    /// point of no return.
+    fn after_claim(
+        &self,
+        id: ObjectId,
+        t: &dyn ObjectType,
+        p: &Planned,
+        item: Option<&(QuarantineItemId, String)>,
+    ) -> Result<CleanResult, BrotError> {
+        let ports = self.ports;
+        let view = ObjectView {
+            id,
+            locator: &p.stored,
+            stored: p.row.status,
+            commands: &p.row.commands,
+        };
+        let host = PipelineHost::claimed(self, t, view, p, item.map(|i| i.0));
+        if let Some(code) = ports.signals.pending() {
+            return Err(self.release(id, signal(code, "the claim was released")));
+        }
+        // Step 10b.
+        if let Err(e) = host.verify() {
+            return Err(self.release(id, e));
+        }
+        ports.checkpoints.reach(Checkpoint::AfterReverify);
+        // Step 10c.
+        let cx = ExecCx {
+            ports,
+            host: &host,
+            object: id,
+            type_key: t.key(),
+            item: item.map(|(n, token)| ClaimedItem {
+                id: *n,
+                attempt_token: token,
+            }),
+            clock: self.svc.clock,
+            brot_version: &self.svc.host.brot_version,
+            manifests: &p.sanity.manifests,
+        };
+        let outcome = match t.execute(&p.approved, &cx) {
+            Ok(o) => o,
+            Err(f) if f.keep_claim => return Err(f.error),
+            Err(f) => return Err(self.release(id, f.error)),
+        };
+        // Step 10d.
+        let end = outcome.end.unwrap_or(End::Cleaned);
+        // The effects' own record at the top level (the shared interpreter
+        // gives `{"effects": [...]}`; an effect that ends the clean gives
+        // its own keys). The pipeline's `mode` and `cleared` win; an
+        // effect's own `backup_refs` (with the SHAs it wrote) is kept.
+        let mut detail = match outcome.detail {
+            Value::Object(d) => d,
+            other => {
+                let mut d = serde_json::Map::new();
+                d.insert("effects".to_owned(), other);
+                d
+            }
+        };
+        detail.insert(
+            "mode".to_owned(),
+            json!(p.approved.plan.mode.map(DeleteMode::as_str)),
+        );
+        detail.insert("cleared".to_owned(), json!(p.approved.cleared));
+        detail.entry("backup_refs").or_insert_with(|| {
+            json!(
+                p.approved
+                    .plan
+                    .backup_refs
+                    .iter()
+                    .map(|r| json!({ "name": r.name, "sha": r.target }))
+                    .collect::<Vec<_>>()
+            )
+        });
+        let detail = Value::Object(detail);
+        ports.checkpoints.reach(Checkpoint::BeforeFinish);
+        let now = self.svc.now();
+        store::write(self.svc.store, |tx| {
+            let actor = self.svc.actor(tx, self.caller, &now)?;
+            self.svc.finish_tx(tx, actor, id, end, &detail, &now)
+        })?;
+        ports.checkpoints.reach(Checkpoint::AfterFinish);
+        let exit = outcome.exit.or_else(|| {
+            ports
+                .signals
+                .pending()
+                .map(|code| signal(code, "the clean had finished"))
+        });
+        let mut view = plan_view::build(&ViewInput {
+            object: id,
+            plan: &p.approved.plan,
+            manifests: &p.sanity.manifests,
+            collected: &p.collected_view,
+            gate: &p.gate,
+            orphaned: p.orphaned,
+            item: item.map(|i| i.0),
+        });
+        view.unused_overrides.clone_from(&p.view.unused_overrides);
+        let outcome = match end {
+            End::Quarantined => "quarantined",
+            End::Cleaned | End::Purged => "cleaned",
+        };
+        Ok(CleanResult::new(id, outcome, Some(view), exit))
+    }
+
+    /// The one release path (design §9.1 "Release"); returns the error the
+    /// clean stops with: `why`, or the release's own failure when it could
+    /// not commit (the state a kill leaves, for `doctor --fix`).
+    pub(super) fn release(&self, id: ObjectId, why: BrotError) -> BrotError {
+        self.ports.checkpoints.reach(Checkpoint::BeforeRelease);
+        let now = self.svc.now();
+        let released = store::write(self.svc.store, |tx| {
+            let actor = self.svc.actor(tx, self.caller, &now)?;
+            self.svc.release_tx(tx, actor, id, why.code, &now)
+        });
+        match released {
+            Ok(()) => {
+                self.ports.checkpoints.reach(Checkpoint::AfterRelease);
+                why
+            }
+            Err(e) => e.with_hint(format!(
+                "the clean stopped ({}: {}) and its release could not be written; \
+                 run 'brot doctor --fix --object {id}'",
+                why.code, why.message
+            )),
+        }
+    }
+}
+
+/// Stage 4: a never-overridable key, or `submodules` in the stale-entry
+/// plan, stops the run at once, listing every key found.
+fn stage4(check: &TypeCheck) -> Result<(), BrotError> {
+    let stops = check.refusals.iter().any(|r| {
+        r.key.never_overridable() || (check.stale_entry && r.key == RefusalKey::Submodules)
+    });
+    if !stops {
+        return Ok(());
+    }
+    let found: Vec<String> = check
+        .refusals
+        .iter()
+        .map(|r| format!("{}: {}", r.key, r.message))
+        .collect();
+    Err(BrotError::new(
+        ErrorCode::TypeCheckRefused,
+        format!("refused: {}", found.join("; ")),
+    ))
+}

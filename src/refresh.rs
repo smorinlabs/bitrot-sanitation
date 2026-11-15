@@ -117,7 +117,7 @@ fn append_line(path: &Path, text: &str, at: jiff::Timestamp) {
 pub struct DeadlineForge {
     /// `gh`, cancelled by a signal or the deadline.
     pub inner: GhCli,
-    /// Whether a SIGINT or SIGTERM is pending.
+    /// Whether a SIGINT, SIGTERM or SIGHUP is pending.
     pub signalled: Cancel,
     /// Set by the watchdog at the deadline.
     pub expired: Arc<AtomicBool>,
