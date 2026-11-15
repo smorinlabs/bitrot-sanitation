@@ -298,18 +298,22 @@ fn ts08_a_dry_run_prints_the_plan_and_writes_nothing() {
 #[test]
 fn ts14_sigint_before_the_claim_writes_nothing() {
     let _serial = shared();
-    let s = Sandbox::new("clean-sig-lock");
-    let id = register(&s, "job-s1");
-    let before = count(&s, "SELECT count(*) FROM action_log");
-    let mut args = vec!["object", "clean", id.as_str()];
-    args.extend(CLEAR);
-    cmd(&s, &args)
-        .env("BROT_TEST_CHECKPOINT", "after-lock:sigint")
-        .assert()
-        .code(130);
-    assert_eq!(status(&s, &id), "active");
-    assert_eq!(count(&s, "SELECT count(*) FROM clean_claims"), 0);
-    assert_eq!(count(&s, "SELECT count(*) FROM action_log"), before);
+    // P06 review m4: SIGHUP too (`BROT903`, exit 129). A signal's exit
+    // prints no error line; the status is the code's.
+    for (signal, code) in [("sigint", 130), ("sighup", 129)] {
+        let s = Sandbox::new("clean-sig-lock");
+        let id = register(&s, "job-s1");
+        let before = count(&s, "SELECT count(*) FROM action_log");
+        let mut args = vec!["object", "clean", id.as_str()];
+        args.extend(CLEAR);
+        cmd(&s, &args)
+            .env("BROT_TEST_CHECKPOINT", format!("after-lock:{signal}"))
+            .assert()
+            .code(code);
+        assert_eq!(status(&s, &id), "active", "{signal}");
+        assert_eq!(count(&s, "SELECT count(*) FROM clean_claims"), 0);
+        assert_eq!(count(&s, "SELECT count(*) FROM action_log"), before);
+    }
 }
 
 /// P05-TS14: SIGINT (and SIGTERM) after the claim, before the point of no
@@ -318,7 +322,7 @@ fn ts14_sigint_before_the_claim_writes_nothing() {
 #[test]
 fn ts14_a_signal_after_the_claim_releases() {
     let _serial = shared();
-    for (signal, code) in [("sigint", 130), ("sigterm", 143)] {
+    for (signal, code) in [("sigint", 130), ("sigterm", 143), ("sighup", 129)] {
         let s = Sandbox::new("clean-sig-claim");
         let id = register(&s, "job-s2");
         let mut args = vec!["object", "clean", id.as_str()];

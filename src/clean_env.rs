@@ -62,8 +62,8 @@ impl TokenPort for SystemTokens {
 }
 
 /// What a debug build does at a checkpoint named by
-/// `BROT_TEST_CHECKPOINT=<name>:abort|pause|sigint|sigterm` (P05-TS10 kill
-/// tests, P05-TS14 signal tests).
+/// `BROT_TEST_CHECKPOINT=<name>:abort|pause|sigint|sigterm|sighup|wait`
+/// (P05-TS10 kill tests, P05-TS14 signal tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AtCheckpoint {
     /// End the process at once, as `kill -9` does: SIGKILL to itself. (Not
@@ -80,6 +80,8 @@ enum AtCheckpoint {
     Sigint,
     /// The same with SIGTERM.
     Sigterm,
+    /// The same with SIGHUP.
+    Sighup,
     /// Wait until the file named by `BROT_TEST_CHECKPOINT_RESUME` exists,
     /// then go on (at most 60 s, then abort): a test changes the world at
     /// exactly this point and lets the run continue.
@@ -119,6 +121,7 @@ impl EnvCheckpoints {
                 "pause" => AtCheckpoint::Pause,
                 "sigint" => AtCheckpoint::Sigint,
                 "sigterm" => AtCheckpoint::Sigterm,
+                "sighup" => AtCheckpoint::Sighup,
                 "wait" => AtCheckpoint::Wait,
                 _ => return None,
             };
@@ -138,11 +141,14 @@ impl CheckpointPort for EnvCheckpoints {
             Some((point, AtCheckpoint::Pause)) if point == at => loop {
                 std::thread::sleep(std::time::Duration::from_secs(3600));
             },
-            Some((point, AtCheckpoint::Sigint | AtCheckpoint::Sigterm)) if point == at => {
-                let sig = if self.target.is_some_and(|t| t.1 == AtCheckpoint::Sigint) {
-                    rustix::process::Signal::INT
-                } else {
-                    rustix::process::Signal::TERM
+            Some((
+                point,
+                action @ (AtCheckpoint::Sigint | AtCheckpoint::Sigterm | AtCheckpoint::Sighup),
+            )) if point == at => {
+                let sig = match action {
+                    AtCheckpoint::Sigint => rustix::process::Signal::INT,
+                    AtCheckpoint::Sigterm => rustix::process::Signal::TERM,
+                    _ => rustix::process::Signal::HUP,
                 };
                 let sent = rustix::process::kill_process(rustix::process::getpid(), sig);
                 assert!(sent.is_ok(), "sending {sig:?} to this process failed");
@@ -198,6 +204,8 @@ mod tests {
             e.target,
             Some((Checkpoint::BeforeFinish, AtCheckpoint::Sigterm))
         );
+        let e = EnvCheckpoints::parse(Some("after-lock:sighup"));
+        assert_eq!(e.target, Some((Checkpoint::AfterLock, AtCheckpoint::Sighup)));
         for bad in [
             None,
             Some("after-claim"),
