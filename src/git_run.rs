@@ -430,12 +430,16 @@ impl BoundedGit {
 
         let deadline = start + limit;
         let mut open_pipes = 2_u8;
-        let mut status = None;
         let mut nap = Duration::from_micros(100);
+        // The child is reaped only after both pipes reached end of file, so
+        // at the limit the leader is always unreaped (running or a zombie)
+        // and its process group ID cannot have been reused.
         let end = loop {
-            if status.is_none() {
+            let now = Instant::now();
+            if open_pipes == 0 {
                 match child.try_wait() {
-                    Ok(s) => status = s,
+                    Ok(Some(s)) => break GitEnd::Exit(exit_code(s)),
+                    Ok(None) => {}
                     Err(e) => {
                         kill_group(&child);
                         let _ = child.wait();
@@ -443,20 +447,9 @@ impl BoundedGit {
                     }
                 }
             }
-            if let Some(s) = status
-                && open_pipes == 0
-            {
-                break GitEnd::Exit(exit_code(s));
-            }
-            let now = Instant::now();
             if now >= deadline {
-                // Either the leader is unreaped, or its group still has
-                // members (they hold the pipes): the group ID cannot have
-                // been reused.
                 kill_group(&child);
-                if status.is_none() {
-                    child.wait()?;
-                }
+                child.wait()?;
                 break GitEnd::TimedOut;
             }
             if open_pipes == 0 {
@@ -465,14 +458,7 @@ impl BoundedGit {
                 nap = (nap * 2).min(Duration::from_millis(5));
                 continue;
             }
-            // Woken at each end of file; while the child runs, also every
-            // 50 ms, to see an exit whose pipes a grandchild holds.
-            let wait = if status.is_none() {
-                Duration::from_millis(50)
-            } else {
-                Duration::MAX
-            };
-            match rx.recv_timeout(wait.min(deadline - now)) {
+            match rx.recv_timeout(deadline - now) {
                 Ok(()) => open_pipes -= 1,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => open_pipes = 0,
