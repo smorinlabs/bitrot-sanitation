@@ -128,7 +128,8 @@ impl Provenance {
 /// registration is local only when a `register` action newer than the
 /// newest `import` action, written on this machine, names it; every other
 /// one came in with the import, whose loading into an empty database
-/// leaves only its own action newer. With no import, all are local.
+/// leaves only its own action newer. With no import (`import` is the
+/// newest `import` action, read by the caller), all are local.
 ///
 /// # Errors
 /// Storage failure.
@@ -136,8 +137,9 @@ pub(super) fn registration_provenance(
     r: &dyn crate::store::StoreRead,
     id: ObjectId,
     regs: &[crate::model::RegistrationRow],
+    import: Option<&ActionRow>,
 ) -> Result<(Vec<Source>, Option<SetBy>), BrotError> {
-    let Some(import) = r.newest_action(Action::Import)? else {
+    let Some(import) = import else {
         return Ok((regs.iter().map(|g| g.source).collect(), None));
     };
     let machine_id = r.machine_id()?;

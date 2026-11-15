@@ -473,8 +473,18 @@ fn usage(message: impl Into<String>) -> BrotError {
 const REVIVED: &str = "mark-cleaned: its check command says it exists";
 
 fn summary(r: &dyn StoreRead, o: &ObjectRow) -> Result<ObjectSummary, BrotError> {
+    summary_with(r, o, r.newest_action(Action::Import)?.as_ref())
+}
+
+/// [`summary`] with the newest `import` action already read: a listing
+/// reads it once, not once per object (the query has no index to use).
+fn summary_with(
+    r: &dyn StoreRead,
+    o: &ObjectRow,
+    import: Option<&ActionRow>,
+) -> Result<ObjectSummary, BrotError> {
     let regs = r.registrations(o.id)?;
-    let (local, imported_by) = cloud::registration_provenance(r, o.id, &regs)?;
+    let (local, imported_by) = cloud::registration_provenance(r, o.id, &regs, import)?;
     let open = r
         .blockers(Some(o.id))?
         .iter()
@@ -963,6 +973,7 @@ impl Services<'_> {
         q: &ListQuery,
     ) -> Result<Vec<ObjectSummary>, BrotError> {
         let mut rows = store::read(self.store, |r| {
+            let import = r.newest_action(Action::Import)?;
             let marks = match Self::scope_session(r, caller, q.scope)? {
                 Some(Some(s)) => scope::inferred_only(r, s)?,
                 _ => std::collections::BTreeMap::new(),
@@ -978,7 +989,7 @@ impl Services<'_> {
                 })
                 .filter(|o| q.types.is_empty() || q.types.contains(&o.type_key))
                 .map(|o| {
-                    let mut s = summary(r, o)?;
+                    let mut s = summary_with(r, o, import.as_ref())?;
                     s.via_inferred_link = marks.get(&o.id).cloned();
                     Ok(s)
                 })

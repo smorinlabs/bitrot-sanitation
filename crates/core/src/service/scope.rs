@@ -189,13 +189,14 @@ impl Services<'_> {
         scope: Scope,
     ) -> Result<Vec<ValidationItem>, BrotError> {
         store::read(self.store, |r| {
+            let import = r.newest_action(crate::model::Action::Import)?;
             Self::scoped_objects(r, caller, scope)?
                 .iter()
                 .filter(|o| o.needs_validation && o.status.is_outstanding())
                 .map(|o| {
                     Ok(ValidationItem {
                         kind: "needs-validation",
-                        object: super::summary(r, o)?,
+                        object: super::summary_with(r, o, import.as_ref())?,
                         label: VALIDATION_LABEL,
                     })
                 })

@@ -312,9 +312,10 @@ fn drop_check_commands(tables: &mut crate::dbio::Tables) -> Vec<(ObjectId, serde
 }
 
 fn summaries(r: &dyn StoreRead, ids: &[ObjectId]) -> Result<Vec<ObjectSummary>, BrotError> {
+    let import = r.newest_action(crate::model::Action::Import)?;
     ids.iter()
         .filter_map(|id| r.object(*id).transpose())
-        .map(|o| summary(r, &o?))
+        .map(|o| super::summary_with(r, &o?, import.as_ref()))
         .collect()
 }
 
