@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use serde_json::json;
 
-use super::{ObjectSummary, Services, summary, usage};
+use super::{ObjectSummary, Services, usage};
 use crate::context::Caller;
 use crate::dbio::{
     Dump, FORMAT, FORMAT_VERSION, KeepReason, PRUNE_IN_PROGRESS, delete_plan, prune_plan,
