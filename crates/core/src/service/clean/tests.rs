@@ -1470,3 +1470,180 @@ fn a_signal_during_step_2c_keeps_its_own_code() {
         assert_eq!(e.code, code, "{}", e.message);
     }
 }
+
+/// A `file` object at `/w/tree/a` with one `cloud-gone` blocker in
+/// `state`, last evaluated `age` before now (`None`: never; a negative age
+/// is in the future; [`UNREADABLE`]: a time that cannot be parsed).
+fn unevaluated(state: crate::model::BlockerState, age: Option<i64>) -> (World, ObjectId) {
+    let w = World::new();
+    let at = age.filter(|a| *a != UNREADABLE).map(|secs| {
+        crate::model::format_ts(
+            crate::ports::Clock::now(&w.cw.clock)
+                .checked_sub(jiff::SignedDuration::from_secs(secs))
+                .unwrap(),
+        )
+    });
+    // Written into a scratch store first, so a blocker satisfied by hand
+    // (or by an import) can lose its evaluation time, then imported.
+    let scratch = InMemoryStore::new();
+    let id = store::write(&scratch, |tx| {
+        let id = tx.insert_object(&NewObject {
+            type_key: "file".to_owned(),
+            subtype: None,
+            locator_key: "file:/w/tree/a".to_owned(),
+            locator_json: r#"{"path":"/w/tree/a"}"#.to_owned(),
+            status: if state == crate::model::BlockerState::Open {
+                Status::Blocked
+            } else {
+                Status::Active
+            },
+            needs_validation: false,
+            status_reason: "seeded".to_owned(),
+            now: "2026-01-01T00:00:00Z".to_owned(),
+        })?;
+        let b = tx.insert_blocker(
+            id,
+            &crate::model::NewBlocker {
+                kind: crate::model::BlockerKind::Checked,
+                condition: Some(crate::model::ConditionKind::CloudGone),
+                reference: Some("gcp/p/r/t/api".to_owned()),
+                text: None,
+            },
+            None,
+            "2026-01-01T00:00:00Z",
+        )?;
+        if state != crate::model::BlockerState::Open {
+            tx.record_evaluation(
+                b,
+                "true",
+                state,
+                at.as_deref().unwrap_or("2026-01-01T00:00:00Z"),
+            )?;
+        }
+        Ok(id)
+    })
+    .unwrap();
+    let mut tables = store::read(&scratch, |r| r.snapshot()).unwrap().tables;
+    tables.remove("meta");
+    let edit = match age {
+        None => Some(Value::Null),
+        Some(UNREADABLE) => Some(Value::String("yesterday-ish".to_owned())),
+        Some(_) => None,
+    };
+    if let Some(v) = edit {
+        for row in tables.get_mut("blockers").unwrap() {
+            row.insert("last_evaluated_at".to_owned(), v.clone());
+        }
+    }
+    store::write(&*w.store, |tx| tx.import_tables(&tables)).unwrap();
+    (w, id)
+}
+
+const UNEVALUATED: RefusalKey = RefusalKey::UnevaluatedBlocker;
+
+/// The `age` of [`unevaluated`] whose stored time cannot be parsed.
+const UNREADABLE: i64 = i64::MIN;
+
+/// P06 review M1 (owner decision A): a claiming plan whose satisfied
+/// `cloud-gone` blocker step 2c did not evaluate refuses with the
+/// overridable `BROT503:unevaluated-blocker` unless its stored answer is
+/// fresh (evaluated less than 10 minutes ago, by the injected clock).
+/// Never evaluated, older, and in the future refuse; the override clears
+/// each, and the `override` action records the cleared key.
+#[test]
+fn m1_a_stale_unevaluated_blocker_refuses_unless_overridden() {
+    use crate::model::BlockerState::Satisfied;
+    // Fresh (9 minutes): the clean passes, and the real run's plan still
+    // lists the blocker as not evaluated.
+    let (w, id) = unevaluated(Satisfied, Some(9 * 60));
+    let r = w.clean_one(id, &Flags::default()).unwrap();
+    assert!(r.error.is_none(), "{r:?}");
+    let lines = crate::clean::plan_view::lines(r.plan.as_ref().unwrap());
+    assert!(
+        lines.iter().any(|l| l.contains("not evaluated")),
+        "{lines:?}"
+    );
+    assert_eq!(w.row(id).status, Status::Quarantined);
+
+    for (age, said) in [
+        (Some(11 * 60), "evaluated 11 min ago"),
+        (Some(2 * 3600), "evaluated 2 h ago"),
+        (None, "never evaluated"),
+        (Some(-60), "in the future"),
+        (Some(UNREADABLE), "cannot be read"),
+    ] {
+        let (w, id) = unevaluated(Satisfied, age);
+        let before = w.snapshot();
+        for flags in [Flags::default(), dry()] {
+            let e = match w.clean_one(id, &flags) {
+                Err(e) => e,
+                Ok(r) => r.error.expect("refused"),
+            };
+            assert_eq!(e.code, ErrorCode::NotCleanable, "{age:?}");
+            assert!(e.message.contains("BROT503:unevaluated-blocker"), "{e:?}");
+            assert!(
+                e.message
+                    .contains("blk_1 (cloud-gone gcp/p/r/t/api, satisfied"),
+                "{e:?}"
+            );
+            assert!(e.message.contains(said), "{age:?}: {}", e.message);
+            assert!(e.message.contains("10 minutes"), "{}", e.message);
+            let hint = e.hint.unwrap();
+            assert!(hint.contains("brot blocker evaluate --all"), "{hint}");
+            assert!(
+                hint.contains("--force-agent --reason '…' --override BROT503:unevaluated-blocker"),
+                "{hint}"
+            );
+        }
+        assert_eq!(w.snapshot(), before, "{age:?}: nothing written");
+
+        let r = w.clean_one(id, &cleared(&[UNEVALUATED])).unwrap();
+        assert!(r.error.is_none(), "{age:?}: {r:?}");
+        assert_eq!(w.row(id).status, Status::Quarantined, "{age:?}");
+        let o = w.actions(id, Action::Override);
+        assert_eq!(o.len(), 1, "{age:?}");
+        assert_eq!(
+            o[0]["cleared"],
+            serde_json::json!(["BROT503:unevaluated-blocker"])
+        );
+    }
+}
+
+/// P06 review M1: an open blocker of that kind still refuses at stage 3,
+/// and no override clears it; a print-only plan is not affected.
+#[test]
+fn m1_an_open_one_refuses_as_before_and_a_print_only_plan_is_unaffected() {
+    use crate::model::BlockerState::{Open, Satisfied};
+    let (w, id) = unevaluated(Open, None);
+    for flags in [Flags::default(), cleared(&[UNEVALUATED])] {
+        let e = w.clean_one(id, &flags).unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotCleanable);
+        assert!(e.message.contains("unresolved blocker"), "{}", e.message);
+    }
+    assert_eq!(w.row(id).status, Status::Blocked);
+
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script().plan = CleanPlan::only(Effect::PrintCommand {
+        argv: vec!["/bin/echo".to_owned(), "x".to_owned()],
+        then: "brot object mark-cleaned obj_1".to_owned(),
+    });
+    store::write(&*w.store, |tx| {
+        let b = tx.insert_blocker(
+            id,
+            &crate::model::NewBlocker {
+                kind: crate::model::BlockerKind::Checked,
+                condition: Some(crate::model::ConditionKind::CloudGone),
+                reference: Some("gcp/p/r/t/api".to_owned()),
+                text: None,
+            },
+            None,
+            "2026-01-01T00:00:00Z",
+        )?;
+        tx.record_evaluation(b, "true", Satisfied, "2026-01-01T00:00:00Z")
+    })
+    .unwrap();
+    let r = w.clean_one(id, &Flags::default()).unwrap();
+    assert_eq!(r.outcome, "printed");
+    assert!(r.error.is_none(), "{r:?}");
+}

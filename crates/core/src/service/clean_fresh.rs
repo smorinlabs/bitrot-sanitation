@@ -153,6 +153,7 @@ impl Services<'_> {
                     b.reference.as_deref().unwrap_or_default()
                 ),
                 state: b.state,
+                last_evaluated_at: b.last_evaluated_at.clone(),
                 reason: CLEAN_SKIPS_CHECKS.to_owned(),
             })
             .collect();

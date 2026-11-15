@@ -634,3 +634,78 @@ fn a_check_command_on_a_non_cloud_object_never_runs() {
     assert!(env.check_runs().is_empty(), "no check-run action");
     assert_eq!(status(), "active");
 }
+
+/// P06 review M1 through the binary, as an agent with no terminal: a
+/// `file` object whose `cloud-gone` blocker is `satisfied` with no fresh
+/// evaluation (here set by hand) is refused with the overridable
+/// `BROT503:unevaluated-blocker` and both ways out; with the override the
+/// real run cleans it, and its output still lists the blocker as not
+/// evaluated.
+#[test]
+fn a_stale_unevaluated_blocker_refuses_a_claiming_clean_unless_overridden() {
+    let env = Env::new("cloud-unevaluated");
+    let file = env.dir.join("out.csv");
+    std::fs::write(&file, "x").unwrap();
+    let out = env.agent(&[
+        "object",
+        "register",
+        file.to_str().unwrap(),
+        "--type",
+        "file",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let out = env.agent(&[
+        "blocker",
+        "add",
+        "obj_1",
+        "--condition",
+        "cloud-gone",
+        "--ref",
+        API,
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let conn = Connection::open(&env.db).unwrap();
+    conn.execute(
+        "UPDATE blockers SET state = 'satisfied', last_evaluated_at = NULL WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    conn.execute("UPDATE objects SET status = 'active' WHERE id = 1", [])
+        .unwrap();
+    drop(conn);
+
+    let out = env.agent(&["object", "clean", "obj_1"]);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("BROT503:unevaluated-blocker"), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "blk_1 (cloud-gone {API}, satisfied, never evaluated)"
+        )),
+        "{stderr}"
+    );
+    assert!(stderr.contains("brot blocker evaluate --all"), "{stderr}");
+    assert!(file.exists(), "nothing was cleaned");
+
+    let out = env.agent(&[
+        "object",
+        "clean",
+        "obj_1",
+        "--force-agent",
+        "--override",
+        "BROT503:unevaluated-blocker",
+        "--reason",
+        "the bucket was deleted by hand",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "  blocker blk_1 (cloud-gone {API}, satisfied): not evaluated: object clean runs \
+             no check command"
+        )),
+        "{stdout}"
+    );
+    assert!(!file.exists(), "cleaned");
+    assert!(env.check_runs().is_empty(), "no check-run action");
+}

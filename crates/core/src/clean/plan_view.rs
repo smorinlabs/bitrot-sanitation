@@ -109,6 +109,9 @@ pub struct NotEvaluated {
     pub condition: String,
     /// Its stored state, which stands.
     pub state: crate::model::BlockerState,
+    /// When it was last evaluated (`null`: never, for example a state set
+    /// by hand or by an import).
+    pub last_evaluated_at: Option<String>,
     /// Why it was not evaluated.
     pub reason: String,
 }

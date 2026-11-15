@@ -89,7 +89,9 @@ pub struct Gate {
 
 impl Gate {
     /// The refusal the object stops with: the code of the first uncleared
-    /// refusal (`BROT504` or `BROT506`), listing every uncleared key.
+    /// refusal (`BROT503`, `BROT504` or `BROT506`), listing every uncleared
+    /// key. An uncleared `BROT503:unevaluated-blocker` also names the other
+    /// way out: a fresh evaluation, then the clean again.
     #[must_use]
     pub fn error(&self) -> Option<BrotError> {
         let first = self.uncleared.first()?;
@@ -105,10 +107,15 @@ impl Gate {
             .map(|r| format!("{}: {}", r.key, r.message))
             .collect();
         let flags: Vec<String> = keys.iter().map(|k| format!("--override {k}")).collect();
+        let evaluate = if keys.contains(&RefusalKey::UnevaluatedBlocker.as_str()) {
+            "run 'brot blocker evaluate --all' first, then clean again; or "
+        } else {
+            ""
+        };
         Some(
             BrotError::new(first.key.code(), format!("refused: {}", detail.join("; "))).with_hint(
                 format!(
-                    "to clear them by name: --force-agent --reason '…' {}",
+                    "{evaluate}to clear them by name: --force-agent --reason '…' {}",
                     flags.join(" ")
                 ),
             ),

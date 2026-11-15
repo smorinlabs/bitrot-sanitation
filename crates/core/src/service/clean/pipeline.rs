@@ -12,10 +12,10 @@ use super::host::PipelineHost;
 use crate::clean::contained::{self, Contained};
 use crate::clean::deny::DenyList;
 use crate::clean::overrides::{self, Gate, OverrideFlags};
-use crate::clean::plan_view::{self, PlanView, ViewInput};
+use crate::clean::plan_view::{self, NotEvaluated, PlanView, ViewInput};
 use crate::clean::quarantine::sweep::{self, SweepScope};
 use crate::clean::sanity::{self, SanityReport};
-use crate::clean::{ApprovedPlan, Checkpoint, End, RefusalKey, TypeCheck, mode};
+use crate::clean::{ApprovedPlan, Checkpoint, End, Refusal, RefusalKey, TypeCheck, mode};
 use crate::config::DeleteMode;
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
@@ -227,6 +227,14 @@ impl Run<'_, '_> {
         // Stage 7.
         let mut collected = fresh.check.refusals.clone();
         collected.extend(sanity.refusals.iter().cloned());
+        // Stage 3's rule for what step 2c left out (P06 review M1), raised
+        // here because only stage 5 says whether the plan claims: a print
+        // changes nothing, so it trusts a stored answer of any age.
+        if plan.claims()
+            && let Some(r) = unevaluated(&fresh.not_evaluated, svc.clock.now())
+        {
+            collected.push(r);
+        }
         let gate = overrides::gate(&collected, self.req.overrides);
         let stage5 = plan.clone();
         let approved = plan.approve(&gate.cleared);
@@ -657,6 +665,7 @@ impl Run<'_, '_> {
             item: item.map(|i| i.0),
         });
         view.unused_overrides.clone_from(&p.view.unused_overrides);
+        view.not_evaluated.clone_from(&p.view.not_evaluated);
         let outcome = match end {
             End::Quarantined => "quarantined",
             End::Cleaned | End::Purged => "cleaned",
@@ -685,6 +694,65 @@ impl Run<'_, '_> {
                 why.code, why.message
             )),
         }
+    }
+}
+
+/// How long `object clean` trusts the stored `satisfied` of a blocker it
+/// does not evaluate (a `cloud-gone` one, design §9.1 step 2c): it runs no
+/// check command, and the resource may exist again by now. A fixed window,
+/// not a setting (P06 review M1, owner decision A).
+pub const UNEVALUATED_FRESH_FOR: jiff::SignedDuration = jiff::SignedDuration::from_secs(600);
+
+/// `BROT503:unevaluated-blocker` for every `satisfied` blocker of
+/// `skipped` whose last evaluation is not within [`UNEVALUATED_FRESH_FOR`]
+/// of `now`: never evaluated, older, unreadable, or in the future (fail
+/// closed). `None` when every one is fresh.
+fn unevaluated(skipped: &[NotEvaluated], now: jiff::Timestamp) -> Option<Refusal> {
+    let stale: Vec<String> = skipped
+        .iter()
+        .filter(|b| b.state == BlockerState::Satisfied)
+        .filter_map(|b| {
+            let when = match b.last_evaluated_at.as_deref() {
+                None => "never evaluated".to_owned(),
+                Some(at) => match at.parse::<jiff::Timestamp>() {
+                    Err(_) => format!("its evaluation time '{at}' cannot be read"),
+                    Ok(t) if t > now => format!("evaluated at {at}, in the future"),
+                    Ok(t) => {
+                        let age = now.duration_since(t);
+                        if age < UNEVALUATED_FRESH_FOR {
+                            return None;
+                        }
+                        format!("evaluated {} at {at}", ago(age))
+                    }
+                },
+            };
+            Some(format!(
+                "{} ({}, {}, {when})",
+                b.blocker, b.condition, b.state
+            ))
+        })
+        .collect();
+    (!stale.is_empty()).then(|| {
+        Refusal::new(
+            RefusalKey::UnevaluatedBlocker,
+            format!(
+                "not evaluated, and its stored answer is not fresh: {}; object clean runs no \
+                 check command, and a clean trusts an answer for {} minutes",
+                stale.join(", "),
+                UNEVALUATED_FRESH_FOR.as_secs() / 60
+            ),
+        )
+    })
+}
+
+/// `age` for a person: `40 s ago`, `11 min ago`, `2 h ago`, `3 d ago`.
+fn ago(age: jiff::SignedDuration) -> String {
+    let s = age.as_secs();
+    match s {
+        ..60 => format!("{s} s ago"),
+        60..3600 => format!("{} min ago", s / 60),
+        3600..86_400 => format!("{} h ago", s / 3600),
+        _ => format!("{} d ago", s / 86_400),
     }
 }
 
