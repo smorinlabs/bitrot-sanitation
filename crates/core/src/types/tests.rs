@@ -780,7 +780,7 @@ mod evaluate {
             e(),
             Tri::Unknown("the containing directory /r/x/src is missing".into())
         );
-        fs.dir("/r/x/src");
+        fs.file("/r/x/src/a.rs");
         assert_eq!(e(), Tri::False, "the file came back with its directory");
         fs.remove("/r/x/src/a.rs");
         assert_eq!(e(), Tri::True);

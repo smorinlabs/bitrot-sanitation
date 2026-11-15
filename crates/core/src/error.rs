@@ -79,6 +79,10 @@ pub enum ErrorCode {
     Interrupted,
     /// Terminated by SIGTERM.
     Terminated,
+    /// Something changed since it was checked (P05): a locator's form, the
+    /// walk of a root, a quarantine item's identity, or a restore target's
+    /// volume (design §9, §14).
+    TargetChanged,
 }
 
 impl ErrorCode {
@@ -106,6 +110,7 @@ impl ErrorCode {
         ErrorCode::CleanClaimRefused,
         ErrorCode::Interrupted,
         ErrorCode::Terminated,
+        ErrorCode::TargetChanged,
     ];
 
     /// The stable code string, for example `BROT503`.
@@ -134,6 +139,7 @@ impl ErrorCode {
             ErrorCode::CleanClaimRefused => "BROT508",
             ErrorCode::Interrupted => "BROT901",
             ErrorCode::Terminated => "BROT902",
+            ErrorCode::TargetChanged => "BROT509",
         }
     }
 
@@ -159,7 +165,8 @@ impl ErrorCode {
             | ErrorCode::DenyList
             | ErrorCode::SanityRefused
             | ErrorCode::TargetMoved
-            | ErrorCode::CleanClaimRefused => Exit::Conflict,
+            | ErrorCode::CleanClaimRefused
+            | ErrorCode::TargetChanged => Exit::Conflict,
             ErrorCode::Interrupted => Exit::Interrupted,
             ErrorCode::Terminated => Exit::Terminated,
         }
@@ -231,6 +238,7 @@ mod tests {
         ("BROT508", 5),
         ("BROT901", 130),
         ("BROT902", 143),
+        ("BROT509", 5),
     ];
 
     #[test]

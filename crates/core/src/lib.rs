@@ -3,11 +3,13 @@
 //! This crate writes to no process stream, installs no signal handler, and
 //! reads no environment (R67 layering; design §1.3).
 
+pub mod clean;
 pub mod config;
 pub mod context;
 pub mod dbio;
 pub mod error;
 pub mod fakes;
+pub mod fs_contract;
 pub mod harness_config;
 pub mod hook;
 pub mod model;

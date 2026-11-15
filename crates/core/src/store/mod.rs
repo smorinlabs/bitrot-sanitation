@@ -16,10 +16,11 @@ pub use memory::InMemoryStore;
 use crate::dbio::{Snapshot, Tables};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, HookEventRow,
-    Liveness, NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
-    RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
-    StartSource, StatusUpdate,
+    Action, ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, ClaimRow, Harness,
+    HookEventRow, Liveness, NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectId,
+    ObjectLinkRow, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState,
+    RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess,
+    SessionRow, Source, StartSource, StatusUpdate,
 };
 
 /// Action kinds that do not relate a session to an object by intent, so
@@ -218,6 +219,45 @@ pub trait StoreRead {
     /// # Errors
     /// Storage failure.
     fn registration_stats(&self, since: &str) -> StoreResult<RegistrationStats>;
+
+    /// The `clean_claims` row of one object (design §3.2, migration 4).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn claim(&self, object: ObjectId) -> StoreResult<Option<ClaimRow>>;
+
+    /// `clean_claims` rows ordered by object ID: of one claim group (its
+    /// leader's ID), or every row.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn claims(&self, leader: Option<ObjectId>) -> StoreResult<Vec<ClaimRow>>;
+
+    /// One `quarantine_items` row.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn quarantine_item(&self, id: QuarantineItemId) -> StoreResult<Option<QuarantineRow>>;
+
+    /// The object's live (`pending` or `held`) row; there is at most one.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn live_quarantine_item(&self, object: ObjectId) -> StoreResult<Option<QuarantineRow>>;
+
+    /// `quarantine_items` rows in any of `states` (every row when `states`
+    /// is empty), ordered by ID.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn quarantine_items(&self, states: &[QuarantineState]) -> StoreResult<Vec<QuarantineRow>>;
+
+    /// Whether the object's action log holds any `override` action
+    /// (`! overridden`, design §9.2).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn has_override(&self, object: ObjectId) -> StoreResult<bool>;
 }
 
 /// Writes, inside one write transaction. No primitive changes an
@@ -401,6 +441,70 @@ pub trait StoreTx: StoreRead {
     /// # Errors
     /// Storage failure, or `session_id` names no session.
     fn insert_hook_event(&mut self, event: &HookEventRow) -> StoreResult<i64>;
+
+    /// Insert a `clean_claims` row (design §9.1 step 10a item 3).
+    ///
+    /// # Errors
+    /// `BROT508` when the object already has one; a constraint violation
+    /// (a prior status other than `active`, `ready` or `gone`, an unknown
+    /// object, leader or session); storage failure.
+    fn insert_claim(&mut self, claim: &ClaimRow) -> StoreResult<()>;
+
+    /// Delete every claim row of the group `leader` leads; returns how many.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn delete_claims(&mut self, leader: ObjectId) -> StoreResult<usize>;
+
+    /// Write `effect_started_at` on the object's claim row.
+    ///
+    /// # Errors
+    /// The object has no claim row, or storage failure.
+    fn set_effect_started(&mut self, object: ObjectId, at: &str) -> StoreResult<()>;
+
+    /// Insert a `pending` row with method `rename`.
+    ///
+    /// # Errors
+    /// `BROT508` when the object already has a `pending` or `held` row
+    /// (`quarantine_items_one_live`); an unknown object; storage failure.
+    fn insert_quarantine_item(&mut self, item: &NewQuarantineItem)
+    -> StoreResult<QuarantineItemId>;
+
+    /// Write the row's `area_id` and `quarantine_path` (capture step 3).
+    ///
+    /// # Errors
+    /// No such row, or storage failure.
+    fn set_quarantine_place(
+        &mut self,
+        id: QuarantineItemId,
+        area_id: &str,
+        quarantine_path: &str,
+    ) -> StoreResult<()>;
+
+    /// Set (`Some`) or clear (`None`) one phase marker.
+    ///
+    /// # Errors
+    /// No such row, or storage failure.
+    fn set_quarantine_marker(
+        &mut self,
+        id: QuarantineItemId,
+        marker: QuarantineMarker,
+        at: Option<&str>,
+    ) -> StoreResult<()>;
+
+    /// Move the row to `state` at `at`: `held` writes `moved_at`;
+    /// `abandoned`, `restored` and `purged` write `closed_at`.
+    ///
+    /// # Errors
+    /// `BROT000` for `held` on a row without `verified_at` (design §9.5:
+    /// only a verified row is ever held); `BROT508` for a second live row;
+    /// no such row; storage failure.
+    fn set_quarantine_state(
+        &mut self,
+        id: QuarantineItemId,
+        state: QuarantineState,
+        at: &str,
+    ) -> StoreResult<()>;
 }
 
 /// The persistence port: short read and write transactions.
@@ -418,6 +522,33 @@ pub trait Store: Send + Sync {
     /// # Errors
     /// The closure's error (after rollback), or a storage failure.
     fn write(&self, f: &mut dyn FnMut(&mut dyn StoreTx) -> StoreResult<()>) -> StoreResult<()>;
+}
+
+/// `BROT508`: the object already has a claim row.
+#[must_use]
+pub fn claim_taken(object: ObjectId) -> BrotError {
+    BrotError::new(
+        ErrorCode::CleanClaimRefused,
+        format!("{object} is already claimed by a clean"),
+    )
+}
+
+/// `BROT508`: the object already has a `pending` or `held` quarantine row.
+#[must_use]
+pub fn live_row_taken(object: ObjectId) -> BrotError {
+    BrotError::new(
+        ErrorCode::CleanClaimRefused,
+        format!("{object} already has a live quarantine item"),
+    )
+}
+
+/// `BROT000`: a row without `verified_at` never becomes `held` (§9.5).
+#[must_use]
+pub fn unverified_hold(id: QuarantineItemId) -> BrotError {
+    BrotError::new(
+        ErrorCode::Unexpected,
+        format!("quarantine item {id} has no verified_at and cannot become held"),
+    )
 }
 
 fn no_result() -> BrotError {

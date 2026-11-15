@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 
+mod clean;
 mod db;
 mod doctor;
 mod hook;
@@ -98,6 +99,7 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     primitives_round_trip(&make());
     primitives_enforce_constraints(&make());
     status_checked_at_tracks_checks(&make());
+    clean::run(&make);
     db::run(&make);
     doctor::run(&make);
     hook::run(&make);

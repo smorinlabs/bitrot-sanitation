@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use bitrot_sanitation_core::fakes::{
-    FakeForge, FakeFs, FakeGit, FakeHarnessConfig, FakeLiveness, FixedClock,
+    FakeCheckpoints, FakeForge, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun, FakeHarnessConfig,
+    FakeLiveness, FakeLocks, FakeSignals, FakeTrash, FixedClock, FixedTokens,
 };
 use bitrot_sanitation_core::service::HostFacts;
 use bitrot_sanitation_core::store::{InMemoryStore, Store};
@@ -34,6 +35,30 @@ pub struct Harness {
     pub opens: std::cell::Cell<usize>,
     /// The harnesses' configuration, for `doctor`.
     pub harness_config: FakeHarnessConfig,
+    /// P05: argument-level git.
+    pub git_run: FakeGitRun,
+    /// P05: forge effects.
+    pub forge_effects: FakeForgeEffects,
+    /// P05: the Trash.
+    pub trash: FakeTrash,
+    /// P05: advisory locks.
+    pub locks: FakeLocks,
+    /// P05: signals.
+    pub signals: FakeSignals,
+    /// P05: tokens.
+    pub tokens: FixedTokens,
+    /// P05: test checkpoints.
+    pub checkpoints: FakeCheckpoints,
+    /// P05: the pipeline's environment.
+    pub clean_env: bitrot_sanitation_core::clean::CleanEnv,
+    /// P05: the answers the prompt gives, in order (none left: declined).
+    pub answers: std::cell::RefCell<Vec<bool>>,
+    /// P05: the questions the prompt was asked.
+    pub prompts: std::cell::RefCell<Vec<String>>,
+    /// P05: how many times the read-only open ran.
+    pub read_only_opens: std::cell::Cell<usize>,
+    /// P05: why the clean environment could not be resolved.
+    pub clean_error: Option<bitrot_sanitation_core::BrotError>,
 }
 
 impl Harness {
@@ -65,6 +90,25 @@ impl Harness {
             filesystem: Some("apfs".to_owned()),
             opens: std::cell::Cell::new(0),
             harness_config: FakeHarnessConfig::new(),
+            git_run: FakeGitRun::new(),
+            forge_effects: FakeForgeEffects::new(),
+            trash: FakeTrash::new(),
+            locks: FakeLocks::new(),
+            signals: FakeSignals::new(),
+            tokens: FixedTokens::new(),
+            checkpoints: FakeCheckpoints::new(),
+            clean_env: bitrot_sanitation_core::clean::CleanEnv {
+                db_dir: "/Users/s/.local/share/brot".into(),
+                db_file: "/Users/s/.local/share/brot/brot.db".into(),
+                uid: FakeFs::UID,
+                home: "/Users/s".into(),
+                data_dir: "/Users/s/.local/share/brot".into(),
+                config_paths: Vec::new(),
+            },
+            answers: std::cell::RefCell::default(),
+            prompts: std::cell::RefCell::default(),
+            read_only_opens: std::cell::Cell::new(0),
+            clean_error: None,
         }
     }
 
@@ -95,6 +139,40 @@ impl Harness {
         let config = self.config.clone();
         let load_config =
             move |_: Option<&std::path::Path>, _: Option<&std::path::Path>| Ok(config.clone());
+        let read_only_store = Arc::clone(&self.store);
+        let read_only_opens = &self.read_only_opens;
+        let open_read_only = move || {
+            read_only_opens.set(read_only_opens.get() + 1);
+            Ok(match behind {
+                None => {
+                    crate::UnmigratedStore::Current(Arc::clone(&read_only_store) as Arc<dyn Store>)
+                }
+                Some(0) => crate::UnmigratedStore::Missing,
+                Some(v) => crate::UnmigratedStore::Behind(v),
+            })
+        };
+        let prompt = |q: &str| {
+            self.prompts.borrow_mut().push(q.to_owned());
+            let mut answers = self.answers.borrow_mut();
+            Ok(if answers.is_empty() {
+                false
+            } else {
+                answers.remove(0)
+            })
+        };
+        let clean = bitrot_sanitation_core::ports::CleanPorts {
+            at: &self.fs,
+            fs: &self.fs,
+            mounts: &self.fs,
+            git: &self.git_run,
+            forge: &self.forge_effects,
+            trash: &self.trash,
+            locks: &self.locks,
+            signals: &self.signals,
+            tokens: &self.tokens,
+            checkpoints: &self.checkpoints,
+            env: &self.clean_env,
+        };
         let rt = Runtime {
             info,
             env: &self.env,
@@ -113,6 +191,10 @@ impl Harness {
             open_unmigrated: &open_unmigrated,
             database_facts: &database_facts,
             harness_config: &self.harness_config,
+            clean: &clean,
+            prompt: &prompt,
+            open_read_only: &open_read_only,
+            clean_error: self.clean_error.as_ref(),
         };
         let mut out = Vec::new();
         let result = crate::run(args.iter().copied(), &rt, &mut out);
@@ -1433,13 +1515,15 @@ fn doctor_sessions_cleaning_and_discover_sections() {
         without_hook_sections(&h.ok(&["brot", "doctor", "--discover"])),
         "obj_1  stored=active  computed=active  (orphaned: no active session has it)  fix recommended\n\
          obj_2  stored=cleaning  computed=cleaning  ok\n\
-         \x20 note: stuck in cleaning; recovery of objects stuck in cleaning is not available yet (it arrives with clean, P05)\n\
+         \x20 note: stuck in cleaning\n\
          ses_1  liveness active → presumed-dead  (PID 4242 gone; transcript stale for 25200s)  fix recommended\n\
-         1 object stuck in cleaning (obj_2); recovery of objects stuck in cleaning is not available yet (it arrives with clean, P05)\n\
+         1 object stuck in cleaning (obj_2); 'brot doctor --fix' would recover them from their claim rows and phase markers; see the recovery lines (design §8.3)\n\
+         obj_2  recovery: ended-needing-validation  fix recommended\n\
+         \x20 note: 'brot doctor --fix --object obj_2' would end it: ended-needing-validation\n\
          discover: candidates (not registered):\n\
          \x20 branch  /Users/s/r/x/.git#refs/heads/fix  brot object register --type branch --repo /Users/s/r/x/.git -- refs/heads/fix\n\
          \x20 worktree  /Users/s/r/x-fix?repo=/Users/s/r/x/.git  brot object register /Users/s/r/x-fix --type worktree\n\
-         2 changes; run 'brot doctor --fix' to apply\n"
+         3 changes; run 'brot doctor --fix' to apply\n"
     );
     let v = json(&h.ok(&["brot", "doctor", "--discover", "--json"]));
     assert_eq!(
@@ -1641,4 +1725,75 @@ fn doctor_table_newlines_in_values_forge_no_row() {
     assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
     assert!(out.contains("a?FORGED"), "{out}");
     assert!(out.lines().count() >= before, "{out}");
+}
+
+/// P05 (design §9.3): a dry run opens the store read-only and never the
+/// migrating way, whatever it then answers for an object that is not
+/// registered.
+#[test]
+fn a_dry_run_opens_read_only() {
+    let h = Harness::new();
+    let before = h.opens.get();
+    let _code = h.err(&["brot", "object", "clean", "obj_1", "--dry-run"]);
+    assert_eq!(
+        h.opens.get(),
+        before,
+        "a dry run never takes the migrating open"
+    );
+    assert_eq!(h.read_only_opens.get(), 1);
+}
+
+/// Design §9.2: `object list` shows `! overridden` while any `override`
+/// action names the object, and JSON carries `overridden` only then.
+#[test]
+fn an_overridden_object_is_tagged() {
+    let h = scenario();
+    let machine_id = bitrot_sanitation_core::store::read(h.store.as_ref(), |r| r.machine_id())
+        .expect("machine id");
+    bitrot_sanitation_core::store::write(h.store.as_ref(), |tx| {
+        tx.append_action(&bitrot_sanitation_core::model::ActionRow {
+            id: None,
+            ts: "2026-11-14T09:00:00.000Z".to_owned(),
+            action: bitrot_sanitation_core::model::Action::Override,
+            object_id: Some(bitrot_sanitation_core::model::ObjectId(2)),
+            session_id: None,
+            harness: None,
+            trust: bitrot_sanitation_core::model::Source::Human,
+            hostname: "h".to_owned(),
+            machine_id: machine_id.clone(),
+            os_user: "s".to_owned(),
+            brot_version: "0.5.0".to_owned(),
+            detail: "{}".to_owned(),
+        })
+    })
+    .expect("override action");
+    let list = h.ok(&["brot", "object", "list"]);
+    assert!(list.contains("(agent, ! overridden)"), "{list}");
+    assert!(
+        !list.lines().next().unwrap_or("").contains("overridden"),
+        "{list}"
+    );
+    let v = json(&h.ok(&["brot", "object", "list", "-o", "json"]));
+    assert_eq!(v["objects"][1]["overridden"], true);
+    assert!(v["objects"][0].get("overridden").is_none());
+}
+
+/// An unresolvable `<db-dir>` fails every P05 command, before any store
+/// opens, and leaves the other commands alone.
+#[test]
+fn an_unresolved_clean_env_fails_the_p05_commands() {
+    let mut h = Harness::new();
+    h.clean_error = Some(bitrot_sanitation_core::BrotError::new(
+        bitrot_sanitation_core::ErrorCode::Io,
+        "resolving the database directory: denied",
+    ));
+    for args in [
+        &["brot", "object", "clean", "obj_1", "--dry-run"][..],
+        &["brot", "object", "restore", "obj_1"],
+        &["brot", "quarantine", "list"],
+    ] {
+        assert_eq!(h.err(args), "BROT101", "{args:?}");
+    }
+    assert_eq!((h.opens.get(), h.read_only_opens.get()), (0, 0));
+    h.ok(&["brot", "object", "list"]);
 }

@@ -1,7 +1,12 @@
 //! `cloud` (design §2, FR-CLOUD-1, record only in P02):
 //! `provider/account-or-project/region/resource-type/resource-id`.
 
-use super::{Condition, Existence, Locator, ObjectType, RawLocator, Tri, locator, usage};
+use super::{
+    CheckPorts, Condition, Existence, Locator, ObjectType, ObjectView, PlanPorts, RawLocator, Tri,
+    locator, usage,
+};
+use crate::clean::{CleanPlan, Effect, TypeCheck};
+use crate::config::DeleteMode;
 use crate::error::BrotError;
 use crate::model::ConditionKind;
 use crate::ports::{EvalPorts, Ports};
@@ -62,5 +67,33 @@ impl ObjectType for CloudType {
             return super::not_declared(self.key(), cond.kind);
         }
         Tri::Unknown("no check command is registered".to_owned())
+    }
+
+    /// None (design §6.2): brot never deletes a cloud resource.
+    fn check(
+        &self,
+        _obj: &ObjectView<'_>,
+        _ports: &CheckPorts<'_>,
+    ) -> Result<TypeCheck, BrotError> {
+        Ok(TypeCheck::pass())
+    }
+
+    /// `PrintCommand` only (FR-CLOUD-3): brot takes no claim and writes no
+    /// status. No delete command can be registered before P06, so the
+    /// plan prints none and names the resource for a person to delete.
+    fn plan_clean(
+        &self,
+        obj: &ObjectView<'_>,
+        _mode: DeleteMode,
+        _ports: &PlanPorts<'_>,
+    ) -> Result<CleanPlan, BrotError> {
+        Ok(CleanPlan::only(Effect::PrintCommand {
+            argv: Vec::new(),
+            then: format!(
+                "delete {} yourself, then run: brot object mark-cleaned {}",
+                obj.locator.display(),
+                obj.id
+            ),
+        }))
     }
 }

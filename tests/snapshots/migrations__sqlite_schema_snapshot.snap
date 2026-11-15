@@ -23,6 +23,10 @@ CREATE INDEX objects_status ON objects(status);
 -- index quarantine_items_object_id
 CREATE INDEX quarantine_items_object_id ON quarantine_items(object_id);
 
+-- index quarantine_items_one_live
+CREATE UNIQUE INDEX quarantine_items_one_live
+  ON quarantine_items(object_id) WHERE state IN ('pending','held');
+
 -- index registrations_object
 CREATE INDEX registrations_object ON registrations(object_id);
 
@@ -64,6 +68,19 @@ CREATE TABLE blockers (
   resolved_note       TEXT,
   created_at TEXT NOT NULL, resolved_at TEXT,
   CHECK (kind = 'agent' OR (condition IS NOT NULL AND reference IS NOT NULL))
+) STRICT;
+
+-- table clean_claims
+CREATE TABLE clean_claims (         -- §9 step 10a; one row per object in `cleaning`
+  object_id    INTEGER PRIMARY KEY REFERENCES objects(id),
+  leader_id    INTEGER NOT NULL REFERENCES objects(id),  -- the object named on the command line (its own ID for that object); claim group, §9 step 10a
+  prior_status TEXT NOT NULL CHECK (prior_status IN ('active','ready','gone')),  -- restored by a release; 'gone' only for a stale worktree entry
+  prior_reason TEXT NOT NULL,
+  session_id   INTEGER REFERENCES sessions(id),     -- the claiming session; NULL for human / unattributed
+  mode         TEXT CHECK (mode IN ('quarantine','trash','hard')),  -- NULL for types without a delete mode
+  backup_ref   TEXT,                -- the planned refs/brot/backup/<obj-id>/<k>, for git types (§6.2)
+  effect_started_at TEXT,           -- phase marker: before `git worktree remove` or `trash::delete` (§9 step 10c)
+  created_at   TEXT NOT NULL
 ) STRICT;
 
 -- table hook_events
@@ -120,7 +137,7 @@ CREATE TABLE quarantine_items (
   state TEXT NOT NULL CHECK (state IN ('pending','held','abandoned','restored','purged')),
   created_at TEXT NOT NULL,
   moved_at TEXT, closed_at TEXT
-) STRICT;
+, attempt_token TEXT, area_id       TEXT, capture_started_at TEXT, verified_at        TEXT, destroy_started_at TEXT, restore_started_at TEXT) STRICT;
 
 -- table registrations
 CREATE TABLE registrations (

@@ -1,6 +1,10 @@
 //! Shared helpers for the facade's integration tests.
 #![allow(dead_code, reason = "each test crate uses a different subset")]
 
+pub mod brot;
+pub mod repo;
+pub mod volumes;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 

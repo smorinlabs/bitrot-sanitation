@@ -4,15 +4,21 @@
 //! point is `src/main.rs`; this library holds what it composes.
 
 pub mod adapters;
+pub mod clean_env;
 pub mod config;
 pub mod crash;
 pub mod dbio;
+pub mod fs;
+pub mod git_run;
 pub mod harness_config;
 pub mod hook;
+pub mod locks;
 pub mod logging;
+pub mod mounts;
 pub mod paths;
 pub mod refresh;
 pub mod sqlite;
+pub mod trash;
 
 pub use bitrot_sanitation_cli::BuildInfo;
 

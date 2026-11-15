@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::ports::{
-    Clock, FileId, FileKind, ForgePort, FsPort, GitPort, HarnessRecordsPort, LivenessPort, PrState,
-    ProcessInfo, ProcessPort,
+    Clock, FileId, FileKind, ForgeFailure, ForgePort, FsPort, GitEnd, GitOutput, GitPort,
+    HarnessRecordsPort, LivenessPort, PrState, ProcessInfo, ProcessPort,
 };
 use bitrot_sanitation_core::service::HostFacts;
 
@@ -62,28 +62,40 @@ impl FsPort for SystemFs {
 }
 
 /// The user's `git`, spawned with `-C <path>` and an argument vector, never
-/// a shell. Repository-selecting environment variables are cleared so the
-/// path alone decides the repository.
+/// a shell, through the bounded runner (`crate::git_run`): the "GitCli
+/// rules" of design §6.2 for a read-only call (the six repository-selecting
+/// variables removed, so the path alone decides the repository; the fixed
+/// `-c` options and variables; its own process group; a 120 s limit).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GitCli;
 
 impl GitCli {
-    fn run(dir: &Path, args: &[&str]) -> io::Result<std::process::Output> {
-        Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_INDEX_FILE")
-            .stdin(std::process::Stdio::null())
-            .output()
+    fn run(dir: &Path, args: &[&str]) -> io::Result<GitOutput> {
+        let out = crate::git_run::system().run_legacy(dir, args)?;
+        if out.end == GitEnd::TimedOut {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "git {} did not finish within {} s",
+                    args.first().unwrap_or(&""),
+                    crate::git_run::CALL_LIMIT.as_secs()
+                ),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// The exit status of a finished call.
+    fn code(out: &GitOutput) -> Option<i32> {
+        match out.end {
+            GitEnd::Exit(c) => Some(c),
+            GitEnd::TimedOut => None,
+        }
     }
 
     fn stdout_line(dir: &Path, args: &[&str]) -> io::Result<String> {
         let out = Self::run(dir, args)?;
-        if !out.status.success() {
+        if !out.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             return Err(io::Error::other(
                 err.lines().next().unwrap_or("git failed").to_owned(),
@@ -116,7 +128,7 @@ impl GitPort for GitCli {
 
     fn ref_exists(&self, repo: &Path, full_ref: &str) -> io::Result<bool> {
         let out = Self::run(repo, &["show-ref", "--verify", "--quiet", "--", full_ref])?;
-        match out.status.code() {
+        match Self::code(&out) {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
             _ => Err(io::Error::other(
@@ -136,7 +148,7 @@ impl GitPort for GitCli {
                 descendant,
             ],
         )?;
-        match out.status.code() {
+        match Self::code(&out) {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
             _ => Err(io::Error::other(
@@ -155,7 +167,7 @@ impl GitPort for GitCli {
 
     fn symbolic_ref(&self, repo: &Path, name: &str) -> io::Result<Option<String>> {
         let out = Self::run(repo, &["symbolic-ref", "-q", "--", name])?;
-        match out.status.code() {
+        match Self::code(&out) {
             Some(0) => Ok(Some(
                 String::from_utf8_lossy(&out.stdout).trim_end().to_owned(),
             )),
@@ -195,7 +207,7 @@ impl GitPort for GitCli {
                 &spec,
             ],
         )?;
-        match out.status.code() {
+        match Self::code(&out) {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
             _ => Err(io::Error::other(
@@ -271,6 +283,7 @@ fn linked_worktrees_from_porcelain(text: &str) -> Vec<PathBuf> {
 pub struct GhCli {
     program: PathBuf,
     timeout: Duration,
+    effects_timeout: Duration,
     cancel: Option<Cancel>,
 }
 
@@ -282,6 +295,7 @@ impl std::fmt::Debug for GhCli {
         f.debug_struct("GhCli")
             .field("program", &self.program)
             .field("timeout", &self.timeout)
+            .field("effects_timeout", &self.effects_timeout)
             .field("cancellable", &self.cancel.is_some())
             .finish()
     }
@@ -302,6 +316,7 @@ impl GhCli {
         Self {
             program: program.into(),
             timeout: GH_TIMEOUT,
+            effects_timeout: crate::git_run::CALL_LIMIT,
             cancel: None,
         }
     }
@@ -313,11 +328,101 @@ impl GhCli {
         self
     }
 
+    /// Kill a clean's `gh` call (`ForgeEffects`) with its process group
+    /// after `timeout` (default 120 s, design §6.2).
+    #[must_use]
+    pub fn with_effects_timeout(mut self, timeout: Duration) -> Self {
+        self.effects_timeout = timeout;
+        self
+    }
+
     /// Stop waiting for `gh` (and kill it) once `cancel` returns true.
     #[must_use]
     pub fn with_cancel(mut self, cancel: Cancel) -> Self {
         self.cancel = Some(cancel);
         self
+    }
+}
+
+/// The clean pipeline's `gh` calls (design §9.1 "Network"): `gh pr view`
+/// in stage 5 and `gh pr close` in step 10c. Each runs bounded (design
+/// §6.2): its own process group, killed with it and reaped at the limit.
+/// A stop at the limit is `BROT102`; `gh` asking for a login (exit 4, or
+/// `gh auth login` in its message) is `BROT401`; a connection failure is
+/// `BROT102`; anything else is `BROT103`.
+impl bitrot_sanitation_core::ports::ForgeEffects for GhCli {
+    fn pr_view(&self, url: &str) -> Result<PrState, ForgeFailure> {
+        let out = self.effect(&["pr", "view", "--json", "state", "--", url])?;
+        parse_pr_state(&out.stdout)
+            .ok_or_else(|| ForgeFailure::Tool(format!("gh pr view {url} printed no PR state")))
+    }
+
+    fn pr_close(&self, url: &str) -> Result<(), ForgeFailure> {
+        self.effect(&["pr", "close", "--", url]).map(drop)
+    }
+}
+
+impl GhCli {
+    /// One bounded `gh` call of a clean; `Ok` only on exit 0.
+    fn effect(&self, args: &[&str]) -> Result<GitOutput, ForgeFailure> {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(args)
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1");
+        let shown = format!("gh {}", args.get(..2).unwrap_or(args).join(" "));
+        let out = crate::git_run::run_bounded(&mut cmd, None, self.effects_timeout)
+            .map_err(|e| ForgeFailure::Tool(format!("running {}: {e}", self.program.display())))?;
+        match out.end {
+            GitEnd::Exit(0) => Ok(out),
+            GitEnd::TimedOut => Err(ForgeFailure::Network(format!(
+                "{shown} did not finish within {} s and was stopped",
+                self.effects_timeout.as_secs()
+            ))),
+            GitEnd::Exit(code) => Err(gh_failure(&shown, code, &out.stderr)),
+        }
+    }
+}
+
+/// The class of a failed `gh` call, from its exit status and message.
+fn gh_failure(shown: &str, code: i32, stderr: &[u8]) -> ForgeFailure {
+    let text = String::from_utf8_lossy(stderr);
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("no message");
+    let message = format!("{shown} exited {code}: {first}");
+    let lower = text.to_lowercase();
+    if code == 4 || lower.contains("gh auth login") || lower.contains("not logged in") {
+        return ForgeFailure::Unauthenticated(message);
+    }
+    const NETWORK: [&str; 10] = [
+        "error connecting to",
+        "could not resolve host",
+        "no such host",
+        "dial tcp",
+        "connection refused",
+        "connection reset",
+        "network is unreachable",
+        "i/o timeout",
+        "tls handshake",
+        "timeout awaiting",
+    ];
+    if NETWORK.iter().any(|m| lower.contains(m)) {
+        ForgeFailure::Network(message)
+    } else {
+        ForgeFailure::Tool(message)
+    }
+}
+
+/// `{"state": "OPEN" | "MERGED" | "CLOSED"}`.
+fn parse_pr_state(stdout: &[u8]) -> Option<PrState> {
+    let v: serde_json::Value = serde_json::from_slice(stdout).ok()?;
+    match v.get("state").and_then(serde_json::Value::as_str)? {
+        "OPEN" => Some(PrState::Open),
+        "MERGED" => Some(PrState::Merged),
+        "CLOSED" => Some(PrState::Closed),
+        _ => None,
     }
 }
 
@@ -343,14 +448,7 @@ impl ForgePort for GhCli {
                 err.lines().next().unwrap_or("gh failed").to_owned(),
             ));
         }
-        let bad = || io::Error::other("gh printed no PR state");
-        let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| bad())?;
-        match v.get("state").and_then(serde_json::Value::as_str) {
-            Some("OPEN") => Ok(PrState::Open),
-            Some("MERGED") => Ok(PrState::Merged),
-            Some("CLOSED") => Ok(PrState::Closed),
-            _ => Err(bad()),
-        }
+        parse_pr_state(&out.stdout).ok_or_else(|| io::Error::other("gh printed no PR state"))
     }
 
     fn cancelled(&self) -> bool {
@@ -489,7 +587,7 @@ impl HookGit {
             ],
         )
         .ok()
-        .filter(|o| o.status.success())?;
+        .filter(GitOutput::success)?;
         let text = String::from_utf8(out.stdout).ok()?;
         let [top, common, git_dir] = text.lines().collect::<Vec<_>>()[..] else {
             return None;

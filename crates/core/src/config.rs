@@ -88,6 +88,32 @@ impl DeleteMode {
             _ => None,
         }
     }
+
+    /// The spelling in configuration, on the command line and in
+    /// `clean_claims.mode` (design §3.2).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DeleteMode::Quarantine => "quarantine",
+            DeleteMode::Trash => "trash",
+            DeleteMode::Hard => "hard",
+        }
+    }
+}
+
+impl std::str::FromStr for DeleteMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+            .ok_or_else(|| format!("'{s}' is not a delete mode (quarantine, trash, hard)"))
+    }
+}
+
+impl std::fmt::Display for DeleteMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// A duration key: the text as written and its length, days counted as
@@ -101,6 +127,15 @@ pub struct DurationValue {
 }
 
 impl DurationValue {
+    /// Parse a duration the way configuration does (`6h`, `14d`), for a
+    /// command-line flag (`quarantine purge --older-than`).
+    ///
+    /// # Errors
+    /// `BROT201` when the text is not a duration.
+    pub fn from_flag(text: &str) -> Result<Self, crate::BrotError> {
+        Self::parse(text).map_err(|why| crate::BrotError::new(crate::ErrorCode::Usage, why))
+    }
+
     fn parse(text: &str) -> Result<Self, String> {
         let span: jiff::Span = text
             .parse()

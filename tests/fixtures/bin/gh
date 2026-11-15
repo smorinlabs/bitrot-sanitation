@@ -1,0 +1,31 @@
+#!/bin/sh
+# A stub `gh` for the P05 tests (lane C1). It never reaches the network.
+#
+# With STUB_GH_LOG set, each call appends `call`, `pid N`, `pgid N`, one
+# `arg A` per argument and `end` to that file, and `grandchild N` for the
+# sleeper of STUB_GH_SLEEP.
+# It then answers from:
+#   STUB_GH_SLEEP=S   sleep S seconds beside a grandchild sleeper first
+#   STUB_GH_STDERR    printed on stderr
+#   STUB_GH_EXIT      the exit status (default 0)
+#   STUB_GH_STATE     for `pr view`: prints {"state":"<STUB_GH_STATE>"}
+set -u
+if [ -n "${STUB_GH_LOG:-}" ]; then
+  {
+    echo "call"
+    echo "pid $$"
+    echo "pgid $(ps -o pgid= -p $$ | tr -d ' ')"
+    for a in "$@"; do echo "arg $a"; done
+    echo "end"
+  } >>"$STUB_GH_LOG"
+fi
+if [ -n "${STUB_GH_SLEEP:-}" ]; then
+  sleep "$STUB_GH_SLEEP" &
+  echo "grandchild $!" >>"${STUB_GH_LOG:-/dev/null}"
+  sleep "$STUB_GH_SLEEP"
+fi
+if [ "${1:-} ${2:-}" = "pr view" ] && [ -n "${STUB_GH_STATE:-}" ]; then
+  printf '{"state":"%s"}\n' "$STUB_GH_STATE"
+fi
+printf '%s' "${STUB_GH_STDERR:-}" >&2
+exit "${STUB_GH_EXIT:-0}"

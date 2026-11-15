@@ -1,0 +1,631 @@
+//! The printed plan of stages 8 and 9 (design §9.1, §9.3): what a dry run
+//! prints, what the confirmation prompt lists, and what a real run reports.
+//! A dry run's view equals the executed one except for the quarantine
+//! `<n>`, which it prints as `<n>`.
+
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::model::{CleanPlan, Effect, Refusal, RefusalKey, WalkManifest};
+use super::overrides::Gate;
+use crate::model::{ObjectId, QuarantineItemId};
+
+/// One refusal as printed: its key, whether an `--override` cleared it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefusalView {
+    /// `<code>:<reason>`.
+    pub key: RefusalKey,
+    /// One line for a person.
+    pub message: String,
+    /// What was found.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    /// Whether a given `--override` clears it.
+    pub cleared: bool,
+}
+
+/// A planned capture as printed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CaptureView {
+    /// The root that is moved.
+    pub root: String,
+    /// `central` or `beside-item`.
+    pub area: super::model::AreaKind,
+    /// The item path; `<n>` until step 10a assigns the row.
+    pub item_path: String,
+}
+
+/// The plan of one object, as printed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlanView {
+    /// The delete mode, or `not applicable` (P05-TS19).
+    pub mode: String,
+    /// The effects, in order, each with its fields.
+    pub effects: Vec<Value>,
+    /// The filesystem roots.
+    pub roots: Vec<String>,
+    /// The full resolved path set of step 6a: every walked entry.
+    pub paths: Vec<String>,
+    /// Where each captured root goes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub captures: Vec<CaptureView>,
+    /// The backup refs, `name -> target`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub backup_refs: Vec<String>,
+    /// Files git ignores that the removal deletes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<String>,
+    /// Modified and untracked files the removal deletes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dirty: Vec<String>,
+    /// Staged paths (stale entry).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub staged: Vec<String>,
+    /// Submodule commits on no remote-tracking branch.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub submodule_commits: Vec<String>,
+    /// How to undo it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_command: Option<String>,
+    /// Every collected refusal (stages 4 and 6b).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refusals: Vec<RefusalView>,
+    /// Given `--override` keys that matched no refusal.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unused_overrides: Vec<RefusalKey>,
+    /// Whether the object's sessions read as orphaned (step 2f).
+    pub orphaned: bool,
+}
+
+/// An effect's printed form: its name and fields.
+#[must_use]
+pub fn effect_view(e: &Effect) -> Value {
+    let p = |p: &Path| p.display().to_string();
+    match e {
+        Effect::Quarantine { root } | Effect::Unlink { root } | Effect::Trash { root } => {
+            json!({ "effect": e.name(), "root": p(root) })
+        }
+        Effect::GitBackupRefs { common_dir, refs } => json!({
+            "effect": e.name(),
+            "common_dir": p(common_dir),
+            "refs": refs.iter().map(|r| format!("{} -> {}", r.name, r.target)).collect::<Vec<_>>(),
+        }),
+        Effect::GitWorktreeRemove {
+            common_dir,
+            path,
+            force,
+            stale_entry,
+        } => json!({
+            "effect": e.name(),
+            "common_dir": p(common_dir),
+            "path": p(path),
+            "force": force,
+            "stale_entry": stale_entry,
+        }),
+        Effect::GitBranchDeleteLocal {
+            common_dir,
+            branch_ref,
+            sha,
+            backup_ref,
+        } => json!({
+            "effect": e.name(),
+            "common_dir": p(common_dir),
+            "ref": branch_ref,
+            "sha": sha,
+            "backup_ref": backup_ref,
+        }),
+        Effect::GhPrClose { url } => json!({ "effect": e.name(), "url": url }),
+        Effect::MarkOnly => json!({ "effect": e.name() }),
+        Effect::PrintCommand { argv, then } => json!({
+            "effect": e.name(),
+            "command": shell_words::join(argv),
+            "then": then,
+        }),
+    }
+}
+
+/// What the view is built from.
+#[derive(Clone, Copy)]
+pub struct ViewInput<'a> {
+    /// The object.
+    pub object: ObjectId,
+    /// The plan stage 5 produced; when approved, with its selected variants.
+    pub plan: &'a CleanPlan,
+    /// Step 6a's manifests.
+    pub manifests: &'a [(PathBuf, Option<WalkManifest>)],
+    /// Every collected refusal.
+    pub collected: &'a [Refusal],
+    /// Stage 7's decision.
+    pub gate: &'a Gate,
+    /// Step 2f.
+    pub orphaned: bool,
+    /// The row step 10a wrote; `None` prints `<n>`.
+    pub item: Option<QuarantineItemId>,
+}
+
+/// Build the printed plan.
+#[must_use]
+pub fn build(v: &ViewInput<'_>) -> PlanView {
+    let d = |p: &Path| p.display().to_string();
+    let paths = v
+        .manifests
+        .iter()
+        .flat_map(|(root, m)| match m {
+            Some(m) => m
+                .entries
+                .iter()
+                .map(|e| {
+                    if e.rel.as_os_str().is_empty() {
+                        d(root)
+                    } else {
+                        d(&root.join(&e.rel))
+                    }
+                })
+                .collect::<Vec<_>>(),
+            None => vec![format!("{} (must be absent)", d(root))],
+        })
+        .collect();
+    let lists = &v.plan.lists;
+    PlanView {
+        mode: v
+            .plan
+            .mode
+            .map_or_else(|| "not applicable".to_owned(), |m| m.as_str().to_owned()),
+        effects: v.plan.effects.iter().map(effect_view).collect(),
+        roots: v.plan.roots.iter().map(|r| d(&r.path)).collect(),
+        paths,
+        captures: v
+            .plan
+            .captures
+            .iter()
+            .map(|c| CaptureView {
+                root: d(&c.root),
+                area: c.area,
+                item_path: d(&v.item.map_or_else(
+                    || c.item_path_placeholder(v.object),
+                    |n| c.item_path(v.object, n),
+                )),
+            })
+            .collect(),
+        backup_refs: v
+            .plan
+            .backup_refs
+            .iter()
+            .map(|r| format!("{} -> {}", r.name, r.target))
+            .collect(),
+        ignored: lists.ignored.clone(),
+        dirty: lists.dirty.clone(),
+        staged: lists.staged.clone(),
+        submodule_commits: lists.submodule_commits.clone(),
+        restore_command: lists.restore_command.clone(),
+        refusals: v
+            .collected
+            .iter()
+            .map(|r| RefusalView {
+                key: r.key,
+                message: r.message.clone(),
+                evidence: r.evidence.clone(),
+                cleared: v.gate.cleared.contains(&r.key),
+            })
+            .collect(),
+        unused_overrides: v.gate.unused.clone(),
+        orphaned: v.orphaned,
+    }
+}
+
+/// The plan as lines of text, for the table output and the prompt.
+#[must_use]
+pub fn lines(p: &PlanView) -> Vec<String> {
+    let mut out = vec![format!("  mode: {}", p.mode)];
+    for e in &p.effects {
+        let name = e["effect"].as_str().unwrap_or_default();
+        if name == "PrintCommand" {
+            // brot runs nothing: the quoted command, then what to do after
+            // it, one line each (the `then` text may hold several).
+            out.push(format!(
+                "  run: {}",
+                e["command"].as_str().unwrap_or_default()
+            ));
+            for l in e["then"].as_str().unwrap_or_default().lines() {
+                out.push(format!("  then: {l}"));
+            }
+            continue;
+        }
+        let rest: Vec<String> = e
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| k.as_str() != "effect")
+            .map(|(k, v)| match v {
+                Value::String(s) => format!("{k}={s}"),
+                other => format!("{k}={other}"),
+            })
+            .collect();
+        out.push(
+            format!("  effect: {name} {}", rest.join(" "))
+                .trim_end()
+                .to_owned(),
+        );
+    }
+    let list = |out: &mut Vec<String>, label: &str, items: &[String]| {
+        for i in items {
+            out.push(format!("  {label}: {i}"));
+        }
+    };
+    list(&mut out, "path", &p.paths);
+    for c in &p.captures {
+        out.push(format!(
+            "  capture: {} -> {} ({})",
+            c.root,
+            c.item_path,
+            match c.area {
+                super::model::AreaKind::Central => "central area",
+                super::model::AreaKind::BesideItem => "beside-item area",
+            }
+        ));
+    }
+    list(&mut out, "backup ref", &p.backup_refs);
+    list(&mut out, "ignored, deleted", &p.ignored);
+    list(&mut out, "modified or untracked, deleted", &p.dirty);
+    list(&mut out, "staged", &p.staged);
+    list(&mut out, "submodule commit, deleted", &p.submodule_commits);
+    if let Some(r) = &p.restore_command {
+        out.push(format!("  undo: {r}"));
+    }
+    for r in &p.refusals {
+        let state = if r.cleared { "cleared" } else { "not cleared" };
+        out.push(format!("  refusal: {} ({state}): {}", r.key, r.message));
+        for e in &r.evidence {
+            out.push(format!("    {e}"));
+        }
+    }
+    for k in &p.unused_overrides {
+        out.push(format!("  unused override: {k}"));
+    }
+    if p.orphaned {
+        out.push("  sessions: orphaned".to_owned());
+    }
+    out
+}
+
+/// `s` with every occurrence of `old` that is not followed by a digit
+/// replaced by `new` (`refs/brot/backup/9/1` never matches inside
+/// `refs/brot/backup/9/10`).
+fn swap(s: &str, old: &str, new: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find(old) {
+        let after = &rest[i + old.len()..];
+        out.push_str(&rest[..i]);
+        if after.starts_with(|c: char| c.is_ascii_digit()) {
+            out.push_str(old);
+        } else {
+            out.push_str(new);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The plan's backup-ref attempt, `refs/brot/backup/<obj-id>/<k>`.
+fn backup_base(plan: &CleanPlan) -> Option<String> {
+    let first = plan
+        .backup_refs
+        .first()
+        .map(|r| r.name.as_str())
+        .or_else(|| {
+            plan.effects.iter().find_map(|e| match e {
+                Effect::GitBranchDeleteLocal { backup_ref, .. } => Some(backup_ref.as_str()),
+                _ => None,
+            })
+        })?;
+    Some(first.split(".private/").next().unwrap_or(first).to_owned())
+}
+
+/// Give `before` the backup-ref attempt number `now` uses, when the two
+/// differ only in `<k>` for the same object: the step-10b repeat inside an
+/// effect runs after this clean's own backup-ref transaction, which makes
+/// the next free `<k>` one higher. Names only; every target, ref and list
+/// is still compared.
+pub fn renumber_backups(before: &mut CleanPlan, now: &CleanPlan) {
+    let (Some(old), Some(new)) = (backup_base(before), backup_base(now)) else {
+        return;
+    };
+    let object = |b: &str| b.rsplit_once('/').map(|(o, _)| o.to_owned());
+    if old == new || object(&old) != object(&new) {
+        return;
+    }
+    let f = |s: &mut String| *s = swap(s, &old, &new);
+    for r in &mut before.backup_refs {
+        f(&mut r.name);
+    }
+    for e in &mut before.effects {
+        match e {
+            Effect::GitBackupRefs { refs, .. } => refs.iter_mut().for_each(|r| f(&mut r.name)),
+            Effect::GitBranchDeleteLocal { backup_ref, .. } => f(backup_ref),
+            _ => {}
+        }
+    }
+    if let Some(g) = &mut before.git {
+        g.refs.iter_mut().for_each(f);
+    }
+    if let Some(c) = &mut before.lists.restore_command {
+        f(c);
+    }
+}
+
+/// The first way `now` differs from the plan that was shown (`before`), in
+/// words a person can act on; `None` when the two are equal.
+#[must_use]
+pub fn first_difference(before: &CleanPlan, now: &CleanPlan) -> Option<String> {
+    if before == now {
+        return None;
+    }
+    let key = |r: &super::model::BackupRef| r.source_ref.clone().unwrap_or_else(|| r.name.clone());
+    let what = |k: &str| {
+        if k == "HEAD" {
+            "HEAD".to_owned()
+        } else {
+            format!("the ref {k}")
+        }
+    };
+    for r in &now.backup_refs {
+        match before.backup_refs.iter().find(|b| key(b) == key(r)) {
+            None => {
+                return Some(format!(
+                    "a private ref was created since the plan was shown: {} at {}",
+                    key(r),
+                    r.target
+                ));
+            }
+            Some(b) if b.target != r.target => {
+                return Some(format!(
+                    "{} moved since the plan was shown: {} -> {}",
+                    what(&key(r)),
+                    b.target,
+                    r.target
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(b) = before
+        .backup_refs
+        .iter()
+        .find(|b| !now.backup_refs.iter().any(|r| key(r) == key(b)))
+    {
+        return Some(format!(
+            "{} was deleted since the plan was shown",
+            what(&key(b))
+        ));
+    }
+    for (e0, e1) in before.effects.iter().zip(&now.effects) {
+        if let (
+            Effect::GitBranchDeleteLocal {
+                branch_ref, sha: a, ..
+            },
+            Effect::GitBranchDeleteLocal { sha: b, .. },
+        ) = (e0, e1)
+            && a != b
+        {
+            return Some(format!(
+                "{branch_ref} moved since the plan was shown: {a} -> {b}"
+            ));
+        }
+    }
+    let lists: [(&[String], &[String], &str, &str); 4] = [
+        (
+            &before.lists.dirty,
+            &now.lists.dirty,
+            "a file was modified or created since the plan was shown",
+            "a file the plan listed as modified or untracked is not any more",
+        ),
+        (
+            &before.lists.staged,
+            &now.lists.staged,
+            "a path was staged since the plan was shown",
+            "a path the plan listed as staged is not any more",
+        ),
+        (
+            &before.lists.submodule_commits,
+            &now.lists.submodule_commits,
+            "a submodule commit on no remote appeared since the plan was shown",
+            "a submodule commit the plan listed is no longer unpushed",
+        ),
+        (
+            &before.lists.ignored,
+            &now.lists.ignored,
+            "a file git ignores was created since the plan was shown",
+            "a file git ignores that the plan listed is gone",
+        ),
+    ];
+    for (b, n, added, removed) in lists {
+        if let Some(x) = n.iter().find(|x| !b.contains(x)) {
+            return Some(format!("{added}: {x}"));
+        }
+        if let Some(x) = b.iter().find(|x| !n.contains(x)) {
+            return Some(format!("{removed}: {x}"));
+        }
+    }
+    if before.lists.restore_command != now.lists.restore_command {
+        return Some(format!(
+            "the command that brings it back changed: {}",
+            now.lists.restore_command.as_deref().unwrap_or("none")
+        ));
+    }
+    let names = |p: &CleanPlan| {
+        p.backup_refs
+            .iter()
+            .map(|r| r.name.clone())
+            .collect::<Vec<_>>()
+    };
+    if names(before) != names(now) {
+        return Some(format!(
+            "the backup refs would be named differently: {} instead of {}",
+            names(now).join(", "),
+            names(before).join(", ")
+        ));
+    }
+    let field = if before.effects != now.effects {
+        "effects"
+    } else if before.roots != now.roots {
+        "roots"
+    } else if before.captures != now.captures {
+        "captures"
+    } else if before.git != now.git {
+        "git footprint"
+    } else if before.mode != now.mode {
+        "mode"
+    } else {
+        "order of its lists"
+    };
+    Some(format!(
+        "the plan's {field} changed since the plan was shown"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clean::model::{AreaKind, PlannedCapture, Root};
+    use crate::clean::model::{BackupRef, GitFootprint};
+    use crate::clean::overrides::gate;
+    use crate::config::DeleteMode;
+
+    fn wt_plan(k: u32, private: &[(&str, &str)], dirty: &[&str]) -> CleanPlan {
+        let base = format!("refs/brot/backup/9/{k}");
+        let mut refs = vec![BackupRef {
+            name: base.clone(),
+            target: "aaa".into(),
+            source_ref: Some("HEAD".into()),
+        }];
+        for (n, sha) in private {
+            refs.push(BackupRef {
+                name: format!("{base}.private/{}", n.trim_start_matches("refs/")),
+                target: (*sha).into(),
+                source_ref: Some((*n).into()),
+            });
+        }
+        let mut p = CleanPlan::only(Effect::GitBackupRefs {
+            common_dir: PathBuf::from("/r/wt"),
+            refs: refs.clone(),
+        });
+        p.backup_refs = refs;
+        p.git = Some(GitFootprint {
+            common_dir: PathBuf::from("/r/.git"),
+            refs: p.backup_refs.iter().map(|r| r.name.clone()).collect(),
+            ..GitFootprint::default()
+        });
+        p.lists.dirty = dirty.iter().map(|d| (*d).to_owned()).collect();
+        p.lists.restore_command = Some(format!("git worktree add /r/wt {base}"));
+        p
+    }
+
+    /// Review finding B2: every difference is named in words; the
+    /// renumbering after this clean's own transaction is not a difference,
+    /// but a changed target still is.
+    #[test]
+    fn b2_plan_differences_are_named_and_renumbering_is_not_one() {
+        let shown = wt_plan(1, &[], &[]);
+        assert_eq!(first_difference(&shown, &shown.clone()), None);
+        let late = wt_plan(1, &[("refs/worktree/late", "bbb")], &[]);
+        assert_eq!(
+            first_difference(&shown, &late).unwrap(),
+            "a private ref was created since the plan was shown: refs/worktree/late at bbb"
+        );
+        assert!(
+            first_difference(&late, &shown)
+                .unwrap()
+                .contains("refs/worktree/late was deleted")
+        );
+        let mut moved = shown.clone();
+        moved.backup_refs[0].target = "ccc".into();
+        assert_eq!(
+            first_difference(&shown, &moved).unwrap(),
+            "HEAD moved since the plan was shown: aaa -> ccc"
+        );
+        let dirty = wt_plan(1, &[], &["new.txt"]);
+        assert_eq!(
+            first_difference(&shown, &dirty).unwrap(),
+            "a file was modified or created since the plan was shown: new.txt"
+        );
+        // The next attempt number, and only that: equal after renumbering.
+        let next = wt_plan(2, &[], &[]);
+        assert!(first_difference(&shown, &next).is_some());
+        let mut before = shown.clone();
+        renumber_backups(&mut before, &next);
+        assert_eq!(first_difference(&before, &next), None);
+        let mut before = shown.clone();
+        let next_moved = {
+            let mut p = wt_plan(2, &[], &[]);
+            p.backup_refs[0].target = "ddd".into();
+            p
+        };
+        renumber_backups(&mut before, &next_moved);
+        assert!(
+            first_difference(&before, &next_moved)
+                .unwrap()
+                .contains("HEAD moved")
+        );
+        assert_eq!(
+            swap("refs/brot/backup/9/10 x", "refs/brot/backup/9/1", "R"),
+            "refs/brot/backup/9/10 x"
+        );
+    }
+
+    /// P05-TS08 and P05-TS19: the dry run's view equals the executed one
+    /// except for the quarantine `<n>`; a type without a mode prints `mode:
+    /// not applicable`.
+    #[test]
+    fn ts08_the_dry_run_view_differs_only_in_n() {
+        let plan = CleanPlan {
+            effects: vec![Effect::Quarantine {
+                root: PathBuf::from("/w/job"),
+            }],
+            roots: vec![Root {
+                path: PathBuf::from("/w/job"),
+                must_be_absent: false,
+            }],
+            captures: vec![PlannedCapture {
+                root: PathBuf::from("/w/job"),
+                area: AreaKind::Central,
+                area_dir: PathBuf::from("/db/quarantine"),
+                machine_id: "m".into(),
+            }],
+            mode: Some(DeleteMode::Quarantine),
+            ..CleanPlan::default()
+        };
+        let g = gate(&[], &[]);
+        let input = ViewInput {
+            object: ObjectId(4),
+            plan: &plan,
+            manifests: &[],
+            collected: &[],
+            gate: &g,
+            orphaned: false,
+            item: None,
+        };
+        let dry = build(&input);
+        let real = build(&ViewInput {
+            item: Some(QuarantineItemId(7)),
+            ..input
+        });
+        assert_eq!(dry.captures[0].item_path, "/db/quarantine/m/4/<n>/item/job");
+        assert_eq!(real.captures[0].item_path, "/db/quarantine/m/4/7/item/job");
+        let mut fixed = real.clone();
+        fixed.captures[0].item_path = dry.captures[0].item_path.clone();
+        assert_eq!(fixed, dry);
+        assert_eq!(dry.mode, "quarantine");
+
+        let mark = CleanPlan::only(Effect::MarkOnly);
+        let v = build(&ViewInput {
+            plan: &mark,
+            ..input
+        });
+        assert_eq!(v.mode, "not applicable");
+        assert!(lines(&v).contains(&"  mode: not applicable".to_owned()));
+    }
+}

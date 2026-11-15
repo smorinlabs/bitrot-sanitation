@@ -1,0 +1,129 @@
+//! `brot object clean` (design §9): dispatched before the store opens,
+//! because `--dry-run` may not create or migrate anything (§9.3). Lane D
+//! owns this file after the foundation.
+
+use std::io::{self, Write};
+
+use crate::render::row;
+
+use bitrot_sanitation_core::clean::plan_view;
+
+use bitrot_sanitation_core::BrotError;
+use bitrot_sanitation_core::config::Config;
+use bitrot_sanitation_core::context::Caller;
+use bitrot_sanitation_core::ports::Ports;
+use bitrot_sanitation_core::service::{CleanReport, CleanRequest, Services};
+
+use crate::commands::CleanArgs;
+use crate::{Runtime, UnmigratedStore};
+
+/// Run the pipeline for every ID on the command line.
+///
+/// # Errors
+/// The failing object's code.
+pub(crate) fn run(
+    a: &CleanArgs,
+    rt: &Runtime<'_>,
+    caller: &Caller,
+    config: &Config,
+    no_input: bool,
+) -> Result<CleanReport, BrotError> {
+    let store = if a.dry_run {
+        match (rt.open_read_only)()? {
+            UnmigratedStore::Current(s) => s,
+            UnmigratedStore::Behind(v) => {
+                return Err(BrotError::new(
+                    bitrot_sanitation_core::ErrorCode::SchemaTooNew,
+                    format!("database schema v{v} is behind this brot; a dry run never migrates"),
+                )
+                .with_hint("run 'brot doctor --fix' to migrate, then retry"));
+            }
+            UnmigratedStore::Missing => {
+                return Err(BrotError::new(
+                    bitrot_sanitation_core::ErrorCode::NotFound,
+                    "no database: nothing is registered",
+                ));
+            }
+        }
+    } else {
+        (rt.open_store)()?
+    };
+    let svc = Services {
+        store: store.as_ref(),
+        types: rt.types,
+        ports: Ports {
+            fs: rt.fs,
+            git: rt.git,
+        },
+        clock: rt.clock,
+        host: rt.host,
+    };
+    let mode = a.mode.map(Into::into);
+    svc.object_clean(
+        caller,
+        &CleanRequest {
+            ids: &a.ids,
+            mode,
+            dry_run: a.dry_run,
+            force: a.force,
+            force_agent: a.force_agent,
+            overrides: &a.overrides,
+            reason: a.reason.as_deref(),
+            yes: a.yes,
+            fail_fast: a.fail_fast,
+            no_input,
+            stdin_tty: rt.env.stdin_tty,
+            config,
+            confirm: rt.prompt,
+            forge: rt.forge,
+            liveness: rt.liveness,
+        },
+        rt.clean,
+    )
+}
+
+/// The table form: one line per object, then its plan.
+pub(crate) fn table(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
+    for o in &r.objects {
+        match (&o.code, &o.message) {
+            (Some(code), Some(m)) => row!(out, "{} {} {code}: {m}", o.id, o.outcome)?,
+            _ => row!(out, "{} {}", o.id, o.outcome)?,
+        }
+        if let Some(p) = &o.plan {
+            for line in plan_view::lines(p) {
+                row!(out, "{line}")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The IDs, for `-o name`.
+pub(crate) fn names(r: &CleanReport) -> Vec<String> {
+    r.objects.iter().map(|o| o.id.to_string()).collect()
+}
+
+/// The `-o json` document.
+pub(crate) fn json(r: &CleanReport) -> serde_json::Value {
+    serde_json::json!({ "clean": r })
+}
+
+/// One line per object, for `-o jsonl`.
+pub(crate) fn jsonl(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
+    r.objects
+        .iter()
+        .try_for_each(|o| crate::render::json_line(out, o))
+}
+
+/// The failure `object clean` exits with after printing its results
+/// (R6.3): one object of a batch refused, a dry run's uncleared refusal,
+/// a worktree directory left over, a signal after step 10d. `None` when
+/// every object succeeded.
+pub(crate) fn exit_error(report: &CleanReport) -> Option<crate::render::ReportedExit> {
+    report
+        .exit_error()
+        .map(|error| crate::render::ReportedExit {
+            error,
+            status: report.exit_status(),
+        })
+}

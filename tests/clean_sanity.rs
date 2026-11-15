@@ -1,0 +1,436 @@
+//! P05-TS03 on the real file system and real git (design §9.1 steps
+//! 6a–6d): the deny list in both forms, escaping symlinks, and linked
+//! worktrees, submodules and primary repositories as git itself makes
+//! them. Every tree is made under `support::temp_dir`; the sanity pass
+//! only reads.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use bitrot_sanitation::adapters::{GitCli, SystemFs};
+use bitrot_sanitation::fs::SystemFsAt;
+use bitrot_sanitation::git_run::GitRunner;
+use bitrot_sanitation::mounts::SystemMounts;
+use bitrot_sanitation_core::clean::deny::{DenyList, is_linked_worktree};
+use bitrot_sanitation_core::clean::sanity::{SanityReport, run};
+use bitrot_sanitation_core::clean::{CleanEnv, CleanPlan, Effect, RefusalKey, Root};
+use bitrot_sanitation_core::config::Config;
+use bitrot_sanitation_core::error::{BrotError, ErrorCode};
+use bitrot_sanitation_core::ports::Ports;
+use bitrot_sanitation_core::types::CheckPorts;
+
+struct World {
+    base: PathBuf,
+    env: CleanEnv,
+    at: SystemFsAt,
+}
+
+impl World {
+    fn new(label: &str) -> Self {
+        let base = support::temp_dir(label);
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let data = home.join(".local/share/brot");
+        Self {
+            env: CleanEnv {
+                db_dir: data.clone(),
+                db_file: data.join("brot.db"),
+                uid: 501,
+                home,
+                data_dir: data,
+                config_paths: Vec::new(),
+            },
+            base,
+            at: SystemFsAt::new(),
+        }
+    }
+
+    fn run(&self, plan: &CleanPlan, config: &Config) -> Result<SanityReport, BrotError> {
+        let ports = CheckPorts {
+            local: Ports {
+                fs: &SystemFs,
+                git: &GitCli,
+            },
+            at: &self.at,
+            mounts: &SystemMounts,
+            git: &GitRunner,
+            env: &self.env,
+        };
+        run(plan, &ports, &DenyList::build(&self.env, config).unwrap())
+    }
+}
+
+fn plan(root: &Path) -> CleanPlan {
+    CleanPlan {
+        effects: vec![Effect::Quarantine {
+            root: root.to_path_buf(),
+        }],
+        roots: vec![Root {
+            path: root.to_path_buf(),
+            must_be_absent: false,
+        }],
+        ..CleanPlan::default()
+    }
+}
+
+fn worktree_plan(root: &Path, common: &Path) -> CleanPlan {
+    CleanPlan {
+        effects: vec![Effect::GitWorktreeRemove {
+            common_dir: common.to_path_buf(),
+            path: root.to_path_buf(),
+            force: false,
+            stale_entry: false,
+        }],
+        ..plan(root)
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "protocol.file.allow=always"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn repo(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("README"), b"r").unwrap();
+    git(dir, &["add", "README"]);
+    git(dir, &["commit", "-q", "-m", "one"]);
+}
+
+fn code(r: Result<SanityReport, BrotError>) -> ErrorCode {
+    r.unwrap_err().code
+}
+
+/// P05-TS03: `/etc` also matches `/private/etc` on macOS.
+#[cfg(target_os = "macos")]
+#[test]
+fn ts03_etc_matches_private_etc() {
+    let w = World::new("sanity-etc");
+    let list = DenyList::build(&w.env, &Config::default()).unwrap();
+    for p in ["/private/etc/hosts", "/etc/hosts", "/private/etc"] {
+        assert!(
+            list.matches(Path::new(p), &SystemFs).unwrap().is_some(),
+            "{p}"
+        );
+    }
+}
+
+/// P05-TS03: a symlinked `~/.ssh` matches through its target, and so does
+/// a `deny.paths` entry whose final component is a symlink.
+#[test]
+fn ts03_symlinked_entries_match_through_their_targets() {
+    let w = World::new("sanity-links");
+    let keys = w.base.join("keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    std::fs::write(keys.join("id"), b"k").unwrap();
+    std::os::unix::fs::symlink(&keys, w.env.home.join(".ssh")).unwrap();
+    assert_eq!(
+        code(w.run(&plan(&keys), &Config::default())),
+        ErrorCode::DenyList
+    );
+
+    let real = w.base.join("data/real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, w.env.home.join("link")).unwrap();
+    let mut c = Config::default();
+    c.deny.paths = vec!["~/link".into()];
+    assert_eq!(code(w.run(&plan(&real), &c)), ErrorCode::DenyList);
+    assert!(w.run(&plan(&real), &Config::default()).is_ok());
+}
+
+/// P05-TS03 (coordinator's reading of 6d): a link inside a tree that
+/// points into a denied area is `BROT506:escaping-symlink`, not
+/// `BROT505`, and its target is untouched; a source whose resolved
+/// directory components land under a deny entry is `BROT505`.
+#[test]
+fn ts03_a_link_into_a_denied_area_is_an_escaping_symlink() {
+    let w = World::new("sanity-escape");
+    let job = w.base.join("job");
+    std::fs::create_dir_all(job.join("bin")).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/env", job.join("bin/python")).unwrap();
+    std::os::unix::fs::symlink("../README", job.join("bin/inside")).unwrap();
+    std::fs::write(job.join("README"), b"r").unwrap();
+    let r = w.run(&plan(&job), &Config::default()).unwrap();
+    assert_eq!(r.refusals.len(), 1);
+    assert_eq!(r.refusals[0].key, RefusalKey::EscapingSymlink);
+    assert!(r.refusals[0].evidence[0].contains("bin/python"), "{r:?}");
+    assert_eq!(r.refusals[0].evidence.len(), 1, "{r:?}");
+    assert!(Path::new("/usr/bin/env").exists());
+
+    // A root reached through a symlinked parent that resolves under a
+    // deny entry: `~/.gnupg` through `link-home/.gnupg/x`.
+    let gnupg = w.env.home.join(".gnupg/x");
+    std::fs::create_dir_all(&gnupg).unwrap();
+    let alias = w.base.join("alias");
+    std::os::unix::fs::symlink(w.env.home.join(".gnupg"), &alias).unwrap();
+    assert_eq!(
+        code(w.run(&plan(&alias.join("x")), &Config::default())),
+        ErrorCode::DenyList
+    );
+}
+
+/// P05-TS03 on real git: a linked worktree, one nested below it under
+/// `.claude/worktrees/`, a submodule and a primary checkout.
+#[test]
+fn ts03_real_git_worktrees_submodules_and_repositories() {
+    let w = World::new("sanity-git");
+    let app = w.base.join("app");
+    repo(&app);
+    let wt = w.base.join("wt");
+    git(&app, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+    let nested = wt.join(".claude/worktrees/nested");
+    git(&app, &["worktree", "add", "-q", nested.to_str().unwrap()]);
+    let holder = w.base.join("holder");
+    repo(&holder);
+    git(
+        &holder,
+        &["submodule", "add", "-q", app.to_str().unwrap(), "sub"],
+    );
+    let sub = holder.join("sub");
+    let common = app.join(".git");
+
+    let ports = Ports {
+        fs: &SystemFs,
+        git: &GitCli,
+    };
+    assert!(is_linked_worktree(&ports, &wt).unwrap());
+    assert!(is_linked_worktree(&ports, &nested).unwrap());
+    assert!(!is_linked_worktree(&ports, &sub).unwrap());
+    assert!(!is_linked_worktree(&ports, &app).unwrap());
+
+    let none = Config::default();
+    // A directory object that is a linked worktree.
+    assert_eq!(code(w.run(&plan(&nested), &none)), ErrorCode::DenyList);
+    // A worktree plan with a worktree nested below its root.
+    let e = w.run(&worktree_plan(&wt, &common), &none).unwrap_err();
+    assert_eq!(e.code, ErrorCode::DenyList);
+    assert!(e.message.contains("lies inside it"), "{e:?}");
+    // Without it, the worktree plan passes: a linked worktree registered
+    // as `worktree` is not a repository root.
+    git(&app, &["worktree", "remove", nested.to_str().unwrap()]);
+    assert!(w.run(&worktree_plan(&wt, &common), &none).is_ok());
+    // A linked worktree contained in a directory plan.
+    let outer = w.base.join("outer");
+    git(
+        &app,
+        &["worktree", "add", "-q", outer.join("in").to_str().unwrap()],
+    );
+    assert_eq!(code(w.run(&plan(&outer), &none)), ErrorCode::DenyList);
+    // A submodule is not a linked worktree.
+    assert!(w.run(&plan(&sub), &none).is_ok());
+    // A primary repository root, and its git directory, refuse ...
+    for root in [app.clone(), common.clone(), common.join("objects")] {
+        assert_eq!(
+            code(w.run(&plan(&root), &none)),
+            ErrorCode::DenyList,
+            "{root:?}"
+        );
+    }
+    // A link to the checkout inside a tree is an escaping symlink, not a
+    // repository root; a symlink root to it is matched where it lies.
+    let tree = w.base.join("links");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::os::unix::fs::symlink(&app, tree.join("app")).unwrap();
+    let r = w.run(&plan(&tree), &none).unwrap();
+    assert_eq!(r.refusals[0].key, RefusalKey::EscapingSymlink);
+    assert!(w.run(&plan(&tree.join("app")), &none).is_ok());
+    // ... until it is unprotected; the walk then includes its `.git`.
+    // (Its linked worktrees live outside it, so none is nested.)
+    let mut c = Config::default();
+    c.deny.unprotect = vec![app.to_str().unwrap().to_owned()];
+    let r = w.run(&plan(&app), &c).unwrap();
+    let m = r.manifests[0].1.as_ref().unwrap();
+    assert!(m.entries.iter().any(|e| e.rel.starts_with(".git")));
+}
+
+/// Coordinator's decision, through the binary: a `directory` object that
+/// holds a bare repository refuses with `BROT505` in `quarantine` and in
+/// `hard` mode and nothing is moved; a bare repository as the object
+/// refuses too; unprotecting it by exact path lets its clean through.
+#[test]
+fn a_bare_repository_refuses_in_every_mode() {
+    use support::brot::Sandbox;
+    let sb = Sandbox::new("sanity-bare");
+    let holder = sb.dir.join("work/holder");
+    let bare = holder.join("project.git");
+    std::fs::create_dir_all(&holder).unwrap();
+    git(&holder, &["init", "-q", "--bare", "project.git"]);
+    assert!(bare.join("HEAD").is_file());
+    let brot = |args: &[&str]| {
+        // An agent caller: its registration needs no validation.
+        let out = sb
+            .cmd(args)
+            .env("CLAUDE_CODE_SESSION_ID", "s-bare")
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    for (path, id) in [(&holder, "obj_1"), (&bare, "obj_2")] {
+        let (c, err) = brot(&[
+            "object",
+            "register",
+            path.to_str().unwrap(),
+            "--type",
+            "directory",
+        ]);
+        assert_eq!(c, 0, "{err}");
+        for mode in ["quarantine", "hard"] {
+            let (c, err) = brot(&["object", "clean", id, "--mode", mode, "--yes"]);
+            assert_eq!(c, 5, "{id} {mode}: {err}");
+            assert!(err.contains("BROT505"), "{id} {mode}: {err}");
+            assert!(bare.join("HEAD").is_file(), "{id} {mode}: nothing moved");
+        }
+    }
+    let config = sb.dir.join("config/brot/brot_config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        format!("[deny]\nunprotect = [\"{}\"]\n", bare.display()),
+    )
+    .unwrap();
+    let (c, err) = brot(&["object", "clean", "obj_2", "--mode", "quarantine", "--yes"]);
+    assert_eq!(c, 0, "{err}");
+    assert!(
+        !bare.exists(),
+        "the unprotected clean moved it to quarantine"
+    );
+}
+
+/// Coordinator's decision, on real git and through the binary: the work
+/// tree of a `git init --separate-git-dir` repository refuses with
+/// `BROT505` as the object and as content of a walked directory, in
+/// `quarantine` and `hard` mode, and nothing moves; unprotecting it by
+/// exact path lets a clean of its holder through.
+#[test]
+fn a_separate_git_dir_work_tree_refuses_in_every_mode() {
+    use support::brot::Sandbox;
+    let sb = Sandbox::new("sanity-sepgit");
+    let holder = sb.dir.join("work/holder");
+    let repo = holder.join("repo");
+    let data = sb.dir.join("gitdata");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(
+        &repo,
+        &["init", "-q", "--separate-git-dir", data.to_str().unwrap()],
+    );
+    std::fs::write(repo.join("README"), b"r").unwrap();
+    git(&repo, &["add", "README"]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    assert!(repo.join(".git").is_file());
+    let brot = |args: &[&str]| {
+        let out = sb
+            .cmd(args)
+            .env("CLAUDE_CODE_SESSION_ID", "s-sepgit")
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // The work tree itself as the object, then its holder.
+    for (path, id) in [(&repo, "obj_1"), (&holder, "obj_2")] {
+        let (c, err) = brot(&[
+            "object",
+            "register",
+            path.to_str().unwrap(),
+            "--type",
+            "directory",
+        ]);
+        assert_eq!(c, 0, "{err}");
+        for mode in ["quarantine", "hard"] {
+            let (c, err) = brot(&["object", "clean", id, "--mode", mode, "--yes"]);
+            assert_eq!(c, 5, "{id} {mode}: {err}");
+            assert!(err.contains("BROT505"), "{id} {mode}: {err}");
+            assert!(repo.join("README").is_file(), "{id} {mode}: nothing moved");
+        }
+    }
+    let config = sb.dir.join("config/brot/brot_config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        format!("[deny]\nunprotect = [\"{}\"]\n", repo.display()),
+    )
+    .unwrap();
+    let (c, err) = brot(&["object", "clean", "obj_1", "--mode", "quarantine", "--yes"]);
+    assert_eq!(c, 0, "{err}");
+    assert!(
+        !repo.exists(),
+        "the unprotected clean moved it to quarantine"
+    );
+    assert!(
+        data.join("HEAD").is_file(),
+        "the git directory is untouched"
+    );
+}
+
+/// Review 3 (R3-M1), on real git: a live linked worktree with a checked-out
+/// submodule, itself holding a nested submodule, raises nothing from the
+/// submodules in stage 6 (their git directories live under the worktree's
+/// administrative entry, `<common>/worktrees/<wt>/modules/`), as a
+/// worktree plan and as a directory plan of the submodule checkout.
+#[test]
+fn r3_a_worktree_with_checked_out_submodules_passes_stage_6() {
+    let w = World::new("sanity-wt-sub");
+    let inner = w.base.join("inner");
+    repo(&inner);
+    let lib = w.base.join("lib");
+    repo(&lib);
+    git(
+        &lib,
+        &["submodule", "add", "-q", inner.to_str().unwrap(), "inner"],
+    );
+    git(&lib, &["commit", "-q", "-m", "add inner"]);
+    let app = w.base.join("app");
+    repo(&app);
+    git(
+        &app,
+        &["submodule", "add", "-q", lib.to_str().unwrap(), "lib"],
+    );
+    git(&app, &["commit", "-q", "-m", "add lib"]);
+    let wt = w.base.join("wt");
+    git(&app, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+    git(&wt, &["submodule", "update", "-q", "--init", "--recursive"]);
+    assert!(wt.join("lib/.git").is_file());
+    assert!(wt.join("lib/inner/.git").is_file());
+
+    let none = Config::default();
+    let r = w
+        .run(&worktree_plan(&wt, &app.join(".git")), &none)
+        .unwrap();
+    assert!(r.refusals.is_empty(), "{r:?}");
+    for root in [wt.join("lib"), wt.join("lib/inner")] {
+        assert!(w.run(&plan(&root), &none).is_ok(), "{root:?}");
+    }
+    // The same submodule checkout in the primary work tree, for contrast.
+    git(
+        &app,
+        &["submodule", "update", "-q", "--init", "--recursive"],
+    );
+    assert!(w.run(&plan(&app.join("lib")), &none).is_ok());
+}
