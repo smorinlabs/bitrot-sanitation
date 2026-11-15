@@ -1,2 +1,407 @@
-//! The object-type contract suite (design §6.3). Placeholder until the
-//! fakes land in this commit series.
+//! `assert_object_type_contract` (design §6.3): the properties every
+//! `ObjectType` must hold, run against the recording fakes. Frozen by the
+//! foundation; each type adds one fixtures file under `crates/core/tests/`
+//! (`contract_misc.rs` for `custom` and `cloud`, `contract_path.rs` lane B,
+//! `contract_branch.rs` lane C1, `contract_worktree.rs` lane C2).
+//!
+//! C6 runs through the clean service (lane D) and the integration tests;
+//! the registry-wide C3 and C8 tests and the C1 proptests stay in
+//! `types/tests.rs`.
+
+use std::path::PathBuf;
+
+use super::{
+    CheckPorts, ClaimedItem, Condition, ExecCx, Existence, ObjectType, ObjectView, PlanPorts,
+    RawLocator, Tri,
+};
+use crate::clean::{CleanEnv, CleanPlan, Effect, RefusalKey};
+use crate::config::DeleteMode;
+use crate::fakes::{
+    FakeCheckpoints, FakeForge, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun, FakeLocks,
+    FakeSignals, FakeTrash, FixedClock, FixedTokens, FsOp, RecordingHost,
+};
+use crate::model::{ObjectId, QuarantineItemId, Status};
+use crate::ports::{CleanPorts, EvalPorts, GitClass, Ports};
+
+/// Every fake one contract case runs against.
+pub struct ContractWorld {
+    /// Filesystem (every filesystem port and the mount table).
+    pub fs: FakeFs,
+    /// Semantic git.
+    pub git: FakeGit,
+    /// Argument-level git.
+    pub git_run: FakeGitRun,
+    /// The P03 forge (evaluation).
+    pub forge: FakeForge,
+    /// The P05 forge effects.
+    pub forge_effects: FakeForgeEffects,
+    /// The Trash.
+    pub trash: FakeTrash,
+    /// Locks.
+    pub locks: FakeLocks,
+    /// Signals.
+    pub signals: FakeSignals,
+    /// Tokens.
+    pub tokens: FixedTokens,
+    /// Checkpoints.
+    pub checkpoints: FakeCheckpoints,
+    /// The pipeline's environment.
+    pub env: CleanEnv,
+    /// The clock.
+    pub clock: FixedClock,
+}
+
+impl Default for ContractWorld {
+    fn default() -> Self {
+        let fs = FakeFs::new();
+        fs.dir("/db/quarantine").dir("/home/u").dir("/w");
+        Self {
+            fs,
+            git: FakeGit::new(),
+            git_run: FakeGitRun::new(),
+            forge: FakeForge::new(),
+            forge_effects: FakeForgeEffects::new(),
+            trash: FakeTrash::new(),
+            locks: FakeLocks::new(),
+            signals: FakeSignals::new(),
+            tokens: FixedTokens::new(),
+            checkpoints: FakeCheckpoints::new(),
+            env: CleanEnv {
+                db_dir: PathBuf::from("/db"),
+                db_file: PathBuf::from("/db/brot.db"),
+                uid: FakeFs::UID,
+                home: PathBuf::from("/home/u"),
+                data_dir: PathBuf::from("/home/u/.local/share/brot"),
+                config_paths: Vec::new(),
+            },
+            clock: FixedClock::default_start(),
+        }
+    }
+}
+
+impl ContractWorld {
+    /// The P02 local ports.
+    #[must_use]
+    pub fn ports(&self) -> Ports<'_> {
+        Ports {
+            fs: &self.fs,
+            git: &self.git,
+        }
+    }
+
+    /// The evaluation ports.
+    #[must_use]
+    pub fn eval_ports(&self) -> EvalPorts<'_> {
+        EvalPorts {
+            local: self.ports(),
+            forge: &self.forge,
+        }
+    }
+
+    /// The `check` ports.
+    #[must_use]
+    pub fn check_ports(&self) -> CheckPorts<'_> {
+        CheckPorts {
+            local: self.ports(),
+            at: &self.fs,
+            mounts: &self.fs,
+            git: &self.git_run,
+            env: &self.env,
+        }
+    }
+
+    /// The `plan_clean` ports.
+    #[must_use]
+    pub fn plan_ports(&self) -> PlanPorts<'_> {
+        PlanPorts {
+            check: self.check_ports(),
+            forge: &self.forge_effects,
+        }
+    }
+
+    /// Every clean port.
+    #[must_use]
+    pub fn clean_ports(&self) -> CleanPorts<'_> {
+        CleanPorts {
+            at: &self.fs,
+            fs: &self.fs,
+            mounts: &self.fs,
+            git: &self.git_run,
+            forge: &self.forge_effects,
+            trash: &self.trash,
+            locks: &self.locks,
+            signals: &self.signals,
+            tokens: &self.tokens,
+            checkpoints: &self.checkpoints,
+            env: &self.env,
+        }
+    }
+}
+
+/// What a successful `execute` leaves behind (C7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Post {
+    /// `locate` returns `Gone` (`file`, `directory`, `worktree`, local
+    /// `branch`).
+    Gone,
+    /// `locate` reports the same existence as before (`pr`, a remote
+    /// `branch`, `cloud`, `custom`).
+    Unchanged,
+}
+
+/// One clean a fixture runs end to end through `check`, `plan_clean` and
+/// `execute`.
+pub struct CleanCase {
+    /// A name for failure messages.
+    pub label: &'static str,
+    /// Builds the world the case runs in.
+    pub world: fn() -> ContractWorld,
+    /// The object's raw locator.
+    pub raw: RawLocator,
+    /// The mode passed to `plan_clean`.
+    pub mode: DeleteMode,
+    /// The keys stage 7 clears (each must be overridable).
+    pub cleared: Vec<RefusalKey>,
+    /// C7.
+    pub post: Post,
+}
+
+/// A type's fixtures.
+pub struct TypeFixtures {
+    /// Builds a world for the C1 and C2 cases.
+    pub world: fn() -> ContractWorld,
+    /// Inputs the type accepts (C1, C2).
+    pub raws: Vec<RawLocator>,
+    /// End-to-end cleans (C4, C5, C7, C9).
+    pub cleans: Vec<CleanCase>,
+}
+
+/// Run every property of design §6.3 but C6 for the type `make` builds.
+///
+/// # Panics
+/// On the first property the type does not hold.
+pub fn assert_object_type_contract<T: ObjectType>(
+    label: &str,
+    make: impl Fn() -> T,
+    fixtures: &TypeFixtures,
+) {
+    for raw in &fixtures.raws {
+        canonicalize_is_idempotent_and_local(label, &make(), &(fixtures.world)(), raw);
+    }
+    only_declared_conditions(label, &make());
+    for case in &fixtures.cleans {
+        clean_case(label, &make(), case);
+    }
+}
+
+/// C1 and C2.
+fn canonicalize_is_idempotent_and_local(
+    label: &str,
+    t: &dyn ObjectType,
+    w: &ContractWorld,
+    raw: &RawLocator,
+) {
+    let once = t
+        .canonicalize(raw, &w.ports())
+        .unwrap_or_else(|e| panic!("{label}: C1 canonicalize {raw:?}: {e:?}"));
+    let again = t
+        .canonicalize(raw, &w.ports())
+        .unwrap_or_else(|e| panic!("{label}: C1 canonicalize again: {e:?}"));
+    assert_eq!(once, again, "{label}: C1 deterministic");
+    let mut re = raw.clone();
+    re.input = once
+        .fields
+        .get("path")
+        .or_else(|| once.fields.get("url"))
+        .or_else(|| once.fields.get("value"))
+        .cloned()
+        .unwrap_or_else(|| once.display().to_owned());
+    if let Ok(twice) = t.canonicalize(&re, &w.ports()) {
+        assert_eq!(twice, once, "{label}: C1 idempotent");
+    }
+    let _ = t.locate(&once, &w.ports());
+    assert!(w.forge.calls().is_empty(), "{label}: C2 forge called");
+    assert!(
+        w.forge_effects.calls().is_empty(),
+        "{label}: C2 forge effects called"
+    );
+    assert!(w.git_run.calls().is_empty(), "{label}: C2 git run called");
+    assert!(w.fs.mutations().is_empty(), "{label}: C2 a mutation");
+}
+
+/// C8 for one type.
+fn only_declared_conditions(label: &str, t: &dyn ObjectType) {
+    let w = ContractWorld::default();
+    for &kind in crate::model::ConditionKind::ALL {
+        if t.conditions().contains(&kind) {
+            continue;
+        }
+        let got = t.evaluate(
+            &Condition {
+                kind,
+                reference: "x",
+            },
+            &w.eval_ports(),
+        );
+        assert!(
+            matches!(got, Tri::Unknown(_)),
+            "{label}: C8 {kind}: {got:?}"
+        );
+    }
+    assert!(w.forge.calls().is_empty(), "{label}: C8 touched the forge");
+}
+
+/// C4, C5, C7 and C9 for one case.
+fn clean_case(label: &str, t: &dyn ObjectType, case: &CleanCase) {
+    let label = format!("{label}/{}", case.label);
+    let w = (case.world)();
+    let loc = t
+        .canonicalize(&case.raw, &w.ports())
+        .unwrap_or_else(|e| panic!("{label}: canonicalize: {e:?}"));
+    let before = t.locate(&loc, &w.ports()).ok();
+    let obj = ObjectView {
+        id: ObjectId(1),
+        locator: &loc,
+        stored: Status::Active,
+    };
+    let check = t
+        .check(&obj, &w.check_ports())
+        .unwrap_or_else(|e| panic!("{label}: check: {e:?}"));
+    for r in &check.refusals {
+        assert!(
+            case.cleared.contains(&r.key),
+            "{label}: C9 the fixture must clear {} to execute",
+            r.key
+        );
+        assert!(
+            !r.key.never_overridable(),
+            "{label}: C9 {} cannot be cleared",
+            r.key
+        );
+    }
+    let p1 = t
+        .plan_clean(&obj, case.mode, &w.plan_ports())
+        .unwrap_or_else(|e| panic!("{label}: plan_clean: {e:?}"));
+    let p2 = t
+        .plan_clean(&obj, case.mode, &w.plan_ports())
+        .unwrap_or_else(|e| panic!("{label}: plan_clean again: {e:?}"));
+    assert_eq!(p1, p2, "{label}: C5 two plans differ");
+    assert!(
+        w.fs.mutations().is_empty(),
+        "{label}: C5 plan_clean mutated"
+    );
+    assert!(
+        w.git_run
+            .calls()
+            .iter()
+            .all(|c| matches!(c.class, GitClass::Read | GitClass::Completeness)),
+        "{label}: C5 plan_clean ran a writing git call"
+    );
+    assert!(
+        w.forge_effects
+            .calls()
+            .iter()
+            .all(|(verb, _)| verb == "view"),
+        "{label}: C5 plan_clean closed a PR"
+    );
+    let approved = p1.clone().approve(&case.cleared);
+    let host = RecordingHost::new();
+    let ports = w.clean_ports();
+    let token = "0".repeat(32);
+    let quarantines = p1
+        .effects
+        .iter()
+        .any(|e| matches!(e, Effect::Quarantine { .. } | Effect::Unlink { .. }));
+    let cx = ExecCx {
+        ports: &ports,
+        host: &host,
+        object: obj.id,
+        type_key: t.key(),
+        item: quarantines.then_some(ClaimedItem {
+            id: QuarantineItemId(1),
+            attempt_token: &token,
+        }),
+        clock: &w.clock,
+        brot_version: "0.5.0",
+    };
+    let outcome = t
+        .execute(&approved, &cx)
+        .unwrap_or_else(|e| panic!("{label}: C9 execute failed: {e:?}"));
+    footprint(&label, &w, &p1);
+    if !p1.claims() {
+        assert!(
+            outcome.end.is_none(),
+            "{label}: a print-only plan finishes nothing"
+        );
+        assert!(
+            w.fs.mutations().is_empty(),
+            "{label}: C7 a print-only plan mutated"
+        );
+    }
+    let after = t.locate(&loc, &w.ports()).ok();
+    match case.post {
+        Post::Gone => assert_eq!(after, Some(Existence::Gone), "{label}: C7"),
+        Post::Unchanged => assert_eq!(after, before, "{label}: C7"),
+    }
+}
+
+/// C4: every filesystem mutation is under a root, its parent, or a planned
+/// area; a rename is a capture or a move back; a git write needs a git
+/// footprint; a PR is closed only by `GhPrClose`; nothing is fetched or
+/// pushed.
+fn footprint(label: &str, w: &ContractWorld, plan: &CleanPlan) {
+    let allowed: Vec<PathBuf> = plan
+        .roots
+        .iter()
+        .map(|r| r.path.clone())
+        .chain(plan.captures.iter().map(|c| c.area_dir.clone()))
+        .chain(
+            plan.roots
+                .iter()
+                .filter_map(|r| r.path.parent().map(PathBuf::from)),
+        )
+        .collect();
+    let inside = |p: &PathBuf| allowed.iter().any(|a| p.starts_with(a));
+    for call in w.fs.mutations() {
+        assert!(
+            inside(&call.path) && call.to.as_ref().is_none_or(inside),
+            "{label}: C4 {call:?} outside the plan"
+        );
+        if call.op == FsOp::RenameExcl {
+            assert!(
+                plan.captures
+                    .iter()
+                    .any(|c| c.root == call.path || call.to.as_ref() == Some(&c.root)),
+                "{label}: C4 a rename that is not a capture or a move back: {call:?}"
+            );
+        }
+    }
+    let writes = w
+        .git_run
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c.class, GitClass::Write | GitClass::WorktreeRemove))
+        .count();
+    if plan.git.is_none() {
+        assert_eq!(writes, 0, "{label}: C4 a git write without a git footprint");
+    }
+    let closes = w
+        .forge_effects
+        .calls()
+        .into_iter()
+        .filter(|(verb, _)| verb == "close")
+        .count();
+    let planned = plan
+        .effects
+        .iter()
+        .filter(|e| matches!(e, Effect::GhPrClose { .. }))
+        .count();
+    assert_eq!(closes, planned, "{label}: C4 PR closes");
+    assert!(
+        w.git_run
+            .calls()
+            .iter()
+            .all(|c| !matches!(c.args.first().map(String::as_str), Some("fetch" | "push"))),
+        "{label}: C4 brot fetches and pushes nothing"
+    );
+}
