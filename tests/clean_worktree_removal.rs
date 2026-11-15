@@ -952,13 +952,13 @@ mod slow {
         let origin = root.join("origin.git");
         git(
             &work,
-            &["remote", "add", "origin", origin.to_str().unwrap()],
+            &["remote", "add", "origin", origin.to_str().expect("utf-8")],
         );
         git(&work, &["push", "-q", "origin", "main"]);
         let wt = root.join("wt");
         git(
             &work,
-            &["worktree", "add", "-q", "-b", "topic", wt.to_str().unwrap()],
+            &["worktree", "add", "-q", "-b", "topic", wt.to_str().expect("utf-8")],
         );
         write(&wt, "t.txt", "t\n");
         commit_all(&wt, "topic");
