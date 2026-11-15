@@ -170,3 +170,45 @@ fn ts15_doctor_fix_leaves_a_locked_object_alone() {
     assert_eq!(w.status(id), Status::Active);
     assert!(sb.dir.join("w/job/a").exists());
 }
+
+/// FR-STAT-9: a report-only `doctor` over a registry with a `cleaning`
+/// object and a `held` row writes nothing to `<db-dir>/locks/`: absent
+/// stays absent. `--fix` then takes the locks.
+#[test]
+fn report_only_doctor_creates_no_lock_file() {
+    let sb = Sandbox::new("dr-nolock");
+    let w = Real::new(&sb.dir);
+    std::fs::create_dir_all(sb.dir.join("w/job")).expect("test step");
+    std::fs::write(sb.dir.join("w/job/a"), b"a").expect("test step");
+    std::fs::write(sb.dir.join("w/held"), b"h").expect("test step");
+    // The held row first: a hook's panic below poisons the world's hooks.
+    let (held, out) = w.clean(&sb.dir.join("w/held"), "file", DeleteMode::Quarantine);
+    out.expect("test step");
+    assert_eq!(w.status(held), Status::Quarantined);
+    w.on(Checkpoint::AfterCaptureRename, || panic!("killed"));
+    let job = sb.dir.join("w/job");
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        w.clean(&job, "directory", DeleteMode::Quarantine)
+    }));
+    assert!(r.is_err());
+    let id = ObjectId(2);
+    claim(&w, id, DeleteMode::Quarantine);
+    let locks = w.env.db_dir.join("locks");
+    assert!(!locks.exists());
+    let db = w.env.db_file.clone();
+    let out = sb.cmd(&["doctor"]).env("BROT_DB", &db).assert().success();
+    assert!(stdout(&out).contains("moved-back-and-released"));
+    assert!(
+        !locks.exists(),
+        "report-only doctor created {}",
+        locks.display()
+    );
+    assert_eq!(w.status(id), Status::Cleaning);
+    sb.cmd(&["doctor", "--fix"])
+        .env("BROT_DB", &db)
+        .assert()
+        .success();
+    assert!(locks.exists());
+    assert_eq!(w.status(id), Status::Active);
+    assert_eq!(w.status(held), Status::Quarantined);
+}

@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::json;
 
+use super::quarantine::areas_of;
 use super::{Actor, Services, require_object};
 use crate::clean::git::{ref_exists, worktree_listed};
-use crate::clean::quarantine::layout::Place;
 use crate::clean::quarantine::sweep::{self, SweepScope};
 use crate::clean::quarantine::{capture, delete, identity};
 use crate::clean::recovery::{
@@ -26,8 +26,7 @@ use crate::clean::{Checkpoint, End};
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, ClaimRow, ObjectId, ObjectRow, QuarantineMarker, QuarantineRow, QuarantineState,
-    Source, Status,
+    Action, ClaimRow, ObjectId, ObjectRow, QuarantineMarker, QuarantineRow, QuarantineState, Status,
 };
 use crate::ports::{CleanPorts, FsPort, LockMode, LockName};
 use crate::store::{self, StoreTx};
@@ -135,26 +134,23 @@ fn no_row() -> BrotError {
     BrotError::new(ErrorCode::Unexpected, "recovery needs the quarantine row")
 }
 
-/// The areas a row of this registry can have used: the central one, the
-/// one its item path names, and the beside-item area of its original
-/// path's parent (design §8.3 "Empty directories").
-pub(super) fn areas_of(
-    object: ObjectId,
-    row: Option<&QuarantineRow>,
-    original: Option<&Path>,
-    env: &crate::clean::CleanEnv,
-) -> Vec<PathBuf> {
+/// The areas an object without a live row can have used: the central
+/// one and the beside-item area of its locator path's parent.
+fn areas_without_row(original: Option<&Path>, env: &crate::clean::CleanEnv) -> Vec<PathBuf> {
     let mut v = vec![env.central_area()];
-    if let Some(r) = row
-        && let Ok(p) = Place::parse(Path::new(&r.quarantine_path), object, r.id, env)
-    {
-        v.push(p.area);
-    }
     if let Some(parent) = original.and_then(Path::parent) {
         v.push(parent.join(env.beside_area_name()));
     }
-    v.dedup();
     v
+}
+
+/// The areas a sweep for `g` looks in: lane B's [`areas_of`] for its row,
+/// else the areas its locator path can have used.
+fn sweep_areas(g: &Gathered, env: &crate::clean::CleanEnv) -> Vec<PathBuf> {
+    g.row.as_ref().map_or_else(
+        || areas_without_row(g.original().as_deref(), env),
+        |r| areas_of(r, env),
+    )
 }
 
 impl Gathered {
@@ -300,8 +296,8 @@ impl Services<'_> {
         Ok(store::read(self.store, |r| r.claim(id))?.map_or(id, |c| c.leader_id))
     }
 
-    /// What `--fix` would do for `id`, read under its lock, changing
-    /// nothing (the report-only `doctor`).
+    /// What `--fix` would do for `id`, changing nothing (the report-only
+    /// `doctor`): no lock is taken and no lock file is created.
     ///
     /// # Errors
     /// The lock or a fact cannot be read; storage failure.
@@ -311,12 +307,14 @@ impl Services<'_> {
         ports: &CleanPorts<'_>,
     ) -> Result<Recovered, BrotError> {
         let leader = self.leader_of(id)?;
-        let guard = ports
+        // Report-only writes nothing (FR-STAT-9), lock files included: it
+        // asks whether another process holds the lock and takes none.
+        let held = ports
             .locks
-            .try_lock(LockName::Object(leader), LockMode::Exclusive)
+            .held_elsewhere(LockName::Object(leader))
             .map_err(|e| io(&ports.env.locks_dir(), &e))?;
         let g = self.gather(id)?;
-        let a = self.decide_with_probes(&g, guard.is_some(), ports)?;
+        let a = self.decide_with_probes(&g, !held, ports)?;
         Ok(Recovered {
             leader: id,
             action: label(a).to_owned(),
@@ -374,7 +372,7 @@ impl Services<'_> {
         let done = if decided.changes_nothing() {
             decided
         } else {
-            self.execute(actor, &g, decided, ports, &mut notes)?
+            self.execute(caller, actor, &g, decided, ports, &mut notes)?
         };
         let changed = !done.changes_nothing();
         if changed {
@@ -414,7 +412,7 @@ impl Services<'_> {
                         format!("interrupted; {id} was not declared lost"),
                     ));
                 }
-                self.assume_lost_tx(actor, &g, done, reason)
+                self.assume_lost_tx(caller, &g, done, reason)
             }
         }
     }
@@ -424,6 +422,7 @@ impl Services<'_> {
     /// [`Act::on_failure`] says).
     fn execute(
         &self,
+        caller: &Caller,
         actor: Actor,
         g: &Gathered,
         a: Act,
@@ -495,7 +494,9 @@ impl Services<'_> {
                         notes.extend(rep.left.iter().map(|p| format!("left: {}", p.display())));
                         let now = self.now();
                         store::write(self.store, |tx| {
-                            self.purged_held(tx, actor, r, &now)?;
+                            // Lane B's rule: the row `purged`, the object `cleaned` unless
+                            // something was recorded after the hold (by the action log).
+                            self.purged_tx(tx, caller, r, &now)?;
                             self.fixed(tx, actor, id, a, Some(r), &now)
                         })?;
                     }
@@ -679,62 +680,6 @@ impl Services<'_> {
         })
     }
 
-    /// Step 5 of a purge, for a `held` row whose deletion recovery
-    /// finished: the row `purged`, the object `cleaned` unless a
-    /// registration arrived after `moved_at` (design §3.4 revival), and a
-    /// `purge` action. The same rule as `quarantine purge`'s.
-    fn purged_held(
-        &self,
-        tx: &mut dyn StoreTx,
-        actor: Actor,
-        row: &QuarantineRow,
-        now: &str,
-    ) -> Result<(), BrotError> {
-        tx.set_quarantine_state(row.id, QuarantineState::Purged, now)?;
-        let moved = row.moved_at.as_deref().unwrap_or("");
-        let newer: Vec<Source> = tx
-            .registrations(row.object_id)?
-            .into_iter()
-            .filter(|r| r.created_at.as_str() > moved)
-            .map(|r| r.source)
-            .collect();
-        if newer.is_empty() {
-            Self::refresh(
-                tx,
-                row.object_id,
-                Some((Status::Cleaned, "purged from quarantine")),
-                None,
-                true,
-                now,
-            )?;
-        } else {
-            let nv = newer
-                .iter()
-                .all(|s| matches!(s, Source::Hook | Source::Unattributed));
-            Self::refresh(
-                tx,
-                row.object_id,
-                Some((Status::Active, "registered again while quarantined")),
-                nv.then_some(true),
-                true,
-                now,
-            )?;
-        }
-        self.log(
-            tx,
-            actor,
-            Action::Purge,
-            Some(row.object_id),
-            &json!({
-                "item": row.id.0,
-                "quarantine_path": row.quarantine_path,
-                "outcome": "recovered",
-            }),
-            now,
-        )
-        .map(drop)
-    }
-
     /// Every attempt directory under `<area>/<machine_id>/<obj-id>/` of
     /// both areas, reported and never deleted ("Missing rows", row 2).
     fn attempt_dirs(&self, g: &Gathered, ports: &CleanPorts<'_>) -> Vec<String> {
@@ -743,7 +688,7 @@ impl Services<'_> {
         };
         let original = g.original();
         let mut out = Vec::new();
-        for area in areas_of(g.object.id, None, original.as_deref(), ports.env) {
+        for area in areas_without_row(original.as_deref(), ports.env) {
             let dir = area.join(&mid).join(g.object.id.0.to_string());
             if let Ok(entries) = FsPort::dir_entries(self.ports.fs, &dir) {
                 for (name, _) in entries {
@@ -760,10 +705,9 @@ impl Services<'_> {
     /// "Empty directories" for the areas this object's row can have used,
     /// under the lock the caller holds.
     fn sweep_rows(&self, g: &Gathered, ports: &CleanPorts<'_>, notes: &mut Vec<String>) {
-        let original = g.original();
         let scope = SweepScope {
             object: Some(g.object.id),
-            areas: areas_of(g.object.id, g.row.as_ref(), original.as_deref(), ports.env),
+            areas: sweep_areas(g, ports.env),
         };
         if let Ok(rep) = store::read(self.store, |r| sweep::run(&scope, ports, r)) {
             notes.extend(
@@ -797,12 +741,7 @@ impl Services<'_> {
             };
             let mut areas = Vec::new();
             for r in rows.iter().filter(|r| r.object_id == row.object_id) {
-                areas.extend(areas_of(
-                    r.object_id,
-                    Some(r),
-                    Some(Path::new(&r.original_path)),
-                    ports.env,
-                ));
+                areas.extend(areas_of(r, ports.env));
             }
             let scope = SweepScope {
                 object: Some(row.object_id),
@@ -823,7 +762,7 @@ impl Services<'_> {
     /// No file is moved or deleted.
     fn assume_lost_tx(
         &self,
-        actor: Actor,
+        caller: &Caller,
         g: &Gathered,
         reported: Act,
         reason: &str,
@@ -869,6 +808,9 @@ impl Services<'_> {
                 }
             }
             tx.delete_claims(id)?;
+            // An explicit write: the caller's session is created or revived
+            // and recorded (coordinator's decision), unlike plain recovery.
+            let actor = self.actor(tx, caller, &now)?;
             self.log(tx, actor, Action::DoctorFix, Some(id), &detail, &now)
                 .map(drop)
         })?;

@@ -20,7 +20,7 @@ use crate::fakes::{
     FakeCheckpoints, FakeForge, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun, FakeHarnessConfig,
     FakeLiveness, FakeLocks, FakeSignals, FakeTrash, FixedClock, FixedTokens, FsOp,
 };
-use crate::model::{NewObject, NewQuarantineItem, QuarantineItemId, format_ts};
+use crate::model::{NewObject, NewQuarantineItem, QuarantineItemId, Source, format_ts};
 use crate::ports::{
     CheckpointPort, Clock, FsAtPort, GitEnd, GitOutput, OpenDir, Ports, SignalPort,
 };
@@ -1486,4 +1486,45 @@ fn doctor_assume_lost_writes_nothing_when_the_scope_is_refused() {
     let e = w.svc().doctor(&human(), &req).unwrap_err();
     assert_eq!(e.code, ErrorCode::NotFound);
     assert_eq!(w.snapshot(), before);
+}
+
+/// `--assume-lost` is an explicit write: a first-seen calling session is
+/// created and its `doctor-fix` action names it (coordinator's decision).
+#[test]
+fn ts26_assume_lost_records_its_calling_session() {
+    let w = World::new();
+    let id = quarantined(&w);
+    let row = w.live(id).unwrap();
+    w.fs.remove(&row.quarantine_path);
+    let caller = Caller {
+        session: Some(crate::context::SessionRef::Harness(
+            crate::model::Harness::ClaudeCode,
+            "first-seen".to_owned(),
+        )),
+        source: Source::Agent,
+    };
+    w.svc()
+        .recover(&caller, id, &w.ports(), Some("lost"))
+        .unwrap();
+    let action = store::read(&w.store, |r| r.actions(Some(id)))
+        .unwrap()
+        .into_iter()
+        .rfind(|a| a.action == Action::DoctorFix)
+        .unwrap();
+    assert!(action.session_id.is_some(), "{action:?}");
+    assert_eq!(action.trust, Source::Agent);
+}
+
+/// Report-only recovery takes no lock (FR-STAT-9).
+#[test]
+fn report_only_recovery_takes_no_lock() {
+    let w = World::new();
+    let id = crashed(&w, Checkpoint::AfterCaptureRename, DeleteMode::Quarantine);
+    w.svc().recovery_plan(id, &w.ports()).unwrap();
+    assert!(!w.locks.held(LockName::Object(id)));
+    w.locks.held_elsewhere(LockName::Object(id));
+    assert_eq!(
+        w.svc().recovery_plan(id, &w.ports()).unwrap().action,
+        "lock-held"
+    );
 }
