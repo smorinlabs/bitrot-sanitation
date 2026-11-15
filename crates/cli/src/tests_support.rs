@@ -1515,13 +1515,15 @@ fn doctor_sessions_cleaning_and_discover_sections() {
         without_hook_sections(&h.ok(&["brot", "doctor", "--discover"])),
         "obj_1  stored=active  computed=active  (orphaned: no active session has it)  fix recommended\n\
          obj_2  stored=cleaning  computed=cleaning  ok\n\
-         \x20 note: stuck in cleaning; recovery of objects stuck in cleaning is not available yet (it arrives with clean, P05)\n\
+         \x20 note: stuck in cleaning\n\
          ses_1  liveness active → presumed-dead  (PID 4242 gone; transcript stale for 25200s)  fix recommended\n\
-         1 object stuck in cleaning (obj_2); recovery of objects stuck in cleaning is not available yet (it arrives with clean, P05)\n\
+         1 object stuck in cleaning (obj_2); 'brot doctor --fix' would recover them from their claim rows and phase markers; see the recovery lines (design §8.3)\n\
+         obj_2  recovery: ended-needing-validation  fix recommended\n\
+         \x20 note: 'brot doctor --fix' would end it: ended-needing-validation\n\
          discover: candidates (not registered):\n\
          \x20 branch  /Users/s/r/x/.git#refs/heads/fix  brot object register --type branch --repo /Users/s/r/x/.git -- refs/heads/fix\n\
          \x20 worktree  /Users/s/r/x-fix?repo=/Users/s/r/x/.git  brot object register /Users/s/r/x-fix --type worktree\n\
-         2 changes; run 'brot doctor --fix' to apply\n"
+         3 changes; run 'brot doctor --fix' to apply\n"
     );
     let v = json(&h.ok(&["brot", "doctor", "--discover", "--json"]));
     assert_eq!(

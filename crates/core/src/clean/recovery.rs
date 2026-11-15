@@ -446,6 +446,10 @@ pub enum AssumeLost {
     /// It applies: end the live row and the claim rows, and set each
     /// member's status from `locate`.
     Applies(Stuck),
+    /// It applies to a combination no table lists ([`Action::Anomaly`]):
+    /// a plain `--fix` reports it and changes nothing, so `--assume-lost`
+    /// ends it (coordinator's decision, so that every state ends).
+    AppliesToAnomaly(&'static str),
     /// `BROT508`: the lock is held.
     LockHeld,
     /// `BROT503`, naming the leader.
@@ -456,13 +460,15 @@ pub enum AssumeLost {
 
 /// The one `--assume-lost` rule (design §8.3): it applies exactly when
 /// normal recovery, under the same lock, reports the object under a row of
-/// the recovery tables and changes nothing. `outcome` is the action normal
+/// the recovery tables and changes nothing, or reports a combination no
+/// table lists. `outcome` is the action normal
 /// recovery ended with: after a failed move back or deletion, the
 /// [`Action::on_failure`] of the action it attempted.
 #[must_use]
 pub const fn assume_lost(outcome: Action) -> AssumeLost {
     match outcome {
         Action::Report(s) => AssumeLost::Applies(s),
+        Action::Anomaly(why) => AssumeLost::AppliesToAnomaly(why),
         Action::LockHeld => AssumeLost::LockHeld,
         Action::NotLeader(l) => AssumeLost::NotLeader(l),
         _ => AssumeLost::NormalRecoveryApplies,

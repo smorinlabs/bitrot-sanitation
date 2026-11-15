@@ -215,6 +215,23 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
             d.cleaning.recovery
         )?;
     }
+    for r in &d.recovery {
+        let state = match (r.changed, r.detail["would_change"] == true) {
+            (true, _) => "fixed",
+            (false, true) => "fix recommended",
+            (false, false) => "reported",
+        };
+        crate::render::row!(out, "{}  recovery: {}  {state}", r.leader, r.action)?;
+        for n in &r.notes {
+            crate::render::row!(out, "  note: {n}")?;
+        }
+    }
+    for p in &d.quarantine_left {
+        crate::render::row!(
+            out,
+            "left for a person (brot-owned, not empty, no row needs it): {p}"
+        )?;
+    }
     for b in &d.legacy_blockers {
         crate::render::row!(
             out,
@@ -369,13 +386,23 @@ fn attribution_table(a: &AttributionSection, out: &mut dyn Write) -> io::Result<
     Ok(())
 }
 
-/// The `name` form: objects with a recommended (or applied) fix.
+/// The `name` form: objects with a recommended (or applied) fix, then the
+/// recovered (or recoverable) claim leaders and `held` rows not already
+/// named.
 pub(crate) fn names(d: &DoctorReport) -> Vec<String> {
-    d.objects
+    let mut out: Vec<String> = d
+        .objects
         .iter()
         .filter(|o| o.fix_recommended)
         .map(|o| o.id.to_string())
-        .collect()
+        .collect();
+    for r in &d.recovery {
+        let id = r.leader.to_string();
+        if (r.changed || r.detail["would_change"] == true) && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 fn with_kind(kind: &str, v: &impl serde::Serialize) -> Value {
@@ -396,6 +423,9 @@ pub(crate) fn jsonl(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
     for s in &d.sessions {
         json_line(out, &with_kind("session", s))?;
     }
+    for r in &d.recovery {
+        json_line(out, &with_kind("recovery", r))?;
+    }
     if let Some(disc) = &d.discover {
         for c in &disc.candidates {
             json_line(out, &with_kind("candidate", c))?;
@@ -411,6 +441,7 @@ pub(crate) fn jsonl(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
     if let Some(map) = summary.as_object_mut() {
         map.remove("objects");
         map.remove("sessions");
+        map.remove("recovery");
         if let Some(disc) = map.get_mut("discover").and_then(Value::as_object_mut) {
             disc.remove("candidates");
         }

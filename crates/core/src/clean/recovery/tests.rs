@@ -684,9 +684,11 @@ fn ts10_unlisted_combinations_change_nothing() {
     ];
     for f in &cases {
         let a = act(f);
-        assert!(matches!(a, Action::Anomaly(_)), "{f:?}: {a:?}");
+        let Action::Anomaly(why) = a else {
+            panic!("{f:?}: {a:?}");
+        };
         assert!(a.changes_nothing());
-        assert_eq!(assume_lost(a), AssumeLost::NormalRecoveryApplies);
+        assert_eq!(assume_lost(a), AssumeLost::AppliesToAnomaly(why));
     }
 }
 
@@ -721,15 +723,14 @@ fn claim_kinds_follow_the_type_and_mode() {
     assert_eq!(claim_kind("other", None, false), None);
 }
 
-/// Every action that is not a pure report changes something, and only a
-/// [`Action::Report`] lets `--assume-lost` apply.
+/// Only a [`Action::Report`] or an [`Action::Anomaly`] lets
+/// `--assume-lost` apply.
 #[test]
 fn ts26_only_a_report_lets_assume_lost_apply() {
     let all = [
         Action::LockHeld,
         Action::NotLeader(O),
         Action::Nothing,
-        Action::Anomaly("x"),
         Action::Release { to: PRIOR },
         Action::MoveBackThenRelease { to: PRIOR },
         Action::FinishQuarantined {
