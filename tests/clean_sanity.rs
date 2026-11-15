@@ -248,6 +248,14 @@ fn ts03_real_git_worktrees_submodules_and_repositories() {
             "{root:?}"
         );
     }
+    // A link to the checkout inside a tree is an escaping symlink, not a
+    // repository root; a symlink root to it is matched where it lies.
+    let tree = w.base.join("links");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::os::unix::fs::symlink(&app, tree.join("app")).unwrap();
+    let r = w.run(&plan(&tree), &none).unwrap();
+    assert_eq!(r.refusals[0].key, RefusalKey::EscapingSymlink);
+    assert!(w.run(&plan(&tree.join("app")), &none).is_ok());
     // ... until it is unprotected; the walk then includes its `.git`.
     // (Its linked worktrees live outside it, so none is nested.)
     let mut c = Config::default();

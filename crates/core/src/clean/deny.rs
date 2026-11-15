@@ -228,8 +228,23 @@ impl DenyList {
     /// Build the effective list for one run.
     ///
     /// # Errors
-    /// An entry cannot be expanded (`BROT203`).
+    /// An entry cannot be expanded (`BROT203`); a path of `env` that is not
+    /// absolute (`BROT000`), because a built-in entry would be lost.
     pub fn build(env: &CleanEnv, config: &Config) -> Result<Self, BrotError> {
+        let required = [&env.home, &env.data_dir, &env.db_dir, &env.db_file];
+        if let Some(p) = required
+            .into_iter()
+            .chain(&env.config_paths)
+            .find(|p| !p.is_absolute())
+        {
+            return Err(BrotError::new(
+                ErrorCode::Unexpected,
+                format!(
+                    "the deny list cannot be built: '{}' is not an absolute path",
+                    p.display()
+                ),
+            ));
+        }
         let home = &env.home;
         let unprotected = config
             .deny
@@ -260,11 +275,7 @@ impl DenyList {
         for e in &config.deny.prefixes {
             prefixes.push(expand(e, home)?);
         }
-        let prefixes = prefixes
-            .into_iter()
-            .filter(|p| p.is_absolute())
-            .map(|p| normalize(&p))
-            .collect();
+        let prefixes = prefixes.into_iter().map(|p| normalize(&p)).collect();
         Ok(Self {
             exact,
             prefixes,
@@ -275,12 +286,10 @@ impl DenyList {
     /// `/`, `$HOME`, and the database file with its `-wal` and `-shm`.
     fn fixed_exact(env: &CleanEnv) -> Vec<PathBuf> {
         let mut out = vec![PathBuf::from("/"), normalize(&env.home)];
-        if env.db_file.is_absolute() {
-            for suffix in ["", "-wal", "-shm"] {
-                let mut name = normalize(&env.db_file).into_os_string();
-                name.push(suffix);
-                out.push(PathBuf::from(name));
-            }
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = normalize(&env.db_file).into_os_string();
+            name.push(suffix);
+            out.push(PathBuf::from(name));
         }
         out
     }
@@ -385,7 +394,11 @@ impl Resolved {
                 )));
             }
         }
-        if kind(fs, &source.join(".git"))? == Some(FileKind::Dir)
+        // Only a source that is itself a directory: `lstat(<link>/.git)`
+        // would resolve through a symlink source, which is matched where it
+        // lies, never where it points.
+        if kind(fs, source)? == Some(FileKind::Dir)
+            && kind(fs, &source.join(".git"))? == Some(FileKind::Dir)
             && !self.is_unprotected(&forms(source, fs)?)
         {
             return Ok(Some("a primary repository root".to_owned()));
@@ -497,6 +510,34 @@ pub(crate) mod tests {
             let e = DenyList::build(&env(), &config(&[bad], &[], &[])).unwrap_err();
             assert_eq!(e.code, ErrorCode::ConfigInvalid, "{bad}");
         }
+    }
+
+    /// A `CleanEnv` with a path that is not absolute would lose a
+    /// built-in entry, so the list is not built.
+    #[test]
+    fn ts03_an_incomplete_environment_refuses() {
+        for f in [
+            |e: &mut CleanEnv| e.home = PathBuf::new(),
+            |e: &mut CleanEnv| e.data_dir = PathBuf::from("rel"),
+            |e: &mut CleanEnv| e.db_file = PathBuf::new(),
+            |e: &mut CleanEnv| e.config_paths.push(PathBuf::from("x")),
+        ] {
+            let mut e = env();
+            f(&mut e);
+            assert!(DenyList::build(&e, &Config::default()).is_err());
+        }
+    }
+
+    /// The repository-root rule never resolves through a symlink source.
+    #[test]
+    fn ts03_a_symlink_to_a_checkout_is_not_a_repository_root() {
+        let fs = FakeFs::new();
+        fs.dir("/Users/s/c/app/.git")
+            .dir("/Users/s/tmp")
+            .symlink("/Users/s/tmp/app-link", "/Users/s/c/app");
+        let list = DenyList::build(&env(), &Config::default()).unwrap();
+        assert!(!denied(&list, &fs, "/Users/s/tmp/app-link"));
+        assert!(denied(&list, &fs, "/Users/s/c/app"));
     }
 
     /// P05-TS03: both forms of an entry match: a symlinked `/etc`, a

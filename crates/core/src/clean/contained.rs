@@ -274,14 +274,28 @@ pub fn recheck(
 /// The roots of every object in `cleaning`, for step 10a item 2 and the
 /// "registration inside a cleaning object's roots" guard (§9.4): the
 /// `path` of each `file`, `directory` or `worktree` object in `cleaning`,
-/// found through the claim rows (one per `cleaning` object), so the hook
-/// path reads no more than the claims.
+/// by status, so an object whose claim row is missing is still found.
 ///
 /// # Errors
 /// Storage failure.
 pub fn cleaning_roots(read: &dyn StoreRead) -> Result<Vec<(ObjectId, PathBuf)>, BrotError> {
-    // A claim row exists exactly while its object is `cleaning` (P05-TS24),
-    // so the claim rows find them without reading every object.
+    Ok(read
+        .objects(None)
+        .map_err(storage)?
+        .into_iter()
+        .filter(|o| o.status == Status::Cleaning && has_path(o))
+        .filter_map(|o| field(&o, "path").map(|p| (o.id, p)))
+        .collect())
+}
+
+/// [`cleaning_roots`] found through the claim rows (one per `cleaning`
+/// object, P05-TS24), for the registration guard on the hook path, which
+/// must not read every object. A `cleaning` object whose claim row is
+/// missing (a state only `doctor --fix` ends, §8.3) is not seen here.
+///
+/// # Errors
+/// Storage failure.
+pub fn claimed_roots(read: &dyn StoreRead) -> Result<Vec<(ObjectId, PathBuf)>, BrotError> {
     let mut out = Vec::new();
     for claim in read.claims(None).map_err(storage)? {
         let Some(o) = read.object(claim.object_id).map_err(storage)? else {

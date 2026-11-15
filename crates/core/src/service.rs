@@ -812,7 +812,7 @@ impl Services<'_> {
             .is_none_or(|o| matches!(o.status, Status::Cleaned | Status::Gone))
         {
             let path = loc.fields.get("path").map(std::path::PathBuf::from);
-            let roots = crate::clean::contained::cleaning_roots(tx)?;
+            let roots = crate::clean::contained::claimed_roots(tx)?;
             if let Some(owner) = path
                 .as_deref()
                 .and_then(|p| crate::clean::contained::lies_under(p, &roots))
