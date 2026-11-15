@@ -1,0 +1,545 @@
+//! P05-TS04 (steps 2a–2g) and P05-TS18 against the fakes.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use super::*;
+use crate::clean::{Refusal, RefusalKey};
+use crate::config::Config;
+use crate::context::Caller;
+use crate::dbio::Snapshot;
+use crate::fakes::{FakeLiveness, FakeRepo};
+use crate::model::{NewObject, ObjectId, Source};
+use crate::ports::{Ports, PrState};
+use crate::service::{BlockerSpec, HostFacts, Scope};
+use crate::store::InMemoryStore;
+use crate::types::contract::ContractWorld;
+use crate::types::{TypeRegistry, builtin_registry};
+
+/// What the scripted type answers.
+#[derive(Default)]
+struct Script {
+    existence: Option<Existence>,
+    refusals: Vec<RefusalKey>,
+    checks: usize,
+}
+
+/// A test double whose `locate` and `check` the test scripts.
+struct Scripted(Arc<Mutex<Script>>);
+
+impl ObjectType for Scripted {
+    fn key(&self) -> &'static str {
+        "scripted"
+    }
+    fn canonicalize(&self, raw: &RawLocator, _: &Ports<'_>) -> Result<Locator, BrotError> {
+        Ok(Locator {
+            type_key: "scripted",
+            subtype: None,
+            key: format!("scripted:{}", raw.input),
+            fields: BTreeMap::from([("value".to_owned(), raw.input.clone())]),
+        })
+    }
+    fn locate(&self, _: &Locator, _: &Ports<'_>) -> Result<Existence, BrotError> {
+        let s = self.0.lock().unwrap();
+        Ok(s.existence.clone().unwrap_or(Existence::Exists))
+    }
+    fn check(&self, _: &ObjectView<'_>, _: &CheckPorts<'_>) -> Result<TypeCheck, BrotError> {
+        let mut s = self.0.lock().unwrap();
+        s.checks += 1;
+        Ok(TypeCheck {
+            refusals: s
+                .refusals
+                .iter()
+                .map(|k| Refusal::new(*k, "scripted"))
+                .collect(),
+            stale_entry: false,
+        })
+    }
+}
+
+/// A type that has not built its `check` (the trait's default).
+struct Unbuilt;
+
+impl ObjectType for Unbuilt {
+    fn key(&self) -> &'static str {
+        "unbuilt"
+    }
+    fn canonicalize(&self, raw: &RawLocator, _: &Ports<'_>) -> Result<Locator, BrotError> {
+        Ok(Locator {
+            type_key: "unbuilt",
+            subtype: None,
+            key: format!("unbuilt:{}", raw.input),
+            fields: BTreeMap::from([("value".to_owned(), raw.input.clone())]),
+        })
+    }
+    fn locate(&self, _: &Locator, _: &Ports<'_>) -> Result<Existence, BrotError> {
+        Ok(Existence::Exists)
+    }
+}
+
+struct World {
+    cw: ContractWorld,
+    store: InMemoryStore,
+    types: TypeRegistry,
+    host: HostFacts,
+    live: FakeLiveness,
+    config: Config,
+    script: Arc<Mutex<Script>>,
+    caller: Caller,
+}
+
+const PR: &str = "https://github.com/o/x/pull/12";
+
+impl World {
+    fn new() -> Self {
+        let script = Arc::new(Mutex::new(Script::default()));
+        let mut types = builtin_registry();
+        types.register(Box::new(Scripted(Arc::clone(&script))));
+        types.register(Box::new(Unbuilt));
+        let cw = ContractWorld::default();
+        cw.fs.dir("/r/x/.git").dir("/r/x-wt").file("/w/f");
+        cw.git.repo(FakeRepo {
+            common_dir: "/r/x/.git".into(),
+            worktrees: vec!["/r/x".into(), "/r/x-wt".into()],
+            remotes: [("origin".to_owned(), "https://e.test/new.git".to_owned())].into(),
+            refs: ["refs/heads/main", "refs/remotes/origin/main"]
+                .map(str::to_owned)
+                .into(),
+        });
+        Self {
+            cw,
+            store: InMemoryStore::new(),
+            types,
+            host: HostFacts {
+                hostname: "h".to_owned(),
+                os_user: "u".to_owned(),
+                brot_version: "0.5.0".to_owned(),
+            },
+            live: FakeLiveness::new(),
+            config: Config::default(),
+            script,
+            caller: Caller {
+                session: None,
+                source: Source::Human,
+            },
+        }
+    }
+
+    fn svc(&self) -> Services<'_> {
+        Services {
+            store: &self.store,
+            types: &self.types,
+            ports: self.cw.ports(),
+            clock: &self.cw.clock,
+            host: &self.host,
+        }
+    }
+
+    fn locator(&self, type_key: &str, raw: &RawLocator) -> Locator {
+        self.types
+            .get(type_key)
+            .unwrap()
+            .canonicalize(raw, &self.cw.ports())
+            .unwrap()
+    }
+
+    /// Insert an object with `loc` in `status`, as an earlier run left it.
+    fn insert(&self, loc: &Locator, status: Status) -> ObjectId {
+        store::write(&self.store, |tx| {
+            tx.insert_object(&NewObject {
+                type_key: loc.type_key.to_owned(),
+                subtype: loc.subtype.clone(),
+                locator_key: loc.key.clone(),
+                locator_json: loc.json(),
+                status,
+                needs_validation: false,
+                status_reason: "seeded".to_owned(),
+                now: "2026-01-01T00:00:00Z".to_owned(),
+            })
+        })
+        .unwrap()
+    }
+
+    fn row(&self, id: ObjectId) -> ObjectRow {
+        store::read(&self.store, |r| super::super::require_object(r, id)).unwrap()
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        store::read(&self.store, |r| r.snapshot()).unwrap()
+    }
+
+    fn fresh(&self, id: ObjectId, dry_run: bool) -> Result<Fresh, BrotError> {
+        let deps = FreshDeps {
+            caller: &self.caller,
+            eval: self.cw.eval_ports(),
+            check: self.cw.check_ports(),
+            liveness: &self.live,
+            config: &self.config,
+        };
+        self.svc().fresh_status(&self.row(id), &deps, dry_run)
+    }
+
+    fn block_on_pr(&self, id: ObjectId) {
+        self.svc()
+            .blocker_add(
+                &self.caller,
+                id,
+                &BlockerSpec::Checked {
+                    condition: crate::model::ConditionKind::PrMergedOrClosed,
+                    reference: PR.to_owned(),
+                    base: None,
+                },
+                Path::new("/w"),
+            )
+            .unwrap();
+    }
+
+    fn scripted(&self, status: Status) -> ObjectId {
+        let loc = self.locator("scripted", &RawLocator::new("s1", "/w"));
+        self.insert(&loc, status)
+    }
+
+    fn update_actions(&self, id: ObjectId) -> Vec<serde_json::Value> {
+        store::read(&self.store, |r| r.actions(Some(id)))
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.action == Action::Update)
+            .map(|a| serde_json::from_str(&a.detail).unwrap())
+            .collect()
+    }
+}
+
+fn code(r: Result<Fresh, BrotError>) -> &'static str {
+    r.unwrap_err().code.as_str()
+}
+
+/// TS04: "a stale stored status refuses with `BROT502` and is corrected,
+/// with an `update` action whose `detail.source` is `clean-stage-2`".
+#[test]
+fn ts04_a_stale_status_is_corrected_and_refused() {
+    let w = World::new();
+    let loc = w.locator("file", &RawLocator::new("/w/f", "/w"));
+    let id = w.insert(&loc, Status::Active);
+    w.cw.fs.remove("/w/f");
+    assert_eq!(code(w.fresh(id, false)), "BROT502");
+    assert_eq!(w.row(id).status, Status::Gone);
+    let updates = w.update_actions(id);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0]["source"], "clean-stage-2");
+    assert_eq!(updates[0]["from"], "active");
+    assert_eq!(updates[0]["to"], "gone");
+}
+
+/// TS04 and design §9.3: under `--dry-run` the correction is reported and
+/// refused with `BROT502`, and nothing is written.
+#[test]
+fn ts04_a_dry_run_reports_the_correction_and_writes_nothing() {
+    let w = World::new();
+    let loc = w.locator("file", &RawLocator::new("/w/f", "/w"));
+    let id = w.insert(&loc, Status::Active);
+    w.cw.fs.remove("/w/f");
+    let before = w.snapshot();
+    let e = w.fresh(id, true).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT502");
+    assert!(e.message.contains("dry run"), "{e:?}");
+    assert_eq!(w.snapshot(), before);
+}
+
+/// TS04: "a stored `ready` worktree that became dirty is corrected to
+/// `active` and refused with `BROT502`; the next clean refuses with
+/// `BROT504:dirty-tree`" (the type is scripted; stage 4 acts on
+/// `Fresh::check`).
+#[test]
+fn ts04_a_ready_object_whose_check_refuses_becomes_active() {
+    let w = World::new();
+    let id = w.scripted(Status::Ready);
+    w.script.lock().unwrap().refusals = vec![RefusalKey::DirtyTree];
+    assert_eq!(code(w.fresh(id, false)), "BROT502");
+    assert_eq!(w.row(id).status, Status::Active);
+    let fresh = w.fresh(id, false).unwrap();
+    assert_eq!(fresh.status, Status::Active);
+    assert_eq!(fresh.check.keys(), vec![RefusalKey::DirtyTree]);
+    assert_eq!(
+        w.script.lock().unwrap().checks,
+        2,
+        "check runs once per call"
+    );
+}
+
+/// TS04: "a stored `active` object whose checks pass is not refused at
+/// stage 2"; a passing check never moves `active` to `ready`.
+#[test]
+fn ts04_an_active_object_with_passing_checks_is_not_refused() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    let before = w.snapshot();
+    let fresh = w.fresh(id, false).unwrap();
+    assert_eq!(fresh.status, Status::Active);
+    assert!(fresh.check.passes());
+    assert_eq!(w.snapshot(), before);
+}
+
+/// Lane D's first milestone: `custom` and `cloud`, whose existence is
+/// unknown by nature, pass stage 2; `custom`'s check result carries
+/// `no-check` for stage 4.
+#[test]
+fn ts04_custom_and_cloud_pass_stage_2() {
+    let w = World::new();
+    let mut raw = RawLocator::new("job-7", "/w");
+    raw.subtype = Some("ci".to_owned());
+    let custom = w.insert(&w.locator("custom", &raw), Status::Active);
+    let fresh = w.fresh(custom, false).unwrap();
+    assert_eq!(fresh.check.keys(), vec![RefusalKey::NoCheck]);
+    let cloud_loc = w.locator(
+        "cloud",
+        &RawLocator::new("aws/123/us-east-1/s3-bucket/my-bucket", "/w"),
+    );
+    let cloud = w.insert(&cloud_loc, Status::Active);
+    assert!(w.fresh(cloud, false).unwrap().check.passes());
+}
+
+/// A type whose `check` is not built yet surfaces `BROT000`, writing
+/// nothing; it is never read as "no refusals".
+#[test]
+fn ts04_an_unbuilt_check_surfaces_and_writes_nothing() {
+    let w = World::new();
+    let loc = w.locator("unbuilt", &RawLocator::new("u1", "/w"));
+    let id = w.insert(&loc, Status::Active);
+    let before = w.snapshot();
+    let e = w.fresh(id, false).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT000", "{e:?}");
+    assert!(e.message.contains("not built"), "{e:?}");
+    assert_eq!(w.snapshot(), before);
+}
+
+/// TS04: "a `satisfied` blocker whose condition is false again is
+/// reopened and refuses".
+#[test]
+fn ts04_a_satisfied_blocker_false_again_reopens_and_refuses() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.block_on_pr(id);
+    w.cw.forge.pr(PR, PrState::Merged);
+    w.svc()
+        .blocker_evaluate(&w.caller, Scope::All, &w.cw.forge)
+        .unwrap();
+    assert_eq!(w.row(id).status, Status::Active);
+    w.cw.forge.pr(PR, PrState::Open);
+    assert_eq!(code(w.fresh(id, false)), "BROT502");
+    assert_eq!(w.row(id).status, Status::Blocked);
+    let b = store::read(&w.store, |r| r.blockers(Some(id))).unwrap();
+    assert_eq!(b[0].state, BlockerState::Open);
+}
+
+/// Step 2g: when only blocker states change, they are written and the
+/// pipeline goes on; under `--dry-run` they are not written.
+#[test]
+fn ts04_blocker_changes_alone_are_written_and_do_not_refuse() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.block_on_pr(id);
+    w.block_on_pr(id);
+    // Two open blockers: blocked. Both stay open while the PR is open.
+    let mut other = w.row(id);
+    assert_eq!(other.status, Status::Blocked);
+    // Satisfy one through the store, then the PR stays open: it reopens.
+    let ids: Vec<_> = store::read(&w.store, |r| r.blockers(Some(id)))
+        .unwrap()
+        .into_iter()
+        .map(|b| b.id)
+        .collect();
+    store::write(&w.store, |tx| {
+        tx.record_evaluation(
+            ids[0],
+            "true",
+            BlockerState::Satisfied,
+            "2026-01-01T00:00:00Z",
+        )
+    })
+    .unwrap();
+    w.cw.forge.pr(PR, PrState::Open);
+    let before = w.snapshot();
+    let dry = w.fresh(id, true).unwrap();
+    assert_eq!(dry.status, Status::Blocked);
+    assert_eq!(w.snapshot(), before, "dry run writes nothing");
+    let fresh = w.fresh(id, false).unwrap();
+    assert_eq!(fresh.status, Status::Blocked);
+    other = w.row(id);
+    assert_eq!(other.status, Status::Blocked);
+    let states: Vec<_> = store::read(&w.store, |r| r.blockers(Some(id)))
+        .unwrap()
+        .into_iter()
+        .map(|b| b.state)
+        .collect();
+    assert_eq!(states, vec![BlockerState::Open, BlockerState::Open]);
+}
+
+/// A signal during evaluation stops stage 2 with `BROT901`, nothing
+/// written.
+#[test]
+fn ts04_a_signal_during_evaluation_writes_nothing() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.block_on_pr(id);
+    w.cw.forge.pr(PR, PrState::Merged).cancel_after(0);
+    let before = w.snapshot();
+    assert_eq!(code(w.fresh(id, false)), "BROT901");
+    assert_eq!(w.snapshot(), before);
+}
+
+/// TS04: "a parent directory replaced by a symlink refuses with `BROT509`
+/// (locator form) and writes nothing".
+#[test]
+fn ts04_a_parent_replaced_by_a_symlink_refuses_with_brot509() {
+    let w = World::new();
+    w.cw.fs.dir("/w/d").file("/w/d/f");
+    let loc = w.locator("file", &RawLocator::new("/w/d/f", "/w"));
+    let id = w.insert(&loc, Status::Active);
+    w.cw.fs.remove("/w/d");
+    w.cw.fs.dir("/w/e").file("/w/e/f").symlink("/w/d", "/w/e");
+    let before = w.snapshot();
+    assert_eq!(code(w.fresh(id, false)), "BROT509");
+    assert_eq!(w.snapshot(), before);
+}
+
+/// TS04: "a `git remote set-url` since registration refuses a remote
+/// branch at step 2a with `BROT509`".
+#[test]
+fn ts04_a_remote_url_changed_since_registration_refuses_with_brot509() {
+    let w = World::new();
+    let mut raw = RawLocator::new("main", "/r/x");
+    raw.remote = Some("origin".to_owned());
+    let mut loc = w.locator("branch", &raw);
+    // Registered when origin pointed elsewhere.
+    loc.key = loc.key.replace("new.git", "old.git");
+    loc.fields
+        .insert("url".to_owned(), "https://e.test/old.git".to_owned());
+    let id = w.insert(&loc, Status::Active);
+    let before = w.snapshot();
+    assert_eq!(code(w.fresh(id, false)), "BROT509");
+    assert_eq!(w.snapshot(), before);
+}
+
+/// TS04: "a missing parent directory (unmounted volume) refuses with
+/// `BROT502` and writes nothing".
+#[test]
+fn ts04_a_missing_parent_directory_refuses_and_writes_nothing() {
+    let w = World::new();
+    w.cw.fs.dir("/v/x").file("/v/x/f");
+    let loc = w.locator("file", &RawLocator::new("/v/x/f", "/w"));
+    let id = w.insert(&loc, Status::Active);
+    w.cw.fs.remove("/v/x");
+    let before = w.snapshot();
+    let e = w.fresh(id, false).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT502");
+    assert!(e.message.contains("nothing was written"), "{e:?}");
+    assert_eq!(w.snapshot(), before);
+    assert_eq!(w.row(id).status, Status::Active);
+}
+
+/// Step 2b, fail closed: an unknown existence refuses for every type not
+/// unknown by nature.
+#[test]
+fn ts04_an_unknown_existence_refuses_unless_unknown_by_nature() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script.lock().unwrap().existence = Some(Existence::Unknown("no idea".to_owned()));
+    let before = w.snapshot();
+    assert_eq!(code(w.fresh(id, false)), "BROT502");
+    assert_eq!(w.snapshot(), before);
+}
+
+/// TS04: "a stored `gone` worktree whose directory is back is corrected to
+/// `active` with `needs_validation`, refused with `BROT502`, and its
+/// directory is untouched".
+#[test]
+fn ts04_a_gone_worktree_found_present_is_corrected_and_untouched() {
+    let w = World::new();
+    let loc = w.locator("worktree", &RawLocator::new("/r/x-wt", "/w"));
+    let id = w.insert(&loc, Status::Gone);
+    assert_eq!(code(w.fresh(id, false)), "BROT502");
+    let row = w.row(id);
+    assert_eq!(row.status, Status::Active);
+    assert!(row.needs_validation);
+    assert!(w.cw.fs.mutations().is_empty());
+}
+
+/// Step 2a for a `gone` worktree whose directory is absent: the parent is
+/// resolved and the final component compared as stored, so the run
+/// reaches the type check (lane C2's; `BROT000` until it is built).
+#[test]
+fn ts04_a_gone_worktree_still_absent_passes_the_locator_form() {
+    let w = World::new();
+    let loc = w.locator("worktree", &RawLocator::new("/r/x-wt", "/w"));
+    let id = w.insert(&loc, Status::Gone);
+    w.cw.fs.remove("/r/x-wt");
+    let r = w.fresh(id, false);
+    if let Err(e) = &r {
+        assert!(!matches!(e.code.as_str(), "BROT509" | "BROT502"), "{e:?}");
+    }
+    assert_eq!(w.row(id).status, Status::Gone);
+}
+
+/// Step 2f: a stored `orphaned` flag shows in the facts.
+#[test]
+fn ts04_orphaned_is_reported() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    store::write(&w.store, |tx| tx.set_orphaned(id, true, "t")).unwrap();
+    assert!(w.fresh(id, false).unwrap().orphaned);
+}
+
+/// TS18: only `active`, `blocked` and `ready` become `gone`; `keep`,
+/// `quarantined`, `cleaning` and `cleaned` never do.
+#[test]
+fn ts18_existence_precedence() {
+    use super::super::doctor::gone_request;
+    for s in [Status::Active, Status::Blocked, Status::Ready] {
+        assert_eq!(gone_request(s, &Existence::Gone), Some(Status::Gone), "{s}");
+    }
+    for s in [
+        Status::Keep,
+        Status::Quarantined,
+        Status::Cleaning,
+        Status::Cleaned,
+        Status::Gone,
+    ] {
+        assert_eq!(gone_request(s, &Existence::Gone), None, "{s}");
+    }
+    for s in [Status::Active, Status::Keep] {
+        assert_eq!(gone_request(s, &Existence::Exists), None);
+        assert_eq!(gone_request(s, &Existence::Unknown(String::new())), None);
+    }
+}
+
+/// Step 2a's re-raw survives a round trip for every built-in type, so a
+/// clean of an unchanged object never refuses with `BROT509`.
+#[test]
+fn reraw_round_trips_every_builtin_type() {
+    let w = World::new();
+    let mut custom = RawLocator::new("job-7", "/w");
+    custom.subtype = Some("ci".to_owned());
+    let mut remote = RawLocator::new("main", "/r/x");
+    remote.remote = Some("origin".to_owned());
+    let mut local = RawLocator::new("main", "/r/x");
+    local.repo = Some("/r/x".into());
+    w.cw.fs.dir("/w/dir");
+    let cases = [
+        ("file", RawLocator::new("/w/f", "/w")),
+        ("directory", RawLocator::new("/w/dir", "/w")),
+        ("worktree", RawLocator::new("/r/x-wt", "/w")),
+        ("branch", local),
+        ("branch", remote),
+        ("pr", RawLocator::new(PR, "/w")),
+        ("custom", custom),
+        (
+            "cloud",
+            RawLocator::new("aws/123/us-east-1/s3-bucket/my-bucket", "/w"),
+        ),
+    ];
+    for (key, raw) in cases {
+        let loc = w.locator(key, &raw);
+        let again = w.locator(key, &reraw(&loc));
+        assert_eq!(again, loc, "{key}");
+    }
+}

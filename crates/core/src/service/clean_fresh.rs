@@ -1,17 +1,33 @@
 //! Stage 2 of the clean pipeline, fresh status (design §9.1 steps 2a–2g;
 //! FR-OBJ-4c). Lane E.
+//!
+//! Every fact is gathered outside any transaction; the one correction write
+//! of step 2g re-reads the row and writes nothing if it moved meanwhile.
+//! Nothing here names a type except [`UNKNOWN_BY_NATURE`]: each type's own
+//! `canonicalize`, `locate` and `check` decide, so a type whose `check` is
+//! not built yet surfaces that error.
+
+use std::path::Path;
+
+use serde_json::json;
 
 use super::Services;
-use crate::clean::{TypeCheck, not_built};
+use super::evaluate::{Timed, evaluation_candidates, next_state, object_cleaned};
+use crate::clean::TypeCheck;
 use crate::config::Config;
-use crate::error::BrotError;
-use crate::model::{ObjectRow, Status};
+use crate::context::Caller;
+use crate::error::{BrotError, ErrorCode};
+use crate::model::{Action, BlockerState, ObjectRow, Status};
 use crate::ports::{EvalPorts, LivenessPort};
-use crate::types::CheckPorts;
+use crate::status::{StatusFacts, derive_status};
+use crate::store;
+use crate::types::{CheckPorts, Existence, Locator, ObjectType, ObjectView, RawLocator};
 
 /// What stage 2 reads.
 #[derive(Clone, Copy)]
 pub struct FreshDeps<'a> {
+    /// The caller, who the step-2g writes are attributed to.
+    pub caller: &'a Caller,
     /// Blocker evaluation (step 2c).
     pub eval: EvalPorts<'a>,
     /// The type check (step 2e).
@@ -37,19 +53,269 @@ pub struct Fresh {
     pub orphaned: bool,
 }
 
+/// The types whose existence cannot be checked locally by their nature:
+/// for them an `Unknown` from `locate` is not a refusal. Every other type
+/// refuses an unknown existence with `BROT502` (fail closed, step 2b).
+pub const UNKNOWN_BY_NATURE: &[&str] = &["custom", "cloud", "pr"];
+
+/// Why a live object found missing becomes `gone` here.
+const GONE_REASON: &str = "found missing by object clean";
+/// Why a `gone` object found present again becomes `active` (step 2b).
+const BACK_REASON: &str = "found present again by object clean; needs validation";
+
+fn stale(message: String) -> BrotError {
+    BrotError::new(ErrorCode::StaleStatus, message)
+}
+
+/// A stored locator fed back to `canonicalize` (step 2a), by its fields
+/// only: `ref`, `path`, `url` or `value` is the input, and `repo`,
+/// `remote` and the subtype are carried. Stored paths are absolute, so no
+/// working directory is given.
+pub(super) fn reraw(loc: &Locator) -> RawLocator {
+    let f = |k: &str| loc.fields.get(k).cloned();
+    let input = f("ref")
+        .or_else(|| f("path"))
+        .or_else(|| f("url"))
+        .or_else(|| f("value"))
+        .unwrap_or_else(|| loc.display().to_owned());
+    let mut raw = RawLocator::with_cwd(input, None);
+    raw.repo = f("repo").map(Into::into);
+    raw.remote = f("remote");
+    raw.subtype = loc.subtype.clone();
+    raw
+}
+
 impl Services<'_> {
-    /// Steps 2a to 2g; writes the correction (and refuses with `BROT502`)
-    /// unless `dry_run`.
+    /// Steps 2a to 2g. When the fresh status differs from the stored one,
+    /// it writes the correction (2g) and refuses with `BROT502`; with
+    /// `dry_run` it writes nothing and refuses all the same, the message
+    /// naming the correction. When only blocker states changed, they are
+    /// written (not under `dry_run`) and the facts are returned.
     ///
     /// # Errors
-    /// `BROT509` (locator form changed), `BROT502` (stale or unconfirmable).
-    #[expect(dead_code, reason = "lane D's pipeline calls it once lane E builds it")]
+    /// `BROT509` (locator form changed), `BROT502` (stale or unconfirmable),
+    /// `BROT901` (a signal during evaluation); the type check's own error.
+    #[cfg_attr(not(test), expect(dead_code, reason = "lane D's pipeline calls it"))]
     pub(super) fn fresh_status(
         &self,
-        _row: &ObjectRow,
-        _deps: &FreshDeps<'_>,
-        _dry_run: bool,
+        row: &ObjectRow,
+        deps: &FreshDeps<'_>,
+        dry_run: bool,
     ) -> Result<Fresh, BrotError> {
-        Err(not_built("stage 2 (fresh status)"))
+        let t = self.types.get(&row.type_key)?;
+        let stored = Locator::from_stored(
+            t.key(),
+            row.subtype.clone(),
+            &row.locator_key,
+            &row.locator_json,
+        )?;
+        // 2b gathers first: 2a needs to know whether the thing is there.
+        let existence = t
+            .locate(&stored, &self.ports)
+            .unwrap_or_else(|e| Existence::Unknown(e.message));
+        self.locator_form(t, &stored, &existence)?;
+        if let Existence::Unknown(why) = &existence
+            && !UNKNOWN_BY_NATURE.contains(&t.key())
+        {
+            return Err(stale(format!(
+                "{}: its existence cannot be confirmed: {why}; nothing was written",
+                row.id
+            )));
+        }
+
+        // 2c.
+        let candidates = store::read(self.store, |r| {
+            evaluation_candidates(r, std::slice::from_ref(row))
+        })?;
+        let timed = self.evaluate_timed(candidates, deps.eval.forge);
+        if deps.eval.forge.cancelled() {
+            return Err(BrotError::new(
+                ErrorCode::Interrupted,
+                "interrupted; nothing was written",
+            ));
+        }
+        let (open, blockers_changed) = store::read(self.store, |r| {
+            let mut open = 0;
+            let mut changed = false;
+            for b in r.blockers(Some(row.id))? {
+                let state = match timed.iter().find(|x| x.blocker.id == b.id) {
+                    Some(Timed { tri: Some(tri), .. }) => next_state(tri, b.state),
+                    Some(Timed { tri: None, .. }) => {
+                        next_state(&object_cleaned(r, b.reference.as_deref())?, b.state)
+                    }
+                    None => b.state,
+                };
+                changed |= state != b.state;
+                open += usize::from(state == BlockerState::Open);
+            }
+            Ok((open, changed))
+        })?;
+
+        // 2b, 2d and 2e.
+        let mut needs_validation = row.needs_validation;
+        let mut requested = super::doctor::gone_request(row.status, &existence)
+            .map(|s| (s, GONE_REASON.to_owned()));
+        if row.status == Status::Gone && existence == Existence::Exists {
+            requested = Some((Status::Active, BACK_REASON.to_owned()));
+            needs_validation = true;
+        }
+        let check = if requested.is_some() {
+            // Refused below anyway: a check of what is not there proves
+            // nothing.
+            TypeCheck::pass()
+        } else {
+            let view = ObjectView {
+                id: row.id,
+                locator: &stored,
+                stored: row.status,
+            };
+            let check = t.check(&view, &deps.check)?;
+            if row.status == Status::Ready && !check.passes() {
+                let keys: Vec<&str> = check.keys().iter().map(|k| k.as_str()).collect();
+                requested = Some((
+                    Status::Active,
+                    format!("type check now refuses: {}", keys.join(", ")),
+                ));
+            }
+            check
+        };
+
+        // 2f.
+        let orphaned = row.orphaned
+            || self
+                .liveness_check(deps.liveness, deps.config.liveness.stale_after.duration)?
+                .orphaned
+                .contains(&row.id);
+
+        // 2g.
+        let (status, reason) = derive_status(&StatusFacts {
+            current: row.status,
+            current_reason: &row.status_reason,
+            requested: requested.as_ref().map(|r| r.0),
+            requested_reason: requested.as_ref().map_or("", |r| r.1.as_str()),
+            open_blockers: open,
+        });
+        if status != row.status || needs_validation != row.needs_validation {
+            let what = format!(
+                "{}: the stored status {} is stale; it is {status} ({reason})",
+                row.id, row.status
+            );
+            if dry_run {
+                return Err(stale(format!("{what}; dry run: nothing was written")));
+            }
+            self.correct(
+                row,
+                deps.caller,
+                &timed,
+                (status, &reason),
+                needs_validation,
+            )?;
+            return Err(stale(format!("{what}; corrected, run the clean again")));
+        }
+        if blockers_changed && !dry_run {
+            let now = self.now();
+            store::write(self.store, |tx| {
+                let actor = self.actor(tx, deps.caller, &now)?;
+                self.record_timed(tx, actor, &timed, &now).map(drop)
+            })?;
+        }
+        Ok(Fresh {
+            status,
+            reason,
+            needs_validation,
+            check,
+            orphaned,
+        })
+    }
+
+    /// Step 2a: the stored locator must canonicalize to itself. When
+    /// `canonicalize` cannot run and the thing is not there (a worktree
+    /// whose directory is gone), a stored `path` is checked instead: its
+    /// parent resolved, its final component compared as stored.
+    fn locator_form(
+        &self,
+        t: &dyn ObjectType,
+        stored: &Locator,
+        existence: &Existence,
+    ) -> Result<(), BrotError> {
+        let changed = |now: &str| {
+            BrotError::new(
+                ErrorCode::TargetChanged,
+                format!(
+                    "the locator of {} no longer resolves to itself: stored {}, now {now}; \
+                     nothing was written",
+                    stored.display(),
+                    stored.key
+                ),
+            )
+            .with_hint("register the object again at its current location")
+        };
+        let err = match t.canonicalize(&reraw(stored), &self.ports) {
+            Ok(now) if now.key == stored.key => return Ok(()),
+            Ok(now) => return Err(changed(&now.key)),
+            Err(e) => e,
+        };
+        let cannot = |why: &str| {
+            stale(format!(
+                "the locator of {} cannot be confirmed: {why}; nothing was written",
+                stored.display()
+            ))
+        };
+        let Some(path) = stored
+            .fields
+            .get("path")
+            .filter(|_| *existence != Existence::Exists)
+        else {
+            return Err(cannot(&err.message));
+        };
+        let path = Path::new(path);
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(cannot(&err.message));
+        };
+        match self.ports.fs.realpath(parent) {
+            Ok(p) if p.join(name) == path => Ok(()),
+            Ok(p) => Err(changed(&p.join(name).display().to_string())),
+            Err(e) => Err(cannot(&format!("resolving {}: {e}", parent.display()))),
+        }
+    }
+
+    /// The step-2g write, in one transaction: the blocker results (each
+    /// state change with its `blocker-evaluate` action), the status and
+    /// `needs_validation`, and an `update` action. Nothing is written when
+    /// the row changed since it was read.
+    fn correct(
+        &self,
+        row: &ObjectRow,
+        caller: &Caller,
+        timed: &[Timed],
+        (status, reason): (Status, &str),
+        needs_validation: bool,
+    ) -> Result<(), BrotError> {
+        let now = self.now();
+        store::write(self.store, |tx| {
+            let current = super::require_object(tx, row.id)?;
+            if current.status != row.status || current.needs_validation != row.needs_validation {
+                return Err(stale(format!(
+                    "{} changed while it was checked; nothing was written",
+                    row.id
+                )));
+            }
+            let actor = self.actor(tx, caller, &now)?;
+            self.record_timed(tx, actor, timed, &now)?;
+            let requested = (status != row.status).then_some((status, reason));
+            Self::refresh(tx, row.id, requested, Some(needs_validation), true, &now)?;
+            self.log(
+                tx,
+                actor,
+                Action::Update,
+                Some(row.id),
+                &json!({"source": "clean-stage-2", "from": row.status, "to": status}),
+                &now,
+            )?;
+            Ok(())
+        })
     }
 }
+
+#[cfg(test)]
+mod tests;
