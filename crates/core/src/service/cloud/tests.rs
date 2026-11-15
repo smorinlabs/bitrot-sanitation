@@ -1362,3 +1362,55 @@ fn a_cloud_gone_blocker_on_another_type_is_not_evaluated_either() {
     );
     assert_eq!(w.command.calls().len(), runs, "the dry run ran nothing");
 }
+
+/// P06 review m3: an operation a signal stopped ends with that signal's
+/// code (`BROT901`, `BROT902`, `BROT903`), not always `BROT901`, so the
+/// exit status is 130, 143 or 129 even after an earlier write committed:
+/// mark-cleaned and `doctor --fix` through the check command's port,
+/// `blocker evaluate` likewise, and a check that never started.
+#[test]
+fn a_signal_stops_a_check_with_its_own_code() {
+    for code in [
+        ErrorCode::Interrupted,
+        ErrorCode::Terminated,
+        ErrorCode::HangUp,
+    ] {
+        let w = World::new();
+        w.command
+            .answer("/opt/stub/check", CommandExit::Interrupted)
+            .answer("/opt/stub/never", CommandExit::Cancelled)
+            .with_signal(code);
+        let id = w.cloud(API, Some(&["/opt/stub/check"]));
+        let e = w
+            .svc()
+            .object_mark_cleaned(&agent(), id, None, w.run())
+            .unwrap_err();
+        assert_eq!(e.code, code, "mark-cleaned");
+        let (forge, live, config) = (
+            FakeForge::new(),
+            FakeLiveness::new(),
+            crate::fakes::FakeHarnessConfig::new(),
+        );
+        let e = w
+            .svc()
+            .doctor(
+                &human(),
+                &doctor_request(&forge, &live, &config, w.run(), true),
+            )
+            .unwrap_err();
+        assert_eq!(e.code, code, "doctor --fix");
+        let b = w.cloud("gcp/p/r/t/b", None);
+        block_on_cloud(&w, b, API);
+        let e = w
+            .svc()
+            .blocker_evaluate(&human(), Scope::All, &forge, w.run())
+            .unwrap_err();
+        assert_eq!(e.code, code, "blocker evaluate");
+        let never = w.cloud("gcp/p/r/t/never", Some(&["/opt/stub/never"]));
+        let e = w
+            .svc()
+            .object_mark_cleaned(&agent(), never, None, w.run())
+            .unwrap_err();
+        assert_eq!(e.code, code, "a check that never started");
+    }
+}

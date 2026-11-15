@@ -201,3 +201,24 @@ fn a_failed_group_kill_is_unknown_and_bounded() {
         Existence::Unknown(_)
     ));
 }
+
+/// P06 review m3: the adapter reports which signal is pending, so the
+/// operation it stops exits with that signal's status.
+#[test]
+fn the_adapter_reports_the_pending_signals_code() {
+    use bitrot_sanitation_core::ErrorCode;
+    let dir = support::temp_dir("cmd-signal-code");
+    let p = stub(&dir, "never", "exit 0");
+    for code in [
+        ErrorCode::Interrupted,
+        ErrorCode::Terminated,
+        ErrorCode::HangUp,
+    ] {
+        let port = SystemProcess::with_signal(std::sync::Arc::new(move || Some(code)));
+        assert_eq!(port.run(&argv(&[&p]), T).exit, CommandExit::Cancelled);
+        assert_eq!(port.signal(), Some(code));
+    }
+    let quiet = SystemProcess::with_signal(std::sync::Arc::new(|| None));
+    assert_eq!(quiet.run(&argv(&[&p]), T).exit, CommandExit::Code(0));
+    assert_eq!(quiet.signal(), None);
+}

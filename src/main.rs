@@ -332,14 +332,14 @@ fn runtime_parts(
             }),
             signalled: {
                 let watch = signals.clone();
-                Arc::new(move || watch.pending().is_some())
+                Arc::new(move || watch.pending())
             },
             expired: Arc::clone(expired),
         },
         command: (!refresh_child).then(|| {
             let watch = signals.clone();
-            bitrot_sanitation::command::SystemProcess::with_cancel(Arc::new(move || {
-                watch.pending().is_some()
+            bitrot_sanitation::command::SystemProcess::with_signal(Arc::new(move || {
+                watch.pending()
             }))
         }),
         refresh_child,

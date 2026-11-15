@@ -9,7 +9,7 @@ use serde_json::json;
 use super::cloud::{Checks, CloudChecks};
 use super::{Actor, BlockerView, Scope, Services};
 use crate::context::Caller;
-use crate::error::{BrotError, ErrorCode};
+use crate::error::BrotError;
 use crate::model::{
     Action, BlockerKind, BlockerRow, BlockerState, ConditionKind, ObjectId, ObjectRow, Status,
 };
@@ -217,10 +217,7 @@ impl Services<'_> {
         let results = self.evaluate_timed(candidates, forge, &cloud);
         let left = total - results.len();
         if forge.cancelled() || cloud.interrupted() {
-            return Err(BrotError::new(
-                ErrorCode::Interrupted,
-                "interrupted; nothing was written",
-            ));
+            return Err(cloud.stopped(forge, "interrupted; nothing was written"));
         }
         let now = self.now();
         // The actor was resolved read-only, like doctor's: evaluating

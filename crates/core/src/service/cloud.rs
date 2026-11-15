@@ -24,7 +24,7 @@ use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     Action, ActionId, ActionRow, ObjectCommands, ObjectId, ObjectRow, SessionId, Source,
 };
-use crate::ports::CommandPort;
+use crate::ports::{CommandPort, ForgePort};
 use crate::store::{self, StoreTx};
 use crate::types::{Existence, Tri};
 
@@ -530,9 +530,10 @@ impl Services<'_> {
         };
         // A signal was already pending: nothing started, so nothing is
         // logged; the operation stops (round 2, N7).
+        let signal = || port.signal().unwrap_or(ErrorCode::Interrupted);
         if run.exit == crate::ports::CommandExit::Cancelled {
             return Err(BrotError::new(
-                ErrorCode::Interrupted,
+                signal(),
                 "interrupted before a check command started; nothing was written",
             ));
         }
@@ -553,7 +554,7 @@ impl Services<'_> {
         // answer", which would let mark-cleaned clean the object.
         if run.exit == crate::ports::CommandExit::Interrupted {
             return Err(BrotError::new(
-                ErrorCode::Interrupted,
+                signal(),
                 "interrupted while a check command ran; its check-run was recorded and \
                  nothing else was written",
             ));
@@ -572,7 +573,8 @@ pub(super) struct CloudChecks<'a> {
     purpose: &'static str,
     in_scope: BTreeMap<String, ObjectRow>,
     done: RefCell<BTreeMap<ObjectId, Existence>>,
-    interrupted: std::cell::Cell<bool>,
+    /// The code of the signal that stopped a check command, if one did.
+    interrupted: std::cell::Cell<Option<ErrorCode>>,
 }
 
 impl<'a> CloudChecks<'a> {
@@ -593,14 +595,27 @@ impl<'a> CloudChecks<'a> {
                 .map(|o| (o.locator_key.clone(), o.clone()))
                 .collect(),
             done: RefCell::new(BTreeMap::new()),
-            interrupted: std::cell::Cell::new(false),
+            interrupted: std::cell::Cell::new(None),
         }
     }
 
     /// Whether a signal stopped a check command: the call must stop and
     /// write nothing more (P06 review F5).
     pub(super) fn interrupted(&self) -> bool {
-        self.interrupted.get()
+        self.interrupted.get().is_some()
+    }
+
+    /// The error an operation stopped by a signal ends with: the code of
+    /// the pending signal (`BROT901` to `BROT903`), from the check command
+    /// that stopped or else from `forge`; `BROT901` when neither can tell
+    /// (P06 review m3, as `recover_all` does with its signal port).
+    pub(super) fn stopped(&self, forge: &dyn ForgePort, what: &str) -> BrotError {
+        let code = self
+            .interrupted
+            .get()
+            .or_else(|| forge.signal())
+            .unwrap_or(ErrorCode::Interrupted);
+        BrotError::new(code, what)
     }
 
     /// Whether this call runs check commands.
@@ -631,14 +646,14 @@ impl<'a> CloudChecks<'a> {
         if let Some(found) = self.done.borrow().get(&row.id) {
             return Some(found.clone());
         }
-        if self.interrupted.get() {
+        if self.interrupted() {
             return Some(Existence::Unknown("interrupted".to_owned()));
         }
         let found = svc
             .run_check(runner, self.caller, row.id, &check, self.purpose, false)
             .unwrap_or_else(|e| {
-                if e.code == ErrorCode::Interrupted {
-                    self.interrupted.set(true);
+                if e.code.is_signal() {
+                    self.interrupted.set(Some(e.code));
                     return Existence::Unknown("interrupted".to_owned());
                 }
                 Existence::Unknown(format!(

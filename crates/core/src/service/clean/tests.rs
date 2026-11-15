@@ -1438,3 +1438,35 @@ fn a_hangup_stops_a_batch_like_the_other_signals() {
         assert_eq!(report.exit_status(), None, "the signal's own status");
     }
 }
+
+/// P06 review m3: a signal during step 2c stops the clean with the pending
+/// signal's own code (`BROT901` to `BROT903`), so a batch whose earlier
+/// object already committed still exits 130, 143 or 129.
+#[test]
+fn a_signal_during_step_2c_keeps_its_own_code() {
+    const PR: &str = "https://github.com/o/x/pull/12";
+    for code in [
+        crate::ErrorCode::Interrupted,
+        crate::ErrorCode::Terminated,
+        crate::ErrorCode::HangUp,
+    ] {
+        let w = World::new();
+        let id = w.scripted(Status::Active);
+        w.svc()
+            .blocker_add(
+                &w.caller,
+                id,
+                &BlockerSpec::Checked {
+                    condition: crate::model::ConditionKind::PrMergedOrClosed,
+                    reference: PR.to_owned(),
+                    base: None,
+                },
+                Path::new("/w"),
+            )
+            .unwrap();
+        w.cw.forge.pr(PR, crate::ports::PrState::Merged);
+        w.cw.forge.cancel_after(1).with_signal(code);
+        let e = w.clean_one(id, &Flags::default()).unwrap_err();
+        assert_eq!(e.code, code, "{}", e.message);
+    }
+}

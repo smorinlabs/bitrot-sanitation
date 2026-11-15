@@ -337,9 +337,16 @@ pub struct FakeForge {
     calls: Mutex<Vec<String>>,
     cancel_after: Mutex<Option<usize>>,
     expire_after: Mutex<Option<usize>>,
+    signal: Mutex<Option<crate::ErrorCode>>,
 }
 
 impl FakeForge {
+    /// Which signal `cancel_after` reports (`BROT901` unless set).
+    pub fn with_signal(&self, code: crate::ErrorCode) -> &Self {
+        *self.signal.lock().expect("fake forge lock") = Some(code);
+        self
+    }
+
     /// Report a pending signal (`cancelled`) once `n` calls were made,
     /// like SIGINT arriving during a slow `gh` call.
     pub fn cancel_after(&self, n: usize) -> &Self {
@@ -402,6 +409,15 @@ impl ForgePort for FakeForge {
     fn cancelled(&self) -> bool {
         let after = *self.cancel_after.lock().expect("fake forge lock");
         after.is_some_and(|n| self.calls.lock().expect("fake forge lock").len() >= n)
+    }
+
+    fn signal(&self) -> Option<crate::ErrorCode> {
+        self.cancelled().then(|| {
+            self.signal
+                .lock()
+                .expect("fake forge lock")
+                .unwrap_or(crate::ErrorCode::Interrupted)
+        })
     }
 
     fn expired(&self) -> bool {
@@ -787,9 +803,17 @@ impl crate::ports::HarnessConfigPort for FakeHarnessConfig {
 pub struct FakeCommand {
     exits: Mutex<BTreeMap<String, crate::ports::CommandExit>>,
     calls: Mutex<Vec<(Vec<String>, std::time::Duration)>>,
+    signal: Mutex<Option<crate::ErrorCode>>,
 }
 
 impl FakeCommand {
+    /// Report `code` as the pending signal (what a run ended
+    /// `Interrupted` or `Cancelled` stops with).
+    pub fn with_signal(&self, code: crate::ErrorCode) -> &Self {
+        *self.signal.lock().expect("fake command lock") = Some(code);
+        self
+    }
+
     /// No programs scripted.
     #[must_use]
     pub fn new() -> Self {
@@ -853,5 +877,9 @@ impl crate::ports::CommandPort for FakeCommand {
             cwd: Some("/fake/cwd".to_owned()),
             program: argv.first().cloned(),
         }
+    }
+
+    fn signal(&self) -> Option<crate::ErrorCode> {
+        *self.signal.lock().expect("fake command lock")
     }
 }

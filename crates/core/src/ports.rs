@@ -207,6 +207,14 @@ pub trait ForgePort: Send + Sync {
         false
     }
 
+    /// The pending signal's code (`BROT901`, `BROT902` or `BROT903`) when
+    /// [`cancelled`](Self::cancelled), so an operation stopped by it exits
+    /// with that signal's status (P06 review m3). The default, for a port
+    /// that cannot tell which signal, is `BROT901`.
+    fn signal(&self) -> Option<crate::ErrorCode> {
+        self.cancelled().then_some(crate::ErrorCode::Interrupted)
+    }
+
     /// Whether the session-start refresh's own deadline has passed
     /// (design §5). Not an interrupt: evaluation starts no further check,
     /// drops the check the deadline cut, and records the rest.
@@ -406,6 +414,13 @@ pub struct CommandRun {
 pub trait CommandPort: Send + Sync {
     /// Run `argv[0]` with the arguments `argv[1..]`.
     fn run(&self, argv: &[String], timeout: std::time::Duration) -> CommandRun;
+
+    /// The pending signal's code (`BROT901`, `BROT902` or `BROT903`), if
+    /// the port can tell: what a run ended `Interrupted` or `Cancelled`
+    /// stops the operation with (P06 review m3). `None` means `BROT901`.
+    fn signal(&self) -> Option<crate::ErrorCode> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------

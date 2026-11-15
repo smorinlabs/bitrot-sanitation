@@ -166,10 +166,7 @@ impl Services<'_> {
         );
         let timed = self.evaluate_timed(candidates, deps.eval.forge, &cloud);
         if deps.eval.forge.cancelled() {
-            return Err(BrotError::new(
-                ErrorCode::Interrupted,
-                "interrupted; nothing was written",
-            ));
+            return Err(cloud.stopped(deps.eval.forge, "interrupted; nothing was written"));
         }
         if timed.len() < wanted {
             // A blocker left unchecked proves nothing about its state.

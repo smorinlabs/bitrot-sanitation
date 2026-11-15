@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use bitrot_sanitation_core::ErrorCode;
 use bitrot_sanitation_core::ports::{CHECK_OUTPUT_LIMIT, CommandExit, CommandPort, CommandRun};
 
 use crate::adapters::Cancel;
@@ -33,13 +34,18 @@ const DRAIN_GRACE: Duration = Duration::from_millis(200);
 #[derive(Clone)]
 pub struct SystemProcess {
     cancel: Option<Cancel>,
+    signal: Option<SignalCode>,
     kill_programs: Vec<std::path::PathBuf>,
 }
+
+/// The pending signal's code, if any (`BROT901` to `BROT903`).
+pub type SignalCode = Arc<dyn Fn() -> Option<ErrorCode> + Send + Sync>;
 
 impl Default for SystemProcess {
     fn default() -> Self {
         Self {
             cancel: None,
+            signal: None,
             kill_programs: vec!["/bin/kill".into(), "/usr/bin/kill".into()],
         }
     }
@@ -62,6 +68,18 @@ impl SystemProcess {
     pub fn with_cancel(cancel: Cancel) -> Self {
         Self {
             cancel: Some(cancel),
+            ..Self::default()
+        }
+    }
+
+    /// Kill the command once `signal` reports a pending signal, and report
+    /// that signal's code ([`CommandPort::signal`], P06 review m3).
+    #[must_use]
+    pub fn with_signal(signal: SignalCode) -> Self {
+        let pending = Arc::clone(&signal);
+        Self {
+            cancel: Some(Arc::new(move || pending().is_some())),
+            signal: Some(signal),
             ..Self::default()
         }
     }
@@ -258,5 +276,9 @@ impl CommandPort for SystemProcess {
             cwd,
             program: resolved,
         }
+    }
+
+    fn signal(&self) -> Option<ErrorCode> {
+        self.signal.as_ref().and_then(|s| s())
     }
 }

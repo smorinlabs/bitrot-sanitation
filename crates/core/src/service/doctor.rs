@@ -638,8 +638,8 @@ impl Services<'_> {
         if req.forge.cancelled() || cloud.interrupted() {
             // `--assume-lost` may have committed above (review pass 4,
             // R4-N1: never say "nothing was written" after a commit).
-            return Err(BrotError::new(
-                ErrorCode::Interrupted,
+            return Err(cloud.stopped(
+                req.forge,
                 if recovery.is_empty() {
                     "interrupted; nothing was written"
                 } else {
@@ -988,10 +988,7 @@ impl Services<'_> {
         }
         let evaluated = self.evaluate_timed(candidates, req.forge, cloud);
         if req.forge.cancelled() || cloud.interrupted() {
-            return Err(BrotError::new(
-                ErrorCode::Interrupted,
-                "interrupted; nothing was written",
-            ));
+            return Err(cloud.stopped(req.forge, "interrupted; nothing was written"));
         }
         let timed = store::read(self.store, |r| {
             evaluated
@@ -1693,6 +1690,30 @@ mod tests {
         }
         let after = store::read(&w.store, |r| r.snapshot()).unwrap().tables;
         assert_eq!(before, after, "nothing written");
+    }
+
+    /// P06 review m3: the error carries the pending signal's own code, so
+    /// SIGTERM and SIGHUP exit 143 and 129 even after a write committed.
+    #[test]
+    fn a_signal_stops_doctor_with_its_own_code() {
+        for code in [
+            crate::ErrorCode::Interrupted,
+            crate::ErrorCode::Terminated,
+            crate::ErrorCode::HangUp,
+        ] {
+            let w = World::new();
+            let o = w.register(&human(), "file", "/r/x/a");
+            w.block_on_pr(o);
+            w.forge.pr(PR, PrState::Merged);
+            w.forge.cancel_after(1).with_signal(code);
+            for fix in [false, true] {
+                let mut req = w.request(&|_| {});
+                req.scope = Scope::All;
+                req.fix = fix;
+                let e = w.svc().doctor(&human(), &req).unwrap_err();
+                assert_eq!(e.code, code, "fix={fix}");
+            }
+        }
     }
 
     #[test]

@@ -205,7 +205,10 @@ mod tests {
             Some((Checkpoint::BeforeFinish, AtCheckpoint::Sigterm))
         );
         let e = EnvCheckpoints::parse(Some("after-lock:sighup"));
-        assert_eq!(e.target, Some((Checkpoint::AfterLock, AtCheckpoint::Sighup)));
+        assert_eq!(
+            e.target,
+            Some((Checkpoint::AfterLock, AtCheckpoint::Sighup))
+        );
         for bad in [
             None,
             Some("after-claim"),
