@@ -386,6 +386,20 @@ fn attribution_table(a: &AttributionSection, out: &mut dyn Write) -> io::Result<
     Ok(())
 }
 
+/// How a `doctor` run ends after printing its report: a claim recovery
+/// that ended in `error` makes it exit with that error's code (with
+/// several, the first error and exit status 1). A state that recovery
+/// reports and leaves is a finding, not a failure, and keeps exit 0.
+pub(crate) fn exit_error(d: &DoctorReport) -> Option<crate::render::ReportedExit> {
+    let mut failed = d.recovery.iter().filter_map(|r| r.failure.clone());
+    let first = failed.next()?;
+    let several = failed.next().is_some();
+    Some(crate::render::ReportedExit {
+        error: first,
+        status: several.then_some(1),
+    })
+}
+
 /// The `name` form: objects with a recommended (or applied) fix, then the
 /// recovered (or recoverable) claim leaders and `held` rows not already
 /// named.

@@ -83,6 +83,7 @@ impl Rendered {
         match self {
             Rendered::Clean(c) => crate::clean::exit_error(c),
             Rendered::Purged(p) => crate::quarantine::exit_error(p),
+            Rendered::Doctor(d) => crate::doctor::exit_error(d),
             _ => None,
         }
     }

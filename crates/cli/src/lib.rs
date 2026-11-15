@@ -424,7 +424,7 @@ where
     if let Command::Doctor(a) = &command {
         let scoped = g.session.is_some();
         let report = doctor::run(a, rt, &caller, &config, g.quiet, scoped).map_err(fail)?;
-        return render::render(&report, format, out).map_err(CliError::Stdout);
+        return finish(&report, format, out);
     }
     let needs_clean = matches!(
         &command,

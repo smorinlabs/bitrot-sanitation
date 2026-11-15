@@ -40,7 +40,7 @@ expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\", \"json\"]))"
     "checked": true,
     "cleaning": {
       "objects": [],
-      "recovery": "'brot doctor --fix' would recover them from their claim rows and phase markers; see the recovery lines (design §8.3)"
+      "recovery": "no object in this run's scope is in cleaning; 'brot doctor --fix --object <id>' recovers one from any session"
     },
     "database": {
       "filesystem": "apfs",

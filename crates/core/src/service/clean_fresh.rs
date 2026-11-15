@@ -18,7 +18,7 @@ use crate::config::Config;
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{Action, BlockerState, ObjectRow, Status};
-use crate::ports::{EvalPorts, LivenessPort};
+use crate::ports::{EvalPorts, LivenessPort, LockMode, LockName, LockPort};
 use crate::status::{StatusFacts, derive_status};
 use crate::store;
 use crate::types::{CheckPorts, Existence, Locator, ObjectType, ObjectView, RawLocator};
@@ -36,6 +36,9 @@ pub struct FreshDeps<'a> {
     pub liveness: &'a dyn LivenessPort,
     /// The effective configuration.
     pub config: &'a Config,
+    /// The object locks: a `gone` correction is written only under the
+    /// object's lock, after `locate` again (review R2-N7).
+    pub locks: &'a dyn LockPort,
 }
 
 /// The fresh facts of one object.
@@ -211,6 +214,17 @@ impl Services<'_> {
                 "{}: the stored status {} is stale; it is {status} ({reason})",
                 row.id, row.status
             );
+            // A `gone` correction rests on the existence read above, made
+            // with no lock: another process's clean may have had the item in
+            // quarantine then and moved it back since. Read it again under
+            // the object's lock, which a clean holds from claim to release
+            // (review R2-N7). A dry run takes nothing and creates no lock
+            // file: it only asks whether the lock is held.
+            let _guard = if status == Status::Gone && row.status != Status::Gone {
+                self.gone_still(t, &stored, row, deps.locks, dry_run)?
+            } else {
+                None
+            };
             if dry_run {
                 return Err(stale(format!("{what}; dry run: nothing was written")));
             }
@@ -237,6 +251,58 @@ impl Services<'_> {
             check,
             orphaned,
         })
+    }
+
+    /// The lock for a `gone` correction (review R2-N7): `BROT508` when
+    /// another brot process holds it; otherwise `locate` again under it
+    /// (with `dry_run`, without taking it) and `BROT502`, nothing written,
+    /// unless the object is still gone. Returns the guard to hold over the
+    /// write; dropping it releases the lock before stage 2 returns.
+    fn gone_still(
+        &self,
+        t: &dyn ObjectType,
+        stored: &Locator,
+        row: &ObjectRow,
+        locks: &dyn LockPort,
+        dry_run: bool,
+    ) -> Result<Option<Box<dyn crate::ports::LockGuard>>, BrotError> {
+        let name = LockName::Object(row.id);
+        let lock_err =
+            |e: std::io::Error| BrotError::new(ErrorCode::Io, format!("locking {}: {e}", row.id));
+        let busy = || {
+            BrotError::new(
+                ErrorCode::CleanClaimRefused,
+                format!(
+                    "{} is locked by another brot process (a clean, restore or purge is \
+                     running); nothing was written",
+                    row.id
+                ),
+            )
+        };
+        let guard = if dry_run {
+            if locks.held_elsewhere(name).map_err(lock_err)? {
+                return Err(busy());
+            }
+            None
+        } else {
+            Some(
+                locks
+                    .try_lock(name, LockMode::Exclusive)
+                    .map_err(lock_err)?
+                    .ok_or_else(busy)?,
+            )
+        };
+        let again = t
+            .locate(stored, &self.ports)
+            .unwrap_or_else(|e| Existence::Unknown(e.message));
+        if again != Existence::Gone {
+            return Err(stale(format!(
+                "{}: its existence changed while it was checked; nothing was written; run \
+                 the clean again",
+                row.id
+            )));
+        }
+        Ok(guard)
     }
 
     /// Step 2a: the stored locator must canonicalize to itself. When
