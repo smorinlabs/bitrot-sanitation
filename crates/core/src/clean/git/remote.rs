@@ -84,10 +84,20 @@ pub fn plan_clean(obj: &ObjectView<'_>, ports: &PlanPorts<'_>) -> Result<CleanPl
             ),
         )
         .with_hint(format!(
-            "run: git fetch {r} refs/heads/{n}:refs/remotes/{r}/{n}; if the remote has no \
-             such branch, it is already deleted there: run brot object mark-cleaned {id}",
-            r = b.remote,
-            n = b.name,
+            "run: {fetch}; if the remote has no such branch, it is already deleted there: \
+             run brot object mark-cleaned {id}",
+            fetch = shell_words::join([
+                "git".to_owned(),
+                "-C".to_owned(),
+                b.common_dir.display().to_string(),
+                "fetch".to_owned(),
+                b.remote.clone(),
+                format!(
+                    "refs/heads/{n}:refs/remotes/{r}/{n}",
+                    n = b.name,
+                    r = b.remote
+                ),
+            ]),
             id = obj.id
         )));
     };
@@ -98,13 +108,16 @@ pub fn plan_clean(obj: &ObjectView<'_>, ports: &PlanPorts<'_>) -> Result<CleanPl
         b.remote.clone(),
         format!(":refs/heads/{}", b.name),
     ];
+    let repo = b.common_dir.display().to_string();
+    let drop_tracking =
+        shell_words::join(["git", "-C", &repo, "update-ref", "-d", &tracking, &sha]);
     let then = format!(
         "brot object mark-cleaned {id}\n\
          brot writes no backup ref for a remote branch and keeps nothing of its commits. \
-         Run the push in {repo}. In a --single-branch clone the tracking ref stays after the \
-         push; remove it with: git update-ref -d {tracking} {sha}",
+         Run the push in {quoted}. In a --single-branch clone the tracking ref stays after \
+         the push; remove it with: {drop_tracking}",
         id = obj.id,
-        repo = b.common_dir.display()
+        quoted = shell_words::quote(&repo),
     );
     Ok(CleanPlan::only(Effect::PrintCommand { argv, then }))
 }
@@ -184,7 +197,9 @@ mod tests {
             "{then}"
         );
         assert!(then.contains("writes no backup ref"), "{then}");
-        assert!(then.contains(&format!("git update-ref -d refs/remotes/origin/fix {sha}")));
+        assert!(then.contains(&format!(
+            "git -C /r/.git update-ref -d refs/remotes/origin/fix {sha}"
+        )));
         for c in w.git_run.calls() {
             assert_eq!(c.class, crate::ports::GitClass::Read);
             assert!(!["fetch", "push", "update-ref"].contains(&c.args[0].as_str()));
@@ -216,7 +231,7 @@ mod tests {
         assert!(
             e.hint
                 .unwrap()
-                .contains("git fetch origin refs/heads/fix:refs/remotes/origin/fix")
+                .contains("git -C /r/.git fetch origin refs/heads/fix:refs/remotes/origin/fix")
         );
     }
 }

@@ -354,11 +354,8 @@ pub fn plan_clean(obj: &ObjectView<'_>, ports: &PlanPorts<'_>) -> Result<CleanPl
     let git = ports.check.git;
     let sha = tip(&b.common_dir, &b.full_ref, git)?.ok_or_else(|| gone(&b))?;
     let backup = refs::next_backup_ref(&b.common_dir, obj.id, git)?;
-    let restore = format!(
-        "git -C {} branch {} {backup}",
-        b.common_dir.display(),
-        b.name
-    );
+    let common = b.common_dir.display().to_string();
+    let restore = shell_words::join(["git", "-C", &common, "branch", &b.name, &backup]);
     Ok(CleanPlan {
         effects: vec![Effect::GitBranchDeleteLocal {
             common_dir: b.common_dir.clone(),

@@ -377,6 +377,33 @@ mod slow {
         assert!(!gone.success());
     }
 
+    /// `option no-deref` before a branch's `verify`, on real git: it passes
+    /// at the branch's SHA and is `BROT509` at another one.
+    #[test]
+    #[ignore = "slow: run with `just test-slow`"]
+    fn a_branch_verify_with_no_deref_runs_on_real_git() {
+        let repo = Repo::init("cb-verify");
+        let head = repo.head();
+        repo.git(&["branch", "kept"]);
+        let at = |sha: &str| {
+            [
+                RefUpdate::Verify {
+                    name: "refs/heads/kept".into(),
+                    old: sha.to_owned(),
+                },
+                RefUpdate::Create {
+                    name: "refs/brot/backup/3/1".into(),
+                    new: head.clone(),
+                },
+            ]
+        };
+        let e =
+            refs::transaction(&repo.common_dir(), &at(&"1".repeat(40)), &GitRunner).unwrap_err();
+        assert_eq!(e.code, ErrorCode::TargetChanged, "{}", e.message);
+        refs::transaction(&repo.common_dir(), &at(&head), &GitRunner).unwrap();
+        assert_eq!(repo.git(&["rev-parse", "refs/brot/backup/3/1"]), head);
+    }
+
     /// The transaction runs in the directory it is given: in a worktree,
     /// `verify HEAD` is that worktree's HEAD.
     #[test]
@@ -553,6 +580,11 @@ mod slow {
         let before = refs_of(&repo);
         let plan = real.plan(&loc);
         assert_eq!(refs_of(&repo), before, "plan_clean changes nothing");
+        let restore = plan
+            .lists
+            .restore_command
+            .clone()
+            .expect("a restore command");
         let out = real.execute(plan).expect("execute");
         assert!(out.exit.is_none());
         let after = refs_of(&repo);
@@ -575,6 +607,29 @@ mod slow {
             BranchType.locate(&loc, &real.local()).unwrap(),
             bitrot_sanitation_core::types::Existence::Gone
         );
+
+        // The printed restore command brings the branch back at its tip.
+        let words = split_command(&restore);
+        assert_eq!(words[0], "git");
+        let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+        support::repo::git(&repo.root, &args);
+        assert_eq!(repo.git(&["rev-parse", "refs/heads/topic"]), tip);
+    }
+
+    /// A command line as `sh` would split it (single quotes and plain
+    /// words; what `shell_words::join` prints).
+    fn split_command(line: &str) -> Vec<String> {
+        let script = format!("set -- {line}; for a in \"$@\"; do printf '%s\\0' \"$a\"; done");
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .expect("sh runs");
+        String::from_utf8(out.stdout)
+            .expect("UTF-8")
+            .split('\0')
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect()
     }
 
     /// P05-TS17: checked out in a worktree refuses `checked-out`; a

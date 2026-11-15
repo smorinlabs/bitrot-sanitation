@@ -219,7 +219,7 @@ mod slow {
             refs_of(&single).contains(tracking),
             "the tracking ref stays"
         );
-        let line = format!("git update-ref -d {tracking} {sha}");
+        let line = format!("update-ref -d {tracking} {sha}");
         assert!(then.contains(&line), "{then}");
         support::repo::git(&single, &["update-ref", "-d", tracking, &sha]);
         assert!(!refs_of(&single).contains(tracking));
