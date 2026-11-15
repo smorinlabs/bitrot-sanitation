@@ -970,3 +970,22 @@ fn the_status_parser_reads_renames_unmerged_and_quoting_free_paths() {
     assert_eq!(st.dirty, ["a b", "new", "c", "d"]);
     assert_eq!(st.ignored, ["e/"]);
 }
+
+#[test]
+fn ts25_a_file_created_after_the_plan_was_shown_refuses_under_force_with_brot509() {
+    let w = effect_world(GitOutput::ok(""), &primary_only(), true);
+    let host = RecordingHost::new();
+    let mut again = TypeCheck::pass();
+    again.refusals.push(Refusal {
+        key: RefusalKey::DirtyTree,
+        message: "dirty".into(),
+        evidence: vec!["a".into(), "late.txt".into()],
+    });
+    host.reverify_with(again);
+    let mut p = removal(false, false);
+    p.lists.dirty = vec!["a".into()];
+    let e = execute(&w, &p.approve(&[RefusalKey::DirtyTree]), &host).unwrap_err();
+    assert_eq!(e.error.code, ErrorCode::TargetChanged);
+    assert!(e.error.message.contains("late.txt"), "{e:?}");
+    assert!(remove_calls(&w).is_empty());
+}

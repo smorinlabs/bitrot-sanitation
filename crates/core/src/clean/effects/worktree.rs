@@ -59,7 +59,7 @@ pub(super) fn run(
     let mut force = *force && !*stale_entry;
     if force {
         let again = cx.host.reverify().map_err(release)?;
-        force = force_after_repeat(&again, &plan.cleared).map_err(release)?;
+        force = force_after_repeat(&again, plan).map_err(release)?;
     }
     if let Some(code) = cx.host.interrupted() {
         return Err(release(BrotError::new(
@@ -184,14 +184,17 @@ pub(super) fn run(
 /// After the repeat of step 10b under `--force`: whether `--force` stays.
 ///
 /// Every key the repeat raises must be one stage 7 cleared, otherwise
-/// `BROT509` (the host already refuses that; the effect checks again).
-/// When the repeat raises no key that selects `--force`, `--force` is
-/// dropped and git's own check of the working tree applies (§6.2 item 2).
-fn force_after_repeat(again: &TypeCheck, cleared: &[RefusalKey]) -> Result<bool, BrotError> {
+/// `BROT509` (the host already refuses that; the effect checks again). The
+/// files and submodule commits `--force` would delete must be exactly the
+/// ones the plan listed: a file created after the plan was shown is a
+/// difference, `BROT509`. When the repeat raises no key that selects
+/// `--force`, `--force` is dropped and git's own check of the working tree
+/// applies (§6.2 item 2).
+fn force_after_repeat(again: &TypeCheck, plan: &ApprovedPlan) -> Result<bool, BrotError> {
     let keys = again.keys();
     let uncleared: Vec<String> = keys
         .iter()
-        .filter(|k| !cleared.contains(k))
+        .filter(|k| !plan.cleared.contains(k))
         .map(ToString::to_string)
         .collect();
     if !uncleared.is_empty() {
@@ -203,6 +206,24 @@ fn force_after_repeat(again: &TypeCheck, cleared: &[RefusalKey]) -> Result<bool,
                 uncleared.join(", ")
             ),
         ));
+    }
+    let lists = &plan.plan.lists;
+    for r in &again.refusals {
+        let listed = match r.key {
+            RefusalKey::DirtyTree => &lists.dirty,
+            RefusalKey::SubmoduleUnpushedCommits => &lists.submodule_commits,
+            _ => continue,
+        };
+        if &r.evidence != listed {
+            return Err(BrotError::new(
+                ErrorCode::TargetChanged,
+                format!(
+                    "{} changed since the plan was shown ({}); nothing was removed",
+                    r.key,
+                    r.evidence.join(", ")
+                ),
+            ));
+        }
     }
     Ok(keys.iter().any(|k| k.selects_force()))
 }
