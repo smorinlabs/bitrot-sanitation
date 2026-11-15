@@ -178,66 +178,106 @@ fn is_beside_area(name: &[u8]) -> bool {
         .is_some_and(|d| !d.is_empty() && d.iter().all(u8::is_ascii_digit))
 }
 
-/// Whether the directory `dir` is a linked-worktree root (design §9.1 step
-/// 6d): its `.git` is a file naming a git directory that holds `commondir`.
-/// A `.git` file (or symlink) whose git directory cannot be told counts as
-/// one, so an unconfirmed worktree is never let through. A submodule's git
-/// directory holds no `commondir`, so a submodule is not one.
+/// What the `.git` file of a directory names (design §9.1 step 6d). One
+/// classification serves every rule that reads a `.git` file, so the
+/// classes cannot drift apart. For a directory `D` whose `.git` is a file
+/// (or a symlink) and the git directory `T` that `git rev-parse
+/// --absolute-git-dir` names for `D`:
+/// - (a) [`GitFile::LinkedWorktree`]: `T` holds `commondir`.
+/// - (b) [`GitFile::Submodule`]: `T` lies, at any depth, under a
+///   `modules` directory that belongs to a repository, so nested
+///   submodules (`modules/a/modules/b`) count too. A `modules` directory
+///   belongs to a repository when its parent is named `.git`, is a git
+///   directory by structure (`HEAD`, `objects`, `refs`), or is a linked
+///   worktree's administrative entry (it holds `commondir`; a submodule
+///   checked out in a linked worktree lives in
+///   `<common>/worktrees/<wt>/modules/<name>`).
+/// - (c) [`GitFile::OwnRepository`]: `T` is a git directory by structure
+///   and neither of the above (`git init --separate-git-dir`). This is the
+///   only class denied as a primary repository root.
+/// - (d) [`GitFile::Unconfirmed`]: `git` cannot name `T`, or `T` is none
+///   of the above. Refused, as a linked worktree is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitFile {
+    /// `D/.git` is not a file or a symlink.
+    NotAGitFile,
+    /// (a) A linked worktree.
+    LinkedWorktree,
+    /// (b) A submodule checkout.
+    Submodule,
+    /// (c) The work tree of a repository of its own, with its git
+    /// directory.
+    OwnRepository(PathBuf),
+    /// (d) Unconfirmed.
+    Unconfirmed,
+}
+
+/// Whether a `modules` directory whose parent is `parent` belongs to a
+/// repository (class (b) above).
+fn owns_modules(fs: &dyn FsPort, parent: &Path) -> Result<bool, BrotError> {
+    Ok(parent.file_name().is_some_and(|n| n == ".git")
+        || is_git_dir(fs, parent)?
+        || kind(fs, &parent.join("commondir"))? == Some(FileKind::File))
+}
+
+/// Classify the `.git` file of the directory `dir` ([`GitFile`]).
+///
+/// # Errors
+/// `BROT101` when a path on the way cannot be read.
+pub fn classify_git_file(ports: &Ports<'_>, dir: &Path) -> Result<GitFile, BrotError> {
+    if !matches!(
+        kind(ports.fs, &dir.join(".git"))?,
+        Some(FileKind::File | FileKind::Symlink)
+    ) {
+        return Ok(GitFile::NotAGitFile);
+    }
+    let Ok(target) = ports.git.git_dir(dir) else {
+        return Ok(GitFile::Unconfirmed);
+    };
+    match ports.fs.lstat(&target.join("commondir")) {
+        Ok(None) => {}
+        // Present, or unreadable: not proven otherwise.
+        Ok(Some(_)) => return Ok(GitFile::LinkedWorktree),
+        Err(_) => return Ok(GitFile::Unconfirmed),
+    }
+    for a in target.ancestors().skip(1) {
+        if a.file_name().is_some_and(|n| n == "modules")
+            && let Some(parent) = a.parent()
+            && owns_modules(ports.fs, parent)?
+        {
+            return Ok(GitFile::Submodule);
+        }
+    }
+    if is_git_dir(ports.fs, &target)? {
+        return Ok(GitFile::OwnRepository(target));
+    }
+    Ok(GitFile::Unconfirmed)
+}
+
+/// Whether the directory `dir` is a linked-worktree root for step 6d:
+/// class (a), or class (d), so an unconfirmed `.git` file is never let
+/// through. A submodule (b) is not one.
 ///
 /// # Errors
 /// `BROT101` when `.git` cannot be read.
 pub fn is_linked_worktree(ports: &Ports<'_>, dir: &Path) -> Result<bool, BrotError> {
-    if !matches!(
-        kind(ports.fs, &dir.join(".git"))?,
-        Some(FileKind::File | FileKind::Symlink)
-    ) {
-        return Ok(false);
-    }
-    let Ok(git_dir) = ports.git.git_dir(dir) else {
-        return Ok(true);
-    };
-    Ok(!matches!(
-        ports.fs.lstat(&git_dir.join("commondir")),
-        Ok(None)
+    Ok(matches!(
+        classify_git_file(ports, dir)?,
+        GitFile::LinkedWorktree | GitFile::Unconfirmed
     ))
 }
 
 /// The git directory of a primary work tree whose `.git` is a file
-/// (`git init --separate-git-dir`), when `dir` is one (coordinator's
-/// decision: such a work tree is a primary repository root for step 6d).
-/// That is: `.git` is a file (or symlink) naming a git directory that is a
-/// repository of its own (a `HEAD` file, `objects` and `refs`
-/// directories), holds no `commondir` (not a linked worktree), and is not
-/// a submodule's git directory (no `modules` component of its path whose
-/// parent is a git directory). `None` for anything else, including a
-/// `.git` whose git directory `git` cannot name (that case is a linked
-/// worktree for [`is_linked_worktree`], which refuses already).
+/// (class (c), `git init --separate-git-dir`; coordinator's decision: a
+/// primary repository root for step 6d), or `None`.
 ///
 /// # Errors
 /// `BROT101` when a path on the way cannot be read.
 pub fn separate_git_dir(ports: &Ports<'_>, dir: &Path) -> Result<Option<PathBuf>, BrotError> {
-    if !matches!(
-        kind(ports.fs, &dir.join(".git"))?,
-        Some(FileKind::File | FileKind::Symlink)
-    ) {
-        return Ok(None);
-    }
-    let Ok(git_dir) = ports.git.git_dir(dir) else {
-        return Ok(None);
-    };
-    if kind(ports.fs, &git_dir.join("commondir"))?.is_some() || !is_git_dir(ports.fs, &git_dir)? {
-        return Ok(None);
-    }
-    for a in git_dir.ancestors().skip(1) {
-        let parent = a.parent();
-        if a.file_name().is_some_and(|n| n == "modules")
-            && let Some(parent) = parent
-            && (parent.file_name().is_some_and(|n| n == ".git") || is_git_dir(ports.fs, parent)?)
-        {
-            return Ok(None);
-        }
-    }
-    Ok(Some(git_dir))
+    Ok(match classify_git_file(ports, dir)? {
+        GitFile::OwnRepository(t) => Some(t),
+        _ => None,
+    })
 }
 
 /// The registration type check (design §9.4, from P05): a directory as
@@ -721,28 +761,89 @@ pub(crate) mod tests {
     #[test]
     fn ts03_linked_worktree_detection() {
         let fs = FakeFs::new();
-        fs.dir("/r/.git/worktrees/wt")
+        let git_dir = |d: &str| {
+            fs.file(format!("{d}/HEAD"))
+                .dir(format!("{d}/objects"))
+                .dir(format!("{d}/refs"));
+        };
+        git_dir("/r/.git");
+        // (a) a linked worktree's administrative entry.
+        fs.write("/r/.git/worktrees/wt/HEAD", b"ref")
             .file("/r/.git/worktrees/wt/commondir")
-            .dir("/r/.git/modules/sub")
-            .dir("/r/sub")
-            .file("/r/sub/.git")
-            .dir("/wt")
-            .file("/wt/.git")
-            .dir("/plain")
-            .dir("/broken")
-            .file("/broken/.git");
+            .dir("/r/.git/worktrees/wt/refs");
+        // (b) submodules: of the primary checkout, nested, and checked out
+        // in the linked worktree (its entry owns `modules/`), nested too.
+        git_dir("/r/.git/modules/sub");
+        git_dir("/r/.git/modules/sub/modules/inner");
+        git_dir("/r/.git/worktrees/wt/modules/lib");
+        git_dir("/r/.git/worktrees/wt/modules/lib/modules/deep");
+        // (c) a repository of its own (`--separate-git-dir`).
+        git_dir("/data/sep");
+        // (d) a target that is none of these.
+        fs.dir("/odd/target");
+        for d in [
+            "/r/sub",
+            "/r/sub/inner",
+            "/wt",
+            "/wt/lib",
+            "/wt/lib/deep",
+            "/sep",
+            "/odd",
+            "/broken",
+        ] {
+            fs.dir(d).file(format!("{d}/.git"));
+        }
+        fs.dir("/plain");
         let git = FakeGit::new();
+        // The innermost first: FakeGit answers from the first repository
+        // whose work tree holds the path.
+        for (common, wt) in [
+            (
+                "/r/.git/worktrees/wt/modules/lib/modules/deep",
+                "/wt/lib/deep",
+            ),
+            ("/r/.git/worktrees/wt/modules/lib", "/wt/lib"),
+            ("/r/.git/modules/sub/modules/inner", "/r/sub/inner"),
+            ("/r/.git/modules/sub", "/r/sub"),
+            ("/data/sep", "/sep"),
+            ("/odd/target", "/odd"),
+        ] {
+            git.repo(FakeRepo {
+                common_dir: PathBuf::from(common),
+                worktrees: vec![PathBuf::from(wt)],
+                ..FakeRepo::default()
+            });
+        }
         git.repo(FakeRepo {
             common_dir: PathBuf::from("/r/.git"),
             worktrees: vec![PathBuf::from("/r"), PathBuf::from("/wt")],
             ..FakeRepo::default()
         });
         let ports = Ports { fs: &fs, git: &git };
+        let class = |d: &str| classify_git_file(&ports, Path::new(d)).unwrap();
+        assert_eq!(class("/wt"), GitFile::LinkedWorktree);
+        for d in ["/r/sub", "/r/sub/inner", "/wt/lib", "/wt/lib/deep"] {
+            assert_eq!(class(d), GitFile::Submodule, "{d}");
+        }
+        assert_eq!(
+            class("/sep"),
+            GitFile::OwnRepository(PathBuf::from("/data/sep"))
+        );
+        assert_eq!(class("/odd"), GitFile::Unconfirmed);
+        assert_eq!(class("/broken"), GitFile::Unconfirmed);
+        assert_eq!(class("/plain"), GitFile::NotAGitFile);
+        assert_eq!(class("/r"), GitFile::NotAGitFile);
+        // The derived answers.
         assert!(is_linked_worktree(&ports, Path::new("/wt")).unwrap());
-        assert!(!is_linked_worktree(&ports, Path::new("/r")).unwrap());
-        assert!(!is_linked_worktree(&ports, Path::new("/r/sub")).unwrap());
-        assert!(!is_linked_worktree(&ports, Path::new("/plain")).unwrap());
-        // Not a repository git knows: unconfirmed, so it counts.
         assert!(is_linked_worktree(&ports, Path::new("/broken")).unwrap());
+        assert!(!is_linked_worktree(&ports, Path::new("/wt/lib")).unwrap());
+        assert_eq!(
+            separate_git_dir(&ports, Path::new("/wt/lib")).unwrap(),
+            None
+        );
+        assert_eq!(
+            separate_git_dir(&ports, Path::new("/sep")).unwrap(),
+            Some(PathBuf::from("/data/sep"))
+        );
     }
 }

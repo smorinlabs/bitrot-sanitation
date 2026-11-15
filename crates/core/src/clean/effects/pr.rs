@@ -6,7 +6,8 @@
 //! output that could not be read). Only a login request proves nothing ran.
 //! For every other failure the state is read again: closed or merged
 //! finishes the clean and exits with the error; open releases; a state that
-//! cannot be read keeps the claim for `brot doctor --fix --object <id>`.
+//! cannot be read releases too, since recovery would do the same and the
+//! next `brot object clean` reads the state first.
 
 use super::Step;
 use crate::clean::Checkpoint;
@@ -37,22 +38,24 @@ pub(super) fn run(url: &str, cx: &ExecCx<'_>) -> Result<Step, ExecFailure> {
                 "effects": [{ "effect": "GhPrClose", "detail": { "closed": url } }],
             }),
         })),
+        // Recovery would only release too (design §8.3: the next clean
+        // reads the state and marks only a closed PR), so the claim is
+        // released now.
         Err(view) => {
-            let mut e = forge_error(
+            let e = forge_error(
                 &format!(
-                    "closing {url} failed ({}), and its state cannot be read",
+                    "closing {url} failed ({}), and its state cannot be read, so it may or \
+                     may not be closed",
                     failure.message()
                 ),
                 &view,
-            );
-            e.hint = Some(format!(
-                "run 'brot doctor --fix --object {}' once the pull request can be read",
+            )
+            .with_hint(format!(
+                "run 'brot object clean {}' again: it reads the state first and only \
+                 marks a closed pull request",
                 cx.object
             ));
-            Err(ExecFailure {
-                error: e,
-                keep_claim: true,
-            })
+            Err(ExecFailure::release(e))
         }
     }
 }

@@ -82,6 +82,11 @@ pub fn next_backup_ref(
     Ok(format!("{prefix}{k}"))
 }
 
+/// The exit statuses git itself gives a refused `update-ref --stdin`:
+/// `die()` exits 128, and an error return 1. Neither is a signal status
+/// (128 + n, n >= 1) of the runner.
+const GIT_OWN_FAILURE: [i32; 2] = [1, 128];
+
 /// What `git update-ref --stdin` prints for a committed transaction
 /// (`report_ok` in `builtin/update-ref.c`, the same from 2.27 to 2.54).
 const COMMITTED: [&str; 3] = ["start: ok", "prepare: ok", "commit: ok"];
@@ -124,13 +129,13 @@ fn well_formed(updates: &[RefUpdate]) -> bool {
 pub enum TxOutcome {
     /// Exit 0 with `start: ok`, `prepare: ok`, `commit: ok`.
     Committed,
-    /// Proven not committed: git exited non-zero (its transactions are
-    /// atomic), or no child ran. `BROT509` when a ref could not be locked,
+    /// Proven not committed: git exited 1 or 128 (its own refusal; its
+    /// transactions are atomic), or no child ran. `BROT509` when a ref could not be locked,
     /// else `BROT103`.
     Aborted(BrotError),
     /// Not known: the call failed in a way that can follow a commit (a
-    /// read or write error on the pipes, a stop at the time limit, exit 0
-    /// without the three reports). The caller reads the repository.
+    /// read or write error on the pipes, a stop at the time limit, a death
+    /// by signal, exit 0 without the three reports). The caller reads the repository.
     Uncertain(BrotError),
 }
 
@@ -186,6 +191,19 @@ pub fn transaction_outcome(dir: &Path, updates: &[RefUpdate], git: &dyn GitRunPo
                     ),
                 ))
             }
+        }
+        // Only git's own failure exits prove the atomic transaction did
+        // not commit: 128 (`die`) and 1. The runner reports a death by
+        // signal n as 128 + n (129 and up), which can follow a commit.
+        GitEnd::Exit(code) if !GIT_OWN_FAILURE.contains(&code) => {
+            TxOutcome::Uncertain(BrotError::new(
+                ErrorCode::ExternalTool,
+                format!(
+                    "git update-ref --stdin in {} ended with status {code} (a signal, or \
+                     an exit git does not use for a refused transaction)",
+                    dir.display()
+                ),
+            ))
         }
         GitEnd::Exit(_) => {
             let message = call::first_line(&out.stderr, "git update-ref failed");
