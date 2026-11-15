@@ -273,18 +273,28 @@ pub fn recheck(
 
 /// The roots of every object in `cleaning`, for step 10a item 2 and the
 /// "registration inside a cleaning object's roots" guard (§9.4): the
-/// `path` of each `file`, `directory` or `worktree` object in `cleaning`.
+/// `path` of each `file`, `directory` or `worktree` object in `cleaning`,
+/// found through the claim rows (one per `cleaning` object), so the hook
+/// path reads no more than the claims.
 ///
 /// # Errors
 /// Storage failure.
 pub fn cleaning_roots(read: &dyn StoreRead) -> Result<Vec<(ObjectId, PathBuf)>, BrotError> {
-    Ok(read
-        .objects(None)
-        .map_err(storage)?
-        .into_iter()
-        .filter(|o| o.status == Status::Cleaning && has_path(o))
-        .filter_map(|o| field(&o, "path").map(|p| (o.id, p)))
-        .collect())
+    // A claim row exists exactly while its object is `cleaning` (P05-TS24),
+    // so the claim rows find them without reading every object.
+    let mut out = Vec::new();
+    for claim in read.claims(None).map_err(storage)? {
+        let Some(o) = read.object(claim.object_id).map_err(storage)? else {
+            continue;
+        };
+        if o.status == Status::Cleaning
+            && has_path(&o)
+            && let Some(p) = field(&o, "path")
+        {
+            out.push((o.id, p));
+        }
+    }
+    Ok(out)
 }
 
 /// Whether `path` equals or lies under one of `roots` (ASCII case
@@ -424,6 +434,25 @@ mod tests {
                 })?;
                 tx.set_quarantine_marker(q, QuarantineMarker::Verified, Some(T1))?;
                 tx.set_quarantine_state(q, QuarantineState::Held, T1)
+            })
+            .unwrap();
+        }
+
+        /// Claim `id` as a clean's leader (status `cleaning` plus its row).
+        fn claim(&self, id: ObjectId) {
+            store::write(&self.store, |tx| {
+                tx.insert_claim(&crate::model::ClaimRow {
+                    object_id: id,
+                    leader_id: id,
+                    prior_status: Status::Active,
+                    prior_reason: "registered".to_owned(),
+                    session_id: None,
+                    mode: None,
+                    backup_ref: None,
+                    effect_started_at: None,
+                    created_at: T1.to_owned(),
+                })?;
+                Self::status(tx, id, Status::Cleaning, false)
             })
             .unwrap();
         }
@@ -657,7 +686,8 @@ mod tests {
     #[test]
     fn cleaning_roots_lists_path_objects_in_cleaning() {
         let w = World::new();
-        let d = w.add("directory", &[("path", "/w/job")], Status::Cleaning);
+        let d = w.add("directory", &[("path", "/w/job")], Status::Active);
+        w.claim(d);
         w.add("file", &[("path", "/w/other")], Status::Active);
         let roots = store::read(&w.store, |r| Ok(cleaning_roots(r)))
             .unwrap()

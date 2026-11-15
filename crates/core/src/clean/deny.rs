@@ -178,6 +178,43 @@ pub fn is_linked_worktree(ports: &Ports<'_>, dir: &Path) -> Result<bool, BrotErr
     ))
 }
 
+/// The registration type check (design §9.4, from P05): a directory as
+/// `file`, a regular file as `directory`, or a linked worktree as
+/// `directory` is `BROT201`. A path that does not exist yet passes, and so
+/// does every other type. It reads the file system, so callers run it
+/// before their write transaction.
+///
+/// # Errors
+/// `BROT201` for a contradiction; `BROT101` when the path cannot be read.
+pub fn check_registration_type(
+    loc: &crate::types::Locator,
+    ports: &Ports<'_>,
+) -> Result<(), BrotError> {
+    if !matches!(loc.type_key, "file" | "directory") {
+        return Ok(());
+    }
+    let Some(path) = loc.fields.get("path").map(PathBuf::from) else {
+        return Ok(());
+    };
+    let found = kind(ports.fs, &path)?;
+    let why = match (loc.type_key, found) {
+        ("file", Some(FileKind::Dir)) => "it is a directory; register it as 'directory'",
+        ("directory", Some(FileKind::File)) => "it is a regular file; register it as 'file'",
+        ("directory", Some(FileKind::Dir)) if is_linked_worktree(ports, &path)? => {
+            "it is a linked worktree; register it as 'worktree'"
+        }
+        _ => return Ok(()),
+    };
+    Err(BrotError::new(
+        ErrorCode::Usage,
+        format!(
+            "{} cannot be registered as {}: {why}",
+            path.display(),
+            loc.type_key
+        ),
+    ))
+}
+
 /// A deny list with every entry's forms resolved once, for matching many
 /// sources in one run.
 #[derive(Debug, Clone)]
