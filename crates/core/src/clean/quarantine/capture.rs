@@ -539,6 +539,16 @@ fn init_area<'a>(
         .map_err(|e| io_err(machine_path, &e))
 }
 
+/// How often a capture tries the area lock before it refuses with
+/// `BROT508`, and the pause between tries: about 2 s in all.
+const AREA_LOCK_ATTEMPTS: usize = 400;
+#[cfg(not(test))]
+const AREA_LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+/// Core's own tests wait 1 ms between tries (0.4 s in all), so a test of
+/// the bound does not sleep for real seconds.
+#[cfg(test)]
+const AREA_LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
+
 /// The area-marker lock as one capture holds it: shared, and exclusive
 /// for the first-use initialization of an area.
 pub(crate) struct AreaHold<'l> {
@@ -566,7 +576,7 @@ impl<'l> AreaHold<'l> {
         self.guard = None;
         // Another capture initializes an area, or a sweep removes one, for
         // a few milliseconds at a time.
-        for _ in 0..400 {
+        for _ in 0..AREA_LOCK_ATTEMPTS {
             if let Some(g) = self
                 .locks
                 .try_lock(LockName::Areas, mode)
@@ -575,7 +585,7 @@ impl<'l> AreaHold<'l> {
                 self.guard = Some(g);
                 return Ok(());
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::thread::sleep(AREA_LOCK_PAUSE);
         }
         Err(BrotError::new(
             ErrorCode::CleanClaimRefused,
