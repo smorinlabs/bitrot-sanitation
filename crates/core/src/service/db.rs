@@ -119,7 +119,8 @@ impl Services<'_> {
             return Err(BrotError::new(
                 ErrorCode::TrustRefused,
                 format!(
-                    "a {} caller cannot import delete commands; an agent or a human must",
+                    "{} {} caller cannot import delete commands; an agent or a human must",
+                    caller.source.article(),
                     caller.source
                 ),
             )
@@ -212,7 +213,8 @@ impl Services<'_> {
                 return Err(BrotError::new(
                     ErrorCode::TrustRefused,
                     format!(
-                        "a {} caller cannot prune; an agent or a human must",
+                        "{} {} caller cannot prune; an agent or a human must",
+                        caller.source.article(),
                         caller.source
                     ),
                 )
@@ -496,6 +498,11 @@ mod tests {
             };
             let e = w.svc(&to).db_import(&caller, &dump).expect_err("refused");
             assert_eq!(e.code, ErrorCode::TrustRefused, "{source:?}");
+            assert!(
+                e.message
+                    .starts_with(&format!("{} {source} caller", source.article())),
+                "{e:?}"
+            );
             assert!(snap(&to).is_empty(), "nothing loads");
         }
         let plain = w
@@ -783,12 +790,14 @@ mod tests {
             yes: true,
             ..no_yes
         };
-        assert_eq!(
-            w.svc(&store)
-                .db_prune(&unattributed(), &yes, &files)
-                .expect_err("unattributed")
-                .code,
-            ErrorCode::TrustRefused
+        let e = w
+            .svc(&store)
+            .db_prune(&unattributed(), &yes, &files)
+            .expect_err("unattributed");
+        assert_eq!(e.code, ErrorCode::TrustRefused);
+        assert!(
+            e.message.starts_with("an unattributed caller cannot prune"),
+            "{e:?}"
         );
         assert_eq!(snap(&store), before);
         assert!(files.backups.lock().expect("lock").is_empty());

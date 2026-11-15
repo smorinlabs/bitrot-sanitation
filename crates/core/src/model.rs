@@ -161,6 +161,16 @@ impl Source {
     pub const fn is_explicit(self) -> bool {
         matches!(self, Source::Agent | Source::AgentRequested | Source::Human)
     }
+
+    /// The indefinite article before this source's name in a sentence:
+    /// "an unattributed caller", "a hook caller".
+    #[must_use]
+    pub const fn article(self) -> &'static str {
+        match self {
+            Source::Unattributed | Source::Agent | Source::AgentRequested => "an",
+            Source::Hook | Source::Human => "a",
+        }
+    }
 }
 
 /// An object's trust: the highest source among its registrations
@@ -816,6 +826,26 @@ mod tests {
         assert!(Agent > Hook && Hook > Unattributed);
         assert_eq!(trust_of([Hook, Human, Agent]), Some(Human));
         assert_eq!(trust_of([]), None);
+    }
+
+    /// "an unattributed caller", never "a unattributed caller".
+    #[test]
+    fn each_source_takes_its_article() {
+        use Source::*;
+        let said: Vec<String> = [Unattributed, Hook, Agent, AgentRequested, Human]
+            .into_iter()
+            .map(|s| format!("{} {s}", s.article()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "an unattributed",
+                "a hook",
+                "an agent",
+                "an agent-requested",
+                "a human"
+            ]
+        );
     }
 
     #[test]

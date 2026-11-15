@@ -538,7 +538,8 @@ fn require_explicit(caller: &Caller, verb: &str, id: ObjectId) -> Result<(), Bro
     Err(BrotError::new(
         ErrorCode::TrustRefused,
         format!(
-            "a {} caller cannot {verb} {id}; an agent or a human must",
+            "{} {} caller cannot {verb} {id}; an agent or a human must",
+            caller.source.article(),
             caller.source
         ),
     )
@@ -1624,6 +1625,11 @@ mod tests {
                 .object_validate(&caller(source), id, false)
                 .unwrap_err();
             assert_eq!(e.code, ErrorCode::TrustRefused, "{source}");
+            assert!(
+                e.message
+                    .starts_with(&format!("{} {source} caller", source.article())),
+                "{e:?}"
+            );
             assert!(w.object(id).needs_validation, "{source}");
         }
         for source in [Source::Agent, Source::AgentRequested, Source::Human] {
