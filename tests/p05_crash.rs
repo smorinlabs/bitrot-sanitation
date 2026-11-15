@@ -742,27 +742,28 @@ mod slow {
         drop(vol);
     }
 
-    /// The scope of recovery: a `doctor --fix` run by another session
-    /// recovers nothing outside its scope (the claim and the item are
-    /// untouched); with `--all` it recovers the claim.
+    /// The scope of recovery (owner decision 2026-11-15, P14): claim
+    /// recovery is machine-wide. A report-only `doctor` run by another
+    /// session lists the crashed claim and changes nothing; a plain
+    /// `doctor --fix` from that session recovers it.
     #[test]
     #[ignore = "slow: kills processes"]
-    fn ts10_recovery_follows_the_doctor_scope() {
+    fn ts10_recovery_is_machine_wide_whatever_the_doctor_scope() {
         let lab = Lab::new("cr-scope");
         let (id, p) = crashed_file(&lab, "a", &[], "after-capture-rename");
         let item = PathBuf::from(lab.q(&id, "quarantine_path").unwrap());
         let other = [("CODEX_THREAD_ID", "another-session")];
-        let o = lab.run_env(&["doctor", "--fix", "-o", "json"], &other);
+        let o = lab.run_env(&["doctor", "-o", "json"], &other);
         assert_eq!(o.code, Some(0), "{}", o.text());
-        let recs = o.json()["doctor"]["recovery"].clone();
-        assert!(
-            recs.as_array().is_none_or(Vec::is_empty),
-            "another session recovers nothing: {recs}"
-        );
+        let recs = o.json()["doctor"]["recovery"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(action(&recs, &id), "moved-back-and-released");
         assert_eq!(lab.status(&id), "cleaning");
         assert_eq!(lab.claims(&id), 1);
         assert!(item.is_file() && !p.exists());
-        let o = lab.run_env(&["doctor", "--fix", "--all", "-o", "json"], &other);
+        let o = lab.run_env(&["doctor", "--fix", "-o", "json"], &other);
         assert_eq!(o.code, Some(0), "{}", o.text());
         let recs = o.json()["doctor"]["recovery"]
             .as_array()
