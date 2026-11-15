@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::ports::{GitCall, GitClass, GitEnd, GitOutput, GitRunPort};
 
@@ -28,8 +28,13 @@ pub struct RecordedCall {
 
 enum Script {
     Answer(GitOutput),
+    /// One answer per matching call, in order; the last one repeats.
+    Sequence(Vec<GitOutput>, usize),
     Stall,
 }
+
+/// What a test runs after a matching call was answered.
+type Hook = Arc<dyn Fn() + Send + Sync>;
 
 /// A scripted git: answers by argument prefix, applies `update-ref
 /// --stdin` transactions to an in-memory ref set, and panics on anything
@@ -37,6 +42,7 @@ enum Script {
 #[derive(Default)]
 pub struct FakeGitRun {
     scripts: Mutex<Vec<(Vec<String>, Script)>>,
+    hooks: Mutex<Vec<(Vec<String>, Hook)>>,
     calls: Mutex<Vec<RecordedCall>>,
     refs: Mutex<BTreeMap<PathBuf, BTreeMap<String, String>>>,
     alternates: Mutex<bool>,
@@ -62,6 +68,34 @@ impl FakeGitRun {
         self.scripts.lock().expect("fake git run lock").push((
             prefix.iter().map(|s| (*s).to_owned()).collect(),
             Script::Answer(out),
+        ));
+        self
+    }
+
+    /// Answer the calls whose arguments start with `prefix` with `outs` in
+    /// order, one per call; the last answer repeats. For a command whose
+    /// answer changes during the test (`worktree list` before and after a
+    /// removal).
+    ///
+    /// # Panics
+    /// When `outs` is empty.
+    pub fn on_seq(&self, prefix: &[&str], outs: Vec<GitOutput>) -> &Self {
+        assert!(!outs.is_empty(), "FakeGitRun::on_seq needs an answer");
+        self.scripts.lock().expect("fake git run lock").push((
+            prefix.iter().map(|s| (*s).to_owned()).collect(),
+            Script::Sequence(outs, 0),
+        ));
+        self
+    }
+
+    /// Run `f` after every answered call whose arguments start with
+    /// `prefix`: what the real command does besides answering (a `worktree
+    /// remove` that deletes the directory in the test's file system). It
+    /// runs with no lock of the fake held, so it may script further answers.
+    pub fn then(&self, prefix: &[&str], f: impl Fn() + Send + Sync + 'static) -> &Self {
+        self.hooks.lock().expect("fake git run lock").push((
+            prefix.iter().map(|s| (*s).to_owned()).collect(),
+            Arc::new(f),
         ));
         self
     }
@@ -181,27 +215,44 @@ impl GitRunPort for FakeGitRun {
         if *self.fail_start.lock().expect("fake git run lock") {
             return Err(io::Error::new(io::ErrorKind::NotFound, "git: not found"));
         }
-        if args.first().map(String::as_str) == Some("update-ref")
+        let starts =
+            |prefix: &[String]| args.len() >= prefix.len() && args[..prefix.len()] == prefix[..];
+        let out = if args.first().map(String::as_str) == Some("update-ref")
             && args.iter().any(|a| a == "--stdin")
         {
-            return Ok(self.update_refs(call.cwd, call.stdin.unwrap_or_default()));
-        }
-        let scripts = self.scripts.lock().expect("fake git run lock");
-        let found = scripts
+            self.update_refs(call.cwd, call.stdin.unwrap_or_default())
+        } else {
+            let mut scripts = self.scripts.lock().expect("fake git run lock");
+            match scripts.iter_mut().find(|(prefix, _)| starts(prefix)) {
+                Some((_, Script::Answer(out))) => out.clone(),
+                Some((_, Script::Sequence(outs, next))) => {
+                    let out = outs[(*next).min(outs.len() - 1)].clone();
+                    *next += 1;
+                    out
+                }
+                Some((_, Script::Stall)) => GitOutput {
+                    end: GitEnd::TimedOut,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                },
+                None => panic!(
+                    "FakeGitRun: unscripted git call {args:?} in {}",
+                    call.cwd.display()
+                ),
+            }
+        };
+        let hooks: Vec<Hook> = self
+            .hooks
+            .lock()
+            .expect("fake git run lock")
             .iter()
-            .find(|(prefix, _)| args.len() >= prefix.len() && args[..prefix.len()] == prefix[..]);
-        match found {
-            Some((_, Script::Answer(out))) => Ok(out.clone()),
-            Some((_, Script::Stall)) => Ok(GitOutput {
-                end: GitEnd::TimedOut,
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            }),
-            None => panic!(
-                "FakeGitRun: unscripted git call {args:?} in {}",
-                call.cwd.display()
-            ),
+            .filter(|(prefix, _)| starts(prefix))
+            .map(|(_, f)| Arc::clone(f))
+            .collect();
+        for f in hooks {
+            f();
         }
+        Ok(out)
     }
 
     fn alternates_env_set(&self) -> bool {
@@ -247,6 +298,35 @@ mod tests {
         let out = g.run(&call(&["update-ref", "--stdin"], Some(tx))).unwrap();
         assert!(!out.success());
         assert!(g.refs("/r").contains_key("refs/heads/c"));
+    }
+
+    /// A sequence answers call by call and repeats its last answer; a hook
+    /// runs after each answered call and may script further answers.
+    #[test]
+    fn sequences_and_hooks() {
+        let g = Arc::new(FakeGitRun::new());
+        g.on_seq(
+            &["worktree", "list"],
+            vec![GitOutput::ok("listed"), GitOutput::ok("")],
+        );
+        g.on(&["worktree", "remove"], GitOutput::ok(""));
+        let seen = Arc::new(Mutex::new(0_u32));
+        let (n, again) = (Arc::clone(&seen), Arc::clone(&g));
+        g.then(&["worktree", "remove"], move || {
+            *n.lock().unwrap() += 1;
+            again.on(&["status"], GitOutput::ok("after"));
+        });
+        let list = |g: &FakeGitRun| g.run(&call(&["worktree", "list"], None)).unwrap().stdout;
+        assert_eq!(list(&g), b"listed");
+        assert!(
+            g.run(&call(&["worktree", "remove", "/w"], None))
+                .unwrap()
+                .success()
+        );
+        assert_eq!(*seen.lock().unwrap(), 1);
+        assert_eq!(list(&g), b"");
+        assert_eq!(list(&g), b"", "the last answer repeats");
+        assert_eq!(g.run(&call(&["status"], None)).unwrap().stdout, b"after");
     }
 
     #[test]

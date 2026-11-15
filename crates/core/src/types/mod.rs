@@ -307,10 +307,14 @@ pub trait ExecHost {
     /// The commit failed: the capture rename must not run.
     fn capture_started(&self, area_id: &str, item_path: &Path) -> Result<(), BrotError>;
 
-    /// Repeat step 10b in full (design §6.2 "Worktree removal", item 2).
+    /// Repeat step 10b in full (design §6.2 "Worktree removal", item 2):
+    /// the type check and the walk of every root, compared with step 10b.
+    /// `Ok` carries a check whose refusal keys stage 7 all cleared.
     ///
     /// # Errors
-    /// The check could not run.
+    /// `BROT509` when the check raises a refusal key that stage 7 did not
+    /// clear, or the walk differs; another code when the check could not
+    /// run.
     fn reverify(&self) -> Result<TypeCheck, BrotError>;
 
     /// The pending signal's code (`BROT901` or `BROT902`), if any.
