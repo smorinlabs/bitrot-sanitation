@@ -653,6 +653,16 @@ mod slow {
         let o = lab.run_in(&f.x, &["object", "clean", &id]);
         assert_eq!(o.code, Some(0), "{}", o.text());
         assert!(o.stdout.contains("cleaned"), "{}", o.text());
+        // Review m2: the worktree's own config is named in a plan note.
+        assert!(
+            o.stdout.contains(&format!(
+                "note: {} is a brot project config this run did not load; it will be \
+                 cleaned with the object",
+                f.wt.join(".brot/brot_config.toml").display()
+            )),
+            "{}",
+            o.text()
+        );
         assert!(!f.wt.exists());
         assert_eq!(lab.status(&id), "cleaned");
     }
