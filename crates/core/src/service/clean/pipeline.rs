@@ -255,12 +255,15 @@ impl Run<'_, '_> {
                 let (Some(repo), Some(path)) = (field("repo"), field("path")) else {
                     return Err(not_cleanable(format!("{id} is gone")));
                 };
-                if crate::clean::git::worktree_listed(repo, path, self.ports.git)? {
-                    Ok(())
-                } else {
-                    Err(not_cleanable(format!(
+                // One matcher for every caller; "cannot tell" refuses with
+                // its own error and is never read as "not listed".
+                match crate::clean::git::worktree_listing(repo, path, self.ports.git, self.ports.at)
+                {
+                    crate::clean::git::Listing::Listed => Ok(()),
+                    crate::clean::git::Listing::NotListed => Err(not_cleanable(format!(
                         "{id} is gone and git no longer lists it"
-                    )))
+                    ))),
+                    crate::clean::git::Listing::CannotTell(e) => Err(e),
                 }
             }
             Status::Quarantined => Err(not_cleanable(format!(

@@ -15,7 +15,7 @@ use serde_json::json;
 
 use super::quarantine::areas_of;
 use super::{Actor, Services, require_object};
-use crate::clean::git::{ref_exists, worktree_listed};
+use crate::clean::git::{Listing, ref_exists, worktree_listing};
 use crate::clean::quarantine::sweep::{self, SweepScope};
 use crate::clean::quarantine::{capture, delete, identity};
 use crate::clean::recovery::{
@@ -261,9 +261,18 @@ impl Services<'_> {
                 }
                 Decision::Need(Probe::WorktreeListed) => {
                     f.worktree_listed = Some(match (g.field("repo"), g.field("path")) {
-                        (Some(repo), Some(path)) => {
-                            repo_probe(worktree_listed(Path::new(repo), Path::new(path), ports.git))
-                        }
+                        // "Not listed" must be proven: it is what lets a
+                        // started removal finish as `cleaned` (§8.3).
+                        (Some(repo), Some(path)) => match worktree_listing(
+                            Path::new(repo),
+                            Path::new(path),
+                            ports.git,
+                            ports.at,
+                        ) {
+                            Listing::Listed => RepoProbe::Yes,
+                            Listing::NotListed => RepoProbe::No,
+                            Listing::CannotTell(_) => RepoProbe::Unreadable,
+                        },
                         _ => RepoProbe::Unreadable,
                     });
                 }

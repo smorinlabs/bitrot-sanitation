@@ -163,7 +163,19 @@ fn checked_out(b: &LocalBranch, ports: &CheckPorts<'_>) -> Result<Option<Refusal
         &b.common_dir,
         &["worktree", "list", "--porcelain", "-z"],
     )?;
-    for r in parse::worktree_records(&listing) {
+    let records = parse::worktree_records(&listing);
+    if records.is_empty() {
+        // git always lists the primary worktree: an empty answer proves
+        // nothing, least of all that the branch is checked out nowhere.
+        return Err(BrotError::new(
+            ErrorCode::ExternalTool,
+            format!(
+                "git worktree list printed no worktree for {}",
+                b.common_dir.display()
+            ),
+        ));
+    }
+    for r in records {
         if r.branch.as_deref() == Some(b.full_ref.as_str()) {
             let path = r.path.display().to_string();
             return Ok(in_use(
@@ -770,7 +782,10 @@ mod tests {
             GitOutput::ok("false"),
         );
         g.on(&["rev-list"], GitOutput::ok(""));
-        g.on(&["worktree", "list"], GitOutput::ok(""));
+        g.on(
+            &["worktree", "list"],
+            GitOutput::ok("worktree /r\0HEAD x\0branch refs/heads/main\0\0"),
+        );
         g.on(&["config", "--get", "branch.topic.remote"], exit(1));
         g.on(&["symbolic-ref", "-q", "HEAD"], exit(1));
         g.on(&["for-each-ref"], GitOutput::ok(""));
@@ -797,7 +812,10 @@ mod tests {
             &["rev-parse", "--is-shallow-repository"],
             GitOutput::ok("true"),
         );
-        g.on(&["worktree", "list"], GitOutput::ok(""));
+        g.on(
+            &["worktree", "list"],
+            GitOutput::ok("worktree /r\0HEAD x\0branch refs/heads/main\0\0"),
+        );
         g.on(&["config", "--get", "branch.topic.remote"], exit(1));
         g.on(
             &["symbolic-ref", "-q", "HEAD"],
