@@ -292,3 +292,34 @@ fn a_cloud_object_wrongly_marked_gone_gets_out() {
     let (out, _) = stderr(&["object", "clean", "obj_1"], 0);
     assert!(out.contains("run: /bin/echo delete"), "{out}");
 }
+
+/// P09 review M1: an existing database is never opened for writing just to
+/// make sure it exists. A database left mode 0400 is still listed, as in
+/// v0.6.0, and a new one is still created 0600.
+#[test]
+fn a_read_only_database_is_still_listed() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sandbox::new("p09-readonly");
+    let file = s.dir.join("a.txt");
+    std::fs::write(&file, "x").unwrap();
+    s.cmd(&[
+        "object",
+        "register",
+        file.to_str().unwrap(),
+        "--type",
+        "file",
+    ])
+    .assert()
+    .success();
+    assert_eq!(mode(&s.db), 0o600);
+    std::fs::set_permissions(&s.db, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let out = s
+        .cmd(&["object", "list"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    std::fs::set_permissions(&s.db, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("obj_1"), "{stdout}");
+}

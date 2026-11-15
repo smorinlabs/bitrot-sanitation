@@ -238,13 +238,18 @@ fn ensure_wal(conn: &Connection, db: &Path, cancelled: &Cancelled) -> Result<(),
 /// review F13): SQLite would create it 0644, and the database and its
 /// backups hold every check command's argument vector and bounded output.
 /// SQLite gives `-wal` and `-shm` the database file's own mode. An
-/// existing file is left as it is.
+/// existing file is left as it is and never opened for writing here, so a
+/// read-only database still opens (P09 review M1).
 fn create_private(path: &Path) -> std::io::Result<()> {
     let mut options = File::options();
-    options.write(true).create(true).truncate(false);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path).map(drop)
+    match options.open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 fn backup_path(dir: &Path, from: i64) -> PathBuf {
