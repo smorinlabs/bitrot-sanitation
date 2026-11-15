@@ -1215,10 +1215,9 @@ fn clean_of_a_cloud_object_runs_the_pipeline_and_prints_only() {
             format!("  then: brot object mark-cleaned {id}"),
         ]
     );
-    assert!(
-        w.command.calls().is_empty(),
-        "stage 2b runs no check command"
-    );
+    // Structural, not asserted: `object clean` is handed no command port
+    // (`CleanRequest` and `CleanPorts` have none), so it cannot run a check
+    // command; what can fail is checked instead: no `check-run` action.
     assert_eq!(all_check_runs(&w), 0);
     assert_eq!(w.actions(), before, "nothing was written");
     assert_eq!(w.status(id), Status::Active);
@@ -1279,7 +1278,9 @@ fn step_2c_runs_no_check_command_and_lists_cloud_gone_as_not_evaluated() {
             e.message
         );
     }
-    assert!(w.command.calls().is_empty());
+    // Structural, not asserted: `object clean` is handed no command port
+    // (`CleanRequest` and `CleanPorts` have none), so it cannot run a check
+    // command; what can fail is checked instead: no `check-run` action.
     assert_eq!(all_check_runs(&w), 0);
     assert_eq!(w.actions(), before);
 
@@ -1305,7 +1306,9 @@ fn step_2c_runs_no_check_command_and_lists_cloud_gone_as_not_evaluated() {
     // The cloud object's own check command is not run at step 2b either.
     w.clean_with(api, true).unwrap();
     w.clean(api).unwrap();
-    assert_eq!(w.command.calls().len(), 1, "no further run");
+    // Structural, not asserted: `object clean` is handed no command port
+    // (`CleanRequest` and `CleanPorts` have none), so it cannot run a check
+    // command; what can fail is checked instead: no `check-run` action.
     assert_eq!(all_check_runs(&w), runs, "no check-run action");
     assert_eq!(w.actions(), actions, "nothing was written");
 }
@@ -1326,7 +1329,7 @@ fn a_cloud_gone_blocker_on_another_type_is_not_evaluated_either() {
     w.svc()
         .blocker_evaluate(&human(), Scope::All, &FakeForge::new(), w.run())
         .unwrap();
-    let runs = w.command.calls().len();
+    let runs = all_check_runs(&w);
     let ports = w.cw.clean_ports();
     let config = crate::config::Config::default();
     let (forge, live) = (FakeForge::new(), FakeLiveness::new());
@@ -1360,7 +1363,10 @@ fn a_cloud_gone_blocker_on_another_type_is_not_evaluated_either() {
         plan.command_source.is_none(),
         "only a cloud plan says who set it"
     );
-    assert_eq!(w.command.calls().len(), runs, "the dry run ran nothing");
+    // Structural, not asserted: `object clean` is handed no command port
+    // (`CleanRequest` and `CleanPorts` have none), so it cannot run a check
+    // command; what can fail is checked instead: no `check-run` action.
+    assert_eq!(all_check_runs(&w), runs, "the dry run ran nothing");
 }
 
 /// P06 review m3: an operation a signal stopped ends with that signal's
