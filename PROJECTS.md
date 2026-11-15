@@ -806,7 +806,7 @@ then: brot object mark-cleaned obj_12
   - No Actions secrets, variables, or execution policies. No existing `MUSE_CI_ENABLED` consumers.
   - Installer plan (review only): 8 new files, no conflicts. It creates `AGENTS.md`, `opencode.json` and `.github/CODEOWNERS`, which do not exist yet.
   - Rust repo: there are no Python lint hooks and no bun or commitlint hooks, so the ruff exclusion and `bun install` steps do not apply.
-- Gotcha log for this repo: `~/c/prompts/T8-output/muse-skill-gotchas.md`, section `smorinlabs/bitrot-sanitation` (G15, G16, G17).
+- Gotcha log for this repo: `~/c/prompts/T8-output/muse-skill-gotchas.md`, section `smorinlabs/bitrot-sanitation` (G15–G18; fixes merged in smorinlabs-skills PRs #114 and #115).
 
 **Out of Scope**
 - Any Muse install while the repository is private.
@@ -816,7 +816,7 @@ then: brot object mark-cleaned obj_12
 ### Tests & Tasks
 - [ ] [P13-TS01] Before any change, re-read the state listed above. The start condition holds. Workflow writers are still trusted org members only, and no open PR changes `.github/workflows/`. Record any difference.
 - [ ] [P13-T01] In a worktree from `origin/main`, run `install.py <worktree> --organization smorinlabs --codeowner @smorin --with-fixes`, review the plan, then `--apply`. Run `actionlint` and `just all`. Keep `.github/scripts/muse_ci.py` byte-identical to the template.
-- [ ] [P13-T02] **Blocker for the fix workflow; needs an owner decision.** The helper's `sensitive()` treats any filename containing `.env` as a credential (`muse_ci.py:124`). This repo tracks 89 fixtures named `*.env.json` (`tests/fixtures/hooks/**`), so preparing a fix always refuses (`muse_ci.py:140`). A review also refuses any PR that changes one of them (`muse_ci.py:232`). Options: rename the fixtures; change the skill's predicate upstream (for example, match `.env` only as a basename prefix, `name == ".env" or name.startswith(".env.")`); or drop `--with-fixes`. Do not edit the vendored helper in this repo. Then review the remaining secret-file conventions.
+- [x] [P13-T02] The `.env` fixture clash is resolved upstream. The old helper treated any filename containing `.env` as a credential, so this repo's 89 `*.env.json` fixtures made fix preparation always refuse, and a review refused any PR that touched one. smorinlabs-skills PR #115 (merged as `80646c4`, 2026-11-14) narrowed `sensitive()` to dotenv names (`.env`, `.env.*`, `*.env`, `*.env.*`) and exempts JSON/YAML/TOML/snapshot data files; it flags none of this repo's 377 tracked files. The fix model still cannot read or edit those fixtures (`fix.json` denies `*.env*`). No rename is needed. At start, still review the remaining secret-file conventions (P13-TS01).
 - [ ] [P13-T03] Open the setup PR and merge it with a merge commit. Keep `MUSE_CI_ENABLED` unset.
 - [ ] [P13-T04] Secrets: `META_MUSE_CI_API_KEY` (via `repo-secrets --app muse-ci`, `--dry-run` first), plus `MUSE_CI_MEMBERS_APP_CLIENT_ID` and `MUSE_CI_MEMBERS_APP_PRIVATE_KEY` (via `repo-secrets --app muse-ci-members`, after the merge). Read back names only.
 - [ ] [P13-T05] Create two active repository execution policies for the `User` 124719. One covers `.github/workflows/opencode-pr-review.yml` with `pull_request` only. The other covers `.github/workflows/opencode-fix-pr.yml` with `workflow_dispatch` only. Record both policy IDs and the read-back.
