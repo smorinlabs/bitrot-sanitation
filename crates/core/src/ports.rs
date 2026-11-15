@@ -600,7 +600,8 @@ pub enum GitClass {
 pub struct GitCall<'a> {
     /// Working directory (`-C` is never used).
     pub cwd: &'a Path,
-    /// `GIT_DIR`, when set.
+    /// Passed as `--git-dir=<dir>`, when set (never as `GIT_DIR`, which
+    /// class `Completeness` removes with git's other local variables).
     pub git_dir: Option<&'a Path>,
     /// `-c key=value` options, in order.
     pub config: &'a [(&'a str, &'a str)],

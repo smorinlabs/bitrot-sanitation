@@ -172,4 +172,33 @@ impl Repo {
         self.git(&["worktree", "add", "-q", "-b", branch, at]);
         std::fs::canonicalize(&wt).expect("canonicalize worktree")
     }
+
+    /// A clone of this repository at `<root>/<name>`, made with `git clone
+    /// <args> file://<path>` (a local transport, so options such as
+    /// `--filter` and `--depth` apply; no network). The clone shares this
+    /// test's directory.
+    pub fn clone_as(&self, name: &str, args: &[&str]) -> Repo {
+        self.clone_from(name, args, &format!("file://{}", self.path.display()))
+    }
+
+    /// As [`Repo::clone_as`], from the plain path (`--shared` and
+    /// `--local` apply only then).
+    pub fn clone_local_as(&self, name: &str, args: &[&str]) -> Repo {
+        let src = self.path.to_str().expect("UTF-8 temp path").to_owned();
+        self.clone_from(name, args, &src)
+    }
+
+    fn clone_from(&self, name: &str, args: &[&str], url: &str) -> Repo {
+        let path = self.root.join(name);
+        let dest = path.to_str().expect("UTF-8 temp path");
+        let mut all: Vec<&str> = vec!["clone", "-q"];
+        all.extend(args);
+        all.extend([url, dest]);
+        git(&self.root, &all);
+        Repo {
+            root: self.root.clone(),
+            path: std::fs::canonicalize(&path).expect("canonicalize clone"),
+            _version: VersionOnFailure,
+        }
+    }
 }
