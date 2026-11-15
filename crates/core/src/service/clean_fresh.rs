@@ -127,10 +127,22 @@ impl Services<'_> {
         if let Existence::Unknown(why) = &existence
             && !UNKNOWN_BY_NATURE.contains(&t.key())
         {
-            return Err(stale(format!(
+            let e = stale(format!(
                 "{}: its existence cannot be confirmed: {why}; nothing was written",
                 row.id
-            )));
+            ));
+            // A remote branch whose clone is there has no tracking ref:
+            // name the fetch that creates it, as stage 5 does (design §6.2,
+            // P05-TS30; P14 loose end 2).
+            let clone_present = stored.fields.get("repo").is_some_and(|r| {
+                matches!(self.ports.fs.lstat(std::path::Path::new(r)), Ok(Some(_)))
+            });
+            return Err(
+                match crate::clean::git::remote::missing_tracking_hint(&stored, row.id) {
+                    Some(hint) if t.key() == "branch" && clone_present => e.with_hint(hint),
+                    _ => e,
+                },
+            );
         }
 
         // 2c. `object clean` runs no check command, in a real run or a dry

@@ -437,6 +437,33 @@ fn ts04_a_remote_url_changed_since_registration_refuses_with_brot509() {
     assert_eq!(w.snapshot(), before);
 }
 
+/// P14 loose end 2 (design §6.2, P05-TS30): a remote branch with no
+/// tracking ref refuses at stage 2 with `BROT502`, and the hint names the
+/// fetch that creates the ref, quoted by `cloud::display_command`, as the
+/// plan's own refusal does. Nothing is written.
+#[test]
+fn a_remote_branch_without_its_tracking_ref_names_the_fetch_at_stage_2() {
+    let w = World::new();
+    let mut raw = RawLocator::new("main", "/r/x");
+    raw.remote = Some("origin".to_owned());
+    let mut loc = w.locator("branch", &raw);
+    for v in loc.fields.values_mut() {
+        *v = v.replace("refs/heads/main", "refs/heads/gone");
+    }
+    loc.key = loc.key.replace("refs/heads/main", "refs/heads/gone");
+    let id = w.insert(&loc, Status::Active);
+    let before = w.snapshot();
+    let e = w.fresh(id, false).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT502", "{e:?}");
+    assert!(e.message.contains("no remote-tracking ref"), "{e:?}");
+    let hint = e.hint.unwrap_or_default();
+    assert!(
+        hint.contains("git -C /r/x/.git fetch origin refs/heads/gone:refs/remotes/origin/gone"),
+        "{hint}"
+    );
+    assert_eq!(w.snapshot(), before);
+}
+
 /// P14-T05: a branch stored before P14 under a name that is not a valid
 /// git ref name no longer canonicalizes, so step 2a cannot confirm its
 /// locator: `BROT502`, nothing written. The row itself is not touched.

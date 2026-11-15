@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use super::branch::{is_symbolic, tip};
 use crate::clean::model::{CleanPlan, Effect, Refusal, RefusalKey, TypeCheck};
 use crate::error::{BrotError, ErrorCode};
+use crate::model::ObjectId;
+use crate::types::Locator;
 use crate::types::{CheckPorts, ObjectView, PlanPorts};
 
 // Why a paste line is not printed. Every paste line of this plan is
@@ -23,11 +25,15 @@ struct RemoteBranch {
 
 impl RemoteBranch {
     fn of(obj: &ObjectView<'_>) -> Result<Self, BrotError> {
-        let field = |k: &str| obj.locator.fields.get(k).cloned();
+        Self::of_locator(obj.locator)
+    }
+
+    fn of_locator(locator: &Locator) -> Result<Self, BrotError> {
+        let field = |k: &str| locator.fields.get(k).cloned();
         let bad = || {
             BrotError::new(
                 ErrorCode::Unexpected,
-                format!("{} is not a remote branch locator", obj.locator.display()),
+                format!("{} is not a remote branch locator", locator.display()),
             )
         };
         let name = field("ref")
@@ -46,6 +52,39 @@ impl RemoteBranch {
     fn tracking(&self) -> String {
         format!("refs/remotes/{}/{}", self.remote, self.name)
     }
+
+    /// The hint for a missing tracking ref: the fetch that creates it, on
+    /// a paste line quoted by `cloud::display_command`, or `mark-cleaned`
+    /// when the remote has no such branch.
+    fn fetch_hint(&self, id: ObjectId) -> String {
+        format!(
+            "run: {fetch}; if the remote has no such branch, it is already deleted there: \
+             run brot object mark-cleaned {id}",
+            fetch = crate::cloud::display_command(&[
+                "git".to_owned(),
+                "-C".to_owned(),
+                self.common_dir.display().to_string(),
+                "fetch".to_owned(),
+                self.remote.clone(),
+                format!(
+                    "refs/heads/{n}:refs/remotes/{r}/{n}",
+                    n = self.name,
+                    r = self.remote
+                ),
+            ])
+            .unwrap_or_else(|| format!("git fetch of the branch from its remote ({WITHHELD})")),
+        )
+    }
+}
+
+/// The hint for a remote branch whose tracking ref is missing (stage 2b
+/// and stage 5 give the same one; P14 loose end 2); `None` for any other
+/// locator.
+#[must_use]
+pub fn missing_tracking_hint(locator: &Locator, id: ObjectId) -> Option<String> {
+    RemoteBranch::of_locator(locator)
+        .ok()
+        .map(|b| b.fetch_hint(id))
 }
 
 /// Local only (no network): the tracking ref, if present, is not symbolic.
@@ -88,24 +127,7 @@ pub fn plan_clean(obj: &ObjectView<'_>, ports: &PlanPorts<'_>) -> Result<CleanPl
                 obj.id
             ),
         )
-        .with_hint(format!(
-            "run: {fetch}; if the remote has no such branch, it is already deleted there: \
-             run brot object mark-cleaned {id}",
-            fetch = crate::cloud::display_command(&[
-                "git".to_owned(),
-                "-C".to_owned(),
-                b.common_dir.display().to_string(),
-                "fetch".to_owned(),
-                b.remote.clone(),
-                format!(
-                    "refs/heads/{n}:refs/remotes/{r}/{n}",
-                    n = b.name,
-                    r = b.remote
-                ),
-            ])
-            .unwrap_or_else(|| format!("git fetch of the branch from its remote ({WITHHELD})")),
-            id = obj.id
-        )));
+        .with_hint(b.fetch_hint(obj.id)));
     };
     let argv = vec![
         "git".to_owned(),

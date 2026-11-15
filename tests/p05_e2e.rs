@@ -831,6 +831,14 @@ mod slow {
         let o = lab.run(&["object", "clean", &id]);
         o.assert_code(5, "BROT502");
         assert!(o.text().contains("no remote-tracking ref"), "{}", o.text());
+        // The fetch that creates the ref (design §6.2, P05-TS30).
+        assert!(
+            o.text().contains(&format!(
+                "git -C {x}/.git fetch origin refs/heads/fix:refs/remotes/origin/fix"
+            )),
+            "{}",
+            o.text()
+        );
         lab.snapshot().assert_same(&before, "the refused clean");
         assert_eq!(refs(&f.origin), origin_refs, "nothing was pushed");
         assert!(
