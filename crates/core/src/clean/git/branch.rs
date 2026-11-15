@@ -845,12 +845,23 @@ mod tests {
         assert_eq!(e.code, ErrorCode::TargetChanged);
     }
 
-    /// A git whose `update-ref --stdin` fails in a way that does not show
-    /// whether it committed: it applies the transaction to the inner fake
-    /// first (or not), then reports a read error.
+    /// A git whose `update-ref --stdin` answers in a way that does not
+    /// show whether it committed: it applies the transaction to the inner
+    /// fake first (or not), then answers `answer` (`None`: a read error).
     struct Uncertain<'a> {
         inner: &'a crate::fakes::FakeGitRun,
         applies: bool,
+        answer: Option<GitOutput>,
+    }
+
+    impl<'a> Uncertain<'a> {
+        fn read_error(inner: &'a crate::fakes::FakeGitRun, applies: bool) -> Self {
+            Self {
+                inner,
+                applies,
+                answer: None,
+            }
+        }
     }
 
     impl crate::ports::GitRunPort for Uncertain<'_> {
@@ -859,7 +870,10 @@ mod tests {
                 if self.applies {
                     self.inner.run(call)?;
                 }
-                return Err(std::io::Error::other("reading the child's stdout failed"));
+                return self
+                    .answer
+                    .clone()
+                    .ok_or_else(|| std::io::Error::other("reading the child's stdout failed"));
             }
             self.inner.run(call)
         }
@@ -904,10 +918,7 @@ mod tests {
             GitOutput::ok(format!("refs/brot/backup/1/1 {}\n", sha('a'))),
         );
         let plan = run_plan(&w);
-        let git = Uncertain {
-            inner: &w.git_run,
-            applies: true,
-        };
+        let git = Uncertain::read_error(&w.git_run, true);
         let out = execute_with(&w, plan, &git).unwrap();
         assert_eq!(out.end, Some(End::Cleaned));
         assert_eq!(out.exit.unwrap().code, ErrorCode::ExternalTool);
@@ -922,10 +933,7 @@ mod tests {
         let w = merged_world();
         w.git_run.on(&BACKUP_READ, GitOutput::ok(""));
         let plan = run_plan(&w);
-        let git = Uncertain {
-            inner: &w.git_run,
-            applies: false,
-        };
+        let git = Uncertain::read_error(&w.git_run, false);
         let e = execute_with(&w, plan, &git).unwrap_err();
         assert!(!e.keep_claim);
         assert!(w.git_run.refs(COMMON).contains_key(REF));
@@ -936,10 +944,7 @@ mod tests {
             GitOutput::ok(format!("refs/brot/backup/1/1 {}\n", sha('f'))),
         );
         let plan = run_plan(&w);
-        let git = Uncertain {
-            inner: &w.git_run,
-            applies: false,
-        };
+        let git = Uncertain::read_error(&w.git_run, false);
         assert!(!execute_with(&w, plan, &git).unwrap_err().keep_claim);
     }
 
@@ -950,10 +955,7 @@ mod tests {
         let w = merged_world();
         w.git_run.on(&BACKUP_READ, exit(128));
         let plan = run_plan(&w);
-        let git = Uncertain {
-            inner: &w.git_run,
-            applies: true,
-        };
+        let git = Uncertain::read_error(&w.git_run, true);
         let e = execute_with(&w, plan, &git).unwrap_err();
         assert!(e.keep_claim);
         assert_eq!(e.error.code, ErrorCode::ExternalTool);
@@ -1057,5 +1059,94 @@ mod tests {
         assert_eq!(e.code, ErrorCode::ExternalTool);
         assert!(e.message.contains("primary worktree"), "{}", e.message);
         assert!(g.calls().iter().all(|c| c.args[0] != "update-ref"));
+    }
+
+    fn timed_out() -> GitOutput {
+        GitOutput {
+            end: GitEnd::TimedOut,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }
+    }
+
+    /// Each answer that does not prove an abort (a stop at the time limit,
+    /// exit 0 without the three reports, a death by signal 9) is settled by
+    /// the backup ref: present at the planned commit finishes as cleaned,
+    /// proven absent releases, unreadable keeps the claim.
+    #[test]
+    fn uncertain_answers_are_settled_by_the_backup_ref() {
+        let answers = [
+            ("timed out", timed_out()),
+            ("exit 0, no reports", GitOutput::ok("start: ok\n")),
+            ("killed by signal 9", exit(128 + 9)),
+        ];
+        for (label, answer) in answers {
+            // Present: the transaction committed.
+            let w = merged_world();
+            w.git_run.on(&["config", "--remove-section"], exit(0));
+            w.git_run.on(
+                &BACKUP_READ,
+                GitOutput::ok(format!("refs/brot/backup/1/1 {}\n", sha('a'))),
+            );
+            let plan = run_plan(&w);
+            let git = Uncertain {
+                inner: &w.git_run,
+                applies: true,
+                answer: Some(answer.clone()),
+            };
+            let out = execute_with(&w, plan, &git).unwrap();
+            assert_eq!(out.end, Some(End::Cleaned), "{label}");
+            assert!(out.exit.is_some(), "{label}");
+
+            // Absent: it did not.
+            let w = merged_world();
+            w.git_run.on(&BACKUP_READ, GitOutput::ok(""));
+            let plan = run_plan(&w);
+            let git = Uncertain {
+                inner: &w.git_run,
+                applies: false,
+                answer: Some(answer.clone()),
+            };
+            let e = execute_with(&w, plan, &git).unwrap_err();
+            assert!(!e.keep_claim, "{label}");
+
+            // Unreadable: keep the claim.
+            let w = merged_world();
+            w.git_run.on(&BACKUP_READ, exit(128));
+            let plan = run_plan(&w);
+            let git = Uncertain {
+                inner: &w.git_run,
+                applies: true,
+                answer: Some(answer),
+            };
+            let e = execute_with(&w, plan, &git).unwrap_err();
+            assert!(e.keep_claim, "{label}");
+            assert_eq!(e.error.code, ErrorCode::ExternalTool, "{label}");
+        }
+    }
+
+    /// git's own refusal (exit 128, as `die` gives) proves the abort: release
+    /// without reading the backup ref.
+    #[test]
+    fn git_own_refusal_releases_without_a_read() {
+        let w = merged_world();
+        let plan = run_plan(&w);
+        let git = Uncertain {
+            inner: &w.git_run,
+            applies: false,
+            answer: Some(GitOutput {
+                end: GitEnd::Exit(128),
+                stdout: b"start: ok\n".to_vec(),
+                stderr: b"fatal: unable to write new index".to_vec(),
+            }),
+        };
+        let e = execute_with(&w, plan, &git).unwrap_err();
+        assert!(!e.keep_claim);
+        assert!(
+            w.git_run
+                .calls()
+                .iter()
+                .all(|c| c.args.get(..2) != Some(&BACKUP_READ.map(str::to_owned)[..]))
+        );
     }
 }
