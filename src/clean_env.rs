@@ -66,7 +66,9 @@ impl TokenPort for SystemTokens {
 /// tests, P05-TS14 signal tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AtCheckpoint {
-    /// `std::process::abort()`.
+    /// End the process at once, as `kill -9` does: SIGKILL to itself. (Not
+    /// `std::process::abort()`: SIGABRT makes the operating system write a
+    /// crash report for every test run.)
     Abort,
     /// Sleep until killed.
     Pause,
@@ -132,7 +134,7 @@ impl EnvCheckpoints {
 impl CheckpointPort for EnvCheckpoints {
     fn reach(&self, at: Checkpoint) {
         match self.target {
-            Some((point, AtCheckpoint::Abort)) if point == at => std::process::abort(),
+            Some((point, AtCheckpoint::Abort)) if point == at => die(),
             Some((point, AtCheckpoint::Pause)) if point == at => loop {
                 std::thread::sleep(std::time::Duration::from_secs(3600));
             },
@@ -149,7 +151,7 @@ impl CheckpointPort for EnvCheckpoints {
                 let started = std::time::Instant::now();
                 while !self.resume.as_deref().is_some_and(Path::exists) {
                     if started.elapsed() > std::time::Duration::from_secs(60) {
-                        std::process::abort();
+                        die();
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
@@ -157,6 +159,14 @@ impl CheckpointPort for EnvCheckpoints {
             _ => {}
         }
     }
+}
+
+/// End this process at once with SIGKILL: no destructor, no handler and no
+/// crash report. `abort()` is only the fallback if the signal cannot be
+/// sent.
+fn die() -> ! {
+    let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+    std::process::abort()
 }
 
 #[cfg(test)]

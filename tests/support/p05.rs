@@ -52,9 +52,10 @@ impl Out {
         )
     }
 
-    /// The process ended with `abort()` (a `BROT_TEST_CHECKPOINT=…:abort`).
+    /// The process ended at a `BROT_TEST_CHECKPOINT=…:abort`: it kills
+    /// itself with SIGKILL, as `kill -9` would.
     pub fn assert_aborted(&self) {
-        assert_eq!(self.signal, Some(libc::SIGABRT), "{}", self.text());
+        assert_eq!(self.signal, Some(libc::SIGKILL), "{}", self.text());
     }
 
     /// Exit `code`, and `needle` in stdout or stderr.
@@ -129,13 +130,13 @@ impl Lab {
     }
 
     /// Run `brot <args>` with `BROT_TEST_CHECKPOINT=<point>:abort`; it
-    /// must end with `abort()` at that point.
+    /// must end there, killed by its own SIGKILL.
     pub fn crash(&self, args: &[&str], point: &str) -> Out {
         let at = format!("{point}:abort");
         let o = self.run_env(args, &[("BROT_TEST_CHECKPOINT", &at)]);
         assert_eq!(
             o.signal,
-            Some(libc::SIGABRT),
+            Some(libc::SIGKILL),
             "brot {args:?} did not stop at {point}\n{}",
             o.text()
         );
