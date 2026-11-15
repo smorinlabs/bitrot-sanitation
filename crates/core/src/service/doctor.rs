@@ -1195,7 +1195,10 @@ mod tests {
         );
         assert_eq!(blk.computed, BlockerState::Open);
 
-        w.fs.dir("/r/x/.git").dir("/r/x-fix");
+        w.fs.dir("/r/x/.git")
+            .dir("/r/x-fix")
+            .file("/r/x/a")
+            .file("/r/x/lock");
         req.fix = false;
         let r = w.doctor(&unattributed, &req);
         assert_eq!(r.changes, 0, "{:#?}", r.objects);

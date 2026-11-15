@@ -177,10 +177,6 @@ struct Tree {
     exdev: Vec<(PathBuf, PathBuf)>,
     flags_unsupported: bool,
     calls: Vec<FsCall>,
-    /// Directories [`FakeFs::remove`] took away, by path: a directory
-    /// created at the same path again gets their entries back, as the
-    /// builder promises ("nothing beneath it is removed").
-    removed: BTreeMap<PathBuf, u64>,
 }
 
 impl Default for Tree {
@@ -217,7 +213,6 @@ impl Default for Tree {
             exdev: Vec::new(),
             flags_unsupported: false,
             calls: Vec::new(),
-            removed: BTreeMap::new(),
         }
     }
 }
@@ -482,12 +477,7 @@ impl FakeFs {
                     }
                     _ => i,
                 },
-                None => {
-                    let entries = Self::revived(&t, &t.path_of(dir).join(name));
-                    let i = Self::add(&mut t, dir, name, Kind::Dir(entries), None);
-                    Self::reparent(&mut t, i);
-                    i
-                }
+                None => Self::add(&mut t, dir, name, Kind::Dir(BTreeMap::new()), None),
             };
         }
         let name = path.file_name().expect("a named entry");
@@ -501,7 +491,6 @@ impl FakeFs {
         };
         let kind = match (kind, kept) {
             (Kind::Dir(_), Some(entries)) => Kind::Dir(entries),
-            (Kind::Dir(_), None) => Kind::Dir(Self::revived(&t, &t.path_of(dir).join(&stored))),
             (k, _) => k,
         };
         if let Some(Kind::Dir(e)) = t.nodes.get_mut(&dir).map(|n| &mut n.kind) {
@@ -510,16 +499,6 @@ impl FakeFs {
         let ino = Self::add(&mut t, dir, &stored, kind, ino);
         Self::reparent(&mut t, ino);
         ino
-    }
-
-    /// The entries of a directory once removed at `path`, if any.
-    fn revived(t: &Tree, path: &Path) -> BTreeMap<OsString, u64> {
-        t.removed
-            .get(path)
-            .and_then(|i| t.nodes.get(i))
-            .and_then(Node::entries)
-            .cloned()
-            .unwrap_or_default()
     }
 
     /// Point the subdirectories of `ino` at it as their parent.
@@ -664,9 +643,7 @@ impl FakeFs {
         let Ok((dir, name)) = self.parent_of(&t, path) else {
             return self;
         };
-        if let Some((stored, ino)) = self.lookup(&t, dir, name) {
-            let at = t.path_of(dir).join(&stored);
-            t.removed.insert(at, ino);
+        if let Some((stored, _)) = self.lookup(&t, dir, name) {
             let now = t.tick();
             let d = t.node_mut(dir);
             if let Kind::Dir(e) = &mut d.kind {
@@ -1324,7 +1301,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::fs_contract::{FsUnderTest, assert_fs_contract};
+    use crate::fs_contract::{FsFixture, FsUnderTest, assert_fs_contract};
 
     fn world(linux: bool) -> FsUnderTest {
         let fs = Arc::new(FakeFs::new());
@@ -1346,6 +1323,25 @@ mod tests {
     fn fake_fs_meets_the_fs_contract() {
         assert_fs_contract(|| world(false));
         assert_fs_contract(|| world(true));
+    }
+
+    /// A directory removed and created again is empty, as on a real file
+    /// system: a race hook that swaps a directory must not get the old
+    /// contents back.
+    #[test]
+    fn a_removed_directory_comes_back_empty() {
+        let fs = FakeFs::new();
+        fs.file("/a/d/x").dir("/a/d/sub");
+        fs.remove("/a/d");
+        assert!(!fs.exists(Path::new("/a/d/x")));
+        fs.dir("/a/d");
+        assert!(fs.exists(Path::new("/a/d")));
+        assert!(!fs.exists(Path::new("/a/d/x")), "the file stays removed");
+        assert!(!fs.exists(Path::new("/a/d/sub")), "the subdirectory too");
+        fs.file("/a/e/f/y");
+        fs.remove("/a/e");
+        fs.file("/a/e/f/z");
+        assert!(!fs.exists(Path::new("/a/e/f/y")), "nor through a parent");
     }
 
     #[test]
