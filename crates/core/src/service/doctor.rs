@@ -239,13 +239,13 @@ pub struct DiscoverSection {
     pub errors: Vec<String>,
 }
 
-/// Objects stuck in `cleaning` (design §8.3): reported only. Their
-/// `--fix` recovery arrives with the clean pipeline (P05).
+/// Objects stuck in `cleaning` (design §8.3), recovered by `--fix` from
+/// their claim rows and phase markers ([`DoctorReport::recovery`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CleaningSection {
     /// The objects.
     pub objects: Vec<ObjectId>,
-    /// Always says that recovery is not available yet.
+    /// How they are recovered, or why they cannot be in this run.
     pub recovery: &'static str,
 }
 
@@ -284,9 +284,18 @@ fn legacy_rows(found: Vec<super::BlockerView>) -> Vec<LegacyBlocker> {
         .collect()
 }
 
-/// What `--fix` cannot do yet for objects stuck in `cleaning`.
-pub const CLEANING_RECOVERY: &str =
-    "recovery of objects stuck in cleaning is not available yet (it arrives with clean, P05)";
+/// How objects stuck in `cleaning` are recovered, in a report-only run.
+pub const CLEANING_RECOVERY: &str = "'brot doctor --fix' would recover them from their claim \
+     rows and phase markers; see the recovery lines (design §8.3)";
+
+/// What a `--fix` run did with them.
+const CLEANING_RECOVERED: &str = "this run recovered them from their claim rows and phase markers; see the recovery lines \
+     (design §8.3)";
+
+/// Why this run cannot recover them: the clean environment (`<db-dir>`)
+/// could not be resolved.
+const NO_RECOVERY: &str =
+    "recovery needs the database directory, which could not be resolved in this run";
 
 /// The whole `doctor` report.
 ///
@@ -310,6 +319,14 @@ pub struct DoctorReport {
     pub sessions: Vec<SessionLiveness>,
     /// Objects stuck in `cleaning`.
     pub cleaning: CleaningSection,
+    /// Claim recovery and the `held` rows (design §8.3): what `--fix` did
+    /// or, report-only, would do; `--assume-lost` first. Absent when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recovery: Vec<super::Recovered>,
+    /// Brot-owned quarantine directories that are not empty and that no
+    /// live row needs, left for a person (`--fix` only). Absent when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub quarantine_left: Vec<String>,
     /// `--discover` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discover: Option<DiscoverSection>,
@@ -348,6 +365,8 @@ impl DoctorReport {
                 objects: Vec::new(),
                 recovery: CLEANING_RECOVERY,
             },
+            recovery: Vec::new(),
+            quarantine_left: Vec::new(),
             discover: None,
             legacy_blockers: Vec::new(),
             hooks: None,
@@ -392,7 +411,7 @@ fn compute_status(
         (Status::Cleaned | Status::Gone, Existence::Exists) => Some(format!(
             "present again; doctor does not revive a {stored} object (register it again to track it)"
         )),
-        (Status::Cleaning, _) => Some(format!("stuck in cleaning; {CLEANING_RECOVERY}")),
+        (Status::Cleaning, _) => Some("stuck in cleaning".to_owned()),
         _ => None,
     };
     (status, why, note)
@@ -481,20 +500,39 @@ impl Services<'_> {
     ///    each stored status first; it appends one `doctor-fix` action per
     ///    changed object and one `doctor` action for the run.
     ///
-    /// Objects stuck in `cleaning` are reported only. A failure to read
+    /// Objects stuck in `cleaning`, and `quarantined` objects with a `held`
+    /// row, go through claim recovery ([`Services::recover`]) under their
+    /// lock: report-only shows what `--fix` would do; `--fix` does it,
+    /// each object in its own transactions, before the status write, then
+    /// sweeps the emptied quarantine directories. `--assume-lost` runs
+    /// first, and its refusal fails the command. A failure to read
     /// one object (an unknown type, a malformed locator, a `locate` error)
     /// makes its existence unknown; the run goes on.
     ///
     /// # Errors
-    /// `BROT301` for an unknown `--object` or calling session ID; storage
-    /// failure.
+    /// `BROT301` for an unknown `--object` or calling session ID; the
+    /// codes of `--assume-lost` (design §8.3); `BROT901`/`BROT902` after a
+    /// signal between recoveries; storage failure.
     pub fn doctor(
         &self,
         caller: &Caller,
         req: &DoctorRequest<'_>,
     ) -> Result<DoctorReport, BrotError> {
-        if req.assume_lost.is_some() {
-            return Err(crate::clean::not_built("brot doctor --fix --assume-lost"));
+        let mut recovery = Vec::new();
+        if let Some((id, reason)) = req.assume_lost {
+            if !req.fix {
+                return Err(BrotError::new(
+                    ErrorCode::Usage,
+                    "--assume-lost needs --fix",
+                ));
+            }
+            let ports = req.clean.ok_or_else(|| {
+                BrotError::new(
+                    ErrorCode::Io,
+                    format!("{id} cannot be recovered: {NO_RECOVERY}"),
+                )
+            })?;
+            recovery.push(self.recover(caller, id, ports, Some(reason))?);
         }
         let (rows, blockers, whole_machine, legacy) = store::read(self.store, |r| {
             if let Some(SessionRef::Id(id)) = &caller.session {
@@ -545,8 +583,32 @@ impl Services<'_> {
                 .filter(|g| g.row.status == Status::Cleaning)
                 .map(|g| g.row.id)
                 .collect(),
-            recovery: CLEANING_RECOVERY,
+            recovery: match (req.clean.is_some(), req.fix) {
+                (false, _) => NO_RECOVERY,
+                (true, false) => CLEANING_RECOVERY,
+                (true, true) => CLEANING_RECOVERED,
+            },
         };
+        let mut quarantine_left = Vec::new();
+        if let Some(ports) = req.clean {
+            self.recover_all(caller, &gathered, req.fix, ports, &mut recovery)?;
+            if req.fix {
+                quarantine_left = self
+                    .sweep_all(ports)
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+            }
+        }
+        let recovered: BTreeSet<ObjectId> = recovery
+            .iter()
+            .filter(|r| r.changed)
+            .map(|r| r.leader)
+            .collect();
+        let recovery_changes = recovery
+            .iter()
+            .filter(|r| r.changed || r.detail["would_change"] == true)
+            .count();
         let discover = if req.discover {
             let near: Vec<Locator> = gathered.iter().filter_map(|g| g.locator.clone()).collect();
             Some(self.discover_near(&near)?)
@@ -562,7 +624,12 @@ impl Services<'_> {
             .iter()
             .filter(|s| s.computed != s.stored)
             .count();
-        let changes = objects.iter().filter(|c| c.fix_recommended).count() + session_changes;
+        let changes = objects
+            .iter()
+            .filter(|c| c.fix_recommended && !recovered.contains(&c.id))
+            .count()
+            + session_changes
+            + recovery_changes;
         let mut report = DoctorReport {
             fix: req.fix,
             database: req.database.clone(),
@@ -571,6 +638,8 @@ impl Services<'_> {
             objects,
             sessions: liveness.sessions,
             cleaning,
+            recovery,
+            quarantine_left,
             discover,
             legacy_blockers: legacy,
             hooks: Some(hooks),
@@ -606,12 +675,69 @@ impl Services<'_> {
             // Each result with the time its own check ran (review E2).
             self.record_timed(tx, actor, &timed, &now)?;
             for (check, g) in report.objects.iter_mut().zip(&gathered) {
-                check.fixed = self.fix_one(tx, actor, check, g, &now)?;
+                // A recovered object has its own `doctor-fix` action.
+                check.fixed =
+                    recovered.contains(&g.row.id) || self.fix_one(tx, actor, check, g, &now)?;
             }
             self.log(tx, actor, Action::Doctor, None, &detail(&report), &now)?;
             Ok(())
         })?;
         Ok(report)
+    }
+
+    /// Claim recovery for every object in `cleaning` and every
+    /// `quarantined` object in scope, through each claim group's leader:
+    /// with `fix` it recovers, otherwise it reports what `--fix` would do.
+    /// An object already handled (by `--assume-lost`) is skipped, and so
+    /// is a healthy `held` row. One object's failure is reported and the
+    /// run goes on; a pending signal stops between objects.
+    ///
+    /// # Errors
+    /// `BROT901`/`BROT902` when a signal is pending; storage failure.
+    fn recover_all(
+        &self,
+        caller: &Caller,
+        gathered: &[Gathered],
+        fix: bool,
+        ports: &crate::ports::CleanPorts<'_>,
+        out: &mut Vec<super::Recovered>,
+    ) -> Result<(), BrotError> {
+        let mut leaders: Vec<ObjectId> = Vec::new();
+        for g in gathered {
+            if !matches!(g.row.status, Status::Cleaning | Status::Quarantined) {
+                continue;
+            }
+            let leader =
+                store::read(self.store, |r| r.claim(g.row.id))?.map_or(g.row.id, |c| c.leader_id);
+            if !leaders.contains(&leader) && !out.iter().any(|r| r.leader == leader) {
+                leaders.push(leader);
+            }
+        }
+        for id in leaders {
+            if let Some(code) = ports.signals.pending() {
+                return Err(BrotError::new(
+                    code,
+                    "interrupted between recoveries; the objects before were recovered",
+                ));
+            }
+            let r = if fix {
+                self.recover(caller, id, ports, None)
+            } else {
+                self.recovery_plan(id, ports)
+            };
+            match r {
+                Ok(r) if r.action == "nothing" => {}
+                Ok(r) => out.push(r),
+                Err(e) => out.push(super::Recovered {
+                    leader: id,
+                    action: "error".to_owned(),
+                    detail: json!({ "code": e.code.as_str() }),
+                    changed: false,
+                    notes: vec![format!("{}: {}", e.code.as_str(), e.message)],
+                }),
+            }
+        }
+        Ok(())
     }
 
     /// Evaluate the checked blockers of `rows`, or skip it without the
@@ -1533,7 +1659,10 @@ mod tests {
         req.fix = true;
         let r = w.doctor(&human(), &req);
         assert_eq!(r.cleaning.objects, vec![o]);
-        assert_eq!(r.cleaning.recovery, CLEANING_RECOVERY);
+        assert_eq!(
+            r.cleaning.recovery, NO_RECOVERY,
+            "no clean ports: no recovery"
+        );
         assert_eq!(r.objects[0].computed, Status::Cleaning);
         let row = store::read(&w.store, |r| r.object(o)).unwrap().unwrap();
         assert_eq!(row.status, Status::Cleaning);

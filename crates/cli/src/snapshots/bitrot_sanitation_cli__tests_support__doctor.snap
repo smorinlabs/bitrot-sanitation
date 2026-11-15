@@ -1,6 +1,5 @@
 ---
 source: crates/cli/src/tests_support.rs
-assertion_line: 1011
 expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\", \"json\"]))"
 ---
 {
@@ -41,7 +40,7 @@ expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\", \"json\"]))"
     "checked": true,
     "cleaning": {
       "objects": [],
-      "recovery": "recovery of objects stuck in cleaning is not available yet (it arrives with clean, P05)"
+      "recovery": "recovered by 'brot doctor --fix' from the claim rows and phase markers (design §8.3)"
     },
     "database": {
       "filesystem": "apfs",
