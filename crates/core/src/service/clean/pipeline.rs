@@ -248,7 +248,7 @@ impl Run<'_, '_> {
         match row.status {
             Status::Active | Status::Blocked | Status::Ready => Ok(()),
             Status::Cleaning => Err(claim_refused(format!(
-                "{id} is being cleaned, or a clean of it stopped; run 'brot doctor --fix'"
+                "{id} is being cleaned, or a clean of it stopped; run 'brot doctor --fix --object {id}'"
             ))),
             Status::Gone if t.key() == "worktree" => {
                 let field = |k: &str| stored.fields.get(k).map(Path::new);
@@ -654,7 +654,7 @@ impl Run<'_, '_> {
             }
             Err(e) => e.with_hint(format!(
                 "the clean stopped ({}: {}) and its release could not be written; \
-                 run 'brot doctor --fix'",
+                 run 'brot doctor --fix --object {id}'",
                 why.code, why.message
             )),
         }

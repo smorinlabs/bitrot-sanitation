@@ -1176,7 +1176,11 @@ fn ts14_a_commit_that_fails_at_10d_or_at_the_release_stops_there() {
         let e = w.clean_one(id, &Flags::default()).unwrap_err();
         assert_eq!(e.code, ErrorCode::Io, "{point}");
         if at_release {
-            assert!(e.hint.as_deref().unwrap_or("").contains("doctor --fix"));
+            let hint = e.hint.as_deref().unwrap_or("");
+            assert!(
+                hint.contains(&format!("brot doctor --fix --object {id}")),
+                "a form that works from any session: {hint}"
+            );
         }
         assert_eq!(Some(w.snapshot()), snap.lock().unwrap().clone(), "{point}");
         assert_eq!(w.row(id).status, Status::Cleaning);
@@ -1267,4 +1271,139 @@ fn ts09_a_claimed_member_refuses_writers_with_brot508() {
         code(w.svc().object_validate(&w.caller, member, true)),
         "BROT508"
     );
+}
+
+/// Another object, of `type_key` at `path`, already `cleaning` (its own
+/// clean claimed it, or crashed).
+fn cleaning_elsewhere(w: &World, type_key: &str, path: &str) -> ObjectId {
+    let other = w.insert(type_key, path, &[("path", path)], Status::Active);
+    store::write(&*w.store, |tx| {
+        let o = crate::service::require_object(tx, other)?;
+        tx.set_status(
+            other,
+            &crate::model::StatusUpdate {
+                status: Status::Cleaning,
+                reason: "cleaning".to_owned(),
+                needs_validation: false,
+                checked_at: o.status_checked_at,
+                now: "2026-01-01T00:00:01Z".to_owned(),
+            },
+        )
+    })
+    .unwrap();
+    other
+}
+
+/// P05-TS09 and P05-TS12, step 10a item 2: another `cleaning` object whose
+/// path contains a root of this plan refuses the claim with `BROT508`.
+/// Stage 6e does not see it (it is no child of the root), so only this
+/// guard refuses.
+#[test]
+fn ts12_another_cleaning_object_that_contains_a_root_refuses_the_claim() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.plan_with_root(Effect::MarkOnly, false);
+    let other = cleaning_elsewhere(&w, "directory", "/w");
+    let e = w.clean_one(id, &Flags::default()).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT508", "{}", e.message);
+    assert!(e.message.contains(&other.to_string()), "{}", e.message);
+    assert_eq!(w.row(id).status, Status::Active);
+    assert_eq!(w.claims(), 0);
+    assert_eq!(w.script().executed, 0);
+}
+
+/// Step 10a item 2, the other directions: a `cleaning` object at a root's
+/// own path or under it refuses with `BROT508` (stage 6e refuses it first
+/// when it is there already; here it becomes `cleaning` after stage 7).
+#[test]
+fn ts12_another_cleaning_object_at_or_under_a_root_refuses_the_claim() {
+    for path in ["/w/tree", "/w/tree/a"] {
+        let w = World::new();
+        let id = w.scripted(Status::Active);
+        w.plan_with_root(Effect::MarkOnly, false);
+        let p = path.to_owned();
+        w.on_prompt(move |s| {
+            store::write(s, |tx| {
+                let other = tx.insert_object(&NewObject {
+                    type_key: "file".to_owned(),
+                    subtype: None,
+                    locator_key: format!("file:{p}"),
+                    locator_json: serde_json::json!({ "path": p }).to_string(),
+                    status: Status::Cleaning,
+                    needs_validation: false,
+                    status_reason: "cleaning".to_owned(),
+                    now: "2026-01-01T00:00:02Z".to_owned(),
+                })?;
+                let _ = other;
+                Ok(())
+            })
+            .unwrap();
+        });
+        assert_eq!(code(w.clean_one(id, &tty())), "BROT508", "{path}");
+        assert_eq!(w.claims(), 0, "{path}");
+        assert_eq!(w.script().executed, 0, "{path}");
+    }
+}
+
+/// P05-TS09, step 10a item 2: a `held` row whose restore has started and
+/// whose original path lies under a root refuses the claim with
+/// `BROT508`; the same row without `restore_started_at` does not.
+#[test]
+fn ts09_a_restore_in_progress_under_a_root_refuses_the_claim() {
+    for (original, started, refused) in [
+        ("/w/tree/b", true, true),
+        // An original path equal to the root exists again by definition:
+        // stage 6e refuses it (exception 1), before step 10a.
+        ("/w/tree/b", false, false),
+        ("/w/elsewhere", true, false),
+    ] {
+        let w = World::new();
+        let id = w.scripted(Status::Active);
+        w.plan_with_root(Effect::MarkOnly, false);
+        let q = w.insert("file", original, &[("path", original)], Status::Quarantined);
+        store::write(&*w.store, |tx| {
+            let n = tx.insert_quarantine_item(&crate::model::NewQuarantineItem {
+                object_id: q,
+                original_path: original.to_owned(),
+                quarantine_path: format!("/db/quarantine/m1/{}/1/item/b", q.0),
+                attempt_token: "t".repeat(32),
+                now: "2026-01-01T00:00:00Z".to_owned(),
+            })?;
+            let at = Some("2026-01-01T00:00:01Z");
+            tx.set_quarantine_marker(n, crate::model::QuarantineMarker::CaptureStarted, at)?;
+            tx.set_quarantine_marker(n, crate::model::QuarantineMarker::Verified, at)?;
+            tx.set_quarantine_state(n, QuarantineState::Held, "2026-01-01T00:00:01Z")?;
+            // The `clean` action that ended its own clean as held.
+            let machine_id = tx.machine_id()?;
+            tx.append_action(&crate::model::ActionRow {
+                id: None,
+                ts: "2026-01-01T00:00:01Z".to_owned(),
+                action: Action::Clean,
+                object_id: Some(q),
+                session_id: None,
+                harness: None,
+                trust: Source::Agent,
+                hostname: "h".to_owned(),
+                machine_id,
+                os_user: "u".to_owned(),
+                brot_version: "0.5.0".to_owned(),
+                detail: "{}".to_owned(),
+            })?;
+            if started {
+                tx.set_quarantine_marker(n, crate::model::QuarantineMarker::RestoreStarted, at)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let r = w.clean_one(id, &Flags::default());
+        if refused {
+            let e = r.unwrap_err();
+            assert_eq!(e.code.as_str(), "BROT508", "{original}: {}", e.message);
+            assert!(e.message.contains("restore"), "{original}: {}", e.message);
+            assert_eq!(w.claims(), 0);
+            assert_eq!(w.script().executed, 0);
+        } else {
+            assert!(r.is_ok(), "{original} started={started}: {r:?}");
+        }
+    }
 }
