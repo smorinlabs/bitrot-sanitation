@@ -1099,30 +1099,10 @@ fn n2_an_empty_listing_or_one_without_the_primary_is_never_not_listed() {
 }
 
 #[test]
-fn worktree_listed_and_ref_exists_answer_from_git() {
-    use crate::clean::git::{ref_exists, worktree_listed};
+fn ref_exists_answers_from_git() {
+    use crate::clean::git::ref_exists;
     let w = ContractWorld::default();
-    w.git_run.on_seq(
-        &["worktree", "list"],
-        vec![
-            // Exact text, primary and entry: decided without reading.
-            GitOutput::ok(format!(
-                "worktree /r\0HEAD {H}\0\0worktree {WT}\0HEAD {H}\0\0"
-            )),
-            // Another spelling: the old function cannot tell, never "no".
-            GitOutput::ok(format!(
-                "worktree /r\0HEAD {H}\0\0worktree /w/./x/../wt2\0\0"
-            )),
-            exit(128, "", "fatal"),
-        ],
-    );
-    let (c, p) = (Path::new(COMMON), Path::new(WT));
-    assert!(worktree_listed(c, p, &w.git_run).unwrap());
-    assert!(worktree_listed(c, Path::new("/w/WT"), &w.git_run).is_err());
-    assert_eq!(
-        worktree_listed(c, p, &w.git_run).unwrap_err().code,
-        ErrorCode::ExternalTool
-    );
+    let c = Path::new(COMMON);
     // `for-each-ref refs/heads/x` also prints refs below it.
     w.git_run.on_seq(
         &["for-each-ref"],

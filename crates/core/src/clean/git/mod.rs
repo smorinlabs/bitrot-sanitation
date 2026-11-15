@@ -15,9 +15,8 @@ pub mod worktree_checks;
 use std::path::Path;
 
 use crate::error::BrotError;
-use std::ffi::{OsStr, OsString};
 
-use crate::ports::{DirId, EntryStat, FsAtPort, GitRunPort};
+use crate::ports::{FsAtPort, GitRunPort};
 
 /// What `git worktree list` says about one worktree path.
 #[derive(Debug)]
@@ -80,58 +79,6 @@ pub fn worktree_listing(
         }
     }
     Listing::NotListed
-}
-
-/// Whether git still lists the worktree at `path`. Kept until lanes D and
-/// E call [`worktree_listing`]; it has no file-system port, so it can
-/// prove "not listed" only when nothing but text needs comparing, and
-/// answers an error ("cannot tell") otherwise. Lane C2.
-///
-/// # Errors
-/// `BROT103` when git fails or the answer cannot be told.
-pub fn worktree_listed(
-    common_dir: &Path,
-    path: &Path,
-    git: &dyn GitRunPort,
-) -> Result<bool, BrotError> {
-    match worktree_listing(common_dir, path, git, &NoFs) {
-        Listing::Listed => Ok(true),
-        Listing::NotListed => Ok(false),
-        Listing::CannotTell(e) => Err(e),
-    }
-}
-
-/// An `FsAtPort` that can read nothing: every identity is unknown, so
-/// only an exact text match decides.
-struct NoFs;
-
-fn no_fs() -> std::io::Error {
-    std::io::Error::other("no file-system port for this read")
-}
-
-impl FsAtPort for NoFs {
-    fn open_dir(&self, _: &Path) -> std::io::Result<DirId> {
-        Err(no_fs())
-    }
-    fn open_dir_at(&self, _: DirId, _: &OsStr) -> std::io::Result<DirId> {
-        Err(no_fs())
-    }
-    fn close(&self, _: DirId) {}
-    fn stat_dir(&self, _: DirId) -> std::io::Result<EntryStat> {
-        Err(no_fs())
-    }
-    fn stat_at(&self, _: DirId, _: &OsStr) -> std::io::Result<Option<EntryStat>> {
-        Err(no_fs())
-    }
-    fn list(&self, _: DirId) -> std::io::Result<Vec<OsString>> {
-        Err(no_fs())
-    }
-    fn read_link_at(&self, _: DirId, _: &OsStr) -> std::io::Result<OsString> {
-        Err(no_fs())
-    }
-    fn read_file_at(&self, _: DirId, _: &OsStr, _: usize) -> std::io::Result<Vec<u8>> {
-        Err(no_fs())
-    }
 }
 
 /// Whether the full ref exists, for recovery of a local-branch claim
