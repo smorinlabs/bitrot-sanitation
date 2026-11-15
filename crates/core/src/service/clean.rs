@@ -98,10 +98,10 @@ impl Services<'_> {
     /// The codes of design §9.4's `object restore` row.
     pub fn object_restore(
         &self,
-        _caller: &Caller,
-        _id: ObjectId,
-        _ports: &CleanPorts<'_>,
+        caller: &Caller,
+        id: ObjectId,
+        ports: &CleanPorts<'_>,
     ) -> Result<Restored, BrotError> {
-        Err(not_built("brot object restore"))
+        self.restore(caller, id, ports)
     }
 }
