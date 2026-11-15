@@ -144,13 +144,92 @@ mod tests {
             w.forge_effects.fail(f.clone());
             assert_eq!(plan(&w).unwrap_err().code, code);
 
+            // The fake fails the state read too: only a login request
+            // releases; any other failure keeps the claim.
             let w = ContractWorld::default();
             w.forge_effects.pr(URL, PrState::Open);
             let p = plan(&w).unwrap();
+            let login = matches!(f, ForgeFailure::Unauthenticated(_));
             w.forge_effects.fail(f);
             let e = execute(&w, p, &RecordingHost::new()).unwrap_err();
             assert_eq!(e.error.code, code);
-            assert!(!e.keep_claim);
+            assert_eq!(e.keep_claim, !login);
         }
+    }
+
+    /// A forge whose `pr_close` fails with `failure` and whose `pr_view`
+    /// then answers `after`.
+    struct CloseFails {
+        failure: ForgeFailure,
+        after: Result<PrState, ForgeFailure>,
+    }
+
+    impl crate::ports::ForgeEffects for CloseFails {
+        fn pr_view(&self, _url: &str) -> Result<PrState, ForgeFailure> {
+            self.after.clone()
+        }
+
+        fn pr_close(&self, _url: &str) -> Result<(), ForgeFailure> {
+            Err(self.failure.clone())
+        }
+    }
+
+    fn close_with(
+        forge: &CloseFails,
+    ) -> Result<crate::clean::CleanOutcome, crate::clean::ExecFailure> {
+        let w = ContractWorld::default();
+        let mut ports = w.clean_ports();
+        ports.forge = forge;
+        let host = RecordingHost::new();
+        let cx = ExecCx {
+            ports: &ports,
+            host: &host,
+            object: ObjectId(3),
+            type_key: "pr",
+            item: None,
+            clock: &w.clock,
+            brot_version: "0.5.0",
+            manifests: &[],
+        };
+        let p = CleanPlan::only(Effect::GhPrClose { url: URL.into() });
+        crate::clean::effects::run(&p.approve(&[]), &cx)
+    }
+
+    /// An uncertain `gh pr close` failure is settled by the state: closed
+    /// or merged finishes as cleaned and exits with the error; open
+    /// releases; a state that cannot be read keeps the claim.
+    #[test]
+    fn an_uncertain_close_is_settled_by_the_state() {
+        let stopped = || ForgeFailure::Network("gh pr close did not finish".into());
+        for state in [PrState::Closed, PrState::Merged] {
+            let out = close_with(&CloseFails {
+                failure: stopped(),
+                after: Ok(state),
+            })
+            .unwrap();
+            assert_eq!(out.end, Some(End::Cleaned));
+            assert_eq!(out.exit.unwrap().code, ErrorCode::Transport);
+        }
+        let e = close_with(&CloseFails {
+            failure: stopped(),
+            after: Ok(PrState::Open),
+        })
+        .unwrap_err();
+        assert!(!e.keep_claim);
+        assert_eq!(e.error.code, ErrorCode::Transport);
+        let e = close_with(&CloseFails {
+            failure: ForgeFailure::Tool("output cut short".into()),
+            after: Err(ForgeFailure::Network("offline".into())),
+        })
+        .unwrap_err();
+        assert!(e.keep_claim);
+        // A login request proves nothing ran: release without a read.
+        let e = close_with(&CloseFails {
+            failure: ForgeFailure::Unauthenticated("gh auth login".into()),
+            after: Ok(PrState::Closed),
+        })
+        .unwrap_err();
+        assert!(!e.keep_claim);
+        assert_eq!(e.error.code, ErrorCode::GhUnauthenticated);
     }
 }
