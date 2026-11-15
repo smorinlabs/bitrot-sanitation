@@ -825,7 +825,7 @@ mod slow {
     fn m1_a_worktree_listed_under_another_spelling_is_found_live_and_hand_deleted() {
         use bitrot_sanitation::fs::SystemFsAt;
         use bitrot_sanitation::git_run::GitRunner;
-        use bitrot_sanitation_core::clean::git::{Listing, worktree_listed, worktree_listing};
+        use bitrot_sanitation_core::clean::git::{Listing, worktree_listing};
         let _v = GitVersionOnFailure;
         let repo = Repo::new("m1-case");
         std::fs::create_dir(repo.root.join("Trees")).unwrap();
@@ -851,8 +851,6 @@ mod slow {
         assert!(stored.ends_with("Trees/wtb"), "{}", stored.display());
         let listing = || worktree_listing(&repo.common(), &stored, &GitRunner, &SystemFsAt::new());
         assert!(matches!(listing(), Listing::Listed));
-        // The old, text-only function cannot tell; it never says "no".
-        assert!(worktree_listed(&repo.common(), &stored, &GitRunner).is_err());
         assert!(w.check(&loc).unwrap().passes());
         // Hand-deleted: still listed, and its stale-entry plan works.
         std::fs::rename(&stored, repo.root.join("wtb.away")).unwrap();
