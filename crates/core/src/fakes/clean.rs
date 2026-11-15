@@ -135,6 +135,19 @@ impl LockPort for FakeLocks {
             mode,
         })))
     }
+
+    fn held_elsewhere(&self, name: LockName) -> io::Result<bool> {
+        let s = self.state.lock().expect("fake locks");
+        if s.failing.contains(&name) {
+            return Err(io::Error::other(format!(
+                "{}: cannot test the lock",
+                name.file_name()
+            )));
+        }
+        Ok(s.elsewhere.contains(&name)
+            || s.exclusive.contains(&name)
+            || s.shared.contains_key(&name))
+    }
 }
 
 /// Signals set by the test, with a count of live deferrals.

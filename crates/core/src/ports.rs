@@ -767,6 +767,15 @@ pub trait LockPort: Send + Sync {
     /// # Errors
     /// The lock file cannot be created or locked.
     fn try_lock(&self, name: LockName, mode: LockMode) -> io::Result<Option<Box<dyn LockGuard>>>;
+
+    /// Whether another holder has the lock, for a command that only
+    /// reports: the lock file is never created, and nothing stays held. A
+    /// lock file that does not exist is held by nobody, because every
+    /// holder creates it and no one removes it.
+    ///
+    /// # Errors
+    /// The lock file exists and cannot be opened or tested.
+    fn held_elsewhere(&self, name: LockName) -> io::Result<bool>;
 }
 
 /// A held signal deferral; dropping it ends the deferral.

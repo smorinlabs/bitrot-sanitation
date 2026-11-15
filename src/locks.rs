@@ -64,4 +64,32 @@ impl LockPort for FileLocks {
             )),
         }
     }
+
+    fn held_elsewhere(&self, name: LockName) -> io::Result<bool> {
+        if !self.dir.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the lock directory '{}' is not absolute",
+                    self.dir.display()
+                ),
+            ));
+        }
+        let path = self.dir.join(name.file_name());
+        // Opened for reading and never created: a report writes nothing.
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+        };
+        // The test lock is dropped with `file` at the end of this call.
+        match file.try_lock() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(e)) => Err(io::Error::new(
+                e.kind(),
+                format!("testing the lock {}: {e}", path.display()),
+            )),
+        }
+    }
 }

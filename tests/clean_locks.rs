@@ -51,6 +51,31 @@ fn ts15_an_object_lock_excludes_until_dropped_and_its_file_stays() {
     assert!(l.try_lock(a, LockMode::Exclusive).unwrap().is_some());
 }
 
+/// A report-only command tests a lock without creating anything: no lock
+/// directory and no lock file appear, a missing file means nobody holds
+/// the lock, and the test leaves nothing held.
+#[test]
+fn held_elsewhere_reports_without_creating_the_lock_file() {
+    let _serial = serial();
+    let l = locks("lock-probe");
+    let a = LockName::Object(ObjectId(7));
+    assert!(!l.held_elsewhere(a).unwrap(), "no file: nobody holds it");
+    assert!(!l.dir.exists(), "the probe created the lock directory");
+    let g = l.try_lock(a, LockMode::Exclusive).unwrap();
+    assert!(g.is_some());
+    assert!(l.held_elsewhere(a).unwrap(), "held by another description");
+    drop(g);
+    assert!(!l.held_elsewhere(a).unwrap(), "free again");
+    assert!(
+        l.try_lock(a, LockMode::Exclusive).unwrap().is_some(),
+        "the probe left nothing held"
+    );
+    let relative = FileLocks {
+        dir: "locks".into(),
+    };
+    assert!(relative.held_elsewhere(a).is_err());
+}
+
 /// Spike S9: `areas.lock` is shared between holders and excludes an
 /// exclusive one.
 #[test]
