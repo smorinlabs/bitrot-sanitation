@@ -646,3 +646,39 @@ pub fn stub_calls(log: &Path) -> Vec<StubCall> {
     }
     calls
 }
+
+/// A file of pids (one per line, written by a wrapper script); dropping
+/// it sends SIGKILL to each, so a child that outlives brot (a git child
+/// runs in its own process group) never outlives the test.
+pub struct Pids(pub PathBuf);
+
+impl Pids {
+    /// The pids written so far.
+    #[must_use]
+    pub fn read(&self) -> Vec<i32> {
+        std::fs::read_to_string(&self.0)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
+    }
+
+    /// Whether any of them is still running.
+    #[must_use]
+    pub fn any_alive(&self) -> bool {
+        self.read().into_iter().any(|p| {
+            rustix::process::Pid::from_raw(p)
+                .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
+        })
+    }
+}
+
+impl Drop for Pids {
+    fn drop(&mut self) {
+        for p in self.read() {
+            if let Some(pid) = rustix::process::Pid::from_raw(p) {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+        }
+    }
+}
