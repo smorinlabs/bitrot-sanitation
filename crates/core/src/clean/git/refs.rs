@@ -82,6 +82,10 @@ pub fn next_backup_ref(
     Ok(format!("{prefix}{k}"))
 }
 
+/// What `git update-ref --stdin` prints for a committed transaction
+/// (`report_ok` in `builtin/update-ref.c`, the same from 2.27 to 2.54).
+const COMMITTED: [&str; 3] = ["start: ok", "prepare: ok", "commit: ok"];
+
 /// The stdin of one transaction (`start` … `prepare`, `commit`).
 #[must_use]
 pub fn transaction_text(updates: &[RefUpdate]) -> String {
@@ -144,7 +148,26 @@ pub fn transaction(
     };
     let out = call::finished(git, &c)?;
     if out.success() {
-        return Ok(());
+        // Exit 0 alone proves nothing: git exits 0 and changes nothing when
+        // its input ends before `commit`. Only the three reports, in order,
+        // show the transaction committed.
+        let text = String::from_utf8_lossy(&out.stdout);
+        let reports: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if reports == COMMITTED {
+            return Ok(());
+        }
+        return Err(BrotError::new(
+            ErrorCode::ExternalTool,
+            format!(
+                "git update-ref --stdin in {} exited 0 without reporting a commit \
+                 (it printed {reports:?}); the refs may be unchanged",
+                dir.display()
+            ),
+        ));
     }
     let message = call::first_line(&out.stderr, "git update-ref failed");
     if String::from_utf8_lossy(&out.stderr).contains("cannot lock ref") {
@@ -301,5 +324,51 @@ mod tests {
         assert!(transaction(Path::new("/r"), &bad, &g).is_err());
         assert!(transaction(Path::new("/r"), &[], &g).is_ok());
         assert!(g.calls().is_empty());
+    }
+
+    /// Exit 0 without `commit: ok` is not a commit: `BROT103`.
+    #[test]
+    fn exit_zero_without_the_commit_report_is_brot103() {
+        let g = FakeGitRun::new();
+        g.repo("/r", &[("refs/heads/topic", &sha('a'))]);
+        // A transaction cut short before `commit` (as git sees a stdin
+        // that ends early): the fake, like git, exits 0 and changes
+        // nothing.
+        let cut = b"start\ncreate refs/brot/backup/1/1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nprepare\n";
+        let out = g
+            .run(&crate::ports::GitCall {
+                stdin: Some(cut),
+                ..call::plain(Path::new("/r"), GitClass::Write, &["update-ref", "--stdin"])
+            })
+            .unwrap();
+        assert!(out.success());
+        assert_eq!(out.stdout, b"start: ok\nprepare: ok\n");
+        assert_eq!(g.refs("/r").len(), 1);
+
+        let one = [RefUpdate::Create {
+            name: "refs/brot/backup/1/1".into(),
+            new: sha('a'),
+        }];
+        let e = transaction(Path::new("/r"), &one, &ShortReport).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ExternalTool);
+        assert!(
+            e.message.contains("without reporting a commit"),
+            "{}",
+            e.message
+        );
+    }
+
+    /// A git that answers every transaction with exit 0 and no `commit:
+    /// ok` line.
+    struct ShortReport;
+
+    impl crate::ports::GitRunPort for ShortReport {
+        fn run(&self, _call: &crate::ports::GitCall<'_>) -> std::io::Result<GitOutput> {
+            Ok(GitOutput::ok("start: ok\nprepare: ok\n"))
+        }
+
+        fn alternates_env_set(&self) -> bool {
+            false
+        }
     }
 }

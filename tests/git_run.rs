@@ -335,76 +335,6 @@ fn ts23_child_runs_in_its_own_process_group() {
     assert!(!alive(c.pid), "the child was reaped");
 }
 
-/// P05-TS23 and TS15: a call that exceeds its time limit is killed with its
-/// whole process group (a grandchild that holds the output pipes too) and
-/// reaped before `run` returns; `git worktree remove` has its own, longer
-/// limit.
-#[test]
-fn ts23_time_limit_kills_the_whole_group_and_reaps() {
-    let _v = support::repo::VersionOnFailure;
-    let limits = Limits {
-        call: Duration::from_millis(300),
-        worktree_remove: Duration::from_secs(20),
-    };
-    let stub = Stub::new("gr-limit", &[("STUB_GIT_SLEEP", "30")]);
-    let runner = stub.runner().with_limits(limits);
-    let started = Instant::now();
-    let out = runner
-        .run(&call(&stub.dir, GitClass::Read, &["status"]))
-        .unwrap();
-    let took = started.elapsed();
-    assert_eq!(out.end, GitEnd::TimedOut);
-    assert!(took < Duration::from_secs(5), "took {took:?}");
-    let c = &stub.calls_of(&["status"])[0];
-    assert!(!alive(c.pid), "the child is reaped when run returns");
-    let grandchild = c.grandchild.expect("the stub logged its grandchild");
-    let gone_by = Instant::now() + Duration::from_secs(5);
-    while alive(grandchild) && Instant::now() < gone_by {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        !alive(grandchild),
-        "the grandchild was killed with the group"
-    );
-
-    // A child that exits at once while its grandchild keeps the pipes open
-    // has not finished: the whole group is stopped at the limit.
-    let stub = Stub::new("gr-hold", &[("STUB_GIT_HOLD", "30")]);
-    let out = stub
-        .runner()
-        .with_limits(limits)
-        .run(&call(&stub.dir, GitClass::Read, &["status"]))
-        .unwrap();
-    assert_eq!(out.end, GitEnd::TimedOut);
-    let grandchild = stub.calls_of(&["status"])[0].grandchild.unwrap();
-    let gone_by = Instant::now() + Duration::from_secs(5);
-    while alive(grandchild) && Instant::now() < gone_by {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(!alive(grandchild));
-
-    // `git worktree remove` gets its own limit; the same sleep under the
-    // class `Write` limit is stopped.
-    let stub = Stub::new("gr-remove", &[("STUB_GIT_SLEEP", "0.6")]);
-    let runner = stub.runner().with_limits(limits);
-    let out = runner
-        .run(&call(
-            &stub.dir,
-            GitClass::WorktreeRemove,
-            &["worktree", "remove", "w"],
-        ))
-        .unwrap();
-    assert_eq!(out.end, GitEnd::Exit(0));
-    let out = runner
-        .run(&call(
-            &stub.dir,
-            GitClass::Write,
-            &["update-ref", "-d", "x"],
-        ))
-        .unwrap();
-    assert_eq!(out.end, GitEnd::TimedOut);
-}
-
 /// P05-TS23 and TS15: no child inherits the lock file's descriptor. The
 /// stub reads the descriptor number itself; a descriptor whose
 /// close-on-exec flag is cleared shows the check sees an inherited one. A
@@ -602,7 +532,10 @@ fn real_git_passes_the_floor_and_lists_local_vars() {
     };
     let out = GitRunner.run(&walk).unwrap();
     assert!(out.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(!out.stdout.is_empty());
+    assert!(
+        out.stdout.is_empty(),
+        "the walk's stdout is drained, not kept"
+    );
     let v = bitrot_sanitation::git_run::system().version().unwrap();
     assert!(v >= bitrot_sanitation::git_run::MIN_GIT_VERSION, "{v}");
 }
@@ -741,68 +674,6 @@ fn ts23_gh_effects_read_and_close() {
     assert_eq!(e.code(), bitrot_sanitation_core::ErrorCode::ExternalTool);
 }
 
-/// P05-TS23: a `gh` call that exceeds its time limit is killed with its
-/// whole process group and is `BROT102`; a login request is `BROT401`; a
-/// connection failure `BROT102`; any other failure `BROT103`.
-#[test]
-fn ts23_gh_failures_and_the_time_limit() {
-    use bitrot_sanitation::adapters::GhCli;
-    use bitrot_sanitation_core::ErrorCode;
-    use bitrot_sanitation_core::ports::ForgeEffects;
-
-    let (gh, log) = gh_stub("gh-slow", &[("STUB_GH_SLEEP", "30")]);
-    let started = Instant::now();
-    let e = GhCli::with_program(&gh)
-        .with_effects_timeout(Duration::from_millis(300))
-        .pr_close(PR)
-        .unwrap_err();
-    assert!(started.elapsed() < Duration::from_secs(5));
-    assert_eq!(e.code(), ErrorCode::Transport, "{e:?}");
-    let call = &gh_log(&log)[0];
-    assert!(!alive(call.0), "gh is reaped");
-    let grandchild = call.3.unwrap();
-    let gone_by = Instant::now() + Duration::from_secs(5);
-    while alive(grandchild) && Instant::now() < gone_by {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(!alive(grandchild), "the whole group was killed");
-
-    for (vars, code) in [
-        (
-            vec![
-                ("STUB_GH_EXIT", "4"),
-                (
-                    "STUB_GH_STDERR",
-                    "To get started with GitHub CLI, please run:  gh auth login",
-                ),
-            ],
-            ErrorCode::GhUnauthenticated,
-        ),
-        (
-            vec![
-                ("STUB_GH_EXIT", "1"),
-                ("STUB_GH_STDERR", "error connecting to api.github.com"),
-            ],
-            ErrorCode::Transport,
-        ),
-        (
-            vec![
-                ("STUB_GH_EXIT", "1"),
-                (
-                    "STUB_GH_STDERR",
-                    "GraphQL: Could not resolve to a PullRequest",
-                ),
-            ],
-            ErrorCode::ExternalTool,
-        ),
-    ] {
-        let (gh, _) = gh_stub("gh-fail", &vars);
-        let cli = GhCli::with_program(&gh);
-        assert_eq!(cli.pr_view(PR).unwrap_err().code(), code, "{vars:?}");
-        assert_eq!(cli.pr_close(PR).unwrap_err().code(), code, "{vars:?}");
-    }
-}
-
 /// P05-TS17: when git's `--local-env-vars` list cannot be read, the
 /// completeness check refuses with `partial-clone` (not `BROT103`); a git
 /// below the version floor is `BROT103`.
@@ -871,4 +742,185 @@ fn a_child_that_ignores_its_stdin_does_not_pass() {
     };
     let e = stub.runner().run(&c).unwrap_err();
     assert!(e.to_string().contains("stdin"), "{e}");
+}
+
+/// The completeness walk's stdout is read to its end but not kept: 50 MB
+/// of output comes back empty and the call passes; git's stderr is kept,
+/// and a walk that prints and then fails still fails.
+#[test]
+fn the_walk_output_is_drained_not_kept() {
+    let stub = Stub::new("gr-drain", &[("STUB_GIT_STDOUT_BYTES", "50000000")]);
+    let walk = call(
+        &stub.dir,
+        GitClass::Completeness,
+        &["rev-list", "--objects"],
+    );
+    let out = stub.runner().run(&walk).unwrap();
+    assert!(out.success());
+    assert!(out.stdout.is_empty());
+
+    // Another class keeps it.
+    let read = call(&stub.dir, GitClass::Read, &["rev-list", "--objects"]);
+    assert_eq!(stub.runner().run(&read).unwrap().stdout.len(), 50_000_000);
+
+    let stub = Stub::new(
+        "gr-drain-fail",
+        &[
+            ("STUB_GIT_STDOUT_BYTES", "1000000"),
+            ("STUB_GIT_STDERR", "fatal: missing blob object 'abc'"),
+            ("STUB_GIT_EXIT", "128"),
+        ],
+    );
+    let out = stub.runner().run(&walk_in(&stub)).unwrap();
+    assert_eq!(out.end, GitEnd::Exit(128));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"fatal: missing blob object 'abc'");
+}
+
+fn walk_in(stub: &Stub) -> GitCall<'_> {
+    call(
+        &stub.dir,
+        GitClass::Completeness,
+        &["rev-list", "--objects"],
+    )
+}
+
+/// The time-limit tests: each waits for a 2 s limit, long enough that a
+/// stub on a loaded machine has started its grandchild before the limit.
+mod slow {
+    use super::*;
+
+    /// P05-TS23 and TS15: a call that exceeds its time limit is killed with its
+    /// whole process group (a grandchild that holds the output pipes too) and
+    /// reaped before `run` returns; `git worktree remove` has its own, longer
+    /// limit.
+    #[test]
+    #[ignore = "slow: run with `just test-slow`"]
+    fn ts23_time_limit_kills_the_whole_group_and_reaps() {
+        let _v = support::repo::VersionOnFailure;
+        let limits = Limits {
+            call: Duration::from_secs(2),
+            worktree_remove: Duration::from_secs(20),
+        };
+        let stub = Stub::new("gr-limit", &[("STUB_GIT_SLEEP", "30")]);
+        let runner = stub.runner().with_limits(limits);
+        let started = Instant::now();
+        let out = runner
+            .run(&call(&stub.dir, GitClass::Read, &["status"]))
+            .unwrap();
+        let took = started.elapsed();
+        assert_eq!(out.end, GitEnd::TimedOut);
+        assert!(took < Duration::from_secs(10), "took {took:?}");
+        let c = &stub.calls_of(&["status"])[0];
+        assert!(!alive(c.pid), "the child is reaped when run returns");
+        let grandchild = c.grandchild.expect("the stub logged its grandchild");
+        let gone_by = Instant::now() + Duration::from_secs(5);
+        while alive(grandchild) && Instant::now() < gone_by {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !alive(grandchild),
+            "the grandchild was killed with the group"
+        );
+
+        // A child that exits at once while its grandchild keeps the pipes open
+        // has not finished: the whole group is stopped at the limit.
+        let stub = Stub::new("gr-hold", &[("STUB_GIT_HOLD", "30")]);
+        let out = stub
+            .runner()
+            .with_limits(limits)
+            .run(&call(&stub.dir, GitClass::Read, &["status"]))
+            .unwrap();
+        assert_eq!(out.end, GitEnd::TimedOut);
+        let grandchild = stub.calls_of(&["status"])[0].grandchild.unwrap();
+        let gone_by = Instant::now() + Duration::from_secs(5);
+        while alive(grandchild) && Instant::now() < gone_by {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(grandchild));
+
+        // `git worktree remove` gets its own limit; the same sleep under the
+        // class `Write` limit is stopped.
+        let stub = Stub::new("gr-remove", &[("STUB_GIT_SLEEP", "4")]);
+        let runner = stub.runner().with_limits(limits);
+        let out = runner
+            .run(&call(
+                &stub.dir,
+                GitClass::WorktreeRemove,
+                &["worktree", "remove", "w"],
+            ))
+            .unwrap();
+        assert_eq!(out.end, GitEnd::Exit(0));
+        let out = runner
+            .run(&call(
+                &stub.dir,
+                GitClass::Write,
+                &["update-ref", "-d", "x"],
+            ))
+            .unwrap();
+        assert_eq!(out.end, GitEnd::TimedOut);
+    }
+
+    /// P05-TS23: a `gh` call that exceeds its time limit is killed with its
+    /// whole process group and is `BROT102`; a login request is `BROT401`; a
+    /// connection failure `BROT102`; any other failure `BROT103`.
+    #[test]
+    #[ignore = "slow: run with `just test-slow`"]
+    fn ts23_gh_failures_and_the_time_limit() {
+        use bitrot_sanitation::adapters::GhCli;
+        use bitrot_sanitation_core::ErrorCode;
+        use bitrot_sanitation_core::ports::ForgeEffects;
+
+        let (gh, log) = gh_stub("gh-slow", &[("STUB_GH_SLEEP", "30")]);
+        let started = Instant::now();
+        let e = GhCli::with_program(&gh)
+            .with_effects_timeout(Duration::from_secs(2))
+            .pr_close(PR)
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(e.code(), ErrorCode::Transport, "{e:?}");
+        let call = &gh_log(&log)[0];
+        assert!(!alive(call.0), "gh is reaped");
+        let grandchild = call.3.unwrap();
+        let gone_by = Instant::now() + Duration::from_secs(5);
+        while alive(grandchild) && Instant::now() < gone_by {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(grandchild), "the whole group was killed");
+
+        for (vars, code) in [
+            (
+                vec![
+                    ("STUB_GH_EXIT", "4"),
+                    (
+                        "STUB_GH_STDERR",
+                        "To get started with GitHub CLI, please run:  gh auth login",
+                    ),
+                ],
+                ErrorCode::GhUnauthenticated,
+            ),
+            (
+                vec![
+                    ("STUB_GH_EXIT", "1"),
+                    ("STUB_GH_STDERR", "error connecting to api.github.com"),
+                ],
+                ErrorCode::Transport,
+            ),
+            (
+                vec![
+                    ("STUB_GH_EXIT", "1"),
+                    (
+                        "STUB_GH_STDERR",
+                        "GraphQL: Could not resolve to a PullRequest",
+                    ),
+                ],
+                ErrorCode::ExternalTool,
+            ),
+        ] {
+            let (gh, _) = gh_stub("gh-fail", &vars);
+            let cli = GhCli::with_program(&gh);
+            assert_eq!(cli.pr_view(PR).unwrap_err().code(), code, "{vars:?}");
+            assert_eq!(cli.pr_close(PR).unwrap_err().code(), code, "{vars:?}");
+        }
+    }
 }

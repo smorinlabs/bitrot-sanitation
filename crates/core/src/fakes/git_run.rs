@@ -154,11 +154,26 @@ impl FakeGitRun {
     /// Apply one `update-ref --stdin` transaction atomically: `option
     /// no-deref`, `start`, `prepare`, `commit`, `verify <ref> <old>`,
     /// `create <ref> <new>` and `delete <ref> <old>`. Two updates of one
-    /// ref fail the whole transaction, as in real git.
+    /// ref fail the whole transaction, as in real git. As git: after
+    /// `start`, updates apply only at `commit`; `start`, `prepare` and
+    /// `commit` print `<verb>: ok`; input that ends before `commit` exits 0
+    /// and changes nothing; without `start`, the updates apply at the end.
     fn update_refs(&self, cwd: &Path, stdin: &[u8]) -> GitOutput {
-        let fail = |msg: String| GitOutput {
+        #[derive(PartialEq)]
+        enum Phase {
+            /// No `start` yet: git applies every update at end of input.
+            Plain,
+            /// After `start`.
+            Open,
+            /// After `prepare`.
+            Prepared,
+            /// After `commit`.
+            Committed,
+        }
+        let mut stdout = String::new();
+        let fail = |msg: String, stdout: &str| GitOutput {
             end: GitEnd::Exit(128),
-            stdout: Vec::new(),
+            stdout: stdout.as_bytes().to_vec(),
             stderr: msg.into_bytes(),
         };
         let mut all = self.refs.lock().expect("fake git run lock");
@@ -167,42 +182,79 @@ impl FakeGitRun {
         // Real git refuses a transaction that updates one ref twice
         // ("multiple updates for ref … not allowed"), a `verify` included.
         let mut seen: Vec<String> = Vec::new();
+        let mut phase = Phase::Plain;
+        let mut started = false;
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let words: Vec<&str> = line.split_whitespace().collect();
+            let update = matches!(words.first(), Some(&("verify" | "create" | "delete")));
+            if phase == Phase::Committed || (update && phase == Phase::Prepared) {
+                return fail(
+                    format!("fatal: unexpected command after the transaction: {line}"),
+                    &stdout,
+                );
+            }
             if let ["verify" | "create" | "delete", name, ..] = words.as_slice() {
                 if seen.iter().any(|n| n == name) {
-                    return fail(format!(
-                        "fatal: prepare: multiple updates for ref '{name}' not allowed"
-                    ));
+                    return fail(
+                        format!("fatal: prepare: multiple updates for ref '{name}' not allowed"),
+                        &stdout,
+                    );
                 }
                 seen.push((*name).to_owned());
             }
             match words.as_slice() {
-                ["option", "no-deref"] | ["start"] | ["prepare"] | ["commit"] => {}
+                ["option", "no-deref"] => {}
+                ["start"] if phase == Phase::Plain && !started && seen.is_empty() => {
+                    started = true;
+                    phase = Phase::Open;
+                    stdout.push_str("start: ok\n");
+                }
+                ["prepare"] if phase == Phase::Open => {
+                    phase = Phase::Prepared;
+                    stdout.push_str("prepare: ok\n");
+                }
+                ["commit"] if matches!(phase, Phase::Open | Phase::Prepared) => {
+                    phase = Phase::Committed;
+                    stdout.push_str("commit: ok\n");
+                }
+                ["start" | "prepare" | "commit"] => {
+                    return fail(format!("fatal: {line}: out of order"), &stdout);
+                }
                 ["verify", name, old] => {
                     if refs.get(*name).map(String::as_str) != Some(*old) {
-                        return fail(format!("fatal: cannot lock ref '{name}': is not {old}"));
+                        return fail(
+                            format!("fatal: cannot lock ref '{name}': is not {old}"),
+                            &stdout,
+                        );
                     }
                 }
                 ["create", name, new] => {
                     if refs.contains_key(*name) {
-                        return fail(format!(
-                            "fatal: cannot lock ref '{name}': reference already exists"
-                        ));
+                        return fail(
+                            format!("fatal: cannot lock ref '{name}': reference already exists"),
+                            &stdout,
+                        );
                     }
                     refs.insert((*name).to_owned(), (*new).to_owned());
                 }
                 ["delete", name, old] => {
                     if refs.get(*name).map(String::as_str) != Some(*old) {
-                        return fail(format!("fatal: cannot lock ref '{name}': is not {old}"));
+                        return fail(
+                            format!("fatal: cannot lock ref '{name}': is not {old}"),
+                            &stdout,
+                        );
                     }
                     refs.remove(*name);
                 }
-                _ => return fail(format!("fatal: unknown command: {line}")),
+                _ => return fail(format!("fatal: unknown command: {line}"), &stdout),
             }
         }
-        all.insert(cwd.to_path_buf(), refs);
-        GitOutput::ok(Vec::new())
+        // As git: a started transaction that input ends before `commit` is
+        // aborted, with exit 0 and nothing changed.
+        if matches!(phase, Phase::Plain | Phase::Committed) {
+            all.insert(cwd.to_path_buf(), refs);
+        }
+        GitOutput::ok(stdout.into_bytes())
     }
 }
 
@@ -313,6 +365,27 @@ mod tests {
         let out = g.run(&call(&["update-ref", "--stdin"], Some(tx))).unwrap();
         assert!(!out.success());
         assert!(g.refs("/r").contains_key("refs/heads/c"));
+    }
+
+    /// As real git: a started transaction applies only at `commit` and
+    /// reports each verb; one cut short before `commit` exits 0 and
+    /// changes nothing; verbs out of order fail.
+    #[test]
+    fn transactions_follow_gits_phases() {
+        let g = FakeGitRun::new();
+        g.repo("/r", &[("refs/heads/b", "s1")]);
+        let run = |tx: &[u8]| g.run(&call(&["update-ref", "--stdin"], Some(tx))).unwrap();
+        let out = run(b"start\ndelete refs/heads/b s1\nprepare\n");
+        assert!(out.success());
+        assert_eq!(out.stdout, b"start: ok\nprepare: ok\n");
+        assert!(g.refs("/r").contains_key("refs/heads/b"), "aborted");
+        let out = run(b"start\ndelete refs/heads/b s1\nprepare\ncommit\n");
+        assert_eq!(out.stdout, b"start: ok\nprepare: ok\ncommit: ok\n");
+        assert!(g.refs("/r").is_empty());
+        g.repo("/r", &[("refs/heads/b", "s1")]);
+        assert!(!run(b"start\nprepare\ndelete refs/heads/b s1\ncommit\n").success());
+        assert!(!run(b"prepare\nstart\n").success());
+        assert!(g.refs("/r").contains_key("refs/heads/b"));
     }
 
     /// As real git: one ref updated twice (`verify` and `delete` of the
