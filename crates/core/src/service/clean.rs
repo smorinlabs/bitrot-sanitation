@@ -1,15 +1,24 @@
 //! `brot object clean` and `brot object restore` (design §9.1, §9.5).
 //! Lane D owns `object_clean`; lane B owns `object_restore`'s body.
+//!
+//! `object_clean` runs every object through the pipeline on its own
+//! ([`pipeline`]), with the step-10 host in [`host`].
+
+mod host;
+mod pipeline;
+#[cfg(test)]
+mod tests;
 
 use serde::Serialize;
 
 use super::Services;
-use crate::clean::{AreaKind, RefusalKey, not_built};
+use crate::clean::plan_view::PlanView;
+use crate::clean::{AreaKind, RefusalKey};
 use crate::config::{Config, DeleteMode};
 use crate::context::Caller;
-use crate::error::BrotError;
+use crate::error::{BrotError, ErrorCode};
 use crate::model::{ObjectId, QuarantineItemId};
-use crate::ports::CleanPorts;
+use crate::ports::{CleanPorts, ForgePort, LivenessPort};
 
 /// One `object clean` command line (design §9, §12.1a).
 pub struct CleanRequest<'a> {
@@ -40,6 +49,10 @@ pub struct CleanRequest<'a> {
     /// Stage 9: show the plan on stderr and read a yes or no; `Ok(false)`
     /// for a declined or empty answer.
     pub confirm: &'a dyn Fn(&str) -> Result<bool, BrotError>,
+    /// Blocker evaluation in step 2c (the only network use of stage 2).
+    pub forge: &'a dyn ForgePort,
+    /// Session liveness, step 2f.
+    pub liveness: &'a dyn LivenessPort,
 }
 
 /// How one object's clean ended.
@@ -47,8 +60,8 @@ pub struct CleanRequest<'a> {
 pub struct CleanResult {
     /// The object.
     pub id: ObjectId,
-    /// `cleaned`, `quarantined`, `released`, `planned` (a dry run), or
-    /// `printed` (a print-only plan).
+    /// `cleaned`, `quarantined`, `released`, `planned` (a dry run),
+    /// `printed` (a print-only plan), or `refused`.
     pub outcome: String,
     /// The error code this object exits with, if it failed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -56,6 +69,32 @@ pub struct CleanResult {
     /// The message that goes with it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// The plan, once stage 5 made one and stage 7 decided it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanView>,
+    /// The failure itself, for the exit status (R6.3).
+    #[serde(skip)]
+    pub error: Option<BrotError>,
+}
+
+impl CleanResult {
+    fn new(id: ObjectId, outcome: &str, plan: Option<PlanView>, error: Option<BrotError>) -> Self {
+        Self {
+            id,
+            outcome: outcome.to_owned(),
+            code: error.as_ref().map(|e| e.code.as_str()),
+            message: error.as_ref().map(|e| match &e.hint {
+                Some(h) => format!("{} ({h})", e.message),
+                None => e.message.clone(),
+            }),
+            plan,
+            error,
+        }
+    }
+
+    fn refused(id: ObjectId, error: BrotError) -> Self {
+        Self::new(id, "refused", None, Some(error))
+    }
 }
 
 /// The result of one `object clean` run.
@@ -63,6 +102,47 @@ pub struct CleanResult {
 pub struct CleanReport {
     /// One entry per object handled, in order.
     pub objects: Vec<CleanResult>,
+    /// The command line named more than one object (R6.3).
+    #[serde(skip)]
+    pub batch: bool,
+    /// `--fail-fast`.
+    #[serde(skip)]
+    pub fail_fast: bool,
+}
+
+impl CleanReport {
+    /// The failure the command exits with after its results were printed
+    /// (R6.3; design §9 head): a signal outranks everything; one object, or
+    /// `--fail-fast`, exits with that object's code; several exit 1 when
+    /// any failed. `None` when every object succeeded.
+    #[must_use]
+    pub fn exit_error(&self) -> Option<BrotError> {
+        let failed: Vec<&BrotError> = self
+            .objects
+            .iter()
+            .filter_map(|o| o.error.as_ref())
+            .collect();
+        if let Some(signal) = failed
+            .iter()
+            .find(|e| matches!(e.code, ErrorCode::Interrupted | ErrorCode::Terminated))
+        {
+            return Some((*signal).clone());
+        }
+        let last = failed.last()?;
+        if !self.batch || self.fail_fast {
+            return Some((*last).clone());
+        }
+        // No code of its own exits 1; only the status is observable, as
+        // `CliError::Reported` prints nothing more.
+        Some(BrotError::new(
+            ErrorCode::Unexpected,
+            format!(
+                "{} of {} objects were not cleaned",
+                failed.len(),
+                self.objects.len()
+            ),
+        ))
+    }
 }
 
 /// The result of `object restore`.
@@ -79,17 +159,77 @@ pub struct Restored {
 }
 
 impl Services<'_> {
-    /// The pipeline of design §9.1 for each object.
+    /// The pipeline of design §9.1 for each object, in order. With several
+    /// objects it continues past a failed one (R6.3) unless `--fail-fast`;
+    /// a signal stops the run. Each object's result is in the report, and
+    /// [`CleanReport::exit_error`] gives the exit status.
     ///
     /// # Errors
-    /// The failing object's code (one ID, or `--fail-fast`).
+    /// The flag rules of stage 7 (`BROT201`, `BROT402`), checked before any
+    /// object; with one ID, that object's failure when it stopped before
+    /// stage 8 (a dry run that reaches stage 8 is reported, refusals and
+    /// all).
     pub fn object_clean(
         &self,
-        _caller: &Caller,
-        _req: &CleanRequest<'_>,
-        _ports: &CleanPorts<'_>,
+        caller: &Caller,
+        req: &CleanRequest<'_>,
+        ports: &CleanPorts<'_>,
     ) -> Result<CleanReport, BrotError> {
-        Err(not_built("brot object clean"))
+        self.object_clean_with(caller, req, ports, &pipeline::Seams::REAL)
+    }
+
+    fn object_clean_with(
+        &self,
+        caller: &Caller,
+        req: &CleanRequest<'_>,
+        ports: &CleanPorts<'_>,
+        seams: &pipeline::Seams,
+    ) -> Result<CleanReport, BrotError> {
+        let flags = pipeline::flags(caller, req);
+        crate::clean::overrides::validate(&flags)?;
+        let batch = req.ids.len() > 1;
+        let mut report = CleanReport {
+            objects: Vec::new(),
+            batch,
+            fail_fast: req.fail_fast,
+        };
+        let mut seen = Vec::new();
+        for &id in req.ids {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            let run = pipeline::Run {
+                svc: self,
+                caller,
+                req,
+                ports,
+                seams,
+                flags,
+            };
+            let result = match run.clean_one(id) {
+                Ok(r) => r,
+                Err(e) if !batch => return Err(e),
+                Err(e) => CleanResult::refused(id, e),
+            };
+            let stop = result.error.as_ref().is_some_and(|e| {
+                req.fail_fast || matches!(e.code, ErrorCode::Interrupted | ErrorCode::Terminated)
+            });
+            report.objects.push(result);
+            if stop {
+                break;
+            }
+            if let Some(code) = ports.signals.pending() {
+                if let Some(next) = req.ids.iter().find(|i| !seen.contains(i)) {
+                    report.objects.push(CleanResult::refused(
+                        *next,
+                        BrotError::new(code, "interrupted; the remaining objects were not cleaned"),
+                    ));
+                }
+                break;
+            }
+        }
+        Ok(report)
     }
 
     /// Restore the object's `held` row, or end a crashed clean (§9.5).

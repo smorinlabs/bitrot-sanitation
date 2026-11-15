@@ -1,5 +1,6 @@
 //! Spike S9 and P05-T06: the per-object and area-marker locks under
 //! `<db-dir>/locks/` (design §9.1 step 10a, §9.5), on the real file system.
+#![allow(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
 mod support;
 
 use std::process::{Command, Stdio};
@@ -15,7 +16,9 @@ use bitrot_sanitation_core::ports::{LockMode, LockName, LockPort};
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn locks(label: &str) -> FileLocks {
@@ -73,7 +76,11 @@ fn s9_the_area_lock_is_shared() {
     drop(s2);
     let x = l.try_lock(LockName::Areas, LockMode::Exclusive).unwrap();
     assert!(x.is_some());
-    assert!(l.try_lock(LockName::Areas, LockMode::Shared).unwrap().is_none());
+    assert!(
+        l.try_lock(LockName::Areas, LockMode::Shared)
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// Spike S9, P05-TS15 and P05-TS23 ("no child inherits the lock file's
@@ -98,10 +105,7 @@ fn s9_no_child_inherits_the_lock() {
     let _ = child.kill();
     let _ = child.wait();
     assert!(alive, "the child must still run while the lock is retaken");
-    assert!(
-        again.unwrap().is_some(),
-        "the child must not hold the lock"
-    );
+    assert!(again.unwrap().is_some(), "the child must not hold the lock");
 }
 
 /// A relative or empty lock directory is refused, never resolved against

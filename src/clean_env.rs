@@ -58,13 +58,22 @@ impl TokenPort for SystemTokens {
 }
 
 /// What a debug build does at a checkpoint named by
-/// `BROT_TEST_CHECKPOINT=<name>:abort|pause` (P05-TS10 kill tests).
+/// `BROT_TEST_CHECKPOINT=<name>:abort|pause|sigint|sigterm` (P05-TS10 kill
+/// tests, P05-TS14 signal tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AtCheckpoint {
     /// `std::process::abort()`.
     Abort,
     /// Sleep until killed.
     Pause,
+    /// Send SIGINT to this process and go on: the handler records it, as
+    /// for a Ctrl-C that arrives at exactly this point. The signal is
+    /// delivered before `kill` returns only while the process has a single
+    /// thread; at a checkpoint reached with other threads running, the
+    /// flag may be set a moment later.
+    Sigint,
+    /// The same with SIGTERM.
+    Sigterm,
 }
 
 /// Test checkpoints from `BROT_TEST_CHECKPOINT`, read in debug builds only
@@ -94,6 +103,8 @@ impl EnvCheckpoints {
             let action = match action {
                 "abort" => AtCheckpoint::Abort,
                 "pause" => AtCheckpoint::Pause,
+                "sigint" => AtCheckpoint::Sigint,
+                "sigterm" => AtCheckpoint::Sigterm,
                 _ => return None,
             };
             Some((name.parse().ok()?, action))
@@ -109,6 +120,15 @@ impl CheckpointPort for EnvCheckpoints {
             Some((point, AtCheckpoint::Pause)) if point == at => loop {
                 std::thread::sleep(std::time::Duration::from_secs(3600));
             },
+            Some((point, AtCheckpoint::Sigint | AtCheckpoint::Sigterm)) if point == at => {
+                let sig = if self.target.is_some_and(|t| t.1 == AtCheckpoint::Sigint) {
+                    rustix::process::Signal::INT
+                } else {
+                    rustix::process::Signal::TERM
+                };
+                let sent = rustix::process::kill_process(rustix::process::getpid(), sig);
+                assert!(sent.is_ok(), "sending {sig:?} to this process failed");
+            }
             _ => {}
         }
     }
@@ -137,6 +157,11 @@ mod tests {
         assert_eq!(
             e.target,
             Some((Checkpoint::AfterVerified, AtCheckpoint::Pause))
+        );
+        let e = EnvCheckpoints::parse(Some("before-finish:sigterm"));
+        assert_eq!(
+            e.target,
+            Some((Checkpoint::BeforeFinish, AtCheckpoint::Sigterm))
         );
         for bad in [
             None,
