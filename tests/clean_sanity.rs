@@ -264,3 +264,59 @@ fn ts03_real_git_worktrees_submodules_and_repositories() {
     let m = r.manifests[0].1.as_ref().unwrap();
     assert!(m.entries.iter().any(|e| e.rel.starts_with(".git")));
 }
+
+/// Coordinator's decision, through the binary: a `directory` object that
+/// holds a bare repository refuses with `BROT505` in `quarantine` and in
+/// `hard` mode and nothing is moved; a bare repository as the object
+/// refuses too; unprotecting it by exact path lets its clean through.
+#[test]
+fn a_bare_repository_refuses_in_every_mode() {
+    use support::brot::Sandbox;
+    let sb = Sandbox::new("sanity-bare");
+    let holder = sb.dir.join("work/holder");
+    let bare = holder.join("project.git");
+    std::fs::create_dir_all(&holder).unwrap();
+    git(&holder, &["init", "-q", "--bare", "project.git"]);
+    assert!(bare.join("HEAD").is_file());
+    let brot = |args: &[&str]| {
+        // An agent caller: its registration needs no validation.
+        let out = sb
+            .cmd(args)
+            .env("CLAUDE_CODE_SESSION_ID", "s-bare")
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    for (path, id) in [(&holder, "obj_1"), (&bare, "obj_2")] {
+        let (c, err) = brot(&[
+            "object",
+            "register",
+            path.to_str().unwrap(),
+            "--type",
+            "directory",
+        ]);
+        assert_eq!(c, 0, "{err}");
+        for mode in ["quarantine", "hard"] {
+            let (c, err) = brot(&["object", "clean", id, "--mode", mode, "--yes"]);
+            assert_eq!(c, 5, "{id} {mode}: {err}");
+            assert!(err.contains("BROT505"), "{id} {mode}: {err}");
+            assert!(bare.join("HEAD").is_file(), "{id} {mode}: nothing moved");
+        }
+    }
+    let config = sb.dir.join("config/brot/brot_config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        format!("[deny]\nunprotect = [\"{}\"]\n", bare.display()),
+    )
+    .unwrap();
+    let (c, err) = brot(&["object", "clean", "obj_2", "--mode", "quarantine", "--yes"]);
+    assert_eq!(c, 0, "{err}");
+    assert!(
+        !bare.exists(),
+        "the unprotected clean moved it to quarantine"
+    );
+}

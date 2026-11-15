@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::deny::{DenyList, Resolved, is_linked_worktree, key, normalize};
+use super::deny::{DenyList, Resolved, is_linked_worktree, normalize};
 use super::model::{CleanPlan, Effect, Refusal, RefusalKey, Root, WalkManifest};
 use super::walk::{MountTable, walk};
 use crate::error::{BrotError, ErrorCode};
@@ -219,27 +219,38 @@ fn escaping_links(
         return Ok(Vec::new());
     }
     let fs = ports.local.fs;
-    let mut inside = vec![key(&root.path)];
+    // "Inside the root's tree" is decided exactly, because "inside" lets
+    // a link through: by exact path, or by the resolved target's identity
+    // against the walk (a directory, or a file with one link, so the
+    // identity names that very entry). Case is never ignored here.
+    let mut inside = vec![root.path.clone()];
     if let Ok(real) = fs.realpath(&root.path) {
-        inside.push(key(&real));
+        inside.push(real);
     }
+    let ids: std::collections::BTreeSet<(u64, u64)> = manifest
+        .entries
+        .iter()
+        .filter(|e| e.stat.kind == FileKind::Dir || e.stat.nlink == 1)
+        .map(|e| (e.stat.id.dev, e.stat.id.ino))
+        .collect();
+    let under = |p: &Path| inside.iter().any(|i| p.starts_with(i));
     let mut out = Vec::new();
     for e in &manifest.entries {
         let Some(target) = &e.link_target else {
             continue;
         };
         let link = root.path.join(&e.rel);
-        let lexical = normalize(&link.parent().unwrap_or(&root.path).join(target));
-        let resolved = match fs.realpath(&link) {
-            Ok(r) => Some(r),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(lexical),
+        let within = match fs.realpath(&link) {
+            Ok(r) => {
+                under(&r)
+                    || matches!(fs.file_id(&r), Ok(Some(id)) if ids.contains(&(id.dev, id.ino)))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => under(&normalize(
+                &link.parent().unwrap_or(&root.path).join(target),
+            )),
             // A target that cannot be told is treated as escaping.
-            Err(_) => None,
+            Err(_) => false,
         };
-        let within = resolved.is_some_and(|r| {
-            let k = key(&r);
-            inside.iter().any(|i| k.starts_with(i))
-        });
         if !within {
             out.push(format!(
                 "{} -> {}",
@@ -444,6 +455,61 @@ mod tests {
                 .unwrap()
                 .refusals
                 .is_empty()
+        );
+    }
+
+    /// Review N4: "inside the tree" is exact. On a case-sensitive volume a
+    /// link to `../JOB/secret` escapes `job/`; on a case-insensitive one
+    /// the same spelling resolves into the tree and does not.
+    #[test]
+    fn n4_escaping_is_decided_exactly() {
+        let w = World::new();
+        w.fs.write("/Users/s/tmp/job/secret", b"s")
+            .write("/Users/s/tmp/JOB/secret", b"other")
+            .symlink("/Users/s/tmp/job/l", "../JOB/secret")
+            .symlink("/Users/s/tmp/job/gone", "../JOB/missing");
+        let r = w.run(&plan(&["/Users/s/tmp/job"])).unwrap();
+        let ev = r.refusals[0].evidence.join("\n");
+        assert!(ev.contains("/job/l ->"), "{ev}");
+        assert!(ev.contains("/job/gone ->"), "{ev}");
+
+        let mut w = World::new();
+        w.fs = FakeFs::case_insensitive();
+        w.fs.dir("/Users/s/.local/share/brot")
+            .write("/Users/s/tmp/job/secret", b"s")
+            .symlink("/Users/s/tmp/job/l", "../JOB/secret");
+        let r = w.run(&plan(&["/Users/s/tmp/job"])).unwrap();
+        assert!(r.refusals.is_empty(), "{r:?}");
+    }
+
+    /// Coordinator's decision: a bare repository is a repository root. A
+    /// directory holding one refuses, and so does the bare repository as
+    /// the root; unprotecting it by exact path lets it through.
+    #[test]
+    fn bare_repositories_refuse() {
+        let w = World::new();
+        w.fs.write(
+            "/Users/s/tmp/holder/project.git/HEAD",
+            b"ref: refs/heads/main",
+        )
+        .dir("/Users/s/tmp/holder/project.git/objects/ab")
+        .dir("/Users/s/tmp/holder/project.git/refs/heads")
+        .write("/Users/s/tmp/notes/HEAD", b"just a file")
+        .dir("/Users/s/tmp/notes/refs");
+        for root in ["/Users/s/tmp/holder", "/Users/s/tmp/holder/project.git"] {
+            let e = w.run(&plan(&[root])).unwrap_err();
+            assert_eq!(e.code, ErrorCode::DenyList, "{root}");
+            assert!(e.message.contains("bare repository"), "{e:?}");
+        }
+        assert!(w.run(&plan(&["/Users/s/tmp/notes"])).is_ok());
+        let mut c = Config::default();
+        c.deny.unprotect = vec!["/Users/s/tmp/holder/project.git".into()];
+        assert!(w.run_with(&plan(&["/Users/s/tmp/holder"]), &c).is_ok());
+        // Unprotect is exact: another case lifts nothing.
+        c.deny.unprotect = vec!["/Users/s/tmp/holder/Project.git".into()];
+        assert_eq!(
+            code(w.run_with(&plan(&["/Users/s/tmp/holder"]), &c)),
+            ErrorCode::DenyList
         );
     }
 
