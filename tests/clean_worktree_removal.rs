@@ -521,6 +521,8 @@ mod slow {
                 .to_string()
                 .contains(&wt.display().to_string())
         );
+        let detail = result.detail.to_string();
+        assert!(detail.contains("refs/brot/backup/7/1"), "{detail}");
         assert!(!repo.lists(&wt));
         assert!(wt.exists());
     }
@@ -600,5 +602,76 @@ mod slow {
         removed(&repo, &wt);
         let reachable = git(&repo.main, &["rev-list", "--all", "--reflog"]);
         assert!(!reachable.contains(&lost), "owner-accepted loss");
+    }
+
+    /// P05-TS25: the same refusal for each case of the two final
+    /// confirmations, the entry and `modules/` unchanged; the paused
+    /// rebase's autostash still resolves afterwards.
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_a_stale_entry_whose_submodule_holds_unpushed_staged_or_paused_work_refuses() {
+        let _v = GitVersionOnFailure;
+        for case in ["unpushed", "staged", "paused"] {
+            let repo = Repo::new(&format!("ts25-p12-{case}"));
+            let wt = repo.worktree("topic");
+            let sub = repo.add_submodule(&wt);
+            let mut autostash = None;
+            match case {
+                "unpushed" => {
+                    commit_all(&sub, "on no remote");
+                }
+                "staged" => {
+                    write(&sub, "staged.txt", "x\n");
+                    git(&sub, &["add", "staged.txt"]);
+                }
+                _ => autostash = Some(repo.pause_rebase_with_autostash(&sub, "s.txt")),
+            }
+            let w = World::default();
+            let loc = w.locator(&wt);
+            std::fs::rename(&wt, repo.root.join("away")).unwrap();
+            let entry = repo.common().join("worktrees/topic");
+            let before = tree(&entry);
+            let c = w.clean(&loc, &[RefusalKey::Submodules], &Host::default());
+            assert_eq!(c.refused, [RefusalKey::Submodules], "{case}");
+            assert!(c.result.is_none());
+            assert_eq!(tree(&entry), before, "{case}");
+            if let Some(sha) = autostash {
+                let sub_git = entry.join("modules/sub");
+                let out = super::wts::git_cmd(&repo.root)
+                    .arg(format!("--git-dir={}", sub_git.display()))
+                    // Its `core.worktree` names the removed directory.
+                    .arg(format!("--work-tree={}", repo.root.display()))
+                    .args(["cat-file", "-e", &sha])
+                    .status()
+                    .unwrap();
+                assert!(out.success(), "the autostash still resolves");
+            }
+        }
+    }
+
+    /// P05-TS27 line 7 (follow-up in P12): in a live worktree, a submodule
+    /// paused in `git rebase -i --autostash` raises only `submodules`;
+    /// under that override `--force` deletes the autostash commit, unlisted.
+    #[test]
+    #[ignore = "slow"]
+    fn ts27_a_live_submodule_autostash_is_deleted_unlisted_under_force() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts27-sub-autostash");
+        let wt = repo.worktree("topic");
+        let sub = repo.add_submodule(&wt);
+        let sha = repo.pause_rebase_with_autostash(&sub, "s.txt");
+        let sub_git = repo.entry(&wt).join("modules/sub");
+        let w = World::default();
+        let loc = w.locator(&wt);
+        assert_eq!(w.check(&loc).unwrap().keys(), [RefusalKey::Submodules]);
+        let c = w.clean(&loc, &[RefusalKey::Submodules], &Host::default());
+        assert!(c.plan.lists.submodule_commits.is_empty(), "unlisted");
+        let out = c.outcome();
+        assert!(out.detail.to_string().contains("\"force\":true"));
+        removed(&repo, &wt);
+        assert!(
+            !sub_git.exists(),
+            "the submodule repository, with the autostash {sha} (its only copy), went with the entry"
+        );
     }
 }

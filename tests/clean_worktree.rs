@@ -524,4 +524,25 @@ mod slow {
             );
         }
     }
+
+    /// P05-TS11: a worktree of a partial clone whose configuration is
+    /// intact refuses with `partial-clone` (the early refusal).
+    #[test]
+    #[ignore = "slow"]
+    fn ts11_a_configured_partial_clone_refuses() {
+        let _v = GitVersionOnFailure;
+        let repo = served("ts11-configured");
+        let url = format!("file://{}", repo.origin.display());
+        let p = clone(&repo, "partial", &["--filter=blob:none"], &url);
+        let w = World::default();
+        let wt = worktree_of(&p, "HEAD", &[]);
+        let c = w.check(&w.locator(&wt)).unwrap();
+        let r = c
+            .refusals
+            .iter()
+            .find(|r| r.key == RefusalKey::PartialClone)
+            .expect("refused");
+        assert!(r.message.contains("partial"), "{}", r.message);
+        refuses_partial_clone(&w, &wt, &p);
+    }
 }

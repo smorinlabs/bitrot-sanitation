@@ -85,6 +85,7 @@ fn stale() -> ContractWorld {
         &listing("prunable gitdir file points to non-existent location\0"),
     );
     w.git_run.on(&["diff-index"], GitOutput::ok(""));
+    w.git_run.on(&["rev-list", "HEAD"], GitOutput::ok(""));
     w
 }
 
@@ -424,12 +425,14 @@ fn ts25_a_stale_entry_is_checked_from_the_entry_alone() {
         di.args,
         ["diff-index", "--cached", "--name-status", "-z", "HEAD"]
     );
-    // None of the reads of a directory run.
+    // None of the reads of a directory run; `rev-list HEAD` reads the
+    // repository, in the entry.
     assert!(
         w.git_run
             .calls()
             .iter()
-            .all(|c| !matches!(c.args[0].as_str(), "status" | "ls-files" | "rev-list"))
+            .all(|c| !matches!(c.args[0].as_str(), "status" | "ls-files")
+                && c.args[..2] != ["rev-list", "--all"])
     );
 }
 
@@ -440,6 +443,7 @@ fn ts25_staged_changes_in_the_entry_refuse_with_dirty_tree() {
     w.fs.write(format!("{ENTRY}/gitdir"), b"/w/wt/.git\n");
     w.git_run
         .on(&["diff-index"], GitOutput::ok("M\0a\0A\0staged.txt\0"));
+    w.git_run.on(&["rev-list", "HEAD"], GitOutput::ok(""));
     script_common(&w, &listing("prunable\0"));
     let c = run_check(&w).unwrap();
     assert_eq!(c.keys(), [RefusalKey::DirtyTree]);
@@ -496,6 +500,7 @@ fn ts25_a_stale_entry_with_a_paused_rebase_or_a_lock_refuses() {
     w.fs.dir(ENTRY).dir("/w");
     w.fs.write(format!("{ENTRY}/gitdir"), b"/w/wt/.git\n");
     w.git_run.on(&["diff-index"], GitOutput::ok(""));
+    w.git_run.on(&["rev-list", "HEAD"], GitOutput::ok(""));
     script_common(&w, &listing("locked\0prunable\0"));
     assert_eq!(keys(&w), [RefusalKey::Locked]);
 }
@@ -602,6 +607,7 @@ fn ts25_the_stale_plan_backs_up_from_the_entry_and_requires_the_path_absent() {
     w.fs.dir(ENTRY).dir("/w");
     w.fs.write(format!("{ENTRY}/gitdir"), b"/w/wt/.git\n");
     w.git_run.on(&["diff-index"], GitOutput::ok("A\0s.txt\0"));
+    w.git_run.on(&["rev-list", "HEAD"], GitOutput::ok(""));
     script_common(&w, &listing("prunable\0"));
     let p = plan(&w);
     assert!(
@@ -842,8 +848,9 @@ fn ts14_git_exits_non_zero_after_dropping_the_entry_cleaned_with_the_leftover_re
     let e = out.exit.unwrap();
     assert_eq!(e.code, ErrorCode::ExternalTool);
     assert!(e.message.contains("left over"), "{e:?}");
-    let d = &out.detail["effects"][0]["detail"];
+    let d = &out.detail["effects"][1]["detail"];
     assert_eq!(d["left_over"], WT);
+    assert_eq!(out.detail["effects"][0]["effect"], "GitBackupRefs");
 }
 
 #[test]
@@ -988,4 +995,63 @@ fn ts25_a_file_created_after_the_plan_was_shown_refuses_under_force_with_brot509
     assert_eq!(e.error.code, ErrorCode::TargetChanged);
     assert!(e.error.message.contains("late.txt"), "{e:?}");
     assert!(remove_calls(&w).is_empty());
+}
+
+#[test]
+fn a_stale_entry_with_unpushed_commits_refuses_with_unpushed_commits() {
+    let w = ContractWorld::default();
+    w.fs.dir(ENTRY).dir("/w");
+    w.fs.write(format!("{ENTRY}/gitdir"), b"/w/wt/.git\n");
+    w.git_run.on(&["diff-index"], GitOutput::ok(""));
+    w.git_run
+        .on(&["rev-list", "HEAD"], GitOutput::ok(format!("{P}\n")));
+    script_common(&w, &listing("prunable\0"));
+    let c = run_check(&w).unwrap();
+    assert_eq!(c.keys(), [RefusalKey::UnpushedCommits]);
+    let rl = w
+        .git_run
+        .calls()
+        .into_iter()
+        .find(|c| c.args[0] == "rev-list")
+        .unwrap();
+    assert_eq!(rl.cwd, PathBuf::from(ENTRY));
+}
+
+// --- the two reads recovery needs (lane E) ---------------------------------
+
+#[test]
+fn worktree_listed_and_ref_exists_answer_from_git() {
+    use crate::clean::git::{ref_exists, worktree_listed};
+    let w = ContractWorld::default();
+    w.git_run.on_seq(
+        &["worktree", "list"],
+        vec![
+            GitOutput::ok(listing("")),
+            GitOutput::ok(listing("prunable\0")),
+            GitOutput::ok(primary_only()),
+            exit(128, "", "fatal"),
+        ],
+    );
+    let (c, p) = (Path::new(COMMON), Path::new(WT));
+    assert!(worktree_listed(c, p, &w.git_run).unwrap());
+    assert!(worktree_listed(c, p, &w.git_run).unwrap(), "a stale entry");
+    assert!(!worktree_listed(c, p, &w.git_run).unwrap(), "removed");
+    assert_eq!(
+        worktree_listed(c, p, &w.git_run).unwrap_err().code,
+        ErrorCode::ExternalTool
+    );
+    // `for-each-ref refs/heads/x` also prints refs below it.
+    w.git_run.on_seq(
+        &["for-each-ref"],
+        vec![
+            GitOutput::ok("refs/heads/x\n"),
+            GitOutput::ok("refs/heads/x/y\n"),
+            GitOutput::ok(""),
+            exit(128, "", "fatal"),
+        ],
+    );
+    assert!(ref_exists(c, "refs/heads/x", &w.git_run).unwrap());
+    assert!(!ref_exists(c, "refs/heads/x", &w.git_run).unwrap());
+    assert!(!ref_exists(c, "refs/heads/x", &w.git_run).unwrap());
+    assert!(ref_exists(c, "refs/heads/x", &w.git_run).is_err());
 }

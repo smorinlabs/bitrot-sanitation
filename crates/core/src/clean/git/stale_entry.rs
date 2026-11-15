@@ -93,6 +93,28 @@ pub(crate) fn checks(
             });
         }
     }
+    // Not a row of the design's stale-entry table; raised as for a live
+    // worktree, the reading that deletes less (lane C2 hand-back). It reads
+    // the repository, not the directory.
+    if head.is_some() {
+        let out = run_ok(
+            ports.git,
+            &target.entry,
+            None,
+            &["rev-list", "HEAD", "--not", "--remotes"],
+        )?;
+        let commits = super::worktree_checks::lines(&out.stdout);
+        if !commits.is_empty() {
+            refusals.push(Refusal {
+                key: RefusalKey::UnpushedCommits,
+                message: format!(
+                    "HEAD of the removed worktree {} has commits on no remote-tracking ref",
+                    target.path.display()
+                ),
+                evidence: commits,
+            });
+        }
+    }
     if let Some(what) = modules_not_empty(ports.at, &target.entry)? {
         let p = target.path.display();
         refusals.push(Refusal {

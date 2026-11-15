@@ -175,7 +175,22 @@ pub(super) fn run(
             Ok(Step::Ended(CleanOutcome {
                 end: Some(End::Cleaned),
                 exit: Some(e),
-                detail: serde_json::json!({ "effects": [{ "effect": effect.name(), "detail": detail }] }),
+                // `Ended` replaces the interpreter's record of the earlier
+                // effects, so the backup refs (§9.1 step 10d) are kept here.
+                detail: serde_json::json!({
+                    "effects": [
+                        {
+                            "effect": "GitBackupRefs",
+                            "detail": { "backup_refs": plan
+                                .plan
+                                .backup_refs
+                                .iter()
+                                .map(|r| serde_json::json!({ "ref": r.name, "sha": r.target }))
+                                .collect::<Vec<_>>() },
+                        },
+                        { "effect": effect.name(), "detail": detail },
+                    ]
+                }),
             }))
         }
     }

@@ -209,6 +209,36 @@ impl Repo {
         wt.join("sub")
     }
 
+    /// Pause `dir` in `git rebase -i --autostash HEAD`, stopped at `break`
+    /// with HEAD unchanged; returns the autostash commit.
+    pub fn pause_rebase_with_autostash(&self, dir: &Path, file: &str) -> String {
+        write(dir, file, "modified for the autostash\n");
+        let editor = r#"f() { printf 'break\n' | cat - "$1" > "$1.n" && mv "$1.n" "$1"; }; f"#;
+        let out = git_cmd(dir)
+            .env("GIT_SEQUENCE_EDITOR", editor)
+            .args(["rebase", "-q", "-i", "--autostash", "HEAD"])
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let path = git(
+            dir,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "rebase-merge/autostash",
+            ],
+        );
+        std::fs::read_to_string(path)
+            .expect("an autostash")
+            .trim()
+            .to_owned()
+    }
+
     /// The administrative entry of `wt` (`git rev-parse --git-dir`).
     pub fn entry(&self, wt: &Path) -> PathBuf {
         PathBuf::from(git(wt, &["rev-parse", "--absolute-git-dir"]))

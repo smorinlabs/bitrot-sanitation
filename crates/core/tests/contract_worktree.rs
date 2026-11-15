@@ -167,12 +167,12 @@ fn worktree_meets_the_object_type_contract() {
                     vec![],
                 ),
                 case(
-                    "a dirty tree, with --force",
+                    "a dirty tree cleared (the passing repeat drops --force; see ts07_*)",
                     || world(true, "", &[(&["status"], GitOutput::ok("? u.txt\0"))]),
                     vec![RefusalKey::DirtyTree],
                 ),
                 case(
-                    "a submodule, with --force",
+                    "a submodule cleared (the passing repeat drops --force; see ts07_*)",
                     || {
                         let w = world(
                             true,
