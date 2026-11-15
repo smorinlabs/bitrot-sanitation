@@ -320,3 +320,71 @@ fn a_bare_repository_refuses_in_every_mode() {
         "the unprotected clean moved it to quarantine"
     );
 }
+
+/// Coordinator's decision, on real git and through the binary: the work
+/// tree of a `git init --separate-git-dir` repository refuses with
+/// `BROT505` as the object and as content of a walked directory, in
+/// `quarantine` and `hard` mode, and nothing moves; unprotecting it by
+/// exact path lets a clean of its holder through.
+#[test]
+fn a_separate_git_dir_work_tree_refuses_in_every_mode() {
+    use support::brot::Sandbox;
+    let sb = Sandbox::new("sanity-sepgit");
+    let holder = sb.dir.join("work/holder");
+    let repo = holder.join("repo");
+    let data = sb.dir.join("gitdata");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(
+        &repo,
+        &["init", "-q", "--separate-git-dir", data.to_str().unwrap()],
+    );
+    std::fs::write(repo.join("README"), b"r").unwrap();
+    git(&repo, &["add", "README"]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    assert!(repo.join(".git").is_file());
+    let brot = |args: &[&str]| {
+        let out = sb
+            .cmd(args)
+            .env("CLAUDE_CODE_SESSION_ID", "s-sepgit")
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // The work tree itself as the object, then its holder.
+    for (path, id) in [(&repo, "obj_1"), (&holder, "obj_2")] {
+        let (c, err) = brot(&[
+            "object",
+            "register",
+            path.to_str().unwrap(),
+            "--type",
+            "directory",
+        ]);
+        assert_eq!(c, 0, "{err}");
+        for mode in ["quarantine", "hard"] {
+            let (c, err) = brot(&["object", "clean", id, "--mode", mode, "--yes"]);
+            assert_eq!(c, 5, "{id} {mode}: {err}");
+            assert!(err.contains("BROT505"), "{id} {mode}: {err}");
+            assert!(repo.join("README").is_file(), "{id} {mode}: nothing moved");
+        }
+    }
+    let config = sb.dir.join("config/brot/brot_config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        format!("[deny]\nunprotect = [\"{}\"]\n", repo.display()),
+    )
+    .unwrap();
+    let (c, err) = brot(&["object", "clean", "obj_1", "--mode", "quarantine", "--yes"]);
+    assert_eq!(c, 0, "{err}");
+    assert!(
+        !repo.exists(),
+        "the unprotected clean moved it to quarantine"
+    );
+    assert!(
+        data.join("HEAD").is_file(),
+        "the git directory is untouched"
+    );
+}
