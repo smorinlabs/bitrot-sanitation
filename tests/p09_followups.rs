@@ -306,6 +306,19 @@ fn a_cloud_object_wrongly_marked_gone_gets_out() {
 /// make sure it exists. A database left mode 0400 is still listed, as in
 /// v0.6.0, and a new one is still created 0600.
 #[test]
+fn a_database_behind_a_dangling_symlink_is_created_private() {
+    let s = Sandbox::new("p09-dangling");
+    let real = s.dir.join("real.db");
+    let link = s.dir.join("link.db");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    s.cmd(&["doctor", "--fix"])
+        .env("BROT_DB", &link)
+        .assert()
+        .success();
+    assert_eq!(mode(&real), 0o600);
+}
+
+#[test]
 fn a_read_only_database_is_still_listed() {
     use std::os::unix::fs::PermissionsExt;
     let s = Sandbox::new("p09-readonly");

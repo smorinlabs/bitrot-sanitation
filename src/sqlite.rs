@@ -248,7 +248,20 @@ fn create_private(path: &Path) -> std::io::Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     match options.open(path) {
         Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        // `O_EXCL` does not follow a symlink: a link whose target does not
+        // exist yet also answers "exists". Create the target 0600 through
+        // the link then (P09 confirmation review); an existing target is
+        // still never opened for writing.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match std::fs::metadata(path) {
+            Err(m) if m.kind() == std::io::ErrorKind::NotFound => {
+                let mut through = File::options();
+                through.write(true).create(true).truncate(false);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut through, 0o600);
+                through.open(path).map(drop)
+            }
+            _ => Ok(()),
+        },
         Err(e) => Err(e),
     }
 }
