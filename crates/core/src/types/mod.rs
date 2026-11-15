@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::clean::{ApprovedPlan, CleanEnv, CleanOutcome, CleanPlan, ExecFailure, TypeCheck};
+use crate::clean::{
+    ApprovedPlan, CleanEnv, CleanOutcome, CleanPlan, ExecFailure, TypeCheck, WalkManifest,
+};
 use crate::config::DeleteMode;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{ConditionKind, ObjectId, QuarantineItemId, Status};
@@ -260,6 +262,10 @@ pub struct PlanPorts<'a> {
     pub check: CheckPorts<'a>,
     /// The forge.
     pub forge: &'a dyn ForgeEffects,
+    /// The registry's `machine_id` (`meta.machine_id`): part of a planned
+    /// capture's attempt path and of its `record.json`. The pipeline reads
+    /// it from the store.
+    pub machine_id: &'a str,
 }
 
 /// The quarantine row step 10a wrote for this clean (`quarantine`, `hard`).
@@ -288,6 +294,11 @@ pub struct ExecCx<'a> {
     pub clock: &'a dyn Clock,
     /// brot's version (`record.json`'s `brot_version`).
     pub brot_version: &'a str,
+    /// Each root with the walk manifest that step 6a recorded and step 10b
+    /// confirmed; `None` for a root that must be absent. A capture compares
+    /// against it (design §9.5 "Capture, then verify"). An effect that
+    /// finds no entry for its root refuses with `BROT509`.
+    pub manifests: &'a [(PathBuf, Option<WalkManifest>)],
 }
 
 /// The pipeline side of `execute` (plan choice O2): the store writes an
