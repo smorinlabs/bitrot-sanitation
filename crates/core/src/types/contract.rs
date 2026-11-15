@@ -31,8 +31,9 @@ pub struct ContractWorld {
     /// a fixture's hook can change it: `FakeGitRun::then` for what a git
     /// command does to the tree, `FakeTrash::then` for the Trash.
     pub fs: Arc<FakeFs>,
-    /// Semantic git.
-    pub git: FakeGit,
+    /// Semantic git. Shared, so a fixture's hook can change it:
+    /// `FakeGitRun::then` for a ref that `execute` deleted.
+    pub git: Arc<FakeGit>,
     /// Argument-level git.
     pub git_run: FakeGitRun,
     /// The P03 forge (evaluation).
@@ -67,7 +68,7 @@ impl Default for ContractWorld {
         });
         Self {
             fs,
-            git: FakeGit::new(),
+            git: Arc::new(FakeGit::new()),
             git_run: FakeGitRun::new(),
             forge: FakeForge::new(),
             forge_effects: FakeForgeEffects::new(),
@@ -119,7 +120,7 @@ impl ContractWorld {
     pub fn ports(&self) -> Ports<'_> {
         Ports {
             fs: &*self.fs,
-            git: &self.git,
+            git: &*self.git,
         }
     }
 
@@ -250,9 +251,15 @@ fn canonicalize_is_idempotent_and_local(
         .unwrap_or_else(|e| panic!("{label}: C1 canonicalize again: {e:?}"));
     assert_eq!(once, again, "{label}: C1 deterministic");
     let mut re = raw.clone();
-    re.input = once
-        .fields
-        .get("path")
+    // A branch re-feeds its `ref`: its `url` field is a remote's URL, and
+    // its display text is not a branch name.
+    let field = if once.type_key == "branch" {
+        once.fields.get("ref")
+    } else {
+        None
+    };
+    re.input = field
+        .or_else(|| once.fields.get("path"))
         .or_else(|| once.fields.get("url"))
         .or_else(|| once.fields.get("value"))
         .cloned()

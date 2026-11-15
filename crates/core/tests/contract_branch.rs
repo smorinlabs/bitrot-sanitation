@@ -76,10 +76,7 @@ fn ts01_remote_branch_meets_the_object_type_contract() {
         || BranchType,
         &TypeFixtures {
             world: repo_world,
-            // C1 is `branch_c1_c2` below: the suite re-feeds a locator's
-            // `url` field, which for a remote branch is the remote URL
-            // (change request in the lane C1 hand-back).
-            raws: Vec::new(),
+            raws: vec![remote_raw()],
             references: Vec::new(),
             cleans: vec![CleanCase {
                 label: "print only",
@@ -101,10 +98,10 @@ fn ts01_local_branch_meets_the_object_type_contract() {
         || BranchType,
         &TypeFixtures {
             world: repo_world,
-            // C1 is `branch_c1_c2` below: the suite re-feeds a branch's
-            // display text, which `canonicalize` reads as a branch name
-            // (change request in the lane C1 hand-back).
-            raws: Vec::new(),
+            raws: vec![
+                RawLocator::new("topic", "/r"),
+                RawLocator::new("refs/heads/topic", "/r"),
+            ],
             references: vec![(
                 ConditionKind::BranchMerged,
                 "refs/heads/topic into refs/heads/main in /r/.git".to_owned(),
@@ -171,15 +168,16 @@ fn local_world() -> ContractWorld {
     );
     g.on(&["config", "--remove-section"], exit(0));
     g.repo("/r/.git", &[("refs/heads/topic", &sha('a'))]);
+    let git = std::sync::Arc::clone(&w.git);
+    g.then(&["update-ref"], move || {
+        git.remove_ref("/r/.git", "refs/heads/topic");
+    });
     w
 }
 
-/// The local branch's clean case. It is ignored until the contract world
-/// shares its `FakeGit`: `locate` reads refs through `FakeGit`, while
-/// `execute` deletes through `FakeGitRun`, so C7 (`Post::Gone`) cannot see
-/// the deletion (change request in the lane C1 hand-back).
+/// The local branch's clean case: a hook on the transaction deletes the
+/// branch from `FakeGit` too, so `locate` (C7) sees what `execute` did.
 #[test]
-#[ignore = "needs ContractWorld.git shared (Arc<FakeGit>) so a FakeGitRun hook can delete the ref there; change request"]
 fn ts01_local_branch_clean_case() {
     assert_object_type_contract(
         "branch (local)",
