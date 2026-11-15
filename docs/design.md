@@ -336,6 +336,8 @@ The block above is everything migration 4 adds: the table `clean_claims`, six co
 
 As built (P05-T05): migration 4 is `src/migrations/004_clean_claims.sql`, and its statements are the block above, unchanged. It adds no action name. The schema version is 4. `tests/migrations.rs` upgrades a version-3 database to version 4 with its backup, and `tests/snapshots/migrations__sqlite_schema_snapshot.snap` holds the resulting schema. The version-3 database of that test is made by undoing migration 4 on a fresh database, not read from a stored fixture file.
 
+**Migration 5 (P09 review m1).** `src/migrations/005_action_log_action_id.sql` adds one index, `action_log_action_id` on `action_log(action, id)`, and no table, column or action name; §3.3 gives the reason and the query plans. The schema version is 5.
+
 ### 3.3 Indexes
 
 `registrations(object_id)`, `action_log(session_id, object_id)`, `action_log(object_id, ts)`, `blockers(object_id, state)`, `session_links(src, kind)`, `objects(status)`. Migration 4 (P05) adds the partial unique index `quarantine_items_one_live`.
