@@ -506,6 +506,10 @@ impl Services<'_> {
     /// session is created when `create_session` (as the mark-cleaned write
     /// would create it), else only read, like `doctor` and evaluation.
     ///
+    /// Also returns why brot refused to run the command, when it did (a
+    /// program that is not an absolute path, a setter not recorded on this
+    /// machine), so the caller can say so on screen (P09-T07).
+    ///
     /// # Errors
     /// Storage failure while logging: the result is then not used.
     pub(super) fn run_check(
@@ -516,7 +520,7 @@ impl Services<'_> {
         check: &CheckCommand,
         purpose: &str,
         create_session: bool,
-    ) -> Result<Existence, BrotError> {
+    ) -> Result<(Existence, Option<String>), BrotError> {
         let (set_by, earlier) = store::read(self.store, |r| {
             let stored = require_object(r, id)?.commands.check_command;
             Ok(setters(
@@ -548,7 +552,8 @@ impl Services<'_> {
                 "interrupted before a check command started; nothing was written",
             )
         };
-        let run = match crate::cloud::program_refusal(&check.argv).or(unrecorded) {
+        let refused = crate::cloud::program_refusal(&check.argv).or(unrecorded);
+        let run = match refused.clone() {
             None => {
                 if let Some(code) = port.signal() {
                     return Err(cancelled(code));
@@ -606,7 +611,7 @@ impl Services<'_> {
                  nothing else was written",
             ));
         }
-        Ok(found)
+        Ok((found, refused))
     }
 }
 
@@ -631,6 +636,8 @@ pub(super) struct CloudChecks<'a> {
     done: RefCell<BTreeMap<ObjectId, Existence>>,
     /// The code of the signal that stopped a check command, if one did.
     interrupted: std::cell::Cell<Option<ErrorCode>>,
+    /// Why brot refused to run an object's check command (P09-T07).
+    refused: RefCell<BTreeMap<ObjectId, String>>,
 }
 
 impl<'a> CloudChecks<'a> {
@@ -652,7 +659,13 @@ impl<'a> CloudChecks<'a> {
                 .collect(),
             done: RefCell::new(BTreeMap::new()),
             interrupted: std::cell::Cell::new(None),
+            refused: RefCell::new(BTreeMap::new()),
         }
+    }
+
+    /// Why brot refused to run `id`'s check command in this call, if it did.
+    pub(super) fn refused(&self, id: ObjectId) -> Option<String> {
+        self.refused.borrow().get(&id).cloned()
     }
 
     /// Whether a signal stopped a check command: the call must stop and
@@ -712,6 +725,12 @@ impl<'a> CloudChecks<'a> {
         }
         let found = svc
             .run_check(runner, self.caller, row.id, &check, self.purpose, false)
+            .map(|(found, refused)| {
+                if let Some(why) = refused {
+                    self.refused.borrow_mut().insert(row.id, why);
+                }
+                found
+            })
             .unwrap_or_else(|e| {
                 if e.code.is_signal() {
                     self.interrupted.set(Some(e.code));

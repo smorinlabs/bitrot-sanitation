@@ -341,7 +341,11 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
                 Verified::Unverifiable => "not verifiable",
                 Verified::Exists => "still exists",
             };
-            row!(out, "{}  [{how}]", object_line(&m.object, false))
+            row!(out, "{}  [{how}]", object_line(&m.object, false))?;
+            if let Some(why) = &m.check_refused {
+                row!(out, "  note: its check command was refused: {why}")?;
+            }
+            Ok(())
         }
         Rendered::Blocker(b) | Rendered::BlockerAdded(b, _) => {
             row!(out, "{}", blocker_line(b))

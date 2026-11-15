@@ -400,6 +400,10 @@ pub struct MarkCleaned {
     pub object: ObjectSummary,
     /// The verification result.
     pub verified: Verified,
+    /// Why brot refused to run the object's check command, when it did; the
+    /// result is then `unverifiable` (P09-T07). Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_refused: Option<String>,
 }
 
 /// One session.
@@ -1234,14 +1238,14 @@ impl Services<'_> {
         } else {
             None
         };
-        let found = match stored {
-            None => t.locate(&loc, &self.ports)?,
-            Some(Err(why)) => Existence::Unknown(why),
+        let (found, check_refused) = match stored {
+            None => (t.locate(&loc, &self.ports)?, None),
+            Some(Err(why)) => (Existence::Unknown(why), None),
             Some(Ok(check)) => match checks {
                 Checks::Run(port, notice) => {
                     self.run_check((port, notice), caller, id, &check, "mark-cleaned", true)?
                 }
-                Checks::Skip(why) => Existence::Unknown(why.to_owned()),
+                Checks::Skip(why) => (Existence::Unknown(why.to_owned()), None),
             },
         };
         let (verified, why) = match found {
@@ -1295,6 +1299,7 @@ impl Services<'_> {
             Ok(MarkCleaned {
                 object: Self::refresh(tx, id, requested, None, confirms, &now)?,
                 verified,
+                check_refused: check_refused.clone(),
             })
         })?;
         if verified == Verified::Exists {

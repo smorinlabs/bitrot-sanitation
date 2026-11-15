@@ -652,6 +652,15 @@ impl Services<'_> {
             .iter()
             .map(|g| object_check(g, &blockers, &results, orphaned.contains(&g.row.id)))
             .collect();
+        // A check command brot refused to run is said on screen too, not
+        // only in `existence_reason` (P09-T07).
+        for (check, g) in objects.iter_mut().zip(&gathered) {
+            if let Some(why) = cloud.refused(g.row.id) {
+                check
+                    .notes
+                    .push(format!("its check command was refused: {why}"));
+            }
+        }
         if let Some(why) = cloud.skipped() {
             for (check, g) in objects.iter_mut().zip(&gathered) {
                 if super::cloud::has_check(&g.row) && existence_checked(g.row.status) {

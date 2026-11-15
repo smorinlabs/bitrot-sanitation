@@ -88,3 +88,59 @@ fn an_imported_object_is_labelled_imported_by_its_importer() {
     assert_eq!(json["object"]["trust"], serde_json::Value::Null);
     assert_eq!(json["object"]["imported_by"]["trust"], "agent");
 }
+
+/// Register `gcp/p/r/t/x` as an agent with a delete command, then write a
+/// check command into the database file with no `update` action: brot
+/// refuses to run it ("not recorded", P06 review round 2, F3).
+fn cloud_with_unrecorded_check(s: &Sandbox) {
+    let mut c = s.cmd(&[
+        "object",
+        "register",
+        "gcp/p/r/t/x",
+        "--type",
+        "cloud",
+        "--delete-command",
+        r#"["/bin/echo","delete"]"#,
+    ]);
+    c.env("CLAUDE_CODE_SESSION_ID", "s-1").assert().success();
+    let conn = rusqlite::Connection::open(&s.db).unwrap();
+    conn.execute(
+        "UPDATE objects SET check_command = '[\"/usr/bin/false\"]' WHERE id = 1",
+        [],
+    )
+    .unwrap();
+}
+
+/// P09-T07: `doctor --fix` and `object mark-cleaned` say on screen that a
+/// check command was refused, and why, instead of only `ok` and
+/// `[not verifiable]`.
+#[test]
+fn a_refused_check_command_is_reported_on_screen() {
+    let s = Sandbox::new("p09-refused");
+    cloud_with_unrecorded_check(&s);
+    let out = s
+        .cmd(&["doctor", "--fix", "--object", "obj_1"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let doctor = String::from_utf8(out).unwrap();
+    assert!(
+        doctor.contains("  note: its check command was refused: the check command of obj_1 was not set through brot on this machine"),
+        "{doctor}"
+    );
+    let out = s
+        .cmd(&["object", "mark-cleaned", "obj_1"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let marked = String::from_utf8(out).unwrap();
+    assert!(marked.contains("[not verifiable]"), "{marked}");
+    assert!(
+        marked.contains("  note: its check command was refused: the check command of obj_1 was not set through brot on this machine"),
+        "{marked}"
+    );
+}
