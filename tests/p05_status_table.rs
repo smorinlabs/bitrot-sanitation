@@ -1019,3 +1019,39 @@ mod slow {
         assert_eq!(std::fs::read(&f).unwrap(), b"f");
     }
 }
+
+/// `quarantine purge` by age skips and reports a `held` row whose
+/// evidence is unavailable (its area's `area.json` names another area):
+/// exit 1, the row and the item unchanged; once the right marker is back,
+/// the purge deletes it.
+#[test]
+fn ts16_quarantine_purge_by_age_skips_a_row_whose_evidence_is_unavailable() {
+    let lab = Lab::new("st-purge-evidence");
+    let f = lab.file("f", "f");
+    let id = lab.register_path(&f, "file");
+    lab.ok(&["object", "clean", &id]);
+    let item = PathBuf::from(lab.q(&id, "quarantine_path").unwrap());
+    // <area>/<machine_id>/<obj-id>/<n>/item/<name>
+    let marker = item.ancestors().nth(4).unwrap().join("area.json");
+    let real = std::fs::read_to_string(&marker).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&real).unwrap();
+    let other = real.replace(v["area_id"].as_str().unwrap(), &"0".repeat(32));
+    assert_ne!(other, real);
+    std::fs::write(&marker, &other).unwrap();
+    let before = lab.snapshot();
+    let o = lab.run(&["quarantine", "purge", "--yes", "--older-than", "0s"]);
+    assert_eq!(o.code, Some(1), "{}", o.text());
+    let line = o
+        .stdout
+        .lines()
+        .find(|l| l.starts_with(&format!("{id} skipped")))
+        .unwrap_or_else(|| panic!("no skip line for {id}\n{}", o.text()));
+    assert!(line.contains("BROT509"), "{line}");
+    lab.snapshot()
+        .assert_same(&before, "a purge with the evidence unavailable");
+    assert!(item.is_file());
+    std::fs::write(&marker, &real).unwrap();
+    lab.ok(&["quarantine", "purge", "--yes", "--older-than", "0s"]);
+    assert_eq!(lab.status(&id), "cleaned");
+    assert!(!item.exists());
+}

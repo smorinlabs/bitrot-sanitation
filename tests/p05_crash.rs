@@ -650,6 +650,127 @@ mod slow {
             lab.ok(&["object", "validate", id]);
             lab.ok(&["object", "clean", id]);
         }
+
+        // The `pending` row missing after the capture rename: nothing
+        // records where the item went; the object ends `active` with
+        // `needs_validation`, and the attempt directory that holds the item
+        // is reported and kept, never deleted.
+        let (e, ep) = crashed_file(&lab, "e", &[], "after-capture-rename");
+        let item = PathBuf::from(lab.q(&e, "quarantine_path").unwrap());
+        let attempt = item.parent().unwrap().parent().unwrap().to_path_buf();
+        lab.db()
+            .execute(
+                "DELETE FROM quarantine_items WHERE object_id = ?1",
+                [p05::num(&e)],
+            )
+            .unwrap();
+        let recs = fix(&lab);
+        let entry = recs
+            .iter()
+            .find(|r| r["leader"] == e.as_str())
+            .unwrap_or_else(|| panic!("{recs:?}"));
+        assert!(
+            entry.to_string().contains(attempt.to_str().unwrap()),
+            "the attempt directory is reported: {entry}"
+        );
+        ended(&lab, &e, "active");
+        assert!(lab.needs_validation(&e));
+        assert!(lab.reason(&e).contains("claim without its quarantine row"));
+        assert!(item.is_file(), "the item is kept where it is");
+        assert!(!ep.exists());
+        fix(&lab);
+        assert!(item.is_file(), "a later fix does not sweep it either");
+    }
+
+    /// On a second volume (a disk image on macOS, `/dev/shm` on Linux): a
+    /// clean killed after its claim, before any quarantine area exists
+    /// there, is released and leaves no area anywhere; a restore killed
+    /// before its sweep leaves the beside-item area in the parent, which a
+    /// clean of the parent then refuses (`BROT505`, the deny list), until
+    /// the next `doctor --fix` removes the emptied area and the parent can
+    /// be cleaned.
+    #[test]
+    #[ignore = "slow: a second volume, kills processes"]
+    fn ts10_second_volume_no_area_and_the_parent_after_the_sweep() {
+        use super::support::volumes::SecondVolume;
+        let lab = Lab::new("cr-vol");
+        let vol = SecondVolume::new(&lab.sb.dir).expect("a second volume (disk image or /dev/shm)");
+        let parent = vol.root.join("job");
+        std::fs::create_dir_all(&parent).unwrap();
+        let f = parent.join("f");
+        std::fs::write(&f, b"f").unwrap();
+        let id = lab.register_path(&f, "file");
+        lab.crash(&["object", "clean", &id], "after-claim");
+        let areas = |dir: &Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| {
+                    let n = e.unwrap().file_name().to_string_lossy().into_owned();
+                    n.starts_with(".brot-quarantine-").then_some(n)
+                })
+                .collect()
+        };
+        assert!(areas(&parent).is_empty() && areas(&vol.root).is_empty());
+        assert_eq!(action(&fix(&lab), &id), "released");
+        ended(&lab, &id, "active");
+        assert!(areas(&parent).is_empty(), "no area was created");
+        assert_eq!(std::fs::read(&f).unwrap(), b"f");
+
+        lab.ok(&["object", "clean", &id]);
+        let item = lab.q(&id, "quarantine_path").unwrap();
+        assert!(
+            item.contains("/.brot-quarantine-"),
+            "beside the item: {item}"
+        );
+        lab.crash(&["object", "restore", &id], "before-sweep");
+        assert_eq!(lab.q(&id, "state").as_deref(), Some("restored"));
+        assert_eq!(areas(&parent).len(), 1, "the crash left the area");
+        // The child out of the way without a sweep: deleted by hand and
+        // marked cleaned.
+        std::fs::remove_file(&f).unwrap();
+        lab.ok(&["object", "mark-cleaned", &id]);
+        std::fs::write(parent.join("g"), b"g").unwrap();
+        let pid = lab.register_path(&parent, "directory");
+        let o = lab.run(&["object", "clean", &pid]);
+        o.assert_code(5, "BROT505");
+        assert!(o.stderr.contains(".brot-quarantine-"), "{}", o.text());
+        fix(&lab);
+        assert!(areas(&parent).is_empty(), "swept");
+        lab.ok(&["object", "clean", &pid]);
+        assert_eq!(lab.status(&pid), "quarantined");
+        lab.ok(&["object", "restore", &pid]);
+        drop(vol);
+    }
+
+    /// The scope of recovery: a `doctor --fix` run by another session
+    /// recovers nothing outside its scope (the claim and the item are
+    /// untouched); with `--all` it recovers the claim.
+    #[test]
+    #[ignore = "slow: kills processes"]
+    fn ts10_recovery_follows_the_doctor_scope() {
+        let lab = Lab::new("cr-scope");
+        let (id, p) = crashed_file(&lab, "a", &[], "after-capture-rename");
+        let item = PathBuf::from(lab.q(&id, "quarantine_path").unwrap());
+        let other = [("CODEX_THREAD_ID", "another-session")];
+        let o = lab.run_env(&["doctor", "--fix", "-o", "json"], &other);
+        assert_eq!(o.code, Some(0), "{}", o.text());
+        let recs = o.json()["doctor"]["recovery"].clone();
+        assert!(
+            recs.as_array().is_none_or(Vec::is_empty),
+            "another session recovers nothing: {recs}"
+        );
+        assert_eq!(lab.status(&id), "cleaning");
+        assert_eq!(lab.claims(&id), 1);
+        assert!(item.is_file() && !p.exists());
+        let o = lab.run_env(&["doctor", "--fix", "--all", "-o", "json"], &other);
+        assert_eq!(o.code, Some(0), "{}", o.text());
+        let recs = o.json()["doctor"]["recovery"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(action(&recs, &id), "moved-back-and-released");
+        ended(&lab, &id, "active");
+        assert_eq!(std::fs::read(&p).unwrap(), b"a");
     }
 
     // ---- worktrees -------------------------------------------------------
