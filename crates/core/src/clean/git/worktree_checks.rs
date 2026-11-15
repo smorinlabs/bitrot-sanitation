@@ -446,9 +446,15 @@ pub(crate) fn find_listed(
     Ok(None)
 }
 
-/// Whether the first entry of `list` is the primary worktree of `common`:
-/// a bare repository's common directory, or the work tree whose `.git` is
-/// `common`. Any other layout is not proven (`false`).
+/// Whether the first entry of `list` is the primary worktree of `common`,
+/// proven by identity, never by a directory's name: the entry's path is
+/// `common` itself (a bare repository, and a repository made with
+/// `--separate-git-dir`, which git lists by its git directory; observed on
+/// Apple git 2.54.0), or the entry's `.git` is `common` (a directory) or
+/// names it (a `gitdir:` file). A foreign directory cannot pass: its path,
+/// or what its `.git` names, would have to be the same inode as `common`.
+/// Removing a linked worktree changes none of these inputs, so the proof
+/// after a removal is never stricter than the one at check time.
 ///
 /// # Errors
 /// An I/O error other than not-found.
@@ -456,15 +462,67 @@ pub(crate) fn primary_first(at: &dyn FsAtPort, list: &[Listed], common: &Path) -
     let Some(first) = list.first() else {
         return Ok(false);
     };
-    let primary = if first.bare {
-        common
-    } else {
-        match (common.file_name(), common.parent()) {
-            (Some(n), Some(parent)) if n == ".git" => parent,
-            _ => return Ok(false),
-        }
+    let path = Path::new(&first.path);
+    if !path.is_absolute() {
+        return Ok(false);
+    }
+    let Some(want) = dir_identity(at, common)? else {
+        return Ok(false);
     };
-    Ok(same_worktree(at, &first.path, primary)? == Match::Yes)
+    if dir_identity(at, path)? == Some(want) {
+        return Ok(true);
+    }
+    Ok(git_dir_of(at, path)? == Some(want))
+}
+
+/// The identity of the git directory that `dir/.git` is (a directory) or
+/// names (a `gitdir: <path>` file, relative to `dir`); `None` when there is
+/// no `.git` or it names nothing that exists.
+///
+/// # Errors
+/// An I/O error other than not-found.
+fn git_dir_of(at: &dyn FsAtPort, dir: &Path) -> io::Result<Option<FileId>> {
+    let open = match OpenDir::open(at, dir) {
+        Ok(d) => d,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let dotgit = OsStr::new(".git");
+    match at.stat_at(open.id(), dotgit)?.map(|s| (s.kind, s.id)) {
+        None => Ok(None),
+        Some((FileKind::Dir, id)) => Ok(Some(id)),
+        Some((FileKind::File, _)) => {
+            let text = at.read_file_at(open.id(), dotgit, GIT_FILE_MAX)?;
+            let text = String::from_utf8_lossy(&text);
+            let Some(named) = text.trim_end_matches(['\n', '\r']).strip_prefix("gitdir: ") else {
+                return Ok(None);
+            };
+            dir_identity(at, &lexical(&dir.join(named)))
+        }
+        Some(_) => Ok(None),
+    }
+}
+
+/// `path` with `.` and `..` resolved by text.
+fn lexical(path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => resolved.push(other),
+        }
+    }
+    resolved
 }
 
 /// What the check, the plan and the effect need to know about one
@@ -511,6 +569,22 @@ impl Target {
                 }
             };
         let list = list_worktrees(ports.git, &common)?;
+        // The proof the effect makes after the removal, made here first, so
+        // a layout brot cannot prove refuses before anything is written.
+        if !primary_first(ports.at, &list, &common)
+            .map_err(|e| io_err("finding the primary worktree", &e))?
+        {
+            return Err(BrotError::new(
+                ErrorCode::ExternalTool,
+                format!(
+                    "unsupported repository layout: brot cannot prove that {} is the primary \
+                     worktree of {} (neither it nor its .git is that git directory), so it \
+                     could not read the outcome of a removal",
+                    list[0].path,
+                    common.display()
+                ),
+            ));
+        }
         let Some(i) = find_listed(ports.at, &list, &path)? else {
             return Err(BrotError::new(
                 ErrorCode::ExternalTool,
@@ -837,27 +911,16 @@ const GIT_FILE_MAX: usize = 64 * 1024;
 /// `BROT101` when the file cannot be read.
 fn named_git_dir(at: &dyn FsAtPort, sub: &Path) -> Result<Option<FileId>, BrotError> {
     let dir = OpenDir::open(at, sub).map_err(|e| io_err("opening a submodule", &e))?;
-    let text = match at.read_file_at(dir.id(), OsStr::new(".git"), GIT_FILE_MAX) {
-        Ok(t) => t,
-        // A `.git` directory: the repository is inside the work tree.
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(None),
-        Err(e) => return Err(io_err("reading a submodule's .git file", &e)),
-    };
-    let text = String::from_utf8_lossy(&text);
-    let Some(named) = text.trim_end_matches(['\n', '\r']).strip_prefix("gitdir: ") else {
+    // A `.git` directory: the repository is inside the work tree, not
+    // under the entry's `modules/`.
+    let kind = at
+        .stat_at(dir.id(), OsStr::new(".git"))
+        .map_err(|e| io_err("reading a submodule's .git", &e))?
+        .map(|s| s.kind);
+    if kind != Some(FileKind::File) {
         return Ok(None);
-    };
-    let mut resolved = PathBuf::new();
-    for c in sub.join(named).components() {
-        match c {
-            std::path::Component::ParentDir => {
-                resolved.pop();
-            }
-            std::path::Component::CurDir => {}
-            other => resolved.push(other),
-        }
     }
-    dir_identity(at, &resolved).map_err(|e| io_err("finding a submodule's git directory", &e))
+    git_dir_of(at, sub).map_err(|e| io_err("finding a submodule's git directory", &e))
 }
 
 // ---------------------------------------------------------------------------

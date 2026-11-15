@@ -931,4 +931,108 @@ mod slow {
         assert_eq!(git(&wt, &["rev-parse", "refs/worktree/late"]), late);
         assert!(repo.refs().iter().all(|r| !r.starts_with("refs/brot/")));
     }
+
+    // --- review 2: a repository whose git directory is not `.git` ----------
+
+    /// A repository made with `git init --separate-git-dir store.git work`,
+    /// pushed to a local bare remote, with a clean, pushed linked worktree.
+    /// Returns (common directory, primary checkout, worktree).
+    fn separate_git_dir(
+        label: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let root = super::support::temp_dir(label);
+        git(&root, &["init", "-q", "--bare", "origin.git"]);
+        git(
+            &root,
+            &["init", "-q", "--separate-git-dir", "store.git", "work"],
+        );
+        let work = root.join("work");
+        write(&work, "a.txt", "a\n");
+        commit_all(&work, "base");
+        let origin = root.join("origin.git");
+        git(
+            &work,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&work, &["push", "-q", "origin", "main"]);
+        let wt = root.join("wt");
+        git(
+            &work,
+            &["worktree", "add", "-q", "-b", "topic", wt.to_str().unwrap()],
+        );
+        write(&wt, "t.txt", "t\n");
+        commit_all(&wt, "topic");
+        git(&wt, &["push", "-q", "-u", "origin", "topic"]);
+        (root.join("store.git"), work, wt)
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn r2_a_separate_git_dir_worktree_is_cleaned_and_reads_not_listed() {
+        use bitrot_sanitation::fs::SystemFsAt;
+        use bitrot_sanitation::git_run::GitRunner;
+        use bitrot_sanitation_core::clean::git::{Listing, worktree_listing};
+        let _v = GitVersionOnFailure;
+        let (common, _work, wt) = separate_git_dir("r2-separate");
+        let w = World::default();
+        let loc = w.locator(&wt);
+        assert_eq!(loc.fields["repo"], common.display().to_string());
+        assert!(w.check(&loc).unwrap().passes());
+        let out = w.clean(&loc, &[], &Host::default()).outcome();
+        assert_eq!(out.end, Some(End::Cleaned));
+        assert!(out.exit.is_none());
+        assert!(!wt.exists());
+        assert!(matches!(
+            worktree_listing(&common, &wt, &GitRunner, &SystemFsAt::new()),
+            Listing::NotListed
+        ));
+    }
+
+    /// The same layout through the binary, stopped (`abort`) right after
+    /// `git worktree remove` returned: `doctor --fix` reads "not listed"
+    /// and finishes the object as `cleaned`.
+    #[test]
+    #[ignore = "slow"]
+    fn r2_a_separate_git_dir_removal_stopped_after_the_effect_is_recovered_as_cleaned() {
+        let _v = GitVersionOnFailure;
+        let (_common, _work, wt) = separate_git_dir("r2-recover");
+        let sandbox = super::support::brot::Sandbox::new("r2-recover-db");
+        let brot = |args: &[&str]| {
+            let mut c = sandbox.cmd(args);
+            c.env("CODEX_THREAD_ID", "lane-c2-r2")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            c
+        };
+        brot(&[
+            "object",
+            "register",
+            wt.to_str().unwrap(),
+            "--type",
+            "worktree",
+        ])
+        .assert()
+        .success();
+        brot(&["object", "validate", "obj_1"]).assert().success();
+        let out = brot(&["object", "clean", "obj_1", "--yes"])
+            .env("BROT_TEST_CHECKPOINT", "after-effect:abort")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "stopped");
+        assert!(!wt.exists(), "git removed it before the stop");
+        let status = || -> String {
+            let c = rusqlite::Connection::open(&sandbox.db).unwrap();
+            c.query_row("SELECT status FROM objects WHERE id = 1", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(status(), "cleaning");
+        let fix = brot(&["doctor", "--fix"]).output().unwrap();
+        assert_eq!(
+            status(),
+            "cleaned",
+            "{}{}",
+            String::from_utf8_lossy(&fix.stdout),
+            String::from_utf8_lossy(&fix.stderr)
+        );
+    }
 }

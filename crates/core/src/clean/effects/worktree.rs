@@ -54,6 +54,19 @@ pub(super) fn run(
         )));
     };
     let listed = before[i].path.clone();
+    // The after-removal read needs this proof; make it before anything is
+    // removed (the check made it too).
+    if !primary_first(at, &before, common_dir).map_err(|e| {
+        release(BrotError::new(
+            ErrorCode::Io,
+            format!("finding the primary worktree: {e}"),
+        ))
+    })? {
+        return Err(changed(
+            "git's listing no longer starts with the primary worktree; nothing was removed"
+                .to_owned(),
+        ));
+    }
 
     // Item 2: under `--force` only, repeat step 10b in full.
     let mut force = *force && !*stale_entry;
