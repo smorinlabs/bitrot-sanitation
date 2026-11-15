@@ -98,6 +98,8 @@ pub(crate) fn run(
             database,
             harness_config: rt.harness_config,
             scoped: session_flag || a.all || a.object.is_some() || !a.type_.is_empty(),
+            clean: None,
+            assume_lost: None,
         },
     )?;
     Ok(Rendered::Doctor(Box::new(report)))

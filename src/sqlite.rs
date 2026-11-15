@@ -7,14 +7,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bitrot_sanitation_core::model::{
-    ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, Harness, HookEventRow, Liveness,
-    NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
+    ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, ClaimRow, Harness, HookEventRow,
+    Liveness, NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectId, ObjectLinkRow,
+    ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState, RegistrationId,
     RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
     StartSource, StatusUpdate,
 };
 use bitrot_sanitation_core::store::{
-    HookEventStats, RegistrationStats, Store, StoreRead, StoreResult, StoreTx,
-    origin_names_session_flag,
+    HookEventStats, RegistrationStats, Store, StoreRead, StoreResult, StoreTx, claim_taken,
+    live_row_taken, origin_names_session_flag, unverified_hold,
 };
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 use rusqlite::config::DbConfig;
@@ -55,18 +56,20 @@ pub fn migrations() -> Migrations<'static> {
         ),
         M::up(include_str!("migrations/002_action_log_no_replace.sql")),
         M::up(include_str!("migrations/003_fk_indexes.sql")),
+        M::up(include_str!("migrations/004_clean_claims.sql")),
     ])
 }
 
 /// The schema version this binary migrates to.
 #[must_use]
 pub fn latest_version() -> usize {
-    3
+    4
 }
 
 /// The oldest schema version whose rows fit the latest unchanged:
-/// migrations 2 and 3 add only a trigger and indexes, so an export from v1
-/// or v2 imports as it is.
+/// migrations 2 and 3 add only a trigger and indexes, and migration 4 adds
+/// a table and nullable columns, so an export from v1, v2 or v3 imports as
+/// it is.
 pub const ROWS_FIT_FROM: i64 = 1;
 
 fn db_error(e: &rusqlite::Error) -> BrotError {
@@ -398,6 +401,56 @@ impl SqliteStore {
     }
 }
 
+impl SqliteStore {
+    /// Open an existing database read-only, for `object clean --dry-run`
+    /// (design §9.3): nothing is created, converted or migrated, and every
+    /// write fails. A schema behind this binary is [`Unmigrated::Behind`]
+    /// (the caller reports `BROT501`), no file is [`Unmigrated::Missing`].
+    /// SQLite may create `<db>-wal` and `<db>-shm` beside a WAL database;
+    /// they hold no registry content (§9.3). Lane D owns it after the
+    /// foundation.
+    ///
+    /// # Errors
+    /// `BROT501` for a newer schema; `BROT101` for database failures.
+    pub fn open_read_only(
+        path: &Path,
+        busy: Duration,
+        cancelled: Cancelled,
+    ) -> Result<Unmigrated, BrotError> {
+        match fs::metadata(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Unmigrated::Missing),
+            Err(e) => {
+                return Err(BrotError::new(
+                    ErrorCode::Io,
+                    format!("{}: {e}", path.display()),
+                ));
+            }
+        }
+        let real = fs::canonicalize(path)
+            .map_err(|e| BrotError::new(ErrorCode::Io, format!("{}: {e}", path.display())))?;
+        let mut conn = Connection::open_with_flags(
+            &real,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|e| db_error(&e))?;
+        set_busy_handler(&mut conn, busy, &cancelled).map_err(|e| db_error(&e))?;
+        let found = user_version(&conn)?;
+        let latest = i64::try_from(latest_version()).unwrap_or(i64::MAX);
+        if found > latest {
+            return Err(too_new(found));
+        }
+        if found < latest {
+            return Ok(Unmigrated::Behind(found));
+        }
+        Ok(Unmigrated::Current(Self {
+            conn: Mutex::new(conn),
+        }))
+    }
+}
+
 impl Store for SqliteStore {
     fn read(&self, f: &mut dyn FnMut(&dyn StoreRead) -> StoreResult<()>) -> StoreResult<()> {
         let mut conn = self.conn.lock().expect("sqlite store lock");
@@ -441,6 +494,52 @@ fn parsed_opt<T: FromStr<Err = String>>(row: &Row<'_>, i: usize) -> rusqlite::Re
             })
         })
         .transpose()
+}
+
+const CLAIM_COLS: &str = "object_id, leader_id, prior_status, prior_reason, session_id, mode, \
+     backup_ref, effect_started_at, created_at";
+
+fn claim_row(r: &Row<'_>) -> rusqlite::Result<ClaimRow> {
+    Ok(ClaimRow {
+        object_id: ObjectId(r.get(0)?),
+        leader_id: ObjectId(r.get(1)?),
+        prior_status: parsed(r, 2)?,
+        prior_reason: r.get(3)?,
+        session_id: r.get::<_, Option<i64>>(4)?.map(SessionId),
+        mode: parsed_opt(r, 5)?,
+        backup_ref: r.get(6)?,
+        effect_started_at: r.get(7)?,
+        created_at: r.get(8)?,
+    })
+}
+
+const QUARANTINE_COLS: &str = "id, object_id, original_path, quarantine_path, state, created_at, \
+     moved_at, closed_at, attempt_token, area_id, capture_started_at, verified_at, \
+     destroy_started_at, restore_started_at";
+
+fn quarantine_row(r: &Row<'_>) -> rusqlite::Result<QuarantineRow> {
+    Ok(QuarantineRow {
+        id: QuarantineItemId(r.get(0)?),
+        object_id: ObjectId(r.get(1)?),
+        original_path: r.get(2)?,
+        quarantine_path: r.get(3)?,
+        state: parsed(r, 4)?,
+        created_at: r.get(5)?,
+        moved_at: r.get(6)?,
+        closed_at: r.get(7)?,
+        attempt_token: r.get(8)?,
+        area_id: r.get(9)?,
+        capture_started_at: r.get(10)?,
+        verified_at: r.get(11)?,
+        destroy_started_at: r.get(12)?,
+        restore_started_at: r.get(13)?,
+    })
+}
+
+/// Whether `e` is the constraint violation `extended` (for example
+/// `SQLITE_CONSTRAINT_UNIQUE`).
+fn is_constraint(e: &rusqlite::Error, extended: std::ffi::c_int) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.extended_code == extended)
 }
 
 const OBJECT_COLS: &str = "id, type, subtype, locator_key, locator_json, status, orphaned, \
@@ -574,6 +673,25 @@ impl Db<'_> {
     fn insert(&self, sql: &str, args: impl rusqlite::Params) -> StoreResult<i64> {
         self.exec(sql, args)?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// [`Self::exec`], with one constraint violation mapped to its own
+    /// error.
+    fn exec_or(
+        &self,
+        sql: &str,
+        args: impl rusqlite::Params,
+        extended: std::ffi::c_int,
+        mapped: impl FnOnce() -> BrotError,
+    ) -> StoreResult<usize> {
+        let mut stmt = self.conn.prepare_cached(sql).map_err(|e| db_error(&e))?;
+        stmt.execute(args).map_err(|e| {
+            if is_constraint(&e, extended) {
+                mapped()
+            } else {
+                db_error(&e)
+            }
+        })
     }
 }
 
@@ -895,6 +1013,68 @@ impl StoreRead for Db<'_> {
             resolved,
         })
     }
+
+    fn claim(&self, object: ObjectId) -> StoreResult<Option<ClaimRow>> {
+        self.one(
+            &format!("SELECT {CLAIM_COLS} FROM clean_claims WHERE object_id = ?1"),
+            [object.0],
+            claim_row,
+        )
+    }
+
+    fn claims(&self, leader: Option<ObjectId>) -> StoreResult<Vec<ClaimRow>> {
+        self.all(
+            &format!(
+                "SELECT {CLAIM_COLS} FROM clean_claims \
+                 WHERE ?1 IS NULL OR leader_id = ?1 ORDER BY object_id"
+            ),
+            [leader.map(|l| l.0)],
+            claim_row,
+        )
+    }
+
+    fn quarantine_item(&self, id: QuarantineItemId) -> StoreResult<Option<QuarantineRow>> {
+        self.one(
+            &format!("SELECT {QUARANTINE_COLS} FROM quarantine_items WHERE id = ?1"),
+            [id.0],
+            quarantine_row,
+        )
+    }
+
+    fn live_quarantine_item(&self, object: ObjectId) -> StoreResult<Option<QuarantineRow>> {
+        self.one(
+            &format!(
+                "SELECT {QUARANTINE_COLS} FROM quarantine_items \
+                 WHERE object_id = ?1 AND state IN ('pending','held')"
+            ),
+            [object.0],
+            quarantine_row,
+        )
+    }
+
+    fn quarantine_items(&self, states: &[QuarantineState]) -> StoreResult<Vec<QuarantineRow>> {
+        let wanted = serde_json::to_string(&states.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+            .map_err(|e| BrotError::new(ErrorCode::Unexpected, e.to_string()))?;
+        self.all(
+            &format!(
+                "SELECT {QUARANTINE_COLS} FROM quarantine_items \
+                 WHERE json_array_length(?1) = 0 \
+                    OR state IN (SELECT value FROM json_each(?1)) ORDER BY id"
+            ),
+            [wanted],
+            quarantine_row,
+        )
+    }
+
+    fn has_override(&self, object: ObjectId) -> StoreResult<bool> {
+        Ok(self
+            .one(
+                "SELECT 1 FROM action_log WHERE object_id = ?1 AND action = 'override' LIMIT 1",
+                [object.0],
+                |r| r.get::<_, i64>(0),
+            )?
+            .is_some())
+    }
 }
 
 impl StoreTx for Db<'_> {
@@ -1206,6 +1386,122 @@ impl StoreTx for Db<'_> {
                 e.received_at,
             ],
         )
+    }
+
+    fn insert_claim(&mut self, c: &ClaimRow) -> StoreResult<()> {
+        self.exec_or(
+            "INSERT INTO clean_claims (object_id, leader_id, prior_status, prior_reason, \
+             session_id, mode, backup_ref, effect_started_at, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                c.object_id.0,
+                c.leader_id.0,
+                c.prior_status.as_str(),
+                c.prior_reason,
+                c.session_id.map(|s| s.0),
+                c.mode.map(|m| m.as_str()),
+                c.backup_ref,
+                c.effect_started_at,
+                c.created_at,
+            ],
+            rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY,
+            || claim_taken(c.object_id),
+        )
+        .map(drop)
+    }
+
+    fn delete_claims(&mut self, leader: ObjectId) -> StoreResult<usize> {
+        self.exec("DELETE FROM clean_claims WHERE leader_id = ?1", [leader.0])
+    }
+
+    fn set_effect_started(&mut self, object: ObjectId, at: &str) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE clean_claims SET effect_started_at = ?2 WHERE object_id = ?1",
+            params![object.0, at],
+        )?;
+        one_row(n, || format!("no claim row for {object}"))
+    }
+
+    fn insert_quarantine_item(&mut self, q: &NewQuarantineItem) -> StoreResult<QuarantineItemId> {
+        self.exec_or(
+            "INSERT INTO quarantine_items (object_id, original_path, quarantine_path, method, \
+             state, created_at, attempt_token) VALUES (?1, ?2, ?3, 'rename', 'pending', ?4, ?5)",
+            params![
+                q.object_id.0,
+                q.original_path,
+                q.quarantine_path,
+                q.now,
+                q.attempt_token
+            ],
+            rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE,
+            || live_row_taken(q.object_id),
+        )?;
+        Ok(QuarantineItemId(self.conn.last_insert_rowid()))
+    }
+
+    fn set_quarantine_place(
+        &mut self,
+        id: QuarantineItemId,
+        area_id: &str,
+        quarantine_path: &str,
+    ) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE quarantine_items SET area_id = ?2, quarantine_path = ?3 WHERE id = ?1",
+            params![id.0, area_id, quarantine_path],
+        )?;
+        one_row(n, || format!("no quarantine item {id}"))
+    }
+
+    fn set_quarantine_marker(
+        &mut self,
+        id: QuarantineItemId,
+        marker: QuarantineMarker,
+        at: Option<&str>,
+    ) -> StoreResult<()> {
+        // The column name comes from a fixed match, never from input.
+        let n = self.exec(
+            &format!(
+                "UPDATE quarantine_items SET {} = ?2 WHERE id = ?1",
+                marker.column()
+            ),
+            params![id.0, at],
+        )?;
+        one_row(n, || format!("no quarantine item {id}"))
+    }
+
+    fn set_quarantine_state(
+        &mut self,
+        id: QuarantineItemId,
+        state: QuarantineState,
+        at: &str,
+    ) -> StoreResult<()> {
+        let Some(row) = self.quarantine_item(id)? else {
+            return Err(BrotError::new(
+                ErrorCode::Io,
+                format!("no quarantine item {id}"),
+            ));
+        };
+        if state == QuarantineState::Held && row.verified_at.is_none() {
+            return Err(unverified_hold(id));
+        }
+        let sql = match state {
+            QuarantineState::Held => {
+                "UPDATE quarantine_items SET state = ?2, moved_at = ?3 WHERE id = ?1"
+            }
+            QuarantineState::Pending => {
+                "UPDATE quarantine_items SET state = ?2 WHERE id = ?1 AND ?3 = ?3"
+            }
+            QuarantineState::Abandoned | QuarantineState::Restored | QuarantineState::Purged => {
+                "UPDATE quarantine_items SET state = ?2, closed_at = ?3 WHERE id = ?1"
+            }
+        };
+        let n = self.exec_or(
+            sql,
+            params![id.0, state.as_str(), at],
+            rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE,
+            || live_row_taken(row.object_id),
+        )?;
+        one_row(n, || format!("no quarantine item {id}"))
     }
 }
 

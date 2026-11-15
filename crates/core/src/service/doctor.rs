@@ -140,6 +140,11 @@ pub struct DoctorRequest<'a> {
     /// Whether a scope flag was given: the hook and attribution sections
     /// are machine-wide and say so.
     pub scoped: bool,
+    /// The clean ports, for claim recovery under `--fix` (design §8.3);
+    /// `None` where no recovery can run.
+    pub clean: Option<&'a crate::ports::CleanPorts<'a>>,
+    /// `--assume-lost <id> --reason <text>` (design §8.3).
+    pub assume_lost: Option<(ObjectId, &'a str)>,
 }
 
 /// Whether blockers were re-evaluated.
@@ -481,6 +486,9 @@ impl Services<'_> {
         caller: &Caller,
         req: &DoctorRequest<'_>,
     ) -> Result<DoctorReport, BrotError> {
+        if req.assume_lost.is_some() {
+            return Err(crate::clean::not_built("brot doctor --fix --assume-lost"));
+        }
         let (rows, blockers, whole_machine, legacy) = store::read(self.store, |r| {
             if let Some(SessionRef::Id(id)) = &caller.session {
                 r.session(*id)?
@@ -1023,6 +1031,8 @@ mod tests {
                 ),
                 harness_config: &self.harness_config,
                 scoped: false,
+                clean: None,
+                assume_lost: None,
             }
         }
 
@@ -1741,6 +1751,8 @@ mod fix_tests {
                         ),
                         harness_config: &self.harness_config,
                         scoped: false,
+                        clean: None,
+                        assume_lost: None,
                     },
                 )
                 .unwrap()

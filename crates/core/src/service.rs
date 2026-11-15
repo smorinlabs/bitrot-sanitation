@@ -24,14 +24,22 @@ use crate::types::{
     Existence, Locator, RawLocator, TypeRegistry, canonical_pr_url, display_locator,
 };
 
+mod clean;
+mod clean_fresh;
+mod clean_tx;
 mod doctor;
 mod doctor_hooks;
 mod evaluate;
 pub mod fyi;
 pub mod hook;
 mod liveness;
+mod quarantine;
+mod recover;
 mod scope;
 
+pub use clean::{CleanReport, CleanRequest, Restored};
+pub use clean_fresh::{Fresh, FreshDeps};
+pub use clean_tx::{ClaimOp, ClaimSpec};
 pub use doctor::{
     BlockerCheck, CLEANING_RECOVERY, Candidate, CleaningSection, DatabaseCheck, DiscoverSection,
     DoctorReport, DoctorRequest, EvaluationCheck, LegacyBlocker, ObjectCheck, SchemaCheck,
@@ -43,6 +51,8 @@ pub use doctor_hooks::{
 };
 pub use evaluate::{BlockerEvaluation, blocker_hints, legacy_branch_blockers};
 pub use liveness::{Adopted, DEFAULT_STALE_AFTER, LinkKind, LivenessReport, SessionLiveness};
+pub use quarantine::{HeldItem, PurgeReport, PurgeRequest};
+pub use recover::Recovered;
 pub use scope::{CleanupState, Hint, VALIDATION_LABEL, ValidationItem};
 
 /// Facts about this machine and binary, recorded on every action

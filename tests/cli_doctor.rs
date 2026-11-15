@@ -93,7 +93,7 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
     // No database yet: reported, and nothing is created.
     let e = Env::new("doctor-missing");
     e.run(&["doctor"]).success().stdout(contains(format!(
-        "no database at {} yet (v0 → v3); run 'brot doctor --fix' to create it",
+        "no database at {} yet (v0 → v4); run 'brot doctor --fix' to create it",
         e.db.display()
     )));
     assert!(!e.db.parent().unwrap().exists(), "not even the directory");
@@ -105,7 +105,14 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
     Connection::open(&e.db)
         .unwrap()
         .execute_batch(
-            "DROP TRIGGER action_log_no_replace; DROP INDEX notes_object_id; \
+            "DROP INDEX quarantine_items_one_live; DROP TABLE clean_claims; \
+             ALTER TABLE quarantine_items DROP COLUMN attempt_token; \
+             ALTER TABLE quarantine_items DROP COLUMN area_id; \
+             ALTER TABLE quarantine_items DROP COLUMN capture_started_at; \
+             ALTER TABLE quarantine_items DROP COLUMN verified_at; \
+             ALTER TABLE quarantine_items DROP COLUMN destroy_started_at; \
+             ALTER TABLE quarantine_items DROP COLUMN restore_started_at; \
+             DROP TRIGGER action_log_no_replace; DROP INDEX notes_object_id; \
              DROP INDEX object_links_dst; DROP INDEX quarantine_items_object_id; \
              PRAGMA user_version = 1;",
         )
@@ -115,7 +122,7 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
     let (schema, bytes) = (schema_sql(&e.db), std::fs::read(&e.db).unwrap());
 
     e.run(&["doctor"]).success().stdout(
-        "schema behind (v1 → v3); objects were not checked; run 'brot doctor --fix' to migrate\n",
+        "schema behind (v1 → v4); objects were not checked; run 'brot doctor --fix' to migrate\n",
     );
     let out = e
         .run(&["doctor", "-o", "json"])
@@ -141,8 +148,8 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
 
     e.run(&["doctor", "--fix"])
         .success()
-        .stdout(contains("schema migrated (v1 → v3)\n").and(contains("no objects in scope")));
-    assert_eq!(user_version(&e.db), 3);
+        .stdout(contains("schema migrated (v1 → v4)\n").and(contains("no objects in scope")));
+    assert_eq!(user_version(&e.db), 4);
     let backups = support::files_in(&data.join("backups"));
     assert_eq!(backups.len(), 1, "{backups:?}");
     assert!(

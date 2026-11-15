@@ -13,10 +13,11 @@ use super::{
 };
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState, Harness, HookEventRow,
-    Liveness, NewBlocker, NewObject, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, RegistrationId,
-    RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
-    StartSource, StatusUpdate,
+    Action, ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState,
+    CLAIM_PRIOR_STATUSES, ClaimRow, Harness, HookEventRow, Liveness, NewBlocker, NewObject,
+    NewQuarantineItem, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, QuarantineItemId,
+    QuarantineMarker, QuarantineRow, QuarantineState, RegistrationId, RegistrationRow, SessionEnd,
+    SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -31,6 +32,10 @@ struct State {
     blockers: Vec<BlockerRow>,
     actions: Vec<ActionRow>,
     hook_events: Vec<HookEventRow>,
+    /// `clean_claims`, in object-ID order.
+    claims: Vec<ClaimRow>,
+    /// `quarantine_items`, in ID order.
+    quarantine: Vec<QuarantineRow>,
     /// `session_links.created_at`, by `(src, dst, kind)`; the row type does
     /// not carry it.
     link_times: std::collections::BTreeMap<(SessionId, SessionId, String), String>,
@@ -83,6 +88,13 @@ impl State {
             .iter_mut()
             .find(|s| s.id == id)
             .ok_or_else(|| constraint(format!("no session {id}")))
+    }
+
+    fn quarantine_mut(&mut self, id: QuarantineItemId) -> StoreResult<&mut QuarantineRow> {
+        self.quarantine
+            .iter_mut()
+            .find(|q| q.id == id)
+            .ok_or_else(|| constraint(format!("no quarantine item {id}")))
     }
 
     /// The nullable `REFERENCES sessions(id)` check SQLite applies.
@@ -315,6 +327,47 @@ impl StoreRead for State {
         }
         stats.resolved.sort_by_key(|(h, _)| h.as_str());
         Ok(stats)
+    }
+
+    fn claim(&self, object: ObjectId) -> StoreResult<Option<ClaimRow>> {
+        Ok(self.claims.iter().find(|c| c.object_id == object).cloned())
+    }
+
+    fn claims(&self, leader: Option<ObjectId>) -> StoreResult<Vec<ClaimRow>> {
+        Ok(self
+            .claims
+            .iter()
+            .filter(|c| leader.is_none_or(|l| c.leader_id == l))
+            .cloned()
+            .collect())
+    }
+
+    fn quarantine_item(&self, id: QuarantineItemId) -> StoreResult<Option<QuarantineRow>> {
+        Ok(self.quarantine.iter().find(|q| q.id == id).cloned())
+    }
+
+    fn live_quarantine_item(&self, object: ObjectId) -> StoreResult<Option<QuarantineRow>> {
+        Ok(self
+            .quarantine
+            .iter()
+            .find(|q| q.object_id == object && q.state.is_live())
+            .cloned())
+    }
+
+    fn quarantine_items(&self, states: &[QuarantineState]) -> StoreResult<Vec<QuarantineRow>> {
+        Ok(self
+            .quarantine
+            .iter()
+            .filter(|q| states.is_empty() || states.contains(&q.state))
+            .cloned()
+            .collect())
+    }
+
+    fn has_override(&self, object: ObjectId) -> StoreResult<bool> {
+        Ok(self
+            .actions
+            .iter()
+            .any(|a| a.object_id == Some(object) && a.action == Action::Override))
     }
 }
 
@@ -666,6 +719,123 @@ impl StoreTx for State {
         row.id = Some(id);
         self.hook_events.push(row);
         Ok(id)
+    }
+
+    fn insert_claim(&mut self, c: &ClaimRow) -> StoreResult<()> {
+        if !CLAIM_PRIOR_STATUSES.contains(&c.prior_status) {
+            return Err(constraint(
+                "CHECK constraint failed: prior_status IN ('active','ready','gone')",
+            ));
+        }
+        self.require_object(c.object_id)?;
+        self.require_object(c.leader_id)?;
+        self.require_session(c.session_id)?;
+        if self.claims.iter().any(|x| x.object_id == c.object_id) {
+            return Err(super::claim_taken(c.object_id));
+        }
+        self.claims.push(c.clone());
+        self.claims.sort_by_key(|x| x.object_id);
+        Ok(())
+    }
+
+    fn delete_claims(&mut self, leader: ObjectId) -> StoreResult<usize> {
+        let before = self.claims.len();
+        self.claims.retain(|c| c.leader_id != leader);
+        Ok(before - self.claims.len())
+    }
+
+    fn set_effect_started(&mut self, object: ObjectId, at: &str) -> StoreResult<()> {
+        let c = self
+            .claims
+            .iter_mut()
+            .find(|c| c.object_id == object)
+            .ok_or_else(|| constraint(format!("no claim row for {object}")))?;
+        c.effect_started_at = Some(at.to_owned());
+        Ok(())
+    }
+
+    fn insert_quarantine_item(&mut self, q: &NewQuarantineItem) -> StoreResult<QuarantineItemId> {
+        self.require_object(q.object_id)?;
+        if self.live_quarantine_item(q.object_id)?.is_some() {
+            return Err(super::live_row_taken(q.object_id));
+        }
+        let id = QuarantineItemId(next_id(self.quarantine.iter().map(|x| x.id.0)));
+        self.quarantine.push(QuarantineRow {
+            id,
+            object_id: q.object_id,
+            original_path: q.original_path.clone(),
+            quarantine_path: q.quarantine_path.clone(),
+            state: QuarantineState::Pending,
+            created_at: q.now.clone(),
+            moved_at: None,
+            closed_at: None,
+            attempt_token: Some(q.attempt_token.clone()),
+            area_id: None,
+            capture_started_at: None,
+            verified_at: None,
+            destroy_started_at: None,
+            restore_started_at: None,
+        });
+        Ok(id)
+    }
+
+    fn set_quarantine_place(
+        &mut self,
+        id: QuarantineItemId,
+        area_id: &str,
+        quarantine_path: &str,
+    ) -> StoreResult<()> {
+        let q = self.quarantine_mut(id)?;
+        q.area_id = Some(area_id.to_owned());
+        quarantine_path.clone_into(&mut q.quarantine_path);
+        Ok(())
+    }
+
+    fn set_quarantine_marker(
+        &mut self,
+        id: QuarantineItemId,
+        marker: QuarantineMarker,
+        at: Option<&str>,
+    ) -> StoreResult<()> {
+        let q = self.quarantine_mut(id)?;
+        let slot = match marker {
+            QuarantineMarker::CaptureStarted => &mut q.capture_started_at,
+            QuarantineMarker::Verified => &mut q.verified_at,
+            QuarantineMarker::DestroyStarted => &mut q.destroy_started_at,
+            QuarantineMarker::RestoreStarted => &mut q.restore_started_at,
+        };
+        *slot = at.map(str::to_owned);
+        Ok(())
+    }
+
+    fn set_quarantine_state(
+        &mut self,
+        id: QuarantineItemId,
+        state: QuarantineState,
+        at: &str,
+    ) -> StoreResult<()> {
+        let object = self.quarantine_mut(id)?.object_id;
+        if state.is_live()
+            && self
+                .quarantine
+                .iter()
+                .any(|x| x.id != id && x.object_id == object && x.state.is_live())
+        {
+            return Err(super::live_row_taken(object));
+        }
+        let q = self.quarantine_mut(id)?;
+        if state == QuarantineState::Held && q.verified_at.is_none() {
+            return Err(super::unverified_hold(id));
+        }
+        q.state = state;
+        match state {
+            QuarantineState::Held => q.moved_at = Some(at.to_owned()),
+            QuarantineState::Abandoned | QuarantineState::Restored | QuarantineState::Purged => {
+                q.closed_at = Some(at.to_owned());
+            }
+            QuarantineState::Pending => {}
+        }
+        Ok(())
     }
 }
 
