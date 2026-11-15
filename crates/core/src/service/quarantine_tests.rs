@@ -1873,6 +1873,9 @@ fn ts09_restore_of_a_crashed_clean_clears_verified_first() {
 
 // ---------------------------------------------------------------- TS15
 
+/// What a sweep in the window saw and did.
+type Swept = (Vec<String>, SweepReport);
+
 /// P05-TS15 (area markers): a capture held after it created
 /// `<machine_id>/` with its marker and before its row records the area ID
 /// (checkpoint `AreaOpened`, under the shared area lock) keeps a sweep
@@ -1888,7 +1891,7 @@ fn ts15_a_sweep_leaves_a_marker_another_process_relies_on() {
     let id = w.register("file", "/v/f");
     let area = PathBuf::from("/v/.brot-quarantine-501");
     let machine = area.join(MID);
-    let swept: Arc<Mutex<Option<(Vec<String>, SweepReport)>>> = Arc::default();
+    let swept: Arc<Mutex<Option<Swept>>> = Arc::default();
     {
         let (s, machine) = (Arc::clone(&swept), machine.clone());
         let area = area.clone();
