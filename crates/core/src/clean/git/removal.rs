@@ -99,31 +99,83 @@ pub(crate) fn plan_with(
 /// <branch>`, or `--detach` at the HEAD backup ref; then each private ref
 /// put back from its backup.
 fn restore_command(t: &Target, base: &str, private: &[(String, String)]) -> String {
-    let common = t.common.display().to_string();
-    let path = t.path.display().to_string();
-    let mut cmd = match t
+    let branch = t
         .listed
         .branch
         .as_deref()
-        .and_then(|b| b.strip_prefix("refs/heads/"))
-    {
-        Some(branch) => shell_words::join(["git", "-C", &common, "worktree", "add", &path, branch]),
-        None => shell_words::join([
-            "git", "-C", &common, "worktree", "add", "--detach", &path, base,
+        .and_then(|b| b.strip_prefix("refs/heads/"));
+    undo_line(
+        &t.common.display().to_string(),
+        &t.path.display().to_string(),
+        branch,
+        base,
+        private,
+    )
+}
+
+/// [`restore_command`]'s line, each command quoted as every other paste
+/// line is (`cloud::display_command`); the whole line is withheld by the
+/// same rule when any argument cannot be shown (P09-T11).
+fn undo_line(
+    common: &str,
+    path: &str,
+    branch: Option<&str>,
+    base: &str,
+    private: &[(String, String)],
+) -> String {
+    let words = |w: &[&str]| w.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let mut commands = vec![match branch {
+        Some(branch) => words(&["git", "-C", common, "worktree", "add", path, branch]),
+        None => words(&[
+            "git", "-C", common, "worktree", "add", "--detach", path, base,
         ]),
-    };
+    }];
     for (name, _) in private {
         let rest = name.strip_prefix("refs/").unwrap_or(name);
         let backup = format!("{base}.private/{rest}");
-        cmd.push_str(" && ");
-        cmd.push_str(&shell_words::join([
-            "git",
-            "-C",
-            &path,
-            "update-ref",
-            name,
-            &backup,
-        ]));
+        commands.push(words(&["git", "-C", path, "update-ref", name, &backup]));
     }
-    cmd
+    let lines: Option<Vec<String>> = commands
+        .iter()
+        .map(|argv| crate::cloud::display_command(argv))
+        .collect();
+    lines.map_or_else(
+        || format!("git worktree add from {base} ({})", crate::cloud::WITHHELD),
+        |l| l.join(" && "),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::undo_line;
+
+    /// P09-T11: the `undo:` line is quoted as `run:` is, and withheld as a
+    /// whole when any argument is outside printable ASCII.
+    #[test]
+    fn the_undo_line_uses_the_paste_line_quoting() {
+        let base = "refs/brot/backup/2/1";
+        let private = [("refs/worktree/a b".to_owned(), "x".to_owned())];
+        assert_eq!(
+            undo_line("/r/.git", "/w/my tree", Some("it's"), base, &private),
+            "git -C /r/.git worktree add '/w/my tree' 'it'\\''s' && git -C '/w/my tree' \
+             update-ref 'refs/worktree/a b' 'refs/brot/backup/2/1.private/worktree/a b'"
+        );
+        assert_eq!(
+            undo_line("/r/.git", "/w/t", None, base, &[]),
+            "git -C /r/.git worktree add --detach /w/t refs/brot/backup/2/1"
+        );
+        let withheld = format!(
+            "git worktree add from refs/brot/backup/2/1 ({})",
+            crate::cloud::WITHHELD
+        );
+        assert_eq!(
+            undo_line("/r/.git", "/w/caf\u{e9}", None, base, &[]),
+            withheld
+        );
+        let odd = [("refs/worktree/a\nb".to_owned(), "x".to_owned())];
+        assert_eq!(
+            undo_line("/r/.git", "/w/t", Some("main"), base, &odd),
+            withheld
+        );
+    }
 }

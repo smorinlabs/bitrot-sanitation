@@ -126,6 +126,10 @@ fn quote(arg: &str) -> String {
     }
 }
 
+/// Why a paste line is not printed: [`display_command`] withholds it.
+pub const WITHHELD: &str = "cannot be shown on one line: an argument holds a character outside \
+     printable ASCII";
+
 /// An argument vector as one line a person can paste into a shell and
 /// that runs exactly that vector (FR-CLOUD-3). `None` when an argument
 /// holds a character outside printable ASCII ([`unshowable`]):

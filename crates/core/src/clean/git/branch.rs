@@ -359,6 +359,15 @@ fn unmerged(
     }))
 }
 
+/// The `undo:` paste line, `git -C <common> branch <name> <backup>`,
+/// quoted as every other paste line is (`cloud::display_command`), and
+/// withheld by the same rule (P09-T11).
+fn undo_line(common: &str, name: &str, backup: &str) -> String {
+    let argv = ["git", "-C", common, "branch", name, backup].map(str::to_owned);
+    crate::cloud::display_command(&argv)
+        .unwrap_or_else(|| format!("git branch of {backup} ({})", crate::cloud::WITHHELD))
+}
+
 /// The plan: one `GitBranchDeleteLocal` at the tip read now, with the next
 /// free backup ref.
 ///
@@ -370,7 +379,7 @@ pub fn plan_clean(obj: &ObjectView<'_>, ports: &PlanPorts<'_>) -> Result<CleanPl
     let sha = tip(&b.common_dir, &b.full_ref, git)?.ok_or_else(|| gone(&b))?;
     let backup = refs::next_backup_ref(&b.common_dir, obj.id, git)?;
     let common = b.common_dir.display().to_string();
-    let restore = shell_words::join(["git", "-C", &common, "branch", &b.name, &backup]);
+    let restore = undo_line(&common, &b.name, &backup);
     Ok(CleanPlan {
         effects: vec![Effect::GitBranchDeleteLocal {
             common_dir: b.common_dir.clone(),
@@ -414,6 +423,31 @@ mod tests {
 
     const COMMON: &str = "/r/.git";
     const REF: &str = "refs/heads/topic";
+
+    /// P09-T11: the `undo:` line is quoted as `run:` is, and withheld for
+    /// an argument outside printable ASCII (a newline, a non-ASCII letter).
+    #[test]
+    fn the_undo_line_uses_the_paste_line_quoting() {
+        assert_eq!(
+            undo_line("/r/my repo/.git", "it's", "refs/brot/backup/1/1"),
+            "git -C '/r/my repo/.git' branch 'it'\\''s' refs/brot/backup/1/1"
+        );
+        assert_eq!(
+            undo_line("/r/.git", "a=b~c", "refs/brot/backup/1/1"),
+            "git -C /r/.git branch 'a=b~c' refs/brot/backup/1/1"
+        );
+        for common in ["/r/caf\u{e9}/.git", "/r/a\nb/.git"] {
+            let line = undo_line(common, "topic", "refs/brot/backup/1/1");
+            assert_eq!(
+                line,
+                format!(
+                    "git branch of refs/brot/backup/1/1 ({})",
+                    crate::cloud::WITHHELD
+                ),
+                "{common:?}"
+            );
+        }
+    }
 
     fn sha(c: char) -> String {
         c.to_string().repeat(40)

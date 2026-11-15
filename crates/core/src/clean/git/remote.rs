@@ -9,11 +9,10 @@ use crate::clean::model::{CleanPlan, Effect, Refusal, RefusalKey, TypeCheck};
 use crate::error::{BrotError, ErrorCode};
 use crate::types::{CheckPorts, ObjectView, PlanPorts};
 
-/// Why a paste line is not printed. Every paste line of this plan is
-/// quoted as `run:` is, by `cloud::display_command`, and withheld by the
-/// same rule (design §11; P06 review m1).
-const WITHHELD: &str = "cannot be shown on one line: an argument holds a character outside \
-     printable ASCII";
+// Why a paste line is not printed. Every paste line of this plan is
+// quoted as `run:` is, by `cloud::display_command`, and withheld by the
+// same rule (design §11; P06 review m1).
+use crate::cloud::WITHHELD;
 
 /// The remote branch an object names.
 struct RemoteBranch {
