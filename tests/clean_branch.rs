@@ -772,4 +772,64 @@ mod slow {
         assert_eq!(repo.git(&["rev-parse", "refs/brot/backup/7/1"]), tip);
         assert!(repo.git(&["branch", "--list", "topic"]).is_empty());
     }
+
+    /// The branch check reads the worktree listing through lane C2's
+    /// identity proof: a bare repository and a `--separate-git-dir`
+    /// repository pass it, and a branch checked out in a linked worktree
+    /// is still found.
+    #[test]
+    #[ignore = "slow: run with `just test-slow`"]
+    fn bare_and_separate_git_dir_repositories_find_a_checked_out_branch() {
+        let src = Repo::init("cb-bare-src");
+        src.git(&["branch", "busy"]);
+        src.git(&["branch", "idle"]);
+        let real = Real::new();
+
+        // A bare clone with a linked worktree on `busy`.
+        let bare_dir = src.root.join("bare.git");
+        support::repo::git(
+            &src.root,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                src.path.to_str().unwrap(),
+                bare_dir.to_str().unwrap(),
+            ],
+        );
+        let wt = src.root.join("bare-wt");
+        support::repo::git(
+            &bare_dir,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "busy"],
+        );
+        let bare = Repo::at(&src.root, &bare_dir);
+        let busy = real.locator(&bare, "busy");
+        assert!(real.check(&busy).keys().contains(&RefusalKey::CheckedOut));
+        let idle = real.locator(&bare, "idle");
+        assert!(!real.check(&idle).keys().contains(&RefusalKey::CheckedOut));
+
+        // A repository whose git directory is elsewhere.
+        let work = src.root.join("sep-work");
+        let gitdir = src.root.join("sep.git");
+        support::repo::git(
+            &src.root,
+            &[
+                "clone",
+                "-q",
+                "--separate-git-dir",
+                gitdir.to_str().unwrap(),
+                src.path.to_str().unwrap(),
+                work.to_str().unwrap(),
+            ],
+        );
+        let sep = Repo::at(&src.root, &work);
+        sep.git(&["branch", "busy", "origin/busy"]);
+        sep.git(&["branch", "idle", "origin/idle"]);
+        sep.add_worktree("sep-wt", "side");
+        support::repo::git(&src.root.join("sep-wt"), &["switch", "-q", "busy"]);
+        let busy = real.locator(&sep, "busy");
+        assert!(real.check(&busy).keys().contains(&RefusalKey::CheckedOut));
+        let idle = real.locator(&sep, "idle");
+        assert!(!real.check(&idle).keys().contains(&RefusalKey::CheckedOut));
+    }
 }
