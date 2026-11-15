@@ -1271,6 +1271,13 @@ fn step_2c_runs_no_check_command_and_lists_cloud_gone_as_not_evaluated() {
     for dry_run in [true, false] {
         let e = w.clean_with(b, dry_run).unwrap_err();
         assert_eq!(e.code, ErrorCode::NotCleanable, "open: stage 3 refuses");
+        assert!(
+            e.message.contains(&format!(
+                "not evaluated: blk_1 (cloud-gone {API}): object clean runs no check command"
+            )),
+            "{dry_run}: {}",
+            e.message
+        );
     }
     assert!(w.command.calls().is_empty());
     assert_eq!(all_check_runs(&w), 0);

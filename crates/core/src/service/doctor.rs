@@ -636,9 +636,16 @@ impl Services<'_> {
             })
             .collect();
         if req.forge.cancelled() || cloud.interrupted() {
+            // `--assume-lost` may have committed above (review pass 4,
+            // R4-N1: never say "nothing was written" after a commit).
             return Err(BrotError::new(
                 ErrorCode::Interrupted,
-                "interrupted; nothing was written",
+                if recovery.is_empty() {
+                    "interrupted; nothing was written"
+                } else {
+                    "interrupted; the --assume-lost recovery was committed and nothing else \
+                     was written; run the command again to finish"
+                },
             ));
         }
         let mut objects: Vec<ObjectCheck> = gathered

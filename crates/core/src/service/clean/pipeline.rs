@@ -155,9 +155,25 @@ impl Run<'_, '_> {
 
         // Stage 3.
         if fresh.status == Status::Blocked {
-            return Err(not_cleanable(format!(
+            // An open blocker step 2c left out (design §9.3) is named, so a
+            // dry run says it was not evaluated even though no plan exists.
+            let skipped: Vec<String> = fresh
+                .not_evaluated
+                .iter()
+                .filter(|b| b.state == BlockerState::Open)
+                .map(|b| format!("{} ({})", b.blocker, b.condition))
+                .collect();
+            let mut e = not_cleanable(format!(
                 "{id} has an unresolved blocker; resolve it or wait for it"
-            )));
+            ));
+            if !skipped.is_empty() {
+                e.message.push_str(&format!(
+                    "; not evaluated: {}: {}",
+                    skipped.join(", "),
+                    crate::service::CLEAN_SKIPS_CHECKS
+                ));
+            }
+            return Err(e);
         }
         if fresh.needs_validation {
             return Err(not_cleanable(format!(

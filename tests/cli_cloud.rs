@@ -174,6 +174,12 @@ fn object_clean_runs_no_check_command_and_says_not_evaluated() {
         assert_eq!(out.status.code(), Some(5), "{dry}: an open blocker refuses");
         let stderr = text(&out.stderr);
         assert!(stderr.contains("BROT503"), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "not evaluated: blk_1 (cloud-gone {API}): object clean runs no check command"
+            )),
+            "{dry}: {stderr}"
+        );
     }
     // Satisfy the blocker by hand, as an on-demand evaluation would have.
     let conn = Connection::open(&env.db).unwrap();
