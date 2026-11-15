@@ -885,7 +885,7 @@ obj_3 cleaned
 - [x] [P06-T04] Merge onto P05 (`main` at `v0.5.0`)
       As built: P06's own `object clean` is gone; the `cloud` type's `plan_clean` prints the stored delete command (`ObjectView.commands`) or refuses with `BROT503` when there is none; the plan view prints every `PrintCommand` with the F1 quoting and shows `set by:`; step 2c leaves `cloud-gone` blockers out and lists them as `not evaluated`, which closes the gap the P05-TS08 line records ("no check command exists before P06"); SIGHUP is a signal like SIGINT and SIGTERM in the pipeline, the prompt, the guarded store and the exit status (`ErrorCode::is_signal`); a `doctor --fix` `gone` from a check command is not read again under the object's lock
 - [x] Regression Test Status
-      `make check`, `just all` (585 tests), `just test-slow` (4 tests, hook latency benchmark included) and `just msrv` pass
+      After the merge onto P05: `make check`, `just all` (1102 tests), `just test-slow` (137 tests; the hook latency benchmark failed only under a load average near 100 and passed alone at load 9), `just msrv` and the Linux cross-check pass
 
 ### Deliverable
 ```bash
