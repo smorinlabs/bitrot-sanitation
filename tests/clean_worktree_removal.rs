@@ -958,7 +958,14 @@ mod slow {
         let wt = root.join("wt");
         git(
             &work,
-            &["worktree", "add", "-q", "-b", "topic", wt.to_str().expect("utf-8")],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "topic",
+                wt.to_str().expect("utf-8"),
+            ],
         );
         write(&wt, "t.txt", "t\n");
         commit_all(&wt, "topic");
