@@ -841,4 +841,135 @@ mod tests {
         let e = check(&obj, &w.check_ports()).unwrap_err();
         assert_eq!(e.code, ErrorCode::TargetChanged);
     }
+
+    /// A git whose `update-ref --stdin` fails in a way that does not show
+    /// whether it committed: it applies the transaction to the inner fake
+    /// first (or not), then reports a read error.
+    struct Uncertain<'a> {
+        inner: &'a crate::fakes::FakeGitRun,
+        applies: bool,
+    }
+
+    impl crate::ports::GitRunPort for Uncertain<'_> {
+        fn run(&self, call: &crate::ports::GitCall<'_>) -> std::io::Result<GitOutput> {
+            if call.args.first() == Some(&"update-ref") {
+                if self.applies {
+                    self.inner.run(call)?;
+                }
+                return Err(std::io::Error::other("reading the child's stdout failed"));
+            }
+            self.inner.run(call)
+        }
+
+        fn alternates_env_set(&self) -> bool {
+            false
+        }
+    }
+
+    const BACKUP_READ: [&str; 2] = ["for-each-ref", "--format=%(refname) %(objectname)"];
+
+    fn execute_with(
+        w: &ContractWorld,
+        plan: CleanPlan,
+        git: &dyn crate::ports::GitRunPort,
+    ) -> Result<crate::clean::CleanOutcome, crate::clean::ExecFailure> {
+        let mut ports = w.clean_ports();
+        ports.git = git;
+        let host = RecordingHost::new();
+        let cx = ExecCx {
+            ports: &ports,
+            host: &host,
+            object: ObjectId(1),
+            type_key: "branch",
+            item: None,
+            clock: &w.clock,
+            brot_version: "0.5.0",
+            manifests: &[],
+        };
+        crate::clean::effects::run(&plan.approve(&[]), &cx)
+    }
+
+    /// An uncertain transaction whose backup ref exists at the planned
+    /// commit committed: the clean finishes as cleaned, records the backup
+    /// ref, and exits with the original error.
+    #[test]
+    fn an_uncertain_transaction_that_committed_finishes() {
+        let w = merged_world();
+        w.git_run.on(&["config", "--remove-section"], exit(0));
+        w.git_run.on(
+            &BACKUP_READ,
+            GitOutput::ok(format!("refs/brot/backup/1/1 {}\n", sha('a'))),
+        );
+        let plan = run_plan(&w);
+        let git = Uncertain {
+            inner: &w.git_run,
+            applies: true,
+        };
+        let out = execute_with(&w, plan, &git).unwrap();
+        assert_eq!(out.end, Some(End::Cleaned));
+        assert_eq!(out.exit.unwrap().code, ErrorCode::ExternalTool);
+        assert!(out.detail.to_string().contains("refs/brot/backup/1/1"));
+        assert!(!w.git_run.refs(COMMON).contains_key(REF));
+    }
+
+    /// An uncertain transaction whose backup ref is proven absent did not
+    /// commit: release.
+    #[test]
+    fn an_uncertain_transaction_with_no_backup_ref_releases() {
+        let w = merged_world();
+        w.git_run.on(&BACKUP_READ, GitOutput::ok(""));
+        let plan = run_plan(&w);
+        let git = Uncertain {
+            inner: &w.git_run,
+            applies: false,
+        };
+        let e = execute_with(&w, plan, &git).unwrap_err();
+        assert!(!e.keep_claim);
+        assert!(w.git_run.refs(COMMON).contains_key(REF));
+        // A backup ref at another commit is not this attempt's either.
+        let w = merged_world();
+        w.git_run.on(
+            &BACKUP_READ,
+            GitOutput::ok(format!("refs/brot/backup/1/1 {}\n", sha('f'))),
+        );
+        let plan = run_plan(&w);
+        let git = Uncertain {
+            inner: &w.git_run,
+            applies: false,
+        };
+        assert!(!execute_with(&w, plan, &git).unwrap_err().keep_claim);
+    }
+
+    /// An uncertain transaction whose backup ref cannot be read keeps the
+    /// claim, with `BROT103`, for `doctor --fix`.
+    #[test]
+    fn an_uncertain_transaction_with_an_unreadable_repository_keeps_the_claim() {
+        let w = merged_world();
+        w.git_run.on(&BACKUP_READ, exit(128));
+        let plan = run_plan(&w);
+        let git = Uncertain {
+            inner: &w.git_run,
+            applies: true,
+        };
+        let e = execute_with(&w, plan, &git).unwrap_err();
+        assert!(e.keep_claim);
+        assert_eq!(e.error.code, ErrorCode::ExternalTool);
+    }
+
+    /// A plain non-zero exit proves nothing committed: release, and the
+    /// backup ref is not read.
+    #[test]
+    fn a_non_zero_transaction_releases_without_a_read() {
+        let w = merged_world();
+        let plan = run_plan(&w);
+        w.git_run.repo(COMMON, &[(REF, &sha('b'))]);
+        let e = execute(&w, plan, &RecordingHost::new()).unwrap_err();
+        assert!(!e.keep_claim);
+        assert!(
+            w.git_run
+                .calls()
+                .iter()
+                .all(|c| c.args.get(..2) != Some(&BACKUP_READ.map(str::to_owned)[..]))
+        );
+    }
 }
