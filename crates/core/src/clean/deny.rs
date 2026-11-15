@@ -784,6 +784,13 @@ pub(crate) mod tests {
         git_dir("/r/.git/modules/sub/modules/inner");
         git_dir("/r/.git/worktrees/wt/modules/lib");
         git_dir("/r/.git/worktrees/wt/modules/lib/modules/deep");
+        // (a) again: a linked worktree of the submodule's repository. Its
+        // git directory holds `commondir` and lies under `modules/`; the
+        // `commondir` test comes first, so it stays a linked worktree
+        // (review pass 4; checked by hand with real git).
+        fs.write("/r/.git/modules/sub/worktrees/swt/HEAD", b"ref")
+            .file("/r/.git/modules/sub/worktrees/swt/commondir")
+            .dir("/r/.git/modules/sub/worktrees/swt/refs");
         // (c) a repository of its own (`--separate-git-dir`).
         git_dir("/data/sep");
         // (d) a target that is none of these.
@@ -797,11 +804,17 @@ pub(crate) mod tests {
             "/sep",
             "/odd",
             "/broken",
+            "/swt",
         ] {
             fs.dir(d).file(format!("{d}/.git"));
         }
         fs.dir("/plain");
         let git = FakeGit::new();
+        git.repo(FakeRepo {
+            common_dir: PathBuf::from("/r/.git/modules/sub"),
+            worktrees: vec![PathBuf::from("/r/sub"), PathBuf::from("/swt")],
+            ..FakeRepo::default()
+        });
         // The innermost first: FakeGit answers from the first repository
         // whose work tree holds the path.
         for (common, wt) in [
@@ -829,6 +842,7 @@ pub(crate) mod tests {
         let ports = Ports { fs: &fs, git: &git };
         let class = |d: &str| classify_git_file(&ports, Path::new(d)).unwrap();
         assert_eq!(class("/wt"), GitFile::LinkedWorktree);
+        assert_eq!(class("/swt"), GitFile::LinkedWorktree);
         for d in ["/r/sub", "/r/sub/inner", "/wt/lib", "/wt/lib/deep"] {
             assert_eq!(class(d), GitFile::Submodule, "{d}");
         }
