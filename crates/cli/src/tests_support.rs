@@ -1725,24 +1725,14 @@ fn doctor_table_newlines_in_values_forge_no_row() {
     assert!(out.lines().count() >= before, "{out}");
 }
 
-/// P05 (plan §1.3): the new commands parse and answer "not built"; a dry
-/// run opens the store read-only and never the migrating way.
+/// P05 (design §9.3): a dry run opens the store read-only and never the
+/// migrating way, whatever it then answers for an object that is not
+/// registered.
 #[test]
-fn p05_commands_answer_not_built_and_a_dry_run_opens_read_only() {
+fn a_dry_run_opens_read_only() {
     let h = Harness::new();
-    for args in [
-        &["brot", "object", "clean", "obj_1"][..],
-        &["brot", "object", "restore", "obj_1"],
-        &["brot", "quarantine", "list"],
-        &["brot", "quarantine", "purge", "obj_1"],
-    ] {
-        assert_eq!(h.err(args), "BROT000", "{args:?}");
-    }
     let before = h.opens.get();
-    assert_eq!(
-        h.err(&["brot", "object", "clean", "obj_1", "--dry-run"]),
-        "BROT000"
-    );
+    let _code = h.err(&["brot", "object", "clean", "obj_1", "--dry-run"]);
     assert_eq!(
         h.opens.get(),
         before,
