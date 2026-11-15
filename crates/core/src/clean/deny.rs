@@ -139,6 +139,30 @@ fn forms(path: &Path, fs: &dyn FsPort) -> Result<Vec<Key>, BrotError> {
     Ok(out)
 }
 
+/// The written form and, when the path exists, the resolved form, as
+/// exact paths: for `deny.unprotect`, where "equal" lifts a protection
+/// and must therefore not ignore case.
+fn exact_forms(path: &Path, fs: &dyn FsPort) -> Result<Vec<PathBuf>, BrotError> {
+    let written = normalize(path);
+    let mut out = vec![written.clone()];
+    match fs.realpath(&written) {
+        Ok(real) if real != written => out.push(real),
+        Ok(_) => {}
+        Err(e) if is_absent(&e) => {}
+        Err(e) => return Err(io_error(path, &e)),
+    }
+    Ok(out)
+}
+
+/// Whether `dir` is a git directory by structure: it holds a `HEAD` file
+/// and `objects` and `refs` directories (a bare repository, whatever its
+/// name).
+fn is_git_dir(fs: &dyn FsPort, dir: &Path) -> Result<bool, BrotError> {
+    Ok(kind(fs, &dir.join("HEAD"))? == Some(FileKind::File)
+        && kind(fs, &dir.join("objects"))? == Some(FileKind::Dir)
+        && kind(fs, &dir.join("refs"))? == Some(FileKind::Dir))
+}
+
 /// `lstat`, with a missing path or a file in place of a directory read as
 /// absent.
 fn kind(fs: &dyn FsPort, path: &Path) -> Result<Option<FileKind>, BrotError> {
@@ -221,7 +245,7 @@ pub fn check_registration_type(
 pub(crate) struct Resolved {
     exact: Vec<(PathBuf, Vec<Key>)>,
     prefixes: Vec<(PathBuf, Vec<Key>)>,
-    unprotected: Vec<Key>,
+    unprotected: Vec<PathBuf>,
 }
 
 impl DenyList {
@@ -252,14 +276,14 @@ impl DenyList {
             .iter()
             .map(|e| expand(e, home))
             .collect::<Result<Vec<_>, _>>()?;
-        let lifted: Vec<Key> = unprotected.iter().map(|p| key(p)).collect();
+        let lifted: Vec<PathBuf> = unprotected.iter().map(|p| normalize(p)).collect();
         let mut exact: Vec<PathBuf> = config
             .deny
             .paths
             .iter()
             .map(|e| expand(e, home))
             .collect::<Result<_, _>>()?;
-        exact.retain(|p| !lifted.contains(&key(p)));
+        exact.retain(|p| !lifted.contains(p));
         // Never lifted by `deny.unprotect`.
         exact.splice(0..0, Self::fixed_exact(env));
 
@@ -303,7 +327,7 @@ impl DenyList {
         };
         let mut unprotected = Vec::new();
         for p in &self.unprotected {
-            unprotected.extend(forms(p, fs)?);
+            unprotected.extend(exact_forms(p, fs)?);
         }
         Ok(Resolved {
             exact: both(&self.exact)?,
@@ -323,7 +347,8 @@ impl DenyList {
 }
 
 impl Resolved {
-    fn is_unprotected(&self, forms: &[Key]) -> bool {
+    /// Exact comparison: lifting a protection never ignores case.
+    fn is_unprotected(&self, forms: &[PathBuf]) -> bool {
         forms.iter().any(|f| self.unprotected.contains(f))
     }
 
@@ -387,7 +412,7 @@ impl Resolved {
                 continue;
             }
             let repo = ancestor.parent().unwrap_or(ancestor);
-            if !self.is_unprotected(&forms(repo, fs)?) {
+            if !self.is_unprotected(&exact_forms(repo, fs)?) {
                 return Ok(Some(format!(
                     "the git directory of the repository {}",
                     repo.display()
@@ -397,11 +422,31 @@ impl Resolved {
         // Only a source that is itself a directory: `lstat(<link>/.git)`
         // would resolve through a symlink source, which is matched where it
         // lies, never where it points.
-        if kind(fs, source)? == Some(FileKind::Dir)
-            && kind(fs, &source.join(".git"))? == Some(FileKind::Dir)
-            && !self.is_unprotected(&forms(source, fs)?)
+        if kind(fs, source)? != Some(FileKind::Dir) {
+            return Ok(None);
+        }
+        if kind(fs, &source.join(".git"))? == Some(FileKind::Dir)
+            && !self.is_unprotected(&exact_forms(source, fs)?)
         {
             return Ok(Some("a primary repository root".to_owned()));
+        }
+        // A bare repository (coordinator's decision): a git directory by
+        // structure is a repository root too. Inside or at a `.git`
+        // directory the rule above governs, with its own unprotect.
+        // The skip is taken only where the `.git` rule above ran (same
+        // name test, a directory) and found its repository unprotected.
+        let mut in_dot_git = false;
+        for a in source.ancestors() {
+            if a.file_name()
+                .is_some_and(|n| n.as_encoded_bytes().eq_ignore_ascii_case(b".git"))
+                && kind(fs, a)? == Some(FileKind::Dir)
+            {
+                in_dot_git = true;
+            }
+        }
+        if !in_dot_git && is_git_dir(fs, source)? && !self.is_unprotected(&exact_forms(source, fs)?)
+        {
+            return Ok(Some("a bare repository".to_owned()));
         }
         Ok(None)
     }

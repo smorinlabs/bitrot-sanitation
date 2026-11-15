@@ -269,7 +269,11 @@ pub fn find(
             continue;
         }
         out.inside.push((o.id, o.status.to_string()));
-        let same_path = path.as_ref().is_some_and(|p| roots.contains(&key(p)))
+        // Exception 2 lets an object join the claim and end `cleaned`, so
+        // "the same path" is exact: equal paths, or the root's identity.
+        let same_path = path
+            .as_ref()
+            .is_some_and(|p| plan.roots.iter().any(|r| r.path == *p))
             || identity.is_some_and(|i| root_ids.contains(&(i.dev, i.ino)));
         let name = || format!("{} ({}, {})", o.id, o.type_key, o.status);
         match o.status {
@@ -877,6 +881,20 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    /// Review N4 follow-up: exception 2 lets an object join only at the
+    /// exact path; another spelling is a child and refuses.
+    #[test]
+    fn exception_two_needs_the_exact_path() {
+        let w = World::new();
+        let l = leader(&w);
+        w.add(
+            "worktree",
+            &[("path", "/W/Job"), ("repo", "/r/.git")],
+            Status::Active,
+        );
+        assert_eq!(w.find(l).unwrap_err().code, ErrorCode::NotCleanable);
     }
 
     /// P05-TS09 / TS12: an object registered under the roots between step
