@@ -125,14 +125,20 @@ fn sweep_area(
             .map_err(|e| io_err(area, &e))?
             .is_empty();
         drop(area_dir);
-        if empty && let Some(parent) = area.parent() {
+        // Removing the area itself also runs under the exclusive area lock,
+        // so a capture that just created it (and holds the lock shared)
+        // never finds it gone.
+        if empty
+            && areas_locked
+            && let Some(parent) = area.parent()
+        {
             if let Ok(p) = OpenDir::open(at, parent) {
                 let name = area.file_name().unwrap_or_default();
                 if ignore_missing(ports.fs.rmdir_at(p.id(), name), area)? {
                     report.removed.push(area.to_path_buf());
                 }
             }
-        } else if !empty {
+        } else if !empty && areas_locked {
             report_left_if_unneeded(area, live, report);
         }
     }
