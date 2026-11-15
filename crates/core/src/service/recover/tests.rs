@@ -229,6 +229,7 @@ impl World {
             id,
             locator: &loc,
             stored: o.status,
+            commands: &crate::model::ObjectCommands::NONE,
         };
         let plan_ports = PlanPorts {
             check: CheckPorts {
@@ -1240,6 +1241,7 @@ fn doctor(
     );
     let ports = w.ports();
     let req = DoctorRequest {
+        checks: crate::service::NO_CHECKS,
         scope: Scope::All,
         object: None,
         types: Vec::new(),
@@ -1492,6 +1494,7 @@ fn doctor_assume_lost_writes_nothing_when_the_scope_is_refused() {
     let ports = w.ports();
     let before = w.snapshot();
     let req = DoctorRequest {
+        checks: crate::service::NO_CHECKS,
         scope: Scope::All,
         object: Some(ObjectId(99)),
         types: Vec::new(),
@@ -1855,6 +1858,7 @@ fn doctor_fix_marks_gone_one_lock_at_a_time_and_under_it() {
         FakeHarnessConfig::new(),
     );
     let req = DoctorRequest {
+        checks: crate::service::NO_CHECKS,
         scope: Scope::All,
         object: None,
         types: Vec::new(),
@@ -1967,6 +1971,7 @@ fn doctor_fix_still_corrects_a_busy_objects_blockers() {
         forge.pr(url, crate::ports::PrState::Merged);
         let (live, hc) = (FakeLiveness::new(), FakeHarnessConfig::new());
         let req = DoctorRequest {
+            checks: crate::service::NO_CHECKS,
             scope: Scope::All,
             object: None,
             types: Vec::new(),

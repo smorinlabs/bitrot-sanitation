@@ -17,10 +17,10 @@ use crate::dbio::{Snapshot, Tables};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     Action, ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, ClaimRow, Harness,
-    HookEventRow, Liveness, NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectId,
-    ObjectLinkRow, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState,
-    RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess,
-    SessionRow, Source, StartSource, StatusUpdate,
+    HookEventRow, Liveness, NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands,
+    ObjectId, ObjectLinkRow, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow,
+    QuarantineState, RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow,
+    SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
 };
 
 /// Action kinds that do not relate a session to an object by intent, so
@@ -430,6 +430,18 @@ pub trait StoreTx: StoreRead {
     /// Storage failure, or the session does not exist.
     fn set_last_fyi(&mut self, id: SessionId, at: &str) -> StoreResult<()>;
 
+    /// Write an object's three command columns as given (design §11);
+    /// moves `updated_at`.
+    ///
+    /// # Errors
+    /// Storage failure, or the object does not exist.
+    fn set_commands(
+        &mut self,
+        id: ObjectId,
+        commands: &ObjectCommands,
+        now: &str,
+    ) -> StoreResult<()>;
+
     /// Set or clear the `orphaned` flag (FR-OBJ-4d); moves `updated_at`.
     ///
     /// # Errors
@@ -522,6 +534,24 @@ pub trait Store: Send + Sync {
     /// # Errors
     /// The closure's error (after rollback), or a storage failure.
     fn write(&self, f: &mut dyn FnMut(&mut dyn StoreTx) -> StoreResult<()>) -> StoreResult<()>;
+
+    /// [`Store::write`] for the record of something that already happened
+    /// outside the database: the `check-run` entry of a check command that
+    /// ran (FR-CLOUD-7f). A pending signal does not refuse it, and it does
+    /// not count as the command's committed write, so the command still
+    /// ends with the signal's status (P06 review F5). Nothing else may use
+    /// it. Whatever the closure writes commits with the entry: when the
+    /// caller's `sessions` row is first seen there (`object mark-cleaned`
+    /// creates it), that row commits too (round 2, N7).
+    ///
+    /// # Errors
+    /// The closure's error (after rollback), or a storage failure.
+    fn write_record(
+        &self,
+        f: &mut dyn FnMut(&mut dyn StoreTx) -> StoreResult<()>,
+    ) -> StoreResult<()> {
+        self.write(f)
+    }
 }
 
 /// `BROT508`: the object already has a claim row.
@@ -566,6 +596,22 @@ pub fn read<T>(
     let mut out = None;
     store.read(&mut |r| {
         out = Some(f(r)?);
+        Ok(())
+    })?;
+    out.ok_or_else(no_result)
+}
+
+/// [`Store::write_record`] returning a value.
+///
+/// # Errors
+/// The closure's error (after rollback), or a storage failure.
+pub fn write_record<T>(
+    store: &dyn Store,
+    mut f: impl FnMut(&mut dyn StoreTx) -> StoreResult<T>,
+) -> StoreResult<T> {
+    let mut out = None;
+    store.write_record(&mut |tx| {
+        out = Some(f(tx)?);
         Ok(())
     })?;
     out.ok_or_else(no_result)

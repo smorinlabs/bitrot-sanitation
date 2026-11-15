@@ -200,6 +200,8 @@ pub struct CleanCase {
     pub cleared: Vec<RefusalKey>,
     /// C7.
     pub post: Post,
+    /// The object's stored commands (a cloud object's delete command).
+    pub commands: crate::model::ObjectCommands,
 }
 
 /// A type's fixtures.
@@ -410,6 +412,7 @@ fn clean_case(label: &str, t: &dyn ObjectType, case: &CleanCase) {
         id: ObjectId(1),
         locator: &loc,
         stored: Status::Active,
+        commands: &case.commands,
     };
     let check = t
         .check(&obj, &w.check_ports())

@@ -260,6 +260,7 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
             if let Some(sub) = &s.subtype {
                 row!(out, "  subtype: {sub}")?;
             }
+            crate::cloud::detail_lines(d, out)?;
             row!(out, "  registrations:")?;
             for g in &d.registration_list {
                 let ses = g.session.map(|s| format!(" {s}")).unwrap_or_default();

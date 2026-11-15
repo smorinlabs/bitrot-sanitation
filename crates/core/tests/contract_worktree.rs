@@ -136,6 +136,7 @@ fn case(label: &'static str, world: fn() -> ContractWorld, cleared: Vec<RefusalK
         mode: DeleteMode::Quarantine,
         cleared,
         post: Post::Gone,
+        commands: bitrot_sanitation_core::model::ObjectCommands::NONE,
     }
 }
 
@@ -237,6 +238,7 @@ fn check_of(w: &ContractWorld) -> bitrot_sanitation_core::clean::TypeCheck {
         id: ObjectId(1),
         locator: &loc,
         stored: Status::Active,
+        commands: &bitrot_sanitation_core::model::ObjectCommands::NONE,
     };
     WorktreeType.check(&obj, &w.check_ports()).expect("check")
 }
@@ -272,6 +274,7 @@ fn the_check_and_the_plan_only_read() {
         id: ObjectId(1),
         locator: &loc,
         stored: Status::Active,
+        commands: &bitrot_sanitation_core::model::ObjectCommands::NONE,
     };
     let plan = WorktreeType
         .plan_clean(&obj, DeleteMode::Quarantine, &w.plan_ports())

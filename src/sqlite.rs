@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use bitrot_sanitation_core::model::{
     ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, ClaimRow, Harness, HookEventRow,
-    Liveness, NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectId, ObjectLinkRow,
-    ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState, RegistrationId,
-    RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
-    StartSource, StatusUpdate,
+    Liveness, NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands, ObjectId,
+    ObjectLinkRow, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState,
+    RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess,
+    SessionRow, Source, StartSource, StatusUpdate,
 };
 use bitrot_sanitation_core::store::{
     HookEventStats, RegistrationStats, Store, StoreRead, StoreResult, StoreTx, claim_taken,
@@ -26,8 +26,8 @@ use rusqlite_migration::{M, Migrations};
 /// The default `busy_timeout` (design §3.1).
 pub const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
-/// Asks whether the caller wants to stop waiting (a pending SIGINT or
-/// SIGTERM); checked while waiting on `migrate.lock` or a busy database.
+/// Asks whether the caller wants to stop waiting (a pending SIGINT,
+/// SIGTERM or SIGHUP); checked while waiting on `migrate.lock` or a busy database.
 pub type Cancelled = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// How often a blocked lock or busy wait re-checks [`Cancelled`].
@@ -551,7 +551,8 @@ fn is_constraint(e: &rusqlite::Error, extended: std::ffi::c_int) -> bool {
 }
 
 const OBJECT_COLS: &str = "id, type, subtype, locator_key, locator_json, status, orphaned, \
-     needs_validation, status_checked_at, status_reason, created_at, updated_at";
+     needs_validation, status_checked_at, status_reason, created_at, updated_at, \
+     delete_command, check_command, check_timeout_ms";
 
 fn object_row(r: &Row<'_>) -> rusqlite::Result<ObjectRow> {
     Ok(ObjectRow {
@@ -567,6 +568,11 @@ fn object_row(r: &Row<'_>) -> rusqlite::Result<ObjectRow> {
         status_reason: r.get(9)?,
         created_at: r.get(10)?,
         updated_at: r.get(11)?,
+        commands: ObjectCommands {
+            delete_command: r.get(12)?,
+            check_command: r.get(13)?,
+            check_timeout_ms: r.get(14)?,
+        },
     })
 }
 
@@ -1371,6 +1377,21 @@ impl StoreTx for Db<'_> {
             params![id.0, at],
         )?;
         one_row(n, || format!("no session {id}"))
+    }
+
+    fn set_commands(&mut self, id: ObjectId, c: &ObjectCommands, now: &str) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE objects SET delete_command = ?2, check_command = ?3, check_timeout_ms = ?4, \
+             updated_at = ?5 WHERE id = ?1",
+            params![
+                id.0,
+                c.delete_command,
+                c.check_command,
+                c.check_timeout_ms,
+                now
+            ],
+        )?;
+        one_row(n, || format!("no object {id}"))
     }
 
     fn set_orphaned(&mut self, id: ObjectId, orphaned: bool, now: &str) -> StoreResult<()> {

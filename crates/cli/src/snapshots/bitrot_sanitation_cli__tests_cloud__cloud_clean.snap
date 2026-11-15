@@ -1,0 +1,47 @@
+---
+source: crates/cli/src/tests_cloud.rs
+expression: doc
+---
+{
+  "clean": {
+    "objects": [
+      {
+        "id": "obj_1",
+        "outcome": "printed",
+        "plan": {
+          "command_source": {
+            "set_by": {
+              "action": "act_2",
+              "at": "2026-11-12T09:00:00.000Z",
+              "imported": false,
+              "session": null,
+              "trust": "human"
+            }
+          },
+          "effects": [
+            {
+              "argv": [
+                "gcloud",
+                "run",
+                "services",
+                "delete",
+                "api",
+                "--project",
+                "my-proj",
+                "--region",
+                "us-central1"
+              ],
+              "command": "gcloud run services delete api --project my-proj --region us-central1",
+              "effect": "PrintCommand",
+              "then": "brot object mark-cleaned obj_1"
+            }
+          ],
+          "mode": "not applicable",
+          "orphaned": false,
+          "paths": [],
+          "roots": []
+        }
+      }
+    ]
+  }
+}

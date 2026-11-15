@@ -131,6 +131,67 @@ fn import_enforces_the_schema_rules<S: Store>(make: &impl Fn() -> S) {
                 ],
             ),
         ),
+        // P06 review F15: the command columns hold argv JSON or null.
+        (
+            "delete_command an integer",
+            "objects",
+            with(
+                first("objects"),
+                &[
+                    ("id", serde_json::json!(903)),
+                    ("locator_key", serde_json::json!("/w/c1")),
+                    ("delete_command", serde_json::json!(5)),
+                ],
+            ),
+        ),
+        (
+            "delete_command not JSON",
+            "objects",
+            with(
+                first("objects"),
+                &[
+                    ("id", serde_json::json!(904)),
+                    ("locator_key", serde_json::json!("/w/c2")),
+                    ("delete_command", serde_json::json!("gcloud delete x")),
+                ],
+            ),
+        ),
+        (
+            "check_command an empty array",
+            "objects",
+            with(
+                first("objects"),
+                &[
+                    ("id", serde_json::json!(905)),
+                    ("locator_key", serde_json::json!("/w/c3")),
+                    ("check_command", serde_json::json!("[]")),
+                ],
+            ),
+        ),
+        (
+            "check_command a JSON array value",
+            "objects",
+            with(
+                first("objects"),
+                &[
+                    ("id", serde_json::json!(906)),
+                    ("locator_key", serde_json::json!("/w/c4")),
+                    ("check_command", serde_json::json!(["/bin/true"])),
+                ],
+            ),
+        ),
+        (
+            "check_timeout_ms zero",
+            "objects",
+            with(
+                first("objects"),
+                &[
+                    ("id", serde_json::json!(907)),
+                    ("locator_key", serde_json::json!("/w/c5")),
+                    ("check_timeout_ms", serde_json::json!(0)),
+                ],
+            ),
+        ),
     ];
     for (what, table, bad) in cases {
         let mut t = base.clone();

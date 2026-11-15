@@ -236,6 +236,9 @@ pub struct ObjectView<'a> {
     pub locator: &'a Locator,
     /// Its stored status (stage 1 admitted it).
     pub stored: Status,
+    /// Its stored commands (`cloud` only; [`ObjectCommands::NONE`]
+    /// elsewhere): the cloud plan prints the delete command (design §11).
+    pub commands: &'a crate::model::ObjectCommands,
 }
 
 /// The ports `check` may use: local reads only, no network (design §9.1
@@ -328,7 +331,8 @@ pub trait ExecHost {
     /// run.
     fn reverify(&self) -> Result<TypeCheck, BrotError>;
 
-    /// The pending signal's code (`BROT901` or `BROT902`), if any.
+    /// The pending signal's code (`BROT901`, `BROT902` or `BROT903`), if
+    /// any.
     fn interrupted(&self) -> Option<ErrorCode>;
 
     /// A test boundary of design §8.3.

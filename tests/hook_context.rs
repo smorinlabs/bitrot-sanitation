@@ -143,7 +143,12 @@ impl World {
 
     fn evaluate(&self, session: &str) {
         self.svc()
-            .blocker_evaluate(&Self::caller(session), Scope::Caller, &FakeForge::new())
+            .blocker_evaluate(
+                &Self::caller(session),
+                Scope::Caller,
+                &FakeForge::new(),
+                bitrot_sanitation_core::service::NO_CHECKS,
+            )
             .unwrap();
     }
 
@@ -722,7 +727,12 @@ fn a_repeated_opencode_root_session_created_is_idempotent() {
         .id;
     w.fs.remove("/w/gate");
     w.svc()
-        .blocker_evaluate(&caller, Scope::Caller, &FakeForge::new())
+        .blocker_evaluate(
+            &caller,
+            Scope::Caller,
+            &FakeForge::new(),
+            bitrot_sanitation_core::service::NO_CHECKS,
+        )
         .unwrap();
 
     let created = r#"{"data":{"sessionID":"ses_R"}}"#;
@@ -788,7 +798,12 @@ fn a_refresh_past_its_deadline_records_what_it_checked() {
         .expire_after(1);
     let (done, left) = w
         .svc()
-        .blocker_refresh(&World::caller("A"), Scope::Caller, &forge)
+        .blocker_refresh(
+            &World::caller("A"),
+            Scope::Caller,
+            &forge,
+            bitrot_sanitation_core::service::NO_CHECKS,
+        )
         .unwrap();
     // The deadline passes during the second call: that check is cut.
     assert_eq!(forge.calls(), [pr(12), pr(13)]);
@@ -804,7 +819,12 @@ fn a_refresh_past_its_deadline_records_what_it_checked() {
         .pr(&pr(13), PrState::Merged)
         .expire_after(1);
     w.svc()
-        .blocker_refresh(&World::caller("A"), Scope::Caller, &next)
+        .blocker_refresh(
+            &World::caller("A"),
+            Scope::Caller,
+            &next,
+            bitrot_sanitation_core::service::NO_CHECKS,
+        )
         .unwrap();
     assert_eq!(next.calls()[0], pr(13));
     assert_eq!(row(k13).state, BlockerState::Satisfied);
@@ -815,7 +835,12 @@ fn a_refresh_past_its_deadline_records_what_it_checked() {
     signal.pr(&pr(15), PrState::Merged).cancel_after(1);
     let e = w
         .svc()
-        .blocker_refresh(&World::caller("A"), Scope::Caller, &signal)
+        .blocker_refresh(
+            &World::caller("A"),
+            Scope::Caller,
+            &signal,
+            bitrot_sanitation_core::service::NO_CHECKS,
+        )
         .unwrap_err();
     assert_eq!(e.code, bitrot_sanitation_core::ErrorCode::Interrupted);
     assert_eq!(row(k15).last_evaluated_at, None);

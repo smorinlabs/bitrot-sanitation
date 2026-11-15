@@ -74,6 +74,7 @@ mod tests {
             id: ObjectId(3),
             locator: &loc,
             stored: Status::Active,
+            commands: &crate::model::ObjectCommands::NONE,
         };
         assert!(check(&obj, &w.check_ports()).unwrap().passes());
         plan_clean(&obj, &w.plan_ports())

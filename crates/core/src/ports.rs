@@ -201,10 +201,18 @@ pub trait ForgePort: Send + Sync {
     /// The forge tool is missing, not authenticated, or failed.
     fn pr_state(&self, url: &str) -> io::Result<PrState>;
 
-    /// Whether the user asked to stop (SIGINT or SIGTERM): evaluation
+    /// Whether the user asked to stop (SIGINT, SIGTERM or SIGHUP): evaluation
     /// checks it between blockers and then writes nothing.
     fn cancelled(&self) -> bool {
         false
+    }
+
+    /// The pending signal's code (`BROT901`, `BROT902` or `BROT903`) when
+    /// [`cancelled`](Self::cancelled), so an operation stopped by it exits
+    /// with that signal's status (P06 review m3). The default, for a port
+    /// that cannot tell which signal, is `BROT901`.
+    fn signal(&self) -> Option<crate::ErrorCode> {
+        self.cancelled().then_some(crate::ErrorCode::Interrupted)
     }
 
     /// Whether the session-start refresh's own deadline has passed
@@ -342,6 +350,77 @@ pub trait RefreshPort {
 pub trait HarnessConfigPort: Send + Sync {
     /// What `harness`'s configuration says about the brot hook.
     fn hook_config(&self, harness: crate::model::Harness) -> crate::harness_config::HookConfig;
+}
+
+/// How much of each output stream a check command keeps: the rest is read
+/// and dropped, so a chatty command cannot stall or fill the action log
+/// (design §11).
+pub const CHECK_OUTPUT_LIMIT: usize = 4096;
+
+/// How a command run by [`CommandPort`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandExit {
+    /// It exited with this status.
+    Code(i32),
+    /// A signal ended it (its number, when known).
+    Signal(Option<i32>),
+    /// It ran past its timeout and was killed.
+    TimedOut,
+    /// A pending SIGINT, SIGTERM or SIGHUP stopped it; it was killed.
+    Interrupted,
+    /// A signal was already pending, so it was never started (round 2,
+    /// N7): not a run, and never logged as one.
+    Cancelled,
+    /// It could not be started (for example, no such program).
+    NotStarted(String),
+    /// It ran past its timeout, and killing its process group failed or it
+    /// did not exit within a bounded wait after SIGKILL (P06 review F16).
+    KillFailed(String),
+    /// brot refused to start it, for this reason (its program is not an
+    /// absolute path: P06 review F2).
+    Refused(String),
+}
+
+/// One run of a user-supplied command (FR-CLOUD-6, 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRun {
+    /// How it ended.
+    pub exit: CommandExit,
+    /// How long it ran.
+    pub duration: std::time::Duration,
+    /// Standard output, at most [`CHECK_OUTPUT_LIMIT`] bytes, lossily
+    /// decoded.
+    pub stdout: String,
+    /// Standard error, likewise bounded.
+    pub stderr: String,
+    /// Whether either stream had more than the limit.
+    pub truncated: bool,
+    /// The working directory it ran in, when known.
+    pub cwd: Option<String>,
+    /// The program that ran, as the runner resolved it (symlinks
+    /// followed), when known.
+    pub program: Option<String>,
+}
+
+/// Runs a user-supplied check command (design §1.2, §11; FR-CLOUD-7):
+/// an argument vector, never a shell; stdin is null; stdout and stderr are
+/// captured, bounded, and returned for the action log only; the command is
+/// killed at `timeout`. Infallible: every failure is a [`CommandExit`].
+///
+/// Deliberately absent from [`Ports`], [`EvalPorts`], `Services` and the
+/// hook's ports: only the commands FR-CLOUD-6 names (on-demand
+/// evaluation, `doctor --fix`, `object mark-cleaned`) are handed one, as an
+/// explicit argument, so no hook code path can reach it (FR-CLOUD-7d).
+pub trait CommandPort: Send + Sync {
+    /// Run `argv[0]` with the arguments `argv[1..]`.
+    fn run(&self, argv: &[String], timeout: std::time::Duration) -> CommandRun;
+
+    /// The pending signal's code (`BROT901`, `BROT902` or `BROT903`), if
+    /// the port can tell: what a run ended `Interrupted` or `Cancelled`
+    /// stops the operation with (P06 review m3). `None` means `BROT901`.
+    fn signal(&self) -> Option<crate::ErrorCode> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -781,10 +860,11 @@ pub trait LockPort: Send + Sync {
 /// A held signal deferral; dropping it ends the deferral.
 pub trait SignalDeferral {}
 
-/// SIGINT and SIGTERM, as the process boundary records them (design §9.1
+/// SIGINT, SIGTERM and SIGHUP, as the process boundary records them (design §9.1
 /// "Signals").
 pub trait SignalPort: Send + Sync {
-    /// The pending signal's code (`BROT901` or `BROT902`), if any.
+    /// The pending signal's code (`BROT901`, `BROT902` or `BROT903`), if
+    /// any.
     fn pending(&self) -> Option<crate::ErrorCode>;
 
     /// Until the guard drops, a pending signal neither fails a commit nor

@@ -502,6 +502,7 @@ fn view(loc: &Locator) -> ObjectView<'_> {
         id: ID,
         locator: loc,
         stored: Status::Active,
+        commands: &bitrot_sanitation_core::model::ObjectCommands::NONE,
     }
 }
 

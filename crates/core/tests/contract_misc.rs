@@ -33,12 +33,14 @@ fn custom_meets_the_object_type_contract() {
                 mode: DeleteMode::Quarantine,
                 cleared: vec![RefusalKey::NoCheck],
                 post: Post::Unchanged,
+                commands: bitrot_sanitation_core::model::ObjectCommands::NONE,
             }],
         },
     );
 }
 
-/// No check; the plan only prints, takes no claim and changes nothing.
+/// No check; the plan only prints the stored delete command (design §11),
+/// takes no claim and changes nothing.
 #[test]
 fn cloud_meets_the_object_type_contract() {
     let raw = || RawLocator::new("gcp/proj/us-central1/run.service/api", "/w");
@@ -62,6 +64,12 @@ fn cloud_meets_the_object_type_contract() {
                 mode: DeleteMode::Quarantine,
                 cleared: Vec::new(),
                 post: Post::Unchanged,
+                commands: bitrot_sanitation_core::model::ObjectCommands {
+                    delete_command: Some(
+                        r#"["gcloud","run","services","delete","api"]"#.to_owned(),
+                    ),
+                    ..bitrot_sanitation_core::model::ObjectCommands::NONE
+                },
             }],
         },
     );

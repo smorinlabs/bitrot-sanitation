@@ -87,3 +87,28 @@ pub fn isolated_cwd() -> PathBuf {
     std::fs::create_dir_all(&dir).expect("create cwd");
     std::fs::canonicalize(&dir).expect("canonicalize cwd")
 }
+
+/// Set object `id`'s check command (`argv_json`, JSON text) in the database
+/// at `db` the way `brot object update --check-command` run by a human
+/// records it: the column, and the `update` action naming it on this
+/// database's machine. A binary test has no terminal, so it cannot be
+/// `human` through the CLI; brot refuses to run a check command no such
+/// action set (P06 review round 2, F3).
+pub fn set_check_as_human(db: &std::path::Path, id: i64, argv_json: &str) {
+    let conn = rusqlite::Connection::open(db).expect("open the test database");
+    let n = conn
+        .execute(
+            "UPDATE objects SET check_command = ?1 WHERE id = ?2",
+            rusqlite::params![argv_json, id],
+        )
+        .expect("set the column");
+    assert_eq!(n, 1, "no object {id}");
+    let detail = format!("{{\"check_command\":{argv_json}}}");
+    conn.execute(
+        "INSERT INTO action_log (ts, action, object_id, trust, hostname, machine_id, os_user, \
+         brot_version, detail) VALUES ('2026-11-14T00:00:00.000Z', 'update', ?1, 'human', 'host', \
+         (SELECT value FROM meta WHERE key = 'machine_id'), 'user', 'test', ?2)",
+        rusqlite::params![id, detail],
+    )
+    .expect("record the update");
+}

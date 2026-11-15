@@ -5,6 +5,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 mod clean;
+mod cloud;
 pub mod commands;
 mod db;
 mod doctor;
@@ -171,6 +172,10 @@ pub struct Runtime<'a> {
     pub init_logging: &'a dyn Fn(Option<LogLevel>),
     /// Forge port (network); only evaluating commands use it.
     pub forge: &'a dyn ForgePort,
+    /// Runs check commands (design §11); `None` where none may run (the
+    /// session-start refresh child). Only `blocker evaluate`, `doctor
+    /// --fix` and `object mark-cleaned` are handed it (FR-CLOUD-6).
+    pub command: Option<&'a dyn bitrot_sanitation_core::ports::CommandPort>,
     /// Writes one warning line to stderr (the library owns no stream).
     pub warn: &'a dyn Fn(&str),
     /// Loads the effective configuration (design §13) from the
@@ -459,11 +464,21 @@ where
         )
         .collect();
     let origin = origin_from_argv(&argv);
+    // The pre-run notice obeys `-q` for every command that runs check
+    // commands, as `doctor`'s warnings do.
+    let quiet = g.quiet;
+    let notice = |line: &str| {
+        if !quiet {
+            (rt.warn)(line);
+        }
+    };
     let call = Call {
         caller: &caller,
+        notice: &notice,
         cwd: rt.env.cwd.as_deref(),
         origin: &origin,
         forge: rt.forge,
+        command: rt.command,
         config: &config,
         files: rt.dump_files,
         liveness: rt.liveness,
@@ -624,6 +639,9 @@ pub fn render_failure(
 
 #[cfg(test)]
 mod tests_support;
+
+#[cfg(test)]
+mod tests_cloud;
 
 #[cfg(test)]
 mod tests {

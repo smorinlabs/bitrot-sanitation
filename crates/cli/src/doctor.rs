@@ -12,8 +12,9 @@ use bitrot_sanitation_core::context::Caller;
 use bitrot_sanitation_core::harness_config::{Declaration, Trust};
 use bitrot_sanitation_core::ports::Ports;
 use bitrot_sanitation_core::service::{
-    Attribution, AttributionSection, DatabaseCheck, DoctorReport, DoctorRequest, HarnessHooks,
-    HooksSection, ObjectCheck, SchemaCheck, SchemaState, Scope, Services,
+    Attribution, AttributionSection, Checks, DatabaseCheck, DoctorReport, DoctorRequest,
+    HarnessHooks, HooksSection, ObjectCheck, REPORT_ONLY_SKIPS_CHECKS, SchemaCheck, SchemaState,
+    Scope, Services,
 };
 use bitrot_sanitation_core::store::Store;
 use serde_json::{Value, json};
@@ -85,6 +86,11 @@ pub(crate) fn run(
     let report = svc.doctor(
         caller,
         &DoctorRequest {
+            checks: match (a.fix, rt.command) {
+                (true, Some(port)) => Checks::Run(port, &warn),
+                (true, None) => Checks::Skip("check commands do not run in this process"),
+                (false, _) => Checks::Skip(REPORT_ONLY_SKIPS_CHECKS),
+            },
             scope: if a.all { Scope::All } else { Scope::Caller },
             object: a.object,
             types: a.type_.iter().map(|t| t.type_key().to_owned()).collect(),

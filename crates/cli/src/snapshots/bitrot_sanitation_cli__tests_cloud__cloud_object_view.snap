@@ -1,0 +1,107 @@
+---
+source: crates/cli/src/tests_cloud.rs
+expression: v
+---
+{
+  "object": {
+    "blockers": [],
+    "check_command": [
+      "/opt/stub/check-api",
+      "a b;c|$(touch x)"
+    ],
+    "check_timeout_ms": 45000,
+    "created_at": "2026-11-12T09:00:00.000Z",
+    "delete_command": [
+      "gcloud",
+      "run",
+      "services",
+      "delete",
+      "api",
+      "--project",
+      "my-proj",
+      "--region",
+      "us-central1"
+    ],
+    "depended_on_by": [],
+    "depends_on": [],
+    "history": [
+      {
+        "action": "register",
+        "brot_version": "0.2.0",
+        "detail": {
+          "created": true,
+          "registration": "reg_1",
+          "source": "human"
+        },
+        "harness": null,
+        "hostname": "host-a",
+        "id": "act_1",
+        "machine_id": "00000000-0000-4000-8000-000000000000",
+        "os_user": "s",
+        "session": null,
+        "trust": "human",
+        "ts": "2026-11-12T09:00:00.000Z"
+      },
+      {
+        "action": "update",
+        "brot_version": "0.2.0",
+        "detail": {
+          "check_command": [
+            "/opt/stub/check-api",
+            "a b;c|$(touch x)"
+          ],
+          "check_timeout_ms": 45000,
+          "delete_command": [
+            "gcloud",
+            "run",
+            "services",
+            "delete",
+            "api",
+            "--project",
+            "my-proj",
+            "--region",
+            "us-central1"
+          ]
+        },
+        "harness": null,
+        "hostname": "host-a",
+        "id": "act_2",
+        "machine_id": "00000000-0000-4000-8000-000000000000",
+        "os_user": "s",
+        "session": null,
+        "trust": "human",
+        "ts": "2026-11-12T09:00:00.000Z"
+      }
+    ],
+    "id": "obj_1",
+    "locator": "gcp/my-proj/us-central1/run.service/api",
+    "locator_fields": {
+      "account": "my-proj",
+      "provider": "gcp",
+      "region": "us-central1",
+      "resource_id": "api",
+      "resource_type": "run.service"
+    },
+    "needs_validation": false,
+    "notes": [],
+    "open_blockers": 0,
+    "orphaned": false,
+    "registration_list": [
+      {
+        "created_at": "2026-11-12T09:00:00.000Z",
+        "id": "reg_1",
+        "origin": "argv:brot object register --type cloud --provider gcp --account my-proj --region us-central1 --resource-type run.service --resource-id api --delete-command '[\"gcloud\",\"run\",\"services\",\"delete\",\"api\",\"--project\",\"my-proj\",\"--region\",\"us-central1\"]' --check-command '[\"/opt/stub/check-api\",\"a b;c|$(touch x)\"]' --check-timeout 45s",
+        "session": null,
+        "source": "human"
+      }
+    ],
+    "registrations": 1,
+    "status": "active",
+    "status_checked_at": "2026-11-12T09:00:00.000Z",
+    "status_reason": "registered",
+    "subtype": null,
+    "trust": "human",
+    "type": "cloud",
+    "updated_at": "2026-11-12T09:00:00.000Z"
+  }
+}

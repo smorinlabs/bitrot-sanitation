@@ -128,9 +128,9 @@ fn io(context: &Path, e: &std::io::Error) -> BrotError {
     BrotError::new(ErrorCode::Io, format!("{}: {e}", context.display()))
 }
 
-/// A pending SIGINT or SIGTERM, as a seam reports it.
+/// A pending SIGINT, SIGTERM or SIGHUP, as a seam reports it.
 fn is_signal(e: &BrotError) -> bool {
-    matches!(e.code, ErrorCode::Interrupted | ErrorCode::Terminated)
+    e.code.is_signal()
 }
 
 fn not_cleanable(message: String) -> BrotError {

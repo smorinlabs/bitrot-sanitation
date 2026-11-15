@@ -77,7 +77,50 @@ pub struct PlanView {
     pub unused_overrides: Vec<RefusalKey>,
     /// Whether the object's sessions read as orphaned (step 2f).
     pub orphaned: bool,
+    /// Who set the printed command (a cloud object's delete command,
+    /// design §11); absent for every other plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_source: Option<CommandSource>,
+    /// The blockers step 2c did not evaluate, because evaluating them
+    /// would run a check command, which `object clean` never does (design
+    /// §9.3, §11): their stored state stands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_evaluated: Vec<NotEvaluated>,
 }
+
+/// Who set a printed command, from the action log (design §11, P06 review
+/// F3, F4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommandSource {
+    /// The setter of the current command; `null` when not recorded.
+    pub set_by: Option<crate::service::SetBy>,
+    /// When the current setter is not a human: the newest earlier `human`
+    /// setter of this object's command, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub earlier_human_set_by: Option<crate::service::SetBy>,
+}
+
+/// A blocker step 2c left as it was (design §9.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NotEvaluated {
+    /// The blocker.
+    pub blocker: crate::model::BlockerId,
+    /// Its condition and reference, as `blocker list` shows them.
+    pub condition: String,
+    /// Its stored state, which stands.
+    pub state: crate::model::BlockerState,
+    /// When it was last evaluated (`null`: never, for example a state set
+    /// by hand or by an import).
+    pub last_evaluated_at: Option<String>,
+    /// That evaluation's result (`true`, `false`, `unknown`).
+    pub last_result: Option<String>,
+    /// Why it was not evaluated.
+    pub reason: String,
+}
+
+/// Why a printed command has no `run:` line (P06 review F1, round 2).
+pub const UNSHOWABLE: &str = "cannot be shown on one line (an argument holds a character \
+     outside printable ASCII); the exact argument vector is `argv` in -o json";
 
 /// An effect's printed form: its name and fields.
 #[must_use]
@@ -118,9 +161,12 @@ pub fn effect_view(e: &Effect) -> Value {
         }),
         Effect::GhPrClose { url } => json!({ "effect": e.name(), "url": url }),
         Effect::MarkOnly => json!({ "effect": e.name() }),
+        // One line that, pasted into sh, bash or zsh, runs exactly `argv`;
+        // `null` when no such line can show it (design §11).
         Effect::PrintCommand { argv, then } => json!({
             "effect": e.name(),
-            "command": shell_words::join(argv),
+            "command": crate::cloud::display_command(argv),
+            "argv": argv,
             "then": then,
         }),
     }
@@ -212,6 +258,8 @@ pub fn build(v: &ViewInput<'_>) -> PlanView {
             .collect(),
         unused_overrides: v.gate.unused.clone(),
         orphaned: v.orphaned,
+        command_source: None,
+        not_evaluated: Vec::new(),
     }
 }
 
@@ -222,12 +270,25 @@ pub fn lines(p: &PlanView) -> Vec<String> {
     for e in &p.effects {
         let name = e["effect"].as_str().unwrap_or_default();
         if name == "PrintCommand" {
-            // brot runs nothing: the quoted command, then what to do after
-            // it, one line each (the `then` text may hold several).
-            out.push(format!(
-                "  run: {}",
-                e["command"].as_str().unwrap_or_default()
-            ));
+            // brot runs nothing: the quoted command, who set it, then what
+            // to do after it, one line each (the `then` text may hold
+            // several).
+            match e["command"].as_str() {
+                Some(c) => out.push(format!("  run: {c}")),
+                None => out.push(format!("  run: {UNSHOWABLE}")),
+            }
+            if let Some(src) = &p.command_source {
+                match &src.set_by {
+                    Some(s) => out.push(format!("  set by: {}", s.describe())),
+                    None => out.push("  set by: not recorded".to_owned()),
+                }
+                if let Some(h) = &src.earlier_human_set_by {
+                    out.push(format!(
+                        "  note: a human set an earlier delete command ({}); it was changed since",
+                        h.describe()
+                    ));
+                }
+            }
             for l in e["then"].as_str().unwrap_or_default().lines() {
                 out.push(format!("  then: {l}"));
             }
@@ -283,6 +344,12 @@ pub fn lines(p: &PlanView) -> Vec<String> {
     }
     for k in &p.unused_overrides {
         out.push(format!("  unused override: {k}"));
+    }
+    for b in &p.not_evaluated {
+        out.push(format!(
+            "  blocker {} ({}, {}): not evaluated: {}",
+            b.blocker, b.condition, b.state, b.reason
+        ));
     }
     if p.orphaned {
         out.push("  sessions: orphaned".to_owned());

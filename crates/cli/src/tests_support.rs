@@ -35,6 +35,8 @@ pub struct Harness {
     pub opens: std::cell::Cell<usize>,
     /// The harnesses' configuration, for `doctor`.
     pub harness_config: FakeHarnessConfig,
+    /// Check commands (design §11).
+    pub command: bitrot_sanitation_core::fakes::FakeCommand,
     /// P05: argument-level git.
     pub git_run: FakeGitRun,
     /// P05: forge effects.
@@ -90,6 +92,7 @@ impl Harness {
             filesystem: Some("apfs".to_owned()),
             opens: std::cell::Cell::new(0),
             harness_config: FakeHarnessConfig::new(),
+            command: bitrot_sanitation_core::fakes::FakeCommand::new(),
             git_run: FakeGitRun::new(),
             forge_effects: FakeForgeEffects::new(),
             trash: FakeTrash::new(),
@@ -184,6 +187,7 @@ impl Harness {
             open_store: &open,
             init_logging: &|_| {},
             forge: &self.forge,
+            command: Some(&self.command),
             warn: &|w| self.warnings.borrow_mut().push(w.to_owned()),
             load_config: &load_config,
             dump_files: &self.files,
@@ -1624,8 +1628,8 @@ fn an_unknown_last_check_is_shown_as_unknown() {
     );
 }
 
-/// Follow-up 3: a signal during doctor's evaluation fails with BROT901
-/// (exit 130; 143 for SIGTERM, set by the facade), prints no report, and
+/// Follow-up 3: a signal during doctor's evaluation fails with its own
+/// code (exit 130; 143 for SIGTERM, 129 for SIGHUP), prints no report, and
 /// writes nothing.
 #[test]
 fn a_cancelled_doctor_prints_and_writes_nothing() {

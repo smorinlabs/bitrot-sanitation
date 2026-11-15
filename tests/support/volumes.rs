@@ -548,6 +548,7 @@ impl Real {
                     id,
                     locator: &loc,
                     stored: Status::Active,
+                    commands: &bitrot_sanitation_core::model::ObjectCommands::NONE,
                 },
                 mode,
                 &PlanPorts {

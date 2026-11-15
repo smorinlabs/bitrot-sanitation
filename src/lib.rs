@@ -5,6 +5,7 @@
 
 pub mod adapters;
 pub mod clean_env;
+pub mod command;
 pub mod config;
 pub mod crash;
 pub mod dbio;

@@ -15,6 +15,7 @@ use crate::clean::{
     PlannedCapture, Refusal, Root, TypeCheck,
 };
 use crate::dbio::Snapshot;
+use crate::error::ErrorCode;
 use crate::fakes::FakeLiveness;
 use crate::model::{Action, NewObject, ObjectRow, QuarantineState, Source, Status};
 use crate::ports::{LockMode, LockName, Ports};
@@ -780,12 +781,17 @@ fn ts14_step_10d_refuses_when_its_rows_are_missing() {
 }
 
 /// P05-TS14: a signal before the claim claims nothing; after the claim and
-/// before the point of no return it releases with `BROT901`/`BROT902`;
+/// before the point of no return it releases with `BROT901`, `BROT902` or
+/// (P06) `BROT903`;
 /// after the point of no return step 10d commits and the result still
 /// carries the signal.
 #[test]
 fn ts14_signals_before_and_after_the_point_of_no_return() {
-    for signal in [ErrorCode::Interrupted, ErrorCode::Terminated] {
+    for signal in [
+        ErrorCode::Interrupted,
+        ErrorCode::Terminated,
+        ErrorCode::HangUp,
+    ] {
         for (point, claimed) in [
             (Checkpoint::AfterLock, false),
             (Checkpoint::AfterClaim, true),
@@ -1406,4 +1412,238 @@ fn ts09_a_restore_in_progress_under_a_root_refuses_the_claim() {
             assert!(r.is_ok(), "{original} started={started}: {r:?}");
         }
     }
+}
+
+/// Merge of P05 and P06: SIGHUP (`BROT903`, exit 129) is a signal like the
+/// other two in a batch: it stops the batch, outranks every other failure,
+/// and keeps its own exit status instead of the batch's 1.
+#[test]
+fn a_hangup_stops_a_batch_like_the_other_signals() {
+    for signal in [
+        ErrorCode::Interrupted,
+        ErrorCode::Terminated,
+        ErrorCode::HangUp,
+    ] {
+        let w = World::new();
+        let a = w.scripted(Status::Active);
+        let b = w.insert("scripted", "s2", &[("value", "s2")], Status::Active);
+        let c = w.insert("scripted", "s3", &[("value", "s3")], Status::Active);
+        let sig = w.cw.signals.clone();
+        w.cw.checkpoints.at(Checkpoint::AfterLock, move || {
+            sig.raise(signal);
+        });
+        let report = w.clean(&[a, b, c], &Flags::default()).unwrap();
+        assert_eq!(report.objects.len(), 1, "{signal:?}: the batch stopped");
+        assert_eq!(report.exit_error().unwrap().code, signal);
+        assert_eq!(report.exit_status(), None, "the signal's own status");
+    }
+}
+
+/// P06 review m3: a signal during step 2c stops the clean with the pending
+/// signal's own code (`BROT901` to `BROT903`), so a batch whose earlier
+/// object already committed still exits 130, 143 or 129.
+#[test]
+fn a_signal_during_step_2c_keeps_its_own_code() {
+    const PR: &str = "https://github.com/o/x/pull/12";
+    for code in [
+        crate::ErrorCode::Interrupted,
+        crate::ErrorCode::Terminated,
+        crate::ErrorCode::HangUp,
+    ] {
+        let w = World::new();
+        let id = w.scripted(Status::Active);
+        w.svc()
+            .blocker_add(
+                &w.caller,
+                id,
+                &BlockerSpec::Checked {
+                    condition: crate::model::ConditionKind::PrMergedOrClosed,
+                    reference: PR.to_owned(),
+                    base: None,
+                },
+                Path::new("/w"),
+            )
+            .unwrap();
+        w.cw.forge.pr(PR, crate::ports::PrState::Merged);
+        w.cw.forge.cancel_after(1).with_signal(code);
+        let e = w.clean_one(id, &Flags::default()).unwrap_err();
+        assert_eq!(e.code, code, "{}", e.message);
+    }
+}
+
+/// A `file` object at `/w/tree/a` with one `cloud-gone` blocker in
+/// `state`, last evaluated `age` before now (`None`: never; a negative age
+/// is in the future; [`UNREADABLE`]: a time that cannot be parsed).
+fn unevaluated(state: crate::model::BlockerState, age: Option<i64>) -> (World, ObjectId) {
+    let w = World::new();
+    let at = age.filter(|a| *a != UNREADABLE).map(|secs| {
+        crate::model::format_ts(
+            crate::ports::Clock::now(&w.cw.clock)
+                .checked_sub(jiff::SignedDuration::from_secs(secs))
+                .unwrap(),
+        )
+    });
+    // Written into a scratch store first, so a blocker satisfied by hand
+    // (or by an import) can lose its evaluation time, then imported.
+    let scratch = InMemoryStore::new();
+    let id = store::write(&scratch, |tx| {
+        let id = tx.insert_object(&NewObject {
+            type_key: "file".to_owned(),
+            subtype: None,
+            locator_key: "file:/w/tree/a".to_owned(),
+            locator_json: r#"{"path":"/w/tree/a"}"#.to_owned(),
+            status: if state == crate::model::BlockerState::Open {
+                Status::Blocked
+            } else {
+                Status::Active
+            },
+            needs_validation: false,
+            status_reason: "seeded".to_owned(),
+            now: "2026-01-01T00:00:00Z".to_owned(),
+        })?;
+        let b = tx.insert_blocker(
+            id,
+            &crate::model::NewBlocker {
+                kind: crate::model::BlockerKind::Checked,
+                condition: Some(crate::model::ConditionKind::CloudGone),
+                reference: Some("gcp/p/r/t/api".to_owned()),
+                text: None,
+            },
+            None,
+            "2026-01-01T00:00:00Z",
+        )?;
+        if state != crate::model::BlockerState::Open {
+            tx.record_evaluation(
+                b,
+                "true",
+                state,
+                at.as_deref().unwrap_or("2026-01-01T00:00:00Z"),
+            )?;
+        }
+        Ok(id)
+    })
+    .unwrap();
+    let mut tables = store::read(&scratch, |r| r.snapshot()).unwrap().tables;
+    tables.remove("meta");
+    let edit = match age {
+        None => Some(Value::Null),
+        Some(UNREADABLE) => Some(Value::String("yesterday-ish".to_owned())),
+        Some(_) => None,
+    };
+    if let Some(v) = edit {
+        for row in tables.get_mut("blockers").unwrap() {
+            row.insert("last_evaluated_at".to_owned(), v.clone());
+        }
+    }
+    store::write(&*w.store, |tx| tx.import_tables(&tables)).unwrap();
+    (w, id)
+}
+
+const UNEVALUATED: RefusalKey = RefusalKey::UnevaluatedBlocker;
+
+/// The `age` of [`unevaluated`] whose stored time cannot be parsed.
+const UNREADABLE: i64 = i64::MIN;
+
+/// P06 review M1 (owner decision A): a claiming plan whose satisfied
+/// `cloud-gone` blocker step 2c did not evaluate refuses with the
+/// overridable `BROT503:unevaluated-blocker` unless its stored answer is
+/// fresh (evaluated less than 10 minutes ago, by the injected clock).
+/// Never evaluated, older, and in the future refuse; the override clears
+/// each, and the `override` action records the cleared key.
+#[test]
+fn m1_a_stale_unevaluated_blocker_refuses_unless_overridden() {
+    use crate::model::BlockerState::Satisfied;
+    // Fresh (9 minutes): the clean passes, and the real run's plan still
+    // lists the blocker as not evaluated.
+    let (w, id) = unevaluated(Satisfied, Some(9 * 60));
+    let r = w.clean_one(id, &Flags::default()).unwrap();
+    assert!(r.error.is_none(), "{r:?}");
+    let lines = crate::clean::plan_view::lines(r.plan.as_ref().unwrap());
+    assert!(
+        lines.iter().any(|l| l.contains("not evaluated")),
+        "{lines:?}"
+    );
+    assert_eq!(w.row(id).status, Status::Quarantined);
+
+    for (age, said) in [
+        (Some(11 * 60), "evaluated 11 min ago"),
+        (Some(2 * 3600), "evaluated 2 h ago"),
+        (None, "never evaluated"),
+        (Some(-60), "in the future"),
+        (Some(UNREADABLE), "cannot be read"),
+    ] {
+        let (w, id) = unevaluated(Satisfied, age);
+        let before = w.snapshot();
+        for flags in [Flags::default(), dry()] {
+            let e = match w.clean_one(id, &flags) {
+                Err(e) => e,
+                Ok(r) => r.error.expect("refused"),
+            };
+            assert_eq!(e.code, ErrorCode::NotCleanable, "{age:?}");
+            assert!(e.message.contains("BROT503:unevaluated-blocker"), "{e:?}");
+            assert!(
+                e.message
+                    .contains("blk_1 (cloud-gone gcp/p/r/t/api, satisfied"),
+                "{e:?}"
+            );
+            assert!(e.message.contains(said), "{age:?}: {}", e.message);
+            assert!(e.message.contains("10 minutes"), "{}", e.message);
+            let hint = e.hint.unwrap();
+            assert!(hint.contains("brot blocker evaluate --all"), "{hint}");
+            assert!(
+                hint.contains("--force-agent --reason '…' --override BROT503:unevaluated-blocker"),
+                "{hint}"
+            );
+        }
+        assert_eq!(w.snapshot(), before, "{age:?}: nothing written");
+
+        let r = w.clean_one(id, &cleared(&[UNEVALUATED])).unwrap();
+        assert!(r.error.is_none(), "{age:?}: {r:?}");
+        assert_eq!(w.row(id).status, Status::Quarantined, "{age:?}");
+        let o = w.actions(id, Action::Override);
+        assert_eq!(o.len(), 1, "{age:?}");
+        assert_eq!(
+            o[0]["cleared"],
+            serde_json::json!(["BROT503:unevaluated-blocker"])
+        );
+    }
+}
+
+/// P06 review M1: an open blocker of that kind still refuses at stage 3,
+/// and no override clears it; a print-only plan is not affected.
+#[test]
+fn m1_an_open_one_refuses_as_before_and_a_print_only_plan_is_unaffected() {
+    use crate::model::BlockerState::{Open, Satisfied};
+    let (w, id) = unevaluated(Open, None);
+    for flags in [Flags::default(), cleared(&[UNEVALUATED])] {
+        let e = w.clean_one(id, &flags).unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotCleanable);
+        assert!(e.message.contains("unresolved blocker"), "{}", e.message);
+    }
+    assert_eq!(w.row(id).status, Status::Blocked);
+
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.script().plan = CleanPlan::only(Effect::PrintCommand {
+        argv: vec!["/bin/echo".to_owned(), "x".to_owned()],
+        then: "brot object mark-cleaned obj_1".to_owned(),
+    });
+    store::write(&*w.store, |tx| {
+        let b = tx.insert_blocker(
+            id,
+            &crate::model::NewBlocker {
+                kind: crate::model::BlockerKind::Checked,
+                condition: Some(crate::model::ConditionKind::CloudGone),
+                reference: Some("gcp/p/r/t/api".to_owned()),
+                text: None,
+            },
+            None,
+            "2026-01-01T00:00:00Z",
+        )?;
+        tx.record_evaluation(b, "true", Satisfied, "2026-01-01T00:00:00Z")
+    })
+    .unwrap();
+    let r = w.clean_one(id, &Flags::default()).unwrap();
+    assert_eq!(r.outcome, "printed");
+    assert!(r.error.is_none(), "{r:?}");
 }

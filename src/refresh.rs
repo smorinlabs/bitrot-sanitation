@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bitrot_sanitation_core::model::SessionId;
 use bitrot_sanitation_core::ports::{ForgePort, PrState, RefreshPort};
 
-use crate::adapters::{Cancel, GhCli};
+use crate::adapters::GhCli;
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 
 /// How long the refresh child may run before its watchdog stops it.
@@ -117,8 +117,8 @@ fn append_line(path: &Path, text: &str, at: jiff::Timestamp) {
 pub struct DeadlineForge {
     /// `gh`, cancelled by a signal or the deadline.
     pub inner: GhCli,
-    /// Whether a SIGINT or SIGTERM is pending.
-    pub signalled: Cancel,
+    /// The pending SIGINT, SIGTERM or SIGHUP, as its code.
+    pub signalled: crate::command::SignalCode,
     /// Set by the watchdog at the deadline.
     pub expired: Arc<AtomicBool>,
 }
@@ -129,6 +129,10 @@ impl ForgePort for DeadlineForge {
     }
 
     fn cancelled(&self) -> bool {
+        (self.signalled)().is_some()
+    }
+
+    fn signal(&self) -> Option<bitrot_sanitation_core::ErrorCode> {
         (self.signalled)()
     }
 

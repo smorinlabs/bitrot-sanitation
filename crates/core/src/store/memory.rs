@@ -15,9 +15,10 @@ use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     Action, ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState,
     CLAIM_PRIOR_STATUSES, ClaimRow, Harness, HookEventRow, Liveness, NewBlocker, NewObject,
-    NewQuarantineItem, NoteRow, ObjectId, ObjectLinkRow, ObjectRow, QuarantineItemId,
-    QuarantineMarker, QuarantineRow, QuarantineState, RegistrationId, RegistrationRow, SessionEnd,
-    SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
+    NewQuarantineItem, NoteRow, ObjectCommands, ObjectId, ObjectLinkRow, ObjectRow,
+    QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState, RegistrationId,
+    RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
+    StartSource, StatusUpdate,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -400,6 +401,7 @@ impl StoreTx for State {
             status_reason: o.status_reason.clone(),
             created_at: o.now.clone(),
             updated_at: o.now.clone(),
+            commands: ObjectCommands::default(),
         });
         Ok(id)
     }
@@ -698,6 +700,22 @@ impl StoreTx for State {
 
     fn set_last_fyi(&mut self, id: SessionId, at: &str) -> StoreResult<()> {
         self.session_mut(id)?.last_fyi_at = Some(at.to_owned());
+        Ok(())
+    }
+
+    fn set_commands(
+        &mut self,
+        id: ObjectId,
+        commands: &ObjectCommands,
+        now: &str,
+    ) -> StoreResult<()> {
+        let o = self
+            .objects
+            .iter_mut()
+            .find(|o| o.id == id)
+            .ok_or_else(|| constraint(format!("no object {id}")))?;
+        o.commands = commands.clone();
+        o.updated_at = now.to_owned();
         Ok(())
     }
 

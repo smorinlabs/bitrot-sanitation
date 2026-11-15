@@ -85,6 +85,7 @@ fn ts01_remote_branch_meets_the_object_type_contract() {
                 mode: DeleteMode::Quarantine,
                 cleared: Vec::new(),
                 post: Post::Unchanged,
+                commands: bitrot_sanitation_core::model::ObjectCommands::NONE,
             }],
         },
     );
@@ -193,6 +194,7 @@ fn ts01_local_branch_clean_case() {
                 mode: DeleteMode::Quarantine,
                 cleared: Vec::new(),
                 post: Post::Gone,
+                commands: bitrot_sanitation_core::model::ObjectCommands::NONE,
             }],
         },
     );
@@ -223,6 +225,7 @@ fn ts01_pr_meets_the_object_type_contract() {
                     mode: DeleteMode::Quarantine,
                     cleared: Vec::new(),
                     post: Post::Unchanged,
+                    commands: bitrot_sanitation_core::model::ObjectCommands::NONE,
                 },
                 CleanCase {
                     label: "merged",
@@ -231,6 +234,7 @@ fn ts01_pr_meets_the_object_type_contract() {
                     mode: DeleteMode::Quarantine,
                     cleared: Vec::new(),
                     post: Post::Unchanged,
+                    commands: bitrot_sanitation_core::model::ObjectCommands::NONE,
                 },
                 CleanCase {
                     label: "closed",
@@ -239,6 +243,7 @@ fn ts01_pr_meets_the_object_type_contract() {
                     mode: DeleteMode::Hard,
                     cleared: Vec::new(),
                     post: Post::Unchanged,
+                    commands: bitrot_sanitation_core::model::ObjectCommands::NONE,
                 },
             ],
         },

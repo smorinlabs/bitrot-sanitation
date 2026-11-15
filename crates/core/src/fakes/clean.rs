@@ -174,7 +174,7 @@ impl FakeSignals {
         Self::default()
     }
 
-    /// A SIGINT (`BROT901`) or SIGTERM (`BROT902`) arrives.
+    /// A SIGINT (`BROT901`), SIGTERM (`BROT902`) or SIGHUP (`BROT903`) arrives.
     pub fn raise(&self, code: ErrorCode) -> &Self {
         *self.pending.lock().expect("fake signals") = Some(code);
         self

@@ -1,8 +1,9 @@
 //! `brot` entry point: the process boundary (R67; design §1.3, §14).
 //!
-//! Signals (design §14): a SIGINT or SIGTERM ends a blocked wait, and a
-//! write transaction that has not committed rolls back; the command then
-//! exits 130 or 143. A signal that arrives once a write has committed, or
+//! Signals (design §14): a SIGINT, SIGTERM or SIGHUP ends a blocked wait,
+//! and a write transaction that has not committed rolls back; the command
+//! then exits 130, 143 or 129. The `check-run` entry of a check command a
+//! signal interrupted is still written ([`Store::write_record`]). A signal that arrives once a write has committed, or
 //! during a command that otherwise succeeds, is ignored: the command keeps
 //! its normal exit status. Otherwise the precedence is a broken result
 //! pipe, then a classified failure, then anything unexpected.
@@ -48,6 +49,7 @@ use bitrot_sanitation_core::{BrotError, ErrorCode};
 struct Signals {
     interrupt: Arc<AtomicBool>,
     terminate: Arc<AtomicBool>,
+    hangup: Arc<AtomicBool>,
     deferred: Arc<AtomicUsize>,
 }
 
@@ -78,14 +80,18 @@ impl Signals {
         let signals = Self {
             interrupt: Arc::new(AtomicBool::new(false)),
             terminate: Arc::new(AtomicBool::new(false)),
+            hangup: Arc::new(AtomicBool::new(false)),
             deferred: Arc::new(AtomicUsize::new(0)),
         };
         #[cfg(unix)]
         {
-            use signal_hook::consts::{SIGINT, SIGTERM};
+            use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
             // Registration failure leaves the default disposition in place.
             let _ = signal_hook::flag::register(SIGINT, Arc::clone(&signals.interrupt));
             let _ = signal_hook::flag::register(SIGTERM, Arc::clone(&signals.terminate));
+            // SIGHUP is handled like SIGTERM (P06 review F5): a check
+            // command's group is killed and its run recorded.
+            let _ = signal_hook::flag::register(SIGHUP, Arc::clone(&signals.hangup));
         }
         signals
     }
@@ -105,6 +111,8 @@ impl Signals {
             Some(ErrorCode::Interrupted)
         } else if self.terminate.load(Ordering::Relaxed) {
             Some(ErrorCode::Terminated)
+        } else if self.hangup.load(Ordering::Relaxed) {
+            Some(ErrorCode::HangUp)
         } else {
             None
         }
@@ -142,6 +150,15 @@ impl Store for Guarded {
         self.committed.store(true, Ordering::SeqCst);
         Ok(())
     }
+
+    /// Commits even with a signal pending, and is not the command's
+    /// committed write (see [`Store::write_record`]).
+    fn write_record(
+        &self,
+        f: &mut dyn FnMut(&mut dyn StoreTx) -> StoreResult<()>,
+    ) -> StoreResult<()> {
+        self.inner.write(f)
+    }
 }
 
 /// The signal exit status to use in place of the command's own, if any:
@@ -171,6 +188,9 @@ type Prompt = dyn Fn(&str) -> Result<bool, BrotError>;
 struct Parts {
     env: CallEnv,
     forge: DeadlineForge,
+    /// `None` for the session-start refresh child: it runs no check
+    /// command (design §11, FR-CLOUD-7d).
+    command: Option<bitrot_sanitation::command::SystemProcess>,
     refresh_child: bool,
     types: TypeRegistry,
     host: HostFacts,
@@ -312,10 +332,16 @@ fn runtime_parts(
             }),
             signalled: {
                 let watch = signals.clone();
-                Arc::new(move || watch.pending().is_some())
+                Arc::new(move || watch.pending())
             },
             expired: Arc::clone(expired),
         },
+        command: (!refresh_child).then(|| {
+            let watch = signals.clone();
+            bitrot_sanitation::command::SystemProcess::with_signal(Arc::new(move || {
+                watch.pending()
+            }))
+        }),
         refresh_child,
         types,
         host: host_facts(BUILD_INFO.version),
@@ -344,7 +370,7 @@ fn runtime_parts(
 }
 
 /// Stage 9's prompt (design §9.1; R8.1): the question on stderr, one line
-/// from stdin; only `y` or `yes` consents. A SIGINT or SIGTERM ends it at
+/// from stdin; only `y` or `yes` consents. A SIGINT, SIGTERM or SIGHUP ends it at
 /// once (review 2, R2-N4): `read_line` restarts after a signal, so the line
 /// is read on a helper thread and the wait for it checks the signal flag in
 /// short slices. The thread stays blocked on stdin; the process exits soon.
@@ -463,6 +489,10 @@ impl Parts {
             open_store: self.open.as_ref(),
             init_logging: &logging::init,
             forge: &self.forge,
+            command: self
+                .command
+                .as_ref()
+                .map(|c| c as &dyn bitrot_sanitation_core::ports::CommandPort),
             warn: if self.refresh_child {
                 // The refresh child's stderr is null: its warnings (no
                 // paths) go to `hook.log`, and to stderr too for a run by
@@ -607,6 +637,7 @@ mod tests {
         Signals {
             interrupt: Arc::new(AtomicBool::new(false)),
             terminate: Arc::new(AtomicBool::new(false)),
+            hangup: Arc::new(AtomicBool::new(false)),
             deferred: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -616,7 +647,11 @@ mod tests {
     /// before any signal decides as before.
     #[test]
     fn a_signal_ends_the_prompt_while_the_read_blocks() {
-        for code in [ErrorCode::Interrupted, ErrorCode::Terminated] {
+        for code in [
+            ErrorCode::Interrupted,
+            ErrorCode::Terminated,
+            ErrorCode::HangUp,
+        ] {
             let flag = Arc::new(AtomicBool::new(false));
             let (f2, mut err) = (Arc::clone(&flag), Vec::new());
             let raise = std::thread::spawn(move || {
@@ -703,13 +738,17 @@ mod tests {
     fn signal_exit_only_replaces_an_uncommitted_failure() {
         let int = Some(ErrorCode::Interrupted);
         let term = Some(ErrorCode::Terminated);
+        let hup = Some(ErrorCode::HangUp);
         // Interrupted before any commit: the signal's status.
         assert_eq!(signal_exit(int, false, false), int);
         assert_eq!(signal_exit(term, false, false), term);
+        assert_eq!(signal_exit(hup, false, false), hup);
         // After a commit, or when the command succeeded: ignored.
         assert_eq!(signal_exit(int, false, true), None);
         assert_eq!(signal_exit(int, true, true), None);
         assert_eq!(signal_exit(term, true, false), None);
+        assert_eq!(signal_exit(hup, false, true), None);
+        assert_eq!(signal_exit(hup, true, false), None);
         // No signal: the command's own status.
         assert_eq!(signal_exit(None, false, false), None);
     }
@@ -756,15 +795,19 @@ mod tests {
 
     #[test]
     fn guarded_write_rolls_back_once_a_signal_is_pending() {
-        for (flag, code) in [(0, ErrorCode::Interrupted), (1, ErrorCode::Terminated)] {
+        for (flag, code) in [
+            (0, ErrorCode::Interrupted),
+            (1, ErrorCode::Terminated),
+            (2, ErrorCode::HangUp),
+        ] {
             let s = signals();
             let (store, committed) = guarded(&s);
             let err = store
                 .write(&mut |tx| {
-                    let flag = if flag == 0 {
-                        &s.interrupt
-                    } else {
-                        &s.terminate
+                    let flag = match flag {
+                        0 => &s.interrupt,
+                        1 => &s.terminate,
+                        _ => &s.hangup,
                     };
                     flag.store(true, Ordering::SeqCst);
                     add_session(tx)
@@ -780,10 +823,20 @@ mod tests {
     /// does not claim that nothing was written.
     #[test]
     fn guarded_write_after_a_commit_does_not_say_nothing_was_written() {
-        let s = signals();
-        let (store, committed) = guarded(&s);
+        for (flag, code) in [(0, ErrorCode::Terminated), (1, ErrorCode::HangUp)] {
+            let s = signals();
+            guarded_write_after_a_commit(
+                &s,
+                if flag == 0 { &s.terminate } else { &s.hangup },
+                code,
+            );
+        }
+    }
+
+    fn guarded_write_after_a_commit(s: &Signals, flag: &AtomicBool, code: ErrorCode) {
+        let (store, committed) = guarded(s);
         store.write(&mut add_session).unwrap();
-        s.terminate.store(true, Ordering::SeqCst);
+        flag.store(true, Ordering::SeqCst);
         let err = store
             .write(&mut |tx| {
                 tx.insert_session(
@@ -795,7 +848,7 @@ mod tests {
                 .map(drop)
             })
             .unwrap_err();
-        assert_eq!(err.code, ErrorCode::Terminated);
+        assert_eq!(err.code, code);
         assert!(committed.load(Ordering::SeqCst));
         assert!(
             !err.message.contains("nothing was written"),
@@ -814,13 +867,44 @@ mod tests {
     /// roll a write back; the pipeline checks it at its own points.
     #[test]
     fn guarded_write_commits_while_a_deferral_is_held() {
-        let s = signals();
-        let (store, committed) = guarded(&s);
-        s.interrupt.store(true, Ordering::SeqCst);
-        let deferral = SignalPort::defer(&s);
+        for (flag, code) in [(0, ErrorCode::Interrupted), (1, ErrorCode::HangUp)] {
+            let s = signals();
+            deferral_holds(&s, if flag == 0 { &s.interrupt } else { &s.hangup }, code);
+        }
+    }
+
+    /// P06 review m3: the forge and the command port `main` builds report
+    /// the pending signal's own code, so a stopped operation exits 130, 143
+    /// or 129 even after an earlier commit.
+    #[test]
+    fn the_built_ports_report_which_signal_is_pending() {
+        use bitrot_sanitation_core::ports::{CommandPort, ForgePort};
+        for (pick, code) in [
+            (0, ErrorCode::Interrupted),
+            (1, ErrorCode::Terminated),
+            (2, ErrorCode::HangUp),
+        ] {
+            let s = signals();
+            let parts = runtime_parts(
+                &s,
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicBool::new(false)),
+                false,
+            );
+            assert_eq!(parts.forge.signal(), None);
+            [&s.interrupt, &s.terminate, &s.hangup][pick].store(true, Ordering::SeqCst);
+            assert_eq!(parts.forge.signal(), Some(code));
+            assert_eq!(parts.command.as_ref().unwrap().signal(), Some(code));
+        }
+    }
+
+    fn deferral_holds(s: &Signals, flag: &AtomicBool, code: ErrorCode) {
+        let (store, committed) = guarded(s);
+        flag.store(true, Ordering::SeqCst);
+        let deferral = SignalPort::defer(s);
         store.write(&mut add_session).unwrap();
         assert!(committed.load(Ordering::SeqCst));
-        assert_eq!(SignalPort::pending(&s), Some(ErrorCode::Interrupted));
+        assert_eq!(SignalPort::pending(s), Some(code));
         drop(deferral);
         assert_eq!(s.deferred.load(Ordering::SeqCst), 0);
         assert!(

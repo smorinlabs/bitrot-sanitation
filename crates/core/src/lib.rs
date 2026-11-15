@@ -4,6 +4,7 @@
 //! reads no environment (R67 layering; design §1.3).
 
 pub mod clean;
+pub mod cloud;
 pub mod config;
 pub mod context;
 pub mod dbio;

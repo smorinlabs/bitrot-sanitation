@@ -221,6 +221,7 @@ impl World {
             id,
             locator: &loc,
             stored: o.status,
+            commands: &crate::model::ObjectCommands::NONE,
         };
         let mid = store::read(&self.store, |r| r.machine_id()).unwrap();
         let plan_ports = PlanPorts {
@@ -1753,6 +1754,7 @@ fn ts14_marker_failures_and_a_stop_mid_hard() {
                 id,
                 locator: &loc,
                 stored: o.status,
+                commands: &crate::model::ObjectCommands::NONE,
             },
             DeleteMode::Quarantine,
             &pp,

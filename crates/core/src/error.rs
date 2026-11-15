@@ -20,6 +20,8 @@ pub enum Exit {
     Interrupted = 130,
     /// Terminated by SIGTERM.
     Terminated = 143,
+    /// Hung up by SIGHUP (128 + 1).
+    HangUp = 129,
 }
 
 impl Exit {
@@ -79,6 +81,8 @@ pub enum ErrorCode {
     Interrupted,
     /// Terminated by SIGTERM.
     Terminated,
+    /// Hung up by SIGHUP (P06 review F5).
+    HangUp,
     /// Something changed since it was checked (P05): a locator's form, the
     /// walk of a root, a quarantine item's identity, or a restore target's
     /// volume (design §9, §14).
@@ -110,6 +114,7 @@ impl ErrorCode {
         ErrorCode::CleanClaimRefused,
         ErrorCode::Interrupted,
         ErrorCode::Terminated,
+        ErrorCode::HangUp,
         ErrorCode::TargetChanged,
     ];
 
@@ -139,8 +144,19 @@ impl ErrorCode {
             ErrorCode::CleanClaimRefused => "BROT508",
             ErrorCode::Interrupted => "BROT901",
             ErrorCode::Terminated => "BROT902",
+            ErrorCode::HangUp => "BROT903",
             ErrorCode::TargetChanged => "BROT509",
         }
+    }
+
+    /// Whether a signal stopped the command: SIGINT, SIGTERM or SIGHUP
+    /// (`BROT901` to `BROT903`). All three are handled alike everywhere.
+    #[must_use]
+    pub const fn is_signal(self) -> bool {
+        matches!(
+            self,
+            ErrorCode::Interrupted | ErrorCode::Terminated | ErrorCode::HangUp
+        )
     }
 
     /// The exit class this code maps to.
@@ -169,6 +185,7 @@ impl ErrorCode {
             | ErrorCode::TargetChanged => Exit::Conflict,
             ErrorCode::Interrupted => Exit::Interrupted,
             ErrorCode::Terminated => Exit::Terminated,
+            ErrorCode::HangUp => Exit::HangUp,
         }
     }
 }
@@ -238,6 +255,7 @@ mod tests {
         ("BROT508", 5),
         ("BROT901", 130),
         ("BROT902", 143),
+        ("BROT903", 129),
         ("BROT509", 5),
     ];
 

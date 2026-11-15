@@ -12,7 +12,7 @@ use crate::ports::EntryStat;
 
 macro_rules! refusal_keys {
     ($($(#[$doc:meta])* $variant:ident => ($code:ident, $text:literal, $never:literal, $force:literal)),+ $(,)?) => {
-        /// The fourteen refusal keys of design §9.2.
+        /// The fifteen refusal keys of design §9.2.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub enum RefusalKey {
             $($(#[$doc])* $variant),+
@@ -31,7 +31,8 @@ macro_rules! refusal_keys {
                 }
             }
 
-            /// The code the refusal carries: `BROT504` or `BROT506`.
+            /// The code the refusal carries: `BROT503`, `BROT504` or
+            /// `BROT506`.
             #[must_use]
             pub const fn code(self) -> ErrorCode {
                 match self {
@@ -74,6 +75,9 @@ refusal_keys! {
     NoCheck => (TypeCheckRefused, "BROT504:no-check", false, false),
     /// A symlink in a recursive delete points outside the root (step 6b).
     EscapingSymlink => (SanityRefused, "BROT506:escaping-symlink", false, false),
+    /// A claiming plan's `satisfied` blocker that step 2c did not evaluate
+    /// (a `cloud-gone` one), with no fresh stored answer (P06 review M1).
+    UnevaluatedBlocker => (NotCleanable, "BROT503:unevaluated-blocker", false, false),
     /// The worktree is locked.
     Locked => (TypeCheckRefused, "BROT504:locked", true, false),
     /// An `assume-unchanged` or present `skip-worktree` entry.
@@ -555,7 +559,7 @@ mod tests {
 
     #[test]
     fn the_catalog_matches_design_9_2() {
-        assert_eq!(RefusalKey::ALL.len(), 14);
+        assert_eq!(RefusalKey::ALL.len(), 15);
         let never: Vec<_> = RefusalKey::ALL
             .iter()
             .filter(|k| k.never_overridable())

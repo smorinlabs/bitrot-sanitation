@@ -1,5 +1,6 @@
-//! `cloud` (design §2, FR-CLOUD-1, record only in P02):
+//! `cloud` (design §2, §11; FR-CLOUD-1 to 7):
 //! `provider/account-or-project/region/resource-type/resource-id`.
+//! P06 adds the stored delete and check commands (design §11).
 
 use super::{
     CheckPorts, Condition, Existence, Locator, ObjectType, ObjectView, PlanPorts, RawLocator, Tri,
@@ -61,7 +62,9 @@ impl ObjectType for CloudType {
         &[ConditionKind::CloudGone]
     }
 
-    /// No check command runs before P06, so the answer is always unknown.
+    /// The type itself runs no check command: `cloud-gone` is answered by
+    /// the service, which holds the command and runs it only where design
+    /// §11 allows (FR-CLOUD-6). Reached directly, the answer is unknown.
     fn evaluate(&self, cond: &Condition<'_>, _ports: &EvalPorts<'_>) -> Tri {
         if cond.kind != ConditionKind::CloudGone {
             return super::not_declared(self.key(), cond.kind);
@@ -78,22 +81,38 @@ impl ObjectType for CloudType {
         Ok(TypeCheck::pass())
     }
 
-    /// `PrintCommand` only (FR-CLOUD-3): brot takes no claim and writes no
-    /// status. No delete command can be registered before P06, so the
-    /// plan prints none and names the resource for a person to delete.
+    /// `PrintCommand` only (FR-CLOUD-3, design §11): the stored delete
+    /// command, which brot prints and never runs; brot takes no claim and
+    /// writes no status. The person runs it, then `object mark-cleaned`.
+    ///
+    /// # Errors
+    /// `BROT503` when the object has no delete command (one registered
+    /// before P06): there is nothing to print.
     fn plan_clean(
         &self,
         obj: &ObjectView<'_>,
         _mode: DeleteMode,
         _ports: &PlanPorts<'_>,
     ) -> Result<CleanPlan, BrotError> {
+        let id = obj.id;
+        let Some(argv) = obj
+            .commands
+            .delete_command
+            .as_deref()
+            .and_then(crate::cloud::stored_argv)
+        else {
+            return Err(BrotError::new(
+                crate::error::ErrorCode::NotCleanable,
+                format!("{id} has no delete command recorded"),
+            )
+            .with_hint(format!(
+                "set one with 'brot object update {id} --delete-command \
+                 '[\"…\"]'', or delete it yourself and run 'brot object mark-cleaned {id}'"
+            )));
+        };
         Ok(CleanPlan::only(Effect::PrintCommand {
-            argv: Vec::new(),
-            then: format!(
-                "delete {} yourself, then run: brot object mark-cleaned {}",
-                obj.locator.display(),
-                obj.id
-            ),
+            argv,
+            then: format!("brot object mark-cleaned {id}"),
         }))
     }
 }

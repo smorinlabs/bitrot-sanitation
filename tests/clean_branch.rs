@@ -557,6 +557,7 @@ mod slow {
             id: ObjectId(7),
             locator: loc,
             stored: Status::Active,
+            commands: &bitrot_sanitation_core::model::ObjectCommands::NONE,
         }
     }
 

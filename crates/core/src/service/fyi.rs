@@ -68,7 +68,8 @@ pub struct SessionFyi {
     /// Open `agent` blockers, by blocker ID.
     pub open_agent: Vec<FyiItem>,
     /// Open or satisfied `checked` blockers in scope that an evaluation
-    /// would check: the background refresh has work only when non-zero.
+    /// would check, other than `cloud-gone` (the refresh runs no check
+    /// command): the background refresh has work only when non-zero.
     pub checked: usize,
 }
 
@@ -119,7 +120,12 @@ pub fn session_fyi(r: &dyn StoreRead, session: SessionId) -> Result<SessionFyi, 
         .filter(|o| o.status.is_outstanding())
         .collect();
     let mut fyi = SessionFyi {
-        checked: evaluation_candidates(r, &objects)?.len(),
+        // The refresh runs no check command (design §11), so a
+        // `cloud-gone` blocker alone does not start one.
+        checked: evaluation_candidates(r, &objects)?
+            .iter()
+            .filter(|b| b.condition != Some(crate::model::ConditionKind::CloudGone))
+            .count(),
         since,
         ..SessionFyi::default()
     };

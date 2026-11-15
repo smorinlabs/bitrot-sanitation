@@ -12,12 +12,14 @@ use std::path::Path;
 use serde_json::json;
 
 use super::Services;
+use super::cloud::{CLEAN_SKIPS_CHECKS, Checks, CloudChecks};
 use super::evaluate::{Timed, evaluation_candidates, next_state, object_cleaned};
 use crate::clean::TypeCheck;
+use crate::clean::plan_view::NotEvaluated;
 use crate::config::Config;
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
-use crate::model::{Action, BlockerState, ObjectRow, Status};
+use crate::model::{Action, BlockerState, ConditionKind, ObjectRow, Status};
 use crate::ports::{EvalPorts, LivenessPort, LockMode, LockName, LockPort};
 use crate::status::{StatusFacts, derive_status};
 use crate::store;
@@ -54,6 +56,9 @@ pub struct Fresh {
     pub check: TypeCheck,
     /// Whether the object's sessions read as orphaned (step 2f).
     pub orphaned: bool,
+    /// The blockers step 2c left out because evaluating them would run a
+    /// check command (design §9.3, §11); their stored state stands.
+    pub not_evaluated: Vec<crate::clean::plan_view::NotEvaluated>,
 }
 
 /// The types whose existence cannot be checked locally by their nature:
@@ -128,17 +133,42 @@ impl Services<'_> {
             )));
         }
 
-        // 2c.
-        let candidates = store::read(self.store, |r| {
+        // 2c. `object clean` runs no check command, in a real run or a dry
+        // run (design §11: FR-CLOUD-6 names where one runs). A `cloud-gone`
+        // blocker is answered only by one, so it is left out: not
+        // evaluated, its state and last result unchanged, and listed in the
+        // plan. It is not counted below, so it is not "could not be
+        // evaluated" either.
+        let mut candidates = store::read(self.store, |r| {
             evaluation_candidates(r, std::slice::from_ref(row))
         })?;
+        let not_evaluated: Vec<NotEvaluated> = candidates
+            .iter()
+            .filter(|b| b.condition == Some(ConditionKind::CloudGone))
+            .map(|b| NotEvaluated {
+                blocker: b.id,
+                condition: format!(
+                    "{} {}",
+                    ConditionKind::CloudGone,
+                    b.reference.as_deref().unwrap_or_default()
+                ),
+                state: b.state,
+                last_evaluated_at: b.last_evaluated_at.clone(),
+                last_result: b.last_result.clone(),
+                reason: CLEAN_SKIPS_CHECKS.to_owned(),
+            })
+            .collect();
+        candidates.retain(|b| b.condition != Some(ConditionKind::CloudGone));
         let wanted = candidates.len();
-        let timed = self.evaluate_timed(candidates, deps.eval.forge);
+        let cloud = CloudChecks::new(
+            Checks::Skip(CLEAN_SKIPS_CHECKS),
+            deps.caller,
+            "object-clean",
+            &[],
+        );
+        let timed = self.evaluate_timed(candidates, deps.eval.forge, &cloud);
         if deps.eval.forge.cancelled() {
-            return Err(BrotError::new(
-                ErrorCode::Interrupted,
-                "interrupted; nothing was written",
-            ));
+            return Err(cloud.stopped(deps.eval.forge, "interrupted; nothing was written"));
         }
         if timed.len() < wanted {
             // A blocker left unchecked proves nothing about its state.
@@ -182,6 +212,7 @@ impl Services<'_> {
                 id: row.id,
                 locator: &stored,
                 stored: row.status,
+                commands: &row.commands,
             };
             let check = t.check(&view, &deps.check)?;
             if row.status == Status::Ready && !check.passes() {
@@ -250,6 +281,7 @@ impl Services<'_> {
             needs_validation,
             check,
             orphaned,
+            not_evaluated,
         })
     }
 

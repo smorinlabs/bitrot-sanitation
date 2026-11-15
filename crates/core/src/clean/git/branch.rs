@@ -487,6 +487,7 @@ mod tests {
             id: ObjectId(1),
             locator: &loc,
             stored: Status::Active,
+            commands: &crate::model::ObjectCommands::NONE,
         };
         check(&obj, &w.check_ports()).unwrap()
     }
@@ -497,6 +498,7 @@ mod tests {
             id: ObjectId(1),
             locator: &loc,
             stored: Status::Active,
+            commands: &crate::model::ObjectCommands::NONE,
         };
         plan_clean(&obj, &w.plan_ports()).unwrap()
     }
@@ -739,6 +741,7 @@ mod tests {
             id: ObjectId(1),
             locator: &locator(),
             stored: Status::Active,
+            commands: &crate::model::ObjectCommands::NONE,
         })
         .unwrap();
         assert_eq!(
@@ -840,6 +843,7 @@ mod tests {
             id: ObjectId(1),
             locator: &loc,
             stored: Status::Active,
+            commands: &crate::model::ObjectCommands::NONE,
         };
         let e = check(&obj, &w.check_ports()).unwrap_err();
         assert_eq!(e.code, ErrorCode::TargetChanged);
@@ -1018,6 +1022,7 @@ mod tests {
             id: ObjectId(1),
             locator: &loc,
             stored: Status::Active,
+            commands: &crate::model::ObjectCommands::NONE,
         };
         let e = check(&obj, &w.check_ports()).unwrap_err();
         assert_eq!(e.code, ErrorCode::ExternalTool);
@@ -1054,6 +1059,7 @@ mod tests {
             id: ObjectId(1),
             locator: &loc,
             stored: Status::Active,
+            commands: &crate::model::ObjectCommands::NONE,
         };
         let e = check(&obj, &w2.check_ports()).unwrap_err();
         assert_eq!(e.code, ErrorCode::ExternalTool);

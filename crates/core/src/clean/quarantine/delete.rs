@@ -43,7 +43,7 @@ pub(crate) struct Hooks<'h> {
 /// # Errors
 /// `BROT509` when the evidence is unavailable; `BROT505` at a mount;
 /// `BROT101` when an entry cannot be deleted (the deletion stops there and
-/// the row stays as it is); `BROT901`/`BROT902` on a signal.
+/// the row stays as it is); `BROT901` to `BROT903` on a signal.
 pub fn delete_payload(
     row: &QuarantineRow,
     ports: &CleanPorts<'_>,

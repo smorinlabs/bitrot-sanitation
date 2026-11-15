@@ -104,6 +104,7 @@ fn request<'a>(
     warn: &'a dyn Fn(&str),
 ) -> DoctorRequest<'a> {
     DoctorRequest {
+        checks: crate::service::NO_CHECKS,
         scope: Scope::All,
         object: None,
         types: Vec::new(),

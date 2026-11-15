@@ -116,6 +116,7 @@ fn run_check(w: &ContractWorld) -> Result<TypeCheck, BrotError> {
         id: ObjectId(9),
         locator: &loc,
         stored: ObjStatus::Active,
+        commands: &crate::model::ObjectCommands::NONE,
     };
     check_with(&obj, &w.check_ports(), complete)
 }
@@ -134,6 +135,7 @@ fn plan(w: &ContractWorld) -> CleanPlan {
         id: ObjectId(9),
         locator: &loc,
         stored: ObjStatus::Active,
+        commands: &crate::model::ObjectCommands::NONE,
     };
     plan_with(&obj, &w.plan_ports(), next_ref).unwrap()
 }
@@ -328,6 +330,7 @@ fn ts11_partial_clone_walks_head_and_every_private_ref_in_the_common_dir() {
         id: ObjectId(9),
         locator: &loc,
         stored: ObjStatus::Active,
+        commands: &crate::model::ObjectCommands::NONE,
     };
     let c = check_with(&obj, &w.check_ports(), incomplete).unwrap();
     assert_eq!(c.keys(), [RefusalKey::PartialClone]);

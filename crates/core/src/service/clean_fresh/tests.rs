@@ -333,7 +333,12 @@ fn ts04_a_satisfied_blocker_false_again_reopens_and_refuses() {
     w.block_on_pr(id);
     w.cw.forge.pr(PR, PrState::Merged);
     w.svc()
-        .blocker_evaluate(&w.caller, Scope::All, &w.cw.forge)
+        .blocker_evaluate(
+            &w.caller,
+            Scope::All,
+            &w.cw.forge,
+            crate::service::NO_CHECKS,
+        )
         .unwrap();
     assert_eq!(w.row(id).status, Status::Active);
     w.cw.forge.pr(PR, PrState::Open);

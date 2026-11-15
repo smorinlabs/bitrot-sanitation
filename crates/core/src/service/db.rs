@@ -27,6 +27,9 @@ pub struct ImportReport {
     pub source_machine_id: String,
     /// The `import` action-log entry.
     pub action: ActionId,
+    /// Objects whose check command was dropped: an imported command never
+    /// runs until a human sets it on this machine (FR-CLOUD-7a).
+    pub check_commands_dropped: Vec<ObjectId>,
 }
 
 /// `db prune`.
@@ -104,6 +107,24 @@ impl Services<'_> {
     /// failure.
     pub fn db_import(&self, caller: &Caller, dump: &Dump) -> Result<ImportReport, BrotError> {
         crate::dbio::check_ids(&dump.tables)?;
+        // A caller that may not set a delete command may not import one
+        // either (design §11; P06 review F9).
+        let carries_delete = dump
+            .tables
+            .get("objects")
+            .into_iter()
+            .flatten()
+            .any(|r| r.get("delete_command").is_some_and(|v| !v.is_null()));
+        if carries_delete && !caller.source.is_explicit() {
+            return Err(BrotError::new(
+                ErrorCode::TrustRefused,
+                format!(
+                    "a {} caller cannot import delete commands; an agent or a human must",
+                    caller.source
+                ),
+            )
+            .with_hint("run the import from an agent session or a terminal"));
+        }
         let mut tables = dump.tables.clone();
         let rows: BTreeMap<String, usize> = tables
             .iter()
@@ -114,6 +135,8 @@ impl Services<'_> {
         if let Some(meta) = tables.get_mut("meta") {
             meta.retain(|r| crate::dbio::id_floor(r).is_some());
         }
+        let dropped = drop_check_commands(&mut tables);
+        let dropped_ids: Vec<ObjectId> = dropped.iter().map(|(id, _)| *id).collect();
         store::write(self.store, |tx| {
             let target = tx.snapshot()?;
             // An older export imports when no migration since changed a
@@ -145,6 +168,10 @@ impl Services<'_> {
                     "source_machine_id": dump.machine_id,
                     "source_brot_version": dump.brot_version,
                     "rows": rows,
+                    "check_commands_dropped": dropped
+                        .iter()
+                        .map(|(id, argv)| json!({"object": id, "check_command": argv}))
+                        .collect::<Vec<_>>(),
                 }),
                 &now,
             )?;
@@ -153,6 +180,7 @@ impl Services<'_> {
                 exported_at: dump.exported_at.clone(),
                 source_machine_id: dump.machine_id.clone(),
                 action,
+                check_commands_dropped: dropped_ids.clone(),
             })
         })
     }
@@ -257,6 +285,32 @@ impl Services<'_> {
     }
 }
 
+/// Clear `check_command` and `check_timeout_ms` on every exported object
+/// row (design §11, as built P06): a check command is run by brot, so one
+/// written on another machine, or edited in the file, must not run here
+/// until a human sets it again (FR-CLOUD-7a). Returns each object whose
+/// command was dropped, with the command as exported (`null` when it was
+/// not JSON), for the `import` action and the report. The delete command
+/// stays: it is only ever printed.
+fn drop_check_commands(tables: &mut crate::dbio::Tables) -> Vec<(ObjectId, serde_json::Value)> {
+    let mut dropped = Vec::new();
+    for row in tables.get_mut("objects").into_iter().flatten() {
+        let command = row.remove("check_command");
+        row.remove("check_timeout_ms");
+        let Some(command) = command.filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let argv = command
+            .as_str()
+            .and_then(|t| serde_json::from_str(t).ok())
+            .unwrap_or(serde_json::Value::Null);
+        if let Some(id) = row.get("id").and_then(serde_json::Value::as_i64) {
+            dropped.push((ObjectId(id), argv));
+        }
+    }
+    dropped
+}
+
 fn summaries(r: &dyn StoreRead, ids: &[ObjectId]) -> Result<Vec<ObjectSummary>, BrotError> {
     ids.iter()
         .filter_map(|id| r.object(*id).transpose())
@@ -358,8 +412,10 @@ mod tests {
         let a = register(&svc, "a", false, w);
         let b = register(&svc, "b", false, w);
         let c = register(&svc, "c", true, w);
-        svc.object_mark_cleaned(&agent(), a, None).expect("clean a");
-        svc.object_mark_cleaned(&agent(), b, None).expect("clean b");
+        svc.object_mark_cleaned(&agent(), a, None, crate::service::NO_CHECKS)
+            .expect("clean a");
+        svc.object_mark_cleaned(&agent(), b, None, crate::service::NO_CHECKS)
+            .expect("clean b");
         (a, b, c)
     }
 
@@ -410,6 +466,92 @@ mod tests {
         let last = import.last().expect("an action");
         assert_eq!(last.action, Action::Import);
         assert_eq!(last.id, Some(report.action));
+    }
+
+    /// Review F9: a caller that may not set a delete command (hook,
+    /// unattributed) may not import one either: `BROT402`, nothing loaded.
+    #[test]
+    fn importing_delete_commands_needs_an_explicit_caller() {
+        let w = World::new();
+        let from = InMemoryStore::new();
+        let (_, _, c) = seeded(&w, &from);
+        crate::store::write(&from, |tx| {
+            tx.set_commands(
+                c,
+                &crate::model::ObjectCommands {
+                    delete_command: Some(r#"["gcloud","delete","x"]"#.to_owned()),
+                    ..crate::model::ObjectCommands::default()
+                },
+                "2026-11-12T09:00:00.000Z",
+            )
+        })
+        .expect("seed");
+        let dump = w.svc(&from).db_export().expect("export");
+        for source in [Source::Unattributed, Source::Hook] {
+            let to = InMemoryStore::new();
+            let caller = Caller {
+                session: None,
+                source,
+            };
+            let e = w.svc(&to).db_import(&caller, &dump).expect_err("refused");
+            assert_eq!(e.code, ErrorCode::TrustRefused, "{source:?}");
+            assert!(snap(&to).is_empty(), "nothing loads");
+        }
+        let plain = w
+            .svc(&InMemoryStore::new())
+            .db_export()
+            .expect("empty export");
+        let to = InMemoryStore::new();
+        w.svc(&to)
+            .db_import(&unattributed(), &plain)
+            .expect("no delete command: any caller may import");
+        let to = InMemoryStore::new();
+        w.svc(&to).db_import(&agent(), &dump).expect("an agent may");
+    }
+
+    /// P06: an imported check command never runs on this machine until a
+    /// human sets it here (FR-CLOUD-7a): import drops it, says so in the
+    /// report and the `import` action, and keeps the delete command.
+    #[test]
+    fn import_drops_check_commands_and_says_so() {
+        let w = World::new();
+        let from = InMemoryStore::with_machine_id("source-machine");
+        let (a, _, c) = seeded(&w, &from);
+        let commands = crate::model::ObjectCommands {
+            delete_command: Some(r#"["gcloud","run","services","delete","api"]"#.to_owned()),
+            check_command: Some(r#"["/Users/you/bin/check-api-gone","api"]"#.to_owned()),
+            check_timeout_ms: Some(5000),
+        };
+        crate::store::write(&from, |tx| {
+            tx.set_commands(c, &commands, "2026-11-12T09:00:00.000Z")
+        })
+        .expect("seed commands");
+        let dump = w.svc(&from).db_export().expect("export");
+        let exported = &dump.tables["objects"][2];
+        assert_eq!(
+            exported["check_command"],
+            commands.check_command.clone().unwrap()
+        );
+        assert_eq!(exported["check_timeout_ms"], 5000, "export keeps them");
+
+        let to = InMemoryStore::new();
+        let report = w.svc(&to).db_import(&agent(), &dump).expect("import");
+        let row = read(&to, |r| r.object(c)).expect("read").expect("object");
+        assert_eq!(row.commands.check_command, None);
+        assert_eq!(row.commands.check_timeout_ms, None);
+        assert_eq!(row.commands.delete_command, commands.delete_command);
+        assert_eq!(report.check_commands_dropped, vec![c]);
+        let untouched = read(&to, |r| r.object(a)).expect("read").expect("object");
+        assert_eq!(untouched.commands, crate::model::ObjectCommands::default());
+        let import = read(&to, |r| r.actions(None)).expect("actions");
+        let detail: serde_json::Value =
+            serde_json::from_str(&import.last().expect("an action").detail).expect("json");
+        assert_eq!(detail["check_commands_dropped"][0]["object"], c.to_string());
+        assert_eq!(
+            detail["check_commands_dropped"][0]["check_command"],
+            serde_json::json!(["/Users/you/bin/check-api-gone", "api"]),
+            "the dropped command is kept in the log for a human to re-set"
+        );
     }
 
     #[test]
@@ -575,7 +717,7 @@ mod tests {
         // Make the highest object prunable too, then prune every cleaned one.
         let top = register(&w.svc(&from), "top", false, &w);
         w.svc(&from)
-            .object_mark_cleaned(&agent(), top, None)
+            .object_mark_cleaned(&agent(), top, None, crate::service::NO_CHECKS)
             .expect("clean");
         let req = PruneRequest {
             cutoff: after(),

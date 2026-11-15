@@ -16,7 +16,7 @@ use crate::clean::plan_view::PlanView;
 use crate::clean::{AreaKind, RefusalKey};
 use crate::config::{Config, DeleteMode};
 use crate::context::Caller;
-use crate::error::{BrotError, ErrorCode};
+use crate::error::BrotError;
 use crate::model::{ObjectId, QuarantineItemId};
 use crate::ports::{CleanPorts, ForgePort, LivenessPort};
 
@@ -125,10 +125,7 @@ impl CleanReport {
             .iter()
             .filter_map(|o| o.error.as_ref())
             .collect();
-        if let Some(signal) = failed
-            .iter()
-            .find(|e| matches!(e.code, ErrorCode::Interrupted | ErrorCode::Terminated))
-        {
+        if let Some(signal) = failed.iter().find(|e| e.code.is_signal()) {
             return Some((*signal).clone());
         }
         let last = failed.last()?;
@@ -144,8 +141,7 @@ impl CleanReport {
     #[must_use]
     pub fn exit_status(&self) -> Option<u8> {
         let failed = || self.objects.iter().filter_map(|o| o.error.as_ref());
-        let signalled =
-            failed().any(|e| matches!(e.code, ErrorCode::Interrupted | ErrorCode::Terminated));
+        let signalled = failed().any(|e| e.code.is_signal());
         (self.batch && !self.fail_fast && !signalled && failed().next().is_some()).then_some(1)
     }
 }
@@ -206,9 +202,10 @@ impl Services<'_> {
                 Err(e) if !batch => return Err(e),
                 Err(e) => CleanResult::refused(id, e),
             };
-            let stop = result.error.as_ref().is_some_and(|e| {
-                req.fail_fast || matches!(e.code, ErrorCode::Interrupted | ErrorCode::Terminated)
-            });
+            let stop = result
+                .error
+                .as_ref()
+                .is_some_and(|e| req.fail_fast || e.code.is_signal());
             report.objects.push(result);
             if stop {
                 break;

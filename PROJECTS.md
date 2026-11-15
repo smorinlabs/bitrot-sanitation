@@ -856,37 +856,93 @@ obj_3 cleaned
 
 ---
 
-## [ ] Project P06: Cloud resources and check commands (v0.6.0)
+## [x] Project P06: Cloud resources and check commands (v0.6.0)
 **Goal/Requirement**: Cloud objects with printed delete commands and optional user-supplied check commands, under the FR-CLOUD-7 safety rules.
-- Requirements: FR-CLOUD-1 to FR-CLOUD-7; FR-OBJ-12 (with check); NFR-2a.
+- Requirements: FR-CLOUD-1 to FR-CLOUD-7; FR-OBJ-12 (with check); NFR-2 clause (a).
 - Design: §11.
+- As built: P06 was built before P05 and then merged onto it (P05 released as `v0.5.0`). `object clean` of a cloud object runs the §9 pipeline and ends in a print-only plan: it prints the delete command, takes no claim, leaves the status unchanged, and runs no check command, in a real run or a dry run (design §9.1 "As built (P06, merged onto P05)", §11).
 
 **Out of Scope**
 - Built-in provider checks and executing cloud deletes (OOS-4, Q-EXT).
 
 ### Tests & Tasks
-- [ ] [P06-TS01] Only `human` trust can set or change a check command; others exit 4 with `BROT402`
-- [ ] [P06-TS02] Check command runs as argv with no shell, honors the timeout, and maps exit 0, 1, other, and timeout to exists, gone, unknown, unknown
-- [ ] [P06-TS03] No hook code path can reach `CommandPort` (FR-CLOUD-7d)
-- [ ] [P06-TS04] `object clean` on a cloud object prints `delete_command` and executes nothing
-- [ ] [P06-TS05] After a cloud `PrintCommand` plan, the object's final status is not `cleaned`: printing the delete command proves nothing was deleted (design §6.2; Claude review "not assessed")
-- [ ] [P06-T01] Cloud registration flags (`--provider`, `--account`, `--region`, `--resource-type`, `--resource-id`, `--delete-command`, `--check-command`)
-- [ ] [P06-T02] `cloud-gone` condition, `doctor` and `mark-cleaned` integration, `check-run` logging
-- [ ] Regression Test Status
+- [x] [P06-TS01] Only `human` trust can set or change a check command; others exit 4 with `BROT402`
+      As built: `service/cloud/tests.rs` (every non-human trust, at registration, re-registration and `object update`, timeout included; nothing written), `tests_cloud.rs` and `tests/cli_cloud.rs` (no terminal: exit 4)
+- [x] [P06-TS02] Check command runs as argv with no shell, honors the timeout, and maps exit 0, 1, other, and timeout to exists, gone, unknown, unknown
+      As built: `tests/command_adapter.rs` against the real `SystemProcess` with stub scripts (shell metacharacters arrive literally and run nothing; the timeout kills the process group; output bounded; null stdin), plus the mapping in `core::cloud` and `mark-cleaned` in `service/cloud/tests.rs`
+- [x] [P06-TS03] No hook code path can reach `CommandPort` (FR-CLOUD-7d)
+      As built: structural, `tests/hook_no_commands.rs` (field-by-field destructuring of the hook's structs breaks the build if a port is added; a source scan of the hook-path modules; only `main` names `SystemProcess`); at run time, `tests/cli_cloud.rs` shows the session-start hook and refresh run no check command
+- [x] [P06-TS04] `object clean` on a cloud object prints `delete_command` and executes nothing
+      As built: the clean pipeline is handed no `CommandPort` at all, so no check command can run (structural; `service/cloud/tests.rs` asserts no `check-run` row instead, P06 integration review m5), and in `tests/cli_cloud.rs` neither the delete nor the check stub leaves its marker; status and action log unchanged. Since the merge onto P05 this runs through the pipeline (`clean_of_a_cloud_object_runs_the_pipeline_and_prints_only`), in a dry run too
+- [x] [P06-TS05] After a cloud `PrintCommand` plan, the object's final status is not `cleaned`: printing the delete command proves nothing was deleted (design §6.2; Claude review "not assessed")
+      As built: the pipeline skips stages 9 and 10 for a print-only plan; the status stays `active` (`clean_of_a_cloud_object_runs_the_pipeline_and_prints_only`, `tests/cli_cloud.rs`)
+- [x] [P06-T01] Cloud registration flags (`--provider`, `--account`, `--region`, `--resource-type`, `--resource-id`, `--delete-command`, `--check-command`)
+      As built: also `--check-timeout`; commands are JSON argv arrays (§12.1a); a new cloud object needs `--delete-command`; `object update` takes the command flags; `object view` shows them; store primitive `set_commands` in both stores (design §11)
+- [x] [P06-T02] `cloud-gone` condition, `doctor` and `mark-cleaned` integration, `check-run` logging
+      As built: `CommandPort` passed as `Checks::Run` to on-demand `blocker evaluate`, `doctor --fix` and `mark-cleaned` only; the session-start refresh and a report-only `doctor` run none; in-scope objects only, once per call; each run logged at once; `db import` drops check commands (design §11)
+- [x] [P06-T03] Review round (independent review of PR #11: 6 medium, 12 low findings)
+      As built: the printed delete command runs exactly the stored argv in sh, bash and zsh, and none is printed for an argument with a control or invisible character (F1); a check program must be an absolute path, a stored relative one never runs, and every `check-run` records `cwd` and `program` (F2); `object clean` and a line before each check run say who set the command, from the action log (F3, F4; limits of the human-only gate stated in design §11); SIGHUP is handled like SIGTERM (exit 129, `BROT903`), an interrupted run is logged once and aborts the operation (F5); the session-start test really starts a refresh (F6); lows F7–F10 and F15–F18 fixed with tests; F11 as designed, F12 documented; F13 and F14 deferred to P09. Round 2: no legitimate operation reads "not recorded" (contract case matrix, both stores), so a check command no action on this machine set (a direct database write, or one matching only an imported action) never runs and is logged as refused (F3); `-q` drops the pre-run notice in all three commands; command lines print only printable ASCII (F14 for command lines, N2, N3); an unattributed re-registration of an existing cloud object is accepted again (N6); a run never started writes no row (N7); an imported setter is reported as imported (N5), recognised by being older than the `import` action and not only by the machine ID inside the export file, which can be edited; a command named again with an unchanged value is logged when nothing on this machine recorded it, so a person can confirm a refused check command; the pseudo-terminal route stays a D-14 limit
+- [x] [P06-T04] Merge onto P05 (`main` at `v0.5.0`)
+      As built: P06's own `object clean` is gone; the `cloud` type's `plan_clean` prints the stored delete command (`ObjectView.commands`) or refuses with `BROT503` when there is none; the plan view prints every `PrintCommand` with the F1 quoting and shows `set by:`; step 2c leaves `cloud-gone` blockers out and lists them as `not evaluated`, which closes the gap the P05-TS08 line records ("no check command exists before P06"); SIGHUP is a signal like SIGINT and SIGTERM in the pipeline, the prompt, the guarded store and the exit status (`ErrorCode::is_signal`); a `doctor --fix` `gone` from a check command is not read again under the object's lock
+- [x] [P06-T05] Integration review round (P06 on P05: 1 major, 7 minor findings)
+      As built: M1 (owner decision A): a claiming plan whose `satisfied` `cloud-gone` blocker step 2c did not evaluate refuses with the overridable `BROT503:unevaluated-blocker` unless an evaluation answered it less than 10 minutes ago (`UNEVALUATED_FRESH_FOR`, injected clock; never, unreadable, future, or no-answer evaluations refuse); the hint names `brot blocker evaluate --all` and the override; the real run's report lists not-evaluated blockers. m1: a remote branch's `then:` update-ref line, push directory and fetch hint use `cloud::display_command` quoting and its withholding rule. m2: only a `cloud` object's check command runs. m3: a signal stops step 2c, `doctor`, `blocker evaluate` and a check with its own code (`ForgePort::signal`, `CommandPort::signal`). m4: `BROT_TEST_CHECKPOINT` has `sighup`. m5: vacuous command-port assertions after `object clean` replaced by a comment. m7: SIGHUP named in comments. The command-adapter signal test waits for the stub to start. m6 is P09-T10. The help of `--delete-command` and `--check-command` says an argument vector must not hold a credential
+- [ ] [P09-T11] The `undo:` paste lines of a local-branch and a worktree plan (`clean/git/branch.rs`, `clean/git/removal.rs`) still use `shell_words` quoting, unlike every other paste line (P06 integration review, m1 follow-up)
+- [ ] [P09-T12] `interrupted()` in `src/sqlite.rs` (the busy-wait) still returns `BROT901` for any signal; give it the pending signal's own code (P06 integration review, m3 follow-up)
+- [ ] [P09-T13] The 10-minute freshness of an unevaluated `cloud-gone` blocker is judged once, at stage 7; a confirmation prompt left open longer can reach stage 10 on a stale answer. Re-check the age in step 10b (P06 confirmation review)
+- [x] Regression Test Status
+      After the merge onto P05: `make check`, `just all` (1102 tests), `just test-slow` (137 tests; the hook latency benchmark failed only under a load average near 100 and passed alone at load 9), `just msrv` and the Linux cross-check pass
 
 ### Deliverable
 ```bash
 $ brot object clean obj_12
-obj_12 is a cloud resource; brot does not delete it. Run:
-  gcloud run services delete api --project my-proj --region us-central1
-then: brot object mark-cleaned obj_12
+obj_12 printed
+  mode: not applicable
+  run: gcloud run services delete api --project my-proj --region us-central1
+  set by: human at 2026-11-14T09:00:00.000Z
+  then: brot object mark-cleaned obj_12
 ```
 
 ### Automated Verification
 - `just all` passes
 
 ### Manual Verification
-- Register a real throwaway cloud resource with a check command, delete it by hand, and confirm `mark-cleaned` verifies it is gone
+- Register a real throwaway cloud resource with a check command, delete it by hand, and confirm `mark-cleaned` verifies it is gone. The check command must be a script (absolute path) that wraps the provider tool and exits 1 only when the resource is confirmed absent, never a raw `describe` call
+- With the provider login expired (or the network off), run `brot doctor --fix` and confirm the live resource is not marked `gone`: the wrapper must exit something other than 0 or 1, so the result is `unknown`
+
+---
+
+## [ ] Project P09: P06 review follow-ups (v0.6.1)
+**Goal/Requirement**: Close the two P06 review findings that touch code released in `v0.4.1`, left out of the P06 pull request.
+- Every fix lands with a test that failed before it
+
+**Out of Scope**
+- Changes to who may set or change a delete command, and the pseudo-terminal route past the human-only gate (owner decisions and a D-14 limit, P06 review F3, F4); unrecorded check commands are already refused in P06
+
+### Tests & Tasks
+- [ ] [P09-T01] The database, its backups and export files are created with mode 0600 (P06 review F13: they hold every check command's argv and up to 4096 bytes of each output stream; `hook.log` is already 0600)
+- [ ] [P09-T02] The shared table row writer also replaces the invisible and direction-changing code points U+00AD, U+034F, U+061C, U+115F, U+1160, U+180E, U+200B to U+200F, U+2028, U+2029, U+202A to U+202E, U+2060 to U+2069, U+206A to U+206F, U+3164, U+FE00 to U+FE0F, U+FEFF, U+FFA0 and U+E0000 to U+E0FFF (P06 review F14; P06 command lines already print only printable ASCII)
+- [ ] [P09-T03] Error and warning lines on stderr replace control characters as table rows do (P06 review F8 on stderr: a `BROT503` message can carry a stored locator's newline and escape sequence)
+- [ ] [P09-T04] Decide whether check commands run with a fixed working directory (P06 review F2 residual: an interpreter's script argument or `/usr/bin/env name` still resolves against the caller's directory and `PATH`)
+- [x] [P09-T05] The forbidden-name scan in `tests/hook_no_commands.rs` also covers `std::process` in the core-side hook modules, and keeps the facade exceptions explicit (P06 review F17)
+      As built in P06 (`afc46b2`): `NO_PROCESS` is checked in every hook-path module except `src/hook.rs` and `src/refresh.rs`; adding `use std::process::Command;` to `crates/core/src/service/hook.rs` fails the test (checked in round 2)
+- [ ] [P09-T06] Find the newest `import` action with a targeted store query; today each `object clean` and each check run reads the whole action log for it (P06 review round 2, coordinator's reading of `Provenance::read`)
+- [ ] [P09-T07] `doctor --fix` and `object mark-cleaned` say on screen when a check command was refused and why; today `doctor --fix` prints `ok` and `mark-cleaned` prints only `[not verifiable]`, and the reason appears only in `doctor -o json`, in `blocker evaluate` and in the stored reason (P06 review round 3)
+- [ ] [P09-T08] No "running the check command" notice when a pending signal cancels the start (P06 review round 3)
+- [ ] [P09-T09] Decide what the object's source label shows after `db import`: it still reads `(human)` from imported registration rows, while `set by:` says `imported by …` (P06 review round 3)
+- [ ] [P09-T10] A cloud object wrongly marked `gone` cannot get out (P06 integration review m6): `object clean` refuses it as gone, `object mark-cleaned` refuses it as existing and points to `object clean`, and `doctor` never re-checks `gone` objects
+- [ ] Regression Test Status
+
+### Deliverable
+```bash
+$ stat -f '%Lp' "$BROT_DB"
+600
+```
+
+### Automated Verification
+- `just all` and `just test-slow` pass
+
+### Manual Verification
+- None
 
 ---
 

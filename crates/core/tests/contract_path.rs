@@ -45,6 +45,7 @@ fn case(label: &'static str, world: fn() -> ContractWorld, p: &str, mode: Delete
         mode,
         cleared: Vec::new(),
         post: Post::Gone,
+        commands: bitrot_sanitation_core::model::ObjectCommands::NONE,
     }
 }
 
