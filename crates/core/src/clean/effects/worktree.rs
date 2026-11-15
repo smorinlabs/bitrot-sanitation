@@ -8,7 +8,7 @@
 use super::Step;
 use crate::clean::Checkpoint;
 use crate::clean::git::worktree_checks::{
-    failed, find_listed, list_worktrees, same_worktree, stat_path,
+    Match, failed, find_listed, list_worktrees, primary_first, same_worktree, stat_path,
 };
 use crate::clean::model::{
     ApprovedPlan, CleanOutcome, Effect, End, ExecFailure, PhaseMarker, RefusalKey, TypeCheck,
@@ -121,12 +121,29 @@ pub(super) fn run(
         keep_claim: true,
     };
     let after = list_worktrees(git, common_dir).map_err(|e| unknown(e.message))?;
+    // "Not listed" must be proven: the primary worktree is the first entry
+    // (review N2) and no entry matches, by text or by the one matcher.
+    if !primary_first(at, &after, common_dir).map_err(|e| unknown(e.to_string()))? {
+        return Err(unknown(
+            "the listing does not start with the primary worktree".to_owned(),
+        ));
+    }
     let mut still = false;
     for l in &after {
-        if l.path == listed
-            || same_worktree(at, &l.path, path).map_err(|e| unknown(e.to_string()))?
-        {
-            still = true;
+        let m = if l.path == listed {
+            Match::Yes
+        } else {
+            same_worktree(at, &l.path, path).map_err(|e| unknown(e.to_string()))?
+        };
+        match m {
+            Match::Yes => still = true,
+            Match::Unsure => {
+                return Err(unknown(format!(
+                    "git lists {}, which differs from it only in letter case",
+                    l.path
+                )));
+            }
+            Match::No => {}
         }
     }
     let error = match &ran {

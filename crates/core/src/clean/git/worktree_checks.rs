@@ -92,7 +92,9 @@ pub(crate) fn check_with(
     }
 
     if target.live {
-        live_checks(&target, head.as_deref(), ports, &mut refusals)?;
+        if let Some(what) = live_checks(&target, head.as_deref(), ports, &mut refusals)? {
+            return Err(hidden_modules(&target, &what, &refusals));
+        }
     } else {
         stale_entry::checks(&target, head.as_deref(), ports, &mut refusals)?;
     }
@@ -102,13 +104,37 @@ pub(crate) fn check_with(
     })
 }
 
+/// `BROT504` for a live worktree whose entry holds submodule repositories
+/// that no checked-out submodule accounts for. It is an error, not a
+/// refusal, so no override can clear it: the frozen `TypeCheck` cannot mark
+/// a live worktree's `submodules` as unclearable the way stage 4 does for
+/// the stale-entry plan (lane C2 hand-back). The message lists every other
+/// refusal found, as stage 4 does.
+fn hidden_modules(target: &Target, what: &str, refusals: &[Refusal]) -> BrotError {
+    let modules = target.entry.join("modules");
+    let mut found: Vec<String> = vec![format!(
+        "{}: the entry of the worktree {} holds submodule repositories that no checked-out \
+         submodule accounts for ({what}); no override clears this. Look at what {} holds; \
+         check the submodules out again (`git submodule update --init`), or remove the \
+         worktree with git yourself",
+        RefusalKey::Submodules,
+        target.path.display(),
+        modules.display()
+    )];
+    found.extend(refusals.iter().map(|r| format!("{}: {}", r.key, r.message)));
+    BrotError::new(
+        ErrorCode::TypeCheckRefused,
+        format!("refused: {}", found.join("; ")),
+    )
+}
+
 /// The checks of design §6.2 that read the worktree's directory.
 fn live_checks(
     target: &Target,
     head: Option<&str>,
     ports: &CheckPorts<'_>,
     refusals: &mut Vec<Refusal>,
-) -> Result<(), BrotError> {
+) -> Result<Option<String>, BrotError> {
     let git = ports.git;
     let p = &target.path;
     let st = status(git, p, false)?;
@@ -135,6 +161,13 @@ fn live_checks(
         });
     }
     let subs = submodules(ports, p)?;
+    // Repositories under the entry's `modules/` that no checked-out
+    // submodule accounts for are deleted by `git worktree remove --force`
+    // with nothing listed: never cleanable here (review B1/M2, P12).
+    if let Some(what) = stale_entry::unaccounted_modules(ports.at, &target.entry, &subs.accounted)?
+    {
+        return Ok(Some(what));
+    }
     if !subs.initialized.is_empty() {
         refusals.push(Refusal {
             key: RefusalKey::Submodules,
@@ -166,7 +199,7 @@ fn live_checks(
             });
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -249,7 +282,19 @@ pub(crate) fn list_worktrees(
         None,
         &["worktree", "list", "--porcelain", "-z"],
     )?;
-    parse_worktree_list(&out.stdout)
+    let list = parse_worktree_list(&out.stdout)?;
+    // git always lists the primary worktree first: an empty answer with
+    // exit 0 is not "nothing is listed" (review N2).
+    if list.is_empty() {
+        return Err(BrotError::new(
+            ErrorCode::ExternalTool,
+            format!(
+                "git worktree list printed no worktree for {}",
+                common.display()
+            ),
+        ));
+    }
+    Ok(list)
 }
 
 /// `fstatat` of an absolute path without following its final component;
@@ -269,70 +314,123 @@ pub(crate) fn stat_path(at: &dyn FsAtPort, path: &Path) -> io::Result<Option<Ent
     at.stat_at(dir.id(), name)
 }
 
-/// The identity of the directory `path` names; `None` when absent.
+/// The identity of the directory `path` names; `None` when absent or not
+/// a directory.
 fn dir_identity(at: &dyn FsAtPort, path: &Path) -> io::Result<Option<FileId>> {
     match OpenDir::open(at, path) {
         Ok(d) => Ok(Some(at.stat_dir(d.id())?.id)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
         Err(e) => Err(e),
     }
 }
 
-/// A `NotADirectory` answer as "no identity".
-fn lenient<T>(r: io::Result<Option<T>>) -> io::Result<Option<T>> {
-    match r {
-        Err(e) if e.kind() == io::ErrorKind::NotADirectory => Ok(None),
-        other => other,
+/// The deepest existing directory on `path` (itself included) and the
+/// components below it that do not exist.
+fn anchor(at: &dyn FsAtPort, path: &Path) -> io::Result<(Option<FileId>, Vec<std::ffi::OsString>)> {
+    let mut rest = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Some(id) = dir_identity(at, cur)? {
+            rest.reverse();
+            return Ok((Some(id), rest));
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return Ok((None, rest)),
+        }
     }
 }
 
-/// The one matcher of a `git worktree list` entry to the object's path `p`
-/// (a `realpath`). The listed text matches when it is `p`; when it names
-/// the same directory as `p` (`(st_dev, st_ino)`); or, when either is
-/// absent, when both parents are the same directory and the final
-/// components are equal. A listed text through a symbolic link matches
-/// only exactly. Any other I/O error is an error: no answer is a stop.
+/// What the matcher concluded for one listed entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Match {
+    /// The entry names the object's worktree.
+    Yes,
+    /// It does not.
+    No,
+    /// The spellings differ only in letter case below an existing
+    /// directory: whether they name one path depends on the volume.
+    Unsure,
+}
+
+/// The one matcher of a `git worktree list` entry to a path `p` (brot
+/// stores the `realpath`; git keeps the spelling it was given). Every
+/// caller uses it: the check, the plan, the effect and recovery.
+///
+/// Each spelling is reduced to its deepest existing directory and the
+/// components below it that do not exist. The entry matches when the text
+/// is `p`, or when both reduce to the same directory (`(st_dev, st_ino)`)
+/// with equal remaining components. Remaining components that differ only
+/// in letter case are [`Match::Unsure`]. Any I/O error other than
+/// not-found is an error: no answer is a stop.
 ///
 /// # Errors
 /// An I/O error other than not-found.
-pub(crate) fn same_worktree(at: &dyn FsAtPort, listed: &str, p: &Path) -> io::Result<bool> {
+pub(crate) fn same_worktree(at: &dyn FsAtPort, listed: &str, p: &Path) -> io::Result<Match> {
     let l = Path::new(listed);
     if l == p {
-        return Ok(true);
+        return Ok(Match::Yes);
     }
     if !l.is_absolute() {
-        return Ok(false);
+        return Ok(Match::No);
     }
-    // The listed text may hold a symbolic link where the handle-relative
-    // port does not follow one: that text then has no identity here, and
-    // only the exact comparison can match it (git records `realpath`s).
-    if let (Some(a), Some(b)) = (lenient(stat_path(at, l))?, stat_path(at, p)?) {
-        return Ok(a.kind == FileKind::Dir && b.kind == FileKind::Dir && a.id == b.id);
+    let (la, lrest) = anchor(at, l)?;
+    let (pa, prest) = anchor(at, p)?;
+    if la.is_none() || la != pa {
+        return Ok(Match::No);
     }
-    match (l.parent(), p.parent(), l.file_name(), p.file_name()) {
-        (Some(lp), Some(pp), Some(ln), Some(pn)) if ln == pn => {
-            match (lenient(dir_identity(at, lp))?, dir_identity(at, pp)?) {
-                (Some(a), Some(b)) => Ok(a == b),
-                _ => Ok(false),
-            }
-        }
-        _ => Ok(false),
+    if lrest == prest {
+        return Ok(Match::Yes);
     }
+    let folded = |v: &[std::ffi::OsString]| -> Vec<String> {
+        v.iter()
+            .map(|c| c.to_string_lossy().to_lowercase())
+            .collect()
+    };
+    Ok(if folded(&lrest) == folded(&prest) {
+        Match::Unsure
+    } else {
+        Match::No
+    })
 }
 
 /// The index of the entry of `list` that names `p`. The primary worktree
-/// (the first entry) and a bare entry are an error, never a match.
+/// (the first entry) and a bare entry are an error, never a match; so is
+/// an entry the matcher cannot decide.
 ///
 /// # Errors
-/// `BROT101` when the matcher cannot read; `BROT103` for the primary.
+/// `BROT101` when the matcher cannot read; `BROT103` for the primary or
+/// an undecided entry.
 pub(crate) fn find_listed(
     at: &dyn FsAtPort,
     list: &[Listed],
     p: &Path,
 ) -> Result<Option<usize>, BrotError> {
     for (i, l) in list.iter().enumerate() {
-        if same_worktree(at, &l.path, p).map_err(|e| io_err("matching the worktree list", &e))? {
-            if i == 0 || l.bare {
+        match same_worktree(at, &l.path, p).map_err(|e| io_err("matching the worktree list", &e))? {
+            Match::No => {}
+            Match::Unsure => {
+                return Err(BrotError::new(
+                    ErrorCode::ExternalTool,
+                    format!(
+                        "git lists {}, which may or may not be {} (they differ only in letter \
+                         case); brot cannot tell",
+                        l.path,
+                        p.display()
+                    ),
+                ));
+            }
+            Match::Yes if i == 0 || l.bare => {
                 return Err(BrotError::new(
                     ErrorCode::ExternalTool,
                     format!(
@@ -342,10 +440,31 @@ pub(crate) fn find_listed(
                     ),
                 ));
             }
-            return Ok(Some(i));
+            Match::Yes => return Ok(Some(i)),
         }
     }
     Ok(None)
+}
+
+/// Whether the first entry of `list` is the primary worktree of `common`:
+/// a bare repository's common directory, or the work tree whose `.git` is
+/// `common`. Any other layout is not proven (`false`).
+///
+/// # Errors
+/// An I/O error other than not-found.
+pub(crate) fn primary_first(at: &dyn FsAtPort, list: &[Listed], common: &Path) -> io::Result<bool> {
+    let Some(first) = list.first() else {
+        return Ok(false);
+    };
+    let primary = if first.bare {
+        common
+    } else {
+        match (common.file_name(), common.parent()) {
+            (Some(n), Some(parent)) if n == ".git" => parent,
+            _ => return Ok(false),
+        }
+    };
+    Ok(same_worktree(at, &first.path, primary)? == Match::Yes)
 }
 
 /// What the check, the plan and the effect need to know about one
@@ -647,6 +766,8 @@ pub(crate) struct Submodules {
     pub initialized: Vec<String>,
     /// `<path>: <commit>` lines.
     pub unpushed: Vec<String>,
+    /// The identities of the git directories their `.git` files name.
+    pub accounted: Vec<FileId>,
 }
 
 /// Every initialized submodule (a mode-`160000` entry of `git ls-files
@@ -684,6 +805,9 @@ pub(crate) fn submodules(ports: &CheckPorts<'_>, p: &Path) -> Result<Submodules,
                 continue;
             }
             let name = sub_rel.display().to_string();
+            if let Some(id) = named_git_dir(ports.at, &sub)? {
+                found.accounted.push(id);
+            }
             let out = run_ok(
                 git,
                 &sub,
@@ -700,6 +824,40 @@ pub(crate) fn submodules(ports: &CheckPorts<'_>, p: &Path) -> Result<Submodules,
     found.initialized.sort();
     found.unpushed.sort();
     Ok(found)
+}
+
+/// The largest `.git` file brot reads.
+const GIT_FILE_MAX: usize = 64 * 1024;
+
+/// The identity of the git directory a submodule's `.git` file names
+/// (`gitdir: <path>`, relative to the submodule); `None` when `.git` is a
+/// directory or names nothing that exists.
+///
+/// # Errors
+/// `BROT101` when the file cannot be read.
+fn named_git_dir(at: &dyn FsAtPort, sub: &Path) -> Result<Option<FileId>, BrotError> {
+    let dir = OpenDir::open(at, sub).map_err(|e| io_err("opening a submodule", &e))?;
+    let text = match at.read_file_at(dir.id(), OsStr::new(".git"), GIT_FILE_MAX) {
+        Ok(t) => t,
+        // A `.git` directory: the repository is inside the work tree.
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(None),
+        Err(e) => return Err(io_err("reading a submodule's .git file", &e)),
+    };
+    let text = String::from_utf8_lossy(&text);
+    let Some(named) = text.trim_end_matches(['\n', '\r']).strip_prefix("gitdir: ") else {
+        return Ok(None);
+    };
+    let mut resolved = PathBuf::new();
+    for c in sub.join(named).components() {
+        match c {
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => resolved.push(other),
+        }
+    }
+    dir_identity(at, &resolved).map_err(|e| io_err("finding a submodule's git directory", &e))
 }
 
 // ---------------------------------------------------------------------------
