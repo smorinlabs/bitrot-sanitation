@@ -300,6 +300,13 @@ impl Run<'_, '_> {
                     crate::clean::git::Listing::CannotTell(e) => Err(e),
                 }
             }
+            // A way out for one wrongly marked gone (P09-T10).
+            Status::Gone if crate::service::cloud::has_check(row) => {
+                Err(not_cleanable(format!("{id} is gone")).with_hint(format!(
+                    "if it still exists, run 'brot object mark-cleaned {id}': it runs the check \
+                     command again, and an answer of exists makes it active again"
+                )))
+            }
             Status::Quarantined => Err(not_cleanable(format!(
                 "{id} is quarantined; restore it ('brot object restore {id}') or purge it"
             ))),

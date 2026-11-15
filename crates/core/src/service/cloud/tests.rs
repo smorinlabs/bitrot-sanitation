@@ -1001,6 +1001,97 @@ fn an_imported_object_reads_imported_by_its_importer() {
     assert_eq!((o.trust, o.imported_by), (Some(Source::Human), None));
 }
 
+/// P09-T10 (P06 integration review m6): a cloud object wrongly marked
+/// `gone` gets out through `object mark-cleaned`. When its check command
+/// answers "exists" (exit 0), the same write returns it to its computed
+/// status (`active`, or `blocked` with an open blocker) and the call still
+/// fails with `BROT503`, whose hint now points to `object clean`, which
+/// takes it again. Any other answer revives nothing: gone (exit 1) cleans
+/// it, unknown or a refused command records it unverifiable, a signal
+/// writes nothing.
+#[test]
+fn a_gone_cloud_object_whose_check_says_it_exists_is_active_again() {
+    let w = World::new();
+    let gone = |id: ObjectId| {
+        store::write(&w.store, |tx| {
+            tx.set_status(
+                id,
+                &crate::model::StatusUpdate {
+                    status: Status::Gone,
+                    reason: "doctor: the check command says it is gone".to_owned(),
+                    needs_validation: false,
+                    checked_at: "2026-11-12T09:00:00.000Z".to_owned(),
+                    now: "2026-11-12T09:00:00.000Z".to_owned(),
+                },
+            )
+        })
+        .unwrap();
+    };
+    w.command
+        .answer("/opt/stub/exists", CommandExit::Code(0))
+        .answer("/opt/stub/unknown", CommandExit::Code(2));
+    let id = w.cloud(API, Some(&["/opt/stub/exists"]));
+    gone(id);
+    assert!(
+        w.clean(id)
+            .unwrap_err()
+            .hint
+            .unwrap()
+            .contains("brot object mark-cleaned")
+    );
+    let e = w
+        .svc()
+        .object_mark_cleaned(&agent(), id, None, w.run())
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotCleanable);
+    assert!(e.message.contains("active again"), "{e:?}");
+    assert!(e.hint.unwrap().contains(&format!("brot object clean {id}")));
+    assert_eq!(w.status(id), Status::Active);
+    let row = store::read(&w.store, |r| r.object(id)).unwrap().unwrap();
+    assert_eq!(
+        row.status_reason,
+        "mark-cleaned: its check command says it exists"
+    );
+    assert_eq!(
+        w.clean(id).unwrap().outcome,
+        "printed",
+        "object clean takes it again"
+    );
+
+    // With an open blocker it comes back blocked.
+    let b = w.cloud("gcp/p/r/t/b", Some(&["/opt/stub/exists"]));
+    w.svc()
+        .blocker_add(
+            &agent(),
+            b,
+            &BlockerSpec::Agent {
+                text: "wait".to_owned(),
+                reference: None,
+            },
+            None,
+        )
+        .unwrap();
+    gone(b);
+    let e = w
+        .svc()
+        .object_mark_cleaned(&agent(), b, None, w.run())
+        .unwrap_err();
+    assert!(e.message.contains("it is blocked again"), "{e:?}");
+    assert_eq!(w.status(b), Status::Blocked);
+
+    // No answer revives nothing.
+    let u = w.cloud("gcp/p/r/t/u", Some(&["/opt/stub/unknown"]));
+    gone(u);
+    let m = w
+        .svc()
+        .object_mark_cleaned(&agent(), u, None, w.run())
+        .unwrap();
+    assert_eq!(
+        (m.verified, w.status(u)),
+        (Verified::Unverifiable, Status::Cleaned)
+    );
+}
+
 /// Review F9 (first question): a cloud object with no delete command (one
 /// registered before P06) is refused by `object clean` with `BROT503`,
 /// whose hint says how to set one.

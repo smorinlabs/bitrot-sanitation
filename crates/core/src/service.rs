@@ -468,6 +468,10 @@ fn usage(message: impl Into<String>) -> BrotError {
     BrotError::new(ErrorCode::Usage, message)
 }
 
+/// The status reason of a `gone` cloud object that `object mark-cleaned`
+/// returned to its computed status (P09-T10).
+const REVIVED: &str = "mark-cleaned: its check command says it exists";
+
 fn summary(r: &dyn StoreRead, o: &ObjectRow) -> Result<ObjectSummary, BrotError> {
     let regs = r.registrations(o.id)?;
     let (local, imported_by) = cloud::registration_provenance(r, o.id, &regs)?;
@@ -1238,6 +1242,7 @@ impl Services<'_> {
         } else {
             None
         };
+        let ran_check = matches!(stored, Some(Ok(_))) && matches!(checks, Checks::Run(..));
         let (found, check_refused) = match stored {
             None => (t.locate(&loc, &self.ports)?, None),
             Some(Err(why)) => (Existence::Unknown(why), None),
@@ -1254,6 +1259,7 @@ impl Services<'_> {
             Existence::Exists => (Verified::Exists, String::new()),
         };
         let now = self.now();
+        let was_revived = std::cell::Cell::new(false);
         let outcome = store::write(self.store, |tx| {
             let current = require_object(tx, id)?.status;
             refuse_cleaning(current, "mark-cleaned", id)?;
@@ -1287,21 +1293,44 @@ impl Services<'_> {
                 &json!({"verified": verified}),
                 &now,
             )?;
-            let requested =
-                (verified != Verified::Exists).then_some((Status::Cleaned, why.as_str()));
+            // A `gone` cloud object whose check command says it exists was
+            // marked gone wrongly: it returns to its computed status, so
+            // `object clean` takes it again (P09-T10). Only that answer
+            // revives it.
+            let revived = verified == Verified::Exists && current == Status::Gone && ran_check;
+            was_revived.set(revived);
+            let requested = if revived {
+                Some((Status::Active, REVIVED))
+            } else {
+                (verified != Verified::Exists).then_some((Status::Cleaned, why.as_str()))
+            };
             // The check stamps `status_checked_at` only when it confirms
             // the stored status; a change to `cleaned` stamps it anyway.
-            let confirms = match verified {
-                Verified::Gone => true,
-                Verified::Exists => !matches!(current, Status::Cleaned | Status::Gone),
-                Verified::Unverifiable => false,
-            };
+            let confirms = revived
+                || match verified {
+                    Verified::Gone => true,
+                    Verified::Exists => !matches!(current, Status::Cleaned | Status::Gone),
+                    Verified::Unverifiable => false,
+                };
             Ok(MarkCleaned {
                 object: Self::refresh(tx, id, requested, None, confirms, &now)?,
                 verified,
                 check_refused: check_refused.clone(),
             })
         })?;
+        if was_revived.get() {
+            return Err(BrotError::new(
+                ErrorCode::NotCleanable,
+                format!(
+                    "{id} was marked gone, but its check command says it exists; it is {} \
+                     again and the check was recorded",
+                    outcome.object.status
+                ),
+            )
+            .with_hint(format!(
+                "delete it with the command 'brot object clean {id}' prints, then retry"
+            )));
+        }
         if verified == Verified::Exists {
             return Err(BrotError::new(
                 ErrorCode::NotCleanable,
