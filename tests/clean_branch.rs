@@ -516,11 +516,19 @@ mod slow {
         }
 
         fn execute(&self, plan: CleanPlan) -> Result<CleanOutcome, ExecFailure> {
+            self.execute_with(plan, &GitRunner)
+        }
+
+        fn execute_with(
+            &self,
+            plan: CleanPlan,
+            git: &dyn GitRunPort,
+        ) -> Result<CleanOutcome, ExecFailure> {
             let ports = CleanPorts {
                 at: &self.at,
                 fs: &self.at,
                 mounts: &SystemMounts,
-                git: &GitRunner,
+                git,
                 forge: &self.forge,
                 trash: &self.trash,
                 locks: &self.locks,
@@ -718,5 +726,50 @@ mod slow {
             assert!(!log.exists(), "no connection was made");
             assert_eq!(count(), objects, "no object was written");
         }
+    }
+
+    /// A transaction whose reply is cut short (the stub `git` runs the real
+    /// `update-ref --stdin` and drops its stdout): brot reads the backup
+    /// ref, finds it at the planned commit, and finishes as cleaned with
+    /// the error.
+    #[test]
+    #[ignore = "slow: run with `just test-slow`"]
+    fn an_uncertain_transaction_is_settled_by_the_backup_ref() {
+        let repo = with_remote("cb-uncertain");
+        repo.git(&["branch", "topic"]);
+        let tip = repo.git(&["rev-parse", "topic"]);
+        let real = Real::new();
+        let loc = real.locator(&repo, "topic");
+        let plan = real.plan(&loc);
+        let which = std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .expect("sh runs");
+        let real_git = String::from_utf8(which.stdout)
+            .expect("UTF-8")
+            .trim()
+            .to_owned();
+        let stubs = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bin");
+        let mut path = OsString::from(stubs);
+        path.push(":");
+        path.push(std::env::var_os("PATH").expect("PATH"));
+        let mut parent: Vec<(OsString, OsString)> =
+            std::env::vars_os().filter(|(k, _)| k != "PATH").collect();
+        parent.extend([
+            ("PATH".into(), path),
+            ("STUB_GIT_REAL".into(), real_git.into()),
+            ("STUB_GIT_SILENCE".into(), "update-ref".into()),
+        ]);
+        let git = BoundedGit::system().with_env(parent);
+        let out = real.execute_with(plan, &git).expect("finishes");
+        assert_eq!(out.end, Some(bitrot_sanitation_core::clean::End::Cleaned));
+        let exit = out.exit.expect("the cut reply is the exit error");
+        assert!(
+            exit.message.contains("without reporting a commit"),
+            "{}",
+            exit.message
+        );
+        assert_eq!(repo.git(&["rev-parse", "refs/brot/backup/7/1"]), tip);
+        assert!(repo.git(&["branch", "--list", "topic"]).is_empty());
     }
 }

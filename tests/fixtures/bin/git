@@ -9,7 +9,8 @@
 # below): whether descriptor N is open on a file that holds that token (a
 # comparison of inodes through /dev/fd does not work on macOS).
 #
-# With STUB_GIT_REAL set, it then runs that git with the same arguments.
+# With STUB_GIT_REAL set, it then runs that git with the same arguments;
+# with STUB_GIT_SILENCE=<command> too, that command's stdout is dropped.
 # Otherwise it answers:
 #   --version                   "git version $STUB_GIT_VERSION" (2.54.0)
 #   rev-parse --local-env-vars  git 2.54.0's list plus $STUB_GIT_EXTRA_LOCAL_VAR;
@@ -39,6 +40,24 @@ if [ -n "${STUB_GIT_LOG:-}" ]; then
 fi
 
 if [ -n "${STUB_GIT_REAL:-}" ]; then
+  if [ -n "${STUB_GIT_SILENCE:-}" ]; then
+    # The command after the global options; when it is $STUB_GIT_SILENCE,
+    # the real git runs with its stdout dropped (a reply cut short).
+    cmd=""
+    skip=0
+    for a in "$@"; do
+      if [ "$skip" = 1 ]; then skip=0; continue; fi
+      case "$a" in
+        -c | -C) skip=1 ;;
+        --git-dir=*) ;;
+        *) cmd="$a"; break ;;
+      esac
+    done
+    if [ "$cmd" = "$STUB_GIT_SILENCE" ]; then
+      "$STUB_GIT_REAL" "$@" >/dev/null
+      exit $?
+    fi
+  fi
   exec "$STUB_GIT_REAL" "$@"
 fi
 

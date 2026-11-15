@@ -6,7 +6,7 @@ use std::path::Path;
 use super::call;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::ObjectId;
-use crate::ports::{GitCall, GitClass, GitRunPort};
+use crate::ports::{GitCall, GitClass, GitEnd, GitRunPort};
 
 /// One line of an `update-ref --stdin` transaction. `option no-deref` is
 /// written before every `Delete` and before a `Verify` of a branch
@@ -119,24 +119,32 @@ fn well_formed(updates: &[RefUpdate]) -> bool {
     })
 }
 
+/// How a transaction ended, as far as git's answer shows.
+#[derive(Debug)]
+pub enum TxOutcome {
+    /// Exit 0 with `start: ok`, `prepare: ok`, `commit: ok`.
+    Committed,
+    /// Proven not committed: git exited non-zero (its transactions are
+    /// atomic), or no child ran. `BROT509` when a ref could not be locked,
+    /// else `BROT103`.
+    Aborted(BrotError),
+    /// Not known: the call failed in a way that can follow a commit (a
+    /// read or write error on the pipes, a stop at the time limit, exit 0
+    /// without the three reports). The caller reads the repository.
+    Uncertain(BrotError),
+}
+
 /// Run one atomic transaction in `dir`: the directory the git child runs
 /// in (a repository, a worktree, or `<common-dir>/worktrees/<entry>`, where
-/// `HEAD` and the private refs are that worktree's or that entry's).
-///
-/// # Errors
-/// `BROT509` when a `verify`, `create` or `delete` fails its condition (git
-/// says `cannot lock ref`); nothing is created then. `BROT103` for another
-/// git failure.
-pub fn transaction(
-    dir: &Path,
-    updates: &[RefUpdate],
-    git: &dyn GitRunPort,
-) -> Result<(), BrotError> {
+/// `HEAD` and the private refs are that worktree's or that entry's), and
+/// say how it ended.
+#[must_use]
+pub fn transaction_outcome(dir: &Path, updates: &[RefUpdate], git: &dyn GitRunPort) -> TxOutcome {
     if updates.is_empty() {
-        return Ok(());
+        return TxOutcome::Committed;
     }
     if !well_formed(updates) {
-        return Err(BrotError::new(
+        return TxOutcome::Aborted(BrotError::new(
             ErrorCode::Unexpected,
             "a ref transaction line holds a space or a line break",
         ));
@@ -146,37 +154,87 @@ pub fn transaction(
         stdin: Some(text.as_bytes()),
         ..call::plain(dir, GitClass::Write, &["update-ref", "--stdin"])
     };
-    let out = call::finished(git, &c)?;
-    if out.success() {
-        // Exit 0 alone proves nothing: git exits 0 and changes nothing when
-        // its input ends before `commit`. Only the three reports, in order,
-        // show the transaction committed.
-        let text = String::from_utf8_lossy(&out.stdout);
-        let reports: Vec<&str> = text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        if reports == COMMITTED {
-            return Ok(());
+    let out = match git.run(&c) {
+        Ok(out) => out,
+        // The version floor refuses before any child starts.
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            return TxOutcome::Aborted(call::start_error(&c, &e));
         }
-        return Err(BrotError::new(
-            ErrorCode::ExternalTool,
-            format!(
-                "git update-ref --stdin in {} exited 0 without reporting a commit \
-                 (it printed {reports:?}); the refs may be unchanged",
-                dir.display()
-            ),
-        ));
+        Err(e) => return TxOutcome::Uncertain(call::start_error(&c, &e)),
+    };
+    match out.end {
+        GitEnd::TimedOut => TxOutcome::Uncertain(call::failure(&c, &out)),
+        GitEnd::Exit(0) => {
+            // Exit 0 alone proves nothing: git exits 0 and changes nothing
+            // when its input ends before `commit`. Only the three reports,
+            // in order, show the transaction committed.
+            let text = String::from_utf8_lossy(&out.stdout);
+            let reports: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            if reports == COMMITTED {
+                TxOutcome::Committed
+            } else {
+                TxOutcome::Uncertain(BrotError::new(
+                    ErrorCode::ExternalTool,
+                    format!(
+                        "git update-ref --stdin in {} exited 0 without reporting a commit \
+                         (it printed {reports:?})",
+                        dir.display()
+                    ),
+                ))
+            }
+        }
+        GitEnd::Exit(_) => {
+            let message = call::first_line(&out.stderr, "git update-ref failed");
+            if String::from_utf8_lossy(&out.stderr).contains("cannot lock ref") {
+                TxOutcome::Aborted(BrotError::new(
+                    ErrorCode::TargetChanged,
+                    format!("a ref changed since it was checked; nothing was changed: {message}"),
+                ))
+            } else {
+                TxOutcome::Aborted(call::failure(&c, &out))
+            }
+        }
     }
-    let message = call::first_line(&out.stderr, "git update-ref failed");
-    if String::from_utf8_lossy(&out.stderr).contains("cannot lock ref") {
-        return Err(BrotError::new(
-            ErrorCode::TargetChanged,
-            format!("a ref changed since it was checked; nothing was changed: {message}"),
-        ));
+}
+
+/// Run one atomic transaction in `dir` (see [`transaction_outcome`]).
+///
+/// # Errors
+/// `BROT509` when a `verify`, `create` or `delete` fails its condition (git
+/// says `cannot lock ref`); nothing is created then. `BROT103` for another
+/// git failure, including one whose result is not known.
+pub fn transaction(
+    dir: &Path,
+    updates: &[RefUpdate],
+    git: &dyn GitRunPort,
+) -> Result<(), BrotError> {
+    match transaction_outcome(dir, updates, git) {
+        TxOutcome::Committed => Ok(()),
+        TxOutcome::Aborted(e) | TxOutcome::Uncertain(e) => Err(e),
     }
-    Err(call::failure(&c, &out))
+}
+
+/// The value of the full ref `name` in `dir`: `Ok(None)` when it is proven
+/// absent (the listing succeeded and does not hold it).
+///
+/// # Errors
+/// `BROT103` when git fails.
+pub fn read_ref(dir: &Path, name: &str, git: &dyn GitRunPort) -> Result<Option<String>, BrotError> {
+    let listing = call::read(
+        git,
+        dir,
+        &["for-each-ref", "--format=%(refname) %(objectname)", name],
+    )?;
+    Ok(listing.lines().find_map(|l| {
+        l.trim()
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix(' '))
+            .map(str::to_owned)
+    }))
 }
 
 #[cfg(test)]
