@@ -128,6 +128,13 @@ impl Store for Guarded {
         self.inner.write(&mut |tx| {
             f(tx)?;
             match self.signals.blocking() {
+                // Review pass 4 (R4-N1): after an earlier write of this
+                // command committed, "nothing was written" would be false.
+                Some(code) if self.committed.load(Ordering::SeqCst) => Err(BrotError::new(
+                    code,
+                    "interrupted; this command's earlier writes were committed and this one \
+                     was not; run it again to finish",
+                )),
                 Some(code) => Err(BrotError::new(code, "interrupted; nothing was written")),
                 None => Ok(()),
             }
@@ -767,6 +774,40 @@ mod tests {
             assert!(!committed.load(Ordering::SeqCst));
             assert_eq!(sessions(&store), 0, "the write must have rolled back");
         }
+    }
+
+    /// Review pass 4 (R4-N1): a signal after an earlier write committed
+    /// does not claim that nothing was written.
+    #[test]
+    fn guarded_write_after_a_commit_does_not_say_nothing_was_written() {
+        let s = signals();
+        let (store, committed) = guarded(&s);
+        store.write(&mut add_session).unwrap();
+        s.terminate.store(true, Ordering::SeqCst);
+        let err = store
+            .write(&mut |tx| {
+                tx.insert_session(
+                    Harness::Codex,
+                    "t2",
+                    StartSource::Unknown,
+                    "2026-11-13T00:00:00Z",
+                )
+                .map(drop)
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Terminated);
+        assert!(committed.load(Ordering::SeqCst));
+        assert!(
+            !err.message.contains("nothing was written"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("earlier writes were committed"),
+            "{}",
+            err.message
+        );
+        assert_eq!(sessions(&store), 1, "only the first write stays");
     }
 
     /// Plan risk 1: while a deferral is held, a pending signal does not
