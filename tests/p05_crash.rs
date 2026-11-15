@@ -674,8 +674,8 @@ mod slow {
             .any(|l| l == format!("worktree {}", wt.display()))
     }
 
-    /// A `git` wrapper in `dir`: it appends its pid to `pids`; on
-    /// `worktree remove` it creates `reached`, waits for `go`, then either
+    /// A `git` wrapper in `dir`: on `worktree remove` it appends its pid to
+    /// `pids` (killed by the guard), creates `reached`, waits for `go`, then either
     /// exits 1 (when `fail`) or runs the real git.
     fn waiting_git(dir: &Path, fail: bool) -> (PathBuf, PathBuf, p05::Pids) {
         let bin = dir.join("wrap-bin");
@@ -684,7 +684,7 @@ mod slow {
         let go = dir.join("go");
         let pids = dir.join("pids");
         let script = format!(
-            "#!/bin/sh\necho $$ >> '{pids}'\ncase \" $* \" in\n  *' worktree remove '*)\n    : > '{reached}'\n    while [ ! -e '{go}' ]; do sleep 0.05; done\n    {fail}\n    ;;\nesac\nexec '{real}' \"$@\"\n",
+            "#!/bin/sh\ncase \" $* \" in\n  *' worktree remove '*)\n    echo $$ >> '{pids}'\n    : > '{reached}'\n    while [ ! -e '{go}' ]; do sleep 0.05; done\n    {fail}\n    ;;\nesac\nexec '{real}' \"$@\"\n",
             pids = pids.display(),
             reached = reached.display(),
             go = go.display(),

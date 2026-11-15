@@ -55,7 +55,9 @@ impl Seeded {
 fn seed(label: &str) -> Seeded {
     let lab = Lab::new(label);
     let mut obj = BTreeMap::new();
-    let gone = lab.file("gone", "g");
+    // Neutral file names: a message that prints the locator must not
+    // satisfy a needle such as "keep" or "gone".
+    let gone = lab.file("seed0", "g");
     let id = lab.register_path(&gone, "file");
     std::fs::remove_file(&gone).unwrap();
     lab.ok(&["doctor", "--fix"]);
@@ -88,7 +90,7 @@ fn seed(label: &str) -> Seeded {
         }
         obj.insert(st, (id, p));
     }
-    let p = lab.file("cleaning", "c");
+    let p = lab.file("seed7", "c");
     let id = lab.register_path(&p, "file");
     lab.crash(&["object", "clean", &id], "after-claim");
     obj.insert("cleaning", (id, p));
@@ -169,6 +171,30 @@ fn ts16_object_clean_on_a_gone_worktree_that_git_lists_runs_the_stale_entry_plan
     assert!(o.stdout.contains("cleaned"), "{}", o.text());
     assert_eq!(lab.status(&id), "cleaned");
     assert!(!listed(&repo), "the stale entry is removed");
+}
+
+/// Step 2b: a stored `gone` worktree that `locate` finds present again is
+/// corrected to `active` with `needs_validation` set and refused with
+/// `BROT502`; nothing is removed.
+#[test]
+fn ts16_object_clean_on_a_gone_worktree_found_present_again() {
+    let lab = Lab::new("st-gone-back");
+    let repo = support::repo::Repo::init("st-gone-back-repo");
+    repo.add_bare_remote("origin");
+    repo.push("origin", "main");
+    let wt = repo.add_worktree("wt", "topic");
+    support::repo::git(&wt, &["push", "-q", "-u", "origin", "topic"]);
+    let id = lab.register_path(&wt, "worktree");
+    let aside = repo.root.join("wt-aside");
+    std::fs::rename(&wt, &aside).unwrap();
+    lab.ok(&["doctor", "--fix"]);
+    assert_eq!(lab.status(&id), "gone");
+    std::fs::rename(&aside, &wt).unwrap();
+    let o = lab.run(&["object", "clean", &id]);
+    o.assert_code(5, "BROT502");
+    assert_eq!(lab.status(&id), "active");
+    assert!(lab.needs_validation(&id));
+    assert!(wt.join(".git").is_file(), "nothing is removed");
 }
 
 /// `object restore`: `BROT301` (no `held` row) for `active`, `blocked`,
@@ -395,11 +421,12 @@ fn ts16_quarantine_purge_by_age() {
     );
     let o = lab.run(&["quarantine", "purge", "--yes", "--older-than", "0s"]);
     assert_eq!(o.code, Some(1), "{}", o.text());
-    assert!(
-        o.stdout.contains(&format!("{id_e} skipped")) && o.stdout.contains("BROT508"),
-        "{}",
-        o.text()
-    );
+    let line = o
+        .stdout
+        .lines()
+        .find(|l| l.starts_with(&format!("{id_e} skipped")))
+        .unwrap_or_else(|| panic!("no skip line for {id_e}\n{}", o.text()));
+    assert!(line.contains("BROT508"), "the lock decides first: {line}");
     assert_eq!(lab.q(&id_e, "state").as_deref(), Some("held"));
     drop(paused);
 }
@@ -540,6 +567,11 @@ fn ts16_unpin() {
         5,
         "BROT508",
     );
+    // Unpinning needs an agent or human caller.
+    let before = lab.snapshot();
+    let o = lab.run_plain(&["object", "update", s.id("keep"), "--status", "active"]);
+    o.assert_code(4, "BROT402");
+    lab.snapshot().assert_same(&before, "an unattributed unpin");
     allowed(
         lab,
         &["object", "update", s.id("keep"), "--status", "active"],
