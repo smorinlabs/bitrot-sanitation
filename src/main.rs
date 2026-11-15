@@ -873,6 +873,31 @@ mod tests {
         }
     }
 
+    /// P06 review m3: the forge and the command port `main` builds report
+    /// the pending signal's own code, so a stopped operation exits 130, 143
+    /// or 129 even after an earlier commit.
+    #[test]
+    fn the_built_ports_report_which_signal_is_pending() {
+        use bitrot_sanitation_core::ports::{CommandPort, ForgePort};
+        for (pick, code) in [
+            (0, ErrorCode::Interrupted),
+            (1, ErrorCode::Terminated),
+            (2, ErrorCode::HangUp),
+        ] {
+            let s = signals();
+            let parts = runtime_parts(
+                &s,
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicBool::new(false)),
+                false,
+            );
+            assert_eq!(parts.forge.signal(), None);
+            [&s.interrupt, &s.terminate, &s.hangup][pick].store(true, Ordering::SeqCst);
+            assert_eq!(parts.forge.signal(), Some(code));
+            assert_eq!(parts.command.as_ref().unwrap().signal(), Some(code));
+        }
+    }
+
     fn deferral_holds(s: &Signals, flag: &AtomicBool, code: ErrorCode) {
         let (store, committed) = guarded(s);
         flag.store(true, Ordering::SeqCst);
