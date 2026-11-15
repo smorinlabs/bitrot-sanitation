@@ -6,7 +6,7 @@
 //! output that could not be read). Only a login request proves nothing ran.
 //! For every other failure the state is read again: closed or merged
 //! finishes the clean and exits with the error; open releases; a state that
-//! cannot be read keeps the claim for `doctor --fix`.
+//! cannot be read keeps the claim for `brot doctor --fix --object <id>`.
 
 use super::Step;
 use crate::clean::Checkpoint;
@@ -45,7 +45,10 @@ pub(super) fn run(url: &str, cx: &ExecCx<'_>) -> Result<Step, ExecFailure> {
                 ),
                 &view,
             );
-            e.hint = Some("run 'brot doctor --fix' once the pull request can be read".to_owned());
+            e.hint = Some(format!(
+                "run 'brot doctor --fix --object {}' once the pull request can be read",
+                cx.object
+            ));
             Err(ExecFailure {
                 error: e,
                 keep_claim: true,

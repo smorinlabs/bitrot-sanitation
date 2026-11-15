@@ -941,7 +941,7 @@ mod tests {
     }
 
     /// An uncertain transaction whose backup ref cannot be read keeps the
-    /// claim, with `BROT103`, for `doctor --fix`.
+    /// claim, with `BROT103`, for `brot doctor --fix --object <id>`.
     #[test]
     fn an_uncertain_transaction_with_an_unreadable_repository_keeps_the_claim() {
         let w = merged_world();
@@ -954,6 +954,14 @@ mod tests {
         let e = execute_with(&w, plan, &git).unwrap_err();
         assert!(e.keep_claim);
         assert_eq!(e.error.code, ErrorCode::ExternalTool);
+        assert!(
+            e.error
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("brot doctor --fix --object obj_1")),
+            "{:?}",
+            e.error.hint
+        );
     }
 
     /// A plain non-zero exit proves nothing committed: release, and the
@@ -971,5 +979,44 @@ mod tests {
                 .iter()
                 .all(|c| c.args.get(..2) != Some(&BACKUP_READ.map(str::to_owned)[..]))
         );
+    }
+
+    /// git always lists the primary worktree: an empty `worktree list`
+    /// answer is `BROT103`, never "checked out nowhere", and no ref
+    /// transaction runs.
+    #[test]
+    fn an_empty_worktree_listing_is_an_error_not_a_pass() {
+        let w = ContractWorld::default();
+        w.fs.dir("/r/.git/objects");
+        let g = &w.git_run;
+        g.on(&["symbolic-ref", "-q", REF], exit(1));
+        g.on(
+            &["rev-parse", "--verify", "--quiet"],
+            GitOutput::ok(sha('a')),
+        );
+        g.on(&["config", "--get", "extensions.partialclone"], exit(1));
+        g.on(&["config", "--type=bool"], exit(1));
+        g.on(
+            &["rev-parse", "--is-shallow-repository"],
+            GitOutput::ok("false"),
+        );
+        g.on(&["rev-list"], GitOutput::ok(""));
+        g.on(&["worktree", "list"], GitOutput::ok(""));
+        g.on(&["config", "--get", "branch.topic.remote"], exit(1));
+        g.on(
+            &["symbolic-ref", "-q", "HEAD"],
+            GitOutput::ok("refs/heads/main"),
+        );
+        g.on(&["merge-base"], exit(0));
+        let loc = locator();
+        let obj = ObjectView {
+            id: ObjectId(1),
+            locator: &loc,
+            stored: Status::Active,
+        };
+        let e = check(&obj, &w.check_ports()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ExternalTool);
+        assert!(e.message.contains("printed no worktree"), "{}", e.message);
+        assert!(g.calls().iter().all(|c| c.args[0] != "update-ref"));
     }
 }

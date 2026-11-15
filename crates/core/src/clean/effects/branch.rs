@@ -65,7 +65,10 @@ pub(super) fn run(effect: &Effect, cx: &ExecCx<'_>) -> Result<Step, ExecFailure>
                             e.message, read.message
                         ),
                     )
-                    .with_hint("run 'brot doctor --fix' once git can read the repository"),
+                    .with_hint(format!(
+                        "run 'brot doctor --fix --object {}' once git can read the repository",
+                        cx.object
+                    )),
                     keep_claim: true,
                 });
             }

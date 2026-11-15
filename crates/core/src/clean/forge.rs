@@ -223,6 +223,12 @@ mod tests {
         })
         .unwrap_err();
         assert!(e.keep_claim);
+        assert!(
+            e.error
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("brot doctor --fix --object obj_3"))
+        );
         // A login request proves nothing ran: release without a read.
         let e = close_with(&CloseFails {
             failure: ForgeFailure::Unauthenticated("gh auth login".into()),
