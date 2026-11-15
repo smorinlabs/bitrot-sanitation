@@ -939,7 +939,7 @@ obj_12 printed
 - [x] [P09-T09] Decide what the object's source label shows after `db import`: it still reads `(human)` from imported registration rows, while `set by:` says `imported by …` (P06 review round 3)
       Decided (coordinator): the label reads `imported`, with who imported it. As built (`e41e223`): a registration is local only when a `register` action newer than the newest `import`, written on this machine, names it; `trust` is the highest local trust (`null` when none) and `imported_by` names the importer; the table reads `(imported by agent, session ses_1, at …)`. `cloud::tests::an_imported_object_reads_imported_by_its_importer`, `tests/p09_followups.rs::an_imported_object_is_labelled_imported_by_its_importer`; mutation: treating every registration as local fails both
 - [x] [P09-T10] A cloud object wrongly marked `gone` cannot get out (P06 integration review m6): `object clean` refuses it as gone, `object mark-cleaned` refuses it as existing and points to `object clean`, and `doctor` never re-checks `gone` objects
-      As built (`d92fa0c`), the rule: `object mark-cleaned` of a `gone` cloud object whose check command answers exists returns it to its computed status (`active`, or `blocked`) in the same write and fails with `BROT503` pointing to `object clean`; no other answer revives it; `object clean`'s refusal of such an object names `mark-cleaned` (design §9.4, §11). `cloud::tests::a_gone_cloud_object_whose_check_says_it_exists_is_active_again`; mutation: without the revival it fails
+      As built (`d92fa0c`), the rule: `object mark-cleaned` of a `gone` cloud object whose check command answers exists returns it to its computed status (`active`, or `blocked`) in the same write and fails with `BROT503` pointing to `object clean`; no other answer revives it; `object clean`'s refusal of such an object names `mark-cleaned` (design §9.4, §11). `cloud::tests::a_gone_cloud_object_whose_check_says_it_exists_is_active_again`, and through the binary `tests/p09_followups.rs::a_cloud_object_wrongly_marked_gone_gets_out`; mutation: without the revival it fails
 - [x] [P09-T11] The `undo:` paste lines of a local-branch and a worktree plan (`clean/git/branch.rs`, `clean/git/removal.rs`) still use `shell_words` quoting, unlike every other paste line (P06 integration review, m1 follow-up)
       As built (`e65b661`): both `undo:` lines are built with `cloud::display_command`; the whole line is withheld (`… (cannot be shown on one line: …)`, naming the backup ref) when any argument is outside printable ASCII. Unit tests `the_undo_line_uses_the_paste_line_quoting` in `branch.rs` and `removal.rs`; mutation: back to `shell_words::join`, both fail
 - [x] [P09-T12] `interrupted()` in `src/sqlite.rs` (the busy-wait) still returns `BROT901` for any signal; give it the pending signal's own code (P06 integration review, m3 follow-up)
@@ -955,9 +955,9 @@ brot 0.6.1
 $ brot doctor --fix >/dev/null 2>&1
 $ stat -f '%Lp' "$BROT_DB"
 600
-$ ls -l "$BROT_DB" "$(dirname "$BROT_DB")"/backups/
--rw-------  …  brot.db
--rw-------  …  brot-v0-20261115T182358.699Z-29953.db
+$ cd "$(dirname "$BROT_DB")" && stat -f '%Lp %N' brot.db backups/*
+600 brot.db
+600 backups/brot-v0-20261115T183515.426Z-46262.db
 ```
 
 ### Automated Verification
