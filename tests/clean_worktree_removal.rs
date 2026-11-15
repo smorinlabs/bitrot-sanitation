@@ -1,0 +1,601 @@
+//! P05-TS25 (worktree removal, end to end on real git), the two `git
+//! worktree remove` lines of P05-TS14, and the worktree lines of P05-TS27,
+//! at type level: the real `check`, `plan_clean` and `execute` through the
+//! real adapters, with a test host in place of the pipeline (lane D owns
+//! the claim, the walk compare of step 10b and the status writes).
+mod support;
+#[path = "worktree_support/mod.rs"]
+mod wts;
+
+mod slow {
+    use std::path::Path;
+
+    use bitrot_sanitation_core::ErrorCode;
+    use bitrot_sanitation_core::clean::{Checkpoint, End, RefusalKey};
+
+    use super::wts::{
+        GitVersionOnFailure, Host, Repo, World, commit_all, git, git_try, tree, write,
+    };
+
+    fn resolves(repo: &Repo, rev: &str) -> bool {
+        git_try(&repo.main, &["rev-parse", "--verify", "--quiet", rev])
+            .status
+            .success()
+    }
+
+    fn removed(repo: &Repo, wt: &Path) {
+        assert!(!repo.lists(wt), "git still lists {}", wt.display());
+        assert!(!wt.exists(), "{} survived", wt.display());
+    }
+
+    /// The effects run in the §6.2 order; without `--force` no repeat.
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_effects_run_in_the_design_order() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-order");
+        let wt = repo.worktree("topic");
+        let w = World::default();
+        let loc = w.locator(&wt);
+        let host = Host::default();
+        let out = w.clean(&loc, &[], &host).outcome();
+        assert_eq!(out.end, Some(End::Cleaned));
+        assert_eq!(
+            host.calls(),
+            [
+                "checkpoint:after-ref-transaction",
+                "mark:EffectStarted",
+                "checkpoint:after-effect-started",
+                "checkpoint:after-effect",
+            ]
+        );
+        // With `--force` selected: the repeat between the two.
+        let wt = repo.worktree("dirty");
+        write(&wt, "u.txt", "untracked\n");
+        let loc = w.locator(&wt);
+        let host = Host::default();
+        w.clean(&loc, &[RefusalKey::DirtyTree], &host).outcome();
+        assert_eq!(
+            host.calls()[..3],
+            [
+                "checkpoint:after-ref-transaction",
+                "reverify",
+                "mark:EffectStarted"
+            ]
+        );
+        removed(&repo, &wt);
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_a_branch_worktree_and_a_detached_one_end_cleaned_with_the_backup_ref() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-both");
+        let w = World::default();
+        for wt in [repo.worktree("topic"), repo.detached("det", "main")] {
+            let head = git(&wt, &["rev-parse", "HEAD"]);
+            let before = repo.entries().len();
+            let loc = w.locator(&wt);
+            let out = w.clean(&loc, &[], &Host::default()).outcome();
+            assert_eq!(out.end, Some(End::Cleaned));
+            assert!(out.exit.is_none());
+            removed(&repo, &wt);
+            assert_eq!(repo.entries().len(), before - 1);
+            let backups = git(
+                &repo.main,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    "refs/brot/backup/7",
+                ],
+            );
+            assert!(backups.lines().any(|l| l.ends_with(&head)), "{backups}");
+        }
+        assert!(resolves(&repo, "refs/brot/backup/7/1"));
+        assert!(resolves(&repo, "refs/brot/backup/7/2"));
+        assert!(resolves(&repo, "topic"), "the branch is kept");
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_ts14_an_untracked_file_created_after_10b_git_refuses_and_nothing_is_deleted() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-late");
+        let wt = repo.worktree("topic");
+        let w = World::default();
+        let loc = w.locator(&wt);
+        let host = Host::default();
+        let late = wt.clone();
+        host.at(Checkpoint::AfterEffectStarted, move || {
+            write(&late, "late.txt", "late\n");
+        });
+        let e = w.clean(&loc, &[], &host).failure();
+        assert_eq!(e.error.code, ErrorCode::ExternalTool);
+        assert!(!e.keep_claim, "released");
+        assert!(e.error.message.contains("modified or untracked"), "{e:?}");
+        assert!(repo.lists(&wt));
+        assert!(wt.join("late.txt").exists() && wt.join("topic.txt").exists());
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_a_commit_made_after_the_backup_refs_is_still_on_the_branch() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-commit");
+        let wt = repo.worktree("topic");
+        let w = World::default();
+        let loc = w.locator(&wt);
+        let host = Host::default();
+        let d = wt.clone();
+        host.at(Checkpoint::AfterRefTransaction, move || {
+            write(&d, "later.txt", "x\n");
+            commit_all(&d, "later");
+        });
+        w.clean(&loc, &[], &host).outcome();
+        removed(&repo, &wt);
+        let msg = git(&repo.main, &["log", "-1", "--format=%s", "topic"]);
+        assert_eq!(msg, "later");
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_head_moved_between_10b_and_the_backup_transaction_refuses_with_brot509() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-moved");
+        let wt = repo.worktree("topic");
+        let w = World::default();
+        let loc = w.locator(&wt);
+        let refs_before = repo.refs();
+        let host = Host::default();
+        let d = wt.clone();
+        host.before_execute(move || {
+            commit_all(&d, "moved");
+        });
+        let e = w.clean(&loc, &[], &host).failure();
+        assert_eq!(e.error.code, ErrorCode::TargetChanged);
+        assert!(repo.lists(&wt));
+        let refs_after = repo.refs();
+        assert!(
+            refs_after.iter().all(|r| !r.starts_with("refs/brot/")),
+            "nothing created"
+        );
+        assert_eq!(refs_after.len(), refs_before.len());
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_under_a_cleared_dirty_tree_a_file_created_before_the_repeat_refuses() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-repeat");
+        let wt = repo.worktree("topic");
+        write(&wt, "u.txt", "listed\n");
+        let w = World::default();
+        let loc = w.locator(&wt);
+        let host = Host::default();
+        let d = wt.clone();
+        host.before_reverify(move || write(&d, "new.txt", "after the plan\n"));
+        let e = w.clean(&loc, &[RefusalKey::DirtyTree], &host).failure();
+        assert_eq!(e.error.code, ErrorCode::TargetChanged);
+        assert!(wt.join("new.txt").exists() && repo.lists(&wt));
+        // Otherwise the listed files are deleted.
+        std::fs::remove_file(wt.join("new.txt")).unwrap();
+        let loc = w.locator(&wt);
+        let c = w.clean(&loc, &[RefusalKey::DirtyTree], &Host::default());
+        assert_eq!(c.plan.lists.dirty, ["u.txt"]);
+        let out = c.outcome();
+        assert_eq!(out.end, Some(End::Cleaned));
+        removed(&repo, &wt);
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_under_a_cleared_submodules_the_worktree_is_removed_with_one_force() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-sub");
+        let wt = repo.worktree("topic");
+        repo.add_submodule(&wt);
+        let w = World::default();
+        let loc = w.locator(&wt);
+        assert_eq!(w.check(&loc).unwrap().keys(), [RefusalKey::Submodules]);
+        let host = Host::default();
+        let out = w.clean(&loc, &[RefusalKey::Submodules], &host).outcome();
+        let detail = out.detail.to_string();
+        assert!(detail.contains("\"force\":true"), "{detail}");
+        assert_eq!(host.calls().iter().filter(|c| *c == "reverify").count(), 1);
+        removed(&repo, &wt);
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_a_commit_before_the_repeat_drops_force_and_runs_the_plain_command() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-drop");
+        let wt = repo.worktree("topic");
+        write(&wt, "topic.txt", "modified\n");
+        let w = World::default();
+        let loc = w.locator(&wt);
+        let host = Host::default();
+        let d = wt.clone();
+        host.before_reverify(move || {
+            commit_all(&d, "commit the modified file");
+        });
+        let cleared = [RefusalKey::DirtyTree, RefusalKey::UnpushedCommits];
+        let out = w.clean(&loc, &cleared, &host).outcome();
+        let detail = out.detail.to_string();
+        assert!(detail.contains("\"force\":false"), "{detail}");
+        removed(&repo, &wt);
+        assert_eq!(
+            git(&repo.main, &["log", "-1", "--format=%s", "topic"]),
+            "commit the modified file"
+        );
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_an_unrelated_worktree_with_a_broken_linking_file_is_unchanged() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-other");
+        let wt = repo.worktree("topic");
+        let other = repo.worktree("other");
+        let other_entry = repo.entry(&other);
+        std::fs::write(other.join(".git"), "gitdir: /nonexistent/broken\n").unwrap();
+        let entry_before: Vec<_> = tree(&other_entry);
+        let w = World::default();
+        let loc = w.locator(&wt);
+        w.clean(&loc, &[], &Host::default()).outcome();
+        removed(&repo, &wt);
+        assert_eq!(
+            std::fs::read_to_string(other.join(".git")).unwrap(),
+            "gitdir: /nonexistent/broken\n"
+        );
+        assert_eq!(tree(&other_entry), entry_before);
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_the_printed_command_brings_the_worktree_back_at_the_backed_up_commit() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-restore");
+        let w = World::default();
+        for wt in [repo.worktree("topic"), repo.detached("det", "main")] {
+            let head = git(&wt, &["rev-parse", "HEAD"]);
+            let loc = w.locator(&wt);
+            let c = w.clean(&loc, &[], &Host::default());
+            let cmd = c
+                .plan
+                .lists
+                .restore_command
+                .clone()
+                .expect("a restore command");
+            c.outcome();
+            removed(&repo, &wt);
+            let ok = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&cmd)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{cmd}");
+            assert_eq!(git(&wt, &["rev-parse", "HEAD"]), head, "{cmd}");
+        }
+    }
+
+    // --- stale entries --------------------------------------------------
+
+    /// A worktree with a private ref, then its directory moved away by
+    /// hand (git still lists it). Returns the locator taken while present.
+    fn stale(
+        repo: &Repo,
+        name: &str,
+    ) -> (std::path::PathBuf, bitrot_sanitation_core::types::Locator) {
+        let wt = repo.worktree(name);
+        git(&wt, &["update-ref", "refs/worktree/saved", "HEAD"]);
+        let loc = World::default().locator(&wt);
+        std::fs::rename(&wt, repo.root.join(format!("{name}.away"))).expect("move the worktree away");
+        (wt, loc)
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_a_stale_entry_is_cleaned_by_dropping_it_after_its_refs_are_backed_up() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-stale");
+        let (wt, loc) = stale(&repo, "topic");
+        let entry = repo.common().join("worktrees/topic");
+        std::fs::create_dir(entry.join("modules")).unwrap();
+        let head = git(&entry, &["rev-parse", "HEAD"]);
+        let w = World::default();
+        let check = w.check(&loc).unwrap();
+        assert!(check.passes() && check.stale_entry, "{check:?}");
+        let c = w.clean(&loc, &[], &Host::default());
+        assert!(c.plan.roots[0].must_be_absent);
+        let out = c.outcome();
+        assert_eq!(out.end, Some(End::Cleaned));
+        assert!(!repo.lists(&wt) && !entry.exists());
+        assert_eq!(
+            git(&repo.main, &["rev-parse", "refs/brot/backup/7/1"]),
+            head
+        );
+        assert_eq!(
+            git(
+                &repo.main,
+                &["rev-parse", "refs/brot/backup/7/1.private/worktree/saved"]
+            ),
+            head
+        );
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_a_stale_entry_with_submodule_repositories_refuses_and_nothing_changes() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-stale-sub");
+        let wt = repo.worktree("topic");
+        repo.add_submodule(&wt);
+        let w = World::default();
+        let loc = w.locator(&wt);
+        std::fs::rename(&wt, repo.root.join("topic.away")).unwrap();
+        let entry = repo.common().join("worktrees/topic");
+        let before = tree(&entry);
+        let check = w.check(&loc).unwrap();
+        assert_eq!(check.keys(), [RefusalKey::Submodules]);
+        let m = &check.refusals[0].message;
+        assert!(m.contains("no override clears"), "{m}");
+        assert!(
+            m.contains(&format!("git worktree remove {}", wt.display())),
+            "{m}"
+        );
+        assert!(m.contains("git worktree prune"), "{m}");
+        let c = w.clean(&loc, &[RefusalKey::Submodules], &Host::default());
+        assert_eq!(c.refused, [RefusalKey::Submodules], "clears nothing here");
+        assert!(c.result.is_none());
+        assert!(repo.lists(&wt));
+        assert_eq!(tree(&entry), before);
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_a_stale_entry_whose_modules_is_a_file_refuses_and_an_empty_one_passes() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-modules");
+        let (_wt, loc) = stale(&repo, "topic");
+        let entry = repo.common().join("worktrees/topic");
+        std::fs::write(entry.join("modules"), "").unwrap();
+        let w = World::default();
+        assert_eq!(w.check(&loc).unwrap().keys(), [RefusalKey::Submodules]);
+        std::fs::remove_file(entry.join("modules")).unwrap();
+        std::os::unix::fs::symlink(&repo.origin, entry.join("modules")).unwrap();
+        assert_eq!(w.check(&loc).unwrap().keys(), [RefusalKey::Submodules]);
+        std::fs::remove_file(entry.join("modules")).unwrap();
+        std::fs::create_dir(entry.join("modules")).unwrap();
+        assert!(w.check(&loc).unwrap().passes());
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_a_stale_entry_with_staged_changes_refuses_with_dirty_tree_and_clears_without_force() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-staged");
+        let wt = repo.worktree("topic");
+        write(&wt, "staged.txt", "new\n");
+        write(&wt, "topic.txt", "changed\n");
+        git(&wt, &["add", "staged.txt", "topic.txt"]);
+        let w = World::default();
+        let loc = w.locator(&wt);
+        std::fs::rename(&wt, repo.root.join("topic.away")).unwrap();
+        let check = w.check(&loc).unwrap();
+        assert_eq!(check.keys(), [RefusalKey::DirtyTree]);
+        assert_eq!(check.refusals[0].evidence, ["A staged.txt", "M topic.txt"]);
+        let host = Host::default();
+        let c = w.clean(&loc, &[RefusalKey::DirtyTree], &host);
+        assert_eq!(c.plan.lists.staged, ["A staged.txt", "M topic.txt"]);
+        let out = c.outcome();
+        assert!(out.detail.to_string().contains("\"force\":false"));
+        assert!(!host.calls().contains(&"reverify".to_owned()));
+        assert!(!repo.lists(&wt));
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_an_index_that_equals_head_raises_nothing_and_a_failing_diff_index_stops() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-index");
+        let (_wt, loc) = stale(&repo, "topic");
+        let w = World::default();
+        assert!(w.check(&loc).unwrap().passes());
+        std::fs::write(repo.common().join("worktrees/topic/index"), "garbage").unwrap();
+        assert_eq!(w.check(&loc).unwrap_err().code, ErrorCode::ExternalTool);
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_a_stale_entry_with_a_paused_rebase_or_a_lock_refuses_and_cannot_be_overridden() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-stale-op");
+        let (wt, loc) = stale(&repo, "topic");
+        let entry = repo.common().join("worktrees/topic");
+        std::fs::create_dir(entry.join("rebase-merge")).unwrap();
+        std::fs::write(entry.join("rebase-merge/autostash"), "x").unwrap();
+        let w = World::default();
+        assert_eq!(
+            w.check(&loc).unwrap().keys(),
+            [RefusalKey::OperationInProgress]
+        );
+        std::fs::remove_dir_all(entry.join("rebase-merge")).unwrap();
+        git(&repo.main, &["worktree", "lock", wt.to_str().unwrap()]);
+        let c = w.clean(&loc, &[RefusalKey::Locked], &Host::default());
+        assert_eq!(c.refused, [RefusalKey::Locked]);
+        assert!(repo.lists(&wt));
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_ts27_a_stale_entry_reflog_and_files_raise_nothing_and_are_gone_after() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-reflog");
+        let (_wt, loc) = stale(&repo, "topic");
+        let entry = repo.common().join("worktrees/topic");
+        std::fs::write(entry.join("ORIG_HEAD"), "x").unwrap();
+        std::fs::write(entry.join("COMMIT_EDITMSG"), "x").unwrap();
+        assert!(entry.join("logs/HEAD").exists());
+        let w = World::default();
+        w.clean(&loc, &[], &Host::default()).outcome();
+        assert!(!entry.exists(), "the owner-accepted loss of §9.6");
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_a_change_to_the_entry_after_stage_4_is_seen_by_the_repeat() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-race");
+        let (_wt, loc) = stale(&repo, "topic");
+        let entry = repo.common().join("worktrees/topic");
+        let w = World::default();
+        assert!(w.check(&loc).unwrap().passes());
+        // A file staged into the entry's index through GIT_DIR.
+        let scratch = repo.root.join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        write(&scratch, "s.txt", "staged\n");
+        let mut add = super::wts::git_cmd(&scratch);
+        add.env("GIT_DIR", &entry)
+            .env("GIT_WORK_TREE", &scratch)
+            .args(["add", "s.txt"]);
+        assert!(add.status().unwrap().success());
+        assert_eq!(w.check(&loc).unwrap().keys(), [RefusalKey::DirtyTree]);
+        // A `modules/` that gains an entry.
+        std::fs::create_dir_all(entry.join("modules/x")).unwrap();
+        assert!(
+            w.check(&loc)
+                .unwrap()
+                .keys()
+                .contains(&RefusalKey::Submodules)
+        );
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_a_directory_back_at_the_path_refuses_with_brot509_and_survives() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts25-back");
+        let (wt, loc) = stale(&repo, "topic");
+        let w = World::default();
+        let host = Host::default();
+        let (away, back) = (repo.root.join("topic.away"), wt.clone());
+        write(&away, ".env", "SECRET=1\n");
+        host.before_execute(move || std::fs::rename(&away, &back).unwrap());
+        let e = w.clean(&loc, &[], &host).failure();
+        assert_eq!(e.error.code, ErrorCode::TargetChanged);
+        assert!(wt.join(".env").exists());
+        assert!(repo.lists(&wt));
+    }
+
+    // --- P05-TS14 ----------------------------------------------------------
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts14_git_exits_non_zero_after_dropping_the_entry_cleaned_with_the_leftover() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts14-0500");
+        let wt = repo.worktree("topic");
+        write(&wt, "build/out.o", "ignored\n");
+        let build = wt.join("build");
+        let set = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&build, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set(0o500);
+        let w = World::default();
+        let loc = w.locator(&wt);
+        let result = w.clean(&loc, &[], &Host::default()).outcome();
+        set(0o700);
+        assert_eq!(result.end, Some(End::Cleaned));
+        let e = result.exit.expect("exits with BROT103 after 10d");
+        assert_eq!(e.code, ErrorCode::ExternalTool);
+        assert!(e.message.contains("left over"), "{e:?}");
+        assert!(
+            result
+                .detail
+                .to_string()
+                .contains(&wt.display().to_string())
+        );
+        assert!(!repo.lists(&wt));
+        assert!(wt.exists());
+    }
+
+    // --- P05-TS27, worktree lines -------------------------------------------
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts27_under_a_cleared_dirty_tree_a_file_created_after_the_repeat_is_deleted() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts27-force");
+        let wt = repo.worktree("topic");
+        write(&wt, "u.txt", "listed\n");
+        let w = World::default();
+        let loc = w.locator(&wt);
+        let host = Host::default();
+        let d = wt.clone();
+        host.at(Checkpoint::AfterEffectStarted, move || {
+            write(&d, "late.txt", "x\n")
+        });
+        w.clean(&loc, &[RefusalKey::DirtyTree], &host).outcome();
+        removed(&repo, &wt);
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts27_an_ignored_file_created_after_10b_is_deleted_with_the_worktree() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts27-ignored");
+        let wt = repo.worktree("topic");
+        let w = World::default();
+        let loc = w.locator(&wt);
+        let host = Host::default();
+        let d = wt.clone();
+        host.at(Checkpoint::AfterEffectStarted, move || {
+            write(&d, ".env", "late\n")
+        });
+        w.clean(&loc, &[], &host).outcome();
+        removed(&repo, &wt);
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts27_a_commit_on_a_detached_head_after_the_backup_is_on_no_ref_after() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts27-detached");
+        let wt = repo.detached("det", "main");
+        let w = World::default();
+        let loc = w.locator(&wt);
+        let host = Host::default();
+        let d = wt.clone();
+        let sha = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let s = std::sync::Arc::clone(&sha);
+        host.at(Checkpoint::AfterRefTransaction, move || {
+            *s.lock().unwrap() = commit_all(&d, "after the backup");
+        });
+        w.clean(&loc, &[], &host).outcome();
+        removed(&repo, &wt);
+        let sha = sha.lock().unwrap().clone();
+        let containing = git(&repo.main, &["for-each-ref", "--contains", &sha]);
+        assert!(containing.is_empty(), "owner-accepted loss: {containing}");
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts27_a_commit_only_the_worktree_reflog_held_is_unreachable_after() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts27-reflog");
+        let wt = repo.worktree("topic");
+        let lost = commit_all(&wt, "only in the reflog");
+        git(&wt, &["reset", "-q", "--hard", "HEAD~1"]);
+        let w = World::default();
+        let loc = w.locator(&wt);
+        w.clean(&loc, &[], &Host::default()).outcome();
+        removed(&repo, &wt);
+        let reachable = git(&repo.main, &["rev-list", "--all", "--reflog"]);
+        assert!(!reachable.contains(&lost), "owner-accepted loss");
+    }
+}
