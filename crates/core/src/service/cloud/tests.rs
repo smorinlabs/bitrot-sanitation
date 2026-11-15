@@ -1170,6 +1170,14 @@ fn an_unattributed_revival_needs_validation() {
         assert!(e.message.contains("active again"), "{e:?}");
         assert_eq!(w.status(id), Status::Active);
         assert_eq!(needs(id), flagged, "{:?}", caller.source);
+        // The hint leads somewhere the caller can go: validation first
+        // when the revival needs it.
+        let hint = e.hint.clone().unwrap_or_default();
+        assert_eq!(
+            hint.contains(&format!("brot object validate {id}")),
+            flagged,
+            "{hint}"
+        );
     }
 }
 

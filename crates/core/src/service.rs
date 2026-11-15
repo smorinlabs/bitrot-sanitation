@@ -1344,9 +1344,16 @@ impl Services<'_> {
                     outcome.object.status
                 ),
             )
-            .with_hint(format!(
-                "delete it with the command 'brot object clean {id}' prints, then retry"
-            )));
+            .with_hint(if outcome.object.needs_validation {
+                // An unattributed revival needs validation first, which
+                // only an agent or a human may give.
+                format!(
+                    "from an agent session or a terminal, run 'brot object validate {id}', then \
+                     delete it with the command 'brot object clean {id}' prints, then retry"
+                )
+            } else {
+                format!("delete it with the command 'brot object clean {id}' prints, then retry")
+            }));
         }
         if verified == Verified::Exists {
             return Err(BrotError::new(
