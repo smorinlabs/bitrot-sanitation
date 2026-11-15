@@ -431,7 +431,17 @@ impl World {
     /// pipeline does, at type level. Refuses (`Err` of the check) like
     /// stage 7 when a refusal is not cleared.
     pub fn clean(&self, loc: &Locator, cleared: &[RefusalKey], host: &Host) -> Cleaned {
-        let check = self.check(loc).expect("the check runs");
+        let check = match self.check(loc) {
+            Ok(c) => c,
+            Err(e) => {
+                return Cleaned {
+                    plan: CleanPlan::default(),
+                    refused: Vec::new(),
+                    stopped: Some(e),
+                    result: None,
+                };
+            }
+        };
         let uncleared: Vec<RefusalKey> = check
             .keys()
             .into_iter()
@@ -446,6 +456,7 @@ impl World {
             return Cleaned {
                 plan,
                 refused: uncleared,
+                stopped: None,
                 result: None,
             };
         }
@@ -459,6 +470,7 @@ impl World {
         Cleaned {
             plan,
             refused: Vec::new(),
+            stopped: None,
             result: Some(result),
         }
     }
@@ -499,6 +511,8 @@ pub struct Cleaned {
     pub plan: CleanPlan,
     /// The keys stage 7 would stop on (nothing ran).
     pub refused: Vec<RefusalKey>,
+    /// The check's error: the run stopped at stage 4 with nothing written.
+    pub stopped: Option<BrotError>,
     /// `execute`'s result, when it ran.
     pub result: Option<Result<CleanOutcome, ExecFailure>>,
 }
@@ -506,6 +520,7 @@ pub struct Cleaned {
 impl Cleaned {
     /// The outcome; panics on a refusal or a failure.
     pub fn outcome(self) -> CleanOutcome {
+        assert!(self.stopped.is_none(), "stopped: {:?}", self.stopped);
         assert!(self.refused.is_empty(), "refused: {:?}", self.refused);
         self.result
             .expect("execute ran")
@@ -514,6 +529,7 @@ impl Cleaned {
 
     /// The failure; panics when execute did not run or succeeded.
     pub fn failure(self) -> ExecFailure {
+        assert!(self.stopped.is_none(), "stopped: {:?}", self.stopped);
         assert!(self.refused.is_empty(), "refused: {:?}", self.refused);
         match self.result.expect("execute ran") {
             Ok(o) => panic!("execute succeeded: {o:?}"),

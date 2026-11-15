@@ -387,7 +387,7 @@ fn the_list_entry_is_found_under_another_spelling_by_identity() {
         )),
     )]);
     assert!(run_check(&w).unwrap().passes());
-    // Through a symbolic link the text has no identity: not listed, a stop.
+    // Through a symbolic link: the same directory by identity.
     let w = live_with(&[(
         &["worktree", "list"],
         GitOutput::ok(format!(
@@ -395,7 +395,7 @@ fn the_list_entry_is_found_under_another_spelling_by_identity() {
         )),
     )]);
     w.fs.symlink("/link", "/w");
-    assert_eq!(run_check(&w).unwrap_err().code, ErrorCode::ExternalTool);
+    assert!(run_check(&w).unwrap().passes());
 }
 
 // --- P05-TS25: the stale-entry checks --------------------------------------
@@ -1019,6 +1019,82 @@ fn a_stale_entry_with_unpushed_commits_refuses_with_unpushed_commits() {
 
 // --- the two reads recovery needs (lane E) ---------------------------------
 
+/// A case-insensitive world: the directory is `/w/Trees`; git lists the
+/// worktree as `/w/trees/wtb`, the spelling it was given; brot stores the
+/// `realpath` `/w/Trees/wtb` (review M1).
+fn case_world(listed_extra: &str) -> (ContractWorld, crate::fakes::FakeFs) {
+    let w = ContractWorld::default();
+    let fs = crate::fakes::FakeFs::case_insensitive();
+    fs.dir("/r/.git/worktrees/wtb").dir("/w/Trees/wtb");
+    w.git_run.on_seq(
+        &["worktree", "list"],
+        vec![GitOutput::ok(format!(
+            "worktree /r\0HEAD {H}\0\0worktree /w/trees/wtb\0HEAD {H}\0detached\0{listed_extra}\0"
+        ))],
+    );
+    (w, fs)
+}
+
+#[test]
+fn m1_worktree_listing_matches_another_spelling_live_and_hand_deleted() {
+    use crate::clean::git::{Listing, worktree_listing};
+    let (c, p) = (Path::new(COMMON), Path::new("/w/Trees/wtb"));
+    let (w, fs) = case_world("");
+    assert!(matches!(
+        worktree_listing(c, p, &w.git_run, &fs),
+        Listing::Listed
+    ));
+    // Hand-deleted: the deepest existing ancestor of both spellings is
+    // `/w/Trees`, and the rest (`wtb`) is equal.
+    let (w, fs) = case_world("prunable\0");
+    fs.remove("/w/Trees/wtb");
+    assert!(matches!(
+        worktree_listing(c, p, &w.git_run, &fs),
+        Listing::Listed
+    ));
+    // A rest that differs only in case cannot be told.
+    let (w, fs) = case_world("prunable\0");
+    fs.remove("/w/Trees/wtb");
+    let q = Path::new("/w/Trees/WTB");
+    assert!(matches!(
+        worktree_listing(c, q, &w.git_run, &fs),
+        Listing::CannotTell(_)
+    ));
+    // Another path is proven not listed.
+    let (w, fs) = case_world("");
+    let other = Path::new("/w/Trees/other");
+    assert!(matches!(
+        worktree_listing(c, other, &w.git_run, &fs),
+        Listing::NotListed
+    ));
+}
+
+#[test]
+fn n2_an_empty_listing_or_one_without_the_primary_is_never_not_listed() {
+    use crate::clean::git::{Listing, worktree_listing};
+    let (c, p) = (Path::new(COMMON), Path::new(WT));
+    let w = ContractWorld::default();
+    w.fs.dir(WT).dir("/r/.git");
+    w.git_run.on_seq(
+        &["worktree", "list"],
+        vec![
+            GitOutput::ok(""),
+            GitOutput::ok(format!("worktree /elsewhere\0HEAD {H}\0\0")),
+        ],
+    );
+    assert!(matches!(
+        worktree_listing(c, p, &w.git_run, &*w.fs),
+        Listing::CannotTell(_)
+    ));
+    assert!(matches!(
+        worktree_listing(c, p, &w.git_run, &*w.fs),
+        Listing::CannotTell(_)
+    ));
+    // The check refuses to work from an empty listing too.
+    let w = live_with(&[(&["worktree", "list"], GitOutput::ok(""))]);
+    assert_eq!(run_check(&w).unwrap_err().code, ErrorCode::ExternalTool);
+}
+
 #[test]
 fn worktree_listed_and_ref_exists_answer_from_git() {
     use crate::clean::git::{ref_exists, worktree_listed};
@@ -1026,16 +1102,20 @@ fn worktree_listed_and_ref_exists_answer_from_git() {
     w.git_run.on_seq(
         &["worktree", "list"],
         vec![
-            GitOutput::ok(listing("")),
-            GitOutput::ok(listing("prunable\0")),
-            GitOutput::ok(primary_only()),
+            // Exact text, primary and entry: decided without reading.
+            GitOutput::ok(format!(
+                "worktree /r\0HEAD {H}\0\0worktree {WT}\0HEAD {H}\0\0"
+            )),
+            // Another spelling: the old function cannot tell, never "no".
+            GitOutput::ok(format!(
+                "worktree /r\0HEAD {H}\0\0worktree /w/./x/../wt2\0\0"
+            )),
             exit(128, "", "fatal"),
         ],
     );
     let (c, p) = (Path::new(COMMON), Path::new(WT));
     assert!(worktree_listed(c, p, &w.git_run).unwrap());
-    assert!(worktree_listed(c, p, &w.git_run).unwrap(), "a stale entry");
-    assert!(!worktree_listed(c, p, &w.git_run).unwrap(), "removed");
+    assert!(worktree_listed(c, Path::new("/w/WT"), &w.git_run).is_err());
     assert_eq!(
         worktree_listed(c, p, &w.git_run).unwrap_err().code,
         ErrorCode::ExternalTool
@@ -1054,4 +1134,97 @@ fn worktree_listed_and_ref_exists_answer_from_git() {
     assert!(!ref_exists(c, "refs/heads/x", &w.git_run).unwrap());
     assert!(!ref_exists(c, "refs/heads/x", &w.git_run).unwrap());
     assert!(ref_exists(c, "refs/heads/x", &w.git_run).is_err());
+}
+
+// --- review B1/M2: modules/ in a live worktree's entry --------------------
+
+#[test]
+fn b1_a_live_entry_holding_a_repository_no_submodule_accounts_for_is_an_error() {
+    // `git submodule deinit -f lib`: the index still has `lib` but its
+    // directory has no `.git`; `<entry>/modules/lib` stays.
+    let stage = || GitOutput::ok(format!("100644 aaaa 0\ta\0160000 {H} 0\tlib\0"));
+    let w = live_with(&[
+        (&["ls-files", "--stage"], stage()),
+        (&["status"], GitOutput::ok("? scratch.txt\0")),
+    ]);
+    w.fs.dir("/w/wt/lib")
+        .file(format!("{ENTRY}/modules/lib/HEAD"));
+    let e = run_check(&w).unwrap_err();
+    assert_eq!(e.code, ErrorCode::TypeCheckRefused);
+    assert!(e.message.contains("BROT504:submodules"), "{e:?}");
+    assert!(e.message.contains("no override clears"), "{e:?}");
+    assert!(
+        e.message.contains("BROT504:dirty-tree"),
+        "every key is listed: {e:?}"
+    );
+    // A file, a symbolic link or an empty directory counts too; an empty
+    // `modules/` does not.
+    for setup in [
+        (|w: &ContractWorld| {
+            w.fs.file(format!("{ENTRY}/modules"));
+        }) as fn(&ContractWorld),
+        |w| {
+            w.fs.dir("/x").symlink(format!("{ENTRY}/modules"), "/x");
+        },
+        |w| {
+            w.fs.dir(format!("{ENTRY}/modules/empty"));
+        },
+    ] {
+        let w = live();
+        setup(&w);
+        assert!(run_check(&w).is_err());
+    }
+    let w = live();
+    w.fs.dir(format!("{ENTRY}/modules"));
+    assert!(run_check(&w).unwrap().passes());
+}
+
+#[test]
+fn b1_a_checked_out_submodule_accounts_for_the_repository_its_git_file_names() {
+    let stage = || GitOutput::ok(format!("100644 aaaa 0\ta\0160000 {H} 0\tlib\0"));
+    let w = live_with(&[
+        (&["ls-files", "--stage"], stage()),
+        (&["rev-list", "--all"], GitOutput::ok("")),
+    ]);
+    w.fs.file(format!("{ENTRY}/modules/lib/HEAD"));
+    w.fs.write(
+        "/w/wt/lib/.git",
+        b"gitdir: ../../../r/.git/worktrees/wt/modules/lib\n",
+    );
+    assert_eq!(run_check(&w).unwrap().keys(), [RefusalKey::Submodules]);
+    // The same name, but the `.git` file names another directory: not
+    // accounted for, by git directory and not by name.
+    let w = live_with(&[
+        (&["ls-files", "--stage"], stage()),
+        (&["rev-list", "--all"], GitOutput::ok("")),
+    ]);
+    w.fs.file(format!("{ENTRY}/modules/lib/HEAD"))
+        .file("/elsewhere/lib/HEAD");
+    w.fs.write("/w/wt/lib/.git", b"gitdir: /elsewhere/lib\n");
+    assert!(run_check(&w).is_err());
+}
+
+// --- review B2: a private ref created after the plan ----------------------
+
+#[test]
+fn b2_a_private_ref_created_after_the_plan_refuses_the_transaction() {
+    let w = ContractWorld::default();
+    w.git_run.repo(WT, &[("HEAD", H)]);
+    w.git_run.on(
+        &["for-each-ref"],
+        GitOutput::ok(format!("{P} refs/worktree/late\n")),
+    );
+    let plan = CleanPlan::only(Effect::GitBackupRefs {
+        common_dir: WT.into(),
+        refs: vec![crate::clean::BackupRef {
+            name: "refs/brot/backup/9/1".into(),
+            target: H.into(),
+            source_ref: Some("HEAD".into()),
+        }],
+    });
+    let e = execute(&w, &plan.approve(&[]), &RecordingHost::new()).unwrap_err();
+    assert_eq!(e.error.code, ErrorCode::TargetChanged);
+    assert!(e.error.message.contains("refs/worktree/late"), "{e:?}");
+    assert!(w.git_run.calls().iter().all(|c| c.args[0] != "update-ref"));
+    assert!(!w.git_run.refs(WT).contains_key("refs/brot/backup/9/1"));
 }

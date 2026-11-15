@@ -674,4 +674,261 @@ mod slow {
             "the submodule repository, with the autostash {sha} (its only copy), went with the entry"
         );
     }
+
+    // --- review B1 and M2: a hidden submodule repository -------------------
+
+    /// A worktree whose initialized submodule `sub` holds a commit on no
+    /// remote, then is no longer checked out: by `git submodule deinit -f`,
+    /// or by switching to a commit without it and removing `sub/`.
+    /// Returns the worktree, the submodule repository and the commit.
+    fn hidden_submodule(
+        repo: &Repo,
+        name: &str,
+        deinit: bool,
+    ) -> (std::path::PathBuf, std::path::PathBuf, String) {
+        let wt = repo.worktree(name);
+        let before_sub = git(&wt, &["rev-parse", "HEAD"]);
+        let sub = repo.add_submodule(&wt);
+        let unpushed = commit_all(&sub, "unpushed in the submodule");
+        let modules = repo.entry(&wt).join("modules/sub");
+        if deinit {
+            git(&wt, &["submodule", "deinit", "-q", "-f", "sub"]);
+        } else {
+            let _ = git_try(&wt, &["checkout", "-q", "--detach", &before_sub]);
+            std::fs::remove_dir_all(wt.join("sub")).expect("remove sub/");
+        }
+        assert!(
+            modules.join("HEAD").exists(),
+            "the repository stays under the entry"
+        );
+        (wt, modules, unpushed)
+    }
+
+    fn still_has(modules: &Path, root: &Path, sha: &str) -> bool {
+        super::wts::git_cmd(root)
+            .arg(format!("--git-dir={}", modules.display()))
+            .arg(format!("--work-tree={}", root.display()))
+            .args(["cat-file", "-e", sha])
+            .status()
+            .expect("git runs")
+            .success()
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn b1_a_hidden_submodule_repository_refuses_even_with_dirty_tree_cleared() {
+        let _v = GitVersionOnFailure;
+        for deinit in [true, false] {
+            let repo = Repo::new(if deinit { "b1-deinit" } else { "b1-switch" });
+            let (wt, modules, sha) = hidden_submodule(&repo, "topic", deinit);
+            write(&wt, "scratch.txt", "untracked\n");
+            let w = World::default();
+            let loc = w.locator(&wt);
+            let refs = repo.refs();
+            let c = w.clean(&loc, &[RefusalKey::DirtyTree], &Host::default());
+            let e = c.stopped.expect("stopped at stage 4");
+            assert_eq!(e.code, ErrorCode::TypeCheckRefused, "{e:?}");
+            assert!(e.message.contains("BROT504:submodules"), "{e:?}");
+            assert!(e.message.contains("no override clears"), "{e:?}");
+            assert!(c.result.is_none());
+            assert_eq!(repo.refs(), refs, "no backup ref");
+            assert!(repo.lists(&wt) && wt.join("scratch.txt").exists());
+            assert!(still_has(&modules, &repo.root, &sha), "deinit={deinit}");
+        }
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn m2_a_hidden_submodule_repository_with_a_clean_tree_refuses_at_stage_4() {
+        let _v = GitVersionOnFailure;
+        for deinit in [true, false] {
+            let repo = Repo::new(if deinit { "m2-deinit" } else { "m2-switch" });
+            let (wt, modules, sha) = hidden_submodule(&repo, "topic", deinit);
+            let w = World::default();
+            let loc = w.locator(&wt);
+            let refs = repo.refs();
+            let c = w.clean(&loc, &[RefusalKey::Submodules], &Host::default());
+            assert!(c.stopped.is_some(), "deinit={deinit}");
+            assert_eq!(repo.refs(), refs, "no backup ref written");
+            assert!(repo.lists(&wt));
+            assert!(still_has(&modules, &repo.root, &sha));
+        }
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn b1_a_submodule_that_was_never_initialized_passes() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("b1-uninit");
+        let wt = repo.worktree("topic");
+        repo.add_submodule(&wt);
+        git(&repo.main, &["fetch", "-q", "origin"]);
+        let fresh = repo.root.join("fresh");
+        git(
+            &repo.main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                fresh.to_str().unwrap(),
+                "origin/topic",
+            ],
+        );
+        assert!(git(&fresh, &["ls-files", "--stage", "sub"]).starts_with("160000"));
+        let w = World::default();
+        let loc = w.locator(&fresh);
+        assert!(w.check(&loc).unwrap().passes());
+        w.clean(&loc, &[], &Host::default()).outcome();
+        removed(&repo, &fresh);
+    }
+
+    // --- review B2: a private ref created after the plan --------------------
+
+    #[test]
+    #[ignore = "slow"]
+    fn b2_a_private_ref_created_after_the_plan_refuses_with_brot509() {
+        let _v = GitVersionOnFailure;
+        for stale in [false, true] {
+            let repo = Repo::new(if stale { "b2-stale" } else { "b2-live" });
+            let wt = repo.worktree("topic");
+            let w = World::default();
+            let loc = w.locator(&wt);
+            let entry = repo.entry(&wt);
+            let late = git(
+                &wt,
+                &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "late"],
+            );
+            if stale {
+                std::fs::rename(&wt, repo.root.join("away")).unwrap();
+            }
+            let host = Host::default();
+            let (dir, sha) = (entry.clone(), late.clone());
+            host.before_execute(move || {
+                git(&dir, &["update-ref", "refs/worktree/late", &sha]);
+            });
+            let e = w.clean(&loc, &[], &host).failure();
+            assert_eq!(e.error.code, ErrorCode::TargetChanged, "{e:?}");
+            assert!(e.error.message.contains("refs/worktree/late"), "{e:?}");
+            assert!(repo.lists(&wt), "the worktree stays");
+            assert_eq!(git(&entry, &["rev-parse", "refs/worktree/late"]), late);
+            assert!(repo.refs().iter().all(|r| !r.starts_with("refs/brot/")));
+        }
+    }
+
+    // --- review M1: another spelling of the path ----------------------------
+
+    /// On a case-insensitive volume (this Mac's), a worktree added as
+    /// `…/trees/wtb` in a directory `Trees`: brot stores `…/Trees/wtb`.
+    #[test]
+    #[ignore = "slow"]
+    fn m1_a_worktree_listed_under_another_spelling_is_found_live_and_hand_deleted() {
+        use bitrot_sanitation::fs::SystemFsAt;
+        use bitrot_sanitation::git_run::GitRunner;
+        use bitrot_sanitation_core::clean::git::{Listing, worktree_listed, worktree_listing};
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("m1-case");
+        std::fs::create_dir(repo.root.join("Trees")).unwrap();
+        if !repo.root.join("trees").exists() {
+            eprintln!("skipped: the volume is case-sensitive");
+            return;
+        }
+        let typed = repo.root.join("trees/wtb");
+        git(
+            &repo.main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wtb",
+                typed.to_str().unwrap(),
+            ],
+        );
+        let w = World::default();
+        let loc = w.locator(&typed);
+        let stored = std::path::PathBuf::from(loc.fields["path"].clone());
+        assert!(stored.ends_with("Trees/wtb"), "{}", stored.display());
+        let listing = || worktree_listing(&repo.common(), &stored, &GitRunner, &SystemFsAt::new());
+        assert!(matches!(listing(), Listing::Listed));
+        // The old, text-only function cannot tell; it never says "no".
+        assert!(worktree_listed(&repo.common(), &stored, &GitRunner).is_err());
+        assert!(w.check(&loc).unwrap().passes());
+        // Hand-deleted: still listed, and its stale-entry plan works.
+        std::fs::rename(&stored, repo.root.join("wtb.away")).unwrap();
+        assert!(matches!(listing(), Listing::Listed));
+        let c = w.check(&loc).unwrap();
+        assert!(c.stale_entry && c.passes(), "{c:?}");
+        w.clean(&loc, &[], &Host::default()).outcome();
+        assert!(matches!(listing(), Listing::NotListed));
+    }
+
+    /// P05 review B2 through the real binary, with the reviewer's timing
+    /// device: a pass-through `git` on `PATH` creates `refs/worktree/late`
+    /// after brot's second listing of the private refs (the plan's). The
+    /// clean refuses with `BROT509`; the worktree and the ref stay.
+    #[test]
+    #[ignore = "slow"]
+    fn b2_through_the_binary_a_private_ref_created_after_the_plan_refuses() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("b2-binary");
+        let wt = repo.worktree("topic");
+        let late = git(
+            &wt,
+            &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "late"],
+        );
+        let real = String::from_utf8(
+            std::process::Command::new("sh")
+                .args(["-c", "command -v git"])
+                .output()
+                .expect("sh runs")
+                .stdout,
+        )
+        .expect("utf-8");
+        let bin = repo.root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let count = repo.root.join("count");
+        let script = format!(
+            "#!/bin/sh\n{real} \"$@\"; rc=$?\ncase \"$*\" in\n  *\"for-each-ref --format=%(objectname) %(refname) refs/worktree\"*)\n    n=$(cat '{count}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{count}'\n    if [ \"$n\" = 2 ]; then {real} -C '{wt}' update-ref refs/worktree/late {late}; fi ;;\nesac\nexit $rc\n",
+            real = real.trim(),
+            count = count.display(),
+            wt = wt.display(),
+        );
+        std::fs::write(bin.join("git"), script).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let sandbox = super::support::brot::Sandbox::new("b2-binary-db");
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let brot = |args: &[&str]| {
+            let mut c = sandbox.cmd(args);
+            c.env("CODEX_THREAD_ID", "lane-c2-b2")
+                .env("PATH", &path)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            c
+        };
+        let wt_text = wt.to_str().unwrap();
+        brot(&["object", "register", wt_text, "--type", "worktree"])
+            .assert()
+            .success();
+        brot(&["object", "validate", "obj_1"]).assert().success();
+        let out = brot(&["object", "clean", "obj_1", "--yes"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(5), "{stderr}");
+        assert!(stderr.contains("BROT509"), "{stderr}");
+        let n: u32 = std::fs::read_to_string(&count)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(n >= 2, "the ref was created ({n} listings)");
+        assert!(repo.lists(&wt) && wt.exists());
+        assert_eq!(git(&wt, &["rev-parse", "refs/worktree/late"]), late);
+        assert!(repo.refs().iter().all(|r| !r.starts_with("refs/brot/")));
+    }
 }

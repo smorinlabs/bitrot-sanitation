@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use super::worktree_checks::{Target, io_err, run_ok};
 use crate::clean::model::{Refusal, RefusalKey};
 use crate::error::{BrotError, ErrorCode};
-use crate::ports::{FileKind, FsAtPort, OpenDir};
+use crate::ports::{FileId, FileKind, FsAtPort, OpenDir};
 use crate::types::CheckPorts;
 
 /// The largest `gitdir` file brot reads.
@@ -168,27 +168,111 @@ pub(crate) fn staged(ports: &CheckPorts<'_>, entry: &Path) -> Result<Vec<String>
 /// Whether `<entry>/modules` holds anything: `None` when it is absent or
 /// an empty directory; otherwise what it is. A file, a symbolic link, a
 /// directory with an entry and a directory that cannot be listed all count.
+/// The stale-entry plan: no submodule is checked out, so nothing there is
+/// accounted for.
 ///
 /// # Errors
 /// `BROT101` when the entry itself cannot be read.
 pub(crate) fn modules_not_empty(
     at: &dyn FsAtPort,
     entry: &Path,
-) -> Result<Option<&'static str>, BrotError> {
+) -> Result<Option<String>, BrotError> {
+    unaccounted_modules(at, entry, &[])
+}
+
+/// The deepest `modules/` nesting brot reads before it refuses.
+const MODULES_DEPTH: usize = 32;
+
+/// What in `<entry>/modules` no checked-out, initialized submodule accounts
+/// for, under the rules of [`modules_not_empty`]. `accounted` holds the
+/// identities of the git directories that the `.git` files of the live
+/// worktree's initialized submodules name. Such a repository is accepted,
+/// and so is its own `modules/` when everything there is accounted for
+/// too; a directory that only leads to accepted repositories (a submodule
+/// named `a/b`) is accepted. Everything else counts: another repository,
+/// an empty directory, a file, a symbolic link, anything unreadable.
+///
+/// # Errors
+/// `BROT101` when the entry itself cannot be read.
+pub(crate) fn unaccounted_modules(
+    at: &dyn FsAtPort,
+    entry: &Path,
+    accounted: &[FileId],
+) -> Result<Option<String>, BrotError> {
     let dir = OpenDir::open(at, entry).map_err(|e| io_err("opening the worktree's entry", &e))?;
+    Ok(modules_in(at, &dir, &entry.join("modules"), accounted, 0))
+}
+
+/// The `modules` entry of the open git directory `parent`, whose path is
+/// `path`: `None` when absent, an empty directory, or fully accounted for.
+fn modules_in(
+    at: &dyn FsAtPort,
+    parent: &OpenDir<'_>,
+    path: &Path,
+    accounted: &[FileId],
+    depth: usize,
+) -> Option<String> {
     let name = OsStr::new("modules");
-    let stat = match at.stat_at(dir.id(), name) {
+    let shown = path.display();
+    let stat = match at.stat_at(parent.id(), name) {
         Ok(s) => s,
-        Err(_) => return Ok(Some("modules cannot be read")),
+        Err(_) => return Some(format!("{shown} cannot be read")),
     };
     match stat.map(|s| s.kind) {
-        None => Ok(None),
-        Some(FileKind::Dir) => match dir.open_at(name).and_then(|m| at.list(m.id())) {
-            Ok(names) if names.is_empty() => Ok(None),
-            Ok(_) => Ok(Some("modules is not empty")),
-            Err(_) => Ok(Some("modules cannot be listed")),
+        None => None,
+        Some(FileKind::Dir) => match parent.open_at(name) {
+            Ok(m) => match at.list(m.id()) {
+                Ok(names) if names.is_empty() => None,
+                Ok(names) => names
+                    .iter()
+                    .find_map(|n| repository_in(at, &m, &path.join(n), n, accounted, depth)),
+                Err(_) => Some(format!("{shown} cannot be listed")),
+            },
+            Err(_) => Some(format!("{shown} cannot be listed")),
         },
-        Some(FileKind::Symlink) => Ok(Some("modules is a symbolic link")),
-        Some(_) => Ok(Some("modules is not a directory")),
+        Some(FileKind::Symlink) => Some(format!("{shown} is a symbolic link")),
+        Some(_) => Some(format!("{shown} is not a directory")),
     }
+}
+
+/// One entry under a `modules/` directory: `None` when it is an accepted
+/// repository (see [`unaccounted_modules`]) or leads only to accepted ones.
+fn repository_in(
+    at: &dyn FsAtPort,
+    dir: &OpenDir<'_>,
+    path: &Path,
+    name: &OsStr,
+    accounted: &[FileId],
+    depth: usize,
+) -> Option<String> {
+    let shown = path.display();
+    if depth >= MODULES_DEPTH {
+        return Some(format!("{shown} is nested too deep to read"));
+    }
+    let stat = match at.stat_at(dir.id(), name) {
+        Ok(Some(s)) => s,
+        Ok(None) => return Some(format!("{shown} changed while it was read")),
+        Err(_) => return Some(format!("{shown} cannot be read")),
+    };
+    if stat.kind != FileKind::Dir {
+        return Some(format!("{shown} is not a repository directory"));
+    }
+    let Ok(child) = dir.open_at(name) else {
+        return Some(format!("{shown} cannot be opened"));
+    };
+    if accounted.contains(&stat.id) {
+        return modules_in(at, &child, &path.join("modules"), accounted, depth + 1);
+    }
+    let names = match at.list(child.id()) {
+        Ok(n) => n,
+        Err(_) => return Some(format!("{shown} cannot be listed")),
+    };
+    if names.is_empty() || names.iter().any(|n| n == "HEAD") {
+        return Some(format!(
+            "{shown} holds a repository, or is empty, and no checked-out submodule accounts for it"
+        ));
+    }
+    names
+        .iter()
+        .find_map(|n| repository_in(at, &child, &path.join(n), n, accounted, depth + 1))
 }
