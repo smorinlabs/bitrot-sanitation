@@ -12,20 +12,28 @@ use std::io::{self, IsTerminal, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bitrot_sanitation::adapters::{
     GhCli, GitCli, SystemClock, SystemFs, SystemLiveness, filesystem_type, host_facts,
 };
+use bitrot_sanitation::clean_env::{EnvCheckpoints, SystemTokens, clean_env};
 use bitrot_sanitation::dbio::ExportFiles;
+use bitrot_sanitation::fs::SystemFsAt;
+use bitrot_sanitation::git_run::GitRunner;
 use bitrot_sanitation::harness_config::HarnessConfigFiles;
+use bitrot_sanitation::locks::FileLocks;
+use bitrot_sanitation::mounts::SystemMounts;
 use bitrot_sanitation::paths::Dirs;
 use bitrot_sanitation::refresh::DeadlineForge;
 use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore, Unmigrated, latest_version};
+use bitrot_sanitation::trash::MacTrash;
 use bitrot_sanitation::{BUILD_INFO, config, crash, database_path, logging};
 use bitrot_sanitation_cli::{
     CallEnv, CliError, DatabaseFacts, OutputFormat, Runtime, UnmigratedStore, render_failure,
 };
+use bitrot_sanitation_core::clean::CleanEnv;
+use bitrot_sanitation_core::ports::{CleanPorts, SignalDeferral, SignalPort};
 use bitrot_sanitation_core::service::HostFacts;
 use bitrot_sanitation_core::store::{Store, StoreRead, StoreResult, StoreTx};
 use bitrot_sanitation_core::types::{TypeRegistry, register_builtin_types};
@@ -33,11 +41,36 @@ use bitrot_sanitation_core::{BrotError, ErrorCode};
 
 /// Cooperative cancellation flags: handlers only store a flag (R67), so
 /// destructors run and streams flush on every path. The store polls them
-/// while it waits, and [`Guarded`] checks them before each commit.
+/// while it waits, and [`Guarded`] checks them before each commit, except
+/// while a deferral is held (design §9.1 "Signals"; plan risk 1): then the
+/// clean pipeline checks [`SignalPort::pending`] at its own points.
 #[derive(Clone)]
 struct Signals {
     interrupt: Arc<AtomicBool>,
     terminate: Arc<AtomicBool>,
+    deferred: Arc<AtomicUsize>,
+}
+
+/// A held deferral; dropping it ends it.
+struct Deferral(Arc<AtomicUsize>);
+
+impl SignalDeferral for Deferral {}
+
+impl Drop for Deferral {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl SignalPort for Signals {
+    fn pending(&self) -> Option<ErrorCode> {
+        Signals::pending(self)
+    }
+
+    fn defer(&self) -> Box<dyn SignalDeferral> {
+        self.deferred.fetch_add(1, Ordering::SeqCst);
+        Box::new(Deferral(Arc::clone(&self.deferred)))
+    }
 }
 
 impl Signals {
@@ -45,6 +78,7 @@ impl Signals {
         let signals = Self {
             interrupt: Arc::new(AtomicBool::new(false)),
             terminate: Arc::new(AtomicBool::new(false)),
+            deferred: Arc::new(AtomicUsize::new(0)),
         };
         #[cfg(unix)]
         {
@@ -54,6 +88,16 @@ impl Signals {
             let _ = signal_hook::flag::register(SIGTERM, Arc::clone(&signals.terminate));
         }
         signals
+    }
+
+    /// The pending signal, unless a deferral is held: what fails a commit
+    /// and ends a busy wait.
+    fn blocking(&self) -> Option<ErrorCode> {
+        if self.deferred.load(Ordering::SeqCst) > 0 {
+            None
+        } else {
+            self.pending()
+        }
     }
 
     fn pending(&self) -> Option<ErrorCode> {
@@ -83,7 +127,7 @@ impl Store for Guarded {
     fn write(&self, f: &mut dyn FnMut(&mut dyn StoreTx) -> StoreResult<()>) -> StoreResult<()> {
         self.inner.write(&mut |tx| {
             f(tx)?;
-            match self.signals.pending() {
+            match self.signals.blocking() {
                 Some(code) => Err(BrotError::new(code, "interrupted; nothing was written")),
                 None => Ok(()),
             }
@@ -125,6 +169,12 @@ struct Parts {
     database_facts: Box<dyn Fn() -> DatabaseFacts>,
     files: ExportFiles,
     harness_config: HarnessConfigFiles,
+    open_read_only: Box<dyn Fn() -> Result<UnmigratedStore, BrotError>>,
+    signals: Signals,
+    fs_at: SystemFsAt,
+    locks: FileLocks,
+    checkpoints: EnvCheckpoints,
+    clean_env: CleanEnv,
 }
 
 fn var(key: &str) -> Option<String> {
@@ -172,7 +222,7 @@ fn runtime_parts(
         let signals = signals.clone();
         move || -> bitrot_sanitation::sqlite::Cancelled {
             let watch = signals.clone();
-            Arc::new(move || watch.pending().is_some())
+            Arc::new(move || watch.blocking().is_some())
         }
     };
     let open = {
@@ -180,6 +230,18 @@ fn runtime_parts(
         Box::new(move || -> Result<Arc<dyn Store>, BrotError> {
             let inner = SqliteStore::open_interruptible(&db_path()?, BUSY_TIMEOUT, cancelled())?;
             Ok(guard(Arc::new(inner)))
+        })
+    };
+    let open_read_only = {
+        let (guard, cancelled) = (guard.clone(), cancelled.clone());
+        Box::new(move || -> Result<UnmigratedStore, BrotError> {
+            Ok(
+                match SqliteStore::open_read_only(&db_path()?, BUSY_TIMEOUT, cancelled())? {
+                    Unmigrated::Current(s) => UnmigratedStore::Current(guard(Arc::new(s))),
+                    Unmigrated::Behind(v) => UnmigratedStore::Behind(v),
+                    Unmigrated::Missing => UnmigratedStore::Missing,
+                },
+            )
         })
     };
     let open_unmigrated = Box::new(move || -> Result<UnmigratedStore, BrotError> {
@@ -202,6 +264,21 @@ fn runtime_parts(
     let db = Dirs::from_process_env()
         .ok()
         .map(|dirs| database_path(&dirs, std::env::var_os("BROT_DB")));
+    let clean_env = Dirs::from_process_env()
+        .ok()
+        .and_then(|dirs| {
+            let db = database_path(&dirs, std::env::var_os("BROT_DB"));
+            let home = std::env::var_os("HOME").map(Into::into).unwrap_or_default();
+            clean_env(
+                &dirs,
+                &db,
+                home,
+                std::env::var_os("XDG_CONFIG_DIRS"),
+                env.brot_config.as_deref(),
+            )
+            .ok()
+        })
+        .unwrap_or_default();
     Parts {
         env,
         // `gh` is killed by a signal or by the refresh deadline; only the
@@ -225,7 +302,29 @@ fn runtime_parts(
         database_facts,
         files: ExportFiles::new(db.as_deref()),
         harness_config: HarnessConfigFiles::from_env(|k| std::env::var_os(k)),
+        open_read_only,
+        signals: signals.clone(),
+        fs_at: SystemFsAt::new(),
+        locks: FileLocks {
+            dir: clean_env.locks_dir(),
+        },
+        checkpoints: EnvCheckpoints::from_env(),
+        clean_env,
     }
+}
+
+/// Stage 9's prompt (design §9.1; R8.1): the question on stderr, one line
+/// from stdin; only `y` or `yes` consents.
+fn prompt(question: &str) -> Result<bool, BrotError> {
+    let mut err = io::stderr().lock();
+    write!(err, "{question} [y/N] ")
+        .and_then(|()| err.flush())
+        .map_err(|e| BrotError::new(ErrorCode::Io, format!("writing the prompt: {e}")))?;
+    let mut answer = String::new();
+    io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| BrotError::new(ErrorCode::Io, format!("reading the answer: {e}")))?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes"))
 }
 
 /// Load the configuration layers (design §13) from the process environment.
@@ -239,8 +338,29 @@ fn load_config(
     config::load(&dirs, &system, explicit, cwd)
 }
 
+static MOUNTS: SystemMounts = SystemMounts;
+static GIT_RUNNER: GitRunner = GitRunner;
+static TRASH: MacTrash = MacTrash;
+static TOKENS: SystemTokens = SystemTokens;
+
 impl Parts {
-    fn runtime(&self) -> Runtime<'_> {
+    fn clean_ports(&self) -> CleanPorts<'_> {
+        CleanPorts {
+            at: &self.fs_at,
+            fs: &self.fs_at,
+            mounts: &MOUNTS,
+            git: &GIT_RUNNER,
+            forge: &self.forge.inner,
+            trash: &TRASH,
+            locks: &self.locks,
+            signals: &self.signals,
+            tokens: &TOKENS,
+            checkpoints: &self.checkpoints,
+            env: &self.clean_env,
+        }
+    }
+
+    fn runtime<'a>(&'a self, clean: &'a CleanPorts<'a>) -> Runtime<'a> {
         Runtime {
             info: &BUILD_INFO,
             env: &self.env,
@@ -272,6 +392,9 @@ impl Parts {
             open_unmigrated: self.open_unmigrated.as_ref(),
             database_facts: self.database_facts.as_ref(),
             harness_config: &self.harness_config,
+            clean,
+            prompt: &prompt,
+            open_read_only: self.open_read_only.as_ref(),
         }
     }
 }
@@ -321,7 +444,8 @@ fn main() -> ExitCode {
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut out = io::stdout().lock();
         let parts = runtime_parts(&signals, &committed, &expired, refresh_child);
-        bitrot_sanitation_cli::run(args, &parts.runtime(), &mut out)
+        let clean = parts.clean_ports();
+        bitrot_sanitation_cli::run(args, &parts.runtime(&clean), &mut out)
             .and_then(|()| out.flush().map_err(CliError::Stdout))
     }));
 
@@ -347,6 +471,8 @@ fn main() -> ExitCode {
             }
             fail(&error, format)
         }
+        // The results were printed; only the status remains.
+        Ok(Err(CliError::Reported { error, .. })) => exit_for(error.code),
         Ok(Err(CliError::MissingSubcommand {
             error,
             format,
@@ -387,6 +513,7 @@ mod tests {
         Signals {
             interrupt: Arc::new(AtomicBool::new(false)),
             terminate: Arc::new(AtomicBool::new(false)),
+            deferred: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -465,5 +592,24 @@ mod tests {
             assert!(!committed.load(Ordering::SeqCst));
             assert_eq!(sessions(&store), 0, "the write must have rolled back");
         }
+    }
+
+    /// Plan risk 1: while a deferral is held, a pending signal does not
+    /// roll a write back; the pipeline checks it at its own points.
+    #[test]
+    fn guarded_write_commits_while_a_deferral_is_held() {
+        let s = signals();
+        let (store, committed) = guarded(&s);
+        s.interrupt.store(true, Ordering::SeqCst);
+        let deferral = SignalPort::defer(&s);
+        store.write(&mut add_session).unwrap();
+        assert!(committed.load(Ordering::SeqCst));
+        assert_eq!(SignalPort::pending(&s), Some(ErrorCode::Interrupted));
+        drop(deferral);
+        assert_eq!(s.deferred.load(Ordering::SeqCst), 0);
+        assert!(
+            store.write(&mut add_session).is_err(),
+            "after the deferral, as before"
+        );
     }
 }

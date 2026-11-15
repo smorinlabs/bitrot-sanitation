@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use bitrot_sanitation_core::BrotError;
-use bitrot_sanitation_core::config::Trigger;
+use bitrot_sanitation_core::clean::RefusalKey;
+use bitrot_sanitation_core::config::{DeleteMode, Trigger};
 use bitrot_sanitation_core::context::{Caller, SessionRef};
 use bitrot_sanitation_core::model::{BlockerId, ConditionKind, ObjectId, Status};
 use bitrot_sanitation_core::ports::LivenessPort;
@@ -175,6 +176,9 @@ pub enum Command {
     /// Export, import, and prune the database
     #[command(subcommand)]
     Db(DbCmd),
+    /// List and purge quarantined items
+    #[command(subcommand)]
+    Quarantine(QuarantineCmd),
     /// Recompute statuses from the facts and report what is stale (`--fix` writes)
     Doctor(DoctorArgs),
     /// Harness hook entry point (hidden; see `brot help hook`)
@@ -224,6 +228,12 @@ pub struct DoctorArgs {
     /// Every object on the machine (network calls for every checked blocker)
     #[arg(long)]
     pub all: bool,
+    /// End a claim or held item normal recovery reports and cannot end
+    #[arg(long, value_name = "ID", value_parser = object_id, requires = "fix", requires = "reason")]
+    pub assume_lost: Option<ObjectId>,
+    /// Why the item is lost (required with --assume-lost)
+    #[arg(long, value_name = "TEXT", requires = "assume_lost")]
+    pub reason: Option<String>,
 }
 
 impl TypeArg {
@@ -297,6 +307,93 @@ pub enum ObjectCmd {
         /// Object ID (obj_<n>)
         #[arg(value_parser = object_id)]
         id: ObjectId,
+    },
+    /// Clean objects safely: check, plan, confirm, then delete or quarantine
+    Clean(CleanArgs),
+    /// Move a quarantined object back to where it was
+    Restore {
+        /// Object ID (obj_<n>)
+        #[arg(value_parser = object_id)]
+        id: ObjectId,
+    },
+}
+
+/// Delete modes (design §9.5; FR-DEL-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ModeArg {
+    /// Move into the quarantine area (the default)
+    Quarantine,
+    /// Move to the Trash (macOS)
+    Trash,
+    /// Delete outright, after a verified capture
+    Hard,
+}
+
+impl From<ModeArg> for DeleteMode {
+    fn from(m: ModeArg) -> Self {
+        match m {
+            ModeArg::Quarantine => DeleteMode::Quarantine,
+            ModeArg::Trash => DeleteMode::Trash,
+            ModeArg::Hard => DeleteMode::Hard,
+        }
+    }
+}
+
+fn refusal_key(s: &str) -> Result<RefusalKey, String> {
+    s.parse()
+}
+
+/// `brot object clean` arguments (design §9, §12.1a).
+#[derive(Debug, Args)]
+pub struct CleanArgs {
+    /// Object IDs (obj_<n>), cleaned one after another
+    #[arg(required = true, value_parser = object_id)]
+    pub ids: Vec<ObjectId>,
+    /// quarantine, trash, or hard (file and directory objects only)
+    #[arg(long, value_enum)]
+    pub mode: Option<ModeArg>,
+    /// Print the plan and every refusal; change nothing
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Clear the named refusals as a person at a terminal
+    #[arg(short = 'f', long, conflicts_with = "force_agent")]
+    pub force: bool,
+    /// Clear the named refusals as an agent (needs --reason)
+    #[arg(long)]
+    pub force_agent: bool,
+    /// A refusal key to clear, for example BROT504:dirty-tree (repeatable)
+    #[arg(long = "override", value_name = "KEY", value_parser = refusal_key)]
+    pub overrides: Vec<RefusalKey>,
+    /// Why the refusals are cleared (required with --force-agent)
+    #[arg(long, value_name = "TEXT")]
+    pub reason: Option<String>,
+    /// Consent without a prompt
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Stop at the first object that fails
+    #[arg(long)]
+    pub fail_fast: bool,
+}
+
+/// `brot quarantine …` (design §9.5).
+#[derive(Debug, Subcommand)]
+pub enum QuarantineCmd {
+    /// List held items and the area each is in
+    List,
+    /// Delete held items past the retention window, or the named objects' items now
+    Purge {
+        /// Only items held longer than this (default: delete.quarantine-retention)
+        #[arg(long, value_name = "DURATION")]
+        older_than: Option<String>,
+        /// List what would be purged; delete nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Consent to delete
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Purge these objects' held items now, whatever their age
+        #[arg(value_parser = object_id)]
+        ids: Vec<ObjectId>,
     },
 }
 
@@ -493,6 +590,14 @@ pub struct Call<'a> {
     /// Writes one warning line (stderr; `hook.log` for the session-start
     /// refresh child).
     pub warn: &'a dyn Fn(&str),
+    /// The clean ports (`object restore`, `quarantine`).
+    pub clean: &'a bitrot_sanitation_core::ports::CleanPorts<'a>,
+    /// Shows a question on stderr and reads a yes or no (stage 9; purge).
+    pub prompt: &'a dyn Fn(&str) -> Result<bool, BrotError>,
+    /// `--no-input`.
+    pub no_input: bool,
+    /// Whether stdin is a terminal.
+    pub stdin_tty: bool,
 }
 
 /// Run one command.
@@ -638,6 +743,14 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             Rendered::SessionDetail(Box::new(svc.session_view(&SessionRef::parse(&id)?)?))
         }
         Command::Db(cmd) => crate::db::execute(cmd, svc, call)?,
+        Command::Quarantine(cmd) => crate::quarantine::execute(cmd, svc, call)?,
+        Command::Object(ObjectCmd::Restore { id }) => crate::quarantine::restore(id, svc, call)?,
+        Command::Object(ObjectCmd::Clean(_)) => {
+            return Err(BrotError::new(
+                bitrot_sanitation_core::ErrorCode::Unexpected,
+                "object clean is dispatched before the store is opened",
+            ));
+        }
         Command::Doctor(_) => {
             return Err(BrotError::new(
                 bitrot_sanitation_core::ErrorCode::Unexpected,

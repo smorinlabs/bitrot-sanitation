@@ -54,6 +54,14 @@ pub enum Rendered {
     WithValidation(Box<Rendered>, Vec<ValidationItem>),
     /// `doctor`.
     Doctor(Box<bitrot_sanitation_core::service::DoctorReport>),
+    /// `object clean` (rendered by `crate::clean`).
+    Clean(Box<bitrot_sanitation_core::service::CleanReport>),
+    /// `object restore` (rendered by `crate::quarantine`).
+    Restored(bitrot_sanitation_core::service::Restored),
+    /// `quarantine list` (rendered by `crate::quarantine`).
+    Held(Vec<bitrot_sanitation_core::service::HeldItem>),
+    /// `quarantine purge` (rendered by `crate::quarantine`).
+    Purged(Box<bitrot_sanitation_core::service::PurgeReport>),
 }
 
 impl Rendered {
@@ -113,6 +121,9 @@ fn tags(o: &ObjectSummary) -> String {
     }
     if o.orphaned {
         parts.push("orphaned".to_owned());
+    }
+    if o.overridden {
+        parts.push("! overridden".to_owned());
     }
     format!("({})", parts.join(", "))
 }
@@ -317,6 +328,10 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         | Rendered::Imported(_)
         | Rendered::Pruned(_) => crate::db::table(r, out),
         Rendered::Doctor(d) => crate::doctor::table(d, out),
+        Rendered::Clean(c) => crate::clean::table(c, out),
+        Rendered::Restored(r) => crate::quarantine::restored_table(r, out),
+        Rendered::Held(h) => crate::quarantine::held_table(h, out),
+        Rendered::Purged(p) => crate::quarantine::purge_table(p, out),
         Rendered::WithValidation(inner, items) => {
             table(inner, out)?;
             items
@@ -345,6 +360,10 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Export(_) | Rendered::Exported(_) | Rendered::Imported(_) => Vec::new(),
         Rendered::Pruned(p) => p.objects.iter().map(|o| o.id.to_string()).collect(),
         Rendered::Doctor(d) => crate::doctor::names(d),
+        Rendered::Clean(c) => crate::clean::names(c),
+        Rendered::Restored(r) => vec![r.id.to_string()],
+        Rendered::Held(h) => h.iter().map(|i| i.object.to_string()).collect(),
+        Rendered::Purged(p) => p.purged.iter().map(|i| i.object.to_string()).collect(),
         Rendered::Hinted(inner, _) | Rendered::WithValidation(inner, _) => {
             return names(inner, out);
         }
@@ -381,6 +400,10 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::Imported(i) => json!({ "import": i }),
         Rendered::Pruned(p) => json!({ "prune": p }),
         Rendered::Doctor(d) => json!({ "doctor": d }),
+        Rendered::Clean(c) => crate::clean::json(c),
+        Rendered::Restored(r) => json!({ "restored": r }),
+        Rendered::Held(h) => json!({ "held": h }),
+        Rendered::Purged(p) => json!({ "purge": p }),
         Rendered::WithValidation(inner, items) => {
             let mut doc = json_document(inner);
             if let Some(map) = doc.as_object_mut() {
@@ -416,6 +439,8 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
             Rendered::Sessions(v) => v.iter().try_for_each(|s| json_line(out, s)),
             Rendered::Evaluations(v, _) => v.iter().try_for_each(|e| json_line(out, e)),
             Rendered::Doctor(d) => crate::doctor::jsonl(d, out),
+            Rendered::Clean(c) => crate::clean::jsonl(c, out),
+            Rendered::Held(h) => h.iter().try_for_each(|i| json_line(out, i)),
             Rendered::Hinted(inner, _) => render(inner, format, out),
             Rendered::WithValidation(inner, items) => {
                 render(inner, format, out)?;

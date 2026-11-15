@@ -127,6 +127,15 @@ pub struct DurationValue {
 }
 
 impl DurationValue {
+    /// Parse a duration the way configuration does (`6h`, `14d`), for a
+    /// command-line flag (`quarantine purge --older-than`).
+    ///
+    /// # Errors
+    /// `BROT201` when the text is not a duration.
+    pub fn from_flag(text: &str) -> Result<Self, crate::BrotError> {
+        Self::parse(text).map_err(|why| crate::BrotError::new(crate::ErrorCode::Usage, why))
+    }
+
     fn parse(text: &str) -> Result<Self, String> {
         let span: jiff::Span = text
             .parse()

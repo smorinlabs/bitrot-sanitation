@@ -91,6 +91,34 @@ impl Dirs {
     }
 }
 
+/// `<db-dir>` (design §9 "Identifiers"): the directory that holds the
+/// database file, taken from the database path after `realpath` with the
+/// final component followed, so a database reached through a symlink has
+/// one `<db-dir>`. A database that does not exist yet resolves through its
+/// parent; a parent that does not exist either is taken as given. Every
+/// path under `<db-dir>` (`locks/`, `quarantine/`, and from P05-T06
+/// `migrate.lock` and `backups/`) is found through this function.
+///
+/// # Errors
+/// An I/O error other than not-found while resolving.
+pub fn db_dir(db: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::canonicalize(db) {
+        Ok(real) => Ok(real
+            .parent()
+            .map_or_else(|| real.clone(), Path::to_path_buf)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let parent = db.parent().filter(|p| !p.as_os_str().is_empty());
+            let parent = parent.unwrap_or(Path::new("."));
+            match std::fs::canonicalize(parent) {
+                Ok(p) => Ok(p),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(parent.to_path_buf()),
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

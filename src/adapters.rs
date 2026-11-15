@@ -321,6 +321,22 @@ impl GhCli {
     }
 }
 
+/// The clean pipeline's `gh` calls (design §9.1 "Network"): `gh pr view`
+/// in stage 5 and `gh pr close` in step 10c. Lane C1 builds them.
+impl bitrot_sanitation_core::ports::ForgeEffects for GhCli {
+    fn pr_view(&self, _url: &str) -> Result<PrState, bitrot_sanitation_core::ports::ForgeFailure> {
+        Err(bitrot_sanitation_core::ports::ForgeFailure::Tool(
+            "gh pr view for a clean is not built yet (P05)".to_owned(),
+        ))
+    }
+
+    fn pr_close(&self, _url: &str) -> Result<(), bitrot_sanitation_core::ports::ForgeFailure> {
+        Err(bitrot_sanitation_core::ports::ForgeFailure::Tool(
+            "gh pr close is not built yet (P05)".to_owned(),
+        ))
+    }
+}
+
 impl ForgePort for GhCli {
     fn pr_state(&self, url: &str) -> io::Result<PrState> {
         let mut cmd = Command::new(&self.program);

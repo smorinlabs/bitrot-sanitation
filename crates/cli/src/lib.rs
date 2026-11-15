@@ -4,9 +4,11 @@
 //! boundary (signals, exit status, crash sink) lives in the facade's `main`.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+mod clean;
 pub mod commands;
 mod db;
 mod doctor;
+mod quarantine;
 pub mod render;
 
 use std::ffi::OsString;
@@ -185,6 +187,15 @@ pub struct Runtime<'a> {
     pub database_facts: &'a dyn Fn() -> DatabaseFacts,
     /// The harnesses' own configuration, read-only (`doctor`, design §10.5).
     pub harness_config: &'a dyn bitrot_sanitation_core::ports::HarnessConfigPort,
+    /// The clean pipeline's ports (design §9).
+    pub clean: &'a bitrot_sanitation_core::ports::CleanPorts<'a>,
+    /// Shows a question on stderr and reads a yes or no from the terminal
+    /// (stage 9, `quarantine purge`); `Ok(false)` for a declined or empty
+    /// answer.
+    pub prompt: &'a dyn Fn(&str) -> Result<bool, BrotError>,
+    /// Opens the store read-only for `object clean --dry-run`: no create,
+    /// no conversion, no migration (design §9.3).
+    pub open_read_only: &'a dyn Fn() -> Result<UnmigratedStore, BrotError>,
 }
 
 /// Global flags (design §12.1; R4.1, R4.4, R4.5).
@@ -300,12 +311,22 @@ pub enum CliError {
     },
     /// Writing the result stream failed.
     Stdout(io::Error),
+    /// The results were printed; the command still exits with `error`'s
+    /// code (R6.3 batches, purge skips, a worktree directory left over).
+    Reported {
+        /// Why the command fails.
+        error: BrotError,
+        /// The format the results were printed in.
+        format: OutputFormat,
+    },
 }
 
 impl std::fmt::Display for CliError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CliError::Failure { error, .. } | CliError::MissingSubcommand { error, .. } => {
+            CliError::Failure { error, .. }
+            | CliError::MissingSubcommand { error, .. }
+            | CliError::Reported { error, .. } => {
                 write!(f, "{}: {}", error.code, error.message)
             }
             CliError::Stdout(e) => write!(f, "writing output: {e}"),
@@ -316,9 +337,9 @@ impl std::fmt::Display for CliError {
 impl std::error::Error for CliError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            CliError::Failure { error, .. } | CliError::MissingSubcommand { error, .. } => {
-                Some(error)
-            }
+            CliError::Failure { error, .. }
+            | CliError::MissingSubcommand { error, .. }
+            | CliError::Reported { error, .. } => Some(error),
             CliError::Stdout(e) => Some(e),
         }
     }
@@ -398,6 +419,13 @@ where
         let report = doctor::run(a, rt, &caller, &config, g.quiet, scoped).map_err(fail)?;
         return render::render(&report, format, out).map_err(CliError::Stdout);
     }
+    if let Command::Object(commands::ObjectCmd::Clean(a)) = &command {
+        // Before the store opens: `--dry-run` may not create or migrate
+        // anything (design §9.3).
+        let report = clean::run(a, rt, &caller, &config, g.no_input).map_err(fail)?;
+        return render::render(&render::Rendered::Clean(Box::new(report)), format, out)
+            .map_err(CliError::Stdout);
+    }
     let store = (rt.open_store)().map_err(fail)?;
     let svc = Services {
         store: store.as_ref(),
@@ -426,6 +454,10 @@ where
         files: rt.dump_files,
         liveness: rt.liveness,
         warn: rt.warn,
+        clean: rt.clean,
+        prompt: rt.prompt,
+        no_input: g.no_input,
+        stdin_tty: rt.env.stdin_tty,
     };
     let result = commands::execute(command, &svc, &call).map_err(fail)?;
     if let render::Rendered::BlockerAdded(_, hints) = &result

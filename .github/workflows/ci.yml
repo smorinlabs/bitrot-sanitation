@@ -35,6 +35,11 @@ jobs:
       - run: make check
       - run: just fmt-check lint typecheck deny no-tokio
       - run: just test --profile ci
+      # P05: the `slow` tests of the P05 binaries (mount, tmpfs, git and
+      # crash tests) on Linux too; `just test` runs no `slow` test.
+      - name: P05 slow tests (Linux)
+        if: runner.os == 'Linux'
+        run: just test-slow-p05 --profile ci
       # V7: SQLite is compiled in, not linked from the system.
       - name: release binary links no system SQLite
         run: |

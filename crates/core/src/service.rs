@@ -195,6 +195,10 @@ pub struct ObjectSummary {
     /// `inferred` session link: that link's rule (design §7).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via_inferred_link: Option<String>,
+    /// Whether any `override` action names the object (`! overridden`,
+    /// design §9.2); absent from JSON when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub overridden: bool,
 }
 
 /// One registration.
@@ -461,6 +465,7 @@ fn summary(r: &dyn StoreRead, o: &ObjectRow) -> Result<ObjectSummary, BrotError>
         created_at: o.created_at.clone(),
         updated_at: o.updated_at.clone(),
         via_inferred_link: None,
+        overridden: r.has_override(o.id)?,
     })
 }
 
