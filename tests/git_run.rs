@@ -679,12 +679,12 @@ fn gh_stub(label: &str, vars: &[(&str, &str)]) -> (PathBuf, PathBuf) {
         stub_dir().join("gh").display()
     ));
     let wrapper = dir.join("gh");
-    std::fs::write(&wrapper, text).unwrap();
+    std::fs::write(&wrapper, text).expect("gh stub fixture");
     std::fs::set_permissions(
         &wrapper,
         std::os::unix::fs::PermissionsExt::from_mode(0o755),
     )
-    .unwrap();
+    .expect("gh stub fixture");
     (wrapper, log)
 }
 
@@ -695,10 +695,18 @@ fn gh_log(log: &Path) -> Vec<(i32, i32, Vec<String>, Option<i32>)> {
         let (tag, rest) = line.split_once(' ').unwrap_or((line, ""));
         match tag {
             "call" => out.push((0, 0, Vec::new(), None)),
-            "pid" => out.last_mut().unwrap().0 = rest.parse().unwrap(),
-            "pgid" => out.last_mut().unwrap().1 = rest.parse().unwrap(),
-            "arg" => out.last_mut().unwrap().2.push(rest.to_owned()),
-            "grandchild" => out.last_mut().unwrap().3 = rest.parse().ok(),
+            "pid" => {
+                out.last_mut().expect("gh stub fixture").0 = rest.parse().expect("gh stub fixture")
+            }
+            "pgid" => {
+                out.last_mut().expect("gh stub fixture").1 = rest.parse().expect("gh stub fixture")
+            }
+            "arg" => out
+                .last_mut()
+                .expect("gh stub fixture")
+                .2
+                .push(rest.to_owned()),
+            "grandchild" => out.last_mut().expect("gh stub fixture").3 = rest.parse().ok(),
             _ => {}
         }
     }
