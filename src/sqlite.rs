@@ -26,8 +26,8 @@ use rusqlite_migration::{M, Migrations};
 /// The default `busy_timeout` (design §3.1).
 pub const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
-/// Asks whether the caller wants to stop waiting (a pending SIGINT or
-/// SIGTERM); checked while waiting on `migrate.lock` or a busy database.
+/// Asks whether the caller wants to stop waiting (a pending SIGINT,
+/// SIGTERM or SIGHUP); checked while waiting on `migrate.lock` or a busy database.
 pub type Cancelled = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// How often a blocked lock or busy wait re-checks [`Cancelled`].

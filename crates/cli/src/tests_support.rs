@@ -1628,8 +1628,8 @@ fn an_unknown_last_check_is_shown_as_unknown() {
     );
 }
 
-/// Follow-up 3: a signal during doctor's evaluation fails with BROT901
-/// (exit 130; 143 for SIGTERM, set by the facade), prints no report, and
+/// Follow-up 3: a signal during doctor's evaluation fails with its own
+/// code (exit 130; 143 for SIGTERM, 129 for SIGHUP), prints no report, and
 /// writes nothing.
 #[test]
 fn a_cancelled_doctor_prints_and_writes_nothing() {

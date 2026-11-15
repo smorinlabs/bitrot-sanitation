@@ -6,7 +6,7 @@
 //! - stdout and stderr are drained on their own threads and only the first
 //!   [`CHECK_OUTPUT_LIMIT`] bytes of each are kept, for the action log;
 //! - on Unix the command leads a new process group, and at the timeout (or
-//!   on SIGINT/SIGTERM) the whole group is sent SIGKILL with `kill -KILL --
+//!   on SIGINT, SIGTERM or SIGHUP) the whole group is sent SIGKILL with `kill -KILL --
 //!   -<pgid>`, then the child itself is killed. `unsafe` is forbidden, so
 //!   the group signal goes through the system `kill` program; if that
 //!   program cannot run, only the child is killed, and a grandchild that

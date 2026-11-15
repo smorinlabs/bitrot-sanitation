@@ -316,8 +316,8 @@ fn ts14_sigint_before_the_claim_writes_nothing() {
     }
 }
 
-/// P05-TS14: SIGINT (and SIGTERM) after the claim, before the point of no
-/// return, releases the claim and exits 130 (143); the `override` action
+/// P05-TS14: SIGINT (and SIGTERM, SIGHUP) after the claim, before the
+/// point of no return, releases the claim and exits 130 (143, 129); the `override` action
 /// stays; a second clean is not `BROT508` and succeeds.
 #[test]
 fn ts14_a_signal_after_the_claim_releases() {
