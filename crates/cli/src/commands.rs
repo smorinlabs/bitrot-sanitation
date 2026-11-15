@@ -412,14 +412,16 @@ pub struct UpdateArgs {
 #[derive(Debug, Args)]
 pub struct CommandArgs {
     /// Cloud only: the command that deletes it, as a JSON array of strings;
-    /// `object clean` prints it and never runs it
+    /// `object clean` prints it and never runs it. It must not contain a
+    /// credential: it is stored and shown in full
     #[arg(long, value_name = "JSON")]
     pub delete_command: Option<String>,
     /// Cloud only, human only: a command that checks it, as a JSON array of
     /// strings whose program is an absolute path, run without a shell; exit 0
     /// means it exists, 1 that it is gone (wrap the provider tool in a script
     /// that exits 1 only when the resource is confirmed absent: most tools
-    /// also exit 1 for an expired login)
+    /// also exit 1 for an expired login). It must not contain a credential:
+    /// it and its output are stored and shown in full
     #[arg(long, value_name = "JSON")]
     pub check_command: Option<String>,
     /// Human only: kill the check command after this long (default 30s,
