@@ -1698,6 +1698,66 @@ fn table_output_replaces_control_characters_in_values() {
     assert_eq!(h.ok(&["brot", "object", "list", "-o", "name"]), "obj_1\n");
 }
 
+/// P09-T02 (P06 review F14): table output also replaces the invisible and
+/// direction-changing code points, each with `?`; JSON keeps the value.
+#[test]
+fn table_output_replaces_invisible_and_direction_changing_code_points() {
+    const LISTED: &[char] = &[
+        '\u{00AD}',
+        '\u{034F}',
+        '\u{061C}',
+        '\u{115F}',
+        '\u{1160}',
+        '\u{180E}',
+        '\u{200B}',
+        '\u{200D}',
+        '\u{200F}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{202A}',
+        '\u{202C}',
+        '\u{202E}',
+        '\u{2060}',
+        '\u{2064}',
+        '\u{2069}',
+        '\u{206A}',
+        '\u{206F}',
+        '\u{3164}',
+        '\u{FE00}',
+        '\u{FE0F}',
+        '\u{FEFF}',
+        '\u{FFA0}',
+        '\u{E0000}',
+        '\u{E0041}',
+        '\u{E0FFF}',
+    ];
+    let h = Harness::new();
+    h.fs.file("/w/a.txt");
+    let note: String = LISTED.iter().flat_map(|c| ['x', *c]).collect();
+    h.ok(&[
+        "brot", "object", "register", "/w/a.txt", "--type", "file", "--note", &note,
+    ]);
+    let view = h.ok(&["brot", "object", "view", "obj_1"]);
+    assert!(!view.chars().any(|c| LISTED.contains(&c)), "{view:?}");
+    assert!(view.contains(&"x?".repeat(LISTED.len())), "{view:?}");
+    // Next to them, ordinary letters and marks are kept.
+    for kept in [
+        "\u{e9}",
+        "\u{4e2d}",
+        "\u{1F600}",
+        "\u{2010}",
+        "\u{FE10}",
+        "\u{E1000}",
+    ] {
+        assert!(
+            !crate::render::replaced(kept.chars().next().unwrap()),
+            "{kept:?}"
+        );
+    }
+    let doc = json(&h.ok(&["brot", "object", "view", "obj_1", "--json"]));
+    assert_eq!(doc["object"]["notes"][0]["body"], note.as_str());
+}
+
 /// P08 review: a newline inside a doctor value (a plugin file's path, an
 /// install path) never starts a row; only doctor's own line ends do.
 #[test]
