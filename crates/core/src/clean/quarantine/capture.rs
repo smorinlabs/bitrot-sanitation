@@ -304,10 +304,12 @@ fn make_attempt<'a>(
         }
         AreaKind::BesideItem => ensure_dir(fs, parent, area, uid)?,
     };
-    cx.host.checkpoint(Checkpoint::AreaOpened);
     let machine_path = area.join(machine_id);
     let machine = ensure_dir(fs, &area_dir, &machine_path, uid)?;
     let area_id = area_marker(cx, &machine, &machine_path)?;
+    // The window the shared area lock exists for: `<machine_id>/` and its
+    // marker exist, and no row records the area ID yet.
+    cx.host.checkpoint(Checkpoint::AreaOpened);
     let object = cx.object.0.to_string();
     let object_path = machine_path.join(&object);
     let object_dir = ensure_dir(fs, &machine, &object_path, uid)?;
@@ -332,6 +334,8 @@ fn make_attempt<'a>(
                 io_err(&attempt_path, &e)
             }
         })?;
+    fs.sync_dir(object_dir.id())
+        .map_err(|e| io_err(&object_path, &e))?;
     let attempt = layout::open_component(&object_dir, OsStr::new(&n_name), &attempt_path, uid)?
         .ok_or_else(|| changed(format!("{} vanished", attempt_path.display())))?;
     let made = (|| {
@@ -389,7 +393,11 @@ fn ensure_dir<'a>(
 ) -> Result<OpenDir<'a>, BrotError> {
     let name = path.file_name().unwrap_or_default();
     match fs.mkdir_at(dir.id(), name, 0o700) {
-        Ok(()) => {}
+        // A new directory is flushed into its parent before the capture
+        // rename can put an item below it.
+        Ok(()) => fs
+            .sync_dir(dir.id())
+            .map_err(|e| io_err(path.parent().unwrap_or(path), &e))?,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(io_err(path, &e)),
     }
@@ -417,14 +425,27 @@ fn area_marker(cx: &ExecCx<'_>, machine: &OpenDir<'_>, path: &Path) -> Result<St
         )));
     }
     let id = cx.ports.tokens.token();
-    fs.create_file_at(
+    match fs.create_file_at(
         machine.id(),
         OsStr::new(layout::AREA_FILE),
         &record::area_json(&id),
-    )
-    .map_err(|e| io_err(&path.join(layout::AREA_FILE), &e))?;
-    fs.sync_dir(machine.id()).map_err(|e| io_err(path, &e))?;
-    Ok(id)
+    ) {
+        Ok(()) => {
+            fs.sync_dir(machine.id()).map_err(|e| io_err(path, &e))?;
+            Ok(id)
+        }
+        // Another capture created the marker at the same moment: use its
+        // ID. A marker that is there and cannot be read stays an error.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => record::area_id(at, machine.id())
+            .map_err(|e| io_err(path, &e))?
+            .ok_or_else(|| {
+                changed(format!(
+                    "{} holds an area.json that cannot be read: it is not brot's",
+                    path.display()
+                ))
+            }),
+        Err(e) => Err(io_err(&path.join(layout::AREA_FILE), &e)),
+    }
 }
 
 /// Capture steps 5 and 6, or the move back.

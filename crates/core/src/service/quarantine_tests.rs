@@ -458,8 +458,9 @@ fn ts05_record_then_flush_then_rename_then_flush_then_verified() {
     let calls = w.fs.calls();
     let pos = |pred: &dyn Fn(&FsCall) -> bool| calls.iter().position(pred).unwrap();
     let record = pos(&|c| c.op == FsOp::CreateFileAt && c.path.ends_with(RECORD_FILE));
-    let attempt_sync =
-        pos(&|c| c.op == FsOp::SyncDir && c.path.ends_with(w.live(id).unwrap().id.0.to_string()));
+    let attempt = PathBuf::from(w.live(id).unwrap().quarantine_path);
+    let attempt = attempt.parent().unwrap().parent().unwrap().to_path_buf();
+    let attempt_sync = pos(&|c| c.op == FsOp::SyncDir && c.path == attempt);
     let rename = pos(&|c| c.op == FsOp::RenameExcl);
     assert!(record < attempt_sync && attempt_sync < rename);
     let after: Vec<_> = calls[rename..]
@@ -476,6 +477,43 @@ fn ts05_record_then_flush_then_rename_then_flush_then_verified() {
     );
     let last_sync = calls.iter().rposition(|c| c.op == FsOp::SyncDir).unwrap();
     assert!(m[1].1 > last_sync, "both flushes precede verified_at");
+}
+
+/// Review item: every directory the capture creates (the beside-item
+/// area, `<machine_id>/`, `<obj-id>/`, `<n>/`, `item/`) and `area.json` is
+/// flushed into its parent before the capture rename.
+#[test]
+fn ts05_every_created_directory_is_flushed_into_its_parent_before_the_rename() {
+    let w = World::new();
+    w.fs.volume("/v", 9);
+    w.fs.write("/v/f", b"x");
+    let id = w.register("file", "/v/f");
+    let start = w.fs.calls().len();
+    w.clean(id, DeleteMode::Quarantine).unwrap();
+    let calls = w.calls_since(start);
+    let rename = calls.iter().position(|c| c.op == FsOp::RenameExcl).unwrap();
+    let before = &calls[..rename];
+    let created: Vec<PathBuf> = before
+        .iter()
+        .filter(|c| matches!(c.op, FsOp::MkdirAt | FsOp::CreateFileAt))
+        .map(|c| c.path.clone())
+        .collect();
+    assert_eq!(created.len(), 7, "{created:?}");
+    for p in &created {
+        let made = before
+            .iter()
+            .position(|c| c.path == *p && matches!(c.op, FsOp::MkdirAt | FsOp::CreateFileAt))
+            .unwrap();
+        let parent = p.parent().unwrap();
+        assert!(
+            before[made..]
+                .iter()
+                .any(|c| c.op == FsOp::SyncDir && c.path == parent),
+            "{} is not flushed into {} before the rename",
+            p.display(),
+            parent.display()
+        );
+    }
 }
 
 /// P05-TS05: a kill before the rename leaves an attempt directory with the
@@ -1835,37 +1873,86 @@ fn ts09_restore_of_a_crashed_clean_clears_verified_first() {
 
 // ---------------------------------------------------------------- TS15
 
-/// P05-TS15 (area markers): a process held between creating a
-/// `<machine_id>/` and committing its row's `area_id` keeps a sweep from
-/// removing `area.json` or `<machine_id>/`; afterwards its item passes the
-/// identity check and a later capture in that area succeeds.
+/// What a sweep in the window saw and did.
+type Swept = (Vec<String>, SweepReport);
+
+/// P05-TS15 (area markers): a capture held after it created
+/// `<machine_id>/` with its marker and before its row records the area ID
+/// (checkpoint `AreaOpened`, under the shared area lock) keeps a sweep
+/// from unlinking `area.json` or removing `<machine_id>/` or the
+/// beside-item area; afterwards its item passes the identity check and a
+/// later capture in that area succeeds. Fails if either lock is removed
+/// (checked by mutation).
 #[test]
 fn ts15_a_sweep_leaves_a_marker_another_process_relies_on() {
     let w = World::new();
-    w.fs.write("/w/f", b"x").write("/w/g", b"g");
-    let id = w.register("file", "/w/f");
-    let swept: Arc<Mutex<Option<SweepReport>>> = Arc::default();
+    w.fs.volume("/v", 9);
+    w.fs.write("/v/f", b"x").write("/v/g", b"g");
+    let id = w.register("file", "/v/f");
+    let area = PathBuf::from("/v/.brot-quarantine-501");
+    let machine = area.join(MID);
+    let swept: Arc<Mutex<Option<Swept>>> = Arc::default();
     {
-        let s = Arc::clone(&swept);
-        w.on(Checkpoint::AfterAttemptDir, move |w2| {
+        let (s, machine) = (Arc::clone(&swept), machine.clone());
+        let area = area.clone();
+        w.on(Checkpoint::AreaOpened, move |w2| {
+            let entries: Vec<String> = crate::ports::FsPort::dir_entries(&*w2.fs, &machine)
+                .unwrap()
+                .into_iter()
+                .map(|(n, _)| n.to_string_lossy().into_owned())
+                .collect();
             let scope = SweepScope {
-                object: None,
-                areas: vec![w2.env.central_area()],
+                object: Some(id),
+                areas: vec![area.clone()],
             };
             let r = store::read(&w2.store, |r| sweep::run(&scope, &w2.ports(), r)).unwrap();
-            *s.lock().unwrap() = Some(r);
+            *s.lock().unwrap() = Some((entries, r));
         });
     }
     w.clean(id, DeleteMode::Quarantine).unwrap();
-    assert!(swept.lock().unwrap().as_ref().unwrap().removed.is_empty());
+    let (entries, report) = swept.lock().unwrap().take().unwrap();
+    assert_eq!(
+        entries,
+        [AREA_FILE],
+        "the sweep ran in the window: only the marker"
+    );
+    assert!(report.removed.is_empty(), "{report:?}");
     let row = w.live(id).unwrap();
     assert_eq!(
         identity::check(&row, &w.ports()).unwrap(),
         Evidence::ItemPresent
     );
-    let g = w.register("file", "/w/g");
+    let g = w.register("file", "/v/g");
     w.clean(g, DeleteMode::Quarantine).unwrap();
     assert_eq!(w.live(g).unwrap().area_id, row.area_id);
+}
+
+/// Review item N3: two captures creating `area.json` at the same moment:
+/// the second uses the marker that is there; a marker that is there and
+/// cannot be read is `BROT509`.
+#[test]
+fn ts15_two_captures_creating_the_marker_share_it() {
+    let w = World::new();
+    w.fs.write("/w/f", b"x");
+    let id = w.register("file", "/w/f");
+    let marker = PathBuf::from(format!("/db/quarantine/{MID}/{AREA_FILE}"));
+    let m = marker.clone();
+    w.fs.before(FsOp::CreateFileAt, &marker, move |fs| {
+        fs.write(&m, br#"{"format":1,"area_id":"theirs"}"#);
+    });
+    w.clean(id, DeleteMode::Quarantine).unwrap();
+    assert_eq!(w.live(id).unwrap().area_id.as_deref(), Some("theirs"));
+
+    let w = World::new();
+    w.fs.write("/w/f", b"x");
+    let id = w.register("file", "/w/f");
+    let m = marker.clone();
+    w.fs.before(FsOp::CreateFileAt, &marker, move |fs| {
+        fs.write(&m, b"not json");
+    });
+    let e = w.clean(id, DeleteMode::Quarantine).unwrap_err();
+    assert_eq!(e.error.code, ErrorCode::TargetChanged, "{e:?}");
+    assert!(w.exists("/w/f"));
 }
 
 use crate::clean::quarantine::sweep::SweepReport;
