@@ -23,6 +23,23 @@ pub(super) fn run(root: &Path, plan: &ApprovedPlan, cx: &ExecCx<'_>) -> Result<S
             detail: serde_json::json!({ "effects": [{ "effect": "Unlink", "detail": detail }] }),
         }))
     };
+    // A signal before the point of no return (`destroy_started_at`
+    // committed) stops the effect: the verified capture ends `held` and
+    // `quarantined`, nothing deleted and restorable (design §9.1 "Signals").
+    if let Some(code) = cx.host.interrupted() {
+        detail["deleted"] = false.into();
+        return held(
+            crate::BrotError::new(
+                code,
+                format!(
+                    "interrupted before the deletion; the item is held in quarantine, nothing was \
+                     deleted, and 'brot object restore {}' brings it back",
+                    cx.object
+                ),
+            ),
+            detail,
+        );
+    }
     if let Err(e) = cx.host.mark(PhaseMarker::DestroyStarted) {
         detail["deleted"] = false.into();
         return held(e, detail);
