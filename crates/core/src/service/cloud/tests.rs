@@ -1092,6 +1092,54 @@ fn a_gone_cloud_object_whose_check_says_it_exists_is_active_again() {
     );
 }
 
+/// Put `id` in `status`, as a write by `doctor` or an earlier mark-cleaned
+/// would have.
+fn set_status(w: &World, id: ObjectId, status: Status) {
+    store::write(&w.store, |tx| {
+        tx.set_status(
+            id,
+            &crate::model::StatusUpdate {
+                status,
+                reason: format!("test: {status}"),
+                needs_validation: false,
+                checked_at: "2026-11-12T09:00:00.000Z".to_owned(),
+                now: "2026-11-12T09:00:00.000Z".to_owned(),
+            },
+        )
+    })
+    .unwrap();
+}
+
+/// P09 review m3: only a check command's answer revives, and only a `gone`
+/// object. A `gone` file found present again by `locate` is not revived
+/// (it is `still exists`, and stays `gone`); a `cleaned` cloud object whose
+/// check command says it exists is not revived either.
+#[test]
+fn only_a_gone_cloud_objects_check_command_revives_it() {
+    let w = World::new();
+    w.fs.file("/w/f");
+    let mut file = cloud_req("/w/f");
+    file.type_key = "file".to_owned();
+    let f = w.svc().register(&agent(), &file).unwrap().object.id;
+    set_status(&w, f, Status::Gone);
+    let e = w
+        .svc()
+        .object_mark_cleaned(&agent(), f, None, w.run())
+        .unwrap_err();
+    assert!(e.message.contains("still exists"), "{e:?}");
+    assert_eq!(w.status(f), Status::Gone);
+
+    w.command.answer("/opt/stub/exists", CommandExit::Code(0));
+    let c = w.cloud(API, Some(&["/opt/stub/exists"]));
+    set_status(&w, c, Status::Cleaned);
+    let e = w
+        .svc()
+        .object_mark_cleaned(&agent(), c, None, w.run())
+        .unwrap_err();
+    assert!(e.message.contains("still exists"), "{e:?}");
+    assert_eq!(w.status(c), Status::Cleaned);
+}
+
 /// Review F9 (first question): a cloud object with no delete command (one
 /// registered before P06) is refused by `object clean` with `BROT503`,
 /// whose hint says how to set one.
