@@ -1927,29 +1927,143 @@ fn ts15_a_sweep_leaves_a_marker_another_process_relies_on() {
     assert_eq!(w.live(g).unwrap().area_id, row.area_id);
 }
 
-/// Review item N3: two captures creating `area.json` at the same moment:
-/// the second uses the marker that is there; a marker that is there and
-/// cannot be read is `BROT509`.
-#[test]
-fn ts15_two_captures_creating_the_marker_share_it() {
-    let w = World::new();
-    w.fs.write("/w/f", b"x");
-    let id = w.register("file", "/w/f");
-    let marker = PathBuf::from(format!("/db/quarantine/{MID}/{AREA_FILE}"));
-    let m = marker.clone();
-    w.fs.before(FsOp::CreateFileAt, &marker, move |fs| {
-        fs.write(&m, br#"{"format":1,"area_id":"theirs"}"#);
-    });
-    w.clean(id, DeleteMode::Quarantine).unwrap();
-    assert_eq!(w.live(id).unwrap().area_id.as_deref(), Some("theirs"));
+/// A gate one test thread opens for another.
+#[derive(Default)]
+struct Gate {
+    state: Mutex<u8>,
+    cv: std::sync::Condvar,
+}
 
+impl Gate {
+    fn set(&self, v: u8) {
+        *self.state.lock().unwrap() = v;
+        self.cv.notify_all();
+    }
+
+    fn wait_for(&self, v: u8) {
+        let mut g = self.state.lock().unwrap();
+        while *g < v {
+            g = self.cv.wait(g).unwrap();
+        }
+    }
+}
+
+/// Wait until `t` finished or a later `Areas` lock attempt was refused
+/// (the thread is waiting for the lock).
+fn finished_or_waiting(
+    w: &World,
+    refused_before: usize,
+    t: &std::thread::ScopedJoinHandle<'_, ()>,
+) {
+    let refused = || {
+        w.locks
+            .log()
+            .iter()
+            .filter(|(n, _, granted)| *n == LockName::Areas && !granted)
+            .count()
+    };
+    let start = std::time::Instant::now();
+    while !t.is_finished() && refused() <= refused_before {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "neither finished nor waiting"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+fn refused_areas(w: &World) -> usize {
+    w.locks
+        .log()
+        .iter()
+        .filter(|(n, _, g)| *n == LockName::Areas && !g)
+        .count()
+}
+
+/// Review item (second pass): capture A is stopped between its marker
+/// lookup and its listing of `<machine_id>/` (both in the first-use step)
+/// while capture B initializes the same area. Both succeed and share one
+/// area ID. Fails when the first-use step runs under the shared hold
+/// (checked by mutation).
+#[test]
+fn ts15_a_capture_between_lookup_and_listing_shares_the_new_marker() {
+    let w = World::new();
+    w.fs.write("/w/a", b"a").write("/w/b", b"b");
+    let a = w.register("file", "/w/a");
+    let b = w.register("file", "/w/b");
+    let gate = Arc::new(Gate::default());
+    let g = Arc::clone(&gate);
+    w.fs.before(FsOp::List, format!("/db/quarantine/{MID}"), move |_| {
+        g.set(1);
+        g.wait_for(2);
+    });
+    std::thread::scope(|s| {
+        let ta = s.spawn(|| {
+            w.clean(a, DeleteMode::Quarantine).unwrap();
+        });
+        gate.wait_for(1);
+        let before = refused_areas(&w);
+        let tb = s.spawn(|| {
+            w.clean(b, DeleteMode::Quarantine).unwrap();
+        });
+        finished_or_waiting(&w, before, &tb);
+        gate.set(2);
+        ta.join().unwrap();
+        tb.join().unwrap();
+    });
+    let (ra, rb) = (w.live(a).unwrap(), w.live(b).unwrap());
+    assert!(ra.area_id.is_some());
+    assert_eq!(ra.area_id, rb.area_id);
+}
+
+/// Review item (second pass): capture B's `area.json` is visible before
+/// its content is written, and capture A looks then. Both succeed and
+/// share one area ID: nobody reads a marker that is being written. Fails
+/// when the first-use step runs under the shared hold (checked by
+/// mutation).
+#[test]
+fn ts15_a_marker_being_written_is_never_read() {
+    let w = World::new();
+    w.fs.write("/w/a", b"a").write("/w/b", b"b");
+    let a = w.register("file", "/w/a");
+    let b = w.register("file", "/w/b");
+    let marker = PathBuf::from(format!("/db/quarantine/{MID}/{AREA_FILE}"));
+    let gate = Arc::new(Gate::default());
+    let (g, m) = (Arc::clone(&gate), marker.clone());
+    w.fs.before(FsOp::CreateFileAt, &marker, move |fs| {
+        // The name is published, the content not yet written.
+        fs.write(&m, b"");
+        g.set(1);
+        g.wait_for(2);
+        fs.remove(&m);
+    });
+    std::thread::scope(|s| {
+        let tb = s.spawn(|| {
+            w.clean(b, DeleteMode::Quarantine).unwrap();
+        });
+        gate.wait_for(1);
+        let before = refused_areas(&w);
+        let ta = s.spawn(|| {
+            w.clean(a, DeleteMode::Quarantine).unwrap();
+        });
+        finished_or_waiting(&w, before, &ta);
+        gate.set(2);
+        tb.join().unwrap();
+        ta.join().unwrap();
+    });
+    let (ra, rb) = (w.live(a).unwrap(), w.live(b).unwrap());
+    assert!(ra.area_id.is_some());
+    assert_eq!(ra.area_id, rb.area_id);
+}
+
+/// A marker that is there and cannot be read is `BROT509`, and nothing
+/// moves.
+#[test]
+fn ts15_a_malformed_marker_refuses() {
     let w = World::new();
     w.fs.write("/w/f", b"x");
+    w.fs.write(format!("/db/quarantine/{MID}/{AREA_FILE}"), b"not json");
     let id = w.register("file", "/w/f");
-    let m = marker.clone();
-    w.fs.before(FsOp::CreateFileAt, &marker, move |fs| {
-        fs.write(&m, b"not json");
-    });
     let e = w.clean(id, DeleteMode::Quarantine).unwrap_err();
     assert_eq!(e.error.code, ErrorCode::TargetChanged, "{e:?}");
     assert!(w.exists("/w/f"));
