@@ -302,4 +302,185 @@ mod slow {
         );
         assert!(repo.lists(&other));
     }
+
+    // --- partial-clone (design §6.2), on real git ---------------------------
+
+    /// `repo` with a second commit on `main` and a pushed `topic` whose
+    /// blob is its own; the remote serves filters.
+    fn served(label: &str) -> Repo {
+        let repo = Repo::new(label);
+        write(&repo.main, "b.txt", "b\n");
+        commit_all(&repo.main, "second");
+        git(&repo.main, &["push", "-q", "origin", "main"]);
+        git(&repo.main, &["switch", "-q", "-c", "topic"]);
+        write(&repo.main, "t.txt", "topic blob\n");
+        commit_all(&repo.main, "topic");
+        git(&repo.main, &["push", "-q", "-u", "origin", "topic"]);
+        git(&repo.main, &["switch", "-q", "main"]);
+        git(&repo.origin, &["config", "uploadpack.allowFilter", "true"]);
+        repo
+    }
+
+    /// A clone `<root>/<name>` of the remote with `args`, from `url`.
+    fn clone(repo: &Repo, name: &str, args: &[&str], url: &str) -> std::path::PathBuf {
+        let mut all = vec!["clone", "-q"];
+        all.extend(args);
+        let dest = repo.root.join(name);
+        all.extend([url, dest.to_str().expect("utf-8")]);
+        git(&repo.root, &all);
+        std::fs::canonicalize(dest).expect("canonical clone")
+    }
+
+    /// A linked worktree `<clone>-wt` of `clone`, detached at `at`, made
+    /// with `extra` options.
+    fn worktree_of(clone: &Path, at: &str, extra: &[&str]) -> std::path::PathBuf {
+        let wt = clone.with_file_name(format!(
+            "{}-wt",
+            clone.file_name().unwrap().to_string_lossy()
+        ));
+        let mut args = vec!["worktree", "add", "-q", "--detach"];
+        args.extend(extra);
+        args.extend([wt.to_str().expect("utf-8"), at]);
+        git(clone, &args);
+        std::fs::canonicalize(wt).expect("canonical worktree")
+    }
+
+    /// The filtered clone of P05-TS17: `--filter=blob:none`, its remote
+    /// removed and added again, so no partial-clone setting is left.
+    fn filtered(repo: &Repo) -> std::path::PathBuf {
+        let url = format!("file://{}", repo.origin.display());
+        let f = clone(repo, "filtered", &["--filter=blob:none", "--no-checkout"], &url);
+        git(&f, &["branch", "topic", "origin/topic"]);
+        git(&f, &["remote", "remove", "origin"]);
+        git(&f, &["remote", "add", "origin", &url]);
+        f
+    }
+
+    /// The clean refuses with `partial-clone` at stage 4, before any
+    /// backup ref is written and with nothing removed.
+    fn refuses_partial_clone(w: &World, wt: &Path, common: &Path) {
+        let refs = || git(common, &["for-each-ref", "--format=%(refname) %(objectname)"]);
+        let before = refs();
+        let c = w.clean(&w.locator(wt), &[], &Host::default());
+        assert!(c.refused.contains(&RefusalKey::PartialClone), "{:?}", c.refused);
+        assert!(c.result.is_none());
+        assert_eq!(refs(), before, "no backup ref");
+        assert!(wt.exists());
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts11_worktrees_of_a_shallow_and_a_shared_clone_refuse_with_partial_clone() {
+        let _v = GitVersionOnFailure;
+        let repo = served("ts11-shallow");
+        let w = World::default();
+        let url = format!("file://{}", repo.origin.display());
+        let shallow = clone(&repo, "shallow", &["--depth", "1"], &url);
+        let wt = worktree_of(&shallow, "HEAD", &[]);
+        refuses_partial_clone(&w, &wt, &shallow);
+        let shared = clone(&repo, "shared", &["--shared"], repo.origin.to_str().unwrap());
+        let wt = worktree_of(&shared, "HEAD", &[]);
+        refuses_partial_clone(&w, &wt, &shared);
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts11_the_direct_check_refuses_the_filtered_clone_and_a_replace_ref_does_not_hide_it() {
+        let _v = GitVersionOnFailure;
+        let repo = served("ts11-filtered");
+        let f = filtered(&repo);
+        let w = World::default();
+        let wt = worktree_of(&f, "topic", &["--no-checkout"]);
+        refuses_partial_clone(&w, &wt, &f);
+        let tip = git(&f, &["rev-parse", "topic"]);
+        let empty = git(&f, &["hash-object", "-t", "tree", "-w", "/dev/null"]);
+        let swap = git(&f, &["commit-tree", &empty, "-m", "swap"]);
+        git(&f, &["replace", &tip, &swap]);
+        refuses_partial_clone(&w, &wt, &f);
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts11_a_private_ref_at_a_commit_with_a_missing_blob_refuses() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts11-private-missing");
+        let wt = repo.detached("det", "main");
+        write(&wt, "lost.txt", "a blob only this commit has\n");
+        let saved = commit_all(&wt, "saved");
+        git(&wt, &["update-ref", "refs/worktree/saved", &saved]);
+        let blob = git(&wt, &["rev-parse", "HEAD:lost.txt"]);
+        git(&wt, &["reset", "-q", "--hard", "HEAD~1"]);
+        let object = repo
+            .common()
+            .join("objects")
+            .join(&blob[..2])
+            .join(&blob[2..]);
+        std::fs::remove_file(object).expect("the blob is loose");
+        let w = World::default();
+        refuses_partial_clone(&w, &wt, &repo.main);
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts11_a_grafts_file_and_a_symlinked_object_store_refuse() {
+        let _v = GitVersionOnFailure;
+        let w = World::default();
+        let repo = Repo::new("ts11-grafts");
+        let wt = repo.worktree("topic");
+        std::fs::create_dir_all(repo.common().join("info")).unwrap();
+        std::fs::write(repo.common().join("info/grafts"), "").unwrap();
+        refuses_partial_clone(&w, &wt, &repo.main);
+        let repo = Repo::new("ts11-objects-link");
+        let wt = repo.worktree("topic");
+        let objects = repo.common().join("objects");
+        let moved = repo.root.join("objects-elsewhere");
+        std::fs::rename(&objects, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &objects).unwrap();
+        refuses_partial_clone(&w, &wt, &repo.main);
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts11_a_private_ref_at_a_tag_a_tree_or_a_blob_is_walked_without_an_error() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("ts11-private-kinds");
+        let wt = repo.worktree("topic");
+        git(&repo.main, &["tag", "-a", "-m", "t", "annotated", "main"]);
+        git(&wt, &["update-ref", "refs/worktree/tag", "refs/tags/annotated"]);
+        let tree = git(&wt, &["rev-parse", "HEAD^{tree}"]);
+        git(&wt, &["update-ref", "refs/worktree/tree", &tree]);
+        let blob = git(&wt, &["rev-parse", "HEAD:a.txt"]);
+        git(&wt, &["update-ref", "refs/worktree/blob", &blob]);
+        let w = World::default();
+        let loc = w.locator(&wt);
+        assert!(w.check(&loc).unwrap().passes());
+        w.clean(&loc, &[], &Host::default()).outcome();
+        assert_eq!(git(&repo.main, &["rev-parse", "refs/brot/backup/7/1.private/worktree/blob"]), blob);
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn ts25_stale_entries_still_get_the_whole_partial_clone_rule() {
+        let _v = GitVersionOnFailure;
+        let repo = served("ts25-stale-partial");
+        let w = World::default();
+        let url = format!("file://{}", repo.origin.display());
+        let shallow = clone(&repo, "shallow", &["--depth", "1"], &url);
+        let shared = clone(&repo, "shared", &["--shared"], repo.origin.to_str().unwrap());
+        let f = filtered(&repo);
+        for (clone, at, extra) in [
+            (&shallow, "HEAD", &[][..]),
+            (&shared, "HEAD", &[][..]),
+            (&f, "topic", &["--no-checkout"][..]),
+        ] {
+            let wt = worktree_of(clone, at, extra);
+            let loc = w.locator(&wt);
+            std::fs::rename(&wt, wt.with_extension("away")).unwrap();
+            let c = w.clean(&loc, &[], &Host::default());
+            assert!(c.refused.contains(&RefusalKey::PartialClone), "{}: {:?}", clone.display(), c.refused);
+            assert!(c.result.is_none());
+            let listed = git(clone, &["worktree", "list", "--porcelain"]);
+            assert!(listed.contains(&format!("worktree {}", wt.display())), "the entry stays");
+        }
+    }
 }
