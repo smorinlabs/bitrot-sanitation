@@ -1,13 +1,776 @@
 //! The worktree type check, in the order of design §6.2. Lane C2.
+//!
+//! Also the reads the worktree plan and the `GitWorktreeRemove` effect
+//! share with the check: the git calls, the `git worktree list` parser and
+//! the one matcher that finds the object's entry in that list.
 
-use crate::clean::model::TypeCheck;
-use crate::error::BrotError;
+use std::ffi::OsStr;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use super::stale_entry;
+use crate::clean::model::{Refusal, RefusalKey, TypeCheck};
+use crate::error::{BrotError, ErrorCode};
+use crate::ports::{
+    EntryStat, FileId, FileKind, FsAtPort, GitCall, GitClass, GitEnd, GitOutput, GitRunPort,
+    OpenDir,
+};
 use crate::types::{CheckPorts, ObjectView};
+
+/// The completeness check of design §6.2 (`completeness::check`), passed
+/// in so the checks of this file can be tested on their own.
+pub(crate) type Completeness =
+    fn(&Path, &[&str], &CheckPorts<'_>) -> Result<Option<Refusal>, BrotError>;
 
 /// The type check (live worktree or stale entry).
 ///
 /// # Errors
 /// As `ObjectType::check`.
-pub fn check(_obj: &ObjectView<'_>, _ports: &CheckPorts<'_>) -> Result<TypeCheck, BrotError> {
-    Err(crate::clean::not_built("the worktree type check"))
+pub fn check(obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<TypeCheck, BrotError> {
+    check_with(obj, ports, super::completeness::check)
+}
+
+/// [`check`] with the completeness check given.
+pub(crate) fn check_with(
+    obj: &ObjectView<'_>,
+    ports: &CheckPorts<'_>,
+    completeness: Completeness,
+) -> Result<TypeCheck, BrotError> {
+    let target = Target::resolve(obj, ports)?;
+    let git = ports.git;
+    let mut refusals = Vec::new();
+
+    let head = read_head(git, &target.git_cwd)?;
+    let private = private_refs(git, &target.git_cwd)?;
+
+    // 1. partial-clone: the history the backup refs will hold. With no
+    //    commit at all there is nothing to walk; `unborn-head` refuses.
+    let mut shas: Vec<&str> = private.iter().map(|(_, sha)| sha.as_str()).collect();
+    if let Some(h) = &head {
+        shas.insert(0, h.as_str());
+    }
+    if !shas.is_empty() {
+        if let Some(r) = completeness(&target.common, &shas, ports)? {
+            refusals.push(r);
+        }
+    }
+    // 2. unborn-head.
+    if head.is_none() {
+        refusals.push(Refusal::new(
+            RefusalKey::UnbornHead,
+            format!(
+                "the worktree {} has no commit on HEAD",
+                target.path.display()
+            ),
+        ));
+    }
+    // 3. locked.
+    if let Some(reason) = &target.listed.locked {
+        let mut r = Refusal::new(
+            RefusalKey::Locked,
+            format!(
+                "the worktree {} is locked; run `git worktree unlock` first",
+                target.path.display()
+            ),
+        );
+        if !reason.is_empty() {
+            r.evidence.push(reason.clone());
+        }
+        refusals.push(r);
+    }
+    // 4. operation-in-progress, in the worktree's git directory.
+    let ops = operations_in_progress(ports.at, &target.entry)?;
+    if !ops.is_empty() {
+        refusals.push(Refusal {
+            key: RefusalKey::OperationInProgress,
+            message: format!(
+                "an operation is in progress in {}; finish or abort it first",
+                target.path.display()
+            ),
+            evidence: ops,
+        });
+    }
+
+    if target.live {
+        live_checks(&target, head.as_deref(), ports, &mut refusals)?;
+    } else {
+        stale_entry::checks(&target, head.as_deref(), ports, &mut refusals)?;
+    }
+    Ok(TypeCheck {
+        refusals,
+        stale_entry: !target.live,
+    })
+}
+
+/// The checks of design §6.2 that read the worktree's directory.
+fn live_checks(
+    target: &Target,
+    head: Option<&str>,
+    ports: &CheckPorts<'_>,
+    refusals: &mut Vec<Refusal>,
+) -> Result<(), BrotError> {
+    let git = ports.git;
+    let p = &target.path;
+    let st = status(git, p, false)?;
+    if !st.dirty.is_empty() {
+        refusals.push(Refusal {
+            key: RefusalKey::DirtyTree,
+            message: format!(
+                "the worktree {} has modified or untracked files",
+                p.display()
+            ),
+            evidence: st.dirty,
+        });
+    }
+    let hidden = hidden_changes(ports, p)?;
+    if !hidden.is_empty() {
+        refusals.push(Refusal {
+            key: RefusalKey::HiddenChanges,
+            message: format!(
+                "the worktree {} has index entries hidden from status (assume-unchanged, or \
+                 skip-worktree on a path that exists); clear the bits first",
+                p.display()
+            ),
+            evidence: hidden,
+        });
+    }
+    let subs = submodules(ports, p)?;
+    if !subs.initialized.is_empty() {
+        refusals.push(Refusal {
+            key: RefusalKey::Submodules,
+            message: format!("the worktree {} has initialized submodules", p.display()),
+            evidence: subs.initialized,
+        });
+    }
+    if !subs.unpushed.is_empty() {
+        refusals.push(Refusal {
+            key: RefusalKey::SubmoduleUnpushedCommits,
+            message: format!(
+                "a submodule of {} holds commits on no remote-tracking branch",
+                p.display()
+            ),
+            evidence: subs.unpushed,
+        });
+    }
+    if head.is_some() {
+        let out = run_ok(git, p, None, &["rev-list", "HEAD", "--not", "--remotes"])?;
+        let commits = lines(&out.stdout);
+        if !commits.is_empty() {
+            refusals.push(Refusal {
+                key: RefusalKey::UnpushedCommits,
+                message: format!(
+                    "HEAD of {} has commits on no remote-tracking ref",
+                    p.display()
+                ),
+                evidence: commits,
+            });
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The target: which worktree, where its git directory is, how git lists it.
+// ---------------------------------------------------------------------------
+
+/// One block of `git worktree list --porcelain -z`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Listed {
+    /// The `worktree` line, exactly as git printed it.
+    pub path: String,
+    /// `HEAD <sha>`.
+    pub head: Option<String>,
+    /// `branch <full ref>`.
+    pub branch: Option<String>,
+    /// `bare`.
+    pub bare: bool,
+    /// `locked [reason]`: the reason, possibly empty.
+    pub locked: Option<String>,
+    /// `prunable [reason]`.
+    pub prunable: bool,
+}
+
+/// Parse `git worktree list --porcelain -z`: NUL-terminated lines, an
+/// empty line after each worktree.
+pub(crate) fn parse_worktree_list(out: &[u8]) -> Result<Vec<Listed>, BrotError> {
+    let text = std::str::from_utf8(out).map_err(|_| {
+        BrotError::new(
+            ErrorCode::ExternalTool,
+            "git worktree list printed a path that is not UTF-8",
+        )
+    })?;
+    let mut all = Vec::new();
+    let mut cur: Option<Listed> = None;
+    for line in text.split('\0') {
+        if line.is_empty() {
+            all.extend(cur.take());
+            continue;
+        }
+        let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        if word == "worktree" {
+            all.extend(cur.take());
+            cur = Some(Listed {
+                path: rest.to_owned(),
+                ..Listed::default()
+            });
+            continue;
+        }
+        let Some(l) = cur.as_mut() else {
+            return Err(BrotError::new(
+                ErrorCode::ExternalTool,
+                format!("git worktree list printed '{line}' before any worktree"),
+            ));
+        };
+        match word {
+            "HEAD" => l.head = Some(rest.to_owned()),
+            "branch" => l.branch = Some(rest.to_owned()),
+            "bare" => l.bare = true,
+            "locked" => l.locked = Some(rest.to_owned()),
+            "prunable" => l.prunable = true,
+            // `detached`, and any attribute a later git adds.
+            _ => {}
+        }
+    }
+    all.extend(cur);
+    Ok(all)
+}
+
+/// `git worktree list --porcelain -z`, run in the common directory.
+///
+/// # Errors
+/// `BROT103` when git fails or prints something unexpected.
+pub(crate) fn list_worktrees(
+    git: &dyn GitRunPort,
+    common: &Path,
+) -> Result<Vec<Listed>, BrotError> {
+    let out = run_ok(
+        git,
+        common,
+        None,
+        &["worktree", "list", "--porcelain", "-z"],
+    )?;
+    parse_worktree_list(&out.stdout)
+}
+
+/// `fstatat` of an absolute path without following its final component;
+/// `None` when it, or its parent, is absent.
+pub(crate) fn stat_path(at: &dyn FsAtPort, path: &Path) -> io::Result<Option<EntryStat>> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no parent", path.display()),
+        ));
+    };
+    let dir = match OpenDir::open(at, parent) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    at.stat_at(dir.id(), name)
+}
+
+/// The identity of the directory `path` names; `None` when absent.
+fn dir_identity(at: &dyn FsAtPort, path: &Path) -> io::Result<Option<FileId>> {
+    match OpenDir::open(at, path) {
+        Ok(d) => Ok(Some(at.stat_dir(d.id())?.id)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The one matcher of a `git worktree list` entry to the object's path `p`
+/// (a `realpath`). The listed text matches when it is `p`; when it names
+/// the same directory as `p` (`(st_dev, st_ino)`); or, when either is
+/// absent, when both parents are the same directory and the final
+/// components are equal. Any other I/O error is an error: no answer is a
+/// stop.
+///
+/// # Errors
+/// An I/O error other than not-found.
+pub(crate) fn same_worktree(at: &dyn FsAtPort, listed: &str, p: &Path) -> io::Result<bool> {
+    let l = Path::new(listed);
+    if l == p {
+        return Ok(true);
+    }
+    if !l.is_absolute() {
+        return Ok(false);
+    }
+    if let (Some(a), Some(b)) = (stat_path(at, l)?, stat_path(at, p)?) {
+        return Ok(a.kind == FileKind::Dir && b.kind == FileKind::Dir && a.id == b.id);
+    }
+    match (l.parent(), p.parent(), l.file_name(), p.file_name()) {
+        (Some(lp), Some(pp), Some(ln), Some(pn)) if ln == pn => {
+            match (dir_identity(at, lp)?, dir_identity(at, pp)?) {
+                (Some(a), Some(b)) => Ok(a == b),
+                _ => Ok(false),
+            }
+        }
+        _ => Ok(false),
+    }
+}
+
+/// The index of the entry of `list` that names `p`. The primary worktree
+/// (the first entry) and a bare entry are an error, never a match.
+///
+/// # Errors
+/// `BROT101` when the matcher cannot read; `BROT103` for the primary.
+pub(crate) fn find_listed(
+    at: &dyn FsAtPort,
+    list: &[Listed],
+    p: &Path,
+) -> Result<Option<usize>, BrotError> {
+    for (i, l) in list.iter().enumerate() {
+        if same_worktree(at, &l.path, p).map_err(|e| io_err("matching the worktree list", &e))? {
+            if i == 0 || l.bare {
+                return Err(BrotError::new(
+                    ErrorCode::ExternalTool,
+                    format!(
+                        "{} is the primary worktree of its repository; brot cleans only \
+                         linked worktrees",
+                        p.display()
+                    ),
+                ));
+            }
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
+}
+
+/// What the check, the plan and the effect need to know about one
+/// worktree object.
+#[derive(Debug, Clone)]
+pub(crate) struct Target {
+    /// The worktree path (the locator's `path`).
+    pub path: PathBuf,
+    /// The common git directory (the locator's `repo`).
+    pub common: PathBuf,
+    /// Its entry in `git worktree list`.
+    pub listed: Listed,
+    /// The directory is there (`false`: the stale-entry plan).
+    pub live: bool,
+    /// `<common-dir>/worktrees/<entry>`, the administrative entry.
+    pub entry: PathBuf,
+    /// Where the worktree's own git calls run: the worktree (live) or the
+    /// entry (stale), so that `HEAD` and the private refs are its own.
+    pub git_cwd: PathBuf,
+}
+
+impl Target {
+    /// Resolve the object: its presence, its list entry and its entry.
+    pub(crate) fn resolve(obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<Self, BrotError> {
+        let field = |k: &str| {
+            obj.locator.fields.get(k).map(PathBuf::from).ok_or_else(|| {
+                BrotError::new(
+                    ErrorCode::Unexpected,
+                    format!("the worktree locator has no '{k}' field"),
+                )
+            })
+        };
+        let path = field("path")?;
+        let common = field("repo")?;
+        let live = match stat_path(ports.at, &path)
+            .map_err(|e| io_err("checking the worktree", &e))?
+        {
+            None => false,
+            Some(s) if s.kind == FileKind::Dir => true,
+            Some(_) => {
+                return Err(BrotError::new(
+                    ErrorCode::TargetChanged,
+                    format!("{} is no longer a directory", path.display()),
+                ));
+            }
+        };
+        let list = list_worktrees(ports.git, &common)?;
+        let Some(i) = find_listed(ports.at, &list, &path)? else {
+            return Err(BrotError::new(
+                ErrorCode::ExternalTool,
+                format!(
+                    "git does not list {} as a worktree of {}",
+                    path.display(),
+                    common.display()
+                ),
+            ));
+        };
+        let listed = list[i].clone();
+        let entry = if live {
+            live_entry(ports.git, &path)?
+        } else {
+            stale_entry::find_entry(ports.at, &common, &listed.path)?
+        };
+        let git_cwd = if live { path.clone() } else { entry.clone() };
+        Ok(Self {
+            path,
+            common,
+            listed,
+            live,
+            entry,
+            git_cwd,
+        })
+    }
+}
+
+/// `git rev-parse --git-dir` in the worktree: its administrative entry.
+fn live_entry(git: &dyn GitRunPort, p: &Path) -> Result<PathBuf, BrotError> {
+    let out = run_ok(git, p, None, &["rev-parse", "--git-dir"])?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let dir = text.trim_end_matches(['\n', '\r']);
+    if dir.is_empty() {
+        return Err(BrotError::new(
+            ErrorCode::ExternalTool,
+            "git rev-parse --git-dir printed nothing",
+        ));
+    }
+    let dir = Path::new(dir);
+    Ok(if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        p.join(dir)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The reads.
+// ---------------------------------------------------------------------------
+
+/// The names in a git directory that mean an operation is in progress
+/// (design §6.2).
+pub(crate) const OPERATION_FILES: &[&str] = &[
+    "rebase-merge",
+    "rebase-apply",
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "sequencer",
+    "MERGE_AUTOSTASH",
+];
+
+/// The paths of [`OPERATION_FILES`] present in `git_dir`, any file type.
+///
+/// # Errors
+/// `BROT101` when the directory cannot be read.
+pub(crate) fn operations_in_progress(
+    at: &dyn FsAtPort,
+    git_dir: &Path,
+) -> Result<Vec<String>, BrotError> {
+    let dir = OpenDir::open(at, git_dir)
+        .map_err(|e| io_err("opening the worktree's git directory", &e))?;
+    let mut found = Vec::new();
+    for name in OPERATION_FILES {
+        if at
+            .stat_at(dir.id(), OsStr::new(name))
+            .map_err(|e| io_err("checking for an operation in progress", &e))?
+            .is_some()
+        {
+            found.push(git_dir.join(name).display().to_string());
+        }
+    }
+    Ok(found)
+}
+
+/// `git rev-parse --verify --quiet HEAD`: `None` for an unborn HEAD (exit
+/// 1, nothing printed). Any other answer that is not one object name is an
+/// error, never a pass.
+///
+/// # Errors
+/// `BROT103`.
+pub(crate) fn read_head(git: &dyn GitRunPort, cwd: &Path) -> Result<Option<String>, BrotError> {
+    let out = run(
+        git,
+        cwd,
+        None,
+        &["rev-parse", "--verify", "--quiet", "HEAD"],
+        GitClass::Read,
+    )?;
+    match out.end {
+        GitEnd::Exit(0) => {
+            let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if is_object_name(&sha) {
+                Ok(Some(sha))
+            } else {
+                Err(BrotError::new(
+                    ErrorCode::ExternalTool,
+                    format!("git rev-parse HEAD printed '{sha}'"),
+                ))
+            }
+        }
+        GitEnd::Exit(1) if out.stdout.is_empty() => Ok(None),
+        _ => Err(failed("git rev-parse --verify HEAD", &out)),
+    }
+}
+
+/// The private refs (`refs/worktree`, `refs/bisect`, `refs/rewritten`) as
+/// `(full ref, object name)`, sorted by ref.
+///
+/// # Errors
+/// `BROT103`.
+pub(crate) fn private_refs(
+    git: &dyn GitRunPort,
+    cwd: &Path,
+) -> Result<Vec<(String, String)>, BrotError> {
+    let out = run_ok(
+        git,
+        cwd,
+        None,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/worktree",
+            "refs/bisect",
+            "refs/rewritten",
+        ],
+    )?;
+    let mut refs = Vec::new();
+    for line in lines(&out.stdout) {
+        match line.split_once(' ') {
+            Some((sha, name)) if is_object_name(sha) && name.starts_with("refs/") => {
+                refs.push((name.to_owned(), sha.to_owned()));
+            }
+            _ => {
+                return Err(BrotError::new(
+                    ErrorCode::ExternalTool,
+                    format!("git for-each-ref printed '{line}'"),
+                ));
+            }
+        }
+    }
+    refs.sort();
+    Ok(refs)
+}
+
+/// What `git status --porcelain=v2` lists.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Status {
+    /// Modified, staged, unmerged and untracked paths.
+    pub dirty: Vec<String>,
+    /// Ignored paths (`--ignored=matching`; a directory ends in `/`).
+    pub ignored: Vec<String>,
+}
+
+/// `git status --porcelain=v2 -z --untracked-files=all
+/// --ignore-submodules=none`, plus `--ignored=matching` when `ignored`.
+///
+/// # Errors
+/// `BROT103`.
+pub(crate) fn status(git: &dyn GitRunPort, p: &Path, ignored: bool) -> Result<Status, BrotError> {
+    let mut args = vec![
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ];
+    if ignored {
+        args.push("--ignored=matching");
+    }
+    let out = run_ok(git, p, None, &args)?;
+    parse_status(&out.stdout)
+}
+
+/// Parse `git status --porcelain=v2 -z`.
+pub(crate) fn parse_status(out: &[u8]) -> Result<Status, BrotError> {
+    let text = String::from_utf8_lossy(out);
+    let mut st = Status::default();
+    let mut fields = text.split('\0');
+    while let Some(rec) = fields.next() {
+        let path = match rec.as_bytes().first() {
+            None | Some(b'#') => continue,
+            Some(b'1') => rec.splitn(9, ' ').nth(8),
+            Some(b'2') => {
+                // A rename or copy: its original path is the next field.
+                let _ = fields.next();
+                rec.splitn(10, ' ').nth(9)
+            }
+            Some(b'u') => rec.splitn(11, ' ').nth(10),
+            Some(b'?' | b'!') => rec.get(2..),
+            Some(_) => None,
+        };
+        let Some(path) = path.filter(|p| !p.is_empty()) else {
+            return Err(BrotError::new(
+                ErrorCode::ExternalTool,
+                format!("git status printed '{rec}'"),
+            ));
+        };
+        if rec.starts_with('!') {
+            st.ignored.push(path.to_owned());
+        } else {
+            st.dirty.push(path.to_owned());
+        }
+    }
+    Ok(st)
+}
+
+/// `assume-unchanged` entries (a lowercase tag), and `skip-worktree`
+/// entries (tag `S`) whose path exists on disk (`git ls-files -v -z`).
+fn hidden_changes(ports: &CheckPorts<'_>, p: &Path) -> Result<Vec<String>, BrotError> {
+    let out = run_ok(ports.git, p, None, &["ls-files", "-v", "-z"])?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut hidden = Vec::new();
+    for rec in text.split('\0').filter(|r| !r.is_empty()) {
+        let Some((tag, path)) = rec.split_once(' ') else {
+            return Err(BrotError::new(
+                ErrorCode::ExternalTool,
+                format!("git ls-files -v printed '{rec}'"),
+            ));
+        };
+        let assume_unchanged = tag.chars().any(|c| c.is_ascii_lowercase());
+        let present_skip = tag == "S"
+            && ports
+                .local
+                .fs
+                .lstat(&p.join(path))
+                .map_err(|e| io_err("checking a skip-worktree path", &e))?
+                .is_some();
+        if assume_unchanged || present_skip {
+            hidden.push(format!("{tag} {path}"));
+        }
+    }
+    Ok(hidden)
+}
+
+/// The initialized submodules of a worktree, nested ones included, and
+/// the commits each holds on no remote-tracking branch.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Submodules {
+    /// Paths relative to the worktree.
+    pub initialized: Vec<String>,
+    /// `<path>: <commit>` lines.
+    pub unpushed: Vec<String>,
+}
+
+/// Every initialized submodule (a mode-`160000` entry of `git ls-files
+/// --stage` whose path holds a `.git`), recursively, and the commits of
+/// each that `rev-list --all --not --remotes` prints.
+///
+/// # Errors
+/// `BROT103` when a call fails; `BROT101` when a path cannot be checked.
+pub(crate) fn submodules(ports: &CheckPorts<'_>, p: &Path) -> Result<Submodules, BrotError> {
+    let git = ports.git;
+    let mut found = Submodules::default();
+    let mut todo: Vec<PathBuf> = vec![PathBuf::new()];
+    while let Some(rel) = todo.pop() {
+        let out = run_ok(git, &p.join(&rel), None, &["ls-files", "--stage", "-z"])?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        for rec in text.split('\0').filter(|r| !r.is_empty()) {
+            let Some((meta, path)) = rec.split_once('\t') else {
+                return Err(BrotError::new(
+                    ErrorCode::ExternalTool,
+                    format!("git ls-files --stage printed '{rec}'"),
+                ));
+            };
+            if !meta.starts_with("160000 ") {
+                continue;
+            }
+            let sub_rel = rel.join(path);
+            let sub = p.join(&sub_rel);
+            if ports
+                .local
+                .fs
+                .lstat(&sub.join(".git"))
+                .map_err(|e| io_err("checking a submodule", &e))?
+                .is_none()
+            {
+                continue;
+            }
+            let name = sub_rel.display().to_string();
+            let out = run_ok(git, &sub, None, &["rev-list", "--all", "--not", "--remotes"])?;
+            for c in lines(&out.stdout) {
+                found.unpushed.push(format!("{name}: {c}"));
+            }
+            found.initialized.push(name);
+            todo.push(sub_rel);
+        }
+    }
+    found.initialized.sort();
+    found.unpushed.sort();
+    Ok(found)
+}
+
+// ---------------------------------------------------------------------------
+// Running git.
+// ---------------------------------------------------------------------------
+
+/// Run one git child; one that cannot start is `BROT103`.
+///
+/// # Errors
+/// `BROT103`.
+pub(crate) fn run(
+    git: &dyn GitRunPort,
+    cwd: &Path,
+    git_dir: Option<&Path>,
+    args: &[&str],
+    class: GitClass,
+) -> Result<GitOutput, BrotError> {
+    git.run(&GitCall {
+        cwd,
+        git_dir,
+        config: &[],
+        args,
+        stdin: None,
+        class,
+    })
+    .map_err(|e| {
+        BrotError::new(
+            ErrorCode::ExternalTool,
+            format!("git {}: {e}", args.join(" ")),
+        )
+    })
+}
+
+/// A read-only call that must exit 0.
+///
+/// # Errors
+/// `BROT103`.
+pub(crate) fn run_ok(
+    git: &dyn GitRunPort,
+    cwd: &Path,
+    git_dir: Option<&Path>,
+    args: &[&str],
+) -> Result<GitOutput, BrotError> {
+    let out = run(git, cwd, git_dir, args, GitClass::Read)?;
+    if out.success() {
+        Ok(out)
+    } else {
+        Err(failed(&format!("git {}", args.join(" ")), &out))
+    }
+}
+
+/// `BROT103` for a call that did not exit 0, quoting git's first line.
+pub(crate) fn failed(what: &str, out: &GitOutput) -> BrotError {
+    let msg = match out.end {
+        GitEnd::TimedOut => format!("{what} did not finish within its time limit"),
+        GitEnd::Exit(code) => format!("{what} exited {code}: {}", first_line(&out.stderr)),
+    };
+    BrotError::new(ErrorCode::ExternalTool, msg)
+}
+
+/// The first non-empty line of `bytes`.
+pub(crate) fn first_line(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// The non-empty lines of `bytes`.
+pub(crate) fn lines(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A full SHA-1 or SHA-256 object name.
+pub(crate) fn is_object_name(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `BROT101` for an I/O failure.
+pub(crate) fn io_err(what: &str, e: &io::Error) -> BrotError {
+    BrotError::new(ErrorCode::Io, format!("{what}: {e}"))
 }

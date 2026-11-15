@@ -1,9 +1,205 @@
-//! The `GitWorktreeRemove` effect (design §6.2 "Worktree removal"). Lane C2.
+//! The `GitWorktreeRemove` effect (design §6.2 "Worktree removal", items 2
+//! to 5; §9.1 step 10c). Lane C2.
+//!
+//! The backup refs (item 1) are the `GitBackupRefs` effect before this
+//! one. The outcome is read from `git worktree list`, never from which
+//! paths exist.
 
 use super::Step;
-use crate::clean::model::{Effect, ExecFailure};
+use crate::clean::git::worktree_checks::{
+    failed, find_listed, list_worktrees, same_worktree, stat_path,
+};
+use crate::clean::model::{
+    CleanOutcome, Effect, End, ExecFailure, PhaseMarker, RefusalKey, TypeCheck,
+};
+use crate::clean::Checkpoint;
+use crate::error::{BrotError, ErrorCode};
+use crate::ports::{GitCall, GitClass, GitEnd};
 use crate::types::ExecCx;
 
-pub(super) fn run(_effect: &Effect, _cx: &ExecCx<'_>) -> Result<Step, ExecFailure> {
-    Err(super::lane("the GitWorktreeRemove effect"))
+fn release(e: BrotError) -> ExecFailure {
+    ExecFailure::release(e)
+}
+
+fn changed(msg: String) -> ExecFailure {
+    release(BrotError::new(ErrorCode::TargetChanged, msg))
+}
+
+pub(super) fn run(effect: &Effect, cx: &ExecCx<'_>) -> Result<Step, ExecFailure> {
+    let Effect::GitWorktreeRemove {
+        common_dir,
+        path,
+        force,
+        stale_entry,
+    } = effect
+    else {
+        return Err(release(BrotError::new(
+            ErrorCode::Unexpected,
+            "the worktree effect was given another effect",
+        )));
+    };
+    let git = cx.ports.git;
+    let at = cx.ports.at;
+
+    // The entry git lists now; the outcome is read against the same text.
+    let before = list_worktrees(git, common_dir).map_err(release)?;
+    let Some(i) = find_listed(at, &before, path).map_err(release)? else {
+        return Err(changed(format!(
+            "git no longer lists {} as a worktree; nothing was removed",
+            path.display()
+        )));
+    };
+    let listed = before[i].path.clone();
+
+    // Item 2: under `--force` only, repeat step 10b in full.
+    let mut force = *force && !*stale_entry;
+    if force {
+        let again = cx.host.reverify().map_err(release)?;
+        force = force_after_repeat(&again).map_err(release)?;
+    }
+    if let Some(code) = cx.host.interrupted() {
+        return Err(release(BrotError::new(
+            code,
+            "interrupted before git worktree remove; nothing was removed",
+        )));
+    }
+
+    // Item 3: the marker.
+    cx.host.mark(PhaseMarker::EffectStarted).map_err(release)?;
+    cx.host.checkpoint(Checkpoint::AfterEffectStarted);
+
+    // A stale entry's path must still be absent, immediately before.
+    if *stale_entry {
+        match stat_path(at, path) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                return Err(changed(format!(
+                    "something is at {} again; the stale entry was not removed",
+                    path.display()
+                )));
+            }
+            Err(e) => {
+                return Err(release(BrotError::new(
+                    ErrorCode::Io,
+                    format!("checking that {} is absent: {e}", path.display()),
+                )));
+            }
+        }
+    }
+
+    // Item 4: the command.
+    let path_text = path.display().to_string();
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(&path_text);
+    let ran = git.run(&GitCall {
+        cwd: common_dir,
+        git_dir: None,
+        config: &[("status.showUntrackedFiles", "all")],
+        args: &args,
+        stdin: None,
+        class: GitClass::WorktreeRemove,
+    });
+    cx.host.checkpoint(Checkpoint::AfterEffect);
+
+    // Item 5: the outcome, from git's own records.
+    let unknown = |e: String| ExecFailure {
+        error: BrotError::new(
+            ErrorCode::ExternalTool,
+            format!(
+                "git worktree remove ran, and whether git still lists {} cannot be read ({e}); \
+                 run `brot doctor --fix`",
+                path.display()
+            ),
+        ),
+        keep_claim: true,
+    };
+    let after = list_worktrees(git, common_dir).map_err(|e| unknown(e.message))?;
+    let mut still = false;
+    for l in &after {
+        if l.path == listed || same_worktree(at, &l.path, path).map_err(|e| unknown(e.to_string()))? {
+            still = true;
+        }
+    }
+    let error = match &ran {
+        Ok(out) if out.success() => None,
+        Ok(out) => {
+            let mut e = failed("git worktree remove", out);
+            if out.end == GitEnd::TimedOut {
+                e.message.push_str("; files may already be deleted");
+            }
+            Some(e)
+        }
+        Err(e) => Some(BrotError::new(
+            ErrorCode::ExternalTool,
+            format!("git worktree remove could not start: {e}"),
+        )),
+    };
+    if still {
+        return Err(release(error.unwrap_or_else(|| {
+            BrotError::new(
+                ErrorCode::ExternalTool,
+                format!(
+                    "git worktree remove exited 0 and git still lists {}",
+                    path.display()
+                ),
+            )
+        })));
+    }
+    let leftover = match stat_path(at, path) {
+        Ok(found) => found.is_some(),
+        Err(_) => true,
+    };
+    let detail = serde_json::json!({
+        "path": path_text,
+        "force": force,
+        "stale_entry": stale_entry,
+        "left_over": leftover.then_some(&path_text),
+        "error": error.as_ref().map(|e| e.message.clone()),
+    });
+    match error {
+        None => Ok(Step::Done(detail)),
+        Some(mut e) => {
+            if leftover {
+                e.message
+                    .push_str(&format!("; the directory {path_text} is left over"));
+            }
+            Ok(Step::Ended(CleanOutcome {
+                end: Some(End::Cleaned),
+                exit: Some(e),
+                detail: serde_json::json!({ "effects": [{ "effect": effect.name(), "detail": detail }] }),
+            }))
+        }
+    }
+}
+
+/// After the repeat of step 10b under `--force`: whether `--force` stays.
+///
+/// A key outside the two that select `--force` refuses with `BROT509`:
+/// the effect does not see which keys stage 7 cleared, so it allows only
+/// the keys that select `--force` (fail closed; lane C2 hand-back). When
+/// the repeat raises neither, `--force` is dropped and git's own check of
+/// the working tree applies.
+fn force_after_repeat(again: &TypeCheck) -> Result<bool, BrotError> {
+    let keys = again.keys();
+    let unexpected: Vec<String> = keys
+        .iter()
+        .filter(|k| !k.selects_force())
+        .map(ToString::to_string)
+        .collect();
+    if !unexpected.is_empty() {
+        return Err(BrotError::new(
+            ErrorCode::TargetChanged,
+            format!(
+                "the repeat of the checks before git worktree remove --force raised {}; nothing \
+                 was removed",
+                unexpected.join(", ")
+            ),
+        ));
+    }
+    Ok(keys
+        .iter()
+        .any(|k| matches!(k, RefusalKey::DirtyTree | RefusalKey::Submodules)))
 }
