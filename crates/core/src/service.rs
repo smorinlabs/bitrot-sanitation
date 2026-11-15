@@ -1209,8 +1209,11 @@ impl Services<'_> {
     }
 
     /// `object mark-cleaned` (FR-OBJ-12): verify where possible, record the
-    /// result either way. An object found still present keeps its status
-    /// and the call fails with `BROT503` after the check is recorded. A
+    /// result either way. An object found still present keeps its status,
+    /// except a `gone` cloud object whose check command says it exists,
+    /// which returns to its computed status (P09-T10; needing validation
+    /// when the caller is unattributed); either way the call fails with
+    /// `BROT503` after the check is recorded. A
     /// pinned (`keep`) or `cleaning` object is refused before anything is
     /// written, whoever the caller is, so mark-cleaned cannot drop a pin.
     ///
