@@ -127,8 +127,9 @@ pub(super) fn run(
             ErrorCode::ExternalTool,
             format!(
                 "git worktree remove ran, and whether git still lists {} cannot be read ({e}); \
-                 run `brot doctor --fix`",
-                path.display()
+                 run 'brot doctor --fix --object {}'",
+                path.display(),
+                cx.object
             ),
         ),
         keep_claim: true,
