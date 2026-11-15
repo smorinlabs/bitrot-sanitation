@@ -189,3 +189,63 @@ fn a_check_command_runs_in_the_root_directory() {
     assert_eq!(run["cwd"], "/", "{run}");
     assert_eq!(run["exit"], 127, "{run}");
 }
+
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+/// P09-T01 (P06 review F13): the database, its `-wal` and `-shm` files,
+/// the migration backup, an export file and a prune's export backup are
+/// created with mode 0600: they hold every check command's argument vector
+/// and its bounded output.
+#[test]
+fn the_database_its_backups_and_exports_are_private() {
+    let s = Sandbox::new("p09-modes");
+    let file = s.dir.join("gone.txt");
+    let agent = |args: &[&str]| {
+        let mut c = s.cmd(args);
+        c.env("CLAUDE_CODE_SESSION_ID", "s-1").assert().success();
+    };
+    agent(&[
+        "object",
+        "register",
+        file.to_str().unwrap(),
+        "--type",
+        "file",
+    ]);
+    agent(&["object", "mark-cleaned", "obj_1"]);
+    // An open connection keeps `-wal` and `-shm` in place to look at.
+    let conn = rusqlite::Connection::open(&s.db).unwrap();
+    conn.query_row("SELECT count(*) FROM objects", [], |r| r.get::<_, i64>(0))
+        .unwrap();
+    let side = |suffix: &str| {
+        let mut p = s.db.as_os_str().to_owned();
+        p.push(suffix);
+        std::path::PathBuf::from(p)
+    };
+    for path in [s.db.clone(), side("-wal"), side("-shm")] {
+        assert_eq!(mode(&path), 0o600, "{}", path.display());
+    }
+    drop(conn);
+    let export = s.dir.join("export.json");
+    agent(&["db", "export", "--output-file", export.to_str().unwrap()]);
+    agent(&["db", "prune", "--cleaned-before", "2999-01-01", "--yes"]);
+    let backups = support::files_in(&s.db.parent().unwrap().join("backups"));
+    assert!(
+        backups
+            .iter()
+            .any(|b| b.to_string_lossy().contains("brot-v0-"))
+            && backups
+                .iter()
+                .any(|b| b.to_string_lossy().contains("brot-export-")),
+        "{backups:?}"
+    );
+    for path in backups.iter().chain([&export]) {
+        assert_eq!(mode(path), 0o600, "{}", path.display());
+    }
+}

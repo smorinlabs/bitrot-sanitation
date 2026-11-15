@@ -305,6 +305,16 @@ fn sync_dir(dir: &Path) {
     }
 }
 
+/// A new file at `path` with mode 0600 (P09-T01, P06 review F13): an
+/// export holds every check command's argument vector and bounded output.
+fn private_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
 impl DumpFiles for ExportFiles {
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         if path == Path::new("-") {
@@ -328,7 +338,9 @@ impl DumpFiles for ExportFiles {
         tmp_name.push(format!(".tmp-{}", std::process::id()));
         let tmp = dir.join(tmp_name);
         let result = (|| {
-            let mut f = std::fs::File::create(&tmp)?;
+            // A stale temporary file from a killed run would keep its mode.
+            let _ = std::fs::remove_file(&tmp);
+            let mut f = private_file(&tmp)?;
             f.write_all(bytes)?;
             f.sync_all()?;
             std::fs::rename(&tmp, path)?;
@@ -352,10 +364,7 @@ impl DumpFiles for ExportFiles {
         std::fs::create_dir_all(&dir)?;
         let ts = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%S%.3fZ");
         let path = dir.join(format!("brot-export-{ts}-{}.json", std::process::id()));
-        let mut f = std::fs::File::options()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
+        let mut f = private_file(&path)?;
         // The prune is refused if this fails, so remove a partial export
         // rather than leave a stray file behind.
         if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {

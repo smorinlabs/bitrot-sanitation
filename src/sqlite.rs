@@ -136,6 +136,8 @@ fn migrate(conn: &mut Connection, db: &Path, cancelled: &Cancelled) -> Result<()
         let backup = backup_path(&backups, from);
         tracing::info!(from, to = latest_version(), backup = %backup.display(), "migrating database");
         fs::create_dir_all(&backups)
+            // `VACUUM INTO` accepts an existing empty file.
+            .and_then(|()| create_private(&backup))
             .and_then(|()| {
                 let target = backup
                     .to_str()
@@ -232,6 +234,19 @@ fn ensure_wal(conn: &Connection, db: &Path, cancelled: &Cancelled) -> Result<(),
     Ok(())
 }
 
+/// Create `path` empty with mode 0600 if it does not exist (P09-T01, P06
+/// review F13): SQLite would create it 0644, and the database and its
+/// backups hold every check command's argument vector and bounded output.
+/// SQLite gives `-wal` and `-shm` the database file's own mode. An
+/// existing file is left as it is.
+fn create_private(path: &Path) -> std::io::Result<()> {
+    let mut options = File::options();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path).map(drop)
+}
+
 fn backup_path(dir: &Path, from: i64) -> PathBuf {
     let ts = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%S%.3fZ");
     dir.join(format!("brot-v{from}-{ts}-{}.db", std::process::id()))
@@ -280,6 +295,8 @@ impl SqliteStore {
             fs::create_dir_all(dir)
                 .map_err(|e| BrotError::new(ErrorCode::Io, format!("{}: {e}", dir.display())))?;
         }
+        create_private(path)
+            .map_err(|e| BrotError::new(ErrorCode::Io, format!("{}: {e}", path.display())))?;
         let mut conn = Connection::open(path).map_err(|e| db_error(&e))?;
         set_busy_handler(&mut conn, busy, &cancelled).map_err(|e| db_error(&e))?;
         ensure_wal(&conn, path, &cancelled)?;
