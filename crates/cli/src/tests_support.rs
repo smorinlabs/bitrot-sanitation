@@ -1519,7 +1519,7 @@ fn doctor_sessions_cleaning_and_discover_sections() {
          ses_1  liveness active → presumed-dead  (PID 4242 gone; transcript stale for 25200s)  fix recommended\n\
          1 object stuck in cleaning (obj_2); 'brot doctor --fix' would recover them from their claim rows and phase markers; see the recovery lines (design §8.3)\n\
          obj_2  recovery: ended-needing-validation  fix recommended\n\
-         \x20 note: 'brot doctor --fix' would end it: ended-needing-validation\n\
+         \x20 note: 'brot doctor --fix --object obj_2' would end it: ended-needing-validation\n\
          discover: candidates (not registered):\n\
          \x20 branch  /Users/s/r/x/.git#refs/heads/fix  brot object register --type branch --repo /Users/s/r/x/.git -- refs/heads/fix\n\
          \x20 worktree  /Users/s/r/x-fix?repo=/Users/s/r/x/.git  brot object register /Users/s/r/x-fix --type worktree\n\
