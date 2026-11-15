@@ -1140,6 +1140,39 @@ fn only_a_gone_cloud_objects_check_command_revives_it() {
     assert_eq!(w.status(c), Status::Cleaned);
 }
 
+/// P09 review m4 (coordinator decision): a revival by an unattributed
+/// caller (no session, no terminal) sets `needs_validation`, as any write
+/// by such a caller does (design §5); an agent's revival leaves it clear.
+#[test]
+fn an_unattributed_revival_needs_validation() {
+    let w = World::new();
+    w.command.answer("/opt/stub/exists", CommandExit::Code(0));
+    let unattributed = Caller {
+        session: None,
+        source: Source::Unattributed,
+    };
+    let needs = |id: ObjectId| {
+        store::read(&w.store, |r| r.object(id))
+            .unwrap()
+            .unwrap()
+            .needs_validation
+    };
+    for (caller, flagged, locator) in [
+        (unattributed, true, "gcp/p/r/t/u"),
+        (agent(), false, "gcp/p/r/t/a"),
+    ] {
+        let id = w.cloud(locator, Some(&["/opt/stub/exists"]));
+        set_status(&w, id, Status::Gone);
+        let e = w
+            .svc()
+            .object_mark_cleaned(&caller, id, None, w.run())
+            .unwrap_err();
+        assert!(e.message.contains("active again"), "{e:?}");
+        assert_eq!(w.status(id), Status::Active);
+        assert_eq!(needs(id), flagged, "{:?}", caller.source);
+    }
+}
+
 /// Review F9 (first question): a cloud object with no delete command (one
 /// registered before P06) is refused by `object clean` with `BROT503`,
 /// whose hint says how to set one.

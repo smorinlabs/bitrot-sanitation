@@ -1323,8 +1323,11 @@ impl Services<'_> {
                     Verified::Exists => !matches!(current, Status::Cleaned | Status::Gone),
                     Verified::Unverifiable => false,
                 };
+            // A revival by an unattributed caller needs validation, as any
+            // write by such a caller does (design §5; P09 review m4).
+            let flag = (revived && caller.source == Source::Unattributed).then_some(true);
             Ok(MarkCleaned {
-                object: Self::refresh(tx, id, requested, None, confirms, &now)?,
+                object: Self::refresh(tx, id, requested, flag, confirms, &now)?,
                 verified,
                 check_refused: check_refused.clone(),
             })

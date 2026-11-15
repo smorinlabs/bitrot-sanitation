@@ -286,7 +286,16 @@ fn a_cloud_object_wrongly_marked_gone_gets_out() {
         err.contains("hint: if it still exists, run 'brot object mark-cleaned obj_1'"),
         "{err}"
     );
-    let (_, err) = stderr(&["object", "mark-cleaned", "obj_1"], 5);
+    // An agent's revival: one by an unattributed caller (stdin not a
+    // terminal, no session) would also set needs_validation (P09 review m4).
+    let out = s
+        .cmd(&["object", "mark-cleaned", "obj_1"])
+        .env("CLAUDE_CODE_SESSION_ID", "s-1")
+        .assert()
+        .code(5)
+        .get_output()
+        .clone();
+    let err = String::from_utf8(out.stderr).unwrap();
     assert!(err.contains("it is active again"), "{err}");
     assert!(err.contains("brot object clean obj_1"), "{err}");
     let (out, _) = stderr(&["object", "clean", "obj_1"], 0);
