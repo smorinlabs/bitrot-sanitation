@@ -1228,3 +1228,60 @@ fn b2_a_private_ref_created_after_the_plan_refuses_the_transaction() {
     assert!(w.git_run.calls().iter().all(|c| c.args[0] != "update-ref"));
     assert!(!w.git_run.refs(WT).contains_key("refs/brot/backup/9/1"));
 }
+
+#[test]
+fn r2_a_listing_whose_first_entry_is_a_foreign_repository_cannot_tell() {
+    use crate::clean::git::{Listing, worktree_listing};
+    let (c, p) = (Path::new(COMMON), Path::new(WT));
+    let w = ContractWorld::default();
+    w.fs.dir("/r/.git").dir("/other/.git").dir(WT);
+    w.git_run.on(
+        &["worktree", "list"],
+        GitOutput::ok(format!("worktree /other\0HEAD {H}\0\0")),
+    );
+    assert!(matches!(
+        worktree_listing(c, p, &w.git_run, &*w.fs),
+        Listing::CannotTell(_)
+    ));
+    // A `.git` file naming another git directory is foreign too.
+    let w = ContractWorld::default();
+    w.fs.dir("/r/.git")
+        .dir("/x/store.git")
+        .dir("/other")
+        .dir(WT);
+    w.fs.write("/other/.git", b"gitdir: /x/store.git\n");
+    w.git_run.on(
+        &["worktree", "list"],
+        GitOutput::ok(format!("worktree /other\0HEAD {H}\0\0")),
+    );
+    assert!(matches!(
+        worktree_listing(c, p, &w.git_run, &*w.fs),
+        Listing::CannotTell(_)
+    ));
+    // The same file naming this git directory proves the primary.
+    w.fs.write("/other/.git", b"gitdir: ../r/.git\n");
+    let w2 = ContractWorld::default();
+    w2.fs.dir("/r/.git").dir("/other").dir(WT);
+    w2.fs.write("/other/.git", b"gitdir: ../r/.git\n");
+    w2.git_run.on(
+        &["worktree", "list"],
+        GitOutput::ok(format!("worktree /other\0HEAD {H}\0\0")),
+    );
+    assert!(matches!(
+        worktree_listing(c, p, &w2.git_run, &*w2.fs),
+        Listing::NotListed
+    ));
+}
+
+#[test]
+fn r2_an_unprovable_layout_is_refused_by_the_check_before_anything_is_written() {
+    let w = live_with(&[(
+        &["worktree", "list"],
+        GitOutput::ok(format!(
+            "worktree /nowhere\0HEAD {H}\0\0worktree {WT}\0HEAD {H}\0\0"
+        )),
+    )]);
+    let e = run_check(&w).unwrap_err();
+    assert!(e.message.contains("unsupported repository layout"), "{e:?}");
+    assert!(w.git_run.calls().iter().all(|c| c.class == GitClass::Read));
+}
