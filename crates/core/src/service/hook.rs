@@ -260,6 +260,14 @@ impl HookHandler<'_> {
         };
         let exclusions = Exclusions::new(self.home, &configured);
         let filtered = filter_candidates(candidates, self.svc.types, &self.svc.ports, &exclusions);
+        // The registration type check (design §9.4, from P05), outside the
+        // write transaction: a contradiction records nothing for the event.
+        for a in &filtered.accepted {
+            if let Err(e) = crate::clean::deny::check_registration_type(&a.locator, &self.svc.ports)
+            {
+                return HookFacts::Failed(e);
+            }
+        }
         HookFacts::Tool {
             accepted: filtered.accepted,
         }
