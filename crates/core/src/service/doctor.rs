@@ -698,44 +698,17 @@ impl Services<'_> {
         }
         // A `gone` correction rests on an existence read made with no
         // lock: another process's clean may have had the item in
-        // quarantine then and moved it back since (review R2-N7). Each one
-        // is read again under the object's lock, held over the write; a
-        // held lock skips the correction and reports the object as busy.
-        let mut gone_locks = Vec::new();
-        for (check, g) in report.objects.iter_mut().zip(gathered.iter_mut()) {
-            if gone_request(g.row.status, &g.existence).is_none() {
-                continue;
-            }
-            let id = g.row.id;
-            // Without the clean environment (`<db-dir>` unresolved) there
-            // is no lock to take and no clean can share this database's
-            // locks; the correction is written as before (P03).
-            if req.clean.is_none() {
-                continue;
-            }
-            let taken = req.clean.map(|p| {
-                p.locks.try_lock(
-                    crate::ports::LockName::Object(id),
-                    crate::ports::LockMode::Exclusive,
-                )
-            });
-            if let Some(Ok(Some(guard))) = taken {
-                let (again, _) = self.locate_row(&g.row);
-                if again != Existence::Gone {
-                    check
-                        .notes
-                        .push("present again when read under its lock; not marked gone".to_owned());
-                }
-                g.existence = again;
-                gone_locks.push(guard);
-            } else {
-                check.notes.push(format!(
-                    "not marked gone: its lock is held by another brot process or cannot be \
-                     taken; run 'brot doctor --fix --object {id}' again"
-                ));
-                g.existence = Existence::Unknown("busy".to_owned());
-            }
-        }
+        // quarantine then and moved it back since (review R2-N7). Those
+        // corrections are left out of the run's transaction and written
+        // after it, one object at a time: its lock taken, `locate` again,
+        // its own transaction, the lock released. So at most one object
+        // lock is open at a time (review R3-N1). Without the clean
+        // environment (`<db-dir>` unresolved) there is no lock to take and
+        // they are written in the run's transaction, as before (P03).
+        let deferred: Vec<bool> = gathered
+            .iter()
+            .map(|g| req.clean.is_some() && gone_request(g.row.status, &g.existence).is_some())
+            .collect();
         store::write(self.store, |tx| {
             super::liveness::apply_judged(tx, &report.sessions, &now)?;
             // Read-only here too: reviving or creating the caller's
@@ -743,19 +716,84 @@ impl Services<'_> {
             let actor = observed_actor(tx, caller)?;
             // Each result with the time its own check ran (review E2).
             self.record_timed(tx, actor, &timed, &now)?;
-            for (check, g) in report.objects.iter_mut().zip(&gathered) {
+            for ((check, g), later) in report.objects.iter_mut().zip(&gathered).zip(&deferred) {
                 // Claim recovery owns objects in `cleaning` (every member
                 // of a group); a recovered object has its own `doctor-fix`
                 // action.
                 check.fixed = recovered.contains(&g.row.id)
-                    || (g.row.status != Status::Cleaning
+                    || (!*later
+                        && g.row.status != Status::Cleaning
                         && self.fix_one(tx, actor, check, g, &now)?);
             }
             self.log(tx, actor, Action::Doctor, None, &detail(&report), &now)?;
             Ok(())
         })?;
-        drop(gone_locks);
+        if let Some(ports) = req.clean {
+            for ((check, g), later) in report
+                .objects
+                .iter_mut()
+                .zip(gathered.iter_mut())
+                .zip(&deferred)
+            {
+                if *later {
+                    check.fixed = self.fix_gone_locked(caller, ports, check, g, &now)?;
+                }
+            }
+        }
         Ok(report)
+    }
+
+    /// One deferred `gone` correction under the object's lock (review
+    /// R2-N7, R3-N1): take the lock, `locate` again, write the correction
+    /// in its own transaction, release the lock after the commit. A lock
+    /// another brot process holds, or one that cannot be taken, skips the
+    /// correction with a note naming the real cause.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn fix_gone_locked(
+        &self,
+        caller: &Caller,
+        ports: &crate::ports::CleanPorts<'_>,
+        check: &mut ObjectCheck,
+        g: &mut Gathered,
+        now: &str,
+    ) -> Result<bool, BrotError> {
+        let id = g.row.id;
+        let guard = match ports.locks.try_lock(
+            crate::ports::LockName::Object(id),
+            crate::ports::LockMode::Exclusive,
+        ) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                check.notes.push(format!(
+                    "not marked gone: another brot process holds its lock; run 'brot doctor \
+                     --fix --object {id}' again"
+                ));
+                return Ok(false);
+            }
+            Err(e) => {
+                check.notes.push(format!(
+                    "not marked gone: its lock cannot be taken ({e}); run 'brot doctor --fix \
+                     --object {id}' again"
+                ));
+                return Ok(false);
+            }
+        };
+        let (again, _) = self.locate_row(&g.row);
+        if again != Existence::Gone {
+            check
+                .notes
+                .push("present again when read under its lock; not marked gone".to_owned());
+        }
+        g.existence = again;
+        let fixed = store::write(self.store, |tx| {
+            let actor = observed_actor(tx, caller)?;
+            self.fix_one(tx, actor, check, g, now)
+        })?;
+        // Released only after the commit.
+        drop(guard);
+        Ok(fixed)
     }
 
     /// Claim recovery for every object in `cleaning` and every
