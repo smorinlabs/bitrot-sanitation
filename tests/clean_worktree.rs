@@ -336,7 +336,7 @@ mod slow {
     fn worktree_of(clone: &Path, at: &str, extra: &[&str]) -> std::path::PathBuf {
         let wt = clone.with_file_name(format!(
             "{}-wt",
-            clone.file_name().unwrap().to_string_lossy()
+            clone.file_name().expect("a name").to_string_lossy()
         ));
         let mut args = vec!["worktree", "add", "-q", "--detach"];
         args.extend(extra);
@@ -349,7 +349,12 @@ mod slow {
     /// removed and added again, so no partial-clone setting is left.
     fn filtered(repo: &Repo) -> std::path::PathBuf {
         let url = format!("file://{}", repo.origin.display());
-        let f = clone(repo, "filtered", &["--filter=blob:none", "--no-checkout"], &url);
+        let f = clone(
+            repo,
+            "filtered",
+            &["--filter=blob:none", "--no-checkout"],
+            &url,
+        );
         git(&f, &["branch", "topic", "origin/topic"]);
         git(&f, &["remote", "remove", "origin"]);
         git(&f, &["remote", "add", "origin", &url]);
@@ -359,10 +364,19 @@ mod slow {
     /// The clean refuses with `partial-clone` at stage 4, before any
     /// backup ref is written and with nothing removed.
     fn refuses_partial_clone(w: &World, wt: &Path, common: &Path) {
-        let refs = || git(common, &["for-each-ref", "--format=%(refname) %(objectname)"]);
+        let refs = || {
+            git(
+                common,
+                &["for-each-ref", "--format=%(refname) %(objectname)"],
+            )
+        };
         let before = refs();
         let c = w.clean(&w.locator(wt), &[], &Host::default());
-        assert!(c.refused.contains(&RefusalKey::PartialClone), "{:?}", c.refused);
+        assert!(
+            c.refused.contains(&RefusalKey::PartialClone),
+            "{:?}",
+            c.refused
+        );
         assert!(c.result.is_none());
         assert_eq!(refs(), before, "no backup ref");
         assert!(wt.exists());
@@ -378,7 +392,12 @@ mod slow {
         let shallow = clone(&repo, "shallow", &["--depth", "1"], &url);
         let wt = worktree_of(&shallow, "HEAD", &[]);
         refuses_partial_clone(&w, &wt, &shallow);
-        let shared = clone(&repo, "shared", &["--shared"], repo.origin.to_str().unwrap());
+        let shared = clone(
+            &repo,
+            "shared",
+            &["--shared"],
+            repo.origin.to_str().unwrap(),
+        );
         let wt = worktree_of(&shared, "HEAD", &[]);
         refuses_partial_clone(&w, &wt, &shared);
     }
@@ -446,7 +465,10 @@ mod slow {
         let repo = Repo::new("ts11-private-kinds");
         let wt = repo.worktree("topic");
         git(&repo.main, &["tag", "-a", "-m", "t", "annotated", "main"]);
-        git(&wt, &["update-ref", "refs/worktree/tag", "refs/tags/annotated"]);
+        git(
+            &wt,
+            &["update-ref", "refs/worktree/tag", "refs/tags/annotated"],
+        );
         let tree = git(&wt, &["rev-parse", "HEAD^{tree}"]);
         git(&wt, &["update-ref", "refs/worktree/tree", &tree]);
         let blob = git(&wt, &["rev-parse", "HEAD:a.txt"]);
@@ -455,7 +477,13 @@ mod slow {
         let loc = w.locator(&wt);
         assert!(w.check(&loc).unwrap().passes());
         w.clean(&loc, &[], &Host::default()).outcome();
-        assert_eq!(git(&repo.main, &["rev-parse", "refs/brot/backup/7/1.private/worktree/blob"]), blob);
+        assert_eq!(
+            git(
+                &repo.main,
+                &["rev-parse", "refs/brot/backup/7/1.private/worktree/blob"]
+            ),
+            blob
+        );
     }
 
     #[test]
@@ -466,7 +494,12 @@ mod slow {
         let w = World::default();
         let url = format!("file://{}", repo.origin.display());
         let shallow = clone(&repo, "shallow", &["--depth", "1"], &url);
-        let shared = clone(&repo, "shared", &["--shared"], repo.origin.to_str().unwrap());
+        let shared = clone(
+            &repo,
+            "shared",
+            &["--shared"],
+            repo.origin.to_str().unwrap(),
+        );
         let f = filtered(&repo);
         for (clone, at, extra) in [
             (&shallow, "HEAD", &[][..]),
@@ -477,10 +510,18 @@ mod slow {
             let loc = w.locator(&wt);
             std::fs::rename(&wt, wt.with_extension("away")).unwrap();
             let c = w.clean(&loc, &[], &Host::default());
-            assert!(c.refused.contains(&RefusalKey::PartialClone), "{}: {:?}", clone.display(), c.refused);
+            assert!(
+                c.refused.contains(&RefusalKey::PartialClone),
+                "{}: {:?}",
+                clone.display(),
+                c.refused
+            );
             assert!(c.result.is_none());
             let listed = git(clone, &["worktree", "list", "--porcelain"]);
-            assert!(listed.contains(&format!("worktree {}", wt.display())), "the entry stays");
+            assert!(
+                listed.contains(&format!("worktree {}", wt.display())),
+                "the entry stays"
+            );
         }
     }
 }
