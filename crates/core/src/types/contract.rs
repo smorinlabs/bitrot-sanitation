@@ -512,8 +512,11 @@ fn footprint(label: &str, w: &ContractWorld, plan: &CleanPlan) {
             (FsOp::RenameExcl, Some(to)) => {
                 (is_root(&call.path) && in_area(to)) || (in_area(&call.path) && is_root(to))
             }
-            // Capture step 6 flushes the original's parent and `item/`.
-            (FsOp::SyncDir, _) => in_area(&call.path) || is_root_parent(&call.path),
+            // Capture step 6 flushes the original's parent and `item/`; a
+            // central area created on first use is flushed into `<db-dir>`.
+            (FsOp::SyncDir, _) => {
+                in_area(&call.path) || is_root_parent(&call.path) || call.path == w.env.db_dir
+            }
             _ => in_area(&call.path),
         };
         assert!(ok, "{label}: C4 {call:?} outside the plan");
