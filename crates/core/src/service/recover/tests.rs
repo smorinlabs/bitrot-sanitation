@@ -1721,6 +1721,10 @@ pub(crate) struct Counting {
     held: std::collections::BTreeSet<ObjectId>,
     max: usize,
     taken: usize,
+    /// Held by another process.
+    elsewhere: std::collections::BTreeSet<ObjectId>,
+    /// Taking it fails with an I/O error.
+    failing: std::collections::BTreeSet<ObjectId>,
 }
 
 struct CountingGuard(Arc<Mutex<Counting>>, ObjectId);
@@ -1736,6 +1740,12 @@ impl Drop for CountingGuard {
 impl CountingLocks {
     pub(crate) fn holds(&self, id: ObjectId) -> bool {
         self.0.lock().unwrap().held.contains(&id)
+    }
+    fn elsewhere(&self, id: ObjectId) {
+        self.0.lock().unwrap().elsewhere.insert(id);
+    }
+    fn failing(&self, id: ObjectId) {
+        self.0.lock().unwrap().failing.insert(id);
     }
     fn max(&self) -> usize {
         self.0.lock().unwrap().max
@@ -1755,7 +1765,10 @@ impl crate::ports::LockPort for CountingLocks {
             return Ok(None);
         };
         let mut c = self.0.lock().unwrap();
-        if !c.held.insert(id) {
+        if c.failing.contains(&id) {
+            return Err(std::io::Error::other("locks dir unwritable"));
+        }
+        if c.elsewhere.contains(&id) || !c.held.insert(id) {
             return Ok(None);
         }
         c.taken += 1;
@@ -1902,4 +1915,96 @@ fn doctor_fix_names_a_lock_error_as_such() {
         "{check:?}"
     );
     assert_eq!(w.object(id).status, Status::Active);
+}
+
+/// Before R3-N1 restored: a deferred `gone` correction whose lock is held
+/// elsewhere, or cannot be taken, still gets the rest of its correction in
+/// the same run. A `blocked` object gone on disk, whose only blocker this
+/// run evaluates as resolved, ends `active` (not `gone`, not `blocked`),
+/// with the lock note and a `doctor-fix` action; never `gone` without its
+/// lock.
+#[test]
+fn doctor_fix_still_corrects_a_busy_objects_blockers() {
+    for held in [true, false] {
+        let w = World::new();
+        w.fs.write("/w/f", b"f");
+        let id = w.register("file", "/w/f");
+        let url = "https://github.com/o/x/pull/12";
+        w.svc()
+            .blocker_add(
+                &human(),
+                id,
+                &crate::service::BlockerSpec::Checked {
+                    condition: crate::model::ConditionKind::PrMergedOrClosed,
+                    reference: url.to_owned(),
+                    base: None,
+                },
+                Path::new("/w"),
+            )
+            .unwrap();
+        assert_eq!(w.object(id).status, Status::Blocked);
+        w.fs.remove("/w/f");
+        let locks = CountingLocks::default();
+        if held {
+            locks.elsewhere(id);
+        } else {
+            locks.failing(id);
+        }
+        let checked = LockChecked {
+            inner: &w.store,
+            locks: &locks,
+            unlocked_gone: Mutex::new(Vec::new()),
+        };
+        let svc = Services {
+            store: &checked,
+            ..w.svc()
+        };
+        let ports = CleanPorts {
+            locks: &locks,
+            ..w.ports()
+        };
+        let forge = FakeForge::new();
+        forge.pr(url, crate::ports::PrState::Merged);
+        let (live, hc) = (FakeLiveness::new(), FakeHarnessConfig::new());
+        let req = DoctorRequest {
+            scope: Scope::All,
+            object: None,
+            types: Vec::new(),
+            fix: true,
+            discover: false,
+            evaluate: true,
+            stale_after: DEFAULT_STALE_AFTER,
+            forge: &forge,
+            liveness: &live,
+            warn: &|_| {},
+            database: DatabaseCheck::new(
+                "/db/brot.db",
+                None,
+                SchemaCheck {
+                    found: 4,
+                    latest: 4,
+                    state: SchemaState::Current,
+                },
+            ),
+            harness_config: &hc,
+            scoped: false,
+            clean: Some(&ports),
+            assume_lost: None,
+        };
+        let r = svc.doctor(&human(), &req).unwrap();
+        assert_eq!(w.object(id).status, Status::Active, "held {held}");
+        let check = r.objects.iter().find(|o| o.id == id).unwrap();
+        let want = if held {
+            "another brot process holds its lock"
+        } else {
+            "its lock cannot be taken"
+        };
+        assert!(check.notes.iter().any(|n| n.contains(want)), "{check:?}");
+        assert!(check.fixed, "{check:?}");
+        assert!(
+            !w.doctor_fix_actions(id).is_empty(),
+            "a doctor-fix action for the blocker change"
+        );
+        assert!(checked.unlocked_gone.lock().unwrap().is_empty());
+    }
 }

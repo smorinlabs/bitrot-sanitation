@@ -760,24 +760,35 @@ impl Services<'_> {
         now: &str,
     ) -> Result<bool, BrotError> {
         let id = g.row.id;
-        let guard = match ports.locks.try_lock(
+        let busy = match ports.locks.try_lock(
             crate::ports::LockName::Object(id),
             crate::ports::LockMode::Exclusive,
         ) {
-            Ok(Some(guard)) => guard,
-            Ok(None) => {
-                check.notes.push(format!(
-                    "not marked gone: another brot process holds its lock; run 'brot doctor \
-                     --fix --object {id}' again"
-                ));
-                return Ok(false);
-            }
-            Err(e) => {
-                check.notes.push(format!(
-                    "not marked gone: its lock cannot be taken ({e}); run 'brot doctor --fix \
-                     --object {id}' again"
-                ));
-                return Ok(false);
+            Ok(Some(guard)) => Ok(guard),
+            Ok(None) => Err(format!(
+                "not marked gone: another brot process holds its lock; run 'brot doctor \
+                 --fix --object {id}' again"
+            )),
+            Err(e) => Err(format!(
+                "not marked gone: its lock cannot be taken ({e}); run 'brot doctor --fix \
+                 --object {id}' again"
+            )),
+        };
+        let guard = match busy {
+            Ok(guard) => guard,
+            Err(note) => {
+                check.notes.push(note);
+                // As before R3-N1: the rest of its correction (the status
+                // its blockers give, `orphaned`, the `doctor-fix` action)
+                // is still written in this run. No lock is needed: with an
+                // unknown existence `gone_request` answers `None`, so
+                // `compute_status` requests nothing and `derive_status`
+                // never moves a live object to `gone`.
+                g.existence = Existence::Unknown("busy".to_owned());
+                return store::write(self.store, |tx| {
+                    let actor = observed_actor(tx, caller)?;
+                    self.fix_one(tx, actor, check, g, now)
+                });
             }
         };
         let (again, _) = self.locate_row(&g.row);
