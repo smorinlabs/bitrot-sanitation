@@ -147,3 +147,47 @@ fn a_relative_brot_config_is_resolved_against_the_working_directory() {
     assert!(err.contains("BROT505"), "{err}");
     assert!(err.contains("my.toml"), "{err}");
 }
+
+/// Review m8 (P14), not slow: the project file the run loads reaches the
+/// deny list. The object is a subdirectory of a repository root (a root
+/// itself refuses as a primary repository root, whatever was loaded) that
+/// holds `.brot/brot_config.toml`. Run from inside it, the clean refuses
+/// with `BROT505` naming that `.brot`; run from outside the repository,
+/// the same `.brot` is an ordinary directory and the clean is planned.
+#[test]
+fn the_loaded_project_file_reaches_the_deny_list() {
+    let sb = support::brot::Sandbox::new("deny-project");
+    let repo = sb.dir.join("work/repo");
+    let sub = repo.join("sub");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(sub.join(".brot")).unwrap();
+    std::fs::write(sub.join(".brot/brot_config.toml"), "# project\n").unwrap();
+    std::fs::write(sub.join("data.txt"), "x\n").unwrap();
+    let outside = sb.dir.join("work");
+    let (c, err) = run_in(
+        &sb,
+        &outside,
+        None,
+        &[
+            "object",
+            "register",
+            sub.to_str().unwrap(),
+            "--type",
+            "directory",
+        ],
+    );
+    assert_eq!(c, 0, "{err}");
+    let (c, err) = run_in(&sb, &outside, None, &["object", "validate", "obj_1"]);
+    assert_eq!(c, 0, "{err}");
+    let (c, err) = run_in(
+        &sb,
+        &outside,
+        None,
+        &["object", "clean", "obj_1", "--dry-run"],
+    );
+    assert_eq!(c, 0, "control: {err}");
+    let (c, err) = run_in(&sb, &sub, None, &["object", "clean", "obj_1", "--dry-run"]);
+    assert_eq!(c, 5, "{err}");
+    assert!(err.contains("BROT505"), "{err}");
+    assert!(err.contains(".brot"), "{err}");
+}
