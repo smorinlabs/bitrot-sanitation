@@ -115,6 +115,13 @@ impl Lab {
         Out::from(&self.cmd(args, envs).output().unwrap())
     }
 
+    /// Run `brot <args>` as the agent in the directory `cwd` (the project
+    /// configuration is looked up from there, design §13).
+    #[must_use]
+    pub fn run_in(&self, cwd: &Path, args: &[&str]) -> Out {
+        Out::from(&self.cmd(args, &[]).current_dir(cwd).output().unwrap())
+    }
+
     /// Run `brot <args>` with no session at all (an `unattributed`
     /// caller; `doctor` then works on the whole machine).
     #[must_use]

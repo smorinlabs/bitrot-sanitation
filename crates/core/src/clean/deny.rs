@@ -7,11 +7,14 @@
 //! every platform: a match the file system would not make only refuses
 //! more.
 //!
-//! Besides the stored entries, four rules are checked on the path itself:
-//! a component named `.brot` (a project `.brot/` directory) or
-//! `.brot-quarantine-<digits>` (a beside-item quarantine area), a primary
-//! repository root (its `.git` is a directory), and any path inside such
-//! a `.git` directory. `deny.unprotect` lifts an exact entry, and for a
+//! Besides the stored entries, three rules are checked on the path itself:
+//! a component named `.brot-quarantine-<digits>` (a beside-item
+//! quarantine area), a primary repository root (its `.git` is a
+//! directory), and any path inside such a `.git` directory. A project
+//! `.brot/` directory is protected only when this run loaded its config:
+//! it is then one of `CleanEnv::config_paths`, a prefix entry (owner
+//! decision 2026-11-15, P14); any other directory named `.brot` is
+//! ordinary. `deny.unprotect` lifts an exact entry, and for a
 //! primary repository root also the paths inside its git directory; it
 //! never lifts `/`, `$HOME` or the database files.
 
@@ -481,9 +484,6 @@ impl Resolved {
                 )));
             }
         }
-        if k.iter().any(|c| c.as_slice() == b".brot") {
-            return Ok(Some("a project .brot/ directory".to_owned()));
-        }
         if k.iter().any(|c| is_beside_area(c)) {
             return Ok(Some("a .brot-quarantine-<uid> area".to_owned()));
         }
@@ -553,6 +553,8 @@ pub(crate) mod tests {
                 PathBuf::from("/Users/s/.config/brot"),
                 PathBuf::from("/etc/xdg/brot/brot_config.toml"),
                 PathBuf::from("/Users/s/alt-config.toml"),
+                // The project config directory this run loaded.
+                PathBuf::from("/Users/s/loaded/.brot"),
             ],
         }
     }
@@ -591,8 +593,9 @@ pub(crate) mod tests {
             "/Users/s/.config/brot/brot_config.toml",
             "/etc/xdg/brot/brot_config.toml",
             "/Users/s/alt-config.toml",
-            "/Users/s/proj/.brot",
-            "/Users/s/proj/.brot/brot_config.toml",
+            "/Users/s/loaded/.brot",
+            "/Users/s/loaded/.brot/brot_config.toml",
+            "/Users/s/LOADED/.Brot/x",
             "/Users/s/tmp/.brot-quarantine-501",
             "/Volumes/x/.brot-quarantine-0/m/1/2/item/f",
             "/System",
@@ -613,6 +616,10 @@ pub(crate) mod tests {
             "/Users/s/tmp/job/out.csv",
             "/Users/s/.brot-quarantine-x",
             "/Users/s/.brotx",
+            // A `.brot` directory this run did not load is an ordinary
+            // directory (owner decision 2026-11-15, P14).
+            "/Users/s/proj/.brot",
+            "/Users/s/proj/.brot/brot_config.toml",
             "/Users/s/.local/share/brot.db",
             "/Users/s/etc",
         ] {

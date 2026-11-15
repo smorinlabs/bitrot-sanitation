@@ -613,6 +613,43 @@ mod slow {
         assert_eq!(lab.status(&id), "cleaned");
     }
 
+    // ---- P14-T01: the .brot rule (owner decision 2026-11-15) -----------
+
+    /// A worktree whose project checks in `.brot/brot_config.toml` is
+    /// cleaned: run from outside it, that `.brot/` is not a config brot
+    /// loaded. Run from inside it, its `.brot/` is the loaded one and the
+    /// clean refuses with `BROT505`, at the root's walk, with nothing
+    /// written.
+    #[test]
+    #[ignore = "slow: real git, several runs of the binary"]
+    fn p14_a_worktree_that_checks_in_dot_brot_is_cleaned_unless_its_config_was_loaded() {
+        let f = fixture("e2e-dot-brot");
+        let lab = Lab::new("e2e-dot-brot");
+        std::fs::create_dir_all(f.wt.join(".brot")).unwrap();
+        std::fs::write(
+            f.wt.join(".brot/brot_config.toml"),
+            "# the project's checked-in brot config\n",
+        )
+        .unwrap();
+        git(&f.wt, &["add", "-A"]);
+        git(&f.wt, &["commit", "-q", "-m", "check in .brot"]);
+        git(&f.wt, &["push", "-q", "origin", "fix"]);
+        let id = lab.register_path(&f.wt, "worktree");
+        // From inside the worktree: the run loads its project config.
+        let before = lab.snapshot();
+        let o = lab.run_in(&f.wt, &["object", "clean", &id]);
+        o.assert_code(5, "BROT505");
+        assert!(o.text().contains(".brot"), "{}", o.text());
+        lab.snapshot().assert_same(&before, "the refused clean");
+        assert!(f.wt.join(".brot/brot_config.toml").exists());
+        // From the primary checkout: an ordinary tracked directory.
+        let o = lab.run_in(&f.x, &["object", "clean", &id]);
+        assert_eq!(o.code, Some(0), "{}", o.text());
+        assert!(o.stdout.contains("cleaned"), "{}", o.text());
+        assert!(!f.wt.exists());
+        assert_eq!(lab.status(&id), "cleaned");
+    }
+
     // ---- P05-TS01 C6, every built-in type --------------------------------
 
     /// `brot object clean <id> <extra>`; the exit code and needle.

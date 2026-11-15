@@ -586,12 +586,23 @@ mod tests {
             "/Users/s/c/app/.git",
             "/Users/s/c/app/.git/objects",
             "/Users/s/.local/share/brot",
-            "/Users/s/tmp/job",
             "/Users/s/tmp/q",
             "/Users/s/tmp/holds",
         ] {
             assert_eq!(code(w.run(&plan(&[root]))), ErrorCode::DenyList, "{root}");
         }
+        // A `.brot` directory inside the tree is an ordinary directory
+        // unless this run loaded its config (owner decision 2026-11-15,
+        // P14); the loaded one refuses at any letter case.
+        assert!(w.run(&plan(&["/Users/s/tmp/job"])).is_ok());
+        let mut w = w;
+        w.env
+            .config_paths
+            .push(PathBuf::from("/Users/s/TMP/job/.BROT"));
+        assert_eq!(
+            code(w.run(&plan(&["/Users/s/tmp/job"]))),
+            ErrorCode::DenyList
+        );
     }
 
     /// P05-TS03: a quarantine destination is not a deletion source, so a

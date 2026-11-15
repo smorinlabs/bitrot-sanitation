@@ -42,6 +42,7 @@ fn the_clean_env_names_the_resolved_paths() {
         base.clone(),
         Some(base.join("xdg").into_os_string()),
         Some(&base.join("cfg.toml")),
+        Some(&base.join("proj/.brot/brot_config.toml")),
     )
     .unwrap();
     assert_eq!(env.db_dir, base.join("real"));
@@ -55,4 +56,6 @@ fn the_clean_env_names_the_resolved_paths() {
     assert_eq!(env.home, base);
     assert!(env.config_paths.contains(&base.join("cfg.toml")));
     assert!(env.config_paths.contains(&dirs.config_dir().to_path_buf()));
+    // The loaded project file's `.brot/` directory (P14).
+    assert!(env.config_paths.contains(&base.join("proj/.brot")));
 }

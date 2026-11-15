@@ -11,7 +11,10 @@ use bitrot_sanitation_core::ports::{CheckpointPort, TokenPort};
 
 use crate::paths::Dirs;
 
-/// Build the `CleanEnv` for the database at `db`.
+/// Build the `CleanEnv` for the database at `db`. `project_file` is the
+/// project `brot_config.toml` this run loads ([`crate::config::project_file`]);
+/// its `.brot/` directory is protected, and no other directory named
+/// `.brot` is (owner decision 2026-11-15, P14).
 ///
 /// # Errors
 /// `<db-dir>` cannot be resolved.
@@ -21,6 +24,7 @@ pub fn clean_env(
     home: PathBuf,
     xdg_config_dirs: Option<OsString>,
     brot_config: Option<&Path>,
+    project_file: Option<&Path>,
 ) -> std::io::Result<CleanEnv> {
     let db_dir = crate::paths::db_dir(db)?;
     // The resolved file when it exists (a link may have another name than
@@ -33,6 +37,7 @@ pub fn clean_env(
     let mut config_paths = vec![dirs.config_dir().to_path_buf()];
     config_paths.extend(crate::config::system_files(xdg_config_dirs));
     config_paths.extend(brot_config.map(Path::to_path_buf));
+    config_paths.extend(project_file.and_then(Path::parent).map(Path::to_path_buf));
     Ok(CleanEnv {
         db_file: db_dir.join(name),
         db_dir,

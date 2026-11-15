@@ -313,6 +313,11 @@ fn runtime_parts(
                 home,
                 std::env::var_os("XDG_CONFIG_DIRS"),
                 env.brot_config.as_deref(),
+                // The same lookup the configuration load makes (§13).
+                env.cwd
+                    .as_deref()
+                    .and_then(bitrot_sanitation::config::project_file)
+                    .as_deref(),
             )
             .map_err(|e| format!("{}: {e}", db.display()))
         })
