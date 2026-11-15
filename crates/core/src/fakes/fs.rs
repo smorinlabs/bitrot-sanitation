@@ -920,6 +920,7 @@ impl FsPort for FakeFs {
     }
 
     fn lstat(&self, path: &Path) -> io::Result<Option<FileKind>> {
+        self.enter(FsOp::Lstat, path, None)?;
         let t = self.lock();
         Ok(self.entry(&t, path)?.map(|i| t.node(i).file_kind()))
     }

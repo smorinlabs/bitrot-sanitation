@@ -1347,3 +1347,45 @@ fn n3_a_subagent_stop_never_reopens_its_ended_parent() {
         Liveness::Active
     );
 }
+
+/// Review m7 (P14): a path that cannot be read at the registration type
+/// check fails the whole event with `BROT101`: outcome `error`, nothing
+/// registered, and the transaction (with its session) rolled back. The
+/// fault is the last `lstat` of the written file in the event, the type
+/// check's own.
+#[test]
+fn an_unreadable_path_at_the_type_check_fails_the_event() {
+    use bitrot_sanitation_core::fakes::FsOp;
+    let rel = "claude-code/PostToolUse.write-create.json";
+    let path = PathBuf::from(format!("{DEMO}/notes.txt"));
+    let lstats = |w: &World| {
+        w.fs.calls()
+            .iter()
+            .filter(|c| c.op == FsOp::Lstat && c.path == path)
+            .count()
+    };
+    let probe = World::new();
+    probe.fs.file(&path);
+    probe.fixture(Harness::ClaudeCode, "post-tool-use", rel);
+    let n = lstats(&probe);
+    assert!(n > 0);
+    let w = World::new();
+    w.fs.file(&path);
+    w.fs.fail(FsOp::Lstat, &path, std::io::ErrorKind::PermissionDenied, n);
+    let r = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        &fixture(rel),
+        &env_of(rel),
+    );
+    assert_eq!((r.outcome, r.recorded), (HookOutcome::Error, true), "{r:?}");
+    assert!(
+        r.problem
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("BROT101"),
+        "{r:?}"
+    );
+    assert!(w.objects().is_empty());
+    assert!(w.sessions().is_empty(), "the transaction rolled back");
+}
