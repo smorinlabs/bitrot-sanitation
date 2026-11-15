@@ -95,7 +95,6 @@ impl Services<'_> {
     /// # Errors
     /// `BROT509` (locator form changed), `BROT502` (stale or unconfirmable),
     /// `BROT901` (a signal during evaluation); the type check's own error.
-    #[cfg_attr(not(test), expect(dead_code, reason = "lane D's pipeline calls it"))]
     pub(super) fn fresh_status(
         &self,
         row: &ObjectRow,

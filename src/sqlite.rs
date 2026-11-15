@@ -100,10 +100,18 @@ fn user_version(conn: &Connection) -> Result<i64, BrotError> {
         .map_err(|e| db_error_at("user_version", &e))
 }
 
-/// Where the migration lock file and backups for `db` live: beside it.
-fn side_paths(db: &Path) -> (PathBuf, PathBuf) {
-    let dir = db.parent().unwrap_or(Path::new("."));
-    (dir.join("migrate.lock"), dir.join("backups"))
+/// Where the migration lock file and backups for `db` live: in `<db-dir>`,
+/// the directory of the database path after `realpath` (design §9
+/// "Identifiers", P05-T06), so a database reached through a symlink and by
+/// its real path shares one `migrate.lock` and one `backups/`.
+fn side_paths(db: &Path) -> Result<(PathBuf, PathBuf), BrotError> {
+    let dir = crate::paths::db_dir(db).map_err(|e| {
+        BrotError::new(
+            ErrorCode::Io,
+            format!("resolving the directory of {}: {e}", db.display()),
+        )
+    })?;
+    Ok((dir.join("migrate.lock"), dir.join("backups")))
 }
 
 /// The design §4 sequence: lock, re-check, back up, migrate, unlock.
@@ -119,7 +127,7 @@ fn migrate(conn: &mut Connection, db: &Path, cancelled: &Cancelled) -> Result<()
     }
     let lock = lock_beside(db, cancelled)?;
     tracing::debug!(pending = n, "took migrate.lock");
-    let (_, backups) = side_paths(db);
+    let (_, backups) = side_paths(db)?;
     let n = pending(conn)?;
     if n < 0 {
         return Err(too_new(user_version(conn)?));
@@ -156,7 +164,7 @@ fn migrate(conn: &mut Connection, db: &Path, cancelled: &Cancelled) -> Result<()
 /// released when the returned file is dropped. The wait polls, so
 /// `cancelled` can end it.
 fn lock_beside(db: &Path, cancelled: &Cancelled) -> Result<File, BrotError> {
-    let (lock_path, _) = side_paths(db);
+    let (lock_path, _) = side_paths(db)?;
     let lock = File::options()
         .create(true)
         .truncate(false)

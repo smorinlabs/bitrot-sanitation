@@ -144,7 +144,6 @@ fn ts05_list_and_dry_run_through_the_binary() {
 /// <id>`. Waits for lane D's `FileLocks` (`src/locks.rs` is a stub that
 /// fails every lock, so both refuse with `BROT101` today).
 #[test]
-#[ignore = "waits for lane D's FileLocks (src/locks.rs)"]
 fn ts05_restore_and_purge_through_the_binary() {
     let (sb, w, id) = sandboxed_item("q-bin2");
     let db = w.env.db_file.clone();

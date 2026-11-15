@@ -6,6 +6,8 @@ use std::io::{self, Write};
 
 use crate::render::row;
 
+use bitrot_sanitation_core::clean::plan_view;
+
 use bitrot_sanitation_core::BrotError;
 use bitrot_sanitation_core::config::Config;
 use bitrot_sanitation_core::context::Caller;
@@ -73,17 +75,24 @@ pub(crate) fn run(
             stdin_tty: rt.env.stdin_tty,
             config,
             confirm: rt.prompt,
+            forge: rt.forge,
+            liveness: rt.liveness,
         },
         rt.clean,
     )
 }
 
-/// The table form.
+/// The table form: one line per object, then its plan.
 pub(crate) fn table(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
     for o in &r.objects {
         match (&o.code, &o.message) {
             (Some(code), Some(m)) => row!(out, "{} {} {code}: {m}", o.id, o.outcome)?,
             _ => row!(out, "{} {}", o.id, o.outcome)?,
+        }
+        if let Some(p) = &o.plan {
+            for line in plan_view::lines(p) {
+                row!(out, "{line}")?;
+            }
         }
     }
     Ok(())
@@ -107,7 +116,9 @@ pub(crate) fn jsonl(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
 }
 
 /// The failure `object clean` exits with after printing its results
-/// (R6.3): `None` when every object succeeded. Lane D.
-pub(crate) fn exit_error(_report: &CleanReport) -> Option<BrotError> {
-    None
+/// (R6.3): one object of a batch refused, a dry run's uncleared refusal,
+/// a worktree directory left over, a signal after step 10d. `None` when
+/// every object succeeded.
+pub(crate) fn exit_error(report: &CleanReport) -> Option<BrotError> {
+    report.exit_error()
 }

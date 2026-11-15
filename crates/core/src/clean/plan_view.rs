@@ -1,1 +1,334 @@
-//! The printed plan of stages 8 and 9 (design §9.1, §9.3). Lane D.
+//! The printed plan of stages 8 and 9 (design §9.1, §9.3): what a dry run
+//! prints, what the confirmation prompt lists, and what a real run reports.
+//! A dry run's view equals the executed one except for the quarantine
+//! `<n>`, which it prints as `<n>`.
+
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::model::{CleanPlan, Effect, Refusal, RefusalKey, WalkManifest};
+use super::overrides::Gate;
+use crate::model::{ObjectId, QuarantineItemId};
+
+/// One refusal as printed: its key, whether an `--override` cleared it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefusalView {
+    /// `<code>:<reason>`.
+    pub key: RefusalKey,
+    /// One line for a person.
+    pub message: String,
+    /// What was found.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    /// Whether a given `--override` clears it.
+    pub cleared: bool,
+}
+
+/// A planned capture as printed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CaptureView {
+    /// The root that is moved.
+    pub root: String,
+    /// `central` or `beside-item`.
+    pub area: super::model::AreaKind,
+    /// The item path; `<n>` until step 10a assigns the row.
+    pub item_path: String,
+}
+
+/// The plan of one object, as printed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlanView {
+    /// The delete mode, or `not applicable` (P05-TS19).
+    pub mode: String,
+    /// The effects, in order, each with its fields.
+    pub effects: Vec<Value>,
+    /// The filesystem roots.
+    pub roots: Vec<String>,
+    /// The full resolved path set of step 6a: every walked entry.
+    pub paths: Vec<String>,
+    /// Where each captured root goes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub captures: Vec<CaptureView>,
+    /// The backup refs, `name -> target`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub backup_refs: Vec<String>,
+    /// Files git ignores that the removal deletes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<String>,
+    /// Modified and untracked files the removal deletes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dirty: Vec<String>,
+    /// Staged paths (stale entry).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub staged: Vec<String>,
+    /// Submodule commits on no remote-tracking branch.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub submodule_commits: Vec<String>,
+    /// How to undo it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_command: Option<String>,
+    /// Every collected refusal (stages 4 and 6b).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refusals: Vec<RefusalView>,
+    /// Given `--override` keys that matched no refusal.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unused_overrides: Vec<RefusalKey>,
+    /// Whether the object's sessions read as orphaned (step 2f).
+    pub orphaned: bool,
+}
+
+/// An effect's printed form: its name and fields.
+#[must_use]
+pub fn effect_view(e: &Effect) -> Value {
+    let p = |p: &Path| p.display().to_string();
+    match e {
+        Effect::Quarantine { root } | Effect::Unlink { root } | Effect::Trash { root } => {
+            json!({ "effect": e.name(), "root": p(root) })
+        }
+        Effect::GitBackupRefs { common_dir, refs } => json!({
+            "effect": e.name(),
+            "common_dir": p(common_dir),
+            "refs": refs.iter().map(|r| format!("{} -> {}", r.name, r.target)).collect::<Vec<_>>(),
+        }),
+        Effect::GitWorktreeRemove {
+            common_dir,
+            path,
+            force,
+            stale_entry,
+        } => json!({
+            "effect": e.name(),
+            "common_dir": p(common_dir),
+            "path": p(path),
+            "force": force,
+            "stale_entry": stale_entry,
+        }),
+        Effect::GitBranchDeleteLocal {
+            common_dir,
+            branch_ref,
+            sha,
+            backup_ref,
+        } => json!({
+            "effect": e.name(),
+            "common_dir": p(common_dir),
+            "ref": branch_ref,
+            "sha": sha,
+            "backup_ref": backup_ref,
+        }),
+        Effect::GhPrClose { url } => json!({ "effect": e.name(), "url": url }),
+        Effect::MarkOnly => json!({ "effect": e.name() }),
+        Effect::PrintCommand { argv, then } => json!({
+            "effect": e.name(),
+            "command": shell_words::join(argv),
+            "then": then,
+        }),
+    }
+}
+
+/// What the view is built from.
+#[derive(Clone, Copy)]
+pub struct ViewInput<'a> {
+    /// The object.
+    pub object: ObjectId,
+    /// The plan stage 5 produced; when approved, with its selected variants.
+    pub plan: &'a CleanPlan,
+    /// Step 6a's manifests.
+    pub manifests: &'a [(PathBuf, Option<WalkManifest>)],
+    /// Every collected refusal.
+    pub collected: &'a [Refusal],
+    /// Stage 7's decision.
+    pub gate: &'a Gate,
+    /// Step 2f.
+    pub orphaned: bool,
+    /// The row step 10a wrote; `None` prints `<n>`.
+    pub item: Option<QuarantineItemId>,
+}
+
+/// Build the printed plan.
+#[must_use]
+pub fn build(v: &ViewInput<'_>) -> PlanView {
+    let d = |p: &Path| p.display().to_string();
+    let paths = v
+        .manifests
+        .iter()
+        .flat_map(|(root, m)| match m {
+            Some(m) => m
+                .entries
+                .iter()
+                .map(|e| d(&root.join(&e.rel)))
+                .collect::<Vec<_>>(),
+            None => vec![format!("{} (must be absent)", d(root))],
+        })
+        .collect();
+    let lists = &v.plan.lists;
+    PlanView {
+        mode: v
+            .plan
+            .mode
+            .map_or_else(|| "not applicable".to_owned(), |m| m.as_str().to_owned()),
+        effects: v.plan.effects.iter().map(effect_view).collect(),
+        roots: v.plan.roots.iter().map(|r| d(&r.path)).collect(),
+        paths,
+        captures: v
+            .plan
+            .captures
+            .iter()
+            .map(|c| CaptureView {
+                root: d(&c.root),
+                area: c.area,
+                item_path: d(&v.item.map_or_else(
+                    || c.item_path_placeholder(v.object),
+                    |n| c.item_path(v.object, n),
+                )),
+            })
+            .collect(),
+        backup_refs: v
+            .plan
+            .backup_refs
+            .iter()
+            .map(|r| format!("{} -> {}", r.name, r.target))
+            .collect(),
+        ignored: lists.ignored.clone(),
+        dirty: lists.dirty.clone(),
+        staged: lists.staged.clone(),
+        submodule_commits: lists.submodule_commits.clone(),
+        restore_command: lists.restore_command.clone(),
+        refusals: v
+            .collected
+            .iter()
+            .map(|r| RefusalView {
+                key: r.key,
+                message: r.message.clone(),
+                evidence: r.evidence.clone(),
+                cleared: v.gate.cleared.contains(&r.key),
+            })
+            .collect(),
+        unused_overrides: v.gate.unused.clone(),
+        orphaned: v.orphaned,
+    }
+}
+
+/// The plan as lines of text, for the table output and the prompt.
+#[must_use]
+pub fn lines(p: &PlanView) -> Vec<String> {
+    let mut out = vec![format!("  mode: {}", p.mode)];
+    for e in &p.effects {
+        let name = e["effect"].as_str().unwrap_or_default();
+        let rest: Vec<String> = e
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| k.as_str() != "effect")
+            .map(|(k, v)| match v {
+                Value::String(s) => format!("{k}={s}"),
+                other => format!("{k}={other}"),
+            })
+            .collect();
+        out.push(
+            format!("  effect: {name} {}", rest.join(" "))
+                .trim_end()
+                .to_owned(),
+        );
+    }
+    let list = |out: &mut Vec<String>, label: &str, items: &[String]| {
+        for i in items {
+            out.push(format!("  {label}: {i}"));
+        }
+    };
+    list(&mut out, "path", &p.paths);
+    for c in &p.captures {
+        out.push(format!(
+            "  capture: {} -> {} ({})",
+            c.root,
+            c.item_path,
+            match c.area {
+                super::model::AreaKind::Central => "central area",
+                super::model::AreaKind::BesideItem => "beside-item area",
+            }
+        ));
+    }
+    list(&mut out, "backup ref", &p.backup_refs);
+    list(&mut out, "ignored, deleted", &p.ignored);
+    list(&mut out, "modified or untracked, deleted", &p.dirty);
+    list(&mut out, "staged", &p.staged);
+    list(&mut out, "submodule commit, deleted", &p.submodule_commits);
+    if let Some(r) = &p.restore_command {
+        out.push(format!("  undo: {r}"));
+    }
+    for r in &p.refusals {
+        let state = if r.cleared { "cleared" } else { "not cleared" };
+        out.push(format!("  refusal: {} ({state}): {}", r.key, r.message));
+        for e in &r.evidence {
+            out.push(format!("    {e}"));
+        }
+    }
+    for k in &p.unused_overrides {
+        out.push(format!("  unused override: {k}"));
+    }
+    if p.orphaned {
+        out.push("  sessions: orphaned".to_owned());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clean::model::{AreaKind, PlannedCapture, Root};
+    use crate::clean::overrides::gate;
+    use crate::config::DeleteMode;
+
+    /// P05-TS08 and P05-TS19: the dry run's view equals the executed one
+    /// except for the quarantine `<n>`; a type without a mode prints `mode:
+    /// not applicable`.
+    #[test]
+    fn ts08_the_dry_run_view_differs_only_in_n() {
+        let plan = CleanPlan {
+            effects: vec![Effect::Quarantine {
+                root: PathBuf::from("/w/job"),
+            }],
+            roots: vec![Root {
+                path: PathBuf::from("/w/job"),
+                must_be_absent: false,
+            }],
+            captures: vec![PlannedCapture {
+                root: PathBuf::from("/w/job"),
+                area: AreaKind::Central,
+                area_dir: PathBuf::from("/db/quarantine"),
+                machine_id: "m".into(),
+            }],
+            mode: Some(DeleteMode::Quarantine),
+            ..CleanPlan::default()
+        };
+        let g = gate(&[], &[]);
+        let input = ViewInput {
+            object: ObjectId(4),
+            plan: &plan,
+            manifests: &[],
+            collected: &[],
+            gate: &g,
+            orphaned: false,
+            item: None,
+        };
+        let dry = build(&input);
+        let real = build(&ViewInput {
+            item: Some(QuarantineItemId(7)),
+            ..input
+        });
+        assert_eq!(dry.captures[0].item_path, "/db/quarantine/m/4/<n>/item/job");
+        assert_eq!(real.captures[0].item_path, "/db/quarantine/m/4/7/item/job");
+        let mut fixed = real.clone();
+        fixed.captures[0].item_path = dry.captures[0].item_path.clone();
+        assert_eq!(fixed, dry);
+        assert_eq!(dry.mode, "quarantine");
+
+        let mark = CleanPlan::only(Effect::MarkOnly);
+        let v = build(&ViewInput {
+            plan: &mark,
+            ..input
+        });
+        assert_eq!(v.mode, "not applicable");
+        assert!(lines(&v).contains(&"  mode: not applicable".to_owned()));
+    }
+}

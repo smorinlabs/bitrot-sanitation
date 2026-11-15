@@ -1,7 +1,14 @@
 //! `FileLocks`: the advisory locks under `<db-dir>/locks/` (design §9.1
-//! step 10a, §9.5), held by the brot process only. Lane D builds it (spike
-//! S9).
+//! step 10a, §9.5), held by the brot process only (spike S9).
+//!
+//! Each lock is `File::try_lock` (exclusive) or `File::try_lock_shared` on
+//! a file the lock creates and never removes: removing a lock file while
+//! another process holds a descriptor on it would let two processes hold
+//! "the same" lock on two inodes. std opens every file with `O_CLOEXEC`, so
+//! no child process inherits the descriptor or the lock;
+//! `tests/clean_locks.rs` proves it with a child that outlives the guard.
 
+use std::fs::{File, TryLockError};
 use std::io;
 use std::path::PathBuf;
 
@@ -14,11 +21,47 @@ pub struct FileLocks {
     pub dir: PathBuf,
 }
 
+/// A held lock: the open file. Dropping it closes the descriptor, which
+/// releases the lock.
+struct FileGuard {
+    _file: File,
+}
+
+impl LockGuard for FileGuard {}
+
 impl LockPort for FileLocks {
-    fn try_lock(&self, _name: LockName, _mode: LockMode) -> io::Result<Option<Box<dyn LockGuard>>> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "clean locks are not built yet (P05)",
-        ))
+    fn try_lock(&self, name: LockName, mode: LockMode) -> io::Result<Option<Box<dyn LockGuard>>> {
+        if !self.dir.is_absolute() {
+            // Fail closed: a relative lock directory follows the working
+            // directory, so two processes could miss each other's locks.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the lock directory '{}' is not absolute",
+                    self.dir.display()
+                ),
+            ));
+        }
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.dir.display())))?;
+        let path = self.dir.join(name.file_name());
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        let taken = match mode {
+            LockMode::Exclusive => file.try_lock(),
+            LockMode::Shared => file.try_lock_shared(),
+        };
+        match taken {
+            Ok(()) => Ok(Some(Box::new(FileGuard { _file: file }))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(io::Error::new(
+                e.kind(),
+                format!("locking {}: {e}", path.display()),
+            )),
+        }
     }
 }
