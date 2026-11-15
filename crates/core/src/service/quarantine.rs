@@ -1,14 +1,28 @@
-//! `brot quarantine list` and `brot quarantine purge` (design §9.5
-//! "Restore and purge"). Lane B.
+//! `brot quarantine list`, `brot quarantine purge` and `brot object
+//! restore` (design §9.5 "Restore and purge"). Lane B.
+
+use std::ffi::OsStr;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use serde_json::json;
 
-use super::Services;
-use crate::clean::{AreaKind, not_built};
+use super::{Actor, Services, require_object};
+use crate::clean::quarantine::capture::{self, rename_back};
+use crate::clean::quarantine::delete::{self, Hooks, delete_attempt};
+use crate::clean::quarantine::identity::{self, Evidence};
+use crate::clean::quarantine::layout::{ITEM_DIR, Place, changed, io_err};
+use crate::clean::quarantine::sweep::{self, SweepScope};
+use crate::clean::{AreaKind, Checkpoint};
 use crate::context::Caller;
-use crate::error::BrotError;
-use crate::model::{ObjectId, QuarantineItemId};
-use crate::ports::CleanPorts;
+use crate::error::{BrotError, ErrorCode};
+use crate::model::{
+    Action, ObjectId, QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState, Source,
+    Status,
+};
+use crate::ports::{CleanPorts, FsAtPort, LockGuard, LockMode, LockName, OpenDir};
+use crate::store::{self, StoreRead, StoreTx};
 
 /// One `held` row, as `quarantine list` shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -54,6 +68,86 @@ pub struct PurgeReport {
     pub purged: Vec<HeldItem>,
     /// Rows skipped, with the code and the reason (the command exits 1).
     pub skipped: Vec<(ObjectId, &'static str, String)>,
+    /// Whether the command named exactly one object (`purge <id>`): a
+    /// skip then exits with its own code.
+    #[serde(skip)]
+    pub single: bool,
+    /// `--dry-run`: nothing was purged.
+    pub dry_run: bool,
+    /// Brot-owned directories that are not empty and that no live row
+    /// needs, left for a person.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<PathBuf>,
+}
+
+fn held_item(row: &QuarantineRow, env: &crate::clean::CleanEnv) -> HeldItem {
+    let area = Place::parse(Path::new(&row.quarantine_path), row.object_id, row.id, env)
+        .map(|p| p.kind)
+        .unwrap_or_else(|_| {
+            if row.quarantine_path.contains(&env.beside_area_name()) {
+                AreaKind::BesideItem
+            } else {
+                AreaKind::Central
+            }
+        });
+    HeldItem {
+        object: row.object_id,
+        item: row.id,
+        original_path: row.original_path.clone(),
+        quarantine_path: row.quarantine_path.clone(),
+        area,
+        moved_at: row.moved_at.clone(),
+    }
+}
+
+/// `BROT508` naming `doctor --fix` for a crashed clean.
+fn cleaning_refused(id: ObjectId, why: &str) -> BrotError {
+    BrotError::new(
+        ErrorCode::CleanClaimRefused,
+        format!("{id} is cleaning and {why}; run 'brot doctor --fix'"),
+    )
+}
+
+fn lock<'p>(ports: &CleanPorts<'p>, id: ObjectId) -> Result<Option<Box<dyn LockGuard>>, BrotError> {
+    ports
+        .locks
+        .try_lock(LockName::Object(id), LockMode::Exclusive)
+        .map_err(|e| io_err(&ports.env.locks_dir(), &e))
+}
+
+/// Whether `a` and `b` are equal or one lies under the other.
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// The paths of every object in `cleaning` (their roots), read from their
+/// locators. Design §9.5: a restore refuses with `BROT508` when its
+/// original path lies under the roots of an object in `cleaning`.
+fn cleaning_paths(r: &dyn StoreRead) -> Result<Vec<(ObjectId, PathBuf)>, BrotError> {
+    let mut out = Vec::new();
+    for c in r.claims(None)? {
+        let Some(o) = r.object(c.object_id)? else {
+            continue;
+        };
+        let fields: serde_json::Value = serde_json::from_str(&o.locator_json).unwrap_or_default();
+        if let Some(p) = fields.get("path").and_then(|v| v.as_str()) {
+            out.push((o.id, PathBuf::from(p)));
+        }
+    }
+    Ok(out)
+}
+
+/// The areas a sweep of `row` looks in: the one its item path names, and
+/// the beside-item area of its original path's parent.
+fn areas_of(row: &QuarantineRow, env: &crate::clean::CleanEnv) -> Vec<PathBuf> {
+    let mut v = vec![env.central_area()];
+    if let Ok(p) = Place::parse(Path::new(&row.quarantine_path), row.object_id, row.id, env) {
+        v.push(p.area);
+    }
+    if let Some(parent) = Path::new(&row.original_path).parent() {
+        v.push(parent.join(env.beside_area_name()));
+    }
+    v
 }
 
 impl Services<'_> {
@@ -61,8 +155,304 @@ impl Services<'_> {
     ///
     /// # Errors
     /// Storage failure.
-    pub fn quarantine_list(&self, _ports: &CleanPorts<'_>) -> Result<Vec<HeldItem>, BrotError> {
-        Err(not_built("brot quarantine list"))
+    pub fn quarantine_list(&self, ports: &CleanPorts<'_>) -> Result<Vec<HeldItem>, BrotError> {
+        let rows = store::read(self.store, |r| r.quarantine_items(&[QuarantineState::Held]))?;
+        Ok(rows.iter().map(|r| held_item(r, ports.env)).collect())
+    }
+
+    fn sweep_after(&self, row: &QuarantineRow, ports: &CleanPorts<'_>) -> Vec<PathBuf> {
+        let scope = SweepScope {
+            object: Some(row.object_id),
+            areas: areas_of(row, ports.env),
+        };
+        store::read(self.store, |r| sweep::run(&scope, ports, r))
+            .map(|s| s.left)
+            .unwrap_or_default()
+    }
+
+    /// Restore the object's `held` row, or end a crashed clean (design
+    /// §9.5, §9.4's `object restore` row).
+    ///
+    /// # Errors
+    /// The codes of design §9.4's `object restore` row.
+    pub(super) fn restore(
+        &self,
+        caller: &Caller,
+        id: ObjectId,
+        ports: &CleanPorts<'_>,
+    ) -> Result<super::Restored, BrotError> {
+        let Some(_lock) = lock(ports, id)? else {
+            return Err(BrotError::new(
+                ErrorCode::CleanClaimRefused,
+                format!(
+                    "{id} is locked by another brot process (a clean, restore or purge is running)"
+                ),
+            ));
+        };
+        let (object, row) = store::read(self.store, |r| {
+            Ok((require_object(r, id)?, r.live_quarantine_item(id)?))
+        })?;
+        if object.status == Status::Cleaning {
+            return self.restore_crashed(caller, id, row, ports);
+        }
+        let row = row
+            .filter(|r| r.state == QuarantineState::Held)
+            .ok_or_else(|| {
+                BrotError::new(
+                    ErrorCode::NotFound,
+                    format!("{id} has nothing held in quarantine"),
+                )
+            })?;
+        if row.destroy_started_at.is_some() || row.restore_started_at.is_some() {
+            return Err(changed(format!(
+                "quarantine row {} of {id} has an unfinished deletion or restore; run 'brot doctor --fix' first",
+                row.id
+            )));
+        }
+        let at: &dyn FsAtPort = ports.fs;
+        let proved = identity::prove(&row, at, ports.env)?;
+        let attempt = match (proved.evidence, proved.attempt) {
+            (Evidence::ItemPresent, Some(a)) => a,
+            (Evidence::Unavailable(why), _) => {
+                return Err(changed(format!(
+                    "the evidence of {id}'s quarantine row is unavailable: {why}"
+                )));
+            }
+            _ => {
+                return Err(changed(format!(
+                    "the item of {id} is not in its attempt directory {}; run 'brot doctor --fix'",
+                    proved.place.attempt_dir().display()
+                )));
+            }
+        };
+        let place = proved.place;
+        let item_path = place.item_path();
+        let original = PathBuf::from(&row.original_path);
+        let (Some(parent_path), Some(name)) = (original.parent(), original.file_name()) else {
+            return Err(changed(format!("{} has no parent", original.display())));
+        };
+        let item_dir = attempt
+            .open_at(OsStr::new(ITEM_DIR))
+            .map_err(|e| io_err(&place.item_dir(), &e))?;
+        let item_dev = at
+            .stat_at(item_dir.id(), &place.basename)
+            .map_err(|e| io_err(&item_path, &e))?
+            .map(|s| s.id.dev)
+            .ok_or_else(|| changed(format!("{} vanished", item_path.display())))?;
+        let parent = match OpenDir::open(at, parent_path) {
+            Ok(p) => p,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Err(BrotError::new(
+                    ErrorCode::TargetMoved,
+                    format!(
+                        "{} does not exist; nothing was restored",
+                        parent_path.display()
+                    ),
+                ));
+            }
+            Err(e) => return Err(io_err(parent_path, &e)),
+        };
+        let parent_dev = at
+            .stat_dir(parent.id())
+            .map_err(|e| io_err(parent_path, &e))?
+            .id
+            .dev;
+        if parent_dev != item_dev {
+            return Err(changed(format!(
+                "{} is on volume {item_dev} and {} is on volume {parent_dev}: brot restores only by a \
+                 rename within one volume; copy the item out by hand",
+                item_path.display(),
+                parent_path.display()
+            )));
+        }
+        // Signals are deferred from the first marker to the final commit.
+        let _defer = ports.signals.defer();
+        let now = self.now();
+        store::write(self.store, |tx| {
+            for (other, root) in cleaning_paths(tx)? {
+                if overlaps(&original, &root) {
+                    return Err(BrotError::new(
+                        ErrorCode::CleanClaimRefused,
+                        format!(
+                            "{} lies under the roots of {other}, which is cleaning",
+                            original.display()
+                        ),
+                    ));
+                }
+            }
+            tx.set_quarantine_marker(row.id, QuarantineMarker::RestoreStarted, Some(&now))
+        })?;
+        ports.checkpoints.reach(Checkpoint::AfterRestoreStarted);
+        if let Err(e) = rename_back(ports.fs, &item_dir, &place.basename, &parent, name) {
+            let item_gone = at
+                .stat_at(item_dir.id(), &place.basename)
+                .ok()
+                .flatten()
+                .is_none();
+            let err = match e.kind() {
+                io::ErrorKind::NotFound if item_gone => changed(format!(
+                    "{} is no longer in its attempt directory; nothing was restored",
+                    item_path.display()
+                )),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound => BrotError::new(
+                    ErrorCode::TargetMoved,
+                    format!(
+                        "{} is occupied or its parent is gone; nothing was restored",
+                        original.display()
+                    ),
+                ),
+                io::ErrorKind::CrossesDevices | io::ErrorKind::Unsupported => changed(format!(
+                    "{} cannot be renamed to {}: {e}; nothing was restored",
+                    item_path.display(),
+                    original.display()
+                )),
+                _ => io_err(&original, &e),
+            };
+            store::write(self.store, |tx| {
+                tx.set_quarantine_marker(row.id, QuarantineMarker::RestoreStarted, None)
+            })?;
+            return Err(err);
+        }
+        ports.checkpoints.reach(Checkpoint::AfterRestoreRename);
+        let _ = ports.fs.sync_dir(parent.id());
+        let _ = ports.fs.sync_dir(item_dir.id());
+        store::write(self.store, |tx| {
+            let actor = self.actor(tx, caller, &now)?;
+            tx.set_quarantine_state(row.id, QuarantineState::Restored, &now)?;
+            Self::refresh(
+                tx,
+                id,
+                Some((Status::Active, "restored from quarantine")),
+                None,
+                true,
+                &now,
+            )?;
+            self.log(
+                tx,
+                actor,
+                Action::Restore,
+                Some(id),
+                &json!({ "item": row.id.0, "from": item_path.to_string_lossy(), "to": row.original_path }),
+                &now,
+            )?;
+            Ok(())
+        })?;
+        drop(_defer);
+        drop(item_dir);
+        self.finish_attempt(&row, &place, attempt, proved.object, ports);
+        Ok(super::Restored {
+            id,
+            item: row.id,
+            original_path: row.original_path.clone(),
+            area: place.kind,
+        })
+    }
+
+    /// Remove the emptied attempt directory and sweep, best effort.
+    fn finish_attempt(
+        &self,
+        row: &QuarantineRow,
+        place: &Place,
+        attempt: OpenDir<'_>,
+        object: Option<OpenDir<'_>>,
+        ports: &CleanPorts<'_>,
+    ) -> Vec<PathBuf> {
+        let mut left = Vec::new();
+        if let Some(object) = object {
+            let checkpoint = |_| {};
+            let interrupted = || None;
+            if let Ok(r) = delete_attempt(
+                ports.fs,
+                ports.mounts,
+                &object,
+                attempt,
+                &place.attempt_dir(),
+                &place.basename,
+                &Hooks {
+                    checkpoint: &checkpoint,
+                    interrupted: &interrupted,
+                },
+            ) {
+                left.extend(r.left);
+            }
+        }
+        left.extend(self.sweep_after(row, ports));
+        left
+    }
+
+    /// `object restore` of a crashed clean (design §9.5): the lock is free,
+    /// so no brot process is working on the object.
+    fn restore_crashed(
+        &self,
+        caller: &Caller,
+        id: ObjectId,
+        row: Option<QuarantineRow>,
+        ports: &CleanPorts<'_>,
+    ) -> Result<super::Restored, BrotError> {
+        let row = row
+            .filter(|r| r.state == QuarantineState::Pending)
+            .ok_or_else(|| cleaning_refused(id, "has no pending quarantine row"))?;
+        if row.destroy_started_at.is_some() {
+            return Err(changed(format!(
+                "{id} is cleaning and a hard deletion of its item had started; run 'brot doctor --fix' \
+                 to finish it"
+            )));
+        }
+        let at: &dyn FsAtPort = ports.fs;
+        let evidence = if row.capture_started_at.is_some() {
+            identity::prove(&row, at, ports.env)?.evidence
+        } else {
+            Evidence::Absent
+        };
+        if evidence != Evidence::ItemPresent {
+            return Err(cleaning_refused(
+                id,
+                "its item is not in its attempt directory",
+            ));
+        }
+        capture::move_back(&row, ports)?;
+        let _defer = ports.signals.defer();
+        let now = self.now();
+        store::write(self.store, |tx| {
+            let actor = self.actor(tx, caller, &now)?;
+            if tx.claims(Some(id))?.iter().any(|c| c.object_id == id) {
+                self.release_tx(tx, actor, id, ErrorCode::TargetChanged, &now)?;
+            } else {
+                tx.set_quarantine_state(row.id, QuarantineState::Abandoned, &now)?;
+                Self::refresh(
+                    tx,
+                    id,
+                    Some((Status::Active, "cleaning without a claim row")),
+                    Some(true),
+                    true,
+                    &now,
+                )?;
+            }
+            self.log(
+                tx,
+                actor,
+                Action::Restore,
+                Some(id),
+                &json!({ "item": row.id.0, "crashed_clean": true, "to": row.original_path }),
+                &now,
+            )?;
+            Ok(())
+        })?;
+        drop(_defer);
+        let area = Place::parse(Path::new(&row.quarantine_path), id, row.id, ports.env)
+            .map_or(AreaKind::Central, |p| p.kind);
+        self.sweep_after(&row, ports);
+        Ok(super::Restored {
+            id,
+            item: row.id,
+            original_path: row.original_path.clone(),
+            area,
+        })
     }
 
     /// Purge rows past the window, rows whose deletion started, or the
@@ -73,10 +463,217 @@ impl Services<'_> {
     /// `BROT205` without consent.
     pub fn quarantine_purge(
         &self,
-        _caller: &Caller,
-        _req: &PurgeRequest<'_>,
-        _ports: &CleanPorts<'_>,
+        caller: &Caller,
+        req: &PurgeRequest<'_>,
+        ports: &CleanPorts<'_>,
     ) -> Result<PurgeReport, BrotError> {
-        Err(not_built("brot quarantine purge"))
+        let now_ts = self.clock.now();
+        let window = req.older_than.unwrap_or(req.retention);
+        let cutoff = now_ts
+            .checked_sub(window)
+            .map_err(|e| BrotError::new(ErrorCode::Usage, format!("--older-than: {e}")))?;
+        let (rows, pending) = store::read(self.store, |r| {
+            let held = r.quarantine_items(&[QuarantineState::Held])?;
+            let pending = r.quarantine_items(&[QuarantineState::Pending])?;
+            Ok((held, pending))
+        })?;
+        let mut report = PurgeReport {
+            single: req.ids.len() == 1,
+            ..PurgeReport::default()
+        };
+        let chosen: Vec<QuarantineRow> = if req.ids.is_empty() {
+            for p in &pending {
+                report.skipped.push((
+                    p.object_id,
+                    ErrorCode::CleanClaimRefused.as_str(),
+                    format!(
+                        "row {} is pending (a clean is running or crashed); it is never purged",
+                        p.id
+                    ),
+                ));
+            }
+            rows.into_iter()
+                .filter(|r| {
+                    r.destroy_started_at.is_some()
+                        || r.moved_at
+                            .as_deref()
+                            .and_then(|m| m.parse::<jiff::Timestamp>().ok())
+                            .is_some_and(|m| m < cutoff)
+                })
+                .collect()
+        } else {
+            let mut v = Vec::new();
+            for id in req.ids {
+                let row = rows.iter().find(|r| r.object_id == *id).ok_or_else(|| {
+                    BrotError::new(
+                        ErrorCode::NotFound,
+                        format!("{id} has nothing held in quarantine"),
+                    )
+                })?;
+                if !v.iter().any(|r: &QuarantineRow| r.id == row.id) {
+                    v.push(row.clone());
+                }
+            }
+            v
+        };
+        if req.dry_run {
+            report.dry_run = true;
+            report.purged = chosen.iter().map(|r| held_item(r, ports.env)).collect();
+            return Ok(report);
+        }
+        if !chosen.is_empty() && !req.yes {
+            if req.no_input {
+                return Err(BrotError::new(
+                    ErrorCode::ConsentUnavailable,
+                    "--no-input without --yes: purging needs consent",
+                ));
+            }
+            if req.stdin_tty {
+                let text = chosen
+                    .iter()
+                    .map(|r| format!("  {} {}", r.object_id, r.quarantine_path))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !(req.confirm)(&format!(
+                    "purge {} quarantined item(s)?\n{text}",
+                    chosen.len()
+                ))? {
+                    return Err(BrotError::new(
+                        ErrorCode::ConsentUnavailable,
+                        "purge declined",
+                    ));
+                }
+            }
+        }
+        for row in &chosen {
+            if let Some(code) = ports.signals.pending() {
+                return Err(BrotError::new(
+                    code,
+                    "interrupted; the remaining rows were not purged",
+                ));
+            }
+            match self.purge_one(caller, row, ports) {
+                Ok(left) => {
+                    report.purged.push(held_item(row, ports.env));
+                    report.left.extend(left);
+                }
+                Err(e) => report
+                    .skipped
+                    .push((row.object_id, e.code.as_str(), e.message)),
+            }
+        }
+        Ok(report)
+    }
+
+    /// One row of a purge (design §9.5 steps 1 to 5).
+    fn purge_one(
+        &self,
+        caller: &Caller,
+        row: &QuarantineRow,
+        ports: &CleanPorts<'_>,
+    ) -> Result<Vec<PathBuf>, BrotError> {
+        let id = row.object_id;
+        let Some(_lock) = lock(ports, id)? else {
+            return Err(BrotError::new(
+                ErrorCode::CleanClaimRefused,
+                format!("{id} is locked by another brot process"),
+            ));
+        };
+        // Re-read under the lock: the row must still be the one chosen.
+        let row = store::read(self.store, |r| r.quarantine_item(row.id))?
+            .filter(|r| r.state == QuarantineState::Held)
+            .ok_or_else(|| changed(format!("quarantine row {} is no longer held", row.id)))?;
+        if row.restore_started_at.is_some() {
+            return Err(changed(format!(
+                "row {} has an unfinished restore; run 'brot doctor --fix' first",
+                row.id
+            )));
+        }
+        match identity::check(&row, ports)? {
+            Evidence::Unavailable(why) => {
+                return Err(changed(format!(
+                    "the evidence of row {} is unavailable: {why}",
+                    row.id
+                )));
+            }
+            Evidence::ItemPresent => {}
+            Evidence::RecordOnly | Evidence::Absent if row.destroy_started_at.is_some() => {}
+            Evidence::RecordOnly | Evidence::Absent => {
+                return Err(changed(format!(
+                    "the item of row {} is not in its attempt directory; 'brot doctor' reports it",
+                    row.id
+                )));
+            }
+        }
+        let _defer = ports.signals.defer();
+        let now = self.now();
+        if row.destroy_started_at.is_none() {
+            store::write(self.store, |tx| {
+                tx.set_quarantine_marker(row.id, QuarantineMarker::DestroyStarted, Some(&now))
+            })?;
+        }
+        ports.checkpoints.reach(Checkpoint::AfterDestroyStarted);
+        let report = delete::delete_payload(&row, ports)?;
+        store::write(self.store, |tx| self.purged_tx(tx, caller, &row, &now))?;
+        drop(_defer);
+        let mut left = report.left;
+        left.extend(self.sweep_after(&row, ports));
+        Ok(left)
+    }
+
+    /// Step 5 of a purge: the row `purged`, the object `cleaned` unless a
+    /// registration arrived after `moved_at` (design §3.4 revival), and a
+    /// `purge` action.
+    fn purged_tx(
+        &self,
+        tx: &mut dyn StoreTx,
+        caller: &Caller,
+        row: &QuarantineRow,
+        now: &str,
+    ) -> Result<(), BrotError> {
+        let actor: Actor = self.actor(tx, caller, now)?;
+        tx.set_quarantine_state(row.id, QuarantineState::Purged, now)?;
+        let moved = row.moved_at.as_deref().unwrap_or("");
+        let newer: Vec<Source> = tx
+            .registrations(row.object_id)?
+            .into_iter()
+            .filter(|r| r.created_at.as_str() > moved)
+            .map(|r| r.source)
+            .collect();
+        if newer.is_empty() {
+            Self::refresh(
+                tx,
+                row.object_id,
+                Some((Status::Cleaned, "purged from quarantine")),
+                None,
+                true,
+                now,
+            )?;
+        } else {
+            let nv = newer
+                .iter()
+                .all(|s| matches!(s, Source::Hook | Source::Unattributed));
+            Self::refresh(
+                tx,
+                row.object_id,
+                Some((Status::Active, "registered again while quarantined")),
+                nv.then_some(true),
+                true,
+                now,
+            )?;
+        }
+        self.log(
+            tx,
+            actor,
+            Action::Purge,
+            Some(row.object_id),
+            &json!({ "item": row.id.0, "quarantine_path": row.quarantine_path }),
+            now,
+        )?;
+        Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "quarantine_tests.rs"]
+mod tests;

@@ -5,9 +5,10 @@ use std::io::{self, Write};
 
 use crate::render::row;
 
-use bitrot_sanitation_core::BrotError;
+use bitrot_sanitation_core::clean::AreaKind;
 use bitrot_sanitation_core::model::ObjectId;
 use bitrot_sanitation_core::service::{HeldItem, PurgeReport, PurgeRequest, Restored, Services};
+use bitrot_sanitation_core::{BrotError, ErrorCode};
 
 use crate::commands::{Call, QuarantineCmd};
 use crate::render::Rendered;
@@ -79,9 +80,13 @@ pub(crate) fn held_table(items: &[HeldItem], out: &mut dyn Write) -> io::Result<
         return row!(out, "nothing is held in quarantine");
     }
     items.iter().try_for_each(|i| {
+        let area = match i.area {
+            AreaKind::Central => "central area",
+            AreaKind::BesideItem => "beside-item area",
+        };
         row!(
             out,
-            "{} {} -> {}",
+            "{} {} -> {} ({area})",
             i.object,
             i.original_path,
             i.quarantine_path
@@ -91,17 +96,39 @@ pub(crate) fn held_table(items: &[HeldItem], out: &mut dyn Write) -> io::Result<
 
 /// `quarantine purge`, as a table.
 pub(crate) fn purge_table(r: &PurgeReport, out: &mut dyn Write) -> io::Result<()> {
+    let verb = if r.dry_run { "would purge" } else { "purged" };
     for i in &r.purged {
-        row!(out, "{} purged {}", i.object, i.quarantine_path)?;
+        row!(out, "{} {verb} {}", i.object, i.quarantine_path)?;
     }
     for (id, code, why) in &r.skipped {
         row!(out, "{id} skipped {code}: {why}")?;
+    }
+    for p in &r.left {
+        row!(out, "left for a person: {}", p.display())?;
+    }
+    if r.purged.is_empty() && r.skipped.is_empty() {
+        row!(out, "nothing to purge")?;
     }
     Ok(())
 }
 
 /// The failure `quarantine purge` exits with after printing its results
 /// (R6.3): `None` when no row was skipped. Lane B.
-pub(crate) fn exit_error(_report: &PurgeReport) -> Option<BrotError> {
-    None
+/// One named object exits with its row's own code (`BROT508` for a locked
+/// one); otherwise any skip exits 1 (R6.3).
+pub(crate) fn exit_error(report: &PurgeReport) -> Option<BrotError> {
+    let (_, code, why) = report.skipped.first()?;
+    let own = ErrorCode::ALL.iter().copied().find(|c| c.as_str() == *code);
+    match own {
+        Some(c) if report.single && report.skipped.len() == 1 => {
+            Some(BrotError::new(c, why.clone()))
+        }
+        _ => Some(BrotError::new(
+            ErrorCode::Io,
+            format!(
+                "{} quarantine row(s) were skipped; see the report",
+                report.skipped.len()
+            ),
+        )),
+    }
 }
