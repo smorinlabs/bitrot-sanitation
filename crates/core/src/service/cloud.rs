@@ -118,11 +118,7 @@ impl Provenance {
     pub(super) fn read(r: &dyn crate::store::StoreRead) -> Result<Self, BrotError> {
         Ok(Self {
             machine_id: r.machine_id()?,
-            import: r
-                .actions(None)?
-                .into_iter()
-                .rev()
-                .find(|a| a.action == Action::Import),
+            import: r.newest_action(Action::Import)?,
         })
     }
 }

@@ -93,6 +93,7 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     trust_derivation(&make());
     needs_validation_rules(&make());
     action_log_is_append_only(&make());
+    newest_action_is_the_highest_id_of_its_kind(&make());
     write_rolls_back_on_error(&make());
     sessions_and_scope(&make());
     action_entries_carry_identity(&make());
@@ -383,6 +384,40 @@ fn action_log_is_append_only(store: &dyn Store) {
     sorted.sort();
     sorted.dedup();
     assert_eq!(ids, sorted, "IDs strictly increase");
+}
+
+/// P09-T06: `newest_action` returns the entry of that kind with the
+/// highest ID, the same row a scan of the whole log finds, and `None` when
+/// there is none.
+fn newest_action_is_the_highest_id_of_its_kind(store: &dyn Store) {
+    use crate::model::Action;
+    let w = World::new();
+    let svc = w.services(store);
+    let human = caller(Source::Human, None);
+    assert_eq!(
+        read(store, |r| r.newest_action(Action::Note)).expect("read"),
+        None
+    );
+    let o = svc
+        .register(&human, &file("x"))
+        .expect("register")
+        .object
+        .id;
+    svc.object_note(&human, o, "first").expect("note");
+    svc.register(&human, &file("y")).expect("register");
+    svc.object_note(&human, o, "second").expect("note");
+    svc.register(&human, &file("z")).expect("register");
+    let all = read(store, |r| r.actions(None)).expect("actions");
+    for kind in [Action::Note, Action::Register] {
+        let newest = read(store, |r| r.newest_action(kind)).expect("read");
+        let scanned = all.iter().rev().find(|a| a.action == kind).cloned();
+        assert!(scanned.is_some());
+        assert_eq!(newest, scanned, "{kind}");
+    }
+    assert_eq!(
+        read(store, |r| r.newest_action(Action::Import)).expect("read"),
+        None
+    );
 }
 
 fn write_rolls_back_on_error(store: &dyn Store) {

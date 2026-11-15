@@ -913,6 +913,24 @@ fn no_notice_when_a_pending_signal_cancels_the_start() {
     assert_eq!(w.status(id), Status::Active);
 }
 
+/// P09-T06: who set a command is read with a targeted query for the newest
+/// `import` action; `object clean` and a check run never read the whole
+/// action log for it.
+#[test]
+fn who_set_a_command_never_reads_the_whole_action_log() {
+    let w = World::new();
+    w.command.answer("/opt/stub/check", CommandExit::Code(2));
+    let printed = w.cloud("gcp/p/r/t/printed", Some(&["/opt/stub/check"]));
+    let checked = w.cloud(API, Some(&["/opt/stub/check"]));
+    let before = w.store.whole_action_log_reads();
+    w.clean(printed).unwrap();
+    w.svc()
+        .object_mark_cleaned(&agent(), checked, None, w.run())
+        .unwrap();
+    assert_eq!(w.command.calls().len(), 1, "the check ran");
+    assert_eq!(w.store.whole_action_log_reads(), before);
+}
+
 /// Review F9 (first question): a cloud object with no delete command (one
 /// registered before P06) is refused by `object clean` with `BROT503`,
 /// whose hint says how to set one.

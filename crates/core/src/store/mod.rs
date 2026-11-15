@@ -150,6 +150,13 @@ pub trait StoreRead {
     /// Storage failure.
     fn actions(&self, object: Option<ObjectId>) -> StoreResult<Vec<ActionRow>>;
 
+    /// The action-log entry of this kind with the highest ID, if any: one
+    /// targeted read, not the whole log (P09-T06).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn newest_action(&self, kind: Action) -> StoreResult<Option<ActionRow>>;
+
     /// One session.
     ///
     /// # Errors

@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bitrot_sanitation_core::model::{
-    ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, ClaimRow, Harness, HookEventRow,
-    Liveness, NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands, ObjectId,
-    ObjectLinkRow, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState,
-    RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess,
-    SessionRow, Source, StartSource, StatusUpdate,
+    Action, ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, ClaimRow, Harness,
+    HookEventRow, Liveness, NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands,
+    ObjectId, ObjectLinkRow, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow,
+    QuarantineState, RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow,
+    SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
 };
 use bitrot_sanitation_core::store::{
     HookEventStats, RegistrationStats, Store, StoreRead, StoreResult, StoreTx, claim_taken,
@@ -841,6 +841,16 @@ impl StoreRead for Db<'_> {
                 action_row,
             ),
         }
+    }
+
+    fn newest_action(&self, kind: Action) -> StoreResult<Option<ActionRow>> {
+        self.one(
+            &format!(
+                "SELECT {ACTION_COLS} FROM action_log WHERE action = ?1 ORDER BY id DESC LIMIT 1"
+            ),
+            [kind.as_str()],
+            action_row,
+        )
     }
 
     fn session(&self, id: SessionId) -> StoreResult<Option<SessionRow>> {
