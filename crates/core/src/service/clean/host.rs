@@ -10,7 +10,7 @@ use crate::error::{BrotError, ErrorCode};
 use crate::model::{ObjectId, QuarantineItemId, QuarantineMarker};
 use crate::ports::OpenDir;
 use crate::store;
-use crate::types::{ExecHost, ObjectType, ObjectView};
+use crate::types::{ExecHost, ObjectType, ObjectView, PlanPorts};
 
 /// What a claimed run verifies against.
 struct Claimed<'p> {
@@ -85,6 +85,12 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
     /// `BROT509` for an uncleared key or any walk difference; the check's
     /// own error when it cannot run.
     pub(super) fn verify(&self) -> Result<TypeCheck, BrotError> {
+        self.verify_at(false)
+    }
+
+    /// [`Self::verify`]; `repeat` is the repeat inside an effect, after
+    /// the plan's own backup-ref transaction may have run.
+    fn verify_at(&self, repeat: bool) -> Result<TypeCheck, BrotError> {
         let c = self.require()?;
         let cports = self.run.check_ports();
         let check = c.t.check(&c.view, &cports)?;
@@ -148,7 +154,44 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
                 )));
             }
         }
+        self.same_plan(c, repeat)?;
         Ok(check)
+    }
+
+    /// For a plan with a git footprint (worktree, local branch): plan again
+    /// and require the plan the caller approved. A ref created, moved or
+    /// deleted, or a file listed, since the plan was shown refuses with
+    /// `BROT509` (review finding B2). Not for `pr` (a second `gh` call) and
+    /// not for path plans, which the walk comparison covers.
+    fn same_plan(&self, c: &Claimed<'_>, repeat: bool) -> Result<(), BrotError> {
+        let before = &c.plan.stage5;
+        if before.git.is_none() {
+            return Ok(());
+        }
+        let now = c.t.plan_clean(
+            &c.view,
+            c.plan.plan_mode,
+            &PlanPorts {
+                check: self.run.check_ports(),
+                forge: self.run.ports.forge,
+                machine_id: &c.plan.machine_id,
+            },
+        )?;
+        let mut before = before.clone();
+        if repeat {
+            // After this clean's own backup-ref transaction the next free
+            // `<k>` is one higher: brot's numbering, not a change of the
+            // world. Everything else must still be equal.
+            crate::clean::plan_view::renumber_backups(&mut before, &now);
+        }
+        match crate::clean::plan_view::first_difference(&before, &now) {
+            None => Ok(()),
+            Some(why) => Err(changed(format!(
+                "{}: {why}; nothing was changed by this step and the claim was released",
+                c.view.id
+            ))
+            .with_hint("look at the change, then run the clean again")),
+        }
     }
 
     fn write(
@@ -187,7 +230,7 @@ impl ExecHost for PipelineHost<'_, '_, '_> {
     }
 
     fn reverify(&self) -> Result<TypeCheck, BrotError> {
-        self.verify()
+        self.verify_at(true)
     }
 
     fn interrupted(&self) -> Option<ErrorCode> {

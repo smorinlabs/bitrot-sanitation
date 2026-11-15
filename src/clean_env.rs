@@ -78,6 +78,10 @@ enum AtCheckpoint {
     Sigint,
     /// The same with SIGTERM.
     Sigterm,
+    /// Wait until the file named by `BROT_TEST_CHECKPOINT_RESUME` exists,
+    /// then go on (at most 60 s, then abort): a test changes the world at
+    /// exactly this point and lets the run continue.
+    Wait,
 }
 
 /// Test checkpoints from `BROT_TEST_CHECKPOINT`, read in debug builds only
@@ -85,6 +89,8 @@ enum AtCheckpoint {
 #[derive(Debug, Default, Clone)]
 pub struct EnvCheckpoints {
     target: Option<(Checkpoint, AtCheckpoint)>,
+    /// `BROT_TEST_CHECKPOINT_RESUME`, for `wait`.
+    resume: Option<PathBuf>,
 }
 
 impl EnvCheckpoints {
@@ -93,7 +99,9 @@ impl EnvCheckpoints {
     pub fn from_env() -> Self {
         #[cfg(debug_assertions)]
         {
-            Self::parse(std::env::var("BROT_TEST_CHECKPOINT").ok().as_deref())
+            let mut e = Self::parse(std::env::var("BROT_TEST_CHECKPOINT").ok().as_deref());
+            e.resume = std::env::var_os("BROT_TEST_CHECKPOINT_RESUME").map(PathBuf::from);
+            e
         }
         #[cfg(not(debug_assertions))]
         {
@@ -109,11 +117,15 @@ impl EnvCheckpoints {
                 "pause" => AtCheckpoint::Pause,
                 "sigint" => AtCheckpoint::Sigint,
                 "sigterm" => AtCheckpoint::Sigterm,
+                "wait" => AtCheckpoint::Wait,
                 _ => return None,
             };
             Some((name.parse().ok()?, action))
         });
-        Self { target }
+        Self {
+            target,
+            resume: None,
+        }
     }
 }
 
@@ -132,6 +144,15 @@ impl CheckpointPort for EnvCheckpoints {
                 };
                 let sent = rustix::process::kill_process(rustix::process::getpid(), sig);
                 assert!(sent.is_ok(), "sending {sig:?} to this process failed");
+            }
+            Some((point, AtCheckpoint::Wait)) if point == at => {
+                let started = std::time::Instant::now();
+                while !self.resume.as_deref().is_some_and(Path::exists) {
+                    if started.elapsed() > std::time::Duration::from_secs(60) {
+                        std::process::abort();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
             }
             _ => {}
         }

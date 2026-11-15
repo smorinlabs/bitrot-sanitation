@@ -290,12 +290,291 @@ pub fn lines(p: &PlanView) -> Vec<String> {
     out
 }
 
+/// `s` with every occurrence of `old` that is not followed by a digit
+/// replaced by `new` (`refs/brot/backup/9/1` never matches inside
+/// `refs/brot/backup/9/10`).
+fn swap(s: &str, old: &str, new: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find(old) {
+        let after = &rest[i + old.len()..];
+        out.push_str(&rest[..i]);
+        if after.starts_with(|c: char| c.is_ascii_digit()) {
+            out.push_str(old);
+        } else {
+            out.push_str(new);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The plan's backup-ref attempt, `refs/brot/backup/<obj-id>/<k>`.
+fn backup_base(plan: &CleanPlan) -> Option<String> {
+    let first = plan
+        .backup_refs
+        .first()
+        .map(|r| r.name.as_str())
+        .or_else(|| {
+            plan.effects.iter().find_map(|e| match e {
+                Effect::GitBranchDeleteLocal { backup_ref, .. } => Some(backup_ref.as_str()),
+                _ => None,
+            })
+        })?;
+    Some(first.split(".private/").next().unwrap_or(first).to_owned())
+}
+
+/// Give `before` the backup-ref attempt number `now` uses, when the two
+/// differ only in `<k>` for the same object: the step-10b repeat inside an
+/// effect runs after this clean's own backup-ref transaction, which makes
+/// the next free `<k>` one higher. Names only; every target, ref and list
+/// is still compared.
+pub fn renumber_backups(before: &mut CleanPlan, now: &CleanPlan) {
+    let (Some(old), Some(new)) = (backup_base(before), backup_base(now)) else {
+        return;
+    };
+    let object = |b: &str| b.rsplit_once('/').map(|(o, _)| o.to_owned());
+    if old == new || object(&old) != object(&new) {
+        return;
+    }
+    let f = |s: &mut String| *s = swap(s, &old, &new);
+    for r in &mut before.backup_refs {
+        f(&mut r.name);
+    }
+    for e in &mut before.effects {
+        match e {
+            Effect::GitBackupRefs { refs, .. } => refs.iter_mut().for_each(|r| f(&mut r.name)),
+            Effect::GitBranchDeleteLocal { backup_ref, .. } => f(backup_ref),
+            _ => {}
+        }
+    }
+    if let Some(g) = &mut before.git {
+        g.refs.iter_mut().for_each(f);
+    }
+    if let Some(c) = &mut before.lists.restore_command {
+        f(c);
+    }
+}
+
+/// The first way `now` differs from the plan that was shown (`before`), in
+/// words a person can act on; `None` when the two are equal.
+#[must_use]
+pub fn first_difference(before: &CleanPlan, now: &CleanPlan) -> Option<String> {
+    if before == now {
+        return None;
+    }
+    let key = |r: &super::model::BackupRef| r.source_ref.clone().unwrap_or_else(|| r.name.clone());
+    let what = |k: &str| {
+        if k == "HEAD" {
+            "HEAD".to_owned()
+        } else {
+            format!("the ref {k}")
+        }
+    };
+    for r in &now.backup_refs {
+        match before.backup_refs.iter().find(|b| key(b) == key(r)) {
+            None => {
+                return Some(format!(
+                    "a private ref was created since the plan was shown: {} at {}",
+                    key(r),
+                    r.target
+                ));
+            }
+            Some(b) if b.target != r.target => {
+                return Some(format!(
+                    "{} moved since the plan was shown: {} -> {}",
+                    what(&key(r)),
+                    b.target,
+                    r.target
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(b) = before
+        .backup_refs
+        .iter()
+        .find(|b| !now.backup_refs.iter().any(|r| key(r) == key(b)))
+    {
+        return Some(format!(
+            "{} was deleted since the plan was shown",
+            what(&key(b))
+        ));
+    }
+    for (e0, e1) in before.effects.iter().zip(&now.effects) {
+        if let (
+            Effect::GitBranchDeleteLocal {
+                branch_ref, sha: a, ..
+            },
+            Effect::GitBranchDeleteLocal { sha: b, .. },
+        ) = (e0, e1)
+            && a != b
+        {
+            return Some(format!(
+                "{branch_ref} moved since the plan was shown: {a} -> {b}"
+            ));
+        }
+    }
+    let lists: [(&[String], &[String], &str, &str); 4] = [
+        (
+            &before.lists.dirty,
+            &now.lists.dirty,
+            "a file was modified or created since the plan was shown",
+            "a file the plan listed as modified or untracked is not any more",
+        ),
+        (
+            &before.lists.staged,
+            &now.lists.staged,
+            "a path was staged since the plan was shown",
+            "a path the plan listed as staged is not any more",
+        ),
+        (
+            &before.lists.submodule_commits,
+            &now.lists.submodule_commits,
+            "a submodule commit on no remote appeared since the plan was shown",
+            "a submodule commit the plan listed is no longer unpushed",
+        ),
+        (
+            &before.lists.ignored,
+            &now.lists.ignored,
+            "a file git ignores was created since the plan was shown",
+            "a file git ignores that the plan listed is gone",
+        ),
+    ];
+    for (b, n, added, removed) in lists {
+        if let Some(x) = n.iter().find(|x| !b.contains(x)) {
+            return Some(format!("{added}: {x}"));
+        }
+        if let Some(x) = b.iter().find(|x| !n.contains(x)) {
+            return Some(format!("{removed}: {x}"));
+        }
+    }
+    if before.lists.restore_command != now.lists.restore_command {
+        return Some(format!(
+            "the command that brings it back changed: {}",
+            now.lists.restore_command.as_deref().unwrap_or("none")
+        ));
+    }
+    let names = |p: &CleanPlan| {
+        p.backup_refs
+            .iter()
+            .map(|r| r.name.clone())
+            .collect::<Vec<_>>()
+    };
+    if names(before) != names(now) {
+        return Some(format!(
+            "the backup refs would be named differently: {} instead of {}",
+            names(now).join(", "),
+            names(before).join(", ")
+        ));
+    }
+    let field = if before.effects != now.effects {
+        "effects"
+    } else if before.roots != now.roots {
+        "roots"
+    } else if before.captures != now.captures {
+        "captures"
+    } else if before.git != now.git {
+        "git footprint"
+    } else if before.mode != now.mode {
+        "mode"
+    } else {
+        "order of its lists"
+    };
+    Some(format!(
+        "the plan's {field} changed since the plan was shown"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::clean::model::{AreaKind, PlannedCapture, Root};
+    use crate::clean::model::{BackupRef, GitFootprint};
     use crate::clean::overrides::gate;
     use crate::config::DeleteMode;
+
+    fn wt_plan(k: u32, private: &[(&str, &str)], dirty: &[&str]) -> CleanPlan {
+        let base = format!("refs/brot/backup/9/{k}");
+        let mut refs = vec![BackupRef {
+            name: base.clone(),
+            target: "aaa".into(),
+            source_ref: Some("HEAD".into()),
+        }];
+        for (n, sha) in private {
+            refs.push(BackupRef {
+                name: format!("{base}.private/{}", n.trim_start_matches("refs/")),
+                target: (*sha).into(),
+                source_ref: Some((*n).into()),
+            });
+        }
+        let mut p = CleanPlan::only(Effect::GitBackupRefs {
+            common_dir: PathBuf::from("/r/wt"),
+            refs: refs.clone(),
+        });
+        p.backup_refs = refs;
+        p.git = Some(GitFootprint {
+            common_dir: PathBuf::from("/r/.git"),
+            refs: p.backup_refs.iter().map(|r| r.name.clone()).collect(),
+            ..GitFootprint::default()
+        });
+        p.lists.dirty = dirty.iter().map(|d| (*d).to_owned()).collect();
+        p.lists.restore_command = Some(format!("git worktree add /r/wt {base}"));
+        p
+    }
+
+    /// Review finding B2: every difference is named in words; the
+    /// renumbering after this clean's own transaction is not a difference,
+    /// but a changed target still is.
+    #[test]
+    fn b2_plan_differences_are_named_and_renumbering_is_not_one() {
+        let shown = wt_plan(1, &[], &[]);
+        assert_eq!(first_difference(&shown, &shown.clone()), None);
+        let late = wt_plan(1, &[("refs/worktree/late", "bbb")], &[]);
+        assert_eq!(
+            first_difference(&shown, &late).unwrap(),
+            "a private ref was created since the plan was shown: refs/worktree/late at bbb"
+        );
+        assert!(
+            first_difference(&late, &shown)
+                .unwrap()
+                .contains("refs/worktree/late was deleted")
+        );
+        let mut moved = shown.clone();
+        moved.backup_refs[0].target = "ccc".into();
+        assert_eq!(
+            first_difference(&shown, &moved).unwrap(),
+            "HEAD moved since the plan was shown: aaa -> ccc"
+        );
+        let dirty = wt_plan(1, &[], &["new.txt"]);
+        assert_eq!(
+            first_difference(&shown, &dirty).unwrap(),
+            "a file was modified or created since the plan was shown: new.txt"
+        );
+        // The next attempt number, and only that: equal after renumbering.
+        let next = wt_plan(2, &[], &[]);
+        assert!(first_difference(&shown, &next).is_some());
+        let mut before = shown.clone();
+        renumber_backups(&mut before, &next);
+        assert_eq!(first_difference(&before, &next), None);
+        let mut before = shown.clone();
+        let next_moved = {
+            let mut p = wt_plan(2, &[], &[]);
+            p.backup_refs[0].target = "ddd".into();
+            p
+        };
+        renumber_backups(&mut before, &next_moved);
+        assert!(
+            first_difference(&before, &next_moved)
+                .unwrap()
+                .contains("HEAD moved")
+        );
+        assert_eq!(
+            swap("refs/brot/backup/9/10 x", "refs/brot/backup/9/1", "R"),
+            "refs/brot/backup/9/10 x"
+        );
+    }
 
     /// P05-TS08 and P05-TS19: the dry run's view equals the executed one
     /// except for the quarantine `<n>`; a type without a mode prints `mode:
