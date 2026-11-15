@@ -62,7 +62,10 @@ pub(crate) fn find_entry(
         )),
         _ => Err(BrotError::new(
             ErrorCode::ExternalTool,
-            format!("more than one entry under {} names {listed}", root.display()),
+            format!(
+                "more than one entry under {} names {listed}",
+                root.display()
+            ),
         )),
     }
 }
@@ -150,8 +153,7 @@ pub(crate) fn modules_not_empty(
     at: &dyn FsAtPort,
     entry: &Path,
 ) -> Result<Option<&'static str>, BrotError> {
-    let dir =
-        OpenDir::open(at, entry).map_err(|e| io_err("opening the worktree's entry", &e))?;
+    let dir = OpenDir::open(at, entry).map_err(|e| io_err("opening the worktree's entry", &e))?;
     let name = OsStr::new("modules");
     let stat = match at.stat_at(dir.id(), name) {
         Ok(s) => s,

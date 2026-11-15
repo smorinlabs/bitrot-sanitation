@@ -49,10 +49,10 @@ pub(crate) fn check_with(
     if let Some(h) = &head {
         shas.insert(0, h.as_str());
     }
-    if !shas.is_empty() {
-        if let Some(r) = completeness(&target.common, &shas, ports)? {
-            refusals.push(r);
-        }
+    if !shas.is_empty()
+        && let Some(r) = completeness(&target.common, &shas, ports)?
+    {
+        refusals.push(r);
     }
     // 2. unborn-head.
     if head.is_none() {
@@ -278,12 +278,20 @@ fn dir_identity(at: &dyn FsAtPort, path: &Path) -> io::Result<Option<FileId>> {
     }
 }
 
+/// A `NotADirectory` answer as "no identity".
+fn lenient<T>(r: io::Result<Option<T>>) -> io::Result<Option<T>> {
+    match r {
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => Ok(None),
+        other => other,
+    }
+}
+
 /// The one matcher of a `git worktree list` entry to the object's path `p`
 /// (a `realpath`). The listed text matches when it is `p`; when it names
 /// the same directory as `p` (`(st_dev, st_ino)`); or, when either is
 /// absent, when both parents are the same directory and the final
-/// components are equal. Any other I/O error is an error: no answer is a
-/// stop.
+/// components are equal. A listed text through a symbolic link matches
+/// only exactly. Any other I/O error is an error: no answer is a stop.
 ///
 /// # Errors
 /// An I/O error other than not-found.
@@ -295,12 +303,15 @@ pub(crate) fn same_worktree(at: &dyn FsAtPort, listed: &str, p: &Path) -> io::Re
     if !l.is_absolute() {
         return Ok(false);
     }
-    if let (Some(a), Some(b)) = (stat_path(at, l)?, stat_path(at, p)?) {
+    // The listed text may hold a symbolic link where the handle-relative
+    // port does not follow one: that text then has no identity here, and
+    // only the exact comparison can match it (git records `realpath`s).
+    if let (Some(a), Some(b)) = (lenient(stat_path(at, l))?, stat_path(at, p)?) {
         return Ok(a.kind == FileKind::Dir && b.kind == FileKind::Dir && a.id == b.id);
     }
     match (l.parent(), p.parent(), l.file_name(), p.file_name()) {
         (Some(lp), Some(pp), Some(ln), Some(pn)) if ln == pn => {
-            match (dir_identity(at, lp)?, dir_identity(at, pp)?) {
+            match (lenient(dir_identity(at, lp))?, dir_identity(at, pp)?) {
                 (Some(a), Some(b)) => Ok(a == b),
                 _ => Ok(false),
             }
@@ -369,18 +380,17 @@ impl Target {
         };
         let path = field("path")?;
         let common = field("repo")?;
-        let live = match stat_path(ports.at, &path)
-            .map_err(|e| io_err("checking the worktree", &e))?
-        {
-            None => false,
-            Some(s) if s.kind == FileKind::Dir => true,
-            Some(_) => {
-                return Err(BrotError::new(
-                    ErrorCode::TargetChanged,
-                    format!("{} is no longer a directory", path.display()),
-                ));
-            }
-        };
+        let live =
+            match stat_path(ports.at, &path).map_err(|e| io_err("checking the worktree", &e))? {
+                None => false,
+                Some(s) if s.kind == FileKind::Dir => true,
+                Some(_) => {
+                    return Err(BrotError::new(
+                        ErrorCode::TargetChanged,
+                        format!("{} is no longer a directory", path.display()),
+                    ));
+                }
+            };
         let list = list_worktrees(ports.git, &common)?;
         let Some(i) = find_listed(ports.at, &list, &path)? else {
             return Err(BrotError::new(
@@ -674,7 +684,12 @@ pub(crate) fn submodules(ports: &CheckPorts<'_>, p: &Path) -> Result<Submodules,
                 continue;
             }
             let name = sub_rel.display().to_string();
-            let out = run_ok(git, &sub, None, &["rev-list", "--all", "--not", "--remotes"])?;
+            let out = run_ok(
+                git,
+                &sub,
+                None,
+                &["rev-list", "--all", "--not", "--remotes"],
+            )?;
             for c in lines(&out.stdout) {
                 found.unpushed.push(format!("{name}: {c}"));
             }
@@ -774,3 +789,6 @@ pub(crate) fn is_object_name(s: &str) -> bool {
 pub(crate) fn io_err(what: &str, e: &io::Error) -> BrotError {
     BrotError::new(ErrorCode::Io, format!("{what}: {e}"))
 }
+
+#[cfg(test)]
+mod tests;

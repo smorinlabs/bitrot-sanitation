@@ -117,7 +117,12 @@ fn restore_command(t: &Target, base: &str, private: &[(String, String)]) -> Stri
         let backup = format!("{base}.private/{rest}");
         cmd.push_str(" && ");
         cmd.push_str(&shell_words::join([
-            "git", "-C", &path, "update-ref", name, &backup,
+            "git",
+            "-C",
+            &path,
+            "update-ref",
+            name,
+            &backup,
         ]));
     }
     cmd

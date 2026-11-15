@@ -6,13 +6,13 @@
 //! paths exist.
 
 use super::Step;
+use crate::clean::Checkpoint;
 use crate::clean::git::worktree_checks::{
     failed, find_listed, list_worktrees, same_worktree, stat_path,
 };
 use crate::clean::model::{
     ApprovedPlan, CleanOutcome, Effect, End, ExecFailure, PhaseMarker, RefusalKey, TypeCheck,
 };
-use crate::clean::Checkpoint;
 use crate::error::{BrotError, ErrorCode};
 use crate::ports::{GitCall, GitClass, GitEnd};
 use crate::types::ExecCx;
@@ -123,7 +123,9 @@ pub(super) fn run(
     let after = list_worktrees(git, common_dir).map_err(|e| unknown(e.message))?;
     let mut still = false;
     for l in &after {
-        if l.path == listed || same_worktree(at, &l.path, path).map_err(|e| unknown(e.to_string()))? {
+        if l.path == listed
+            || same_worktree(at, &l.path, path).map_err(|e| unknown(e.to_string()))?
+        {
             still = true;
         }
     }
