@@ -1668,6 +1668,91 @@ fn t13_step_10b_refuses_an_answer_that_went_stale_during_the_prompt() {
     );
 }
 
+/// P09 review m5 (coordinator decision): T13 holds per blocker. Blocker A
+/// is stale at stage 7 and the override clears it, so the `override`
+/// action records A; blocker B is fresh at stage 7 and goes stale while
+/// the prompt is open. Step 10b reads both from the store again and
+/// refuses with `BROT509`, naming B and not A.
+#[test]
+fn t13_step_10b_honours_the_override_only_for_the_blockers_it_cleared() {
+    use crate::model::BlockerState::Satisfied;
+    let (w, id) = unevaluated(Satisfied, Some(20 * 60));
+    let at = crate::model::format_ts(
+        crate::ports::Clock::now(&w.cw.clock)
+            .checked_sub(jiff::SignedDuration::from_secs(9 * 60))
+            .unwrap(),
+    );
+    let b = store::write(&*w.store, |tx| {
+        let b = tx.insert_blocker(
+            id,
+            &crate::model::NewBlocker {
+                kind: crate::model::BlockerKind::Checked,
+                condition: Some(crate::model::ConditionKind::CloudGone),
+                reference: Some("gcp/p/r/t/b".to_owned()),
+                text: None,
+            },
+            None,
+            "2026-01-01T00:00:00Z",
+        )?;
+        tx.record_evaluation(b, "true", Satisfied, &at)?;
+        Ok(b)
+    })
+    .unwrap();
+    let a = store::read(&*w.store, |r| r.blockers(Some(id)))
+        .unwrap()
+        .into_iter()
+        .map(|x| x.id)
+        .find(|x| *x != b)
+        .unwrap();
+    *w.answer.lock().unwrap() = Some(true);
+    *w.prompt_takes.lock().unwrap() = Some(jiff::SignedDuration::from_secs(120));
+    let forced = Flags {
+        tty: true,
+        ..cleared(&[UNEVALUATED])
+    };
+    let e = match w.clean_one(id, &forced) {
+        Err(e) => e,
+        Ok(r) => r.error.expect("refused"),
+    };
+    assert_eq!(e.code, ErrorCode::TargetChanged, "{e:?}");
+    assert!(e.message.contains(&format!("{b} (")), "{e:?}");
+    assert!(!e.message.contains(&format!("{a} (")), "{e:?}");
+    assert_eq!(w.row(id).status, Status::Active, "released, not cleaned");
+    assert_eq!(w.claims(), 0);
+    let o = w.actions(id, Action::Override);
+    assert_eq!(o.len(), 1);
+    assert_eq!(
+        o[0]["unevaluated_blockers"],
+        serde_json::json!([a.to_string()])
+    );
+
+    // Read from the store, not from the stage-2 snapshot: a fresh blocker
+    // evaluated again during the prompt with no answer is stale at step
+    // 10b, with no time passing.
+    let (w, id) = unevaluated(Satisfied, Some(60));
+    let b = store::read(&*w.store, |r| r.blockers(Some(id))).unwrap()[0].id;
+    let now = crate::model::format_ts(crate::ports::Clock::now(&w.cw.clock));
+    w.on_prompt(move |s| {
+        store::write(s, |tx| tx.record_evaluation(b, "unknown", Satisfied, &now)).unwrap();
+    });
+    let e = match w.clean_one(
+        id,
+        &Flags {
+            tty: true,
+            ..Flags::default()
+        },
+    ) {
+        Err(e) => e,
+        Ok(r) => r.error.expect("refused"),
+    };
+    assert_eq!(e.code, ErrorCode::TargetChanged, "{e:?}");
+    assert!(
+        e.message.contains("with no answer (result unknown)"),
+        "{e:?}"
+    );
+    assert_eq!(w.row(id).status, Status::Active);
+}
+
 /// P06 review M1: an open blocker of that kind still refuses at stage 3,
 /// and no override clears it; a print-only plan is not affected.
 #[test]
