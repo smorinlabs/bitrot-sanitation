@@ -56,18 +56,19 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!("migrations/002_action_log_no_replace.sql")),
         M::up(include_str!("migrations/003_fk_indexes.sql")),
         M::up(include_str!("migrations/004_clean_claims.sql")),
+        M::up(include_str!("migrations/005_action_log_action_id.sql")),
     ])
 }
 
 /// The schema version this binary migrates to.
 #[must_use]
 pub fn latest_version() -> usize {
-    4
+    5
 }
 
 /// The oldest schema version whose rows fit the latest unchanged:
-/// migrations 2 and 3 add only a trigger and indexes, and migration 4 adds
-/// a table and nullable columns, so an export from v1, v2 or v3 imports as
+/// migrations 2, 3 and 5 add only a trigger and indexes, and migration 4
+/// adds a table and nullable columns, so an export from v1 to v4 imports as
 /// it is.
 pub const ROWS_FIT_FROM: i64 = 1;
 

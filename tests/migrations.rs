@@ -8,6 +8,10 @@ use bitrot_sanitation::sqlite::{SqliteStore, latest_version};
 use bitrot_sanitation_core::ErrorCode;
 use rusqlite::Connection;
 
+/// What migration 5 adds, taken away again: turns a fresh database into a
+/// v4 one (design §3.2 "Migration 5").
+const UNDO_V5: &str = "DROP INDEX action_log_action_id;";
+
 /// What migration 4 adds, taken away again: turns a fresh database into a
 /// v3 one (design §3.2 "Migration 4").
 const UNDO_V4: &str = "DROP INDEX quarantine_items_one_live; DROP TABLE clean_claims; \
@@ -60,6 +64,7 @@ fn a_v1_database_upgrades_to_latest() {
     let db = support::fresh_db("v1");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V5).unwrap();
     conn.execute_batch(UNDO_V4).unwrap();
     conn.execute_batch(
         "DROP TRIGGER action_log_no_replace; DROP INDEX notes_object_id; \
@@ -100,6 +105,7 @@ fn a_v2_database_upgrades_to_v3_with_a_backup() {
     let db = support::fresh_db("v2");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V5).unwrap();
     conn.execute_batch(UNDO_V4).unwrap();
     conn.execute_batch(
         "DROP INDEX IF EXISTS notes_object_id; DROP INDEX IF EXISTS object_links_dst; \
@@ -216,6 +222,7 @@ fn a_v3_database_upgrades_to_v4_with_a_backup() {
     let db = support::fresh_db("v3");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V5).unwrap();
     conn.execute_batch(UNDO_V4).unwrap();
     conn.execute_batch(
         "INSERT INTO objects VALUES (1,'file',NULL,'file:/w/a','{\"path\":\"/w/a\"}','cleaned',\
@@ -229,7 +236,7 @@ fn a_v3_database_upgrades_to_v4_with_a_backup() {
     drop(conn);
 
     drop(SqliteStore::open(&db).unwrap());
-    assert_eq!(user_version(&db), 4);
+    assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
     let conn = Connection::open(&db).unwrap();
     let columns = |table: &str| -> Vec<String> {
         let mut stmt = conn
@@ -290,6 +297,52 @@ fn a_v3_database_upgrades_to_v4_with_a_backup() {
             .to_str()
             .unwrap()
             .starts_with("brot-v3-")),
+        "{backups:?}"
+    );
+}
+
+/// The plan of the query `newest_action` runs (src/sqlite.rs), joined.
+fn newest_action_plan(conn: &Connection) -> String {
+    conn.prepare(
+        "EXPLAIN QUERY PLAN SELECT * FROM action_log \
+         WHERE action = 'import' ORDER BY id DESC LIMIT 1",
+    )
+    .expect("prepare the plan")
+    .query_map([], |r| r.get::<_, String>(3))
+    .expect("run the plan")
+    .collect::<Result<Vec<_>, _>>()
+    .expect("read the plan")
+    .join("; ")
+}
+
+/// P09 review m1: a v4 database (as released in 0.6.0) gains migration 5,
+/// the `action_log_action_id` index, with a v4 backup taken first; the
+/// newest action of a kind is then a seek, not a scan of the action log.
+#[test]
+fn a_v4_database_upgrades_to_v5_with_a_backup() {
+    let db = support::fresh_db("v4");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V5).unwrap();
+    conn.execute_batch("PRAGMA user_version = 4;").unwrap();
+    assert_eq!(newest_action_plan(&conn), "SCAN action_log");
+    drop(conn);
+
+    drop(SqliteStore::open(&db).unwrap());
+    assert_eq!(user_version(&db), 5);
+    let conn = Connection::open(&db).unwrap();
+    assert_eq!(
+        newest_action_plan(&conn),
+        "SEARCH action_log USING INDEX action_log_action_id (action=?)"
+    );
+    let backups = support::files_in(&db.parent().unwrap().join("backups"));
+    assert!(
+        backups.iter().any(|b| b
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("brot-v4-")),
         "{backups:?}"
     );
 }
