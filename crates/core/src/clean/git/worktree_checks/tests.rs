@@ -455,7 +455,8 @@ fn ts25_staged_changes_in_the_entry_refuse_with_dirty_tree() {
 
 #[test]
 fn ts25_a_modules_directory_that_is_not_empty_refuses_with_submodules() {
-    let cases: [(&str, fn(&ContractWorld)); 4] = [
+    type Setup = fn(&ContractWorld);
+    let cases: [(&str, Setup); 4] = [
         ("an entry", |w| {
             w.fs.dir(format!("{ENTRY}/modules/sub"));
         }),
@@ -574,8 +575,7 @@ fn t13_the_live_plan_backs_up_head_and_private_refs_in_the_worktree_then_removes
         .git_run
         .calls()
         .into_iter()
-        .filter(|c| c.args[0] == "status")
-        .last()
+        .rfind(|c| c.args[0] == "status")
         .unwrap();
     assert!(st.args.iter().any(|a| a == "--ignored=matching"));
     assert!(w.git_run.calls().iter().all(|c| c.class == GitClass::Read));
