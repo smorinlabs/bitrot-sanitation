@@ -12,8 +12,8 @@
 //! quarantine area), a primary repository root (its `.git` is a
 //! directory), and any path inside such a `.git` directory. A project
 //! `.brot/` directory is protected only when this run loaded its config:
-//! it is then one of `CleanEnv::config_paths`, a prefix entry (owner
-//! decision 2026-11-15, P14); any other directory named `.brot` is
+//! it comes from `Config::sources`, a prefix entry (owner decision
+//! 2026-11-15, P14; review M1); any other directory named `.brot` is
 //! ordinary. `deny.unprotect` lifts an exact entry, and for a
 //! primary repository root also the paths inside its git directory; it
 //! never lifts `/`, `$HOME` or the database files.
@@ -356,8 +356,9 @@ impl DenyList {
     /// Build the effective list for one run.
     ///
     /// # Errors
-    /// An entry cannot be expanded (`BROT203`); a path of `env` that is not
-    /// absolute (`BROT000`), because a built-in entry would be lost.
+    /// An entry cannot be expanded (`BROT203`); a path of `env` or of
+    /// `config.sources` that is not absolute (`BROT000`), because a
+    /// built-in entry would be lost.
     pub fn build(env: &CleanEnv, config: &Config) -> Result<Self, BrotError> {
         let required = [&env.home, &env.data_dir, &env.db_dir, &env.db_file];
         // The files this run's configuration load used (review M1, P14).
