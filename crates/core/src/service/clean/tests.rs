@@ -1047,3 +1047,55 @@ fn ts15_the_lock_and_its_directory() {
     assert!(w.cw.locks.log().is_empty());
     assert_eq!(w.row(id).status, Status::Active);
 }
+
+/// P05-TS07: under a cleared `dirty-tree`, the plan lists the files that
+/// will be deleted in the dry run and in the real run alike (one
+/// `CleanResult.plan`, which `table`, `json` and `jsonl` all print).
+#[test]
+fn ts07_the_plan_lists_appear_in_the_dry_run_and_the_real_run() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    let mut plan = CleanPlan::only(Effect::MarkOnly);
+    plan.lists.dirty = vec!["src/new.rs".to_owned()];
+    plan.lists.ignored = vec!["target/".to_owned()];
+    w.script().plan = plan;
+    w.script().checks = VecDeque::from([vec![RefusalKey::DirtyTree]]);
+    let f = cleared(&[RefusalKey::DirtyTree]);
+    let d = w
+        .clean_one(
+            id,
+            &Flags {
+                dry_run: true,
+                ..f.clone()
+            },
+        )
+        .unwrap();
+    let r = w.clean_one(id, &f).unwrap();
+    for p in [d.plan.unwrap(), r.plan.unwrap()] {
+        assert_eq!(p.dirty, ["src/new.rs"]);
+        assert_eq!(p.ignored, ["target/"]);
+        let lines = crate::clean::plan_view::lines(&p);
+        assert!(lines.contains(&"  modified or untracked, deleted: src/new.rs".to_owned()));
+        let json = serde_json::to_value(&p).unwrap();
+        assert_eq!(json["dirty"], serde_json::json!(["src/new.rs"]));
+    }
+}
+
+/// P05-TS08: a dry run at a terminal without `--yes` never prompts and
+/// never fails with `BROT205`.
+#[test]
+fn ts08_a_dry_run_at_a_terminal_never_prompts() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    let r = w
+        .clean_one(
+            id,
+            &Flags {
+                dry_run: true,
+                ..tty()
+            },
+        )
+        .unwrap();
+    assert_eq!(r.outcome, "planned");
+    assert!(w.prompts.lock().unwrap().is_empty());
+}
