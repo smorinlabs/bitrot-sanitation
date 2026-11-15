@@ -153,7 +153,8 @@ impl FakeGitRun {
 
     /// Apply one `update-ref --stdin` transaction atomically: `option
     /// no-deref`, `start`, `prepare`, `commit`, `verify <ref> <old>`,
-    /// `create <ref> <new>` and `delete <ref> <old>`.
+    /// `create <ref> <new>` and `delete <ref> <old>`. Two updates of one
+    /// ref fail the whole transaction, as in real git.
     fn update_refs(&self, cwd: &Path, stdin: &[u8]) -> GitOutput {
         let fail = |msg: String| GitOutput {
             end: GitEnd::Exit(128),
@@ -163,8 +164,19 @@ impl FakeGitRun {
         let mut all = self.refs.lock().expect("fake git run lock");
         let mut refs = all.get(cwd).cloned().unwrap_or_default();
         let text = String::from_utf8_lossy(stdin);
+        // Real git refuses a transaction that updates one ref twice
+        // ("multiple updates for ref … not allowed"), a `verify` included.
+        let mut seen: Vec<String> = Vec::new();
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let words: Vec<&str> = line.split_whitespace().collect();
+            if let ["verify" | "create" | "delete", name, ..] = words.as_slice() {
+                if seen.iter().any(|n| n == name) {
+                    return fail(format!(
+                        "fatal: prepare: multiple updates for ref '{name}' not allowed"
+                    ));
+                }
+                seen.push((*name).to_owned());
+            }
             match words.as_slice() {
                 ["option", "no-deref"] | ["start"] | ["prepare"] | ["commit"] => {}
                 ["verify", name, old] => {
@@ -278,8 +290,8 @@ mod tests {
     #[test]
     fn update_ref_transactions_are_atomic() {
         let g = FakeGitRun::new();
-        g.repo("/r", &[("refs/heads/b", "s1")]);
-        let tx = b"option no-deref\nstart\ncreate refs/brot/backup/1/1 s1\nverify refs/heads/b s1\noption no-deref\ndelete refs/heads/b s1\nprepare\ncommit\n";
+        g.repo("/r", &[("refs/heads/b", "s1"), ("HEAD", "s1")]);
+        let tx = b"start\nverify HEAD s1\ncreate refs/brot/backup/1/1 s1\noption no-deref\ndelete refs/heads/b s1\nprepare\ncommit\n";
         assert!(
             g.run(&call(&["update-ref", "--stdin"], Some(tx)))
                 .unwrap()
@@ -287,7 +299,10 @@ mod tests {
         );
         assert_eq!(
             g.refs("/r").into_iter().collect::<Vec<_>>(),
-            [("refs/brot/backup/1/1".to_owned(), "s1".to_owned())]
+            [
+                ("HEAD".to_owned(), "s1".to_owned()),
+                ("refs/brot/backup/1/1".to_owned(), "s1".to_owned())
+            ]
         );
         // The backup ref exists now: create-only refuses, and nothing changes.
         g.repo(
@@ -298,6 +313,19 @@ mod tests {
         let out = g.run(&call(&["update-ref", "--stdin"], Some(tx))).unwrap();
         assert!(!out.success());
         assert!(g.refs("/r").contains_key("refs/heads/c"));
+    }
+
+    /// As real git: one ref updated twice (`verify` and `delete` of the
+    /// same branch) fails the transaction, and nothing changes.
+    #[test]
+    fn two_updates_of_one_ref_fail_the_transaction() {
+        let g = FakeGitRun::new();
+        g.repo("/r", &[("refs/heads/b", "s1")]);
+        let tx = b"start\ncreate refs/brot/backup/1/1 s1\noption no-deref\nverify refs/heads/b s1\noption no-deref\ndelete refs/heads/b s1\nprepare\ncommit\n";
+        let out = g.run(&call(&["update-ref", "--stdin"], Some(tx))).unwrap();
+        assert!(!out.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("multiple updates"));
+        assert_eq!(g.refs("/r").len(), 1);
     }
 
     /// A sequence answers call by call and repeats its last answer; a hook
