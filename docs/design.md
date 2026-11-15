@@ -1172,7 +1172,7 @@ Only a row with `verified_at` ever becomes `held`. Any failure before that takes
 - `object restore` moves it back with an exclusive rename within that volume. `quarantine purge` and `hard` work in a beside-item area as they do in the central area, and so do the identity check and recovery (§8.3).
 - The plan, the result of the clean and `quarantine list` say which area holds the item.
 - Such an item shares the fate of its volume (§9.6).
-- FR-DEL-14 asks for a copy to the central area, then a verification, then the deletion of the source. That copy is deferred to a later project (§9.7).
+- FR-DEL-14 asks for a copy to the central area, then a verification, then the deletion of the source. That copy is deferred (§9.7); project P10, which was to build it, is retired (owner decision 2026-11-15).
 
 **Tried and not tried.** Observed on 2026-11-14 on macOS 27.2 (APFS), in scratch directories:
 - Plain `rename(2)` replaced an empty directory silently; only the exclusive form refused every collision.
