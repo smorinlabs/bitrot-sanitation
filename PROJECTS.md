@@ -298,7 +298,7 @@ no checked blockers to evaluate in scope
 
 ---
 
-## [~] Project P05: Safe delete for local and git-remote types (v0.5.0)
+## [x] Project P05: Safe delete for local and git-remote types (v0.5.0)
 **Goal/Requirement**: The full sanity-pass and clean pipeline for files, directories, worktrees, local branches and PRs, with quarantine, trash, and hard modes. For a remote branch, `object clean` prints the leased push for a person to run.
 - Requirements: FR-OBJ-4c, 7c; FR-DEL-1 to FR-DEL-14 (including 3a); NFR-2 (git-remote cleanup). Two parts are deferred by the owner's decision of 2026-11-14 and are departures in design §9.7: the cross-volume copy of FR-DEL-14 (project P10) and the delete of a remote branch of FR-DEL-7 (project P11).
 - Design: §2 (status rules), §3.2 (migration 4), §6.2, §6.3, §8.3 (recovery by phase markers, `--assume-lost`), §9 (with the §9.0 threat model and owner decisions), §12 (`--assume-lost`, `quarantine purge <id>`), §13 (deny list, mounts, modes, quarantine areas, project-config limits), §14 (`BROT509`), §18 (V10, V12, V13, V16).
