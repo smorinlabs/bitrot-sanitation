@@ -270,6 +270,9 @@ impl Services<'_> {
                 parent_path.display()
             )));
         }
+        if let Some(code) = ports.signals.pending() {
+            return Err(BrotError::new(code, "interrupted; nothing was restored"));
+        }
         // Signals are deferred from the first marker to the final commit.
         let _defer = ports.signals.defer();
         let now = self.now();
@@ -558,10 +561,14 @@ impl Services<'_> {
         }
         for row in &chosen {
             if let Some(code) = ports.signals.pending() {
-                return Err(BrotError::new(
-                    code,
-                    "interrupted; the remaining rows were not purged",
+                // The rows already purged stay in the report; the rest are
+                // skipped with the signal's code.
+                report.skipped.push((
+                    row.object_id,
+                    code.as_str(),
+                    "interrupted before this row".to_owned(),
                 ));
+                continue;
             }
             match self.purge_one(caller, row, ports) {
                 Ok(left) => {

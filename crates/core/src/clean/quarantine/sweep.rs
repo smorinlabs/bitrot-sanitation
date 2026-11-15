@@ -52,6 +52,14 @@ pub fn run(
     read: &dyn StoreRead,
 ) -> Result<SweepReport, BrotError> {
     ports.checkpoints.reach(Checkpoint::BeforeSweep);
+    // The area-marker lock, exclusive, before the first store read: the
+    // check that no live row records an area ID and the removal of its
+    // marker then both run under it. Without it no marker is removed.
+    let areas_lock = ports
+        .locks
+        .try_lock(LockName::Areas, LockMode::Exclusive)
+        .ok()
+        .flatten();
     let machine_id = read.machine_id()?;
     let live = read.quarantine_items(&[QuarantineState::Pending, QuarantineState::Held])?;
     let mut report = SweepReport::default();
@@ -60,7 +68,15 @@ pub fn run(
         if !seen.insert(area.clone()) {
             continue;
         }
-        sweep_area(area, scope.object, &machine_id, &live, ports, &mut report)?;
+        sweep_area(
+            area,
+            scope.object,
+            &machine_id,
+            &live,
+            areas_lock.is_some(),
+            ports,
+            &mut report,
+        )?;
     }
     Ok(report)
 }
@@ -79,6 +95,7 @@ fn sweep_area(
     object: Option<ObjectId>,
     machine_id: &str,
     live: &[crate::model::QuarantineRow],
+    areas_locked: bool,
     ports: &CleanPorts<'_>,
     report: &mut SweepReport,
 ) -> Result<(), BrotError> {
@@ -95,7 +112,9 @@ fn sweep_area(
             sweep_object(&machine, &machine_path, obj, live, ports, report)?;
         }
         drop(machine);
-        sweep_machine(&area_dir, &machine_path, machine_id, live, ports, report)?;
+        if areas_locked {
+            sweep_machine(&area_dir, &machine_path, machine_id, live, ports, report)?;
+        }
     }
     // A beside-item area goes once it is empty; the central one stays.
     if area != ports.env.central_area()
@@ -233,11 +252,7 @@ fn sweep_machine(
 ) -> Result<(), BrotError> {
     let at: &dyn FsAtPort = ports.fs;
     let uid = ports.env.uid;
-    // The check and the removal run under the exclusive area-marker lock;
-    // a sweep that cannot take it leaves the marker to a later sweep.
-    let Ok(Some(_guard)) = ports.locks.try_lock(LockName::Areas, LockMode::Exclusive) else {
-        return Ok(());
-    };
+    // The caller holds the exclusive area-marker lock.
     let Ok(Some(machine)) =
         layout::open_component(area_dir, OsStr::new(machine_id), machine_path, uid)
     else {

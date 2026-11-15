@@ -1296,6 +1296,87 @@ fn ts05_ts19_project_config_limits() {
     }
 }
 
+/// Plan risk 1: restore and purge hold a signal deferral from their first
+/// marker to their final commit; a signal pending before restore's first
+/// marker refuses with nothing written; a signal during a by-age purge
+/// skips the remaining rows with its code and keeps the report.
+#[test]
+fn restore_and_purge_defer_signals_across_their_commits() {
+    let w = World::new();
+    let id = quarantined_file(&w, "/w/f.txt");
+    let seen: Arc<Mutex<Vec<usize>>> = Arc::default();
+    for c in [
+        Checkpoint::AfterRestoreStarted,
+        Checkpoint::AfterRestoreRename,
+    ] {
+        let (s, sig) = (Arc::clone(&seen), w.signals.clone());
+        w.checkpoints
+            .at(c, move || s.lock().unwrap().push(sig.deferrals()));
+    }
+    w.restore(id).unwrap();
+    assert_eq!(*seen.lock().unwrap(), [1, 1]);
+    assert_eq!(w.signals.deferrals(), 0);
+
+    let w = World::new();
+    let id = quarantined_file(&w, "/w/f.txt");
+    let seen: Arc<Mutex<Vec<usize>>> = Arc::default();
+    let (s, sig) = (Arc::clone(&seen), w.signals.clone());
+    w.checkpoints.at(Checkpoint::AfterDestroyStarted, move || {
+        s.lock().unwrap().push(sig.deferrals())
+    });
+    w.purge(&[id], None);
+    assert_eq!(*seen.lock().unwrap(), [1]);
+    assert_eq!(w.signals.deferrals(), 0);
+
+    let w = World::new();
+    let id = quarantined_file(&w, "/w/f.txt");
+    w.signals.raise(ErrorCode::Interrupted);
+    assert_eq!(w.restore(id).unwrap_err().code, ErrorCode::Interrupted);
+    let row = w.live(id).unwrap();
+    assert!(row.restore_started_at.is_none());
+    let r = w.purge(&[], Some(jiff::SignedDuration::ZERO));
+    assert_eq!(r.skipped[0].1, "BROT901");
+    assert!(r.purged.is_empty());
+    assert_eq!(w.live(id).unwrap().state, QuarantineState::Held);
+}
+
+/// Purge consent (design §9.5 "consent as for purge", stage 9's rule):
+/// `--no-input` without `--yes` and a declined prompt are `BROT205`, and
+/// nothing is deleted; with no terminal there is no prompt.
+#[test]
+fn purge_needs_consent() {
+    let w = World::new();
+    let id = quarantined_file(&w, "/w/f.txt");
+    let ids = [id];
+    let no = |_: &str| Ok(false);
+    let run = |no_input, stdin_tty| {
+        w.svc().quarantine_purge(
+            &human(),
+            &PurgeRequest {
+                older_than: None,
+                dry_run: false,
+                yes: false,
+                no_input,
+                stdin_tty,
+                ids: &ids,
+                retention: jiff::SignedDuration::from_hours(24),
+                confirm: &no,
+            },
+            &w.ports(),
+        )
+    };
+    assert_eq!(
+        run(true, true).unwrap_err().code,
+        ErrorCode::ConsentUnavailable
+    );
+    assert_eq!(
+        run(false, true).unwrap_err().code,
+        ErrorCode::ConsentUnavailable
+    );
+    assert_eq!(w.live(id).unwrap().state, QuarantineState::Held);
+    assert_eq!(run(false, false).unwrap().purged.len(), 1);
+}
+
 // ---------------------------------------------------------------- TS19
 
 /// P05-TS19: `hard` removes the item immediately: no `held` row remains
