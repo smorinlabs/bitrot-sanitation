@@ -822,13 +822,15 @@ const OPERATION_REFS: &[&str] = &["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_AUTO
 
 /// [`operations_in_progress`], and in a git directory that has a
 /// `reftable/` (the reftable backend; a linked worktree's entry has its
-/// own), each of [`OPERATION_REFS`] that `git --git-dir=<git_dir> rev-parse
-/// --quiet --verify` resolves, shown as `<git_dir>/<name>`. A directory
-/// whose `reftable` cannot be checked is asked too.
+/// own), each of [`OPERATION_REFS`] that `git --git-dir=<git_dir> show-ref
+/// --exists` finds, shown as `<git_dir>/<name>`. That command matches the
+/// name exactly (exit 0 present, 2 absent); `rev-parse` would expand it to
+/// a branch of that name (P15 confirmation n1). A directory whose
+/// `reftable` cannot be checked is asked too.
 ///
 /// # Errors
 /// `BROT101` when the directory cannot be read; `BROT103` when git gives
-/// any answer other than "resolves" or "does not" (cannot tell).
+/// any answer other than "present" or "absent" (cannot tell).
 pub(crate) fn operations(ports: &CheckPorts<'_>, git_dir: &Path) -> Result<Vec<String>, BrotError> {
     let mut found = operations_in_progress(ports.at, git_dir)?;
     let reftable = !matches!(stat_path(ports.at, &git_dir.join("reftable")), Ok(None));
@@ -840,11 +842,11 @@ pub(crate) fn operations(ports: &CheckPorts<'_>, git_dir: &Path) -> Result<Vec<S
         if found.contains(&shown) {
             continue;
         }
-        let args = ["rev-parse", "--quiet", "--verify", name];
+        let args = ["show-ref", "--exists", name];
         let out = run(ports.git, git_dir, Some(git_dir), &args, GitClass::Read)?;
         match out.end {
             GitEnd::Exit(0) => found.push(shown),
-            GitEnd::Exit(1) if out.stdout.is_empty() => {}
+            GitEnd::Exit(2) => {}
             _ => return Err(failed(&format!("git {}", args.join(" ")), &out)),
         }
     }

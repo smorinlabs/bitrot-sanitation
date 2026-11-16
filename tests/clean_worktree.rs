@@ -200,31 +200,9 @@ mod slow {
     #[ignore = "slow"]
     fn p15_a_cherry_pick_paused_in_a_reftable_worktree_refuses() {
         let _v = GitVersionOnFailure;
-        let files = Repo::new("p15-reftable");
-        let probe = git_try(
-            &files.root,
-            &["init", "-q", "--ref-format=reftable", "probe"],
-        );
-        if !probe.status.success() {
-            eprintln!(
-                "SKIPPED: this git does not support --ref-format=reftable: {}",
-                String::from_utf8_lossy(&probe.stderr)
-            );
+        let Some(repo) = reftable_repo("p15-reftable") else {
             return;
-        }
-        git(
-            &files.root,
-            &["clone", "-q", "--ref-format=reftable", "origin.git", "rt"],
-        );
-        let repo = Repo {
-            root: files.root.clone(),
-            origin: files.origin.clone(),
-            main: files.root.join("rt"),
         };
-        assert!(
-            repo.common().join("reftable").is_dir(),
-            "a reftable repository"
-        );
         let wt = repo.worktree("topic");
         write(&repo.main, "a.txt", "main side\n");
         let pick = commit_all(&repo.main, "main side");
@@ -257,6 +235,65 @@ mod slow {
             cleaned.refused
         );
         assert!(repo.lists(&wt) && wt.is_dir());
+    }
+
+    /// A clone in the reftable ref format of a fresh fixture's remote;
+    /// `None` (with a SKIPPED line) when this git has no reftable.
+    fn reftable_repo(label: &str) -> Option<Repo> {
+        let files = Repo::new(label);
+        let probe = git_try(
+            &files.root,
+            &["init", "-q", "--ref-format=reftable", "probe"],
+        );
+        if !probe.status.success() {
+            eprintln!(
+                "SKIPPED: this git does not support --ref-format=reftable: {}",
+                String::from_utf8_lossy(&probe.stderr)
+            );
+            return None;
+        }
+        git(
+            &files.root,
+            &["clone", "-q", "--ref-format=reftable", "origin.git", "rt"],
+        );
+        let repo = Repo {
+            root: files.root.clone(),
+            origin: files.origin.clone(),
+            main: files.root.join("rt"),
+        };
+        assert!(
+            repo.common().join("reftable").is_dir(),
+            "a reftable repository"
+        );
+        Some(repo)
+    }
+
+    /// P15 confirmation n1: a branch named like a pseudo-ref is not an
+    /// operation. `rev-parse` would expand `CHERRY_PICK_HEAD` to
+    /// `refs/heads/CHERRY_PICK_HEAD`; brot asks for the exact name.
+    #[test]
+    #[ignore = "slow"]
+    fn p15_a_branch_named_like_a_pseudo_ref_is_no_operation_in_reftable() {
+        let _v = GitVersionOnFailure;
+        let Some(repo) = reftable_repo("p15-reftable-branch") else {
+            return;
+        };
+        let wt = repo.worktree("topic");
+        for name in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_AUTOSTASH"] {
+            git(&repo.main, &["branch", name]);
+        }
+        assert!(
+            git_try(
+                &wt,
+                &["rev-parse", "--quiet", "--verify", "CHERRY_PICK_HEAD"]
+            )
+            .status
+            .success(),
+            "rev-parse expands the short name to the branch"
+        );
+        let w = World::default();
+        let c = w.check(&w.locator(&wt)).unwrap();
+        assert!(c.keys().is_empty(), "nothing is in progress: {c:?}");
     }
 
     #[test]

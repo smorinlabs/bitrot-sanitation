@@ -1408,19 +1408,19 @@ fn p15_a_submodule_repository_with_a_linked_worktree_is_an_error() {
 
 /// P15 review m1: with the reftable backend, `CHERRY_PICK_HEAD`,
 /// `REVERT_HEAD` and `MERGE_AUTOSTASH` are refs, not files; brot asks git
-/// for them in every git directory that has a `reftable/`.
+/// for them, by exact name (`show-ref --exists`), in every git directory
+/// that has a `reftable/`; exit 2 is absent, anything else stops.
 #[test]
 fn p15_reftable_pseudo_refs_are_asked_of_git() {
-    let absent = || exit(1, "", "");
+    let absent = || exit(2, "", "error: reference does not exist");
     // A submodule repository in a reftable layout, paused in a cherry-pick.
     let w = with_lib();
     w.fs.dir(format!("{ENTRY}/modules/lib/reftable"));
     w.git_run.on(
-        &["rev-parse", "--quiet", "--verify", "CHERRY_PICK_HEAD"],
+        &["show-ref", "--exists", "CHERRY_PICK_HEAD"],
         GitOutput::ok(format!("{P}\n")),
     );
-    w.git_run
-        .on(&["rev-parse", "--quiet", "--verify"], absent());
+    w.git_run.on(&["show-ref", "--exists"], absent());
     let c = run_check(&w).unwrap();
     assert_eq!(
         c.keys(),
@@ -1435,7 +1435,7 @@ fn p15_reftable_pseudo_refs_are_asked_of_git() {
         .git_run
         .calls()
         .into_iter()
-        .filter(|c| c.args[..2] == ["rev-parse", "--quiet"])
+        .filter(|c| c.args[..2] == ["show-ref", "--exists"])
         .collect();
     assert_eq!(asked.len(), 3, "{asked:?}");
     assert!(
@@ -1449,11 +1449,10 @@ fn p15_reftable_pseudo_refs_are_asked_of_git() {
     let w = live();
     w.fs.dir(format!("{ENTRY}/reftable"));
     w.git_run.on(
-        &["rev-parse", "--quiet", "--verify", "REVERT_HEAD"],
+        &["show-ref", "--exists", "REVERT_HEAD"],
         GitOutput::ok(format!("{P}\n")),
     );
-    w.git_run
-        .on(&["rev-parse", "--quiet", "--verify"], absent());
+    w.git_run.on(&["show-ref", "--exists"], absent());
     let c = run_check(&w).unwrap();
     assert_eq!(c.keys(), [RefusalKey::OperationInProgress]);
     assert_eq!(c.refusals[0].evidence, [format!("{ENTRY}/REVERT_HEAD")]);
@@ -1461,10 +1460,13 @@ fn p15_reftable_pseudo_refs_are_asked_of_git() {
     // A git that cannot answer is "cannot tell": the check stops.
     let w = live();
     w.fs.dir(format!("{ENTRY}/reftable"));
-    w.git_run.on(
-        &["rev-parse", "--quiet", "--verify"],
-        exit(128, "", "fatal: bad"),
-    );
+    w.git_run
+        .on(&["show-ref", "--exists"], exit(128, "", "fatal: bad"));
+    assert_eq!(run_check(&w).unwrap_err().code, ErrorCode::ExternalTool);
+    // Exit 1 is not `show-ref --exists`'s "absent" (2): it stops too.
+    let w = live();
+    w.fs.dir(format!("{ENTRY}/reftable"));
+    w.git_run.on(&["show-ref", "--exists"], exit(1, "", ""));
     assert_eq!(run_check(&w).unwrap_err().code, ErrorCode::ExternalTool);
 
     // No `reftable/`: no question is asked.
@@ -1474,7 +1476,7 @@ fn p15_reftable_pseudo_refs_are_asked_of_git() {
         w.git_run
             .calls()
             .iter()
-            .all(|c| c.args[..2] != ["rev-parse", "--quiet"])
+            .all(|c| c.args[..2] != ["show-ref", "--exists"])
     );
 }
 
