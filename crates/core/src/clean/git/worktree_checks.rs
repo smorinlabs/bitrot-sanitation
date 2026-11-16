@@ -79,7 +79,7 @@ pub(crate) fn check_with(
         refusals.push(r);
     }
     // 4. operation-in-progress, in the worktree's git directory.
-    let ops = operations_in_progress(ports.at, &target.entry)?;
+    let ops = operations(ports, &target.entry)?;
     if !ops.is_empty() {
         refusals.push(Refusal {
             key: RefusalKey::OperationInProgress,
@@ -153,7 +153,7 @@ fn submodule_worktrees(
                 .map_err(|e| io_err("checking a submodule's worktree", &e))?
                 .is_some_and(|s| s.kind == FileKind::Dir)
             {
-                let ops = operations_in_progress(ports.at, &entry)?;
+                let ops = operations(ports, &entry)?;
                 if !ops.is_empty() {
                     line = format!(
                         "{line}, paused in {}",
@@ -270,7 +270,7 @@ fn live_checks(
     // its autostash, unlisted (P15).
     let mut paused = Vec::new();
     for (name, git_dir) in &subs.git_dirs {
-        let ops = operations_in_progress(ports.at, git_dir)?;
+        let ops = operations(ports, git_dir)?;
         if !ops.is_empty() {
             paused.push(Refusal {
                 key: RefusalKey::OperationInProgress,
@@ -814,6 +814,46 @@ fn operation_names(
         }
     }
     Ok(names.join(" and "))
+}
+
+/// The pseudo-refs of [`OPERATION_FILES`] that the reftable backend keeps
+/// in its ref store instead of as files (P15 review m1).
+const OPERATION_REFS: &[&str] = &["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_AUTOSTASH"];
+
+/// [`operations_in_progress`], and in a git directory that has a
+/// `reftable/` (the reftable backend; a linked worktree's entry has its
+/// own), each of [`OPERATION_REFS`] that `git --git-dir=<git_dir> rev-parse
+/// --quiet --verify` resolves, shown as `<git_dir>/<name>`. A directory
+/// whose `reftable` cannot be checked is asked too.
+///
+/// # Errors
+/// `BROT101` when the directory cannot be read; `BROT103` when git gives
+/// any answer other than "resolves" or "does not" (cannot tell).
+pub(crate) fn operations(ports: &CheckPorts<'_>, git_dir: &Path) -> Result<Vec<String>, BrotError> {
+    let mut found = operations_in_progress(ports.at, git_dir)?;
+    let reftable = !matches!(stat_path(ports.at, &git_dir.join("reftable")), Ok(None));
+    if !reftable {
+        return Ok(found);
+    }
+    for name in OPERATION_REFS {
+        let shown = git_dir.join(name).display().to_string();
+        if found.contains(&shown) {
+            continue;
+        }
+        let args = ["rev-parse", "--quiet", "--verify", name];
+        let out = run(ports.git, git_dir, Some(git_dir), &args, GitClass::Read)?;
+        match out.end {
+            GitEnd::Exit(0) => found.push(shown),
+            GitEnd::Exit(1) if out.stdout.is_empty() => {}
+            _ => return Err(failed(&format!("git {}", args.join(" ")), &out)),
+        }
+    }
+    found.sort_by_key(|f| {
+        OPERATION_FILES
+            .iter()
+            .position(|n| git_dir.join(n).display().to_string() == *f)
+    });
+    Ok(found)
 }
 
 /// The paths of [`OPERATION_FILES`] present in `git_dir`, any file type.

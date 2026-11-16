@@ -1401,6 +1401,78 @@ fn p15_a_submodule_repository_with_a_linked_worktree_is_an_error() {
     assert_eq!(keys(&w), [RefusalKey::Submodules]);
 }
 
+/// P15 review m1: with the reftable backend, `CHERRY_PICK_HEAD`,
+/// `REVERT_HEAD` and `MERGE_AUTOSTASH` are refs, not files; brot asks git
+/// for them in every git directory that has a `reftable/`.
+#[test]
+fn p15_reftable_pseudo_refs_are_asked_of_git() {
+    let absent = || exit(1, "", "");
+    // A submodule repository in a reftable layout, paused in a cherry-pick.
+    let w = with_lib();
+    w.fs.dir(format!("{ENTRY}/modules/lib/reftable"));
+    w.git_run.on(
+        &["rev-parse", "--quiet", "--verify", "CHERRY_PICK_HEAD"],
+        GitOutput::ok(format!("{P}\n")),
+    );
+    w.git_run
+        .on(&["rev-parse", "--quiet", "--verify"], absent());
+    let c = run_check(&w).unwrap();
+    assert_eq!(
+        c.keys(),
+        [RefusalKey::OperationInProgress, RefusalKey::Submodules]
+    );
+    assert!(c.refusals[0].message.contains("a cherry-pick"), "{c:?}");
+    assert_eq!(
+        c.refusals[0].evidence,
+        [format!("{ENTRY}/modules/lib/CHERRY_PICK_HEAD")]
+    );
+    let asked: Vec<_> = w
+        .git_run
+        .calls()
+        .into_iter()
+        .filter(|c| c.args[..2] == ["rev-parse", "--quiet"])
+        .collect();
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert!(
+        asked
+            .iter()
+            .all(|c| c.git_dir.as_deref() == Some(Path::new(&format!("{ENTRY}/modules/lib")))),
+        "{asked:?}"
+    );
+
+    // The worktree's own entry, paused in a revert.
+    let w = live();
+    w.fs.dir(format!("{ENTRY}/reftable"));
+    w.git_run.on(
+        &["rev-parse", "--quiet", "--verify", "REVERT_HEAD"],
+        GitOutput::ok(format!("{P}\n")),
+    );
+    w.git_run
+        .on(&["rev-parse", "--quiet", "--verify"], absent());
+    let c = run_check(&w).unwrap();
+    assert_eq!(c.keys(), [RefusalKey::OperationInProgress]);
+    assert_eq!(c.refusals[0].evidence, [format!("{ENTRY}/REVERT_HEAD")]);
+
+    // A git that cannot answer is "cannot tell": the check stops.
+    let w = live();
+    w.fs.dir(format!("{ENTRY}/reftable"));
+    w.git_run.on(
+        &["rev-parse", "--quiet", "--verify"],
+        exit(128, "", "fatal: bad"),
+    );
+    assert_eq!(run_check(&w).unwrap_err().code, ErrorCode::ExternalTool);
+
+    // No `reftable/`: no question is asked.
+    let w = live();
+    assert!(run_check(&w).unwrap().passes());
+    assert!(
+        w.git_run
+            .calls()
+            .iter()
+            .all(|c| c.args[..2] != ["rev-parse", "--quiet"])
+    );
+}
+
 // --- P14: an uncertain backup-ref transaction ------------------------------
 
 /// A git whose `update-ref --stdin` commits on the inner fake and then
