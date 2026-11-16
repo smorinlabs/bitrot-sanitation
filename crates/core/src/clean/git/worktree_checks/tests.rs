@@ -1385,6 +1385,32 @@ fn p15_a_submodule_repository_with_a_linked_worktree_is_an_error() {
         e.message.contains("BROT504:submodules: the worktree"),
         "the other refusals are listed: {e:?}"
     );
+    // `/s/libwt` is gone: a stale entry, which `worktree remove` cannot
+    // drop; the hint is `prune`, and says what prune discards.
+    assert!(
+        e.message.contains("git -C /w/wt/lib worktree prune"),
+        "{e:?}"
+    );
+    assert!(
+        e.message
+            .contains("also discards any paused operation and autostash recorded in that entry"),
+        "{e:?}"
+    );
+    assert!(!e.message.contains("worktree remove /s/libwt"), "{e:?}");
+    // The worktree is there: the hint is `worktree remove`.
+    let w = with_lib();
+    w.fs.dir("/s/libwt");
+    w.fs.write(
+        format!("{ENTRY}/modules/lib/worktrees/libwt/gitdir"),
+        b"/s/libwt/.git\n",
+    );
+    let e = run_check(&w).unwrap_err();
+    assert!(
+        e.message
+            .contains("git -C /w/wt/lib worktree remove /s/libwt"),
+        "{e:?}"
+    );
+    assert!(!e.message.contains("worktree prune"), "{e:?}");
     // Paused in that worktree: the message says so.
     let w = with_lib();
     w.fs.write(

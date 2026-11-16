@@ -145,12 +145,17 @@ fn submodule_worktrees(
     p: &Path,
     git_dirs: &[(String, PathBuf)],
 ) -> Result<Option<String>, BrotError> {
+    let read = |e: io::Error| io_err("checking a submodule's worktree", &e);
     let mut found = Vec::new();
     for (name, git_dir) in git_dirs {
-        for (entry, shown) in linked_worktrees(ports.at, git_dir)? {
+        let sub = p.join(name);
+        for (entry, work_tree) in linked_worktrees(ports.at, git_dir)? {
+            let shown = work_tree
+                .as_ref()
+                .map_or_else(|| entry.display().to_string(), |w| w.display().to_string());
             let mut line = format!("{shown}, a worktree of the submodule {name}");
             if stat_path(ports.at, &entry)
-                .map_err(|e| io_err("checking a submodule's worktree", &e))?
+                .map_err(read)?
                 .is_some_and(|s| s.kind == FileKind::Dir)
             {
                 let ops = operations(ports, &entry)?;
@@ -161,6 +166,26 @@ fn submodule_worktrees(
                     );
                 }
             }
+            // A stale entry (its directory gone, or no `gitdir` to name
+            // one): `worktree remove` cannot drop it; `prune` can (P15
+            // confirmation n2).
+            let present = match &work_tree {
+                Some(w) => stat_path(ports.at, w).map_err(read)?.is_some(),
+                None => false,
+            };
+            if present {
+                line = format!(
+                    "{line}: remove it with `git -C {} worktree remove {shown}`",
+                    sub.display()
+                );
+            } else {
+                line = format!(
+                    "{line}: its directory is gone; drop the entry with `git -C {} worktree \
+                     prune`, which also discards any paused operation and autostash recorded in \
+                     that entry",
+                    sub.display()
+                );
+            }
             found.push(line);
         }
     }
@@ -168,33 +193,32 @@ fn submodule_worktrees(
         return Ok(None);
     }
     Ok(Some(format!(
-        "{}: a submodule repository of the worktree {} has linked worktrees: {}; `git worktree \
+        "{}: a submodule repository of the worktree {} has linked worktrees, and `git worktree \
          remove --force` would delete the repository they depend on, so no override clears \
-         this. Remove those worktrees first (`git -C <submodule> worktree remove <path>`), or \
-         remove the worktree with git yourself",
+         this: {}. Do that first, or remove the worktree with git yourself",
         RefusalKey::Submodules,
         p.display(),
-        found.join(", ")
+        found.join("; ")
     )))
 }
 
 /// The linked worktrees of the repository whose git directory is
 /// `git_dir`: each entry of `<git_dir>/worktrees/` with the work tree its
-/// `gitdir` file names (or the entry's own path when that cannot be read).
-/// Anything there counts; an absent or empty `worktrees/` is none.
+/// `gitdir` file names (`None` when that cannot be read). Anything there
+/// counts; an absent or empty `worktrees/` is none.
 ///
 /// # Errors
 /// `BROT101` when `worktrees/` exists and cannot be listed.
 fn linked_worktrees(
     at: &dyn FsAtPort,
     git_dir: &Path,
-) -> Result<Vec<(PathBuf, String)>, BrotError> {
+) -> Result<Vec<(PathBuf, Option<PathBuf>)>, BrotError> {
     let path = git_dir.join("worktrees");
     let read = |e: io::Error| io_err("listing a submodule's worktrees", &e);
     match stat_path(at, &path).map_err(read)?.map(|s| s.kind) {
         None => return Ok(Vec::new()),
         Some(FileKind::Dir) => {}
-        Some(_) => return Ok(vec![(path.clone(), path.display().to_string())]),
+        Some(_) => return Ok(vec![(path, None)]),
     }
     let dir = OpenDir::open(at, &path).map_err(read)?;
     let mut names = at.list(dir.id()).map_err(read)?;
@@ -215,9 +239,8 @@ fn linked_worktrees(
                     .to_owned()
             })
             .filter(|t| !t.is_empty())
-            .map(|t| t.strip_suffix("/.git").unwrap_or(&t).to_owned());
-        let shown = named.unwrap_or_else(|| entry.display().to_string());
-        all.push((entry, shown));
+            .map(|t| PathBuf::from(t.strip_suffix("/.git").unwrap_or(&t)));
+        all.push((entry, named));
     }
     Ok(all)
 }
