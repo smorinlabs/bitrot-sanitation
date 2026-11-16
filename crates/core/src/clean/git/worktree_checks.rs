@@ -79,12 +79,12 @@ pub(crate) fn check_with(
         refusals.push(r);
     }
     // 4. operation-in-progress, in the worktree's git directory.
-    let ops = operations_in_progress(ports.at, &target.entry)?;
+    let ops = operations(ports, &target.entry)?;
     if !ops.is_empty() {
         refusals.push(Refusal {
             key: RefusalKey::OperationInProgress,
             message: format!(
-                "an operation is in progress in {}; finish or abort it first",
+                "an operation is in progress in {}; finish, abort or quit it first",
                 target.path.display()
             ),
             evidence: ops,
@@ -92,8 +92,8 @@ pub(crate) fn check_with(
     }
 
     if target.live {
-        if let Some(what) = live_checks(&target, head.as_deref(), ports, &mut refusals)? {
-            return Err(hidden_modules(&target, &what, &refusals));
+        if let Some(first) = live_checks(&target, head.as_deref(), ports, &mut refusals)? {
+            return Err(unclearable(first, &refusals));
         }
     } else {
         stale_entry::checks(&target, head.as_deref(), ports, &mut refusals)?;
@@ -104,28 +104,145 @@ pub(crate) fn check_with(
     })
 }
 
-/// `BROT504` for a live worktree whose entry holds submodule repositories
-/// that no checked-out submodule accounts for. It is an error, not a
-/// refusal, so no override can clear it: the frozen `TypeCheck` cannot mark
-/// a live worktree's `submodules` as unclearable the way stage 4 does for
-/// the stale-entry plan (lane C2 hand-back). The message lists every other
-/// refusal found, as stage 4 does.
-fn hidden_modules(target: &Target, what: &str, refusals: &[Refusal]) -> BrotError {
-    let modules = target.entry.join("modules");
-    let mut found: Vec<String> = vec![format!(
+/// `BROT504` for a live worktree that `git worktree remove --force` would
+/// strip of a submodule repository nothing lists: `first` says why. It is
+/// an error, not a refusal, so no override can clear it: the frozen
+/// `TypeCheck` cannot mark a live worktree's `submodules` as unclearable
+/// the way stage 4 does for the stale-entry plan (lane C2 hand-back). The
+/// message lists every other refusal found, as stage 4 does.
+fn unclearable(first: String, refusals: &[Refusal]) -> BrotError {
+    let mut found = vec![first];
+    found.extend(refusals.iter().map(|r| format!("{}: {}", r.key, r.message)));
+    BrotError::new(
+        ErrorCode::TypeCheckRefused,
+        format!("refused: {}", found.join("; ")),
+    )
+}
+
+/// The first line of [`unclearable`] for an entry holding submodule
+/// repositories that no checked-out submodule accounts for.
+fn hidden_modules(target: &Target, what: &str) -> String {
+    format!(
         "{}: the entry of the worktree {} holds submodule repositories that no checked-out \
          submodule accounts for ({what}); no override clears this. Look at what {} holds; \
          check the submodules out again (`git submodule update --init`), or remove the \
          worktree with git yourself",
         RefusalKey::Submodules,
         target.path.display(),
-        modules.display()
-    )];
-    found.extend(refusals.iter().map(|r| format!("{}: {}", r.key, r.message)));
-    BrotError::new(
-        ErrorCode::TypeCheckRefused,
-        format!("refused: {}", found.join("; ")),
+        target.entry.join("modules").display()
     )
+}
+
+/// The first line of [`unclearable`] for submodule repositories that have
+/// linked worktrees of their own (P15 review M1): `--force` deletes the
+/// repository, and those worktrees with whatever they hold, unlisted.
+/// `None` when no submodule repository has one.
+///
+/// # Errors
+/// `BROT101` or `BROT103` when a worktree's state cannot be read.
+fn submodule_worktrees(
+    ports: &CheckPorts<'_>,
+    p: &Path,
+    git_dirs: &[(String, PathBuf)],
+) -> Result<Option<String>, BrotError> {
+    let read = |e: io::Error| io_err("checking a submodule's worktree", &e);
+    let mut found = Vec::new();
+    for (name, git_dir) in git_dirs {
+        let sub = p.join(name);
+        for (entry, work_tree) in linked_worktrees(ports.at, git_dir)? {
+            let shown = work_tree
+                .as_ref()
+                .map_or_else(|| entry.display().to_string(), |w| w.display().to_string());
+            let mut line = format!("{shown}, a worktree of the submodule {name}");
+            if stat_path(ports.at, &entry)
+                .map_err(read)?
+                .is_some_and(|s| s.kind == FileKind::Dir)
+            {
+                let ops = operations(ports, &entry)?;
+                if !ops.is_empty() {
+                    line = format!(
+                        "{line}, paused in {}",
+                        operation_names(ports.at, &entry, &ops)?
+                    );
+                }
+            }
+            // A stale entry (its directory gone, or no `gitdir` to name
+            // one): `worktree remove` cannot drop it; `prune` can (P15
+            // confirmation n2).
+            let present = match &work_tree {
+                Some(w) => stat_path(ports.at, w).map_err(read)?.is_some(),
+                None => false,
+            };
+            if present {
+                line = format!(
+                    "{line}: remove it with `git -C {} worktree remove {shown}`",
+                    sub.display()
+                );
+            } else {
+                line = format!(
+                    "{line}: its directory is gone; drop the entry with `git -C {} worktree \
+                     prune`, which also discards any paused operation and autostash recorded in \
+                     that entry",
+                    sub.display()
+                );
+            }
+            found.push(line);
+        }
+    }
+    if found.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "{}: a submodule repository of the worktree {} has linked worktrees, and `git worktree \
+         remove --force` would delete the repository they depend on, so no override clears \
+         this: {}. Do that first, or remove the worktree with git yourself",
+        RefusalKey::Submodules,
+        p.display(),
+        found.join("; ")
+    )))
+}
+
+/// The linked worktrees of the repository whose git directory is
+/// `git_dir`: each entry of `<git_dir>/worktrees/` with the work tree its
+/// `gitdir` file names (`None` when that cannot be read). Anything there
+/// counts; an absent or empty `worktrees/` is none.
+///
+/// # Errors
+/// `BROT101` when `worktrees/` exists and cannot be listed.
+fn linked_worktrees(
+    at: &dyn FsAtPort,
+    git_dir: &Path,
+) -> Result<Vec<(PathBuf, Option<PathBuf>)>, BrotError> {
+    let path = git_dir.join("worktrees");
+    let read = |e: io::Error| io_err("listing a submodule's worktrees", &e);
+    match stat_path(at, &path).map_err(read)?.map(|s| s.kind) {
+        None => return Ok(Vec::new()),
+        Some(FileKind::Dir) => {}
+        Some(_) => return Ok(vec![(path, None)]),
+    }
+    let dir = OpenDir::open(at, &path).map_err(read)?;
+    let mut names = at.list(dir.id()).map_err(read)?;
+    names.sort();
+    let mut all = Vec::new();
+    for name in names {
+        let entry = path.join(&name);
+        let named = dir
+            .open_at(&name)
+            .ok()
+            .and_then(|d| {
+                at.read_file_at(d.id(), OsStr::new("gitdir"), GIT_FILE_MAX)
+                    .ok()
+            })
+            .map(|t| {
+                String::from_utf8_lossy(&t)
+                    .trim_end_matches(['\n', '\r'])
+                    .to_owned()
+            })
+            .filter(|t| !t.is_empty())
+            .map(|t| PathBuf::from(t.strip_suffix("/.git").unwrap_or(&t)));
+        all.push((entry, named));
+    }
+    Ok(all)
 }
 
 /// The checks of design §6.2 that read the worktree's directory.
@@ -137,6 +254,9 @@ fn live_checks(
 ) -> Result<Option<String>, BrotError> {
     let git = ports.git;
     let p = &target.path;
+    // Where a submodule's `operation-in-progress` goes: at step 4, after
+    // the worktree's own (every refusal so far is from steps 1 to 4).
+    let step_4 = refusals.len();
     let st = status(git, p, false)?;
     if !st.dirty.is_empty() {
         refusals.push(Refusal {
@@ -166,8 +286,27 @@ fn live_checks(
     // with nothing listed: never cleanable here (review B1/M2, P12).
     if let Some(what) = stale_entry::unaccounted_modules(ports.at, &target.entry, &subs.accounted)?
     {
-        return Ok(Some(what));
+        return Ok(Some(hidden_modules(target, &what)));
     }
+    // A submodule repository paused in an operation: `git worktree remove
+    // --force` under a cleared `submodules` would delete that state and
+    // its autostash, unlisted (P15).
+    let mut paused = Vec::new();
+    for (name, git_dir) in &subs.git_dirs {
+        let ops = operations(ports, git_dir)?;
+        if !ops.is_empty() {
+            paused.push(Refusal {
+                key: RefusalKey::OperationInProgress,
+                message: format!(
+                    "the submodule {name} of {} is paused in {}; finish, abort or quit it in {name} first",
+                    p.display(),
+                    operation_names(ports.at, git_dir, &ops)?
+                ),
+                evidence: ops,
+            });
+        }
+    }
+    refusals.splice(step_4..step_4, paused);
     if !subs.initialized.is_empty() {
         refusals.push(Refusal {
             key: RefusalKey::Submodules,
@@ -199,7 +338,9 @@ fn live_checks(
             });
         }
     }
-    Ok(None)
+    // A submodule repository with linked worktrees of its own (P15 review
+    // M1): stopped after every refusal is found, so the message lists them.
+    submodule_worktrees(ports, p, &subs.git_dirs)
 }
 
 // ---------------------------------------------------------------------------
@@ -498,16 +639,23 @@ fn git_dir_of(at: &dyn FsAtPort, dir: &Path) -> io::Result<Option<FileId>> {
     match at.stat_at(open.id(), dotgit)?.map(|s| (s.kind, s.id)) {
         None => Ok(None),
         Some((FileKind::Dir, id)) => Ok(Some(id)),
-        Some((FileKind::File, _)) => {
-            let text = at.read_file_at(open.id(), dotgit, GIT_FILE_MAX)?;
-            let text = String::from_utf8_lossy(&text);
-            let Some(named) = text.trim_end_matches(['\n', '\r']).strip_prefix("gitdir: ") else {
-                return Ok(None);
-            };
-            dir_identity(at, &lexical(&dir.join(named)))
-        }
+        Some((FileKind::File, _)) => match gitdir_named(at, &open, dir)? {
+            Some(named) => dir_identity(at, &named),
+            None => Ok(None),
+        },
         Some(_) => Ok(None),
     }
+}
+
+/// The path a `gitdir: <path>` file `dir/.git` names (relative to `dir`,
+/// resolved by text); `None` when the file says anything else.
+fn gitdir_named(at: &dyn FsAtPort, open: &OpenDir<'_>, dir: &Path) -> io::Result<Option<PathBuf>> {
+    let text = at.read_file_at(open.id(), OsStr::new(".git"), GIT_FILE_MAX)?;
+    let text = String::from_utf8_lossy(&text);
+    Ok(text
+        .trim_end_matches(['\n', '\r'])
+        .strip_prefix("gitdir: ")
+        .map(|named| lexical(&dir.join(named))))
 }
 
 /// `path` with `.` and `..` resolved by text.
@@ -648,6 +796,90 @@ pub(crate) const OPERATION_FILES: &[&str] = &[
     "sequencer",
     "MERGE_AUTOSTASH",
 ];
+
+/// What the operation files `found` (paths in `git_dir`, from
+/// [`operations_in_progress`]) say is in progress, for a person: "a
+/// rebase with an autostash", "a merge", …
+///
+/// # Errors
+/// `BROT101` when an autostash cannot be checked.
+fn operation_names(
+    at: &dyn FsAtPort,
+    git_dir: &Path,
+    found: &[String],
+) -> Result<String, BrotError> {
+    let mut names: Vec<&str> = Vec::new();
+    for name in OPERATION_FILES {
+        if !found.contains(&git_dir.join(name).display().to_string()) {
+            continue;
+        }
+        let what = match *name {
+            "rebase-merge" | "rebase-apply" => {
+                if stat_path(at, &git_dir.join(name).join("autostash"))
+                    .map_err(|e| io_err("checking for an autostash", &e))?
+                    .is_some()
+                {
+                    "a rebase with an autostash"
+                } else {
+                    "a rebase"
+                }
+            }
+            "MERGE_HEAD" => "a merge",
+            "CHERRY_PICK_HEAD" => "a cherry-pick",
+            "REVERT_HEAD" => "a revert",
+            "BISECT_LOG" => "a bisect",
+            "sequencer" => "a sequencer operation",
+            "MERGE_AUTOSTASH" => "a merge with an autostash",
+            _ => "an operation",
+        };
+        if !names.contains(&what) {
+            names.push(what);
+        }
+    }
+    Ok(names.join(" and "))
+}
+
+/// The pseudo-refs of [`OPERATION_FILES`] that the reftable backend keeps
+/// in its ref store instead of as files (P15 review m1).
+const OPERATION_REFS: &[&str] = &["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_AUTOSTASH"];
+
+/// [`operations_in_progress`], and in a git directory that has a
+/// `reftable/` (the reftable backend; a linked worktree's entry has its
+/// own), each of [`OPERATION_REFS`] that `git --git-dir=<git_dir> show-ref
+/// --exists` finds, shown as `<git_dir>/<name>`. That command matches the
+/// name exactly (exit 0 present, 2 absent); `rev-parse` would expand it to
+/// a branch of that name (P15 confirmation n1). A directory whose
+/// `reftable` cannot be checked is asked too.
+///
+/// # Errors
+/// `BROT101` when the directory cannot be read; `BROT103` when git gives
+/// any answer other than "present" or "absent" (cannot tell).
+pub(crate) fn operations(ports: &CheckPorts<'_>, git_dir: &Path) -> Result<Vec<String>, BrotError> {
+    let mut found = operations_in_progress(ports.at, git_dir)?;
+    let reftable = !matches!(stat_path(ports.at, &git_dir.join("reftable")), Ok(None));
+    if !reftable {
+        return Ok(found);
+    }
+    for name in OPERATION_REFS {
+        let shown = git_dir.join(name).display().to_string();
+        if found.contains(&shown) {
+            continue;
+        }
+        let args = ["show-ref", "--exists", name];
+        let out = run(ports.git, git_dir, Some(git_dir), &args, GitClass::Read)?;
+        match out.end {
+            GitEnd::Exit(0) => found.push(shown),
+            GitEnd::Exit(2) => {}
+            _ => return Err(failed(&format!("git {}", args.join(" ")), &out)),
+        }
+    }
+    found.sort_by_key(|f| {
+        OPERATION_FILES
+            .iter()
+            .position(|n| git_dir.join(n).display().to_string() == *f)
+    });
+    Ok(found)
+}
 
 /// The paths of [`OPERATION_FILES`] present in `git_dir`, any file type.
 ///
@@ -842,6 +1074,9 @@ pub(crate) struct Submodules {
     pub unpushed: Vec<String>,
     /// The identities of the git directories their `.git` files name.
     pub accounted: Vec<FileId>,
+    /// Each one's name and its git directory: the `.git` directory inside
+    /// it, or the existing directory its `.git` file names.
+    pub git_dirs: Vec<(String, PathBuf)>,
 }
 
 /// Every initialized submodule (a mode-`160000` entry of `git ls-files
@@ -882,6 +1117,9 @@ pub(crate) fn submodules(ports: &CheckPorts<'_>, p: &Path) -> Result<Submodules,
             if let Some(id) = named_git_dir(ports.at, &sub)? {
                 found.accounted.push(id);
             }
+            if let Some(dir) = submodule_git_dir(ports.at, &sub)? {
+                found.git_dirs.push((name.clone(), dir));
+            }
             let out = run_ok(
                 git,
                 &sub,
@@ -897,6 +1135,7 @@ pub(crate) fn submodules(ports: &CheckPorts<'_>, p: &Path) -> Result<Submodules,
     }
     found.initialized.sort();
     found.unpushed.sort();
+    found.git_dirs.sort();
     Ok(found)
 }
 
@@ -921,6 +1160,29 @@ fn named_git_dir(at: &dyn FsAtPort, sub: &Path) -> Result<Option<FileId>, BrotEr
         return Ok(None);
     }
     git_dir_of(at, sub).map_err(|e| io_err("finding a submodule's git directory", &e))
+}
+
+/// The git directory of the submodule checked out at `sub`: its `.git`
+/// when that is a directory, or the existing directory its `.git` file
+/// names; `None` otherwise (git's own calls in `sub` then fail).
+///
+/// # Errors
+/// `BROT101` when `sub` or its `.git` cannot be read.
+fn submodule_git_dir(at: &dyn FsAtPort, sub: &Path) -> Result<Option<PathBuf>, BrotError> {
+    let read = |e: io::Error| io_err("finding a submodule's git directory", &e);
+    let dir = OpenDir::open(at, sub).map_err(read)?;
+    match at
+        .stat_at(dir.id(), OsStr::new(".git"))
+        .map_err(read)?
+        .map(|s| s.kind)
+    {
+        Some(FileKind::Dir) => Ok(Some(sub.join(".git"))),
+        Some(FileKind::File) => match gitdir_named(at, &dir, sub).map_err(read)? {
+            Some(named) if dir_identity(at, &named).map_err(read)?.is_some() => Ok(Some(named)),
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
 }
 
 // ---------------------------------------------------------------------------

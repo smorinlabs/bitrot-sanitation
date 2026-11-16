@@ -1025,6 +1025,57 @@ mod slow {
         assert!(!wt.exists());
     }
 
+    /// P15-TS01: a live worktree whose checked-out submodule (and, nested,
+    /// a submodule inside it) is paused in `git rebase -i --autostash`
+    /// with a dirty tree refuses with `BROT504:operation-in-progress`
+    /// under `--override BROT504:submodules`, naming the submodule and the
+    /// operation; nothing changes and the autostash commit still resolves.
+    #[test]
+    #[ignore = "slow: real git with submodules"]
+    fn p15_a_submodule_paused_in_a_rebase_with_autostash_refuses() {
+        for nested in [false, true] {
+            let (r, wt) = submodule_fixture(&format!("e2e-sub-paused-{nested}"), nested);
+            let (sub, shown) = if nested {
+                (wt.join("lib/inner"), "lib/inner")
+            } else {
+                (wt.join("lib"), "lib")
+            };
+            let autostash = r.pause_rebase_with_autostash(&sub, "s.txt");
+            let lab = Lab::new("e2e-sub-paused");
+            let id = lab.register_path(&wt, "worktree");
+            let before = lab.snapshot();
+            let o = lab.run(&[
+                "object",
+                "clean",
+                &id,
+                "--force-agent",
+                "--reason",
+                "x",
+                "--override",
+                "BROT504:submodules",
+            ]);
+            o.assert_code(5, "BROT504:operation-in-progress");
+            assert!(
+                o.stderr.contains(&format!("submodule {shown} ")),
+                "nested={nested}: names the submodule\n{}",
+                o.text()
+            );
+            assert!(
+                o.stderr.contains("a rebase with an autostash"),
+                "nested={nested}: names the operation\n{}",
+                o.text()
+            );
+            lab.snapshot().assert_same(&before, "the refused clean");
+            assert!(wt.join("lib/.git").is_file(), "nested={nested}");
+            assert!(
+                wts::git_try(&sub, &["cat-file", "-e", &autostash])
+                    .status
+                    .success(),
+                "nested={nested}: the autostash {autostash} still resolves"
+            );
+        }
+    }
+
     /// Case 5: a `directory` object at `wt/lib`, the submodule checkout
     /// inside the worktree. Design §9.1 step 6d: a primary repository root
     /// is a directory whose `.git` is a directory; a linked-worktree root

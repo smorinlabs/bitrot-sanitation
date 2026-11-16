@@ -97,8 +97,16 @@ fn the_timeout_kills_the_command_and_its_process_group() {
     let p = stub(
         &dir,
         "slow",
-        &format!("sleep 30 &\necho $! > '{}'\nsleep 30", pid_file.display()),
+        &format!(
+            "[ \"$1\" = warm ] && exit 0\nsleep 30 &\necho $! > '{}'\nsleep 30",
+            pid_file.display()
+        ),
     );
+    // The first exec of a newly written executable can take longer than
+    // the timeout (about 0.8 s on macOS, the system's check of the new
+    // file), so the stub would be killed before it ran. Run it once first.
+    let warm = SystemProcess::default().run(&argv(&[&p, "warm"]), T);
+    assert_eq!(warm.exit, CommandExit::Code(0), "{warm:?}");
     let start = Instant::now();
     let run = SystemProcess::default().run(&argv(&[&p]), Duration::from_millis(500));
     let took = start.elapsed();

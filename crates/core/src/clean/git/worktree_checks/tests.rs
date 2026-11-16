@@ -1187,6 +1187,325 @@ fn b1_a_checked_out_submodule_accounts_for_the_repository_its_git_file_names() {
     assert!(run_check(&w).is_err());
 }
 
+// --- P15: a submodule paused in an operation -------------------------------
+
+/// A live worktree whose `ls-files --stage` answers come from `stages`, in
+/// walk order (the last repeats), with every submodule's commits pushed.
+fn live_with_stages(stages: &[&str]) -> ContractWorld {
+    let w = ContractWorld::default();
+    w.fs.dir(ENTRY).dir(WT).file("/w/wt/.git").file("/w/wt/a");
+    w.fs.write(format!("{ENTRY}/gitdir"), b"/w/wt/.git\n");
+    w.git_run.on_seq(
+        &["ls-files", "--stage"],
+        stages.iter().map(|s| GitOutput::ok(*s)).collect(),
+    );
+    w.git_run.on(&["rev-list", "--all"], GitOutput::ok(""));
+    script_rest(&w);
+    w
+}
+
+/// `lib`, checked out, its repository at `<entry>/modules/lib`.
+fn with_lib() -> ContractWorld {
+    let top = format!("100644 aaaa 0\ta\0160000 {H} 0\tlib\0");
+    let w = live_with_stages(&[&top, "100644 bbbb 0\ts.txt\0"]);
+    w.fs.file(format!("{ENTRY}/modules/lib/HEAD"));
+    w.fs.write(
+        "/w/wt/lib/.git",
+        b"gitdir: ../../../r/.git/worktrees/wt/modules/lib\n",
+    );
+    w
+}
+
+#[test]
+fn p15_a_submodule_paused_in_a_rebase_with_an_autostash_refuses() {
+    assert_eq!(keys(&with_lib()), [RefusalKey::Submodules], "not paused");
+    let w = with_lib();
+    w.fs.file(format!("{ENTRY}/modules/lib/rebase-merge/autostash"));
+    let c = run_check(&w).unwrap();
+    assert_eq!(
+        c.keys(),
+        [RefusalKey::OperationInProgress, RefusalKey::Submodules]
+    );
+    let r = &c.refusals[0];
+    assert!(r.message.contains("submodule lib "), "{r:?}");
+    assert!(r.message.contains("a rebase with an autostash"), "{r:?}");
+    assert!(r.message.contains(WT), "{r:?}");
+    assert_eq!(
+        r.evidence,
+        [format!("{ENTRY}/modules/lib/rebase-merge")],
+        "{r:?}"
+    );
+    assert!(RefusalKey::OperationInProgress.never_overridable());
+}
+
+#[test]
+fn p15_each_operation_in_a_submodule_refuses() {
+    let named = [
+        ("rebase-merge", "a rebase"),
+        ("rebase-apply", "a rebase"),
+        ("MERGE_HEAD", "a merge"),
+        ("CHERRY_PICK_HEAD", "a cherry-pick"),
+        ("REVERT_HEAD", "a revert"),
+        ("BISECT_LOG", "a bisect"),
+        ("sequencer", "a sequencer operation"),
+        ("MERGE_AUTOSTASH", "a merge with an autostash"),
+    ];
+    assert_eq!(named.len(), OPERATION_FILES.len());
+    for (name, what) in named {
+        let w = with_lib();
+        let at = format!("{ENTRY}/modules/lib/{name}");
+        if name.contains('-') || name == "sequencer" {
+            w.fs.dir(&at);
+        } else {
+            w.fs.file(&at);
+        }
+        let c = run_check(&w).unwrap();
+        assert_eq!(
+            c.keys(),
+            [RefusalKey::OperationInProgress, RefusalKey::Submodules],
+            "{name}"
+        );
+        assert!(c.refusals[0].message.contains(what), "{name}: {c:?}");
+        assert_eq!(c.refusals[0].evidence, [at], "{name}");
+    }
+}
+
+#[test]
+fn p15_a_nested_submodule_and_a_git_directory_inside_the_tree_are_tested_too() {
+    // `lib/inner`, its repository under `lib`'s own `modules/`.
+    let top = format!("100644 aaaa 0\ta\0160000 {H} 0\tlib\0");
+    let lib = format!("100644 bbbb 0\ts.txt\0160000 {H} 0\tinner\0");
+    let w = live_with_stages(&[&top, &lib, "100644 cccc 0\ts.txt\0"]);
+    w.fs.file(format!("{ENTRY}/modules/lib/modules/inner/HEAD"))
+        .file(format!("{ENTRY}/modules/lib/modules/inner/MERGE_HEAD"));
+    w.fs.write(
+        "/w/wt/lib/.git",
+        format!("gitdir: {ENTRY}/modules/lib\n").as_bytes(),
+    );
+    w.fs.write(
+        "/w/wt/lib/inner/.git",
+        format!("gitdir: {ENTRY}/modules/lib/modules/inner\n").as_bytes(),
+    );
+    let c = run_check(&w).unwrap();
+    assert_eq!(
+        c.keys(),
+        [RefusalKey::OperationInProgress, RefusalKey::Submodules]
+    );
+    assert_eq!(c.refusals.len(), 2, "lib itself is not paused: {c:?}");
+    assert!(
+        c.refusals[0].message.contains("submodule lib/inner "),
+        "{c:?}"
+    );
+    assert!(c.refusals[0].message.contains("a merge"), "{c:?}");
+
+    // A submodule whose `.git` is a directory inside the worktree.
+    let w = live_with_stages(&[&top, "100644 bbbb 0\ts.txt\0"]);
+    w.fs.file("/w/wt/lib/.git/HEAD")
+        .file("/w/wt/lib/.git/CHERRY_PICK_HEAD");
+    let c = run_check(&w).unwrap();
+    assert_eq!(
+        c.keys(),
+        [RefusalKey::OperationInProgress, RefusalKey::Submodules]
+    );
+    assert_eq!(c.refusals[0].evidence, ["/w/wt/lib/.git/CHERRY_PICK_HEAD"]);
+}
+
+#[test]
+fn p15_the_worktree_and_its_submodule_each_get_a_refusal_at_step_4() {
+    let top = format!("100644 aaaa 0\ta\0160000 {H} 0\tlib\0");
+    let w = ContractWorld::default();
+    w.fs.dir(ENTRY).dir(WT).file("/w/wt/.git").file("/w/wt/a");
+    w.fs.write(format!("{ENTRY}/gitdir"), b"/w/wt/.git\n");
+    w.git_run.on(&["status"], GitOutput::ok("? u\0"));
+    w.git_run.on_seq(
+        &["ls-files", "--stage"],
+        vec![GitOutput::ok(top), GitOutput::ok("100644 bbbb 0\ts.txt\0")],
+    );
+    w.git_run.on(&["rev-list", "--all"], GitOutput::ok(""));
+    script_rest(&w);
+    w.fs.file(format!("{ENTRY}/MERGE_HEAD"))
+        .file(format!("{ENTRY}/modules/lib/REVERT_HEAD"));
+    w.fs.write(
+        "/w/wt/lib/.git",
+        format!("gitdir: {ENTRY}/modules/lib\n").as_bytes(),
+    );
+    let c = run_check(&w).unwrap();
+    assert_eq!(
+        c.keys(),
+        [
+            RefusalKey::OperationInProgress,
+            RefusalKey::DirtyTree,
+            RefusalKey::Submodules
+        ]
+    );
+    let order: Vec<_> = c.refusals.iter().map(|r| r.key).collect();
+    assert_eq!(
+        order,
+        [
+            RefusalKey::OperationInProgress,
+            RefusalKey::OperationInProgress,
+            RefusalKey::DirtyTree,
+            RefusalKey::Submodules
+        ],
+        "the submodule's refusal sits at step 4, after the worktree's own"
+    );
+    assert!(
+        c.refusals[0].message.contains("in progress in /w/wt"),
+        "{c:?}"
+    );
+    assert!(c.refusals[1].message.contains("submodule lib "), "{c:?}");
+    assert!(c.refusals[1].message.contains("a revert"), "{c:?}");
+    // `git rebase --abort` fails on an empty `rebase-merge/`; `--quit` is
+    // the way out, so the hint names it.
+    for r in &c.refusals[..2] {
+        assert!(r.message.contains("finish, abort or quit it"), "{r:?}");
+    }
+}
+
+/// P15 review M1: a submodule repository with a linked worktree of its
+/// own is an error no override clears; `--force` would delete the
+/// repository that worktree depends on.
+#[test]
+fn p15_a_submodule_repository_with_a_linked_worktree_is_an_error() {
+    let w = with_lib();
+    w.fs.write(
+        format!("{ENTRY}/modules/lib/worktrees/libwt/gitdir"),
+        b"/s/libwt/.git\n",
+    );
+    let e = run_check(&w).unwrap_err();
+    assert_eq!(e.code, ErrorCode::TypeCheckRefused, "{e:?}");
+    assert!(e.message.contains("BROT504:submodules"), "{e:?}");
+    assert!(
+        e.message
+            .contains("/s/libwt, a worktree of the submodule lib"),
+        "{e:?}"
+    );
+    assert!(e.message.contains("no override clears"), "{e:?}");
+    assert!(
+        e.message.contains("BROT504:submodules: the worktree"),
+        "the other refusals are listed: {e:?}"
+    );
+    // `/s/libwt` is gone: a stale entry, which `worktree remove` cannot
+    // drop; the hint is `prune`, and says what prune discards.
+    assert!(
+        e.message.contains("git -C /w/wt/lib worktree prune"),
+        "{e:?}"
+    );
+    assert!(
+        e.message
+            .contains("also discards any paused operation and autostash recorded in that entry"),
+        "{e:?}"
+    );
+    assert!(!e.message.contains("worktree remove /s/libwt"), "{e:?}");
+    // The worktree is there: the hint is `worktree remove`.
+    let w = with_lib();
+    w.fs.dir("/s/libwt");
+    w.fs.write(
+        format!("{ENTRY}/modules/lib/worktrees/libwt/gitdir"),
+        b"/s/libwt/.git\n",
+    );
+    let e = run_check(&w).unwrap_err();
+    assert!(
+        e.message
+            .contains("git -C /w/wt/lib worktree remove /s/libwt"),
+        "{e:?}"
+    );
+    assert!(!e.message.contains("worktree prune"), "{e:?}");
+    // Paused in that worktree: the message says so.
+    let w = with_lib();
+    w.fs.write(
+        format!("{ENTRY}/modules/lib/worktrees/libwt/gitdir"),
+        b"/s/libwt/.git\n",
+    );
+    w.fs.file(format!(
+        "{ENTRY}/modules/lib/worktrees/libwt/rebase-merge/autostash"
+    ));
+    let e = run_check(&w).unwrap_err();
+    assert!(e.message.contains("a rebase with an autostash"), "{e:?}");
+    // An entry with no readable `gitdir` still counts; an empty
+    // `worktrees/` does not.
+    let w = with_lib();
+    w.fs.dir(format!("{ENTRY}/modules/lib/worktrees/odd"));
+    assert!(run_check(&w).is_err());
+    let w = with_lib();
+    w.fs.dir(format!("{ENTRY}/modules/lib/worktrees"));
+    assert_eq!(keys(&w), [RefusalKey::Submodules]);
+}
+
+/// P15 review m1: with the reftable backend, `CHERRY_PICK_HEAD`,
+/// `REVERT_HEAD` and `MERGE_AUTOSTASH` are refs, not files; brot asks git
+/// for them, by exact name (`show-ref --exists`), in every git directory
+/// that has a `reftable/`; exit 2 is absent, anything else stops.
+#[test]
+fn p15_reftable_pseudo_refs_are_asked_of_git() {
+    let absent = || exit(2, "", "error: reference does not exist");
+    // A submodule repository in a reftable layout, paused in a cherry-pick.
+    let w = with_lib();
+    w.fs.dir(format!("{ENTRY}/modules/lib/reftable"));
+    w.git_run.on(
+        &["show-ref", "--exists", "CHERRY_PICK_HEAD"],
+        GitOutput::ok(format!("{P}\n")),
+    );
+    w.git_run.on(&["show-ref", "--exists"], absent());
+    let c = run_check(&w).unwrap();
+    assert_eq!(
+        c.keys(),
+        [RefusalKey::OperationInProgress, RefusalKey::Submodules]
+    );
+    assert!(c.refusals[0].message.contains("a cherry-pick"), "{c:?}");
+    assert_eq!(
+        c.refusals[0].evidence,
+        [format!("{ENTRY}/modules/lib/CHERRY_PICK_HEAD")]
+    );
+    let asked: Vec<_> = w
+        .git_run
+        .calls()
+        .into_iter()
+        .filter(|c| c.args[..2] == ["show-ref", "--exists"])
+        .collect();
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert!(
+        asked
+            .iter()
+            .all(|c| c.git_dir.as_deref() == Some(Path::new(&format!("{ENTRY}/modules/lib")))),
+        "{asked:?}"
+    );
+
+    // The worktree's own entry, paused in a revert.
+    let w = live();
+    w.fs.dir(format!("{ENTRY}/reftable"));
+    w.git_run.on(
+        &["show-ref", "--exists", "REVERT_HEAD"],
+        GitOutput::ok(format!("{P}\n")),
+    );
+    w.git_run.on(&["show-ref", "--exists"], absent());
+    let c = run_check(&w).unwrap();
+    assert_eq!(c.keys(), [RefusalKey::OperationInProgress]);
+    assert_eq!(c.refusals[0].evidence, [format!("{ENTRY}/REVERT_HEAD")]);
+
+    // A git that cannot answer is "cannot tell": the check stops.
+    let w = live();
+    w.fs.dir(format!("{ENTRY}/reftable"));
+    w.git_run
+        .on(&["show-ref", "--exists"], exit(128, "", "fatal: bad"));
+    assert_eq!(run_check(&w).unwrap_err().code, ErrorCode::ExternalTool);
+    // Exit 1 is not `show-ref --exists`'s "absent" (2): it stops too.
+    let w = live();
+    w.fs.dir(format!("{ENTRY}/reftable"));
+    w.git_run.on(&["show-ref", "--exists"], exit(1, "", ""));
+    assert_eq!(run_check(&w).unwrap_err().code, ErrorCode::ExternalTool);
+
+    // No `reftable/`: no question is asked.
+    let w = live();
+    assert!(run_check(&w).unwrap().passes());
+    assert!(
+        w.git_run
+            .calls()
+            .iter()
+            .all(|c| c.args[..2] != ["show-ref", "--exists"])
+    );
+}
+
 // --- P14: an uncertain backup-ref transaction ------------------------------
 
 /// A git whose `update-ref --stdin` commits on the inner fake and then

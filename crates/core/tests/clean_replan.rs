@@ -9,12 +9,12 @@
 use std::sync::Arc;
 
 use bitrot_sanitation_core::BrotError;
-use bitrot_sanitation_core::clean::RefusalKey;
+use bitrot_sanitation_core::clean::{Checkpoint, RefusalKey};
 use bitrot_sanitation_core::config::Config;
 use bitrot_sanitation_core::context::Caller;
 use bitrot_sanitation_core::fakes::{FakeLiveness, FakeRepo};
 use bitrot_sanitation_core::model::{NewObject, ObjectId, Source, Status};
-use bitrot_sanitation_core::ports::{GitEnd, GitOutput};
+use bitrot_sanitation_core::ports::{FsPort, GitEnd, GitOutput};
 use bitrot_sanitation_core::service::{CleanReport, CleanRequest, HostFacts, Services};
 use bitrot_sanitation_core::store::{self, InMemoryStore};
 use bitrot_sanitation_core::types::contract::ContractWorld;
@@ -61,9 +61,18 @@ fn changes(before: &str, after: &str) -> Vec<GitOutput> {
 
 /// The repository `/r` with the linked worktree `/w/wt` (live) or its
 /// stale entry, complete history, pushed. `first` scripts win over the
-/// defaults; `seq` scripts are sequences.
-fn world(live: bool, seq: &[(&[&str], Vec<GitOutput>)], listed: usize) -> ContractWorld {
+/// defaults; `seq` scripts are sequences. `first` repositories are found
+/// before `/r` (the fake answers with the first that holds a path).
+fn world(
+    live: bool,
+    seq: &[(&[&str], Vec<GitOutput>)],
+    listed: usize,
+    first: &[FakeRepo],
+) -> ContractWorld {
     let w = ContractWorld::default();
+    for r in first {
+        w.git.repo(r.clone());
+    }
     w.git.repo(FakeRepo {
         common_dir: COMMON.into(),
         worktrees: vec!["/r".into(), WT.into()],
@@ -143,7 +152,17 @@ impl Run {
     /// `git worktree remove` (the check, the two plans, the effect's first
     /// read, and the `--force` repeat's check and plan).
     fn new(live: bool, seq: &[(&[&str], Vec<GitOutput>)], listed: usize) -> Self {
-        let cw = world(live, seq, listed);
+        Self::with_repos(live, seq, listed, &[])
+    }
+
+    /// [`Run::new`] with `first` repositories found before `/r`.
+    fn with_repos(
+        live: bool,
+        seq: &[(&[&str], Vec<GitOutput>)],
+        listed: usize,
+        first: &[FakeRepo],
+    ) -> Self {
+        let cw = world(live, seq, listed, first);
         if !live {
             // Canonicalize while the directory is there, as registration
             // did; then it is removed by hand.
@@ -337,4 +356,119 @@ fn the_fixture_stale_entry_cleans_when_nothing_changes() {
     let r = Run::new(false, &[], STALE_LISTED);
     r.clean(&[]).expect("cleaned");
     assert_eq!(r.status(), Status::Cleaned);
+}
+
+/// P15: the worktree `/w/wt` with its submodule `lib` checked out
+/// (repository at `<entry>/modules/lib`), cleaned under a cleared
+/// `submodules`.
+fn submodule_run() -> Run {
+    let stage = format!("100644 aaaa 0\ta\x00160000 {H} 0\tlib\0");
+    let lib = FakeRepo {
+        common_dir: format!("{ENTRY}/modules/lib").into(),
+        worktrees: vec!["/w/wt/lib".into()],
+        ..FakeRepo::default()
+    };
+    let r = Run::with_repos(
+        true,
+        &[(&["ls-files", "--stage"], vec![GitOutput::ok(stage)])],
+        7,
+        &[lib],
+    );
+    r.cw.fs
+        .write(format!("{ENTRY}/commondir"), b"../..\n")
+        .file(format!("{ENTRY}/modules/lib/HEAD"))
+        .write(
+            "/w/wt/lib/.git",
+            format!("gitdir: {ENTRY}/modules/lib\n").as_bytes(),
+        );
+    r
+}
+
+/// [`submodule_run`], with `lib` paused in a rebase when the run reaches
+/// `at`.
+fn paused_submodule_run(at: Checkpoint) -> Run {
+    let r = submodule_run();
+    let fs = Arc::clone(&r.cw.fs);
+    r.cw.checkpoints.at(at, move || {
+        fs.file(format!("{ENTRY}/modules/lib/rebase-merge/autostash"));
+    });
+    r
+}
+
+/// P15-TS03: a submodule paused after the plan was shown refuses at step
+/// 10b with `BROT509`, naming `operation-in-progress`; nothing runs.
+#[test]
+fn p15_a_submodule_paused_after_the_plan_refuses_at_step_10b() {
+    let r = paused_submodule_run(Checkpoint::AfterClaim);
+    refused(
+        &r,
+        &[RefusalKey::Submodules],
+        "BROT504:operation-in-progress",
+    );
+}
+
+/// P15-TS03: a submodule paused after step 10b, between the backup-ref
+/// transaction and `git worktree remove --force`, refuses in the effect's
+/// repeat of step 10b; no `git worktree remove` runs and the worktree
+/// stays.
+#[test]
+fn p15_a_submodule_paused_after_step_10b_refuses_in_the_repeat() {
+    let r = paused_submodule_run(Checkpoint::AfterRefTransaction);
+    let e = r.clean(&[RefusalKey::Submodules]).expect_err("refused");
+    assert_eq!(e.code.as_str(), "BROT509", "{}", e.message);
+    assert!(
+        e.message.contains("BROT504:operation-in-progress"),
+        "{}",
+        e.message
+    );
+    let ran = r.ran();
+    assert!(ran.iter().any(|a| a.contains("update-ref")), "{ran:?}");
+    assert!(
+        !ran.iter().any(|a| a.contains("worktree remove")),
+        "{ran:?}"
+    );
+    assert_ne!(r.status(), Status::Cleaning, "released");
+    assert!(
+        r.cw.fs.lstat(std::path::Path::new(WT)).unwrap().is_some(),
+        "the worktree stays"
+    );
+}
+
+/// The control: the same submodule, never paused, is cleaned under the
+/// cleared `submodules` with one `--force`.
+#[test]
+fn p15_the_unpaused_submodule_fixture_cleans_under_force() {
+    let r = submodule_run();
+    r.clean(&[RefusalKey::Submodules]).expect("cleaned");
+    assert!(
+        r.ran()
+            .iter()
+            .any(|a| a.contains("worktree remove --force"))
+    );
+}
+
+/// P15 review M1: a linked worktree of the submodule repository, added
+/// after step 10b, stops the effect's repeat with the `BROT504` error no
+/// override clears; no `git worktree remove` runs.
+#[test]
+fn p15_a_submodule_worktree_added_after_step_10b_stops_the_repeat() {
+    let r = submodule_run();
+    let fs = Arc::clone(&r.cw.fs);
+    r.cw.checkpoints
+        .at(Checkpoint::AfterRefTransaction, move || {
+            fs.write(
+                format!("{ENTRY}/modules/lib/worktrees/libwt/gitdir"),
+                b"/s/libwt/.git\n",
+            );
+        });
+    let e = r.clean(&[RefusalKey::Submodules]).expect_err("stopped");
+    assert!(e.message.contains("/s/libwt"), "{}", e.message);
+    assert!(e.message.contains("no override clears"), "{}", e.message);
+    let ran = r.ran();
+    assert!(ran.iter().any(|a| a.contains("update-ref")), "{ran:?}");
+    assert!(
+        !ran.iter().any(|a| a.contains("worktree remove")),
+        "{ran:?}"
+    );
+    assert_ne!(r.status(), Status::Cleaning, "released");
 }
