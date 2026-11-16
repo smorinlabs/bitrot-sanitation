@@ -688,6 +688,50 @@ mod slow {
         );
     }
 
+    /// P15 review M1: the submodule repository has a linked worktree of its
+    /// own, paused in `git rebase -i --autostash`; its state lives under
+    /// `<entry>/modules/sub/worktrees/<x>/`. Under `--override
+    /// BROT504:submodules` the clean stops with a `BROT504` error no
+    /// override clears; nothing changes and the autostash still resolves.
+    #[test]
+    #[ignore = "slow"]
+    fn p15_a_submodule_repository_with_a_paused_linked_worktree_refuses() {
+        let _v = GitVersionOnFailure;
+        let repo = Repo::new("p15-sub-wt");
+        let wt = repo.worktree("topic");
+        let sub = repo.add_submodule(&wt);
+        let libwt = repo.root.join("libwt");
+        git(
+            &sub,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                libwt.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        let sha = repo.pause_rebase_with_autostash(&libwt, "s.txt");
+        let w = World::default();
+        let loc = w.locator(&wt);
+        let entry_before = tree(&repo.entry(&wt));
+        let c = w.clean(&loc, &[RefusalKey::Submodules], &Host::default());
+        let e = c.stopped.expect("stopped at stage 4");
+        assert_eq!(e.code, ErrorCode::TypeCheckRefused, "{e:?}");
+        assert!(e.message.contains("BROT504:submodules"), "{e:?}");
+        assert!(e.message.contains("no override clears"), "{e:?}");
+        assert!(e.message.contains(libwt.to_str().unwrap()), "{e:?}");
+        assert!(e.message.contains("a rebase with an autostash"), "{e:?}");
+        assert!(c.result.is_none());
+        assert!(repo.lists(&wt) && wt.is_dir());
+        assert_eq!(tree(&repo.entry(&wt)), entry_before);
+        assert!(
+            git_try(&libwt, &["cat-file", "-e", &sha]).status.success(),
+            "the autostash {sha} still resolves"
+        );
+    }
+
     // --- review B1 and M2: a hidden submodule repository -------------------
 
     /// A worktree whose initialized submodule `sub` holds a commit on no

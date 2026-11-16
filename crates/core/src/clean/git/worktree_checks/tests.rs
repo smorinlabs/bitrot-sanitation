@@ -1357,6 +1357,50 @@ fn p15_the_worktree_and_its_submodule_each_get_a_refusal_at_step_4() {
     assert!(c.refusals[1].message.contains("a revert"), "{c:?}");
 }
 
+/// P15 review M1: a submodule repository with a linked worktree of its
+/// own is an error no override clears; `--force` would delete the
+/// repository that worktree depends on.
+#[test]
+fn p15_a_submodule_repository_with_a_linked_worktree_is_an_error() {
+    let w = with_lib();
+    w.fs.write(
+        format!("{ENTRY}/modules/lib/worktrees/libwt/gitdir"),
+        b"/s/libwt/.git\n",
+    );
+    let e = run_check(&w).unwrap_err();
+    assert_eq!(e.code, ErrorCode::TypeCheckRefused, "{e:?}");
+    assert!(e.message.contains("BROT504:submodules"), "{e:?}");
+    assert!(
+        e.message
+            .contains("/s/libwt, a worktree of the submodule lib"),
+        "{e:?}"
+    );
+    assert!(e.message.contains("no override clears"), "{e:?}");
+    assert!(
+        e.message.contains("BROT504:submodules: the worktree"),
+        "the other refusals are listed: {e:?}"
+    );
+    // Paused in that worktree: the message says so.
+    let w = with_lib();
+    w.fs.write(
+        format!("{ENTRY}/modules/lib/worktrees/libwt/gitdir"),
+        b"/s/libwt/.git\n",
+    );
+    w.fs.file(format!(
+        "{ENTRY}/modules/lib/worktrees/libwt/rebase-merge/autostash"
+    ));
+    let e = run_check(&w).unwrap_err();
+    assert!(e.message.contains("a rebase with an autostash"), "{e:?}");
+    // An entry with no readable `gitdir` still counts; an empty
+    // `worktrees/` does not.
+    let w = with_lib();
+    w.fs.dir(format!("{ENTRY}/modules/lib/worktrees/odd"));
+    assert!(run_check(&w).is_err());
+    let w = with_lib();
+    w.fs.dir(format!("{ENTRY}/modules/lib/worktrees"));
+    assert_eq!(keys(&w), [RefusalKey::Submodules]);
+}
+
 // --- P14: an uncertain backup-ref transaction ------------------------------
 
 /// A git whose `update-ref --stdin` commits on the inner fake and then

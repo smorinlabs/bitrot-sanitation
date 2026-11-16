@@ -446,3 +446,29 @@ fn p15_the_unpaused_submodule_fixture_cleans_under_force() {
             .any(|a| a.contains("worktree remove --force"))
     );
 }
+
+/// P15 review M1: a linked worktree of the submodule repository, added
+/// after step 10b, stops the effect's repeat with the `BROT504` error no
+/// override clears; no `git worktree remove` runs.
+#[test]
+fn p15_a_submodule_worktree_added_after_step_10b_stops_the_repeat() {
+    let r = submodule_run();
+    let fs = Arc::clone(&r.cw.fs);
+    r.cw.checkpoints
+        .at(Checkpoint::AfterRefTransaction, move || {
+            fs.write(
+                format!("{ENTRY}/modules/lib/worktrees/libwt/gitdir"),
+                b"/s/libwt/.git\n",
+            );
+        });
+    let e = r.clean(&[RefusalKey::Submodules]).expect_err("stopped");
+    assert!(e.message.contains("/s/libwt"), "{}", e.message);
+    assert!(e.message.contains("no override clears"), "{}", e.message);
+    let ran = r.ran();
+    assert!(ran.iter().any(|a| a.contains("update-ref")), "{ran:?}");
+    assert!(
+        !ran.iter().any(|a| a.contains("worktree remove")),
+        "{ran:?}"
+    );
+    assert_ne!(r.status(), Status::Cleaning, "released");
+}

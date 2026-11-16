@@ -92,8 +92,8 @@ pub(crate) fn check_with(
     }
 
     if target.live {
-        if let Some(what) = live_checks(&target, head.as_deref(), ports, &mut refusals)? {
-            return Err(hidden_modules(&target, &what, &refusals));
+        if let Some(first) = live_checks(&target, head.as_deref(), ports, &mut refusals)? {
+            return Err(unclearable(first, &refusals));
         }
     } else {
         stale_entry::checks(&target, head.as_deref(), ports, &mut refusals)?;
@@ -104,28 +104,122 @@ pub(crate) fn check_with(
     })
 }
 
-/// `BROT504` for a live worktree whose entry holds submodule repositories
-/// that no checked-out submodule accounts for. It is an error, not a
-/// refusal, so no override can clear it: the frozen `TypeCheck` cannot mark
-/// a live worktree's `submodules` as unclearable the way stage 4 does for
-/// the stale-entry plan (lane C2 hand-back). The message lists every other
-/// refusal found, as stage 4 does.
-fn hidden_modules(target: &Target, what: &str, refusals: &[Refusal]) -> BrotError {
-    let modules = target.entry.join("modules");
-    let mut found: Vec<String> = vec![format!(
+/// `BROT504` for a live worktree that `git worktree remove --force` would
+/// strip of a submodule repository nothing lists: `first` says why. It is
+/// an error, not a refusal, so no override can clear it: the frozen
+/// `TypeCheck` cannot mark a live worktree's `submodules` as unclearable
+/// the way stage 4 does for the stale-entry plan (lane C2 hand-back). The
+/// message lists every other refusal found, as stage 4 does.
+fn unclearable(first: String, refusals: &[Refusal]) -> BrotError {
+    let mut found = vec![first];
+    found.extend(refusals.iter().map(|r| format!("{}: {}", r.key, r.message)));
+    BrotError::new(
+        ErrorCode::TypeCheckRefused,
+        format!("refused: {}", found.join("; ")),
+    )
+}
+
+/// The first line of [`unclearable`] for an entry holding submodule
+/// repositories that no checked-out submodule accounts for.
+fn hidden_modules(target: &Target, what: &str) -> String {
+    format!(
         "{}: the entry of the worktree {} holds submodule repositories that no checked-out \
          submodule accounts for ({what}); no override clears this. Look at what {} holds; \
          check the submodules out again (`git submodule update --init`), or remove the \
          worktree with git yourself",
         RefusalKey::Submodules,
         target.path.display(),
-        modules.display()
-    )];
-    found.extend(refusals.iter().map(|r| format!("{}: {}", r.key, r.message)));
-    BrotError::new(
-        ErrorCode::TypeCheckRefused,
-        format!("refused: {}", found.join("; ")),
+        target.entry.join("modules").display()
     )
+}
+
+/// The first line of [`unclearable`] for submodule repositories that have
+/// linked worktrees of their own (P15 review M1): `--force` deletes the
+/// repository, and those worktrees with whatever they hold, unlisted.
+/// `None` when no submodule repository has one.
+///
+/// # Errors
+/// `BROT101` or `BROT103` when a worktree's state cannot be read.
+fn submodule_worktrees(
+    ports: &CheckPorts<'_>,
+    p: &Path,
+    git_dirs: &[(String, PathBuf)],
+) -> Result<Option<String>, BrotError> {
+    let mut found = Vec::new();
+    for (name, git_dir) in git_dirs {
+        for (entry, shown) in linked_worktrees(ports.at, git_dir)? {
+            let mut line = format!("{shown}, a worktree of the submodule {name}");
+            if stat_path(ports.at, &entry)
+                .map_err(|e| io_err("checking a submodule's worktree", &e))?
+                .is_some_and(|s| s.kind == FileKind::Dir)
+            {
+                let ops = operations_in_progress(ports.at, &entry)?;
+                if !ops.is_empty() {
+                    line = format!(
+                        "{line}, paused in {}",
+                        operation_names(ports.at, &entry, &ops)?
+                    );
+                }
+            }
+            found.push(line);
+        }
+    }
+    if found.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "{}: a submodule repository of the worktree {} has linked worktrees: {}; `git worktree \
+         remove --force` would delete the repository they depend on, so no override clears \
+         this. Remove those worktrees first (`git -C <submodule> worktree remove <path>`), or \
+         remove the worktree with git yourself",
+        RefusalKey::Submodules,
+        p.display(),
+        found.join(", ")
+    )))
+}
+
+/// The linked worktrees of the repository whose git directory is
+/// `git_dir`: each entry of `<git_dir>/worktrees/` with the work tree its
+/// `gitdir` file names (or the entry's own path when that cannot be read).
+/// Anything there counts; an absent or empty `worktrees/` is none.
+///
+/// # Errors
+/// `BROT101` when `worktrees/` exists and cannot be listed.
+fn linked_worktrees(
+    at: &dyn FsAtPort,
+    git_dir: &Path,
+) -> Result<Vec<(PathBuf, String)>, BrotError> {
+    let path = git_dir.join("worktrees");
+    let read = |e: io::Error| io_err("listing a submodule's worktrees", &e);
+    match stat_path(at, &path).map_err(read)?.map(|s| s.kind) {
+        None => return Ok(Vec::new()),
+        Some(FileKind::Dir) => {}
+        Some(_) => return Ok(vec![(path.clone(), path.display().to_string())]),
+    }
+    let dir = OpenDir::open(at, &path).map_err(read)?;
+    let mut names = at.list(dir.id()).map_err(read)?;
+    names.sort();
+    let mut all = Vec::new();
+    for name in names {
+        let entry = path.join(&name);
+        let named = dir
+            .open_at(&name)
+            .ok()
+            .and_then(|d| {
+                at.read_file_at(d.id(), OsStr::new("gitdir"), GIT_FILE_MAX)
+                    .ok()
+            })
+            .map(|t| {
+                String::from_utf8_lossy(&t)
+                    .trim_end_matches(['\n', '\r'])
+                    .to_owned()
+            })
+            .filter(|t| !t.is_empty())
+            .map(|t| t.strip_suffix("/.git").unwrap_or(&t).to_owned());
+        let shown = named.unwrap_or_else(|| entry.display().to_string());
+        all.push((entry, shown));
+    }
+    Ok(all)
 }
 
 /// The checks of design §6.2 that read the worktree's directory.
@@ -169,7 +263,7 @@ fn live_checks(
     // with nothing listed: never cleanable here (review B1/M2, P12).
     if let Some(what) = stale_entry::unaccounted_modules(ports.at, &target.entry, &subs.accounted)?
     {
-        return Ok(Some(what));
+        return Ok(Some(hidden_modules(target, &what)));
     }
     // A submodule repository paused in an operation: `git worktree remove
     // --force` under a cleared `submodules` would delete that state and
@@ -221,7 +315,9 @@ fn live_checks(
             });
         }
     }
-    Ok(None)
+    // A submodule repository with linked worktrees of its own (P15 review
+    // M1): stopped after every refusal is found, so the message lists them.
+    submodule_worktrees(ports, p, &subs.git_dirs)
 }
 
 // ---------------------------------------------------------------------------
