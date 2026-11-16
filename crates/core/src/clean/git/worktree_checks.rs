@@ -84,7 +84,7 @@ pub(crate) fn check_with(
         refusals.push(Refusal {
             key: RefusalKey::OperationInProgress,
             message: format!(
-                "an operation is in progress in {}; finish or abort it first",
+                "an operation is in progress in {}; finish, abort or quit it first",
                 target.path.display()
             ),
             evidence: ops,
@@ -275,7 +275,7 @@ fn live_checks(
             paused.push(Refusal {
                 key: RefusalKey::OperationInProgress,
                 message: format!(
-                    "the submodule {name} of {} is paused in {}; finish or abort it in {name} first",
+                    "the submodule {name} of {} is paused in {}; finish, abort or quit it in {name} first",
                     p.display(),
                     operation_names(ports.at, git_dir, &ops)?
                 ),

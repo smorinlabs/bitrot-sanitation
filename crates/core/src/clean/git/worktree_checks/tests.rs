@@ -1355,6 +1355,11 @@ fn p15_the_worktree_and_its_submodule_each_get_a_refusal_at_step_4() {
     );
     assert!(c.refusals[1].message.contains("submodule lib "), "{c:?}");
     assert!(c.refusals[1].message.contains("a revert"), "{c:?}");
+    // `git rebase --abort` fails on an empty `rebase-merge/`; `--quit` is
+    // the way out, so the hint names it.
+    for r in &c.refusals[..2] {
+        assert!(r.message.contains("finish, abort or quit it"), "{r:?}");
+    }
 }
 
 /// P15 review M1: a submodule repository with a linked worktree of its
