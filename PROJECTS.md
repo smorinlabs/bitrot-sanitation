@@ -923,7 +923,7 @@ obj_2 cleaned
 - [x] [P15-T06] Review m2: design §6.2 and §9.6 corrected for M1 and m1; the hints say "finish, abort or quit it first" (`2f40f3a`)
       Test: `p15_the_worktree_and_its_submodule_each_get_a_refusal_at_step_4` asserts the wording; it failed before the change
 - [x] Regression Test Status
-      2026-11-15, macOS arm64, on head `5634dd3`: `make check`; `just all` five times in a row at load averages 12.9 to 23.8, each `1168 tests run: 1168 passed, 140 skipped`; `just msrv` (1.96); the Linux cross-check `lint-linux.sh`; and a fully green `just test-slow`: SLOW_PLACEHOLDER
+      2026-11-15, macOS arm64, on head `3f5eb56`: `make check`; `just all` twice, at load averages 9.7 and 14.6, each `1171 tests run: 1171 passed, 142 skipped` (and five times in a row on `5634dd3`); `just msrv` (1.96); the Linux cross-check `lint-linux.sh`; and a fully green `just test-slow`, started at a load average of 4.88: `Summary [  39.718s] 142 tests run: 142 passed, 1171 skipped`. Earlier slow runs on `5634dd3` failed only on `hook_bench::hook_latency_is_within_budget`, which started at 5-minute load averages near 15 and 10 (p95 101.7 ms against a 100 ms budget); it passed alone (p95 43.7 ms)
       Two tests that timed a freshly written executable were fixed on the way (`2b17817`, `5634dd3`). On this machine the first exec of a new file takes about 0.8 s. That is longer than `command_adapter::the_timeout_kills_the_command_and_its_process_group`'s 500 ms timeout, so that test failed on v0.8.0 too. Under load it also used up most of the hook's 1 s deadline in `cli_hook::a_real_worktree_add_registers_through_the_hook_with_bounded_git_spawns`. Each test now runs its stub once before the timed part, and their assertions are unchanged
 
 ### Deliverable
