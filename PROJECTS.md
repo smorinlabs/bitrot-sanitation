@@ -619,7 +619,7 @@ no checked blockers to evaluate in scope
       - owner-accepted: a commit made on a detached HEAD after the backup transaction is on no ref after the removal
       - owner-accepted: a commit that only the worktree's reflog held is unreachable after the removal
       - an item quarantined beside its original shares that volume's fate: with the volume gone, the row's evidence is unavailable, `doctor` reports it, and `--assume-lost` records the loss
-      - in a live worktree, a submodule paused in `git rebase -i --autostash` raises only `submodules`; under that named override `git worktree remove --force` deletes the autostash commit unlisted (follow-up in project P12)
+      - ~~in a live worktree, a submodule paused in `git rebase -i --autostash` raises only `submodules`; under that named override `git worktree remove --force` deletes the autostash commit unlisted~~ Closed by P15 (v0.8.1): the limit is gone. Such a submodule raises `operation-in-progress`, which no override clears, and the test that pinned the limit now asserts the refusal (`p15_a_live_submodule_autostash_refuses_with_operation_in_progress`)
 - [-] [P05-TS28] The transfer: copy, verify, delete. Retired: the cross-volume copy is deferred to project P10 (design §9.7); the lines of this test are at commit `da7c3fc`. What P05 does for an item on another volume is tested in P05-TS05
 - [-] [P05-TS29] Restore across volumes. Retired with the cross-volume copy (project P10); the lines of this test are at commit `da7c3fc`. The refusal of a restore whose original path is on another volume is tested in P05-TS05
 - [~] [P05-TS30] Remote branch: `object clean` prints and runs nothing (design §6.2 "Remote branches in P05")
@@ -891,6 +891,47 @@ obj_2 cleaned
 
 ### Manual Verification
 - None
+
+---
+
+## [x] Project P15: Refuse a worktree whose submodule is paused in an operation (v0.8.1)
+**Goal/Requirement**: Close the last known limit of the P05 worktree checks (owner decision 2026-11-15: fix it). A live worktree can have a checked-out submodule whose repository is paused in an operation: a rebase (including a rebase with an autostash, which only `modules/<name>/rebase-merge/autostash` names), a merge, a cherry-pick, a revert, a bisect or the sequencer. Before P15 that worktree raised only the overridable `BROT504:submodules`. Under `--override BROT504:submodules`, `git worktree remove --force` then deleted the paused state and the autostash commit, and the plan listed neither (design §9.6; P05-TS27).
+- The operation-in-progress file tests of design §6.2 run on the git directory of every initialized submodule, nested ones included. That git directory is either the `.git` directory inside the submodule or the directory its `.git` file names (`<common-dir>/worktrees/<wt>/modules/<name>`). The walk that finds them is the one the live checks already use (`worktree_checks::submodules`).
+- A paused submodule raises `BROT504:operation-in-progress`, which no override clears. It gives one refusal per submodule, at step 4, and the message names the submodule path and the operation.
+- The test runs at stage 4 and again in both runs of step 10b (the type check is what step 10b and its repeat inside the worktree effect run).
+- `directory` objects (checked, owner-agreed): a primary repository root inside one is refused at step 6d. Only a `deny.unprotect` of that exact root lets the clean through, and then the plan lists the submodules' paused state. The default mode, `quarantine`, can restore that state; `--mode hard` deletes it with the rest of the repository. No type check was added; design §6.2 and §9.6 record this.
+
+**Out of Scope**
+- An operation-in-progress test for `directory` objects (above).
+- An operation started in a submodule after brot's repeat of step 10b (design §9.6 residual).
+
+### Tests & Tasks
+- [x] [P15-TS01] Through the binary, slow class: a worktree with an initialized submodule (and, nested, a submodule inside it), the submodule paused in `git rebase -i --autostash` with a dirty tree via `GIT_SEQUENCE_EDITOR`; `object clean --force-agent --reason x --override BROT504:submodules` refuses with `BROT504:operation-in-progress`, exit 5, naming the submodule and "a rebase with an autostash"; nothing changes; the autostash commit still resolves
+      As built: `p15_a_submodule_paused_in_a_rebase_with_autostash_refuses` (`tests/p05_e2e.rs`). The submodule is added from a local path; the test helpers pass `-c protocol.file.allow=always`. Red before the fix: exit 0 (the worktree was removed)
+- [x] [P15-TS02] On real git at type level: the same pause raises `[operation-in-progress, submodules]`; under the cleared `submodules` the clean refuses, the entry is unchanged and the autostash resolves
+      As built: `p15_a_live_submodule_autostash_refuses_with_operation_in_progress` (`tests/clean_worktree_removal.rs`, slow), which replaces `ts27_a_live_submodule_autostash_is_deleted_unlisted_under_force`. Red before the fix: keys `[submodules]`
+- [x] [P15-TS03] Fake level: every operation file in a submodule's git directory; a rebase with an autostash; a nested submodule; a `.git` directory inside the submodule; the worktree's own operation and a submodule's, each as its own refusal at step 4; a submodule paused after the plan (step 10b) and after the backup-ref transaction (the repeat inside the effect) refuse with `BROT509`, and no `git worktree remove` runs
+      As built: `p15_*` in `crates/core/src/clean/git/worktree_checks/tests.rs` and in `crates/core/tests/clean_replan.rs`, with the control `p15_the_unpaused_submodule_fixture_cleans_under_force`
+- [x] [P15-T01] The guard: `Submodules.git_dirs`, `submodule_git_dir`, `operation_names` and the step-4 refusals in `live_checks` (`crates/core/src/clean/git/worktree_checks.rs`)
+      Mutation: with the refusals dropped (`refusals.splice` replaced by a discard), the 8 guard tests fail (6 fake, 2 slow) and the control passes
+- [x] [P15-T02] Design §6.2 (the type-table rows for `worktree` and `file`/`directory`, and the "paused" and "Initialized submodules" rows), the §9.2 key row, and §9.6, where the known limit is removed and the directory-object answer is added
+- [x] [P15-T03] Version 0.8.1 (workspace version and its internal pins, `crates/cli/Cargo.toml`, `cargo update -w`)
+- [x] Regression Test Status
+      GATES_PLACEHOLDER
+
+### Deliverable
+The binary in a sandbox (`$S` is the scratch directory; isolated `HOME`, XDG directories and `BROT_DB`). `proj-fix` is a pushed worktree of `proj`, with submodule `lib` paused in `git rebase -i --autostash`:
+```bash
+$ brot object clean obj_1 --force-agent --reason x --override BROT504:submodules
+error[BROT504]: refused: BROT504:operation-in-progress: the submodule lib of $S/proj-fix is paused in a rebase with an autostash; finish or abort it in lib first; BROT504:submodules: the worktree $S/proj-fix has initialized submodules
+$ echo $?
+5
+$ git -C proj-fix/lib cat-file -t 23b8f2a3289eccd63526ab8904eada92c66d3f7d     # the autostash
+commit
+```
+
+### Automated Verification
+- `make check`, `just all`, `just test-slow` (fully green) and `just msrv` pass; the Linux cross-check `lint-linux.sh` is clean
 
 ---
 
