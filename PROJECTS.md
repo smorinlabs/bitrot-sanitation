@@ -916,18 +916,27 @@ obj_2 cleaned
       Mutation: with the refusals dropped (`refusals.splice` replaced by a discard), the 8 guard tests fail (6 fake, 2 slow) and the control passes
 - [x] [P15-T02] Design §6.2 (the type-table rows for `worktree` and `file`/`directory`, and the "paused" and "Initialized submodules" rows), the §9.2 key row, and §9.6, where the known limit is removed and the directory-object answer is added
 - [x] [P15-T03] Version 0.8.1 (workspace version and its internal pins, `crates/cli/Cargo.toml`, `cargo update -w`)
+- [x] [P15-T04] Review M1: a submodule repository with linked worktrees of its own (`dddda10`)
+      As built: a non-empty `<git-dir>/worktrees/` under any submodule repository of a live worktree stops the check with a `BROT504` error no override clears (`submodule_worktrees`, `linked_worktrees`). The message names each worktree and any operation paused in it, and lists the other refusals. It runs at stage 4 and in both runs of step 10b. Tests: `p15_a_submodule_repository_with_a_linked_worktree_is_an_error` (fake), `p15_a_submodule_worktree_added_after_step_10b_stops_the_repeat` (`crates/core/tests/clean_replan.rs`) and `p15_a_submodule_repository_with_a_paused_linked_worktree_refuses` (`tests/clean_worktree_removal.rs`, slow; the autostash still resolves). Red before the fix: the check passed with `[submodules]`. Mutation: with the walk over submodule repositories skipped, all three fail
+- [x] [P15-T05] Review m1: the reftable ref backend keeps `CHERRY_PICK_HEAD`, `REVERT_HEAD` and `MERGE_AUTOSTASH` as refs, not files (`047a8b0`; older than P15)
+      As built: `operations` asks `git --git-dir=<dir> rev-parse --quiet --verify <name>` for each in every git directory that has a `reftable/`: the worktree's entry, each submodule repository and each of its worktrees. Any answer other than "resolves" or "does not" is `BROT103`. Tests: `p15_reftable_pseudo_refs_are_asked_of_git` (fake: a submodule, the worktree's own entry, a failing git, no question without `reftable/`) and `p15_a_cherry_pick_paused_in_a_reftable_worktree_refuses` (`tests/clean_worktree.rs`, slow; `git clone --ref-format=reftable`, skipped with a message when this git has no reftable). Red before the fix: only `dirty-tree`. Mutation: never asking git fails both
+- [x] [P15-T06] Review m2: design §6.2 and §9.6 corrected for M1 and m1; the hints say "finish, abort or quit it first" (`2f40f3a`)
+      Test: `p15_the_worktree_and_its_submodule_each_get_a_refusal_at_step_4` asserts the wording; it failed before the change
 - [x] Regression Test Status
-      GATES_PLACEHOLDER
+      2026-11-15, macOS arm64, on head `5634dd3`: `make check`; `just all` five times in a row at load averages 12.9 to 23.8, each `1168 tests run: 1168 passed, 140 skipped`; `just msrv` (1.96); the Linux cross-check `lint-linux.sh`; and a fully green `just test-slow`: SLOW_PLACEHOLDER
+      Two tests that timed a freshly written executable were fixed on the way (`2b17817`, `5634dd3`). On this machine the first exec of a new file takes about 0.8 s. That is longer than `command_adapter::the_timeout_kills_the_command_and_its_process_group`'s 500 ms timeout, so that test failed on v0.8.0 too. Under load it also used up most of the hook's 1 s deadline in `cli_hook::a_real_worktree_add_registers_through_the_hook_with_bounded_git_spawns`. Each test now runs its stub once before the timed part, and their assertions are unchanged
 
 ### Deliverable
-The binary in a sandbox (`$S` is the scratch directory; isolated `HOME`, XDG directories and `BROT_DB`). `proj-fix` is a pushed worktree of `proj`, with submodule `lib` paused in `git rebase -i --autostash`:
+The binary in a sandbox (`$S` is the scratch directory; isolated `HOME`, XDG directories and `BROT_DB`). `proj-fix` and `proj-fix2` are pushed worktrees of `proj` with submodule `lib` initialized. In `proj-fix`, `lib` is paused in `git rebase -i --autostash`. In `proj-fix2`, `lib`'s repository has a linked worktree `libwt`, paused the same way:
 ```bash
 $ brot object clean obj_1 --force-agent --reason x --override BROT504:submodules
-error[BROT504]: refused: BROT504:operation-in-progress: the submodule lib of $S/proj-fix is paused in a rebase with an autostash; finish or abort it in lib first; BROT504:submodules: the worktree $S/proj-fix has initialized submodules
-$ echo $?
-5
-$ git -C proj-fix/lib cat-file -t 23b8f2a3289eccd63526ab8904eada92c66d3f7d     # the autostash
-commit
+error[BROT504]: refused: BROT504:operation-in-progress: the submodule lib of $S/proj-fix is paused in a rebase with an autostash; finish, abort or quit it in lib first; BROT504:submodules: the worktree $S/proj-fix has initialized submodules
+exit 5
+$ brot object clean obj_2 --force-agent --reason x --override BROT504:submodules
+error[BROT504]: refused: BROT504:submodules: a submodule repository of the worktree $S/proj-fix2 has linked worktrees: $S/libwt, a worktree of the submodule lib, paused in a rebase with an autostash; `git worktree remove --force` would delete the repository they depend on, so no override clears this. Remove those worktrees first (`git -C <submodule> worktree remove <path>`), or remove the worktree with git yourself; BROT504:submodules: the worktree $S/proj-fix2 has initialized submodules
+exit 5
+$ git -C libwt status | head -1
+interactive rebase in progress; onto d76e849
 ```
 
 ### Automated Verification
