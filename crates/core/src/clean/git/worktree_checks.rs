@@ -137,6 +137,9 @@ fn live_checks(
 ) -> Result<Option<String>, BrotError> {
     let git = ports.git;
     let p = &target.path;
+    // Where a submodule's `operation-in-progress` goes: at step 4, after
+    // the worktree's own (every refusal so far is from steps 1 to 4).
+    let step_4 = refusals.len();
     let st = status(git, p, false)?;
     if !st.dirty.is_empty() {
         refusals.push(Refusal {
@@ -168,6 +171,25 @@ fn live_checks(
     {
         return Ok(Some(what));
     }
+    // A submodule repository paused in an operation: `git worktree remove
+    // --force` under a cleared `submodules` would delete that state and
+    // its autostash, unlisted (P15).
+    let mut paused = Vec::new();
+    for (name, git_dir) in &subs.git_dirs {
+        let ops = operations_in_progress(ports.at, git_dir)?;
+        if !ops.is_empty() {
+            paused.push(Refusal {
+                key: RefusalKey::OperationInProgress,
+                message: format!(
+                    "the submodule {name} of {} is paused in {}; finish or abort it in {name} first",
+                    p.display(),
+                    operation_names(ports.at, git_dir, &ops)?
+                ),
+                evidence: ops,
+            });
+        }
+    }
+    refusals.splice(step_4..step_4, paused);
     if !subs.initialized.is_empty() {
         refusals.push(Refusal {
             key: RefusalKey::Submodules,
@@ -498,16 +520,23 @@ fn git_dir_of(at: &dyn FsAtPort, dir: &Path) -> io::Result<Option<FileId>> {
     match at.stat_at(open.id(), dotgit)?.map(|s| (s.kind, s.id)) {
         None => Ok(None),
         Some((FileKind::Dir, id)) => Ok(Some(id)),
-        Some((FileKind::File, _)) => {
-            let text = at.read_file_at(open.id(), dotgit, GIT_FILE_MAX)?;
-            let text = String::from_utf8_lossy(&text);
-            let Some(named) = text.trim_end_matches(['\n', '\r']).strip_prefix("gitdir: ") else {
-                return Ok(None);
-            };
-            dir_identity(at, &lexical(&dir.join(named)))
-        }
+        Some((FileKind::File, _)) => match gitdir_named(at, &open, dir)? {
+            Some(named) => dir_identity(at, &named),
+            None => Ok(None),
+        },
         Some(_) => Ok(None),
     }
+}
+
+/// The path a `gitdir: <path>` file `dir/.git` names (relative to `dir`,
+/// resolved by text); `None` when the file says anything else.
+fn gitdir_named(at: &dyn FsAtPort, open: &OpenDir<'_>, dir: &Path) -> io::Result<Option<PathBuf>> {
+    let text = at.read_file_at(open.id(), OsStr::new(".git"), GIT_FILE_MAX)?;
+    let text = String::from_utf8_lossy(&text);
+    Ok(text
+        .trim_end_matches(['\n', '\r'])
+        .strip_prefix("gitdir: ")
+        .map(|named| lexical(&dir.join(named))))
 }
 
 /// `path` with `.` and `..` resolved by text.
@@ -648,6 +677,48 @@ pub(crate) const OPERATION_FILES: &[&str] = &[
     "sequencer",
     "MERGE_AUTOSTASH",
 ];
+
+/// What the operation files `found` (paths in `git_dir`, from
+/// [`operations_in_progress`]) say is in progress, for a person: "a
+/// rebase with an autostash", "a merge", …
+///
+/// # Errors
+/// `BROT101` when an autostash cannot be checked.
+fn operation_names(
+    at: &dyn FsAtPort,
+    git_dir: &Path,
+    found: &[String],
+) -> Result<String, BrotError> {
+    let mut names: Vec<&str> = Vec::new();
+    for name in OPERATION_FILES {
+        if !found.contains(&git_dir.join(name).display().to_string()) {
+            continue;
+        }
+        let what = match *name {
+            "rebase-merge" | "rebase-apply" => {
+                if stat_path(at, &git_dir.join(name).join("autostash"))
+                    .map_err(|e| io_err("checking for an autostash", &e))?
+                    .is_some()
+                {
+                    "a rebase with an autostash"
+                } else {
+                    "a rebase"
+                }
+            }
+            "MERGE_HEAD" => "a merge",
+            "CHERRY_PICK_HEAD" => "a cherry-pick",
+            "REVERT_HEAD" => "a revert",
+            "BISECT_LOG" => "a bisect",
+            "sequencer" => "a sequencer operation",
+            "MERGE_AUTOSTASH" => "a merge with an autostash",
+            _ => "an operation",
+        };
+        if !names.contains(&what) {
+            names.push(what);
+        }
+    }
+    Ok(names.join(" and "))
+}
 
 /// The paths of [`OPERATION_FILES`] present in `git_dir`, any file type.
 ///
@@ -842,6 +913,9 @@ pub(crate) struct Submodules {
     pub unpushed: Vec<String>,
     /// The identities of the git directories their `.git` files name.
     pub accounted: Vec<FileId>,
+    /// Each one's name and its git directory: the `.git` directory inside
+    /// it, or the existing directory its `.git` file names.
+    pub git_dirs: Vec<(String, PathBuf)>,
 }
 
 /// Every initialized submodule (a mode-`160000` entry of `git ls-files
@@ -882,6 +956,9 @@ pub(crate) fn submodules(ports: &CheckPorts<'_>, p: &Path) -> Result<Submodules,
             if let Some(id) = named_git_dir(ports.at, &sub)? {
                 found.accounted.push(id);
             }
+            if let Some(dir) = submodule_git_dir(ports.at, &sub)? {
+                found.git_dirs.push((name.clone(), dir));
+            }
             let out = run_ok(
                 git,
                 &sub,
@@ -897,6 +974,7 @@ pub(crate) fn submodules(ports: &CheckPorts<'_>, p: &Path) -> Result<Submodules,
     }
     found.initialized.sort();
     found.unpushed.sort();
+    found.git_dirs.sort();
     Ok(found)
 }
 
@@ -921,6 +999,29 @@ fn named_git_dir(at: &dyn FsAtPort, sub: &Path) -> Result<Option<FileId>, BrotEr
         return Ok(None);
     }
     git_dir_of(at, sub).map_err(|e| io_err("finding a submodule's git directory", &e))
+}
+
+/// The git directory of the submodule checked out at `sub`: its `.git`
+/// when that is a directory, or the existing directory its `.git` file
+/// names; `None` otherwise (git's own calls in `sub` then fail).
+///
+/// # Errors
+/// `BROT101` when `sub` or its `.git` cannot be read.
+fn submodule_git_dir(at: &dyn FsAtPort, sub: &Path) -> Result<Option<PathBuf>, BrotError> {
+    let read = |e: io::Error| io_err("finding a submodule's git directory", &e);
+    let dir = OpenDir::open(at, sub).map_err(read)?;
+    match at
+        .stat_at(dir.id(), OsStr::new(".git"))
+        .map_err(read)?
+        .map(|s| s.kind)
+    {
+        Some(FileKind::Dir) => Ok(Some(sub.join(".git"))),
+        Some(FileKind::File) => match gitdir_named(at, &dir, sub).map_err(read)? {
+            Some(named) if dir_identity(at, &named).map_err(read)?.is_some() => Ok(Some(named)),
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1187,6 +1187,176 @@ fn b1_a_checked_out_submodule_accounts_for_the_repository_its_git_file_names() {
     assert!(run_check(&w).is_err());
 }
 
+// --- P15: a submodule paused in an operation -------------------------------
+
+/// A live worktree whose `ls-files --stage` answers come from `stages`, in
+/// walk order (the last repeats), with every submodule's commits pushed.
+fn live_with_stages(stages: &[&str]) -> ContractWorld {
+    let w = ContractWorld::default();
+    w.fs.dir(ENTRY).dir(WT).file("/w/wt/.git").file("/w/wt/a");
+    w.fs.write(format!("{ENTRY}/gitdir"), b"/w/wt/.git\n");
+    w.git_run.on_seq(
+        &["ls-files", "--stage"],
+        stages.iter().map(|s| GitOutput::ok(*s)).collect(),
+    );
+    w.git_run.on(&["rev-list", "--all"], GitOutput::ok(""));
+    script_rest(&w);
+    w
+}
+
+/// `lib`, checked out, its repository at `<entry>/modules/lib`.
+fn with_lib() -> ContractWorld {
+    let top = format!("100644 aaaa 0\ta\0160000 {H} 0\tlib\0");
+    let w = live_with_stages(&[&top, "100644 bbbb 0\ts.txt\0"]);
+    w.fs.file(format!("{ENTRY}/modules/lib/HEAD"));
+    w.fs.write(
+        "/w/wt/lib/.git",
+        b"gitdir: ../../../r/.git/worktrees/wt/modules/lib\n",
+    );
+    w
+}
+
+#[test]
+fn p15_a_submodule_paused_in_a_rebase_with_an_autostash_refuses() {
+    assert_eq!(keys(&with_lib()), [RefusalKey::Submodules], "not paused");
+    let w = with_lib();
+    w.fs.file(format!("{ENTRY}/modules/lib/rebase-merge/autostash"));
+    let c = run_check(&w).unwrap();
+    assert_eq!(
+        c.keys(),
+        [RefusalKey::OperationInProgress, RefusalKey::Submodules]
+    );
+    let r = &c.refusals[0];
+    assert!(r.message.contains("submodule lib "), "{r:?}");
+    assert!(r.message.contains("a rebase with an autostash"), "{r:?}");
+    assert!(r.message.contains(WT), "{r:?}");
+    assert_eq!(
+        r.evidence,
+        [format!("{ENTRY}/modules/lib/rebase-merge")],
+        "{r:?}"
+    );
+    assert!(RefusalKey::OperationInProgress.never_overridable());
+}
+
+#[test]
+fn p15_each_operation_in_a_submodule_refuses() {
+    let named = [
+        ("rebase-merge", "a rebase"),
+        ("rebase-apply", "a rebase"),
+        ("MERGE_HEAD", "a merge"),
+        ("CHERRY_PICK_HEAD", "a cherry-pick"),
+        ("REVERT_HEAD", "a revert"),
+        ("BISECT_LOG", "a bisect"),
+        ("sequencer", "a sequencer operation"),
+        ("MERGE_AUTOSTASH", "a merge with an autostash"),
+    ];
+    assert_eq!(named.len(), OPERATION_FILES.len());
+    for (name, what) in named {
+        let w = with_lib();
+        let at = format!("{ENTRY}/modules/lib/{name}");
+        if name.contains('-') || name == "sequencer" {
+            w.fs.dir(&at);
+        } else {
+            w.fs.file(&at);
+        }
+        let c = run_check(&w).unwrap();
+        assert_eq!(
+            c.keys(),
+            [RefusalKey::OperationInProgress, RefusalKey::Submodules],
+            "{name}"
+        );
+        assert!(c.refusals[0].message.contains(what), "{name}: {c:?}");
+        assert_eq!(c.refusals[0].evidence, [at], "{name}");
+    }
+}
+
+#[test]
+fn p15_a_nested_submodule_and_a_git_directory_inside_the_tree_are_tested_too() {
+    // `lib/inner`, its repository under `lib`'s own `modules/`.
+    let top = format!("100644 aaaa 0\ta\0160000 {H} 0\tlib\0");
+    let lib = format!("100644 bbbb 0\ts.txt\0160000 {H} 0\tinner\0");
+    let w = live_with_stages(&[&top, &lib, "100644 cccc 0\ts.txt\0"]);
+    w.fs.file(format!("{ENTRY}/modules/lib/modules/inner/HEAD"))
+        .file(format!("{ENTRY}/modules/lib/modules/inner/MERGE_HEAD"));
+    w.fs.write(
+        "/w/wt/lib/.git",
+        format!("gitdir: {ENTRY}/modules/lib\n").as_bytes(),
+    );
+    w.fs.write(
+        "/w/wt/lib/inner/.git",
+        format!("gitdir: {ENTRY}/modules/lib/modules/inner\n").as_bytes(),
+    );
+    let c = run_check(&w).unwrap();
+    assert_eq!(
+        c.keys(),
+        [RefusalKey::OperationInProgress, RefusalKey::Submodules]
+    );
+    assert_eq!(c.refusals.len(), 2, "lib itself is not paused: {c:?}");
+    assert!(
+        c.refusals[0].message.contains("submodule lib/inner "),
+        "{c:?}"
+    );
+    assert!(c.refusals[0].message.contains("a merge"), "{c:?}");
+
+    // A submodule whose `.git` is a directory inside the worktree.
+    let w = live_with_stages(&[&top, "100644 bbbb 0\ts.txt\0"]);
+    w.fs.file("/w/wt/lib/.git/HEAD")
+        .file("/w/wt/lib/.git/CHERRY_PICK_HEAD");
+    let c = run_check(&w).unwrap();
+    assert_eq!(
+        c.keys(),
+        [RefusalKey::OperationInProgress, RefusalKey::Submodules]
+    );
+    assert_eq!(c.refusals[0].evidence, ["/w/wt/lib/.git/CHERRY_PICK_HEAD"]);
+}
+
+#[test]
+fn p15_the_worktree_and_its_submodule_each_get_a_refusal_at_step_4() {
+    let top = format!("100644 aaaa 0\ta\0160000 {H} 0\tlib\0");
+    let w = ContractWorld::default();
+    w.fs.dir(ENTRY).dir(WT).file("/w/wt/.git").file("/w/wt/a");
+    w.fs.write(format!("{ENTRY}/gitdir"), b"/w/wt/.git\n");
+    w.git_run.on(&["status"], GitOutput::ok("? u\0"));
+    w.git_run.on_seq(
+        &["ls-files", "--stage"],
+        vec![GitOutput::ok(top), GitOutput::ok("100644 bbbb 0\ts.txt\0")],
+    );
+    w.git_run.on(&["rev-list", "--all"], GitOutput::ok(""));
+    script_rest(&w);
+    w.fs.file(format!("{ENTRY}/MERGE_HEAD"))
+        .file(format!("{ENTRY}/modules/lib/REVERT_HEAD"));
+    w.fs.write(
+        "/w/wt/lib/.git",
+        format!("gitdir: {ENTRY}/modules/lib\n").as_bytes(),
+    );
+    let c = run_check(&w).unwrap();
+    assert_eq!(
+        c.keys(),
+        [
+            RefusalKey::OperationInProgress,
+            RefusalKey::DirtyTree,
+            RefusalKey::Submodules
+        ]
+    );
+    let order: Vec<_> = c.refusals.iter().map(|r| r.key).collect();
+    assert_eq!(
+        order,
+        [
+            RefusalKey::OperationInProgress,
+            RefusalKey::OperationInProgress,
+            RefusalKey::DirtyTree,
+            RefusalKey::Submodules
+        ],
+        "the submodule's refusal sits at step 4, after the worktree's own"
+    );
+    assert!(
+        c.refusals[0].message.contains("in progress in /w/wt"),
+        "{c:?}"
+    );
+    assert!(c.refusals[1].message.contains("submodule lib "), "{c:?}");
+    assert!(c.refusals[1].message.contains("a revert"), "{c:?}");
+}
+
 // --- P14: an uncertain backup-ref transaction ------------------------------
 
 /// A git whose `update-ref --stdin` commits on the inner fake and then
