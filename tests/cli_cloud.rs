@@ -258,6 +258,64 @@ fn object_clean_prints_the_delete_command_and_runs_nothing() {
     assert_eq!(status, "active");
 }
 
+/// Contract case C6 (design §6.3) for `cloud`, through the binary: its
+/// check raises no refusal, so an override that names another type's
+/// overridable key clears nothing (it is listed as unused) and the delete
+/// command is printed; a never-overridable key is `BROT201`, exit 2, with
+/// nothing written. A cloud object has no path, so no deny entry applies.
+#[test]
+fn c6_cloud_has_no_refusal_to_clear_and_a_never_overridable_key_is_a_usage_error() {
+    let env = Env::new("cloud-c6");
+    let delete = env.tracer("delete", 0);
+    env.register(&delete);
+    let out = env.agent(&[
+        "object",
+        "clean",
+        "obj_1",
+        "--force-agent",
+        "--override",
+        "BROT504:dirty-tree",
+        "--reason",
+        "C6",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let stdout = text(&out.stdout);
+    assert!(stdout.starts_with("obj_1 printed\n"), "{stdout}");
+    assert!(
+        stdout.contains("  unused override: BROT504:dirty-tree"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("  run: {delete} run services delete api")),
+        "{stdout}"
+    );
+    let actions = |conn: &Connection| -> i64 {
+        conn.query_row("SELECT count(*) FROM action_log", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = actions(&Connection::open(&env.db).unwrap());
+    let out = env.agent(&[
+        "object",
+        "clean",
+        "obj_1",
+        "--force-agent",
+        "--override",
+        "BROT504:locked",
+        "--reason",
+        "C6",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(text(&out.stderr).contains("BROT201"), "{out:?}");
+    assert_eq!(actions(&Connection::open(&env.db).unwrap()), before);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!env.marker("delete").exists(), "nothing runs");
+    let status: String = Connection::open(&env.db)
+        .unwrap()
+        .query_row("SELECT status FROM objects WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(status, "active");
+}
+
 /// P06-TS01 through the binary: without a terminal no caller is `human`,
 /// so setting a check command exits 4 with `BROT402` and writes nothing.
 #[test]

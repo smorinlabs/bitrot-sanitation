@@ -86,6 +86,40 @@ pub struct PlanView {
     /// §9.3, §11): their stored state stands.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_evaluated: Vec<NotEvaluated>,
+    /// Facts a person should see before consenting, one line each
+    /// ([`unloaded_project_configs`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// A note for each `.brot/brot_config.toml` in the walk that is not the
+/// project file this run loaded (`loaded`): it is an ordinary file of the
+/// object and is cleaned with it (review m2, owner decision 2026-11-15:
+/// no rule change, only the note).
+#[must_use]
+pub fn unloaded_project_configs(
+    manifests: &[(PathBuf, Option<WalkManifest>)],
+    loaded: Option<&Path>,
+) -> Vec<String> {
+    manifests
+        .iter()
+        .filter_map(|(root, m)| Some((root, m.as_ref()?)))
+        .flat_map(|(root, m)| m.entries.iter().map(move |e| root.join(&e.rel)))
+        .filter(|p| {
+            p.file_name().is_some_and(|n| n == "brot_config.toml")
+                && p.parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|n| n == ".brot")
+                && Some(p.as_path()) != loaded
+        })
+        .map(|p| {
+            format!(
+                "{} is a brot project config this run did not load; it will be cleaned with \
+                 the object",
+                p.display()
+            )
+        })
+        .collect()
 }
 
 /// Who set a printed command, from the action log (design §11, P06 review
@@ -260,6 +294,7 @@ pub fn build(v: &ViewInput<'_>) -> PlanView {
         orphaned: v.orphaned,
         command_source: None,
         not_evaluated: Vec::new(),
+        notes: Vec::new(),
     }
 }
 
@@ -353,6 +388,9 @@ pub fn lines(p: &PlanView) -> Vec<String> {
     }
     if p.orphaned {
         out.push("  sessions: orphaned".to_owned());
+    }
+    for n in &p.notes {
+        out.push(format!("  note: {n}"));
     }
     out
 }

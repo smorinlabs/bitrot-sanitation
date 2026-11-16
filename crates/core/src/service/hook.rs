@@ -32,7 +32,7 @@
 use std::path::Path;
 
 use crate::config::RecognizeConfig;
-use crate::error::BrotError;
+use crate::error::{BrotError, ErrorCode};
 use crate::hook::dispatch::{Applied, HookDispatcher};
 use crate::hook::output::HookOutput;
 use crate::hook::{EventKind, FileChange, HookEvent, ToolUse, WritePath};
@@ -122,6 +122,10 @@ pub enum HookFacts {
     Tool {
         /// The accepted candidates, in command order.
         accepted: Vec<Accepted>,
+        /// How many candidates the registration type check dropped (a
+        /// directory written as a file, design §9.4): only those are lost;
+        /// the others are recorded.
+        contradicted: usize,
     },
     /// Gathering failed; `apply` fails with this, so the event is recorded
     /// as `error` and nothing else is written.
@@ -195,6 +199,29 @@ const fn fork_rule(harness: Harness) -> &'static str {
 /// The same-process `continues` rule's name (design §10.3).
 const SAME_PROCESS_CLEAR: &str = "same-process-clear";
 
+/// The registration type check (design §9.4, from P05) of an event's
+/// candidates, outside the write transaction: a contradiction drops only
+/// its own candidate (P14-T06) and is counted; a path that cannot be read
+/// still fails the event.
+///
+/// # Errors
+/// `BROT101` when a candidate's path cannot be read.
+fn type_checked(
+    candidates: Vec<Accepted>,
+    ports: &crate::ports::Ports<'_>,
+) -> Result<(Vec<Accepted>, usize), BrotError> {
+    let mut accepted = Vec::new();
+    let mut contradicted = 0;
+    for a in candidates {
+        match crate::clean::deny::check_registration_type(&a.locator, ports) {
+            Ok(()) => accepted.push(a),
+            Err(e) if e.code == ErrorCode::Usage => contradicted += 1,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((accepted, contradicted))
+}
+
 /// The end reason a subagent stop writes on the child.
 const SUBAGENT_STOP: &str = "subagent-stop";
 
@@ -238,6 +265,7 @@ impl HookHandler<'_> {
         if candidates.is_empty() {
             return HookFacts::Tool {
                 accepted: Vec::new(),
+                contradicted: 0,
             };
         }
         let configured = if candidates.iter().any(|c| c.type_key == "file") {
@@ -260,16 +288,12 @@ impl HookHandler<'_> {
         };
         let exclusions = Exclusions::new(self.home, &configured);
         let filtered = filter_candidates(candidates, self.svc.types, &self.svc.ports, &exclusions);
-        // The registration type check (design §9.4, from P05), outside the
-        // write transaction: a contradiction records nothing for the event.
-        for a in &filtered.accepted {
-            if let Err(e) = crate::clean::deny::check_registration_type(&a.locator, &self.svc.ports)
-            {
-                return HookFacts::Failed(e);
-            }
-        }
-        HookFacts::Tool {
-            accepted: filtered.accepted,
+        match type_checked(filtered.accepted, &self.svc.ports) {
+            Ok((accepted, contradicted)) => HookFacts::Tool {
+                accepted,
+                contradicted,
+            },
+            Err(e) => HookFacts::Failed(e),
         }
     }
 
@@ -497,25 +521,32 @@ impl HookHandler<'_> {
         Ok(row.id)
     }
 
+    /// The tool use's session and registrations; returns the session and
+    /// the note for `hook.log` when a candidate was not registered.
     fn tool_used(
         &self,
         tx: &mut dyn StoreTx,
         event: &HookEvent,
         facts: &HookFacts,
         now: &str,
-    ) -> StoreResult<SessionId> {
+    ) -> StoreResult<(SessionId, Option<String>)> {
         let h = event.harness;
         let actor = match event.subagent.as_ref().filter(|c| **c != event.session) {
             Some(child) => self.spawned(tx, h, &event.session, child, false, now)?.1,
             None => self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?,
         };
-        let HookFacts::Tool { accepted } = facts else {
-            return Ok(actor.id);
+        let HookFacts::Tool {
+            accepted,
+            contradicted,
+        } = facts
+        else {
+            return Ok((actor.id, None));
         };
         let who = Actor {
             session: Some((actor.id, h)),
             source: Source::Hook,
         };
+        let mut busy = 0;
         for a in accepted {
             let origin = origin(self.event_name, a.candidate.rule);
             let prepared = Prepared {
@@ -524,9 +555,26 @@ impl HookHandler<'_> {
                 note: None,
                 blockers: Vec::new(),
             };
-            self.svc.record_registration(tx, who, &prepared, now)?;
+            match self.svc.record_registration(tx, who, &prepared, now) {
+                Ok(_) => {}
+                // `BROT508` (the object is being cleaned, or lies inside a
+                // claimed root) is refused before the registration writes
+                // anything, so the transaction can go on without it
+                // (P14-T06). Every other error still fails the event.
+                Err(e) if e.code == ErrorCode::CleanClaimRefused => busy += 1,
+                Err(e) => return Err(e),
+            }
         }
-        Ok(actor.id)
+        // An error code and fixed text, never payload-derived (`hook.log`).
+        let note = [
+            (ErrorCode::Usage, *contradicted),
+            (ErrorCode::CleanClaimRefused, busy),
+        ]
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(code, n)| format!("{code}: {n} candidate(s) of the event were not registered"))
+        .collect::<Vec<_>>();
+        Ok((actor.id, (!note.is_empty()).then(|| note.join("; "))))
     }
 }
 
@@ -625,7 +673,11 @@ impl HookDispatcher for HookHandler<'_> {
                 }
                 row.id
             }
-            EventKind::ToolUsed { .. } => self.tool_used(tx, event, facts, now)?,
+            EventKind::ToolUsed { .. } => {
+                let (session, note) = self.tool_used(tx, event, facts, now)?;
+                skipped = note;
+                session
+            }
             EventKind::SubagentStart { child, .. } if *child != event.session => {
                 self.spawned(tx, h, &event.session, child, false, now)?.0.id
             }
@@ -665,6 +717,78 @@ impl HookDispatcher for HookHandler<'_> {
     fn after_commit(&self, _event: &HookEvent, applied: &Applied) {
         if let (true, Some(session)) = (applied.refresh, applied.session) {
             let _ = self.refresh.start(session);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::fakes::{FakeFs, FakeGit};
+    use crate::recognize::{Candidate, Rule};
+    use crate::types::{Locator, RawLocator};
+
+    fn file(path: &str) -> Accepted {
+        Accepted {
+            candidate: Candidate {
+                type_key: "file",
+                raw: RawLocator::with_cwd(path, None),
+                rule: Rule::FileWrite,
+            },
+            locator: Locator {
+                type_key: "file",
+                subtype: None,
+                key: format!("file:{path}"),
+                fields: BTreeMap::from([("path".to_owned(), path.to_owned())]),
+            },
+        }
+    }
+
+    fn paths(accepted: &[Accepted]) -> Vec<&str> {
+        accepted
+            .iter()
+            .map(|a| a.locator.fields["path"].as_str())
+            .collect()
+    }
+
+    /// Review m7 (P14): of an event's two candidates, the type
+    /// contradiction is dropped and counted, and the other is kept, in
+    /// either order.
+    #[test]
+    fn a_contradiction_drops_only_its_own_candidate() {
+        let fs = FakeFs::new();
+        fs.dir("/d/notes").file("/d/ok.txt");
+        let git = FakeGit::new();
+        let ports = crate::ports::Ports { fs: &fs, git: &git };
+        for order in [["/d/notes", "/d/ok.txt"], ["/d/ok.txt", "/d/notes"]] {
+            let (kept, contradicted) =
+                type_checked(order.iter().map(|p| file(p)).collect(), &ports).unwrap();
+            assert_eq!(paths(&kept), ["/d/ok.txt"], "{order:?}");
+            assert_eq!(contradicted, 1, "{order:?}");
+        }
+    }
+
+    /// Review m7 (P14): a candidate whose path cannot be read fails the
+    /// whole event with `BROT101`, whatever the other candidates are.
+    #[test]
+    fn an_unreadable_path_fails_the_whole_event() {
+        let fs = FakeFs::new();
+        fs.dir("/d/notes")
+            .file("/d/ok.txt")
+            .dir("/d/locked")
+            .file("/d/locked/x.txt")
+            .unsearchable("/d/locked");
+        let git = FakeGit::new();
+        let ports = crate::ports::Ports { fs: &fs, git: &git };
+        for order in [
+            ["/d/ok.txt", "/d/locked/x.txt"],
+            ["/d/locked/x.txt", "/d/ok.txt"],
+            ["/d/notes", "/d/locked/x.txt"],
+        ] {
+            let e = type_checked(order.iter().map(|p| file(p)).collect(), &ports).unwrap_err();
+            assert_eq!(e.code, ErrorCode::Io, "{order:?}: {e:?}");
         }
     }
 }

@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::deny::{DenyList, Resolved, is_linked_worktree, normalize, separate_git_dir};
+use super::deny::{Denial, DenyList, Resolved, is_linked_worktree, normalize, separate_git_dir};
 use super::model::{CleanPlan, Effect, Refusal, RefusalKey, Root, WalkManifest};
 use super::walk::{MountTable, walk};
 use crate::error::{BrotError, ErrorCode};
@@ -47,6 +47,19 @@ fn denied(path: &Path, why: &str) -> BrotError {
     )
 }
 
+/// [`denied`] for a deny-list match; the loaded project config's `.brot/`
+/// also names the way out (P14 loose end 1).
+fn denial(path: &Path, d: &Denial) -> BrotError {
+    let e = denied(path, &d.why);
+    if d.project_config {
+        e.with_hint(
+            "run it from outside this project directory (its .brot/ is this run's project config)",
+        )
+    } else {
+        e
+    }
+}
+
 /// Run steps 6a to 6d over every root of `plan`.
 ///
 /// # Errors
@@ -72,8 +85,8 @@ pub fn run(
     let mut report = SanityReport::default();
     let mut escaping = Vec::new();
     for root in &plan.roots {
-        if let Some(why) = resolved.matches(&root.path, fs)? {
-            return Err(denied(&root.path, &why));
+        if let Some(d) = resolved.matches(&root.path, fs)? {
+            return Err(denial(&root.path, &d));
         }
         let manifest = expand(root, ports, &mounts)?;
         if let Some(m) = &manifest {
@@ -174,8 +187,8 @@ fn check_entries(
         .filter(|e| !e.rel.as_os_str().is_empty())
     {
         let path = root.path.join(&e.rel);
-        if let Some(why) = resolved.matches(&path, fs)? {
-            return Err(denied(&path, &why));
+        if let Some(d) = resolved.matches(&path, fs)? {
+            return Err(denial(&path, &d));
         }
     }
     for e in &manifest.entries {
@@ -586,12 +599,53 @@ mod tests {
             "/Users/s/c/app/.git",
             "/Users/s/c/app/.git/objects",
             "/Users/s/.local/share/brot",
-            "/Users/s/tmp/job",
             "/Users/s/tmp/q",
             "/Users/s/tmp/holds",
         ] {
             assert_eq!(code(w.run(&plan(&[root]))), ErrorCode::DenyList, "{root}");
         }
+        // A `.brot` directory inside the tree is an ordinary directory
+        // unless this run loaded its config (owner decision 2026-11-15,
+        // P14); the loaded one refuses at any letter case.
+        assert!(w.run(&plan(&["/Users/s/tmp/job"])).is_ok());
+        let mut w = w;
+        w.env
+            .config_paths
+            .push(PathBuf::from("/Users/s/TMP/job/.BROT"));
+        assert_eq!(
+            code(w.run(&plan(&["/Users/s/tmp/job"]))),
+            ErrorCode::DenyList
+        );
+    }
+
+    /// P14 loose end 1: a walk that reaches the `.brot/` of the project
+    /// config this run loaded refuses saying so, with the hint to run from
+    /// elsewhere; any other deny prefix gives no such hint.
+    #[test]
+    fn the_loaded_project_config_refusal_says_why_and_how_out() {
+        let w = World::new();
+        w.fs.dir("/Users/s/tmp/job/.brot")
+            .file("/Users/s/tmp/job/.brot/brot_config.toml");
+        let mut c = Config::default();
+        c.sources.project = Some(PathBuf::from("/Users/s/tmp/job/.brot/brot_config.toml"));
+        let e = w.run_with(&plan(&["/Users/s/tmp/job"]), &c).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(
+            e.message.contains("this run's project config"),
+            "{}",
+            e.message
+        );
+        assert_eq!(
+            e.hint.as_deref(),
+            Some(
+                "run it from outside this project directory (its .brot/ is this run's project config)"
+            )
+        );
+        let mut c = Config::default();
+        c.deny.prefixes = vec!["/Users/s/tmp/job/.brot".to_owned()];
+        let e = w.run_with(&plan(&["/Users/s/tmp/job"]), &c).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert_eq!(e.hint, None, "{}", e.message);
     }
 
     /// P05-TS03: a quarantine destination is not a deletion source, so a

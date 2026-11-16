@@ -219,7 +219,9 @@ fn hook_log(sb: &Sandbox) -> String {
 }
 
 /// P05-TS09 (hook line): the same registration through `brot hook`
-/// records nothing, logs to `hook.log` with `outcome=error`, and exits 0.
+/// records no object, logs `BROT508` to `hook.log`, and exits 0. Since
+/// P14 only that candidate is dropped: the event is `ok` and its session
+/// writes stay (design §9.4).
 #[test]
 fn ts09_a_hook_registration_inside_a_cleaning_root_records_nothing() {
     let sb = Sandbox::new("guards-hook");
@@ -250,7 +252,7 @@ fn ts09_a_hook_registration_inside_a_cleaning_root_records_nothing() {
             &sb.db,
             "SELECT count(*) FROM hook_events WHERE outcome = 'error'"
         ),
-        1
+        0
     );
     assert!(hook_log(&sb).contains("BROT508"), "{}", hook_log(&sb));
 }

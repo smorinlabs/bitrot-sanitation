@@ -613,6 +613,60 @@ mod slow {
         assert_eq!(lab.status(&id), "cleaned");
     }
 
+    // ---- P14-T01: the .brot rule (owner decision 2026-11-15) -----------
+
+    /// A worktree whose project checks in `.brot/brot_config.toml` is
+    /// cleaned: run from outside it, that `.brot/` is not a config brot
+    /// loaded. Run from inside it, its `.brot/` is the loaded one and the
+    /// clean refuses with `BROT505`, at the root's walk, with nothing
+    /// written.
+    #[test]
+    #[ignore = "slow: real git, several runs of the binary"]
+    fn p14_a_worktree_that_checks_in_dot_brot_is_cleaned_unless_its_config_was_loaded() {
+        let f = fixture("e2e-dot-brot");
+        let lab = Lab::new("e2e-dot-brot");
+        std::fs::create_dir_all(f.wt.join(".brot")).unwrap();
+        std::fs::write(
+            f.wt.join(".brot/brot_config.toml"),
+            "# the project's checked-in brot config\n",
+        )
+        .unwrap();
+        git(&f.wt, &["add", "-A"]);
+        git(&f.wt, &["commit", "-q", "-m", "check in .brot"]);
+        git(&f.wt, &["push", "-q", "origin", "fix"]);
+        let id = lab.register_path(&f.wt, "worktree");
+        // From inside the worktree: the run loads its project config.
+        let before = lab.snapshot();
+        let o = lab.run_in(&f.wt, &["object", "clean", &id]);
+        o.assert_code(5, "BROT505");
+        assert!(o.text().contains(".brot"), "{}", o.text());
+        assert!(
+            o.text().contains(
+                "run it from outside this project directory (its .brot/ is this run's project config)"
+            ),
+            "{}",
+            o.text()
+        );
+        lab.snapshot().assert_same(&before, "the refused clean");
+        assert!(f.wt.join(".brot/brot_config.toml").exists());
+        // From the primary checkout: an ordinary tracked directory.
+        let o = lab.run_in(&f.x, &["object", "clean", &id]);
+        assert_eq!(o.code, Some(0), "{}", o.text());
+        assert!(o.stdout.contains("cleaned"), "{}", o.text());
+        // Review m2: the worktree's own config is named in a plan note.
+        assert!(
+            o.stdout.contains(&format!(
+                "note: {} is a brot project config this run did not load; it will be \
+                 cleaned with the object",
+                f.wt.join(".brot/brot_config.toml").display()
+            )),
+            "{}",
+            o.text()
+        );
+        assert!(!f.wt.exists());
+        assert_eq!(lab.status(&id), "cleaned");
+    }
+
     // ---- P05-TS01 C6, every built-in type --------------------------------
 
     /// `brot object clean <id> <extra>`; the exit code and needle.
@@ -764,6 +818,45 @@ mod slow {
         );
         assert_eq!(o.code, Some(0), "{}", o.text());
         assert_eq!(lab.status(&pid), "cleaned");
+    }
+
+    // ---- P14: a remote branch whose tracking ref is gone ----------------
+
+    /// P05-TS30's no-tracking-ref line through the binary: a remote branch
+    /// registered while `refs/remotes/origin/fix` existed, whose tracking
+    /// ref was then deleted, refuses with `BROT502` (exit 5). Stage 2
+    /// reads its existence as unknown (checking the remote needs the
+    /// network), so the plan's own no-tracking-ref refusal is not reached;
+    /// nothing is run, pushed or written.
+    #[test]
+    #[ignore = "slow: real git, several runs of the binary"]
+    fn p14_a_remote_branch_without_its_tracking_ref_refuses_with_brot502() {
+        let f = fixture("e2e-no-tracking");
+        let lab = Lab::new("e2e-no-tracking");
+        let x = f.x.to_str().unwrap();
+        let id = lab.register("fix", "branch", &["--repo", x, "--remote", "origin"]);
+        git(&f.x, &["update-ref", "-d", "refs/remotes/origin/fix"]);
+        let origin_refs = refs(&f.origin);
+        let before = lab.snapshot();
+        let o = lab.run(&["object", "clean", &id]);
+        o.assert_code(5, "BROT502");
+        assert!(o.text().contains("no remote-tracking ref"), "{}", o.text());
+        // The fetch that creates the ref (design §6.2, P05-TS30).
+        assert!(
+            o.text().contains(&format!(
+                "git -C {x}/.git fetch origin refs/heads/fix:refs/remotes/origin/fix"
+            )),
+            "{}",
+            o.text()
+        );
+        lab.snapshot().assert_same(&before, "the refused clean");
+        assert_eq!(refs(&f.origin), origin_refs, "nothing was pushed");
+        assert!(
+            git(&f.x, &["for-each-ref", "refs/brot"]).is_empty(),
+            "no backup ref"
+        );
+        assert_eq!(lab.claims(&id), 0);
+        assert_eq!(lab.status(&id), "active");
     }
 
     // ---- R3-M1: a live worktree with a checked-out submodule -------------

@@ -925,9 +925,10 @@ impl Drop for OutsideRepo {
 
 /// The "hook: not recorded" cells of `object register` for a `cleaning`
 /// object: a hook registration of the same path, and of a new path inside
-/// its roots, records nothing, logs `BROT508` to `hook.log` with
-/// `outcome=error`, and exits 0; the database is unchanged apart from the
-/// hook's own `hook_events` row.
+/// its roots, records no registration, logs `BROT508` to `hook.log` and
+/// exits 0. Since P14 only the candidate is dropped (design §9.4): the
+/// event is `ok` and its session is recorded; the database is otherwise
+/// unchanged apart from the hook's own `hook_events` row.
 #[test]
 fn ts16_hook_registrations_of_a_cleaning_object_are_not_recorded() {
     let lab = Lab::new("st-hook");
@@ -966,9 +967,12 @@ fn ts16_hook_registrations_of_a_cleaning_object_are_not_recorded() {
         let mut a = after.tables.clone();
         let events = a["hook_events"].as_array().unwrap().clone();
         assert_eq!(events.len(), n + 1, "{events:?}");
-        assert_eq!(events[n]["outcome"], "error", "{events:?}");
-        b["hook_events"] = serde_json::Value::Null;
-        a["hook_events"] = serde_json::Value::Null;
+        assert_eq!(events[n]["outcome"], "ok", "{events:?}");
+        assert!(a["sessions"].to_string().contains("\"s-hook\""), "{a:?}");
+        for t in ["hook_events", "sessions"] {
+            b[t] = serde_json::Value::Null;
+            a[t] = serde_json::Value::Null;
+        }
         p05::Snapshot {
             tables: b,
             tree: Vec::new(),

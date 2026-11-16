@@ -692,6 +692,70 @@ fn a_candidate_that_does_not_canonicalize_loses_nothing_else() {
     assert_eq!(keys, ["branch:/Users/USER/src/demo/.git#refs/heads/x-fix"]);
 }
 
+/// P14-T06 (design §9.4): a type contradiction drops only its own
+/// candidate; the event's session is still recorded and the event is `ok`.
+#[test]
+fn a_directory_written_as_a_file_drops_only_that_candidate() {
+    let w = World::new();
+    w.fs.dir(format!("{DEMO}/notes.txt"));
+    let r = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        &fixture("claude-code/PostToolUse.write-create.json"),
+        &HookEnv::default(),
+    );
+    assert_eq!((r.outcome, r.recorded), (HookOutcome::Ok, true));
+    assert_eq!(
+        r.problem.as_deref(),
+        Some("BROT201: 1 candidate(s) of the event were not registered")
+    );
+    assert!(w.objects().is_empty());
+    assert_eq!(w.sessions().len(), 1, "the session is recorded");
+}
+
+/// P14-T06 (design §9.4): a `BROT508` on one candidate (its object is
+/// being cleaned) drops only that one; the other is registered again.
+#[test]
+fn a_candidate_being_cleaned_drops_only_that_candidate() {
+    let w = World::new().with_repo();
+    w.fixture(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        "claude-code/PostToolUse.bash-worktree.json",
+    );
+    let objects = w.objects();
+    let (wt, branch) = (objects[0].clone(), objects[1].clone());
+    assert_eq!(wt.type_key, "worktree");
+    write(&w.store, |tx| {
+        tx.set_status(
+            wt.id,
+            &StatusUpdate {
+                status: Status::Cleaning,
+                reason: "cleaning".to_owned(),
+                needs_validation: true,
+                checked_at: "2026-11-14T09:30:00.000Z".to_owned(),
+                now: "2026-11-14T09:30:00.000Z".to_owned(),
+            },
+        )
+    })
+    .unwrap();
+    let r = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        &fixture("claude-code/PostToolUse.bash-worktree.json"),
+        &env_of("claude-code/PostToolUse.bash-worktree.json"),
+    );
+    assert_eq!((r.outcome, r.recorded), (HookOutcome::Ok, true));
+    assert_eq!(
+        r.problem.as_deref(),
+        Some("BROT508: 1 candidate(s) of the event were not registered")
+    );
+    assert_eq!(w.registrations(&wt).len(), 1, "the cleaning one is not");
+    assert_eq!(w.registrations(&branch).len(), 2, "the other one is");
+    let events = read(&w.store, |r| r.hook_events()).unwrap();
+    assert_eq!(events.last().unwrap().outcome, HookOutcome::Ok);
+}
+
 #[test]
 fn an_unreadable_config_fails_the_file_write_event_and_writes_nothing() {
     let mut w = World::new();
@@ -1282,4 +1346,46 @@ fn n3_a_subagent_stop_never_reopens_its_ended_parent() {
         w.session(Harness::ClaudeCode, "A").liveness,
         Liveness::Active
     );
+}
+
+/// Review m7 (P14): a path that cannot be read at the registration type
+/// check fails the whole event with `BROT101`: outcome `error`, nothing
+/// registered, and the transaction (with its session) rolled back. The
+/// fault is the last `lstat` of the written file in the event, the type
+/// check's own.
+#[test]
+fn an_unreadable_path_at_the_type_check_fails_the_event() {
+    use bitrot_sanitation_core::fakes::FsOp;
+    let rel = "claude-code/PostToolUse.write-create.json";
+    let path = PathBuf::from(format!("{DEMO}/notes.txt"));
+    let lstats = |w: &World| {
+        w.fs.calls()
+            .iter()
+            .filter(|c| c.op == FsOp::Lstat && c.path == path)
+            .count()
+    };
+    let probe = World::new();
+    probe.fs.file(&path);
+    probe.fixture(Harness::ClaudeCode, "post-tool-use", rel);
+    let n = lstats(&probe);
+    assert!(n > 0);
+    let w = World::new();
+    w.fs.file(&path);
+    w.fs.fail(FsOp::Lstat, &path, std::io::ErrorKind::PermissionDenied, n);
+    let r = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        &fixture(rel),
+        &env_of(rel),
+    );
+    assert_eq!((r.outcome, r.recorded), (HookOutcome::Error, true), "{r:?}");
+    assert!(
+        r.problem
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("BROT101"),
+        "{r:?}"
+    );
+    assert!(w.objects().is_empty());
+    assert!(w.sessions().is_empty(), "the transaction rolled back");
 }

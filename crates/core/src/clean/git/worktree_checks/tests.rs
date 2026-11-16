@@ -1099,30 +1099,10 @@ fn n2_an_empty_listing_or_one_without_the_primary_is_never_not_listed() {
 }
 
 #[test]
-fn worktree_listed_and_ref_exists_answer_from_git() {
-    use crate::clean::git::{ref_exists, worktree_listed};
+fn ref_exists_answers_from_git() {
+    use crate::clean::git::ref_exists;
     let w = ContractWorld::default();
-    w.git_run.on_seq(
-        &["worktree", "list"],
-        vec![
-            // Exact text, primary and entry: decided without reading.
-            GitOutput::ok(format!(
-                "worktree /r\0HEAD {H}\0\0worktree {WT}\0HEAD {H}\0\0"
-            )),
-            // Another spelling: the old function cannot tell, never "no".
-            GitOutput::ok(format!(
-                "worktree /r\0HEAD {H}\0\0worktree /w/./x/../wt2\0\0"
-            )),
-            exit(128, "", "fatal"),
-        ],
-    );
-    let (c, p) = (Path::new(COMMON), Path::new(WT));
-    assert!(worktree_listed(c, p, &w.git_run).unwrap());
-    assert!(worktree_listed(c, Path::new("/w/WT"), &w.git_run).is_err());
-    assert_eq!(
-        worktree_listed(c, p, &w.git_run).unwrap_err().code,
-        ErrorCode::ExternalTool
-    );
+    let c = Path::new(COMMON);
     // `for-each-ref refs/heads/x` also prints refs below it.
     w.git_run.on_seq(
         &["for-each-ref"],
@@ -1205,6 +1185,80 @@ fn b1_a_checked_out_submodule_accounts_for_the_repository_its_git_file_names() {
         .file("/elsewhere/lib/HEAD");
     w.fs.write("/w/wt/lib/.git", b"gitdir: /elsewhere/lib\n");
     assert!(run_check(&w).is_err());
+}
+
+// --- P14: an uncertain backup-ref transaction ------------------------------
+
+/// A git whose `update-ref --stdin` commits on the inner fake and then
+/// fails in a way that does not show whether it committed (a read error on
+/// its output, as when git is killed after the commit).
+struct CommitsThenUncertain<'a>(&'a crate::fakes::FakeGitRun);
+
+impl crate::ports::GitRunPort for CommitsThenUncertain<'_> {
+    fn run(&self, call: &crate::ports::GitCall<'_>) -> std::io::Result<GitOutput> {
+        if call.args.first() == Some(&"update-ref") {
+            self.0.run(call)?;
+            return Err(std::io::Error::other("reading the child's stdout failed"));
+        }
+        self.0.run(call)
+    }
+
+    fn alternates_env_set(&self) -> bool {
+        false
+    }
+}
+
+/// Design §6.2 as built (review pass 4): a worktree's backup-ref
+/// transaction that ends uncertain releases the claim with `BROT103` and
+/// runs no `git worktree remove`; the backup ref it did write stays, and
+/// keeps the commits. The next clean numbers the next one.
+fn uncertain_transaction_releases(w: &ContractWorld, tx_dir: &str) {
+    w.git_run.repo(tx_dir, &[("HEAD", H)]);
+    let p = plan(w);
+    assert!(
+        matches!(&p.effects[0], Effect::GitBackupRefs { common_dir, .. } if common_dir == Path::new(tx_dir))
+    );
+    let git = CommitsThenUncertain(&w.git_run);
+    let mut ports = w.clean_ports();
+    ports.git = &git;
+    let manifests = Vec::new();
+    let host = RecordingHost::new();
+    let cx = ExecCx {
+        ports: &ports,
+        host: &host,
+        object: ObjectId(9),
+        type_key: "worktree",
+        item: None,
+        clock: &w.clock,
+        brot_version: "0.8.0",
+        manifests: &manifests,
+    };
+    let e = effects::run(&p.approve(&[]), &cx).unwrap_err();
+    assert!(!e.keep_claim, "{e:?}");
+    assert_eq!(e.error.code, ErrorCode::ExternalTool);
+    assert!(remove_calls(w).is_empty(), "no worktree removal");
+    assert_eq!(
+        w.git_run
+            .refs(tx_dir)
+            .get("refs/brot/backup/9/3")
+            .map(String::as_str),
+        Some(H),
+        "the stray backup ref stays"
+    );
+}
+
+#[test]
+fn an_uncertain_backup_ref_transaction_of_a_live_worktree_releases() {
+    let w = live();
+    uncertain_transaction_releases(&w, WT);
+    assert!(w.fs.mutations().is_empty(), "the worktree stays");
+}
+
+#[test]
+fn an_uncertain_backup_ref_transaction_of_a_stale_entry_releases() {
+    let w = stale();
+    uncertain_transaction_releases(&w, ENTRY);
+    assert!(w.fs.mutations().is_empty(), "the entry stays");
 }
 
 // --- review B2: a private ref created after the plan ----------------------

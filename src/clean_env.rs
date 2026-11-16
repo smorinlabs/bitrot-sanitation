@@ -11,17 +11,14 @@ use bitrot_sanitation_core::ports::{CheckpointPort, TokenPort};
 
 use crate::paths::Dirs;
 
-/// Build the `CleanEnv` for the database at `db`.
+/// Build the `CleanEnv` for the database at `db`. Its `config_paths` is
+/// the user config directory; the files the configuration load used
+/// (system, `--config` / `BROT_CONFIG`, project) reach the deny list from
+/// that load (`Config::sources`; review M1, P14).
 ///
 /// # Errors
 /// `<db-dir>` cannot be resolved.
-pub fn clean_env(
-    dirs: &Dirs,
-    db: &Path,
-    home: PathBuf,
-    xdg_config_dirs: Option<OsString>,
-    brot_config: Option<&Path>,
-) -> std::io::Result<CleanEnv> {
+pub fn clean_env(dirs: &Dirs, db: &Path, home: PathBuf) -> std::io::Result<CleanEnv> {
     let db_dir = crate::paths::db_dir(db)?;
     // The resolved file when it exists (a link may have another name than
     // its target); before the first open, the name as given.
@@ -30,9 +27,7 @@ pub fn clean_env(
         .and_then(|real| real.file_name().map(OsString::from))
         .or_else(|| db.file_name().map(OsString::from))
         .unwrap_or_else(|| "brot.db".into());
-    let mut config_paths = vec![dirs.config_dir().to_path_buf()];
-    config_paths.extend(crate::config::system_files(xdg_config_dirs));
-    config_paths.extend(brot_config.map(Path::to_path_buf));
+    let config_paths = vec![dirs.config_dir().to_path_buf()];
     Ok(CleanEnv {
         db_file: db_dir.join(name),
         db_dir,

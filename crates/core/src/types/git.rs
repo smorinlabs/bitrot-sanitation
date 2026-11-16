@@ -182,11 +182,49 @@ fn full_ref(input: &str) -> Result<String, BrotError> {
     if name.is_empty() || name.chars().any(char::is_whitespace) {
         return Err(usage(format!("invalid branch name '{input}'")));
     }
-    Ok(if name.starts_with("refs/") {
+    let full = if name.starts_with("refs/") {
         name.to_owned()
     } else {
         format!("refs/heads/{name}")
-    })
+    };
+    if let Some(why) = ref_format_fault(&full) {
+        return Err(usage(format!(
+            "'{input}' is not a valid git ref name: {why}"
+        )));
+    }
+    Ok(full)
+}
+
+/// Why `full` breaks a rule of `git check-ref-format` (P14-T05), or `None`.
+/// `full` starts with `refs/`, so it always has a `/` and is never `@`.
+fn ref_format_fault(full: &str) -> Option<&'static str> {
+    if full.ends_with('/') || full.contains("//") {
+        return Some("it has an empty component");
+    }
+    if full.ends_with('.') {
+        return Some("it ends with '.'");
+    }
+    if full.contains("..") {
+        return Some("it holds '..'");
+    }
+    if full.contains("@{") {
+        return Some("it holds '@{'");
+    }
+    if full
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b" ~^:?*[\\".contains(&b))
+    {
+        return Some("it holds a control character or one of ' ~^:?*[\\'");
+    }
+    for component in full.split('/') {
+        if component.starts_with('.') {
+            return Some("a component starts with '.'");
+        }
+        if component.ends_with(".lock") {
+            return Some("a component ends with '.lock'");
+        }
+    }
+    None
 }
 
 impl ObjectType for BranchType {

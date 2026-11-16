@@ -307,14 +307,7 @@ fn runtime_parts(
         .and_then(|dirs| {
             let db = database_path(&dirs, std::env::var_os("BROT_DB"));
             let home = std::env::var_os("HOME").map(Into::into).unwrap_or_default();
-            clean_env(
-                &dirs,
-                &db,
-                home,
-                std::env::var_os("XDG_CONFIG_DIRS"),
-                env.brot_config.as_deref(),
-            )
-            .map_err(|e| format!("{}: {e}", db.display()))
+            clean_env(&dirs, &db, home).map_err(|e| format!("{}: {e}", db.display()))
         })
         .map_err(|e| {
             BrotError::new(

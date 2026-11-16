@@ -357,7 +357,8 @@ impl Services<'_> {
             return Err(BrotError::new(
                 ErrorCode::TrustRefused,
                 format!(
-                    "a {} caller cannot link sessions; only a human at a terminal can",
+                    "{} {} caller cannot link sessions; only a human at a terminal can",
+                    caller.source.article(),
                     caller.source
                 ),
             )
@@ -765,6 +766,11 @@ mod tests {
                 .session_link(&c, &src, LinkKind::Continues, &dst)
                 .unwrap_err();
             assert_eq!(e.code, ErrorCode::TrustRefused, "{source}");
+            assert!(
+                e.message
+                    .starts_with(&format!("{} {source} caller", source.article())),
+                "{e:?}"
+            );
         }
         let l = w
             .svc()

@@ -7,11 +7,14 @@
 //! every platform: a match the file system would not make only refuses
 //! more.
 //!
-//! Besides the stored entries, four rules are checked on the path itself:
-//! a component named `.brot` (a project `.brot/` directory) or
-//! `.brot-quarantine-<digits>` (a beside-item quarantine area), a primary
-//! repository root (its `.git` is a directory), and any path inside such
-//! a `.git` directory. `deny.unprotect` lifts an exact entry, and for a
+//! Besides the stored entries, three rules are checked on the path itself:
+//! a component named `.brot-quarantine-<digits>` (a beside-item
+//! quarantine area), a primary repository root (its `.git` is a
+//! directory), and any path inside such a `.git` directory. A project
+//! `.brot/` directory is protected only when this run loaded its config:
+//! it comes from `Config::sources`, a prefix entry (owner decision
+//! 2026-11-15, P14; review M1); any other directory named `.brot` is
+//! ordinary. `deny.unprotect` lifts an exact entry, and for a
 //! primary repository root also the paths inside its git directory; it
 //! never lifts `/`, `$HOME` or the database files.
 
@@ -37,6 +40,28 @@ pub struct DenyList {
     /// with the paths inside its git directory, for a root they name in
     /// either form.
     pub unprotected: Vec<PathBuf>,
+    /// The `.brot/` directory of the project file this run loaded, also
+    /// one of `prefixes`: a match on it says so (P14 loose end 1).
+    pub project_config: Option<PathBuf>,
+}
+
+/// Why a path is protected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Denial {
+    /// The entry or rule that matched, for a person.
+    pub why: String,
+    /// Whether it matched the `.brot/` directory of this run's project
+    /// config, which a run started elsewhere does not load.
+    pub project_config: bool,
+}
+
+impl Denial {
+    fn new(why: String) -> Self {
+        Self {
+            why,
+            project_config: false,
+        }
+    }
 }
 
 /// The prefixes of FR-DEL-3a under `/`.
@@ -324,19 +349,24 @@ pub(crate) struct Resolved {
     exact: Vec<(PathBuf, Vec<Key>)>,
     prefixes: Vec<(PathBuf, Vec<Key>)>,
     unprotected: Vec<PathBuf>,
+    project_config: Option<PathBuf>,
 }
 
 impl DenyList {
     /// Build the effective list for one run.
     ///
     /// # Errors
-    /// An entry cannot be expanded (`BROT203`); a path of `env` that is not
-    /// absolute (`BROT000`), because a built-in entry would be lost.
+    /// An entry cannot be expanded (`BROT203`); a path of `env` or of
+    /// `config.sources` that is not absolute (`BROT000`), because a
+    /// built-in entry would be lost.
     pub fn build(env: &CleanEnv, config: &Config) -> Result<Self, BrotError> {
         let required = [&env.home, &env.data_dir, &env.db_dir, &env.db_file];
+        // The files this run's configuration load used (review M1, P14).
+        let loaded = config.sources.protected();
         if let Some(p) = required
             .into_iter()
             .chain(&env.config_paths)
+            .chain(&loaded)
             .find(|p| !p.is_absolute())
         {
             return Err(BrotError::new(
@@ -374,6 +404,8 @@ impl DenyList {
             env.central_area(),
         ]);
         prefixes.extend(env.config_paths.iter().cloned());
+        prefixes.extend(loaded);
+        let project_config = config.sources.project_dir().map(normalize);
         for e in &config.deny.prefixes {
             prefixes.push(expand(e, home)?);
         }
@@ -382,6 +414,7 @@ impl DenyList {
             exact,
             prefixes,
             unprotected,
+            project_config,
         })
     }
 
@@ -411,6 +444,7 @@ impl DenyList {
             exact: both(&self.exact)?,
             prefixes: both(&self.prefixes)?,
             unprotected,
+            project_config: self.project_config.clone(),
         })
     }
 
@@ -419,7 +453,7 @@ impl DenyList {
     ///
     /// # Errors
     /// `BROT101` when `realpath` fails for a reason other than not-found.
-    pub fn matches(&self, path: &Path, fs: &dyn FsPort) -> Result<Option<String>, BrotError> {
+    pub fn matches(&self, path: &Path, fs: &dyn FsPort) -> Result<Option<Denial>, BrotError> {
         self.resolve(fs)?.matches(path, fs)
     }
 }
@@ -440,7 +474,7 @@ impl Resolved {
         &self,
         path: &Path,
         fs: &dyn FsPort,
-    ) -> Result<Option<String>, BrotError> {
+    ) -> Result<Option<Denial>, BrotError> {
         let path = normalize(path);
         let mut sources = vec![path.clone()];
         // The source's own realpath: its directory components resolved,
@@ -466,24 +500,43 @@ impl Resolved {
         Ok(None)
     }
 
-    fn matches_one(&self, source: &Path, fs: &dyn FsPort) -> Result<Option<String>, BrotError> {
+    fn matches_one(&self, source: &Path, fs: &dyn FsPort) -> Result<Option<Denial>, BrotError> {
         let k = key(source);
         for (entry, forms) in &self.exact {
             if forms.contains(&k) {
-                return Ok(Some(format!("the deny entry {}", entry.display())));
+                return Ok(Some(Denial::new(format!(
+                    "the deny entry {}",
+                    entry.display()
+                ))));
             }
         }
         for (entry, forms) in &self.prefixes {
             if forms.iter().any(|f| k.starts_with(f)) {
-                return Ok(Some(format!(
+                if self.project_config.as_ref() == Some(entry) {
+                    return Ok(Some(Denial {
+                        why: format!(
+                            "{} is the .brot/ directory of this run's project config",
+                            entry.display()
+                        ),
+                        project_config: true,
+                    }));
+                }
+                return Ok(Some(Denial::new(format!(
                     "the deny prefix {} and everything under it",
                     entry.display()
-                )));
+                ))));
             }
         }
-        if k.iter().any(|c| c.as_slice() == b".brot") {
-            return Ok(Some("a project .brot/ directory".to_owned()));
-        }
+        Ok(self.matches_rule(source, &k, fs)?.map(Denial::new))
+    }
+
+    /// The rules checked on the path itself.
+    fn matches_rule(
+        &self,
+        source: &Path,
+        k: &Key,
+        fs: &dyn FsPort,
+    ) -> Result<Option<String>, BrotError> {
         if k.iter().any(|c| is_beside_area(c)) {
             return Ok(Some("a .brot-quarantine-<uid> area".to_owned()));
         }
@@ -553,6 +606,8 @@ pub(crate) mod tests {
                 PathBuf::from("/Users/s/.config/brot"),
                 PathBuf::from("/etc/xdg/brot/brot_config.toml"),
                 PathBuf::from("/Users/s/alt-config.toml"),
+                // The project config directory this run loaded.
+                PathBuf::from("/Users/s/loaded/.brot"),
             ],
         }
     }
@@ -591,8 +646,9 @@ pub(crate) mod tests {
             "/Users/s/.config/brot/brot_config.toml",
             "/etc/xdg/brot/brot_config.toml",
             "/Users/s/alt-config.toml",
-            "/Users/s/proj/.brot",
-            "/Users/s/proj/.brot/brot_config.toml",
+            "/Users/s/loaded/.brot",
+            "/Users/s/loaded/.brot/brot_config.toml",
+            "/Users/s/LOADED/.Brot/x",
             "/Users/s/tmp/.brot-quarantine-501",
             "/Volumes/x/.brot-quarantine-0/m/1/2/item/f",
             "/System",
@@ -613,6 +669,10 @@ pub(crate) mod tests {
             "/Users/s/tmp/job/out.csv",
             "/Users/s/.brot-quarantine-x",
             "/Users/s/.brotx",
+            // A `.brot` directory this run did not load is an ordinary
+            // directory (owner decision 2026-11-15, P14).
+            "/Users/s/proj/.brot",
+            "/Users/s/proj/.brot/brot_config.toml",
             "/Users/s/.local/share/brot.db",
             "/Users/s/etc",
         ] {
@@ -777,6 +837,13 @@ pub(crate) mod tests {
         git_dir("/r/.git/modules/sub/modules/inner");
         git_dir("/r/.git/worktrees/wt/modules/lib");
         git_dir("/r/.git/worktrees/wt/modules/lib/modules/deep");
+        // (a) again: a linked worktree of the submodule's repository. Its
+        // git directory holds `commondir` and lies under `modules/`; the
+        // `commondir` test comes first, so it stays a linked worktree
+        // (review pass 4; checked by hand with real git).
+        fs.write("/r/.git/modules/sub/worktrees/swt/HEAD", b"ref")
+            .file("/r/.git/modules/sub/worktrees/swt/commondir")
+            .dir("/r/.git/modules/sub/worktrees/swt/refs");
         // (c) a repository of its own (`--separate-git-dir`).
         git_dir("/data/sep");
         // (d) a target that is none of these.
@@ -790,11 +857,17 @@ pub(crate) mod tests {
             "/sep",
             "/odd",
             "/broken",
+            "/swt",
         ] {
             fs.dir(d).file(format!("{d}/.git"));
         }
         fs.dir("/plain");
         let git = FakeGit::new();
+        git.repo(FakeRepo {
+            common_dir: PathBuf::from("/r/.git/modules/sub"),
+            worktrees: vec![PathBuf::from("/r/sub"), PathBuf::from("/swt")],
+            ..FakeRepo::default()
+        });
         // The innermost first: FakeGit answers from the first repository
         // whose work tree holds the path.
         for (common, wt) in [
@@ -822,6 +895,7 @@ pub(crate) mod tests {
         let ports = Ports { fs: &fs, git: &git };
         let class = |d: &str| classify_git_file(&ports, Path::new(d)).unwrap();
         assert_eq!(class("/wt"), GitFile::LinkedWorktree);
+        assert_eq!(class("/swt"), GitFile::LinkedWorktree);
         for d in ["/r/sub", "/r/sub/inner", "/wt/lib", "/wt/lib/deep"] {
             assert_eq!(class(d), GitFile::Submodule, "{d}");
         }

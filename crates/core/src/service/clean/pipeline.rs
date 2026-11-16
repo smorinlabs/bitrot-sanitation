@@ -258,6 +258,10 @@ impl Run<'_, '_> {
             item: None,
         });
         view.not_evaluated = fresh.not_evaluated;
+        view.notes = plan_view::unloaded_project_configs(
+            &sanity.manifests,
+            self.req.config.sources.project.as_deref(),
+        );
         // A cloud object's printed delete command says who set it (design
         // §11), in a dry run too.
         if row.type_key == "cloud" && !approved.plan.claims() {
@@ -749,6 +753,7 @@ impl Run<'_, '_> {
         });
         view.unused_overrides.clone_from(&p.view.unused_overrides);
         view.not_evaluated.clone_from(&p.view.not_evaluated);
+        view.notes.clone_from(&p.view.notes);
         let outcome = match end {
             End::Quarantined => "quarantined",
             End::Cleaned | End::Purged => "cleaned",

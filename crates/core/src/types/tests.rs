@@ -417,6 +417,66 @@ fn only_relative_paths_need_the_cwd() {
     assert!(canon("pr", &raw("https://github.com/o/x/pull/1")).is_ok());
 }
 
+/// P14-T05: a branch name must be a valid git ref name once it is a full
+/// ref (`git check-ref-format` rules). Every answer below is what
+/// `git check-ref-format` 2.54 says of the full ref.
+#[test]
+fn branch_names_follow_git_check_ref_format() {
+    let in_repo = |name: &str| {
+        let mut raw = RawLocator::new(name, "/r");
+        raw.repo = Some("/r/x".into());
+        canon("branch", &raw)
+    };
+    for good in [
+        "topic",
+        "feature/x-1",
+        "a#b",
+        "a@b",
+        "-x",
+        "@",
+        "HEAD",
+        "\u{fc}",
+        "refs/tags/v1",
+        "refs/heads/topic",
+    ] {
+        assert!(in_repo(good).is_ok(), "{good}");
+    }
+    for bad in [
+        "refs/heads//r/.git#refs/heads/topic",
+        "a:b",
+        "refs/heads/a:b",
+        ".hidden",
+        "a/.b",
+        "a.lock",
+        "a.lock/b",
+        "a.b.lock",
+        "a..b",
+        "a~1",
+        "a^",
+        "a?",
+        "a*",
+        "a[b",
+        "a/",
+        "a.",
+        "a/b.",
+        "a@{1}",
+        "a\\b",
+        "a\u{7f}b",
+        "a\u{1}b",
+        ".",
+        "a/./b",
+        "refs/",
+        "refs/heads/",
+    ] {
+        let e = in_repo(bad).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage, "{bad}");
+        assert!(
+            e.message.contains("not a valid git ref name"),
+            "{bad}: {e:?}"
+        );
+    }
+}
+
 #[test]
 fn worktree_and_branch_keys_match_design_section_2() {
     let wt = canon("worktree", &RawLocator::new("/w/wt/sub", "/")).unwrap();
