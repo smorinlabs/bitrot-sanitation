@@ -383,6 +383,22 @@ fn shims(dir: &Path) -> PathBuf {
         let mut perms = std::fs::metadata(&script).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
         std::fs::set_permissions(&script, perms).unwrap();
+        // The first exec of a newly written executable can take most of
+        // the hook's 1 s deadline (about 0.8 s on macOS, the system's check
+        // of the new file). Run each shim once, then forget its call.
+        let warm = if tool == "git" {
+            vec!["--version"]
+        } else {
+            vec!["-p", "1"]
+        };
+        let ran = std::process::Command::new(&script)
+            .args(warm)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(ran.success(), "the {tool} shim runs");
+        std::fs::remove_file(dir.join(format!("{tool}.log"))).unwrap();
     }
     bin
 }
