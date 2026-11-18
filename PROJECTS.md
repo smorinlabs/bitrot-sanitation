@@ -218,7 +218,7 @@ obj_4  stored=blocked  computed=ready  (blk_3 satisfied: PR merged)  fix recomme
 ### Tests & Tasks
 - [~] [P04-TS01] Capture real payload fixtures for all four harnesses; Muse via `muse plugins hook test` (FR-HOOK-10, V4)
       Captured on 2026-11-14 into `tests/fixtures/hooks/` for Claude Code 2.1.325, Muse 1.4.20 and OpenCode 2.3.0, through throwaway settings; the owner's harness configuration was checksum-verified unchanged. Findings and 17 disagreements with design §10.3 are in `docs/research/p04-hook-payloads.md`. `muse plugins hook test` replays a fixture and captures nothing, so Muse was captured from a real headless run instead.
-      Still open, owner steps: Codex 0.169.0 (hooks run only once trusted, and its login cannot be isolated, so no payload was captured; the adapter is written from Codex's documentation until then); the interactive-only events (`/clear`, compaction, resume, fork) for every harness. Commands are in the research note and in `tests/fixtures/hooks/codex/README.md`. One more capture is needed for Claude Code: a `PostToolUse` for `cd sub && pwd`, to learn whether the payload's `cwd` is the directory before or after the command (the recognizer assumes before; no fixture contains a `cd`).
+      Still open, owner steps: Codex 0.169.0 (hooks run only once trusted, and its login cannot be isolated, so no payload was captured; the adapter is written from Codex's documentation until then); the interactive-only events (`/clear`, compaction, resume, fork) for every harness except Claude Code's `/clear` and compaction. Commands are in the research note and in `tests/fixtures/hooks/codex/README.md`. Claude Code part done 2026-11-18 (owner run, Claude Code through a throwaway `--settings` file): the `PostToolUse` payload for `mkdir -p sub && cd sub && pwd` has the `cwd` from before the command, as the recognizer assumes; `/compact` produced `PreCompact`, `SessionStart` (`source: compact`) and `PostCompact` in the same session, and `/clear` produced `SessionEnd` then `SessionStart` (`source: clear`) with a new session ID; a `git worktree add ../wt2 -b fix2` registered the worktree and the branch through the hook. These payloads are not yet added to `tests/fixtures/hooks/`.
 - [x] [P04-TS02] Adapter fixture tests: every fixture parses to the expected `HookEvent`; every output snapshot is harness-correct JSON (`insta`)
 - [x] [P04-TS03] Recognizer table tests for every FR-OBJ-9 rule, including chained commands and the FR-OBJ-9a exclusion list
 - [x] [P04-TS04] Fail-open tests: malformed JSON, unknown event (`pre-tool`), locked database, schema-behind database, injected panic all exit 0 and log to `hook.log`
@@ -245,7 +245,7 @@ obj_4  stored=blocked  computed=ready  (blk_3 satisfied: PR merged)  fix recomme
       - `doctor` hook sections: a hook is declared only when `brot` is at a command position (comments, mentions and look-alikes do not count); a cap or an unparseable file gives `unknown`; mixed consent is shown as mixed; an unattributed registration is blamed on a harness only when it is the only one with events.
 - [x] Regression Test Status
       516 tests pass (`just all`), plus `just test-slow` (the latency benchmark included) and `just msrv`; CI green on macOS, Ubuntu and the MSRV floor. Both reviewers verified the fixes against their own reproductions.
-      Known limits: when a failing command is masked (for example `… 2>&1 | tail`) and the line exits 0, an object that already existed can be registered (it needs validation, like every hook registration); brot does not know whether Claude Code reports the directory before or after a command (see P04-TS01). (Table output of stored values is stripped of terminal control characters since v0.4.1, P08-T04.)
+      Known limits: when a failing command is masked (for example `… 2>&1 | tail`) and the line exits 0, an object that already existed can be registered (it needs validation, like every hook registration); Claude Code reports the directory before a command (P04-TS01, captured 2026-11-18). (Table output of stored values is stripped of terminal control characters since v0.4.1, P08-T04.)
       Open, owner steps only: the captures listed under P04-TS01, and the Manual Verification below. The milestone's code is complete and released as v0.4.0.
 
 ### Deliverable
@@ -704,10 +704,14 @@ Each command exited 0, except the `mark-cleaned` before the push (exit 5). There
 - CI on macOS and Ubuntu: `make check`, `just fmt-check lint typecheck deny no-tokio`, `just test --profile ci`, the release binary linked without a system SQLite; on Ubuntu also `just test-slow-p05 --profile ci` (the `slow` tests of the P05 binaries, the `unshare -Urm` bind-mount test among them); and the `msrv-floor` job (`cargo check` on Rust 1.96)
 
 ### Manual Verification
-- Clean a real merged worktree and a local branch from an agent session with no TTY; confirm there is no prompt, that `brot object view <id>` shows the `clean` action, and that `refs/brot/backup/<id>/<k>` resolves
-- On Linux, with git 2.45.0 or newer, clean a file under a tmpfs `/tmp` in default mode, with the database on another volume. Confirm that it is quarantined beside its original, under `/tmp/.brot-quarantine-<uid>/`, with its `record.json`; that the result and `brot quarantine list` name that area; and that `brot object restore` brings it back
-- On macOS, clean a file with `--mode trash` from a session with no TTY; confirm that no dialog appears and that the file is in the Trash
-- Clean a remote branch: confirm that brot prints the leased push and runs nothing, run the push by hand, then run `brot object mark-cleaned <id>`
+- [x] Clean a real merged worktree and a local branch from an agent session with no TTY; confirm there is no prompt, that `brot object view <id>` shows the `clean` action, and that `refs/brot/backup/<id>/<k>` resolves
+      Passed 2026-11-18, macOS arm64, brot v0.8.1, owner run in a throwaway `BROT_DB`: no prompt; `refs/brot/backup/1/1` and `refs/brot/backup/2/1` resolve.
+- [ ] On Linux, with git 2.45.0 or newer, clean a file under a tmpfs `/tmp` in default mode, with the database on another volume. Confirm that it is quarantined beside its original, under `/tmp/.brot-quarantine-<uid>/`, with its `record.json`; that the result and `brot quarantine list` name that area; and that `brot object restore` brings it back
+      Not run on Linux (the Ubuntu CI job covers this code). The macOS stand-in passed 2026-11-18: a file on an attached APFS disk image was quarantined beside itself on that volume and restored.
+- [x] On macOS, clean a file with `--mode trash` from a session with no TTY; confirm that no dialog appears and that the file is in the Trash
+      Passed 2026-11-18, macOS arm64, brot v0.8.1, owner run in a throwaway `BROT_DB`: brot cleaned the file (`obj_5`) from a session with no TTY, no dialog was reported, and the owner found the file in the Trash in Finder.
+- [x] Clean a remote branch: confirm that brot prints the leased push and runs nothing, run the push by hand, then run `brot object mark-cleaned <id>`
+      Passed 2026-11-18, macOS arm64, brot v0.8.1, owner run in a throwaway `BROT_DB`: brot printed the leased push and ran nothing; the owner ran it, and `mark-cleaned` recorded `clean-manual human` `[not verifiable]`.
 
 ---
 
@@ -991,8 +995,9 @@ obj_12 printed
 - `just all` passes
 
 ### Manual Verification
-- Register a real throwaway cloud resource with a check command, delete it by hand, and confirm `mark-cleaned` verifies it is gone. The check command must be a script (absolute path) that wraps the provider tool and exits 1 only when the resource is confirmed absent, never a raw `describe` call
-- With the provider login expired (or the network off), run `brot doctor --fix` and confirm the live resource is not marked `gone`: the wrapper must exit something other than 0 or 1, so the result is `unknown`
+- [x] Register a real throwaway cloud resource with a check command, delete it by hand, and confirm `mark-cleaned` verifies it is gone. The check command must be a script (absolute path) that wraps the provider tool and exits 1 only when the resource is confirmed absent, never a raw `describe` call
+- [x] With the provider login expired (or the network off), run `brot doctor --fix` and confirm the live resource is not marked `gone`: the wrapper must exit something other than 0 or 1, so the result is `unknown`
+      Both passed 2026-11-18, macOS arm64, brot v0.8.1, owner run in a throwaway `BROT_DB`, with a stand-in resource: a wrapper script that exits 0 while a `logged-in` file exists, 2 without it (login expired), and 1 once the resource is deleted. `doctor --fix` left the object `active` while the login was expired; `mark-cleaned` then recorded it `[verified gone]`. A real provider resource was not used.
 
 ---
 
@@ -1063,6 +1068,7 @@ $ cd "$(dirname "$BROT_DB")" && stat -f '%Lp %N' brot.db backups/*
 ## [ ] Project P13: Muse PR reviews once public (version not assigned)
 **Goal/Requirement**: Install Muse Spark PR reviews via muse-github-setup once the repo is public.
 - **Start condition: the repository is public.** Check with `gh api repos/smorinlabs/bitrot-sanitation --jq .visibility`. Until it returns `public`, do not start: the chosen model tier lets Meta train on every diff it is sent. The owner decided this on 2026-11-14, after a T8 install was stopped because the repo was private.
+- Owner decision (2026-11-18): the repository stays private for now, so P13 does not start. Revisit only when the owner makes it public.
 - Skill: `muse-github-setup` (source `smorinlabs-skills/plugins/muse-github/skills/muse-github-setup`), driven by `~/c/prompts/T8-muse-review-installs.md` with "Target repo: smorinlabs/bitrot-sanitation only".
 - Owner decisions (2026-11-14):
   - Model: the default `muse-spark-1.3-contributor` once public (no `--model` flag).
