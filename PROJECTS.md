@@ -708,8 +708,8 @@ Each command exited 0, except the `mark-cleaned` before the push (exit 5). There
       Passed 2026-11-18, macOS arm64, brot v0.8.1, owner run in a throwaway `BROT_DB`: no prompt; `refs/brot/backup/1/1` and `refs/brot/backup/2/1` resolve.
 - [ ] On Linux, with git 2.45.0 or newer, clean a file under a tmpfs `/tmp` in default mode, with the database on another volume. Confirm that it is quarantined beside its original, under `/tmp/.brot-quarantine-<uid>/`, with its `record.json`; that the result and `brot quarantine list` name that area; and that `brot object restore` brings it back
       Not run on Linux (the Ubuntu CI job covers this code). The macOS stand-in passed 2026-11-18: a file on an attached APFS disk image was quarantined beside itself on that volume and restored.
-- [ ] On macOS, clean a file with `--mode trash` from a session with no TTY; confirm that no dialog appears and that the file is in the Trash
-      2026-11-18, macOS arm64, brot v0.8.1, owner run in a throwaway `BROT_DB`: brot cleaned the file (`obj_5`) from a session with no TTY; the check that no dialog appeared and that the file is in the Trash is still owed.
+- [x] On macOS, clean a file with `--mode trash` from a session with no TTY; confirm that no dialog appears and that the file is in the Trash
+      Passed 2026-11-18, macOS arm64, brot v0.8.1, owner run in a throwaway `BROT_DB`: brot cleaned the file (`obj_5`) from a session with no TTY, no dialog was reported, and the owner found the file in the Trash in Finder.
 - [x] Clean a remote branch: confirm that brot prints the leased push and runs nothing, run the push by hand, then run `brot object mark-cleaned <id>`
       Passed 2026-11-18, macOS arm64, brot v0.8.1, owner run in a throwaway `BROT_DB`: brot printed the leased push and ran nothing; the owner ran it, and `mark-cleaned` recorded `clean-manual human` `[not verifiable]`.
 
