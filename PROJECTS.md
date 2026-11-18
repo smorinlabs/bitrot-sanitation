@@ -1068,6 +1068,7 @@ $ cd "$(dirname "$BROT_DB")" && stat -f '%Lp %N' brot.db backups/*
 ## [ ] Project P13: Muse PR reviews once public (version not assigned)
 **Goal/Requirement**: Install Muse Spark PR reviews via muse-github-setup once the repo is public.
 - **Start condition: the repository is public.** Check with `gh api repos/smorinlabs/bitrot-sanitation --jq .visibility`. Until it returns `public`, do not start: the chosen model tier lets Meta train on every diff it is sent. The owner decided this on 2026-11-14, after a T8 install was stopped because the repo was private.
+- Owner decision (2026-11-18): the repository stays private for now, so P13 does not start. Revisit only when the owner makes it public.
 - Skill: `muse-github-setup` (source `smorinlabs-skills/plugins/muse-github/skills/muse-github-setup`), driven by `~/c/prompts/T8-muse-review-installs.md` with "Target repo: smorinlabs/bitrot-sanitation only".
 - Owner decisions (2026-11-14):
   - Model: the default `muse-spark-1.3-contributor` once public (no `--model` flag).
