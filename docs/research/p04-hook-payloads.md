@@ -9,7 +9,7 @@
 | Claude Code | `2.1.325` | Captured: session, tool, failure, subagent and stop events |
 | Muse | `Muse Code 1.4.20 (1.4.20-R8619.1)` | Captured: session, tool, failure, subagent, batch and stop events |
 | OpenCode | `v2.3.0` | Captured: plugin events, tool/shell hooks and the fork hook. The root `session.created`, `session.forked` and every session-end event were not delivered |
-| Codex | `codex-cli 0.169.0` | **Not captured.** Hook trust must be persisted to `~/.codex/config.toml`, and the per-run bypass was refused (see "Codex: owner steps") |
+| Codex | `codex-cli 0.169.0` | **Captured 2026-11-18** (one `codex exec` run with `--dangerously-bypass-hook-trust`, owner-approved): session, prompt, tool and stop events. Subagents, compaction and `/clear` not reached |
 
 **Evidence labels used in the tables.**
 - **captured**: seen in a fixture from this capture.
@@ -167,27 +167,27 @@ These fixtures are therefore **inputs to the T4 plugin**, not the payload `brot 
 
 ## 4. Codex 0.169.0
 
-Nothing was captured. The table repeats the documented payload, so that the adapter can be drafted and then checked against a later capture.
+One run was captured on 2026-11-18 (model `gpt-6.2-sol`), with `--dangerously-bypass-hook-trust` approved by the owner; the owner's `~/.codex/config.toml` and `~/.codex/hooks.json` checksums were unchanged afterwards. Fixtures: `tests/fixtures/hooks/codex/`. Rows marked "captured" were checked against it; the others still rest on the documentation.
 
 **Declaration.** `hooks.json` or inline `[hooks]` in `config.toml`, as `[[hooks.<Event>]]` with `matcher` and `[[hooks.<Event>.hooks]]` `{type="command", command, timeout}` (docs). Non-managed hooks run only after their definition hash is trusted in `config.toml` `[hooks.state."…"]`, or with `--dangerously-bypass-hook-trust` for one invocation (docs).
 **Arrival.** JSON on stdin (docs). The plugin variables are `PLUGIN_ROOT`, `PLUGIN_DATA`, `CLAUDE_PLUGIN_ROOT` and `CLAUDE_PLUGIN_DATA` (docs).
 
 | Field `brot` needs | Location | Evidence |
 |---|---|---|
-| Session ID | `session_id`; `CODEX_THREAD_ID` in the agent shell | docs |
-| cwd, transcript path | `cwd`, `transcript_path` (nullable) | docs |
-| Tool name / input | `tool_name`; `tool_input.command` for Bash and `apply_patch` | docs |
-| Tool response | `tool_response` (shape not documented for `apply_patch`) | docs |
-| Failure | `PostToolUseFailure` exists in the binary's event list and in the owner's `hooks.json`; it is not on the docs page | unknown |
+| Session ID | `session_id`; `CODEX_THREAD_ID` in the agent shell, not in the hook's environment | captured |
+| cwd, transcript path | `cwd` (the directory from before the command), `transcript_path` (null) | captured |
+| Tool name / input | `tool_name`; `tool_input.command` for `Bash` (file writes also went through `Bash`; `apply_patch` was not used) | captured (`Bash`) |
+| Tool response | `Bash`: the output as a plain string, no exit status; `apply_patch`: not seen | captured (`Bash`) |
+| Failure | `false` produced an ordinary `PostToolUse` with `tool_response: ""`; no `PostToolUseFailure` fired | captured |
 | Parent / child link | `SubagentStart`/`SubagentStop`: `agent_id`, `agent_type`; `session_id` is the parent | docs |
 | Fork link | rollout `session_meta.forked_from_id` | docs (source; JSON key unverified) |
-| Session-start source | `SessionStart.source` | docs |
-| `SessionEnd` reason | always `other` | docs |
+| Session-start source | `SessionStart.source` (`startup`) | captured |
+| `SessionEnd` reason | `other` | captured |
 | `/clear` event order (V2), env pass-through (V5), PID parent (V8) | — | unknown |
 
 ### Codex: owner steps
 
-The blocker is a decision for the owner. The capture needs one of these two:
+Done for the non-interactive events: the owner chose Option A, and the run is above. Still open: subagent events, compaction and `/clear` (V2), which need an interactive session. The options as they were offered:
 
 - **Option A (recommended): allow `--dangerously-bypass-hook-trust` for one capture run.** The command is in `tests/fixtures/hooks/codex/README.md`. It writes no config; only hook trust is skipped, for that one invocation. A run with `--ignore-user-config` has not been shown to skip the owner's `~/.codex/hooks.json`. So run it once with a `PATH` shim that logs calls to `bash` and `rex`, and confirm that the owner's hooks do not fire.
 - **Option B: a separate Codex login in an isolated home.** The owner runs `CODEX_HOME=<scratch>/codex-home codex login`. Hook trust can then persist into that scratch `config.toml`, through `/hooks` in an interactive session. This leaves `~/.codex` untouched, but it creates a second stored credential.
@@ -226,7 +226,7 @@ Each row compares design §10 (or the requirement it cites) with what this captu
 | D12 | §10.2: a `--session`-less `brot` call in the agent shell attributes via `MUSE_SESSION_ID`. | Inside a Muse subagent, the shell's `MUSE_SESSION_ID` is still the **root** session; `MUSE_THREAD_ID` is the child. | Objects created by a Muse subagent attribute to the root unless `MUSE_THREAD_ID` is preferred. Pick one and document it. |
 | D13 | §10.3 Claude Code: the subagent tool. | The subagent tool's `tool_name` is `Agent` (not `Task`). Tool hooks inside a subagent keep the parent `session_id` and add `agent_id`. | Matches the design's link rule; only the tool name is new. |
 | D14 | research/claude-code.md: common fields include `permission_mode`; `SessionStart` has optional `model`. | `SessionStart` (2.1.325, `-p`) carries only `session_id`, `transcript_path`, `cwd`, `hook_event_name`, `source`. | The adapter must not require `permission_mode` or `model`. |
-| D15 | §10.3 Codex row (all events), V2, V5. | Not captured (trust blocker). | Codex fixtures and the same-process `/clear` rule stay open; see the owner steps in §4. |
+| D15 | §10.3 Codex row (all events), V2, V5. | Captured 2026-11-18: no exit status in `tool_response`, and no `PostToolUseFailure` for a failing command. | The adapter counts every Codex command as succeeded unless a non-zero `exit_code` is given (owner decision, option A). Subagents, compaction and the same-process `/clear` rule stay open. |
 | D16 | §10.3 OpenCode: `forked_from` from `parentID` on `session.forked`; research/opencode.md: the fork hook exposes the new `sessionID`. | In the fork probe, `session.forked` was not delivered. `session.hook("fork")` gave only the new `sessionID`. The original session appears only in the DB (`session_v2.fork_session_id`), not in `parent_id`. | The T4 plugin cannot learn the fork parent from what it receives in `opencode run --fork`. `brot` must read `session_v2.fork_session_id` read-only (FR-HOOK-3 style, `link_source=inferred`), or the plugin must look the session up through `ctx.session.get`. |
 | D17 | §10.3 Muse: fork/resume via `previous_session_stream` ❓. | Resume through `muse exec --session-id <existing>` keeps the same `session_id` and sends `source: "resume"`. No previous-session field is needed for resume. | Resume needs no link. Fork stays unverified. |
 

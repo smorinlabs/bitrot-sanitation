@@ -666,11 +666,7 @@ fn every_harness_prints_nothing_for_an_empty_scope() {
             "session-start",
             "claude-code/SessionStart.json",
         ),
-        (
-            Harness::Codex,
-            "session-start",
-            "codex/documented/SessionStart.json",
-        ),
+        (Harness::Codex, "session-start", "codex/SessionStart.json"),
         (Harness::Muse, "session-start", "muse/SessionStart.json"),
         (
             Harness::OpenCode,

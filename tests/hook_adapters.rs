@@ -389,20 +389,39 @@ fn opencode_fixtures() {
 }
 
 #[test]
-fn codex_documented_fixtures() {
+fn codex_fixtures() {
     let c = cases(Harness::Codex);
-    for rel in c.keys() {
-        assert!(
-            rel.starts_with("documented/"),
-            "{rel}: Codex has no capture yet"
-        );
+    let start = event(&c, "SessionStart.json");
+    assert_eq!(start.session, "00000000-0000-4000-8000-000000000001");
+    assert_eq!(start.transcript, None, "Codex sends transcript_path: null");
+    // Codex sends no exit status (tool_response is a string), and `false`
+    // arrives as a plain PostToolUse: every Codex command counts as
+    // succeeded (owner decision, option A).
+    match tool(&c, "PostToolUse.bash-worktree.json") {
+        ToolUse::Shell {
+            command,
+            failed,
+            output,
+            cwd,
+        } => {
+            assert_eq!(command, "git worktree add wt/x-fix -b x-fix");
+            assert!(!failed);
+            assert!(output.unwrap().contains("Preparing worktree"));
+            assert_eq!(cwd.unwrap(), Path::new("/Users/USER/src/demo"));
+        }
+        other => panic!("{other:?}"),
     }
-    let start = event(&c, "documented/SessionStart.json");
-    assert_eq!(start.transcript, None, "transcript_path is nullable (docs)");
     assert!(matches!(
-        tool(&c, "documented/PostToolUse.bash-worktree.json"),
-        ToolUse::Shell { failed: true, .. }
+        tool(&c, "PostToolUse.bash-false.json"),
+        ToolUse::Shell { failed: false, .. }
     ));
+    // The cwd is the directory from before the command.
+    match tool(&c, "PostToolUse.bash-cd.json") {
+        ToolUse::Shell { cwd, .. } => {
+            assert_eq!(cwd.unwrap(), Path::new("/Users/USER/src/demo"));
+        }
+        other => panic!("{other:?}"),
+    }
     assert!(matches!(
         &event(&c, "documented/SubagentStart.json").kind,
         EventKind::SubagentStart { .. }
@@ -411,7 +430,30 @@ fn codex_documented_fixtures() {
         ignored(&c, "documented/PostToolUse.apply-patch.json"),
         IgnoreReason::UntrackedTool(t) if t == "apply_patch"
     ));
-    insta::assert_json_snapshot!("codex_documented", snapshot(&c));
+    insta::assert_json_snapshot!("codex", snapshot(&c));
+}
+
+/// A Codex response that does carry a non-zero `exit_code` still counts as
+/// failed; one without it counts as succeeded.
+#[test]
+fn codex_exit_code_when_present() {
+    let env = HookEnv::default();
+    let mut v = json!({"session_id": "s", "hook_event_name": "PostToolUse",
+                       "tool_name": "Bash", "tool_input": {"command": "true"},
+                       "tool_response": ""});
+    assert!(matches!(
+        the_event(parsed(Harness::Codex, "post-tool-use", &v, &env)).kind,
+        EventKind::ToolUsed {
+            tool: ToolUse::Shell { failed: false, .. }
+        }
+    ));
+    v["tool_response"] = json!({"exit_code": 2, "stdout": ""});
+    assert!(matches!(
+        the_event(parsed(Harness::Codex, "post-tool-use", &v, &env)).kind,
+        EventKind::ToolUsed {
+            tool: ToolUse::Shell { failed: true, .. }
+        }
+    ));
 }
 
 /// What each harness gets on stdout. Only `SessionStart` has a context
@@ -674,7 +716,7 @@ fn a_missing_tool_name_or_an_array_command_is_ignored() {
     }
 }
 
-/// H5: Codex is not captured, so its event name is compared leniently and
+/// H5: Codex's event name is compared leniently (kept after the capture) and
 /// a mismatch is ignored, not an error; Claude Code and Muse stay strict.
 #[test]
 fn codex_event_names_are_compared_leniently() {

@@ -286,11 +286,7 @@ fn codex_session_start_never_guesses_a_harness_process() {
     let w = World::new();
     w.procs.parent(700).process(700, 1, "codex");
     w.live.process(700, STARTED);
-    w.fixture(
-        Harness::Codex,
-        "session-start",
-        "codex/documented/SessionStart.json",
-    );
+    w.fixture(Harness::Codex, "session-start", "codex/SessionStart.json");
     let s = &w.sessions()[0];
     assert_eq!(s.start_source, Some(StartSource::Startup));
     assert_eq!(

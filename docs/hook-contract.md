@@ -16,7 +16,7 @@ brot hook <harness> <event>
 - The payload is JSON on stdin, at most 1 MiB (1,048,576 bytes). For an event brot handles, a longer payload is drained and recorded as an `error`. For an event name brot does not handle, stdin is read to end-of-file and discarded without being kept or parsed, so the harness never gets a broken pipe, and the event is recorded as `ignored`. For an unknown harness stdin is drained the same way and nothing is recorded. stdin that is a terminal is not read.
 - **The plugin must close stdin after writing the payload.** brot reads stdin to end-of-file. If the pipe stays open, the hook waits until its deadline: **1 s** for the whole run, after which it writes one line to `hook.log` (naming the harness, the event, and what it was doing: reading stdin, waiting for the database, running the dispatcher, or writing stdout) and exits 0 having recorded nothing, so the event is lost and the harness waited about a second. The same deadline applies if the harness stops reading stdout: the hook then exits within about 100 ms more, and its stdout line may be cut off; the log line says so. Claude Code, Codex and Muse close stdin themselves; the OpenCode plugin must end the stream it writes.
 - Session and subagent IDs must be at most 256 bytes with no control character; otherwise the event is recorded as `error`. A directory (`cwd`, `transcript_path`, a tool's working directory, OpenCode's `directory`) is used only when absolute; a relative one is treated as absent.
-- Claude Code and Muse payloads carry `hook_event_name`; when it does not name the event on the command line (`PostToolUse` for `post-tool-use`), the event is recorded as `error`. Codex is not captured, so its name is compared ignoring case and separators (`session_start` and `SESSION-START` both match `session-start`), and a mismatch is recorded as `ignored`, not `error`.
+- Claude Code and Muse payloads carry `hook_event_name`; when it does not name the event on the command line (`PostToolUse` for `post-tool-use`), the event is recorded as `error`. For Codex the name is compared ignoring case and separators (the capture sent exact names; the lenient rule predates it and is kept) (`session_start` and `SESSION-START` both match `session-start`), and a mismatch is recorded as `ignored`, not `error`.
 - The process's working directory does not matter. brot takes the session's directory from the payload, and uses it to find a project configuration file. The background refresh child (§5) runs in `/`, so it reads no project configuration from either.
 - An event name brot does not handle is accepted, recorded as `ignored`, prints nothing, and writes no `hook.log` line (it is logged only at `debug`). A plugin may therefore declare an event, such as `pre-tool`, before brot handles it (design §15, C-1).
 
@@ -38,7 +38,7 @@ Declare in the plugin's `hooks/hooks.json` (the settings `hooks` shape: `{"hooks
 
 brot reads only the `Bash` and `Write` tools. Other tools are recorded as `ignored` (`untracked-tool`). A `PostToolUse` matcher limited to `Bash|Write` saves one process per other tool call; an empty matcher is also correct.
 
-### Codex (documented, not captured)
+### Codex (captured 2026-11-18; subagents and compaction documented only)
 
 Declare in `hooks.json` or `[hooks]` in `config.toml`, as `[[hooks.<Event>]]` with `[[hooks.<Event>.hooks]]` `{type = "command", command = "…"}`. Codex runs a non-managed hook only after its definition is trusted (`[hooks.state.*]` in `~/.codex/config.toml`).
 
@@ -52,14 +52,15 @@ Declare in `hooks.json` or `[hooks]` in `config.toml`, as `[[hooks.<Event>]]` wi
 | `SubagentStop` | `brot hook codex subagent-stop` |
 | `PostCompact` | `brot hook codex post-compact` |
 
-No Codex payload has been captured (P04-TS01; `tests/fixtures/hooks/codex/README.md`). The adapter follows Codex's documentation, so these hold until a capture replaces them:
+One `codex exec` run was captured (codex-cli 0.169.0; P04-TS01; `tests/fixtures/hooks/codex/README.md`). It fired `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop` and `SessionEnd`; brot records `UserPromptSubmit`, `PreToolUse` and `Stop` as `ignored` (`unknown-event`), so declaring them costs a process per event and gains nothing. Subagent and compaction events were not reached and still follow the documentation:
 
 - **Subagent events record both sessions and no link.** The documentation says `session_id` is the parent and `agent_id` the child, but Muse, which looks alike, puts the child in `session_id`. Link direction unverified; no link is recorded.
-- **Shell commands register nothing.** The `Bash` `tool_response` shape is undocumented, so a command counts as failed unless the response carries `exit_code: 0`. Session, subagent and compaction events are recorded normally.
+- **Every shell command counts as succeeded.** The captured `Bash` `tool_response` is the output as a plain string, with no exit status, and a failing `false` arrived as an ordinary `PostToolUse` (no `PostToolUseFailure` fired). A response that does carry a non-zero `exit_code` still counts as failed. A command that failed can therefore register an object; it is marked as needing validation (`brot object validate`), as with Claude Code's masked failures.
+- **`cwd` is the directory from before the command**, as for Claude Code (`mkdir -p sub && cd sub && pwd` reported the parent). `transcript_path` was null.
 - **`apply_patch` is ignored.** One patch can touch several files, and its response is undocumented.
 - **No harness PID and no `/clear` link.** Codex's process chain and `/clear` event order (V2, V8) are unknown, so `harness_pid` stays empty and the same-process `continues` rule is off for Codex.
 - **No fork link.** The rollout's `forked_from_id` key is unverified, so nothing reads it.
-- The `PostToolUseFailure` payload is undocumented; the event is recorded and registers nothing.
+- The `PostToolUseFailure` payload is undocumented and did not fire in the capture; the event is recorded and registers nothing.
 
 ### Muse
 
@@ -171,7 +172,7 @@ The text is at most 25 lines, 5,025 characters and 4,096 bytes: at most 10 items
 
 These parts of the contract come from harness documentation or are inferred from neighbouring captures, not from a captured payload (P04-TS01, `docs/research/p04-hook-payloads.md`). They are what a capture should check first.
 
-- **Codex: everything** (§2, Codex).
+- **Codex:** subagent events, compaction, `apply_patch`, `PostToolUseFailure`, and interactive `/clear` (§2, Codex).
 - **The output envelopes.** No harness has yet been seen accepting brot's session-start output. The Claude Code, Codex and Muse envelope follows their documentation; the OpenCode `{"context": …}` object is brot's own definition for the plugin.
 - **Claude Code and Muse:** `PostCompact`, and `SessionStart` with `source` `compact`, `clear`, `resume` (Claude Code) or `fork`; these need an interactive or persisted session. Muse `resume` is captured.
 - **OpenCode:** `session-deleted` (`data.sessionID`) and the `execution-ended` interrupt with `data.reason: "shutdown"`: their field paths are inferred from the captured events.

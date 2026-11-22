@@ -1,0 +1,15 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "turn_id": "00000000-0000-4000-8000-000000000002",
+  "transcript_path": null,
+  "cwd": "/Users/USER/src/demo",
+  "hook_event_name": "PostToolUse",
+  "model": "gpt-6.2-sol",
+  "permission_mode": "bypassPermissions",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "env | grep -i codex | cut -d= -f1"
+  },
+  "tool_response": "CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS\nCODEX_CI\nCODEX_MANAGED_BY_NPM\nCODEX_MANAGED_PACKAGE_ROOT\nCODEX_SANDBOX\nCODEX_SANDBOX_NETWORK_DISABLED\nCODEX_SESSION_ID\nCODEX_THREAD_ID\nCODEX_TOOL_CALL_ID\nCODEX_VERSION\nOLDPWD\nPATH\nPWD\n__MISE_ORIG_PATH\n__MISE_ZSH_ACTIVATE_PATH\n",
+  "tool_use_id": "exec-00000000-0000-4000-8000-000000000009"
+}
