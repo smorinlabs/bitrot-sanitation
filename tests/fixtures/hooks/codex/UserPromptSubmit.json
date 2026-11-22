@@ -1,0 +1,10 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "turn_id": "00000000-0000-4000-8000-000000000002",
+  "transcript_path": null,
+  "cwd": "/Users/USER/src/demo",
+  "hook_event_name": "UserPromptSubmit",
+  "model": "gpt-6.2-sol",
+  "permission_mode": "bypassPermissions",
+  "prompt": "Do these steps in order, one tool call each: 1) run: git worktree add wt/x-fix -b x-fix  2) run: false  3) create a file notes.txt containing hi  4) overwrite existing.txt with changed  5) run: mkdir -p sub && cd sub && pwd  6) run: env | grep -i codex | cut -d= -f1. Then stop."
+}

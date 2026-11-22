@@ -115,9 +115,10 @@ pub enum ToolUse {
         command: String,
         /// Where it ran, when the payload says.
         cwd: Option<PathBuf>,
-        /// Whether it failed: a failure event, a non-zero exit, or an exit
-        /// status the payload does not give. A recognizer registers nothing
-        /// for a failed command.
+        /// Whether it failed: a failure event or a non-zero exit (and, for
+        /// OpenCode and Muse, an exit status the payload does not give;
+        /// Codex never gives one and counts as succeeded). A recognizer
+        /// registers nothing for a failed command.
         failed: bool,
         /// Its output, when the payload gives it (`gh pr create` prints the
         /// PR URL).

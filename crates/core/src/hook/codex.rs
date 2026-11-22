@@ -1,24 +1,25 @@
-//! Codex adapter: **documented, not captured** (codex-cli 0.169.0; D15).
+//! Codex adapter, from a capture (codex-cli 0.169.0, 2026-11-18; P04-TS01).
 //!
-//! Written from Codex's hooks documentation (`docs/research/codex.md`) and
-//! tested against hand-built fixtures in
-//! `tests/fixtures/hooks/codex/documented/`. Replace both once a capture
-//! exists (P04-TS01 owner steps).
+//! Fixtures: `tests/fixtures/hooks/codex/` (captured) and
+//! `tests/fixtures/hooks/codex/documented/` (hand-written from the docs for
+//! the events the capture did not reach: subagents, compaction,
+//! `apply_patch`).
 //!
 //! - Same event names and the same Claude-shaped payload as Claude Code:
 //!   `session_id` (the parent in subagent events), `transcript_path`
-//!   (nullable), `cwd`, `source`, `reason` (always `other`), `agent_id`,
-//!   `agent_type`.
-//! - `Bash`: `tool_input.command`. The `tool_response` shape is not
-//!   documented, so the output is taken from a string response or an
-//!   object's `stdout` / `output`. The documentation does not say that
-//!   `PostToolUse` fires only for a zero exit (OpenCode's equivalent does
-//!   not, D10), so the command counts as failed unless the response gives
-//!   `exit_code: 0`: a recognizer then registers nothing from Codex until a
-//!   capture shows where the exit status is.
+//!   (null in the capture), `cwd` (the directory from before the command),
+//!   `source`, `reason` (`other`), `agent_id`, `agent_type`.
+//! - `Bash`: `tool_input.command`; `tool_response` is the command's output
+//!   as a plain string, with no exit status. A failing command (`false`)
+//!   arrives as an ordinary `PostToolUse` and no `PostToolUseFailure`
+//!   fires, so a Codex command counts as succeeded unless the response
+//!   gives a non-zero `exit_code` (owner decision, option A). A failed
+//!   command can therefore register an object; it shows as needing
+//!   validation, as with Claude Code's masked failures.
 //! - `apply_patch` is ignored: one patch can add, change, and delete several
 //!   files, and its response is undocumented, so no single file write can
-//!   be reported without guessing.
+//!   be reported without guessing. In the capture, file writes went through
+//!   `Bash`.
 
 use serde_json::Value;
 
@@ -62,7 +63,7 @@ fn tool(v: &Value, failed: bool) -> Result<Result<ToolUse, IgnoreReason>, BrotEr
     Ok(Ok(ToolUse::Shell {
         command,
         cwd: path_at(v, "/cwd"),
-        failed: failed || exit != Some(0),
+        failed: failed || exit.is_some_and(|e| e != 0),
         output,
     }))
 }
