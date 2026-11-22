@@ -47,10 +47,11 @@ Declare in `hooks.json` or `[hooks]` in `config.toml`, as `[[hooks.<Event>]]` wi
 | `SessionStart` | `brot hook codex session-start` |
 | `SessionEnd` | `brot hook codex session-end` |
 | `PostToolUse` | `brot hook codex post-tool-use` |
-| `PostToolUseFailure` | `brot hook codex post-tool-use-failure` |
 | `SubagentStart` | `brot hook codex subagent-start` |
 | `SubagentStop` | `brot hook codex subagent-stop` |
 | `PostCompact` | `brot hook codex post-compact` |
+
+Codex 0.171.0 has no `PostToolUseFailure` event: it is not in Codex's hook documentation or its binary (checked 2026-11-22). Do not declare it; a failed command arrives as an ordinary `PostToolUse` (below). brot still accepts `brot hook codex post-tool-use-failure` if a later Codex adds the event.
 
 One `codex exec` run was captured (codex-cli 0.169.0; P04-TS01; `tests/fixtures/hooks/codex/README.md`). It fired `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop` and `SessionEnd`; brot records `UserPromptSubmit`, `PreToolUse` and `Stop` as `ignored` (`unknown-event`), so declaring them costs a process per event and gains nothing. Subagent and compaction events were not reached and still follow the documentation:
 
@@ -172,7 +173,7 @@ The text is at most 25 lines, 5,025 characters and 4,096 bytes: at most 10 items
 
 These parts of the contract come from harness documentation or are inferred from neighbouring captures, not from a captured payload (P04-TS01, `docs/research/p04-hook-payloads.md`). They are what a capture should check first.
 
-- **Codex:** subagent events, compaction, `apply_patch`, `PostToolUseFailure`, and interactive `/clear` (§2, Codex).
+- **Codex:** subagent events, compaction, `apply_patch`, and interactive `/clear` (§2, Codex).
 - **The output envelopes.** No harness has yet been seen accepting brot's session-start output. The Claude Code, Codex and Muse envelope follows their documentation; the OpenCode `{"context": …}` object is brot's own definition for the plugin.
 - **Claude Code and Muse:** `PostCompact`, and `SessionStart` with `source` `compact`, `clear`, `resume` (Claude Code) or `fork`; these need an interactive or persisted session. Muse `resume` is captured.
 - **OpenCode:** `session-deleted` (`data.sessionID`) and the `execution-ended` interrupt with `data.reason: "shutdown"`: their field paths are inferred from the captured events.
