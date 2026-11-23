@@ -827,7 +827,7 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
 
 ---
 
-## [~] Project P18: Faster CI (no release; CI only)
+## [x] Project P18: Faster CI (no release; CI only)
 **Goal/Requirement**: cut the `ci` workflow's wall-clock time from about 5.3 min to about 2–3 min without dropping any test, and without raising billed minutes (the repo is private).
 - Evidence (main run 45113306795): the ubuntu leg is one serial 5.6 min job. Cache restore 38 s, lints 37 s, test build 86 s (72 test binaries, full debuginfo), tests 48 s, `slow` tests 30 s, release build 48 s, cache save 33 s. The cache hits; only the three workspace crates rebuild.
 - macOS is faster (1.8 min) because the private-repo `macos-latest` runner has more and faster cores than the 2-core `ubuntu-latest` runner.
