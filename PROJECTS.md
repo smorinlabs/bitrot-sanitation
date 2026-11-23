@@ -1085,7 +1085,8 @@ $ cd "$(dirname "$BROT_DB")" && stat -f '%Lp %N' brot.db backups/*
 
 ---
 
-## [ ] Project P13: Muse PR reviews once public (version not assigned)
+## [-] Project P13: Muse PR reviews once public (version not assigned)
+**Status (owner decision, 2026-11-22):** parked. The repo stays private, so the start condition (public visibility) is not met. Reopen by changing `[-]` back to `[ ]` if the repo goes public; the tasks below are kept as written for that.
 **Goal/Requirement**: Install Muse Spark PR reviews via muse-github-setup once the repo is public.
 - **Start condition: the repository is public.** Check with `gh api repos/smorinlabs/bitrot-sanitation --jq .visibility`. Until it returns `public`, do not start: the chosen model tier lets Meta train on every diff it is sent. The owner decided this on 2026-11-14, after a T8 install was stopped because the repo was private.
 - Owner decision (2026-11-18): the repository stays private for now, so P13 does not start. Revisit only when the owner makes it public.
