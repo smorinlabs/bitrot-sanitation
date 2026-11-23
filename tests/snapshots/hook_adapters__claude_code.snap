@@ -3,6 +3,20 @@ source: tests/hook_adapters.rs
 expression: snapshot(&c)
 ---
 {
+  "PostCompact.manual.json": {
+    "event": "post-compact",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "claude-code",
+      "kind": {
+        "type": "compacted"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.claude/projects/-Users-USER-src-demo/00000000-0000-4000-8000-000000000001.jsonl"
+    }
+  },
   "PostToolUse.agent.json": {
     "event": "post-tool-use",
     "parsed": {
@@ -151,6 +165,21 @@ expression: snapshot(&c)
       "transcript": "/Users/USER/.claude/projects/-Users-USER-src-demo/00000000-0000-4000-8000-000000000001.jsonl"
     }
   },
+  "SessionEnd.clear.json": {
+    "event": "session-end",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "claude-code",
+      "kind": {
+        "reason": "clear",
+        "type": "session-end"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.claude/projects/-Users-USER-src-demo/00000000-0000-4000-8000-000000000001.jsonl"
+    }
+  },
   "SessionEnd.json": {
     "event": "session-end",
     "parsed": {
@@ -166,6 +195,66 @@ expression: snapshot(&c)
       "transcript": "/Users/USER/.claude/projects/-Users-USER-src-demo/00000000-0000-4000-8000-000000000001.jsonl"
     }
   },
+  "SessionEnd.unstarted.json": {
+    "event": "session-end",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "claude-code",
+      "kind": {
+        "reason": "other",
+        "type": "session-end"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000007",
+      "subagent": null,
+      "transcript": "/Users/USER/.claude/projects/-Users-USER-src-demo/00000000-0000-4000-8000-000000000007.jsonl"
+    }
+  },
+  "SessionStart.clear.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "claude-code",
+      "kind": {
+        "source": "clear",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000006",
+      "subagent": null,
+      "transcript": "/Users/USER/.claude/projects/-Users-USER-src-demo/00000000-0000-4000-8000-000000000006.jsonl"
+    }
+  },
+  "SessionStart.compact.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "claude-code",
+      "kind": {
+        "source": "compact",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.claude/projects/-Users-USER-src-demo/00000000-0000-4000-8000-000000000001.jsonl"
+    }
+  },
+  "SessionStart.fork.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "claude-code",
+      "kind": {
+        "source": "fork",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000005",
+      "subagent": null,
+      "transcript": "/Users/USER/.claude/projects/-Users-USER-src-demo/00000000-0000-4000-8000-000000000005.jsonl"
+    }
+  },
   "SessionStart.json": {
     "event": "session-start",
     "parsed": {
@@ -173,6 +262,21 @@ expression: snapshot(&c)
       "harness": "claude-code",
       "kind": {
         "source": "startup",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.claude/projects/-Users-USER-src-demo/00000000-0000-4000-8000-000000000001.jsonl"
+    }
+  },
+  "SessionStart.resume.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "claude-code",
+      "kind": {
+        "source": "resume",
         "type": "session-start"
       },
       "result": "event",

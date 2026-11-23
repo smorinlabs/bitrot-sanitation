@@ -45,14 +45,30 @@ The worktree path is inside the repo (`wt/x-fix`) rather than `../x-fix`, to kee
 | `PostToolUse.agent.json` | `PostToolUse` | The subagent tool is named `Agent` (not `Task`) |
 | `Stop.json` | `Stop` | `last_assistant_message` redacted |
 | `SessionEnd.json` | `SessionEnd` | `reason: "other"` (end of a `-p` run) |
+| `SessionStart.resume.json` (P17) | `SessionStart` | `source: "resume"`, same session ID; adds `seconds_since_last_response`, `context_tokens`, `prompt_cache_likely_expired`, `estimated_cache_write_usd` |
+| `SessionStart.fork.json` (P17) | `SessionStart` | `source: "fork"`, a new session ID, no parent field |
+| `PostCompact.manual.json` (P17) | `PostCompact` | `trigger: "manual"`; `compact_summary` redacted |
+| `SessionStart.compact.json` (P17) | `SessionStart` | `source: "compact"`, same session ID |
+| `SessionEnd.clear.json`, `SessionStart.clear.json` (P17) | `SessionEnd`, `SessionStart` | `/clear`: the old session ends with `reason: "clear"`, then a new session ID starts with `source: "clear"`, in that order |
+| `SessionEnd.unstarted.json` (P17) | `SessionEnd` | Sent on every `--resume` or `--fork-session` run for a session that never started: no `SessionStart`, no transcript file. brot records it as an ended session with `start_source: unknown` |
+
+## Second capture (P17, 2026-11-23)
+
+Claude Code 2.1.330, five headless runs in a scratch repo with `--settings <scratch>/settings.json` declaring `SessionStart`, `SessionEnd`, `PreCompact` and `PostCompact` capture hooks, on `--model haiku`, with session persistence on:
+
+1. `claude -p "<prompt>"` (base);
+2. `--resume <id>`;
+3. `--resume <id> --fork-session`;
+4. `--resume <id> "/compact"`;
+5. `--resume <id> "/clear"`.
+
+Slash commands work as the `-p` prompt, so `/compact` and `/clear` were reached headlessly. The owner's `~/.claude/settings.json` checksum was unchanged.
 
 ## Not captured, and why
 
 | Event / case | Reason |
 |---|---|
-| `PreCompact`, `PostCompact`, `SessionStart source=compact` | No compaction happened in a short run. Forcing one needs `/compact` in an interactive or resumed session, and this run had persistence disabled. |
-| `/clear` (`SessionEnd reason=clear` then `SessionStart source=clear`) | Interactive TUI only. |
-| `SessionStart source=resume` / `fork`, `SessionEnd reason=resume` | Needs a persisted session; this run used `--no-session-persistence`. |
+| `SessionEnd reason=resume` | Not sent by a headless `--resume`; interactive `/resume` only. |
 | Plugin-delivered hooks (`CLAUDE_PLUGIN_ROOT`) | Hooks were declared through `--settings`, not a plugin. Plugin hooks should receive the same payloads plus the plugin variables (unverified). |
 
 ## Side effects on the owner's state
