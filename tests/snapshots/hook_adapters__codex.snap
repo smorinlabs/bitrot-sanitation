@@ -1,9 +1,22 @@
 ---
 source: tests/hook_adapters.rs
-assertion_line: 433
 expression: snapshot(&c)
 ---
 {
+  "PostCompact.json": {
+    "event": "post-compact",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "type": "compacted"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.codex/sessions/2026/11/22/rollout-2026-11-22T00-00-00-000000000001.jsonl"
+    }
+  },
   "PostToolUse.bash-cd.json": {
     "event": "post-tool-use",
     "parsed": {
@@ -154,6 +167,36 @@ expression: snapshot(&c)
       "transcript": null
     }
   },
+  "SessionStart.compact.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "source": "compact",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.codex/sessions/2026/11/22/rollout-2026-11-22T00-00-00-000000000001.jsonl"
+    }
+  },
+  "SessionStart.fork.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "source": "fork",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000004",
+      "subagent": null,
+      "transcript": "/Users/USER/.codex/sessions/2026/11/22/rollout-2026-11-22T00-00-00-000000000004.jsonl"
+    }
+  },
   "SessionStart.json": {
     "event": "session-start",
     "parsed": {
@@ -169,6 +212,21 @@ expression: snapshot(&c)
       "transcript": null
     }
   },
+  "SessionStart.resume.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "source": "resume",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.codex/sessions/2026/11/22/rollout-2026-11-22T00-00-00-000000000001.jsonl"
+    }
+  },
   "Stop.json": {
     "event": "stop",
     "parsed": {
@@ -176,6 +234,37 @@ expression: snapshot(&c)
         "reason": "unknown-event"
       },
       "result": "ignored"
+    }
+  },
+  "SubagentStart.json": {
+    "event": "subagent-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "agent_type": "default",
+        "child": "00000000-0000-4000-8000-000000000003",
+        "type": "subagent-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.codex/sessions/2026/11/22/rollout-2026-11-22T00-00-00-000000000003.jsonl"
+    }
+  },
+  "SubagentStop.json": {
+    "event": "subagent-stop",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "child": "00000000-0000-4000-8000-000000000003",
+        "type": "subagent-stop"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.codex/sessions/2026/11/22/rollout-2026-11-22T00-00-00-000000000001.jsonl"
     }
   },
   "UserPromptSubmit.json": {
@@ -187,20 +276,6 @@ expression: snapshot(&c)
       "result": "ignored"
     }
   },
-  "documented/PostCompact.json": {
-    "event": "post-compact",
-    "parsed": {
-      "cwd": "/Users/USER/src/demo",
-      "harness": "codex",
-      "kind": {
-        "type": "compacted"
-      },
-      "result": "event",
-      "session": "00000000-0000-7000-8000-000000000001",
-      "subagent": null,
-      "transcript": null
-    }
-  },
   "documented/PostToolUse.apply-patch.json": {
     "event": "post-tool-use",
     "parsed": {
@@ -209,37 +284,6 @@ expression: snapshot(&c)
         "reason": "untracked-tool"
       },
       "result": "ignored"
-    }
-  },
-  "documented/SubagentStart.json": {
-    "event": "subagent-start",
-    "parsed": {
-      "cwd": "/Users/USER/src/demo",
-      "harness": "codex",
-      "kind": {
-        "agent_type": "default",
-        "child": "00000000-0000-7000-8000-000000000003",
-        "type": "subagent-start"
-      },
-      "result": "event",
-      "session": "00000000-0000-7000-8000-000000000001",
-      "subagent": null,
-      "transcript": null
-    }
-  },
-  "documented/SubagentStop.json": {
-    "event": "subagent-stop",
-    "parsed": {
-      "cwd": "/Users/USER/src/demo",
-      "harness": "codex",
-      "kind": {
-        "child": "00000000-0000-7000-8000-000000000003",
-        "type": "subagent-stop"
-      },
-      "result": "event",
-      "session": "00000000-0000-7000-8000-000000000001",
-      "subagent": null,
-      "transcript": null
     }
   }
 }

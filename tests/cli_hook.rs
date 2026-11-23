@@ -839,20 +839,28 @@ fn concurrent_hooks_lose_no_line_to_rotation() {
 }
 
 #[test]
-fn a_codex_subagent_records_both_sessions_and_no_link() {
+/// P17: the capture shows `session_id` is the parent and `agent_id` the
+/// child, so a Codex subagent links parent `spawned` child.
+fn a_codex_subagent_links_parent_spawned_child() {
     let env = Env::new("hook-codex-link").with_db();
     env.hook(
         &["codex", "subagent-start"],
-        &fixture("codex/documented/SubagentStart.json"),
+        &fixture("codex/SubagentStart.json"),
     );
     let conn = Connection::open(&env.db).unwrap();
     let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
     assert_eq!(count("SELECT count(*) FROM sessions"), 2);
-    assert_eq!(
-        count("SELECT count(*) FROM session_links"),
-        0,
-        "direction unverified (E7)"
-    );
+    let (src, dst, kind): (String, String, String) = conn
+        .query_row(
+            "SELECT p.harness_session_id, c.harness_session_id, l.kind FROM session_links l \
+             JOIN sessions p ON p.id = l.src JOIN sessions c ON c.id = l.dst",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(src, "00000000-0000-4000-8000-000000000001");
+    assert_eq!(dst, "00000000-0000-4000-8000-000000000003");
+    assert_eq!(kind, "spawned");
 }
 
 /// D1: the hooks run from one shell named `claude`, so every hook has the

@@ -827,7 +827,7 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
 
 ---
 
-## [ ] Project P17: Interactive and Codex-only hook captures (version not assigned)
+## [~] Project P17: Interactive and Codex-only hook captures (v0.8.4)
 **Goal/Requirement**: replace the documented-only payloads with captured ones, so the adapters are checked against what each harness really sends. Moved from P04-TS01 (owner decision 2026-11-23).
 - Codex subagent (`SubagentStart`, `SubagentStop`) and compaction (`PostCompact`) payloads; they are still in `tests/fixtures/hooks/codex/documented/`.
 - The interactive-only events (`/clear`, compaction, resume, fork) for Codex, Muse and OpenCode. Claude Code's `/clear` and compaction are already captured.
@@ -836,9 +836,12 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
 - Adapter changes beyond what a capture shows to be wrong.
 
 ### Tests & Tasks
-- [ ] [P17-TS01] Capture the Codex subagent and compaction events; move them out of `codex/documented/`
-- [ ] [P17-TS02] Capture `/clear`, compaction, resume and fork for Codex, Muse and OpenCode in interactive sessions (owner steps; commands in `docs/research/p04-hook-payloads.md` and `tests/fixtures/hooks/codex/README.md`)
-- [ ] [P17-T01] Update the adapters, snapshots and `docs/hook-contract.md` for any disagreement found
+- [x] [P17-TS01] Capture the Codex subagent and compaction events; move them out of `codex/documented/`
+      Captured 2026-11-23, codex-cli 0.171.0, headless (`codex exec`, compaction forced with `model_auto_compact_token_limit`). `session_id` is the parent and `agent_id` the child, so brot now links Codex subagents (the E7 exception is removed).
+- [~] [P17-TS02] Capture `/clear`, compaction, resume and fork for Codex, Muse and OpenCode in interactive sessions (owner steps; commands in `docs/research/p04-hook-payloads.md` and `tests/fixtures/hooks/codex/README.md`)
+      Done headless 2026-11-23: Codex compaction, resume and fork (`codex exec resume`, `codex exec fork`); OpenCode resume and fork (`opencode run --session`, `--fork`; shapes match existing fixtures). Muse resume was already captured (`echo-provider/SessionStart.resume.json`). Still open, interactive only: `/clear` on Codex, Muse and OpenCode; Muse compaction and fork (no headless trigger found).
+- [x] [P17-T01] Update the adapters, snapshots and `docs/hook-contract.md` for any disagreement found
+      One disagreement: Codex subagents were recorded without a link; they now link parent `spawned` child. Snapshot and contract updated.
 
 ## [x] Project P16: `doctor` reads Codex plugin hooks (v0.8.3)
 **Goal/Requirement**: `brot doctor` reports a brot hook that a Codex plugin declares. Before this, it read only `~/.codex/hooks.json` and `config.toml` `[hooks]`, so the brot plugin's Codex hooks fired but showed as `not-declared` (found in the T4 live check, 2026-11-22).

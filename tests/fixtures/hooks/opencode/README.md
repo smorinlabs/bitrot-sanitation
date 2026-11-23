@@ -60,6 +60,12 @@ opencode run --standalone --format json -m opencode/big-pickle --session <id fro
 - In the database, `session_v2` holds the link: the new row has `fork_session_id` = the original session and an empty `parent_id`.
 - This pair wrote nothing under the owner's `~/.local/share/opencode`.
 
+## Resume and fork (P17, 2026-11-23)
+
+The same isolation as the fork probe, with a capture plugin in a scratch `OPENCODE_CONFIG_DIR`, three `opencode run --standalone` runs on `opencode/big-pickle`: a base run, `--session <id>` (resume) and `--session <id> --fork`. No new files: every payload had a shape already captured here.
+- **Resume:** the same `sessionID`, new `session.execution.started` and `.succeeded` events, and no `session.created`. The brot plugin therefore sends `session-created` for it again when its first tool runs; brot treats that as a session start and does not duplicate the session.
+- **Fork:** only `ctx.session.hook("fork")` with the new `sessionID`, as in `fork/`; no `session.forked` event.
+
 ## Not captured, and why
 
 | Event / case | Reason |

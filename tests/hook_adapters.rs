@@ -422,10 +422,41 @@ fn codex_fixtures() {
         }
         other => panic!("{other:?}"),
     }
+    // P17 capture (codex-cli 0.171.0): `session_id` is the parent and
+    // `agent_id` the child.
+    let sub = event(&c, "SubagentStart.json");
+    assert_eq!(sub.session, "00000000-0000-4000-8000-000000000001");
     assert!(matches!(
-        &event(&c, "documented/SubagentStart.json").kind,
-        EventKind::SubagentStart { .. }
+        &sub.kind,
+        EventKind::SubagentStart { child, .. } if child == "00000000-0000-4000-8000-000000000003"
     ));
+    assert!(matches!(
+        &event(&c, "SubagentStop.json").kind,
+        EventKind::SubagentStop { child } if child == "00000000-0000-4000-8000-000000000003"
+    ));
+    assert!(matches!(
+        event(&c, "PostCompact.json").kind,
+        EventKind::Compacted
+    ));
+    // Compaction, resume and fork arrive as SessionStart with their source;
+    // resume keeps the session ID, fork has a new one and no parent field.
+    for (file, want, id) in [
+        ("SessionStart.compact.json", StartSource::Compact, "1"),
+        ("SessionStart.resume.json", StartSource::Resume, "1"),
+        ("SessionStart.fork.json", StartSource::Fork, "4"),
+    ] {
+        let e = event(&c, file);
+        assert_eq!(
+            e.session,
+            format!("00000000-0000-4000-8000-00000000000{id}"),
+            "{file}"
+        );
+        assert!(
+            matches!(&e.kind, EventKind::SessionStart { source, forked_from: None } if *source == want),
+            "{file}: {:?}",
+            e.kind
+        );
+    }
     assert!(matches!(
         ignored(&c, "documented/PostToolUse.apply-patch.json"),
         IgnoreReason::UntrackedTool(t) if t == "apply_patch"
