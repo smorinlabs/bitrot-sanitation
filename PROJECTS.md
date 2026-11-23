@@ -827,6 +827,31 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
 
 ---
 
+## [~] Project P18: Faster CI (no release; CI only)
+**Goal/Requirement**: cut the `ci` workflow's wall-clock time from about 5.3 min to about 2–3 min without dropping any test, and without raising billed minutes (the repo is private).
+- Evidence (main run 45113306795): the ubuntu leg is one serial 5.6 min job. Cache restore 38 s, lints 37 s, test build 86 s (72 test binaries, full debuginfo), tests 48 s, `slow` tests 30 s, release build 48 s, cache save 33 s. The cache hits; only the three workspace crates rebuild.
+- macOS is faster (1.8 min) because the private-repo `macos-latest` runner has more and faster cores than the 2-core `ubuntu-latest` runner.
+
+**Out of Scope**
+- Larger (paid) runners, nextest sharding, sccache.
+- Splitting the macOS leg (macOS minutes bill at a multiple of Linux minutes).
+
+### Tests & Tasks
+- [x] [P18-T01] Split the ubuntu leg: `test (ubuntu-latest)` builds and runs the tests and the P05 `slow` tests; `lints and release (ubuntu-latest)` runs the lints and the V7 release check in parallel
+- [x] [P18-T02] `CARGO_PROFILE_DEV_DEBUG: line-tables-only` for the dev and test builds (smaller, faster links and caches; backtraces keep file:line)
+- [ ] [P18-T03] `Swatinem/rust-cache` saves only on `main`; PR runs restore `main`'s cache and skip the 15–57 s save (PR-scoped caches are not reusable by other PRs)
+- [ ] [P18-TS01] The PR's CI runs the same tests as before: nextest's "Starting N tests across M binaries" counts match `main` on both OSes, doctests and V7 run on both OSes
+- [ ] Regression Test Status
+
+### Automated Verification
+- `actionlint .github/workflows/ci.yml` passes
+- PR CI green; wall-clock measured cold and warm
+
+### Manual Verification
+- None
+
+---
+
 ## [~] Project P17: Interactive and Codex-only hook captures (v0.8.4)
 **Goal/Requirement**: replace the documented-only payloads with captured ones, so the adapters are checked against what each harness really sends. Moved from P04-TS01 (owner decision 2026-11-23).
 - Codex subagent (`SubagentStart`, `SubagentStop`) and compaction (`PostCompact`) payloads; they are still in `tests/fixtures/hooks/codex/documented/`.

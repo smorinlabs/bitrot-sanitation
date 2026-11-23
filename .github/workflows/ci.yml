@@ -14,8 +14,15 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Line tables only, not full debuginfo, for the dev and test builds: the
+  # ~70 test binaries link and cache faster, and backtraces keep file:line.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  # The ubuntu leg is split in two parallel jobs to shorten the critical
+  # path: `test` builds and runs the tests, and `checks-linux` lints and
+  # builds the release binary. The macOS leg stays one job (macOS minutes
+  # bill at a multiple of Linux minutes, so a second macOS job costs more).
   test:
     name: test (${{ matrix.os }})
     strategy:
@@ -32,8 +39,13 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: just,cargo-nextest@0.9.146,cargo-deny@0.20.2
+      - name: runner cores
+        run: getconf _NPROCESSORS_ONLN
       - run: make check
-      - run: just fmt-check lint typecheck deny no-tokio
+      # On Linux, the `checks-linux` job runs the lints and the V7 check.
+      - name: lints
+        if: runner.os == 'macOS'
+        run: just fmt-check lint typecheck deny no-tokio
       - run: just test --profile ci
       # P05: the `slow` tests of the P05 binaries (mount, tmpfs, git and
       # crash tests) on Linux too; `just test` runs no `slow` test.
@@ -49,9 +61,33 @@ jobs:
         run: just test-slow-p05 --profile ci
       # V7: SQLite is compiled in, not linked from the system.
       - name: release binary links no system SQLite
+        if: runner.os == 'macOS'
         run: |
           just release
           if [ "$RUNNER_OS" = "macOS" ]; then links=$(otool -L target/release/brot); else links=$(ldd target/release/brot); fi
+          echo "$links"
+          if echo "$links" | grep -q libsqlite3; then echo "brot links a system libsqlite3 (V7)"; exit 1; fi
+          ./target/release/brot --version
+
+  checks-linux:
+    name: lints and release (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-nextest@0.9.146,cargo-deny@0.20.2
+      - run: make check
+      - run: just fmt-check lint typecheck deny no-tokio
+      # V7: SQLite is compiled in, not linked from the system.
+      - name: release binary links no system SQLite
+        run: |
+          just release
+          links=$(ldd target/release/brot)
           echo "$links"
           if echo "$links" | grep -q libsqlite3; then echo "brot links a system libsqlite3 (V7)"; exit 1; fi
           ./target/release/brot --version
