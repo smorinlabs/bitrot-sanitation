@@ -200,7 +200,7 @@ These all need an interactive TUI session, or session persistence in the owner's
 
 | Harness | Events still owed | How |
 |---|---|---|
-| Claude Code | `/clear` (V2 order: `SessionEnd reason=clear`, `SessionStart source=clear`), `PreCompact`/`PostCompact`, `SessionStart source=compact/resume/fork` | In the throwaway repo, start an interactive session with the same flags minus `-p` and `--no-session-persistence`: `claude --setting-sources project --settings <scratch>/claude-settings.json --strict-mcp-config`. Then type `/compact`, then `/clear`, then quit. Then run `claude --resume <id> --setting-sources project --settings <scratch>/claude-settings.json`, and the same with `--fork-session`. This writes a transcript under `~/.claude/projects/`. |
+| Claude Code | **Captured 2026-11-23 (P17)**, headless: `/clear` (`SessionEnd reason=clear`, then `SessionStart source=clear`), `PreCompact`/`PostCompact` (`trigger: manual`), `SessionStart source=compact/resume/fork`. See `tests/fixtures/hooks/claude-code/README.md` | Nothing left |
 | Muse | `SessionFork`, `SessionStart source=fork/clear`, `PreCompact`/`PostCompact` | Run `XDG_DATA_HOME=<scratch>/xdg-data-muse3 muse -c "hooks=$(cat <scratch>/muse-hooks.json)" -c managed_hooks_path=null` in the throwaway repo, then use `/clear`, `/compact` and the fork action in the TUI. |
 | OpenCode | `session.deleted`, `session.execution.interrupted`, `session.compaction.*`; root `session.created` under a long-lived service | With the fully isolated environment from the fork probe, run `opencode` (TUI, `--standalone`): interrupt a running turn, compact, and delete the session. A free `opencode/*` model needs no login. |
 

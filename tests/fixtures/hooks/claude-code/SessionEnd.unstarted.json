@@ -1,0 +1,7 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000007",
+  "transcript_path": "/Users/USER/.claude/projects/-Users-USER-src-demo/00000000-0000-4000-8000-000000000007.jsonl",
+  "cwd": "/Users/USER/src/demo",
+  "hook_event_name": "SessionEnd",
+  "reason": "other"
+}

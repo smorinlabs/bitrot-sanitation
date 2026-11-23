@@ -172,6 +172,35 @@ fn tool(cases: &BTreeMap<String, Case>, rel: &str) -> ToolUse {
 #[test]
 fn claude_code_fixtures() {
     let c = cases(Harness::ClaudeCode);
+    // P17 capture (Claude Code 2.1.330, headless `-p`): resume keeps the ID,
+    // fork and /clear get a new one; compaction and /clear send the start
+    // with their source. /clear ends the old session first (reason clear).
+    for (file, want, id) in [
+        ("SessionStart.resume.json", StartSource::Resume, "1"),
+        ("SessionStart.fork.json", StartSource::Fork, "5"),
+        ("SessionStart.compact.json", StartSource::Compact, "1"),
+        ("SessionStart.clear.json", StartSource::Clear, "6"),
+    ] {
+        let e = event(&c, file);
+        assert_eq!(
+            e.session,
+            format!("00000000-0000-4000-8000-00000000000{id}"),
+            "{file}"
+        );
+        assert!(
+            matches!(&e.kind, EventKind::SessionStart { source, .. } if *source == want),
+            "{file}: {:?}",
+            e.kind
+        );
+    }
+    assert!(matches!(
+        &event(&c, "SessionEnd.clear.json").kind,
+        EventKind::SessionEnd { reason } if reason == "clear"
+    ));
+    assert!(matches!(
+        event(&c, "PostCompact.manual.json").kind,
+        EventKind::Compacted
+    ));
     let parent = "00000000-0000-4000-8000-000000000001";
     let start = event(&c, "SessionStart.json");
     assert_eq!(start.session, parent);
