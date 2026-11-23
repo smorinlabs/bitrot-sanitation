@@ -840,8 +840,9 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
 - [x] [P18-T01] Split the ubuntu leg: `test (ubuntu-latest)` builds and runs the tests and the P05 `slow` tests; `lints and release (ubuntu-latest)` runs the lints and the V7 release check in parallel
 - [x] [P18-T02] `CARGO_PROFILE_DEV_DEBUG: line-tables-only` for the dev and test builds (smaller, faster links and caches; backtraces keep file:line)
 - [x] [P18-T03] `Swatinem/rust-cache` saves only on `main`; PR runs restore `main`'s cache and skip the 15–57 s save (PR-scoped caches are not reusable by other PRs)
-- [ ] [P18-TS01] The PR's CI runs the same tests as before: nextest's "Starting N tests across M binaries" counts match `main` on both OSes, doctests and V7 run on both OSes
-- [ ] Regression Test Status
+- [x] [P18-TS01] The PR's CI runs the same tests as before: nextest's "Starting N tests across M binaries" counts match `main` on both OSes, doctests and V7 run on both OSes
+      PR #28: ubuntu 1173 tests / 72 binaries and 137 `slow` / 31 binaries; macOS 1176 / 72; V7 passes on both. Runners: ubuntu 2 cores, macOS 5 cores.
+- [x] Regression Test Status: PR #28 CI green. Wall-clock 4.4 min cold (no cache), 2.2 min warm (was 4.7–6.2 min).
 
 ### Automated Verification
 - `actionlint .github/workflows/ci.yml` passes
