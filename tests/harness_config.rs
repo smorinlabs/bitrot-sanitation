@@ -674,3 +674,126 @@ fn a_brot_command_brot_cannot_check_is_unknown() {
     let c = check(&dir, Harness::Codex);
     assert_eq!(c.declaration, Declaration::Unknown, "{c:?}");
 }
+
+/// The version the fake Codex plugin below is installed at. The tests only
+/// check that brot reports back what the manifest and cache path say; it is
+/// not the plugin's real version.
+const FIXTURE_PLUGIN_VERSION: &str = "9.9.9-fixture";
+
+/// A Codex home holding one installed plugin `brot@mkt` at
+/// [`FIXTURE_PLUGIN_VERSION`]: its
+/// manifest (with `manifest_hooks` as the `hooks` entry, if any), one hook
+/// file at `hook_file`, and a `config.toml` with `config`.
+fn codex_plugin_home(
+    label: &str,
+    manifest_hooks: Option<&str>,
+    hook_file: &str,
+    config: &str,
+) -> PathBuf {
+    let dir = support::temp_dir(label);
+    let codex = dir.join("codex");
+    let root = codex
+        .join("plugins/cache/mkt/brot")
+        .join(FIXTURE_PLUGIN_VERSION);
+    std::fs::create_dir_all(root.join(".codex-plugin")).unwrap();
+    let mut manifest = serde_json::json!({"name": "brot", "version": FIXTURE_PLUGIN_VERSION});
+    if let Some(h) = manifest_hooks {
+        manifest["hooks"] = serde_json::Value::String(h.to_owned());
+    }
+    std::fs::write(root.join(".codex-plugin/plugin.json"), manifest.to_string()).unwrap();
+    let hooks = serde_json::json!({"hooks": {
+        "SessionStart": [{"hooks": [{"type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook codex session-start; fi"}]}],
+        "PostToolUse": [{"hooks": [{"type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook codex post-tool-use; fi"}]}],
+    }});
+    let path = root.join(hook_file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, hooks.to_string()).unwrap();
+    std::fs::write(codex.join("config.toml"), config).unwrap();
+    dir
+}
+
+#[test]
+fn codex_plugin_hooks_are_declared() {
+    // The manifest's `hooks` entry replaces the default hooks/hooks.json.
+    let dir = codex_plugin_home(
+        "codex-plugin-manifest-hooks",
+        Some("./hooks/codex-hooks.json"),
+        "hooks/codex-hooks.json",
+        "[plugins.\"brot@mkt\"]\nenabled = true\n",
+    );
+    let c = check(&dir, Harness::Codex);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources.len(), 1, "{c:?}");
+    let s = &c.sources[0];
+    assert!(
+        s.path.ends_with(&format!(
+            "brot/{FIXTURE_PLUGIN_VERSION}/hooks/codex-hooks.json"
+        )),
+        "{s:?}"
+    );
+    assert_eq!(s.plugin.as_deref(), Some("brot@mkt"));
+    assert_eq!(s.version.as_deref(), Some(FIXTURE_PLUGIN_VERSION));
+    assert_eq!(s.events, ["post-tool-use", "session-start"]);
+    // No hooks.state key for this plugin: Codex has not trusted it.
+    assert_eq!(s.trust, Trust::NotTrusted, "{s:?}");
+}
+
+#[test]
+fn codex_plugin_default_hook_file_and_recorded_trust() {
+    let dir = codex_plugin_home(
+        "codex-plugin-default-hooks",
+        None,
+        "hooks/hooks.json",
+        "[plugins.\"brot@mkt\"]\nenabled = true\n\n\
+         [hooks.state.\"brot@mkt:hooks/hooks.json:session_start:0:0\"]\ntrusted_hash = \"sha256:x\"\n",
+    );
+    let c = check(&dir, Harness::Codex);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    let s = &c.sources[0];
+    assert!(
+        s.path
+            .ends_with(&format!("brot/{FIXTURE_PLUGIN_VERSION}/hooks/hooks.json")),
+        "{s:?}"
+    );
+    // Trust is recorded for this plugin, but brot does not compute the hash.
+    assert_eq!(s.trust, Trust::Unknown, "{s:?}");
+    assert!(s.trust_reason.contains("hash"), "{s:?}");
+}
+
+#[test]
+fn codex_disabled_or_unlisted_plugin_is_not_trusted_or_ignored() {
+    let dir = codex_plugin_home(
+        "codex-plugin-disabled",
+        Some("./hooks/codex-hooks.json"),
+        "hooks/codex-hooks.json",
+        "[plugins.\"brot@mkt\"]\nenabled = false\n",
+    );
+    let c = check(&dir, Harness::Codex);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert!(c.sources[0].trust_reason.contains("disabled"), "{c:?}");
+
+    // A cached plugin that config.toml does not list is not installed.
+    let dir = codex_plugin_home(
+        "codex-plugin-unlisted",
+        Some("./hooks/codex-hooks.json"),
+        "hooks/codex-hooks.json",
+        "",
+    );
+    let c = check(&dir, Harness::Codex);
+    assert_eq!(c.declaration, Declaration::NotDeclared, "{c:?}");
+}
+
+#[test]
+fn codex_plugin_hook_path_outside_the_plugin_is_not_read() {
+    let dir = codex_plugin_home(
+        "codex-plugin-escape",
+        Some("./../../../../../config.toml"),
+        "hooks/codex-hooks.json",
+        "[plugins.\"brot@mkt\"]\nenabled = true\n",
+    );
+    let c = check(&dir, Harness::Codex);
+    assert_eq!(c.declaration, Declaration::NotDeclared, "{c:?}");
+}

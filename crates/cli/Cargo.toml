@@ -7,7 +7,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-bitrot-sanitation-core = { path = "../core", version = "0.8.2" }
+bitrot-sanitation-core = { path = "../core", version = "0.8.3" }
 clap.workspace = true
 clap_complete.workspace = true
 serde.workspace = true

@@ -567,6 +567,7 @@ fn codex(dir: &Path) -> HookConfig {
         }
     }
     // `None`: the trust state could not be read.
+    let mut config: Option<toml::Table> = None;
     let trusted: Option<bool> = match scan.bytes(&fixed(&config_path)) {
         Err(()) => None,
         Ok(None) => Some(false),
@@ -579,7 +580,7 @@ fn codex(dir: &Path) -> HookConfig {
                 scan.fail(&fixed(&config_path), "is not valid TOML");
                 None
             }
-            Some(table) => match table.get("hooks") {
+            Some(table) => match config.insert(table).get("hooks") {
                 None => Some(false),
                 Some(toml::Value::Table(hooks)) => match codex_toml(hooks) {
                     Err(what) => {
@@ -625,11 +626,167 @@ fn codex(dir: &Path) -> HookConfig {
         scan.sources
             .push(source(&path, None, None, events, trust, why.clone()));
     }
+    if let Some(table) = &config {
+        codex_plugins(&mut scan, dir, table, &config_name.to_string());
+    }
     let none = format!(
-        "no brot hook command (brot hook codex …) in {} or in {config_name} [hooks]",
+        "no brot hook command (brot hook codex …) in {}, in {config_name} [hooks], or in \
+         the hook files of the plugins enabled there",
         hooks_path.display()
     );
     scan.finish(none)
+}
+
+/// The hook files a Codex plugin manifest names: its `hooks` entry (a
+/// `./`-prefixed path or a list of them, inside the plugin root), or the
+/// default `hooks/hooks.json`. Inline hook objects are not read.
+fn codex_hook_files(manifest: Option<&Map<String, Value>>) -> Vec<String> {
+    let inside = |p: &str| {
+        p.strip_prefix("./")
+            .filter(|rest| {
+                !Path::new(rest)
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            })
+            .map(str::to_owned)
+    };
+    match manifest.and_then(|m| m.get("hooks")) {
+        None => vec!["hooks/hooks.json".to_owned()],
+        Some(Value::String(p)) => inside(p).into_iter().collect(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(inside)
+            .collect(),
+        Some(_) => Vec::new(),
+    }
+}
+
+/// Codex plugins: each `[plugins."<plugin>@<marketplace>"]` in `config.toml`,
+/// cached under `plugins/cache/<marketplace>/<plugin>/<version>/`. A plugin
+/// hook runs only when the plugin is enabled and its definition is trusted
+/// (`[hooks.state."<plugin>@<marketplace>:<file>:…"]`); brot does not compute
+/// the hash, so recorded trust is unknown and no recorded trust is not trusted.
+fn codex_plugins(scan: &mut Scan, dir: &Path, config: &toml::Table, config_name: &str) {
+    let Some(plugins) = config.get("plugins").and_then(toml::Value::as_table) else {
+        return;
+    };
+    let state: Vec<&str> = config
+        .get("hooks")
+        .and_then(|h| h.get("state"))
+        .and_then(toml::Value::as_table)
+        .map(|t| {
+            t.iter()
+                .filter(|(_, v)| {
+                    v.get("trusted_hash")
+                        .and_then(toml::Value::as_str)
+                        .is_some_and(|h| !h.is_empty())
+                })
+                .map(|(k, _)| k.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    for (key, entry) in plugins.iter().take(MAX_PLUGINS) {
+        let Some((name, marketplace)) = key.split_once('@') else {
+            continue;
+        };
+        let plain = |s: &str| !s.is_empty() && !s.contains(['/', '\\']) && s != "." && s != "..";
+        if !plain(name) || !plain(marketplace) {
+            continue;
+        }
+        let enabled = entry
+            .get("enabled")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(true);
+        let cache = dir
+            .join("plugins")
+            .join("cache")
+            .join(marketplace)
+            .join(name);
+        let Ok(versions) = std::fs::read_dir(&cache) else {
+            continue;
+        };
+        let mut versions: Vec<PathBuf> = versions
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect();
+        versions.sort();
+        for root in versions.into_iter().take(MAX_PLUGINS) {
+            let manifest_path = root.join(".codex-plugin").join("plugin.json");
+            let manifest = scan
+                .object(&plugin_file(
+                    &manifest_path,
+                    format!("a plugin manifest enabled in {config_name}"),
+                ))
+                .ok()
+                .flatten();
+            let version = manifest
+                .as_ref()
+                .and_then(|m| m.get("version"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            for rel in codex_hook_files(manifest.as_ref()) {
+                let hooks_path = root.join(&rel);
+                let file = plugin_file(
+                    &hooks_path,
+                    format!("a plugin hook file enabled in {config_name}"),
+                );
+                let Ok(Some(hooks)) = scan.object(&file) else {
+                    continue;
+                };
+                let Some(h) = hooks.get("hooks") else {
+                    scan.shape(&file, "no hooks object");
+                    continue;
+                };
+                let events = match settings_hooks(h, Harness::Codex) {
+                    Err(what) => {
+                        scan.shape(&file, what);
+                        continue;
+                    }
+                    Ok(c) => {
+                        if c.unclear {
+                            scan.unclear(&file);
+                        }
+                        if !c.found {
+                            continue;
+                        }
+                        c.events
+                    }
+                };
+                let prefix = format!("{key}:{rel}:");
+                let (trust, why) = if !enabled {
+                    (
+                        Trust::NotTrusted,
+                        format!("disabled in {config_name} [plugins]"),
+                    )
+                } else if state.iter().any(|k| k.starts_with(&prefix)) {
+                    (
+                        Trust::Unknown,
+                        format!(
+                            "Codex records trust as a hash of each hook definition ({config_name} \
+                             [hooks.state]); brot does not compute it"
+                        ),
+                    )
+                } else {
+                    (
+                        Trust::NotTrusted,
+                        format!(
+                            "{config_name} records no trust for this plugin's hooks; run /hooks in Codex"
+                        ),
+                    )
+                };
+                scan.sources.push(source(
+                    &hooks_path,
+                    Some(key),
+                    version.as_deref(),
+                    events,
+                    trust,
+                    why,
+                ));
+            }
+        }
+    }
 }
 
 /// Whether Muse records approval for plugin `id`'s hook `hook`:
