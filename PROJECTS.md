@@ -826,7 +826,7 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
 
 ---
 
-## [~] Project P16: `doctor` reads Codex plugin hooks (v0.8.3)
+## [x] Project P16: `doctor` reads Codex plugin hooks (v0.8.3)
 **Goal/Requirement**: `brot doctor` reports a brot hook that a Codex plugin declares. Before this, it read only `~/.codex/hooks.json` and `config.toml` `[hooks]`, so the brot plugin's Codex hooks fired but showed as `not-declared` (found in the T4 live check, 2026-11-22).
 - Read each plugin `config.toml` lists under `[plugins."<plugin>@<marketplace>"]`, from Codex's cache, following the manifest `hooks` entry (else `hooks/hooks.json`).
 - Trust per plugin file from `[hooks.state."<plugin>@<marketplace>:<file>:…"]`; disabled means not trusted.
@@ -843,7 +843,7 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
 - [x] [P16-TS04] A manifest path that leaves the plugin root is not read
 - [x] [P16-T01] `codex_plugins` in `src/harness_config.rs`; contract §8 and design updated
 - [x] [P16-T02] Validated against the real `~/.codex`: `codex` declared from `brot@bitrot-sanitation-skill` 0.1.0, seven events, not trusted
-- [ ] [P16-T03] Release v0.8.3
+- [x] [P16-T03] Release v0.8.3: tag on `a38e369`; `~/.cargo/bin/brot` reinstalled; `doctor` shows Codex, Muse and OpenCode declared and firing
 - [x] Regression Test Status: `make check`, `just all` green
 
 ## [x] Project P14: P05 follow-ups (v0.8.0)
