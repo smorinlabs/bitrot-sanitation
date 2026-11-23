@@ -826,6 +826,26 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
 
 ---
 
+## [~] Project P16: `doctor` reads Codex plugin hooks (v0.8.3)
+**Goal/Requirement**: `brot doctor` reports a brot hook that a Codex plugin declares. Before this, it read only `~/.codex/hooks.json` and `config.toml` `[hooks]`, so the brot plugin's Codex hooks fired but showed as `not-declared` (found in the T4 live check, 2026-11-22).
+- Read each plugin `config.toml` lists under `[plugins."<plugin>@<marketplace>"]`, from Codex's cache, following the manifest `hooks` entry (else `hooks/hooks.json`).
+- Trust per plugin file from `[hooks.state."<plugin>@<marketplace>:<file>:…"]`; disabled means not trusted.
+- Document that parallel Codex shell commands fire hooks once each (the live check's apparent "double firing").
+
+**Out of Scope**
+- Inline hook objects in a Codex manifest.
+- Computing Codex's trust hash.
+
+### Tests & Tasks
+- [x] [P16-TS01] A manifest `hooks` path is read; source carries plugin, version and events; no trust recorded means not trusted
+- [x] [P16-TS02] No manifest `hooks` reads `hooks/hooks.json`; recorded trust is unknown
+- [x] [P16-TS03] A disabled plugin is not trusted; a cached plugin `config.toml` does not list is ignored
+- [x] [P16-TS04] A manifest path that leaves the plugin root is not read
+- [x] [P16-T01] `codex_plugins` in `src/harness_config.rs`; contract §8 and design updated
+- [x] [P16-T02] Validated against the real `~/.codex`: `codex` declared from `brot@bitrot-sanitation-skill` 0.1.0, seven events, not trusted
+- [ ] [P16-T03] Release v0.8.3
+- [x] Regression Test Status: `make check`, `just all` green
+
 ## [x] Project P14: P05 follow-ups (v0.8.0)
 **Goal/Requirement**: Close what the P05 build and its code reviews (two full passes by two independent reviewers and two confirmation passes, 2026-11-14) left open. None of it could delete data the caller did not agree to lose: the reviewers found no such path in the merged code.
 - **Owner decisions (2026-11-15):**
