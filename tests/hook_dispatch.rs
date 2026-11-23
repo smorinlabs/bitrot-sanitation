@@ -850,11 +850,7 @@ fn a_resumed_session_with_the_same_id_is_active_again() {
 #[test]
 fn compaction_and_ignored_events() {
     let w = World::new();
-    w.fixture(
-        Harness::Codex,
-        "post-compact",
-        "codex/documented/PostCompact.json",
-    );
+    w.fixture(Harness::Codex, "post-compact", "codex/PostCompact.json");
     let s = &w.sessions()[0];
     assert_eq!(s.start_source, Some(StartSource::Unknown));
     assert!(s.last_event_at.is_some());

@@ -1,6 +1,6 @@
 # Codex hook fixtures: documented, not captured
 
-**Every file here was written by hand.** None is a payload Codex sent. They cover the events the 2026-11-18 capture (`../README.md`) did not reach: subagents, compaction and `apply_patch`. Replace each with a real capture when an interactive run produces it.
+**Every file here was written by hand.** None is a payload Codex sent. Only `apply_patch` is left: the 2026-11-23 capture (P17, `../README.md`) replaced the subagent and compaction files with real payloads. Replace this one when a run produces it.
 
 - **Version the docs describe:** `codex-cli 0.169.0` (`codex --version`, 2026-11-14).
 - **Sources, by field:**
@@ -16,5 +16,3 @@
 | File | Event | Expected mapping |
 |---|---|---|
 | `PostToolUse.apply-patch.json` | `post-tool-use` | ignored: `apply_patch` is not mapped (one patch can touch several files, and its response is undocumented) |
-| `SubagentStart.json`, `SubagentStop.json` | `subagent-start`, `subagent-stop` | subagent start and stop; the docs say the parent is `session_id`. Link direction unverified; no link is recorded |
-| `PostCompact.json` | `post-compact` | compacted |
