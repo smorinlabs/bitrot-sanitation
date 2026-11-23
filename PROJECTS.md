@@ -207,7 +207,7 @@ obj_4  stored=blocked  computed=ready  (blk_3 satisfied: PR merged)  fix recomme
 
 ---
 
-## [~] Project P04: Harness hooks (v0.4.0)
+## [x] Project P04: Harness hooks (v0.4.0)
 **Goal/Requirement**: Automatic, fail-open registration and session tracking through `brot hook <harness> <event>` for Claude Code, Codex, OpenCode, and Muse.
 - Requirements: FR-OBJ-5d, 9, 9a; FR-SES-3 (links), 6; FR-HOOK-1, 2 (PID capture), 3, 4, 5a, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19; FR-STAT-6, 7.
 - Design: §5, §10, §15.
@@ -216,9 +216,9 @@ obj_4  stored=blocked  computed=ready  (blk_3 satisfied: PR merged)  fix recomme
 - Writing any harness config (FR-HOOK-17). The hook declarations themselves ship in T4.
 
 ### Tests & Tasks
-- [~] [P04-TS01] Capture real payload fixtures for all four harnesses; Muse via `muse plugins hook test` (FR-HOOK-10, V4)
+- [>] [P04-TS01] Capture real payload fixtures for all four harnesses; Muse via `muse plugins hook test` (FR-HOOK-10, V4)
       Captured on 2026-11-14 into `tests/fixtures/hooks/` for Claude Code 2.1.325, Muse 1.4.20 and OpenCode 2.3.0, through throwaway settings; the owner's harness configuration was checksum-verified unchanged. Findings and 17 disagreements with design §10.3 are in `docs/research/p04-hook-payloads.md`. `muse plugins hook test` replays a fixture and captures nothing, so Muse was captured from a real headless run instead.
-      Codex 0.169.0 captured 2026-11-18 (one `codex exec` run with `--dangerously-bypass-hook-trust`, owner-approved; owner config checksums unchanged) into `tests/fixtures/hooks/codex/`: `tool_response` carries no exit status and a failing `false` arrives as an ordinary `PostToolUse`, so the adapter now counts every Codex command as succeeded unless a non-zero `exit_code` is given (owner decision, option A); a replay of the capture registered the worktree and the branch (v0.8.2). Still open, owner steps: Codex subagent and compaction events (still `codex/documented/`); the interactive-only events (`/clear`, compaction, resume, fork) for every harness except Claude Code's `/clear` and compaction. Commands are in the research note and in `tests/fixtures/hooks/codex/README.md`. Claude Code part done 2026-11-18 (owner run, Claude Code through a throwaway `--settings` file): the `PostToolUse` payload for `mkdir -p sub && cd sub && pwd` has the `cwd` from before the command, as the recognizer assumes; `/compact` produced `PreCompact`, `SessionStart` (`source: compact`) and `PostCompact` in the same session, and `/clear` produced `SessionEnd` then `SessionStart` (`source: clear`) with a new session ID; a `git worktree add ../wt2 -b fix2` registered the worktree and the branch through the hook. These payloads are not yet added to `tests/fixtures/hooks/`.
+      Codex 0.169.0 captured 2026-11-18 (one `codex exec` run with `--dangerously-bypass-hook-trust`, owner-approved; owner config checksums unchanged) into `tests/fixtures/hooks/codex/`: `tool_response` carries no exit status and a failing `false` arrives as an ordinary `PostToolUse`, so the adapter now counts every Codex command as succeeded unless a non-zero `exit_code` is given (owner decision, option A); a replay of the capture registered the worktree and the branch (v0.8.2). Moved to P17 (owner decision 2026-11-23): Codex subagent and compaction events (still `codex/documented/`); the interactive-only events (`/clear`, compaction, resume, fork) for every harness except Claude Code's `/clear` and compaction. Commands are in the research note and in `tests/fixtures/hooks/codex/README.md`. Claude Code part done 2026-11-18 (owner run, Claude Code through a throwaway `--settings` file): the `PostToolUse` payload for `mkdir -p sub && cd sub && pwd` has the `cwd` from before the command, as the recognizer assumes; `/compact` produced `PreCompact`, `SessionStart` (`source: compact`) and `PostCompact` in the same session, and `/clear` produced `SessionEnd` then `SessionStart` (`source: clear`) with a new session ID; a `git worktree add ../wt2 -b fix2` registered the worktree and the branch through the hook. These payloads are not yet added to `tests/fixtures/hooks/`.
 - [x] [P04-TS02] Adapter fixture tests: every fixture parses to the expected `HookEvent`; every output snapshot is harness-correct JSON (`insta`)
 - [x] [P04-TS03] Recognizer table tests for every FR-OBJ-9 rule, including chained commands and the FR-OBJ-9a exclusion list
 - [x] [P04-TS04] Fail-open tests: malformed JSON, unknown event (`pre-tool`), locked database, schema-behind database, injected panic all exit 0 and log to `hook.log`
@@ -261,6 +261,7 @@ obj_9  worktree  /Users/s/c/x-fix  active  auto-detected; verify before cleanup
 
 ### Manual Verification
 - Install the T4 plugin in each harness, create a worktree from an agent, and confirm `brot doctor` shows the hook firing and the object registered
+      Done 2026-11-22/23 with plugin v0.1.0 and brot 0.8.2/0.8.3: Codex 0.171.0 (installed from the marketplace, one `codex exec` with `--dangerously-bypass-hook-trust`), Muse 1.4.25 (installed and approved; a subagent was linked through `MUSE_SESSION_ID`), OpenCode 2.3.0 (module symlinked; `opencode run --standalone`), and Claude Code 2.1.330 (one headless session with `--plugin-dir`). Each registered the worktree and its branch as hook registrations; `brot doctor` 0.8.3 shows Codex, Muse and OpenCode declared and firing.
 
 ---
 
@@ -825,6 +826,19 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
 - Remove a worktree directory that has an initialized submodule by hand, then clean it with brot
 
 ---
+
+## [ ] Project P17: Interactive and Codex-only hook captures (version not assigned)
+**Goal/Requirement**: replace the documented-only payloads with captured ones, so the adapters are checked against what each harness really sends. Moved from P04-TS01 (owner decision 2026-11-23).
+- Codex subagent (`SubagentStart`, `SubagentStop`) and compaction (`PostCompact`) payloads; they are still in `tests/fixtures/hooks/codex/documented/`.
+- The interactive-only events (`/clear`, compaction, resume, fork) for Codex, Muse and OpenCode. Claude Code's `/clear` and compaction are already captured.
+
+**Out of Scope**
+- Adapter changes beyond what a capture shows to be wrong.
+
+### Tests & Tasks
+- [ ] [P17-TS01] Capture the Codex subagent and compaction events; move them out of `codex/documented/`
+- [ ] [P17-TS02] Capture `/clear`, compaction, resume and fork for Codex, Muse and OpenCode in interactive sessions (owner steps; commands in `docs/research/p04-hook-payloads.md` and `tests/fixtures/hooks/codex/README.md`)
+- [ ] [P17-T01] Update the adapters, snapshots and `docs/hook-contract.md` for any disagreement found
 
 ## [x] Project P16: `doctor` reads Codex plugin hooks (v0.8.3)
 **Goal/Requirement**: `brot doctor` reports a brot hook that a Codex plugin declares. Before this, it read only `~/.codex/hooks.json` and `config.toml` `[hooks]`, so the brot plugin's Codex hooks fired but showed as `not-declared` (found in the T4 live check, 2026-11-22).
