@@ -200,13 +200,14 @@ are accepted and ignored.
 
 Events: claude-code, codex, muse: session-start, session-end, post-tool-use, \
 post-tool-use-failure, subagent-start, subagent-stop, post-compact. opencode: \
-session-created, session-forked, execution-ended, session-deleted, tool-after.";
+session-created, session-forked, execution-ended, session-deleted, tool-after. \
+antigravity: session-start, post-tool-use, stop.";
 
 /// `brot hook` arguments. Free strings: an unknown harness or event is
 /// handled fail-open by the facade, never rejected by the parser.
 #[derive(Debug, Args)]
 pub struct HookArgs {
-    /// claude-code, codex, muse, or opencode
+    /// claude-code, codex, muse, opencode, or antigravity
     pub harness: String,
     /// The harness event, for example session-start
     pub event: String,

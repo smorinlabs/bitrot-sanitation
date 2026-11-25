@@ -1,0 +1,14 @@
+{
+  "conversationId": "00000000-0000-4000-8000-000000000001",
+  "cwd": "/Users/USER/src/demo",
+  "workspacePaths": ["/Users/USER/src/demo"],
+  "hookEventName": "PreToolUse",
+  "stepIdx": 4,
+  "toolCall": {
+    "id": "toolu_agy_01",
+    "name": "run_command",
+    "args": {
+      "CommandLine": "git worktree add wt/x-fix -b x-fix"
+    }
+  }
+}

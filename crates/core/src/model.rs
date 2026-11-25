@@ -220,6 +220,8 @@ text_enum!(
         OpenCode => "opencode",
         /// Muse.
         Muse => "muse",
+        /// Antigravity.
+        Antigravity => "antigravity",
         /// Any other harness.
         Other => "other",
     }

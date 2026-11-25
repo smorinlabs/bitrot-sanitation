@@ -73,7 +73,12 @@ fn transcript_mtime_and_absence() {
 
 #[test]
 fn only_muse_and_opencode_have_native_lists() {
-    for h in [Harness::ClaudeCode, Harness::Codex, Harness::Other] {
+    for h in [
+        Harness::ClaudeCode,
+        Harness::Codex,
+        Harness::Antigravity,
+        Harness::Other,
+    ] {
         assert_eq!(SystemLiveness.natively_listed(h, "x").unwrap(), None);
     }
     for h in [Harness::Muse, Harness::OpenCode] {

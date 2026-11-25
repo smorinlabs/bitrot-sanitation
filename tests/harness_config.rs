@@ -38,7 +38,7 @@ fn fixture_tree(label: &str) -> PathBuf {
         }
     }
     let dir = support::temp_dir(label);
-    for h in ["claude-code", "codex", "muse", "opencode"] {
+    for h in ["claude-code", "codex", "muse", "opencode", "antigravity"] {
         let to = dir.join(h);
         copy(&Path::new(FIXTURES).join(h), &to, &to);
     }
@@ -66,6 +66,16 @@ fn adapter(dir: &Path) -> HarnessConfigFiles {
         let link = muse.join(link);
         if std::fs::symlink_metadata(&link).is_err() {
             std::os::unix::fs::symlink(muse.join(target), link).unwrap();
+        }
+    }
+    // Antigravity's global directory is `$HOME/.gemini/config`.
+    let agy_src = dir.join("antigravity");
+    if agy_src.exists() {
+        let gemini = dir.join("home/.gemini");
+        std::fs::create_dir_all(&gemini).unwrap();
+        let link = gemini.join("config");
+        if std::fs::symlink_metadata(&link).is_err() {
+            std::os::unix::fs::symlink(&agy_src, link).unwrap();
         }
     }
     HarnessConfigFiles::from_env(|k| vars.get(k).cloned())
@@ -165,6 +175,20 @@ fn declared_and_trusted_per_harness() {
     assert_eq!(codex.sources[0].events, ["post-tool-use", "session-start"]);
     assert_eq!(codex.sources[0].trust, Trust::Unknown);
     assert!(codex.sources[0].trust_reason.contains("hash"));
+
+    let agy = check(&dir, Harness::Antigravity);
+    assert_eq!(agy.declaration, Declaration::Declared, "{agy:?}");
+    assert_eq!(
+        agy.sources.len(),
+        1,
+        "the lint plugin declares no brot hook"
+    );
+    let s = &agy.sources[0];
+    assert_eq!(s.plugin.as_deref(), Some("brot"));
+    assert_eq!(s.version.as_deref(), Some("0.4.0"));
+    assert_eq!(s.events, ["post-tool-use", "session-start", "stop"]);
+    assert_eq!(s.trust, Trust::NotApplicable);
+    assert!(s.path.ends_with(".gemini/config/plugins/brot/hooks.json"));
 }
 
 #[test]
@@ -231,11 +255,13 @@ fn not_declared_per_harness() {
     )
     .unwrap();
     std::fs::remove_file(dir.join("opencode/plugins/brot.js")).unwrap();
+    std::fs::remove_dir_all(dir.join("antigravity/plugins/brot")).unwrap();
     for h in [
         Harness::ClaudeCode,
         Harness::Codex,
         Harness::Muse,
         Harness::OpenCode,
+        Harness::Antigravity,
     ] {
         let c = check(&dir, h);
         assert_eq!(c.declaration, Declaration::NotDeclared, "{h}: {c:?}");
@@ -249,6 +275,7 @@ fn not_declared_per_harness() {
         Harness::Codex,
         Harness::Muse,
         Harness::OpenCode,
+        Harness::Antigravity,
     ] {
         assert_eq!(
             check(&empty, h).declaration,
@@ -369,6 +396,8 @@ fn locations_follow_each_harness_variables() {
     std::fs::rename(dir.join("muse/config"), home.join(".config/muse")).unwrap();
     std::fs::rename(dir.join("muse/data"), home.join(".local/share/muse")).unwrap();
     std::fs::rename(dir.join("opencode"), home.join(".config/opencode")).unwrap();
+    std::fs::create_dir_all(home.join(".gemini")).unwrap();
+    std::fs::rename(dir.join("antigravity"), home.join(".gemini/config")).unwrap();
     // Fix the installPath placeholders that pointed at the old location.
     let registry = home.join(".claude/plugins/installed_plugins.json");
     let text = std::fs::read_to_string(&registry).unwrap().replace(
@@ -389,6 +418,7 @@ fn locations_follow_each_harness_variables() {
         Harness::Codex,
         Harness::Muse,
         Harness::OpenCode,
+        Harness::Antigravity,
     ] {
         let c = a.hook_config(h);
         assert_eq!(c.declaration, Declaration::Declared, "{h}: {c:?}");
@@ -796,4 +826,134 @@ fn codex_plugin_hook_path_outside_the_plugin_is_not_read() {
     );
     let c = check(&dir, Harness::Codex);
     assert_eq!(c.declaration, Declaration::NotDeclared, "{c:?}");
+}
+
+#[test]
+fn antigravity_global_plugin_disable_and_workspace_hooks() {
+    // 1. Plugin disabled via config.json -> NotTrusted.
+    let dir = fixture_tree("hc-agy-disabled-cfg");
+    std::fs::write(
+        dir.join("antigravity/config.json"),
+        r#"{"plugins":{"brot":{"enabled":false}}}"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Antigravity);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert!(c.sources[0].trust_reason.contains("disabled"));
+
+    // 2. Plugin ships `"disabled": true` in root `plugin.json` when unlisted
+    //    in `config.json`, then overridden by `config.json` `enabled: true`.
+    let dir = fixture_tree("hc-agy-manifest-disabled");
+    std::fs::remove_dir_all(dir.join("antigravity/plugins/brot/.antigravity-plugin")).unwrap();
+    std::fs::write(
+        dir.join("antigravity/plugins/brot/plugin.json"),
+        r#"{"name":"brot-root","version":"1.2.3","disabled":true}"#,
+    )
+    .unwrap();
+    std::fs::remove_file(dir.join("antigravity/config.json")).unwrap();
+    let c = check(&dir, Harness::Antigravity);
+    assert_eq!(c.sources[0].plugin.as_deref(), Some("brot-root"));
+    assert_eq!(c.sources[0].version.as_deref(), Some("1.2.3"));
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert!(c.sources[0].trust_reason.contains("disabled: true"));
+
+    std::fs::write(
+        dir.join("antigravity/config.json"),
+        r#"{"plugins":{"brot":{"enabled":true}}}"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Antigravity);
+    assert_eq!(c.sources[0].trust, Trust::NotApplicable);
+
+    // 3. Malformed config.json leaves plugin trust Unknown and quotes nothing.
+    std::fs::write(
+        dir.join("antigravity/config.json"),
+        format!("{{\"secret\":\"{SECRET}\" ,,,"),
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Antigravity);
+    assert_eq!(c.declaration, Declaration::Declared);
+    assert_eq!(c.sources[0].trust, Trust::Unknown);
+
+    // 4. Global hooks.json with enabled: false and partly enabled groups.
+    let dir = fixture_tree("hc-agy-global");
+    std::fs::remove_dir_all(dir.join("antigravity/plugins/brot")).unwrap();
+    std::fs::write(
+        dir.join("antigravity/hooks.json"),
+        r#"{
+          "$schema": "https://antigravity.google/schemas/v1/hooks.json",
+          "brot-off": {
+            "enabled": false,
+            "SessionStart": [{"type": "command", "command": "brot hook antigravity session-start"}]
+          }
+        }"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Antigravity);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].events, ["session-start"]);
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+
+    std::fs::write(
+        dir.join("antigravity/hooks.json"),
+        r#"{
+          "brot-on": {
+            "SessionStart": [{"type": "command", "command": "brot hook antigravity session-start"}]
+          },
+          "brot-off": {
+            "enabled": false,
+            "Stop": [{"type": "command", "command": "brot hook antigravity stop"}]
+          }
+        }"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Antigravity);
+    assert_eq!(c.sources[0].trust, Trust::PartlyTrusted);
+    assert!(c.sources[0].trust_reason.contains("1 of 2"));
+
+    // 5. Unclear command in global hooks.json is Unknown.
+    std::fs::write(
+        dir.join("antigravity/hooks.json"),
+        r#"{"brot": {"SessionStart": [{"command": "sudo brot hook antigravity session-start"}]}}"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Antigravity);
+    assert_eq!(c.declaration, Declaration::Unknown, "{c:?}");
+    assert!(c.reason.unwrap().contains("not in a form brot can check"));
+
+    // 6. Workspace-level `.agents/hooks.json` and `.agents/plugins/*/hooks.json`.
+    let dir = support::temp_dir("hc-agy-ws");
+    let ws = dir.join("repo");
+    std::fs::create_dir_all(ws.join(".agents/plugins/ws-brot")).unwrap();
+    std::fs::write(
+        ws.join(".agents/hooks.json"),
+        r#"{"brot": {"SessionStart": [{"type": "command", "command": "brot hook antigravity session-start"}]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join(".agents/plugins/ws-brot/plugin.json"),
+        r#"{"name": "ws-brot", "version": "0.1.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join(".agents/plugins/ws-brot/hooks.json"),
+        r#"{"brot": {"Stop": [{"type": "command", "command": "brot hook antigravity stop"}]}}"#,
+    )
+    .unwrap();
+    let a = adapter(&dir).with_workspace(Some(ws.clone()));
+    let before = snapshot(&dir);
+    let c = a.hook_config(Harness::Antigravity);
+    assert_eq!(snapshot(&dir), before, "workspace scan writes nothing");
+    no_secrets(&c);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources.len(), 2, "{c:?}");
+    assert!(c.sources[0].path.ends_with(".agents/hooks.json"));
+    assert_eq!(c.sources[0].events, ["session-start"]);
+    assert_eq!(c.sources[0].trust, Trust::NotApplicable);
+    assert_eq!(c.sources[1].plugin.as_deref(), Some("ws-brot"));
+    assert_eq!(c.sources[1].version.as_deref(), Some("0.1.0"));
+    assert_eq!(c.sources[1].events, ["stop"]);
+    assert_eq!(c.sources[1].trust, Trust::NotApplicable);
+    assert_eq!(c.trust(), Some(Trust::NotApplicable));
 }

@@ -12,11 +12,11 @@ Each hook runs one process:
 brot hook <harness> <event>
 ```
 
-- `hook` must be the first argument. `<harness>` is `claude-code`, `codex`, `muse` or `opencode`.
+- `hook` must be the first argument. `<harness>` is `claude-code`, `codex`, `muse`, `opencode` or `antigravity`.
 - The payload is JSON on stdin, at most 1 MiB (1,048,576 bytes). For an event brot handles, a longer payload is drained and recorded as an `error`. For an event name brot does not handle, stdin is read to end-of-file and discarded without being kept or parsed, so the harness never gets a broken pipe, and the event is recorded as `ignored`. For an unknown harness stdin is drained the same way and nothing is recorded. stdin that is a terminal is not read.
-- **The plugin must close stdin after writing the payload.** brot reads stdin to end-of-file. If the pipe stays open, the hook waits until its deadline: **1 s** for the whole run, after which it writes one line to `hook.log` (naming the harness, the event, and what it was doing: reading stdin, waiting for the database, running the dispatcher, or writing stdout) and exits 0 having recorded nothing, so the event is lost and the harness waited about a second. The same deadline applies if the harness stops reading stdout: the hook then exits within about 100 ms more, and its stdout line may be cut off; the log line says so. Claude Code, Codex and Muse close stdin themselves; the OpenCode plugin must end the stream it writes.
-- Session and subagent IDs must be at most 256 bytes with no control character; otherwise the event is recorded as `error`. A directory (`cwd`, `transcript_path`, a tool's working directory, OpenCode's `directory`) is used only when absolute; a relative one is treated as absent.
-- Claude Code and Muse payloads carry `hook_event_name`; when it does not name the event on the command line (`PostToolUse` for `post-tool-use`), the event is recorded as `error`. For Codex the name is compared ignoring case and separators (the capture sent exact names; the lenient rule predates it and is kept) (`session_start` and `SESSION-START` both match `session-start`), and a mismatch is recorded as `ignored`, not `error`.
+- **The plugin must close stdin after writing the payload.** brot reads stdin to end-of-file. If the pipe stays open, the hook waits until its deadline: **1 s** for the whole run, after which it writes one line to `hook.log` (naming the harness, the event, and what it was doing: reading stdin, waiting for the database, running the dispatcher, or writing stdout) and exits 0 having recorded nothing, so the event is lost and the harness waited about a second. The same deadline applies if the harness stops reading stdout: the hook then exits within about 100 ms more, and its stdout line may be cut off; the log line says so. Claude Code, Codex, Muse and Antigravity close stdin themselves; the OpenCode plugin must end the stream it writes.
+- Session and subagent IDs must be at most 256 bytes with no control character; otherwise the event is recorded as `error`. A directory (`cwd`, `transcript_path`, `transcriptPath`, a tool's working directory, OpenCode's `directory`, Antigravity's `workspacePaths`) is used only when absolute; a relative one is treated as absent.
+- Claude Code and Muse payloads carry `hook_event_name`; Antigravity payloads may carry camelCase `hookEventName`. When present and it does not name the event on the command line (`PostToolUse` for `post-tool-use`), the event is recorded as `error`. For Codex the name is compared ignoring case and separators (the capture sent exact names; the lenient rule predates it and is kept) (`session_start` and `SESSION-START` both match `session-start`), and a mismatch is recorded as `ignored`, not `error`.
 - The process's working directory does not matter. brot takes the session's directory from the payload, and uses it to find a project configuration file. The background refresh child (§5) runs in `/`, so it reads no project configuration from either.
 - An event name brot does not handle is accepted, recorded as `ignored`, prints nothing, and writes no `hook.log` line (it is logged only at `debug`). A plugin may therefore declare an event, such as `pre-tool`, before brot handles it (design §15, C-1).
 
@@ -117,36 +117,60 @@ BROT_SESSION=opencode:<sessionID>
 
 (the session ID, then one space, then the original command).
 
+### Antigravity
+
+Declare in the plugin's root `hooks.json` (native Antigravity plugins load `<plugin-root>/hooks.json`, never `hooks/hooks.json`), or in global `~/.gemini/config/hooks.json` or workspace `<cwd>/.agents/hooks.json`. Top-level keys in `hooks.json` are named hook groups (`{"brot": {"SessionStart": [...], "PostToolUse": [{"matcher": "...", "hooks": [...]}], "Stop": [...]}}`). `PostToolUse` wraps handlers in `{"matcher": ..., "hooks": [...]}`; `SessionStart` and `Stop` take a flat array of handler objects `[{"type": "command", "command": "…"}]`. The payload is Antigravity's camelCase JSON hook input, passed unchanged on stdin.
+
+| Antigravity event | Command | What brot does |
+|---|---|---|
+| `SessionStart` | `brot hook antigravity session-start` | Creates or reopens the session (`conversationId`, `cwd` or first absolute entry in `workspacePaths`, `transcriptPath`); prints the session-start context (§4) or `{}` |
+| `PostToolUse` | `brot hook antigravity post-tool-use` | Registers worktrees, branches, and newly created files (`run_command`, `write_file`, `write_to_file`); ignores failed calls (`error` non-empty) and other tools; prints `{}` |
+| `Stop` | `brot hook antigravity stop` | Stamps `last_event_at` (`ExecutionEnded`) without closing the session; prints `{}` to allow the stop |
+
+Details and limits verified against Antigravity 1.5.16 and the Antigravity hook specification:
+
+- **CamelCase common fields.** brot reads `conversationId` as the session ID, `transcriptPath` (when absolute) as the transcript path, `cwd` (when absolute) as the session directory falling back to the first absolute path in `workspacePaths`, and optional `hookEventName` (verified to match the CLI event name).
+- **Tools read by `PostToolUse`.** `toolCall` carries `name` and `args`; a non-empty top-level `error` string marks the tool call as failed and registers nothing.
+  - `run_command`: `args.CommandLine` is passed to brot's shell command recognizer, with working directory from `args.Cwd` (if present and absolute; a relative `args.Cwd` stays unknown rather than falling back to the session directory) or, when `args.Cwd` is absent, the session directory. Antigravity's `PostToolUse` payload carries no tool stdout/output, so commands that only expose their locator in stdout (such as `gh pr create`) cannot be auto-detected from hooks.
+  - `write_file` (Antigravity CLI tool): `args.Path` (absolute, or joined to the session directory when relative). `write_file` fails if the target exists unless `args.Overwrite` or `args.Append` is `true`, so a successful call with neither flag set registers a newly created file (`FileChange::Created`), while `Overwrite: true` or `Append: true` maps to `FileChange::Unknown` and registers nothing (no guessing).
+  - `write_to_file` (Antigravity App / IDE tool): `args.TargetFile` (absolute, or joined to the session directory when relative). A successful call with `args.Overwrite` absent or `false` registers a newly created file (`FileChange::Created`); `Overwrite: true` maps to `FileChange::Unknown` and registers nothing.
+  - Other tools (`read_file`, `view_file`, `edit_file`, `replace_file_content`, `multi_replace_file_content`, etc.) are recorded as `ignored` (`untracked-tool`). A `PostToolUse` matcher of `run_command|write_file|write_to_file` saves one process per other tool call; `""` or `"*"` is also correct.
+- **`Stop` is turn-end, not session-end.** Antigravity's `Stop` hook fires whenever an execution loop/turn terminates (`terminationReason`, `fullyIdle`), not when a conversation is permanently closed. brot therefore maps `Stop` to `ExecutionEnded` (stamping `last_event_at` while keeping the session `active`), never `SessionEnd`, so active conversations are not falsely marked ended between turns. Sessions transition to `presumed-dead` via transcript staleness (`transcriptPath` mtime).
+- **No harness PID and no subagent hook event.** Antigravity does not currently expose a `SessionEnd` or `SubagentStart`/`SubagentStop` hook event, and its process tree is not verified, so `harness_pid` stays empty.
+- **Home exclusions.** Files under `~/.gemini` (Antigravity's internal brain/artifacts/config) are excluded from automatic file-creation registration by default.
+- **Attribution of explicit `brot` calls (FR-HOOK-4).** Antigravity sets `ANTIGRAVITY_CONVERSATION_ID` in every shell command run by the agent, and brot reads it automatically.
+
 ## 3. Environment variables
 
-Inside `brot hook`, the payload's session ID is authoritative, and the session variables of the environment (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `OPENCODE_SESSION_ID`, `BROT_SESSION`) are ignored, with one exception.
+Inside `brot hook`, the payload's session ID is authoritative, and the session variables of the environment (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `BROT_SESSION`) are ignored, with one exception.
 
 | Variable | Read by `brot hook` | Why |
 |---|---|---|
 | `MUSE_SESSION_ID` | yes, Muse only | The root Muse session. Inside a subagent it is the only source of the parent; without it a Muse subagent event is ignored, and a tool event in a subagent is attributed to the child alone |
-| `MUSE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_ROOT`, `PLUGIN_ROOT` | yes | Plugin-version discovery (§6) |
+| `MUSE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_ROOT`, `PLUGIN_ROOT` | yes | Plugin-version discovery (§7) |
 | `OPENCODE_DB`, else `$XDG_DATA_HOME/opencode/opencode.db` | yes, OpenCode `session-forked` without `forkedFrom` | The fork-record read (§2, OpenCode) |
 | `BROT_DB`, `XDG_DATA_HOME` | yes | The database (`$XDG_DATA_HOME/brot/brot.db`) |
 | `XDG_STATE_HOME` | yes | `hook.log` and the refresh locks (`$XDG_STATE_HOME/brot/`) |
 | `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS`, `BROT_CONFIG` | yes | Configuration (`[recognize]`, `evaluate.triggers`) |
 | `BROT_LOG_LEVEL` | yes | The `hook.log` level (default `warn`) |
 
-In the agent's shell (not in the hook), `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID` and `BROT_SESSION` attribute explicit `brot` calls (design §10.2). Inside a Muse subagent's shell `MUSE_SESSION_ID` is still the root session, so explicit calls there attribute to the root.
+In the agent's shell (not in the hook), `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID` and `BROT_SESSION` attribute explicit `brot` calls (design §10.2). Inside a Muse subagent's shell `MUSE_SESSION_ID` is still the root session, so explicit calls there attribute to the root.
 
 ## 4. What brot prints, and when
 
-Only a **session start** can print, and only when there is something to say. Every other event prints nothing.
+Only a **session start** can print context, and only when there is something to say. Every other event carries no context.
 
-The session-start events are `session-start` (Claude Code, Codex, Muse), and for OpenCode a root `session-created` (no `parentID`; the plugin sends it itself, §2) and `session-forked`. A child's `session-created` prints nothing.
+The session-start events are `session-start` (Claude Code, Codex, Muse, Antigravity), and for OpenCode a root `session-created` (no `parentID`; the plugin sends it itself, §2) and `session-forked`. A child's `session-created` prints nothing.
 
-When it prints, stdout is exactly one line of JSON followed by a newline:
+When brot prints, stdout is exactly one line of JSON followed by a newline:
 
-| Harness | stdout |
-|---|---|
-| Claude Code, Codex, Muse | `{"hookSpecificOutput":{"additionalContext":"<text>","hookEventName":"SessionStart"}}` |
-| OpenCode | `{"context":"<text>"}`; the plugin passes `<text>` to OpenCode's session context (`session.hook("context")`) |
+| Harness | stdout with session-start context | stdout with no context / other handled events |
+|---|---|---|
+| Claude Code, Codex, Muse | `{"hookSpecificOutput":{"additionalContext":"<text>","hookEventName":"SessionStart"}}` | empty |
+| OpenCode | `{"context":"<text>"}`; the plugin passes `<text>` to OpenCode's session context (`session.hook("context")`) | empty |
+| Antigravity | `{"injectSteps":[{"systemMessage":{"systemMessage":"<text>"}}]}` | `{}` on handled events (`session-start`, `post-tool-use`, `stop`); empty on unhandled events |
 
-When nothing is printed, stdout is empty. A plugin must treat empty stdout as "no context".
+For Claude Code, Codex, Muse, and OpenCode, when nothing is printed stdout is empty and a plugin must treat empty stdout as "no context". For Antigravity, whose hook contract expects a JSON object on stdout, brot always prints `{}` on its handled events (`session-start`, `post-tool-use`, `stop`) when there is no context to inject (including fail-open paths), and prints nothing on unhandled events.
 
 The text lists only the starting session's related objects (design §7) and holds two lists: blockers that cleared since the session last saw them, and its still-open agent blockers. An object a hook registered carries `auto-detected; verify before cleanup`. Example:
 
@@ -186,16 +210,16 @@ These parts of the contract come from harness documentation or are inferred from
 brot stores the plugin's version with every event (`hook_events.plugin_version`), best-effort:
 
 1. The first non-empty of `MUSE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_ROOT`, `PLUGIN_ROOT` in the hook's environment, in that order, that yields a version.
-2. Under that directory, the first of `.claude-plugin/plugin.json`, `.muse-plugin/plugin.json`, `.codex-plugin/plugin.json` that is readable JSON with a non-empty string `version` (the first 64 KiB are read; at most 64 bytes are kept).
+2. Under that directory, the first of `.claude-plugin/plugin.json`, `.muse-plugin/plugin.json`, `.codex-plugin/plugin.json`, `.antigravity-plugin/plugin.json`, `plugin.json` that is readable JSON with a non-empty string `version` (the first 64 KiB are read; at most 64 bytes are kept).
 3. Otherwise none.
 
-Claude Code and Muse export these variables to plugin hooks; Codex documents `PLUGIN_ROOT` and `CLAUDE_PLUGIN_ROOT`. OpenCode exports none: an OpenCode plugin that wants its version recorded sets `PLUGIN_ROOT` in the environment of the `brot` process it starts, pointing at a directory with one of the three manifest paths.
+Claude Code and Muse export these variables to plugin hooks; Codex documents `PLUGIN_ROOT` and `CLAUDE_PLUGIN_ROOT`; Antigravity exports `PLUGIN_ROOT` to plugin command hooks. OpenCode exports none: an OpenCode plugin that wants its version recorded sets `PLUGIN_ROOT` in the environment of the `brot` process it starts, pointing at a directory with one of the manifest paths above.
 
 ## 8. How `brot doctor` detects the declaration
 
 `brot doctor` reports, per harness, whether a brot hook is declared, whether the harness will run it, and the last event seen (design §8.3, §10.5). It reads harness files read-only and runs no harness. A declaration counts only if it matches this rule, so declare the hooks in this form:
 
-- **Claude Code, Codex, and Muse settings hooks:** a `command` string in which `brot` is at a command position. The string is read as shell: quoting, comments, operators, redirections and heredocs are understood, so a redirection's target (`echo hi >& brot …`) and a heredoc's body are not commands. A command position is the first word of a simple command (the start, or after `;`, `&&`, `||`, `|`, `&` or a newline, and inside a `( … )` subshell), after any unquoted shell keyword `if`, `then`, `else`, `elif`, `while`, `until`, `do`, `{` or `!`, any `NAME=value` prefix, and any of the wrappers `command`, `env`, `exec`, `nohup`, `time` with only these options: `command -p`, `env -i` / `-` / `--ignore-environment` (then more `NAME=value` words), `exec -c` / `-l` / `-cl` / `-lc`, `time -p`, and `--` after any of them. The word's last path component must be exactly `brot` (`brot`, `/opt/homebrew/bin/brot`), followed by the words `hook` and the exact harness name; the next word is the event. `brot hook claude-code session-start`, `cd /x && brot hook claude-code session-start`, `if command -v brot >/dev/null; then brot hook claude-code session-start; fi`, `{ brot hook claude-code x; }`, `env -i brot hook claude-code x` and `time -p brot hook claude-code x` match.
+- **Claude Code, Codex, Muse settings hooks, and Antigravity `hooks.json`:** a `command` string in which `brot` is at a command position. The string is read as shell: quoting, comments, operators, redirections and heredocs are understood, so a redirection's target (`echo hi >& brot …`) and a heredoc's body are not commands. A command position is the first word of a simple command (the start, or after `;`, `&&`, `||`, `|`, `&` or a newline, and inside a `( … )` subshell), after any unquoted shell keyword `if`, `then`, `else`, `elif`, `while`, `until`, `do`, `{` or `!`, any `NAME=value` prefix, and any of the wrappers `command`, `env`, `exec`, `nohup`, `time` with only these options: `command -p`, `env -i` / `-` / `--ignore-environment` (then more `NAME=value` words), `exec -c` / `-l` / `-cl` / `-lc`, `time -p`, and `--` after any of them. The word's last path component must be exactly `brot` (`brot`, `/opt/homebrew/bin/brot`), followed by the words `hook` and the exact harness name; the next word is the event. `brot hook claude-code session-start`, `cd /x && brot hook claude-code session-start`, `if command -v brot >/dev/null; then brot hook claude-code session-start; fi`, `{ brot hook claude-code x; }`, `env -i brot hook claude-code x` and `time -p brot hook claude-code x` match.
 - **Muse plugin hooks and `command` arrays:** an argument vector whose program is `brot`, or a wrapper (with the options above) followed by `brot`, then `hook` and the harness, for example `["brot", "hook", "muse", "session-start"]`.
 - **OpenCode:** a plugin file directly in `<config>/plugins/` (`.js`, `.mjs`, `.cjs`, `.ts`, `.mts` or `.cts`), read as code with comments removed, that runs brot in one of these forms:
   - a string literal that is itself such a shell command: `` $`brot hook opencode tool-after` ``, `"brot hook opencode " + event`;
@@ -216,6 +240,7 @@ Where brot looks:
 | Codex | `hooks.json`; `config.toml` `[hooks]`; for each plugin enabled in `config.toml` `[plugins."<plugin>@<marketplace>"]`, the hook files its cached manifest names (`plugins/cache/<marketplace>/<plugin>/<version>/.codex-plugin/plugin.json` `hooks`, else `hooks/hooks.json`) | `config.toml` `[hooks.state.*]` (brot cannot verify the hash, so it reports trust unknown when any is recorded; a plugin with none recorded for its hook files is not trusted, and a disabled plugin is not trusted) |
 | Muse | `settings.json` `hooks`; each plugin's `.muse-plugin/plugin.json` from `plugins/installed.json` | `settings.json` `runtime_capabilities."plugin:<id>:hook:<hook-id>"` |
 | OpenCode | `plugins/*.js` and the other extensions above | none: OpenCode loads plugin files without a consent step |
+| Antigravity | global `~/.gemini/config/hooks.json`; installed plugins `~/.gemini/config/plugins/*/hooks.json`; workspace `<cwd>/.agents/hooks.json` and `<cwd>/.agents/plugins/*/hooks.json` | none for enabled declarations; disabled hook groups (`"enabled": false`), plugins disabled in `~/.gemini/config/config.json` (`plugins.<dir>.enabled: false`), and plugins shipping `"disabled": true` in `.antigravity-plugin/plugin.json` or `plugin.json` (unless overridden in `config.json`) report `not-trusted` |
 
-The directories follow each harness's variables: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` (Muse), `OPENCODE_CONFIG_DIR`, each defaulting under `HOME`. A plugin's `installPath` (Claude Code) or `cache_path` (Muse) is followed wherever it points, so a locally developed plugin outside the harness directory is found. A Codex plugin is read from Codex's own cache, and a manifest `hooks` path that is not `./`-prefixed or leaves the plugin root is not read. There brot reads only `hooks/hooks.json`, `.muse-plugin/plugin.json`, or the Codex manifest and the hook files it names, only a regular file, at most 1 MiB, and never prints its content. In Claude Code, `disableAllHooks: true` in `settings.json` is reported, because no hook runs then. brot never writes any of these files (FR-HOOK-17); `doctor` says what to do instead.
+The directories follow each harness's variables: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` (Muse), `OPENCODE_CONFIG_DIR`, each defaulting under `HOME`; Antigravity global configuration lives under `~/.gemini/config` (plus the current workspace's `.agents/`). A plugin's `installPath` (Claude Code) or `cache_path` (Muse) is followed wherever it points, so a locally developed plugin outside the harness directory is found. A Codex plugin is read from Codex's own cache, and a manifest `hooks` path that is not `./`-prefixed or leaves the plugin root is not read. There brot reads only `hooks/hooks.json`, `.muse-plugin/plugin.json`, the Codex manifest and the hook files it names, or Antigravity's `hooks.json` / `.antigravity-plugin/plugin.json` / `plugin.json` / `config.json`, only a regular file, at most 1 MiB, and never prints its content. In Claude Code, `disableAllHooks: true` in `settings.json` is reported, because no hook runs then. brot never writes any of these files (FR-HOOK-17); `doctor` says what to do instead.
 

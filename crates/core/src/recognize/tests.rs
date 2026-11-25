@@ -1326,6 +1326,7 @@ fn the_default_exclusion_list() {
         "/home/u/.claude",
         "/home/u/.codex",
         "/home/u/.config/opencode",
+        "/home/u/.gemini",
         "/home/u/.local/share/muse",
         "/home/u/.local/share/opencode",
         "/home/u/.cache",

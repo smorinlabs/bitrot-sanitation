@@ -1,0 +1,7 @@
+{
+  "secret": "fixture-secret-do-not-print",
+  "plugins": {
+    "brot": { "enabled": true },
+    "lint": { "enabled": true }
+  }
+}

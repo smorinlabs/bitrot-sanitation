@@ -1381,3 +1381,151 @@ fn an_unreadable_path_at_the_type_check_fails_the_event() {
     assert!(w.objects().is_empty());
     assert!(w.sessions().is_empty(), "the transaction rolled back");
 }
+
+// ---- Antigravity -----------------------------------------------------------
+
+#[test]
+fn antigravity_session_start_creates_session_without_guessing_a_pid() {
+    let w = World::new();
+    w.procs.parent(700).process(700, 1, "agy");
+    w.live.process(700, STARTED);
+    w.fixture(
+        Harness::Antigravity,
+        "session-start",
+        "antigravity/SessionStart.json",
+    );
+    let s = w.session(Harness::Antigravity, CC_ID);
+    assert_eq!(s.start_source, Some(StartSource::Startup));
+    assert_eq!(s.start_cwd.as_deref(), Some(DEMO));
+    assert_eq!(
+        s.transcript_path.as_deref(),
+        Some(
+            "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl"
+        )
+    );
+    assert_eq!(
+        (s.harness_pid, s.harness_pid_started.as_deref()),
+        (None, None)
+    );
+    assert_eq!(s.liveness, Liveness::Active);
+
+    // Payload with `workspacePaths` and no `cwd` or `hookEventName`.
+    w.fixture(
+        Harness::Antigravity,
+        "session-start",
+        "antigravity/SessionStart.workspace-paths.json",
+    );
+    let s2 = w.session(Harness::Antigravity, "00000000-0000-4000-8000-000000000002");
+    assert_eq!(s2.start_cwd.as_deref(), Some(DEMO));
+}
+
+#[test]
+fn antigravity_post_tool_use_registers_worktree_branch_and_created_files_only() {
+    let w = World::new().with_repo();
+    // Failed run_command registers nothing.
+    let r = w.fixture(
+        Harness::Antigravity,
+        "post-tool-use",
+        "antigravity/PostToolUse.run-command-failed.json",
+    );
+    assert_eq!(r.outcome, HookOutcome::Ok);
+    assert!(w.objects().is_empty());
+
+    // Successful run_command registers worktree and branch.
+    w.fixture(
+        Harness::Antigravity,
+        "post-tool-use",
+        "antigravity/PostToolUse.run-command-worktree.json",
+    );
+    let keys: Vec<String> = w.objects().into_iter().map(|o| o.locator_key).collect();
+    assert_eq!(
+        keys,
+        [
+            "worktree:/Users/USER/src/demo/wt/x-fix?repo=/Users/USER/src/demo/.git",
+            "branch:/Users/USER/src/demo/.git#refs/heads/x-fix",
+        ]
+    );
+
+    // File writes outside a git repo: overwrite and append register nothing;
+    // fresh write_file and write_to_file creations register the file.
+    let w2 = World::new();
+    w2.fs.file(format!("{DEMO}/notes.txt"));
+    w2.fixture(
+        Harness::Antigravity,
+        "post-tool-use",
+        "antigravity/PostToolUse.write-file-overwrite.json",
+    );
+    w2.fixture(
+        Harness::Antigravity,
+        "post-tool-use",
+        "antigravity/PostToolUse.write-file-append.json",
+    );
+    w2.fixture(
+        Harness::Antigravity,
+        "post-tool-use",
+        "antigravity/PostToolUse.write-to-file-overwrite.json",
+    );
+    assert!(w2.objects().is_empty(), "overwrite/append register nothing");
+
+    w2.fixture(
+        Harness::Antigravity,
+        "post-tool-use",
+        "antigravity/PostToolUse.write-file-create.json",
+    );
+    assert_eq!(w2.objects().len(), 1);
+    assert_eq!(w2.objects()[0].type_key, "file");
+    assert!(w2.objects()[0].needs_validation);
+
+    let w3 = World::new();
+    w3.fs.file(format!("{DEMO}/notes.txt"));
+    w3.fixture(
+        Harness::Antigravity,
+        "post-tool-use",
+        "antigravity/PostToolUse.write-to-file-create.json",
+    );
+    assert_eq!(w3.objects().len(), 1);
+
+    // Internal files under ~/.gemini are excluded from automatic registration.
+    let w4 = World::new();
+    let artifact = format!("{HOME}/.gemini/antigravity-cli/brain/s1/plan.md");
+    w4.fs.file(&artifact);
+    let payload = serde_json::json!({
+        "conversationId": CC_ID,
+        "cwd": DEMO,
+        "hookEventName": "PostToolUse",
+        "error": "",
+        "toolCall": {
+            "name": "write_file",
+            "args": {"Path": artifact}
+        }
+    });
+    w4.hook(
+        Harness::Antigravity,
+        "post-tool-use",
+        payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert!(w4.objects().is_empty(), "~/.gemini artifacts are excluded");
+}
+
+#[test]
+fn antigravity_stop_stamps_last_event_without_ending_the_session() {
+    let w = World::new();
+    w.fixture(
+        Harness::Antigravity,
+        "session-start",
+        "antigravity/SessionStart.json",
+    );
+    let before = w.session(Harness::Antigravity, CC_ID);
+    let r = w.fixture(Harness::Antigravity, "stop", "antigravity/Stop.json");
+    assert_eq!(r.outcome, HookOutcome::Ok);
+    let after = w.session(Harness::Antigravity, CC_ID);
+    assert_eq!(
+        after.liveness,
+        Liveness::Active,
+        "Stop is turn-end, not session-end"
+    );
+    assert_eq!(after.ended_at, None);
+    assert_eq!(after.end_reason, None);
+    assert_ne!(after.last_event_at, before.last_event_at);
+}

@@ -38,8 +38,33 @@ pub fn is_session_start(harness: Harness, event: &str) -> bool {
 ///   documented; Codex documented, not captured).
 /// - OpenCode: `{"context":…}`, which the T4 plugin passes to
 ///   `session.hook("context")` (a contract this lane defines).
+/// - Antigravity: `{"injectSteps":[{"systemMessage":{"systemMessage":…}}]}` on
+///   `session-start` when context is present, and `{}` for handled events
+///   (`session-start`, `post-tool-use`, `stop`) when there is nothing to
+///   inject (Antigravity's hook contract expects a JSON object on stdout).
+///   Unhandled events print nothing.
 #[must_use]
 pub fn render(harness: Harness, event: &str, output: &HookOutput) -> Option<String> {
+    if harness == Harness::Antigravity {
+        if !super::antigravity::EVENTS.contains(&event) {
+            return None;
+        }
+        if let HookOutput::SessionContext(text) = output
+            && is_session_start(harness, event)
+        {
+            return Some(
+                json!({
+                    "injectSteps": [{
+                        "systemMessage": {
+                            "systemMessage": text,
+                        }
+                    }]
+                })
+                .to_string(),
+            );
+        }
+        return Some("{}".to_owned());
+    }
     let HookOutput::SessionContext(text) = output else {
         return None;
     };

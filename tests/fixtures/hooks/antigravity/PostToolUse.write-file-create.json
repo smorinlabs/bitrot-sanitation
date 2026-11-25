@@ -1,0 +1,17 @@
+{
+  "conversationId": "00000000-0000-4000-8000-000000000001",
+  "cwd": "/Users/USER/src/demo",
+  "workspacePaths": ["/Users/USER/src/demo"],
+  "transcriptPath": "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl",
+  "hookEventName": "PostToolUse",
+  "stepIdx": 7,
+  "error": "",
+  "toolCall": {
+    "id": "toolu_agy_03",
+    "name": "write_file",
+    "args": {
+      "Path": "/Users/USER/src/demo/notes.txt",
+      "Content": "hello\n"
+    }
+  }
+}

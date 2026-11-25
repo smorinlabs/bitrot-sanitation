@@ -1,0 +1,7 @@
+{
+  "bell": {
+    "Stop": [
+      { "type": "command", "command": "afplay /System/Library/Sounds/Glass.aiff" }
+    ]
+  }
+}

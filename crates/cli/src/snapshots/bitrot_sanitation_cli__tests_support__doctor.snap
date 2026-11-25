@@ -29,6 +29,12 @@ expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\", \"json\"]))"
           "hook_events": 0,
           "resolved": 0,
           "verdict": "no-hook-events"
+        },
+        {
+          "harness": "antigravity",
+          "hook_events": 0,
+          "resolved": 0,
+          "verdict": "no-hook-events"
         }
       ],
       "note": "an unattributed registration names no session, so it cannot be assigned to a harness",
@@ -108,6 +114,19 @@ expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\", \"json\"]))"
           "events": 0,
           "firing": false,
           "harness": "opencode",
+          "read": [],
+          "sources": []
+        },
+        {
+          "advice": [
+            "install the brot plugin for Antigravity, which declares the hooks (docs/hook-contract.md §2); brot never writes Antigravity's configuration"
+          ],
+          "declaration": "not-declared",
+          "declaration_reason": "no configuration",
+          "errors": 0,
+          "events": 0,
+          "firing": false,
+          "harness": "antigravity",
           "read": [],
           "sources": []
         }
