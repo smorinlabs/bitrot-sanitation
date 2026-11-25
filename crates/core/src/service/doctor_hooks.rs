@@ -33,11 +33,12 @@ const fn is_zero(n: &usize) -> bool {
 }
 
 /// The harnesses brot has hooks for, in report order.
-const HARNESSES: [Harness; 4] = [
+const HARNESSES: [Harness; 5] = [
     Harness::ClaudeCode,
     Harness::Codex,
     Harness::Muse,
     Harness::OpenCode,
+    Harness::Antigravity,
 ];
 
 /// Printed, in both sections, when a scope flag was given.
@@ -175,7 +176,7 @@ pub const UNATTRIBUTED_NOTE: &str =
     "an unattributed registration names no session, so it cannot be assigned to a harness";
 
 /// The possible causes of unattributed registrations, machine-wide.
-pub const UNATTRIBUTED_CAUSES: &str = "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)";
+pub const UNATTRIBUTED_CAUSES: &str = "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)";
 
 /// What the facade reads for the sections: the harness configuration.
 /// Gathered before any transaction.
@@ -206,6 +207,7 @@ const fn display(h: Harness) -> &'static str {
         Harness::Codex => "Codex",
         Harness::Muse => "Muse",
         Harness::OpenCode => "OpenCode",
+        Harness::Antigravity => "Antigravity",
         Harness::Other => "the harness",
     }
 }
@@ -222,6 +224,12 @@ fn consent_advice(h: Harness, sources: &[HookSource]) -> String {
         }
         Harness::Codex => "trust the hook in Codex: run /hooks in a Codex session".to_owned(),
         Harness::Muse => format!("approve the plugin's hooks: muse plugins approve {plugin}"),
+        Harness::Antigravity => match sources.iter().find_map(|s| s.plugin.as_deref()) {
+            Some(p) => format!("enable the plugin in Antigravity: agy plugin enable {p}"),
+            None => format!(
+                "enable the hook in Antigravity's hooks.json (remove \"enabled\": false); see {CONTRACT}"
+            ),
+        },
         Harness::OpenCode | Harness::Other => format!("see {CONTRACT}"),
     }
 }
@@ -294,6 +302,9 @@ fn suspect_meaning(h: Harness) -> String {
         Harness::OpenCode => format!(
             "{base}: OPENCODE_SESSION_ID may not reach the shell (OpenCode sets it from 2.3.0); otherwise the plugin must prefix each shell command with BROT_SESSION=opencode:<id> (design §10.2, {CONTRACT} §2)"
         ),
+        Harness::Antigravity => {
+            format!("{base}: ANTIGRAVITY_CONVERSATION_ID may not reach the shell")
+        }
         Harness::Other => base.to_owned(),
     }
 }
@@ -640,6 +651,11 @@ mod tests {
                 "approve the plugin's hooks: muse plugins approve brot",
             ),
             (Harness::OpenCode, "OpenCode", "see docs/hook-contract.md"),
+            (
+                Harness::Antigravity,
+                "Antigravity",
+                "enable the plugin in Antigravity: agy plugin enable brot",
+            ),
         ];
         for (h, name, enable) in consent {
             let silent = format!(
@@ -785,12 +801,15 @@ mod tests {
                 // Claude Code sent hook events too, so the unattributed
                 // rows cannot be tied to OpenCode (review G5).
                 (Harness::OpenCode, 1, 0, Attribution::Unclear),
+                (Harness::Antigravity, 0, 0, Attribution::NoHookEvents),
             ]
         );
         assert_eq!(a.harnesses[3].meaning, None);
         let causes = a.unattributed_causes.as_deref().expect("causes");
         assert!(
-            causes.contains("OPENCODE_SESSION_ID") && causes.contains("BROT_SESSION=opencode:<id>")
+            causes.contains("OPENCODE_SESSION_ID")
+                && causes.contains("ANTIGRAVITY_CONVERSATION_ID")
+                && causes.contains("BROT_SESSION=opencode:<id>")
         );
         assert_eq!(a.harnesses[0].meaning, None);
 

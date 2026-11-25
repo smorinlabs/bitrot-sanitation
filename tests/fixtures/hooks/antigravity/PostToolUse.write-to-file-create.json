@@ -1,0 +1,16 @@
+{
+  "conversationId": "00000000-0000-4000-8000-000000000001",
+  "workspacePaths": ["/Users/USER/src/demo"],
+  "hookEventName": "PostToolUse",
+  "stepIdx": 10,
+  "error": "",
+  "toolCall": {
+    "id": "toolu_agy_06",
+    "name": "write_to_file",
+    "args": {
+      "TargetFile": "/Users/USER/src/demo/notes.txt",
+      "Overwrite": false,
+      "CodeContent": "hello\n"
+    }
+  }
+}

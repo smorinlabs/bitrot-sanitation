@@ -2,7 +2,8 @@
 //! FR-HOOK-9, 17; V6).
 //!
 //! It reads only the files design §10.5 names for the installed versions
-//! (Claude Code 2.1.325, Codex 0.169.0, Muse 1.4.20, OpenCode 2.3.0), and in
+//! (Claude Code 2.1.325, Codex 0.169.0, Muse 1.4.20, OpenCode 2.3.0,
+//! Antigravity 1.5.16), and in
 //! them looks only for a brot hook declaration, by the rule in
 //! [`bitrot_sanitation_core::harness_config`]. It runs no harness, opens
 //! every file read-only with a size bound, and writes, creates, and repairs
@@ -46,6 +47,12 @@ pub struct HarnessConfigFiles {
     /// `OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else
     /// `~/.config/opencode`.
     pub opencode: Option<PathBuf>,
+    /// `~/.gemini/config` (Antigravity global `hooks.json`, `config.json`,
+    /// and `plugins/`).
+    pub antigravity: Option<PathBuf>,
+    /// Optional workspace root whose `.agents/hooks.json` and
+    /// `.agents/plugins/*/hooks.json` are also scanned for Antigravity.
+    pub workspace: Option<PathBuf>,
 }
 
 impl HarnessConfigFiles {
@@ -64,7 +71,16 @@ impl HarnessConfigFiles {
             muse_data: data_home.map(|d| d.join("muse")),
             opencode: get("OPENCODE_CONFIG_DIR")
                 .or_else(|| config_home.map(|d| d.join("opencode"))),
+            antigravity: under_home(".gemini/config"),
+            workspace: None,
         }
+    }
+
+    /// Also scan workspace-level Antigravity hooks under `<cwd>/.agents`.
+    #[must_use]
+    pub fn with_workspace(mut self, cwd: Option<PathBuf>) -> Self {
+        self.workspace = cwd;
+        self
     }
 }
 
@@ -93,6 +109,10 @@ impl HarnessConfigPort for HarnessConfigFiles {
                 .opencode
                 .as_deref()
                 .map_or_else(|| no_dir("OPENCODE_CONFIG_DIR"), opencode),
+            Harness::Antigravity => self.antigravity.as_deref().map_or_else(
+                || HookConfig::unknown("no configuration directory: HOME is not set", Vec::new()),
+                |dir| antigravity(dir, self.workspace.as_deref()),
+            ),
             Harness::Other => {
                 HookConfig::not_declared("brot has no hook for this harness", Vec::new())
             }
@@ -979,5 +999,329 @@ fn opencode(dir: &Path) -> HookConfig {
             }
         }
     }
+    scan.finish(none)
+}
+
+/// What one Antigravity `hooks.json` declares, tracking whether each matched
+/// brot hook sits in an enabled or disabled (`"enabled": false`) hook group.
+#[derive(Default)]
+struct AntigravityCommands {
+    commands: Commands,
+    enabled: usize,
+    total: usize,
+}
+
+impl AntigravityCommands {
+    fn push_handler(&mut self, handler: &Value, group_enabled: bool) -> Result<(), &'static str> {
+        let obj = handler
+            .as_object()
+            .ok_or("a hook handler is not an object")?;
+        if obj
+            .get("type")
+            .and_then(Value::as_str)
+            .is_none_or(|t| t == "command")
+        {
+            let hit = command_event(obj.get("command"), Harness::Antigravity);
+            if matches!(hit, CommandMatch::Hook(_)) {
+                self.total += 1;
+                if group_enabled {
+                    self.enabled += 1;
+                }
+            }
+            self.commands.push(hit);
+        }
+        Ok(())
+    }
+
+    fn hook_group_trust(&self, active_reason: &str) -> (Trust, String) {
+        if self.total > 0 && self.enabled == self.total {
+            (Trust::NotApplicable, active_reason.to_owned())
+        } else if self.enabled == 0 {
+            (
+                Trust::NotTrusted,
+                "disabled in hooks.json (enabled: false)".to_owned(),
+            )
+        } else {
+            (
+                Trust::PartlyTrusted,
+                format!(
+                    "{} of {} brot hooks enabled in hooks.json",
+                    self.enabled, self.total
+                ),
+            )
+        }
+    }
+}
+
+/// Parse Antigravity's `hooks.json` object: top-level named hook groups, each
+/// with optional `"enabled"` (default `true`), grouped arrays for `PreToolUse`
+/// and `PostToolUse` (`[{"matcher", "hooks": [{"type", "command"}]}]`), and
+/// flat handler arrays for `SessionStart`, `PreInvocation`, `PostInvocation`,
+/// and `Stop` (`[{"type", "command"}]`).
+fn antigravity_hooks(root: &Map<String, Value>) -> Result<AntigravityCommands, &'static str> {
+    const GROUPED: [&str; 2] = ["PreToolUse", "PostToolUse"];
+    const FLAT: [&str; 4] = ["SessionStart", "PreInvocation", "PostInvocation", "Stop"];
+    let mut out = AntigravityCommands::default();
+    for (name, spec) in root {
+        if name == "$schema" && spec.is_string() {
+            continue;
+        }
+        let spec = spec.as_object().ok_or("a hook entry is not an object")?;
+        let group_enabled = match spec.get("enabled") {
+            None => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("enabled is not a boolean"),
+        };
+        for key in GROUPED {
+            let Some(list) = spec.get(key) else {
+                continue;
+            };
+            for group in list.as_array().ok_or("an event is not a list")? {
+                let handlers = group
+                    .get("hooks")
+                    .and_then(Value::as_array)
+                    .ok_or("an event entry has no hooks list")?;
+                for h in handlers {
+                    out.push_handler(h, group_enabled)?;
+                }
+            }
+        }
+        for key in FLAT {
+            let Some(list) = spec.get(key) else {
+                continue;
+            };
+            for h in list.as_array().ok_or("an event is not a list")? {
+                out.push_handler(h, group_enabled)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What `~/.gemini/config/config.json`'s `plugins` map says about installed
+/// Antigravity plugins.
+enum AntigravityPluginConfig {
+    /// Parsed `plugins` map (empty when `config.json` or `plugins` is absent).
+    Loaded(Map<String, Value>),
+    /// `config.json` was unreadable, malformed, or had a non-object `plugins`.
+    Unreadable,
+}
+
+impl AntigravityPluginConfig {
+    fn enabled(&self, dir_name: &str) -> Result<Option<bool>, ()> {
+        match self {
+            Self::Unreadable => Err(()),
+            Self::Loaded(plugins) => Ok(plugins
+                .get(dir_name)
+                .and_then(|p| p.get("enabled"))
+                .and_then(Value::as_bool)),
+        }
+    }
+}
+
+/// Read one standalone Antigravity `hooks.json` (global `~/.gemini/config/hooks.json`
+/// or workspace `<cwd>/.agents/hooks.json`).
+fn antigravity_hooks_file(scan: &mut Scan, path: &Path) {
+    let file = fixed(path);
+    let Ok(Some(map)) = scan.object(&file) else {
+        return;
+    };
+    match antigravity_hooks(&map) {
+        Err(what) => scan.shape(&file, what),
+        Ok(c) => {
+            if c.commands.unclear {
+                scan.unclear(&file);
+            }
+            if c.commands.found {
+                let (trust, why) = c.hook_group_trust(
+                    "Antigravity runs enabled hooks.json declarations without a consent step",
+                );
+                scan.sources
+                    .push(source(path, None, None, c.commands.events, trust, why));
+            }
+        }
+    }
+}
+
+/// Read an Antigravity plugin's manifest: `.antigravity-plugin/plugin.json`
+/// takes precedence over root `plugin.json`.
+fn antigravity_manifest(
+    scan: &mut Scan,
+    root: &Path,
+    plugins_dir: &Path,
+) -> Found<Map<String, Value>> {
+    for rel in [".antigravity-plugin/plugin.json", "plugin.json"] {
+        let path = root.join(rel);
+        let file = plugin_file(
+            &path,
+            format!("a plugin manifest in {}", plugins_dir.display()),
+        );
+        match scan.object(&file) {
+            Ok(Some(m)) => return Ok(Some(m)),
+            Ok(None) => {}
+            Err(()) => return Err(()),
+        }
+    }
+    Ok(None)
+}
+
+/// Scan `<plugins_dir>/*/hooks.json` for Antigravity plugins declaring brot
+/// hooks, respecting plugin enablement in `config.json` and each plugin's
+/// manifest (`disabled: true`) as well as `"enabled": false` in `hooks.json`.
+fn antigravity_plugins(
+    scan: &mut Scan,
+    plugins_dir: &Path,
+    cfg: &AntigravityPluginConfig,
+    config_name: &str,
+) {
+    scan.read.push(plugins_dir.display().to_string());
+    let entries = match std::fs::read_dir(plugins_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            scan.failures.push(format!(
+                "{} could not be read ({})",
+                plugins_dir.display(),
+                e.kind()
+            ));
+            return;
+        }
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir()))
+        .collect();
+    dirs.sort();
+    if dirs.len() > MAX_PLUGINS {
+        scan.failures.push(format!(
+            "{} holds more than {MAX_PLUGINS} plugin directories; not every one was read",
+            plugins_dir.display()
+        ));
+    }
+    for root in dirs.into_iter().take(MAX_PLUGINS) {
+        let hooks_path = root.join("hooks.json");
+        let file = plugin_file(
+            &hooks_path,
+            format!("a plugin's hooks.json in {}", plugins_dir.display()),
+        );
+        let Ok(Some(map)) = scan.object(&file) else {
+            continue;
+        };
+        let parsed = match antigravity_hooks(&map) {
+            Err(what) => {
+                scan.shape(&file, what);
+                continue;
+            }
+            Ok(c) => {
+                if c.commands.unclear {
+                    scan.unclear(&file);
+                }
+                if !c.commands.found {
+                    continue;
+                }
+                c
+            }
+        };
+        let manifest_result = antigravity_manifest(scan, &root, plugins_dir);
+        let manifest = manifest_result.as_ref().ok().and_then(Option::as_ref);
+        let dir_name = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let plugin_name = manifest
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(dir_name);
+        let version = manifest
+            .and_then(|m| m.get("version"))
+            .and_then(Value::as_str);
+        let manifest_disabled = manifest
+            .and_then(|m| m.get("disabled"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let (trust, why) = match cfg.enabled(dir_name) {
+            Err(()) => (Trust::Unknown, format!("{config_name} could not be read")),
+            Ok(Some(false)) => (
+                Trust::NotTrusted,
+                format!("disabled in {config_name} plugins"),
+            ),
+            Ok(Some(true)) => parsed
+                .hook_group_trust("Antigravity runs enabled plugin hooks without a consent step"),
+            Ok(None) => {
+                if manifest_result.is_err() {
+                    (
+                        Trust::Unknown,
+                        "the plugin manifest could not be read".to_owned(),
+                    )
+                } else if manifest_disabled {
+                    (
+                        Trust::NotTrusted,
+                        "the plugin manifest declares disabled: true".to_owned(),
+                    )
+                } else {
+                    parsed.hook_group_trust(
+                        "Antigravity runs enabled plugin hooks without a consent step",
+                    )
+                }
+            }
+        };
+        scan.sources.push(source(
+            &hooks_path,
+            Some(plugin_name),
+            version,
+            parsed.commands.events,
+            trust,
+            why,
+        ));
+    }
+}
+
+/// Antigravity: global `~/.gemini/config/hooks.json`, installed plugins under
+/// `~/.gemini/config/plugins/*/hooks.json` (enablement from
+/// `~/.gemini/config/config.json` `plugins.<dir>.enabled` overriding each
+/// plugin manifest's `disabled`), and optional workspace hooks under
+/// `<cwd>/.agents/hooks.json` and `<cwd>/.agents/plugins/*/hooks.json`.
+fn antigravity(dir: &Path, workspace: Option<&Path>) -> HookConfig {
+    let mut scan = Scan::default();
+    let hooks_path = dir.join("hooks.json");
+    let config_path = dir.join("config.json");
+    let plugins_dir = dir.join("plugins");
+    antigravity_hooks_file(&mut scan, &hooks_path);
+    let cfg = match scan.object(&fixed(&config_path)) {
+        Err(()) => AntigravityPluginConfig::Unreadable,
+        Ok(None) => AntigravityPluginConfig::Loaded(Map::new()),
+        Ok(Some(obj)) => match obj.get("plugins") {
+            None => AntigravityPluginConfig::Loaded(Map::new()),
+            Some(Value::Object(p)) => AntigravityPluginConfig::Loaded(p.clone()),
+            Some(_) => {
+                scan.shape(&fixed(&config_path), "plugins is not an object");
+                AntigravityPluginConfig::Unreadable
+            }
+        },
+    };
+    let config_name = config_path.display().to_string();
+    antigravity_plugins(&mut scan, &plugins_dir, &cfg, &config_name);
+    if let Some(ws) = workspace {
+        let agents = ws.join(".agents");
+        antigravity_hooks_file(&mut scan, &agents.join("hooks.json"));
+        antigravity_plugins(&mut scan, &agents.join("plugins"), &cfg, &config_name);
+    }
+    let none = match workspace {
+        Some(ws) => format!(
+            "no brot hook command (brot hook antigravity …) in {}, in the hooks.json of the \
+             plugins in {}, or under {}",
+            hooks_path.display(),
+            plugins_dir.display(),
+            ws.join(".agents").display(),
+        ),
+        None => format!(
+            "no brot hook command (brot hook antigravity …) in {} or in the hooks.json of the \
+             plugins in {}",
+            hooks_path.display(),
+            plugins_dir.display(),
+        ),
+    };
     scan.finish(none)
 }

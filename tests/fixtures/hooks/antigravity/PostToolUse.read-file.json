@@ -1,0 +1,15 @@
+{
+  "conversationId": "00000000-0000-4000-8000-000000000001",
+  "cwd": "/Users/USER/src/demo",
+  "workspacePaths": ["/Users/USER/src/demo"],
+  "hookEventName": "PostToolUse",
+  "stepIdx": 12,
+  "error": "",
+  "toolCall": {
+    "id": "toolu_agy_08",
+    "name": "read_file",
+    "args": {
+      "Path": "/Users/USER/src/demo/notes.txt"
+    }
+  }
+}

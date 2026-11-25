@@ -1147,3 +1147,152 @@ fn a_deadline_line_names_the_harness_the_event_and_the_phase() {
     }
     assert!(!log[0].contains("was stdin left open"), "{log:?}");
 }
+
+#[test]
+fn antigravity_hook_emits_json_and_reads_plugin_version_and_shell_attribution() {
+    let env = Env::new("hook-antigravity").with_db();
+    let run_agy = |event: &str, stdin: &[u8], extra: &[(&str, &str)]| -> Output {
+        let mut cmd = env.cmd();
+        cmd.args(["hook", "antigravity", event])
+            .write_stdin(stdin.to_vec());
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "hook must exit 0: {out:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    // 1. Plugin version discovery from `.antigravity-plugin/plugin.json` and
+    //    root `plugin.json` via `PLUGIN_ROOT`.
+    let p_nested = env.dir.join("plugin-nested");
+    std::fs::create_dir_all(p_nested.join(".antigravity-plugin")).unwrap();
+    std::fs::write(
+        p_nested.join(".antigravity-plugin/plugin.json"),
+        r#"{"name":"brot","version":"0.9.1"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        p_nested.join("plugin.json"),
+        r#"{"name":"brot","version":"0.1.0"}"#,
+    )
+    .unwrap();
+    let p_root = env.dir.join("plugin-root");
+    std::fs::create_dir_all(&p_root).unwrap();
+    std::fs::write(
+        p_root.join("plugin.json"),
+        r#"{"name":"brot","version":"0.9.2"}"#,
+    )
+    .unwrap();
+
+    // Empty session-start emits `{}\n`.
+    let out = run_agy(
+        "session-start",
+        &fixture("antigravity/SessionStart.json"),
+        &[("PLUGIN_ROOT", p_nested.to_str().unwrap())],
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "{}\n");
+
+    // PostToolUse and Stop emit `{}\n`.
+    let out = run_agy(
+        "post-tool-use",
+        &fixture("antigravity/PostToolUse.run-command-failed.json"),
+        &[("PLUGIN_ROOT", p_root.to_str().unwrap())],
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "{}\n");
+    let out = run_agy("stop", &fixture("antigravity/Stop.json"), &[]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "{}\n");
+
+    // Unhandled Antigravity events emit empty stdout.
+    let out = run_agy(
+        "pre-tool-use",
+        &fixture("antigravity/PreToolUse.run-command.json"),
+        &[],
+    );
+    assert!(out.stdout.is_empty(), "stdout: {:?}", out.stdout);
+
+    // 2. Shell attribution via `ANTIGRAVITY_CONVERSATION_ID`: an explicit
+    //    registration + open agent blocker attributes to the Antigravity
+    //    session, and the next `session-start` emits `injectSteps`.
+    let note_file = env.dir.join("scratch.txt");
+    std::fs::write(&note_file, "hi").unwrap();
+    let agy_id = "00000000-0000-4000-8000-000000000001";
+    env.cmd()
+        .env("ANTIGRAVITY_CONVERSATION_ID", agy_id)
+        .args([
+            "object",
+            "register",
+            note_file.to_str().unwrap(),
+            "--type",
+            "file",
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .env("ANTIGRAVITY_CONVERSATION_ID", agy_id)
+        .args([
+            "blocker",
+            "add",
+            "obj_1",
+            "--text",
+            "confirm before cleanup",
+        ])
+        .assert()
+        .success();
+    let out = run_agy(
+        "session-start",
+        &fixture("antigravity/SessionStart.json"),
+        &[],
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let msg = doc["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(msg.contains("confirm before cleanup"), "{doc}");
+
+    // Verify plugin_version precedence and session liveness in SQLite.
+    let conn = Connection::open(&env.db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT event, outcome, plugin_version FROM hook_events ORDER BY id")
+        .unwrap();
+    let events: Vec<(String, String, Option<String>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        events,
+        [
+            (
+                "session-start".to_owned(),
+                "ok".to_owned(),
+                Some("0.9.1".to_owned())
+            ),
+            (
+                "post-tool-use".to_owned(),
+                "ok".to_owned(),
+                Some("0.9.2".to_owned())
+            ),
+            ("stop".to_owned(), "ok".to_owned(), None),
+            ("pre-tool-use".to_owned(), "ignored".to_owned(), None),
+            ("session-start".to_owned(), "ok".to_owned(), None),
+        ]
+    );
+    let (harness, liveness): (String, String) = conn
+        .query_row(
+            "SELECT harness, liveness FROM sessions WHERE harness_session_id = ?1",
+            [agy_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (harness.as_str(), liveness.as_str()),
+        ("antigravity", "active")
+    );
+    assert!(env.log().is_empty(), "{:?}", env.log());
+}

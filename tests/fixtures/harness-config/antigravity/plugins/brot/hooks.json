@@ -1,0 +1,18 @@
+{
+  "brot": {
+    "SessionStart": [
+      { "type": "command", "command": "brot hook antigravity session-start" }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|write_file|write_to_file",
+        "hooks": [
+          { "type": "command", "command": "brot hook antigravity post-tool-use" }
+        ]
+      }
+    ],
+    "Stop": [
+      { "type": "command", "command": "brot hook antigravity stop" }
+    ]
+  }
+}

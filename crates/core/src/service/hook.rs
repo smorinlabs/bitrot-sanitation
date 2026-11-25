@@ -153,7 +153,7 @@ fn is_harness_binary(harness: Harness, command: &str) -> bool {
     match harness {
         Harness::ClaudeCode => name == "claude",
         Harness::Muse => name.starts_with("muse-bin-"),
-        Harness::Codex | Harness::OpenCode | Harness::Other => false,
+        Harness::Codex | Harness::OpenCode | Harness::Antigravity | Harness::Other => false,
     }
 }
 
@@ -183,7 +183,9 @@ const fn spawn_rule(harness: Harness) -> &'static str {
     match harness {
         Harness::Muse => "env.MUSE_SESSION_ID",
         Harness::OpenCode => "payload.data.parentID",
-        Harness::ClaudeCode | Harness::Codex | Harness::Other => "payload.agent_id",
+        Harness::ClaudeCode | Harness::Codex | Harness::Antigravity | Harness::Other => {
+            "payload.agent_id"
+        }
     }
 }
 
@@ -192,7 +194,11 @@ const fn spawn_rule(harness: Harness) -> &'static str {
 const fn fork_rule(harness: Harness) -> &'static str {
     match harness {
         Harness::OpenCode => "opencode.session_v2.fork_session_id",
-        Harness::ClaudeCode | Harness::Codex | Harness::Muse | Harness::Other => "harness-records",
+        Harness::ClaudeCode
+        | Harness::Codex
+        | Harness::Muse
+        | Harness::Antigravity
+        | Harness::Other => "harness-records",
     }
 }
 

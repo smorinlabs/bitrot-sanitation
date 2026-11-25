@@ -57,19 +57,20 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!("migrations/003_fk_indexes.sql")),
         M::up(include_str!("migrations/004_clean_claims.sql")),
         M::up(include_str!("migrations/005_action_log_action_id.sql")),
+        M::up(include_str!("migrations/006_antigravity_harness.sql")).foreign_key_check(),
     ])
 }
 
 /// The schema version this binary migrates to.
 #[must_use]
 pub fn latest_version() -> usize {
-    5
+    6
 }
 
 /// The oldest schema version whose rows fit the latest unchanged:
-/// migrations 2, 3 and 5 add only a trigger and indexes, and migration 4
-/// adds a table and nullable columns, so an export from v1 to v4 imports as
-/// it is.
+/// migrations 2, 3 and 5 add only a trigger and indexes, migration 4 adds a
+/// table and nullable columns, and migration 6 only widens `sessions.harness`
+/// to accept `antigravity`, so an export from v1 to v5 imports as it is.
 pub const ROWS_FIT_FROM: i64 = 1;
 
 fn db_error(e: &rusqlite::Error) -> BrotError {
@@ -154,7 +155,18 @@ fn migrate(conn: &mut Connection, db: &Path, cancelled: &Cancelled) -> Result<()
                 )
                 .with_hint("the migration did not run; free space or fix permissions, then retry")
             })?;
-        ms.to_latest(conn).map_err(|e| migration_error(&e))?;
+        // Migrations that rebuild a referenced table (such as migration 6 on
+        // `sessions`) require `PRAGMA foreign_keys = OFF` outside the
+        // transaction; `M::foreign_key_check()` verifies integrity before each
+        // such step commits, and `ON` is always restored afterwards.
+        conn.pragma_update(None, "foreign_keys", "OFF")
+            .map_err(|e| db_error_at("foreign_keys", &e))?;
+        let migrated = ms.to_latest(conn).map_err(|e| migration_error(&e));
+        let restored = conn
+            .pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| db_error_at("foreign_keys", &e));
+        migrated?;
+        restored?;
     } else {
         tracing::debug!("another process migrated the database");
     }

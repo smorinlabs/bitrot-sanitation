@@ -233,6 +233,7 @@ fn runtime_parts(
         codex_thread_id: var("CODEX_THREAD_ID"),
         muse_session_id: var("MUSE_SESSION_ID"),
         opencode_session_id: var("OPENCODE_SESSION_ID"),
+        antigravity_conversation_id: var("ANTIGRAVITY_CONVERSATION_ID"),
         stdin_tty: io::stdin().is_terminal(),
         cwd: std::env::current_dir().ok(),
         // `var_os`: a path need not be UTF-8; empty still means unset.
@@ -315,6 +316,8 @@ fn runtime_parts(
                 format!("resolving the database directory: {e}"),
             )
         });
+    let harness_config =
+        HarnessConfigFiles::from_env(|k| std::env::var_os(k)).with_workspace(env.cwd.clone());
     Parts {
         env,
         // `gh` is killed by a signal or by the refresh deadline; only the
@@ -343,7 +346,7 @@ fn runtime_parts(
         open_unmigrated,
         database_facts,
         files: ExportFiles::new(db.as_deref()),
-        harness_config: HarnessConfigFiles::from_env(|k| std::env::var_os(k)),
+        harness_config,
         open_read_only,
         signals: signals.clone(),
         fs_at: SystemFsAt::new(),

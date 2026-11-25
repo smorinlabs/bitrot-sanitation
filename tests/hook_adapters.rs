@@ -124,10 +124,18 @@ fn cases(harness: Harness) -> BTreeMap<String, Case> {
         }
         let bytes = std::fs::read(&path).unwrap();
         let payload: Value = serde_json::from_slice(&bytes).unwrap();
-        let event = match harness {
-            Harness::OpenCode => opencode_event(&rel, &payload),
-            _ => kebab(payload["hook_event_name"].as_str().unwrap()),
-        };
+        let event =
+            match harness {
+                Harness::OpenCode => opencode_event(&rel, &payload),
+                Harness::Antigravity => payload["hookEventName"]
+                    .as_str()
+                    .map(kebab)
+                    .unwrap_or_else(|| {
+                        let prefix = rel.rsplit('/').next().unwrap().split('.').next().unwrap();
+                        kebab(prefix)
+                    }),
+                _ => kebab(payload["hook_event_name"].as_str().unwrap()),
+            };
         let parsed = parse(harness, &event, &bytes, &env_for(&path))
             .unwrap_or_else(|e| panic!("{rel} ({event}) must parse: {e}"));
         out.insert(rel, Case { event, parsed });
@@ -493,6 +501,99 @@ fn codex_fixtures() {
     insta::assert_json_snapshot!("codex", snapshot(&c));
 }
 
+#[test]
+fn antigravity_fixtures() {
+    let c = cases(Harness::Antigravity);
+    let start = event(&c, "SessionStart.json");
+    assert_eq!(start.session, "00000000-0000-4000-8000-000000000001");
+    assert_eq!(
+        start.cwd.as_deref(),
+        Some(Path::new("/Users/USER/src/demo"))
+    );
+    assert!(start.transcript.is_some());
+    assert_eq!(
+        start.kind,
+        EventKind::SessionStart {
+            source: StartSource::Startup,
+            forked_from: None,
+        }
+    );
+    let ws_start = event(&c, "SessionStart.workspace-paths.json");
+    assert_eq!(ws_start.session, "00000000-0000-4000-8000-000000000002");
+    assert_eq!(
+        ws_start.cwd.as_deref(),
+        Some(Path::new("/Users/USER/src/demo"))
+    );
+    match tool(&c, "PostToolUse.run-command-worktree.json") {
+        ToolUse::Shell {
+            command,
+            failed,
+            output,
+            cwd,
+        } => {
+            assert_eq!(command, "git worktree add wt/x-fix -b x-fix");
+            assert!(!failed);
+            assert_eq!(output, None);
+            assert_eq!(cwd.as_deref(), Some(Path::new("/Users/USER/src/demo")));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        tool(&c, "PostToolUse.run-command-failed.json"),
+        ToolUse::Shell { failed: true, .. }
+    ));
+    assert_eq!(
+        tool(&c, "PostToolUse.write-file-create.json"),
+        ToolUse::FileWrite {
+            path: WritePath::Absolute("/Users/USER/src/demo/notes.txt".into()),
+            change: FileChange::Created,
+        }
+    );
+    assert_eq!(
+        tool(&c, "PostToolUse.write-file-overwrite.json"),
+        ToolUse::FileWrite {
+            path: WritePath::Absolute("/Users/USER/src/demo/notes.txt".into()),
+            change: FileChange::Unknown,
+        }
+    );
+    assert_eq!(
+        tool(&c, "PostToolUse.write-file-append.json"),
+        ToolUse::FileWrite {
+            path: WritePath::Absolute("/Users/USER/src/demo/notes.txt".into()),
+            change: FileChange::Unknown,
+        }
+    );
+    assert_eq!(
+        tool(&c, "PostToolUse.write-to-file-create.json"),
+        ToolUse::FileWrite {
+            path: WritePath::Absolute("/Users/USER/src/demo/notes.txt".into()),
+            change: FileChange::Created,
+        }
+    );
+    assert_eq!(
+        tool(&c, "PostToolUse.write-to-file-overwrite.json"),
+        ToolUse::FileWrite {
+            path: WritePath::Absolute("/Users/USER/src/demo/notes.txt".into()),
+            change: FileChange::Unknown,
+        }
+    );
+    assert_eq!(
+        ignored(&c, "PostToolUse.read-file.json"),
+        IgnoreReason::UntrackedTool("read_file".to_owned())
+    );
+    assert_eq!(
+        event(&c, "Stop.json").kind,
+        EventKind::ExecutionEnded {
+            reason: "NO_TOOL_CALL".to_owned(),
+        }
+    );
+    assert_eq!(
+        ignored(&c, "PreToolUse.run-command.json"),
+        IgnoreReason::UnknownEvent
+    );
+    insta::assert_json_snapshot!("antigravity", snapshot(&c));
+}
+
 /// A Codex response that does carry a non-zero `exit_code` still counts as
 /// failed; one without it counts as succeeded.
 #[test]
@@ -527,17 +628,32 @@ fn stdout_is_harness_correct() {
         Harness::Codex,
         Harness::Muse,
         Harness::OpenCode,
+        Harness::Antigravity,
     ] {
         let start = match h {
             Harness::OpenCode => "session-created",
             _ => "session-start",
         };
-        assert_eq!(render(h, start, &HookOutput::Nothing), None);
-        assert_eq!(
-            render(h, "post-tool-use", &context),
-            None,
-            "context only at start"
-        );
+        if h == Harness::Antigravity {
+            assert_eq!(
+                render(h, start, &HookOutput::Nothing).as_deref(),
+                Some("{}")
+            );
+            assert_eq!(
+                render(h, "post-tool-use", &context).as_deref(),
+                Some("{}"),
+                "context only at start"
+            );
+            assert_eq!(render(h, "stop", &context).as_deref(), Some("{}"));
+            assert_eq!(render(h, "pre-tool-use", &context), None);
+        } else {
+            assert_eq!(render(h, start, &HookOutput::Nothing), None);
+            assert_eq!(
+                render(h, "post-tool-use", &context),
+                None,
+                "context only at start"
+            );
+        }
         let text = render(h, start, &context).unwrap();
         let v: Value = serde_json::from_str(&text).unwrap();
         rendered.insert(h.as_str().to_owned(), v);
@@ -585,6 +701,11 @@ fn payload_ids_are_bounded_and_directories_must_be_absolute() {
                 Harness::OpenCode,
                 "session-created",
                 json!({"data": {"sessionID": "c", "parentID": bad}}),
+            ),
+            (
+                Harness::Antigravity,
+                "session-start",
+                json!({"conversationId": bad}),
             ),
         ] {
             assert!(
@@ -698,7 +819,23 @@ fn a_relative_workdir_does_not_fall_back_to_the_session_directory() {
                    "result": {"output": {"output": "", "exitCode": 0}}}),
         )
     };
-    for f in [&muse as &dyn Fn(Option<&str>) -> Option<PathBuf>, &opencode] {
+    let antigravity = |workdir: Option<&str>| {
+        let mut args = json!({"CommandLine": "git branch foo"});
+        if let Some(w) = workdir {
+            args["Cwd"] = json!(w);
+        }
+        shell_cwd(
+            Harness::Antigravity,
+            "post-tool-use",
+            json!({"conversationId": "s", "cwd": "/w/outer",
+                   "toolCall": {"name": "run_command", "args": args}}),
+        )
+    };
+    for f in [
+        &muse as &dyn Fn(Option<&str>) -> Option<PathBuf>,
+        &opencode,
+        &antigravity,
+    ] {
         assert_eq!(f(Some("proj")), None, "relative workdir: unknown");
         assert_eq!(f(Some("/w/abs")), Some(PathBuf::from("/w/abs")));
         assert_eq!(

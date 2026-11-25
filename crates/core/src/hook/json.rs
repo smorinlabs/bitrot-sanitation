@@ -88,10 +88,20 @@ fn field(path: &str) -> String {
 /// exactly (`PostToolUse` for `post-tool-use`; E5): for Claude Code and
 /// Muse, whose payloads were captured.
 pub(super) fn check_event_name(v: &Value, event: &str) -> Result<(), BrotError> {
-    match v.get("hook_event_name").and_then(Value::as_str) {
+    check_event_name_field(v, "hook_event_name", event)
+}
+
+/// Whether the payload's `hookEventName` (camelCase, Antigravity), when it has
+/// one, names `event` exactly (`PostToolUse` for `post-tool-use`).
+pub(super) fn check_camel_event_name(v: &Value, event: &str) -> Result<(), BrotError> {
+    check_event_name_field(v, "hookEventName", event)
+}
+
+fn check_event_name_field(v: &Value, key: &str, event: &str) -> Result<(), BrotError> {
+    match v.get(key).and_then(Value::as_str) {
         Some(name) if kebab(name) != event => Err(bad(
             // Which field disagreed, never what it held (H1).
-            "payload hook_event_name does not match the event",
+            format!("payload {key} does not match the event"),
         )),
         _ => Ok(()),
     }

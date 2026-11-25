@@ -93,7 +93,7 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
     // No database yet: reported, and nothing is created.
     let e = Env::new("doctor-missing");
     e.run(&["doctor"]).success().stdout(contains(format!(
-        "no database at {} yet (v0 → v5); run 'brot doctor --fix' to create it",
+        "no database at {} yet (v0 → v6); run 'brot doctor --fix' to create it",
         e.db.display()
     )));
     assert!(!e.db.parent().unwrap().exists(), "not even the directory");
@@ -105,7 +105,30 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
     Connection::open(&e.db)
         .unwrap()
         .execute_batch(
-            "DROP INDEX action_log_action_id; \
+            "PRAGMA foreign_keys = OFF; \
+             CREATE TABLE sessions_v5 (\
+               id INTEGER PRIMARY KEY, \
+               harness TEXT NOT NULL CHECK (harness IN ('claude-code','codex','opencode','muse','other')), \
+               harness_session_id TEXT NOT NULL, \
+               start_cwd TEXT, \
+               start_source TEXT CHECK (start_source IN ('startup','resume','clear','compact','fork','subagent','unknown')), \
+               transcript_path TEXT, \
+               harness_pid INTEGER, \
+               harness_pid_started TEXT, \
+               liveness TEXT NOT NULL DEFAULT 'active' CHECK (liveness IN ('active','ended','presumed-dead')), \
+               liveness_checked_at TEXT, \
+               end_reason TEXT, \
+               started_at TEXT NOT NULL, \
+               ended_at TEXT, \
+               last_event_at TEXT, \
+               last_fyi_at TEXT, \
+               UNIQUE (harness, harness_session_id)\
+             ) STRICT; \
+             INSERT INTO sessions_v5 SELECT * FROM sessions; \
+             DROP TABLE sessions; \
+             ALTER TABLE sessions_v5 RENAME TO sessions; \
+             PRAGMA foreign_keys = ON; \
+             DROP INDEX action_log_action_id; \
              DROP INDEX quarantine_items_one_live; DROP TABLE clean_claims; \
              ALTER TABLE quarantine_items DROP COLUMN attempt_token; \
              ALTER TABLE quarantine_items DROP COLUMN area_id; \
@@ -123,7 +146,7 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
     let (schema, bytes) = (schema_sql(&e.db), std::fs::read(&e.db).unwrap());
 
     e.run(&["doctor"]).success().stdout(
-        "schema behind (v1 → v5); objects were not checked; run 'brot doctor --fix' to migrate\n",
+        "schema behind (v1 → v6); objects were not checked; run 'brot doctor --fix' to migrate\n",
     );
     let out = e
         .run(&["doctor", "-o", "json"])
@@ -149,8 +172,8 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
 
     e.run(&["doctor", "--fix"])
         .success()
-        .stdout(contains("schema migrated (v1 → v5)\n").and(contains("no objects in scope")));
-    assert_eq!(user_version(&e.db), 5);
+        .stdout(contains("schema migrated (v1 → v6)\n").and(contains("no objects in scope")));
+    assert_eq!(user_version(&e.db), 6);
     let backups = support::files_in(&data.join("backups"));
     assert_eq!(backups.len(), 1, "{backups:?}");
     assert!(
@@ -317,6 +340,12 @@ fn harness_fixtures(dir: &Path) -> PathBuf {
         &root,
     );
     copy(&src.join("muse/data"), &root.join("xdg-data/muse"), &root);
+    // Antigravity lives at `$HOME/.gemini/config`.
+    copy(
+        &src.join("antigravity"),
+        &dir.join(".gemini/config"),
+        &dir.join(".gemini/config"),
+    );
     root
 }
 
@@ -351,6 +380,7 @@ fn hook_sections_read_harness_config_and_write_nothing() {
         )
         .unwrap();
     let files = tree(&root);
+    let agy_files = tree(&e.dir.join(".gemini/config"));
     let before = e.export_tables();
 
     let out = e
@@ -378,6 +408,7 @@ fn hook_sections_read_harness_config_and_write_nothing() {
             ("codex", "declared", "unknown"),
             ("muse", "declared", "trusted"),
             ("opencode", "declared", "not-applicable"),
+            ("antigravity", "declared", "not-applicable"),
         ]
     );
     assert_eq!(hooks[0]["events"], 1);
@@ -406,6 +437,11 @@ fn hook_sections_read_harness_config_and_write_nothing() {
     assert_eq!(new.len(), old.len() + 1, "exactly one new action row");
     assert_eq!(new[old.len()]["action"], "doctor");
     assert_eq!(tree(&root), files, "the harness configuration is unchanged");
+    assert_eq!(
+        tree(&e.dir.join(".gemini/config")),
+        agy_files,
+        "Antigravity configuration is unchanged"
+    );
 
     // The table form, and `--fix`: still nothing written to the fixtures.
     e.run_env(&["doctor"], &vars)
@@ -415,4 +451,9 @@ fn hook_sections_read_harness_config_and_write_nothing() {
         .success()
         .stdout(contains("  note: machine-wide: --object, --type, --session and --all do not apply to this section\n"));
     assert_eq!(tree(&root), files, "--fix changes no harness configuration");
+    assert_eq!(
+        tree(&e.dir.join(".gemini/config")),
+        agy_files,
+        "--fix changes no Antigravity configuration"
+    );
 }

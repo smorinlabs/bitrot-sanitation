@@ -1,0 +1,7 @@
+{
+  "conversationId": "00000000-0000-4000-8000-000000000002",
+  "workspacePaths": ["/Users/USER/src/demo"],
+  "transcriptPath": "/Users/USER/.gemini/antigravity/brain/00000000-0000-4000-8000-000000000002/.system_generated/logs/transcript.jsonl",
+  "artifactDirectoryPath": "/Users/USER/.gemini/antigravity/brain/00000000-0000-4000-8000-000000000002",
+  "modelName": "gemini-3.6-flash-medium"
+}

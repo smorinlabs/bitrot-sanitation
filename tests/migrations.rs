@@ -8,7 +8,33 @@ use bitrot_sanitation::sqlite::{SqliteStore, latest_version};
 use bitrot_sanitation_core::ErrorCode;
 use rusqlite::Connection;
 
-/// What migration 5 adds, taken away again: turns a fresh database into a
+/// What migration 6 changes, taken away again: turns a fresh database into a
+/// v5 one (without `'antigravity'` in `sessions.harness`).
+const UNDO_V6: &str = "PRAGMA foreign_keys = OFF; \
+     CREATE TABLE sessions_v5 (\
+       id INTEGER PRIMARY KEY, \
+       harness TEXT NOT NULL CHECK (harness IN ('claude-code','codex','opencode','muse','other')), \
+       harness_session_id TEXT NOT NULL, \
+       start_cwd TEXT, \
+       start_source TEXT CHECK (start_source IN ('startup','resume','clear','compact','fork','subagent','unknown')), \
+       transcript_path TEXT, \
+       harness_pid INTEGER, \
+       harness_pid_started TEXT, \
+       liveness TEXT NOT NULL DEFAULT 'active' CHECK (liveness IN ('active','ended','presumed-dead')), \
+       liveness_checked_at TEXT, \
+       end_reason TEXT, \
+       started_at TEXT NOT NULL, \
+       ended_at TEXT, \
+       last_event_at TEXT, \
+       last_fyi_at TEXT, \
+       UNIQUE (harness, harness_session_id)\
+     ) STRICT; \
+     INSERT INTO sessions_v5 SELECT * FROM sessions; \
+     DROP TABLE sessions; \
+     ALTER TABLE sessions_v5 RENAME TO sessions; \
+     PRAGMA foreign_keys = ON;";
+
+/// What migration 5 adds, taken away again: turns a v5 database into a
 /// v4 one (design §3.2 "Migration 5").
 const UNDO_V5: &str = "DROP INDEX action_log_action_id;";
 
@@ -64,6 +90,7 @@ fn a_v1_database_upgrades_to_latest() {
     let db = support::fresh_db("v1");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V6).unwrap();
     conn.execute_batch(UNDO_V5).unwrap();
     conn.execute_batch(UNDO_V4).unwrap();
     conn.execute_batch(
@@ -105,6 +132,7 @@ fn a_v2_database_upgrades_to_v3_with_a_backup() {
     let db = support::fresh_db("v2");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V6).unwrap();
     conn.execute_batch(UNDO_V5).unwrap();
     conn.execute_batch(UNDO_V4).unwrap();
     conn.execute_batch(
@@ -222,6 +250,7 @@ fn a_v3_database_upgrades_to_v4_with_a_backup() {
     let db = support::fresh_db("v3");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V6).unwrap();
     conn.execute_batch(UNDO_V5).unwrap();
     conn.execute_batch(UNDO_V4).unwrap();
     conn.execute_batch(
@@ -323,13 +352,14 @@ fn a_v4_database_upgrades_to_v5_with_a_backup() {
     let db = support::fresh_db("v4");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V6).unwrap();
     conn.execute_batch(UNDO_V5).unwrap();
     conn.execute_batch("PRAGMA user_version = 4;").unwrap();
     assert_eq!(newest_action_plan(&conn), "SCAN action_log");
     drop(conn);
 
     drop(SqliteStore::open(&db).unwrap());
-    assert_eq!(user_version(&db), 5);
+    assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
     let conn = Connection::open(&db).unwrap();
     assert_eq!(
         newest_action_plan(&conn),
@@ -343,6 +373,121 @@ fn a_v4_database_upgrades_to_v5_with_a_backup() {
             .to_str()
             .unwrap()
             .starts_with("brot-v4-")),
+        "{backups:?}"
+    );
+}
+
+/// Migration 6: a v5 database rebuilds `sessions` to allow `antigravity` while
+/// preserving every referencing table and foreign-key enforcement, with a v5
+/// backup taken first.
+#[test]
+fn a_v5_database_upgrades_to_v6_preserving_foreign_keys_and_allowing_antigravity() {
+    use bitrot_sanitation_core::model::{Harness, StartSource};
+    use bitrot_sanitation_core::store::{self, Store};
+
+    let db = support::fresh_db("v5");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V6).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         INSERT INTO sessions (id, harness, harness_session_id, start_source, started_at)
+           VALUES (1, 'claude-code', 's1', 'startup', '2026-11-01T00:00:00.000Z'),
+                  (2, 'codex', 's2', 'startup', '2026-11-01T00:01:00.000Z');
+         INSERT INTO session_links VALUES (2, 1, 'continues', 'human', 'manual', '2026-11-01T00:02:00.000Z');
+         INSERT INTO objects VALUES (1,'file',NULL,'file:/w/a','{\"path\":\"/w/a\"}','active',
+           0,0,'2026-11-01T00:00:00.000Z','registered',NULL,NULL,NULL,
+           '2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z');
+         INSERT INTO registrations VALUES (1, 1, 1, 'agent', 'argv:brot', '2026-11-01T00:00:00.000Z');
+         INSERT INTO notes VALUES (1, 1, 1, 'keep', '2026-11-01T00:00:00.000Z');
+         INSERT INTO blockers (id, object_id, kind, text, created_by_session, created_at)
+           VALUES (1, 1, 'agent', 'wait', 1, '2026-11-01T00:00:00.000Z');
+         INSERT INTO hook_events VALUES (1, 1, 'claude-code', 'session-start', 'ok', NULL, '2026-11-01T00:00:00.000Z');
+         INSERT INTO action_log (ts, action, object_id, session_id, harness, trust, hostname, machine_id, os_user, brot_version)
+           VALUES ('2026-11-01T00:00:00.000Z', 'register', 1, 1, 'claude-code', 'agent', 'h',
+                   (SELECT value FROM meta WHERE key = 'machine_id'), 'u', '0.8.0');
+         INSERT INTO clean_claims (object_id, leader_id, prior_status, prior_reason, session_id, created_at)
+           VALUES (1, 1, 'active', 'r', 1, '2026-11-01T00:00:00.000Z');
+         PRAGMA user_version = 5;",
+    )
+    .unwrap();
+    // Before migration 6, 'antigravity' is rejected by the CHECK constraint.
+    assert!(
+        conn.execute(
+            "INSERT INTO sessions (harness, harness_session_id, started_at) VALUES ('antigravity', 'a1', 't')",
+            [],
+        )
+        .is_err()
+    );
+    drop(conn);
+
+    let store = SqliteStore::open(&db).unwrap();
+    assert_eq!(user_version(&db), 6);
+    // After migration 6, inserting an Antigravity session through the store works.
+    let agy_id = store::write(&store as &dyn Store, |tx| {
+        tx.insert_session(
+            Harness::Antigravity,
+            "ec33ebf9-0cba-4100-8142-c61503f6c587",
+            StartSource::Startup,
+            "2026-11-02T00:00:00.000Z",
+        )
+    })
+    .unwrap();
+    let sessions = store::read(&store as &dyn Store, |r| r.sessions()).unwrap();
+    assert_eq!(sessions.len(), 3);
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s.id == agy_id && s.harness == Harness::Antigravity)
+    );
+    // Foreign keys must stay enabled on the migrated store connection.
+    let bad_fk = store::write(&store as &dyn Store, |tx| {
+        tx.insert_session_link(
+            &bitrot_sanitation_core::model::SessionLinkRow {
+                src: agy_id,
+                dst: bitrot_sanitation_core::model::SessionId(9999),
+                kind: "continues".to_owned(),
+                link_source: "human".to_owned(),
+                rule: "manual".to_owned(),
+            },
+            "2026-11-02T00:00:00.000Z",
+        )
+    });
+    assert!(
+        bad_fk.is_err(),
+        "PRAGMA foreign_keys must remain ON after migration 6"
+    );
+    drop(store);
+
+    let conn = Connection::open(&db).unwrap();
+    let fk_errors: i64 = conn
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(fk_errors, 0);
+    for table in [
+        "session_links",
+        "registrations",
+        "notes",
+        "blockers",
+        "hook_events",
+        "action_log",
+        "clean_claims",
+    ] {
+        let n: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "{table} row preserved");
+    }
+    let backups = support::files_in(&db.parent().unwrap().join("backups"));
+    assert!(
+        backups.iter().any(|b| b
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("brot-v5-")),
         "{backups:?}"
     );
 }

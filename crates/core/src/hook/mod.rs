@@ -1,9 +1,9 @@
 //! `brot hook <harness> <event>` (design §10; FR-HOOK-1, 8, 10).
 //!
 //! - [`event`]: the harness-neutral model every adapter produces.
-//! - [`claude_code`], [`codex`], [`muse`], [`opencode`]: one pure adapter per
-//!   harness, from (event name, payload bytes, [`HookEnv`]) to [`Parsed`].
-//!   They do no I/O.
+//! - [`antigravity`], [`claude_code`], [`codex`], [`muse`], [`opencode`]: one
+//!   pure adapter per harness, from (event name, payload bytes, [`HookEnv`])
+//!   to [`Parsed`]. They do no I/O.
 //! - [`output`]: what the hook prints on stdout, per harness.
 //! - [`dispatch`]: the [`dispatch::HookDispatcher`] extension point and
 //!   [`dispatch::handle`], which records every event in `hook_events`.
@@ -11,6 +11,7 @@
 //! The process boundary (stdin cap, `hook.log`, opening the store, panics,
 //! the exit status) is the facade's (`src/hook.rs`).
 
+pub mod antigravity;
 pub mod claude_code;
 pub mod codex;
 pub mod dispatch;
@@ -46,6 +47,7 @@ pub fn reads_payload(harness: Harness, event: &str) -> bool {
             claude_code::EVENTS.contains(&event)
         }
         Harness::OpenCode => opencode::EVENTS.contains(&event),
+        Harness::Antigravity => antigravity::EVENTS.contains(&event),
         Harness::Other => false,
     }
 }
@@ -77,6 +79,7 @@ pub fn parse(
         Harness::Codex => codex::parse(event, payload),
         Harness::Muse => muse::parse(event, payload, env),
         Harness::OpenCode => opencode::parse(event, payload),
+        Harness::Antigravity => antigravity::parse(event, payload),
         Harness::Other => Err(json::bad("the harness 'other' has no hook adapter")),
     }
 }

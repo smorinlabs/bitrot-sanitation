@@ -650,6 +650,7 @@ fn per_harness_output_snapshots() {
         (Harness::Codex, "session-start"),
         (Harness::Muse, "session-start"),
         (Harness::OpenCode, "session-created"),
+        (Harness::Antigravity, "session-start"),
     ] {
         let out = render(h, event, &HookOutput::SessionContext(text.clone())).unwrap();
         rendered.insert(h.as_str().to_owned(), serde_json::from_str(&out).unwrap());
@@ -672,6 +673,11 @@ fn every_harness_prints_nothing_for_an_empty_scope() {
             Harness::OpenCode,
             "session-forked",
             "opencode/fork/session.hook.fork.json",
+        ),
+        (
+            Harness::Antigravity,
+            "session-start",
+            "antigravity/SessionStart.json",
         ),
     ] {
         let w = World::new();

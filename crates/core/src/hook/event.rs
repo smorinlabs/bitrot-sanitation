@@ -95,11 +95,11 @@ pub enum EventKind {
     },
     /// The context was compacted (`PostCompact`).
     Compacted,
-    /// One OpenCode execution ended without ending the session
-    /// (FR-HOOK-12): any reason other than an interrupt with `shutdown`.
-    /// FR-HOOK-13 derives a subagent stop from a child's executions.
+    /// One execution turn ended without ending the session (OpenCode
+    /// `execution-ended` other than `shutdown`, FR-HOOK-12; Antigravity
+    /// `Stop`). FR-HOOK-13 derives a subagent stop from a child's executions.
     ExecutionEnded {
-        /// `succeeded`, `failed`, or the interrupt reason.
+        /// `succeeded`, `failed`, or the interrupt / termination reason.
         reason: String,
     },
 }
