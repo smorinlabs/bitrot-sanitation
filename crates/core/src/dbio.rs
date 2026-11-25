@@ -462,7 +462,7 @@ pub fn prune_plan_counted(tables: &Tables, cutoff: &str, visits: &mut usize) -> 
         if !matches!(status, Some("cleaned" | "gone")) {
             continue;
         }
-        if !ix.last.get(&id).is_some_and(|ts| *ts < cutoff) {
+        if ix.last.get(&id).is_none_or(|ts| *ts >= cutoff) {
             continue;
         }
         if ix.claimed.contains(&id) {
