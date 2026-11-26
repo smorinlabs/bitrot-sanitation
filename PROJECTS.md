@@ -853,7 +853,7 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
 
 ---
 
-## [~] Project P17: Interactive and Codex-only hook captures (v0.8.4)
+## [x] Project P17: Interactive and Codex-only hook captures (v0.8.4)
 **Goal/Requirement**: replace the documented-only payloads with captured ones, so the adapters are checked against what each harness really sends. Moved from P04-TS01 (owner decision 2026-11-23).
 - Codex subagent (`SubagentStart`, `SubagentStop`) and compaction (`PostCompact`) payloads; they are still in `tests/fixtures/hooks/codex/documented/`.
 - The interactive-only events (`/clear`, compaction, resume, fork) for all four harnesses. (The first version of this entry said Claude Code's were already captured; they were not, and P17 captured them.)
@@ -864,8 +864,9 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
 ### Tests & Tasks
 - [x] [P17-TS01] Capture the Codex subagent and compaction events; move them out of `codex/documented/`
       Captured 2026-11-23, codex-cli 0.171.0, headless (`codex exec`, compaction forced with `model_auto_compact_token_limit`). `session_id` is the parent and `agent_id` the child, so brot now links Codex subagents (the E7 exception is removed).
-- [~] [P17-TS02] Capture `/clear`, compaction, resume and fork for Codex, Muse and OpenCode in interactive sessions (owner steps; commands in `docs/research/p04-hook-payloads.md` and `tests/fixtures/hooks/codex/README.md`)
+- [x] [P17-TS02] Capture `/clear`, compaction, resume and fork for Codex, Muse and OpenCode in interactive sessions (owner steps; commands in `docs/research/p04-hook-payloads.md` and `tests/fixtures/hooks/codex/README.md`)
       Done headless 2026-11-23: Codex compaction, resume and fork (`codex exec resume`, `codex exec fork`); OpenCode resume and fork (`opencode run --session`, `--fork`; shapes match existing fixtures). Muse resume was already captured (`echo-provider/SessionStart.resume.json`). Claude Code, all four, headless (`claude -p` with `--resume`, `--fork-session`, and `/compact` or `/clear` as the prompt). Still open, interactive only: `/clear` on Codex, Muse and OpenCode, and Muse compaction and fork. A headless `/clear` or `/compact` prompt was tried on each and treated as plain text.
+      Closed 2026-11-26 (owner decision): not captured, and left to the documented shapes the adapters already handle: `/clear` on Codex, Muse and OpenCode, and Muse compaction and fork. These need an interactive session; `~/brot-p17-capture/p17.sh` (owner machine) captures raw payloads if this is reopened.
 - [x] [P17-T01] Update the adapters, snapshots and `docs/hook-contract.md` for any disagreement found
       One disagreement: Codex subagents were recorded without a link; they now link parent `spawned` child. Snapshot and contract updated.
 
