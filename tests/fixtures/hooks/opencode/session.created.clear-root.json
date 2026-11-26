@@ -1,0 +1,28 @@
+{
+  "id": "evt_2194f51ce001E32iDIoOPxHmG7",
+  "created": 1795720958414,
+  "type": "session.created",
+  "durable": {
+    "aggregateID": "ses_FAKE5000000000000000000000",
+    "seq": 0,
+    "version": 1
+  },
+  "location": {
+    "directory": "/Users/USER/src/demo"
+  },
+  "data": {
+    "sessionID": "ses_FAKE5000000000000000000000",
+    "projectID": "8f93ab4de1a2669b5e992296d30cf9673e22abf2",
+    "location": {
+      "directory": "/Users/USER/src/demo"
+    },
+    "subpath": "",
+    "slug": "witty-pixel",
+    "agent": "build",
+    "model": {
+      "id": "seaglass-alpha-free",
+      "providerID": "opencode"
+    },
+    "version": "2.3.0"
+  }
+}

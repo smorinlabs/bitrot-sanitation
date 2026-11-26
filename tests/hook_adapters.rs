@@ -348,6 +348,27 @@ fn muse_fixtures() {
         ignored(&c, "PreToolUse.bash-worktree.json"),
         IgnoreReason::UnknownEvent
     );
+    // P17 interactive capture (Muse 1.4.25): /compact sends only PostCompact
+    // (manual); /clear ends the old session with reason "other", then starts
+    // a new ID with source clear; a /fork session starts with source fork
+    // when first resumed, with no parent field.
+    assert!(matches!(
+        event(&c, "PostCompact.manual.json").kind,
+        EventKind::Compacted
+    ));
+    assert!(matches!(
+        &event(&c, "SessionEnd.before-clear.json").kind,
+        EventKind::SessionEnd { reason } if reason == "other"
+    ));
+    for (file, want) in [
+        ("SessionStart.clear.json", StartSource::Clear),
+        ("SessionStart.fork.json", StartSource::Fork),
+    ] {
+        assert!(
+            matches!(&event(&c, file).kind, EventKind::SessionStart { source, forked_from: None } if *source == want),
+            "{file}"
+        );
+    }
     insta::assert_json_snapshot!("muse", snapshot(&c));
 }
 
@@ -422,6 +443,12 @@ fn opencode_fixtures() {
         ignored(&c, "location.shutdown.json"),
         IgnoreReason::UnknownEvent
     );
+    // P17 interactive capture: in the TUI, /clear delivers a new root
+    // session.created (no parentID), unlike `opencode run`.
+    assert!(matches!(
+        &event(&c, "session.created.clear-root.json").kind,
+        EventKind::SessionStart { .. }
+    ));
     insta::assert_json_snapshot!("opencode", snapshot(&c));
 }
 
@@ -497,6 +524,15 @@ fn codex_fixtures() {
     assert!(matches!(
         ignored(&c, "documented/PostToolUse.apply-patch.json"),
         IgnoreReason::UntrackedTool(t) if t == "apply_patch"
+    ));
+    // P17 interactive capture: /clear starts a new ID with source clear and
+    // sends no SessionEnd for the old session; the new one ends on quit.
+    assert!(matches!(
+        &event(&c, "SessionStart.clear.json").kind,
+        EventKind::SessionStart {
+            source: StartSource::Clear,
+            ..
+        }
     ));
     insta::assert_json_snapshot!("codex", snapshot(&c));
 }

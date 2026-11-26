@@ -72,3 +72,7 @@ A second, free run with `--provider echo` (no model, no tools) is in `echo-provi
 ## Side effects on the owner's state
 
 None found: config checksums unchanged, and no file under `~/.config/muse` or `~/.local/share/muse` was newer than the pre-run marker.
+
+## Interactive capture (P17, 2026-11-26)
+
+Muse 1.4.25 TUI driven through Rex, with the same settings-hook capture (`-c hooks=…`, scratch `XDG_DATA_HOME`). `PostCompact.manual.json` (`/compact`: no `PreCompact`, no compaction `SessionStart`), `SessionEnd.before-clear.json` and `SessionStart.clear.json` (`/clear`: old ends `other`, new starts `clear`), `SessionStart.fork.json` (`/fork` fires no hook; the fork's first run starts with `source: fork`, no parent field).

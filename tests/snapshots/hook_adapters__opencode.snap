@@ -27,6 +27,21 @@ expression: snapshot(&c)
       "result": "ignored"
     }
   },
+  "session.created.clear-root.json": {
+    "event": "session-created",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "opencode",
+      "kind": {
+        "source": "startup",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "ses_FAKE5000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
   "session.created.json": {
     "event": "session-created",
     "parsed": {

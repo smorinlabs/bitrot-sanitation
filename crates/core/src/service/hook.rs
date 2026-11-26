@@ -401,8 +401,9 @@ impl HookHandler<'_> {
     }
 
     /// The same-process `continues` rule (design §10.3), for Claude Code
-    /// only: V2 (the `/clear` event order) is open for Codex, and Muse's
-    /// `/clear` is not captured. The earlier session is the one in the
+    /// only. The other harnesses' `/clear` was captured in P17 and does not
+    /// fit it: Codex and OpenCode send no end for the old session, and Muse
+    /// ends it with reason `other`. The earlier session is the one in the
     /// same process (PID and start time both equal) that ended with
     /// reason `clear` and that no session started since that end
     /// continues yet; with no such session, or more than one, no link is
