@@ -66,6 +66,7 @@ pub(super) fn parse_shaped(
         "session-start" => EventKind::SessionStart {
             source: json::start_source(str_at(&v, "/source")),
             forked_from: None,
+            cleared_from: None,
         },
         "session-end" => EventKind::SessionEnd {
             reason: json::reason(str_at(&v, "/reason")),
@@ -165,6 +166,7 @@ mod tests {
                 kind: EventKind::SessionStart {
                     source: crate::model::StartSource::Unknown,
                     forked_from: None,
+                    cleared_from: None,
                 },
                 ..
             })

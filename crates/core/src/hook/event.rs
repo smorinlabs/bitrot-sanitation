@@ -67,6 +67,10 @@ pub enum EventKind {
         /// (the OpenCode plugin's optional `forkedFrom`, design §10.3).
         #[serde(skip_serializing_if = "Option::is_none")]
         forked_from: Option<String>,
+        /// The session this one replaced by `/clear`, when the payload names
+        /// it (the OpenCode plugin's optional `clearedFrom`, P18).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cleared_from: Option<String>,
     },
     /// A session ended (FR-HOOK-6).
     SessionEnd {

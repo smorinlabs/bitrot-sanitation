@@ -144,16 +144,17 @@ fn binary_name(command: &str) -> &str {
 }
 
 /// Whether `command` is the harness's own binary (design §10.4, V8): as
-/// captured, `claude` for Claude Code and `muse-bin-<version>` for Muse
-/// (D11). Codex's process chain is not captured and OpenCode runs no hook
-/// process of its own (the plugin lives in its server), so neither ever
-/// matches: their harness PID stays NULL rather than being guessed.
+/// captured, `claude` for Claude Code, `muse-bin-<version>` for Muse (D11),
+/// and the native `codex` binary for Codex (P18). OpenCode runs no hook
+/// process of its own (the plugin lives in its server), so it never
+/// matches: its harness PID stays NULL rather than being guessed.
 fn is_harness_binary(harness: Harness, command: &str) -> bool {
     let name = binary_name(command);
     match harness {
         Harness::ClaudeCode => name == "claude",
         Harness::Muse => name.starts_with("muse-bin-"),
-        Harness::Codex | Harness::OpenCode | Harness::Antigravity | Harness::Other => false,
+        Harness::Codex => name == "codex",
+        Harness::OpenCode | Harness::Antigravity | Harness::Other => false,
     }
 }
 
@@ -400,14 +401,16 @@ impl HookHandler<'_> {
         Ok((p, c))
     }
 
-    /// The same-process `continues` rule (design §10.3), for Claude Code
-    /// only. The other harnesses' `/clear` was captured in P17 and does not
-    /// fit it: Codex and OpenCode send no end for the old session, and Muse
-    /// ends it with reason `other`. The earlier session is the one in the
-    /// same process (PID and start time both equal) that ended with
-    /// reason `clear` and that no session started since that end
-    /// continues yet; with no such session, or more than one, no link is
-    /// made.
+    /// The same-process `continues` rule (design §10.3) for a session that
+    /// starts with source `clear`. The earlier session is the one in the
+    /// same process (PID and start time both equal) that no session
+    /// started since continues yet, and that, per harness as captured (P17):
+    /// - Claude Code: ended with reason `clear`;
+    /// - Muse: ended, for any reason (Muse ends it with `other`);
+    /// - Codex: is still open and not a subagent (Codex sends no end); it is
+    ///   then ended with reason `clear`.
+    ///
+    /// With no such session, or more than one, no link is made.
     fn continued(
         tx: &mut dyn StoreTx,
         row: &SessionRow,
@@ -416,10 +419,16 @@ impl HookHandler<'_> {
     ) -> StoreResult<()> {
         let mut earlier = Vec::new();
         for s in tx.sessions()? {
+            let ended = s.liveness == Liveness::Ended;
+            let fits = match row.harness {
+                Harness::ClaudeCode => ended && s.end_reason.as_deref() == Some("clear"),
+                Harness::Muse => ended,
+                Harness::Codex => !ended && s.start_source != Some(StartSource::Subagent),
+                _ => false,
+            };
             let same = s.harness == row.harness
                 && s.id != row.id
-                && s.liveness == Liveness::Ended
-                && s.end_reason.as_deref() == Some("clear")
+                && fits
                 && s.harness_pid == Some(process.pid)
                 && s.harness_pid_started.as_deref() == Some(process.started.as_str());
             if !same {
@@ -453,6 +462,15 @@ impl HookHandler<'_> {
                 },
                 now,
             )?;
+            if row.harness == Harness::Codex {
+                tx.set_session_end(
+                    *dst,
+                    Some(&SessionEnd {
+                        reason: "clear".to_owned(),
+                        at: now.to_owned(),
+                    }),
+                )?;
+            }
         }
         Ok(())
     }
@@ -491,8 +509,36 @@ impl HookHandler<'_> {
                 harness_pid_started: process.map(|p| p.started.clone()),
             },
         )?;
-        if let (Some(process), Harness::ClaudeCode, StartSource::Clear) = (process, h, source) {
+        if let (
+            Some(process),
+            Harness::ClaudeCode | Harness::Muse | Harness::Codex,
+            StartSource::Clear,
+        ) = (process, h, source)
+        {
             Self::continued(tx, &row, process, now)?;
+        }
+        // OpenCode has no hook process: the plugin names the session that
+        // /clear replaced (`clearedFrom`, P18).
+        if let EventKind::SessionStart {
+            cleared_from: Some(old),
+            ..
+        } = &event.kind
+            && *old != event.session
+        {
+            let dst = match tx.session_by_harness(h, old)? {
+                Some(s) => s.id,
+                None => tx.insert_session(h, old, StartSource::Unknown, now)?,
+            };
+            tx.insert_session_link(
+                &SessionLinkRow {
+                    src: row.id,
+                    dst,
+                    kind: "continues".to_owned(),
+                    link_source: "hook".to_owned(),
+                    rule: "payload.clearedFrom".to_owned(),
+                },
+                now,
+            )?;
         }
         // The payload's parent (`hook`) wins; the records' (`inferred`)
         // are read only without one (see `gather`).
@@ -587,6 +633,7 @@ impl HookDispatcher for HookHandler<'_> {
             EventKind::SessionStart {
                 source,
                 forked_from,
+                ..
             } => HookFacts::Start {
                 process: harness_process(event.harness, &self.ports),
                 // A parent the payload names is used as is (`hook`); the
