@@ -217,6 +217,7 @@ fn claude_code_fixtures() {
         EventKind::SessionStart {
             source: StartSource::Startup,
             forked_from: None,
+            cleared_from: None,
         }
     );
     assert!(start.transcript.is_some());
@@ -338,6 +339,7 @@ fn muse_fixtures() {
         EventKind::SessionStart {
             source: StartSource::Resume,
             forked_from: None,
+            cleared_from: None,
         }
     );
     assert_eq!(
@@ -365,7 +367,7 @@ fn muse_fixtures() {
         ("SessionStart.fork.json", StartSource::Fork),
     ] {
         assert!(
-            matches!(&event(&c, file).kind, EventKind::SessionStart { source, forked_from: None } if *source == want),
+            matches!(&event(&c, file).kind, EventKind::SessionStart { source, forked_from: None, .. } if *source == want),
             "{file}"
         );
     }
@@ -414,6 +416,7 @@ fn opencode_fixtures() {
         EventKind::SessionStart {
             source: StartSource::Fork,
             forked_from: None,
+            cleared_from: None,
         }
     );
     // The plugin may add the parent it asked OpenCode for (P04 contract).
@@ -428,6 +431,7 @@ fn opencode_fixtures() {
             kind: EventKind::SessionStart {
                 source: StartSource::Fork,
                 forked_from: Some(ref p),
+                ..
             },
             ..
         }) if p == "ses_ORIG"
@@ -516,7 +520,7 @@ fn codex_fixtures() {
             "{file}"
         );
         assert!(
-            matches!(&e.kind, EventKind::SessionStart { source, forked_from: None } if *source == want),
+            matches!(&e.kind, EventKind::SessionStart { source, forked_from: None, .. } if *source == want),
             "{file}: {:?}",
             e.kind
         );
@@ -552,6 +556,7 @@ fn antigravity_fixtures() {
         EventKind::SessionStart {
             source: StartSource::Startup,
             forked_from: None,
+            cleared_from: None,
         }
     );
     let ws_start = event(&c, "SessionStart.workspace-paths.json");

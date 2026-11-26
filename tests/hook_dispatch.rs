@@ -281,17 +281,21 @@ fn muse_session_start_records_the_versioned_muse_binary() {
     assert_eq!(s.transcript_path, None, "Muse sends null (D6)");
 }
 
+/// P18 (V8 captured for Codex): the hook's direct parent is the native
+/// `codex` binary, so its PID and start time are recorded.
 #[test]
-fn codex_session_start_never_guesses_a_harness_process() {
+fn codex_session_start_records_its_harness_process() {
     let w = World::new();
-    w.procs.parent(700).process(700, 1, "codex");
+    w.procs
+        .parent(700)
+        .process(700, 1, "/opt/x/vendor/aarch64-apple-darwin/bin/codex");
     w.live.process(700, STARTED);
     w.fixture(Harness::Codex, "session-start", "codex/SessionStart.json");
     let s = &w.sessions()[0];
     assert_eq!(s.start_source, Some(StartSource::Startup));
     assert_eq!(
         (s.harness_pid, s.harness_pid_started.as_deref()),
-        (None, None)
+        (Some(700), Some(STARTED))
     );
 }
 
@@ -1010,18 +1014,20 @@ fn ts06_three_sessions_in_one_process_chain_without_guessing() {
 }
 
 #[test]
-fn ts06_the_rule_is_off_for_codex_and_muse() {
-    for harness in [Harness::Codex, Harness::Muse] {
+/// Given Claude Code's /clear shape (an explicit end with reason clear),
+/// each harness follows its own captured rule (P18): Muse links from any
+/// ended same-process session; Codex links only a still-open one, because
+/// Codex never ends the old session itself.
+fn ts06_each_harness_follows_its_captured_clear_shape() {
+    for (harness, command, links) in [
+        (Harness::Muse, "muse-bin-1.4.20", true),
+        (Harness::Codex, "codex", false),
+    ] {
         let w = World::new();
-        let command = if harness == Harness::Muse {
-            "muse-bin-1.4.20"
-        } else {
-            "codex"
-        };
         w.procs.parent(21008).process(21008, 1, command);
         w.live.process(21008, STARTED);
         clear_twice(&w, harness);
-        assert!(continues(&w).is_empty(), "{harness}");
+        assert_eq!(!continues(&w).is_empty(), links, "{harness}");
     }
 }
 
@@ -1528,4 +1534,130 @@ fn antigravity_stop_stamps_last_event_without_ending_the_session() {
     assert_eq!(after.ended_at, None);
     assert_eq!(after.end_reason, None);
     assert_ne!(after.last_event_at, before.last_event_at);
+}
+
+// ---- P18: /clear continuation links beyond Claude Code ---------------------
+
+impl World {
+    fn under(self, pid: i64, command: &str) -> Self {
+        self.procs.parent(pid).process(pid, 1, command);
+        self.live.process(pid, STARTED);
+        self
+    }
+}
+
+#[test]
+fn p18_muse_clear_in_the_same_process_links_continues() {
+    // Muse ends the old session with reason "other", then starts the new one.
+    let w = World::new().under(900, "muse-bin-1.4.25");
+    start(&w, Harness::Muse, "A", "startup");
+    end(&w, Harness::Muse, "A", "other");
+    start(&w, Harness::Muse, "B", "clear");
+    assert_eq!(
+        continues(&w),
+        [tuple(
+            "B",
+            "continues",
+            "A",
+            "inferred",
+            "same-process-clear"
+        )]
+    );
+    // Another process: no link.
+    let w = World::new().under(900, "muse-bin-1.4.25");
+    start(&w, Harness::Muse, "A", "startup");
+    end(&w, Harness::Muse, "A", "other");
+    w.live.process(900, "Sat Nov 14 09:00:00 2026");
+    start(&w, Harness::Muse, "B", "clear");
+    assert!(continues(&w).is_empty());
+}
+
+#[test]
+fn p18_codex_clear_links_the_open_session_and_ends_it() {
+    // Codex sends no end for the old session.
+    let w = World::new().under(700, "codex");
+    start(&w, Harness::Codex, "A", "startup");
+    start(&w, Harness::Codex, "B", "clear");
+    assert_eq!(
+        continues(&w),
+        [tuple(
+            "B",
+            "continues",
+            "A",
+            "inferred",
+            "same-process-clear"
+        )]
+    );
+    let a = w.session(Harness::Codex, "A");
+    assert_eq!(a.end_reason.as_deref(), Some("clear"));
+    // Without a harness process, nothing is linked or ended.
+    let w = World::new();
+    start(&w, Harness::Codex, "A", "startup");
+    start(&w, Harness::Codex, "B", "clear");
+    assert!(continues(&w).is_empty());
+    assert_eq!(w.session(Harness::Codex, "A").end_reason, None);
+}
+
+#[test]
+fn p18_codex_clear_never_takes_a_subagent_for_the_old_session() {
+    let w = World::new().under(700, "codex");
+    start(&w, Harness::Codex, "A", "startup");
+    w.hook(
+        Harness::Codex,
+        "subagent-start",
+        br#"{"session_id":"A","agent_id":"K","agent_type":"default"}"#,
+        &HookEnv::default(),
+    );
+    start(&w, Harness::Codex, "B", "clear");
+    assert_eq!(
+        continues(&w),
+        [tuple(
+            "B",
+            "continues",
+            "A",
+            "inferred",
+            "same-process-clear"
+        )]
+    );
+    assert_eq!(w.session(Harness::Codex, "K").end_reason, None);
+}
+
+#[test]
+fn p18_opencode_cleared_from_links_continues() {
+    let w = World::new();
+    w.hook(
+        Harness::OpenCode,
+        "session-created",
+        br#"{"data":{"sessionID":"ses_OLD"}}"#,
+        &HookEnv::default(),
+    );
+    w.hook(
+        Harness::OpenCode,
+        "session-created",
+        br#"{"data":{"sessionID":"ses_NEW"},"clearedFrom":"ses_OLD"}"#,
+        &HookEnv::default(),
+    );
+    assert_eq!(
+        continues(&w),
+        [tuple(
+            "ses_NEW",
+            "continues",
+            "ses_OLD",
+            "hook",
+            "payload.clearedFrom"
+        )]
+    );
+    assert_eq!(
+        w.session(Harness::OpenCode, "ses_NEW").start_source,
+        Some(StartSource::Clear)
+    );
+    // Without clearedFrom, nothing changes.
+    let w = World::new();
+    w.hook(
+        Harness::OpenCode,
+        "session-created",
+        br#"{"data":{"sessionID":"ses_NEW"}}"#,
+        &HookEnv::default(),
+    );
+    assert!(continues(&w).is_empty());
 }

@@ -53,6 +53,7 @@ pub fn parse(event: &str, payload: &[u8], env: &HookEnv) -> Result<Parsed, BrotE
             EventKind::SessionStart {
                 source: json::start_source(str_at(&v, "/source")),
                 forked_from: None,
+                cleared_from: None,
             },
         ),
         "session-end" => (

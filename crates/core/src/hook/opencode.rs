@@ -65,13 +65,22 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
                         agent_type: str_at(&v, "/data/agent").map(|a| bounded(a, MAX_NAME)),
                     },
                 ),
-                None => (
-                    id,
-                    EventKind::SessionStart {
-                        source: StartSource::Startup,
-                        forked_from: None,
-                    },
-                ),
+                None => {
+                    // Used whole: a cut ID would name another session.
+                    let cleared_from = json::opt_id(&v, "/clearedFrom")?;
+                    (
+                        id,
+                        EventKind::SessionStart {
+                            source: if cleared_from.is_some() {
+                                StartSource::Clear
+                            } else {
+                                StartSource::Startup
+                            },
+                            forked_from: None,
+                            cleared_from,
+                        },
+                    )
+                }
             }
         }
         "session-forked" => (
@@ -80,6 +89,7 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
                 source: StartSource::Fork,
                 // Used whole: a cut ID would name another session.
                 forked_from: json::opt_id(&v, "/forkedFrom")?,
+                cleared_from: None,
             },
         ),
         "session-deleted" => (

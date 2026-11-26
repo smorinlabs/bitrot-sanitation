@@ -62,7 +62,7 @@ One `codex exec` run was captured (codex-cli 0.169.0; P04-TS01; `tests/fixtures/
 - **Parallel commands fire hooks once each.** Codex can run several shell commands in one tool call (`Promise.allSettled([exec_command(…), exec_command(…)])`); each fires its own `PreToolUse` and `PostToolUse` (observed 2026-11-22, codex-cli 0.171.0: 3 commands, 3 of each). Two events a few milliseconds apart are two commands, not a duplicate hook.
 - **`cwd` is the directory from before the command**, as for Claude Code (`mkdir -p sub && cd sub && pwd` reported the parent). `transcript_path` was null.
 - **`apply_patch` is ignored.** One patch can touch several files, and its response is undocumented.
-- **No harness PID and no `/clear` link.** Codex's process chain (V8) is unknown, so `harness_pid` stays empty. Its `/clear` (captured interactively, P17) starts a new session ID with `source: "clear"` and sends **no** `SessionEnd` for the old one; the new session ends on quit with `reason: "other"`. The same-process `continues` rule needs an end with reason `clear`, so it is off for Codex, and the old session ends by liveness.
+- **Harness PID and the `/clear` link (P18).** The hook's direct parent is the native `codex` binary (V8, captured 2026-11-26), so brot records `harness_pid`. Codex's `/clear` (captured interactively, P17) starts a new session ID with `source: "clear"` and sends **no** `SessionEnd` for the old one. brot links the new session `continues` the one session of the same process that is still open and not a subagent (`rule: same-process-clear`), and ends that old session with reason `clear`.
 - **No fork link.** The rollout's `forked_from_id` key is unverified, so nothing reads it.
 - The `PostToolUseFailure` payload is undocumented and did not fire in the capture; the event is recorded and registers nothing.
 
@@ -80,7 +80,7 @@ Declare in the plugin manifest `.muse-plugin/plugin.json`, as `capabilities.hook
 | `SubagentStop` | `brot hook muse subagent-stop` |
 | `PostCompact` | `brot hook muse post-compact` |
 
-Captured interactively (P17, Muse 1.4.25): `/compact` sends only `PostCompact` (`trigger: "manual"`), with no `PreCompact` and no compaction `SessionStart`; `/clear` ends the old session with `reason: "other"`, then starts a new ID with `source: "clear"`; `/fork` fires no hook, and the fork's first run sends `SessionStart` with `source: "fork"` and no parent field. The same-process `continues` rule needs reason `clear`, so it does not link a Muse `/clear`.
+Captured interactively (P17, Muse 1.4.25): `/compact` sends only `PostCompact` (`trigger: "manual"`), with no `PreCompact` and no compaction `SessionStart`; `/clear` ends the old session with `reason: "other"`, then starts a new ID with `source: "clear"`; `/fork` fires no hook, and the fork's first run sends `SessionStart` with `source: "fork"` and no parent field. brot links a Muse `/clear` (P18): a `SessionStart` with `source: "clear"` `continues` the session of the same `muse-bin-*` process that ended, for any reason, and that nothing continues yet (`rule: same-process-clear`).
 
 brot reads the `bash` and `write_file` tools. Muse does not say whether a `write_file` created a file, so file writes register nothing; `bash` commands register normally. Inside a subagent, Muse puts the child's ID in `session_id`; brot takes the parent from `MUSE_SESSION_ID` (§3). Muse's built-in reminder observers (`subagent_id` ending in `-reminder`) are ignored.
 
@@ -97,6 +97,8 @@ OpenCode has no command hooks. The T4 plugin is an OpenCode server plugin; it re
 | `tool.execute.after` | `brot hook opencode tool-after` | the hook input (`sessionID`, `tool`, `input`, `result`), plus optional `directory` |
 
 Optional fields the plugin adds at the top level:
+
+- **`clearedFrom`** on a root `session-created` (P18): the session that `/clear` replaced. brot then records the start as `clear` and links the new session `continues` that one (`link_source = hook`, `rule = payload.clearedFrom`). OpenCode itself names no old session on `/clear`.
 
 - **`forkedFrom`** on `session-forked`: the parent session's ID. OpenCode's fork hook gives only the new session's ID. **Send it when you can**, for example from OpenCode's own session API. brot then records `forked_from` with `link_source = hook`. Without it, brot reads `session_v2.fork_session_id` from OpenCode's database, but only when that read cannot write a file: never while OpenCode holds `-wal`/`-shm` side files beside the database. OpenCode keeps them while it runs, so **without `forkedFrom` the fork link is normally missing while OpenCode runs**.
 - **`directory`** on `tool-after`: the plugin's `ctx.location.directory`. A relative `write` path is joined to it; without it the path stays relative and registers nothing. (OpenCode does not say whether a `write` created a file, so file writes register nothing today in any case; `shell` commands register normally.)

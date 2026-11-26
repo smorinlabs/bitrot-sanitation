@@ -59,6 +59,7 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
             source: str_at(&v, "/source")
                 .map_or(StartSource::Startup, |s| json::start_source(Some(s))),
             forked_from: None,
+            cleared_from: None,
         },
         "stop" => EventKind::ExecutionEnded {
             reason: json::reason(str_at(&v, "/terminationReason")),
@@ -222,6 +223,7 @@ mod tests {
                 kind: EventKind::SessionStart {
                     source: StartSource::Startup,
                     forked_from: None,
+                    cleared_from: None,
                 },
             })
         );
