@@ -853,6 +853,24 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
 
 ---
 
+## [ ] Project P18: `/clear` continuation links for Codex, Muse and OpenCode (version not assigned)
+**Goal/Requirement**: after `/clear`, brot links the old session to the new one (`continues`) on every harness, not only Claude Code. P17's captures show why the current rule misses them: it needs `SessionEnd reason=clear` from the same process, and only Claude Code sends that (owner decision 2026-11-26 to extend it).
+- **Muse:** the old session ends with `reason: other`, then `SessionStart source: clear` follows from the same `muse-bin-*` process (V8 captured). Rule: on `source: clear`, link from the session of the same process (PID and start time) that ended most recently, with no later start.
+- **Codex:** no `SessionEnd` for the old session, and the hook's process chain is unknown (V8). First capture the Codex hook's parent chain; if it reaches the `codex` process, link from the same process's still-open session and mark it ended (`clear`).
+- **OpenCode:** no hook process. The plugin knows the previous root session in its own server; add an optional `clearedFrom` field to `session-created` (contract change) and link from it.
+
+**Out of Scope**
+- Linking across processes or machines.
+- Changing Claude Code's existing rule.
+
+### Tests & Tasks
+- [ ] [P18-TS01] Muse: replaying `SessionEnd.before-clear.json` then `SessionStart.clear.json` from one process links `continues`; a different process links nothing
+- [ ] [P18-TS02] Capture the Codex hook's parent chain (V8) with the P17 launcher
+- [ ] [P18-TS03] Codex: `SessionStart source=clear` from the same process links the open session and ends it; no link without a harness PID
+- [ ] [P18-TS04] OpenCode: `session-created` with `clearedFrom` links `continues`; without it, nothing changes
+- [ ] [P18-T01] Extend `continued` in `crates/core/src/service/hook.rs` per harness; contract §2 and design §10.3
+- [ ] [P18-T02] Plugin (bitrot-sanitation-skill): OpenCode module sends `clearedFrom`; plugin release (hook-file change: release notes must flag it only if declarations change)
+
 ## [x] Project P17: Interactive and Codex-only hook captures (v0.8.4)
 **Goal/Requirement**: replace the documented-only payloads with captured ones, so the adapters are checked against what each harness really sends. Moved from P04-TS01 (owner decision 2026-11-23).
 - Codex subagent (`SubagentStart`, `SubagentStop`) and compaction (`PostCompact`) payloads; they are still in `tests/fixtures/hooks/codex/documented/`.
