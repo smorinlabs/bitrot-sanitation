@@ -83,3 +83,7 @@ Config checksums unchanged. OpenCode still wrote under `~/.local/share/opencode`
 - `log/opencode.log` (appended).
 
 Earlier, one `opencode models` call (to list model names) ran without `--standalone`. It listed providers that the scratch config does not define, so it most likely went through the owner's already-running background service (`opencode serve --service`, started before this capture). The real `~/.local/share/opencode/opencode.db` was written at that moment; the service may have written it on its own. The service was left running as found.
+
+## Interactive `/clear` (P17, 2026-11-26)
+
+`session.created.clear-root.json`: in the TUI (`opencode --standalone`, scratch config with a capture plugin), `/clear` delivered a new root `session.created` (no `parentID`) and nothing for the old session.

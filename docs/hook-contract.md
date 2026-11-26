@@ -62,7 +62,7 @@ One `codex exec` run was captured (codex-cli 0.169.0; P04-TS01; `tests/fixtures/
 - **Parallel commands fire hooks once each.** Codex can run several shell commands in one tool call (`Promise.allSettled([exec_command(…), exec_command(…)])`); each fires its own `PreToolUse` and `PostToolUse` (observed 2026-11-22, codex-cli 0.171.0: 3 commands, 3 of each). Two events a few milliseconds apart are two commands, not a duplicate hook.
 - **`cwd` is the directory from before the command**, as for Claude Code (`mkdir -p sub && cd sub && pwd` reported the parent). `transcript_path` was null.
 - **`apply_patch` is ignored.** One patch can touch several files, and its response is undocumented.
-- **No harness PID and no `/clear` link.** Codex's process chain and `/clear` event order (V2, V8) are unknown, so `harness_pid` stays empty and the same-process `continues` rule is off for Codex.
+- **No harness PID and no `/clear` link.** Codex's process chain (V8) is unknown, so `harness_pid` stays empty. Its `/clear` (captured interactively, P17) starts a new session ID with `source: "clear"` and sends **no** `SessionEnd` for the old one; the new session ends on quit with `reason: "other"`. The same-process `continues` rule needs an end with reason `clear`, so it is off for Codex, and the old session ends by liveness.
 - **No fork link.** The rollout's `forked_from_id` key is unverified, so nothing reads it.
 - The `PostToolUseFailure` payload is undocumented and did not fire in the capture; the event is recorded and registers nothing.
 
@@ -79,6 +79,8 @@ Declare in the plugin manifest `.muse-plugin/plugin.json`, as `capabilities.hook
 | `SubagentStart` | `brot hook muse subagent-start` |
 | `SubagentStop` | `brot hook muse subagent-stop` |
 | `PostCompact` | `brot hook muse post-compact` |
+
+Captured interactively (P17, Muse 1.4.25): `/compact` sends only `PostCompact` (`trigger: "manual"`), with no `PreCompact` and no compaction `SessionStart`; `/clear` ends the old session with `reason: "other"`, then starts a new ID with `source: "clear"`; `/fork` fires no hook, and the fork's first run sends `SessionStart` with `source: "fork"` and no parent field. The same-process `continues` rule needs reason `clear`, so it does not link a Muse `/clear`.
 
 brot reads the `bash` and `write_file` tools. Muse does not say whether a `write_file` created a file, so file writes register nothing; `bash` commands register normally. Inside a subagent, Muse puts the child's ID in `session_id`; brot takes the parent from `MUSE_SESSION_ID` (§3). Muse's built-in reminder observers (`subagent_id` ending in `-reminder`) are ignored.
 
@@ -106,6 +108,8 @@ Optional fields the plugin adds at the top level:
 ```
 
 brot treats it as a session start: it prints the session-start context (§4) and, when configured, starts the background refresh (§5). Without it, a root OpenCode session gets no session-start context and no background refresh; its session row is still created, on its first tool event. Sending it again for the same session is harmless: the row is not duplicated, blockers already reported are not reported again (each session start reports only what cleared since the last one), and no second refresh starts while one for that session runs (`tests/hook_context.rs`, `tests/cli_hook_refresh.rs`).
+
+**`/clear` in the TUI** (P17): OpenCode delivers a new root `session.created` (no `parentID`) for the new session and nothing for the old one, which ends by liveness. A headless `opencode run` never delivers the root `session.created`.
 
 Not forwarded: `location.shutdown` (no session; such sessions end by liveness, design §10.4).
 
@@ -200,9 +204,8 @@ The text is at most 25 lines, 5,025 characters and 4,096 bytes: at most 10 items
 
 These parts of the contract come from harness documentation or are inferred from neighbouring captures, not from a captured payload (P04-TS01, `docs/research/p04-hook-payloads.md`). They are what a capture should check first.
 
-- **Codex:** `apply_patch` and interactive `/clear` (§2, Codex).
+- **Codex:** `apply_patch` (§2, Codex).
 - **The output envelopes.** No harness has yet been seen accepting brot's session-start output. The Claude Code, Codex and Muse envelope follows their documentation; the OpenCode `{"context": …}` object is brot's own definition for the plugin.
-- **Claude Code and Muse:** `PostCompact`, and `SessionStart` with `source` `compact`, `clear`, `resume` (Claude Code) or `fork`; these need an interactive or persisted session. Muse `resume` is captured.
 - **OpenCode:** `session-deleted` (`data.sessionID`) and the `execution-ended` interrupt with `data.reason: "shutdown"`: their field paths are inferred from the captured events.
 
 ## 7. Plugin-version discovery

@@ -58,5 +58,6 @@ IDs are replaced with `00000000-0000-4000-8000-â€¦` placeholders (P17: parent `â
 | `SubagentStart.json`, `SubagentStop.json` (P17) | `subagent-start`, `subagent-stop` | subagent start and stop; links parent `spawned` child |
 | `PostCompact.json` (P17) | `post-compact` | compacted |
 | `SessionStart.compact.json`, `.resume.json`, `.fork.json` (P17) | `session-start` | session start with source `compact`, `resume` (same ID), `fork` (new ID, no parent) |
+| `SessionStart.clear.json`, `SessionEnd.after-clear.json` (P17, interactive) | `session-start`, `session-end` | `/clear` in the TUI: a new ID with source `clear`; no end for the old session; the new one ends on quit (`other`) |
 
 Only `apply_patch` is still in `documented/`, written by hand from the docs.

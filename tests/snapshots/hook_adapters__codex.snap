@@ -152,6 +152,21 @@ expression: snapshot(&c)
       "result": "ignored"
     }
   },
+  "SessionEnd.after-clear.json": {
+    "event": "session-end",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "reason": "other",
+        "type": "session-end"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000031",
+      "subagent": null,
+      "transcript": "/Users/USER/.codex/sessions/2026/11/26/rollout-2026-11-26T14-15-03-00000000-0000-4000-8000-000000000031.jsonl"
+    }
+  },
   "SessionEnd.json": {
     "event": "session-end",
     "parsed": {
@@ -165,6 +180,21 @@ expression: snapshot(&c)
       "session": "00000000-0000-4000-8000-000000000001",
       "subagent": null,
       "transcript": null
+    }
+  },
+  "SessionStart.clear.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "source": "clear",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000031",
+      "subagent": null,
+      "transcript": "/Users/USER/.codex/sessions/2026/11/26/rollout-2026-11-26T14-15-03-00000000-0000-4000-8000-000000000031.jsonl"
     }
   },
   "SessionStart.compact.json": {

@@ -12,6 +12,20 @@ expression: snapshot(&c)
       "result": "ignored"
     }
   },
+  "PostCompact.manual.json": {
+    "event": "post-compact",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "muse",
+      "kind": {
+        "type": "compacted"
+      },
+      "result": "event",
+      "session": "00000000-0000-7000-8000-000000000031",
+      "subagent": null,
+      "transcript": null
+    }
+  },
   "PostToolBatch.main.json": {
     "event": "post-tool-batch",
     "parsed": {
@@ -216,6 +230,21 @@ expression: snapshot(&c)
       "result": "ignored"
     }
   },
+  "SessionEnd.before-clear.json": {
+    "event": "session-end",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "muse",
+      "kind": {
+        "reason": "other",
+        "type": "session-end"
+      },
+      "result": "event",
+      "session": "00000000-0000-7000-8000-000000000031",
+      "subagent": null,
+      "transcript": null
+    }
+  },
   "SessionEnd.json": {
     "event": "session-end",
     "parsed": {
@@ -227,6 +256,36 @@ expression: snapshot(&c)
       },
       "result": "event",
       "session": "00000000-0000-7000-8000-000000000003",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "SessionStart.clear.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "muse",
+      "kind": {
+        "source": "clear",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-7000-8000-000000000033",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "SessionStart.fork.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "muse",
+      "kind": {
+        "source": "fork",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-7000-8000-000000000034",
       "subagent": null,
       "transcript": null
     }
