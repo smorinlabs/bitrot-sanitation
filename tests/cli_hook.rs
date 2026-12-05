@@ -1296,3 +1296,26 @@ fn antigravity_hook_emits_json_and_reads_plugin_version_and_shell_attribution() 
     );
     assert!(env.log().is_empty(), "{:?}", env.log());
 }
+
+#[test]
+fn p20_unstarted_session_end_fixture_is_ignored_without_creating_a_session() {
+    let env = Env::new("hook-p20-unstarted").with_db();
+    env.hook(
+        &["claude-code", "session-end"],
+        &fixture("claude-code/SessionEnd.unstarted.json"),
+    );
+    assert_eq!(env.rows(), [row("claude-code", "session-end", "ignored")]);
+    assert!(env.log().is_empty(), "{:?}", env.log());
+
+    let conn = Connection::open(&env.db).unwrap();
+    let sessions: i64 = conn
+        .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sessions, 0, "no bogus ended unknown session row created");
+    let event_session: Option<i64> = conn
+        .query_row("SELECT session_id FROM hook_events LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(event_session, None);
+}

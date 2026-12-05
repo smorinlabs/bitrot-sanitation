@@ -50,7 +50,7 @@ The worktree path is inside the repo (`wt/x-fix`) rather than `../x-fix`, to kee
 | `PostCompact.manual.json` (P17) | `PostCompact` | `trigger: "manual"`; `compact_summary` redacted |
 | `SessionStart.compact.json` (P17) | `SessionStart` | `source: "compact"`, same session ID |
 | `SessionEnd.clear.json`, `SessionStart.clear.json` (P17) | `SessionEnd`, `SessionStart` | `/clear`: the old session ends with `reason: "clear"`, then a new session ID starts with `source: "clear"`, in that order |
-| `SessionEnd.unstarted.json` (P17) | `SessionEnd` | Sent on every `--resume` or `--fork-session` run for a session that never started: no `SessionStart`, no transcript file. brot records it as an ended session with `start_source: unknown` |
+| `SessionEnd.unstarted.json` (P17) | `SessionEnd` | Sent on every `--resume` or `--fork-session` run for a session that never started: no `SessionStart`, no transcript file. Since P20 (`v0.8.6`), brot ignores a `SessionEnd` for an unknown session (`hook_events.outcome = 'ignored'`, `session_id = NULL`) and leaves `sessions` untouched |
 
 ## Second capture (P17, 2026-11-23)
 

@@ -29,7 +29,7 @@ Declare in the plugin's `hooks/hooks.json` (the settings `hooks` shape: `{"hooks
 | Claude Code event | Command | What brot does |
 |---|---|---|
 | `SessionStart` | `brot hook claude-code session-start` | Creates or reopens the session; records the source, directory, transcript path and harness PID; links `/clear` continuations; prints the session-start context (§4) |
-| `SessionEnd` | `brot hook claude-code session-end` | Marks the session ended, with the reason |
+| `SessionEnd` | `brot hook claude-code session-end` | Marks an already-known session ended, with the reason; a `SessionEnd` for a session `brot` has never seen (such as Claude Code's `--resume`/`--fork-session` unstarted end) is recorded as `ignored` (`unstarted-session`) without creating a session row |
 | `PostToolUse` | `brot hook claude-code post-tool-use` | Registers worktrees, branches, PRs and new files the tool created (`Bash`, `Write`) |
 | `PostToolUseFailure` | `brot hook claude-code post-tool-use-failure` | Records the event; a failed command registers nothing |
 | `SubagentStart` | `brot hook claude-code subagent-start` | Links parent `spawned` child |

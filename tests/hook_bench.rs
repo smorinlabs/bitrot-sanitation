@@ -253,11 +253,6 @@ mod slow {
             },
             "post-tool-use",
         );
-        let end = run(
-            "session-end",
-            &|i| format!(r#"{{"session_id":"e-{i}","reason":"other"}}"#),
-            "session-end",
-        );
         let start = run(
             "session-start",
             &|i| {
@@ -267,6 +262,11 @@ mod slow {
                 )
             },
             "session-start",
+        );
+        let end = run(
+            "session-end",
+            &|i| format!(r#"{{"session_id":"t-{i}","reason":"other"}}"#),
+            "session-end",
         );
         let text = report.join("\n");
         eprintln!("{text}");
