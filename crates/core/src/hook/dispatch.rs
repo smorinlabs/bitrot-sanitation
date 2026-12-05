@@ -49,6 +49,10 @@ pub struct Applied {
     /// Work skipped without failing the event, for `hook.log` (an error
     /// code and fixed text, never payload-derived).
     pub skipped: Option<String>,
+    /// When set, the dispatcher accepted the event as a clean no-op and
+    /// `handle` records `HookOutcome::Ignored` instead of `Ok` (for example
+    /// a `SessionEnd` for a session `brot` has never seen, P20).
+    pub ignored: Option<IgnoreReason>,
 }
 
 /// Handles parsed events. Every method must be fast (design §10.1 budgets)
@@ -103,6 +107,7 @@ impl HookDispatcher for RecordOnly {
             output: HookOutput::Nothing,
             refresh: false,
             skipped: None,
+            ignored: None,
         })
     }
 }
@@ -208,12 +213,21 @@ pub fn handle<D: HookDispatcher>(
     let result = crate::store::write(store, |tx| {
         applied_ran = true;
         let applied = dispatcher.apply(tx, &event, &facts, &req.received_at)?;
-        tx.insert_hook_event(&row(HookOutcome::Ok, applied.session))?;
+        let outcome = if applied.ignored.is_some() {
+            HookOutcome::Ignored
+        } else {
+            HookOutcome::Ok
+        };
+        tx.insert_hook_event(&row(outcome, applied.session))?;
         Ok(applied)
     });
     match result {
         Ok(applied) => {
             report.recorded = true;
+            if let Some(reason) = applied.ignored.clone() {
+                report.outcome = HookOutcome::Ignored;
+                report.ignored = Some(reason);
+            }
             dispatcher.after_commit(&event, &applied);
             report.problem = applied.skipped;
             report.output = applied.output;
@@ -370,5 +384,51 @@ mod tests {
         let rows = read(&store, |r| r.hook_events()).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].outcome, HookOutcome::Error);
+    }
+
+    struct Ignoring;
+    impl HookDispatcher for Ignoring {
+        type Facts = ();
+        fn gather(&self, _e: &HookEvent) {}
+        fn apply(
+            &self,
+            _tx: &mut dyn StoreTx,
+            _e: &HookEvent,
+            (): &(),
+            _now: &str,
+        ) -> StoreResult<Applied> {
+            Ok(Applied {
+                ignored: Some(IgnoreReason::UnstartedSession),
+                ..Applied::default()
+            })
+        }
+    }
+
+    #[test]
+    fn a_dispatcher_ignoring_an_event_records_ignored_without_logging() {
+        let store = InMemoryStore::new();
+        let r = handle(
+            Some(&store),
+            &Ignoring,
+            &req(
+                "session-end",
+                br#"{"session_id":"never","reason":"other"}"#,
+                &HookEnv::default(),
+            ),
+        );
+        assert_eq!(
+            (r.outcome, r.ignored.clone(), r.recorded, r.needs_log()),
+            (
+                HookOutcome::Ignored,
+                Some(IgnoreReason::UnstartedSession),
+                true,
+                false
+            )
+        );
+        assert!(read(&store, |r| r.sessions()).unwrap().is_empty());
+        let rows = read(&store, |r| r.hook_events()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].outcome, HookOutcome::Ignored);
+        assert_eq!(rows[0].session_id, None);
     }
 }

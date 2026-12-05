@@ -1,10 +1,12 @@
 //! The hook dispatcher (design §10.1, §10.3, §10.4; P04-T02, P04-T03):
 //! what `brot hook` does with a parsed event.
 //!
-//! - **Sessions.** Every session an event names is created on first sight,
-//!   revived when presumed dead (§10.4), and stamped with
-//!   `last_event_at`. A session start records its source, directory,
-//!   transcript, and the harness process; a session end marks it `ended`
+//! - **Sessions.** Every session an event names is created on first sight
+//!   (except `SessionEnd`, which ignores sessions `brot` has never seen so
+//!   spurious unstarted ends do not create bogus `unknown` rows, P20),
+//!   revived when presumed dead (§10.4), and stamped with `last_event_at`. A
+//!   session start records its source, directory, transcript, and the
+//!   harness process; a session end marks an already-known session `ended`
 //!   and never deletes anything.
 //! - **Links**, only from the evidence §10.3 names (§7: missing links never
 //!   guess): `spawned` from a subagent event's explicit parent and child
@@ -35,7 +37,7 @@ use crate::config::RecognizeConfig;
 use crate::error::{BrotError, ErrorCode};
 use crate::hook::dispatch::{Applied, HookDispatcher};
 use crate::hook::output::HookOutput;
-use crate::hook::{EventKind, FileChange, HookEvent, ToolUse, WritePath};
+use crate::hook::{EventKind, FileChange, HookEvent, IgnoreReason, ToolUse, WritePath};
 use crate::model::{
     Harness, Liveness, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
     StartSource,
@@ -709,17 +711,28 @@ impl HookDispatcher for HookHandler<'_> {
                 sid
             }
             EventKind::SessionEnd { reason } => {
-                let row = self.touch(tx, h, &event.session, StartSource::Unknown, true, now)?;
-                if row.liveness != Liveness::Ended {
+                // Ignore a SessionEnd for a session brot has never seen (for
+                // example Claude Code's spurious SessionEnd on `--resume` or
+                // `--fork-session`, P20): leave `sessions` untouched and record
+                // the audit row as `ignored`.
+                let Some(existing) = tx.session_by_harness(h, &event.session)? else {
+                    return Ok(Applied {
+                        ignored: Some(IgnoreReason::UnstartedSession),
+                        ..Applied::default()
+                    });
+                };
+                super::liveness::revive(tx, existing.id, now)?;
+                tx.set_last_event(existing.id, now)?;
+                if existing.liveness != Liveness::Ended {
                     tx.set_session_end(
-                        row.id,
+                        existing.id,
                         Some(&SessionEnd {
                             reason: reason.clone(),
                             at: now.to_owned(),
                         }),
                     )?;
                 }
-                row.id
+                existing.id
             }
             EventKind::ToolUsed { .. } => {
                 let (session, note) = self.tool_used(tx, event, facts, now)?;
@@ -756,6 +769,7 @@ impl HookDispatcher for HookHandler<'_> {
             output,
             refresh,
             skipped,
+            ignored: None,
         })
     }
 

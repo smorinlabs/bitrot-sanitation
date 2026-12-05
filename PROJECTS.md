@@ -827,7 +827,9 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
 
 ---
 
-## [x] Project P18: Faster CI (no release; CI only)
+## [x] Project P18a: Faster CI (no release; CI only)
+*(Disambiguated from `P18` in P20; previously shared the `P18` heading with `/clear` continuation links below. Landed in PR #28 and PR #30.)*
+
 **Goal/Requirement**: cut the `ci` workflow's wall-clock time from about 5.3 min to about 2–3 min without dropping any test, and without raising billed minutes (the repo is private).
 - Evidence (main run 45113306795): the ubuntu leg is one serial 5.6 min job. Cache restore 38 s, lints 37 s, test build 86 s (72 test binaries, full debuginfo), tests 48 s, `slow` tests 30 s, release build 48 s, cache save 33 s. The cache hits; only the three workspace crates rebuild.
 - macOS is faster (1.8 min) because the private-repo `macos-latest` runner has more and faster cores than the 2-core `ubuntu-latest` runner.
@@ -837,10 +839,10 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
 - Splitting the macOS leg (macOS minutes bill at a multiple of Linux minutes).
 
 ### Tests & Tasks
-- [x] [P18-T01] Split the ubuntu leg: `test (ubuntu-latest)` builds and runs the tests and the P05 `slow` tests; `lints and release (ubuntu-latest)` runs the lints and the V7 release check in parallel
-- [x] [P18-T02] `CARGO_PROFILE_DEV_DEBUG: line-tables-only` for the dev and test builds (smaller, faster links and caches; backtraces keep file:line)
-- [x] [P18-T03] `Swatinem/rust-cache` saves only on `main`; PR runs restore `main`'s cache and skip the 15–57 s save (PR-scoped caches are not reusable by other PRs)
-- [x] [P18-TS01] The PR's CI runs the same tests as before: nextest's "Starting N tests across M binaries" counts match `main` on both OSes, doctests and V7 run on both OSes
+- [x] [P18a-T01] Split the ubuntu leg: `test (ubuntu-latest)` builds and runs the tests and the P05 `slow` tests; `lints and release (ubuntu-latest)` runs the lints and the V7 release check in parallel
+- [x] [P18a-T02] `CARGO_PROFILE_DEV_DEBUG: line-tables-only` for the dev and test builds (smaller, faster links and caches; backtraces keep file:line)
+- [x] [P18a-T03] `Swatinem/rust-cache` saves only on `main`; PR runs restore `main`'s cache and skip the 15–57 s save (PR-scoped caches are not reusable by other PRs)
+- [x] [P18a-TS01] The PR's CI runs the same tests as before: nextest's "Starting N tests across M binaries" counts match `main` on both OSes, doctests and V7 run on both OSes
       PR #28: ubuntu 1173 tests / 72 binaries and 137 `slow` / 31 binaries; macOS 1176 / 72; V7 passes on both. Runners: ubuntu 2 cores, macOS 5 cores.
 - [x] Regression Test Status: PR #28 CI green. Wall-clock 4.4 min cold (no cache), 2.2 min warm (was 4.7–6.2 min).
 
@@ -872,6 +874,196 @@ obj_21  refused  BROT504:submodule-unpushed-commits  (1 commit in modules/lib)
 - [x] [P18-T01] Extend `continued` in `crates/core/src/service/hook.rs` per harness; contract §2 and design §10.3
 - [x] [P18-T02] Plugin (bitrot-sanitation-skill): OpenCode module sends `clearedFrom`; plugin release (hook-file change: release notes must flag it only if declarations change)
       Done 2026-11-26: plugin v0.1.1 (PR #12, tag on `47fbc0c`). Sent only when exactly one other root is live in the server; hooks unchanged. Verified against brot 0.8.5: `ses_NEW continues ses_OLD` (`payload.clearedFrom`). brot v0.8.5 (PR #35, tag on `0264343`).
+
+---
+
+## [x] Project P19: Antigravity (`agy`) harness support (schema v6; shipped ahead of v0.8.5)
+*(Recorded retroactively in P20. Landed in PR #31, merge commit `39c8fcc`, merged 2026-11-25.)*
+
+**Goal/Requirement**: add first-class support for Google Antigravity (`antigravity` / `agy`) as a 5th harness across hook ingestion, context injection, attribution, schema migration, and `brot doctor`.
+- Hook events: `SessionStart` (`session-start`), `PostToolUse` (`post-tool-use`: `run_command`, `write_file`, `write_to_file`), `Stop` (`stop` → `ExecutionEnded`, keeping the session active).
+- Output contract: JSON envelope on stdout (`{"injectSteps":[{"systemMessage":{"systemMessage":"<text>"}}]}` with context, `{}` on handled events with no context).
+- Attribution via `ANTIGRAVITY_CONVERSATION_ID`; `~/.gemini` excluded from automatic file registration.
+- `brot doctor` inspects global `~/.gemini/config/hooks.json`, installed plugins `~/.gemini/config/plugins/*/hooks.json`, and workspace `<cwd>/.agents/{hooks.json,plugins/*/hooks.json}` plus `config.json` disabled flags.
+
+**Out of Scope**
+- `PreToolUse` raw-delete guard (deferred to P24).
+- Subagent hook events or `harness_pid` detection (not exposed by Antigravity).
+
+### Tests & Tasks
+- [x] [P19-TS01] Adapter, dispatcher, context-envelope, migration v6, and `doctor` fixture tests (`tests/fixtures/hooks/antigravity/`, `tests/fixtures/harness-config/antigravity/`, `tests/hook_adapters.rs`, `tests/hook_dispatch.rs`, `tests/cli_hook.rs`, `tests/cli_doctor.rs`, `tests/migrations.rs`)
+- [x] [P19-T01] `Harness::Antigravity` model, `src/migrations/006_antigravity_harness.sql`, `crates/core/src/hook/antigravity.rs`, `ANTIGRAVITY_CONVERSATION_ID` context resolution, `src/harness_config.rs`, and `docs/hook-contract.md` §2/§4/§8
+- [x] Regression Test Status: PR #31 (`39c8fcc`) CI green on Ubuntu and macOS. Companion plugin shipped in `bitrot-sanitation-skill` PR #11.
+
+### Automated Verification
+- `just all` and migration/adapter/doctor snapshots green in PR #31
+
+### Manual Verification
+- Live Antigravity plugin deployment and `brot doctor` 5/5 firing verification tracked in Completion Chain Link 3 (`OPS`).
+
+---
+
+## [x] Project P20: CLI closeout, tracking hygiene & unstarted `SessionEnd` fix (v0.8.6)
+**Goal/Requirement**: fix the Claude Code `--resume`/`--fork-session` spurious unstarted `SessionEnd` bug surfaced in PR #29, reconcile tracking/verification drift in `PROJECTS.md` and `docs/design.md` §18, close local T4 Q5 banner drift, and seed the single living handoff ledger (`docs/plans/2026-12-04-brot-completion-chain-handoff.md`) for the 8-link completion chain.
+- Unstarted `SessionEnd`: when `EventKind::SessionEnd` arrives for a `(harness, session_id)` that does not exist in `sessions`, do NOT auto-create an ended `unknown` session row; record `hook_events` with `outcome = 'ignored'` (`IgnoreReason::UnstartedSession`, `session_id = NULL`) and leave `sessions` untouched.
+- Existing sessions: `SessionEnd` for an already-registered session still revives (if `presumed-dead`), stamps `last_event_at`, and marks it `ended` (keeping the first end on repeat).
+
+**Out of Scope**
+- Changing `SubagentStop` or non-`SessionEnd` auto-create behavior.
+- Track 2 Phase 2 feature implementation (scoped below as `P21`–`P24`).
+
+### Tests & Tasks
+- [x] [P20-TS01] Unstarted `SessionEnd` (Claude Code `SessionEnd.unstarted.json`, Codex, Muse, OpenCode `session-deleted`) creates no `sessions` row, records `hook_events.outcome = 'ignored'` (`IgnoreReason::UnstartedSession`, `session_id = None`), and writes no `hook.log` line (`tests/hook_dispatch.rs`, `tests/cli_hook.rs`, `crates/core/src/hook/dispatch.rs`)
+- [x] [P20-TS02] `SessionEnd` for an already-registered session still ends it normally with `outcome = 'ok'` and `session_id = Some(id)`, and a second end keeps the first reason (`tests/hook_dispatch.rs`)
+- [x] [P20-T01] Add `IgnoreReason::UnstartedSession` and `Applied.ignored`; update `HookHandler::apply` (`EventKind::SessionEnd`), `handle()`, `tests/hook_bench.rs`, `docs/hook-contract.md`, `tests/fixtures/hooks/claude-code/README.md`, and `docs/design.md` §10.3
+- [x] [P20-T02] Seed `docs/plans/2026-12-04-brot-completion-chain-handoff.md`, disambiguate `P18a`/`P18`, record `P19`/`P20`, scope `P21`–`P24`, refresh `docs/design.md` §18 (`V2`, `V4`, `V5`, `V9`), and add superseded banner to `~/c/prompts/T3-output/requirements.md` (T4 Q5)
+- [x] [P20-T03] Bump workspace version `0.8.5` → `0.8.6`, run `make check`, `just all`, and `just test-slow`, merge PR, tag `v0.8.6`, reinstall `~/.cargo/bin/brot`
+- [x] Regression Test Status: `make check`, `just all`, `just test-slow` green.
+
+### Deliverable
+```bash
+$ brot --version
+brot 0.8.6
+$ brot hook claude-code session-end < tests/fixtures/hooks/claude-code/SessionEnd.unstarted.json
+# exits 0, creates 0 sessions rows, records hook_events(outcome='ignored', session_id=NULL)
+```
+
+### Automated Verification
+- `make check`, `just all`, and `just test-slow` pass with 0 warnings and all snapshots green
+
+### Manual Verification
+- Verify `brot --version` prints `brot 0.8.6` after `cargo install --path ~/c/bitrot-sanitation --locked`
+
+---
+
+## [ ] Project P21: Post-compaction context (`SL-04`) & machine-readable capabilities (`DEP-08`/`DS-03`)
+**Goal/Requirement**: re-inject bounded session context on `brot hook <harness> post-compact` so agents remember tracked objects and blockers after context compaction without changing any existing hook declaration (`HC-06a`), and expose a machine-readable capabilities/schema block in `brot --version -o json` so plugins can check feature support cleanly (`DEP-08`, `DS-03`).
+- Requirements: T4 `SL-04`, `DEP-08`, `DS-03`; CLI `FR-STAT-7`, `NFR-3`.
+- Post-compaction output: render a bounded context summary (same 4,096-byte / 25-line / 200-char sanitization rules as `session-start`, including active/blocked related objects and open blockers) using each harness's `PostCompact` / context envelope (`hookSpecificOutput` with `hookEventName: "PostCompact"` on Claude Code/Codex/Muse, `{"context": "..."}` on OpenCode; empty when nothing to report). Never spawn a background network refresh on `post-compact` (`NFR-2`).
+- Version JSON: extend `brot --version -o json` with additive fields (`schema_version` and `capabilities`, e.g., `["post-compact-context"]`) while keeping existing `version`, `commit`, and `built` fields backwards-compatible.
+
+**Out of Scope**
+- Changing existing hook commands in `bitrot-sanitation-skill` (hooks already declare `post-compact`).
+- Storing or enforcing cleanup policy (P22) or pre-tool guard (P24).
+
+### Tests & Tasks
+- [ ] [P21-TS01] `post-compact` with related active/blocked objects or cleared/open blockers emits bounded context for Claude Code, Codex, Muse, and OpenCode, never starts a background refresh, and stays within the 4,096-byte / 25-line cap
+- [ ] [P21-TS02] `post-compact` with no related objects or blockers emits nothing (empty stdout) and still stamps `last_event_at`
+- [ ] [P21-TS03] `post-compact` rendering failure skips context and commits `last_event_at` (`outcome = ok`, code-only line in `hook.log`), matching `session-start` fail-open semantics
+- [ ] [P21-TS04] `brot --version -o json` includes `version`, `commit`, `built`, `schema_version`, and `capabilities` (snapshot + schema test)
+- [ ] [P21-T01] Render post-compaction FYI context in `crates/core/src/service/fyi.rs` and dispatch it on `EventKind::Compacted` in `crates/core/src/service/hook.rs` + `crates/core/src/hook/output.rs`
+- [ ] [P21-T02] Add `schema_version` and `capabilities` to `brot --version -o json` (`crates/cli/src/lib.rs`, `src/main.rs`) and update snapshots
+- [ ] [P21-T03] Update `docs/hook-contract.md` (§2, §4), `docs/design.md` (§10, §12.1, §15), and the chain handoff ledger
+- [ ] Regression Test Status
+
+### Automated Verification
+- `make check`, `just all`, and `just test-slow` pass
+
+### Manual Verification
+- `brot --version -o json` prints valid JSON with `schema_version` and `capabilities`
+
+---
+
+## [ ] Project P22: Configurable stored cleanup policy (`C-2`/`D-3`/`SK-17`/`SK-18`/`DEP-14`/`DEP-15`)
+**Goal/Requirement**: reopen `D-3` (owner authorization 2026-12-04, Q1.B) to store a configurable cleanup policy in layered `brot_config.toml`, classify clean-plan checks into explicit risk levels (`low`, `soft-risk`, `hard-stop`), expose the effective policy to agents and humans, and enforce it in `brot object clean`.
+- Requirements: T4 `C-2`, `SK-17`, `SK-18`, `DEP-14`, `DEP-15`; CLI `FR-DEL-8`, `FR-DEL-9`, design §9 & §13.
+- Policy spectrum (`[clean] policy`): `confirm-each`, `confirm-batch`, `auto-low-risk`, `auto`, `direct` (preserve current default autonomy semantics where clean checks pass, or document exact default clearly in config/docs).
+- Layer safety (`§13`): a project config file (`.brot/brot_config.toml`) may tighten policy (more confirmation) but MUST NOT loosen policy beyond the user/system layer (`BROT203`, exit 2), because cloned repos can carry project config.
+- Risk classes (`DEP-15`): every clean plan (`--dry-run` / JSON / table) reports each check's risk class (`low`, `soft-risk`, `hard-stop` — deny-list / never-overridable refusals are always `hard-stop`) plus the effective cleanup policy.
+- Enforcement: `brot object clean` enforces the effective policy for agent/hook/unattributed callers (requiring human confirmation/consent or `--on-behalf-of user` / explicit human confirmation as dictated by the policy, refusing with `BROT205` / `BROT402` when policy forbids autonomous execution) while keeping `deny` hard-stops never overridable.
+- Policy inspection: expose effective policy and source layer via `brot config show` (or `brot doctor` / clean plan JSON) with `--json`.
+
+**Out of Scope**
+- Selectable soft-delete modes for worktrees, branches, and PRs (P23).
+- Pre-tool raw-delete guard (P24).
+
+### Tests & Tasks
+- [ ] [P22-TS01] Config parsing & merge tests for `[clean] policy` (`confirm-each`, `confirm-batch`, `auto-low-risk`, `auto`, `direct`), invalid values (`BROT203`), and project-layer loosening refusal (`BROT203`) while allowing project-layer tightening
+- [ ] [P22-TS02] Clean-plan risk classification tests: every plan entry carries `risk_class` (`low`, `soft-risk`, `hard-stop`) and `effective_policy` in JSON and human output
+- [ ] [P22-TS03] Policy enforcement tests in `brot object clean`: `confirm-each` / `confirm-batch` require explicit consent; `auto-low-risk` permits clean zero-risk items autonomously and gates `soft-risk`; `auto` / `direct` follow documented risk rules; `hard-stop` is never bypassed
+- [ ] [P22-TS04] `brot config show` (or policy inspection subcommand) JSON + table snapshots showing effective policy, layer source, and safety defaults
+- [ ] [P22-TS05] Advertise `"cleanup-policy"` in `brot --version -o json` `capabilities`
+- [ ] [P22-T01] Extend `Config` (`crates/core/src/config.rs`) with `[clean] policy` + strict ordering check against project-layer loosening
+- [ ] [P22-T02] Add risk classification and policy metadata to clean planning (`crates/core/src/clean/plan.rs`, `crates/core/src/clean/model.rs`)
+- [ ] [P22-T03] Enforce policy in `crates/core/src/service/clean.rs` and `crates/cli/src/clean.rs`; add policy inspection surface in CLI
+- [ ] [P22-T04] Update `docs/design.md` (§9, §12, §13, §15), `docs/requirements.md` (note D-3 Phase 2 amendment), and the chain handoff ledger
+- [ ] Regression Test Status
+
+### Automated Verification
+- `make check`, `just all`, and `just test-slow` pass
+
+### Manual Verification
+- Inspect `brot object clean --dry-run -o json` and verify `effective_policy` and `risk_class` fields
+
+---
+
+## [ ] Project P23: Selectable soft-delete modes beyond local files (`C-4`/`D-4`/`SK-21`/`SK-22`/`DEP-16`)
+**Goal/Requirement**: reopen `D-4` (owner authorization 2026-12-04, Q1.B) to support selectable soft-delete modes for non-file object types (`worktree`: `archive`, local `branch`: `backup-ref`, `pr`: `close` keeping branch) plus `brot object restore` for archived worktrees and backed-up branches.
+- Requirements: T4 `C-4`, `SK-21`, `SK-22`, `DEP-16`; CLI `FR-DEL-4`, `FR-DEL-10`, `FR-DEL-11`, design §6.2 & §9.5.
+- Worktree `archive` mode (`--mode archive` or `[delete.mode-by-type] worktree = "archive"`): before removing the linked worktree, pin HEAD under `refs/brot/backup/<object-id>` AND capture staged/unstaged diff patch plus any untracked files into a `brot`-managed archive bundle inside the quarantine area, recording an archive/quarantine row so `brot object restore <id>` recreates the worktree at its original path and reapplies the archived state (refusing with `BROT507` if the target path is occupied).
+- Local-branch `backup-ref` mode (`--mode backup-ref` or `[delete.mode-by-type] branch = "backup-ref"`): explicitly pin the branch head under `refs/brot/backup/<object-id>` before deleting the local ref, record the backup ref metadata so `brot object restore <id>` recreates `refs/heads/<name>` from `refs/brot/backup/<object-id>` (refusing with `BROT507` if the branch already exists).
+- PR `close` mode (`--mode close` or `[delete.mode-by-type] pr = "close"`): close an open PR via `gh pr close` while explicitly preserving its remote head branch (no `--delete-branch`), recording the preserved branch name in the action log and clean output.
+- Project-layer safety (`§13`): disallow `hard` in project config as before; allow soft modes (`archive`, `backup-ref`, `close`) per type; reject invalid type/mode combinations with `BROT201`/`BROT203`.
+
+**Out of Scope**
+- Remote-branch deletion (`P11` stays retired `[-]`).
+- Cross-volume file copy (`P10` stays retired `[-]`).
+- Pre-tool raw-delete guard (P24).
+
+### Tests & Tasks
+- [ ] [P23-TS01] Config and `--mode` resolution tests: valid modes per object type (`file`/`directory`: `quarantine`/`trash`/`hard`; `worktree`: `archive`/`hard`; local `branch`: `backup-ref`/`hard`; `pr`: `close`), invalid type/mode pairs fail with `BROT201`/`BROT203`
+- [ ] [P23-TS02] Worktree `archive` + `brot object restore` end-to-end test on real git (`slow`): captures HEAD backup ref, uncommitted diff, and untracked files; removes worktree; `brot object restore` recreates worktree and restores working tree state; refuses `BROT507` if path occupied
+- [ ] [P23-TS03] Local-branch `backup-ref` + `brot object restore` end-to-end test on real git: deletes local branch while keeping `refs/brot/backup/<id>`, `brot object restore` recreates branch at exact SHA and refuses `BROT507` if branch already exists
+- [ ] [P23-TS04] PR `close` mode test (fake `ForgePort`): closes open PR without deleting remote branch and records the preserved branch ref in plan/outcome JSON
+- [ ] [P23-TS05] Advertise `"soft-delete-modes"` in `brot --version -o json` `capabilities`
+- [ ] [P23-T01] Extend `DeleteMode` and `clean::mode::resolve` for `archive`, `backup-ref`, and `close` (`crates/core/src/clean/mode.rs`, `crates/core/src/config.rs`)
+- [ ] [P23-T02] Implement worktree archive capture & restore (`crates/core/src/clean/effects/worktree.rs`, `crates/core/src/service/quarantine.rs`, schema migration if archive metadata needs a column/table)
+- [ ] [P23-T03] Implement local-branch `backup-ref` restore and PR `close` (keep branch) mode handling (`crates/core/src/clean/effects/branch.rs`, `crates/core/src/clean/effects/pr.rs`, `crates/core/src/service/clean.rs`)
+- [ ] [P23-T04] Update `docs/design.md` (§6.2, §9.5, §13, §15), `docs/requirements.md` (note D-4 Phase 2 amendment), and the chain handoff ledger
+- [ ] Regression Test Status
+
+### Automated Verification
+- `make check`, `just all`, and `just test-slow` pass (including real-git worktree archive/restore and branch backup-ref/restore tests)
+
+### Manual Verification
+- Archive and restore a scratch linked worktree and a scratch local branch using `brot object clean --mode archive` / `--mode backup-ref` and `brot object restore`
+
+---
+
+## [ ] Project P24: Pre-tool raw-delete guard (`FR-HOOK-16`/`Q-GUARD`/`DEP-10`/`OOS-3`, v0.9.0)
+**Goal/Requirement**: implement an optional, configurable pre-tool raw-delete guard inside the already-declared `brot hook <harness> pre-tool` entry point (zero Codex/Muse hook text change, preserving `HC-06a`), plus Antigravity `PreToolUse` JSON decision output support, staying strictly within the 100 ms p95 tool-hook latency budget, and cut `v0.9.0`.
+- Requirements: T4 `HC-07a`, `DEP-10`; CLI `FR-HOOK-7`, `FR-HOOK-16`, `Q-GUARD`, `OOS-3`.
+- Guard config (`[guard] mode = "off" | "warn" | "block"`, default `"off"`):
+  - `off` (default): preserve v1 pass-through behavior (`ignored` / no output; `{}` / allow on Antigravity) so existing users see zero surprises until opted in.
+  - `warn`: detect raw destructive shell commands targeting tracked objects or brot-managed/deny-listed paths (`rm -rf`, `git worktree remove`, `git branch -D`, `gh pr close`, etc.) and emit a non-blocking harness-native warning / `additionalContext` instructing the agent to use `brot object clean <id>`.
+  - `block`: emit the harness-native pre-tool deny/block JSON envelope naming the matched object ID(s) or protected path and the exact `brot object clean` command, while keeping exit code 0 (`FR-HOOK-8`) and staying fail-open on DB/config errors.
+  - Project-layer safety (`§13`): a project `.brot/brot_config.toml` may tighten guard mode (`off → warn → block`) or leave it unset, but MUST NOT weaken `[guard] mode` below the user/system layer (`BROT203`, exit 2).
+- Scope & performance: parse raw-delete commands using the pure `core::recognize` shell scanner (no external process spawns on the fast path when no destructive verb is present; p95 < 100 ms verified in `tests/hook_bench.rs`).
+- Release `v0.9.0`: bump workspace version to `0.9.0`, update `capabilities` (`"pre-tool-guard"`), merge via `pr-merge-flow`, tag `v0.9.0`, reinstall `~/.cargo/bin/brot`, and spawn Link 8 (`S02`).
+
+**Out of Scope**
+- Modifying hook declarations in `bitrot-sanitation-skill` (handled in Link 8 `S02`; Claude Code, Codex, Muse, and OpenCode already invoke `brot hook <h> pre-tool`).
+- Blocking non-destructive commands or adding network calls to hooks (`NFR-2`).
+
+### Tests & Tasks
+- [ ] [P24-TS01] Pure shell raw-delete detector tests (`crates/core/src/recognize/`): recognizes `rm`, `git worktree remove`, `git branch -d/-D`, `gh pr close` against tracked objects and deny-listed paths; ignores safe commands (`ls`, `git status`, `brot object clean`, echo/quoted strings)
+- [ ] [P24-TS02] Config `[guard] mode` (`off`/`warn`/`block`, default `off`) tests: invalid values rejected (`BROT203`), project-layer weakening rejected (`BROT203`), project-layer tightening allowed
+- [ ] [P24-TS03] Hook dispatcher + harness output envelope tests for `pre-tool` across Claude Code, Codex, Muse, OpenCode, and Antigravity (`PreToolUse` decision JSON) in `off`, `warn`, and `block` modes, plus fail-open behavior when DB/config is unavailable
+- [ ] [P24-TS04] Performance budget test (`tests/hook_bench.rs` `slow`): `pre-tool` p95 < 100 ms on both benign commands and guarded destructive commands
+- [ ] [P24-TS05] Advertise `"pre-tool-guard"` in `brot --version -o json` `capabilities`
+- [ ] [P24-T01] Add `[guard] mode` to layered config (`crates/core/src/config.rs`) and `EventKind::PreToolUse` parsing across adapters (`claude_code`, `codex`, `muse`, `opencode`, `antigravity`)
+- [ ] [P24-T02] Implement pure raw-delete command recognizer + store match against tracked objects and deny list (`crates/core/src/recognize/`, `crates/core/src/service/hook.rs`)
+- [ ] [P24-T03] Render per-harness pre-tool warn/block envelopes (`crates/core/src/hook/output.rs`) and update `docs/hook-contract.md` & `docs/design.md`
+- [ ] [P24-T04] Bump workspace version to `0.9.0`, update chain handoff ledger, run `make check`, `just all`, `just test-slow`, merge PR, tag `v0.9.0`, and reinstall `~/.cargo/bin/brot`
+- [ ] Regression Test Status
+
+### Automated Verification
+- `make check`, `just all`, and `just test-slow` (including `hook_bench` p95 < 100 ms) pass
+
+### Manual Verification
+- Test `brot hook claude-code pre-tool` and `brot hook antigravity pre-tool` with `[guard] mode = "warn"` and `"block"` against a scratch registered object
+
+---
 
 ## [x] Project P17: Interactive and Codex-only hook captures (v0.8.4)
 **Goal/Requirement**: replace the documented-only payloads with captured ones, so the adapters are checked against what each harness really sends. Moved from P04-TS01 (owner decision 2026-11-23).

@@ -11,8 +11,8 @@ use bitrot_sanitation_core::fakes::{
     FakeFs, FakeGit, FakeHarnessRecords, FakeLiveness, FakeProcesses, FakeRefresh, FakeRepo,
     FixedClock,
 };
-use bitrot_sanitation_core::hook::HookEnv;
 use bitrot_sanitation_core::hook::dispatch::{HookReport, HookRequest, handle};
+use bitrot_sanitation_core::hook::{HookEnv, IgnoreReason};
 use bitrot_sanitation_core::model::{
     Harness, HookOutcome, Liveness, ObjectRow, RegistrationRow, SessionLinkRow, SessionRow, Source,
     StartSource, Status, StatusUpdate,
@@ -1660,4 +1660,124 @@ fn p18_opencode_cleared_from_links_continues() {
         &HookEnv::default(),
     );
     assert!(continues(&w).is_empty());
+}
+
+// ---- P20: unstarted SessionEnd ignored without creating a session row -------
+
+#[test]
+fn p20_ts01_unstarted_session_end_is_ignored_without_creating_a_session() {
+    // Claude Code's captured `--resume` / `--fork-session` unstarted SessionEnd
+    // must not pollute `sessions` with an ended `unknown` session row.
+    let w = World::new();
+    let r = w.fixture(
+        Harness::ClaudeCode,
+        "session-end",
+        "claude-code/SessionEnd.unstarted.json",
+    );
+    assert_eq!(r.outcome, HookOutcome::Ignored);
+    assert_eq!(r.ignored, Some(IgnoreReason::UnstartedSession));
+    assert!(r.recorded);
+    assert!(
+        !r.needs_log(),
+        "ignored unstarted end must not spam hook.log"
+    );
+    assert!(
+        w.sessions().is_empty(),
+        "no bogus ended unknown session created"
+    );
+    let events = read(&w.store, |r| r.hook_events()).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].harness, Harness::ClaudeCode);
+    assert_eq!(events[0].event, "session-end");
+    assert_eq!(events[0].outcome, HookOutcome::Ignored);
+    assert_eq!(events[0].session_id, None);
+
+    // Same rule for other harnesses (Codex, Muse, OpenCode session-deleted)
+    // and while leaving pre-existing sessions untouched.
+    start(&w, Harness::ClaudeCode, "real-session", "startup");
+    let before = w.sessions();
+    for (harness, event, payload) in [
+        (
+            Harness::Codex,
+            "session-end",
+            br#"{"session_id":"never-started-codex","reason":"other"}"#.as_slice(),
+        ),
+        (
+            Harness::Muse,
+            "session-end",
+            br#"{"session_id":"never-started-muse","reason":"other"}"#.as_slice(),
+        ),
+        (
+            Harness::OpenCode,
+            "session-deleted",
+            br#"{"data":{"sessionID":"never-started-oc"}}"#.as_slice(),
+        ),
+    ] {
+        let r = w.hook(harness, event, payload, &HookEnv::default());
+        assert_eq!(r.outcome, HookOutcome::Ignored, "{harness} {event}");
+        assert_eq!(
+            r.ignored,
+            Some(IgnoreReason::UnstartedSession),
+            "{harness} {event}"
+        );
+        assert!(r.recorded);
+        assert!(!r.needs_log());
+    }
+    assert_eq!(
+        w.sessions(),
+        before,
+        "existing sessions untouched and no new rows added"
+    );
+}
+
+#[test]
+fn p20_ts02_session_end_still_ends_already_registered_sessions() {
+    // Session registered via SessionStart still ends normally.
+    let w = World::new();
+    w.fixture(
+        Harness::ClaudeCode,
+        "session-start",
+        "claude-code/SessionStart.json",
+    );
+    // An interleaved unstarted SessionEnd for a different ID is ignored and
+    // does not disturb the active session.
+    let unstarted = w.fixture(
+        Harness::ClaudeCode,
+        "session-end",
+        "claude-code/SessionEnd.unstarted.json",
+    );
+    assert_eq!(unstarted.outcome, HookOutcome::Ignored);
+    assert_eq!(w.sessions().len(), 1);
+    assert_eq!(
+        w.session(Harness::ClaudeCode, CC_ID).liveness,
+        Liveness::Active
+    );
+
+    let ended = w.fixture(
+        Harness::ClaudeCode,
+        "session-end",
+        "claude-code/SessionEnd.json",
+    );
+    assert_eq!(ended.outcome, HookOutcome::Ok);
+    assert_eq!(ended.ignored, None);
+    let s = w.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(s.liveness, Liveness::Ended);
+    assert_eq!(s.end_reason.as_deref(), Some("other"));
+    let events = read(&w.store, |r| r.hook_events()).unwrap();
+    assert_eq!(events.last().unwrap().outcome, HookOutcome::Ok);
+    assert_eq!(events.last().unwrap().session_id, Some(s.id));
+
+    // A second SessionEnd on the same already-ended session is still `ok`
+    // and keeps the original end reason.
+    let second = w.hook(
+        Harness::ClaudeCode,
+        "session-end",
+        format!(r#"{{"session_id":"{CC_ID}","reason":"logout"}}"#).as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(second.outcome, HookOutcome::Ok);
+    assert_eq!(
+        w.session(Harness::ClaudeCode, CC_ID).end_reason.as_deref(),
+        Some("other")
+    );
 }

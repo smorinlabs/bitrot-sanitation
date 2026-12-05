@@ -197,6 +197,10 @@ pub enum IgnoreReason {
     /// A shell tool whose command is not a string (an argument array, or
     /// absent).
     UnreadableCommand,
+    /// A `SessionEnd` arrived for a session that `brot` has never seen
+    /// (for example Claude Code's spurious `SessionEnd` on `--resume` or
+    /// `--fork-session`, P20).
+    UnstartedSession,
 }
 
 impl Ignored {
