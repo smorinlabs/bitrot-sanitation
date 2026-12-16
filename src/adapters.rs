@@ -357,7 +357,15 @@ impl bitrot_sanitation_core::ports::ForgeEffects for GhCli {
             .ok_or_else(|| ForgeFailure::Tool(format!("gh pr view {url} printed no PR state")))
     }
 
+    fn pr_info(&self, url: &str) -> Result<bitrot_sanitation_core::ports::PrInfo, ForgeFailure> {
+        let out = self.effect(&["pr", "view", "--json", "state,headRefName", "--", url])?;
+        parse_pr_info(&out.stdout)
+            .ok_or_else(|| ForgeFailure::Tool(format!("gh pr view {url} printed no PR state")))
+    }
+
     fn pr_close(&self, url: &str) -> Result<(), ForgeFailure> {
+        // Explicitly never pass `--delete-branch` / `-d`: PR `close` mode
+        // preserves the remote head branch (P23).
         self.effect(&["pr", "close", "--", url]).map(drop)
     }
 }
@@ -417,13 +425,24 @@ fn gh_failure(shown: &str, code: i32, stderr: &[u8]) -> ForgeFailure {
 
 /// `{"state": "OPEN" | "MERGED" | "CLOSED"}`.
 fn parse_pr_state(stdout: &[u8]) -> Option<PrState> {
+    parse_pr_info(stdout).map(|i| i.state)
+}
+
+/// `{"state": "OPEN" | "MERGED" | "CLOSED", "headRefName": "..."}`.
+fn parse_pr_info(stdout: &[u8]) -> Option<bitrot_sanitation_core::ports::PrInfo> {
     let v: serde_json::Value = serde_json::from_slice(stdout).ok()?;
-    match v.get("state").and_then(serde_json::Value::as_str)? {
-        "OPEN" => Some(PrState::Open),
-        "MERGED" => Some(PrState::Merged),
-        "CLOSED" => Some(PrState::Closed),
-        _ => None,
-    }
+    let state = match v.get("state").and_then(serde_json::Value::as_str)? {
+        "OPEN" => PrState::Open,
+        "MERGED" => PrState::Merged,
+        "CLOSED" => PrState::Closed,
+        _ => return None,
+    };
+    let head_ref = v
+        .get("headRefName")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(bitrot_sanitation_core::ports::PrInfo { state, head_ref })
 }
 
 impl ForgePort for GhCli {

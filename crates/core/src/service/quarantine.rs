@@ -9,6 +9,9 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::{Actor, Services, require_object};
+use crate::clean::effects::worktree_archive;
+use crate::clean::git::branch as git_branch;
+use crate::clean::git::refs::{self, RefUpdate, TxOutcome};
 use crate::clean::quarantine::capture::{self, rename_back};
 use crate::clean::quarantine::delete::{self, Hooks, delete_attempt};
 use crate::clean::quarantine::identity::{self, Evidence};
@@ -78,6 +81,57 @@ pub struct PurgeReport {
     /// needs, left for a person.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<PathBuf>,
+}
+
+/// Extract `(backup_ref, sha)` from the `detail` JSON of a completed local-branch
+/// `Action::Clean`. Returns `None` if the clean had no backup ref (for example
+/// `--mode hard`).
+fn extract_branch_backup_ref(detail: &str) -> Option<(String, String)> {
+    let v: serde_json::Value = serde_json::from_str(detail).ok()?;
+    if let Some(first) = v
+        .get("backup_refs")
+        .and_then(|b| b.as_array())
+        .and_then(|a| a.first())
+    {
+        let name = first
+            .get("name")
+            .or_else(|| first.get("ref"))
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty());
+        let sha = first
+            .get("sha")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty());
+        if let (Some(name), Some(sha)) = (name, sha) {
+            return Some((name.to_owned(), sha.to_owned()));
+        }
+    }
+    if let Some(effects) = v.get("effects").and_then(|e| e.as_array()) {
+        for e in effects {
+            if e.get("effect").and_then(|s| s.as_str()) == Some("GitBranchDeleteLocal")
+                && let Some(d) = e.get("detail")
+            {
+                let name = d
+                    .get("backup_ref")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty());
+                let sha = d
+                    .get("sha")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty());
+                if let (Some(name), Some(sha)) = (name, sha) {
+                    return Some((name.to_owned(), sha.to_owned()));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_released_clean(detail: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(detail)
+        .ok()
+        .is_some_and(|v| v.get("outcome").and_then(|o| o.as_str()) == Some("released"))
 }
 
 fn held_item(row: &QuarantineRow, env: &crate::clean::CleanEnv) -> HeldItem {
@@ -173,7 +227,16 @@ impl Services<'_> {
             Ok((require_object(r, id)?, r.live_quarantine_item(id)?))
         })?;
         if object.status == Status::Cleaning {
+            if object.type_key == "worktree" {
+                return Err(cleaning_refused(
+                    id,
+                    "is a worktree archive clean in progress",
+                ));
+            }
             return self.restore_crashed(caller, id, row, ports);
+        }
+        if row.is_none() && object.type_key == "branch" {
+            return self.restore_local_branch(caller, &object, ports);
         }
         let row = row
             .filter(|r| r.state == QuarantineState::Held)
@@ -194,6 +257,9 @@ impl Services<'_> {
                 "quarantine row {} of {id} has an unfinished restore; run 'brot doctor --fix --object {id}' first",
                 row.id
             )));
+        }
+        if object.type_key == "worktree" {
+            return self.restore_worktree_archive(caller, id, row, ports);
         }
         let at: &dyn FsAtPort = ports.fs;
         let proved = identity::prove(&row, at, ports.env)?;
@@ -334,9 +400,247 @@ impl Services<'_> {
         self.finish_attempt(&row, &place, attempt, proved.object, ports);
         Ok(super::Restored {
             id,
-            item: row.id,
+            item: Some(row.id),
             original_path: row.original_path.clone(),
-            area: place.kind,
+            area: Some(place.kind),
+            backup_ref: None,
+        })
+    }
+
+    /// Restore a `held` worktree archive bundle (`worktree` `archive` mode, P23).
+    fn restore_worktree_archive(
+        &self,
+        caller: &Caller,
+        id: ObjectId,
+        row: QuarantineRow,
+        ports: &CleanPorts<'_>,
+    ) -> Result<super::Restored, BrotError> {
+        let at: &dyn FsAtPort = ports.fs;
+        let proved = identity::prove(&row, at, ports.env)?;
+        let attempt = match (proved.evidence, proved.attempt) {
+            (Evidence::ItemPresent, Some(a)) => a,
+            (Evidence::Unavailable(why), _) => {
+                return Err(changed(format!(
+                    "the evidence of {id}'s quarantine row is unavailable: {why}"
+                )));
+            }
+            _ => {
+                return Err(changed(format!(
+                    "the archive of {id} is not in its attempt directory {}; run 'brot doctor --fix --object {id}'",
+                    proved.place.attempt_dir().display()
+                )));
+            }
+        };
+        let place = proved.place;
+        let item_path = place.item_path();
+        let item_dir = attempt
+            .open_at(OsStr::new(ITEM_DIR))
+            .map_err(|e| io_err(&place.item_dir(), &e))?;
+        let (bundle, prep) = worktree_archive::prepare_restore(&place, &item_dir, ports)?;
+        if let Some(code) = ports.signals.pending() {
+            return Err(BrotError::new(code, "interrupted; nothing was restored"));
+        }
+        let _defer = ports.signals.defer();
+        let now = self.now();
+        store::write(self.store, |tx| {
+            if let Some(other) =
+                contained::lies_under(&prep.worktree_path, &contained::cleaning_roots(tx)?)
+            {
+                return Err(BrotError::new(
+                    ErrorCode::CleanClaimRefused,
+                    format!(
+                        "{} lies under the roots of {other}, which is cleaning",
+                        prep.worktree_path.display()
+                    ),
+                ));
+            }
+            tx.set_quarantine_marker(row.id, QuarantineMarker::RestoreStarted, Some(&now))
+        })?;
+        ports.checkpoints.reach(Checkpoint::AfterRestoreStarted);
+        if let Err((created, err)) =
+            worktree_archive::apply_restore(&prep, &bundle, &item_path, ports)
+        {
+            if !created {
+                store::write(self.store, |tx| {
+                    tx.set_quarantine_marker(row.id, QuarantineMarker::RestoreStarted, None)
+                })?;
+            }
+            return Err(err);
+        }
+        ports.checkpoints.reach(Checkpoint::AfterRestoreRename);
+        store::write(self.store, |tx| {
+            let actor = self.actor(tx, caller, &now)?;
+            tx.set_quarantine_state(row.id, QuarantineState::Restored, &now)?;
+            Self::refresh(
+                tx,
+                id,
+                Some((Status::Active, "restored from worktree archive")),
+                None,
+                true,
+                &now,
+            )?;
+            self.log(
+                tx,
+                actor,
+                Action::Restore,
+                Some(id),
+                &json!({
+                    "kind": "worktree-archive",
+                    "item": row.id.0,
+                    "from": item_path.to_string_lossy(),
+                    "to": row.original_path,
+                    "backup_ref": prep.manifest.backup_ref,
+                }),
+                &now,
+            )?;
+            Ok(())
+        })?;
+        drop(_defer);
+        drop(bundle);
+        drop(item_dir);
+        self.finish_attempt(&row, &place, attempt, proved.object, ports);
+        Ok(super::Restored {
+            id,
+            item: Some(row.id),
+            original_path: row.original_path.clone(),
+            area: Some(place.kind),
+            backup_ref: prep.manifest.backup_ref,
+        })
+    }
+
+    /// Restore a deleted local branch from its retained `refs/brot/backup/<id>/<k>`
+    /// backup ref (`branch` `backup-ref` mode, P23).
+    fn restore_local_branch(
+        &self,
+        caller: &Caller,
+        object: &crate::model::ObjectRow,
+        ports: &CleanPorts<'_>,
+    ) -> Result<super::Restored, BrotError> {
+        let id = object.id;
+        let nothing_held = || {
+            BrotError::new(
+                ErrorCode::NotFound,
+                format!("{id} has nothing held in quarantine"),
+            )
+        };
+        let locator = crate::types::Locator::from_stored(
+            "branch",
+            object.subtype.clone(),
+            &object.locator_key,
+            &object.locator_json,
+        )?;
+        if locator.fields.contains_key("remote") || object.status != Status::Cleaned {
+            return Err(nothing_held());
+        }
+        let (Some(repo), Some(branch_ref)) =
+            (locator.fields.get("repo"), locator.fields.get("ref"))
+        else {
+            return Err(nothing_held());
+        };
+        let common_dir = PathBuf::from(repo);
+        let actions = store::read(self.store, |r| r.actions(Some(id)))?;
+        // Inspect ONLY the most recent completed clean (ignoring released
+        // attempts), so a later `--mode hard` clean never falls back to an
+        // older clean's backup ref.
+        let newest_clean = actions
+            .iter()
+            .rev()
+            .find(|a| a.action == Action::Clean && !is_released_clean(&a.detail));
+        let Some((backup_ref, sha)) =
+            newest_clean.and_then(|a| extract_branch_backup_ref(&a.detail))
+        else {
+            return Err(nothing_held());
+        };
+        let at: &dyn FsAtPort = ports.fs;
+        OpenDir::open(at, &common_dir).map_err(|e| {
+            changed(format!(
+                "repository {} is not accessible: {e}",
+                common_dir.display()
+            ))
+        })?;
+        match refs::read_ref(&common_dir, &backup_ref, ports.git)? {
+            Some(found) if found == sha => {}
+            Some(found) => {
+                return Err(changed(format!(
+                    "backup ref {backup_ref} points at {found}, not {sha}; nothing was restored"
+                )));
+            }
+            None => {
+                return Err(changed(format!(
+                    "backup ref {backup_ref} no longer exists in {}; nothing was restored",
+                    common_dir.display()
+                )));
+            }
+        }
+        if git_branch::is_symbolic(&common_dir, branch_ref, ports.git)?.is_some()
+            || refs::read_ref(&common_dir, branch_ref, ports.git)?.is_some()
+        {
+            return Err(BrotError::new(
+                ErrorCode::TargetMoved,
+                format!("{branch_ref} already exists; nothing was restored"),
+            ));
+        }
+        if let Some(code) = ports.signals.pending() {
+            return Err(BrotError::new(code, "interrupted; nothing was restored"));
+        }
+        let _defer = ports.signals.defer();
+        let outcome = refs::transaction_outcome(
+            &common_dir,
+            &[RefUpdate::Create {
+                name: branch_ref.clone(),
+                new: sha.clone(),
+            }],
+            ports.git,
+        );
+        match outcome {
+            TxOutcome::Committed => {}
+            TxOutcome::Aborted(e) => {
+                if refs::read_ref(&common_dir, branch_ref, ports.git)?.is_some() {
+                    return Err(BrotError::new(
+                        ErrorCode::TargetMoved,
+                        format!("{branch_ref} already exists; nothing was restored"),
+                    ));
+                }
+                return Err(e);
+            }
+            TxOutcome::Uncertain(e) => match refs::read_ref(&common_dir, branch_ref, ports.git)? {
+                Some(v) if v == sha => {}
+                _ => return Err(e),
+            },
+        }
+        let now = self.now();
+        store::write(self.store, |tx| {
+            let actor = self.actor(tx, caller, &now)?;
+            Self::refresh(
+                tx,
+                id,
+                Some((Status::Active, "restored from backup ref")),
+                None,
+                true,
+                &now,
+            )?;
+            self.log(
+                tx,
+                actor,
+                Action::Restore,
+                Some(id),
+                &json!({
+                    "kind": "branch-backup-ref",
+                    "branch_ref": branch_ref,
+                    "backup_ref": backup_ref,
+                    "sha": sha,
+                }),
+                &now,
+            )?;
+            Ok(())
+        })?;
+        drop(_defer);
+        Ok(super::Restored {
+            id,
+            item: None,
+            original_path: branch_ref.clone(),
+            area: None,
+            backup_ref: Some(backup_ref),
         })
     }
 
@@ -459,9 +763,10 @@ impl Services<'_> {
         self.sweep_after(&row, ports);
         Ok(super::Restored {
             id,
-            item: row.id,
+            item: Some(row.id),
             original_path: row.original_path.clone(),
-            area,
+            area: Some(area),
+            backup_ref: None,
         })
     }
 

@@ -251,9 +251,11 @@ impl Run<'_, '_> {
             commands: &row.commands,
         };
         let machine_id = store::read(svc.store, |r| r.machine_id())?;
+        let remote_branch = t.key() == "branch" && stored.fields.contains_key("remote");
         let mode = mode::resolve(
             self.req.mode,
             t.key(),
+            remote_branch,
             self.req.config,
             self.ports.trash.supported(),
         )?;
@@ -789,6 +791,9 @@ impl Run<'_, '_> {
         detail.insert("policy".to_owned(), json!(self.req.config.clean.policy));
         detail.insert("risk_class".to_owned(), json!(p.view.risk_class));
         detail.insert("cleared".to_owned(), json!(p.approved.cleared));
+        if let Some(branch) = &p.approved.plan.lists.preserved_branch {
+            detail.insert("preserved_branch".to_owned(), json!(branch));
+        }
         detail.entry("backup_refs").or_insert_with(|| {
             json!(
                 p.approved

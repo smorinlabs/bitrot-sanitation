@@ -27,6 +27,9 @@ pub fn check(_obj: &ObjectView<'_>, _ports: &CheckPorts<'_>) -> Result<TypeCheck
 
 /// `GhPrClose` for an open PR, `MarkOnly` for a merged or closed one.
 ///
+/// PR `close` mode closes an open PR without deleting its remote head branch,
+/// recording the preserved branch ref in the plan and action log (`P23`).
+///
 /// # Errors
 /// `BROT102`, `BROT103` or `BROT401` from the state read.
 pub fn plan_clean(obj: &ObjectView<'_>, ports: &PlanPorts<'_>) -> Result<CleanPlan, BrotError> {
@@ -36,14 +39,24 @@ pub fn plan_clean(obj: &ObjectView<'_>, ports: &PlanPorts<'_>) -> Result<CleanPl
             format!("{} is not a pull request locator", obj.locator.display()),
         )
     })?;
-    let state = ports
+    let info = ports
         .forge
-        .pr_view(&url)
+        .pr_info(&url)
         .map_err(|f| forge_error(&format!("reading the state of {url}"), &f))?;
-    Ok(CleanPlan::only(match state {
-        PrState::Open => Effect::GhPrClose { url },
-        PrState::Merged | PrState::Closed => Effect::MarkOnly,
-    }))
+    let (effect, preserved_branch) = match info.state {
+        PrState::Open => (
+            Effect::GhPrClose {
+                url,
+                preserved_branch: info.head_ref.clone(),
+            },
+            info.head_ref,
+        ),
+        PrState::Merged | PrState::Closed => (Effect::MarkOnly, None),
+    };
+    let mut plan = CleanPlan::only(effect);
+    plan.mode = Some(crate::config::DeleteMode::Close);
+    plan.lists.preserved_branch = preserved_branch;
+    Ok(plan)
 }
 
 #[cfg(test)]
@@ -104,8 +117,14 @@ mod tests {
         let w = ContractWorld::default();
         w.forge_effects.pr(URL, PrState::Open);
         let p = plan(&w).unwrap();
-        assert_eq!(p.effects, [Effect::GhPrClose { url: URL.into() }]);
-        assert_eq!(p.mode, None);
+        assert_eq!(
+            p.effects,
+            [Effect::GhPrClose {
+                url: URL.into(),
+                preserved_branch: None,
+            }]
+        );
+        assert_eq!(p.mode, Some(crate::config::DeleteMode::Close));
         let host = RecordingHost::new();
         let out = execute(&w, p, &host).unwrap();
         assert_eq!(out.end, Some(End::Cleaned));
@@ -123,8 +142,44 @@ mod tests {
         for state in [PrState::Merged, PrState::Closed] {
             let w = ContractWorld::default();
             w.forge_effects.pr(URL, state);
-            assert_eq!(plan(&w).unwrap().effects, [Effect::MarkOnly]);
+            let p = plan(&w).unwrap();
+            assert_eq!(p.effects, [Effect::MarkOnly]);
+            assert_eq!(p.mode, Some(crate::config::DeleteMode::Close));
         }
+    }
+
+    /// P23-TS04: PR `close` mode closes an open PR without deleting its remote
+    /// head branch and records the preserved branch ref in plan and outcome.
+    #[test]
+    fn p23_ts04_pr_close_mode_preserves_remote_branch_ref() {
+        let w = ContractWorld::default();
+        w.forge_effects
+            .pr_with_head_ref(URL, PrState::Open, "feat/preserved-branch");
+        let p = plan(&w).unwrap();
+        assert_eq!(p.mode, Some(crate::config::DeleteMode::Close));
+        assert_eq!(
+            p.lists.preserved_branch.as_deref(),
+            Some("feat/preserved-branch")
+        );
+        assert_eq!(
+            p.effects,
+            [Effect::GhPrClose {
+                url: URL.into(),
+                preserved_branch: Some("feat/preserved-branch".into()),
+            }]
+        );
+        let host = RecordingHost::new();
+        let out = execute(&w, p, &host).unwrap();
+        assert_eq!(out.end, Some(End::Cleaned));
+        assert_eq!(
+            out.detail["effects"][0]["detail"]["preserved_branch"],
+            "feat/preserved-branch"
+        );
+        assert_eq!(out.detail["effects"][0]["detail"]["keep_branch"], true);
+        assert_eq!(
+            w.forge_effects.head_ref(URL).as_deref(),
+            Some("feat/preserved-branch")
+        );
     }
 
     /// P05-TS23 and step 10c: `gh` failures keep their codes.
@@ -190,7 +245,10 @@ mod tests {
             brot_version: "0.5.0",
             manifests: &[],
         };
-        let p = CleanPlan::only(Effect::GhPrClose { url: URL.into() });
+        let p = CleanPlan::only(Effect::GhPrClose {
+            url: URL.into(),
+            preserved_branch: None,
+        });
         crate::clean::effects::run(&p.approve(&[]), &cx)
     }
 

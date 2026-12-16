@@ -34,7 +34,11 @@ use crate::commands::{Call, Command};
 /// Machine-readable feature capabilities advertised by `brot --version -o json`
 /// (design §12.1, §15; T4 `DEP-08`, `DS-03`). Append-only: each Phase 2
 /// milestone adds its capability token here.
-pub const CAPABILITIES: &[&str] = &["post-compact-context", "cleanup-policy"];
+pub const CAPABILITIES: &[&str] = &[
+    "post-compact-context",
+    "cleanup-policy",
+    "soft-delete-modes",
+];
 
 /// Build facts compiled into the binary by the facade's `build.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -685,7 +689,7 @@ mod tests {
         version: "0.1.0",
         commit: "abc1234",
         built: "2026-11-13T00:00:00Z",
-        schema_version: 6,
+        schema_version: 7,
         capabilities: CAPABILITIES,
     };
 
@@ -713,7 +717,7 @@ mod tests {
         let (_, json) = run_str(&["brot", "--version", "-o", "json"]);
         assert_eq!(
             json,
-            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":6,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\"]}\n"
+            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":7,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\"]}\n"
         );
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         insta::assert_json_snapshot!("version_json", value);

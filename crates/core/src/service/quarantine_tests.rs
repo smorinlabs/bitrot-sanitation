@@ -805,7 +805,7 @@ fn ts05_another_volume_is_held_beside_the_item() {
         Evidence::ItemPresent
     );
     let r = w.restore(id).unwrap();
-    assert_eq!(r.area, AreaKind::BesideItem);
+    assert_eq!(r.area, Some(AreaKind::BesideItem));
     assert!(w.exists("/v/f"));
     assert!(
         !w.exists("/v/.brot-quarantine-501"),

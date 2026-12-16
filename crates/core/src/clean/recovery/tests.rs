@@ -710,11 +710,31 @@ fn claim_kinds_follow_the_type_and_mode() {
         Some(ClaimKind::Worktree)
     );
     assert_eq!(
+        claim_kind("worktree", Some(M::Hard), false),
+        Some(ClaimKind::Worktree)
+    );
+    assert_eq!(
+        claim_kind("worktree", Some(M::Archive), false),
+        Some(ClaimKind::WorktreeArchive)
+    );
+    assert_eq!(
         claim_kind("branch", None, false),
         Some(ClaimKind::LocalBranch)
     );
+    assert_eq!(
+        claim_kind("branch", Some(M::BackupRef), false),
+        Some(ClaimKind::LocalBranch)
+    );
+    assert_eq!(
+        claim_kind("branch", Some(M::Hard), false),
+        Some(ClaimKind::LocalBranchHard)
+    );
     assert_eq!(claim_kind("branch", None, true), None);
     assert_eq!(claim_kind("pr", None, false), Some(ClaimKind::MarkOrClose));
+    assert_eq!(
+        claim_kind("pr", Some(M::Close), false),
+        Some(ClaimKind::MarkOrClose)
+    );
     assert_eq!(
         claim_kind("custom", None, false),
         Some(ClaimKind::MarkOrClose)
@@ -750,4 +770,64 @@ fn ts26_only_a_report_lets_assume_lost_apply() {
     for a in all {
         assert!(!matches!(assume_lost(a), AssumeLost::Applies(_)), "{a:?}");
     }
+}
+
+/// P23: worktree `archive` claims release before `effect_started_at`, probe
+/// `WorktreeListed` afterwards, and finish as `quarantined` once unlisted with
+/// a verified archive row; local-branch `hard` claims release before
+/// `effect_started_at` and probe `Locate` afterwards.
+#[test]
+fn p23_worktree_archive_and_local_branch_hard_recovery() {
+    let mut wt = facts(Status::Cleaning);
+    wt.claim = Some(ClaimFacts {
+        leader: O,
+        kind: Some(ClaimKind::WorktreeArchive),
+        effect_started: false,
+        has_backup_ref: true,
+    });
+    wt.row = Some(verified());
+    assert_eq!(decide(&wt), Decision::Act(Action::Release { to: PRIOR }));
+
+    wt.claim.as_mut().unwrap().effect_started = true;
+    assert_eq!(decide(&wt), Decision::Need(Probe::WorktreeListed));
+    wt.worktree_listed = Some(RepoProbe::Yes);
+    assert_eq!(
+        decide(&wt),
+        Decision::Act(Action::Report(Stuck::WorktreeStillListed))
+    );
+    wt.worktree_listed = Some(RepoProbe::Unreadable);
+    assert_eq!(
+        decide(&wt),
+        Decision::Act(Action::Report(Stuck::RepositoryUnreadable))
+    );
+    wt.worktree_listed = Some(RepoProbe::No);
+    assert_eq!(
+        decide(&wt),
+        Decision::Act(Action::FinishQuarantined {
+            hard_not_started: false
+        })
+    );
+    wt.row = None;
+    assert_eq!(
+        decide(&wt),
+        Decision::Act(Action::EndNeedsValidation {
+            reason: NO_QUARANTINE_ROW,
+            report_attempt_dirs: true,
+        })
+    );
+
+    let mut br = facts(Status::Cleaning);
+    br.claim = Some(ClaimFacts {
+        leader: O,
+        kind: Some(ClaimKind::LocalBranchHard),
+        effect_started: false,
+        has_backup_ref: false,
+    });
+    assert_eq!(decide(&br), Decision::Act(Action::Release { to: PRIOR }));
+    br.claim.as_mut().unwrap().effect_started = true;
+    assert_eq!(decide(&br), Decision::Need(Probe::Locate));
+    br.located = Some(Located::Gone);
+    assert_eq!(decide(&br), Decision::Act(Action::FinishCleaned));
+    br.located = Some(Located::NotGone);
+    assert_eq!(decide(&br), Decision::Act(Action::Release { to: PRIOR }));
 }

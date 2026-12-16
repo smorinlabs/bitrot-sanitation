@@ -592,6 +592,32 @@ pub trait FsMutPort: FsAtPort {
     /// `AlreadyExists` when anything is at `name`, or an I/O error.
     fn create_file_at(&self, dir: DirId, name: &OsStr, bytes: &[u8]) -> io::Result<()>;
 
+    /// Like [`create_file_at`](Self::create_file_at), setting permission bits
+    /// `mode & 0o777` (not masked by `umask`).
+    ///
+    /// # Errors
+    /// `AlreadyExists` when anything is at `name`, or an I/O error.
+    fn create_file_mode_at(
+        &self,
+        dir: DirId,
+        name: &OsStr,
+        bytes: &[u8],
+        _mode: u32,
+    ) -> io::Result<()> {
+        self.create_file_at(dir, name, bytes)
+    }
+
+    /// `symlinkat(target, dir, name)`: create a symlink at `name` inside `dir`.
+    ///
+    /// # Errors
+    /// `AlreadyExists` when anything is at `name`, or an I/O error.
+    fn symlink_at(&self, _dir: DirId, _name: &OsStr, _target: &OsStr) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "symlink_at unsupported",
+        ))
+    }
+
     /// The exclusive rename (design §9.5); it never replaces anything.
     ///
     /// # Errors
@@ -777,6 +803,15 @@ impl ForgeFailure {
     }
 }
 
+/// State and optional remote head branch name read from the forge (`P23`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrInfo {
+    /// Whether the PR is open, merged, or closed.
+    pub state: PrState,
+    /// Remote head branch name (`headRefName`), when reported by the forge.
+    pub head_ref: Option<String>,
+}
+
 /// The forge calls of the clean pipeline (design §9.1 "Network").
 pub trait ForgeEffects: Send + Sync {
     /// The PR's state, read in stage 5 (`gh pr view <url> --json state`).
@@ -785,7 +820,21 @@ pub trait ForgeEffects: Send + Sync {
     /// As [`ForgeFailure`].
     fn pr_view(&self, url: &str) -> Result<PrState, ForgeFailure>;
 
-    /// Close the PR, the one network effect of step 10c (`gh pr close`).
+    /// The PR's state and optional remote head branch name (`headRefName`),
+    /// read in stage 5 for PR `close` mode (`P23`). Defaults to delegating to
+    /// [`pr_view`](Self::pr_view) with `head_ref: None`.
+    ///
+    /// # Errors
+    /// As [`ForgeFailure`].
+    fn pr_info(&self, url: &str) -> Result<PrInfo, ForgeFailure> {
+        Ok(PrInfo {
+            state: self.pr_view(url)?,
+            head_ref: None,
+        })
+    }
+
+    /// Close the PR, the one network effect of step 10c (`gh pr close`, without
+    /// deleting the remote head branch).
     ///
     /// # Errors
     /// As [`ForgeFailure`].

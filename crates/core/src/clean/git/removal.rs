@@ -5,8 +5,11 @@ use std::path::Path;
 
 use super::stale_entry;
 use super::worktree_checks::{Target, private_refs, read_head, status, submodules};
-use crate::clean::model::{BackupRef, CleanPlan, Effect, GitFootprint, PlanLists, Root};
-use crate::error::BrotError;
+use crate::clean::model::{
+    AreaKind, BackupRef, CleanPlan, Effect, GitFootprint, PlanLists, PlannedCapture, Root,
+};
+use crate::config::DeleteMode;
+use crate::error::{BrotError, ErrorCode};
 use crate::model::ObjectId;
 use crate::ports::GitRunPort;
 use crate::types::{ObjectView, PlanPorts};
@@ -14,23 +17,99 @@ use crate::types::{ObjectView, PlanPorts};
 /// `refs::next_backup_ref`, passed in so the plan can be tested alone.
 pub(crate) type NextRef = fn(&Path, ObjectId, &dyn GitRunPort) -> Result<String, BrotError>;
 
-/// The plan.
+/// The default worktree plan (P05: backup refs + `git worktree remove`, `mode: None`).
 ///
 /// # Errors
 /// As `ObjectType::plan_clean`.
 pub fn plan_clean(obj: &ObjectView<'_>, ports: &PlanPorts<'_>) -> Result<CleanPlan, BrotError> {
-    plan_with(obj, ports, super::refs::next_backup_ref)
+    plan_with_mode(obj, None, ports, super::refs::next_backup_ref)
+}
+
+/// The worktree plan for a selectable delete mode (`Archive`, `Hard`, or `None`
+/// for the default P05 removal; P23).
+///
+/// # Errors
+/// As `ObjectType::plan_clean`, or `BROT503` when `--mode archive` targets a
+/// stale entry whose directory is missing.
+pub fn plan_clean_with_mode(
+    obj: &ObjectView<'_>,
+    mode: Option<DeleteMode>,
+    ports: &PlanPorts<'_>,
+) -> Result<CleanPlan, BrotError> {
+    plan_with_mode(obj, mode, ports, super::refs::next_backup_ref)
 }
 
 /// [`plan_clean`] with the backup-ref numbering given.
+#[cfg(test)]
 pub(crate) fn plan_with(
     obj: &ObjectView<'_>,
+    ports: &PlanPorts<'_>,
+    next_ref: NextRef,
+) -> Result<CleanPlan, BrotError> {
+    plan_with_mode(obj, None, ports, next_ref)
+}
+
+/// [`plan_clean_with_mode`] with the backup-ref numbering given.
+pub(crate) fn plan_with_mode(
+    obj: &ObjectView<'_>,
+    mode: Option<DeleteMode>,
     ports: &PlanPorts<'_>,
     next_ref: NextRef,
 ) -> Result<CleanPlan, BrotError> {
     let cp = &ports.check;
     let t = Target::resolve(obj, cp)?;
     let head = read_head(cp.git, &t.git_cwd)?;
+
+    if mode == Some(DeleteMode::Archive) && !t.live {
+        return Err(BrotError::new(
+            ErrorCode::NotCleanable,
+            format!(
+                "cannot archive {}: the worktree directory is missing",
+                t.path.display()
+            ),
+        )
+        .with_hint(format!(
+            "clean without --mode archive to remove the stale entry: brot object clean {}",
+            obj.id
+        )));
+    }
+
+    let mut lists = PlanLists::default();
+    if t.live {
+        let st = status(cp.git, &t.path, true)?;
+        lists.ignored = st.ignored;
+        lists.dirty = st.dirty;
+        lists.submodule_commits = submodules(cp, &t.path)?.unpushed;
+    } else if head.is_some() {
+        lists.staged = stale_entry::staged(cp, &t.entry)?;
+    }
+
+    if mode == Some(DeleteMode::Hard) {
+        return Ok(CleanPlan {
+            effects: vec![Effect::GitWorktreeRemove {
+                common_dir: t.common.clone(),
+                path: t.path.clone(),
+                force: false,
+                stale_entry: !t.live,
+            }],
+            roots: vec![Root {
+                path: t.path.clone(),
+                must_be_absent: !t.live,
+            }],
+            captures: Vec::new(),
+            git: Some(GitFootprint {
+                common_dir: t.common.clone(),
+                refs: Vec::new(),
+                worktree_dir: t.live.then(|| t.path.clone()),
+                admin_entry: Some(t.entry.clone()),
+                config_sections: Vec::new(),
+            }),
+            backup_refs: Vec::new(),
+            lists,
+            mode: Some(DeleteMode::Hard),
+        });
+    }
+
     let private = private_refs(cp.git, &t.git_cwd)?;
     let base = next_ref(&t.common, obj.id, cp.git)?;
 
@@ -51,37 +130,45 @@ pub(crate) fn plan_with(
         });
     }
 
-    let mut lists = PlanLists::default();
-    if t.live {
-        let st = status(cp.git, &t.path, true)?;
-        lists.ignored = st.ignored;
-        lists.dirty = st.dirty;
-        lists.submodule_commits = submodules(cp, &t.path)?.unpushed;
-    } else if head.is_some() {
-        lists.staged = stale_entry::staged(cp, &t.entry)?;
-    }
-    lists.restore_command = Some(restore_command(&t, &base, &private));
+    let mut effects = vec![Effect::GitBackupRefs {
+        // The transaction runs where HEAD and the private refs
+        // are this worktree's own (design §6.2 "Ref transactions").
+        common_dir: t.git_cwd.clone(),
+        refs: refs.clone(),
+    }];
+    let captures = if mode == Some(DeleteMode::Archive) {
+        effects.push(Effect::GitWorktreeArchive {
+            common_dir: t.common.clone(),
+            path: t.path.clone(),
+            head,
+            branch: t.listed.branch.clone(),
+            backup_refs: refs.clone(),
+        });
+        lists.restore_command = Some(format!("brot object restore {}", obj.id));
+        vec![PlannedCapture {
+            root: t.path.clone(),
+            area: AreaKind::Central,
+            area_dir: cp.env.central_area(),
+            machine_id: ports.machine_id.to_owned(),
+        }]
+    } else {
+        lists.restore_command = Some(restore_command(&t, &base, &private));
+        Vec::new()
+    };
+    effects.push(Effect::GitWorktreeRemove {
+        common_dir: t.common.clone(),
+        path: t.path.clone(),
+        force: false,
+        stale_entry: !t.live,
+    });
 
     Ok(CleanPlan {
-        effects: vec![
-            Effect::GitBackupRefs {
-                // The transaction runs where HEAD and the private refs
-                // are this worktree's own (design §6.2 "Ref transactions").
-                common_dir: t.git_cwd.clone(),
-                refs: refs.clone(),
-            },
-            Effect::GitWorktreeRemove {
-                common_dir: t.common.clone(),
-                path: t.path.clone(),
-                force: false,
-                stale_entry: !t.live,
-            },
-        ],
+        effects,
         roots: vec![Root {
             path: t.path.clone(),
             must_be_absent: !t.live,
         }],
-        captures: Vec::new(),
+        captures,
         git: Some(GitFootprint {
             common_dir: t.common.clone(),
             refs: refs.iter().map(|r| r.name.clone()).collect(),
@@ -91,7 +178,7 @@ pub(crate) fn plan_with(
         }),
         backup_refs: refs,
         lists,
-        mode: None,
+        mode,
     })
 }
 

@@ -9,6 +9,7 @@
 #   STUB_GH_STDERR    printed on stderr
 #   STUB_GH_EXIT      the exit status (default 0)
 #   STUB_GH_STATE     for `pr view`: prints {"state":"<STUB_GH_STATE>"}
+#   STUB_GH_HEAD_REF  optional headRefName included in `pr view` JSON
 set -u
 if [ -n "${STUB_GH_LOG:-}" ]; then
   {
@@ -25,7 +26,11 @@ if [ -n "${STUB_GH_SLEEP:-}" ]; then
   sleep "$STUB_GH_SLEEP"
 fi
 if [ "${1:-} ${2:-}" = "pr view" ] && [ -n "${STUB_GH_STATE:-}" ]; then
-  printf '{"state":"%s"}\n' "$STUB_GH_STATE"
+  if [ -n "${STUB_GH_HEAD_REF:-}" ]; then
+    printf '{"state":"%s","headRefName":"%s"}\n' "$STUB_GH_STATE" "$STUB_GH_HEAD_REF"
+  else
+    printf '{"state":"%s"}\n' "$STUB_GH_STATE"
+  fi
 fi
 printf '%s' "${STUB_GH_STDERR:-}" >&2
 exit "${STUB_GH_EXIT:-0}"

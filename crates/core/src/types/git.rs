@@ -148,10 +148,14 @@ impl ObjectType for WorktreeType {
     fn plan_clean(
         &self,
         obj: &super::ObjectView<'_>,
-        _mode: crate::config::DeleteMode,
+        mode: crate::config::DeleteMode,
         ports: &super::PlanPorts<'_>,
     ) -> Result<crate::clean::CleanPlan, BrotError> {
-        crate::clean::git::removal::plan_clean(obj, ports)
+        let wt_mode = match mode {
+            crate::config::DeleteMode::Archive | crate::config::DeleteMode::Hard => Some(mode),
+            _ => None,
+        };
+        crate::clean::git::removal::plan_clean_with_mode(obj, wt_mode, ports)
     }
 }
 
@@ -395,13 +399,17 @@ impl ObjectType for BranchType {
     fn plan_clean(
         &self,
         obj: &super::ObjectView<'_>,
-        _mode: crate::config::DeleteMode,
+        mode: crate::config::DeleteMode,
         ports: &super::PlanPorts<'_>,
     ) -> Result<crate::clean::CleanPlan, BrotError> {
         if obj.locator.fields.contains_key("remote") {
             crate::clean::git::remote::plan_clean(obj, ports)
         } else {
-            crate::clean::git::branch::plan_clean(obj, ports)
+            let br_mode = match mode {
+                crate::config::DeleteMode::Hard => crate::config::DeleteMode::Hard,
+                _ => crate::config::DeleteMode::BackupRef,
+            };
+            crate::clean::git::branch::plan_clean_with_mode(obj, br_mode, ports)
         }
     }
 }

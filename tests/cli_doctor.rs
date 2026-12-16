@@ -93,7 +93,7 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
     // No database yet: reported, and nothing is created.
     let e = Env::new("doctor-missing");
     e.run(&["doctor"]).success().stdout(contains(format!(
-        "no database at {} yet (v0 → v6); run 'brot doctor --fix' to create it",
+        "no database at {} yet (v0 → v7); run 'brot doctor --fix' to create it",
         e.db.display()
     )));
     assert!(!e.db.parent().unwrap().exists(), "not even the directory");
@@ -146,7 +146,7 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
     let (schema, bytes) = (schema_sql(&e.db), std::fs::read(&e.db).unwrap());
 
     e.run(&["doctor"]).success().stdout(
-        "schema behind (v1 → v6); objects were not checked; run 'brot doctor --fix' to migrate\n",
+        "schema behind (v1 → v7); objects were not checked; run 'brot doctor --fix' to migrate\n",
     );
     let out = e
         .run(&["doctor", "-o", "json"])
@@ -172,8 +172,8 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
 
     e.run(&["doctor", "--fix"])
         .success()
-        .stdout(contains("schema migrated (v1 → v6)\n").and(contains("no objects in scope")));
-    assert_eq!(user_version(&e.db), 6);
+        .stdout(contains("schema migrated (v1 → v7)\n").and(contains("no objects in scope")));
+    assert_eq!(user_version(&e.db), 7);
     let backups = support::files_in(&data.join("backups"));
     assert_eq!(backups.len(), 1, "{backups:?}");
     assert!(

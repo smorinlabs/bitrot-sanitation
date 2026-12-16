@@ -8,6 +8,25 @@ use bitrot_sanitation::sqlite::{SqliteStore, latest_version};
 use bitrot_sanitation_core::ErrorCode;
 use rusqlite::Connection;
 
+/// What migration 7 changes, taken away again: turns a fresh database into a
+/// v6 one (without `'archive'`, `'backup-ref'`, `'close'` in `clean_claims.mode`).
+const UNDO_V7: &str = "PRAGMA foreign_keys = OFF; \
+     CREATE TABLE clean_claims_v6 (\
+       object_id INTEGER PRIMARY KEY REFERENCES objects(id), \
+       leader_id INTEGER NOT NULL REFERENCES objects(id), \
+       prior_status TEXT NOT NULL CHECK (prior_status IN ('active','ready','gone')), \
+       prior_reason TEXT NOT NULL, \
+       session_id INTEGER REFERENCES sessions(id), \
+       mode TEXT CHECK (mode IN ('quarantine','trash','hard')), \
+       backup_ref TEXT, \
+       effect_started_at TEXT, \
+       created_at TEXT NOT NULL\
+     ) STRICT; \
+     INSERT INTO clean_claims_v6 SELECT * FROM clean_claims; \
+     DROP TABLE clean_claims; \
+     ALTER TABLE clean_claims_v6 RENAME TO clean_claims; \
+     PRAGMA foreign_keys = ON;";
+
 /// What migration 6 changes, taken away again: turns a fresh database into a
 /// v5 one (without `'antigravity'` in `sessions.harness`).
 const UNDO_V6: &str = "PRAGMA foreign_keys = OFF; \
@@ -90,6 +109,7 @@ fn a_v1_database_upgrades_to_latest() {
     let db = support::fresh_db("v1");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V7).unwrap();
     conn.execute_batch(UNDO_V6).unwrap();
     conn.execute_batch(UNDO_V5).unwrap();
     conn.execute_batch(UNDO_V4).unwrap();
@@ -132,6 +152,7 @@ fn a_v2_database_upgrades_to_v3_with_a_backup() {
     let db = support::fresh_db("v2");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V7).unwrap();
     conn.execute_batch(UNDO_V6).unwrap();
     conn.execute_batch(UNDO_V5).unwrap();
     conn.execute_batch(UNDO_V4).unwrap();
@@ -250,6 +271,7 @@ fn a_v3_database_upgrades_to_v4_with_a_backup() {
     let db = support::fresh_db("v3");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V7).unwrap();
     conn.execute_batch(UNDO_V6).unwrap();
     conn.execute_batch(UNDO_V5).unwrap();
     conn.execute_batch(UNDO_V4).unwrap();
@@ -352,6 +374,7 @@ fn a_v4_database_upgrades_to_v5_with_a_backup() {
     let db = support::fresh_db("v4");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V7).unwrap();
     conn.execute_batch(UNDO_V6).unwrap();
     conn.execute_batch(UNDO_V5).unwrap();
     conn.execute_batch("PRAGMA user_version = 4;").unwrap();
@@ -388,6 +411,7 @@ fn a_v5_database_upgrades_to_v6_preserving_foreign_keys_and_allowing_antigravity
     let db = support::fresh_db("v5");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V7).unwrap();
     conn.execute_batch(UNDO_V6).unwrap();
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
@@ -422,7 +446,7 @@ fn a_v5_database_upgrades_to_v6_preserving_foreign_keys_and_allowing_antigravity
     drop(conn);
 
     let store = SqliteStore::open(&db).unwrap();
-    assert_eq!(user_version(&db), 6);
+    assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
     // After migration 6, inserting an Antigravity session through the store works.
     let agy_id = store::write(&store as &dyn Store, |tx| {
         tx.insert_session(
@@ -488,6 +512,93 @@ fn a_v5_database_upgrades_to_v6_preserving_foreign_keys_and_allowing_antigravity
             .to_str()
             .unwrap()
             .starts_with("brot-v5-")),
+        "{backups:?}"
+    );
+}
+
+/// Migration 7 (P23): a v6 database rebuilds `clean_claims` to allow
+/// `'archive'`, `'backup-ref'`, and `'close'` in `clean_claims.mode`, while
+/// preserving existing claim rows and foreign-key enforcement, with a v6
+/// backup taken first.
+#[test]
+fn a_v6_database_upgrades_to_v7_allowing_soft_delete_modes() {
+    use bitrot_sanitation_core::config::DeleteMode;
+    use bitrot_sanitation_core::model::{ClaimRow, ObjectId, Status};
+    use bitrot_sanitation_core::store::{self, Store};
+
+    let db = support::fresh_db("v6");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V7).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         INSERT INTO objects VALUES (1,'file',NULL,'file:/w/a','{\"path\":\"/w/a\"}','cleaning',
+           0,0,'2026-11-01T00:00:00.000Z','cleaning',NULL,NULL,NULL,
+           '2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z');
+         INSERT INTO objects VALUES (2,'worktree',NULL,'wt:/w/wt','{\"path\":\"/w/wt\"}','active',
+           0,0,'2026-11-01T00:00:00.000Z','registered',NULL,NULL,NULL,
+           '2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z');
+         INSERT INTO clean_claims (object_id, leader_id, prior_status, prior_reason, mode, created_at)
+           VALUES (1, 1, 'active', 'r', 'quarantine', '2026-11-01T00:00:00.000Z');
+         PRAGMA user_version = 6;",
+    )
+    .unwrap();
+    // Before migration 7, 'archive', 'backup-ref', and 'close' are rejected.
+    for mode in ["archive", "backup-ref", "close"] {
+        assert!(
+            conn.execute(
+                "INSERT INTO clean_claims (object_id, leader_id, prior_status, prior_reason, mode, created_at) \
+                 VALUES (2, 2, 'active', 'r', ?1, '2026-11-01T00:00:00.000Z')",
+                [mode],
+            )
+            .is_err(),
+            "v6 must reject mode {mode}"
+        );
+    }
+    drop(conn);
+
+    let store = SqliteStore::open(&db).unwrap();
+    assert_eq!(user_version(&db), 7);
+    let preserved = store::read(&store as &dyn Store, |r| r.claim(ObjectId(1)))
+        .unwrap()
+        .expect("v6 claim preserved");
+    assert_eq!(preserved.mode, Some(DeleteMode::Quarantine));
+
+    for mode in [
+        DeleteMode::Archive,
+        DeleteMode::BackupRef,
+        DeleteMode::Close,
+    ] {
+        store::write(&store as &dyn Store, |tx| {
+            tx.insert_claim(&ClaimRow {
+                object_id: ObjectId(2),
+                leader_id: ObjectId(2),
+                prior_status: Status::Active,
+                prior_reason: "r".to_owned(),
+                session_id: None,
+                mode: Some(mode),
+                backup_ref: None,
+                effect_started_at: None,
+                created_at: "2026-11-02T00:00:00.000Z".to_owned(),
+            })
+        })
+        .unwrap();
+        let got = store::read(&store as &dyn Store, |r| r.claim(ObjectId(2)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.mode, Some(mode));
+        store::write(&store as &dyn Store, |tx| tx.delete_claims(ObjectId(2))).unwrap();
+    }
+    drop(store);
+
+    let backups = support::files_in(&db.parent().unwrap().join("backups"));
+    assert!(
+        backups.iter().any(|b| b
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("brot-v6-")),
         "{backups:?}"
     );
 }

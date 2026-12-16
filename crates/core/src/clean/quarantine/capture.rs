@@ -110,17 +110,17 @@ pub(crate) struct Captured<'a> {
 }
 
 /// The open directories of an attempt made in capture step 2.
-struct Attempt<'a> {
-    place: Place,
-    area_id: String,
-    object_dir: OpenDir<'a>,
-    attempt: OpenDir<'a>,
-    item_dir: OpenDir<'a>,
+pub(crate) struct Attempt<'a> {
+    pub(crate) place: Place,
+    pub(crate) area_id: String,
+    pub(crate) object_dir: OpenDir<'a>,
+    pub(crate) attempt: OpenDir<'a>,
+    pub(crate) item_dir: OpenDir<'a>,
 }
 
 impl Attempt<'_> {
     /// Remove what step 2 created in the attempt: nothing was moved there.
-    fn discard(self, fs: &dyn FsMutPort) {
+    pub(crate) fn discard(self, fs: &dyn FsMutPort) {
         let Attempt {
             place,
             object_dir,
@@ -134,6 +134,46 @@ impl Attempt<'_> {
         drop(attempt);
         let _ = fs.rmdir_at(object_dir.id(), OsStr::new(&place.n.0.to_string()));
     }
+}
+
+/// Initialize an attempt directory in the central quarantine area and commit
+/// `capture_started_at` (used by worktree `archive` mode, P23).
+///
+/// # Errors
+/// `BROT509`, `BROT508`, `BROT101`, or `BROT000` if no pending row exists.
+pub(crate) fn begin_central_attempt<'a>(
+    root: &Path,
+    machine_id: &str,
+    cx: &ExecCx<'a>,
+) -> Result<Attempt<'a>, BrotError> {
+    let ports = cx.ports;
+    let fs = ports.fs;
+    let item = cx.item.ok_or_else(|| {
+        BrotError::new(
+            ErrorCode::Unexpected,
+            "an archive capture without its pending quarantine row",
+        )
+    })?;
+    let central = ports.env.central_area();
+    let db = open_db(cx)?;
+    let mut hold = AreaHold::take_shared(ports.locks, &ports.env.locks_dir())?;
+    let a = make_attempt(
+        cx,
+        (&central, AreaKind::Central),
+        &db,
+        root,
+        machine_id,
+        item,
+        &mut hold,
+    )?;
+    let item_path = a.place.item_path();
+    if let Err(e) = cx.host.capture_started(&a.area_id, &item_path) {
+        a.discard(fs);
+        return Err(e);
+    }
+    drop(hold);
+    cx.host.checkpoint(Checkpoint::AfterCaptureStarted);
+    Ok(a)
 }
 
 fn release(e: BrotError) -> ExecFailure {

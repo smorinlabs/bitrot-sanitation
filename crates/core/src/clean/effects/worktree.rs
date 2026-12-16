@@ -17,19 +17,18 @@ use crate::error::{BrotError, ErrorCode};
 use crate::ports::{GitCall, GitClass, GitEnd};
 use crate::types::ExecCx;
 
-fn release(e: BrotError) -> ExecFailure {
-    ExecFailure::release(e)
-}
-
-fn changed(msg: String) -> ExecFailure {
-    release(BrotError::new(ErrorCode::TargetChanged, msg))
-}
-
 pub(super) fn run(
     effect: &Effect,
     plan: &ApprovedPlan,
     cx: &ExecCx<'_>,
 ) -> Result<Step, ExecFailure> {
+    let release = |e: BrotError| {
+        if plan.plan.mode == Some(crate::config::DeleteMode::Archive) {
+            super::worktree_archive::discard_archive(plan, cx);
+        }
+        ExecFailure::release(e)
+    };
+    let changed = |msg: String| release(BrotError::new(ErrorCode::TargetChanged, msg));
     let Effect::GitWorktreeRemove {
         common_dir,
         path,
@@ -203,8 +202,13 @@ pub(super) fn run(
                 e.message
                     .push_str(&format!("; the directory {path_text} is left over"));
             }
+            let end = if plan.plan.mode == Some(crate::config::DeleteMode::Archive) {
+                End::Quarantined
+            } else {
+                End::Cleaned
+            };
             Ok(Step::Ended(CleanOutcome {
-                end: Some(End::Cleaned),
+                end: Some(end),
                 exit: Some(e),
                 // `Ended` replaces the interpreter's record of the earlier
                 // effects, so the backup refs (§9.1 step 10d) are kept here.

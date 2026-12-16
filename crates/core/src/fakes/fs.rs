@@ -61,6 +61,8 @@ pub enum FsOp {
     MkdirAt,
     /// [`FsMutPort::create_file_at`].
     CreateFileAt,
+    /// [`FsMutPort::symlink_at`].
+    SymlinkAt,
     /// [`FsMutPort::rename_excl`] (recorded with its source path).
     RenameExcl,
     /// [`FsMutPort::unlink_at`].
@@ -84,6 +86,7 @@ impl FsOp {
             self,
             FsOp::MkdirAt
                 | FsOp::CreateFileAt
+                | FsOp::SymlinkAt
                 | FsOp::RenameExcl
                 | FsOp::UnlinkAt
                 | FsOp::RmdirAt
@@ -1061,6 +1064,16 @@ impl FsMutPort for FakeFs {
     }
 
     fn create_file_at(&self, dir: DirId, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+        self.create_file_mode_at(dir, name, bytes, 0o644)
+    }
+
+    fn create_file_mode_at(
+        &self,
+        dir: DirId,
+        name: &OsStr,
+        bytes: &[u8],
+        mode: u32,
+    ) -> io::Result<()> {
         let path = self.at_path(dir, name)?;
         self.enter(FsOp::CreateFileAt, &path, None)?;
         let mut t = self.lock();
@@ -1069,7 +1082,21 @@ impl FsMutPort for FakeFs {
         if self.lookup(&t, d, name).is_some() {
             return Err(err(io::ErrorKind::AlreadyExists, &path, "exists"));
         }
-        Self::add(&mut t, d, name, Kind::File(bytes.to_vec()), None);
+        let ino = Self::add(&mut t, d, name, Kind::File(bytes.to_vec()), None);
+        t.node_mut(ino).mode = mode & 0o7777;
+        Ok(())
+    }
+
+    fn symlink_at(&self, dir: DirId, name: &OsStr, target: &OsStr) -> io::Result<()> {
+        let path = self.at_path(dir, name)?;
+        self.enter(FsOp::SymlinkAt, &path, None)?;
+        let mut t = self.lock();
+        let d = Self::handle(&t, dir)?;
+        Self::writable(&t, d, &path, false)?;
+        if self.lookup(&t, d, name).is_some() {
+            return Err(err(io::ErrorKind::AlreadyExists, &path, "exists"));
+        }
+        Self::add(&mut t, d, name, Kind::Symlink(PathBuf::from(target)), None);
         Ok(())
     }
 

@@ -72,24 +72,50 @@ impl Trigger {
     }
 }
 
-/// `delete.mode` values (design §9; effects arrive in P05).
+/// `delete.mode` and `[delete.mode-by-type]` values (design §9.5; P05, P23).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DeleteMode {
-    /// Move into the quarantine area.
+    /// Move a local file or directory into the quarantine area.
     Quarantine,
-    /// Move to the platform trash.
+    /// Move a local file or directory to the platform trash.
     Trash,
-    /// Delete outright.
+    /// Delete outright (after verified capture for files/dirs; no backup ref for worktrees/branches).
     Hard,
+    /// Archive a linked worktree (HEAD backup ref, staged/unstaged patches, untracked files) before removing it.
+    Archive,
+    /// Delete a local branch while retaining a `refs/brot/backup/<id>/<n>` ref for restore.
+    BackupRef,
+    /// Close an open pull request without deleting its remote head branch.
+    Close,
 }
 
 impl DeleteMode {
-    fn parse(s: &str) -> Option<Self> {
+    /// Parse a delete mode spelling.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
         match s {
             "quarantine" => Some(DeleteMode::Quarantine),
             "trash" => Some(DeleteMode::Trash),
             "hard" => Some(DeleteMode::Hard),
+            "archive" => Some(DeleteMode::Archive),
+            "backup-ref" => Some(DeleteMode::BackupRef),
+            "close" => Some(DeleteMode::Close),
+            _ => None,
+        }
+    }
+
+    /// Valid modes for a given object type key (`None` when the type has no
+    /// selectable delete mode).
+    #[must_use]
+    pub fn allowed_for_type(type_key: &str) -> Option<&'static [Self]> {
+        match type_key {
+            "file" | "directory" => {
+                Some(&[DeleteMode::Quarantine, DeleteMode::Trash, DeleteMode::Hard])
+            }
+            "worktree" => Some(&[DeleteMode::Archive, DeleteMode::Hard]),
+            "branch" => Some(&[DeleteMode::BackupRef, DeleteMode::Hard]),
+            "pr" => Some(&[DeleteMode::Close]),
             _ => None,
         }
     }
@@ -102,6 +128,9 @@ impl DeleteMode {
             DeleteMode::Quarantine => "quarantine",
             DeleteMode::Trash => "trash",
             DeleteMode::Hard => "hard",
+            DeleteMode::Archive => "archive",
+            DeleteMode::BackupRef => "backup-ref",
+            DeleteMode::Close => "close",
         }
     }
 }
@@ -110,8 +139,11 @@ impl std::str::FromStr for DeleteMode {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s)
-            .ok_or_else(|| format!("'{s}' is not a delete mode (quarantine, trash, hard)"))
+        Self::parse(s).ok_or_else(|| {
+            format!(
+                "'{s}' is not a delete mode (quarantine, trash, hard, archive, backup-ref, close)"
+            )
+        })
     }
 }
 
@@ -493,12 +525,45 @@ impl Ctx<'_> {
         DurationValue::parse(self.string(key, v)?).map_err(|why| self.invalid(key, why))
     }
 
-    fn mode(&self, key: &str, v: &Value) -> Result<DeleteMode, BrotError> {
+    fn mode_global(&self, key: &str, v: &Value) -> Result<DeleteMode, BrotError> {
         let s = self.string(key, v)?;
-        let mode = DeleteMode::parse(s).ok_or_else(|| {
+        let mode = DeleteMode::parse(s).filter(|m| {
+            matches!(
+                m,
+                DeleteMode::Quarantine | DeleteMode::Trash | DeleteMode::Hard
+            )
+        });
+        let mode = mode.ok_or_else(|| {
             self.invalid(
                 key,
-                format!("'{s}' is not a delete mode (quarantine, trash, hard)"),
+                format!(
+                    "'{s}' is not a delete mode for files/directories (quarantine, trash, hard)"
+                ),
+            )
+        })?;
+        if mode == DeleteMode::Hard {
+            self.not_in_project(key, "a cloned repository may not weaken deletion")?;
+        }
+        Ok(mode)
+    }
+
+    fn mode_for_type(&self, key: &str, type_key: &str, v: &Value) -> Result<DeleteMode, BrotError> {
+        let Some(allowed) = DeleteMode::allowed_for_type(type_key) else {
+            return Err(self.invalid(
+                key,
+                format!("'{type_key}' does not accept a selectable delete mode"),
+            ));
+        };
+        let s = self.string(key, v)?;
+        let mode = DeleteMode::parse(s).filter(|m| allowed.contains(m));
+        let mode = mode.ok_or_else(|| {
+            let names: Vec<&str> = allowed.iter().map(|m| m.as_str()).collect();
+            self.invalid(
+                key,
+                format!(
+                    "'{s}' is not a valid delete mode for '{type_key}' ({})",
+                    names.join(", ")
+                ),
             )
         })?;
         if mode == DeleteMode::Hard {
@@ -618,7 +683,7 @@ fn apply_delete(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), Brot
     for (k, v) in t {
         let key = format!("delete.{k}");
         match k.as_str() {
-            "mode" => config.delete.mode = cx.mode(&key, v)?,
+            "mode" => config.delete.mode = cx.mode_global(&key, v)?,
             "quarantine-retention" => {
                 cx.not_in_project(&key, "a cloned repository may not shorten retention")?;
                 config.delete.quarantine_retention = cx.duration(&key, v)?;
@@ -629,7 +694,7 @@ fn apply_delete(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), Brot
                     config
                         .delete
                         .mode_by_type
-                        .insert(type_key.clone(), cx.mode(&key, mode)?);
+                        .insert(type_key.clone(), cx.mode_for_type(&key, type_key, mode)?);
                     set_origin(config, cx, &key);
                 }
                 continue;
@@ -1103,5 +1168,108 @@ mod tests {
         .unwrap();
         assert_eq!(user_over.clean.policy, CleanPolicy::AutoLowRisk);
         assert_eq!(user_over.origin_layers["clean.policy"], Layer::Project);
+    }
+
+    /// P23-TS01: `[delete.mode-by-type]` validates valid modes per object type
+    /// (`file`/`directory`: `quarantine`/`trash`/`hard`; `worktree`: `archive`/`hard`;
+    /// `branch`: `backup-ref`/`hard`; `pr`: `close`), rejects invalid type/mode
+    /// pairs with `BROT203`, and keeps `hard` disallowed in project configs while
+    /// allowing soft modes (`archive`, `backup-ref`, `close`) per type.
+    #[test]
+    fn p23_ts01_soft_delete_modes_in_config_and_project_layer() {
+        // User config accepts every valid type/mode pair.
+        let c = resolve(&[user(json!({
+            "delete": {
+                "mode": "quarantine",
+                "mode-by-type": {
+                    "file": "trash",
+                    "directory": "hard",
+                    "worktree": "archive",
+                    "branch": "backup-ref",
+                    "pr": "close"
+                }
+            }
+        }))])
+        .unwrap();
+        assert_eq!(c.delete.mode_by_type["file"], DeleteMode::Trash);
+        assert_eq!(c.delete.mode_by_type["directory"], DeleteMode::Hard);
+        assert_eq!(c.delete.mode_by_type["worktree"], DeleteMode::Archive);
+        assert_eq!(c.delete.mode_by_type["branch"], DeleteMode::BackupRef);
+        assert_eq!(c.delete.mode_by_type["pr"], DeleteMode::Close);
+
+        // User config accepts `hard` for worktree and local branch.
+        let hard = resolve(&[user(json!({
+            "delete": {
+                "mode-by-type": {
+                    "worktree": "hard",
+                    "branch": "hard"
+                }
+            }
+        }))])
+        .unwrap();
+        assert_eq!(hard.delete.mode_by_type["worktree"], DeleteMode::Hard);
+        assert_eq!(hard.delete.mode_by_type["branch"], DeleteMode::Hard);
+
+        // Top-level `delete.mode` only accepts file/directory modes.
+        for bad_global in ["archive", "backup-ref", "close"] {
+            invalid(&[user(json!({ "delete": { "mode": bad_global } }))]);
+        }
+
+        // Invalid type/mode pairs fail with BROT203 in any layer.
+        for (ty, mode) in [
+            ("file", "archive"),
+            ("file", "backup-ref"),
+            ("file", "close"),
+            ("directory", "archive"),
+            ("directory", "backup-ref"),
+            ("directory", "close"),
+            ("worktree", "quarantine"),
+            ("worktree", "trash"),
+            ("worktree", "backup-ref"),
+            ("worktree", "close"),
+            ("branch", "quarantine"),
+            ("branch", "trash"),
+            ("branch", "archive"),
+            ("branch", "close"),
+            ("pr", "quarantine"),
+            ("pr", "trash"),
+            ("pr", "archive"),
+            ("pr", "backup-ref"),
+            ("pr", "hard"),
+            ("cloud", "hard"),
+            ("custom", "quarantine"),
+            ("unknown", "archive"),
+        ] {
+            invalid(&[user(json!({ "delete": { "mode-by-type": { ty: mode } } }))]);
+        }
+
+        // Project config allows soft modes per type.
+        let proj = resolve(&[project(json!({
+            "delete": {
+                "mode-by-type": {
+                    "file": "quarantine",
+                    "directory": "trash",
+                    "worktree": "archive",
+                    "branch": "backup-ref",
+                    "pr": "close"
+                }
+            }
+        }))])
+        .unwrap();
+        assert_eq!(proj.delete.mode_by_type["worktree"], DeleteMode::Archive);
+        assert_eq!(proj.delete.mode_by_type["branch"], DeleteMode::BackupRef);
+        assert_eq!(proj.delete.mode_by_type["pr"], DeleteMode::Close);
+
+        // Project config still disallows `hard` on every type (BROT203).
+        for ty in ["file", "directory", "worktree", "branch"] {
+            let e = invalid(&[project(
+                json!({ "delete": { "mode-by-type": { ty: "hard" } } }),
+            )]);
+            assert!(
+                e.message.contains("project"),
+                "expected project refusal for {ty}: {}",
+                e.message
+            );
+        }
     }
 }

@@ -314,6 +314,46 @@ mod tests {
         assert_eq!(classify_plan(&quarantine, &sub, false), RiskClass::SoftRisk);
     }
 
+    /// P23-TS01: soft-delete modes beyond local files (`archive`, `backup-ref`,
+    /// `close`) classify as `low` risk when all checks pass, while `hard` on
+    /// worktrees or local branches classifies as `soft-risk`.
+    #[test]
+    fn p23_ts01_classify_plan_soft_delete_modes_are_low_risk_and_hard_is_soft_risk() {
+        for mode in [
+            DeleteMode::Quarantine,
+            DeleteMode::Trash,
+            DeleteMode::Archive,
+            DeleteMode::BackupRef,
+            DeleteMode::Close,
+        ] {
+            let mut plan = CleanPlan::only(Effect::MarkOnly);
+            plan.mode = Some(mode);
+            assert_eq!(
+                classify_plan(&plan, &[], false),
+                RiskClass::Low,
+                "soft mode {mode} should be low risk"
+            );
+        }
+
+        let mut wt_hard = CleanPlan::only(Effect::GitWorktreeRemove {
+            common_dir: PathBuf::from("/repo/.git"),
+            path: PathBuf::from("/repo-wt"),
+            force: false,
+            stale_entry: false,
+        });
+        wt_hard.mode = Some(DeleteMode::Hard);
+        assert_eq!(classify_plan(&wt_hard, &[], false), RiskClass::SoftRisk);
+
+        let mut br_hard = CleanPlan::only(Effect::GitBranchDeleteLocal {
+            common_dir: PathBuf::from("/repo/.git"),
+            branch_ref: "refs/heads/topic".into(),
+            sha: "a".repeat(40),
+            backup_ref: None,
+        });
+        br_hard.mode = Some(DeleteMode::Hard);
+        assert_eq!(classify_plan(&br_hard, &[], false), RiskClass::SoftRisk);
+    }
+
     /// P22-TS03: pure policy evaluation matrix across all 5 policies, caller
     /// trust levels, risk classes, and batch flags.
     #[test]
