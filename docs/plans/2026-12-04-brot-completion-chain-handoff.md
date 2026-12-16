@@ -3,14 +3,15 @@
 This file is the **single living handoff ledger** for the 8-link sequential Antigravity (`agy --dangerously-skip-permissions`) Rex chain completing all remaining Track 1 closeout work and Track 2 Phase 2 features across `smorinlabs/bitrot-sanitation` (`brot`) and `smorinlabs/bitrot-sanitation-skill` (`L1 P20` → `L2 S01` → `L3 OPS` → `L4 P21` → `L5 P22` → `L6 P23` → `L7 P24` → `L8 S02`).
 
 - **Canonical CLI Specs:** [requirements.md](../requirements.md), [design.md](../design.md), [hook-contract.md](../hook-contract.md)
-- **Companion Skill Repo:** `smorinlabs/bitrot-sanitation-skill` (`/Users/stevemorin/c/bitrot-sanitation-skill`, `PUBLIC`, baseline `2c10ebdebe388da6389654d2796cc8ea19945e48` / `v0.1.1`)
-- **CLI Trunk Index:** [PROJECTS.md](../../PROJECTS.md) (baseline `7ec74544f1e8fe631e84edeed7f3dcc63cbdde4e` / `v0.8.5`, `PRIVATE`)
+- **Companion Skill Repo:** `smorinlabs/bitrot-sanitation-skill` (`/Users/stevemorin/c/bitrot-sanitation-skill`, `PUBLIC`, baseline `2c10ebdebe388da6389654d2796cc8ea19945e48` / `v0.1.1`; now at `7932932b50811824eb9ba10a947e31bcfd41c763` post-`v0.1.2`)
+- **CLI Trunk Index:** [PROJECTS.md](../../PROJECTS.md) (baseline `7ec74544f1e8fe631e84edeed7f3dcc63cbdde4e` / `v0.8.5`, `PRIVATE`; `v0.8.6` at `7ac07bbcea2fd19cbc0bbd7ea1ab93609a6b5695`)
 - **Chain Rex Session Label:** `brot-completion-chain` *(each link opens as its own new Rex window/tab inside `brot-completion-chain` running `agy` with `--yolo` on a fresh worktree branched from `origin/main`)*
 - **Chain Rex Session ID:** `session:01a244bc-4425-768f-8afb-e0fe55f9cc77` (`brot-completion-chain`) *(every downstream link reuses this exact `--session` ID)*
-- **Owner Authorization (2026-12-04 — Locked):**
+- **Owner Authorization (2026-12-04 & 2026-12-16 — Locked):**
   - **Q1.B:** Execute the full 8-link chain (Track 1 Closeout + Track 2 Phase 2 Features).
   - **Q2.A:** Launch every downstream link with `agy --yolo` via `session-spinoff` (`scripts/spinoff-plan`) in `session:01a244bc-4425-768f-8afb-e0fe55f9cc77`, each on a fresh worktree branched from `origin/main`, followed by `verify-launch` and 5–10 min Rex `watch` kickoff monitoring.
   - **Q3.A:** Link 3 (`OPS`) performs full local 5-harness plugin deployment (Claude Code + Antigravity install, Muse upgrade `0.1.0 → 0.1.2`, 5/5 live `brot doctor` verification) AND authorized local debris cleanup.
+  - **Q6 (2026-12-16, superseding Q4/Q5):** Accepted empirically verified Codex (`0.172.0`) and Muse (`1.4.25`) bundle-hashing re-approval behavior in docs (keeping single-plugin layout and `HC-06a` hook text stability), authorized Muse `0.1.2` upgrade/re-approval and 5/5 live verification (Codex `0.1.2` already re-trusted by owner), authorized both Link 3 closeout PRs, and authorized launching Link 4 (`P21`).
 
 ---
 
@@ -18,9 +19,9 @@ This file is the **single living handoff ledger** for the 8-link sequential Anti
 
 | Step | Link | Repo | Status | Target Release | Branch / Worktree | PR | Merge Commit | Rex Window |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | **L1 `P20`** — CLI Closeout, Tracking Hygiene & Unstarted `SessionEnd` Fix | `bitrot-sanitation` | `done` | `v0.8.6` | `fix/p20-closeout-and-session-end` (`/Users/stevemorin/c/bitrot-sanitation-p20`) | *(pending backfill)* | *(pending merge)* | `l1-brot-p20` (`window:01a244bc-4433-7b1b-8cd6-074f907f4652`) |
-| 2 | **L2 `S01`** — Skill Docs Closeout, Compat Alignment & `v0.1.2` | `bitrot-sanitation-skill` | `pending` | `v0.1.2` | `docs/s01-closeout-and-v012` (`/Users/stevemorin/c/bitrot-sanitation-skill-s01`) | *(pending)* | *(pending)* | `l2-skill-s01` |
-| 3 | **L3 `OPS`** — Live 5-Harness Deploy, Approval Persistence & Local Cleanup | Local Machine + `bitrot-sanitation` / `bitrot-sanitation-skill` closeout | `pending` | — | Local checkouts + closeout PR worktree(s) | *(pending)* | *(pending)* | `l3-local-deploy-cleanup` |
+| 1 | **L1 `P20`** — CLI Closeout, Tracking Hygiene & Unstarted `SessionEnd` Fix | `bitrot-sanitation` | `done` | `v0.8.6` | `fix/p20-closeout-and-session-end` (`/Users/stevemorin/c/bitrot-sanitation-p20`) | [#37](https://github.com/smorinlabs/bitrot-sanitation/pull/37) | `7ac07bb` (`7ac07bbcea2fd19cbc0bbd7ea1ab93609a6b5695`) | `l1-brot-p20` (`window:01a244bc-4433-7b1b-8cd6-074f907f4652`) |
+| 2 | **L2 `S01`** — Skill Docs Closeout, Compat Alignment & `v0.1.2` | `bitrot-sanitation-skill` | `done` | `v0.1.2` | `docs/s01-closeout-and-v012` (`/Users/stevemorin/c/bitrot-sanitation-skill-s01`) | [#14](https://github.com/smorinlabs/bitrot-sanitation-skill/pull/14) | `cf43812` (`cf43812d2b7e523ee1e41cf01cddd1c38aed946c`) | `l2-skill-s01` (`window:01a244d1-bb13-761a-8a63-e1513d5045df`) |
+| 3 | **L3 `OPS`** — Live 5-Harness Deploy, Approval Persistence & Local Cleanup | Local Machine + `bitrot-sanitation` / `bitrot-sanitation-skill` closeout | `done` | — | `docs/close-v012-approval-persistence` (`/Users/stevemorin/c/bitrot-sanitation-skill-l3-closeout`) + `docs/l3-ops-closeout` (`/Users/stevemorin/c/bitrot-sanitation-l3-ops`) | [skill #15](https://github.com/smorinlabs/bitrot-sanitation-skill/pull/15) + *(core PR pending backfill by L4)* | `7932932` (skill) + *(core pending merge)* | `l3-local-deploy-cleanup` (`window:01a244e0-ae41-7b0c-bd6f-338b14b8adcf`) |
 | 4 | **L4 `P21`** — Post-Compaction Context (`SL-04`) & Capabilities Report (`DEP-08`/`DS-03`) | `bitrot-sanitation` | `pending` | *(pre-`0.9.0`)* | `feat/p21-post-compact-capabilities` (`/Users/stevemorin/c/bitrot-sanitation-p21`) | *(pending)* | *(pending)* | `l4-brot-p21` |
 | 5 | **L5 `P22`** — Configurable Stored Cleanup Policy (`C-2`/`D-3`/`SK-17`/`SK-18`/`DEP-14`/`DEP-15`) | `bitrot-sanitation` | `pending` | *(pre-`0.9.0`)* | `feat/p22-cleanup-policy` (`/Users/stevemorin/c/bitrot-sanitation-p22`) | *(pending)* | *(pending)* | `l5-brot-p22` |
 | 6 | **L6 `P23`** — Selectable Soft-Delete Modes (`C-4`/`D-4`/`SK-21`/`SK-22`/`DEP-16`) | `bitrot-sanitation` | `pending` | *(pre-`0.9.0`)* | `feat/p23-soft-delete-modes` (`/Users/stevemorin/c/bitrot-sanitation-p23`) | *(pending)* | *(pending)* | `l6-brot-p23` |
@@ -33,9 +34,10 @@ This file is the **single living handoff ledger** for the 8-link sequential Anti
 
 ## Locked Cross-Chain Guardrails (Do Not Re-Litigate)
 
-1. **`HC-06a` Hook Stability:** Never modify existing hook command text in `smorinlabs/bitrot-sanitation-skill` without explicit owner approval and a `RELEASE-NOTES.md` callout (`tests/hooks.py` `stability` check enforces byte stability against the latest release tag).
-   - **Important:** `P21` (`post-compact` context re-injection) and `P24` (`pre-tool` raw-delete guard) execute inside **already-declared** hooks on Claude Code, Codex, Muse, and OpenCode, so **zero Codex/Muse re-approval is needed**.
-   - Antigravity (`agy`) has no hash-pinned hook approval, so optionally adding Antigravity `PreToolUse` in `P24`/`S02` (if desired and `HOOK_CHANGE_FLAGGED=1` is noted for Antigravity only in `RELEASE-NOTES.md`) costs no Codex/Muse re-approval.
+1. **`HC-06a` Hook Stability (Verified Boundary — L3 OPS 2026-12-04/2026-12-16):** Never modify existing hook command text in `smorinlabs/bitrot-sanitation-skill` without explicit owner approval and a `RELEASE-NOTES.md` callout (`tests/hooks.py` `stability` check enforces byte stability against the latest release tag).
+   - **Pure `brot` CLI upgrades (`L4`–`L7`, `v0.8.6 → v0.9.0`):** `P21` (`post-compact` context re-injection) and `P24` (`pre-tool` raw-delete guard) execute inside **already-declared** hooks on Claude Code, Codex, Muse, and OpenCode without touching any file in `plugins/brot/`, so **zero Codex/Muse re-approval is needed** when upgrading the `brot` binary.
+   - **Plugin bundle releases (`L8 S02`, `v0.2.0`):** Live verification on `v0.1.2` proved both Codex `0.172.0` (`trusted_content_hash`) and Muse `1.4.25` (`definition_hash` for any edit outside `version`/`description` in `.muse-plugin/plugin.json`, plus Git marketplace `generations/<ts>/source` upgrades requiring `remove` + `install` + `approve`) require re-trust/re-approval whenever a plugin release changes files under `plugins/brot/`. Therefore `L8 S02`'s `RELEASE-NOTES.md` **must** remind Codex users to re-trust in `/hooks` and Muse users to run `muse plugins marketplace update bitrot-sanitation-skill && muse plugins remove brot && muse plugins install brot@bitrot-sanitation-skill && muse plugins approve brot` (per DS-05).
+   - Antigravity (`agy`) has no hash-pinned hook approval, so optionally adding Antigravity `PreToolUse` in `P24`/`S02` (if desired and `HOOK_CHANGE_FLAGGED=1` is noted for Antigravity only in `RELEASE-NOTES.md`) costs no Codex/Muse re-approval beyond the bundle update itself.
 2. **Retired / Parked Scope (`P10`–`P13`):**
    - `P10` (cross-volume quarantine copy), `P11` (remote-branch deletion), and `P12` (hand-deleted worktrees with submodules) stay retired `[-]`.
    - `P13` (Muse PR reviews on `smorinlabs/bitrot-sanitation`) stays parked `[-]`; `smorinlabs/bitrot-sanitation` remains `PRIVATE`.
@@ -110,6 +112,7 @@ Every agent in this chain executes these 6 steps strictly in order:
   - **Version Bump (`Cargo.toml`, `crates/cli/Cargo.toml`, `Cargo.lock`):** bumped workspace version `0.8.5 → 0.8.6`.
 - **Verification Evidence:**
   - `make check` (`toolchain ok`), `just all` (`fmt-check`, `clippy -- -D warnings`, `check`, **1,197/1,197** nextest tests across 72 binaries, doctests, `cargo deny`, `no-tokio`), and `just test-slow` (**143/143** slow tests including `hook_bench` latency budget and `clean_pipeline` PTY tests) all green (**1,340/1,340** total tests passing).
+  - **Shipped:** PR #37 (`https://github.com/smorinlabs/bitrot-sanitation/pull/37`) merged at `7ac07bbcea2fd19cbc0bbd7ea1ab93609a6b5695`, tagged `v0.8.6`, `/Users/stevemorin/c/bitrot-sanitation` fast-forwarded, and `/Users/stevemorin/.cargo/bin/brot` reinstalled (`brot --version` = `brot 0.8.6`).
 - **Notes & Gotchas for Downstream Links (`L2 S01` & `L4`–`L7`):**
   - **Antigravity (`agy`) PTY + `mise` test-runner gotchas (for Links 4–7 in `bitrot-sanitation`):**
     1. `tests/clean_paste.rs` spawns `bash -i` / `zsh -i`; inside `agy`'s `run_command` (which allocates a controlling PTY `/dev/tty`), `cargo nextest` puts tests in separate process groups so interactive shells hit `SIGTTOU` and time out unless `/dev/tty` is detached (`python3 -c 'import subprocess, sys; sys.exit(subprocess.call(["sh", "-c", "make check && just all"], start_new_session=True))'`).
@@ -118,35 +121,38 @@ Every agent in this chain executes these 6 steps strictly in order:
   - **README line number note (for Link 2 `S01`):** The stale `"Not yet tested in a live Codex session."` callout in `/Users/stevemorin/c/bitrot-sanitation-skill/README.md` is at **lines 48–51** (not lines 238–241).
 
 ### Step 2 — `L2 S01`: Skill Docs Closeout, Compat Alignment & `v0.1.2` (`smorinlabs/bitrot-sanitation-skill`, `v0.1.2`)
-- **Target Branch / Worktree:** `docs/s01-closeout-and-v012` (`/Users/stevemorin/c/bitrot-sanitation-skill-s01`)
-- **Target Rex Tab:** `l2-skill-s01`
-- **Scope:**
-  1. **T4 Q1:** Add OQ-02 home-5 naming-deviation note (`bitrot-sanitation-skill` vs `<purpose>-harness`) to `README.md`.
-  2. Remove stale `"Not yet tested in a live Codex session."` callout from `README.md`.
-  3. Update `RELEASE-NOTES.md`: document Antigravity (`agy`) support (PR #11) and add `v0.1.2` release notes (`**Hooks: unchanged.**`).
-  4. Reconcile `plugins/brot/compat.toml`: tighten to `brot = ">=0.8.5, <0.9.0"` (Antigravity + `/clear` `clearedFrom` floor, compatible with `0.8.6`).
-  5. Update verified `[U]` items in `docs/design.md` (Muse `MUSE_SESSION_ID` verified live 2026-11-23; Codex live session verified; leave §8 #2 version-bump approval-persistence check for Link 3 to verify and close).
-  6. Bump plugin/marketplace version to `0.1.2` (`harness.toml`, `plugins/brot/plugin.meta.toml`, `.muse-plugin/plugin.json`), run `just gen`, `just gen --check`, `BROT_FIXTURES=/Users/stevemorin/c/bitrot-sanitation/tests/fixtures/hooks just test`, `agy plugin validate ./plugins/brot`, `muse plugins validate --json` (confirm 0 hook text changes!).
-  7. Open PR, babysit & merge via `pr-merge-flow` (`merge` mode), fast-forward `/Users/stevemorin/c/bitrot-sanitation-skill`, tag & push `v0.1.2`, then spawn Link 3 (`OPS`).
+- **Rex Window:** `l2-skill-s01` (`window:01a244d1-bb13-761a-8a63-e1513d5045df`)
+- **Branch / Worktree:** `docs/s01-closeout-and-v012` (`/Users/stevemorin/c/bitrot-sanitation-skill-s01`)
+- **Shipped:** PR #14 (`https://github.com/smorinlabs/bitrot-sanitation-skill/pull/14`) merged at `cf43812d2b7e523ee1e41cf01cddd1c38aed946c`, tagged `v0.1.2`, `/Users/stevemorin/c/bitrot-sanitation-skill` fast-forwarded.
+- **What Landed:**
+  - Tightened `plugins/brot/compat.toml` to `brot = ">=0.8.5, <0.9.0"`, removed stale Codex caveat from `README.md`, documented OQ-02 naming deviation, updated `RELEASE-NOTES.md` (PR #11 Antigravity + `v0.1.2` `**Hooks: unchanged.**`), updated live `[U]` items in `docs/design.md` (leaving §3.3 & §8 item 2 for Link 3), bumped version to `0.1.2` with ZERO hook text changes (`ok stability`, `ok replay (74 payloads)` against `brot 0.8.6`, 7/7 OpenCode tests, `agy plugin validate ./plugins/brot` 0 errors, `muse plugins validate --json ./plugins/brot` `valid: true`, `claude plugin validate ./plugins/brot` 0 errors).
+  - **Note for `L8 S02`:** `bitrot-sanitation-skill/justfile` uses `just gen-check` (not `just gen --check`).
 
 ### Step 3 — `L3 OPS`: Live 5-Harness Deploy, Approval Persistence & Local Debris Cleanup (Local Machine + Closeout PRs)
-- **Target Rex Tab:** `l3-local-deploy-cleanup`
-- **Owner Authorization (Q3.A — Locked):**
-  1. **5-Harness Plugin Deployment & Live Verification:**
-     - Install `brot` plugin on Claude Code (`claude plugin marketplace add smorinlabs/bitrot-sanitation-skill && claude plugin install brot@bitrot-sanitation-skill` — or update marketplace if already added).
-     - Install `brot` plugin on Antigravity (`agy plugin install /Users/stevemorin/c/bitrot-sanitation-skill/plugins/brot`).
-     - Upgrade Muse `brot` plugin `0.1.0 → 0.1.2` and verify existing 8/8 hook approvals survive the version-only bump (proving `HC-06a` and closing `bitrot-sanitation-skill/docs/design.md` §8 #2!).
-     - Refresh Codex plugin cache to `0.1.2` (confirming 7/7 hook trust entries survive without re-trusting) and verify OpenCode symlinks point at `0.1.2`.
-     - Run 1 live session per harness (Claude Code, Codex, Muse, OpenCode, Antigravity) — also checking interactive shell-tool stdin TTY (`test -t 0`) where feasible for `docs/design.md` §18 `V9` — and confirm `brot doctor` shows **5/5 harnesses declared + firing + 0 errors**.
-  2. **Authorized Local Debris Cleanup (Q3.A):**
-     - Clean live `brot.db` test objects (`obj_1..obj_7`) through `brot` itself (`brot object clean` / `mark-cleaned`; verify `brot object list --all` is clean).
-     - Remove 2 stale worktrees: `/Users/stevemorin/c/bitrot-sanitation-d1-source-hook` (PR #19 merged) and `/Users/stevemorin/c/bitrot-sanitation-muse-claude-action` (PR #6 closed), plus prune merged branches (7 in `bitrot-sanitation`, 2 in `bitrot-sanitation-skill`) after verifying each is merged/closed.
-     - Remove 7 listed temp folders/files: `/Users/stevemorin/c/bitrot-sanitation-p05-lanes`, `/Users/stevemorin/c/bitrot-sanitation-reviews-tmp`, `/Users/stevemorin/brot-check-codex`, `/Users/stevemorin/brot-check-muse`, `/Users/stevemorin/brot-check-opencode`, `/Users/stevemorin/brot-p17-capture`, `/Users/stevemorin/Desktop/brot-claude-payloads.jsonl` (skip cleanly if already absent).
-     - Stop 6 Nov-14 zombie Codex `app-server` PIDs (`87530`, `69205`, `83065`, `69253` — verify command line matches deleted `bitrot-sanitation-*` review worktrees before `kill`).
-     - Close retired Rex panes/windows: `T3-brot-reqs` (`p02-core-registry`, `window:01a1d74d-f797-725d-86b2-eb49f96614f7` — do NOT close `Window ce0b350e` if still open) and `T4-bitrot-skill` (`window:01a1d08b-b818-70ab-b22f-1fab186038af`).
-  3. **Closeout PR(s) & Spawn Link 4 (`P21`):**
-     - Open a small docs PR in `bitrot-sanitation-skill` closing `docs/design.md` §8 #2 with the observed Muse/Codex version-bump approval-persistence evidence (merge via `pr-merge-flow`).
-     - Open a small docs PR in `bitrot-sanitation` backfilling Link 1 (`P20`), Link 2 (`S01`), and Link 3 (`OPS`) results into this ledger (and updating `V9` in `docs/design.md` if verified across harnesses), merge via `pr-merge-flow`, fast-forward `/Users/stevemorin/c/bitrot-sanitation`, and spawn **Link 4 (`P21`)**.
+- **Rex Window:** `l3-local-deploy-cleanup` (`window:01a244e0-ae41-7b0c-bd6f-338b14b8adcf`)
+- **Closeout PRs:**
+  - **PR A (`smorinlabs/bitrot-sanitation-skill`):** [#15](https://github.com/smorinlabs/bitrot-sanitation-skill/pull/15) merged at `7932932b50811824eb9ba10a947e31bcfd41c763` (`docs/close-v012-approval-persistence`, `/Users/stevemorin/c/bitrot-sanitation-skill-l3-closeout`; `/Users/stevemorin/c/bitrot-sanitation-skill` fast-forwarded to `7932932`). Closed `docs/design.md` §3.3 & §8 item 2 and updated `README.md` with verified Codex/Muse re-approval behavior and `brot doctor` tokens.
+  - **PR B (`smorinlabs/bitrot-sanitation`):** this ledger closeout PR on `docs/l3-ops-closeout` (`/Users/stevemorin/c/bitrot-sanitation-l3-ops`; Link 4 will backfill its PR URL and merge commit SHA in the status table).
+- **What Landed — 5/5 Live Verification (`brot 0.8.6`, plugin `0.1.2`, verified 2026-12-16):**
+  - `claude-code`: marketplace added & `brot@bitrot-sanitation-skill` `0.1.2` installed — `brot doctor`: `declared, trusted`, `24h: 420 events, 0 errors`, `plugin 0.1.2`.
+  - `codex`: marketplace upgraded & cache refreshed to `0.1.2` — `brot doctor`: `declared, trust unknown`, `24h: 1181 events, 1 error` (1 intentional `BROT201` from a > 1 MiB tool payload hitting `brot`'s stdin cap), `plugin 0.1.2`.
+  - `muse`: upgraded `0.1.0 -> 0.1.2` via `muse plugins marketplace update bitrot-sanitation-skill && muse plugins remove brot && muse plugins install brot@bitrot-sanitation-skill && muse plugins approve brot` (authorized under `Q6`) — `brot doctor`: `declared, trusted` (`approval recorded for 8 of 8 brot hooks`), `24h: 6 events, 0 errors`, `plugin 0.1.2`.
+  - `opencode`: symlinks `~/.config/opencode/plugins/brot.js` & `~/.config/opencode/skills/brot` verified pointing at `/Users/stevemorin/c/bitrot-sanitation-skill` (`0.1.2`) — `brot doctor`: `declared, no consent step`, `24h: 1 event, 0 errors`.
+  - `antigravity`: installed to `~/.gemini/config/plugins/brot` (`0.1.2`) — `brot doctor`: `declared, no consent step`, `24h: 2299 events, 0 errors`, `plugin 0.1.2` (`attribution: working, 11 resolved, 4112 hook events`).
+- **Empirical `HC-06a` Approval-Persistence Findings (2026-12-04, owner-accepted in `Q6` 2026-12-16):**
+  - **Codex (`codex-cli 0.172.0`):** records `trusted_hash` + `trusted_content_hash` (bundle fingerprint) per hook in `~/.codex/config.toml`; upgrading `0.1.1 -> 0.1.2` (6 files / 7 lines under `plugins/brot/`, zero hook changes) invalidated all 7/7 hooks (`Hooks need review 7 hooks are new or changed.`) until re-trusted in `/hooks`.
+  - **Muse (`1.4.25`):** isolated XDG bisection proved `.muse-plugin/plugin.json` `version`/`description`-only edits keep 8/8 `trusted_enabled` on `muse plugins update brot`, while any other file edit under `plugins/brot/` (`compat.toml`, `skills/brot/SKILL.md`, `opencode/brot.js`, `hooks/antigravity-hooks.json`, or adding a file) changes every hook's `definition_hash` to `modified` (observed on exact tags `v0.1.0 -> v0.1.1 -> v0.1.2`). Git marketplace upgrades also create `generations/<ts>/source`, requiring `remove` + `install` + `approve`.
+  - **Preserved guarantee:** Pure `brot` CLI upgrades (`L4`–`L7`, `v0.8.6 -> v0.9.0`) touch zero files under `plugins/brot/` and still require zero Codex/Muse re-approval.
+- **Authorized Local Debris Cleanup Receipt (`Q3.A`, completed 2026-12-04):**
+  - Validated and cleaned `obj_1..obj_7` via `brot object clean` (`brot object list --all` = `no objects in scope`; `brot doctor` reports `obj_1..obj_7` `stored=cleaned computed=cleaned ok`).
+  - Removed 2 stale worktrees (`/Users/stevemorin/c/bitrot-sanitation-d1-source-hook` PR #19 merged; `/Users/stevemorin/c/bitrot-sanitation-muse-claude-action` PR #6 closed), deleted 3 non-chain local branches via `git branch -d` (`docs/d1-source-hook`, `feat/muse-claude-action`, `test/muse-review-acceptance`), and pruned stale remote tracking refs.
+  - Removed all 7 listed temp folders/files (`/Users/stevemorin/c/bitrot-sanitation-p05-lanes`, `/Users/stevemorin/c/bitrot-sanitation-reviews-tmp`, `/Users/stevemorin/brot-check-codex`, `/Users/stevemorin/brot-check-muse`, `/Users/stevemorin/brot-check-opencode`, `/Users/stevemorin/brot-p17-capture`, `/Users/stevemorin/Desktop/brot-claude-payloads.jsonl`).
+  - Terminated 5 Nov-13/Nov-14 zombie `bitrot-sanitation-*` Codex broker + `app-server` process trees (`66770/66793`, `69195/69205`, `69222/69253`, `83032/83065`, `87499/87530` and all children exited cleanly).
+  - Closed 2 retired Rex windows (`T3-brot-reqs` -> `p02-core-registry` `window:01a1d74d-f797-725d-86b2-eb49f96614f7`; `T4-bitrot-skill` `window:01a1d08b-b818-70ab-b22f-1fab186038af`), preserving `Window ce0b350e` (`window:01a242b0-61aa-7101-ab9e-25a8ce0b350e`).
+- **Notes for Downstream Links (`L4 P21`–`L8 S02`):**
+  - Separate non-chain worktree `/Users/stevemorin/c/bitrot-sanitation-p25` (`feat/p25-ignored-nested-repos`) exists on this machine — leave it untouched.
+  - Keep Link 1's Antigravity PTY (`start_new_session=True`) and `mise` env-var test-runner gotchas in mind for `L4`–`L7`.
+  - `L8 S02` (`v0.2.0`) must include Codex `/hooks` and Muse `remove`/`install`/`approve` instructions in `RELEASE-NOTES.md` per DS-05 (and consider expanding `tests/hooks.py` stability notes/checks for non-hook `plugins/brot/` changes).
 
 ### Step 4 — `L4 P21`: Post-Compaction Context (`SL-04`) & Machine-Readable Capabilities (`DEP-08`/`DS-03`) (`smorinlabs/bitrot-sanitation`)
 - **Target Branch / Worktree:** `feat/p21-post-compact-capabilities` (`/Users/stevemorin/c/bitrot-sanitation-p21`)
