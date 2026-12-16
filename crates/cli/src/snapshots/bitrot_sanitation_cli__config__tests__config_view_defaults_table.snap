@@ -1,0 +1,14 @@
+---
+source: crates/cli/src/config.rs
+expression: table
+---
+clean.policy = auto  (default)
+delete.mode = quarantine  (default)
+delete.quarantine-retention = 14d  (default)
+deny.paths = []  (default)
+deny.prefixes = []  (default)
+deny.unprotect = []  (default)
+evaluate.triggers = ["on-demand","session-start"]  (default)
+recognize.file-exclude-prefixes = []  (default)
+recognize.cloud = []  (default)
+liveness.stale-after = 6h  (default)

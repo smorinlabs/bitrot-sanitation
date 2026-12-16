@@ -183,9 +183,25 @@ pub enum Command {
     Quarantine(QuarantineCmd),
     /// Recompute statuses from the facts and report what is stale (`--fix` writes)
     Doctor(DoctorArgs),
+    /// Inspect and validate the effective configuration
+    #[command(subcommand)]
+    Config(ConfigCmd),
     /// Harness hook entry point (hidden; see `brot help hook`)
     #[command(hide = true, long_about = HOOK_ABOUT)]
     Hook(HookArgs),
+}
+
+/// `brot config …` (design §12.1, §13; R5.7, R5.8).
+#[derive(Debug, Subcommand)]
+pub enum ConfigCmd {
+    /// Show the effective merged configuration, cleanup policy, and safety defaults
+    View {
+        /// Show which layer and file supplied each setting
+        #[arg(long)]
+        show_origin: bool,
+    },
+    /// Validate configuration files and layer safety rules
+    Validate,
 }
 
 const HOOK_ABOUT: &str = "Harness hook entry point (design §10). A harness plugin runs \
@@ -911,6 +927,12 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             return Err(BrotError::new(
                 bitrot_sanitation_core::ErrorCode::Unexpected,
                 "doctor is dispatched before the store is opened",
+            ));
+        }
+        Command::Config(_) => {
+            return Err(BrotError::new(
+                bitrot_sanitation_core::ErrorCode::Unexpected,
+                "config is dispatched before the store is opened",
             ));
         }
         Command::Hook(_) => {

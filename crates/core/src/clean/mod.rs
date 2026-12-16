@@ -17,6 +17,7 @@ pub mod mounts;
 pub mod overrides;
 pub mod path_type;
 pub mod plan_view;
+pub mod policy;
 pub mod quarantine;
 pub mod recovery;
 pub mod sanity;

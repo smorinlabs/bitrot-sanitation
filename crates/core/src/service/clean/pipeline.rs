@@ -13,9 +13,12 @@ use crate::clean::contained::{self, Contained};
 use crate::clean::deny::DenyList;
 use crate::clean::overrides::{self, Gate, OverrideFlags};
 use crate::clean::plan_view::{self, NotEvaluated, PlanView, ViewInput};
+use crate::clean::policy::{self, PolicyContext, PolicyDecision};
 use crate::clean::quarantine::sweep::{self, SweepScope};
 use crate::clean::sanity::{self, SanityReport};
-use crate::clean::{ApprovedPlan, Checkpoint, End, Refusal, RefusalKey, TypeCheck, mode};
+use crate::clean::{
+    ApprovedPlan, Checkpoint, End, Refusal, RefusalKey, RiskClass, TypeCheck, mode,
+};
 use crate::config::DeleteMode;
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
@@ -62,6 +65,21 @@ pub(super) struct Run<'r, 'a> {
     pub flags: OverrideFlags<'r>,
 }
 
+/// Failure from cleaning one object, carrying the computed risk class.
+pub(super) struct CleanOneErr {
+    pub risk: RiskClass,
+    pub error: BrotError,
+}
+
+impl CleanOneErr {
+    fn from_error(error: BrotError) -> Self {
+        Self {
+            risk: RiskClass::for_error(error.code),
+            error,
+        }
+    }
+}
+
 /// What stages 1 to 7 produced for one object.
 pub(super) struct Planned {
     pub row: ObjectRow,
@@ -73,6 +91,8 @@ pub(super) struct Planned {
     pub view: PlanView,
     pub collected_view: Vec<crate::clean::Refusal>,
     pub orphaned: bool,
+    /// Whether the worktree check took the stale-entry plan.
+    pub stale_entry: bool,
     /// The plan as stage 5 returned it (before `approve`), which step 10b
     /// compares a new plan with for a plan with a git footprint.
     pub stage5: crate::clean::CleanPlan,
@@ -100,32 +120,64 @@ impl Run<'_, '_> {
     /// Every stage for object `id`. `Ok` carries a result that may still
     /// hold a failure: a dry run's uncleared refusal, or an error the clean
     /// exits with after step 10d.
-    pub(super) fn clean_one(&self, id: ObjectId) -> Result<CleanResult, BrotError> {
-        let p = self.plan(id)?;
+    pub(super) fn clean_one(&self, id: ObjectId, batch: bool) -> Result<CleanResult, CleanOneErr> {
+        let p = self.plan(id).map_err(CleanOneErr::from_error)?;
+        let policy = self.req.config.clean.policy;
+        let risk = p.view.risk_class;
         let dry = self.req.dry_run;
         // Stage 8.
         if dry {
             return Ok(CleanResult::new(
                 id,
                 "planned",
+                policy,
+                risk,
                 Some(p.view),
                 p.gate.error(),
             ));
         }
-        if let Some(e) = p.gate.error() {
-            return Err(e);
+        if let Some(error) = p.gate.error() {
+            return Err(CleanOneErr { risk, error });
         }
-        let t = self.svc.types.get(&p.row.type_key)?;
+        let t = self
+            .svc
+            .types
+            .get(&p.row.type_key)
+            .map_err(|error| CleanOneErr { risk, error })?;
         if !p.approved.plan.claims() {
-            return self.print_only(id, t, &p);
+            return self
+                .print_only(id, t, &p)
+                .map_err(|error| CleanOneErr { risk, error });
         }
         // Stage 9.
-        self.confirm(id, &p.view)?;
+        self.confirm(id, &p.view, batch)
+            .map_err(|error| CleanOneErr { risk, error })?;
+        self.stage10(id, t, p)
+            .map_err(|error| CleanOneErr { risk, error })
+    }
+
+    /// Execute a staged print-only plan (used by `confirm-batch`).
+    pub(super) fn execute_print_only(
+        &self,
+        id: ObjectId,
+        p: &Planned,
+    ) -> Result<CleanResult, BrotError> {
+        let t = self.svc.types.get(&p.row.type_key)?;
+        self.print_only(id, t, p)
+    }
+
+    /// Execute a staged claiming plan after batch confirmation succeeded.
+    pub(super) fn execute_claimed(
+        &self,
+        id: ObjectId,
+        p: Planned,
+    ) -> Result<CleanResult, BrotError> {
+        let t = self.svc.types.get(&p.row.type_key)?;
         self.stage10(id, t, p)
     }
 
     /// Stages 1 to 7.
-    fn plan(&self, id: ObjectId) -> Result<Planned, BrotError> {
+    pub(super) fn plan(&self, id: ObjectId) -> Result<Planned, BrotError> {
         let svc = self.svc;
         // Stage 1.
         let row = store::read(svc.store, |r| r.object(id))?.ok_or_else(|| {
@@ -248,6 +300,7 @@ impl Run<'_, '_> {
         } else {
             Vec::new()
         };
+        let stale_entry = fresh.check.stale_entry;
         let mut view = plan_view::build(&ViewInput {
             object: id,
             plan: &approved.plan,
@@ -256,6 +309,8 @@ impl Run<'_, '_> {
             gate: &gate,
             orphaned: fresh.orphaned,
             item: None,
+            effective_policy: self.req.config.clean.policy,
+            stale_entry,
         });
         view.not_evaluated = fresh.not_evaluated;
         view.notes = plan_view::unloaded_project_configs(
@@ -279,6 +334,7 @@ impl Run<'_, '_> {
             view,
             collected_view: collected,
             orphaned: fresh.orphaned,
+            stale_entry,
             stage5,
             plan_mode: mode.unwrap_or(DeleteMode::Quarantine),
             machine_id,
@@ -331,36 +387,42 @@ impl Run<'_, '_> {
         }
     }
 
-    /// Stage 9 (R8.1): `--yes` consents; `--no-input` without it refuses;
-    /// at a terminal a prompt on stderr lists the plan; with no terminal
-    /// there is no prompt (FR-DEL-8).
-    fn confirm(&self, id: ObjectId, view: &PlanView) -> Result<(), BrotError> {
-        let refused = |why: &str| {
-            BrotError::new(
-                ErrorCode::ConsentUnavailable,
-                format!("{id} was not cleaned: {why}"),
-            )
-            .with_hint("pass --yes to consent without a prompt")
-        };
-        if self.req.yes {
-            return Ok(());
-        }
-        if self.req.no_input {
-            return Err(refused("--no-input was given without --yes"));
-        }
-        if !self.req.stdin_tty {
-            return Ok(());
-        }
-        let mut text = format!("clean {id}:\n");
-        for l in plan_view::lines(view) {
-            text.push_str(&l);
-            text.push('\n');
-        }
-        text.push_str("proceed?");
-        if (self.req.confirm)(&text)? {
-            Ok(())
-        } else {
-            Err(refused("the prompt was declined"))
+    /// Stage 9 (R8.1, P22): enforce the effective `[clean] policy` for the
+    /// calling trust level and plan risk class; prompt interactively when the
+    /// policy requires it.
+    fn confirm(&self, id: ObjectId, view: &PlanView, batch: bool) -> Result<(), BrotError> {
+        let decision = policy::evaluate(
+            id,
+            PolicyContext {
+                policy: self.req.config.clean.policy,
+                source: self.caller.source,
+                risk: view.risk_class,
+                batch,
+                yes: self.req.yes,
+                no_input: self.req.no_input,
+                stdin_tty: self.req.stdin_tty,
+            },
+        );
+        match decision {
+            PolicyDecision::Proceed => Ok(()),
+            PolicyDecision::Refuse(e) => Err(e),
+            PolicyDecision::PromptObject | PolicyDecision::PromptBatch => {
+                let mut text = format!("clean {id}:\n");
+                for l in plan_view::lines(view) {
+                    text.push_str(&l);
+                    text.push('\n');
+                }
+                text.push_str("proceed?");
+                if (self.req.confirm)(&text)? {
+                    Ok(())
+                } else {
+                    Err(BrotError::new(
+                        ErrorCode::ConsentUnavailable,
+                        format!("{id} was not cleaned: the prompt was declined"),
+                    )
+                    .with_hint("pass --yes to consent without a prompt"))
+                }
+            }
         }
     }
 
@@ -384,7 +446,14 @@ impl Run<'_, '_> {
             manifests: &p.sanity.manifests,
         };
         t.execute(&p.approved, &cx).map_err(|f| f.error)?;
-        Ok(CleanResult::new(id, "printed", Some(p.view.clone()), None))
+        Ok(CleanResult::new(
+            id,
+            "printed",
+            self.req.config.clean.policy,
+            p.view.risk_class,
+            Some(p.view.clone()),
+            None,
+        ))
     }
 
     /// Stage 10: lock, claim, verify, execute, finish or release, unlock.
@@ -717,6 +786,8 @@ impl Run<'_, '_> {
             "mode".to_owned(),
             json!(p.approved.plan.mode.map(DeleteMode::as_str)),
         );
+        detail.insert("policy".to_owned(), json!(self.req.config.clean.policy));
+        detail.insert("risk_class".to_owned(), json!(p.view.risk_class));
         detail.insert("cleared".to_owned(), json!(p.approved.cleared));
         detail.entry("backup_refs").or_insert_with(|| {
             json!(
@@ -750,6 +821,8 @@ impl Run<'_, '_> {
             gate: &p.gate,
             orphaned: p.orphaned,
             item: item.map(|i| i.0),
+            effective_policy: self.req.config.clean.policy,
+            stale_entry: p.stale_entry,
         });
         view.unused_overrides.clone_from(&p.view.unused_overrides);
         view.not_evaluated.clone_from(&p.view.not_evaluated);
@@ -758,7 +831,15 @@ impl Run<'_, '_> {
             End::Quarantined => "quarantined",
             End::Cleaned | End::Purged => "cleaned",
         };
-        Ok(CleanResult::new(id, outcome, Some(view), exit))
+        let risk = view.risk_class;
+        Ok(CleanResult::new(
+            id,
+            outcome,
+            self.req.config.clean.policy,
+            risk,
+            Some(view),
+            exit,
+        ))
     }
 
     /// The one release path (design §9.1 "Release"); returns the error the

@@ -51,6 +51,8 @@ fn deliverable_clean_prints_the_delete_command_and_runs_nothing() {
     // Through the P05 pipeline: a print-only plan, the same in a dry run
     // but for the outcome (`planned`, not `printed`).
     let plan = "  mode: not applicable\n  \
+                policy: auto\n  \
+                risk: low\n  \
                 run: gcloud run services delete api --project my-proj --region us-central1\n  \
                 set by: human at 2026-11-12T09:00:00.000Z\n  \
                 then: brot object mark-cleaned obj_1\n";
@@ -145,7 +147,7 @@ fn table_output_replaces_control_characters_in_commands() {
     let clean = h.ok(&["brot", "object", "clean", "obj_1"]);
     assert_eq!(
         clean.lines().count(),
-        5,
+        7,
         "an argument's newline cannot add a line"
     );
 }

@@ -1,0 +1,84 @@
+---
+source: crates/cli/src/config.rs
+expression: value
+---
+{
+  "config": {
+    "clean": {
+      "policy": "confirm-each"
+    },
+    "delete": {
+      "mode": "quarantine",
+      "mode_by_type": {
+        "directory": "trash"
+      },
+      "quarantine_retention": "14d"
+    },
+    "deny": {
+      "paths": [
+        "/Users/s/important"
+      ],
+      "prefixes": [],
+      "unprotect": []
+    },
+    "evaluate": {
+      "triggers": [
+        "on-demand",
+        "session-start"
+      ]
+    },
+    "liveness": {
+      "stale_after": "6h"
+    },
+    "origins": {
+      "clean.policy": {
+        "layer": "project",
+        "path": "/Users/s/c/repo/.brot/brot_config.toml"
+      },
+      "delete.mode": {
+        "layer": "user",
+        "path": "/Users/s/.config/brot/brot_config.toml"
+      },
+      "delete.mode-by-type.directory": {
+        "layer": "user",
+        "path": "/Users/s/.config/brot/brot_config.toml"
+      },
+      "delete.quarantine-retention": {
+        "layer": "default",
+        "path": null
+      },
+      "deny.paths": {
+        "layer": "user",
+        "path": "/Users/s/.config/brot/brot_config.toml"
+      },
+      "deny.prefixes": {
+        "layer": "default",
+        "path": null
+      },
+      "deny.unprotect": {
+        "layer": "default",
+        "path": null
+      },
+      "evaluate.triggers": {
+        "layer": "default",
+        "path": null
+      },
+      "liveness.stale-after": {
+        "layer": "default",
+        "path": null
+      },
+      "recognize.cloud": {
+        "layer": "default",
+        "path": null
+      },
+      "recognize.file-exclude-prefixes": {
+        "layer": "default",
+        "path": null
+      }
+    },
+    "recognize": {
+      "cloud": [],
+      "file_exclude_prefixes": []
+    }
+  }
+}

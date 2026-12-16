@@ -1,0 +1,15 @@
+---
+source: crates/cli/src/config.rs
+expression: table
+---
+clean.policy = confirm-each  (project: /Users/s/c/repo/.brot/brot_config.toml)
+delete.mode = quarantine  (user: /Users/s/.config/brot/brot_config.toml)
+delete.quarantine-retention = 14d  (default)
+delete.mode-by-type.directory = trash  (user: /Users/s/.config/brot/brot_config.toml)
+deny.paths = ["/Users/s/important"]  (user: /Users/s/.config/brot/brot_config.toml)
+deny.prefixes = []  (default)
+deny.unprotect = []  (default)
+evaluate.triggers = ["on-demand","session-start"]  (default)
+recognize.file-exclude-prefixes = []  (default)
+recognize.cloud = []  (default)
+liveness.stale-after = 6h  (default)

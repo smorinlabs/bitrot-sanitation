@@ -5,7 +5,8 @@ expression: value
 {
   "built": "2026-11-13T00:00:00Z",
   "capabilities": [
-    "post-compact-context"
+    "post-compact-context",
+    "cleanup-policy"
   ],
   "commit": "abc1234",
   "schema_version": 6,

@@ -10,6 +10,50 @@ use crate::error::{BrotError, ErrorCode};
 use crate::model::{ObjectId, QuarantineItemId};
 use crate::ports::EntryStat;
 
+/// Risk classification of a clean plan, refusal, or clean outcome
+/// (design §9; P22, T4 `DEP-15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RiskClass {
+    /// Clean checks passed with reversible/low-risk cleanup (no refusals, no
+    /// irreversible hard deletion).
+    #[default]
+    Low,
+    /// Overridable refusal (whether uncleared or cleared by `--override`) or
+    /// irreversible hard deletion (`--mode hard`).
+    SoftRisk,
+    /// Non-overridable refusal: deny list, mount point, never-overridable
+    /// type check, stale-entry submodules, or blocking precondition failure.
+    HardStop,
+}
+
+impl RiskClass {
+    /// The printed spelling: `low`, `soft-risk`, or `hard-stop`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RiskClass::Low => "low",
+            RiskClass::SoftRisk => "soft-risk",
+            RiskClass::HardStop => "hard-stop",
+        }
+    }
+
+    /// Risk class for a pipeline error that stopped an object without a plan.
+    #[must_use]
+    pub const fn for_error(code: ErrorCode) -> Self {
+        match code {
+            ErrorCode::SanityRefused => RiskClass::SoftRisk,
+            _ => RiskClass::HardStop,
+        }
+    }
+}
+
+impl std::fmt::Display for RiskClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 macro_rules! refusal_keys {
     ($($(#[$doc:meta])* $variant:ident => ($code:ident, $text:literal, $never:literal, $force:literal)),+ $(,)?) => {
         /// The fifteen refusal keys of design §9.2.
@@ -54,6 +98,21 @@ macro_rules! refusal_keys {
             pub const fn selects_force(self) -> bool {
                 match self {
                     $(RefusalKey::$variant => $force),+
+                }
+            }
+
+            /// Risk classification of this refusal key (design §9; P22).
+            /// Never-overridable keys and `submodules` in a stale-entry
+            /// worktree plan are always `hard-stop`; every overridable key
+            /// is `soft-risk`.
+            #[must_use]
+            pub const fn risk_class(self, stale_entry: bool) -> RiskClass {
+                if self.never_overridable()
+                    || (stale_entry && matches!(self, RefusalKey::Submodules))
+                {
+                    RiskClass::HardStop
+                } else {
+                    RiskClass::SoftRisk
                 }
             }
         }

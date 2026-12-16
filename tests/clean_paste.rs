@@ -185,7 +185,7 @@ fn every_printed_line_runs_the_stored_argv_in_every_shell() {
     let shells = shells();
     for (n, arg) in PASTEABLE.iter().enumerate() {
         let out = env.clean(n + 1, arg);
-        let line = out.lines().nth(2).unwrap();
+        let line = out.lines().nth(4).unwrap();
         let line = line
             .strip_prefix("  run: ")
             .unwrap_or_else(|| panic!("{out}"));
@@ -235,7 +235,7 @@ fn an_argument_no_line_can_carry_gets_no_paste_line() {
         assert_eq!(
             head,
             format!(
-                "{id} printed\n  mode: not applicable\n  run: cannot be shown on one line \
+                "{id} printed\n  mode: not applicable\n  policy: auto\n  risk: low\n  run: cannot be shown on one line \
                  (an argument holds a character outside printable ASCII); the exact argument \
                  vector is `argv` in -o json\n"
             ),

@@ -1830,3 +1830,121 @@ fn m1_an_open_one_refuses_as_before_and_a_print_only_plan_is_unaffected() {
     assert_eq!(r.outcome, "printed");
     assert!(r.error.is_none(), "{r:?}");
 }
+
+/// P22-TS03: `confirm-each` prompts per object for a human at a TTY,
+/// `confirm-batch` prompts ONCE for the whole batch (approving or declining
+/// every claiming item together), `auto-low-risk` cleans low-risk items and
+/// gates soft-risk items for an agent, and `direct` skips TTY prompts while
+/// still blocking hard-stops.
+#[test]
+fn p22_ts03_pipeline_enforces_all_five_policies() {
+    use crate::config::CleanPolicy;
+
+    // 1. `confirm-each`: human at TTY on 2 objects -> prompts TWICE.
+    let mut w = World::new();
+    w.caller = Caller {
+        session: None,
+        source: Source::Human,
+    };
+    w.config.clean.policy = CleanPolicy::ConfirmEach;
+    let a = w.insert("scripted", "s1", &[("value", "s1")], Status::Active);
+    let b = w.insert("scripted", "s2", &[("value", "s2")], Status::Active);
+    *w.answer.lock().unwrap() = Some(true);
+    let r = w.clean(&[a, b], &tty()).unwrap();
+    assert_eq!(r.effective_policy, CleanPolicy::ConfirmEach);
+    assert_eq!(r.objects[0].outcome, "cleaned");
+    assert_eq!(r.objects[1].outcome, "cleaned");
+    assert_eq!(
+        w.prompts.lock().unwrap().len(),
+        2,
+        "confirm-each prompts once per object"
+    );
+
+    // 2. `confirm-batch`: human at TTY on 2 objects -> prompts ONCE (approve).
+    let mut w = World::new();
+    w.caller = Caller {
+        session: None,
+        source: Source::Human,
+    };
+    w.config.clean.policy = CleanPolicy::ConfirmBatch;
+    let a = w.insert("scripted", "s1", &[("value", "s1")], Status::Active);
+    let b = w.insert("scripted", "s2", &[("value", "s2")], Status::Active);
+    *w.answer.lock().unwrap() = Some(true);
+    let r = w.clean(&[a, b], &tty()).unwrap();
+    assert_eq!(r.effective_policy, CleanPolicy::ConfirmBatch);
+    assert_eq!(r.objects[0].outcome, "cleaned");
+    assert_eq!(r.objects[1].outcome, "cleaned");
+    let prompts = w.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1, "confirm-batch prompts once for the batch");
+    assert!(
+        prompts[0].contains("clean 2 objects")
+            && prompts[0].contains("obj_1:")
+            && prompts[0].contains("obj_2:"),
+        "{}",
+        prompts[0]
+    );
+
+    // `confirm-batch` declined -> neither object is cleaned, both refused BROT205.
+    let mut w = World::new();
+    w.caller = Caller {
+        session: None,
+        source: Source::Human,
+    };
+    w.config.clean.policy = CleanPolicy::ConfirmBatch;
+    let a = w.insert("scripted", "s1", &[("value", "s1")], Status::Active);
+    let b = w.insert("scripted", "s2", &[("value", "s2")], Status::Active);
+    *w.answer.lock().unwrap() = Some(false);
+    let r = w.clean(&[a, b], &tty()).unwrap();
+    assert_eq!(w.prompts.lock().unwrap().len(), 1);
+    assert_eq!(r.objects[0].code, Some("BROT205"));
+    assert_eq!(r.objects[1].code, Some("BROT205"));
+    assert_eq!(w.row(a).status, Status::Active);
+    assert_eq!(w.row(b).status, Status::Active);
+    assert_eq!(r.exit_status(), Some(1));
+
+    // 3. `auto-low-risk`: agent in a batch with [low, soft-risk] cleans low and
+    // refuses soft-risk with BROT205, keeping `risk_class: SoftRisk` on the refused entry.
+    let mut w = World::new();
+    w.caller = Caller {
+        session: None,
+        source: Source::Agent,
+    };
+    w.config.clean.policy = CleanPolicy::AutoLowRisk;
+    let low_id = w.insert("scripted", "s1", &[("value", "s1")], Status::Active);
+    let soft_id = w.insert("scripted", "s2", &[("value", "s2")], Status::Active);
+    // `low_id` checks twice (stage 2e + step 10b -> no refusals = low);
+    // `soft_id` checks at stage 2e -> NoCheck (soft-risk, cleared by override,
+    // then gated at stage 9 by `auto-low-risk`).
+    w.script().checks = VecDeque::from([vec![], vec![], vec![RefusalKey::NoCheck]]);
+    let r = w
+        .clean(&[low_id, soft_id], &cleared(&[RefusalKey::NoCheck]))
+        .unwrap();
+    assert_eq!(r.objects[0].outcome, "cleaned");
+    assert_eq!(r.objects[0].risk_class, crate::clean::RiskClass::Low);
+    assert_eq!(r.objects[1].outcome, "refused");
+    assert_eq!(r.objects[1].code, Some("BROT205"));
+    assert_eq!(r.objects[1].risk_class, crate::clean::RiskClass::SoftRisk);
+    assert_eq!(w.row(low_id).status, Status::Cleaned);
+    assert_eq!(w.row(soft_id).status, Status::Active);
+
+    // 4. `direct`: human at TTY without --yes skips prompt, but still stops on hard-stop.
+    let mut w = World::new();
+    w.caller = Caller {
+        session: None,
+        source: Source::Human,
+    };
+    w.config.clean.policy = CleanPolicy::Direct;
+    let ok_id = w.insert("scripted", "s1", &[("value", "s1")], Status::Active);
+    let r = w.clean_one(ok_id, &tty()).unwrap();
+    assert_eq!(r.outcome, "cleaned");
+    assert!(w.prompts.lock().unwrap().is_empty(), "direct never prompts");
+
+    let hard_id = w.insert("scripted", "s2", &[("value", "s2")], Status::Active);
+    w.script().checks = VecDeque::from([vec![RefusalKey::Locked]]);
+    assert_eq!(
+        code(w.clean_one(hard_id, &tty())),
+        "BROT504",
+        "direct never bypasses hard-stop"
+    );
+    assert_eq!(w.row(hard_id).status, Status::Active);
+}
