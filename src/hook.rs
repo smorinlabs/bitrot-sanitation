@@ -257,6 +257,14 @@ fn dispatch(store: &SqliteStore, dirs: Option<&Dirs>, req: &HookRequest<'_>) -> 
     let recognize = |cwd: Option<&Path>| -> Result<RecognizeConfig, BrotError> {
         recognize_config(dirs, cwd).map(|c| c.recognize)
     };
+    let guard_config =
+        |cwd: Option<&Path>| -> Result<Config, BrotError> { recognize_config(dirs, cwd) };
+    let clean_env = || -> Option<bitrot_sanitation_core::clean::CleanEnv> {
+        let d = dirs?;
+        let h = home.clone()?;
+        let db = database_path(d, std::env::var_os("BROT_DB"));
+        crate::clean_env::clean_env(d, &db, h).ok()
+    };
     // Read only at a session start. An unreadable configuration turns the
     // refresh off: no network call the configuration did not ask for.
     // The configuration file the trigger was read from, handed to the
@@ -315,6 +323,8 @@ fn dispatch(store: &SqliteStore, dirs: Option<&Dirs>, req: &HookRequest<'_>) -> 
         .iter()
         .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty())),
         recognize: &recognize,
+        guard_config: &guard_config,
+        clean_env: &clean_env,
         session_start_trigger: &session_start_trigger,
         refresh: &refresh,
     };

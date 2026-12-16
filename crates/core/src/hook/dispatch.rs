@@ -291,7 +291,11 @@ mod tests {
             &RecordOnly,
             &req("session-start", START, &env),
         );
-        let ign = handle(Some(&store), &RecordOnly, &req("pre-tool", b"x", &env));
+        let ign = handle(
+            Some(&store),
+            &RecordOnly,
+            &req("user-prompt-submit", b"x", &env),
+        );
         let err = handle(Some(&store), &RecordOnly, &req("session-start", b"{", &env));
         assert_eq!(
             (ok.outcome, ok.recorded, ok.needs_log()),
@@ -312,7 +316,7 @@ mod tests {
             got,
             [
                 ("session-start", HookOutcome::Ok),
-                ("pre-tool", HookOutcome::Ignored),
+                ("user-prompt-submit", HookOutcome::Ignored),
                 ("session-start", HookOutcome::Error)
             ]
         );

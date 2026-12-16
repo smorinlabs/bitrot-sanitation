@@ -70,7 +70,7 @@ fn opencode_event(rel: &str, payload: &Value) -> String {
     } else if file.starts_with("session.hook.fork") {
         "session-forked".to_owned()
     } else if file.starts_with("tool.execute.before.") {
-        "tool.execute.before".to_owned()
+        "pre-tool".to_owned()
     } else if file.starts_with("shell.create.before") {
         "shell.create.before".to_owned()
     } else {
@@ -124,18 +124,21 @@ fn cases(harness: Harness) -> BTreeMap<String, Case> {
         }
         let bytes = std::fs::read(&path).unwrap();
         let payload: Value = serde_json::from_slice(&bytes).unwrap();
-        let event =
-            match harness {
-                Harness::OpenCode => opencode_event(&rel, &payload),
-                Harness::Antigravity => payload["hookEventName"]
-                    .as_str()
-                    .map(kebab)
-                    .unwrap_or_else(|| {
-                        let prefix = rel.rsplit('/').next().unwrap().split('.').next().unwrap();
-                        kebab(prefix)
-                    }),
-                _ => kebab(payload["hook_event_name"].as_str().unwrap()),
-            };
+        let map_native = |raw: &str| match kebab(raw).as_str() {
+            "pre-tool-use" => "pre-tool".to_owned(),
+            other => other.to_owned(),
+        };
+        let event = match harness {
+            Harness::OpenCode => opencode_event(&rel, &payload),
+            Harness::Antigravity => payload["hookEventName"]
+                .as_str()
+                .map(map_native)
+                .unwrap_or_else(|| {
+                    let prefix = rel.rsplit('/').next().unwrap().split('.').next().unwrap();
+                    map_native(prefix)
+                }),
+            _ => map_native(payload["hook_event_name"].as_str().unwrap()),
+        };
         let parsed = parse(harness, &event, &bytes, &env_for(&path))
             .unwrap_or_else(|e| panic!("{rel} ({event}) must parse: {e}"));
         out.insert(rel, Case { event, parsed });
@@ -346,10 +349,12 @@ fn muse_fixtures() {
         ignored(&c, "PostToolUse.workflow.json"),
         IgnoreReason::UntrackedTool("workflow".to_owned())
     );
-    assert_eq!(
-        ignored(&c, "PreToolUse.bash-worktree.json"),
-        IgnoreReason::UnknownEvent
-    );
+    assert!(matches!(
+        &event(&c, "PreToolUse.bash-worktree.json").kind,
+        EventKind::PreToolUse { command, cwd }
+            if command == "git worktree add wt/x-fix -b x-fix"
+                && cwd.as_deref() == Some(Path::new("/Users/USER/src/demo"))
+    ));
     // P17 interactive capture (Muse 1.4.25): /compact sends only PostCompact
     // (manual); /clear ends the old session with reason "other", then starts
     // a new ID with source clear; a /fork session starts with source fork
@@ -628,10 +633,12 @@ fn antigravity_fixtures() {
             reason: "NO_TOOL_CALL".to_owned(),
         }
     );
-    assert_eq!(
-        ignored(&c, "PreToolUse.run-command.json"),
-        IgnoreReason::UnknownEvent
-    );
+    assert!(matches!(
+        &event(&c, "PreToolUse.run-command.json").kind,
+        EventKind::PreToolUse { command, cwd }
+            if command == "git worktree add wt/x-fix -b x-fix"
+                && cwd.as_deref() == Some(Path::new("/Users/USER/src/demo"))
+    ));
     insta::assert_json_snapshot!("antigravity", snapshot(&c));
 }
 
@@ -1039,4 +1046,101 @@ fn p21_post_compact_adapter_and_stdout_envelopes() {
     );
     assert_eq!(render(Harness::Other, "post-compact", &compact), None);
     insta::assert_json_snapshot!("stdout_post_compact_context", rendered);
+}
+
+/// P24-TS03: `pre-tool` parsing across all 5 harnesses (including untracked
+/// tools and event name mismatch checks) and per-harness `PreToolWarn` /
+/// `PreToolBlock` stdout envelopes.
+#[test]
+fn p24_ts03_pre_tool_adapter_and_stdout_envelopes() {
+    let env = HookEnv::default();
+
+    // Claude Code `PreToolUse` with `Bash` parses cleanly; `Read` is ignored;
+    // mismatched `hook_event_name` is an error.
+    let cc_ok = the_event(parsed(
+        Harness::ClaudeCode,
+        "pre-tool",
+        &json!({
+            "session_id": "s-1",
+            "cwd": "/w/demo",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "rm -rf /w/demo/out" }
+        }),
+        &env,
+    ));
+    assert_eq!(
+        cc_ok.kind,
+        EventKind::PreToolUse {
+            command: "rm -rf /w/demo/out".to_owned(),
+            cwd: Some(PathBuf::from("/w/demo")),
+        }
+    );
+    assert!(matches!(
+        parsed(
+            Harness::ClaudeCode,
+            "pre-tool",
+            &json!({
+                "session_id": "s-1",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Read",
+                "tool_input": { "file_path": "/w/a" }
+            }),
+            &env,
+        ),
+        Ok(Parsed::Ignored(i)) if i.reason == IgnoreReason::UntrackedTool("Read".to_owned())
+    ));
+    assert!(
+        parsed(
+            Harness::ClaudeCode,
+            "pre-tool",
+            &json!({
+                "session_id": "s-1",
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Bash",
+                "tool_input": { "command": "ls" }
+            }),
+            &env,
+        )
+        .is_err()
+    );
+
+    // Per-harness output envelopes for `off` (`Nothing`), `warn`, and `block`.
+    let warn = HookOutput::PreToolWarn(
+        "brot pre-tool guard (warn): raw delete targets tracked object obj_1 (file /w/a). Use 'brot object clean obj_1' instead."
+            .to_owned(),
+    );
+    let block = HookOutput::PreToolBlock(
+        "brot pre-tool guard (blocked): raw delete targets tracked object obj_1 (file /w/a). Use 'brot object clean obj_1' instead."
+            .to_owned(),
+    );
+    let mut rendered = BTreeMap::new();
+    for h in [
+        Harness::ClaudeCode,
+        Harness::Codex,
+        Harness::Muse,
+        Harness::OpenCode,
+        Harness::Antigravity,
+    ] {
+        // Off / nothing.
+        if h == Harness::Antigravity {
+            assert_eq!(
+                render(h, "pre-tool", &HookOutput::Nothing).as_deref(),
+                Some("{}")
+            );
+            assert_eq!(render(h, "post-tool-use", &block).as_deref(), Some("{}"));
+        } else {
+            assert_eq!(render(h, "pre-tool", &HookOutput::Nothing), None);
+            assert_eq!(render(h, "post-tool-use", &warn), None);
+            assert_eq!(render(h, "post-tool-use", &block), None);
+        }
+        let warn_v: Value = serde_json::from_str(&render(h, "pre-tool", &warn).unwrap()).unwrap();
+        let block_v: Value = serde_json::from_str(&render(h, "pre-tool", &block).unwrap()).unwrap();
+        rendered.insert(
+            h.as_str().to_owned(),
+            json!({ "warn": warn_v, "block": block_v }),
+        );
+    }
+    assert_eq!(render(Harness::Other, "pre-tool", &block), None);
+    insta::assert_json_snapshot!("stdout_pre_tool_guard", rendered);
 }

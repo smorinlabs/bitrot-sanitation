@@ -37,7 +37,8 @@
 
 use std::path::Path;
 
-use crate::config::RecognizeConfig;
+use crate::clean::CleanEnv;
+use crate::config::{Config, GuardMode, RecognizeConfig};
 use crate::error::{BrotError, ErrorCode};
 use crate::hook::dispatch::{Applied, HookDispatcher};
 use crate::hook::output::HookOutput;
@@ -48,11 +49,12 @@ use crate::model::{
 };
 use crate::ports::{HarnessRecordsPort, LivenessPort, ProcessPort, RefreshPort};
 use crate::recognize::{
-    Accepted, Change, CommandCall, Exclusions, filter_candidates, origin, recognize_command,
-    recognize_file_write,
+    Accepted, Change, CommandCall, DeleteCall, Exclusions, filter_candidates, origin,
+    recognize_command, recognize_deletes, recognize_file_write,
 };
 use crate::store::{StoreResult, StoreTx};
 
+use super::guard::PreparedGuard;
 use super::{Actor, Prepared, Services};
 
 /// The ports the dispatcher reads besides [`Services::ports`].
@@ -69,6 +71,14 @@ pub struct HookPorts<'a> {
 /// Loads `[recognize]` for a directory (the event's working directory picks
 /// the project file, design §13).
 pub type RecognizeLoader<'a> = dyn Fn(Option<&Path>) -> Result<RecognizeConfig, BrotError> + 'a;
+
+/// Loads the effective [`Config`] for a directory (used by `pre-tool` to read
+/// `[guard]` and `[deny]`, design §13; P24).
+pub type GuardConfigLoader<'a> = dyn Fn(Option<&Path>) -> Result<Config, BrotError> + 'a;
+
+/// Lazily builds [`CleanEnv`] for deny-list checks in `pre-tool` (called only
+/// when `[guard] mode` is `warn`/`block` and a destructive command is parsed).
+pub type CleanEnvLoader<'a> = dyn Fn() -> Option<CleanEnv> + 'a;
 
 /// Whether `session-start` is in `evaluate.triggers` for a directory (the
 /// event's working directory; a project file may not change the key,
@@ -93,6 +103,10 @@ pub struct HookHandler<'a> {
     pub git_env: bool,
     /// Reads `[recognize]`; called only when a file write is a candidate.
     pub recognize: &'a RecognizeLoader<'a>,
+    /// Reads the layered configuration for `pre-tool` (`[guard]` / `[deny]`).
+    pub guard_config: &'a GuardConfigLoader<'a>,
+    /// Builds [`CleanEnv`] lazily for `pre-tool` deny-list checks.
+    pub clean_env: &'a CleanEnvLoader<'a>,
     /// Reads whether the session-start trigger is on; called only at a
     /// session start.
     pub session_start_trigger: &'a TriggerLoader<'a>,
@@ -132,6 +146,18 @@ pub enum HookFacts {
         /// directory written as a file, design §9.4): only those are lost;
         /// the others are recorded.
         contradicted: usize,
+    },
+    /// A `pre-tool` event while `[guard] mode = "off"` (default pass-through).
+    PreToolOff,
+    /// A `pre-tool` event in `warn`/`block` mode whose command contains no
+    /// raw-delete verb (zero-spawn fast path).
+    PreToolBenign,
+    /// A `pre-tool` event in `warn`/`block` mode with resolved destructive targets.
+    PreTool {
+        /// Effective guard mode (`Warn` or `Block`).
+        mode: GuardMode,
+        /// Targets resolved outside the database transaction.
+        prepared: PreparedGuard,
     },
     /// Gathering failed; `apply` fails with this, so the event is recorded
     /// as `error` and nothing else is written.
@@ -239,6 +265,49 @@ fn type_checked(
 const SUBAGENT_STOP: &str = "subagent-stop";
 
 impl HookHandler<'_> {
+    /// Gather pre-tool guard facts for `EventKind::PreToolUse` (P24).
+    /// Zero external spawns on `off` mode and on benign commands.
+    fn pre_tool_facts(&self, event: &HookEvent, command: &str, cwd: Option<&Path>) -> HookFacts {
+        let config_dir = event.cwd.as_deref().or(cwd);
+        let config = match (self.guard_config)(config_dir) {
+            Ok(c) => c,
+            Err(e) => {
+                // Code only: never quote config paths or error details in `hook.log`.
+                return HookFacts::Failed(BrotError::new(
+                    e.code,
+                    format!(
+                        "{}: the configuration could not be read, so pre-tool guard was skipped",
+                        e.code
+                    ),
+                ));
+            }
+        };
+        if config.guard.mode == GuardMode::Off {
+            return HookFacts::PreToolOff;
+        }
+        let targets = recognize_deletes(&DeleteCall {
+            command,
+            cwd,
+            home: self.home,
+            git_env: self.git_env,
+        });
+        if targets.is_empty() {
+            return HookFacts::PreToolBenign;
+        }
+        let clean_env = (self.clean_env)();
+        let prepared = super::guard::prepare(
+            &targets,
+            &config,
+            clean_env.as_ref(),
+            self.svc.types,
+            &self.svc.ports,
+        );
+        HookFacts::PreTool {
+            mode: config.guard.mode,
+            prepared,
+        }
+    }
+
     /// The candidates a tool use names, canonicalized and filtered through
     /// the ports (design §10.3). Only a file candidate reads `[recognize]`:
     /// `recognize.cloud` matches register nothing until P06, so a shell
@@ -658,6 +727,9 @@ impl HookDispatcher for HookHandler<'_> {
                 refresh_enabled: (self.session_start_trigger)(event.cwd.as_deref()),
             },
             EventKind::ToolUsed { tool } => self.tool_facts(event, tool),
+            EventKind::PreToolUse { command, cwd } => {
+                self.pre_tool_facts(event, command, cwd.as_deref())
+            }
             _ => HookFacts::Nothing,
         }
     }
@@ -743,6 +815,45 @@ impl HookDispatcher for HookHandler<'_> {
                 skipped = note;
                 session
             }
+            EventKind::PreToolUse { .. } => match facts {
+                HookFacts::PreToolOff => {
+                    return Ok(Applied {
+                        ignored: Some(IgnoreReason::GuardDisabled),
+                        ..Applied::default()
+                    });
+                }
+                HookFacts::PreToolBenign => {
+                    let actor = match event.subagent.as_ref().filter(|c| **c != event.session) {
+                        Some(child) => self.spawned(tx, h, &event.session, child, false, now)?.1,
+                        None => {
+                            self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?
+                        }
+                    };
+                    actor.id
+                }
+                HookFacts::PreTool { mode, prepared } => {
+                    let actor = match event.subagent.as_ref().filter(|c| **c != event.session) {
+                        Some(child) => self.spawned(tx, h, &event.session, child, false, now)?.1,
+                        None => {
+                            self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?
+                        }
+                    };
+                    let found = super::guard::match_store(tx, prepared)?;
+                    if let Some(msg) = super::guard::render_message(*mode, &found) {
+                        output = match mode {
+                            GuardMode::Warn => HookOutput::PreToolWarn(msg),
+                            GuardMode::Block => HookOutput::PreToolBlock(msg),
+                            GuardMode::Off => HookOutput::Nothing,
+                        };
+                    }
+                    skipped.clone_from(&prepared.skipped);
+                    actor.id
+                }
+                _ => {
+                    self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?
+                        .id
+                }
+            },
             EventKind::SubagentStart { child, .. } if *child != event.session => {
                 self.spawned(tx, h, &event.session, child, false, now)?.0.id
             }

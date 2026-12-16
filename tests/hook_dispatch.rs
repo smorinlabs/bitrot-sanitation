@@ -6,12 +6,14 @@
 
 use std::path::{Path, PathBuf};
 
-use bitrot_sanitation_core::config::RecognizeConfig;
+use bitrot_sanitation_core::clean::CleanEnv;
+use bitrot_sanitation_core::config::{Config, GuardMode, RecognizeConfig};
 use bitrot_sanitation_core::fakes::{
     FakeFs, FakeGit, FakeHarnessRecords, FakeLiveness, FakeProcesses, FakeRefresh, FakeRepo,
     FixedClock,
 };
 use bitrot_sanitation_core::hook::dispatch::{HookReport, HookRequest, handle};
+use bitrot_sanitation_core::hook::output::HookOutput;
 use bitrot_sanitation_core::hook::{HookEnv, IgnoreReason};
 use bitrot_sanitation_core::model::{
     Harness, HookOutcome, Liveness, ObjectRow, RegistrationRow, SessionLinkRow, SessionRow, Source,
@@ -42,6 +44,8 @@ struct World {
     live: FakeLiveness,
     records: FakeHarnessRecords,
     config_fails: bool,
+    config: Config,
+    clean_env: Option<CleanEnv>,
     tick: std::cell::Cell<u32>,
 }
 
@@ -62,6 +66,15 @@ impl World {
             live: FakeLiveness::new(),
             records: FakeHarnessRecords::new(),
             config_fails: false,
+            config: Config::default(),
+            clean_env: Some(CleanEnv {
+                db_dir: PathBuf::from(format!("{HOME}/.local/share/brot")),
+                db_file: PathBuf::from(format!("{HOME}/.local/share/brot/brot.db")),
+                uid: 501,
+                home: PathBuf::from(HOME),
+                data_dir: PathBuf::from(format!("{HOME}/.local/share/brot")),
+                config_paths: vec![PathBuf::from(format!("{HOME}/.config/brot"))],
+            }),
             tick: std::cell::Cell::new(0),
         }
     }
@@ -104,6 +117,7 @@ impl World {
             host: &self.host,
         };
         let fails = self.config_fails;
+        let cfg = self.config.clone();
         let recognize = move |_: Option<&Path>| {
             if fails {
                 Err(BrotError::new(
@@ -114,6 +128,18 @@ impl World {
                 Ok(RecognizeConfig::default())
             }
         };
+        let guard_config = move |_: Option<&Path>| {
+            if fails {
+                Err(BrotError::new(
+                    ErrorCode::ConfigInvalid,
+                    "guard config invalid",
+                ))
+            } else {
+                Ok(cfg.clone())
+            }
+        };
+        let env_opt = self.clean_env.clone();
+        let clean_env = move || env_opt.clone();
         let handler = HookHandler {
             svc,
             ports: HookPorts {
@@ -125,6 +151,8 @@ impl World {
             home: Some(Path::new(HOME)),
             git_env: false,
             recognize: &recognize,
+            guard_config: &guard_config,
+            clean_env: &clean_env,
             session_start_trigger: &|_| false,
             refresh: &FakeRefresh::new(),
         };
@@ -864,7 +892,12 @@ fn compaction_and_ignored_events() {
     );
 
     let w = World::new();
-    let r = w.hook(Harness::ClaudeCode, "pre-tool", b"{}", &HookEnv::default());
+    let r = w.hook(
+        Harness::ClaudeCode,
+        "user-prompt-submit",
+        b"{}",
+        &HookEnv::default(),
+    );
     assert_eq!(r.outcome, HookOutcome::Ignored);
     assert!(w.sessions().is_empty());
     assert_eq!(read(&w.store, |r| r.hook_events()).unwrap().len(), 1);
@@ -1780,4 +1813,291 @@ fn p20_ts02_session_end_still_ends_already_registered_sessions() {
         w.session(Harness::ClaudeCode, CC_ID).end_reason.as_deref(),
         Some("other")
     );
+}
+
+#[test]
+fn p24_ts03_pre_tool_dispatcher_matches_tracked_objects_deny_list_and_ignores_safe() {
+    let mut w = World::new();
+    w.fs.dir(DEMO)
+        .dir(format!("{DEMO}/.git"))
+        .dir(format!("{DEMO}/wt/x-fix"))
+        .file(format!("{DEMO}/wt/x-fix/.git"))
+        .dir(format!("{HOME}/tmp"))
+        .file(format!("{HOME}/tmp/report.csv"))
+        .file(format!("{HOME}/tmp/untracked.txt"))
+        .file(format!("{DEMO}/wt/x-fix/scratch.rs"))
+        .dir(format!("{HOME}/protected"));
+    // Give the fake repo an `origin` remote so `gh pr close 42` resolves locally
+    // without any network calls.
+    w.git.repo(FakeRepo {
+        common_dir: format!("{DEMO}/.git").into(),
+        worktrees: vec![DEMO.into(), format!("{DEMO}/wt/x-fix").into()],
+        remotes: [(
+            "origin".to_owned(),
+            "git@github.com:acme/demo.git".to_owned(),
+        )]
+        .into(),
+        refs: ["refs/heads/main".to_owned(), "refs/heads/x-fix".to_owned()].into(),
+    });
+
+    // Register tracked file, worktree, branch, and PR via normal hook / service.
+    let svc = Services {
+        store: &w.store,
+        types: &w.types,
+        ports: Ports {
+            fs: &w.fs,
+            git: &w.git,
+        },
+        clock: &w.clock,
+        host: &w.host,
+    };
+    let caller = bitrot_sanitation_core::context::Caller {
+        session: None,
+        source: Source::Human,
+    };
+    let reg_file = svc
+        .register_with(
+            &caller,
+            &bitrot_sanitation_core::service::RegisterRequest {
+                type_key: "file".to_owned(),
+                raw: bitrot_sanitation_core::types::RawLocator::new(
+                    format!("{HOME}/tmp/report.csv"),
+                    HOME,
+                ),
+                origin: "test".to_owned(),
+                note: None,
+                blockers: Vec::new(),
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    let reg_wt = svc
+        .register_with(
+            &caller,
+            &bitrot_sanitation_core::service::RegisterRequest {
+                type_key: "worktree".to_owned(),
+                raw: bitrot_sanitation_core::types::RawLocator::new(
+                    format!("{DEMO}/wt/x-fix"),
+                    DEMO,
+                ),
+                origin: "test".to_owned(),
+                note: None,
+                blockers: Vec::new(),
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    let reg_branch = svc
+        .register_with(
+            &caller,
+            &bitrot_sanitation_core::service::RegisterRequest {
+                type_key: "branch".to_owned(),
+                raw: bitrot_sanitation_core::types::RawLocator::new("x-fix", DEMO),
+                origin: "test".to_owned(),
+                note: None,
+                blockers: Vec::new(),
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    let reg_pr = svc
+        .register_with(
+            &caller,
+            &bitrot_sanitation_core::service::RegisterRequest {
+                type_key: "pr".to_owned(),
+                raw: bitrot_sanitation_core::types::RawLocator::new(
+                    "https://github.com/acme/demo/pull/42",
+                    DEMO,
+                ),
+                origin: "test".to_owned(),
+                note: None,
+                blockers: Vec::new(),
+            },
+            &Default::default(),
+        )
+        .unwrap();
+
+    let pre_payload = |cmd: &str, cwd: &str| {
+        serde_json::json!({
+            "session_id": CC_ID,
+            "cwd": cwd,
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd },
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    // 1. Default `off` mode: ignored, no output, no session created.
+    let off = w.hook(
+        Harness::ClaudeCode,
+        "pre-tool",
+        &pre_payload(&format!("rm -f {HOME}/tmp/report.csv"), DEMO),
+        &HookEnv::default(),
+    );
+    assert_eq!(off.outcome, HookOutcome::Ignored);
+    assert_eq!(off.ignored, Some(IgnoreReason::GuardDisabled));
+    assert_eq!(off.output, HookOutput::Nothing);
+    assert!(!off.needs_log());
+    assert!(w.sessions().is_empty());
+
+    // 2. `warn` mode: warns on tracked file, recursive parent dir, worktree,
+    //    branch, PR (both URL and bare #42 via local origin remote), and deny list.
+    w.config.guard.mode = GuardMode::Warn;
+    w.config.deny.prefixes.push(format!("{HOME}/protected"));
+
+    for (cmd, want) in [
+        (
+            format!("rm -f {HOME}/tmp/report.csv"),
+            format!("brot object clean {}", reg_file.object.id),
+        ),
+        (
+            format!("rm -rf {HOME}/tmp"),
+            format!("brot object clean {}", reg_file.object.id),
+        ),
+        (
+            "git worktree remove wt/x-fix".to_owned(),
+            format!("brot object clean {}", reg_wt.object.id),
+        ),
+        (
+            "git branch -D x-fix".to_owned(),
+            format!("brot object clean {}", reg_branch.object.id),
+        ),
+        (
+            "gh pr close 42".to_owned(),
+            format!("brot object clean {}", reg_pr.object.id),
+        ),
+        (
+            format!("rm -rf {HOME}/protected/data"),
+            "protected path".to_owned(),
+        ),
+        (format!("rm -rf {HOME}/.local"), "protected path".to_owned()),
+    ] {
+        let r = w.hook(
+            Harness::ClaudeCode,
+            "pre-tool",
+            &pre_payload(&cmd, DEMO),
+            &HookEnv::default(),
+        );
+        assert_eq!(r.outcome, HookOutcome::Ok, "{cmd}");
+        assert_eq!(r.problem, None, "{cmd}");
+        match r.output {
+            HookOutput::PreToolWarn(msg) => assert!(msg.contains(&want), "{cmd}: {msg}"),
+            other => panic!("{cmd}: expected PreToolWarn, got {other:?}"),
+        }
+    }
+
+    // 3. `block` mode: blocks tracked & deny-listed targets; allows safe
+    //    commands, untracked files inside a tracked worktree, and cleaned objects.
+    w.config.guard.mode = GuardMode::Block;
+    let blk = w.hook(
+        Harness::ClaudeCode,
+        "pre-tool",
+        &pre_payload(&format!("rm -rf {DEMO}/wt/x-fix"), DEMO),
+        &HookEnv::default(),
+    );
+    assert!(matches!(
+        &blk.output,
+        HookOutput::PreToolBlock(m) if m.contains(&format!("brot object clean {}", reg_wt.object.id))
+    ));
+
+    // Removing a non-tracked scratch file INSIDE a tracked worktree is allowed!
+    let inside_wt = w.hook(
+        Harness::ClaudeCode,
+        "pre-tool",
+        &pre_payload(&format!("rm -f {DEMO}/wt/x-fix/scratch.rs"), DEMO),
+        &HookEnv::default(),
+    );
+    assert_eq!(inside_wt.output, HookOutput::Nothing);
+
+    // Benign command takes fast path with zero output.
+    let benign = w.hook(
+        Harness::ClaudeCode,
+        "pre-tool",
+        &pre_payload("git status", DEMO),
+        &HookEnv::default(),
+    );
+    assert_eq!(benign.outcome, HookOutcome::Ok);
+    assert_eq!(benign.output, HookOutput::Nothing);
+
+    // Already-cleaned objects are not guarded.
+    write(&w.store, |tx| {
+        tx.set_status(
+            reg_file.object.id,
+            &StatusUpdate {
+                status: Status::Cleaned,
+                reason: "cleaned".to_owned(),
+                needs_validation: false,
+                checked_at: "t".to_owned(),
+                now: "t".to_owned(),
+            },
+        )
+    })
+    .unwrap();
+    let after_clean = w.hook(
+        Harness::ClaudeCode,
+        "pre-tool",
+        &pre_payload(&format!("rm -f {HOME}/tmp/report.csv"), DEMO),
+        &HookEnv::default(),
+    );
+    assert_eq!(after_clean.output, HookOutput::Nothing);
+
+    // 4. Config error fails open (no block output, outcome error logged).
+    w.config_fails = true;
+    let err = w.hook(
+        Harness::ClaudeCode,
+        "pre-tool",
+        &pre_payload(&format!("rm -rf {DEMO}/wt/x-fix"), DEMO),
+        &HookEnv::default(),
+    );
+    assert_eq!(err.outcome, HookOutcome::Error);
+    assert_eq!(err.output, HookOutput::Nothing);
+    assert!(
+        err.problem
+            .as_deref()
+            .is_some_and(|p| p.contains("BROT203")),
+        "{:?}",
+        err.problem
+    );
+}
+
+#[test]
+fn p24_guard_message_sanitizes_control_and_bidi_chars_and_bounds_length() {
+    use bitrot_sanitation_core::model::{ObjectCommands, ObjectId};
+    use bitrot_sanitation_core::service::guard::{GuardMatch, render_message};
+
+    let mut objects = Vec::new();
+    for i in 1..=12 {
+        let long = "a".repeat(120);
+        objects.push(ObjectRow {
+            id: ObjectId(i),
+            type_key: "file".to_owned(),
+            subtype: None,
+            locator_key: format!("file:/tmp/{long}\n\x1b[31m\u{202e}file-{i}.txt"),
+            locator_json: "{}".to_owned(),
+            status: Status::Active,
+            status_checked_at: "t".to_owned(),
+            status_reason: "r".to_owned(),
+            needs_validation: false,
+            orphaned: false,
+            created_at: "t".to_owned(),
+            updated_at: "t".to_owned(),
+            commands: ObjectCommands::default(),
+        });
+    }
+    let found = GuardMatch {
+        objects,
+        protected: vec![(
+            PathBuf::from("/Users/s/.ssh\nbad"),
+            "deny prefix".to_owned(),
+        )],
+    };
+    let msg = render_message(GuardMode::Block, &found).unwrap();
+    assert!(msg.len() <= 1024, "len={}", msg.len());
+    assert!(!msg.contains('\n'), "{msg:?}");
+    assert!(!msg.contains('\x1b'), "{msg:?}");
+    assert!(!msg.contains('\u{202e}'), "{msg:?}");
+    assert!(msg.contains("and 7 more"), "{msg}");
+    assert!(msg.contains("brot object clean obj_1 obj_2"), "{msg}");
 }

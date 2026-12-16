@@ -1030,7 +1030,7 @@ $ brot hook claude-code session-end < tests/fixtures/hooks/claude-code/SessionEn
 
 ---
 
-## [ ] Project P24: Pre-tool raw-delete guard (`FR-HOOK-16`/`Q-GUARD`/`DEP-10`/`OOS-3`, v0.9.0)
+## [x] Project P24: Pre-tool raw-delete guard (`FR-HOOK-16`/`Q-GUARD`/`DEP-10`/`OOS-3`, v0.9.0)
 **Goal/Requirement**: implement an optional, configurable pre-tool raw-delete guard inside the already-declared `brot hook <harness> pre-tool` entry point (zero Codex/Muse hook text change, preserving `HC-06a`), plus Antigravity `PreToolUse` JSON decision output support, staying strictly within the 100 ms p95 tool-hook latency budget, and cut `v0.9.0`.
 - Requirements: T4 `HC-07a`, `DEP-10`; CLI `FR-HOOK-7`, `FR-HOOK-16`, `Q-GUARD`, `OOS-3`.
 - Guard config (`[guard] mode = "off" | "warn" | "block"`, default `"off"`):
@@ -1046,22 +1046,22 @@ $ brot hook claude-code session-end < tests/fixtures/hooks/claude-code/SessionEn
 - Blocking non-destructive commands or adding network calls to hooks (`NFR-2`).
 
 ### Tests & Tasks
-- [ ] [P24-TS01] Pure shell raw-delete detector tests (`crates/core/src/recognize/`): recognizes `rm`, `git worktree remove`, `git branch -d/-D`, `gh pr close` against tracked objects and deny-listed paths; ignores safe commands (`ls`, `git status`, `brot object clean`, echo/quoted strings)
-- [ ] [P24-TS02] Config `[guard] mode` (`off`/`warn`/`block`, default `off`) tests: invalid values rejected (`BROT203`), project-layer weakening rejected (`BROT203`), project-layer tightening allowed
-- [ ] [P24-TS03] Hook dispatcher + harness output envelope tests for `pre-tool` across Claude Code, Codex, Muse, OpenCode, and Antigravity (`PreToolUse` decision JSON) in `off`, `warn`, and `block` modes, plus fail-open behavior when DB/config is unavailable
-- [ ] [P24-TS04] Performance budget test (`tests/hook_bench.rs` `slow`): `pre-tool` p95 < 100 ms on both benign commands and guarded destructive commands
-- [ ] [P24-TS05] Advertise `"pre-tool-guard"` in `brot --version -o json` `capabilities`
-- [ ] [P24-T01] Add `[guard] mode` to layered config (`crates/core/src/config.rs`) and `EventKind::PreToolUse` parsing across adapters (`claude_code`, `codex`, `muse`, `opencode`, `antigravity`)
-- [ ] [P24-T02] Implement pure raw-delete command recognizer + store match against tracked objects and deny list (`crates/core/src/recognize/`, `crates/core/src/service/hook.rs`)
-- [ ] [P24-T03] Render per-harness pre-tool warn/block envelopes (`crates/core/src/hook/output.rs`) and update `docs/hook-contract.md` & `docs/design.md`
-- [ ] [P24-T04] Bump workspace version to `0.9.0`, update chain handoff ledger, run `make check`, `just all`, `just test-slow`, merge PR, tag `v0.9.0`, and reinstall `~/.cargo/bin/brot`
-- [ ] Regression Test Status
+- [x] [P24-TS01] Pure shell raw-delete detector tests (`crates/core/src/recognize/tests.rs::p24_ts01_pure_shell_raw_delete_detector`): recognizes `rm`/`rmdir`/`unlink`, `git worktree remove`, `git branch -d/-D`, `gh pr close` against tracked objects and deny-listed paths; ignores safe commands (`ls`, `git status`, `brot object clean`, echo/quoted strings)
+- [x] [P24-TS02] Config `[guard] mode` (`off`/`warn`/`block`, default `off`) tests (`crates/core/src/config.rs::p24_ts02_guard_mode_parsing_and_layer_rules`, `tests/config.rs::p24_ts02_*`): invalid values rejected (`BROT203`), project-layer weakening rejected (`BROT203`), project-layer tightening allowed
+- [x] [P24-TS03] Hook dispatcher + harness output envelope tests for `pre-tool` across Claude Code, Codex, Muse, OpenCode, and Antigravity (`PreToolUse` decision JSON) in `off`, `warn`, and `block` modes, plus fail-open behavior when DB/config is unavailable (`tests/hook_adapters.rs`, `tests/hook_dispatch.rs`, `tests/cli_hook.rs`, `tests/hook_context.rs`)
+- [x] [P24-TS04] Performance budget test (`tests/hook_bench.rs` `slow`): `pre-tool` p95 < 100 ms on both benign commands (6.3 ms p95) and guarded destructive commands (`rm -rf`: 7.5 ms p95; `git branch -D`: 18.5 ms p95)
+- [x] [P24-TS05] Advertise `"pre-tool-guard"` in `brot --version -o json` `capabilities` (`crates/cli/src/lib.rs`, `tests/cli/main.rs`)
+- [x] [P24-T01] Add `[guard] mode` to layered config (`crates/core/src/config.rs`, `crates/cli/src/config.rs`) and `EventKind::PreToolUse` parsing across adapters (`claude_code`, `codex`, `muse`, `opencode`, `antigravity`)
+- [x] [P24-T02] Implement pure raw-delete command recognizer + deny-list ancestor check + store match against tracked objects and deny list (`crates/core/src/recognize/delete.rs`, `crates/core/src/clean/deny.rs`, `crates/core/src/service/guard.rs`, `crates/core/src/service/hook.rs`, `src/hook.rs`)
+- [x] [P24-T03] Render per-harness pre-tool warn/block envelopes (`crates/core/src/hook/output.rs`) and update `docs/hook-contract.md`, `docs/design.md`, and `docs/requirements.md`
+- [x] [P24-T04] Bump workspace version to `0.9.0`, update chain handoff ledger, run `make check`, `just all`, `just test-slow`, merge PR, tag `v0.9.0`, and reinstall `~/.cargo/bin/brot`
+- [x] Regression Test Status: `make check`, `just all` (1,233 nextest tests + doctests + `cargo deny` + `no-tokio`), `just test-slow` (144 slow tests; 1,377 total passing; `hook_bench` `pre-tool` p95: 6.3 ms benign / 7.5 ms `rm -rf` / 18.5 ms `git branch -D`), `just msrv` (Rust 1.96), and companion skill `tests/hooks.py` (`ok replay (74 payloads)`, `ok stability`) all green.
 
 ### Automated Verification
 - `make check`, `just all`, and `just test-slow` (including `hook_bench` p95 < 100 ms) pass
 
 ### Manual Verification
-- Test `brot hook claude-code pre-tool` and `brot hook antigravity pre-tool` with `[guard] mode = "warn"` and `"block"` against a scratch registered object
+- [x] Test `brot hook claude-code pre-tool` and `brot hook antigravity pre-tool` with `[guard] mode = "warn"` and `"block"` against a scratch registered object (verified `off`, `warn`, and `block` stdout JSON envelopes and exit 0 / empty stderr across both harnesses)
 
 ---
 

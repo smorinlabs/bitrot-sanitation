@@ -32,6 +32,7 @@ mod doctor;
 mod doctor_hooks;
 mod evaluate;
 pub mod fyi;
+pub mod guard;
 pub mod hook;
 mod liveness;
 mod quarantine;

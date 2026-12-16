@@ -211,13 +211,13 @@ const HOOK_ABOUT: &str = "Harness hook entry point (design §10). A harness plug
 The hook never prompts and never writes to stderr. It prints to stdout only what the \
 harness expects for that event, and it always exits 0: a malformed payload, an unknown \
 event, a locked or outdated database, or a crash is appended to $XDG_STATE_HOME/brot/hook.log \
-instead. It never creates or migrates the database. Unknown event names, such as pre-tool, \
-are accepted and ignored.
+instead. It never creates or migrates the database. Unknown event names, such as \
+user-prompt-submit, are accepted and ignored.
 
-Events: claude-code, codex, muse: session-start, session-end, post-tool-use, \
+Events: claude-code, codex, muse: session-start, session-end, pre-tool, post-tool-use, \
 post-tool-use-failure, subagent-start, subagent-stop, post-compact. opencode: \
-session-created, session-forked, execution-ended, session-deleted, tool-after, post-compact. \
-antigravity: session-start, post-tool-use, stop.";
+session-created, session-forked, execution-ended, session-deleted, pre-tool, tool-after, \
+post-compact. antigravity: session-start, pre-tool, post-tool-use, stop.";
 
 /// `brot hook` arguments. Free strings: an unknown harness or event is
 /// handled fail-open by the facade, never rejected by the parser.

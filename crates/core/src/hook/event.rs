@@ -84,6 +84,13 @@ pub enum EventKind {
         /// The tool use.
         tool: ToolUse,
     },
+    /// A shell tool is about to run (`PreToolUse` / `tool.execute.before`, P24).
+    PreToolUse {
+        /// The shell command line about to run.
+        command: String,
+        /// The working directory the command will run in, when known and absolute.
+        cwd: Option<PathBuf>,
+    },
     /// A subagent started; [`HookEvent::session`] is its parent.
     SubagentStart {
         /// The child's harness ID.
@@ -176,7 +183,7 @@ pub struct Ignored {
 #[non_exhaustive]
 pub enum IgnoreReason {
     /// The event name is not one `brot` handles for this harness, for
-    /// example `pre-tool` (design §15, C-1). The payload is not read.
+    /// example `user-prompt-submit`. The payload is not read.
     UnknownEvent,
     /// A tool the recognizers do not read.
     UntrackedTool(String),
@@ -201,6 +208,9 @@ pub enum IgnoreReason {
     /// (for example Claude Code's spurious `SessionEnd` on `--resume` or
     /// `--fork-session`, P20).
     UnstartedSession,
+    /// A `pre-tool` event arrived while `[guard] mode = "off"` (the default,
+    /// preserving v1 pass-through behavior; P24).
+    GuardDisabled,
 }
 
 impl Ignored {

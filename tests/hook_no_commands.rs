@@ -27,6 +27,8 @@ fn shapes(h: &HookHandler<'_>, e: &EvalPorts<'_>) {
         home: _,
         git_env: _,
         recognize: _,
+        guard_config: _,
+        clean_env: _,
         session_start_trigger: _,
         refresh: _,
     } = h;
@@ -107,6 +109,7 @@ fn hook_modules_never_name_the_command_port() {
         root.join("src/hook.rs"),
         root.join("src/refresh.rs"),
         root.join("crates/core/src/service/hook.rs"),
+        root.join("crates/core/src/service/guard.rs"),
         root.join("crates/core/src/service/fyi.rs"),
         root.join("crates/core/src/service/liveness.rs"),
     ];

@@ -61,9 +61,17 @@ mod slow {
 
         /// One hook run; its wall time, from spawn to exit.
         fn hook(&self, event: &str, payload: &str) -> Duration {
+            self.hook_with_config(event, payload, None)
+        }
+
+        /// One hook run with an optional `BROT_CONFIG` override.
+        fn hook_with_config(&self, event: &str, payload: &str, config: Option<&Path>) -> Duration {
             let t = Instant::now();
-            let mut child = self
-                .cmd(&["hook", "claude-code", event])
+            let mut cmd = self.cmd(&["hook", "claude-code", event]);
+            if let Some(cfg) = config {
+                cmd.env("BROT_CONFIG", cfg);
+            }
+            let mut child = cmd
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -268,6 +276,102 @@ mod slow {
             &|i| format!(r#"{{"session_id":"t-{i}","reason":"other"}}"#),
             "session-end",
         );
+
+        // P24-TS04: pre-tool raw-delete guard latency (benign fast path and
+        // guarded destructive commands in `block` mode, p95 < 100 ms).
+        let guard_cfg = work.join("guard-block.toml");
+        std::fs::write(&guard_cfg, "[guard]\nmode = \"block\"\n").unwrap();
+        let mut run_cfg = |name: &str, payload: &dyn Fn(usize) -> String, event: &str| -> Stats {
+            let times: Vec<Duration> = (0..RUNS)
+                .map(|i| b.hook_with_config(event, &payload(i), Some(&guard_cfg)))
+                .collect();
+            let s = stats(times);
+            report.push(format!(
+                "{name:<44} p50 {:>9}  p95 {:>9}  max {:>9}",
+                ms(s.p50),
+                ms(s.p95),
+                ms(s.max)
+            ));
+            s
+        };
+        let pre_benign = run_cfg(
+            "pre-tool Bash ls (benign, guard=block)",
+            &|_| {
+                serde_json::json!({
+                    "session_id": "s-0",
+                    "cwd": repo,
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "ls -la"},
+                })
+                .to_string()
+            },
+            "pre-tool",
+        );
+        let tracked_wt = repo.join("wt/x-fix");
+        let rm_cmd = format!("rm -rf {}", tracked_wt.display());
+        // Verify once with captured stdout that the destructive command is
+        // actually denied by the guard (so the benchmark is not measuring a no-op).
+        {
+            let mut verify = b.cmd(&["hook", "claude-code", "pre-tool"]);
+            verify
+                .env("BROT_CONFIG", &guard_cfg)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = verify.spawn().unwrap();
+            let payload = serde_json::json!({
+                "session_id": "s-0",
+                "cwd": repo,
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": rm_cmd},
+            })
+            .to_string();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(payload.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+                panic!(
+                    "expected block JSON from pre-tool guard ({e}): {:?}",
+                    String::from_utf8_lossy(&out.stdout)
+                )
+            });
+            assert_eq!(doc["hookSpecificOutput"]["permissionDecision"], "deny");
+        }
+        let pre_rm = run_cfg(
+            "pre-tool Bash rm -rf tracked (guard=block)",
+            &|_| {
+                serde_json::json!({
+                    "session_id": "s-0",
+                    "cwd": repo,
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": rm_cmd},
+                })
+                .to_string()
+            },
+            "pre-tool",
+        );
+        let pre_branch = run_cfg(
+            "pre-tool Bash git branch -D (guard=block)",
+            &|_| {
+                serde_json::json!({
+                    "session_id": "s-0",
+                    "cwd": repo,
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "git branch -D x-fix"},
+                })
+                .to_string()
+            },
+            "pre-tool",
+        );
         let text = report.join("\n");
         eprintln!("{text}");
         std::fs::write(
@@ -303,8 +407,11 @@ mod slow {
             ("write", &write),
             ("worktree", &worktree),
             ("plain", &plain),
+            ("pre-tool benign", &pre_benign),
+            ("pre-tool rm", &pre_rm),
+            ("pre-tool branch", &pre_branch),
         ] {
-            assert!(s.p95 < budget, "post-tool-use {name}: {s:?}\n{text}");
+            assert!(s.p95 < budget, "tool hook {name}: {s:?}\n{text}");
         }
         for (name, s) in [("session-end", &end), ("session-start", &start)] {
             assert!(s.max < Duration::from_secs(1), "{name}: {s:?}\n{text}");

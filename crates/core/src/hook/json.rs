@@ -97,9 +97,19 @@ pub(super) fn check_camel_event_name(v: &Value, event: &str) -> Result<(), BrotE
     check_event_name_field(v, "hookEventName", event)
 }
 
+/// The kebab-case hook event name expected in payloads for CLI `event`
+/// (`PreToolUse` -> `pre-tool-use` for CLI `pre-tool`).
+fn expected_event_name(event: &str) -> &str {
+    match event {
+        "pre-tool" => "pre-tool-use",
+        other => other,
+    }
+}
+
 fn check_event_name_field(v: &Value, key: &str, event: &str) -> Result<(), BrotError> {
+    let want = expected_event_name(event);
     match v.get(key).and_then(Value::as_str) {
-        Some(name) if kebab(name) != event => Err(bad(
+        Some(name) if kebab(name) != want => Err(bad(
             // Which field disagreed, never what it held (H1).
             format!("payload {key} does not match the event"),
         )),
@@ -117,9 +127,13 @@ pub(super) fn event_name_matches_leniently(v: &Value, event: &str) -> bool {
             .map(|c| c.to_ascii_lowercase())
             .collect()
     };
+    let want = expected_event_name(event);
     v.get("hook_event_name")
         .and_then(Value::as_str)
-        .is_none_or(|name| fold(name) == fold(event))
+        .is_none_or(|name| {
+            let folded = fold(name);
+            folded == fold(want) || folded == fold(event)
+        })
 }
 
 fn kebab(name: &str) -> String {

@@ -23,6 +23,9 @@ expression: value
         "session-start"
       ]
     },
+    "guard": {
+      "mode": "off"
+    },
     "liveness": {
       "stale_after": "6h"
     },
@@ -52,6 +55,10 @@ expression: value
         "path": null
       },
       "evaluate.triggers": {
+        "layer": "default",
+        "path": null
+      },
+      "guard.mode": {
         "layer": "default",
         "path": null
       },

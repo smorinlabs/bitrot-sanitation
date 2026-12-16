@@ -374,64 +374,95 @@ expression: snapshot(&c)
     }
   },
   "tool.execute.before.shell-env.json": {
-    "event": "tool.execute.before",
+    "event": "pre-tool",
     "parsed": {
-      "reason": {
-        "reason": "unknown-event"
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "command": "env | grep -E '^(MUSE|CODEX|CLAUDE|OPENCODE|BROT)[A-Z_]*(SESSION|THREAD)[A-Z_]*=' | sort",
+        "cwd": "/Users/USER/src/demo",
+        "type": "pre-tool-use"
       },
-      "result": "ignored"
+      "result": "event",
+      "session": "ses_FAKE1000000000000000000000",
+      "subagent": null,
+      "transcript": null
     }
   },
   "tool.execute.before.shell-false.json": {
-    "event": "tool.execute.before",
+    "event": "pre-tool",
     "parsed": {
-      "reason": {
-        "reason": "unknown-event"
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "command": "false",
+        "cwd": "/Users/USER/src/demo",
+        "type": "pre-tool-use"
       },
-      "result": "ignored"
+      "result": "event",
+      "session": "ses_FAKE1000000000000000000000",
+      "subagent": null,
+      "transcript": null
     }
   },
   "tool.execute.before.shell-ls-subagent.json": {
-    "event": "tool.execute.before",
+    "event": "pre-tool",
     "parsed": {
-      "reason": {
-        "reason": "unknown-event"
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "command": "ls",
+        "cwd": "/Users/USER/src/demo",
+        "type": "pre-tool-use"
       },
-      "result": "ignored"
+      "result": "event",
+      "session": "ses_FAKE2000000000000000000000",
+      "subagent": null,
+      "transcript": null
     }
   },
   "tool.execute.before.shell-worktree.json": {
-    "event": "tool.execute.before",
+    "event": "pre-tool",
     "parsed": {
-      "reason": {
-        "reason": "unknown-event"
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "command": "git worktree add wt/x-fix -b x-fix",
+        "cwd": "/Users/USER/src/demo",
+        "type": "pre-tool-use"
       },
-      "result": "ignored"
+      "result": "event",
+      "session": "ses_FAKE1000000000000000000000",
+      "subagent": null,
+      "transcript": null
     }
   },
   "tool.execute.before.subagent.json": {
-    "event": "tool.execute.before",
+    "event": "pre-tool",
     "parsed": {
       "reason": {
-        "reason": "unknown-event"
+        "detail": "subagent",
+        "reason": "untracked-tool"
       },
       "result": "ignored"
     }
   },
   "tool.execute.before.write-create.json": {
-    "event": "tool.execute.before",
+    "event": "pre-tool",
     "parsed": {
       "reason": {
-        "reason": "unknown-event"
+        "detail": "write",
+        "reason": "untracked-tool"
       },
       "result": "ignored"
     }
   },
   "tool.execute.before.write-update.json": {
-    "event": "tool.execute.before",
+    "event": "pre-tool",
     "parsed": {
       "reason": {
-        "reason": "unknown-event"
+        "detail": "write",
+        "reason": "untracked-tool"
       },
       "result": "ignored"
     }

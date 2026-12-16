@@ -40,6 +40,7 @@ pub const EVENTS: &[&str] = &[
     "session-forked",
     "execution-ended",
     "session-deleted",
+    "pre-tool",
     "tool-after",
     "post-compact",
 ];
@@ -126,6 +127,13 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
             },
             EventKind::Compacted,
         ),
+        "pre-tool" => {
+            let session = json::required_id(&v, "/sessionID")?;
+            match pre_tool(&v, directory.as_ref()) {
+                Ok((command, cwd)) => (session, EventKind::PreToolUse { command, cwd }),
+                Err(reason) => return Ok(Ignored::parsed(reason)),
+            }
+        }
         _ => {
             let session = json::required_id(&v, "/sessionID")?;
             match tool(&v, directory.as_ref())? {
@@ -142,6 +150,22 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
         transcript: None,
         kind,
     }))
+}
+
+fn pre_tool(
+    v: &Value,
+    directory: Option<&PathBuf>,
+) -> Result<(String, Option<PathBuf>), IgnoreReason> {
+    let name = json::tool_name(v, "/tool")?;
+    if name != "shell" {
+        return Err(IgnoreReason::UntrackedTool(name));
+    }
+    let command = json::command(v, "/input/command")?;
+    let cwd = match str_at(v, "/input/workdir") {
+        Some(_) => path_at(v, "/input/workdir"),
+        None => directory.cloned(),
+    };
+    Ok((command, cwd))
 }
 
 fn tool(

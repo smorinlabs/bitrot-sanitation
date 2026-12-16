@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use bitrot_sanitation_core::config::{
-    CleanPolicy, CloudRecognizer, Config, DeleteMode, Layer, Trigger,
+    CleanPolicy, CloudRecognizer, Config, DeleteMode, GuardMode, Layer, Trigger,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -88,6 +88,13 @@ pub struct EvaluateSection {
     pub triggers: Vec<Trigger>,
 }
 
+/// `[guard]` section in `config view`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GuardSection {
+    /// Effective `guard.mode`.
+    pub mode: GuardMode,
+}
+
 /// `[recognize]` section in `config view`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RecognizeSection {
@@ -115,6 +122,8 @@ pub struct ConfigView {
     pub deny: DenySection,
     /// `[evaluate]`.
     pub evaluate: EvaluateSection,
+    /// `[guard]`.
+    pub guard: GuardSection,
     /// `[recognize]`.
     pub recognize: RecognizeSection,
     /// `[liveness]`.
@@ -135,6 +144,10 @@ pub struct ConfigValidation {
     pub effective_policy: CleanPolicy,
     /// Layer that supplied `clean.policy` (`default`, `system`, `user`, `project`).
     pub policy_layer: &'static str,
+    /// Effective `guard.mode`.
+    pub effective_guard_mode: GuardMode,
+    /// Layer that supplied `guard.mode` (`default`, `system`, `user`, `project`).
+    pub guard_mode_layer: &'static str,
     /// Distinct config files that contributed keys to the effective config, in
     /// sorted order.
     pub files: Vec<String>,
@@ -161,6 +174,7 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
         "deny.prefixes",
         "deny.unprotect",
         "evaluate.triggers",
+        "guard.mode",
         "recognize.file-exclude-prefixes",
         "recognize.cloud",
         "liveness.stale-after",
@@ -188,6 +202,9 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
         evaluate: EvaluateSection {
             triggers: config.evaluate.triggers.clone(),
         },
+        guard: GuardSection {
+            mode: config.guard.mode,
+        },
         recognize: RecognizeSection {
             file_exclude_prefixes: config.recognize.file_exclude_prefixes.clone(),
             cloud: config.recognize.cloud.clone(),
@@ -208,10 +225,16 @@ fn build_validation(config: &Config) -> ConfigValidation {
         .origin_layers
         .get("clean.policy")
         .map_or("default", |l: &Layer| l.as_str());
+    let guard_mode_layer = config
+        .origin_layers
+        .get("guard.mode")
+        .map_or("default", |l: &Layer| l.as_str());
     ConfigValidation {
         valid: true,
         effective_policy: config.clean.policy,
         policy_layer,
+        effective_guard_mode: config.guard.mode,
+        guard_mode_layer,
         files,
     }
 }
@@ -280,6 +303,12 @@ pub(crate) fn view_table(v: &ConfigView, out: &mut dyn Write) -> io::Result<()> 
         "evaluate.triggers = {}  {}",
         json_array(&triggers),
         origin_tag(v, "evaluate.triggers")
+    )?;
+    row!(
+        out,
+        "guard.mode = {}  {}",
+        v.guard.mode,
+        origin_tag(v, "guard.mode")
     )?;
     row!(
         out,

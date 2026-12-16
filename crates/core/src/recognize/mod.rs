@@ -15,6 +15,7 @@
 //! recognizer registers nothing rather than guess. Hooks are an aid, not a
 //! guarantee (FR-OBJ-5d).
 
+mod delete;
 mod filter;
 mod git;
 pub(crate) mod lex;
@@ -28,6 +29,7 @@ use crate::config::CloudRecognizer;
 use crate::types::RawLocator;
 use lex::Op;
 
+pub use delete::{DeleteCall, DeleteRule, DeleteTarget, recognize_deletes};
 pub use filter::{Accepted, Exclusions, Filtered, Rejected, filter_candidates};
 
 /// The recognizer rule that produced a candidate; the `<rule>` half of a

@@ -64,6 +64,20 @@ pub fn parse(event: &str, payload: &[u8], env: &HookEnv) -> Result<Parsed, BrotE
             },
         ),
         "post-compact" => (own, None, EventKind::Compacted),
+        "pre-tool" => {
+            let (command, tool_cwd) = match pre_tool(&v, cwd.as_deref()) {
+                Ok(pair) => pair,
+                Err(reason) => return Ok(Ignored::parsed(reason)),
+            };
+            let kind = EventKind::PreToolUse {
+                command,
+                cwd: tool_cwd,
+            };
+            match root.filter(|r| *r != own) {
+                Some(parent) => (parent, Some(own), kind),
+                None => (own, None, kind),
+            }
+        }
         "subagent-start" | "subagent-stop" => {
             let id = str_at(&v, "/subagent_id").unwrap_or_default();
             if id.ends_with("-reminder") {
@@ -105,6 +119,22 @@ pub fn parse(event: &str, payload: &[u8], env: &HookEnv) -> Result<Parsed, BrotE
         transcript: path_at(&v, "/transcript_path"),
         kind,
     }))
+}
+
+fn pre_tool(
+    v: &Value,
+    cwd: Option<&Path>,
+) -> Result<(String, Option<std::path::PathBuf>), IgnoreReason> {
+    let name = json::tool_name(v, "/tool_name")?;
+    if name != "bash" {
+        return Err(IgnoreReason::UntrackedTool(name));
+    }
+    let command = json::command(v, "/tool_input/command")?;
+    let tool_cwd = match str_at(v, "/tool_input/workdir") {
+        Some(_) => path_at(v, "/tool_input/workdir"),
+        None => cwd.map(Path::to_path_buf),
+    };
+    Ok((command, tool_cwd))
 }
 
 fn tool(
