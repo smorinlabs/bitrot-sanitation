@@ -1,8 +1,8 @@
 //! Antigravity (`agy`) adapter (from Antigravity CLI 1.5.16 and official
 //! lifecycle hook documentation).
 //!
-//! Event names: `session-start`, `post-tool-use`, `stop`. Any other name is
-//! ignored unread.
+//! Event names: `session-start`, `pre-tool`, `post-tool-use`, `stop`. Any
+//! other name is ignored unread.
 //!
 //! - All payload keys use camelCase (protojson encoding): `conversationId`,
 //!   `cwd`, `workspacePaths`, `transcriptPath`, `hookEventName`, `toolCall`.
@@ -39,7 +39,7 @@ use crate::error::BrotError;
 use crate::model::{Harness, StartSource};
 
 /// The event names this adapter handles.
-pub const EVENTS: &[&str] = &["session-start", "post-tool-use", "stop"];
+pub const EVENTS: &[&str] = &["session-start", "pre-tool", "post-tool-use", "stop"];
 
 /// Parse one Antigravity hook payload.
 ///
@@ -63,6 +63,13 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
         },
         "stop" => EventKind::ExecutionEnded {
             reason: json::reason(str_at(&v, "/terminationReason")),
+        },
+        "pre-tool" => match pre_tool(&v, cwd.as_deref()) {
+            Ok((command, tool_cwd)) => EventKind::PreToolUse {
+                command,
+                cwd: tool_cwd,
+            },
+            Err(reason) => return Ok(Ignored::parsed(reason)),
         },
         _ => match tool(&v, cwd.as_deref())? {
             Ok(tool) => EventKind::ToolUsed { tool },
@@ -111,6 +118,19 @@ fn is_false_or_absent(v: &Value, pointer: &str) -> bool {
         v.pointer(pointer),
         None | Some(Value::Null | Value::Bool(false))
     )
+}
+
+fn pre_tool(v: &Value, cwd: Option<&Path>) -> Result<(String, Option<PathBuf>), IgnoreReason> {
+    let name = json::tool_name(v, "/toolCall/name")?;
+    if name != "run_command" {
+        return Err(IgnoreReason::UntrackedTool(name));
+    }
+    let command = json::command(v, "/toolCall/args/CommandLine")?;
+    let tool_cwd = match str_at(v, "/toolCall/args/Cwd") {
+        Some(_) => path_at(v, "/toolCall/args/Cwd"),
+        None => cwd.map(Path::to_path_buf),
+    };
+    Ok((command, tool_cwd))
 }
 
 fn tool(v: &Value, cwd: Option<&Path>) -> Result<Result<ToolUse, IgnoreReason>, BrotError> {
@@ -173,12 +193,7 @@ mod tests {
 
     #[test]
     fn unknown_events_are_ignored_without_reading_the_payload() {
-        for ev in [
-            "pre-tool-use",
-            "pre-invocation",
-            "post-invocation",
-            "pre-tool",
-        ] {
+        for ev in ["pre-tool-use", "pre-invocation", "post-invocation"] {
             let p = parse(ev, b"not json").expect("unknown event ignores unread");
             assert_eq!(p, Ignored::parsed(IgnoreReason::UnknownEvent), "{ev}");
         }

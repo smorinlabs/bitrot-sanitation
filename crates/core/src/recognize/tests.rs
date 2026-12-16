@@ -1891,3 +1891,225 @@ fn gh_pr_create_needs_its_own_url_on_the_last_line() {
     assert_eq!(gh("gh pr create --fill 2>&1", Some(PR_URL)), want);
     assert_eq!(gh("gh pr create --fill < body.md", Some(PR_URL)), want);
 }
+
+// ---------------------------------------------------------------- P24 raw-delete guard
+
+/// P24-TS01: pure shell raw-delete detector recognizes `rm`/`rmdir`/`unlink`,
+/// `git worktree remove`, `git branch -d/-D/--delete`, and `gh pr close`
+/// (including chained commands, wrappers, subshells, and `sh -c`), while
+/// ignoring safe commands (`ls`, `git status`, `brot object clean`, quoted
+/// strings, comments, heredocs, and `command -v`).
+#[test]
+fn p24_ts01_pure_shell_raw_delete_detector() {
+    let detect = |cmd: &str| {
+        recognize_deletes(&DeleteCall {
+            command: cmd,
+            cwd: Some(Path::new("/r/demo")),
+            home: Some(Path::new("/Users/s")),
+            git_env: false,
+        })
+    };
+
+    // Safe commands produce zero targets (fast path).
+    for safe in [
+        "ls -la",
+        "git status",
+        "git diff --stat",
+        "git branch feat",
+        "git branch -a",
+        "git branch -dr origin/feat",
+        "git branch --delete --remotes origin/feat",
+        "git worktree add ../wt-x -b x",
+        "git worktree list",
+        "gh pr view 42",
+        "gh pr list",
+        "brot object clean obj_1",
+        "brot object clean obj_1 --yes --mode hard",
+        "echo \"rm -rf /r/demo/tracked\"",
+        "printf 'git branch -D feat'",
+        "git commit -m \"rm -rf /etc && git branch -D old\"",
+        "# rm -rf /r/demo/tracked",
+        "cat <<'EOF'\nrm -rf /r/demo/tracked\ngit branch -D feat\nEOF",
+        "command -v rm",
+        "command -V git",
+        "which rm",
+        "rm -rf",
+    ] {
+        assert!(
+            detect(safe).is_empty(),
+            "safe command should produce no delete targets: {safe:?} -> {:?}",
+            detect(safe)
+        );
+    }
+
+    // `rm`, `rmdir`, `unlink`, recursive flags, relative/tilde/`..`, `--`, wrappers, chains.
+    assert_eq!(
+        detect("rm report.csv"),
+        vec![DeleteTarget::Path {
+            path: PathBuf::from("/r/demo/report.csv"),
+            cwd: Some(PathBuf::from("/r/demo")),
+            recursive: false,
+            rule: DeleteRule::Rm,
+        }]
+    );
+    assert_eq!(
+        detect("rm -rf ~/scratch/out/"),
+        vec![DeleteTarget::Path {
+            path: PathBuf::from("/Users/s/scratch/out"),
+            cwd: Some(PathBuf::from("/r/demo")),
+            recursive: true,
+            rule: DeleteRule::Rm,
+        }]
+    );
+    assert_eq!(
+        detect("/bin/rm --recursive --force -- -odd.txt"),
+        vec![DeleteTarget::Path {
+            path: PathBuf::from("/r/demo/-odd.txt"),
+            cwd: Some(PathBuf::from("/r/demo")),
+            recursive: true,
+            rule: DeleteRule::Rm,
+        }]
+    );
+    assert_eq!(
+        detect("sudo -u root env -i FOO=1 command rm -fr ../wt-a"),
+        vec![DeleteTarget::Path {
+            path: PathBuf::from("/r/wt-a"),
+            cwd: Some(PathBuf::from("/r/demo")),
+            recursive: true,
+            rule: DeleteRule::Rm,
+        }]
+    );
+    assert_eq!(
+        detect("cd sub && rm -rf ."),
+        vec![DeleteTarget::Path {
+            path: PathBuf::from("/r/demo/sub"),
+            cwd: Some(PathBuf::from("/r/demo/sub")),
+            recursive: true,
+            rule: DeleteRule::Rm,
+        }]
+    );
+    assert_eq!(
+        detect("(cd /tmp && unlink f.txt)"),
+        vec![DeleteTarget::Path {
+            path: PathBuf::from("/tmp/f.txt"),
+            cwd: Some(PathBuf::from("/tmp")),
+            recursive: false,
+            rule: DeleteRule::Rm,
+        }]
+    );
+    assert_eq!(
+        detect("if test -d /w/dir; then rm -R /w/dir; fi"),
+        vec![DeleteTarget::Path {
+            path: PathBuf::from("/w/dir"),
+            cwd: Some(PathBuf::from("/r/demo")),
+            recursive: true,
+            rule: DeleteRule::Rm,
+        }]
+    );
+    assert_eq!(
+        detect("false || { rmdir /w/empty; }"),
+        vec![DeleteTarget::Path {
+            path: PathBuf::from("/w/empty"),
+            cwd: Some(PathBuf::from("/r/demo")),
+            recursive: false,
+            rule: DeleteRule::Rm,
+        }]
+    );
+    assert_eq!(
+        detect("bash -lc 'rm -rf /w/tracked'"),
+        vec![DeleteTarget::Path {
+            path: PathBuf::from("/w/tracked"),
+            cwd: Some(PathBuf::from("/r/demo")),
+            recursive: true,
+            rule: DeleteRule::Rm,
+        }]
+    );
+    // Static operand after an unresolvable variable is still caught.
+    assert_eq!(
+        detect("rm -rf $TMP /w/tracked"),
+        vec![DeleteTarget::Path {
+            path: PathBuf::from("/w/tracked"),
+            cwd: Some(PathBuf::from("/r/demo")),
+            recursive: true,
+            rule: DeleteRule::Rm,
+        }]
+    );
+
+    // `git worktree remove`.
+    assert_eq!(
+        detect("git worktree remove --force ../wt-fix"),
+        vec![DeleteTarget::Worktree {
+            path: PathBuf::from("/r/wt-fix"),
+            cwd: Some(PathBuf::from("/r/demo")),
+        }]
+    );
+    assert_eq!(
+        detect("git -C /r/other worktree remove -f wt/x-fix"),
+        vec![DeleteTarget::Worktree {
+            path: PathBuf::from("/r/other/wt/x-fix"),
+            cwd: Some(PathBuf::from("/r/other")),
+        }]
+    );
+
+    // `git branch -d/-D/--delete` (including combined flags & multiple branches).
+    assert_eq!(
+        detect("git branch -d feat/one"),
+        vec![DeleteTarget::Branch {
+            ref_name: "refs/heads/feat/one".to_owned(),
+            short_name: "feat/one".to_owned(),
+            repo_dir: Some(PathBuf::from("/r/demo")),
+        }]
+    );
+    assert_eq!(
+        detect("git -C /r/other branch -Df b1 b2"),
+        vec![
+            DeleteTarget::Branch {
+                ref_name: "refs/heads/b1".to_owned(),
+                short_name: "b1".to_owned(),
+                repo_dir: Some(PathBuf::from("/r/other")),
+            },
+            DeleteTarget::Branch {
+                ref_name: "refs/heads/b2".to_owned(),
+                short_name: "b2".to_owned(),
+                repo_dir: Some(PathBuf::from("/r/other")),
+            },
+        ]
+    );
+    assert_eq!(
+        detect("git --no-pager branch --delete old-branch"),
+        vec![DeleteTarget::Branch {
+            ref_name: "refs/heads/old-branch".to_owned(),
+            short_name: "old-branch".to_owned(),
+            repo_dir: Some(PathBuf::from("/r/demo")),
+        }]
+    );
+
+    // `gh pr close` (full URL, number with `-R`/`--repo`, bare number with `-c`).
+    assert_eq!(
+        detect("gh pr close https://github.com/acme/demo/pull/42 --delete-branch"),
+        vec![DeleteTarget::Pr {
+            url: Some("https://github.com/acme/demo/pull/42".to_owned()),
+            number: Some(42),
+            repo: None,
+            cwd: Some(PathBuf::from("/r/demo")),
+        }]
+    );
+    assert_eq!(
+        detect("gh pr close '#42' -c 'closing now' -R acme/demo"),
+        vec![DeleteTarget::Pr {
+            url: None,
+            number: Some(42),
+            repo: Some("acme/demo".to_owned()),
+            cwd: Some(PathBuf::from("/r/demo")),
+        }]
+    );
+    assert_eq!(
+        detect("gh pr close 99 --repo=github.example.com/acme/demo"),
+        vec![DeleteTarget::Pr {
+            url: None,
+            number: Some(99),
+            repo: Some("github.example.com/acme/demo".to_owned()),
+            cwd: Some(PathBuf::from("/r/demo")),
+        }]
+    );
+}

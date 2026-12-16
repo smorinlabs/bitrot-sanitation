@@ -280,6 +280,71 @@ pub struct CleanConfig {
     pub policy: CleanPolicy,
 }
 
+/// `guard.mode` values (design §10, §13; P24, FR-HOOK-16/Q-GUARD).
+///
+/// Ordered strictly from least strict to most strict: `Off < Warn < Block`.
+/// A project config file may tighten guard mode (greater or equal:
+/// `off -> warn -> block`) and must not weaken it below the effective
+/// user/system/default layer (`BROT203`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GuardMode {
+    /// Default: preserve v1 pass-through behavior (`ignored` / no output; `{}` on Antigravity).
+    #[default]
+    Off,
+    /// Detect raw destructive shell commands targeting tracked objects or
+    /// deny-listed paths and emit a non-blocking harness-native warning.
+    Warn,
+    /// Emit the harness-native pre-tool deny/block JSON envelope while keeping
+    /// exit code 0 (`FR-HOOK-8`) and staying fail-open on DB/config errors.
+    Block,
+}
+
+impl GuardMode {
+    /// Every guard mode value, from least strict to strictest.
+    pub const ALL: &'static [GuardMode] = &[GuardMode::Off, GuardMode::Warn, GuardMode::Block];
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "off" => Some(GuardMode::Off),
+            "warn" => Some(GuardMode::Warn),
+            "block" => Some(GuardMode::Block),
+            _ => None,
+        }
+    }
+
+    /// The configuration spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            GuardMode::Off => "off",
+            GuardMode::Warn => "warn",
+            GuardMode::Block => "block",
+        }
+    }
+}
+
+impl std::str::FromStr for GuardMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| format!("'{s}' is not a guard mode (off, warn, block)"))
+    }
+}
+
+impl std::fmt::Display for GuardMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `[guard]` (design §10, §13; P24).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GuardConfig {
+    /// `guard.mode`; default `off`.
+    pub mode: GuardMode,
+}
+
 /// `[evaluate]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvaluateConfig {
@@ -342,6 +407,8 @@ pub struct Config {
     pub clean: CleanConfig,
     /// `[evaluate]`.
     pub evaluate: EvaluateConfig,
+    /// `[guard]`.
+    pub guard: GuardConfig,
     /// `[delete]`.
     pub delete: DeleteConfig,
     /// `[deny]`.
@@ -399,6 +466,7 @@ impl Default for Config {
             evaluate: EvaluateConfig {
                 triggers: vec![Trigger::OnDemand, Trigger::SessionStart],
             },
+            guard: GuardConfig::default(),
             delete: DeleteConfig {
                 mode: DeleteMode::Quarantine,
                 quarantine_retention: DurationValue::default_of("14d"),
@@ -589,6 +657,7 @@ fn apply_layer(config: &mut Config, l: &LayerTable) -> Result<(), BrotError> {
         match section.as_str() {
             "clean" => apply_clean(config, &cx, table)?,
             "evaluate" => apply_evaluate(config, &cx, table)?,
+            "guard" => apply_guard(config, &cx, table)?,
             "delete" => apply_delete(config, &cx, table)?,
             "deny" => apply_deny(config, &cx, table)?,
             "recognize" => apply_recognize(config, &cx, table)?,
@@ -798,6 +867,41 @@ fn apply_liveness(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), Br
     Ok(())
 }
 
+fn apply_guard(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotError> {
+    for (k, v) in t {
+        let key = format!("guard.{k}");
+        match k.as_str() {
+            "mode" => {
+                let raw = cx.string(&key, v)?;
+                let parsed = GuardMode::parse(raw).ok_or_else(|| {
+                    cx.invalid(
+                        &key,
+                        format!("'{raw}' is not a guard mode (off, warn, block)"),
+                    )
+                })?;
+                if cx.layer == Layer::Project && parsed < config.guard.mode {
+                    return Err(BrotError::new(
+                        ErrorCode::ConfigInvalid,
+                        format!(
+                            "{key} in {}: project config may not weaken guard.mode from '{}' to '{}'",
+                            cx.origin,
+                            config.guard.mode.as_str(),
+                            parsed.as_str()
+                        ),
+                    )
+                    .with_hint(
+                        "choose a stricter or equal guard mode in the project config, or set it in the user config instead",
+                    ));
+                }
+                config.guard.mode = parsed;
+            }
+            _ => return Err(cx.invalid(&key, "unknown key")),
+        }
+        set_origin(config, cx, &key);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -810,6 +914,10 @@ mod tests {
             origin: origin.to_owned(),
             table,
         }
+    }
+
+    fn system(table: Value) -> LayerTable {
+        layer(Layer::System, "/etc/xdg/brot/brot_config.toml", table)
     }
 
     fn user(table: Value) -> LayerTable {
@@ -1268,6 +1376,97 @@ mod tests {
             assert!(
                 e.message.contains("project"),
                 "expected project refusal for {ty}: {}",
+                e.message
+            );
+        }
+    }
+
+    /// P24-TS02: `[guard] mode` defaults to `off`, accepts `off`/`warn`/`block`,
+    /// rejects invalid values and unknown keys (`BROT203`), allows project-layer
+    /// tightening (`off -> warn -> block`), and rejects project-layer weakening.
+    #[test]
+    fn p24_ts02_guard_mode_parsing_and_layer_rules() {
+        let def = Config::default();
+        assert_eq!(def.guard.mode, GuardMode::Off);
+        assert!(GuardMode::Off < GuardMode::Warn);
+        assert!(GuardMode::Warn < GuardMode::Block);
+
+        // All valid modes parse and round-trip.
+        for (raw, want) in [
+            ("off", GuardMode::Off),
+            ("warn", GuardMode::Warn),
+            ("block", GuardMode::Block),
+        ] {
+            let c = resolve(&[user(json!({ "guard": { "mode": raw } }))]).unwrap();
+            assert_eq!(c.guard.mode, want);
+            assert_eq!(c.origin_layers.get("guard.mode"), Some(&Layer::User));
+            assert_eq!(raw.parse::<GuardMode>().unwrap(), want);
+            assert_eq!(want.to_string(), raw);
+        }
+
+        // Invalid values, wrong types, and unknown keys -> BROT203.
+        for bad in [
+            json!({ "guard": { "mode": "strict" } }),
+            json!({ "guard": { "mode": "deny" } }),
+            json!({ "guard": { "mode": true } }),
+            json!({ "guard": { "enabled": true } }),
+            json!({ "guard": "block" }),
+        ] {
+            invalid(&[user(bad)]);
+        }
+
+        // System -> user override (user may relax or tighten system).
+        let sys_to_user = resolve(&[
+            system(json!({ "guard": { "mode": "block" } })),
+            user(json!({ "guard": { "mode": "warn" } })),
+        ])
+        .unwrap();
+        assert_eq!(sys_to_user.guard.mode, GuardMode::Warn);
+        assert_eq!(
+            sys_to_user.origin_layers.get("guard.mode"),
+            Some(&Layer::User)
+        );
+
+        // Project-layer tightening and same-level pinning are allowed.
+        for (base_layer, proj_mode, want) in [
+            (None, "off", GuardMode::Off),
+            (None, "warn", GuardMode::Warn),
+            (None, "block", GuardMode::Block),
+            (Some("off"), "warn", GuardMode::Warn),
+            (Some("off"), "block", GuardMode::Block),
+            (Some("warn"), "warn", GuardMode::Warn),
+            (Some("warn"), "block", GuardMode::Block),
+            (Some("block"), "block", GuardMode::Block),
+        ] {
+            let mut layers = Vec::new();
+            if let Some(m) = base_layer {
+                layers.push(user(json!({ "guard": { "mode": m } })));
+            }
+            layers.push(project(json!({ "guard": { "mode": proj_mode } })));
+            let c = resolve(&layers).unwrap();
+            assert_eq!(c.guard.mode, want, "base={base_layer:?} proj={proj_mode}");
+            assert_eq!(c.origin_layers.get("guard.mode"), Some(&Layer::Project));
+        }
+
+        // Project-layer weakening below user or system -> BROT203.
+        for (base_mode, proj_mode) in [("warn", "off"), ("block", "warn"), ("block", "off")] {
+            let e = invalid(&[
+                user(json!({ "guard": { "mode": base_mode } })),
+                project(json!({ "guard": { "mode": proj_mode } })),
+            ]);
+            assert!(
+                e.message.contains("guard.mode") && e.message.contains("weaken"),
+                "base={base_mode} proj={proj_mode}: {}",
+                e.message
+            );
+
+            let e = invalid(&[
+                system(json!({ "guard": { "mode": base_mode } })),
+                project(json!({ "guard": { "mode": proj_mode } })),
+            ]);
+            assert!(
+                e.message.contains("guard.mode") && e.message.contains("weaken"),
+                "sys={base_mode} proj={proj_mode}: {}",
                 e.message
             );
         }

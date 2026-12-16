@@ -159,9 +159,12 @@ fn malformed_json_is_an_error_row_and_a_log_line() {
 
 #[test]
 fn an_unknown_event_is_accepted_as_ignored() {
-    let env = Env::new("hook-pre-tool").with_db();
-    env.hook(&["claude-code", "pre-tool"], b"anything");
-    assert_eq!(env.rows(), [row("claude-code", "pre-tool", "ignored")]);
+    let env = Env::new("hook-unknown-event").with_db();
+    env.hook(&["claude-code", "user-prompt-submit"], b"anything");
+    assert_eq!(
+        env.rows(),
+        [row("claude-code", "user-prompt-submit", "ignored")]
+    );
     // The contract invites such declarations: the row is enough (E6).
     assert!(env.log().is_empty(), "{:?}", env.log());
 }
@@ -320,7 +323,7 @@ fn the_plugin_version_is_read_from_the_manifest() {
         },
     );
     // Without a plugin root: no version.
-    env.hook(&["claude-code", "pre-tool"], b"{}");
+    env.hook(&["claude-code", "user-prompt-submit"], b"{}");
     let conn = Connection::open(&env.db).unwrap();
     let mut stmt = conn
         .prepare("SELECT plugin_version FROM hook_events ORDER BY id")
@@ -738,7 +741,7 @@ fn an_unhandled_event_drains_stdin_without_a_broken_pipe() {
     // H4: a harness writing a large payload to an event brot does not
     // handle must not get EPIPE; the bytes are discarded, nothing logged.
     let env = Env::new("hook-drain").with_db();
-    let (child, mut stdin, _) = spawn_open_stdin(&env, &["claude-code", "pre-tool"], b"");
+    let (child, mut stdin, _) = spawn_open_stdin(&env, &["claude-code", "user-prompt-submit"], b"");
     let writer = std::thread::spawn(move || {
         use std::io::Write as _;
         let chunk = vec![b'x'; 64 * 1024];
@@ -757,7 +760,10 @@ fn an_unhandled_event_drains_stdin_without_a_broken_pipe() {
         .unwrap()
         .expect("4 MiB written with no broken pipe");
     assert!(env.log().is_empty(), "{:?}", env.log());
-    assert_eq!(env.rows(), [row("claude-code", "pre-tool", "ignored")]);
+    assert_eq!(
+        env.rows(),
+        [row("claude-code", "user-prompt-submit", "ignored")]
+    );
 }
 
 #[test]
@@ -1525,4 +1531,376 @@ fn p21_ts03_post_compact_render_failure_skips_context_and_commits_last_event() {
         "code only, no error message: {log:?}"
     );
     assert_clean(&log);
+}
+
+#[test]
+fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
+    let env = Env::new("hook-p24-guard").with_db();
+    let work = env.dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let tracked = work.join("report.csv");
+    std::fs::write(&tracked, "a,b\n").unwrap();
+    let safe_file = work.join("untracked.tmp");
+    std::fs::write(&safe_file, "tmp\n").unwrap();
+
+    // Register a tracked file, a tracked worktree + branch, and a tracked PR.
+    let repo = work.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let wt = work.join("wt-fix");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/guard-me",
+            wt.to_str().unwrap(),
+        ],
+    );
+
+    env.cmd()
+        .args([
+            "object",
+            "register",
+            tracked.to_str().unwrap(),
+            "--type",
+            "file",
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .args([
+            "object",
+            "register",
+            wt.to_str().unwrap(),
+            "--type",
+            "worktree",
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .args([
+            "object",
+            "register",
+            "feat/guard-me",
+            "--type",
+            "branch",
+            "--repo",
+            repo.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .args([
+            "object",
+            "register",
+            "https://github.com/acme/demo/pull/42",
+            "--type",
+            "pr",
+        ])
+        .assert()
+        .success();
+
+    let cfg_path = env.dir.join("guard.toml");
+    let run_pre = |harness: &str, payload: serde_json::Value, cfg: Option<&Path>| -> Output {
+        let mut cmd = env.cmd();
+        if let Some(p) = cfg {
+            cmd.env("BROT_CONFIG", p);
+        }
+        let out = cmd
+            .args(["hook", harness, "pre-tool"])
+            .write_stdin(payload.to_string().into_bytes())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{harness} pre-tool must exit 0: {out:?}"
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "{harness} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    let make_payload = |harness: &str, command: &str, cwd: &Path| -> serde_json::Value {
+        match harness {
+            "claude-code" | "codex" => serde_json::json!({
+                "session_id": "s-guard",
+                "cwd": cwd,
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": { "command": command },
+            }),
+            "muse" => serde_json::json!({
+                "session_id": "s-guard",
+                "cwd": cwd,
+                "hook_event_name": "PreToolUse",
+                "tool_name": "bash",
+                "tool_input": { "command": command, "workdir": cwd },
+            }),
+            "opencode" => serde_json::json!({
+                "tool": "shell",
+                "sessionID": "s-guard",
+                "input": { "command": command, "workdir": cwd },
+            }),
+            "antigravity" => serde_json::json!({
+                "conversationId": "s-guard",
+                "cwd": cwd,
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": { "CommandLine": command, "Cwd": cwd },
+                },
+            }),
+            other => panic!("unexpected harness {other}"),
+        }
+    };
+
+    let rm_tracked = format!("rm -f {}", tracked.display());
+    // 1. Default (`off`): pass-through across all 5 harnesses.
+    for harness in ["claude-code", "codex", "muse", "opencode", "antigravity"] {
+        let out = run_pre(harness, make_payload(harness, &rm_tracked, &work), None);
+        if harness == "antigravity" {
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "{}\n",
+                "antigravity off must emit {{}}"
+            );
+        } else {
+            assert!(
+                out.stdout.is_empty(),
+                "{harness} off must emit nothing: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+    }
+
+    // 2. `warn` mode across all 5 harnesses.
+    std::fs::write(&cfg_path, "[guard]\nmode = \"warn\"\n").unwrap();
+    for harness in ["claude-code", "codex", "muse", "opencode", "antigravity"] {
+        let out = run_pre(
+            harness,
+            make_payload(harness, &rm_tracked, &work),
+            Some(&cfg_path),
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{harness} warn JSON ({e}): {:?}", out.stdout));
+        let msg = match harness {
+            "claude-code" | "codex" | "muse" => {
+                assert_eq!(doc["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+                assert!(
+                    doc["hookSpecificOutput"]["permissionDecision"].is_null(),
+                    "{harness} warn must not set permissionDecision: {doc}"
+                );
+                doc["hookSpecificOutput"]["additionalContext"]
+                    .as_str()
+                    .unwrap()
+            }
+            "opencode" => {
+                assert_eq!(doc["decision"], "warn");
+                assert_eq!(doc["context"], doc["reason"]);
+                doc["reason"].as_str().unwrap()
+            }
+            "antigravity" => {
+                assert_eq!(doc["decision"], "allow");
+                doc["reason"].as_str().unwrap()
+            }
+            _ => unreachable!(),
+        };
+        assert!(msg.contains("obj_1"), "{harness} warn msg: {msg}");
+        assert!(
+            msg.contains("brot object clean obj_1"),
+            "{harness} warn msg: {msg}"
+        );
+
+        // Safe command in warn mode emits no warning.
+        let safe = run_pre(
+            harness,
+            make_payload(harness, "ls -la", &work),
+            Some(&cfg_path),
+        );
+        if harness == "antigravity" {
+            assert_eq!(String::from_utf8_lossy(&safe.stdout), "{}\n");
+        } else {
+            assert!(safe.stdout.is_empty(), "{harness} safe: {:?}", safe.stdout);
+        }
+    }
+
+    // 3. `block` mode across all 5 harnesses, plus worktree/branch/PR/deny-list targets.
+    std::fs::write(&cfg_path, "[guard]\nmode = \"block\"\n").unwrap();
+    for harness in ["claude-code", "codex", "muse", "opencode", "antigravity"] {
+        let out = run_pre(
+            harness,
+            make_payload(harness, &rm_tracked, &work),
+            Some(&cfg_path),
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{harness} block JSON ({e}): {:?}", out.stdout));
+        let msg = match harness {
+            "claude-code" | "codex" | "muse" => {
+                assert_eq!(doc["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+                assert_eq!(doc["hookSpecificOutput"]["permissionDecision"], "deny");
+                doc["hookSpecificOutput"]["permissionDecisionReason"]
+                    .as_str()
+                    .unwrap()
+            }
+            "opencode" | "antigravity" => {
+                assert_eq!(doc["decision"], "deny");
+                doc["reason"].as_str().unwrap()
+            }
+            _ => unreachable!(),
+        };
+        assert!(msg.contains("obj_1"), "{harness} block msg: {msg}");
+        assert!(
+            msg.contains("brot object clean obj_1"),
+            "{harness} block msg: {msg}"
+        );
+    }
+
+    // Worktree (`git worktree remove`), branch (`git branch -D`), PR (`gh pr close`),
+    // and deny-listed path (`rm -rf ~/.local/share/brot` / `rm /etc/hosts`).
+    for (cmd, want_substr, cwd) in [
+        (
+            format!("git worktree remove {}", wt.display()),
+            "brot object clean obj_2",
+            repo.as_path(),
+        ),
+        (
+            "git branch -D feat/guard-me".to_owned(),
+            "brot object clean obj_3",
+            repo.as_path(),
+        ),
+        (
+            "gh pr close https://github.com/acme/demo/pull/42".to_owned(),
+            "brot object clean obj_4",
+            repo.as_path(),
+        ),
+        (
+            format!("rm -rf {}", env.dir.join("data/brot").display()),
+            "protected path",
+            work.as_path(),
+        ),
+        (
+            "rm -f /etc/hosts".to_owned(),
+            "protected path",
+            work.as_path(),
+        ),
+    ] {
+        let out = run_pre(
+            "claude-code",
+            make_payload("claude-code", &cmd, cwd),
+            Some(&cfg_path),
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{cmd}: invalid JSON ({e}): {:?}", out.stdout));
+        assert_eq!(
+            doc["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{cmd}: {doc}"
+        );
+        let reason = doc["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap();
+        assert!(reason.contains(want_substr), "{cmd}: {reason}");
+    }
+
+    // Untracked file & `brot object clean` are never blocked even in `block` mode.
+    for safe_cmd in [
+        format!("rm -f {}", safe_file.display()),
+        "brot object clean obj_1".to_owned(),
+        format!("echo \"rm -rf {}\"", tracked.display()),
+    ] {
+        let out = run_pre(
+            "claude-code",
+            make_payload("claude-code", &safe_cmd, &work),
+            Some(&cfg_path),
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "safe command blocked: {safe_cmd} -> {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // 4. Project-layer tightening (`off -> block`) takes effect from payload `cwd`,
+    //    while project-layer weakening (`user=block`, `project=off`) fails open (`BROT203`).
+    let proj_cfg = repo.join(".brot/brot_config.toml");
+    std::fs::create_dir_all(proj_cfg.parent().unwrap()).unwrap();
+    std::fs::write(&proj_cfg, "[guard]\nmode = \"block\"\n").unwrap();
+    let tightened = run_pre(
+        "claude-code",
+        make_payload("claude-code", "git branch -D feat/guard-me", &repo),
+        None,
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&tightened.stdout).unwrap();
+    assert_eq!(doc["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    std::fs::write(&proj_cfg, "[guard]\nmode = \"off\"\n").unwrap();
+    let weakened = run_pre(
+        "claude-code",
+        make_payload("claude-code", "git branch -D feat/guard-me", &repo),
+        Some(&cfg_path),
+    );
+    assert!(
+        weakened.stdout.is_empty(),
+        "project weakening BROT203 must fail open: {:?}",
+        String::from_utf8_lossy(&weakened.stdout)
+    );
+    std::fs::remove_dir_all(proj_cfg.parent().unwrap()).unwrap();
+
+    // 5. Fail-open on invalid config and missing DB.
+    let bad_cfg = env.dir.join("bad-guard.toml");
+    std::fs::write(&bad_cfg, "[guard]\nmode = \"not-a-mode\"\n").unwrap();
+    let out = run_pre(
+        "claude-code",
+        make_payload("claude-code", &rm_tracked, &work),
+        Some(&bad_cfg),
+    );
+    assert!(out.stdout.is_empty(), "invalid config must fail open");
+    let agy_bad = run_pre(
+        "antigravity",
+        make_payload("antigravity", &rm_tracked, &work),
+        Some(&bad_cfg),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&agy_bad.stdout),
+        "{}\n",
+        "antigravity invalid config must fail open with {{}}"
+    );
+
+    let missing_env = Env::new("hook-p24-missing-db");
+    let out = missing_env
+        .cmd()
+        .env("BROT_CONFIG", &cfg_path)
+        .args(["hook", "claude-code", "pre-tool"])
+        .write_stdin(
+            make_payload("claude-code", &rm_tracked, &work)
+                .to_string()
+                .into_bytes(),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty(), "missing DB must fail open");
+    assert!(out.stderr.is_empty());
+
+    let agy_missing = missing_env
+        .cmd()
+        .env("BROT_CONFIG", &cfg_path)
+        .args(["hook", "antigravity", "pre-tool"])
+        .write_stdin(
+            make_payload("antigravity", &rm_tracked, &work)
+                .to_string()
+                .into_bytes(),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(agy_missing.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&agy_missing.stdout), "{}\n");
+    assert!(agy_missing.stderr.is_empty());
 }

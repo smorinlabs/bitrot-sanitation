@@ -115,6 +115,10 @@ fn version_json_has_version_commit_built_schema_and_capabilities() {
         caps.contains(&"soft-delete-modes"),
         "missing soft-delete-modes in {caps:?}"
     );
+    assert!(
+        caps.contains(&"pre-tool-guard"),
+        "missing pre-tool-guard in {caps:?}"
+    );
 }
 
 #[test]

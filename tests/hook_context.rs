@@ -162,6 +162,8 @@ impl World {
     /// clock's, so it orders with the service writes above.
     fn hook(&self, harness: Harness, event: &str, payload: &str) -> HookOutput {
         let recognize = |_: Option<&Path>| Ok(RecognizeConfig::default());
+        let guard_config = |_: Option<&Path>| Ok(bitrot_sanitation_core::config::Config::default());
+        let clean_env = || None;
         let on = self.session_start_trigger;
         let trigger = move |_: Option<&Path>| on;
         let handler = HookHandler {
@@ -175,6 +177,8 @@ impl World {
             home: Some(Path::new("/Users/USER")),
             git_env: false,
             recognize: &recognize,
+            guard_config: &guard_config,
+            clean_env: &clean_env,
             session_start_trigger: &trigger,
             refresh: &self.refresh,
         };

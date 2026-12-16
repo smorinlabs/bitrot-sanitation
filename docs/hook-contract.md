@@ -16,9 +16,9 @@ brot hook <harness> <event>
 - The payload is JSON on stdin, at most 1 MiB (1,048,576 bytes). For an event brot handles, a longer payload is drained and recorded as an `error`. For an event name brot does not handle, stdin is read to end-of-file and discarded without being kept or parsed, so the harness never gets a broken pipe, and the event is recorded as `ignored`. For an unknown harness stdin is drained the same way and nothing is recorded. stdin that is a terminal is not read.
 - **The plugin must close stdin after writing the payload.** brot reads stdin to end-of-file. If the pipe stays open, the hook waits until its deadline: **1 s** for the whole run, after which it writes one line to `hook.log` (naming the harness, the event, and what it was doing: reading stdin, waiting for the database, running the dispatcher, or writing stdout) and exits 0 having recorded nothing, so the event is lost and the harness waited about a second. The same deadline applies if the harness stops reading stdout: the hook then exits within about 100 ms more, and its stdout line may be cut off; the log line says so. Claude Code, Codex, Muse and Antigravity close stdin themselves; the OpenCode plugin must end the stream it writes.
 - Session and subagent IDs must be at most 256 bytes with no control character; otherwise the event is recorded as `error`. A directory (`cwd`, `transcript_path`, `transcriptPath`, a tool's working directory, OpenCode's `directory`, Antigravity's `workspacePaths`) is used only when absolute; a relative one is treated as absent.
-- Claude Code and Muse payloads carry `hook_event_name`; Antigravity payloads may carry camelCase `hookEventName`. When present and it does not name the event on the command line (`PostToolUse` for `post-tool-use`), the event is recorded as `error`. For Codex the name is compared ignoring case and separators (the capture sent exact names; the lenient rule predates it and is kept) (`session_start` and `SESSION-START` both match `session-start`), and a mismatch is recorded as `ignored`, not `error`.
+- Claude Code and Muse payloads carry `hook_event_name`; Antigravity payloads may carry camelCase `hookEventName`. When present and it does not name the event on the command line (`PostToolUse` for `post-tool-use`; `PreToolUse` for `pre-tool`), the event is recorded as `error`. For Codex the name is compared ignoring case and separators (the capture sent exact names; the lenient rule predates it and is kept) (`session_start` and `SESSION-START` both match `session-start`, and both `PreToolUse` and `pre-tool` match `pre-tool`), and a mismatch is recorded as `ignored`, not `error`.
 - The process's working directory does not matter. brot takes the session's directory from the payload, and uses it to find a project configuration file. The background refresh child (§5) runs in `/`, so it reads no project configuration from either.
-- An event name brot does not handle is accepted, recorded as `ignored`, prints nothing, and writes no `hook.log` line (it is logged only at `debug`). A plugin may therefore declare an event, such as `pre-tool`, before brot handles it (design §15, C-1).
+- An event name brot does not handle is accepted, recorded as `ignored`, prints nothing, and writes no `hook.log` line (it is logged only at `debug`). A plugin may therefore declare an event, such as `user-prompt-submit`, before brot handles it (design §15, C-1). `pre-tool` is handled across all five harnesses as of P24 (`v0.9.0`), defaulting to pass-through (`[guard] mode = "off"`).
 
 ## 2. Events to declare, per harness
 
@@ -30,6 +30,7 @@ Declare in the plugin's `hooks/hooks.json` (the settings `hooks` shape: `{"hooks
 |---|---|---|
 | `SessionStart` | `brot hook claude-code session-start` | Creates or reopens the session; records the source, directory, transcript path and harness PID; links `/clear` continuations; prints the session-start context (§4) |
 | `SessionEnd` | `brot hook claude-code session-end` | Marks an already-known session ended, with the reason; a `SessionEnd` for a session `brot` has never seen (such as Claude Code's `--resume`/`--fork-session` unstarted end) is recorded as `ignored` (`unstarted-session`) without creating a session row |
+| `PreToolUse` | `brot hook claude-code pre-tool` | Optional raw-delete guard (P24, `[guard] mode`): pass-through (`ignored`) when `off` (default); warns or blocks (`§4`) when `Bash` runs a raw delete targeting a tracked object or deny-listed path |
 | `PostToolUse` | `brot hook claude-code post-tool-use` | Registers worktrees, branches, PRs and new files the tool created (`Bash`, `Write`) |
 | `PostToolUseFailure` | `brot hook claude-code post-tool-use-failure` | Records the event; a failed command registers nothing |
 | `SubagentStart` | `brot hook claude-code subagent-start` | Links parent `spawned` child |
@@ -46,6 +47,7 @@ Declare in `hooks.json` or `[hooks]` in `config.toml`, as `[[hooks.<Event>]]` wi
 |---|---|
 | `SessionStart` | `brot hook codex session-start` |
 | `SessionEnd` | `brot hook codex session-end` |
+| `PreToolUse` | `brot hook codex pre-tool` |
 | `PostToolUse` | `brot hook codex post-tool-use` |
 | `SubagentStart` | `brot hook codex subagent-start` |
 | `SubagentStop` | `brot hook codex subagent-stop` |
@@ -53,7 +55,7 @@ Declare in `hooks.json` or `[hooks]` in `config.toml`, as `[[hooks.<Event>]]` wi
 
 Codex 0.171.0 has no `PostToolUseFailure` event: it is not in Codex's hook documentation or its binary (checked 2026-11-22). Do not declare it; a failed command arrives as an ordinary `PostToolUse` (below). brot still accepts `brot hook codex post-tool-use-failure` if a later Codex adds the event.
 
-One `codex exec` run was captured (codex-cli 0.169.0; P04-TS01; `tests/fixtures/hooks/codex/README.md`). It fired `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop` and `SessionEnd`; brot records `UserPromptSubmit`, `PreToolUse` and `Stop` as `ignored` (`unknown-event`), so declaring them costs a process per event and gains nothing. A second capture (codex-cli 0.171.0, 2026-11-23; P17) reached subagents, automatic compaction, resume and fork:
+One `codex exec` run was captured (codex-cli 0.169.0; P04-TS01; `tests/fixtures/hooks/codex/README.md`). It fired `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop` and `SessionEnd`; brot now handles `PreToolUse` (`pre-tool`, P24, pass-through when `[guard] mode = "off"`), while `UserPromptSubmit` and `Stop` are recorded as `ignored` (`unknown-event`), so declaring those two costs a process per event and gains nothing. A second capture (codex-cli 0.171.0, 2026-11-23; P17) reached subagents, automatic compaction, resume and fork:
 
 - **Subagent events link parent `spawned` child.** Captured: `session_id` is the parent and `agent_id` the child, on both `SubagentStart` and `SubagentStop` (unlike Muse, which puts the child in `session_id`).
 - **Compaction** sends `PreCompact` and `PostCompact` (`trigger: "auto"`), then `SessionStart` with `source: "compact"` and the same session ID. `PostCompact` emits bounded post-compaction context (§4) and stamps `last_fyi_at` without starting a background refresh. **Resume** (`codex exec resume`) sends `SessionStart` with `source: "resume"` and the same session ID. **Fork** (`codex exec fork`) sends `SessionStart` with `source: "fork"`, a new session ID, and no parent field, so no fork link is recorded.
@@ -74,6 +76,7 @@ Declare in the plugin manifest `.muse-plugin/plugin.json`, as `capabilities.hook
 |---|---|
 | `SessionStart` | `brot hook muse session-start` |
 | `SessionEnd` | `brot hook muse session-end` |
+| `PreToolUse` | `brot hook muse pre-tool` |
 | `PostToolUse` | `brot hook muse post-tool-use` |
 | `PostToolUseFailure` | `brot hook muse post-tool-use-failure` |
 | `SubagentStart` | `brot hook muse subagent-start` |
@@ -94,6 +97,7 @@ OpenCode has no command hooks. The T4 plugin is an OpenCode server plugin; it re
 | `session.hook("fork")` | `brot hook opencode session-forked` | the hook input `{sessionID}` (the new session), plus optional `forkedFrom` |
 | a `session.execution.*` event other than `started` | `brot hook opencode execution-ended` | the event |
 | the `session.deleted` event | `brot hook opencode session-deleted` | the event (`data.sessionID`) |
+| `tool.execute.before` | `brot hook opencode pre-tool` | the hook input (`sessionID`, `tool`, `input`), plus optional `directory`; prints guard decision JSON (`§4`) when `[guard] mode` is `warn` or `block` |
 | `tool.execute.after` | `brot hook opencode tool-after` | the hook input (`sessionID`, `tool`, `input`, `result`), plus optional `directory` |
 | compaction event or hook (optional, P21) | `brot hook opencode post-compact` | the event (`data.sessionID`) or hook input (`sessionID`); prints `{"context": …}` (§4) when there are tracked objects or blockers |
 
@@ -126,11 +130,12 @@ BROT_SESSION=opencode:<sessionID>
 
 ### Antigravity
 
-Declare in the plugin's root `hooks.json` (native Antigravity plugins load `<plugin-root>/hooks.json`, never `hooks/hooks.json`), or in global `~/.gemini/config/hooks.json` or workspace `<cwd>/.agents/hooks.json`. Top-level keys in `hooks.json` are named hook groups (`{"brot": {"SessionStart": [...], "PostToolUse": [{"matcher": "...", "hooks": [...]}], "Stop": [...]}}`). `PostToolUse` wraps handlers in `{"matcher": ..., "hooks": [...]}`; `SessionStart` and `Stop` take a flat array of handler objects `[{"type": "command", "command": "…"}]`. The payload is Antigravity's camelCase JSON hook input, passed unchanged on stdin.
+Declare in the plugin's root `hooks.json` (native Antigravity plugins load `<plugin-root>/hooks.json`, never `hooks/hooks.json`), or in global `~/.gemini/config/hooks.json` or workspace `<cwd>/.agents/hooks.json`. Top-level keys in `hooks.json` are named hook groups (`{"brot": {"SessionStart": [...], "PreToolUse": [{"matcher": "...", "hooks": [...]}], "PostToolUse": [{"matcher": "...", "hooks": [...]}], "Stop": [...]}}`). `PreToolUse` and `PostToolUse` wrap handlers in `{"matcher": ..., "hooks": [...]}`; `SessionStart` and `Stop` take a flat array of handler objects `[{"type": "command", "command": "…"}]`. The payload is Antigravity's camelCase JSON hook input, passed unchanged on stdin.
 
 | Antigravity event | Command | What brot does |
 |---|---|---|
 | `SessionStart` | `brot hook antigravity session-start` | Creates or reopens the session (`conversationId`, `cwd` or first absolute entry in `workspacePaths`, `transcriptPath`); prints the session-start context (§4) or `{}` |
+| `PreToolUse` | `brot hook antigravity pre-tool` | Optional raw-delete guard (P24, `[guard] mode`): checks `run_command` (`args.CommandLine`, `args.Cwd`) against tracked objects and the deny list; prints `{}` when `off`/safe/fail-open, `{"decision":"allow","reason":…}` in `warn` mode, or `{"decision":"deny","reason":…}` in `block` mode (§4) |
 | `PostToolUse` | `brot hook antigravity post-tool-use` | Registers worktrees, branches, and newly created files (`run_command`, `write_file`, `write_to_file`); ignores failed calls (`error` non-empty) and other tools; prints `{}` |
 | `Stop` | `brot hook antigravity stop` | Stamps `last_event_at` (`ExecutionEnded`) without closing the session; prints `{}` to allow the stop |
 
@@ -158,17 +163,18 @@ Inside `brot hook`, the payload's session ID is authoritative, and the session v
 | `OPENCODE_DB`, else `$XDG_DATA_HOME/opencode/opencode.db` | yes, OpenCode `session-forked` without `forkedFrom` | The fork-record read (§2, OpenCode) |
 | `BROT_DB`, `XDG_DATA_HOME` | yes | The database (`$XDG_DATA_HOME/brot/brot.db`) |
 | `XDG_STATE_HOME` | yes | `hook.log` and the refresh locks (`$XDG_STATE_HOME/brot/`) |
-| `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS`, `BROT_CONFIG` | yes | Configuration (`[recognize]`, `evaluate.triggers`) |
+| `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS`, `BROT_CONFIG` | yes | Configuration (`[guard]`, `[recognize]`, `evaluate.triggers`, `[deny]`) |
 | `BROT_LOG_LEVEL` | yes | The `hook.log` level (default `warn`) |
 
 In the agent's shell (not in the hook), `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID` and `BROT_SESSION` attribute explicit `brot` calls (design §10.2). Inside a Muse subagent's shell `MUSE_SESSION_ID` is still the root session, so explicit calls there attribute to the root.
 
 ## 4. What brot prints, and when
 
-Only a **session start** or **post-compaction** (`post-compact`, P21) can print context, and only when there is something to say. Every other event carries no context.
+Only **session start**, **post-compaction** (`post-compact`, P21), or the **pre-tool raw-delete guard** (`pre-tool`, P24, when `[guard] mode` is `warn` or `block`) can print non-empty output, and only when there is something to say. Every other event carries no output (except Antigravity's `{}` acknowledgement on handled events).
 
 - The **session-start** events are `session-start` (Claude Code, Codex, Muse, Antigravity), and for OpenCode a root `session-created` (no `parentID`; the plugin sends it itself, §2) and `session-forked`. A child's `session-created` prints nothing.
 - The **post-compaction** event is `post-compact` (Claude Code, Codex, Muse, OpenCode). Antigravity has no `post-compact` event.
+- The **pre-tool guard** event is `pre-tool` (Claude Code, Codex, Muse, OpenCode, Antigravity). It prints nothing (or `{}` on Antigravity) when `[guard] mode = "off"` (the default), when the tool is not a shell command, when no raw-delete verb targets a tracked object or deny-listed path, or on any config/database fail-open path.
 
 When brot prints, stdout is exactly one line of JSON followed by a newline:
 
@@ -176,9 +182,17 @@ When brot prints, stdout is exactly one line of JSON followed by a newline:
 |---|---|---|---|
 | Claude Code, Codex, Muse | `{"hookSpecificOutput":{"additionalContext":"<text>","hookEventName":"SessionStart"}}` | `{"hookSpecificOutput":{"additionalContext":"<text>","hookEventName":"PostCompact"}}` | empty |
 | OpenCode | `{"context":"<text>"}`; the plugin passes `<text>` to OpenCode's session context (`session.hook("context")`) | `{"context":"<text>"}` | empty |
-| Antigravity | `{"injectSteps":[{"systemMessage":{"systemMessage":"<text>"}}]}` | — (unhandled event; empty) | `{}` on handled events (`session-start`, `post-tool-use`, `stop`); empty on unhandled events |
+| Antigravity | `{"injectSteps":[{"systemMessage":{"systemMessage":"<text>"}}]}` | — (unhandled event; empty) | `{}` on handled events (`session-start`, `pre-tool`, `post-tool-use`, `stop`); empty on unhandled events |
 
-For Claude Code, Codex, Muse, and OpenCode, when nothing is printed stdout is empty and a plugin must treat empty stdout as "no context". For Antigravity, whose hook contract expects a JSON object on stdout, brot always prints `{}` on its handled events (`session-start`, `post-tool-use`, `stop`) when there is no context to inject (including fail-open paths), and prints nothing on unhandled events.
+Pre-tool raw-delete guard (`pre-tool`, P24) stdout when a raw delete (`rm`, `rmdir`, `unlink`, `git worktree remove`, `git branch -d/-D`, `gh pr close`) matches an outstanding tracked object or a deny-listed / brot-managed path:
+
+| Harness | `[guard] mode = "warn"` | `[guard] mode = "block"` | `off` / safe / fail-open |
+|---|---|---|---|
+| Claude Code, Codex, Muse | `{"hookSpecificOutput":{"additionalContext":"<text>","hookEventName":"PreToolUse"}}` *(omits `permissionDecision` so warn never auto-approves)* | `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"<text>"}}` | empty |
+| OpenCode | `{"context":"<text>","decision":"warn","reason":"<text>"}` | `{"decision":"deny","reason":"<text>"}` | empty |
+| Antigravity | `{"decision":"allow","reason":"<text>"}` *(strict protojson; no unknown keys)* | `{"decision":"deny","reason":"<text>"}` | `{}` |
+
+For Claude Code, Codex, Muse, and OpenCode, when nothing is printed stdout is empty and a plugin must treat empty stdout as "no context / allow". For Antigravity, whose hook contract expects a JSON object on stdout, brot always prints `{}` on its handled events (`session-start`, `pre-tool`, `post-tool-use`, `stop`) when there is no context or guard decision to emit (including fail-open paths), and prints nothing on unhandled events. Guard messages sanitize control and bidirectional characters, are bounded to at most 1,024 bytes, and name matched object IDs with `brot object clean <ids>` and/or protected paths.
 
 **Session-start context** lists only the starting session's related objects (design §7) and holds two lists: blockers that cleared since the session last saw them, and its still-open agent blockers. An object a hook registered carries `auto-detected; verify before cleanup`. Example:
 
@@ -213,7 +227,7 @@ Both texts are at most 25 lines, 5,025 characters and 4,096 bytes: at most 10 it
 - **Nothing on stdout** except §4.
 - **No prompt, no terminal input.**
 - **No database creation or migration.** With no database, or one whose schema is behind, the event is logged and not recorded; the next ordinary `brot` command migrates.
-- **Time budgets** (design §10.1): `post-tool-use` p95 under 100 ms; `session-end` and `session-start` under 1 s. Measured p95 on macOS arm64, debug build: 33.4 ms for the slowest tool case, 5.7 ms for `session-end`, 8.0 ms for `session-start` (that figure with a parent process that is not a harness, an empty context and no refresh spawn). A harness timeout of 1 s or more does not cut a normal run; a hook the harness kills loses that one event.
+- **Time budgets** (design §10.1): `pre-tool` and `post-tool-use` p95 under 100 ms (`pre-tool` performs zero external process spawns when `[guard] mode = "off"` or no destructive verb is present, and zero network calls `NFR-2`); `session-end` and `session-start` under 1 s. Measured p95 on macOS arm64, debug build: 33.4 ms for the slowest `post-tool-use` case, 6.3 ms / 7.5 ms / 18.5 ms for `pre-tool` (`ls` / `rm -rf` tracked / `git branch -D` tracked under `guard = block`), 5.7 ms for `session-end`, 8.0 ms for `session-start` (that figure with a parent process that is not a harness, an empty context and no refresh spawn). A harness timeout of 1 s or more does not cut a normal run; a hook the harness kills loses that one event.
 - **No harness configuration written,** and no file created, removed or changed in another tool's data directory.
 - **A background process at session start, only when configured.** When `session-start` is in `evaluate.triggers` (the default is `["on-demand", "session-start"]`) and the session's objects have a checked blocker, the session-start hook starts `brot blocker evaluate --session ses_<n> --trigger session-start` and returns without waiting. That child may call `gh` (pull-request blockers; NFR-2). It runs in its own process group, in `/`, with stdin, stdout and stderr not connected to any terminal or to the harness (it keeps the harness's controlling terminal and session: brot cannot call `setsid` without `unsafe`), and at most one runs per session at a time. At 120 s it stops the `gh` call in flight and starts no further check, records the results it already has, logs how many were left, and exits 0; the next refresh checks the never-checked and oldest-checked blockers first. It exits by 125 s at the latest. It inherits any other file descriptor the harness left open without close-on-exec (brot cannot close those without `unsafe`), so a harness that waits for end-of-file on such a descriptor waits for the child, up to 125 s. Removing `session-start` from `evaluate.triggers` (user or system configuration; a project file may not change it) turns it off.
 

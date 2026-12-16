@@ -456,3 +456,137 @@ fn p22_ts04_config_view_reports_effective_policy_layer_and_defaults() {
     );
     assert!(!s.db().exists(), "config view must not create a DB");
 }
+
+/// P24-TS02: `[guard] mode` (`off` | `warn` | `block`, default `off`) rejects
+/// invalid values (`BROT203`), rejects project-layer weakening (`BROT203`),
+/// allows project-layer tightening (`off -> warn -> block`), and surfaces in
+/// `brot config view [--show-origin]` and `brot config validate` without
+/// opening the database.
+#[test]
+fn p24_ts02_guard_mode_parsing_layer_safety_and_config_view() {
+    let s = Sandbox::new("cfg-guard-mode");
+    let repo = s.root.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+    // Default is `off`.
+    let out = s
+        .brot(&repo)
+        .args(["config", "view", "-o", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["config"]["guard"]["mode"], "off");
+    assert_eq!(v["config"]["origins"]["guard.mode"]["layer"], "default");
+    assert_eq!(
+        v["config"]["origins"]["guard.mode"]["path"],
+        serde_json::Value::Null
+    );
+
+    // Invalid guard mode value -> BROT203, exit 2.
+    write(&s.user_config(), "[guard]\nmode = \"strict\"\n");
+    let out = s
+        .brot(&repo)
+        .args(["config", "validate", "--json"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .get_output()
+        .stderr
+        .clone();
+    let v = envelope(&out);
+    assert_eq!(v["error"]["code"], "BROT203");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("guard.mode"),
+        "{v}"
+    );
+
+    // Unknown key in [guard] -> BROT203, exit 2.
+    write(&s.user_config(), "[guard]\nenabled = true\n");
+    let out = s
+        .brot(&repo)
+        .args(["config", "validate", "--json"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .get_output()
+        .stderr
+        .clone();
+    assert_eq!(envelope(&out)["error"]["code"], "BROT203");
+
+    // Project tightening from default `off` -> `warn` is allowed.
+    std::fs::remove_file(s.user_config()).unwrap();
+    let project_path = repo.join(".brot/brot_config.toml");
+    write(&project_path, "[guard]\nmode = \"warn\"\n");
+    let out = s
+        .brot(&repo)
+        .args(["config", "view", "--show-origin", "-o", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["config"]["guard"]["mode"], "warn");
+    assert_eq!(v["config"]["origins"]["guard.mode"]["layer"], "project");
+    assert_eq!(
+        v["config"]["origins"]["guard.mode"]["path"],
+        project_path.display().to_string()
+    );
+
+    // User `warn` -> project `block` tightening is allowed.
+    write(&s.user_config(), "[guard]\nmode = \"warn\"\n");
+    write(&project_path, "[guard]\nmode = \"block\"\n");
+    let out = s
+        .brot(&repo)
+        .args(["config", "validate", "-o", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["valid"], true);
+    assert_eq!(v["effective_guard_mode"], "block");
+    assert_eq!(v["guard_mode_layer"], "project");
+
+    // Project weakening (`warn -> off`, `block -> warn`, `block -> off`) -> BROT203.
+    for (user_mode, project_mode) in [("warn", "off"), ("block", "warn"), ("block", "off")] {
+        write(
+            &s.user_config(),
+            &format!("[guard]\nmode = \"{user_mode}\"\n"),
+        );
+        write(
+            &project_path,
+            &format!("[guard]\nmode = \"{project_mode}\"\n"),
+        );
+        let out = s
+            .brot(&repo)
+            .args(["config", "validate", "--json"])
+            .assert()
+            .code(2)
+            .stdout("")
+            .get_output()
+            .stderr
+            .clone();
+        let v = envelope(&out);
+        assert_eq!(
+            v["error"]["code"], "BROT203",
+            "user={user_mode} project={project_mode}: {v}"
+        );
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("guard.mode"),
+            "{v}"
+        );
+    }
+
+    assert!(!s.db().exists(), "config commands must never create a DB");
+}

@@ -1,7 +1,7 @@
 //! Claude Code adapter (captured from 2.1.325; P04-TS01).
 //!
-//! Event names (FR-HOOK-19): `session-start`, `session-end`,
-//! `post-tool-use`, `post-tool-use-failure`, `subagent-start`,
+//! Event names (FR-HOOK-19, P24): `session-start`, `session-end`,
+//! `pre-tool`, `post-tool-use`, `post-tool-use-failure`, `subagent-start`,
 //! `subagent-stop`, `post-compact`. Any other name is ignored unread.
 //!
 //! - `session_id` is the parent on every event; a tool inside a subagent
@@ -20,10 +20,11 @@ use super::json::{self, path_at, required, str_at};
 use crate::error::BrotError;
 use crate::model::Harness;
 
-/// The event names this adapter (and Codex's) handles.
+/// The event names this adapter (and Codex's / Muse's) handles.
 pub const EVENTS: &[&str] = &[
     "session-start",
     "session-end",
+    "pre-tool",
     "post-tool-use",
     "post-tool-use-failure",
     "subagent-start",
@@ -79,6 +80,10 @@ pub(super) fn parse_shaped(
             child: json::required_id(&v, "/agent_id")?,
         },
         "post-compact" => EventKind::Compacted,
+        "pre-tool" => match pre_tool(&v) {
+            Ok((command, cwd)) => EventKind::PreToolUse { command, cwd },
+            Err(reason) => return Ok(Ignored::parsed(reason)),
+        },
         _ => match tool_map(&v, event == "post-tool-use-failure")? {
             Ok(tool) => EventKind::ToolUsed { tool },
             Err(reason) => return Ok(Ignored::parsed(reason)),
@@ -96,6 +101,15 @@ pub(super) fn parse_shaped(
         transcript: path_at(&v, "/transcript_path"),
         kind,
     }))
+}
+
+fn pre_tool(v: &Value) -> Result<(String, Option<std::path::PathBuf>), IgnoreReason> {
+    let name = json::tool_name(v, "/tool_name")?;
+    if name != "Bash" {
+        return Err(IgnoreReason::UntrackedTool(name));
+    }
+    let command = json::command(v, "/tool_input/command")?;
+    Ok((command, path_at(v, "/cwd")))
 }
 
 fn tool(v: &Value, failed: bool) -> Result<Result<ToolUse, IgnoreReason>, BrotError> {
@@ -137,7 +151,7 @@ mod tests {
 
     #[test]
     fn unknown_events_are_ignored_without_reading_the_payload() {
-        let p = parse("pre-tool", b"not json").unwrap();
+        let p = parse("user-prompt-submit", b"not json").unwrap();
         assert_eq!(p, Ignored::parsed(IgnoreReason::UnknownEvent));
     }
 

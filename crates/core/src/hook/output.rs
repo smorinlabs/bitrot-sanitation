@@ -23,6 +23,12 @@ pub enum HookOutput {
     /// The post-compaction context (P21, T4 `SL-04`): plain text the harness
     /// re-injects after context compaction.
     PostCompactContext(String),
+    /// Pre-tool raw-delete guard warning (`[guard] mode = "warn"`, P24):
+    /// non-blocking advisory naming matched tracked objects or protected paths.
+    PreToolWarn(String),
+    /// Pre-tool raw-delete guard block (`[guard] mode = "block"`, P24):
+    /// harness-native deny decision naming matched tracked objects or protected paths.
+    PreToolBlock(String),
 }
 
 /// Whether `event` starts a session for `harness` and carries a session-start
@@ -45,6 +51,19 @@ pub fn is_post_compact(harness: Harness, event: &str) -> bool {
     ) && event == "post-compact"
 }
 
+/// Whether `event` is a pre-tool guard event for `harness` (P24).
+#[must_use]
+pub fn is_pre_tool(harness: Harness, event: &str) -> bool {
+    matches!(
+        harness,
+        Harness::ClaudeCode
+            | Harness::Codex
+            | Harness::Muse
+            | Harness::OpenCode
+            | Harness::Antigravity
+    ) && event == "pre-tool"
+}
+
 /// The exact stdout for `output`, or `None` to print nothing.
 ///
 /// - Claude Code, Codex, Muse:
@@ -52,53 +71,104 @@ pub fn is_post_compact(harness: Harness, event: &str) -> bool {
 ///     "SessionStart","additionalContext":…}}`
 ///   - `post-compact`: `{"hookSpecificOutput":{"hookEventName":
 ///     "PostCompact","additionalContext":…}}`
-/// - OpenCode: `{"context":…}` on `session-created`, `session-forked`, and
-///   `post-compact`, which the T4 plugin passes to `session.hook("context")`.
-/// - Antigravity: `{"injectSteps":[{"systemMessage":{"systemMessage":…}}]}` on
-///   `session-start` when context is present, and `{}` for handled events
-///   (`session-start`, `post-tool-use`, `stop`) when there is nothing to
-///   inject (Antigravity's hook contract expects a JSON object on stdout).
-///   Unhandled events print nothing.
+///   - `pre-tool` (`PreToolWarn`): `{"hookSpecificOutput":{"hookEventName":
+///     "PreToolUse","additionalContext":…}}`
+///   - `pre-tool` (`PreToolBlock`): `{"hookSpecificOutput":{"hookEventName":
+///     "PreToolUse","permissionDecision":"deny","permissionDecisionReason":…}}`
+/// - OpenCode:
+///   - `session-created`, `session-forked`, `post-compact`: `{"context":…}`
+///   - `pre-tool` (`PreToolWarn`): `{"context":…,"decision":"warn","reason":…}`
+///   - `pre-tool` (`PreToolBlock`): `{"decision":"deny","reason":…}`
+/// - Antigravity:
+///   - `session-start`: `{"injectSteps":[{"systemMessage":{"systemMessage":…}}]}`
+///   - `pre-tool` (`PreToolWarn`): `{"decision":"allow","reason":…}`
+///   - `pre-tool` (`PreToolBlock`): `{"decision":"deny","reason":…}`
+///   - Other handled events (`session-start`, `pre-tool`, `post-tool-use`,
+///     `stop`) with nothing to emit: `{}` (Antigravity expects a JSON object on
+///     stdout). Unhandled events print nothing.
 #[must_use]
 pub fn render(harness: Harness, event: &str, output: &HookOutput) -> Option<String> {
     if harness == Harness::Antigravity {
         if !super::antigravity::EVENTS.contains(&event) {
             return None;
         }
-        if let HookOutput::SessionContext(text) = output
-            && is_session_start(harness, event)
-        {
-            return Some(
-                json!({
-                    "injectSteps": [{
-                        "systemMessage": {
-                            "systemMessage": text,
-                        }
-                    }]
-                })
-                .to_string(),
-            );
-        }
-        return Some("{}".to_owned());
+        return Some(match output {
+            HookOutput::SessionContext(text) if is_session_start(harness, event) => json!({
+                "injectSteps": [{
+                    "systemMessage": {
+                        "systemMessage": text,
+                    }
+                }]
+            })
+            .to_string(),
+            HookOutput::PreToolWarn(reason) if is_pre_tool(harness, event) => json!({
+                "decision": "allow",
+                "reason": reason,
+            })
+            .to_string(),
+            HookOutput::PreToolBlock(reason) if is_pre_tool(harness, event) => json!({
+                "decision": "deny",
+                "reason": reason,
+            })
+            .to_string(),
+            _ => "{}".to_owned(),
+        });
     }
-    let (hook_event_name, text) = match output {
+    if harness == Harness::Other {
+        return None;
+    }
+    match output {
         HookOutput::SessionContext(text) if is_session_start(harness, event) => {
-            ("SessionStart", text)
+            Some(context_envelope(harness, "SessionStart", text))
         }
         HookOutput::PostCompactContext(text) if is_post_compact(harness, event) => {
-            ("PostCompact", text)
+            Some(context_envelope(harness, "PostCompact", text))
         }
-        _ => return None,
-    };
-    let v = match harness {
-        Harness::OpenCode => json!({ "context": text }),
-        Harness::Other => return None,
+        HookOutput::PreToolWarn(text) if is_pre_tool(harness, event) => {
+            let v = match harness {
+                Harness::OpenCode => json!({
+                    "decision": "warn",
+                    "reason": text,
+                    "context": text,
+                }),
+                _ => json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "additionalContext": text,
+                    }
+                }),
+            };
+            Some(v.to_string())
+        }
+        HookOutput::PreToolBlock(text) if is_pre_tool(harness, event) => {
+            let v = match harness {
+                Harness::OpenCode => json!({
+                    "decision": "deny",
+                    "reason": text,
+                }),
+                _ => json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": text,
+                    }
+                }),
+            };
+            Some(v.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn context_envelope(harness: Harness, hook_event_name: &str, text: &str) -> String {
+    match harness {
+        Harness::OpenCode => json!({ "context": text }).to_string(),
         _ => json!({
             "hookSpecificOutput": {
                 "hookEventName": hook_event_name,
                 "additionalContext": text,
             }
-        }),
-    };
-    Some(v.to_string())
+        })
+        .to_string(),
+    }
 }

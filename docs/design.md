@@ -1362,6 +1362,11 @@ As built (P21), the post-compaction context (T4 `SL-04`), in `core::service::fyi
 - **No background refresh (`NFR-2`).** `EventKind::Compacted` never reads `evaluate.triggers` and never spawns `brot blocker evaluate`.
 - **Envelopes & fail-open.** Emits `{"hookSpecificOutput":{"hookEventName":"PostCompact","additionalContext":…}}` on Claude Code, Codex, and Muse, and `{"context":…}` on OpenCode (`post-compact`). When there are no outstanding related objects or blockers, stdout is empty while `last_event_at` and `last_fyi_at` still stamp. When rendering fails, context and `last_fyi_at` are skipped while `last_event_at` commits (`outcome = ok`, code-only `"post-compact context was skipped"` line in `hook.log`).
 
+As built (P24), the pre-tool raw-delete guard (`FR-HOOK-16`/`Q-GUARD`/`DEP-10`/`OOS-3`), in `crates/core/src/recognize/delete.rs`, `crates/core/src/service/guard.rs`, `crates/core/src/service/hook.rs`, and `crates/core/src/hook/output.rs`:
+- **Opt-in default (`[guard] mode = "off"`).** When `[guard] mode` is `off` (the default), `brot hook <h> pre-tool` records `outcome = ignored` (`IgnoreReason::GuardDisabled`), performs zero git spawns, zero deny-list work, and zero object scans, and prints nothing (or `{}` on Antigravity) — preserving v1 pass-through behavior inside already-declared hooks (`HC-06a`) until a user or project opts into `warn` or `block`.
+- **Pure recognition & local-only matching (`NFR-2`).** `recognize_deletes` runs purely on the shell command string (`rm`, `rmdir`, `unlink`, `git worktree remove`, `git branch -d/-D/--delete`, `gh pr close` with `-R`/`--repo`/`-c`, plus `cd`/`pushd`, subshells, wrappers, and `sh -c`). Benign commands (`ls`, `git status`, `brot object clean`, echo/quoted strings) short-circuit with zero external process spawns and zero store scans. When a destructive verb is found, `guard::prepare` resolves paths, checks `DenyList::matches_target` (catching both direct targets and recursive ancestor removals like `rm -rf ~/.local`), and inspects local git metadata (reusing `HookGit`, reading `origin` remote URL locally for bare `gh pr close <n>` with zero network calls); `guard::match_store` matches against outstanding (`active`/`blocked`/`orphaned`/`cleaning`/`quarantined`) tracked objects while ignoring `cleaned`/`gone` objects and non-tracked files inside a tracked worktree.
+- **Per-harness envelopes & fail-open.** Messages sanitize control/bidi characters, cap at 1,024 bytes, and name matched object IDs with `brot object clean <ids>` and/or protected paths. Claude Code / Codex / Muse `warn` emits `hookSpecificOutput: {hookEventName: "PreToolUse", additionalContext}` (omitting `permissionDecision` so `warn` never auto-approves) and `block` emits `permissionDecision: "deny"` + `permissionDecisionReason`; OpenCode emits `{"decision":"warn","reason":…,"context":…}` / `{"decision":"deny","reason":…}`; Antigravity emits strict protojson `{}` (`off`/safe/fail-open), `{"decision":"allow","reason":…}` (`warn`), or `{"decision":"deny","reason":…}` (`block`). Every config or DB error fails open with exit 0 (`FR-HOOK-8`), empty stdout (or `{}` on Antigravity), and a code-only line in `hook.log`.
+
 **Fail-open (FR-HOOK-8).** Every path through `brot hook` exits 0, including:
 - a parse error;
 - an unknown event;
@@ -1369,7 +1374,7 @@ As built (P21), the post-compaction context (T4 `SL-04`), in `core::service::fyi
 - a schema-behind database;
 - a panic, which is caught by `catch_unwind` at the hook boundary.
 
-Failures are appended to `$XDG_STATE_HOME/brot/hook.log` and recorded in `hook_events` with `outcome=error` when the database is reachable. Unknown event names, including a future `pre-tool` from T4's HC-07a, are `outcome=ignored` and produce no output. `brot` therefore never breaks a hook declaration it does not yet handle (see §15, C-1).
+Failures are appended to `$XDG_STATE_HOME/brot/hook.log` and recorded in `hook_events` with `outcome=error` when the database is reachable. Unknown event names (such as `user-prompt-submit`) are `outcome=ignored` and produce no output. `brot` therefore never breaks a hook declaration it does not yet handle (see §15, C-1).
 
 As built (P04-T01):
 - `main` routes to the hook boundary when `hook` is the first argument (and no `-h`/`--help` follows), before argument parsing, context resolution, or configuration, so none of them can fail a hook. `brot help hook` documents the contract; the subcommand is hidden from the top-level list.
@@ -1385,6 +1390,7 @@ As built (P04-T01):
 
 | Path | Budget | Work allowed |
 |---|---|---|
+| `PreToolUse` / `execute.before` (`pre-tool`, P24) | < 100 ms p95 (FR-HOOK-7) | Config load, pure delete recognizer (zero external spawns on `off` or benign commands), local git/deny check + one transaction only when a destructive verb is present. No network (`NFR-2`). |
 | `PostToolUse` / `execute.after` | < 100 ms p95 (FR-HOOK-7) | Parse, recognizers, at most one `git rev-parse` / `realpath`, one `BEGIN IMMEDIATE` transaction. No network. |
 | `SessionEnd` | < 1 s (FR-HOOK-6) | One transaction; no process spawn. |
 | `SessionStart` | < 1 s, so it stays inside the shortest end budget as well | One transaction, one `ps` for the PID start time, a context render from stored rows, one detached spawn (§5). |
@@ -1398,6 +1404,9 @@ As built (P04-TS05): `tests/hook_bench.rs` (`slow`) runs the built binary 200 ti
 | `post-tool-use` `ls` (no candidate) | 4.5 ms | 5.0 ms | 8.6 ms |
 | `session-end` | 4.7 ms | 5.7 ms | 11.8 ms |
 | `session-start` (empty context, no refresh) | 7.5 ms | 8.0 ms | 9.8 ms |
+| `pre-tool` `Bash ls` (benign, `guard = block`, P24, 2026-12-16) | 5.3 ms | 6.3 ms | 10.1 ms |
+| `pre-tool` `Bash rm -rf` tracked file (`guard = block`, P24, 2026-12-16) | 6.2 ms | 7.5 ms | 10.5 ms |
+| `pre-tool` `Bash git branch -D` tracked branch (`guard = block`, P24, 2026-12-16) | 16.0 ms | 18.5 ms | 24.4 ms |
 
 The debug build meets every budget, so V1's fallback (dropping the `rev-parse`) is not needed. `BROT_BENCH_BIN` points the test at another binary (for example the release build).
 
@@ -1422,10 +1431,11 @@ As built (P04-T01): this mapping follows the payloads captured in P04-TS01 (`doc
 
 | Harness | Events `brot hook` handles (FR-HOOK-19) | Session-link sources | Context out |
 |---|---|---|---|
-| Claude Code | `session-start`, `session-end`, `post-tool-use`, `post-tool-use-failure`, `subagent-start`, `subagent-stop`, `post-compact` | `spawned`: subagent events (`session_id` = parent, `agent_id` = child; `claude-code/SubagentStart.delegated.json`). `continues` on `/clear`: same-process rule (below). Fork: FR-HOOK-3 transcript read, best-effort. | `hookSpecificOutput.additionalContext` |
-| Codex (session and tool events captured; subagents documented) | same names | Subagent events: the docs say `session_id` = parent, `agent_id` = child (`codex/documented/SubagentStart.json`), but Muse, the same shape, puts the child in `session_id`. **Link direction unverified; no link is recorded**: both sessions are recorded, and no `spawned` link, until a capture. Fork: rollout `session_meta.forked_from_id` (JSON key ❓, FR-HOOK-3). | `hookSpecificOutput.additionalContext`; the FYI stays under its ~2,500-token cap by truncating to counts plus the first 10 items |
-| OpenCode | `session-created`, `session-forked`, `execution-ended`, `session-deleted`, `tool-after`, `post-compact` (P21). The T4 plugin pipes the object OpenCode gave it, verbatim (the captured fixtures are those objects). `session-deleted` (`data.sessionID`) and an `execution-ended` interrupt with `data.reason: "shutdown"` are **not captured**: their field paths are inferred from the captured events. `location.shutdown`, the last event of a one-shot run, names no session and is not forwarded (D9): such sessions are ended by liveness (§10.4). | `spawned`: `parentID` on the child's `session.created` (`opencode/session.created.json`). The root's `session.created` is not delivered (D8), so the plugin sends a minimal `session-created` (`{"data":{"sessionID":…}}`) itself when it first sees a root session (`docs/hook-contract.md`); without it the root is first seen through a tool event and gets no session-start context. `forked_from`: not in any delivered input; the fork hook has only the new ID (`opencode/fork/session.hook.fork.json`, D16), so the parent comes from the plugin's optional `forkedFrom` field (`hook`), else from `session_v2.fork_session_id`, read only when it cannot write (below). | `{"context": …}` on `session-created`, `session-forked`, and `post-compact`, which the plugin passes to `session.hook("context")` |
-| Muse | same names as Claude Code; the mapping differs | `spawned`: subagent events, where `session_id` = `child_session_id` = the **child** and the parent is only `MUSE_SESSION_ID` (`muse/SubagentStart.delegated.json` and its `.env.json`; D2). Without `MUSE_SESSION_ID` the event is ignored. Reminder observers (`subagent_id` ending `-reminder`) are ignored (`muse/SubagentStart.reminder-*.json`; D3). Resume keeps the session ID (`muse/echo-provider/SessionStart.resume.json`; D17). Fork ❓. | `hookSpecificOutput.additionalContext` |
+| Claude Code | `session-start`, `session-end`, `pre-tool` (P24), `post-tool-use`, `post-tool-use-failure`, `subagent-start`, `subagent-stop`, `post-compact` | `spawned`: subagent events (`session_id` = parent, `agent_id` = child; `claude-code/SubagentStart.delegated.json`). `continues` on `/clear`: same-process rule (below). Fork: FR-HOOK-3 transcript read, best-effort. | `hookSpecificOutput.additionalContext` (`SessionStart`, `PostCompact`, `PreToolUse` warn) and `hookSpecificOutput.permissionDecision="deny"` (`PreToolUse` block) |
+| Codex (session and tool events captured; subagents documented) | same names | Subagent events: the docs say `session_id` = parent, `agent_id` = child (`codex/documented/SubagentStart.json`), but Muse, the same shape, puts the child in `session_id`. **Link direction unverified; no link is recorded**: both sessions are recorded, and no `spawned` link, until a capture. Fork: rollout `session_meta.forked_from_id` (JSON key ❓, FR-HOOK-3). | `hookSpecificOutput.additionalContext` (FYI capped under ~2,500 tokens) and `PreToolUse` warn/deny envelope |
+| OpenCode | `session-created`, `session-forked`, `execution-ended`, `session-deleted`, `pre-tool` (P24), `tool-after`, `post-compact` (P21). The T4 plugin pipes the object OpenCode gave it, verbatim (the captured fixtures are those objects). `session-deleted` (`data.sessionID`) and an `execution-ended` interrupt with `data.reason: "shutdown"` are **not captured**: their field paths are inferred from the captured events. `location.shutdown`, the last event of a one-shot run, names no session and is not forwarded (D9): such sessions are ended by liveness (§10.4). | `spawned`: `parentID` on the child's `session.created` (`opencode/session.created.json`). The root's `session.created` is not delivered (D8), so the plugin sends a minimal `session-created` (`{"data":{"sessionID":…}}`) itself when it first sees a root session (`docs/hook-contract.md`); without it the root is first seen through a tool event and gets no session-start context. `forked_from`: not in any delivered input; the fork hook has only the new ID (`opencode/fork/session.hook.fork.json`, D16), so the parent comes from the plugin's optional `forkedFrom` field (`hook`), else from `session_v2.fork_session_id`, read only when it cannot write (below). | `{"context": …}` on `session-created`, `session-forked`, and `post-compact`; `{"decision":"warn"\|"deny","reason":…}` on `pre-tool` |
+| Muse | same names as Claude Code; the mapping differs | `spawned`: subagent events, where `session_id` = `child_session_id` = the **child** and the parent is only `MUSE_SESSION_ID` (`muse/SubagentStart.delegated.json` and its `.env.json`; D2). Without `MUSE_SESSION_ID` the event is ignored. Reminder observers (`subagent_id` ending `-reminder`) are ignored (`muse/SubagentStart.reminder-*.json`; D3). Resume keeps the session ID (`muse/echo-provider/SessionStart.resume.json`; D17). Fork ❓. | `hookSpecificOutput.additionalContext` and `PreToolUse` warn/deny envelope |
+| Antigravity (P19, P24) | `session-start`, `pre-tool` (P24), `post-tool-use`, `stop` | No subagent or `SessionEnd` hook events (`Stop` maps to `ExecutionEnded`); attribution via `ANTIGRAVITY_CONVERSATION_ID` (`docs/hook-contract.md` §2). | `{"injectSteps":[…]}` on `session-start`, `{"decision":"allow"\|"deny","reason":…}` on `pre-tool`, `{}` otherwise |
 
 Tool and event fields, per harness:
 
@@ -1714,8 +1724,9 @@ Environment variables are a curated set (R5.4): `BROT_DB`, `BROT_CONFIG`, `BROT_
 
 **Safety rules on merging** (documented per R5.1's "different merge strategy" allowance):
 - `deny.paths` and `deny.prefixes` arrays **concatenate** across every layer, on top of the built-in list. Only the user and system config files may set `deny.unprotect`, which removes exact entries (FR-DEL-3's "a human first edits the deny list in config"). It is never read from project config, flags, or the environment.
-- A project config file may not weaken deletion, loosen cleanup policy, or cause network calls, because a cloned repository can carry one. Each of these keys in a project file is `BROT203`, exit 2:
+- A project config file may not weaken deletion, loosen cleanup policy, weaken the pre-tool guard, or cause network calls, because a cloned repository can carry one. Each of these keys in a project file is `BROT203`, exit 2:
   - `clean.policy` set to any value looser than the effective user/system/default policy along the strict order `confirm-each < confirm-batch < auto-low-risk < auto < direct` (as built, P22); tightening or repeating the effective policy in a project config is allowed;
+  - `guard.mode` set to any value weaker than the effective user/system/default mode along the strict order `off < warn < block` (as built, P24); tightening (`off -> warn -> block`) or repeating the effective mode in a project config is allowed;
   - `delete.mode = "hard"`, and `hard` for any type under `[delete.mode-by-type]`;
   - `delete.quarantine-retention` (any value: a short window would let the default `quarantine purge` remove every held item);
   - `evaluate.triggers`;
@@ -1738,10 +1749,14 @@ As built (P22): `[clean] policy` (`confirm-each`, `confirm-batch`, `auto-low-ris
 
 As built (P23): `DeleteMode` adds `archive`, `backup-ref`, and `close`. Top-level `delete.mode` remains scoped to `file`/`directory` modes (`quarantine`, `trash`, `hard`), while `[delete.mode-by-type]` validates per object type (`file`/`directory`: `quarantine`/`trash`/`hard`; `worktree`: `archive`/`hard`; `branch`: `backup-ref`/`hard`; `pr`: `close`) with `BROT203` for invalid type/mode pairs or `hard` in a project config. `clean::mode::resolve` takes `remote_branch` so remote branches ignore `[delete.mode-by-type].branch` while rejecting any explicit `--mode` flag with `BROT201`.
 
+As built (P24): `[guard] mode` (`off`, `warn`, `block`; default `off`) is parsed in `crates/core/src/config.rs` with strict ordering against project-layer weakening (`BROT203`), exposed in `brot config view [--show-origin]` (`guard.mode`) and `brot config validate` (`effective_guard_mode`, `guard_mode_layer`), and read by `brot hook <h> pre-tool`.
+
 ```toml
 # ~/.config/brot/brot_config.toml — every key with its default
 [clean]
 policy = "auto"                     # confirm-each | confirm-batch | auto-low-risk | auto | direct
+[guard]
+mode = "off"                        # off | warn | block (project config may tighten, never weaken)
 [delete]
 mode = "quarantine"                 # quarantine | trash | hard (file/directory default)
 quarantine-retention = "14d"         # user/system config only
@@ -1815,11 +1830,11 @@ T4 is owned by its own session and is not edited here. These are the points its 
 | T4 item | Impact |
 |---|---|
 | DEP-01 session register | Covered by `brot hook <h> session-start` (payload) and the auto-create in §10.2. No separate command is needed. |
-| DEP-02, DEP-08, DS-03 | `--json`/`-o json` everywhere, the exit table in §14, and `brot --version -o json` (`version`, `commit`, `built`, plus additive `schema_version` (`7` as of P23) and `capabilities` since P21: `["post-compact-context", "cleanup-policy", "soft-delete-modes"]` as of P23). |
+| DEP-02, DEP-08, DS-03 | `--json`/`-o json` everywhere, the exit table in §14, and `brot --version -o json` (`version`, `commit`, `built`, plus additive `schema_version` (`7` as of P23) and `capabilities` since P21: `["post-compact-context", "cleanup-policy", "soft-delete-modes", "pre-tool-guard"]` as of P24 / `v0.9.0`). |
 | SL-04 post-compaction context (P21) | `brot hook <h> post-compact` re-injects bounded tracked objects and blockers using each harness's `PostCompact` / OpenCode `{"context": …}` envelope without changing existing hook declarations (`HC-06a`), and never spawns a background refresh (`NFR-2`). |
 | DEP-03 hook entry point | `brot hook <harness> <event>`, with event names per §10.3. Plugin version: the hook process's plugin-root environment variable (`MUSE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_ROOT`, `PLUGIN_ROOT`, in that order; amended in P04-T06, the payload carries none) is read to locate the manifest and stored in `hook_events.plugin_version`. The full contract for T4 is `docs/hook-contract.md`. |
 | DEP-13 | `hook_events` table; `brot session view <id>` shows events received. |
-| HC-07a / conflict C-1 (pre-tool pass-through) | **Compatible without a requirement change.** `brot hook <h> pre-tool` is accepted as an `ignored` event (§10.1). Shipping that hook declaration is T4's call. FR-HOOK-16 still holds, because `brot` installs nothing and acts on nothing pre-tool. |
+| HC-07a / conflict C-1 (pre-tool guard, `FR-HOOK-16`/`DEP-10`, P24) | **Adopted (P24, D-5 Phase 2 amendment).** `brot hook <h> pre-tool` now runs the configurable raw-delete guard (`[guard] mode = "off" \| "warn" \| "block"`, default `"off"`, project-layer anti-weakening `BROT203`) inside already-declared hooks on Claude Code, Codex, Muse, and OpenCode with zero hook text change (`HC-06a`), plus Antigravity `PreToolUse` protojson decision output (`{}` / `allow` / `deny`). Default `off` preserves v1 pass-through (`ignored`, empty stdout / `{}` on Antigravity). Advertised via `"pre-tool-guard"` in `brot --version -o json`. |
 | C-3 project-level default mode | **Met** through R5.1's project layer (§13). |
 | C-2 stored cleanup policy (`SK-17`/`SK-18`/`DEP-14`/`DEP-15`, P22) | **Adopted (P22, D-3 Phase 2 amendment).** Layered `[clean] policy` (`confirm-each`, `confirm-batch`, `auto-low-risk`, `auto`, `direct`; default `auto`) with project-layer anti-loosening guard (`BROT203`), explicit `risk_class` (`low`, `soft-risk`, `hard-stop`) and `effective_policy` on clean plans and results, enforcement in `brot object clean`, and `brot config view [--show-origin]` / `brot config validate` introspection. Advertised via `"cleanup-policy"` in `brot --version -o json`. |
 | C-4 worktree archive, local-branch backup-ref, and PR close modes (`SK-21`/`SK-22`/`DEP-16`, P23) | **Adopted (P23, D-4 Phase 2 amendment).** Selectable soft-delete modes per type (`worktree`: `archive`/`hard`, local `branch`: `backup-ref`/`hard`, `pr`: `close` keeping remote head branch), central worktree archive capture/restore (HEAD backup ref + staged/unstaged patches + untracked files/symlinks) and local-branch restore via `brot object restore <id>` (`BROT507` on occupied target/existing branch), project config allows soft modes and forbids `hard` (`BROT203`), and Migration 7 widens `clean_claims.mode`. Advertised via `"soft-delete-modes"` in `brot --version -o json`. |
@@ -1907,7 +1922,7 @@ Milestones: **P01** scaffold · **P02** core registry · **P03** status, blocker
 | FR-HOOK-13 | §10.3 | P04 |
 | FR-HOOK-14 | §10.3 (accepted gap; FYI at start) | P04 |
 | FR-HOOK-15 | §10.4 (accepted gap; liveness) | P04 |
-| FR-HOOK-16 | §10.1, §15 | P04 |
+| FR-HOOK-16 | §10.1, §13, §15 | P04, P24 |
 | FR-HOOK-17 | §10.5 | P04 |
 | FR-HOOK-18 | §8.3 `--discover`, §10.1 | P03, P04 |
 | FR-HOOK-19 | §10.3 | P04 |

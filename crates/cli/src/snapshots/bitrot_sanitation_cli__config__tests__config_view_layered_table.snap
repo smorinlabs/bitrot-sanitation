@@ -10,6 +10,7 @@ deny.paths = ["/Users/s/important"]  (user: /Users/s/.config/brot/brot_config.to
 deny.prefixes = []  (default)
 deny.unprotect = []  (default)
 evaluate.triggers = ["on-demand","session-start"]  (default)
+guard.mode = off  (default)
 recognize.file-exclude-prefixes = []  (default)
 recognize.cloud = []  (default)
 liveness.stale-after = 6h  (default)

@@ -456,6 +456,21 @@ impl DenyList {
     pub fn matches(&self, path: &Path, fs: &dyn FsPort) -> Result<Option<Denial>, BrotError> {
         self.resolve(fs)?.matches(path, fs)
     }
+
+    /// Like [`matches`](Self::matches), and when `recursive` is true (`rm -rf`),
+    /// also denies an ancestor directory that contains any exact or prefix
+    /// deny-list entry (such as `rm -rf ~/.local` containing `~/.local/share/brot`).
+    ///
+    /// # Errors
+    /// `BROT101` when `realpath` fails for a reason other than not-found.
+    pub fn matches_target(
+        &self,
+        path: &Path,
+        recursive: bool,
+        fs: &dyn FsPort,
+    ) -> Result<Option<Denial>, BrotError> {
+        self.resolve(fs)?.matches_target(path, recursive, fs)
+    }
 }
 
 impl Resolved {
@@ -495,6 +510,50 @@ impl Resolved {
         for source in &sources {
             if let Some(why) = self.matches_one(source, fs)? {
                 return Ok(Some(why));
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`DenyList::matches_target`] against the resolved entries.
+    pub(crate) fn matches_target(
+        &self,
+        path: &Path,
+        recursive: bool,
+        fs: &dyn FsPort,
+    ) -> Result<Option<Denial>, BrotError> {
+        if let Some(d) = self.matches(path, fs)? {
+            return Ok(Some(d));
+        }
+        if !recursive {
+            return Ok(None);
+        }
+        let path = normalize(path);
+        let mut sources = vec![path.clone()];
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            match fs.realpath(parent) {
+                Ok(real) => {
+                    let real = real.join(name);
+                    if real != path {
+                        sources.push(real);
+                    }
+                }
+                Err(e) if is_absent(&e) => {}
+                Err(e) => return Err(io_error(parent, &e)),
+            }
+        }
+        for source in &sources {
+            let k = key(source);
+            if k.is_empty() {
+                continue;
+            }
+            for (entry, forms) in self.exact.iter().chain(&self.prefixes) {
+                if forms.iter().any(|f| f.starts_with(&k)) {
+                    return Ok(Some(Denial::new(format!(
+                        "contains the protected path {}",
+                        entry.display()
+                    ))));
+                }
             }
         }
         Ok(None)

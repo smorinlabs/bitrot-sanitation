@@ -222,12 +222,19 @@ expression: snapshot(&c)
     }
   },
   "PreToolUse.bash-worktree.json": {
-    "event": "pre-tool-use",
+    "event": "pre-tool",
     "parsed": {
-      "reason": {
-        "reason": "unknown-event"
+      "cwd": "/Users/USER/src/demo",
+      "harness": "muse",
+      "kind": {
+        "command": "git worktree add wt/x-fix -b x-fix",
+        "cwd": "/Users/USER/src/demo",
+        "type": "pre-tool-use"
       },
-      "result": "ignored"
+      "result": "event",
+      "session": "00000000-0000-7000-8000-000000000003",
+      "subagent": null,
+      "transcript": null
     }
   },
   "SessionEnd.before-clear.json": {
