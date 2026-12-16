@@ -64,7 +64,7 @@ fn version_prints_name_and_semver() {
 }
 
 #[test]
-fn version_json_has_version_commit_built() {
+fn version_json_has_version_commit_built_schema_and_capabilities() {
     let out = brot()
         .args(["--version", "-o", "json"])
         .assert()
@@ -79,7 +79,7 @@ fn version_json_has_version_commit_built() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(keys.len(), 3);
+    assert_eq!(keys.len(), 5, "unexpected keys in {value}");
     for key in ["version", "commit", "built"] {
         assert!(value[key].is_string(), "{key} missing in {value}");
     }
@@ -88,6 +88,24 @@ fn version_json_has_version_commit_built() {
     assert!(
         built.len() == 20 && built.ends_with('Z'),
         "built is not RFC 3339 UTC: {built}"
+    );
+    assert_eq!(
+        value["schema_version"].as_u64(),
+        Some(
+            u64::try_from(bitrot_sanitation::sqlite::latest_version())
+                .expect("schema version fits u64")
+        ),
+        "schema_version missing or drifted in {value}"
+    );
+    let caps: Vec<&str> = value["capabilities"]
+        .as_array()
+        .expect("capabilities array")
+        .iter()
+        .map(|v| v.as_str().expect("capability token is string"))
+        .collect();
+    assert!(
+        caps.contains(&"post-compact-context"),
+        "missing post-compact-context in {caps:?}"
     );
 }
 

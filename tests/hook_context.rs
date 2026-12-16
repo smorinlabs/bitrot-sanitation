@@ -202,6 +202,22 @@ impl World {
         }
     }
 
+    fn compact(&self, id: &str) -> Option<String> {
+        let payload =
+            format!(r#"{{"session_id":"{id}","hook_event_name":"PostCompact","cwd":"/w"}}"#);
+        match self.hook(Harness::ClaudeCode, "post-compact", &payload) {
+            HookOutput::PostCompactContext(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn last_event(&self, harness: Harness, id: &str) -> Option<String> {
+        read(&self.store, |r| r.session_by_harness(harness, id))
+            .unwrap()
+            .unwrap()
+            .last_event_at
+    }
+
     fn last_fyi(&self, id: &str) -> Option<String> {
         read(&self.store, |r| {
             r.session_by_harness(Harness::ClaudeCode, id)
@@ -846,4 +862,317 @@ fn a_refresh_past_its_deadline_records_what_it_checked() {
         .unwrap_err();
     assert_eq!(e.code, bitrot_sanitation_core::ErrorCode::Interrupted);
     assert_eq!(row(k15).last_evaluated_at, None);
+}
+
+// ---- P21: post-compaction context (T4 SL-04) -------------------------------
+
+#[test]
+fn p21_ts01_post_compact_emits_objects_cleared_and_open_blockers_without_refresh() {
+    let w = World::new();
+    // Active object with no blockers still appears on post-compact (unlike
+    // session-start, which lists only blockers).
+    let active = w.register("A", "/w/active.txt", Source::Agent);
+    assert_eq!(w.start("A"), None);
+    let after_active = w.compact("A").unwrap();
+    assert!(
+        after_active.contains(&format!("- {active} file · active · /w/active.txt")),
+        "{after_active}"
+    );
+    assert!(w.refreshes().is_empty(), "post-compact never refreshes");
+
+    // Add a hook-detected blocked object with one cleared checked blocker,
+    // one still-open checked blocker, and one still-open agent blocker.
+    let blocked = w.register("A", "/w/report.txt", Source::Hook);
+    let cleared = w.path_blocker("A", blocked, "/w/done-gate");
+    let open_checked = w.path_blocker("A", blocked, "/w/still-here");
+    let open_agent = w.agent_blocker("A", blocked, "wait for design review");
+    w.fs.remove("/w/done-gate");
+    w.evaluate("A");
+
+    let first = w.compact("A").unwrap();
+    assert!(
+        first.contains(&format!("- {active} file · active · /w/active.txt")),
+        "{first}"
+    );
+    assert!(
+        first.contains(&format!(
+            "- {blocked} file · blocked · /w/report.txt (auto-detected; verify before cleanup)"
+        )),
+        "{first}"
+    );
+    assert!(first.contains(&format!("- {cleared} ")), "{first}");
+    assert!(first.contains(&format!("- {open_agent} ")), "{first}");
+    assert!(first.contains(&format!("- {open_checked} ")), "{first}");
+    // Agent blockers appear before checked blockers in the open section.
+    let agent_pos = first.find(&format!("- {open_agent} ")).unwrap();
+    let checked_pos = first.find(&format!("- {open_checked} ")).unwrap();
+    assert!(agent_pos < checked_pos, "agent blocker first:\n{first}");
+    // Even with session_start_trigger = true and open checked blockers,
+    // post-compact MUST NEVER start a background refresh (NFR-2).
+    assert!(
+        w.refreshes().is_empty(),
+        "post-compact must never start background refresh"
+    );
+
+    // Second post-compact: already-reported cleared blocker is NOT repeated,
+    // while tracked objects and still-open blockers ARE re-injected.
+    let second = w.compact("A").unwrap();
+    assert!(!second.contains(&format!("- {cleared} ")), "{second}");
+    assert!(second.contains(&format!("- {active} ")), "{second}");
+    assert!(second.contains(&format!("- {blocked} ")), "{second}");
+    assert!(second.contains(&format!("- {open_agent} ")), "{second}");
+    assert!(second.contains(&format!("- {open_checked} ")), "{second}");
+    assert!(w.refreshes().is_empty());
+
+    // A blocker resolved inside the session's own scope is not reported as cleared.
+    w.resolve("A", open_agent);
+    let third = w.compact("A").unwrap();
+    assert!(!third.contains(&format!("- {open_agent} ")), "{third}");
+    assert!(third.contains(&format!("- {open_checked} ")), "{third}");
+}
+
+#[test]
+fn p21_ts01_post_compact_respects_scope_and_lineage() {
+    let w = World::new();
+    let a = w.register("A", "/w/a.txt", Source::Agent);
+    let b = w.register("B", "/w/b.txt", Source::Agent);
+    let ta = w.compact("A").unwrap();
+    assert!(
+        ta.contains(&format!("- {a} ")) && !ta.contains("/w/b.txt"),
+        "{ta}"
+    );
+    let tb = w.compact("B").unwrap();
+    assert!(
+        tb.contains(&format!("- {b} ")) && !tb.contains("/w/a.txt"),
+        "{tb}"
+    );
+
+    // Continued session C (`C continues A`) inherits A's tracked objects.
+    let a_id = read(&w.store, |r| r.session_by_harness(Harness::ClaudeCode, "A"))
+        .unwrap()
+        .unwrap()
+        .id;
+    bitrot_sanitation_core::store::write(&w.store, |tx| {
+        let c = tx.insert_session(
+            Harness::ClaudeCode,
+            "C",
+            bitrot_sanitation_core::model::StartSource::Clear,
+            "2026-11-12T09:00:00.000Z",
+        )?;
+        tx.insert_session_link(
+            &bitrot_sanitation_core::model::SessionLinkRow {
+                src: c,
+                dst: a_id,
+                kind: "continues".to_owned(),
+                link_source: "inferred".to_owned(),
+                rule: "same-process-clear".to_owned(),
+            },
+            "2026-11-12T09:00:00.000Z",
+        )
+    })
+    .unwrap();
+    let tc = w.compact("C").unwrap();
+    assert!(tc.contains(&format!("- {a} ")), "lineage inherited: {tc}");
+    assert!(!tc.contains(&format!("- {b} ")), "{tc}");
+}
+
+#[test]
+fn p21_ts01_post_compact_respects_line_byte_char_and_sanitization_bounds() {
+    use bitrot_sanitation_core::service::fyi::{MAX_BYTES, MAX_CHARS, MAX_LINE, MAX_LINES};
+
+    // 1. Line, byte, and count caps across all three populated sections.
+    let w = World::new();
+    let mut first_obj = None;
+    for i in 0..40 {
+        let path = format!("/w/obj-{i:02}-{}.txt", "🦀".repeat(20));
+        let id = w.register("A", &path, Source::Hook);
+        if first_obj.is_none() {
+            first_obj = Some(id);
+        }
+    }
+    let o = first_obj.unwrap();
+    for i in 0..30 {
+        w.agent_blocker("A", o, &format!("{i} {}", "🦀".repeat(250)));
+    }
+    for i in 0..30 {
+        let p = format!("/w/gate-{i}");
+        w.path_blocker("A", o, &p);
+        w.fs.remove(&p);
+    }
+    w.evaluate("A");
+
+    let text = w.compact("A").unwrap();
+    assert!(
+        text.lines().count() <= MAX_LINES,
+        "{} lines > {MAX_LINES}:\n{text}",
+        text.lines().count()
+    );
+    assert!(
+        text.len() <= MAX_BYTES,
+        "{} bytes > {MAX_BYTES}:\n{text}",
+        text.len()
+    );
+    assert!(
+        text.chars().count() <= MAX_CHARS,
+        "{} chars > {MAX_CHARS}",
+        text.chars().count()
+    );
+    assert!(
+        text.lines().all(|l| l.chars().count() <= MAX_LINE),
+        "a line exceeded {MAX_LINE} chars:\n{text}"
+    );
+    let shown_objs = text.lines().filter(|l| l.starts_with("- obj_")).count();
+    let more_objs: usize = text
+        .lines()
+        .filter(|l| l.ends_with("run 'brot object list'"))
+        .filter_map(|l| l.strip_prefix("- … and "))
+        .map(|l| l.split(' ').next().unwrap().parse::<usize>().unwrap())
+        .sum();
+    assert_eq!(
+        shown_objs + more_objs,
+        40,
+        "every object shown or counted:\n{text}"
+    );
+    let shown_blks = items(&text).len();
+    let more_blks: usize = text
+        .lines()
+        .filter(|l| l.ends_with("run 'brot blocker list --mine'"))
+        .filter_map(|l| l.strip_prefix("- … and "))
+        .map(|l| l.split(' ').next().unwrap().parse::<usize>().unwrap())
+        .sum();
+    assert_eq!(
+        shown_blks + more_blks,
+        60,
+        "every blocker shown or counted:\n{text}"
+    );
+
+    // 2. Sanitization + long locator middle-truncation keeping status and label.
+    let w2 = World::new();
+    let dir = format!("/w/{}", "deep/".repeat(28));
+    let long_path = format!("{dir}end-of-path\n\t\u{1b}[2J\r\u{2028}\u{202e}.txt");
+    w2.fs.dir(&dir);
+    w2.register("A", &long_path, Source::Hook);
+    let clean_text = w2.compact("A").unwrap();
+    assert!(
+        !clean_text.chars().any(|c| (c.is_control() && c != '\n')
+            || matches!(
+                c,
+                '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{061c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )),
+        "unsafe character leaked: {clean_text:?}"
+    );
+    let lines: Vec<&str> = clean_text.lines().collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "header, objects title, 1 object: {clean_text:?}"
+    );
+    let obj_line = lines[2];
+    assert!(obj_line.chars().count() <= MAX_LINE, "{obj_line}");
+    assert!(
+        obj_line.starts_with("- obj_1 file · active · /w/deep/"),
+        "{obj_line}"
+    );
+    assert!(
+        obj_line.ends_with("(auto-detected; verify before cleanup)"),
+        "{obj_line}"
+    );
+    assert!(obj_line.contains('…'), "long locator shortened: {obj_line}");
+}
+
+#[test]
+fn p21_ts01_post_compact_per_harness_output_snapshots() {
+    let w = World::new();
+    let o = w.register("A", "/w/report.txt", Source::Hook);
+    w.path_blocker("A", o, "/w/lockfile");
+    w.path_blocker("A", o, "/w/still-open");
+    w.agent_blocker("A", o, "wait for design review");
+    w.fs.remove("/w/lockfile");
+    w.evaluate("A");
+    let text = w.compact("A").unwrap();
+    insta::assert_snapshot!("post_compact_context_text", text);
+    let mut rendered = serde_json::Map::new();
+    for h in [
+        Harness::ClaudeCode,
+        Harness::Codex,
+        Harness::Muse,
+        Harness::OpenCode,
+    ] {
+        let out = render(
+            h,
+            "post-compact",
+            &HookOutput::PostCompactContext(text.clone()),
+        )
+        .unwrap();
+        rendered.insert(h.as_str().to_owned(), serde_json::from_str(&out).unwrap());
+    }
+    insta::assert_json_snapshot!("post_compact_context_envelopes", rendered);
+}
+
+#[test]
+fn p21_ts02_post_compact_empty_or_cleaned_scope_emits_nothing_and_stamps_last_event() {
+    let cases = [
+        (
+            Harness::ClaudeCode,
+            "cc-empty",
+            r#"{"session_id":"cc-empty","hook_event_name":"PostCompact","trigger":"manual"}"#,
+        ),
+        (
+            Harness::Codex,
+            "cx-empty",
+            r#"{"session_id":"cx-empty","hook_event_name":"PostCompact","trigger":"auto"}"#,
+        ),
+        (
+            Harness::Muse,
+            "mu-empty",
+            r#"{"session_id":"mu-empty","hook_event_name":"PostCompact","trigger":"manual"}"#,
+        ),
+        (
+            Harness::OpenCode,
+            "oc-empty",
+            r#"{"data":{"sessionID":"oc-empty"}}"#,
+        ),
+    ];
+    for (h, sid, payload) in cases {
+        let w = World::new();
+        assert_eq!(
+            w.hook(h, "post-compact", payload),
+            HookOutput::Nothing,
+            "{h}: empty scope prints nothing"
+        );
+        assert!(
+            w.last_event(h, sid).is_some(),
+            "{h}: last_event_at must be stamped"
+        );
+        assert_eq!(
+            render(h, "post-compact", &HookOutput::Nothing),
+            None,
+            "{h}: empty stdout"
+        );
+    }
+
+    // A session whose only object is cleaned emits nothing on post-compact and
+    // still advances last_event_at.
+    let w = World::new();
+    let o = w.register("A", "/w/done.txt", Source::Agent);
+    w.fs.remove("/w/done.txt");
+    w.svc()
+        .object_mark_cleaned(
+            &World::caller("A"),
+            o,
+            None,
+            bitrot_sanitation_core::service::NO_CHECKS,
+        )
+        .unwrap();
+    let before = w.last_event(Harness::ClaudeCode, "A");
+    assert_eq!(w.compact("A"), None, "cleaned objects are not re-injected");
+    let after = w.last_event(Harness::ClaudeCode, "A");
+    assert!(after.is_some());
+    assert_ne!(after, before, "last_event_at must advance");
 }

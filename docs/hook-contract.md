@@ -34,7 +34,7 @@ Declare in the plugin's `hooks/hooks.json` (the settings `hooks` shape: `{"hooks
 | `PostToolUseFailure` | `brot hook claude-code post-tool-use-failure` | Records the event; a failed command registers nothing |
 | `SubagentStart` | `brot hook claude-code subagent-start` | Links parent `spawned` child |
 | `SubagentStop` | `brot hook claude-code subagent-stop` | The same link; marks the child ended |
-| `PostCompact` | `brot hook claude-code post-compact` | Stamps the session's last event only |
+| `PostCompact` | `brot hook claude-code post-compact` | Stamps `last_event_at` and `last_fyi_at`, and prints the bounded post-compaction context (§4; never starts a background refresh) |
 
 brot reads only the `Bash` and `Write` tools. Other tools are recorded as `ignored` (`untracked-tool`). A `PostToolUse` matcher limited to `Bash|Write` saves one process per other tool call; an empty matcher is also correct.
 
@@ -56,7 +56,7 @@ Codex 0.171.0 has no `PostToolUseFailure` event: it is not in Codex's hook docum
 One `codex exec` run was captured (codex-cli 0.169.0; P04-TS01; `tests/fixtures/hooks/codex/README.md`). It fired `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop` and `SessionEnd`; brot records `UserPromptSubmit`, `PreToolUse` and `Stop` as `ignored` (`unknown-event`), so declaring them costs a process per event and gains nothing. A second capture (codex-cli 0.171.0, 2026-11-23; P17) reached subagents, automatic compaction, resume and fork:
 
 - **Subagent events link parent `spawned` child.** Captured: `session_id` is the parent and `agent_id` the child, on both `SubagentStart` and `SubagentStop` (unlike Muse, which puts the child in `session_id`).
-- **Compaction** sends `PreCompact` and `PostCompact` (`trigger: "auto"`), then `SessionStart` with `source: "compact"` and the same session ID. **Resume** (`codex exec resume`) sends `SessionStart` with `source: "resume"` and the same session ID. **Fork** (`codex exec fork`) sends `SessionStart` with `source: "fork"`, a new session ID, and no parent field, so no fork link is recorded.
+- **Compaction** sends `PreCompact` and `PostCompact` (`trigger: "auto"`), then `SessionStart` with `source: "compact"` and the same session ID. `PostCompact` emits bounded post-compaction context (§4) and stamps `last_fyi_at` without starting a background refresh. **Resume** (`codex exec resume`) sends `SessionStart` with `source: "resume"` and the same session ID. **Fork** (`codex exec fork`) sends `SessionStart` with `source: "fork"`, a new session ID, and no parent field, so no fork link is recorded.
 - `transcript_path` is null only for an `--ephemeral` run; otherwise it names the session's rollout file.
 - **Every shell command counts as succeeded.** The captured `Bash` `tool_response` is the output as a plain string, with no exit status, and a failing `false` arrived as an ordinary `PostToolUse` (no `PostToolUseFailure` fired). A response that does carry a non-zero `exit_code` still counts as failed. A command that failed can therefore register an object; it is marked as needing validation (`brot object validate`), as with Claude Code's masked failures.
 - **Parallel commands fire hooks once each.** Codex can run several shell commands in one tool call (`Promise.allSettled([exec_command(…), exec_command(…)])`); each fires its own `PreToolUse` and `PostToolUse` (observed 2026-11-22, codex-cli 0.171.0: 3 commands, 3 of each). Two events a few milliseconds apart are two commands, not a duplicate hook.
@@ -80,7 +80,7 @@ Declare in the plugin manifest `.muse-plugin/plugin.json`, as `capabilities.hook
 | `SubagentStop` | `brot hook muse subagent-stop` |
 | `PostCompact` | `brot hook muse post-compact` |
 
-Captured interactively (P17, Muse 1.4.25): `/compact` sends only `PostCompact` (`trigger: "manual"`), with no `PreCompact` and no compaction `SessionStart`; `/clear` ends the old session with `reason: "other"`, then starts a new ID with `source: "clear"`; `/fork` fires no hook, and the fork's first run sends `SessionStart` with `source: "fork"` and no parent field. brot links a Muse `/clear` (P18): a `SessionStart` with `source: "clear"` `continues` the session of the same `muse-bin-*` process that ended, for any reason, and that nothing continues yet (`rule: same-process-clear`).
+Captured interactively (P17, Muse 1.4.25): `/compact` sends only `PostCompact` (`trigger: "manual"`), with no `PreCompact` and no compaction `SessionStart`; `PostCompact` emits bounded post-compaction context (§4) without starting a background refresh. `/clear` ends the old session with `reason: "other"`, then starts a new ID with `source: "clear"`; `/fork` fires no hook, and the fork's first run sends `SessionStart` with `source: "fork"` and no parent field. brot links a Muse `/clear` (P18): a `SessionStart` with `source: "clear"` `continues` the session of the same `muse-bin-*` process that ended, for any reason, and that nothing continues yet (`rule: same-process-clear`).
 
 brot reads the `bash` and `write_file` tools. Muse does not say whether a `write_file` created a file, so file writes register nothing; `bash` commands register normally. Inside a subagent, Muse puts the child's ID in `session_id`; brot takes the parent from `MUSE_SESSION_ID` (§3). Muse's built-in reminder observers (`subagent_id` ending in `-reminder`) are ignored.
 
@@ -95,6 +95,7 @@ OpenCode has no command hooks. The T4 plugin is an OpenCode server plugin; it re
 | a `session.execution.*` event other than `started` | `brot hook opencode execution-ended` | the event |
 | the `session.deleted` event | `brot hook opencode session-deleted` | the event (`data.sessionID`) |
 | `tool.execute.after` | `brot hook opencode tool-after` | the hook input (`sessionID`, `tool`, `input`, `result`), plus optional `directory` |
+| compaction event or hook (optional, P21) | `brot hook opencode post-compact` | the event (`data.sessionID`) or hook input (`sessionID`); prints `{"context": …}` (§4) when there are tracked objects or blockers |
 
 Optional fields the plugin adds at the top level:
 
@@ -164,21 +165,22 @@ In the agent's shell (not in the hook), `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_
 
 ## 4. What brot prints, and when
 
-Only a **session start** can print context, and only when there is something to say. Every other event carries no context.
+Only a **session start** or **post-compaction** (`post-compact`, P21) can print context, and only when there is something to say. Every other event carries no context.
 
-The session-start events are `session-start` (Claude Code, Codex, Muse, Antigravity), and for OpenCode a root `session-created` (no `parentID`; the plugin sends it itself, §2) and `session-forked`. A child's `session-created` prints nothing.
+- The **session-start** events are `session-start` (Claude Code, Codex, Muse, Antigravity), and for OpenCode a root `session-created` (no `parentID`; the plugin sends it itself, §2) and `session-forked`. A child's `session-created` prints nothing.
+- The **post-compaction** event is `post-compact` (Claude Code, Codex, Muse, OpenCode). Antigravity has no `post-compact` event.
 
 When brot prints, stdout is exactly one line of JSON followed by a newline:
 
-| Harness | stdout with session-start context | stdout with no context / other handled events |
-|---|---|---|
-| Claude Code, Codex, Muse | `{"hookSpecificOutput":{"additionalContext":"<text>","hookEventName":"SessionStart"}}` | empty |
-| OpenCode | `{"context":"<text>"}`; the plugin passes `<text>` to OpenCode's session context (`session.hook("context")`) | empty |
-| Antigravity | `{"injectSteps":[{"systemMessage":{"systemMessage":"<text>"}}]}` | `{}` on handled events (`session-start`, `post-tool-use`, `stop`); empty on unhandled events |
+| Harness | stdout with session-start context | stdout with post-compaction context (`post-compact`) | stdout with no context / other handled events |
+|---|---|---|---|
+| Claude Code, Codex, Muse | `{"hookSpecificOutput":{"additionalContext":"<text>","hookEventName":"SessionStart"}}` | `{"hookSpecificOutput":{"additionalContext":"<text>","hookEventName":"PostCompact"}}` | empty |
+| OpenCode | `{"context":"<text>"}`; the plugin passes `<text>` to OpenCode's session context (`session.hook("context")`) | `{"context":"<text>"}` | empty |
+| Antigravity | `{"injectSteps":[{"systemMessage":{"systemMessage":"<text>"}}]}` | — (unhandled event; empty) | `{}` on handled events (`session-start`, `post-tool-use`, `stop`); empty on unhandled events |
 
 For Claude Code, Codex, Muse, and OpenCode, when nothing is printed stdout is empty and a plugin must treat empty stdout as "no context". For Antigravity, whose hook contract expects a JSON object on stdout, brot always prints `{}` on its handled events (`session-start`, `post-tool-use`, `stop`) when there is no context to inject (including fail-open paths), and prints nothing on unhandled events.
 
-The text lists only the starting session's related objects (design §7) and holds two lists: blockers that cleared since the session last saw them, and its still-open agent blockers. An object a hook registered carries `auto-detected; verify before cleanup`. Example:
+**Session-start context** lists only the starting session's related objects (design §7) and holds two lists: blockers that cleared since the session last saw them, and its still-open agent blockers. An object a hook registered carries `auto-detected; verify before cleanup`. Example:
 
 ```
 brot: blockers on this session's related objects (details: brot blocker list --mine)
@@ -188,7 +190,20 @@ Still-open agent blockers (1):
 - blk_2 "wait for design review" · open · on obj_1 file /w/report.txt (auto-detected; verify before cleanup)
 ```
 
-The text is at most 25 lines, 5,025 characters and 4,096 bytes: at most 10 items per list (fewer when the bytes would exceed 4,096; the rest are counted), each line at most 200 characters (a long locator is shortened in the middle, then a long blocker text at its end; the state and the label are always kept). Control characters, U+2028, U+2029 and bidirectional controls in stored text become spaces. Its wording is not a stable interface; a plugin passes it through and does not parse it.
+**Post-compaction context (P21, T4 `SL-04`)** re-injects the session's outstanding related objects (excluding `cleaned` and `gone`), blockers that cleared since the session last saw them (`last_fyi_at`), and all still-open blockers (`agent` blockers first, then `checked`). It reads stored rows only and **never** starts a background refresh (`NFR-2`). When there are no outstanding related objects or blockers, stdout is empty and `last_event_at` is still stamped. If rendering fails, context and `last_fyi_at` are skipped while `last_event_at` commits (`outcome = ok`, code-only line in `hook.log`). Example:
+
+```
+brot: tracked objects and blockers after compaction (details: brot object list; brot blocker list --mine)
+Tracked objects (1):
+- obj_1 file · blocked · /w/report.txt (auto-detected; verify before cleanup)
+Cleared since this session last saw them (1):
+- blk_1 path-absent /w/lockfile · satisfied 2026-11-12 09:00Z · on obj_1 file /w/report.txt (auto-detected; verify before cleanup)
+Open blockers (2):
+- blk_3 "wait for design review" · open · on obj_1 file /w/report.txt (auto-detected; verify before cleanup)
+- blk_2 path-absent /w/still-open · open · on obj_1 file /w/report.txt (auto-detected; verify before cleanup)
+```
+
+Both texts are at most 25 lines, 5,025 characters and 4,096 bytes: at most 10 items per list (fewer when the lines or bytes would exceed the cap; the rest are counted), each line at most 200 characters (a long locator is shortened in the middle, then a long blocker text at its end; IDs, status/state and the validation label are always kept when they fit). Control characters, U+2028, U+2029 and bidirectional controls in stored text become spaces. The wording is not a stable interface; a plugin passes it through and does not parse it.
 
 ## 5. Guarantees
 

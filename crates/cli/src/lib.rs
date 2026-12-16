@@ -30,6 +30,11 @@ use serde::Serialize;
 
 use crate::commands::{Call, Command};
 
+/// Machine-readable feature capabilities advertised by `brot --version -o json`
+/// (design §12.1, §15; T4 `DEP-08`, `DS-03`). Append-only: each Phase 2
+/// milestone adds its capability token here.
+pub const CAPABILITIES: &[&str] = &["post-compact-context"];
+
 /// Build facts compiled into the binary by the facade's `build.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct BuildInfo {
@@ -39,6 +44,10 @@ pub struct BuildInfo {
     pub commit: &'static str,
     /// Build time, RFC 3339 UTC.
     pub built: &'static str,
+    /// Database schema version (`PRAGMA user_version`) this binary supports.
+    pub schema_version: usize,
+    /// Machine-readable feature capabilities supported by this binary.
+    pub capabilities: &'static [&'static str],
 }
 
 /// Output formats (design §12.1; R7.2).
@@ -212,7 +221,7 @@ pub struct Runtime<'a> {
 /// Global flags (design §12.1; R4.1, R4.4, R4.5).
 #[derive(Debug, Args)]
 pub struct GlobalArgs {
-    /// Print version (`-o json` for version, commit, and build time)
+    /// Print version (`-o json` for version, commit, build time, schema, and capabilities)
     #[arg(short = 'V', long, global = true)]
     pub version: bool,
 
@@ -671,6 +680,8 @@ mod tests {
         version: "0.1.0",
         commit: "abc1234",
         built: "2026-11-13T00:00:00Z",
+        schema_version: 6,
+        capabilities: CAPABILITIES,
     };
 
     fn run_str(args: &[&str]) -> (Result<(), CliError>, String) {
@@ -693,11 +704,14 @@ mod tests {
     fn version_table_and_json() {
         assert_eq!(run_str(&["brot", "-V"]).1, "brot 0.1.0\n");
         assert_eq!(run_str(&["brot", "--version"]).1, "brot 0.1.0\n");
+        assert_eq!(run_str(&["brot", "--version", "-o", "name"]).1, "0.1.0\n");
         let (_, json) = run_str(&["brot", "--version", "-o", "json"]);
         assert_eq!(
             json,
-            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\"}\n"
+            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":6,\"capabilities\":[\"post-compact-context\"]}\n"
         );
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        insta::assert_json_snapshot!("version_json", value);
     }
 
     #[test]

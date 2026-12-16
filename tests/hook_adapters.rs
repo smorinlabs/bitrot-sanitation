@@ -978,3 +978,65 @@ fn codex_event_names_are_compared_leniently() {
     assert!(parsed(Harness::ClaudeCode, "session-start", &v, &env).is_err());
     assert!(parsed(Harness::Muse, "session-start", &v, &env).is_err());
 }
+
+/// P21: OpenCode `post-compact` parsing and per-harness `PostCompactContext`
+/// stdout envelopes (and event/output mismatch guards).
+#[test]
+fn p21_post_compact_adapter_and_stdout_envelopes() {
+    let env = HookEnv::default();
+    for payload in [
+        json!({"type": "session.compaction.completed", "data": {"sessionID": "ses_OC1"}}),
+        json!({"sessionID": "ses_OC1", "directory": "/w/demo"}),
+    ] {
+        let ev = the_event(parsed(Harness::OpenCode, "post-compact", &payload, &env));
+        assert_eq!(ev.harness, Harness::OpenCode);
+        assert_eq!(ev.session, "ses_OC1");
+        assert_eq!(ev.kind, EventKind::Compacted);
+    }
+    assert!(parsed(Harness::OpenCode, "post-compact", &json!({}), &env).is_err());
+    assert!(
+        parsed(
+            Harness::OpenCode,
+            "post-compact",
+            &json!({"sessionID": "bad\nid"}),
+            &env
+        )
+        .is_err()
+    );
+
+    let compact = HookOutput::PostCompactContext("1 tracked object".to_owned());
+    let start_ctx = HookOutput::SessionContext("1 cleared blocker".to_owned());
+    let mut rendered = BTreeMap::new();
+    for h in [
+        Harness::ClaudeCode,
+        Harness::Codex,
+        Harness::Muse,
+        Harness::OpenCode,
+    ] {
+        let start_event = match h {
+            Harness::OpenCode => "session-created",
+            _ => "session-start",
+        };
+        assert_eq!(render(h, "post-compact", &HookOutput::Nothing), None);
+        assert_eq!(
+            render(h, "post-compact", &start_ctx),
+            None,
+            "{h}: SessionContext must not render on post-compact"
+        );
+        assert_eq!(
+            render(h, start_event, &compact),
+            None,
+            "{h}: PostCompactContext must not render on {start_event}"
+        );
+        let text = render(h, "post-compact", &compact).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        rendered.insert(h.as_str().to_owned(), v);
+    }
+    assert_eq!(
+        render(Harness::Antigravity, "post-compact", &compact),
+        None,
+        "Antigravity does not handle post-compact"
+    );
+    assert_eq!(render(Harness::Other, "post-compact", &compact), None);
+    insta::assert_json_snapshot!("stdout_post_compact_context", rendered);
+}

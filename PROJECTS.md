@@ -936,7 +936,7 @@ $ brot hook claude-code session-end < tests/fixtures/hooks/claude-code/SessionEn
 
 ---
 
-## [ ] Project P21: Post-compaction context (`SL-04`) & machine-readable capabilities (`DEP-08`/`DS-03`)
+## [x] Project P21: Post-compaction context (`SL-04`) & machine-readable capabilities (`DEP-08`/`DS-03`)
 **Goal/Requirement**: re-inject bounded session context on `brot hook <harness> post-compact` so agents remember tracked objects and blockers after context compaction without changing any existing hook declaration (`HC-06a`), and expose a machine-readable capabilities/schema block in `brot --version -o json` so plugins can check feature support cleanly (`DEP-08`, `DS-03`).
 - Requirements: T4 `SL-04`, `DEP-08`, `DS-03`; CLI `FR-STAT-7`, `NFR-3`.
 - Post-compaction output: render a bounded context summary (same 4,096-byte / 25-line / 200-char sanitization rules as `session-start`, including active/blocked related objects and open blockers) using each harness's `PostCompact` / context envelope (`hookSpecificOutput` with `hookEventName: "PostCompact"` on Claude Code/Codex/Muse, `{"context": "..."}` on OpenCode; empty when nothing to report). Never spawn a background network refresh on `post-compact` (`NFR-2`).
@@ -947,14 +947,14 @@ $ brot hook claude-code session-end < tests/fixtures/hooks/claude-code/SessionEn
 - Storing or enforcing cleanup policy (P22) or pre-tool guard (P24).
 
 ### Tests & Tasks
-- [ ] [P21-TS01] `post-compact` with related active/blocked objects or cleared/open blockers emits bounded context for Claude Code, Codex, Muse, and OpenCode, never starts a background refresh, and stays within the 4,096-byte / 25-line cap
-- [ ] [P21-TS02] `post-compact` with no related objects or blockers emits nothing (empty stdout) and still stamps `last_event_at`
-- [ ] [P21-TS03] `post-compact` rendering failure skips context and commits `last_event_at` (`outcome = ok`, code-only line in `hook.log`), matching `session-start` fail-open semantics
-- [ ] [P21-TS04] `brot --version -o json` includes `version`, `commit`, `built`, `schema_version`, and `capabilities` (snapshot + schema test)
-- [ ] [P21-T01] Render post-compaction FYI context in `crates/core/src/service/fyi.rs` and dispatch it on `EventKind::Compacted` in `crates/core/src/service/hook.rs` + `crates/core/src/hook/output.rs`
-- [ ] [P21-T02] Add `schema_version` and `capabilities` to `brot --version -o json` (`crates/cli/src/lib.rs`, `src/main.rs`) and update snapshots
-- [ ] [P21-T03] Update `docs/hook-contract.md` (§2, §4), `docs/design.md` (§10, §12.1, §15), and the chain handoff ledger
-- [ ] Regression Test Status
+- [x] [P21-TS01] `post-compact` with related active/blocked objects or cleared/open blockers emits bounded context for Claude Code, Codex, Muse, and OpenCode, never starts a background refresh, and stays within the 4,096-byte / 25-line cap
+- [x] [P21-TS02] `post-compact` with no related objects or blockers emits nothing (empty stdout) and still stamps `last_event_at`
+- [x] [P21-TS03] `post-compact` rendering failure skips context and commits `last_event_at` (`outcome = ok`, code-only line in `hook.log`), matching `session-start` fail-open semantics
+- [x] [P21-TS04] `brot --version -o json` includes `version`, `commit`, `built`, `schema_version`, and `capabilities` (snapshot + schema test)
+- [x] [P21-T01] Render post-compaction FYI context in `crates/core/src/service/fyi.rs` and dispatch it on `EventKind::Compacted` in `crates/core/src/service/hook.rs` + `crates/core/src/hook/output.rs`
+- [x] [P21-T02] Add `schema_version` and `capabilities` to `brot --version -o json` (`crates/cli/src/lib.rs`, `src/main.rs`) and update snapshots
+- [x] [P21-T03] Update `docs/hook-contract.md` (§2, §4), `docs/design.md` (§10, §12.1, §15), and the chain handoff ledger
+- [x] Regression Test Status: `make check`, `just all` (1,205 nextest tests + doctests + `cargo deny` + `no-tokio`), `just test-slow` (143 slow tests), `just msrv` (Rust 1.96), and companion skill `tests/hooks.py` (74 fixture replays) all green.
 
 ### Automated Verification
 - `make check`, `just all`, and `just test-slow` pass

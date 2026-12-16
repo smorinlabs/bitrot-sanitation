@@ -200,7 +200,7 @@ are accepted and ignored.
 
 Events: claude-code, codex, muse: session-start, session-end, post-tool-use, \
 post-tool-use-failure, subagent-start, subagent-stop, post-compact. opencode: \
-session-created, session-forked, execution-ended, session-deleted, tool-after. \
+session-created, session-forked, execution-ended, session-deleted, tool-after, post-compact. \
 antigravity: session-start, post-tool-use, stop.";
 
 /// `brot hook` arguments. Free strings: an unknown harness or event is
