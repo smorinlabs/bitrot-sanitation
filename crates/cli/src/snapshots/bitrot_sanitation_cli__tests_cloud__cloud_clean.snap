@@ -4,8 +4,10 @@ expression: doc
 ---
 {
   "clean": {
+    "effective_policy": "auto",
     "objects": [
       {
+        "effective_policy": "auto",
         "id": "obj_1",
         "outcome": "printed",
         "plan": {
@@ -18,6 +20,7 @@ expression: doc
               "trust": "human"
             }
           },
+          "effective_policy": "auto",
           "effects": [
             {
               "argv": [
@@ -39,8 +42,10 @@ expression: doc
           "mode": "not applicable",
           "orphaned": false,
           "paths": [],
+          "risk_class": "low",
           "roots": []
-        }
+        },
+        "risk_class": "low"
       }
     ]
   }

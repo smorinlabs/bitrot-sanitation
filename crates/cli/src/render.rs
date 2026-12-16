@@ -62,6 +62,10 @@ pub enum Rendered {
     Held(Vec<bitrot_sanitation_core::service::HeldItem>),
     /// `quarantine purge` (rendered by `crate::quarantine`).
     Purged(Box<bitrot_sanitation_core::service::PurgeReport>),
+    /// `config view` (rendered by `crate::config`).
+    ConfigView(Box<crate::config::ConfigView>),
+    /// `config validate` (rendered by `crate::config`).
+    ConfigValidated(crate::config::ConfigValidation),
 }
 
 impl Rendered {
@@ -397,6 +401,8 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Restored(r) => crate::quarantine::restored_table(r, out),
         Rendered::Held(h) => crate::quarantine::held_table(h, out),
         Rendered::Purged(p) => crate::quarantine::purge_table(p, out),
+        Rendered::ConfigView(v) => crate::config::view_table(v, out),
+        Rendered::ConfigValidated(v) => crate::config::validate_table(v, out),
         Rendered::WithValidation(inner, items) => {
             table(inner, out)?;
             items
@@ -429,6 +435,8 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Restored(r) => vec![r.id.to_string()],
         Rendered::Held(h) => h.iter().map(|i| i.object.to_string()).collect(),
         Rendered::Purged(p) => p.purged.iter().map(|i| i.object.to_string()).collect(),
+        Rendered::ConfigView(v) => crate::config::view_names(v),
+        Rendered::ConfigValidated(_) => Vec::new(),
         Rendered::Hinted(inner, _) | Rendered::WithValidation(inner, _) => {
             return names(inner, out);
         }
@@ -469,6 +477,8 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::Restored(r) => json!({ "restored": r }),
         Rendered::Held(h) => json!({ "held": h }),
         Rendered::Purged(p) => json!({ "purge": p }),
+        Rendered::ConfigView(v) => crate::config::view_json(v),
+        Rendered::ConfigValidated(v) => json!(v),
         Rendered::WithValidation(inner, items) => {
             let mut doc = json_document(inner);
             if let Some(map) = doc.as_object_mut() {

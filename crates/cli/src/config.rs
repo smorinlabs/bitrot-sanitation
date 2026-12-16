@@ -1,0 +1,394 @@
+//! `brot config view [--show-origin]` and `brot config validate`
+//! (design §12.1, §13; R5.7, R5.8; P22).
+//!
+//! Dispatched before the database is opened so config inspection and
+//! validation never create or migrate a database.
+
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+
+use bitrot_sanitation_core::config::{
+    CleanPolicy, CloudRecognizer, Config, DeleteMode, Layer, Trigger,
+};
+use serde::Serialize;
+use serde_json::json;
+
+use crate::commands::ConfigCmd;
+use crate::render::{Rendered, row};
+
+/// Layer and optional file path for one effective configuration key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OriginInfo {
+    /// `default`, `system`, `user`, or `project`.
+    pub layer: &'static str,
+    /// Path of the highest-precedence file that set this key, or `null` when
+    /// using the built-in default.
+    pub path: Option<String>,
+}
+
+impl OriginInfo {
+    fn for_key(config: &Config, key: &str) -> Self {
+        match config.origin_layers.get(key) {
+            Some(layer) => Self {
+                layer: layer.as_str(),
+                path: config.origins.get(key).cloned(),
+            },
+            None => Self {
+                layer: "default",
+                path: None,
+            },
+        }
+    }
+
+    fn format_table(&self, show_origin: bool) -> String {
+        if show_origin {
+            match &self.path {
+                Some(p) => format!("({}: {p})", self.layer),
+                None => format!("({})", self.layer),
+            }
+        } else {
+            format!("({})", self.layer)
+        }
+    }
+}
+
+/// `[clean]` section in `config view`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CleanSection {
+    /// Effective `clean.policy`.
+    pub policy: CleanPolicy,
+}
+
+/// `[delete]` section in `config view`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeleteSection {
+    /// Effective `delete.mode`.
+    pub mode: DeleteMode,
+    /// Effective `delete.quarantine-retention`.
+    pub quarantine_retention: String,
+    /// Effective `[delete.mode-by-type]`.
+    pub mode_by_type: BTreeMap<String, DeleteMode>,
+}
+
+/// `[deny]` section in `config view`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DenySection {
+    /// Effective `deny.paths`.
+    pub paths: Vec<String>,
+    /// Effective `deny.prefixes`.
+    pub prefixes: Vec<String>,
+    /// Effective `deny.unprotect`.
+    pub unprotect: Vec<String>,
+}
+
+/// `[evaluate]` section in `config view`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EvaluateSection {
+    /// Effective `evaluate.triggers`.
+    pub triggers: Vec<Trigger>,
+}
+
+/// `[recognize]` section in `config view`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecognizeSection {
+    /// Effective `recognize.file-exclude-prefixes`.
+    pub file_exclude_prefixes: Vec<String>,
+    /// Effective `recognize.cloud`.
+    pub cloud: Vec<CloudRecognizer>,
+}
+
+/// `[liveness]` section in `config view`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LivenessSection {
+    /// Effective `liveness.stale-after`.
+    pub stale_after: String,
+}
+
+/// The rendered payload of `brot config view`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfigView {
+    /// `[clean]`.
+    pub clean: CleanSection,
+    /// `[delete]`.
+    pub delete: DeleteSection,
+    /// `[deny]`.
+    pub deny: DenySection,
+    /// `[evaluate]`.
+    pub evaluate: EvaluateSection,
+    /// `[recognize]`.
+    pub recognize: RecognizeSection,
+    /// `[liveness]`.
+    pub liveness: LivenessSection,
+    /// Layer and file origin for every effective key.
+    pub origins: BTreeMap<String, OriginInfo>,
+    /// Whether `--show-origin` was requested (controls table path display).
+    #[serde(skip)]
+    pub show_origin: bool,
+}
+
+/// The rendered payload of `brot config validate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfigValidation {
+    /// Always `true` when returned (`load_config` fails with `BROT104`/`BROT202`/`BROT203` otherwise).
+    pub valid: bool,
+    /// Effective `clean.policy`.
+    pub effective_policy: CleanPolicy,
+    /// Layer that supplied `clean.policy` (`default`, `system`, `user`, `project`).
+    pub policy_layer: &'static str,
+    /// Distinct config files that contributed keys to the effective config, in
+    /// sorted order.
+    pub files: Vec<String>,
+}
+
+/// Build the rendered result for `brot config view|validate`.
+#[must_use]
+pub(crate) fn run(cmd: &ConfigCmd, config: &Config) -> Rendered {
+    match cmd {
+        ConfigCmd::View { show_origin } => {
+            Rendered::ConfigView(Box::new(build_view(config, *show_origin)))
+        }
+        ConfigCmd::Validate => Rendered::ConfigValidated(build_validation(config)),
+    }
+}
+
+fn build_view(config: &Config, show_origin: bool) -> ConfigView {
+    let mut origins = BTreeMap::new();
+    for key in [
+        "clean.policy",
+        "delete.mode",
+        "delete.quarantine-retention",
+        "deny.paths",
+        "deny.prefixes",
+        "deny.unprotect",
+        "evaluate.triggers",
+        "recognize.file-exclude-prefixes",
+        "recognize.cloud",
+        "liveness.stale-after",
+    ] {
+        origins.insert(key.to_owned(), OriginInfo::for_key(config, key));
+    }
+    for type_key in config.delete.mode_by_type.keys() {
+        let key = format!("delete.mode-by-type.{type_key}");
+        origins.insert(key.clone(), OriginInfo::for_key(config, &key));
+    }
+    ConfigView {
+        clean: CleanSection {
+            policy: config.clean.policy,
+        },
+        delete: DeleteSection {
+            mode: config.delete.mode,
+            quarantine_retention: config.delete.quarantine_retention.text.clone(),
+            mode_by_type: config.delete.mode_by_type.clone(),
+        },
+        deny: DenySection {
+            paths: config.deny.paths.clone(),
+            prefixes: config.deny.prefixes.clone(),
+            unprotect: config.deny.unprotect.clone(),
+        },
+        evaluate: EvaluateSection {
+            triggers: config.evaluate.triggers.clone(),
+        },
+        recognize: RecognizeSection {
+            file_exclude_prefixes: config.recognize.file_exclude_prefixes.clone(),
+            cloud: config.recognize.cloud.clone(),
+        },
+        liveness: LivenessSection {
+            stale_after: config.liveness.stale_after.text.clone(),
+        },
+        origins,
+        show_origin,
+    }
+}
+
+fn build_validation(config: &Config) -> ConfigValidation {
+    let mut files: Vec<String> = config.origins.values().cloned().collect();
+    files.sort();
+    files.dedup();
+    let policy_layer = config
+        .origin_layers
+        .get("clean.policy")
+        .map_or("default", |l: &Layer| l.as_str());
+    ConfigValidation {
+        valid: true,
+        effective_policy: config.clean.policy,
+        policy_layer,
+        files,
+    }
+}
+
+fn json_array(items: &[String]) -> String {
+    serde_json::to_string(items).unwrap_or_else(|_| "[]".to_owned())
+}
+
+fn origin_tag(view: &ConfigView, key: &str) -> String {
+    view.origins.get(key).map_or_else(
+        || "(default)".to_owned(),
+        |o| o.format_table(view.show_origin),
+    )
+}
+
+/// Table rendering for `brot config view`.
+pub(crate) fn view_table(v: &ConfigView, out: &mut dyn Write) -> io::Result<()> {
+    row!(
+        out,
+        "clean.policy = {}  {}",
+        v.clean.policy,
+        origin_tag(v, "clean.policy")
+    )?;
+    row!(
+        out,
+        "delete.mode = {}  {}",
+        v.delete.mode,
+        origin_tag(v, "delete.mode")
+    )?;
+    row!(
+        out,
+        "delete.quarantine-retention = {}  {}",
+        v.delete.quarantine_retention,
+        origin_tag(v, "delete.quarantine-retention")
+    )?;
+    for (type_key, mode) in &v.delete.mode_by_type {
+        let key = format!("delete.mode-by-type.{type_key}");
+        row!(out, "{key} = {mode}  {}", origin_tag(v, &key))?;
+    }
+    row!(
+        out,
+        "deny.paths = {}  {}",
+        json_array(&v.deny.paths),
+        origin_tag(v, "deny.paths")
+    )?;
+    row!(
+        out,
+        "deny.prefixes = {}  {}",
+        json_array(&v.deny.prefixes),
+        origin_tag(v, "deny.prefixes")
+    )?;
+    row!(
+        out,
+        "deny.unprotect = {}  {}",
+        json_array(&v.deny.unprotect),
+        origin_tag(v, "deny.unprotect")
+    )?;
+    let triggers: Vec<String> = v
+        .evaluate
+        .triggers
+        .iter()
+        .map(|t| t.as_str().to_owned())
+        .collect();
+    row!(
+        out,
+        "evaluate.triggers = {}  {}",
+        json_array(&triggers),
+        origin_tag(v, "evaluate.triggers")
+    )?;
+    row!(
+        out,
+        "recognize.file-exclude-prefixes = {}  {}",
+        json_array(&v.recognize.file_exclude_prefixes),
+        origin_tag(v, "recognize.file-exclude-prefixes")
+    )?;
+    let cloud = serde_json::to_string(&v.recognize.cloud).unwrap_or_else(|_| "[]".to_owned());
+    row!(
+        out,
+        "recognize.cloud = {cloud}  {}",
+        origin_tag(v, "recognize.cloud")
+    )?;
+    row!(
+        out,
+        "liveness.stale-after = {}  {}",
+        v.liveness.stale_after,
+        origin_tag(v, "liveness.stale-after")
+    )
+}
+
+/// Key names, for `brot config view -o name`.
+pub(crate) fn view_names(v: &ConfigView) -> Vec<String> {
+    v.origins.keys().cloned().collect()
+}
+
+/// JSON document for `brot config view -o json`.
+pub(crate) fn view_json(v: &ConfigView) -> serde_json::Value {
+    json!({ "config": v })
+}
+
+/// Table rendering for `brot config validate`.
+pub(crate) fn validate_table(v: &ConfigValidation, out: &mut dyn Write) -> io::Result<()> {
+    row!(
+        out,
+        "config ok (clean.policy = {}, layer: {})",
+        v.effective_policy,
+        v.policy_layer
+    )?;
+    for f in &v.files {
+        row!(out, "  file: {f}")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use bitrot_sanitation_core::config::{Layer, LayerTable, resolve};
+    use serde_json::json;
+
+    use crate::tests_support::Harness;
+
+    /// P22-TS04: `brot config view` (defaults) table and JSON snapshots, and
+    /// confirmation that it never opens the database.
+    #[test]
+    fn p22_ts04_config_view_defaults_snapshots() {
+        let h = Harness::new();
+        let table = h.ok(&["brot", "config", "view"]);
+        insta::assert_snapshot!("config_view_defaults_table", table);
+        let json_out = h.ok(&["brot", "config", "view", "-o", "json"]);
+        let value: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        insta::assert_json_snapshot!("config_view_defaults_json", value);
+        assert_eq!(h.opens.get(), 0, "config view must never open the store");
+    }
+
+    /// P22-TS04: `brot config view --show-origin` with layered user + project
+    /// tightening, table and JSON snapshots, plus `brot config validate`.
+    #[test]
+    fn p22_ts04_config_view_layered_show_origin_snapshots() {
+        let mut h = Harness::new();
+        h.config = resolve(&[
+            LayerTable {
+                layer: Layer::User,
+                origin: "/Users/s/.config/brot/brot_config.toml".to_owned(),
+                table: json!({
+                    "clean": { "policy": "auto-low-risk" },
+                    "delete": {
+                        "mode": "quarantine",
+                        "mode-by-type": { "directory": "trash" }
+                    },
+                    "deny": { "paths": ["/Users/s/important"] }
+                }),
+            },
+            LayerTable {
+                layer: Layer::Project,
+                origin: "/Users/s/c/repo/.brot/brot_config.toml".to_owned(),
+                table: json!({
+                    "clean": { "policy": "confirm-each" }
+                }),
+            },
+        ])
+        .unwrap();
+
+        let table = h.ok(&["brot", "config", "view", "--show-origin"]);
+        insta::assert_snapshot!("config_view_layered_table", table);
+        let json_out = h.ok(&["brot", "config", "view", "--show-origin", "-o", "json"]);
+        let value: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        insta::assert_json_snapshot!("config_view_layered_json", value);
+
+        let val_table = h.ok(&["brot", "config", "validate"]);
+        assert!(
+            val_table.contains("config ok (clean.policy = confirm-each, layer: project)"),
+            "{val_table}"
+        );
+        let val_json: serde_json::Value =
+            serde_json::from_str(&h.ok(&["brot", "config", "validate", "-o", "json"])).unwrap();
+        assert_eq!(val_json["valid"], true);
+        assert_eq!(val_json["effective_policy"], "confirm-each");
+        assert_eq!(val_json["policy_layer"], "project");
+        assert_eq!(h.opens.get(), 0, "config commands never open the store");
+    }
+}

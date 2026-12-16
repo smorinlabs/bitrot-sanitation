@@ -10,12 +10,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::error::{BrotError, ErrorCode};
 
 /// Where a configuration table came from, lowest precedence first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Layer {
     /// One of `$XDG_CONFIG_DIRS/brot/brot_config.toml`.
     System,
@@ -50,7 +52,8 @@ pub struct LayerTable {
 }
 
 /// Evaluation triggers (FR-STAT-5; design §8.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Trigger {
     /// `brot doctor`, `brot blocker evaluate`, and the re-check inside clean.
     OnDemand,
@@ -70,7 +73,8 @@ impl Trigger {
 }
 
 /// `delete.mode` values (design §9; effects arrive in P05).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum DeleteMode {
     /// Move into the quarantine area.
     Quarantine,
@@ -161,6 +165,89 @@ impl DurationValue {
     }
 }
 
+/// `clean.policy` values (design §9, §13; P22, T4 C-2/SK-17/DEP-14).
+///
+/// Ordered strictly from most confirmation required to most autonomous:
+/// `ConfirmEach < ConfirmBatch < AutoLowRisk < Auto < Direct`.
+/// A project config file may tighten policy (smaller or equal) and must not
+/// loosen it past the effective user/system/default layer (`BROT203`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CleanPolicy {
+    /// Every object clean requires explicit individual confirmation.
+    ConfirmEach,
+    /// One explicit confirmation covers the run or batch.
+    ConfirmBatch,
+    /// Low-risk items may clean autonomously; soft-risk items require confirmation.
+    AutoLowRisk,
+    /// Default (D-3): clean items and explicitly overridden soft-risk items may
+    /// clean autonomously without a TTY, prompting at a TTY unless `--yes`.
+    #[default]
+    Auto,
+    /// Skip confirmation prompts (even at a TTY) when checks pass or are
+    /// explicitly overridden; hard stops are never bypassed.
+    Direct,
+}
+
+impl CleanPolicy {
+    /// Every policy value, from strictest to most autonomous.
+    pub const ALL: &'static [CleanPolicy] = &[
+        CleanPolicy::ConfirmEach,
+        CleanPolicy::ConfirmBatch,
+        CleanPolicy::AutoLowRisk,
+        CleanPolicy::Auto,
+        CleanPolicy::Direct,
+    ];
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "confirm-each" => Some(CleanPolicy::ConfirmEach),
+            "confirm-batch" => Some(CleanPolicy::ConfirmBatch),
+            "auto-low-risk" => Some(CleanPolicy::AutoLowRisk),
+            "auto" => Some(CleanPolicy::Auto),
+            "direct" => Some(CleanPolicy::Direct),
+            _ => None,
+        }
+    }
+
+    /// The configuration spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CleanPolicy::ConfirmEach => "confirm-each",
+            CleanPolicy::ConfirmBatch => "confirm-batch",
+            CleanPolicy::AutoLowRisk => "auto-low-risk",
+            CleanPolicy::Auto => "auto",
+            CleanPolicy::Direct => "direct",
+        }
+    }
+}
+
+impl std::str::FromStr for CleanPolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| {
+            format!(
+                "'{s}' is not a cleanup policy (confirm-each, confirm-batch, auto-low-risk, auto, direct)"
+            )
+        })
+    }
+}
+
+impl std::fmt::Display for CleanPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `[clean]` (design §9, §13; P22).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CleanConfig {
+    /// `clean.policy`; default `auto`.
+    pub policy: CleanPolicy,
+}
+
 /// `[evaluate]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvaluateConfig {
@@ -191,11 +278,12 @@ pub struct DenyConfig {
 }
 
 /// One `recognize.cloud` entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CloudRecognizer {
     /// The argv prefix to match.
     pub pattern: Vec<String>,
     /// The cloud resource type it registers.
+    #[serde(rename = "type")]
     pub type_: String,
 }
 
@@ -218,6 +306,8 @@ pub struct LivenessConfig {
 /// The effective configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
+    /// `[clean]`.
+    pub clean: CleanConfig,
     /// `[evaluate]`.
     pub evaluate: EvaluateConfig,
     /// `[delete]`.
@@ -231,6 +321,9 @@ pub struct Config {
     /// For each key a file set, the file that set it last (highest
     /// precedence). Keys left at their default are absent.
     pub origins: BTreeMap<String, String>,
+    /// For each key a file set, the layer that set it last (highest
+    /// precedence). Keys left at their default are absent.
+    pub origin_layers: BTreeMap<String, Layer>,
     /// The files the load used, which the deny list protects (design §9.1
     /// stage 6); the facade's load fills it, [`resolve`] leaves it empty.
     pub sources: ConfigSources,
@@ -270,6 +363,7 @@ impl ConfigSources {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            clean: CleanConfig::default(),
             evaluate: EvaluateConfig {
                 triggers: vec![Trigger::OnDemand, Trigger::SessionStart],
             },
@@ -284,6 +378,7 @@ impl Default for Config {
                 stale_after: DurationValue::default_of("6h"),
             },
             origins: BTreeMap::new(),
+            origin_layers: BTreeMap::new(),
             sources: ConfigSources::default(),
         }
     }
@@ -427,6 +522,7 @@ fn apply_layer(config: &mut Config, l: &LayerTable) -> Result<(), BrotError> {
     for (section, v) in root {
         let table = cx.table(section, v)?;
         match section.as_str() {
+            "clean" => apply_clean(config, &cx, table)?,
             "evaluate" => apply_evaluate(config, &cx, table)?,
             "delete" => apply_delete(config, &cx, table)?,
             "deny" => apply_deny(config, &cx, table)?,
@@ -442,6 +538,44 @@ type Table = serde_json::Map<String, Value>;
 
 fn set_origin(config: &mut Config, cx: &Ctx<'_>, key: &str) {
     config.origins.insert(key.to_owned(), cx.origin.to_owned());
+    config.origin_layers.insert(key.to_owned(), cx.layer);
+}
+
+fn apply_clean(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotError> {
+    for (k, v) in t {
+        let key = format!("clean.{k}");
+        match k.as_str() {
+            "policy" => {
+                let raw = cx.string(&key, v)?;
+                let parsed = CleanPolicy::parse(raw).ok_or_else(|| {
+                    cx.invalid(
+                        &key,
+                        format!(
+                            "'{raw}' is not a cleanup policy (confirm-each, confirm-batch, auto-low-risk, auto, direct)"
+                        ),
+                    )
+                })?;
+                if cx.layer == Layer::Project && parsed > config.clean.policy {
+                    return Err(BrotError::new(
+                        ErrorCode::ConfigInvalid,
+                        format!(
+                            "{key} in {}: project config may not loosen clean.policy from '{}' to '{}'",
+                            cx.origin,
+                            config.clean.policy.as_str(),
+                            parsed.as_str()
+                        ),
+                    )
+                    .with_hint(
+                        "choose a stricter policy in the project config, or set it in the user config instead",
+                    ));
+                }
+                config.clean.policy = parsed;
+            }
+            _ => return Err(cx.invalid(&key, "unknown key")),
+        }
+        set_origin(config, cx, &key);
+    }
+    Ok(())
 }
 
 fn apply_evaluate(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotError> {
@@ -865,5 +999,109 @@ mod tests {
     #[test]
     fn a_non_table_document_is_invalid() {
         invalid(&[user(json!([1, 2]))]);
+    }
+
+    /// P22-TS01: `[clean] policy` defaults to `auto`, accepts all five values
+    /// in strict order, rejects invalid values/keys with `BROT203`, allows
+    /// project-layer tightening, and refuses project-layer loosening.
+    #[test]
+    fn p22_ts01_clean_policy_parsing_and_layer_ordering() {
+        // Default.
+        let def = resolve(&[]).unwrap();
+        assert_eq!(def.clean.policy, CleanPolicy::Auto);
+        assert!(def.origin_layers.is_empty());
+
+        // Strict ordering across the 5-value spectrum.
+        assert_eq!(CleanPolicy::ALL.len(), 5);
+        for pair in CleanPolicy::ALL.windows(2) {
+            assert!(pair[0] < pair[1], "{:?} < {:?}", pair[0], pair[1]);
+        }
+
+        // All 5 values parse in a user config.
+        for policy in CleanPolicy::ALL {
+            let c = resolve(&[user(json!({ "clean": { "policy": policy.as_str() } }))]).unwrap();
+            assert_eq!(c.clean.policy, *policy);
+            assert_eq!(c.origins["clean.policy"], "/u/brot_config.toml");
+            assert_eq!(c.origin_layers["clean.policy"], Layer::User);
+            assert_eq!(policy.as_str().parse::<CleanPolicy>(), Ok(*policy));
+        }
+
+        // Invalid values, wrong types, unknown keys -> BROT203.
+        for bad in [
+            json!({ "clean": { "policy": "yolo" } }),
+            json!({ "clean": { "policy": 42 } }),
+            json!({ "clean": { "policy": ["auto"] } }),
+            json!({ "clean": { "unknown": "x" } }),
+            json!({ "clean": "auto" }),
+        ] {
+            invalid(&[user(bad)]);
+        }
+
+        // Default (`auto`) + project tightening allowed; loosening to `direct` refused.
+        for tighter in [
+            CleanPolicy::ConfirmEach,
+            CleanPolicy::ConfirmBatch,
+            CleanPolicy::AutoLowRisk,
+            CleanPolicy::Auto,
+        ] {
+            let c =
+                resolve(&[project(json!({ "clean": { "policy": tighter.as_str() } }))]).unwrap();
+            assert_eq!(c.clean.policy, tighter);
+            assert_eq!(c.origin_layers["clean.policy"], Layer::Project);
+        }
+        let e = invalid(&[project(json!({ "clean": { "policy": "direct" } }))]);
+        assert!(e.message.contains("clean.policy"), "{}", e.message);
+        assert!(e.message.contains("loosen"), "{}", e.message);
+
+        // User vs project: tightening/equal allowed, every loosening refused.
+        for &u in CleanPolicy::ALL {
+            for &p in CleanPolicy::ALL {
+                let layers = [
+                    user(json!({ "clean": { "policy": u.as_str() } })),
+                    project(json!({ "clean": { "policy": p.as_str() } })),
+                ];
+                if p <= u {
+                    let c = resolve(&layers).unwrap();
+                    assert_eq!(c.clean.policy, p, "user={u}, project={p}");
+                    assert_eq!(c.origin_layers["clean.policy"], Layer::Project);
+                } else {
+                    let e = invalid(&layers);
+                    assert!(
+                        e.message.contains("loosen")
+                            && e.message.contains(u.as_str())
+                            && e.message.contains(p.as_str()),
+                        "user={u}, project={p}: {}",
+                        e.message
+                    );
+                }
+            }
+        }
+
+        // System layer sets baseline when user does not override it.
+        let sys = layer(
+            Layer::System,
+            "/etc/xdg/brot/brot_config.toml",
+            json!({ "clean": { "policy": "confirm-batch" } }),
+        );
+        invalid(&[
+            sys.clone(),
+            project(json!({ "clean": { "policy": "auto-low-risk" } })),
+        ]);
+        let tightened = resolve(&[
+            sys.clone(),
+            project(json!({ "clean": { "policy": "confirm-each" } })),
+        ])
+        .unwrap();
+        assert_eq!(tightened.clean.policy, CleanPolicy::ConfirmEach);
+
+        // User may override system upward, then project tightens relative to user.
+        let user_over = resolve(&[
+            sys,
+            user(json!({ "clean": { "policy": "auto" } })),
+            project(json!({ "clean": { "policy": "auto-low-risk" } })),
+        ])
+        .unwrap();
+        assert_eq!(user_over.clean.policy, CleanPolicy::AutoLowRisk);
+        assert_eq!(user_over.origin_layers["clean.policy"], Layer::Project);
     }
 }

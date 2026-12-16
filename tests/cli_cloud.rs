@@ -229,20 +229,22 @@ fn object_clean_prints_the_delete_command_and_runs_nothing() {
     let lines: Vec<&str> = stdout.lines().collect();
     // Through the P05 pipeline: a print-only plan.
     assert_eq!(
-        (lines[0], lines[1], lines[2], lines[4]),
+        (lines[0], lines[1], lines[2], lines[3], lines[4], lines[6]),
         (
             "obj_1 printed",
             "  mode: not applicable",
+            "  policy: auto",
+            "  risk: low",
             format!("  run: {delete} run services delete api").as_str(),
             "  then: brot object mark-cleaned obj_1"
         ),
         "{stdout}"
     );
     assert!(
-        lines[3].starts_with("  set by: agent, session ses_1, at "),
+        lines[5].starts_with("  set by: agent, session ses_1, at "),
         "{stdout}"
     );
-    assert_eq!(lines.len(), 5);
+    assert_eq!(lines.len(), 7);
     assert!(out.stderr.is_empty(), "{out:?}");
     std::thread::sleep(Duration::from_millis(200));
     assert!(

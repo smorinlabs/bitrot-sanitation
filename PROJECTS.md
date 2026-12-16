@@ -964,30 +964,30 @@ $ brot hook claude-code session-end < tests/fixtures/hooks/claude-code/SessionEn
 
 ---
 
-## [ ] Project P22: Configurable stored cleanup policy (`C-2`/`D-3`/`SK-17`/`SK-18`/`DEP-14`/`DEP-15`)
+## [x] Project P22: Configurable stored cleanup policy (`C-2`/`D-3`/`SK-17`/`SK-18`/`DEP-14`/`DEP-15`)
 **Goal/Requirement**: reopen `D-3` (owner authorization 2026-12-04, Q1.B) to store a configurable cleanup policy in layered `brot_config.toml`, classify clean-plan checks into explicit risk levels (`low`, `soft-risk`, `hard-stop`), expose the effective policy to agents and humans, and enforce it in `brot object clean`.
 - Requirements: T4 `C-2`, `SK-17`, `SK-18`, `DEP-14`, `DEP-15`; CLI `FR-DEL-8`, `FR-DEL-9`, design §9 & §13.
-- Policy spectrum (`[clean] policy`): `confirm-each`, `confirm-batch`, `auto-low-risk`, `auto`, `direct` (preserve current default autonomy semantics where clean checks pass, or document exact default clearly in config/docs).
-- Layer safety (`§13`): a project config file (`.brot/brot_config.toml`) may tighten policy (more confirmation) but MUST NOT loosen policy beyond the user/system layer (`BROT203`, exit 2), because cloned repos can carry project config.
+- Policy spectrum (`[clean] policy`): `confirm-each`, `confirm-batch`, `auto-low-risk`, `auto`, `direct` (default `auto`, preserving D-3 autonomy semantics where clean checks pass).
+- Layer safety (`§13`): a project config file (`.brot/brot_config.toml`) may tighten policy (more confirmation) but MUST NOT loosen policy beyond the user/system/default layer (`BROT203`, exit 2), because cloned repos can carry project config.
 - Risk classes (`DEP-15`): every clean plan (`--dry-run` / JSON / table) reports each check's risk class (`low`, `soft-risk`, `hard-stop` — deny-list / never-overridable refusals are always `hard-stop`) plus the effective cleanup policy.
-- Enforcement: `brot object clean` enforces the effective policy for agent/hook/unattributed callers (requiring human confirmation/consent or `--on-behalf-of user` / explicit human confirmation as dictated by the policy, refusing with `BROT205` / `BROT402` when policy forbids autonomous execution) while keeping `deny` hard-stops never overridable.
-- Policy inspection: expose effective policy and source layer via `brot config show` (or `brot doctor` / clean plan JSON) with `--json`.
+- Enforcement: `brot object clean` enforces the effective policy for agent/hook/unattributed callers (requiring human confirmation/consent or `--on-behalf-of user --yes` as dictated by the policy, refusing with `BROT205` / `BROT402` when policy forbids autonomous execution) while keeping `deny` hard-stops never overridable.
+- Policy inspection: expose effective policy and source layer via `brot config view [--show-origin]` and `brot config validate` (matching design §12.1 / R5.7 / R5.8) with `--json`, plus clean plan JSON/table output.
 
 **Out of Scope**
 - Selectable soft-delete modes for worktrees, branches, and PRs (P23).
 - Pre-tool raw-delete guard (P24).
 
 ### Tests & Tasks
-- [ ] [P22-TS01] Config parsing & merge tests for `[clean] policy` (`confirm-each`, `confirm-batch`, `auto-low-risk`, `auto`, `direct`), invalid values (`BROT203`), and project-layer loosening refusal (`BROT203`) while allowing project-layer tightening
-- [ ] [P22-TS02] Clean-plan risk classification tests: every plan entry carries `risk_class` (`low`, `soft-risk`, `hard-stop`) and `effective_policy` in JSON and human output
-- [ ] [P22-TS03] Policy enforcement tests in `brot object clean`: `confirm-each` / `confirm-batch` require explicit consent; `auto-low-risk` permits clean zero-risk items autonomously and gates `soft-risk`; `auto` / `direct` follow documented risk rules; `hard-stop` is never bypassed
-- [ ] [P22-TS04] `brot config show` (or policy inspection subcommand) JSON + table snapshots showing effective policy, layer source, and safety defaults
-- [ ] [P22-TS05] Advertise `"cleanup-policy"` in `brot --version -o json` `capabilities`
-- [ ] [P22-T01] Extend `Config` (`crates/core/src/config.rs`) with `[clean] policy` + strict ordering check against project-layer loosening
-- [ ] [P22-T02] Add risk classification and policy metadata to clean planning (`crates/core/src/clean/plan.rs`, `crates/core/src/clean/model.rs`)
-- [ ] [P22-T03] Enforce policy in `crates/core/src/service/clean.rs` and `crates/cli/src/clean.rs`; add policy inspection surface in CLI
-- [ ] [P22-T04] Update `docs/design.md` (§9, §12, §13, §15), `docs/requirements.md` (note D-3 Phase 2 amendment), and the chain handoff ledger
-- [ ] Regression Test Status
+- [x] [P22-TS01] Config parsing & merge tests for `[clean] policy` (`confirm-each`, `confirm-batch`, `auto-low-risk`, `auto`, `direct`), invalid values (`BROT203`), and project-layer loosening refusal (`BROT203`) while allowing project-layer tightening (`crates/core/src/config.rs`, `tests/config.rs`)
+- [x] [P22-TS02] Clean-plan risk classification tests: every plan entry carries `risk_class` (`low`, `soft-risk`, `hard-stop`) and `effective_policy` in JSON and human output (`crates/core/src/clean/policy.rs`, `crates/core/src/clean/plan_view.rs`, `tests/clean_policy.rs`)
+- [x] [P22-TS03] Policy enforcement tests in `brot object clean`: `confirm-each` / `confirm-batch` require explicit consent; `auto-low-risk` permits clean zero-risk items autonomously and gates `soft-risk`; `auto` / `direct` follow documented risk rules; `hard-stop` is never bypassed (`crates/core/src/clean/policy.rs`, `crates/core/src/service/clean/tests.rs`, `tests/clean_policy.rs`)
+- [x] [P22-TS04] `brot config view [--show-origin]` & `brot config validate` JSON + table snapshots showing effective policy, layer source, and safety defaults (`crates/cli/src/config.rs`, `tests/config.rs`)
+- [x] [P22-TS05] Advertise `"cleanup-policy"` in `brot --version -o json` `capabilities` (`crates/cli/src/lib.rs`, `tests/cli/main.rs`)
+- [x] [P22-T01] Extend `Config` (`crates/core/src/config.rs`) with `[clean] policy` + `origin_layers` + strict ordering check against project-layer loosening
+- [x] [P22-T02] Add risk classification and policy metadata to clean planning (`crates/core/src/clean/policy.rs`, `crates/core/src/clean/plan_view.rs`, `crates/core/src/clean/model.rs`)
+- [x] [P22-T03] Enforce policy in `crates/core/src/service/clean.rs` + `pipeline.rs` and `crates/cli/src/clean.rs`; add `brot config view [--show-origin]` / `validate` in `crates/cli/src/config.rs`
+- [x] [P22-T04] Update `docs/design.md` (§9, §12, §13, §14, §15), `docs/requirements.md` (note D-3 Phase 2 amendment), and the chain handoff ledger
+- [x] Regression Test Status: `make check`, `just all` (1,217 nextest tests + doctests + `cargo deny` + `no-tokio`), `just test-slow` (143 slow tests; 1,360 total passing), `just msrv` (Rust 1.96), and companion skill `tests/hooks.py` (`ok replay (74 payloads)`, `ok stability`) all green.
 
 ### Automated Verification
 - `make check`, `just all`, and `just test-slow` pass

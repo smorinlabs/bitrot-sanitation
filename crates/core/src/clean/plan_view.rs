@@ -8,15 +8,20 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::model::{CleanPlan, Effect, Refusal, RefusalKey, WalkManifest};
+use super::model::{CleanPlan, Effect, Refusal, RefusalKey, RiskClass, WalkManifest};
 use super::overrides::Gate;
+use super::policy;
+use crate::config::CleanPolicy;
 use crate::model::{ObjectId, QuarantineItemId};
 
-/// One refusal as printed: its key, whether an `--override` cleared it.
+/// One refusal as printed: its key, risk class, and whether an `--override`
+/// cleared it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RefusalView {
     /// `<code>:<reason>`.
     pub key: RefusalKey,
+    /// `soft-risk` (overridable) or `hard-stop` (never overridable).
+    pub risk_class: RiskClass,
     /// One line for a person.
     pub message: String,
     /// What was found.
@@ -42,6 +47,10 @@ pub struct CaptureView {
 pub struct PlanView {
     /// The delete mode, or `not applicable` (P05-TS19).
     pub mode: String,
+    /// The effective cleanup policy in force (`[clean] policy`, P22).
+    pub effective_policy: CleanPolicy,
+    /// The overall risk class of this plan (`low`, `soft-risk`, `hard-stop`, P22).
+    pub risk_class: RiskClass,
     /// The effects, in order, each with its fields.
     pub effects: Vec<Value>,
     /// The filesystem roots.
@@ -223,6 +232,11 @@ pub struct ViewInput<'a> {
     pub orphaned: bool,
     /// The row step 10a wrote; `None` prints `<n>`.
     pub item: Option<QuarantineItemId>,
+    /// The effective `[clean] policy` in force (P22).
+    pub effective_policy: CleanPolicy,
+    /// Whether the worktree check took the stale-entry plan (affects
+    /// `BROT504:submodules` risk class).
+    pub stale_entry: bool,
 }
 
 /// Build the printed plan.
@@ -248,11 +262,14 @@ pub fn build(v: &ViewInput<'_>) -> PlanView {
         })
         .collect();
     let lists = &v.plan.lists;
+    let risk_class = policy::classify_plan(v.plan, v.collected, v.stale_entry);
     PlanView {
         mode: v
             .plan
             .mode
             .map_or_else(|| "not applicable".to_owned(), |m| m.as_str().to_owned()),
+        effective_policy: v.effective_policy,
+        risk_class,
         effects: v.plan.effects.iter().map(effect_view).collect(),
         roots: v.plan.roots.iter().map(|r| d(&r.path)).collect(),
         paths,
@@ -285,6 +302,7 @@ pub fn build(v: &ViewInput<'_>) -> PlanView {
             .iter()
             .map(|r| RefusalView {
                 key: r.key,
+                risk_class: r.key.risk_class(v.stale_entry),
                 message: r.message.clone(),
                 evidence: r.evidence.clone(),
                 cleared: v.gate.cleared.contains(&r.key),
@@ -301,7 +319,11 @@ pub fn build(v: &ViewInput<'_>) -> PlanView {
 /// The plan as lines of text, for the table output and the prompt.
 #[must_use]
 pub fn lines(p: &PlanView) -> Vec<String> {
-    let mut out = vec![format!("  mode: {}", p.mode)];
+    let mut out = vec![
+        format!("  mode: {}", p.mode),
+        format!("  policy: {}", p.effective_policy),
+        format!("  risk: {}", p.risk_class),
+    ];
     for e in &p.effects {
         let name = e["effect"].as_str().unwrap_or_default();
         if name == "PrintCommand" {
@@ -372,7 +394,10 @@ pub fn lines(p: &PlanView) -> Vec<String> {
     }
     for r in &p.refusals {
         let state = if r.cleared { "cleared" } else { "not cleared" };
-        out.push(format!("  refusal: {} ({state}): {}", r.key, r.message));
+        out.push(format!(
+            "  refusal: {} ({state}) [{}]: {}",
+            r.key, r.risk_class, r.message
+        ));
         for e in &r.evidence {
             out.push(format!("    {e}"));
         }
@@ -712,6 +737,8 @@ mod tests {
             gate: &g,
             orphaned: false,
             item: None,
+            effective_policy: CleanPolicy::Auto,
+            stale_entry: false,
         };
         let dry = build(&input);
         let real = build(&ViewInput {
@@ -724,6 +751,8 @@ mod tests {
         fixed.captures[0].item_path = dry.captures[0].item_path.clone();
         assert_eq!(fixed, dry);
         assert_eq!(dry.mode, "quarantine");
+        assert_eq!(dry.effective_policy, CleanPolicy::Auto);
+        assert_eq!(dry.risk_class, RiskClass::Low);
 
         let mark = CleanPlan::only(Effect::MarkOnly);
         let v = build(&ViewInput {
@@ -732,5 +761,58 @@ mod tests {
         });
         assert_eq!(v.mode, "not applicable");
         assert!(lines(&v).contains(&"  mode: not applicable".to_owned()));
+        assert!(lines(&v).contains(&"  policy: auto".to_owned()));
+        assert!(lines(&v).contains(&"  risk: low".to_owned()));
+    }
+
+    /// P22-TS02: `PlanView` and its text lines report `effective_policy` and
+    /// `risk_class` for `low`, `soft-risk`, and `hard-stop` plans and refusals.
+    #[test]
+    fn p22_ts02_plan_view_reports_policy_and_risk_classes() {
+        let plan = CleanPlan::only(Effect::MarkOnly);
+        let soft = [Refusal::new(RefusalKey::DirtyTree, "modified file")];
+        let g = gate(&soft, &[]);
+        let v = build(&ViewInput {
+            object: ObjectId(1),
+            plan: &plan,
+            manifests: &[],
+            collected: &soft,
+            gate: &g,
+            orphaned: false,
+            item: None,
+            effective_policy: CleanPolicy::AutoLowRisk,
+            stale_entry: false,
+        });
+        assert_eq!(v.effective_policy, CleanPolicy::AutoLowRisk);
+        assert_eq!(v.risk_class, RiskClass::SoftRisk);
+        assert_eq!(v.refusals[0].risk_class, RiskClass::SoftRisk);
+        let text = lines(&v);
+        assert!(
+            text.contains(&"  policy: auto-low-risk".to_owned()),
+            "{text:?}"
+        );
+        assert!(text.contains(&"  risk: soft-risk".to_owned()), "{text:?}");
+        assert!(
+            text.iter()
+                .any(|l| l.contains("BROT504:dirty-tree (not cleared) [soft-risk]")),
+            "{text:?}"
+        );
+
+        let hard = [Refusal::new(RefusalKey::Locked, "worktree is locked")];
+        let g = gate(&hard, &[]);
+        let v = build(&ViewInput {
+            object: ObjectId(2),
+            plan: &plan,
+            manifests: &[],
+            collected: &hard,
+            gate: &g,
+            orphaned: false,
+            item: None,
+            effective_policy: CleanPolicy::Direct,
+            stale_entry: false,
+        });
+        assert_eq!(v.risk_class, RiskClass::HardStop);
+        assert_eq!(v.refusals[0].risk_class, RiskClass::HardStop);
+        assert!(lines(&v).contains(&"  risk: hard-stop".to_owned()));
     }
 }

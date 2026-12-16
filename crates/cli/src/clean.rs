@@ -93,6 +93,9 @@ pub(crate) fn table(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
             for line in plan_view::lines(p) {
                 row!(out, "{line}")?;
             }
+        } else {
+            row!(out, "  policy: {}", o.effective_policy)?;
+            row!(out, "  risk: {}", o.risk_class)?;
         }
     }
     Ok(())

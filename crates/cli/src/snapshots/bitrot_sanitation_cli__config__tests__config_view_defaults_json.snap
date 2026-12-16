@@ -1,0 +1,76 @@
+---
+source: crates/cli/src/config.rs
+expression: value
+---
+{
+  "config": {
+    "clean": {
+      "policy": "auto"
+    },
+    "delete": {
+      "mode": "quarantine",
+      "mode_by_type": {},
+      "quarantine_retention": "14d"
+    },
+    "deny": {
+      "paths": [],
+      "prefixes": [],
+      "unprotect": []
+    },
+    "evaluate": {
+      "triggers": [
+        "on-demand",
+        "session-start"
+      ]
+    },
+    "liveness": {
+      "stale_after": "6h"
+    },
+    "origins": {
+      "clean.policy": {
+        "layer": "default",
+        "path": null
+      },
+      "delete.mode": {
+        "layer": "default",
+        "path": null
+      },
+      "delete.quarantine-retention": {
+        "layer": "default",
+        "path": null
+      },
+      "deny.paths": {
+        "layer": "default",
+        "path": null
+      },
+      "deny.prefixes": {
+        "layer": "default",
+        "path": null
+      },
+      "deny.unprotect": {
+        "layer": "default",
+        "path": null
+      },
+      "evaluate.triggers": {
+        "layer": "default",
+        "path": null
+      },
+      "liveness.stale-after": {
+        "layer": "default",
+        "path": null
+      },
+      "recognize.cloud": {
+        "layer": "default",
+        "path": null
+      },
+      "recognize.file-exclude-prefixes": {
+        "layer": "default",
+        "path": null
+      }
+    },
+    "recognize": {
+      "cloud": [],
+      "file_exclude_prefixes": []
+    }
+  }
+}

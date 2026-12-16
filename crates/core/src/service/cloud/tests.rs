@@ -1518,6 +1518,8 @@ fn clean_of_a_cloud_object_runs_the_pipeline_and_prints_only() {
         real.lines,
         vec![
             "  mode: not applicable".to_owned(),
+            "  policy: auto".to_owned(),
+            "  risk: low".to_owned(),
             "  run: gcloud run services delete api --project my-proj --region us-central1"
                 .to_owned(),
             format!("  set by: {}", real.set_by.as_ref().unwrap().describe()),

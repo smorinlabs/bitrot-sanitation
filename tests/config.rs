@@ -309,3 +309,150 @@ fn a_non_utf8_brot_config_behaves_like_the_flag() {
     );
     assert_eq!(by_env, by_flag);
 }
+
+/// P22-TS01: `[clean] policy` accepts the 5-value spectrum, rejects invalid
+/// values (`BROT203`), allows project-layer tightening, and refuses
+/// project-layer loosening (`BROT203`, exit 2) without opening the database.
+#[test]
+fn p22_ts01_clean_policy_parsing_and_layer_safety() {
+    let s = Sandbox::new("cfg-clean-policy");
+    let repo = s.root.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+    // Invalid policy value -> BROT203, exit 2.
+    write(&s.user_config(), "[clean]\npolicy = \"reckless\"\n");
+    let out = s
+        .brot(&repo)
+        .args(["config", "validate", "--json"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .get_output()
+        .stderr
+        .clone();
+    let v = envelope(&out);
+    assert_eq!(v["error"]["code"], "BROT203");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("clean.policy"),
+        "{v}"
+    );
+    assert!(!s.db().exists());
+
+    // User sets `auto-low-risk`; project trying to loosen to `auto` -> BROT203.
+    write(&s.user_config(), "[clean]\npolicy = \"auto-low-risk\"\n");
+    write(
+        &repo.join(".brot/brot_config.toml"),
+        "[clean]\npolicy = \"auto\"\n",
+    );
+    let out = s
+        .brot(&repo)
+        .args(["config", "validate", "--json"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .get_output()
+        .stderr
+        .clone();
+    let v = envelope(&out);
+    assert_eq!(v["error"]["code"], "BROT203");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("clean.policy"),
+        "{v}"
+    );
+
+    // Project tightening from `auto-low-risk` to `confirm-each` -> allowed.
+    write(
+        &repo.join(".brot/brot_config.toml"),
+        "[clean]\npolicy = \"confirm-each\"\n",
+    );
+    let out = s
+        .brot(&repo)
+        .args(["config", "validate", "-o", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["valid"], true);
+    assert_eq!(v["effective_policy"], "confirm-each");
+    assert!(!s.db().exists(), "config validate must not create a DB");
+}
+
+/// P22-TS04: `brot config view [--show-origin]` reports effective policy,
+/// layer source, origin path, and safety defaults in table and JSON formats
+/// without opening the database.
+#[test]
+fn p22_ts04_config_view_reports_effective_policy_layer_and_defaults() {
+    let s = Sandbox::new("cfg-view");
+    let repo = s.root.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+    // Defaults only.
+    let out = s
+        .brot(&repo)
+        .args(["config", "view", "-o", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["config"]["clean"]["policy"], "auto");
+    assert_eq!(v["config"]["delete"]["mode"], "quarantine");
+    assert_eq!(v["config"]["delete"]["quarantine_retention"], "14d");
+    assert_eq!(v["config"]["origins"]["clean.policy"]["layer"], "default");
+    assert_eq!(
+        v["config"]["origins"]["clean.policy"]["path"],
+        serde_json::Value::Null
+    );
+
+    // Layered user + project tightening.
+    write(&s.user_config(), "[clean]\npolicy = \"auto-low-risk\"\n");
+    let project_path = repo.join(".brot/brot_config.toml");
+    write(&project_path, "[clean]\npolicy = \"confirm-batch\"\n");
+    let out = s
+        .brot(&repo)
+        .args(["config", "view", "--show-origin", "-o", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["config"]["clean"]["policy"], "confirm-batch");
+    assert_eq!(v["config"]["origins"]["clean.policy"]["layer"], "project");
+    assert_eq!(
+        v["config"]["origins"]["clean.policy"]["path"],
+        project_path.display().to_string()
+    );
+
+    let table = s
+        .brot(&repo)
+        .args(["config", "view", "--show-origin"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let table = String::from_utf8(table).unwrap();
+    assert!(
+        table.contains("clean.policy = confirm-batch"),
+        "missing effective policy: {table}"
+    );
+    assert!(
+        table.contains(&format!("project: {}", project_path.display())),
+        "missing origin path: {table}"
+    );
+    assert!(
+        table.contains("delete.mode = quarantine"),
+        "missing safety default: {table}"
+    );
+    assert!(!s.db().exists(), "config view must not create a DB");
+}

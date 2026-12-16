@@ -107,6 +107,10 @@ fn version_json_has_version_commit_built_schema_and_capabilities() {
         caps.contains(&"post-compact-context"),
         "missing post-compact-context in {caps:?}"
     );
+    assert!(
+        caps.contains(&"cleanup-policy"),
+        "missing cleanup-policy in {caps:?}"
+    );
 }
 
 #[test]
@@ -208,7 +212,7 @@ fn register_twice_is_idempotent_end_to_end() {
 /// envelope.
 #[test]
 fn group_without_subcommand_is_usage_error_with_group_help() {
-    for group in ["object", "blocker", "session"] {
+    for group in ["object", "blocker", "session", "config"] {
         let message = format!("'brot {group}' requires a subcommand");
         brot()
             .arg(group)
