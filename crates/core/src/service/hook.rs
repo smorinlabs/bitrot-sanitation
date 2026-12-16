@@ -24,6 +24,10 @@
 //! - **Session-start context** (FR-STAT-7): a session start renders the
 //!   context from stored rows ([`super::fyi`]) and stamps `last_fyi_at` in
 //!   the same transaction.
+//! - **Post-compaction context** (P21, T4 `SL-04`): `EventKind::Compacted`
+//!   renders tracked objects and blockers from stored rows ([`super::fyi`]),
+//!   stamps `last_fyi_at` on success, skips context fail-open on read failure,
+//!   and never starts a background refresh (`NFR-2`).
 //! - **Background refresh** (FR-STAT-6): when `session-start` is in
 //!   `evaluate.triggers` and the scope has a checked blocker to evaluate,
 //!   `after_commit` asks the [`RefreshPort`] to start the detached refresh.
@@ -755,10 +759,37 @@ impl HookDispatcher for HookHandler<'_> {
                 }
                 parent.id
             }
-            // Compaction keeps the session ID (no link); an OpenCode
-            // execution that ended leaves the session active (FR-HOOK-12);
-            // a subagent event naming one session as both ends links
-            // nothing.
+            EventKind::Compacted => {
+                // Compaction keeps the session ID (no link), re-injects
+                // bounded tracked-object and blocker context from stored rows
+                // (P21, T4 SL-04), and never starts a background refresh
+                // (NFR-2). A render failure skips context and `last_fyi_at`
+                // while committing `last_event_at`, matching session-start
+                // fail-open semantics.
+                let sid = self
+                    .touch(tx, h, &event.session, StartSource::Unknown, false, now)?
+                    .id;
+                match super::fyi::post_compact_fyi(tx, sid) {
+                    Err(e) => {
+                        skipped = Some(format!("{}: the post-compact context was skipped", e.code));
+                    }
+                    Ok(fyi) => {
+                        let newest = fyi
+                            .cleared
+                            .iter()
+                            .filter_map(|i| i.cleared_at.as_deref())
+                            .max();
+                        tx.set_last_fyi(sid, newest.filter(|t| *t > now).unwrap_or(now))?;
+                        if let Some(text) = fyi.render() {
+                            output = HookOutput::PostCompactContext(text);
+                        }
+                    }
+                }
+                sid
+            }
+            // An OpenCode execution that ended leaves the session active
+            // (FR-HOOK-12); a subagent event naming one session as both ends
+            // links nothing.
             _ => {
                 self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?
                     .id

@@ -21,13 +21,15 @@ pub mod refresh;
 pub mod sqlite;
 pub mod trash;
 
-pub use bitrot_sanitation_cli::BuildInfo;
+pub use bitrot_sanitation_cli::{BuildInfo, CAPABILITIES};
 
 /// Build facts for this binary.
 pub const BUILD_INFO: BuildInfo = BuildInfo {
     version: env!("CARGO_PKG_VERSION"),
     commit: env!("BROT_COMMIT"),
     built: env!("BROT_BUILT"),
+    schema_version: crate::sqlite::latest_version(),
+    capabilities: CAPABILITIES,
 };
 
 /// The SQLite library version linked into this binary (bundled; V7).

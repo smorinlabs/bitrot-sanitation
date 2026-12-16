@@ -63,7 +63,7 @@ pub fn migrations() -> Migrations<'static> {
 
 /// The schema version this binary migrates to.
 #[must_use]
-pub fn latest_version() -> usize {
+pub const fn latest_version() -> usize {
     6
 }
 

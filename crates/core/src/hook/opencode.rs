@@ -12,6 +12,7 @@
 //! | `execution-ended` | a `session.execution.*` event other than `started` | `interrupted` with `reason: "shutdown"`: session end; else one execution ended (FR-HOOK-12, 13) |
 //! | `session-deleted` | the `session.deleted` event (not captured) | session end, `deleted` |
 //! | `tool-after` | the `tool.execute.after` input | `shell` and `write` tool uses |
+//! | `post-compact` | a compaction event (`data.sessionID`) or hook input (`sessionID`) | compacted (re-injects bounded context via `{"context": …}`, P21) |
 //!
 //! The plugin may add a top-level `directory` (its `ctx.location.directory`)
 //! to a `tool-after` object; a relative `write` path is joined to it, and
@@ -40,6 +41,7 @@ pub const EVENTS: &[&str] = &[
     "execution-ended",
     "session-deleted",
     "tool-after",
+    "post-compact",
 ];
 
 /// Parse one object forwarded by the OpenCode plugin.
@@ -117,6 +119,13 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
             };
             (session, kind)
         }
+        "post-compact" => (
+            match json::opt_id(&v, "/data/sessionID")? {
+                Some(id) => id,
+                None => json::required_id(&v, "/sessionID")?,
+            },
+            EventKind::Compacted,
+        ),
         _ => {
             let session = json::required_id(&v, "/sessionID")?;
             match tool(&v, directory.as_ref())? {
