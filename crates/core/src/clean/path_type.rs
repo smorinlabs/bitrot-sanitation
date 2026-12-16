@@ -52,6 +52,16 @@ pub fn plan_clean(
         DeleteMode::Quarantine => Effect::Quarantine { root: root.clone() },
         DeleteMode::Hard => Effect::Unlink { root: root.clone() },
         DeleteMode::Trash => Effect::Trash { root: root.clone() },
+        other => {
+            return Err(BrotError::new(
+                ErrorCode::Usage,
+                format!(
+                    "delete mode '{}' is not valid for '{}' objects",
+                    other.as_str(),
+                    obj.locator.type_key
+                ),
+            ));
+        }
     };
     let captures = if mode == DeleteMode::Trash {
         Vec::new()

@@ -997,7 +997,7 @@ $ brot hook claude-code session-end < tests/fixtures/hooks/claude-code/SessionEn
 
 ---
 
-## [ ] Project P23: Selectable soft-delete modes beyond local files (`C-4`/`D-4`/`SK-21`/`SK-22`/`DEP-16`)
+## [x] Project P23: Selectable soft-delete modes beyond local files (`C-4`/`D-4`/`SK-21`/`SK-22`/`DEP-16`)
 **Goal/Requirement**: reopen `D-4` (owner authorization 2026-12-04, Q1.B) to support selectable soft-delete modes for non-file object types (`worktree`: `archive`, local `branch`: `backup-ref`, `pr`: `close` keeping branch) plus `brot object restore` for archived worktrees and backed-up branches.
 - Requirements: T4 `C-4`, `SK-21`, `SK-22`, `DEP-16`; CLI `FR-DEL-4`, `FR-DEL-10`, `FR-DEL-11`, design §6.2 & §9.5.
 - Worktree `archive` mode (`--mode archive` or `[delete.mode-by-type] worktree = "archive"`): before removing the linked worktree, pin HEAD under `refs/brot/backup/<object-id>` AND capture staged/unstaged diff patch plus any untracked files into a `brot`-managed archive bundle inside the quarantine area, recording an archive/quarantine row so `brot object restore <id>` recreates the worktree at its original path and reapplies the archived state (refusing with `BROT507` if the target path is occupied).
@@ -1011,16 +1011,16 @@ $ brot hook claude-code session-end < tests/fixtures/hooks/claude-code/SessionEn
 - Pre-tool raw-delete guard (P24).
 
 ### Tests & Tasks
-- [ ] [P23-TS01] Config and `--mode` resolution tests: valid modes per object type (`file`/`directory`: `quarantine`/`trash`/`hard`; `worktree`: `archive`/`hard`; local `branch`: `backup-ref`/`hard`; `pr`: `close`), invalid type/mode pairs fail with `BROT201`/`BROT203`
-- [ ] [P23-TS02] Worktree `archive` + `brot object restore` end-to-end test on real git (`slow`): captures HEAD backup ref, uncommitted diff, and untracked files; removes worktree; `brot object restore` recreates worktree and restores working tree state; refuses `BROT507` if path occupied
-- [ ] [P23-TS03] Local-branch `backup-ref` + `brot object restore` end-to-end test on real git: deletes local branch while keeping `refs/brot/backup/<id>`, `brot object restore` recreates branch at exact SHA and refuses `BROT507` if branch already exists
-- [ ] [P23-TS04] PR `close` mode test (fake `ForgePort`): closes open PR without deleting remote branch and records the preserved branch ref in plan/outcome JSON
-- [ ] [P23-TS05] Advertise `"soft-delete-modes"` in `brot --version -o json` `capabilities`
-- [ ] [P23-T01] Extend `DeleteMode` and `clean::mode::resolve` for `archive`, `backup-ref`, and `close` (`crates/core/src/clean/mode.rs`, `crates/core/src/config.rs`)
-- [ ] [P23-T02] Implement worktree archive capture & restore (`crates/core/src/clean/effects/worktree.rs`, `crates/core/src/service/quarantine.rs`, schema migration if archive metadata needs a column/table)
-- [ ] [P23-T03] Implement local-branch `backup-ref` restore and PR `close` (keep branch) mode handling (`crates/core/src/clean/effects/branch.rs`, `crates/core/src/clean/effects/pr.rs`, `crates/core/src/service/clean.rs`)
-- [ ] [P23-T04] Update `docs/design.md` (§6.2, §9.5, §13, §15), `docs/requirements.md` (note D-4 Phase 2 amendment), and the chain handoff ledger
-- [ ] Regression Test Status
+- [x] [P23-TS01] Config and `--mode` resolution tests: valid modes per object type (`file`/`directory`: `quarantine`/`trash`/`hard`; `worktree`: `archive`/`hard`; local `branch`: `backup-ref`/`hard`; `pr`: `close`), invalid type/mode pairs fail with `BROT201`/`BROT203` (`crates/core/src/config.rs`, `crates/core/src/clean/mode.rs`, `crates/core/src/clean/policy.rs`, `tests/clean_soft_delete_modes.rs`)
+- [x] [P23-TS02] Worktree `archive` + `brot object restore` end-to-end test on real git (`slow`): captures HEAD backup ref, uncommitted diff, and untracked files; removes worktree; `brot object restore` recreates worktree and restores working tree state; refuses `BROT507` if path occupied (`tests/clean_soft_delete_modes.rs::slow::p23_ts02_worktree_archive_and_restore_round_trip`)
+- [x] [P23-TS03] Local-branch `backup-ref` + `brot object restore` end-to-end test on real git: deletes local branch while keeping `refs/brot/backup/<id>`, `brot object restore` recreates branch at exact SHA and refuses `BROT507` if branch already exists (`tests/clean_soft_delete_modes.rs::p23_ts03_local_branch_backup_ref_and_restore`)
+- [x] [P23-TS04] PR `close` mode test (fake `ForgePort` + stub `gh`): closes open PR without deleting remote branch and records the preserved branch ref in plan/outcome JSON and `action_log` (`crates/core/src/clean/forge.rs`, `tests/clean_soft_delete_modes.rs::p23_ts04_pr_close_mode_preserves_head_branch`)
+- [x] [P23-TS05] Advertise `"soft-delete-modes"` in `brot --version -o json` `capabilities` (`crates/cli/src/lib.rs`, `tests/cli/main.rs`)
+- [x] [P23-T01] Extend `DeleteMode` and `clean::mode::resolve` for `archive`, `backup-ref`, and `close` (`crates/core/src/clean/mode.rs`, `crates/core/src/config.rs`, `crates/cli/src/commands.rs`)
+- [x] [P23-T02] Implement worktree archive capture & restore (`crates/core/src/clean/effects/worktree_archive.rs`, `crates/core/src/clean/effects/worktree.rs`, `crates/core/src/clean/git/removal.rs`, `crates/core/src/service/quarantine.rs`, `crates/core/src/clean/recovery.rs`, Migration 7 `src/migrations/007_soft_delete_modes.sql`)
+- [x] [P23-T03] Implement local-branch `backup-ref` restore and PR `close` (keep branch) mode handling (`crates/core/src/clean/effects/branch.rs`, `crates/core/src/clean/effects/pr.rs`, `crates/core/src/clean/git/branch.rs`, `crates/core/src/clean/forge.rs`, `crates/core/src/service/quarantine.rs`, `crates/core/src/service/clean.rs`, `src/adapters.rs`)
+- [x] [P23-T04] Update `docs/design.md` (§3.2, §6.2, §9.5, §13, §15), `docs/requirements.md` (note D-4 Phase 2 amendment), and the chain handoff ledger
+- [x] Regression Test Status: `make check`, `just all` (1,225 nextest tests + doctests + `cargo deny` + `no-tokio`), `just test-slow` (144 slow tests; 1,369 total passing), `just msrv` (Rust 1.96), companion skill `tests/hooks.py` (`ok replay (74 payloads)`, `ok stability`), and manual scratch worktree archive/restore + local-branch backup-ref/restore E2E all green.
 
 ### Automated Verification
 - `make check`, `just all`, and `just test-slow` pass (including real-git worktree archive/restore and branch backup-ref/restore tests)

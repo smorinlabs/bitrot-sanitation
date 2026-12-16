@@ -359,33 +359,57 @@ fn unmerged(
     }))
 }
 
-/// The `undo:` paste line, `git -C <common> branch <name> <backup>`,
-/// quoted as every other paste line is (`cloud::display_command`), and
-/// withheld by the same rule (P09-T11).
-fn undo_line(common: &str, name: &str, backup: &str) -> String {
-    let argv = ["git", "-C", common, "branch", name, backup].map(str::to_owned);
-    crate::cloud::display_command(&argv)
-        .unwrap_or_else(|| format!("git branch of {backup} ({})", crate::cloud::WITHHELD))
-}
-
-/// The plan: one `GitBranchDeleteLocal` at the tip read now, with the next
-/// free backup ref.
+/// The plan for a local branch with the selected delete mode (`backup-ref`
+/// by default; `hard` skips the backup ref, P23).
 ///
 /// # Errors
 /// `BROT103` when git fails; `BROT509` when the branch no longer exists.
 pub fn plan_clean(obj: &ObjectView<'_>, ports: &PlanPorts<'_>) -> Result<CleanPlan, BrotError> {
+    plan_clean_with_mode(obj, crate::config::DeleteMode::BackupRef, ports)
+}
+
+/// [`plan_clean`] for a specific [`DeleteMode`](crate::config::DeleteMode).
+///
+/// # Errors
+/// `BROT103` when git fails; `BROT509` when the branch no longer exists.
+pub fn plan_clean_with_mode(
+    obj: &ObjectView<'_>,
+    mode: crate::config::DeleteMode,
+    ports: &PlanPorts<'_>,
+) -> Result<CleanPlan, BrotError> {
     let b = LocalBranch::of(obj)?;
     let git = ports.check.git;
     let sha = tip(&b.common_dir, &b.full_ref, git)?.ok_or_else(|| gone(&b))?;
+    if mode == crate::config::DeleteMode::Hard {
+        return Ok(CleanPlan {
+            effects: vec![Effect::GitBranchDeleteLocal {
+                common_dir: b.common_dir.clone(),
+                branch_ref: b.full_ref.clone(),
+                sha,
+                backup_ref: None,
+            }],
+            roots: Vec::new(),
+            captures: Vec::new(),
+            git: Some(GitFootprint {
+                common_dir: b.common_dir.clone(),
+                refs: vec![b.full_ref],
+                worktree_dir: None,
+                admin_entry: None,
+                config_sections: vec![format!("branch.{}", b.name)],
+            }),
+            backup_refs: Vec::new(),
+            lists: PlanLists::default(),
+            mode: Some(crate::config::DeleteMode::Hard),
+        });
+    }
     let backup = refs::next_backup_ref(&b.common_dir, obj.id, git)?;
-    let common = b.common_dir.display().to_string();
-    let restore = undo_line(&common, &b.name, &backup);
+    let restore = format!("brot object restore {}", obj.id);
     Ok(CleanPlan {
         effects: vec![Effect::GitBranchDeleteLocal {
             common_dir: b.common_dir.clone(),
             branch_ref: b.full_ref.clone(),
             sha: sha.clone(),
-            backup_ref: backup.clone(),
+            backup_ref: Some(backup.clone()),
         }],
         roots: Vec::new(),
         captures: Vec::new(),
@@ -405,7 +429,7 @@ pub fn plan_clean(obj: &ObjectView<'_>, ports: &PlanPorts<'_>) -> Result<CleanPl
             restore_command: Some(restore),
             ..PlanLists::default()
         },
-        mode: None,
+        mode: Some(crate::config::DeleteMode::BackupRef),
     })
 }
 
@@ -424,29 +448,32 @@ mod tests {
     const COMMON: &str = "/r/.git";
     const REF: &str = "refs/heads/topic";
 
-    /// P09-T11: the `undo:` line is quoted as `run:` is, and withheld for
-    /// an argument outside printable ASCII (a newline, a non-ASCII letter).
+    /// P23: local branch `hard` mode plans deletion without a backup ref and
+    /// without a restore command.
     #[test]
-    fn the_undo_line_uses_the_paste_line_quoting() {
+    fn hard_mode_plans_branch_deletion_without_backup_ref() {
+        let w = merged_world();
+        let loc = locator();
+        let obj = ObjectView {
+            id: ObjectId(1),
+            locator: &loc,
+            stored: Status::Active,
+            commands: &crate::model::ObjectCommands::NONE,
+        };
+        let plan =
+            plan_clean_with_mode(&obj, crate::config::DeleteMode::Hard, &w.plan_ports()).unwrap();
+        assert_eq!(plan.mode, Some(crate::config::DeleteMode::Hard));
+        assert!(plan.backup_refs.is_empty());
+        assert_eq!(plan.lists.restore_command, None);
         assert_eq!(
-            undo_line("/r/my repo/.git", "it's", "refs/brot/backup/1/1"),
-            "git -C '/r/my repo/.git' branch 'it'\\''s' refs/brot/backup/1/1"
+            plan.effects,
+            [Effect::GitBranchDeleteLocal {
+                common_dir: COMMON.into(),
+                branch_ref: REF.into(),
+                sha: sha('a'),
+                backup_ref: None,
+            }]
         );
-        assert_eq!(
-            undo_line("/r/.git", "a=b~c", "refs/brot/backup/1/1"),
-            "git -C /r/.git branch 'a=b~c' refs/brot/backup/1/1"
-        );
-        for common in ["/r/caf\u{e9}/.git", "/r/a\nb/.git"] {
-            let line = undo_line(common, "topic", "refs/brot/backup/1/1");
-            assert_eq!(
-                line,
-                format!(
-                    "git branch of refs/brot/backup/1/1 ({})",
-                    crate::cloud::WITHHELD
-                ),
-                "{common:?}"
-            );
-        }
     }
 
     fn sha(c: char) -> String {
@@ -567,17 +594,17 @@ mod tests {
                 common_dir: COMMON.into(),
                 branch_ref: REF.into(),
                 sha: sha('a'),
-                backup_ref: "refs/brot/backup/1/1".into(),
+                backup_ref: Some("refs/brot/backup/1/1".into()),
             }]
         );
         let git = plan.git.as_ref().unwrap();
         assert_eq!(git.refs, ["refs/brot/backup/1/1", REF]);
         assert_eq!(git.config_sections, ["branch.topic"]);
         assert_eq!(plan.backup_refs[0].target, sha('a'));
-        assert_eq!(plan.mode, None);
+        assert_eq!(plan.mode, Some(crate::config::DeleteMode::BackupRef));
         assert_eq!(
             plan.lists.restore_command.as_deref(),
-            Some("git -C /r/.git branch topic refs/brot/backup/1/1")
+            Some("brot object restore obj_1")
         );
         let merge = w
             .git_run

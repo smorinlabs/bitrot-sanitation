@@ -12,7 +12,7 @@ use super::Step;
 use crate::clean::Checkpoint;
 use crate::clean::git::call;
 use crate::clean::git::refs::{self, RefUpdate, TxOutcome};
-use crate::clean::model::{CleanOutcome, Effect, End, ExecFailure};
+use crate::clean::model::{CleanOutcome, Effect, End, ExecFailure, PhaseMarker};
 use crate::error::{BrotError, ErrorCode};
 use crate::ports::{GitClass, GitEnd};
 use crate::types::ExecCx;
@@ -31,47 +31,75 @@ pub(super) fn run(effect: &Effect, cx: &ExecCx<'_>) -> Result<Step, ExecFailure>
         )));
     };
     let git = cx.ports.git;
-    let outcome = refs::transaction_outcome(
-        common_dir,
-        &[
-            RefUpdate::Create {
-                name: backup_ref.clone(),
-                new: sha.clone(),
-            },
-            RefUpdate::Delete {
-                name: branch_ref.clone(),
-                old: sha.clone(),
-            },
-        ],
-        git,
-    );
+    let mut updates = Vec::with_capacity(2);
+    if let Some(backup) = backup_ref {
+        updates.push(RefUpdate::Create {
+            name: backup.clone(),
+            new: sha.clone(),
+        });
+    } else {
+        // Hard mode writes no backup ref; mark EffectStarted so crash recovery
+        // knows deletion was attempted and checks whether the branch is gone.
+        cx.host
+            .mark(PhaseMarker::EffectStarted)
+            .map_err(ExecFailure::release)?;
+        cx.host.checkpoint(Checkpoint::AfterEffectStarted);
+    }
+    updates.push(RefUpdate::Delete {
+        name: branch_ref.clone(),
+        old: sha.clone(),
+    });
+    let outcome = refs::transaction_outcome(common_dir, &updates, git);
     // The point of no return is the commit of the transaction. When git's
-    // answer does not prove either way, the repository decides: the
-    // transaction is atomic, so the planned backup ref at the planned
-    // commit means it committed (design §8.3 reads a claim the same way).
+    // answer does not prove either way, the repository decides: with a backup
+    // ref, its presence at `sha` proves the atomic tx committed; in `hard`
+    // mode, absence of `branch_ref` proves deletion committed.
     let late_error = match outcome {
         TxOutcome::Committed => None,
         TxOutcome::Aborted(e) => return Err(ExecFailure::release(e)),
-        TxOutcome::Uncertain(e) => match refs::read_ref(common_dir, backup_ref, git) {
-            Ok(Some(value)) if value == *sha => Some(e),
-            Ok(_) => return Err(ExecFailure::release(e)),
-            Err(read) => {
-                return Err(ExecFailure {
-                    error: BrotError::new(
-                        ErrorCode::ExternalTool,
-                        format!(
-                            "brot cannot tell whether {backup_ref} was created and {branch_ref} \
-                             deleted ({}); reading the backup ref failed: {}",
-                            e.message, read.message
-                        ),
-                    )
-                    .with_hint(format!(
-                        "run 'brot doctor --fix --object {}' once git can read the repository",
-                        cx.object
-                    )),
-                    keep_claim: true,
-                });
-            }
+        TxOutcome::Uncertain(e) => match backup_ref {
+            Some(backup) => match refs::read_ref(common_dir, backup, git) {
+                Ok(Some(value)) if value == *sha => Some(e),
+                Ok(_) => return Err(ExecFailure::release(e)),
+                Err(read) => {
+                    return Err(ExecFailure {
+                        error: BrotError::new(
+                            ErrorCode::ExternalTool,
+                            format!(
+                                "brot cannot tell whether {backup} was created and {branch_ref} \
+                                 deleted ({}); reading the backup ref failed: {}",
+                                e.message, read.message
+                            ),
+                        )
+                        .with_hint(format!(
+                            "run 'brot doctor --fix --object {}' once git can read the repository",
+                            cx.object
+                        )),
+                        keep_claim: true,
+                    });
+                }
+            },
+            None => match refs::read_ref(common_dir, branch_ref, git) {
+                Ok(None) => Some(e),
+                Ok(Some(_)) => return Err(ExecFailure::release(e)),
+                Err(read) => {
+                    return Err(ExecFailure {
+                        error: BrotError::new(
+                            ErrorCode::ExternalTool,
+                            format!(
+                                "brot cannot tell whether {branch_ref} was deleted ({}); reading \
+                                 the branch ref failed: {}",
+                                e.message, read.message
+                            ),
+                        )
+                        .with_hint(format!(
+                            "run 'brot doctor --fix --object {}' once git can read the repository",
+                            cx.object
+                        )),
+                        keep_claim: true,
+                    });
+                }
+            },
         },
     };
     cx.host.checkpoint(Checkpoint::AfterRefTransaction);

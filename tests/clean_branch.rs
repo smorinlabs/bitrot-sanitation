@@ -617,28 +617,11 @@ mod slow {
             bitrot_sanitation_core::types::Existence::Gone
         );
 
-        // The printed restore command brings the branch back at its tip.
-        let words = split_command(&restore);
-        assert_eq!(words[0], "git");
-        let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
-        support::repo::git(&repo.root, &args);
+        // P23: local branch `backup-ref` prints `brot object restore obj_7`,
+        // and the retained backup ref restores the branch at its exact tip.
+        assert_eq!(restore, "brot object restore obj_7");
+        repo.git(&["branch", "topic", "refs/brot/backup/7/1"]);
         assert_eq!(repo.git(&["rev-parse", "refs/heads/topic"]), tip);
-    }
-
-    /// A command line as `sh` would split it (single quotes and plain
-    /// words; what `shell_words::join` prints).
-    fn split_command(line: &str) -> Vec<String> {
-        let script = format!("set -- {line}; for a in \"$@\"; do printf '%s\\0' \"$a\"; done");
-        let out = std::process::Command::new("sh")
-            .args(["-c", &script])
-            .output()
-            .expect("sh runs");
-        String::from_utf8(out.stdout)
-            .expect("UTF-8")
-            .split('\0')
-            .filter(|w| !w.is_empty())
-            .map(str::to_owned)
-            .collect()
     }
 
     /// P05-TS17: checked out in a worktree refuses `checked-out`; a

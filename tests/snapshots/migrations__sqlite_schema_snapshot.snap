@@ -74,16 +74,16 @@ CREATE TABLE blockers (
 ) STRICT;
 
 -- table clean_claims
-CREATE TABLE clean_claims (         -- §9 step 10a; one row per object in `cleaning`
-  object_id    INTEGER PRIMARY KEY REFERENCES objects(id),
-  leader_id    INTEGER NOT NULL REFERENCES objects(id),  -- the object named on the command line (its own ID for that object); claim group, §9 step 10a
-  prior_status TEXT NOT NULL CHECK (prior_status IN ('active','ready','gone')),  -- restored by a release; 'gone' only for a stale worktree entry
-  prior_reason TEXT NOT NULL,
-  session_id   INTEGER REFERENCES sessions(id),     -- the claiming session; NULL for human / unattributed
-  mode         TEXT CHECK (mode IN ('quarantine','trash','hard')),  -- NULL for types without a delete mode
-  backup_ref   TEXT,                -- the planned refs/brot/backup/<obj-id>/<k>, for git types (§6.2)
-  effect_started_at TEXT,           -- phase marker: before `git worktree remove` or `trash::delete` (§9 step 10c)
-  created_at   TEXT NOT NULL
+CREATE TABLE "clean_claims" (
+  object_id         INTEGER PRIMARY KEY REFERENCES objects(id),
+  leader_id         INTEGER NOT NULL REFERENCES objects(id),
+  prior_status      TEXT NOT NULL CHECK (prior_status IN ('active','ready','gone')),
+  prior_reason      TEXT NOT NULL,
+  session_id        INTEGER REFERENCES sessions(id),
+  mode              TEXT CHECK (mode IN ('quarantine','trash','hard','archive','backup-ref','close')),
+  backup_ref        TEXT,
+  effect_started_at TEXT,
+  created_at        TEXT NOT NULL
 ) STRICT;
 
 -- table hook_events

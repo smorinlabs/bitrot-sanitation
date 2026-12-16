@@ -27,12 +27,16 @@ pub enum ClaimKind {
         /// `hard`.
         hard: bool,
     },
-    /// `git worktree remove` (the stale-entry plan included).
+    /// `git worktree remove` (default or `hard`, stale-entry plan included).
     Worktree,
+    /// Worktree `archive` mode: central archive bundle + `git worktree remove`.
+    WorktreeArchive,
     /// `trash` of a `file` or `directory`.
     Trash,
-    /// A local branch's `update-ref` transaction.
+    /// A local branch's `update-ref` transaction with a backup ref.
     LocalBranch,
+    /// A local branch's `hard` `update-ref` deletion (no backup ref; uses `effect_started_at`).
+    LocalBranchHard,
     /// `pr` (`gh pr close`) and `custom` (`MarkOnly`): no marker.
     MarkOrClose,
 }
@@ -52,7 +56,9 @@ pub fn claim_kind(
         }
         ("file" | "directory", Some(DeleteMode::Hard)) => Some(ClaimKind::Capture { hard: true }),
         ("file" | "directory", Some(DeleteMode::Trash)) => Some(ClaimKind::Trash),
+        ("worktree", Some(DeleteMode::Archive)) => Some(ClaimKind::WorktreeArchive),
         ("worktree", _) => Some(ClaimKind::Worktree),
+        ("branch", Some(DeleteMode::Hard)) if !remote_branch => Some(ClaimKind::LocalBranchHard),
         ("branch", _) if !remote_branch => Some(ClaimKind::LocalBranch),
         ("pr" | "custom", _) => Some(ClaimKind::MarkOrClose),
         _ => None,
@@ -327,16 +333,19 @@ fn cleaning(f: &Facts) -> Decision {
     match (f.claim, pending) {
         (Some(c), Some(r)) => match c.kind {
             Some(ClaimKind::Capture { hard }) => capture(f, r, ReleaseTo::Prior, hard),
+            Some(ClaimKind::WorktreeArchive) => worktree_archive(f, c, r),
             Some(_) => Act(Action::Anomaly(
                 "a pending row on a claim that captures nothing",
             )),
             None => Act(no_plan),
         },
         (Some(c), None) => match c.kind {
-            Some(ClaimKind::Capture { .. }) => Act(Action::EndNeedsValidation {
-                reason: NO_QUARANTINE_ROW,
-                report_attempt_dirs: true,
-            }),
+            Some(ClaimKind::Capture { .. } | ClaimKind::WorktreeArchive) => {
+                Act(Action::EndNeedsValidation {
+                    reason: NO_QUARANTINE_ROW,
+                    report_attempt_dirs: true,
+                })
+            }
             Some(kind) => other(f, c, kind),
             None => Act(no_plan),
         },
@@ -376,6 +385,29 @@ fn capture(f: &Facts, r: RowFacts, to: ReleaseTo, hard: bool) -> Decision {
     }
 }
 
+/// Recovery of a worktree `archive` claim (`pending` row + `effect_started_at`).
+fn worktree_archive(f: &Facts, c: ClaimFacts, r: RowFacts) -> Decision {
+    if r.restore_started {
+        return Act(Action::Anomaly("a pending row with restore_started_at"));
+    }
+    if !c.effect_started {
+        return Act(Action::Release {
+            to: ReleaseTo::Prior,
+        });
+    }
+    match f.worktree_listed {
+        None => Need(Probe::WorktreeListed),
+        Some(RepoProbe::Unreadable) => Act(Action::Report(Stuck::RepositoryUnreadable)),
+        Some(RepoProbe::Yes) => Act(Action::Report(Stuck::WorktreeStillListed)),
+        Some(RepoProbe::No) if r.verified => Act(Action::FinishQuarantined {
+            hard_not_started: false,
+        }),
+        Some(RepoProbe::No) => Act(Action::Anomaly(
+            "a removed worktree archive without a verified archive row",
+        )),
+    }
+}
+
 /// The "Other claims" table.
 fn other(f: &Facts, c: ClaimFacts, kind: ClaimKind) -> Decision {
     let release = Act(Action::Release {
@@ -407,8 +439,16 @@ fn other(f: &Facts, c: ClaimFacts, kind: ClaimKind) -> Decision {
             Some(RepoProbe::Yes) => Act(Action::FinishCleaned),
             Some(RepoProbe::No) => release,
         },
+        ClaimKind::LocalBranchHard if !c.effect_started => release,
+        ClaimKind::LocalBranchHard => match f.located {
+            None => Need(Probe::Locate),
+            Some(Located::Gone) => Act(Action::FinishCleaned),
+            Some(Located::NotGone) => release,
+        },
         ClaimKind::MarkOrClose => release,
-        ClaimKind::Capture { .. } => Act(Action::Anomaly("a capture claim without its row")),
+        ClaimKind::Capture { .. } | ClaimKind::WorktreeArchive => {
+            Act(Action::Anomaly("a capture claim without its row"))
+        }
     }
 }
 

@@ -78,6 +78,9 @@ pub struct PlanView {
     /// How to undo it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restore_command: Option<String>,
+    /// Remote head branch preserved by PR `close` mode (P23).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preserved_branch: Option<String>,
     /// Every collected refusal (stages 4 and 6b).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refusals: Vec<RefusalView>,
@@ -178,6 +181,20 @@ pub fn effect_view(e: &Effect) -> Value {
             "common_dir": p(common_dir),
             "refs": refs.iter().map(|r| format!("{} -> {}", r.name, r.target)).collect::<Vec<_>>(),
         }),
+        Effect::GitWorktreeArchive {
+            common_dir,
+            path,
+            head,
+            branch,
+            backup_refs,
+        } => json!({
+            "effect": e.name(),
+            "common_dir": p(common_dir),
+            "path": p(path),
+            "head": head,
+            "branch": branch,
+            "backup_refs": backup_refs.iter().map(|r| format!("{} -> {}", r.name, r.target)).collect::<Vec<_>>(),
+        }),
         Effect::GitWorktreeRemove {
             common_dir,
             path,
@@ -202,7 +219,18 @@ pub fn effect_view(e: &Effect) -> Value {
             "sha": sha,
             "backup_ref": backup_ref,
         }),
-        Effect::GhPrClose { url } => json!({ "effect": e.name(), "url": url }),
+        Effect::GhPrClose {
+            url,
+            preserved_branch,
+        } => match preserved_branch {
+            Some(branch) => json!({
+                "effect": e.name(),
+                "url": url,
+                "keep_branch": true,
+                "preserved_branch": branch,
+            }),
+            None => json!({ "effect": e.name(), "url": url, "keep_branch": true }),
+        },
         Effect::MarkOnly => json!({ "effect": e.name() }),
         // One line that, pasted into sh, bash or zsh, runs exactly `argv`;
         // `null` when no such line can show it (design §11).
@@ -297,6 +325,7 @@ pub fn build(v: &ViewInput<'_>) -> PlanView {
         staged: lists.staged.clone(),
         submodule_commits: lists.submodule_commits.clone(),
         restore_command: lists.restore_command.clone(),
+        preserved_branch: lists.preserved_branch.clone(),
         refusals: v
             .collected
             .iter()
@@ -392,6 +421,9 @@ pub fn lines(p: &PlanView) -> Vec<String> {
     if let Some(r) = &p.restore_command {
         out.push(format!("  undo: {r}"));
     }
+    if let Some(b) = &p.preserved_branch {
+        out.push(format!("  preserved branch: {b}"));
+    }
     for r in &p.refusals {
         let state = if r.cleared { "cleared" } else { "not cleared" };
         out.push(format!(
@@ -448,7 +480,10 @@ fn backup_base(plan: &CleanPlan) -> Option<String> {
         .map(|r| r.name.as_str())
         .or_else(|| {
             plan.effects.iter().find_map(|e| match e {
-                Effect::GitBranchDeleteLocal { backup_ref, .. } => Some(backup_ref.as_str()),
+                Effect::GitBranchDeleteLocal {
+                    backup_ref: Some(r),
+                    ..
+                } => Some(r.as_str()),
                 _ => None,
             })
         })?;
@@ -475,7 +510,13 @@ pub fn renumber_backups(before: &mut CleanPlan, now: &CleanPlan) {
     for e in &mut before.effects {
         match e {
             Effect::GitBackupRefs { refs, .. } => refs.iter_mut().for_each(|r| f(&mut r.name)),
-            Effect::GitBranchDeleteLocal { backup_ref, .. } => f(backup_ref),
+            Effect::GitWorktreeArchive { backup_refs, .. } => {
+                backup_refs.iter_mut().for_each(|r| f(&mut r.name));
+            }
+            Effect::GitBranchDeleteLocal {
+                backup_ref: Some(r),
+                ..
+            } => f(r),
             _ => {}
         }
     }

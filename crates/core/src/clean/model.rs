@@ -337,6 +337,8 @@ pub struct PlanLists {
     pub submodule_commits: Vec<String>,
     /// How to undo: `brot object restore obj_<id>` or a `git` command.
     pub restore_command: Option<String>,
+    /// Remote head branch name preserved when closing a PR (`pr` `close` mode, P23).
+    pub preserved_branch: Option<String>,
 }
 
 /// One effect of a plan, P05's set only (design §9.1 step 10c). The
@@ -366,6 +368,21 @@ pub enum Effect {
         /// The refs, with the values that were walked.
         refs: Vec<BackupRef>,
     },
+    /// Archive a linked worktree's HEAD backup ref, uncommitted staged/unstaged
+    /// diff patches, and untracked files into the central quarantine area
+    /// before removing the worktree (`worktree` `archive` mode, P23).
+    GitWorktreeArchive {
+        /// The common git directory.
+        common_dir: PathBuf,
+        /// The worktree path.
+        path: PathBuf,
+        /// Worktree `HEAD` commit SHA, or `None` on an unborn branch.
+        head: Option<String>,
+        /// Checked-out branch (`refs/heads/<name>`), or `None` when detached.
+        branch: Option<String>,
+        /// The backup refs written by the preceding `GitBackupRefs` effect.
+        backup_refs: Vec<BackupRef>,
+    },
     /// `git worktree remove [--force] <path>`.
     GitWorktreeRemove {
         /// The common git directory.
@@ -377,9 +394,10 @@ pub enum Effect {
         /// The stale-entry plan (§6.2): never `--force`.
         stale_entry: bool,
     },
-    /// One `update-ref --stdin` transaction creating the backup ref and
-    /// deleting exactly `refs/heads/<name>` at `sha`; then the config
-    /// section, best effort.
+    /// One `update-ref --stdin` transaction deleting `refs/heads/<name>` at
+    /// `sha` (without following a symbolic ref), and when `backup_ref` is
+    /// `Some`, atomically creating the backup ref in the same transaction;
+    /// then `branch.<name>` config removal, best effort.
     GitBranchDeleteLocal {
         /// The common git directory.
         common_dir: PathBuf,
@@ -387,13 +405,16 @@ pub enum Effect {
         branch_ref: String,
         /// The SHA it must still point at.
         sha: String,
-        /// The backup ref created in the same transaction.
-        backup_ref: String,
+        /// The backup ref created in the same transaction (`None` in `hard` mode).
+        backup_ref: Option<String>,
     },
-    /// `gh pr close <url>`.
+    /// `gh pr close <url>` (without `--delete-branch`, preserving the remote
+    /// head branch).
     GhPrClose {
         /// The canonical PR URL.
         url: String,
+        /// The remote head branch preserved by closing without branch deletion.
+        preserved_branch: Option<String>,
     },
     /// A recorded clean, no effect on anything.
     MarkOnly,
@@ -415,6 +436,7 @@ impl Effect {
             Effect::Unlink { .. } => "Unlink",
             Effect::Trash { .. } => "Trash",
             Effect::GitBackupRefs { .. } => "GitBackupRefs",
+            Effect::GitWorktreeArchive { .. } => "GitWorktreeArchive",
             Effect::GitWorktreeRemove { .. } => "GitWorktreeRemove",
             Effect::GitBranchDeleteLocal { .. } => "GitBranchDeleteLocal",
             Effect::GhPrClose { .. } => "GhPrClose",

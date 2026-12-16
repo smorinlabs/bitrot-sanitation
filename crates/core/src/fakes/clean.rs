@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use crate::clean::{Checkpoint, PhaseMarker, TypeCheck};
 use crate::error::{BrotError, ErrorCode};
 use crate::ports::{
-    CheckpointPort, ForgeEffects, ForgeFailure, LockGuard, LockMode, LockName, LockPort, PrState,
-    SignalDeferral, SignalPort, TokenPort, TrashPort,
+    CheckpointPort, ForgeEffects, ForgeFailure, LockGuard, LockMode, LockName, LockPort, PrInfo,
+    PrState, SignalDeferral, SignalPort, TokenPort, TrashPort,
 };
 use crate::types::ExecHost;
 
@@ -309,10 +309,12 @@ impl TrashPort for FakeTrash {
     }
 }
 
-/// PR states by URL; `pr_close` closes an open PR. Every call is logged.
+/// PR states by URL; `pr_close` closes an open PR without removing its
+/// recorded remote head branch. Every call is logged.
 #[derive(Debug, Default)]
 pub struct FakeForgeEffects {
     states: Mutex<BTreeMap<String, PrState>>,
+    head_refs: Mutex<BTreeMap<String, String>>,
     failure: Mutex<Option<ForgeFailure>>,
     calls: Mutex<Vec<(String, String)>>,
 }
@@ -331,6 +333,26 @@ impl FakeForgeEffects {
             .expect("fake forge effects")
             .insert(url.to_owned(), state);
         self
+    }
+
+    /// Set the state and remote head branch name (`headRefName`) of the PR at `url`.
+    pub fn pr_with_head_ref(&self, url: &str, state: PrState, head_ref: &str) -> &Self {
+        self.pr(url, state);
+        self.head_refs
+            .lock()
+            .expect("fake forge effects")
+            .insert(url.to_owned(), head_ref.to_owned());
+        self
+    }
+
+    /// The preserved remote head branch recorded for `url`, if any.
+    #[must_use]
+    pub fn head_ref(&self, url: &str) -> Option<String> {
+        self.head_refs
+            .lock()
+            .expect("fake forge effects")
+            .get(url)
+            .cloned()
     }
 
     /// Make every later call fail with `failure`.
@@ -366,6 +388,12 @@ impl ForgeEffects for FakeForgeEffects {
             .get(url)
             .copied()
             .ok_or_else(|| ForgeFailure::Tool(format!("no pull request found for {url}")))
+    }
+
+    fn pr_info(&self, url: &str) -> Result<PrInfo, ForgeFailure> {
+        let state = self.pr_view(url)?;
+        let head_ref = self.head_ref(url);
+        Ok(PrInfo { state, head_ref })
     }
 
     fn pr_close(&self, url: &str) -> Result<(), ForgeFailure> {

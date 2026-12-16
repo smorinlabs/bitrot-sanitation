@@ -49,7 +49,7 @@ mod slow {
         let list = w.svc().quarantine_list(&w.ports()).expect("test step");
         assert_eq!(list[0].area, AreaKind::BesideItem);
         let r = restore(&w, id).expect("test step");
-        assert_eq!(r.area, AreaKind::BesideItem);
+        assert_eq!(r.area, Some(AreaKind::BesideItem));
         assert_eq!(
             std::fs::read(dir.join("job/sub/x")).expect("test step"),
             b"x"

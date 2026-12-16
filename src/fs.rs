@@ -310,18 +310,37 @@ impl FsMutPort for SystemFsAt {
     }
 
     fn create_file_at(&self, dir: DirId, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+        self.create_file_mode_at(dir, name, bytes, 0o644)
+    }
+
+    fn create_file_mode_at(
+        &self,
+        dir: DirId,
+        name: &OsStr,
+        bytes: &[u8],
+        mode: u32,
+    ) -> io::Result<()> {
+        let bits = raw_mode(mode & 0o777);
         let fd = self.with(dir, |d| {
             rustix::fs::openat(
                 d,
                 name,
                 OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::from_raw_mode(0o644),
+                Mode::from_raw_mode(bits),
             )
             .map_err(io_err)
         })?;
+        // Apply exact permission bits unaffected by umask (preserves +x on restored scripts).
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(bits)).map_err(io_err)?;
         let mut file = std::fs::File::from(fd);
         file.write_all(bytes)?;
         flush(&OwnedFd::from(file))
+    }
+
+    fn symlink_at(&self, dir: DirId, name: &OsStr, target: &OsStr) -> io::Result<()> {
+        self.with(dir, |d| {
+            rustix::fs::symlinkat(target, d, name).map_err(io_err)
+        })
     }
 
     fn rename_excl(

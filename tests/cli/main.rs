@@ -111,6 +111,10 @@ fn version_json_has_version_commit_built_schema_and_capabilities() {
         caps.contains(&"cleanup-policy"),
         "missing cleanup-policy in {caps:?}"
     );
+    assert!(
+        caps.contains(&"soft-delete-modes"),
+        "missing soft-delete-modes in {caps:?}"
+    );
 }
 
 #[test]

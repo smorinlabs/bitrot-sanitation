@@ -11,6 +11,7 @@ mod quarantine;
 mod trash;
 mod unlink;
 mod worktree;
+pub(crate) mod worktree_archive;
 
 use super::model::{ApprovedPlan, CleanOutcome, Effect, ExecFailure};
 use crate::types::ExecCx;
@@ -46,9 +47,13 @@ pub fn run(plan: &ApprovedPlan, cx: &ExecCx<'_>) -> Result<CleanOutcome, ExecFai
             Effect::Unlink { root } => unlink::run(root, plan, cx)?,
             Effect::Trash { root } => trash::run(root, plan, cx)?,
             Effect::GitBackupRefs { .. } => git_refs::run(effect, cx)?,
+            Effect::GitWorktreeArchive { .. } => worktree_archive::run(effect, plan, cx)?,
             Effect::GitWorktreeRemove { .. } => worktree::run(effect, plan, cx)?,
             Effect::GitBranchDeleteLocal { .. } => branch::run(effect, cx)?,
-            Effect::GhPrClose { url } => pr::run(url, cx)?,
+            Effect::GhPrClose {
+                url,
+                preserved_branch,
+            } => pr::run(url, preserved_branch.as_deref(), cx)?,
         };
         match step {
             Step::Done(detail) => {
@@ -65,11 +70,13 @@ pub fn run(plan: &ApprovedPlan, cx: &ExecCx<'_>) -> Result<CleanOutcome, ExecFai
     })
 }
 
-/// How a plan whose last effect is `effect` ends, when it ran in full.
+/// How a plan whose effects include `effect` ends, when it ran in full.
 const fn effect_end(effect: &Effect) -> Option<super::End> {
     match effect {
-        Effect::PrintCommand { .. } => None,
-        Effect::Quarantine { .. } => Some(super::End::Quarantined),
+        Effect::PrintCommand { .. } | Effect::GitBackupRefs { .. } => None,
+        Effect::Quarantine { .. } | Effect::GitWorktreeArchive { .. } => {
+            Some(super::End::Quarantined)
+        }
         Effect::Unlink { .. } => Some(super::End::Purged),
         _ => Some(super::End::Cleaned),
     }

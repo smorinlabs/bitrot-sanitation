@@ -330,15 +330,21 @@ pub enum ObjectCmd {
     },
 }
 
-/// Delete modes (design §9.5; FR-DEL-10).
+/// Delete modes (design §9.5; FR-DEL-10, P23).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ModeArg {
-    /// Move into the quarantine area (the default)
+    /// Move a local file or directory into the quarantine area
     Quarantine,
-    /// Move to the Trash (macOS)
+    /// Move a local file or directory to the Trash (macOS)
     Trash,
-    /// Delete outright, after a verified capture
+    /// Delete outright (files/dirs after verified capture; worktrees/branches without backup)
     Hard,
+    /// Archive a linked worktree (HEAD backup ref, patches, untracked files) before removing it
+    Archive,
+    /// Delete a local branch while retaining a `refs/brot/backup/<id>/<n>` ref for restore
+    BackupRef,
+    /// Close an open PR without deleting its remote head branch
+    Close,
 }
 
 impl From<ModeArg> for DeleteMode {
@@ -347,6 +353,9 @@ impl From<ModeArg> for DeleteMode {
             ModeArg::Quarantine => DeleteMode::Quarantine,
             ModeArg::Trash => DeleteMode::Trash,
             ModeArg::Hard => DeleteMode::Hard,
+            ModeArg::Archive => DeleteMode::Archive,
+            ModeArg::BackupRef => DeleteMode::BackupRef,
+            ModeArg::Close => DeleteMode::Close,
         }
     }
 }
@@ -361,7 +370,7 @@ pub struct CleanArgs {
     /// Object IDs (obj_<n>), cleaned one after another
     #[arg(required = true, value_parser = object_id)]
     pub ids: Vec<ObjectId>,
-    /// quarantine, trash, or hard (file and directory objects only)
+    /// Delete mode per type: quarantine|trash|hard (files/dirs), archive|hard (worktrees), backup-ref|hard (local branches), close (PRs)
     #[arg(long, value_enum)]
     pub mode: Option<ModeArg>,
     /// Print the plan and every refusal; change nothing

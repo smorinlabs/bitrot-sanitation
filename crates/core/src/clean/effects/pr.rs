@@ -16,12 +16,27 @@ use crate::clean::model::{CleanOutcome, End, ExecFailure};
 use crate::ports::{ForgeFailure, PrState};
 use crate::types::ExecCx;
 
-pub(super) fn run(url: &str, cx: &ExecCx<'_>) -> Result<Step, ExecFailure> {
+pub(super) fn run(
+    url: &str,
+    preserved_branch: Option<&str>,
+    cx: &ExecCx<'_>,
+) -> Result<Step, ExecFailure> {
+    let detail_json = || match preserved_branch {
+        Some(branch) => serde_json::json!({
+            "closed": url,
+            "keep_branch": true,
+            "preserved_branch": branch,
+        }),
+        None => serde_json::json!({
+            "closed": url,
+            "keep_branch": true,
+        }),
+    };
     let forge = cx.ports.forge;
     let failure = match forge.pr_close(url) {
         Ok(()) => {
             cx.host.checkpoint(Checkpoint::AfterPrClose);
-            return Ok(Step::Done(serde_json::json!({ "closed": url })));
+            return Ok(Step::Done(detail_json()));
         }
         Err(f) => f,
     };
@@ -35,7 +50,7 @@ pub(super) fn run(url: &str, cx: &ExecCx<'_>) -> Result<Step, ExecFailure> {
             end: Some(End::Cleaned),
             exit: Some(error),
             detail: serde_json::json!({
-                "effects": [{ "effect": "GhPrClose", "detail": { "closed": url } }],
+                "effects": [{ "effect": "GhPrClose", "detail": detail_json() }],
             }),
         })),
         // Recovery would only release too (design §8.3: the next clean

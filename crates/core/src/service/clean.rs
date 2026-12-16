@@ -184,12 +184,17 @@ impl CleanReport {
 pub struct Restored {
     /// The object.
     pub id: ObjectId,
-    /// The row that was restored.
-    pub item: QuarantineItemId,
-    /// Where the item is again.
+    /// The quarantine row that was restored (`None` for local-branch `backup-ref` restore).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<QuarantineItemId>,
+    /// Where the item (or branch ref) is again.
     pub original_path: String,
-    /// The area it came from.
-    pub area: AreaKind,
+    /// The quarantine area it came from (`None` for local-branch `backup-ref` restore).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area: Option<AreaKind>,
+    /// The retained git backup ref used to restore a worktree archive or local branch (`P23`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_ref: Option<String>,
 }
 
 impl Services<'_> {
