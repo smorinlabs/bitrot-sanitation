@@ -354,7 +354,9 @@ fn effect_phrase(name: &str) -> Option<&'static str> {
         "Unlink" => "delete permanently after a verified capture",
         "Trash" => "move to the macOS Trash",
         "GitBackupRefs" => "pin backup refs under refs/brot/backup/",
-        "GitWorktreeArchive" => "archive the worktree (HEAD backup ref, patches, untracked files)",
+        "GitWorktreeArchive" => {
+            "archive the worktree (HEAD backup ref, patches, untracked files except ignored ones)"
+        }
         "GitWorktreeRemove" => "remove the worktree",
         "GitBranchDeleteLocal" => "delete the local branch",
         "GhPrClose" => "close the pull request (its head branch is kept)",
@@ -922,6 +924,18 @@ mod tests {
             assert!(effect_phrase(n).is_some(), "{n}");
         }
         assert!(effect_phrase("PrintCommand").is_none());
+    }
+
+    /// Final review W7: the archive keeps untracked files but not ignored
+    /// ones, so the effect says so.
+    #[test]
+    fn archive_effect_says_ignored_files_are_not_kept() {
+        assert_eq!(
+            effect_phrase("GitWorktreeArchive"),
+            Some(
+                "archive the worktree (HEAD backup ref, patches, untracked files except ignored ones)"
+            )
+        );
     }
 
     #[test]

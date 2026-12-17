@@ -62,7 +62,7 @@ obj_1 planned BROT504: refused: BROT504:dirty-tree: the worktree /work/app-fix h
   policy: auto
   risk: soft-risk
   effect: pin backup refs under refs/brot/backup/ (…)
-  effect: archive the worktree (HEAD backup ref, patches, untracked files) (…)
+  effect: archive the worktree (HEAD backup ref, patches, untracked files except ignored ones) (…)
   effect: remove the worktree (…)
   …
   backup ref: refs/brot/backup/1/1 -> 162b95ce…
