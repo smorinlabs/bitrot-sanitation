@@ -30,7 +30,7 @@ Confirm the binary is on `PATH` and inspect its capabilities:
 brot --version -o json
 ```
 
-Initialize the local database before starting your first harness session (hooks never create or migrate `brot.db`, so first-session events are skipped until it exists). Run the same command after upgrading `brot` to apply any schema migration:
+Initialize the local database **before starting your first agent session**. Hooks never create or migrate `brot.db`. Until the database is ready, automatic tracking and the pre-tool delete guard are inactive. Run the same command after an upgrade to apply any schema migration.
 
 ```sh
 brot doctor --fix
@@ -384,19 +384,40 @@ Install just the `brot` binary from [Step 1](#step-1-install-the-brot-cli). When
 
 ## Step 3: Verify Your Setup
 
-After starting one session in your configured harness, run:
+If you installed hooks, start a new session in your agent. In any mode, run the health check from your terminal.
 
 ```sh
 brot doctor
 ```
 
-Check three sections of the output:
+Check the report for your setup.
 
-1. **Database:** confirms `$XDG_DATA_HOME/brot/brot.db` (default `~/.local/share/brot/brot.db`) is on a local filesystem and at the latest schema version. If a migration is pending, run `brot doctor --fix`.
-2. **Hooks:** reports per harness whether `brot` hooks are `declared`, their consent/trust status, recent events (24h), and any errors (logged code-only to `$XDG_STATE_HOME/brot/hook.log`).
-3. **Attribution:** confirms explicit `brot` commands run inside your agent's shell resolve to a session (via `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, or `BROT_SESSION`).
+- **Database.** If `brot doctor` reports a missing database or a pending migration, run `brot doctor --fix` and restart the agent session.
+- **Hooks (modes A and B).** Check your agent's declaration, consent, and latest event. The counts cover the last 24 hours. Check `$XDG_STATE_HOME/brot/hook.log` for errors.
+- **Attribution.** This section summarizes explicit registrations across the machine over the last seven days. A hook can fire with `no explicit registrations`. An earlier registration can produce `working` even if the current shell has lost its session ID.
 
-To inspect your merged configuration and verify there are no invalid project-config overrides (`BROT203`):
+### Check the current agent shell
+
+For modes A, B, and C, ask the agent to run this block in **one shell command**. Omit `--session` and leave the shell's session variables unchanged so you can test what the agent passes to `brot`.
+
+The check uses `uuidgen` to give each run a unique name. It registers a disposable `custom` object, shows its registration, and marks it cleaned. No file or cloud resource is created.
+
+```sh
+probe_name=$(uuidgen) &&
+probe_id=$(brot object register -o name --type custom \
+  --subtype setup-check "$probe_name") &&
+brot object view "$probe_id" &&
+brot object mark-cleaned "$probe_id" &&
+brot session list
+```
+
+Under `registrations:`, find the `agent` row and its `brot` session ID, such as `ses_7`. Find the same ID in `brot session list`. The next two columns must match the harness and session ID of the conversation that ran the command. For example, in Codex, expect `codex` and the current thread ID. The `[not verifiable]` message is expected for a custom object.
+
+If the registration has no session ID or points to another session, check which variable reaches the agent's shell. `BROT_SESSION` takes precedence over `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID`, and `ANTIGRAVITY_CONVERSATION_ID`.
+
+### Check configuration
+
+Inspect the merged settings and check for invalid project overrides (`BROT203`).
 
 ```sh
 brot config view --show-origin

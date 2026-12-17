@@ -21,7 +21,7 @@ Coding Agents (Hooks · Skill · Manual CLI)
   brot CLI + SQLite (sessions, objects, blockers, trust, audit log)
         │
         ▼
-  Safety Gate (fresh checks · blockers · policy · non-overridable deny list)
+  Safety Gate (fresh checks · blockers · policy · effective deny list)
         │
         ▼
   Reversible Soft-Delete (quarantine · archive · backup-ref · PR close) ◄──► restore
@@ -33,7 +33,9 @@ Coding Agents (Hooks · Skill · Manual CLI)
 
 ### 1. Guardrails & Context Survival Inside Agent Sessions
 
-With hooks enabled, `brot` intercepts raw deletes targeting tracked objects or protected paths (when `[guard] mode` is `warn` or `block`) and re-injects tracked objects and cleared blockers after compaction or session start:
+With hooks enabled, set `[guard] mode` to `warn` or `block` to intercept raw deletes targeting tracked objects or protected paths.
+
+At session start or resume, `brot` reports newly cleared blockers and open agent blockers. If there are none, the agent gets no reminder. Run `brot object list` to see outstanding objects. On agents that support `post-compact`, the reminder after compaction includes those objects and their blockers.
 
 ```text
 # Pre-tool guard catches an agent running `rm -rf` or `git worktree remove` directly:
@@ -49,26 +51,34 @@ Cleared since this session last saw them (1):
 
 ### 2. Dry-Run Checks, Reversible Cleanup, and Restore
 
-`brot object clean` never trusts stale state—it re-checks existence, blockers, git state, and risk before touching disk:
+`brot object clean` rechecks existence, blockers, Git state, and risk before cleanup. By default, it saves a Git backup ref and removes the worktree without archiving it. Use `--mode archive` to enable `brot object restore` until the archive is purged.
 
-```sh
+In this example, `obj_1` is a validated worktree with no open blockers.
+
+```text
 $ brot object clean obj_1 --mode archive --dry-run
 obj_1 planned BROT504: refused: BROT504:dirty-tree: the worktree /work/app-fix has modified or untracked files …
   mode: archive
-  policy: auto-low-risk
+  policy: auto
   risk: soft-risk
   …
   backup ref: refs/brot/backup/1/1 -> 162b95ce…
+  ignored, deleted: .env
+  modified or untracked, deleted: uncommitted.txt
   undo: brot object restore obj_1
   refusal: BROT504:dirty-tree (not cleared) [soft-risk]: the worktree /work/app-fix has modified or untracked files
     uncommitted.txt
+```
 
-# Once the tree is clean, archive the worktree (backup ref + patches + untracked bundle) and restore anytime:
+**Check every `ignored, deleted` entry before proceeding.** Cleanup deletes Git-ignored files such as `.env` even in an otherwise clean worktree. The archive excludes them. Save anything you need outside the worktree, resolve the refusal, and repeat the dry run before cleaning.
+
+```text
 $ brot object clean obj_1 --mode archive --yes
 obj_1 quarantined
   mode: archive
-  policy: auto-low-risk
+  policy: auto
   risk: low
+  …
   backup ref: refs/brot/backup/1/1 -> 162b95ce…
   undo: brot object restore obj_1
 
@@ -83,7 +93,7 @@ obj_1 restored to /work/app-fix
 | Object type | Auto-captured by hooks | Pre-clean checks | Delete modes (`--mode` / config) | Restore / behavior |
 |---|---|---|---|---|
 | `file`, `directory` | New files created outside any git repo (where reported by the harness, minus exclusions) | Sanity pass, symlink-escape check, deny list | `quarantine` *(default, 14d retention)*, `trash` *(macOS)*, `hard` | `brot object restore <id>` (quarantine) |
-| `worktree` | `git worktree add` | Uncommitted/untracked files, commits reachable from a remote | Default remove (with backup ref), `archive`, `hard` | `brot object restore <id>` (`archive` restores HEAD, patches, untracked files) |
+| `worktree` | `git worktree add` | Uncommitted/untracked files, commits reachable from a remote | Default remove (with backup ref), `archive`, `hard` | `brot object restore <id>` requires `archive`. It restores HEAD, patches, and untracked files that Git has not ignored. |
 | `branch` *(local)* | `git branch`, `git checkout -b`, `git switch -c` | Merged into base or reachable from a remote | `backup-ref` *(default)*, `hard` | `brot object restore <id>` (restores from `refs/brot/backup/<id>/<k>`) |
 | `branch` *(remote)* | Explicit registration | Existence via local remote-tracking ref | Print-only | Prints the `git push` delete command; runs nothing |
 | `pr` | `gh pr create` | Live PR state via `gh` | `close` *(default)* | Closes open PR while preserving its remote head branch (`preserved_branch`) |
@@ -121,9 +131,12 @@ cargo install --path . --locked
 
 # Or directly from GitHub
 cargo install --git https://github.com/smorinlabs/bitrot-sanitation.git --locked
+```
 
-# Verify installation, then initialize brot.db before your first harness session
-brot --version -o json
+After either installation, verify the binary and initialize `brot.db` **before starting your first agent session**. Hooks skip tracking and the delete guard until the database is ready.
+
+```sh
+brot --version -o json &&
 brot doctor --fix
 ```
 
@@ -164,13 +177,13 @@ See **[`docs/setup.md`](docs/setup.md)** for full copy-paste recipes across all 
 
 ### 3. Verify
 
-Start a session in your agent, then run:
+If you installed hooks, start a new agent session. Run the health check in your terminal.
 
 ```sh
 brot doctor
 ```
 
-`brot doctor` reports database health, per-harness hook declarations/consent/recent events, and shell session attribution. After upgrading `brot`, run `brot doctor --fix` once to apply any schema migration.
+`brot doctor` reports database health, hook declarations, consent, and recent events. Its attribution summary covers seven days across the machine. [Verify the current agent shell](docs/setup.md#check-the-current-agent-shell) with a disposable registration. After upgrading `brot`, run `brot doctor --fix` once to apply any schema migration.
 
 ---
 
@@ -178,33 +191,69 @@ brot doctor
 
 ### Register Objects & Blockers
 
+Use your own worktree path and pull request URL. `-o name` returns the registered object's ID so later commands in the same shell target that worktree.
+
 ```sh
-brot object register --type worktree ../app-fix --blocked-by-pr https://github.com/org/app/pull/42
-brot object register --type file ~/tmp/export.csv --note "scratch benchmark output"
-brot blocker add obj_1 --text "wait for QA sign-off"
-brot object list                       # outstanding objects for this session (all objects in a plain terminal)
-brot blocker list --mine               # unresolved blockers, agent blockers first
-brot blocker evaluate                  # evaluate open checked blockers now
+worktree_id=$(brot object register -o name --type worktree ../app-fix \
+  --blocked-by-pr https://github.com/org/app/pull/42) &&
+brot blocker add "$worktree_id" --text "wait for QA sign-off"
+```
+
+Register a scratch file, list outstanding objects and blockers, and evaluate the pull request condition.
+
+```sh
+brot object register --type file ~/tmp/export.csv \
+  --note "scratch benchmark output" &&
+brot object list &&
+brot blocker list --mine &&
+brot blocker evaluate
 ```
 
 ### Preview, Clean & Restore
 
+After QA signs off, run `brot blocker resolve` with the QA blocker ID from `brot blocker list --mine`. Once both blockers have cleared, preview the worktree archive.
+
 ```sh
-brot object clean obj_1 --dry-run      # print plan, policy, risk class, and every refusal; change nothing
-brot object clean obj_1                # prompts on a TTY; pass --yes to skip prompt
-brot object restore obj_1              # restore quarantined file/dir, archived worktree, or backed-up branch
-brot quarantine list                   # list held files and archived worktrees
-brot quarantine purge --dry-run        # preview items past retention (default 14d)
+brot object clean "$worktree_id" --mode archive --dry-run
+```
+
+Check the path and copy any needed files listed as `ignored, deleted` outside the worktree. When the plan looks right, run the cleanup. The default policy can proceed without prompting outside a terminal.
+
+```sh
+brot object clean "$worktree_id" --mode archive
+```
+
+To undo the cleanup before the archive is purged, restore the worktree.
+
+```sh
+brot object restore "$worktree_id"
+```
+
+You can also list held items and preview which ones are past retention (14 days by default).
+
+```sh
+brot quarantine list
+brot quarantine purge --dry-run
 ```
 
 ### Track Cloud Resources (Never Auto-Deleted)
 
+Register the service and print its deletion command. `brot` leaves the service running and the registration outstanding.
+
 ```sh
-brot object register --type cloud gcp/my-proj/us-central1/run.service/api \
-  --delete-command '["gcloud","run","services","delete","api","--project","my-proj","--region","us-central1"]'
-# Use the object ID printed above (for example obj_3) in both commands:
-brot object clean <id>                 # prints the exact command; never executes it
-brot object mark-cleaned <id>          # record manual cleanup (runs human-set --check-command if present)
+cloud_id=$(brot object register -o name --type cloud \
+  gcp/my-proj/us-central1/run.service/api \
+  --delete-command '["gcloud","run","services","delete","api",
+                     "--project","my-proj","--region","us-central1"]') &&
+brot object clean "$cloud_id"
+```
+
+Check the project, region, and service name. If you intend to delete that service, run the printed `gcloud` command yourself and confirm with the provider that the service is gone.
+
+Only then record the cleanup in the same shell. This example has no `--check-command`, so `mark-cleaned` accepts your confirmation and reports `[not verifiable]`.
+
+```sh
+brot object mark-cleaned "$cloud_id"
 ```
 
 ### Health, Discovery, Orphans & Database Maintenance
@@ -223,7 +272,9 @@ brot db prune --cleaned-before 2026-01-01 --dry-run
 
 ## Why You Can Trust It
 
-- **Non-overridable deny list:** `/`, `$HOME`, every primary git repository root, `/System`, `/usr`, `/bin`, `/sbin`, `/etc`, `/Library`, `~/.ssh`, `~/.gnupg`, and `brot`'s own data directory can never be cleaned—not even with `--force` or `--force-agent`. Symlink escapes out of a target tree are refused too.
+- **Protected paths.** Neither `--force` nor `--force-agent` can bypass the effective deny list. `brot` also refuses symlink escapes out of a target tree.
+  - **Always protected.** `/`, `$HOME`, the database files, and protected directory trees including `/System`, `/usr`, `/bin`, `/sbin`, `/etc`, `/Library`, `~/.ssh`, `~/.gnupg`, and `brot`'s data directory.
+  - **Protected by default.** A user or system configuration can name an exact primary Git repository root in `deny.unprotect` to lift protection for that root and its `.git` directory. This cannot lift a protected directory prefix.
 - **Untrusted-repo defense:** Project configs (`.brot/brot_config.toml`) can only *tighten* safety—they can raise `[clean] policy` toward confirmation or `[guard] mode` toward `block`, but trying to loosen policy, weaken guard, enable `hard` delete, or register executable check commands fails validation (`BROT203`).
 - **Fail-open, low-latency hooks:** `brot hook` always exits `0`, writes nothing to stderr, makes zero network calls on tool paths, stays within a `<100 ms` p95 tool-hook budget, and never edits harness config files.
 - **Trust levels on every registration:** Sources rank `human > agent-requested > agent > hook > unattributed`. Hook-detected objects start with `needs_validation` and cannot be cleaned until validated (`brot object validate <id>` or `--keep` to pin).
@@ -234,6 +285,8 @@ brot db prune --cleaned-before 2026-01-01 --dry-run
 ## Configuration
 
 `brot` merges configuration in order: system (`$XDG_CONFIG_DIRS/brot/brot_config.toml`) → user (`$XDG_CONFIG_HOME/brot/brot_config.toml`, default `~/.config/brot/brot_config.toml`, or `--config` / `BROT_CONFIG`) → project (nearest `.brot/brot_config.toml` up to the repo root).
+
+Use this example in your **user configuration** (default `~/.config/brot/brot_config.toml`). Project files cannot set `delete.quarantine-retention`, even to its default. An invalid project configuration fails validation with `BROT203` and can leave the pre-tool guard inactive.
 
 ```toml
 [clean]
