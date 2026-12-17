@@ -2055,16 +2055,22 @@ fn vanished_file_dry_run_writes_nothing() {
     assert_eq!(w.row(id).status, Status::Active);
 }
 
-/// P26 F3: a second clean of a file recorded as gone says so plainly.
+/// P26 F3 (final review W4): a second clean of a file recorded as gone says
+/// what brot recorded, not that the target is absent.
 #[test]
-fn second_clean_of_gone_file_says_already_gone() {
+fn second_clean_of_gone_file_says_recorded_as_gone() {
     let w = World::new();
     let id = w.insert_canonical("file", "/w/tree/a", Status::Active);
     w.cw.fs.remove("/w/tree/a");
     assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT502");
     let e = w.clean_one(id, &Flags::default()).unwrap_err();
     assert_eq!(e.code.as_str(), "BROT503", "{e:?}");
-    assert_eq!(e.message, "obj_1 is already gone; nothing to clean");
+    assert_eq!(e.message, "obj_1 is recorded as gone; nothing to clean");
+    assert_eq!(
+        e.hint.as_deref(),
+        Some("if it is back on disk, register it again")
+    );
+    assert_eq!(e.code.exit().code(), 5);
 }
 
 /// P26 F3: a `gone` cloud object keeps its `mark-cleaned` way out (P09-T10).

@@ -399,8 +399,9 @@ impl Run<'_, '_> {
                 "{id} is quarantined; restore it ('brot object restore {id}') or purge it"
             ))),
             Status::Gone => Err(not_cleanable(format!(
-                "{id} is already gone; nothing to clean"
-            ))),
+                "{id} is recorded as gone; nothing to clean"
+            ))
+            .with_hint("if it is back on disk, register it again")),
             other => Err(not_cleanable(format!(
                 "{id} is {other} and cannot be cleaned"
             ))),
