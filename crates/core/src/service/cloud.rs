@@ -257,6 +257,11 @@ pub(super) fn delete_command_source(
     })
 }
 
+/// The route for a change only a human at a terminal may make: a check
+/// command (FR-CLOUD-7a). `--session` cannot help, since a session's
+/// caller is an agent.
+const TERMINAL_ONLY_HINT: &str = "run the command yourself in a terminal, without --session";
+
 /// `BROT402` unless the caller may make this change (design §11): only a
 /// `human` sets or changes a check command or its timeout (FR-CLOUD-7a);
 /// the delete command, which is only ever printed, needs an explicit
@@ -271,7 +276,7 @@ fn require_command_trust(caller: &Caller, update: &CommandsUpdate) -> Result<(),
                 caller.source
             ),
         )
-        .with_hint("run the command yourself in a terminal, without --session"));
+        .with_hint(TERMINAL_ONLY_HINT));
     }
     if update.delete_command.is_some() && !caller.source.is_explicit() {
         return Err(BrotError::new(
@@ -428,7 +433,11 @@ impl Services<'_> {
                     caller.source
                 ),
             )
-            .with_hint("register it from an agent session or a terminal, or pass --session <id> of a live session (see 'brot session list')")
+            .with_hint(if update.touches_check() {
+                TERMINAL_ONLY_HINT
+            } else {
+                "register it from an agent session or a terminal, or pass --session <id> of a live session (see 'brot session list')"
+            })
         };
         let unattributed_cloud = req.type_key == "cloud" && !caller.source.is_explicit();
         if unattributed_cloud && !update.is_empty() {

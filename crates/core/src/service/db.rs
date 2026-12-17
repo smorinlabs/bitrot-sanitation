@@ -124,7 +124,7 @@ impl Services<'_> {
                     caller.source
                 ),
             )
-            .with_hint("run the import from an agent session or a terminal, or pass --session <id> of a live session (see 'brot session list')"));
+            .with_hint("run the import from an agent session or a terminal"));
         }
         let mut tables = dump.tables.clone();
         let rows: BTreeMap<String, usize> = tables
@@ -498,6 +498,12 @@ mod tests {
             };
             let e = w.svc(&to).db_import(&caller, &dump).expect_err("refused");
             assert_eq!(e.code, ErrorCode::TrustRefused, "{source:?}");
+            // Final review W5: an import needs an empty database, so there
+            // is no session to name.
+            assert_eq!(
+                e.hint.as_deref(),
+                Some("run the import from an agent session or a terminal")
+            );
             assert!(
                 e.message
                     .starts_with(&format!("{} {source} caller", source.article())),
