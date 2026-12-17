@@ -96,6 +96,11 @@ pub struct DatabaseCheck {
     pub network: bool,
     /// The schema check.
     pub schema: SchemaCheck,
+    /// This `--fix` run created the database file: it did not exist
+    /// before (an existing empty file is a migration, not a creation).
+    /// Absent when `false`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub created: bool,
 }
 
 impl DatabaseCheck {
@@ -108,7 +113,15 @@ impl DatabaseCheck {
             filesystem,
             network,
             schema,
+            created: false,
         }
+    }
+
+    /// The same section, recording whether this run created the file.
+    #[must_use]
+    pub const fn with_created(mut self, created: bool) -> Self {
+        self.created = created;
+        self
     }
 }
 
@@ -383,6 +396,19 @@ impl DoctorReport {
             hooks: None,
             attribution: None,
             changes: 0,
+        }
+    }
+}
+
+impl DoctorReport {
+    /// [`DoctorReport::unchecked`] for a machine with no database yet, plus
+    /// the hook configuration, which is read from harness files and needs
+    /// no store (design §8.3). No event counts exist, and no attribution.
+    #[must_use]
+    pub fn unchecked_with_hooks(database: DatabaseCheck, hooks: HooksSection) -> Self {
+        Self {
+            hooks: Some(hooks),
+            ..Self::unchecked(database)
         }
     }
 }

@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use serde_json::json;
 
-use super::{ObjectSummary, Services, usage};
+use super::{ObjectSummary, Services, UNATTRIBUTED_HINT, usage};
 use crate::context::Caller;
 use crate::dbio::{
     Dump, FORMAT, FORMAT_VERSION, KeepReason, PRUNE_IN_PROGRESS, delete_plan, prune_plan,
@@ -218,7 +218,7 @@ impl Services<'_> {
                         caller.source
                     ),
                 )
-                .with_hint("run it from an agent session or a terminal"));
+                .with_hint(UNATTRIBUTED_HINT));
             }
         }
         let cutoff = format_ts(req.cutoff);
@@ -498,6 +498,12 @@ mod tests {
             };
             let e = w.svc(&to).db_import(&caller, &dump).expect_err("refused");
             assert_eq!(e.code, ErrorCode::TrustRefused, "{source:?}");
+            // Final review W5: an import needs an empty database, so there
+            // is no session to name.
+            assert_eq!(
+                e.hint.as_deref(),
+                Some("run the import from an agent session or a terminal")
+            );
             assert!(
                 e.message
                     .starts_with(&format!("{} {source} caller", source.article())),

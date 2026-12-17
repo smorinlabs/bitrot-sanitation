@@ -551,3 +551,108 @@ fn session_link_without_a_terminal_is_refused() {
         .stdout("")
         .stderr(contains("\"code\":\"BROT402\""));
 }
+
+/// P26 F4 on the built binary: the stderr line is the library's message
+/// behind the single `warning: ` prefix, and `-q` drops it.
+#[test]
+fn register_of_a_missing_path_warns_once_on_stderr() {
+    let dir = support::temp_dir("e2e-missing");
+    let db = dir.join("db").join("brot.db");
+    let missing = dir.join("later.txt");
+    let path = missing.to_str().unwrap();
+    let run = |extra: &[&str]| {
+        brot()
+            .args(["object", "register", "--type", "file", path])
+            .args(extra)
+            .env("BROT_DB", &db)
+            .assert()
+            .success()
+    };
+    run(&[]).stderr(format!(
+        "warning: {path} does not exist; brot records it as gone when 'brot object clean' or \
+         'brot doctor --fix' finds it missing\n"
+    ));
+    run(&["-q"]).stderr("");
+}
+
+/// Final review W2: the warning states no status, so a missing path
+/// registered with a blocker still warns and its row says `blocked`.
+#[test]
+fn register_of_a_missing_path_with_a_blocker_warns_and_says_blocked() {
+    let dir = support::temp_dir("e2e-missing-blocked");
+    let db = dir.join("db").join("brot.db");
+    let other = dir.join("other.txt");
+    std::fs::write(&other, "x").unwrap();
+    let missing = dir.join("later.txt");
+    let path = missing.to_str().unwrap();
+    let out = brot()
+        .args(["object", "register", "--type", "file", path])
+        .args(["--blocked-by-path", other.to_str().unwrap()])
+        .env("BROT_DB", &db)
+        .assert()
+        .success();
+    let o = out.get_output();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert!(stdout.contains("blocked"), "{stdout}");
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        format!(
+            "warning: {path} does not exist; brot records it as gone when 'brot object clean' \
+             or 'brot doctor --fix' finds it missing\n"
+        )
+    );
+}
+
+/// PR #49 review: a pinned (`keep`) object is never recorded as gone, so
+/// registering its missing path again says it stays pinned.
+#[test]
+fn register_of_a_missing_pinned_path_says_it_stays_pinned() {
+    let dir = support::temp_dir("e2e-missing-keep");
+    let db = dir.join("db").join("brot.db");
+    let file = dir.join("keep.txt");
+    std::fs::write(&file, "x").unwrap();
+    let path = file.to_str().unwrap();
+    let cmd = |args: &[&str]| brot().args(args).env("BROT_DB", &db).assert().success();
+    let out = cmd(&["object", "register", "--type", "file", path, "-o", "name"]);
+    let id = String::from_utf8_lossy(&out.get_output().stdout)
+        .trim()
+        .to_owned();
+    cmd(&["object", "update", &id, "--status", "keep"]);
+    std::fs::remove_file(&file).unwrap();
+    cmd(&["object", "register", "--type", "file", path]).stderr(format!(
+        "warning: {path} does not exist; it stays pinned (keep), so brot never records it as \
+         gone\n"
+    ));
+}
+
+/// Final review W2: a quarantined object's path is missing because brot
+/// moved it into its quarantine, so registering it again does not warn.
+#[test]
+fn register_of_a_quarantined_path_does_not_warn() {
+    let dir = support::temp_dir("e2e-missing-quarantined");
+    let db = dir.join("db").join("brot.db");
+    let file = dir.join("data.csv");
+    std::fs::write(&file, "x").unwrap();
+    let path = file.to_str().unwrap();
+    let agent = |args: &[&str]| {
+        let mut c = brot();
+        c.args(args)
+            .env("BROT_DB", &db)
+            .env("CODEX_THREAD_ID", "e2e-agent");
+        c
+    };
+    agent(&["object", "register", "--type", "file", path])
+        .assert()
+        .success();
+    agent(&["object", "clean", "obj_1"]).assert().success();
+    assert!(!file.exists(), "moved into quarantine");
+    let out = agent(&["object", "register", "--type", "file", path])
+        .assert()
+        .success();
+    let o = out.get_output();
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("quarantined"),
+        "{o:?}"
+    );
+    assert_eq!(String::from_utf8_lossy(&o.stderr), "", "{o:?}");
+}

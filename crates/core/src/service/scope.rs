@@ -13,7 +13,7 @@ use serde::Serialize;
 use super::{Scope, Services};
 use crate::context::Caller;
 use crate::error::BrotError;
-use crate::model::{ObjectId, SessionId, SessionLinkRow, Status};
+use crate::model::{ObjectId, SessionId, SessionLinkRow, Source, Status};
 use crate::store::{self, NON_SCOPING_ACTIONS, StoreRead};
 
 /// The link kinds the walk follows.
@@ -35,6 +35,17 @@ pub struct Hint {
 /// The label validation work carries (FR-OBJ-5c; design §10).
 pub const VALIDATION_LABEL: &str = "auto-detected; verify before cleanup";
 
+/// Label for objects registered with no session and no TTY.
+pub const UNATTRIBUTED_LABEL: &str = "registered outside any session; verify before cleanup";
+
+/// Label for objects that arrived by `db import` with no local registration.
+pub const IMPORTED_LABEL: &str = "imported; verify before cleanup";
+
+/// Label for objects that need validation with no low-trust registration
+/// and no import to explain it, for example a human-registered object
+/// stored as gone that was found present again.
+pub const RECHECK_LABEL: &str = "needs validation; verify before cleanup";
+
 /// One object awaiting validation, as `blocker list` shows it (FR-OBJ-5c).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ValidationItem {
@@ -43,7 +54,8 @@ pub struct ValidationItem {
     /// The object.
     #[serde(flatten)]
     pub object: super::ObjectSummary,
-    /// [`VALIDATION_LABEL`].
+    /// [`VALIDATION_LABEL`], [`UNATTRIBUTED_LABEL`], [`IMPORTED_LABEL`], or
+    /// [`RECHECK_LABEL`].
     pub label: &'static str,
 }
 
@@ -194,10 +206,28 @@ impl Services<'_> {
                 .iter()
                 .filter(|o| o.needs_validation && o.status.is_outstanding())
                 .map(|o| {
+                    let regs = r.registrations(o.id)?;
+                    let (local, imported) =
+                        super::cloud::registration_provenance(r, o.id, &regs, import.as_ref())?;
+                    // Trust is the historical maximum, so a human object
+                    // revived by a hook still says `human`; the newest
+                    // low-trust registration says why it needs validation.
+                    // Only a registration that came in with an import may
+                    // say `imported`.
+                    let label = match local
+                        .iter()
+                        .rev()
+                        .find(|s| matches!(s, Source::Hook | Source::Unattributed))
+                    {
+                        Some(Source::Hook) => VALIDATION_LABEL,
+                        Some(_) => UNATTRIBUTED_LABEL,
+                        None if imported.is_some() => IMPORTED_LABEL,
+                        None => RECHECK_LABEL,
+                    };
                     Ok(ValidationItem {
                         kind: "needs-validation",
                         object: super::summary_with(r, o, import.as_ref())?,
-                        label: VALIDATION_LABEL,
+                        label,
                     })
                 })
                 .collect()
@@ -557,5 +587,131 @@ mod tests {
     fn short_ids_are_cut_to_four_characters() {
         assert_eq!(short("7f3e9a"), "7f3e…");
         assert_eq!(short("7f3e"), "7f3e");
+    }
+
+    fn caller_with(source: Source) -> Caller {
+        Caller {
+            session: None,
+            source,
+        }
+    }
+
+    fn register_as(w: &World, source: Source) -> ObjectId {
+        w.svc()
+            .register(
+                &caller_with(source),
+                &RegisterRequest {
+                    type_key: "file".to_owned(),
+                    raw: RawLocator::new("tmp/v.csv", "/w"),
+                    origin: "test".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap()
+            .object
+            .id
+    }
+
+    fn labels(w: &World) -> Vec<&'static str> {
+        w.svc()
+            .validation_work(&caller_with(Source::Human), Scope::All)
+            .unwrap()
+            .iter()
+            .map(|v| v.label)
+            .collect()
+    }
+
+    #[test]
+    fn validation_label_follows_the_newest_hook_or_unattributed_registration() {
+        let w = World::new();
+        register_as(&w, Source::Unattributed);
+        assert_eq!(labels(&w), vec![UNATTRIBUTED_LABEL]);
+
+        let w = World::new();
+        register_as(&w, Source::Hook);
+        assert_eq!(labels(&w), vec![VALIDATION_LABEL]);
+        assert_eq!(VALIDATION_LABEL, "auto-detected; verify before cleanup");
+    }
+
+    #[test]
+    fn human_object_revived_by_hook_keeps_hook_label() {
+        let w = World::new();
+        let id = register_as(&w, Source::Human);
+        store::write(&w.store, |tx| {
+            let o = crate::service::require_object(tx, id)?;
+            tx.set_status(
+                id,
+                &crate::model::StatusUpdate {
+                    status: Status::Gone,
+                    reason: "seeded".to_owned(),
+                    needs_validation: o.needs_validation,
+                    checked_at: "2026-11-12T08:00:00.000Z".to_owned(),
+                    now: "2026-11-12T08:00:00.000Z".to_owned(),
+                },
+            )
+        })
+        .unwrap();
+        register_as(&w, Source::Hook);
+        assert_eq!(labels(&w), vec![VALIDATION_LABEL]);
+    }
+
+    /// Export `src` and load it into a new world.
+    fn imported_from(src: &World) -> World {
+        let dump = src.svc().db_export().unwrap();
+        let w = World::new();
+        w.svc()
+            .db_import(&caller_with(Source::Human), &dump)
+            .unwrap();
+        w
+    }
+
+    /// Final review W1: an object whose low-trust registration came in
+    /// with a real `db import` is labelled imported.
+    #[test]
+    fn an_object_registered_by_a_hook_elsewhere_and_imported_is_labelled_imported() {
+        let mut src = World::new();
+        src.store = InMemoryStore::with_machine_id("source-machine");
+        register_as(&src, Source::Hook);
+        let w = imported_from(&src);
+        assert_eq!(labels(&w), vec![IMPORTED_LABEL]);
+        assert_eq!(IMPORTED_LABEL, "imported; verify before cleanup");
+    }
+
+    /// Final review W1: a hook registration made here after the import is
+    /// local, so it decides the label.
+    #[test]
+    fn a_local_hook_registration_after_an_import_is_labelled_auto_detected() {
+        let mut src = World::new();
+        src.store = InMemoryStore::with_machine_id("source-machine");
+        register_as(&src, Source::Hook);
+        let w = imported_from(&src);
+        register_as(&w, Source::Hook);
+        assert_eq!(labels(&w), vec![VALIDATION_LABEL]);
+    }
+
+    /// Final review W1: needing validation with no low-trust registration
+    /// and no import (for example a human-registered object stored as
+    /// gone that reappeared) never claims an import.
+    #[test]
+    fn needing_validation_with_no_low_trust_registration_and_no_import_says_recheck() {
+        let w = World::new();
+        let id = register_as(&w, Source::Human);
+        store::write(&w.store, |tx| {
+            let o = crate::service::require_object(tx, id)?;
+            tx.set_status(
+                id,
+                &crate::model::StatusUpdate {
+                    status: o.status,
+                    reason: o.status_reason.clone(),
+                    needs_validation: true,
+                    checked_at: "2026-11-12T08:00:00.000Z".to_owned(),
+                    now: "2026-11-12T08:00:00.000Z".to_owned(),
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(labels(&w), vec![RECHECK_LABEL]);
+        assert_eq!(RECHECK_LABEL, "needs validation; verify before cleanup");
     }
 }

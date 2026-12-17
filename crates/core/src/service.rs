@@ -52,13 +52,16 @@ pub use doctor::{
 };
 pub use doctor_hooks::{
     ATTRIBUTION_WINDOW, Attribution, AttributionSection, FIRING_WINDOW, HarnessAttribution,
-    HarnessHooks, HooksSection, LastEvent, MACHINE_WIDE_NOTE,
+    HarnessHooks, HooksSection, LastEvent, MACHINE_WIDE_NOTE, hooks_without_store,
 };
 pub use evaluate::{BlockerEvaluation, blocker_hints, legacy_branch_blockers};
 pub use liveness::{Adopted, DEFAULT_STALE_AFTER, LinkKind, LivenessReport, SessionLiveness};
 pub use quarantine::{HeldItem, PurgeReport, PurgeRequest};
 pub use recover::Recovered;
-pub use scope::{CleanupState, Hint, VALIDATION_LABEL, ValidationItem};
+pub use scope::{
+    CleanupState, Hint, IMPORTED_LABEL, RECHECK_LABEL, UNATTRIBUTED_LABEL, VALIDATION_LABEL,
+    ValidationItem,
+};
 
 /// Facts about this machine and binary, recorded on every action
 /// (FR-OBJ-11, FR-HOOK-5b). The facade gathers them.
@@ -380,6 +383,11 @@ pub struct Registered {
     pub created: bool,
     /// The new registration.
     pub registration: RegistrationId,
+    /// The `file` or `directory` path did not exist when it was registered
+    /// (legal: an agent may register before it creates). Absent from JSON
+    /// when `false`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub missing_on_disk: bool,
 }
 
 /// How `mark-cleaned` verified the object (FR-OBJ-12).
@@ -473,6 +481,10 @@ fn usage(message: impl Into<String>) -> BrotError {
 /// returned to its computed status (P09-T10).
 const REVIVED: &str = "mark-cleaned: its check command says it exists";
 
+/// The hint for an `unattributed` caller refused a verb: it names the scripted
+/// route, `--session <id>` of a live session.
+pub(crate) const UNATTRIBUTED_HINT: &str = "run it from an agent session or a terminal, or pass --session <id> of a live session (see 'brot session list')";
+
 fn summary(r: &dyn StoreRead, o: &ObjectRow) -> Result<ObjectSummary, BrotError> {
     summary_with(r, o, r.newest_action(Action::Import)?.as_ref())
 }
@@ -544,7 +556,7 @@ fn require_explicit(caller: &Caller, verb: &str, id: ObjectId) -> Result<(), Bro
             caller.source
         ),
     )
-    .with_hint("run it from an agent session or a terminal"))
+    .with_hint(UNATTRIBUTED_HINT))
 }
 
 /// Refuse a write to an object that a clean has claimed (design §9 stage 10).
@@ -605,6 +617,8 @@ struct Prepared<'r> {
     origin: &'r str,
     note: Option<&'r str>,
     blockers: Vec<NewBlocker>,
+    /// The path did not exist when it was registered.
+    missing_on_disk: bool,
 }
 
 /// The acting session, resolved inside a write transaction.
@@ -834,8 +848,9 @@ impl Services<'_> {
     fn prepare<'r>(&self, req: &'r RegisterRequest) -> Result<Prepared<'r>, BrotError> {
         let t = self.types.get(&req.type_key)?;
         let loc = t.canonicalize(&req.raw, &self.ports)?;
-        crate::clean::deny::check_registration_type(&loc, &self.ports)?;
+        let on_disk = crate::clean::deny::check_registration_type(&loc, &self.ports)?;
         Ok(Prepared {
+            missing_on_disk: on_disk == crate::clean::deny::OnDisk::Missing,
             loc,
             origin: &req.origin,
             note: req.note.as_deref(),
@@ -933,6 +948,7 @@ impl Services<'_> {
             object,
             created,
             registration: reg,
+            missing_on_disk: req.missing_on_disk,
         })
     }
 
@@ -1350,8 +1366,8 @@ impl Services<'_> {
                 // An unattributed revival needs validation first, which
                 // only an agent or a human may give.
                 format!(
-                    "from an agent session or a terminal, run 'brot object validate {id}', then \
-                     delete it with the command 'brot object clean {id}' prints, then retry"
+                    "from an agent session or a terminal (or with --session <id> of a live \
+                     session), run 'brot object validate {id}', then delete it with the command 'brot object clean {id}' prints, then retry"
                 )
             } else {
                 format!("delete it with the command 'brot object clean {id}' prints, then retry")
@@ -1614,6 +1630,23 @@ mod tests {
             session: None,
             source,
         }
+    }
+
+    #[test]
+    fn unattributed_hint_names_session_route() {
+        let w = World::new();
+        let id = w.register(Source::Hook).id;
+        let e = w
+            .svc()
+            .object_validate(&caller(Source::Unattributed), id, false)
+            .unwrap_err();
+        assert_eq!(
+            e.hint.as_deref(),
+            Some(
+                "run it from an agent session or a terminal, or pass --session <id> of a live \
+                 session (see 'brot session list')"
+            ),
+        );
     }
 
     #[test]

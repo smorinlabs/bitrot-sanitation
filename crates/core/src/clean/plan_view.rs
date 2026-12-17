@@ -345,6 +345,26 @@ pub fn build(v: &ViewInput<'_>) -> PlanView {
     }
 }
 
+/// The plain-language phrase for an effect name, or `None` when unknown
+/// (`PrintCommand` has its own `run:` rendering).
+#[must_use]
+fn effect_phrase(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Quarantine" => "move to quarantine",
+        "Unlink" => "delete permanently after a verified capture",
+        "Trash" => "move to the macOS Trash",
+        "GitBackupRefs" => "pin backup refs under refs/brot/backup/",
+        "GitWorktreeArchive" => {
+            "archive the worktree (HEAD backup ref, patches, untracked files except ignored ones)"
+        }
+        "GitWorktreeRemove" => "remove the worktree",
+        "GitBranchDeleteLocal" => "delete the local branch",
+        "GhPrClose" => "close the pull request (its head branch is kept)",
+        "MarkOnly" => "record as cleaned; nothing on disk changes",
+        _ => return None,
+    })
+}
+
 /// The plan as lines of text, for the table output and the prompt.
 #[must_use]
 pub fn lines(p: &PlanView) -> Vec<String> {
@@ -380,21 +400,30 @@ pub fn lines(p: &PlanView) -> Vec<String> {
             }
             continue;
         }
+        let phrase = effect_phrase(name);
         let rest: Vec<String> = e
             .as_object()
             .into_iter()
             .flatten()
-            .filter(|(k, _)| k.as_str() != "effect")
+            .filter(|(k, _)| {
+                let k = k.as_str();
+                k != "effect"
+                    && (phrase.is_none() || (k != "root" && k != "path"))
+                    // The `pin backup refs` line lists them (P26 U4).
+                    && !(name == "GitWorktreeArchive" && k == "backup_refs")
+            })
             .map(|(k, v)| match v {
                 Value::String(s) => format!("{k}={s}"),
                 other => format!("{k}={other}"),
             })
             .collect();
-        out.push(
-            format!("  effect: {name} {}", rest.join(" "))
+        out.push(match phrase {
+            Some(ph) if rest.is_empty() => format!("  effect: {ph}"),
+            Some(ph) => format!("  effect: {ph} ({})", rest.join(", ")),
+            None => format!("  effect: {name} {}", rest.join(" "))
                 .trim_end()
                 .to_owned(),
-        );
+        });
     }
     let list = |out: &mut Vec<String>, label: &str, items: &[String]| {
         for i in items {
@@ -855,5 +884,102 @@ mod tests {
         assert_eq!(v.risk_class, RiskClass::HardStop);
         assert_eq!(v.refusals[0].risk_class, RiskClass::HardStop);
         assert!(lines(&v).contains(&"  risk: hard-stop".to_owned()));
+    }
+    fn view_of(effects: Vec<Value>) -> PlanView {
+        let plan = CleanPlan::only(Effect::MarkOnly);
+        let g = gate(&[], &[]);
+        let mut v = build(&ViewInput {
+            object: ObjectId(1),
+            plan: &plan,
+            manifests: &[],
+            collected: &[],
+            gate: &g,
+            orphaned: false,
+            item: None,
+            effective_policy: CleanPolicy::Auto,
+            stale_entry: false,
+        });
+        v.effects = effects;
+        v
+    }
+
+    #[test]
+    fn quarantine_effect_reads_in_plain_language() {
+        let v = view_of(vec![
+            serde_json::json!({"effect": "Quarantine", "root": "/p"}),
+        ]);
+        assert!(lines(&v).contains(&"  effect: move to quarantine".to_owned()));
+    }
+
+    #[test]
+    fn every_effect_variant_has_a_phrase() {
+        for n in [
+            "Quarantine",
+            "Unlink",
+            "Trash",
+            "GitBackupRefs",
+            "GitWorktreeArchive",
+            "GitWorktreeRemove",
+            "GitBranchDeleteLocal",
+            "GhPrClose",
+            "MarkOnly",
+        ] {
+            assert!(effect_phrase(n).is_some(), "{n}");
+        }
+        assert!(effect_phrase("PrintCommand").is_none());
+    }
+
+    /// Final review W7: the archive keeps untracked files but not ignored
+    /// ones, so the effect says so.
+    #[test]
+    fn archive_effect_says_ignored_files_are_not_kept() {
+        assert_eq!(
+            effect_phrase("GitWorktreeArchive"),
+            Some(
+                "archive the worktree (HEAD backup ref, patches, untracked files except ignored ones)"
+            )
+        );
+    }
+
+    /// P26 U4: the archive effect line does not repeat the backup refs the
+    /// `pin backup refs` line lists; the JSON effect keeps them.
+    #[test]
+    fn archive_effect_line_does_not_repeat_backup_refs() {
+        let archive = serde_json::json!({
+            "effect": "GitWorktreeArchive",
+            "common_dir": "/c",
+            "path": "/w",
+            "head": "aaa",
+            "branch": "refs/heads/topic",
+            "backup_refs": ["refs/brot/backup/1/1 -> aaa"],
+        });
+        let v = view_of(vec![archive.clone()]);
+        assert!(
+            lines(&v).contains(
+                &"  effect: archive the worktree (HEAD backup ref, patches, untracked files \
+                  except ignored ones) (branch=refs/heads/topic, common_dir=/c, head=aaa)"
+                    .to_owned()
+            ),
+            "{:?}",
+            lines(&v)
+        );
+        assert_eq!(v.effects[0]["backup_refs"], archive["backup_refs"]);
+    }
+
+    #[test]
+    fn unknown_effect_keeps_generic_line() {
+        let v = view_of(vec![serde_json::json!({"effect": "Mystery", "k": "v"})]);
+        assert!(lines(&v).contains(&"  effect: Mystery k=v".to_owned()));
+    }
+
+    #[test]
+    fn effect_phrase_lists_extra_keys_but_not_root_or_path() {
+        let v = view_of(vec![serde_json::json!(
+            {"effect": "GitWorktreeRemove", "common_dir": "/c", "path": "/w", "force": true}
+        )]);
+        assert!(
+            lines(&v)
+                .contains(&"  effect: remove the worktree (common_dir=/c, force=true)".to_owned())
+        );
     }
 }

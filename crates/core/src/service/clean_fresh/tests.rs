@@ -191,6 +191,18 @@ impl World {
         self.svc().fresh_status(&self.row(id), &deps, dry_run)
     }
 
+    /// `git worktree list` of `/r/x` answers these worktrees, the primary
+    /// first.
+    fn list_worktrees(&self, paths: &[&str]) {
+        let list: String = paths
+            .iter()
+            .map(|p| format!("worktree {p}\0HEAD {}\0detached\0\0", "a".repeat(40)))
+            .collect();
+        self.cw
+            .git_run
+            .on(&["worktree", "list"], GitOutput::ok(list));
+    }
+
     fn block_on_pr(&self, id: ObjectId) {
         self.svc()
             .blocker_add(
@@ -253,7 +265,7 @@ fn ts04_a_dry_run_reports_the_correction_and_writes_nothing() {
     let before = w.snapshot();
     let e = w.fresh(id, true).unwrap_err();
     assert_eq!(e.code.as_str(), "BROT502");
-    assert!(e.message.contains("dry run"), "{e:?}");
+    assert!(e.message.contains("nothing was written"), "{e:?}");
     assert_eq!(w.snapshot(), before);
 }
 
@@ -662,8 +674,153 @@ fn ts04_an_active_worktree_whose_directory_is_gone_becomes_gone() {
     let loc = w.locator("worktree", &RawLocator::new("/r/x-wt", "/w"));
     let id = w.insert(&loc, Status::Active);
     w.cw.fs.remove("/r/x-wt");
-    assert_eq!(code(w.fresh(id, false)), "BROT502");
+    // Git still lists it (P26 U1): stage 1 takes it once `gone`, so the
+    // rerun prunes the entry, and the message says to run it.
+    w.list_worktrees(&["/r/x", "/r/x-wt"]);
+    let e = w.fresh(id, false).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT502");
+    assert!(
+        e.message.ends_with("; corrected, run the clean again"),
+        "{e:?}"
+    );
     assert_eq!(w.row(id).status, Status::Gone);
+}
+
+/// P26 U1: a worktree git no longer lists is refused by stage 1 once
+/// `gone`, so the correction says there is nothing left to clean; the dry
+/// run says what a clean would record and writes nothing.
+#[test]
+fn u1_a_worktree_git_no_longer_lists_has_nothing_left() {
+    let w = World::new();
+    let loc = w.locator("worktree", &RawLocator::new("/r/x-wt", "/w"));
+    let id = w.insert(&loc, Status::Active);
+    w.cw.fs.remove("/r/x-wt");
+    w.list_worktrees(&["/r/x"]);
+    let before = w.snapshot();
+    let e = w.fresh(id, true).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT502");
+    assert_eq!(
+        e.message,
+        "obj_1: it is gone (found missing by object clean); a clean would record it as gone; \
+         nothing was written"
+    );
+    assert!(e.hint.is_none(), "{e:?}");
+    assert_eq!(w.snapshot(), before);
+    let e = w.fresh(id, false).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT502");
+    assert_eq!(
+        e.message,
+        "obj_1: it is gone (found missing by object clean); recorded as gone; there is nothing \
+         left to clean"
+    );
+    assert!(e.hint.is_none(), "{e:?}");
+    assert_eq!(w.row(id).status, Status::Gone);
+}
+
+/// P26 U1: when git's listing cannot be read, stage 1 cannot say the
+/// worktree is beyond cleaning, so the correction keeps its rerun advice
+/// (the rerun reports the listing error itself).
+#[test]
+fn u1_a_worktree_whose_listing_cannot_be_read_keeps_rerun_advice() {
+    let w = World::new();
+    let loc = w.locator("worktree", &RawLocator::new("/r/x-wt", "/w"));
+    let id = w.insert(&loc, Status::Active);
+    w.cw.fs.remove("/r/x-wt");
+    w.cw.git_run.on(
+        &["worktree", "list"],
+        GitOutput {
+            end: crate::ports::GitEnd::Exit(128),
+            stdout: Vec::new(),
+            stderr: b"fatal: not a git repository".to_vec(),
+        },
+    );
+    let e = w.fresh(id, false).unwrap_err();
+    assert!(
+        e.message.ends_with("; corrected, run the clean again"),
+        "{e:?}"
+    );
+    assert_eq!(w.row(id).status, Status::Gone);
+}
+
+/// P26 U1: any type stage 1 refuses once `gone` (here the scripted one,
+/// which stage 1 knows nothing special about) gets the honest text.
+#[test]
+fn u1_a_vanished_object_of_any_type_has_nothing_left() {
+    let w = World::new();
+    for status in [Status::Active, Status::Blocked, Status::Ready] {
+        let loc = w.locator("scripted", &RawLocator::new(status.to_string(), "/w"));
+        let id = w.insert(&loc, status);
+        w.script.lock().unwrap().existence = Some(Existence::Gone);
+        let e = w.fresh(id, false).unwrap_err();
+        assert!(
+            e.message
+                .ends_with("recorded as gone; there is nothing left to clean"),
+            "{status}: {e:?}"
+        );
+        assert!(e.hint.is_none(), "{e:?}");
+        assert_eq!(w.row(id).status, Status::Gone);
+    }
+}
+
+/// A `cloud` stand-in whose existence reads as gone: the built-in type
+/// answers unknown, so no stale `gone` correction reaches it today.
+struct GoneCloud;
+
+impl ObjectType for GoneCloud {
+    fn key(&self) -> &'static str {
+        "cloud"
+    }
+    fn canonicalize(&self, raw: &RawLocator, _: &Ports<'_>) -> Result<Locator, BrotError> {
+        Ok(Locator {
+            type_key: "cloud",
+            subtype: None,
+            key: format!("cloud:{}", raw.input),
+            fields: BTreeMap::from([("value".to_owned(), raw.input.clone())]),
+        })
+    }
+    fn locate(&self, _: &Locator, _: &Ports<'_>) -> Result<Existence, BrotError> {
+        Ok(Existence::Gone)
+    }
+}
+
+/// P26 U1: a cloud object with a check command keeps the stage-1 way out
+/// (`mark-cleaned`) on the honest text.
+#[test]
+fn u1_a_vanished_cloud_object_keeps_the_mark_cleaned_hint() {
+    let mut w = World::new();
+    w.types.register(Box::new(GoneCloud));
+    let loc = w.locator("cloud", &RawLocator::new("x", "/w"));
+    let id = w.insert(&loc, Status::Active);
+    store::write(&w.store, |tx| {
+        tx.set_commands(
+            id,
+            &crate::model::ObjectCommands {
+                delete_command: Some(r#"["/bin/echo","delete"]"#.to_owned()),
+                check_command: Some(r#"["/usr/bin/true"]"#.to_owned()),
+                check_timeout_ms: None,
+            },
+            "2026-01-01T00:00:01Z",
+        )
+    })
+    .unwrap();
+    let hint = "if it still exists, run 'brot object mark-cleaned obj_1': it runs the check \
+                command again, and an answer of exists makes it active again";
+    let before = w.snapshot();
+    let e = w.fresh(id, true).unwrap_err();
+    assert!(
+        e.message
+            .ends_with("a clean would record it as gone; nothing was written"),
+        "{e:?}"
+    );
+    assert_eq!(e.hint.as_deref(), Some(hint));
+    assert_eq!(w.snapshot(), before);
+    let e = w.fresh(id, false).unwrap_err();
+    assert!(
+        e.message
+            .ends_with("recorded as gone; there is nothing left to clean"),
+        "{e:?}"
+    );
+    assert_eq!(e.hint.as_deref(), Some(hint));
 }
 
 /// Review R2-N7: the item was away (in another process's quarantine) at
@@ -678,7 +835,12 @@ fn ts04_a_gone_correction_is_read_again_under_the_lock() {
     let before = w.snapshot();
     let e = w.fresh(id, false).unwrap_err();
     assert_eq!(e.code.as_str(), "BROT502");
-    assert!(e.message.contains("changed while it was checked"), "{e:?}");
+    // P26 U2: something moved under the clean; look before a rerun.
+    assert_eq!(
+        e.message,
+        "obj_1: its existence changed while it was checked; nothing was written; check what \
+         is at its path, then run a dry run again"
+    );
     assert_eq!(w.snapshot(), before);
     assert_eq!(w.row(id).status, Status::Active);
     assert!(
@@ -707,7 +869,11 @@ fn ts04_a_gone_correction_waits_for_a_held_lock() {
     w.locks
         .released_elsewhere(crate::ports::LockName::Object(id));
     let e = w.fresh(id, true).unwrap_err();
-    assert!(e.message.contains("dry run"), "{e:?}");
+    assert!(
+        e.message
+            .ends_with("a clean would record it as gone; nothing was written"),
+        "{e:?}"
+    );
     assert!(!w.locks.held(crate::ports::LockName::Object(id)));
 }
 

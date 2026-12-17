@@ -108,6 +108,9 @@ pub struct HooksSection {
     /// Present when a scope flag was given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope_note: Option<&'static str>,
+    /// Present when there is no database to count events in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events_note: Option<&'static str>,
     /// One entry per harness, in a fixed order.
     pub harnesses: Vec<HarnessHooks>,
 }
@@ -234,12 +237,18 @@ fn consent_advice(h: Harness, sources: &[HookSource]) -> String {
     }
 }
 
+/// The advice for a declared harness on a machine with no database: there
+/// are no events to measure, so no event-derived advice (final review W3).
+const NO_DATABASE_ADVICE: &str =
+    "run 'brot doctor --fix' first; hooks record nothing until the database exists";
+
 fn advice(
     h: Harness,
     config: &HookConfig,
     trust: Option<Trust>,
     events: usize,
     errors: usize,
+    measured: bool,
 ) -> Vec<String> {
     let name = display(h);
     let mut out = Vec::new();
@@ -274,7 +283,9 @@ fn advice(
             }
         }
     }
-    if config.declaration == Declaration::Declared && events == 0 {
+    if config.declaration == Declaration::Declared && !measured {
+        out.push(NO_DATABASE_ADVICE.to_owned());
+    } else if config.declaration == Declaration::Declared && events == 0 {
         out.push(format!(
             "no event in the last {}; start a new {name} session to check that the hook fires",
             window_label(FIRING_WINDOW)
@@ -309,29 +320,24 @@ fn suspect_meaning(h: Harness) -> String {
     }
 }
 
-/// Both sections from the gathered configuration and the store.
-///
-/// # Errors
-/// Storage failure.
-pub(super) fn sections(
-    r: &dyn StoreRead,
+/// The hooks section from the gathered configuration and the firing-window
+/// event counts. `events_note` says why there are no counts, when there is
+/// no store to count in.
+fn hooks_section(
     configs: &[(Harness, HookConfig)],
+    firing: &[HookEventStats],
     now: Timestamp,
     scoped: bool,
-) -> Result<(HooksSection, AttributionSection), BrotError> {
+    events_note: Option<&'static str>,
+) -> HooksSection {
     let scope_note = scoped.then_some(MACHINE_WIDE_NOTE);
     let firing_since = since(now, FIRING_WINDOW);
-    let attribution_since = since(now, ATTRIBUTION_WINDOW);
-    let firing = r.hook_event_stats(&firing_since)?;
-    let weekly = r.hook_event_stats(&attribution_since)?;
-    let registrations = r.registration_stats(&attribution_since)?;
     let stats = |all: &[HookEventStats], h: Harness| all.iter().find(|s| s.harness == h).cloned();
-
     let harnesses = configs
         .iter()
         .map(|(h, config)| {
             let (h, config) = (*h, config.clone());
-            let s = stats(&firing, h);
+            let s = stats(firing, h);
             let (events, errors) = s.as_ref().map_or((0, 0), |s| (s.events, s.errors));
             let trust = config.trust();
             HarnessHooks {
@@ -339,7 +345,7 @@ pub(super) fn sections(
                 declaration: config.declaration,
                 declaration_reason: config.reason.clone(),
                 trust,
-                advice: advice(h, &config, trust, events, errors),
+                advice: advice(h, &config, trust, events, errors, events_note.is_none()),
                 sources: config.sources,
                 read: config.read,
                 plugin_files_read: config.plugin_files_read,
@@ -356,12 +362,45 @@ pub(super) fn sections(
             }
         })
         .collect();
-    let hooks = HooksSection {
+    HooksSection {
         window: window_label(FIRING_WINDOW),
         since: firing_since,
         scope_note,
+        events_note,
         harnesses,
-    };
+    }
+}
+
+/// The hooks section for a machine with no database yet: the harness
+/// configuration needs no store, so only the event counts are missing.
+#[must_use]
+pub fn hooks_without_store(
+    port: &dyn HarnessConfigPort,
+    now: Timestamp,
+    scoped: bool,
+) -> HooksSection {
+    hooks_section(&gather(port), &[], now, scoped, Some(NO_EVENTS_YET))
+}
+
+/// Why a section built without a store has no event counts.
+const NO_EVENTS_YET: &str = "no events recorded yet";
+
+/// Both sections from the gathered configuration and the store.
+///
+/// # Errors
+/// Storage failure.
+pub(super) fn sections(
+    r: &dyn StoreRead,
+    configs: &[(Harness, HookConfig)],
+    now: Timestamp,
+    scoped: bool,
+) -> Result<(HooksSection, AttributionSection), BrotError> {
+    let firing = r.hook_event_stats(&since(now, FIRING_WINDOW))?;
+    let hooks = hooks_section(configs, &firing, now, scoped, None);
+    let attribution_since = since(now, ATTRIBUTION_WINDOW);
+    let scope_note = scoped.then_some(MACHINE_WIDE_NOTE);
+    let weekly = r.hook_event_stats(&attribution_since)?;
+    let registrations = r.registration_stats(&attribution_since)?;
     let attribution = AttributionSection {
         window: window_label(ATTRIBUTION_WINDOW),
         since: attribution_since,
@@ -712,6 +751,38 @@ mod tests {
                 assert_eq!(e.declaration_reason, reason, "{h} {state}");
                 assert_eq!(e.advice.first(), Some(&first), "{h} {state}");
             }
+        }
+    }
+
+    /// Final review W3: with no database there are no events to measure,
+    /// so no event-derived advice; a declared harness is told to create the
+    /// database first, and its trust advice is unchanged.
+    #[test]
+    fn without_a_store_declared_hooks_are_told_to_create_the_database() {
+        let port = FakeHarnessConfig::new();
+        port.set(Harness::ClaudeCode, declared(Trust::Trusted));
+        port.set(Harness::Codex, declared(Trust::NotTrusted));
+        let hooks = hooks_without_store(&port, now(), false);
+        assert_eq!(hooks.events_note, Some("no events recorded yet"));
+        let first = "run 'brot doctor --fix' first; hooks record nothing until the database exists";
+        assert_eq!(entry(&hooks, Harness::ClaudeCode).advice, [first]);
+        assert_eq!(
+            entry(&hooks, Harness::Codex).advice,
+            [
+                "trust the hook in Codex: run /hooks in a Codex session",
+                first
+            ]
+        );
+        assert!(
+            entry(&hooks, Harness::Muse).advice[0].starts_with("install the brot plugin"),
+            "an install line is unchanged"
+        );
+        for e in &hooks.harnesses {
+            assert!(
+                e.advice.iter().all(|a| !a.contains("start a new")),
+                "{:?}",
+                e.advice
+            );
         }
     }
 

@@ -305,23 +305,35 @@ pub fn separate_git_dir(ports: &Ports<'_>, dir: &Path) -> Result<Option<PathBuf>
     })
 }
 
+/// What the registration type check found at a locator's path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnDisk {
+    /// A `file` or `directory` path that exists and agrees with its type.
+    Present,
+    /// A `file` or `directory` path that does not exist yet.
+    Missing,
+    /// Any other type, or a locator with no path: nothing was checked.
+    NotAPath,
+}
+
 /// The registration type check (design §9.4, from P05): a directory as
 /// `file`, a regular file as `directory`, or a linked worktree as
-/// `directory` is `BROT201`. A path that does not exist yet passes, and so
-/// does every other type. It reads the file system, so callers run it
-/// before their write transaction.
+/// `directory` is `BROT201`. A path that does not exist yet passes and is
+/// reported as [`OnDisk::Missing`], so the caller may say so; every other
+/// type passes as [`OnDisk::NotAPath`]. It reads the file system, so
+/// callers run it before their write transaction.
 ///
 /// # Errors
 /// `BROT201` for a contradiction; `BROT101` when the path cannot be read.
 pub fn check_registration_type(
     loc: &crate::types::Locator,
     ports: &Ports<'_>,
-) -> Result<(), BrotError> {
+) -> Result<OnDisk, BrotError> {
     if !matches!(loc.type_key, "file" | "directory") {
-        return Ok(());
+        return Ok(OnDisk::NotAPath);
     }
     let Some(path) = loc.fields.get("path").map(PathBuf::from) else {
-        return Ok(());
+        return Ok(OnDisk::NotAPath);
     };
     let found = kind(ports.fs, &path)?;
     let why = match (loc.type_key, found) {
@@ -330,7 +342,8 @@ pub fn check_registration_type(
         ("directory", Some(FileKind::Dir)) if is_linked_worktree(ports, &path)? => {
             "it is a linked worktree; register it as 'worktree'"
         }
-        _ => return Ok(()),
+        (_, None) => return Ok(OnDisk::Missing),
+        _ => return Ok(OnDisk::Present),
     };
     Err(BrotError::new(
         ErrorCode::Usage,

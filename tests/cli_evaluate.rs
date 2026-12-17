@@ -90,8 +90,12 @@ fn blocker_evaluate_uses_gh_from_path_and_records_the_result() {
         .stdout(contains("active"));
     // The unattributed registration still shows as validation work.
     run(&bin, &["blocker", "list"]).success().stdout(
-        predicates::str::starts_with("no unresolved blockers in scope\nobj_1  file")
-            .and(contains("auto-detected; verify before cleanup")),
+        predicates::str::starts_with(
+            "no unresolved blockers in scope\nneeds validation (1):\n  obj_1  file",
+        )
+        .and(contains(
+            "registered outside any session; verify before cleanup",
+        )),
     );
     run(&bin, &["object", "view", "obj_1"])
         .success()

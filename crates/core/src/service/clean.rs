@@ -9,6 +9,8 @@ mod pipeline;
 #[cfg(test)]
 mod tests;
 
+pub(super) use pipeline::stage1;
+
 use serde::Serialize;
 
 use super::Services;

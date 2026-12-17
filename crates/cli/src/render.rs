@@ -405,9 +405,13 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::ConfigValidated(v) => crate::config::validate_table(v, out),
         Rendered::WithValidation(inner, items) => {
             table(inner, out)?;
+            if items.is_empty() {
+                return Ok(());
+            }
+            row!(out, "needs validation ({}):", items.len())?;
             items
                 .iter()
-                .try_for_each(|v| row!(out, "{}  {}", object_line(&v.object, true), v.label))
+                .try_for_each(|v| row!(out, "  {}  {}", object_line(&v.object, true), v.label))
         }
         Rendered::Hinted(inner, hints) => {
             table(inner, out)?;

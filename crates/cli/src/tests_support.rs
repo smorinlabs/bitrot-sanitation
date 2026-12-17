@@ -235,6 +235,87 @@ fn json(s: &str) -> serde_json::Value {
     serde_json::from_str(s).expect("JSON output")
 }
 
+/// P26 F4: registering a path that does not exist yet is legal, so it is a
+/// note on stderr and a `missing_on_disk` field, never a refusal.
+#[test]
+fn register_notes_a_missing_path() {
+    let note = "/Users/s/tmp/later.csv does not exist; brot records it as gone when \
+                'brot object clean' or 'brot doctor --fix' finds it missing";
+    let h = Harness::new();
+    let out = h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/later.csv",
+        "--type",
+        "file",
+    ]);
+    assert!(out.contains("tmp/later.csv"), "{out}");
+    assert_eq!(*h.warnings.borrow(), vec![note.to_owned()]);
+
+    let h = Harness::new();
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/later.csv",
+        "--type",
+        "file",
+        "-q",
+    ]);
+    assert!(h.warnings.borrow().is_empty(), "-q drops the note");
+
+    let h = Harness::new();
+    let out = h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/later.csv",
+        "--type",
+        "file",
+        "-o",
+        "json",
+    ]);
+    let v = json(&out);
+    assert_eq!(v["missing_on_disk"], serde_json::json!(true), "{out}");
+    assert_eq!(*h.warnings.borrow(), vec![note.to_owned()]);
+
+    let h = Harness::new();
+    let out = h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/out.csv",
+        "--type",
+        "file",
+        "-o",
+        "json",
+    ]);
+    assert!(json(&out).get("missing_on_disk").is_none(), "{out}");
+    assert!(
+        h.warnings.borrow().is_empty(),
+        "an existing path has no note"
+    );
+
+    let h = Harness::new();
+    let out = h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/nowhere",
+        "--type",
+        "directory",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(
+        json(&out)["missing_on_disk"],
+        serde_json::json!(true),
+        "{out}"
+    );
+    assert_eq!(h.warnings.borrow().len(), 1);
+}
+
 /// The design deliverable (PROJECTS.md P02).
 #[test]
 fn deliverable_register_twice_is_idempotent() {
@@ -415,6 +496,98 @@ fn object_commands_round_trip() {
     assert_eq!(sessions["sessions"][0]["start_source"], "unknown");
     let view = json(&h.ok(&["brot", "session", "view", "ses_1", "-o", "json"]));
     assert_eq!(view["session"]["object_ids"], serde_json::json!(["obj_2"]));
+}
+
+#[test]
+fn usage_errors_carry_suggestion_values_and_path() {
+    fn usage(args: &[&str]) -> (crate::BrotError, crate::OutputFormat) {
+        match Harness::new().run_with(args, &INFO).0 {
+            Err(CliError::Failure { error, format }) => (error, format),
+            other => panic!("{args:?} did not fail: {other:?}"),
+        }
+    }
+    let (e, _) = usage(&["brot", "object", "regster", "x"]);
+    assert_eq!(
+        e.message,
+        "unrecognized subcommand 'regster'; did you mean 'register'?"
+    );
+    assert_eq!(e.hint.as_deref(), Some("run 'brot object --help'"));
+
+    let (e, _) = usage(&["brot", "object", "update", "obj_1", "--status", "bogus"]);
+    assert!(
+        e.message
+            .starts_with("invalid value 'bogus' for '--status <STATUS>'; possible values: "),
+        "{}",
+        e.message
+    );
+    assert!(e.message.contains("active"), "{}", e.message);
+    assert_eq!(e.hint.as_deref(), Some("run 'brot object update --help'"));
+
+    let (e, _) = usage(&["brot", "-o", "json", "object", "regster", "x"]);
+    assert_eq!(e.hint.as_deref(), Some("run 'brot object --help'"));
+
+    let (e, _) = usage(&["brot", "frob"]);
+    assert_eq!(e.hint.as_deref(), Some("run 'brot --help'"));
+
+    let (e, _) = usage(&[
+        "brot", "--config", "/x", "object", "update", "obj_1", "--status", "bogus",
+    ]);
+    assert_eq!(e.hint.as_deref(), Some("run 'brot object update --help'"));
+
+    // The machine form is exactly one JSON line carrying the hint, for
+    // every spelling of the format option (P26 U3).
+    let cases: [(&[&str], &str); 8] = [
+        (
+            &["brot", "-o", "json", "object", "regster", "x"],
+            "brot object",
+        ),
+        (&["brot", "-ojson", "object", "regster", "x"], "brot object"),
+        (
+            &["brot", "-qo", "json", "object", "regster", "x"],
+            "brot object",
+        ),
+        (
+            &["brot", "-qojson", "object", "regster", "x"],
+            "brot object",
+        ),
+        (
+            &["brot", "-o=json", "object", "regster", "x"],
+            "brot object",
+        ),
+        (
+            &["brot", "--output=json", "object", "regster", "x"],
+            "brot object",
+        ),
+        (
+            &[
+                "brot", "object", "-ojson", "update", "obj_1", "--status", "bogus",
+            ],
+            "brot object update",
+        ),
+        (
+            &[
+                "brot", "object", "update", "obj_1", "--status", "bogus", "-o", "json",
+            ],
+            "brot object update",
+        ),
+    ];
+    for (args, path) in cases {
+        let (e, format) = usage(args);
+        assert_eq!(e.code.as_str(), "BROT201", "{args:?}");
+        assert_eq!(e.code.exit().code(), 2, "{args:?}");
+        assert_eq!(format, crate::OutputFormat::Json, "{args:?}");
+        let mut buf = Vec::new();
+        crate::render_failure(&e, format, &mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        let v: serde_json::Value = serde_json::from_str(text.trim_end()).unwrap();
+        assert_eq!(v["error"]["code"], "BROT201", "{args:?}");
+        assert_eq!(
+            v["error"]["hint"],
+            format!("run '{path} --help'"),
+            "{args:?}"
+        );
+    }
 }
 
 #[test]
@@ -949,6 +1122,39 @@ fn liveness_orphans_adopt_and_link() {
     );
 }
 
+/// F5: the validation list has a heading, and each label says why.
+#[test]
+fn validation_section_has_heading_and_trust_label() {
+    let mut h = Harness::new();
+    h.env.stdin_tty = false;
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/out.csv",
+        "--type",
+        "file",
+    ]);
+    let out = h.ok(&["brot", "blocker", "list", "--all"]);
+    assert!(out.contains("needs validation (1):"), "{out}");
+    assert!(out.contains("registered outside any session"), "{out}");
+
+    h.ok(&["brot", "object", "register", "tmp/b.csv", "--type", "file"]);
+    h.ok(&["brot", "db", "export", "--output-file", "/x/e.json"]);
+    let bytes = h.files.files.lock().expect("lock")[std::path::Path::new("/x/e.json")].clone();
+    let mut to = Harness::new();
+    to.env.stdin_tty = false;
+    to.files
+        .files
+        .lock()
+        .expect("lock")
+        .insert("/in.json".into(), bytes);
+    to.ok(&["brot", "db", "import", "--file", "/in.json"]);
+    let out = to.ok(&["brot", "blocker", "list", "--all"]);
+    assert!(out.contains("needs validation (2):"), "{out}");
+    assert!(out.contains("imported; verify before cleanup"), "{out}");
+}
+
 /// FR-OBJ-5c: `blocker list` also lists validation work, after the
 /// blockers, in table, json, and jsonl; `name` lists blockers only.
 #[test]
@@ -986,8 +1192,10 @@ fn blocker_list_shows_validation_work() {
     assert_eq!(
         h.ok(&["brot", "blocker", "list", "--mine"]),
         "blk_1  obj_1  agent  open  \"wait for the demo\"\n\
+         needs validation (1):\n  \
          obj_1  file  /Users/s/tmp/out.csv  blocked · as of 09:00Z  \
-         (unattributed, needs validation)  auto-detected; verify before cleanup\n"
+         (unattributed, needs validation)  \
+         registered outside any session; verify before cleanup\n"
     );
     let v = json(&h.ok(&["brot", "blocker", "list", "--json"]));
     assert_eq!(v["blockers"].as_array().unwrap().len(), 1);
@@ -995,7 +1203,10 @@ fn blocker_list_shows_validation_work() {
     assert_eq!(nv.len(), 1, "cleaned objects are hidden");
     assert_eq!(nv[0]["id"], "obj_1");
     assert_eq!(nv[0]["kind"], "needs-validation");
-    assert_eq!(nv[0]["label"], "auto-detected; verify before cleanup");
+    assert_eq!(
+        nv[0]["label"],
+        "registered outside any session; verify before cleanup"
+    );
     let lines = h.ok(&["brot", "blocker", "list", "-o", "jsonl"]);
     let lines: Vec<_> = lines.lines().map(json).collect();
     assert_eq!(lines.len(), 2);
@@ -1299,6 +1510,57 @@ fn doctor_reports_hook_sections_in_every_format() {
     assert!(!h.ok(&["brot", "doctor"]).contains("note: machine-wide"));
 }
 
+/// Final review W3: with no database, the table shows no event counts and
+/// no "start a new session" advice, which would be measurements of
+/// nothing; a declared harness is told to create the database first.
+#[test]
+fn doctor_without_database_shows_no_event_measurements() {
+    use bitrot_sanitation_core::harness_config::{Declaration, HookConfig, HookSource, Trust};
+    use bitrot_sanitation_core::model::Harness as H;
+    let mut h = doctor_scenario();
+    h.harness_config.set(
+        H::ClaudeCode,
+        HookConfig {
+            declaration: Declaration::Declared,
+            reason: None,
+            sources: vec![HookSource {
+                path: "/c/plugin/hooks.json".to_owned(),
+                plugin: Some("brot@t4".to_owned()),
+                version: Some("0.3.0".to_owned()),
+                events: Vec::new(),
+                trust: Trust::Trusted,
+                trust_reason: "enabled".to_owned(),
+            }],
+            read: Vec::new(),
+            plugin_files_read: 0,
+            hooks_disabled: None,
+        },
+    );
+    h.schema_behind = Some(0);
+    let out = h.ok(&["brot", "doctor"]);
+    // P26 U5: no events are counted, so the header names no window.
+    assert!(
+        out.contains("\nhooks per harness (machine-wide):\n"),
+        "{out}"
+    );
+    assert!(!out.contains("events since"), "{out}");
+    assert!(out.contains("  no events recorded yet\n"), "{out}");
+    assert!(out.contains("  claude-code  declared, trusted\n"), "{out}");
+    assert!(
+        out.contains("    from /c/plugin/hooks.json (plugin brot@t4 0.3.0): trusted; enabled\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "    to do: run 'brot doctor --fix' first; hooks record nothing until the database exists\n"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("no event seen"), "{out}");
+    assert!(!out.contains("24h:"), "{out}");
+    assert!(!out.contains("start a new"), "{out}");
+}
+
 /// Review G6, G3: values from a database row or a file reach the terminal
 /// without control characters; `disableAllHooks` shows on the harness line.
 #[test]
@@ -1409,7 +1671,7 @@ fn doctor_reports_a_schema_behind_and_fix_migrates() {
     );
     h.schema_behind = Some(0);
     assert!(h.ok(&["brot", "doctor"]).starts_with(
-        "no database at /Users/s/.local/share/brot/brot.db yet (v0 → v2); run 'brot doctor --fix' to create it\n"
+        "no database at /Users/s/.local/share/brot/brot.db yet: run 'brot doctor --fix' to create it; hooks record nothing until it exists\n"
     ));
     assert_eq!(action_count(&h), n);
     h.schema_behind = Some(1);

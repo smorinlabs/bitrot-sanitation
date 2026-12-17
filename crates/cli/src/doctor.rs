@@ -14,7 +14,7 @@ use bitrot_sanitation_core::ports::Ports;
 use bitrot_sanitation_core::service::{
     Attribution, AttributionSection, Checks, DatabaseCheck, DoctorReport, DoctorRequest,
     HarnessHooks, HooksSection, ObjectCheck, REPORT_ONLY_SKIPS_CHECKS, SchemaCheck, SchemaState,
-    Scope, Services,
+    Scope, Services, hooks_without_store,
 };
 use bitrot_sanitation_core::store::Store;
 use serde_json::{Value, json};
@@ -35,6 +35,7 @@ pub(crate) fn run(
 ) -> Result<Rendered, BrotError> {
     let facts = (rt.database_facts)();
     let latest = facts.latest;
+    let mut created = false;
     let (store, schema): (Option<std::sync::Arc<dyn Store>>, SchemaCheck) = {
         let found = (rt.open_unmigrated)()?;
         let check = |found, state| SchemaCheck {
@@ -52,6 +53,7 @@ pub(crate) fn run(
             (_, false) => (None, check(version, state)),
             // `--fix` opens the normal way, which migrates (or creates).
             (found, true) => {
+                created = state == SchemaState::Missing;
                 drop(found);
                 let state = if state == SchemaState::Current {
                     state
@@ -62,11 +64,21 @@ pub(crate) fn run(
             }
         }
     };
-    let database = DatabaseCheck::new(facts.path, facts.filesystem, schema);
+    let database = DatabaseCheck::new(facts.path, facts.filesystem, schema).with_created(created);
     let Some(store) = store else {
-        return Ok(Rendered::Doctor(Box::new(DoctorReport::unchecked(
-            database,
-        ))));
+        // The harness configuration needs no store, so a machine with no
+        // database yet still gets its hook report (and no database).
+        let report = if database.schema.state == SchemaState::Missing {
+            let hooks = hooks_without_store(
+                rt.harness_config,
+                rt.clock.now(),
+                session_flag || a.all || a.object.is_some() || !a.type_.is_empty(),
+            );
+            DoctorReport::unchecked_with_hooks(database, hooks)
+        } else {
+            DoctorReport::unchecked(database)
+        };
+        return Ok(Rendered::Doctor(Box::new(report)));
     };
     let svc = Services {
         store: store.as_ref(),
@@ -151,6 +163,9 @@ fn object_line(o: &ObjectCheck, fix: bool) -> String {
 
 fn schema_line(d: &DatabaseCheck) -> Option<String> {
     let s = d.schema;
+    if d.created {
+        return Some(format!("created the database (schema v{})", s.latest));
+    }
     match s.state {
         SchemaState::Current => None,
         SchemaState::Behind => Some(format!(
@@ -158,8 +173,8 @@ fn schema_line(d: &DatabaseCheck) -> Option<String> {
             s.found, s.latest
         )),
         SchemaState::Missing => Some(format!(
-            "no database at {} yet (v0 → v{}); run 'brot doctor --fix' to create it",
-            d.path, s.latest
+            "no database at {} yet: run 'brot doctor --fix' to create it; hooks record nothing until it exists",
+            d.path
         )),
         SchemaState::Migrated => Some(format!("schema migrated (v{} → v{})", s.found, s.latest)),
     }
@@ -186,6 +201,9 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
         crate::render::row!(out, "{line}")?;
     }
     if !d.checked {
+        if let Some(h) = &d.hooks {
+            hooks_table(h, out)?;
+        }
         return Ok(());
     }
     if let Some(why) = &d.evaluation.skipped {
@@ -267,7 +285,10 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
     if let Some(a) = &d.attribution {
         attribution_table(a, out)?;
     }
-    match (d.changes, d.fix) {
+    // Creating or migrating the database is itself a change `--fix` made.
+    let applied =
+        usize::from(d.database.created || d.database.schema.state == SchemaState::Migrated);
+    match (d.changes + applied, d.fix) {
         (0, _) => crate::render::row!(out, "no changes"),
         (n, false) => crate::render::row!(
             out,
@@ -290,7 +311,8 @@ const fn trust_label(t: Trust) -> &'static str {
 }
 
 /// `claude-code  declared, trusted  last 2026-… post-tool-use (ok)  24h: 3 events, 0 errors`.
-fn harness_line(e: &HarnessHooks, window: &str) -> String {
+/// Without measurements (no database), the event part is left out.
+fn harness_line(e: &HarnessHooks, window: &str, measured: bool) -> String {
     let mut line = format!("  {}  ", e.harness);
     line.push_str(match e.declaration {
         Declaration::Declared => "declared",
@@ -303,18 +325,20 @@ fn harness_line(e: &HarnessHooks, window: &str) -> String {
     if let Some(path) = &e.hooks_disabled {
         line.push_str(&format!(", hooks disabled by disableAllHooks in {path}"));
     }
-    match &e.last_event {
-        Some(l) => line.push_str(&format!(
-            "  last event {} {} ({})",
-            l.at, l.event, l.outcome
-        )),
-        None => line.push_str("  no event seen"),
+    if measured {
+        match &e.last_event {
+            Some(l) => line.push_str(&format!(
+                "  last event {} {} ({})",
+                l.at, l.event, l.outcome
+            )),
+            None => line.push_str("  no event seen"),
+        }
+        line.push_str(&format!(
+            "  {window}: {}, {}",
+            plural(e.events, "event"),
+            plural(e.errors, "error")
+        ));
     }
-    line.push_str(&format!(
-        "  {window}: {}, {}",
-        plural(e.events, "event"),
-        plural(e.errors, "error")
-    ));
     if let Some(v) = &e.plugin_version {
         line.push_str(&format!("  plugin {v}"));
     }
@@ -322,17 +346,29 @@ fn harness_line(e: &HarnessHooks, window: &str) -> String {
 }
 
 fn hooks_table(h: &HooksSection, out: &mut dyn Write) -> io::Result<()> {
-    crate::render::row!(
-        out,
-        "hooks per harness (machine-wide; events since {}, {}):",
-        h.since,
-        h.window
-    )?;
+    // With no database no events are counted, so no window is named.
+    if h.events_note.is_some() {
+        crate::render::row!(out, "hooks per harness (machine-wide):")?;
+    } else {
+        crate::render::row!(
+            out,
+            "hooks per harness (machine-wide; events since {}, {}):",
+            h.since,
+            h.window
+        )?;
+    }
     if let Some(note) = h.scope_note {
         crate::render::row!(out, "  note: {note}")?;
     }
+    if let Some(note) = h.events_note {
+        crate::render::row!(out, "  {note}")?;
+    }
     for e in &h.harnesses {
-        crate::render::row!(out, "{}", harness_line(e, &h.window))?;
+        crate::render::row!(
+            out,
+            "{}",
+            harness_line(e, &h.window, h.events_note.is_none())
+        )?;
         if let Some(why) = &e.declaration_reason {
             crate::render::row!(out, "    {why}")?;
         }

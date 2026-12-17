@@ -264,6 +264,43 @@ fn only_a_human_sets_a_check_command_at_registration() {
     assert_eq!(view.delete_command.unwrap()[0], "gcloud");
 }
 
+/// Final review W5: an unattributed or hook caller refused a new cloud
+/// object is pointed at a route that can work. A check command needs a
+/// human at a terminal, so `--session` cannot help there.
+#[test]
+fn cloud_refusal_hint_names_a_route_that_can_work() {
+    let w = World::new();
+    for source in [Source::Unattributed, Source::Hook] {
+        let caller = Caller {
+            session: None,
+            source,
+        };
+        let e = w
+            .svc()
+            .register_with(&caller, &cloud_req(API), &update(true, Some(CHECK), None))
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::TrustRefused, "{source:?}");
+        assert_eq!(
+            e.hint.as_deref(),
+            Some("run the command yourself in a terminal, without --session"),
+            "{source:?}"
+        );
+        let e = w
+            .svc()
+            .register_with(&caller, &cloud_req(API), &update(true, None, None))
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::TrustRefused, "{source:?}");
+        assert_eq!(
+            e.hint.as_deref(),
+            Some(
+                "register it from an agent session or a terminal, or pass --session <id> of a \
+                 live session (see 'brot session list')"
+            ),
+            "{source:?}"
+        );
+    }
+}
+
 /// P06-TS01: changing a check command, by re-registering or by `object
 /// update`, is human-only too; re-registering without one keeps it.
 #[test]
@@ -1178,6 +1215,17 @@ fn an_unattributed_revival_needs_validation() {
             flagged,
             "{hint}"
         );
+        // Final review W6: the session route is named too.
+        if flagged {
+            assert_eq!(
+                hint,
+                format!(
+                    "from an agent session or a terminal (or with --session <id> of a live \
+                     session), run 'brot object validate {id}', then delete it with the \
+                     command 'brot object clean {id}' prints, then retry"
+                )
+            );
+        }
     }
 }
 
@@ -1796,4 +1844,42 @@ fn only_an_answered_evaluation_makes_an_unevaluated_blocker_fresh() {
     assert!(refused(&w), "no answer is not a fresh answer");
     evaluate(&w, 1);
     assert!(!refused(&w), "answered again");
+}
+
+/// P26 U5: each refusal names the caller with the right article
+/// ("an unattributed caller", "an agent caller", "a hook caller").
+#[test]
+fn trust_refusals_use_the_callers_article() {
+    let w = World::new();
+    for source in [
+        Source::Unattributed,
+        Source::Hook,
+        Source::Agent,
+        Source::AgentRequested,
+    ] {
+        let caller = Caller {
+            session: None,
+            source,
+        };
+        let who = format!("{} {source} caller cannot ", source.article());
+        let e =
+            super::require_command_trust(&caller, &update(false, Some(CHECK), None)).unwrap_err();
+        assert!(e.message.starts_with(&who), "{e:?}");
+        if !source.is_explicit() {
+            let e = super::require_command_trust(&caller, &update(true, None, None)).unwrap_err();
+            assert!(
+                e.message.starts_with(&format!("{who}set a delete command")),
+                "{e:?}"
+            );
+            let e = w
+                .svc()
+                .register_with(&caller, &cloud_req(API), &update(true, None, None))
+                .unwrap_err();
+            assert!(
+                e.message
+                    .starts_with(&format!("{who}register a new cloud object")),
+                "{e:?}"
+            );
+        }
+    }
 }

@@ -404,14 +404,14 @@ where
                     help: group_help(&group),
                 },
                 None => CliError::Failure {
-                    error: usage_error(&e),
+                    error: usage_error(&e, &help_path(&Cli::command(), &args)),
                     format,
                 },
             });
         }
         Err(e) => {
             return Err(CliError::Failure {
-                error: usage_error(&e),
+                error: usage_error(&e, &help_path(&Cli::command(), &args)),
                 format: prescan_format(&args),
             });
         }
@@ -516,6 +516,26 @@ where
     {
         hints.iter().for_each(|h| (rt.warn)(h));
     }
+    // Only a live object (`active`, `blocked`, `ready`) is ever recorded as
+    // gone. A pinned one stays pinned. Any other status (`quarantined`,
+    // `cleaning`) has its path missing because a clean moved it.
+    if let render::Rendered::Registered(r) = &result
+        && r.missing_on_disk
+        && !g.quiet
+    {
+        use bitrot_sanitation_core::model::Status;
+        let after = match r.object.status {
+            Status::Active | Status::Blocked | Status::Ready => Some(
+                "brot records it as gone when 'brot object clean' or 'brot doctor --fix' \
+                 finds it missing",
+            ),
+            Status::Keep => Some("it stays pinned (keep), so brot never records it as gone"),
+            _ => None,
+        };
+        if let Some(after) = after {
+            (rt.warn)(&format!("{} does not exist; {after}", r.object.locator));
+        }
+    }
     finish(&result, format, out)
 }
 
@@ -548,7 +568,7 @@ fn print_version(info: &BuildInfo, format: OutputFormat, out: &mut dyn Write) ->
     }
 }
 
-fn usage_error(e: &clap::Error) -> BrotError {
+fn usage_error(e: &clap::Error, path: &str) -> BrotError {
     let rendered = e.render().to_string();
     let first = rendered.lines().next().unwrap_or("invalid arguments");
     let mut message = first
@@ -562,7 +582,154 @@ fn usage_error(e: &clap::Error) -> BrotError {
     {
         message = format!("{} {}", message, missing.join(", "));
     }
-    BrotError::new(ErrorCode::Usage, message).with_hint("run 'brot --help'")
+    // clap lists candidates by ascending similarity, so the best is last.
+    let suggestion = [ContextKind::SuggestedSubcommand, ContextKind::SuggestedArg]
+        .into_iter()
+        .find_map(|kind| match e.get(kind) {
+            Some(ContextValue::Strings(s)) => s.last().cloned(),
+            Some(ContextValue::String(s)) => Some(s.clone()),
+            _ => None,
+        });
+    if let Some(s) = suggestion {
+        message = format!("{message}; did you mean '{s}'?");
+    }
+    if let Some(ContextValue::Strings(values)) = e.get(ContextKind::ValidValue) {
+        message = format!("{message}; possible values: {}", values.join(", "));
+    }
+    BrotError::new(ErrorCode::Usage, message).with_hint(format!("run '{path} --help'"))
+}
+
+/// What argv says before clap's parse succeeds: the subcommand path and
+/// the output format. One parser reads every option spelling clap accepts
+/// (`-o json`, `-ojson`, `-o=json`, `--output json`, `--output=json`,
+/// grouped shorts such as `-qo json` and `-qojson`, and `--json`), so the
+/// help path and the format can never disagree about a token (P26 U3).
+struct Prescan {
+    /// `brot` and each subcommand matched, such as `brot object update`.
+    path: Vec<String>,
+    /// The last `-o`/`--output` value that names a format.
+    output: Option<OutputFormat>,
+    /// Whether `--json` was given.
+    json: bool,
+}
+
+impl Prescan {
+    fn new(cmd: &clap::Command, argv: &[OsString]) -> Self {
+        let find = |current: &clap::Command, matches: &dyn Fn(&clap::Arg) -> bool| {
+            current
+                .get_arguments()
+                .find(|a| matches(a))
+                .or_else(|| cmd.get_arguments().find(|a| matches(a)))
+                .map(|a| {
+                    (
+                        a.get_id().as_str().to_owned(),
+                        a.get_action().takes_values(),
+                        a.is_allow_hyphen_values_set(),
+                    )
+                })
+        };
+        let mut scan = Self {
+            path: vec!["brot".to_owned()],
+            output: None,
+            json: false,
+        };
+        let mut record = |id: &str, value: Option<&str>| match id {
+            "output" => {
+                if let Some(f) = value.and_then(|v| OutputFormat::from_str(v, true).ok()) {
+                    scan.output = Some(f);
+                }
+            }
+            "json" => scan.json = true,
+            _ => {}
+        };
+        let tokens: Vec<String> = argv
+            .iter()
+            .skip(1)
+            .map(|t| t.to_string_lossy().into_owned())
+            .collect();
+        let mut tokens = tokens.iter().map(String::as_str).peekable();
+        // clap takes the next token as a value only when it is not itself an
+        // option (a lone `-` is a value), unless the argument allows hyphens.
+        let next_value = |tokens: &mut std::iter::Peekable<_>, hyphens: bool| {
+            let is_option = |t: &&str| t.starts_with('-') && *t != "-";
+            match tokens.peek() {
+                Some(t) if is_option(t) && !hyphens => None,
+                _ => tokens.next(),
+            }
+        };
+        let mut current = cmd;
+        let mut path = vec!["brot".to_owned()];
+        let mut descending = true;
+        while let Some(token) = tokens.next() {
+            if token == "--" {
+                break;
+            }
+            if let Some(long) = token.strip_prefix("--") {
+                let (name, inline) = match long.split_once('=') {
+                    Some((n, v)) => (n, Some(v)),
+                    None => (long, None),
+                };
+                if let Some((id, takes, hyphens)) = find(current, &|a| a.get_long() == Some(name)) {
+                    let value = if takes && inline.is_none() {
+                        next_value(&mut tokens, hyphens)
+                    } else {
+                        inline
+                    };
+                    record(&id, value);
+                }
+            } else if let Some(cluster) = token.strip_prefix('-').filter(|c| !c.is_empty()) {
+                // A group of shorts; the first that takes a value takes the
+                // rest of the token (an `=` after it is clap's separator),
+                // or the next token when nothing is left.
+                let mut rest = cluster;
+                while let Some(ch) = rest.chars().next() {
+                    rest = &rest[ch.len_utf8()..];
+                    let Some((id, takes, hyphens)) = find(current, &|a| a.get_short() == Some(ch))
+                    else {
+                        break;
+                    };
+                    if takes {
+                        let value = if rest.is_empty() {
+                            next_value(&mut tokens, hyphens)
+                        } else {
+                            Some(rest.strip_prefix('=').unwrap_or(rest))
+                        };
+                        record(&id, value);
+                        break;
+                    }
+                    record(&id, None);
+                }
+            } else if let Some(sub) = current.find_subcommand(token).filter(|_| descending) {
+                path.push(sub.get_name().to_owned());
+                current = sub;
+            } else {
+                descending = false;
+            }
+        }
+        scan.path = path;
+        scan
+    }
+
+    /// The format a parse would use: `--json` wins, then the last valid
+    /// `-o`, then `BROT_OUTPUT`, then the default.
+    fn format(&self) -> OutputFormat {
+        if self.json {
+            return OutputFormat::Json;
+        }
+        self.output.unwrap_or_else(|| {
+            std::env::var("BROT_OUTPUT")
+                .ok()
+                .and_then(|v| OutputFormat::from_str(&v, true).ok())
+                .unwrap_or_default()
+        })
+    }
+}
+
+/// The command path whose `--help` fits a usage error, such as
+/// `brot object update`; `brot` when no subcommand matched. clap's
+/// `invalid_value` error carries no usage text, so the path comes from argv.
+fn help_path(cmd: &clap::Command, argv: &[OsString]) -> String {
+    Prescan::new(cmd, argv).path.join(" ")
 }
 
 fn is_missing_subcommand(e: &clap::Error) -> bool {
@@ -597,24 +764,7 @@ fn group_help(group: &str) -> String {
 
 /// Best-effort format detection for errors raised before parsing succeeds.
 fn prescan_format(args: &[OsString]) -> OutputFormat {
-    let mut format = std::env::var("BROT_OUTPUT")
-        .ok()
-        .and_then(|v| OutputFormat::from_str(&v, true).ok())
-        .unwrap_or_default();
-    let mut iter = args.iter().skip(1).filter_map(|a| a.to_str());
-    while let Some(arg) = iter.next() {
-        let value = match arg {
-            "--json" => return OutputFormat::Json,
-            "-o" | "--output" => iter.next(),
-            _ => arg
-                .strip_prefix("--output=")
-                .or_else(|| arg.strip_prefix("-o")),
-        };
-        if let Some(f) = value.and_then(|v| OutputFormat::from_str(v, true).ok()) {
-            format = f;
-        }
-    }
-    format
+    Prescan::new(&Cli::command(), args).format()
 }
 
 #[derive(Serialize)]
@@ -767,6 +917,54 @@ mod tests {
         assert_eq!(p(&["brot", "-oname"]), OutputFormat::Name);
         assert_eq!(p(&["brot", "--output=json"]), OutputFormat::Json);
         assert_eq!(p(&["brot", "--json", "-o", "table"]), OutputFormat::Json);
+        // P26 U3: every spelling clap accepts, checked against clap's own
+        // parse of the same argv.
+        let spellings: [&[&str]; 10] = [
+            &["-o", "json"],
+            &["-ojson"],
+            &["-o=json"],
+            &["--output", "json"],
+            &["--output=json"],
+            &["-qo", "json"],
+            &["-qojson"],
+            &["-qo=json"],
+            &["--json"],
+            &["-q", "--output", "jsonl"],
+        ];
+        for spelling in spellings {
+            for at in [1, 3] {
+                let mut argv = vec!["brot", "object", "list"];
+                argv.splice(at..at, spelling.iter().copied());
+                let clap = Cli::try_parse_from(&argv)
+                    .unwrap_or_else(|e| panic!("clap refuses {argv:?}: {e}"))
+                    .global
+                    .format();
+                assert_ne!(clap, OutputFormat::Table, "{argv:?}");
+                assert_eq!(p(&argv), clap, "{argv:?}");
+            }
+        }
+        // clap does not take an option as another option's value, so the
+        // `--json` after a value-less `--config` or `--type` still counts.
+        assert_eq!(
+            p(&["brot", "--config", "--json", "object", "list"]),
+            OutputFormat::Json
+        );
+        assert_eq!(
+            p(&["brot", "object", "list", "--type", "--json"]),
+            OutputFormat::Json
+        );
+        assert_eq!(
+            p(&["brot", "object", "list", "-o", "--json"]),
+            OutputFormat::Json
+        );
+        // An attached value is the value, whatever it looks like.
+        assert_eq!(
+            p(&["brot", "--config=--json", "object", "list"]),
+            OutputFormat::Table
+        );
+        // A value clap rejects is not read as a format.
+        assert_eq!(p(&["brot", "-o", "bogus"]), OutputFormat::Table);
+        assert_eq!(p(&["brot", "-qobogus"]), OutputFormat::Table);
     }
 
     #[test]

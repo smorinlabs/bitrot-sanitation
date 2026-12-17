@@ -88,12 +88,111 @@ fn schema_sql(db: &Path) -> Vec<String> {
         .unwrap()
 }
 
+/// P26-T08 (F8): a machine with no database still gets the hook report,
+/// and the report-only run creates nothing.
+#[test]
+fn doctor_without_database_still_reports_hooks() {
+    let e = Env::new("doctor-nodb-hooks");
+    let out = e.run(&["doctor"]).success().get_output().stdout.clone();
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.starts_with(&format!(
+            "no database at {} yet: run 'brot doctor --fix' to create it; hooks record nothing until it exists\n",
+            e.db.display()
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains("\nhooks per harness (machine-wide):\n"),
+        "{out}"
+    );
+    assert!(!out.contains("events since"), "{out}");
+    assert!(out.contains("no events recorded yet"), "{out}");
+    // Final review W3: no event measurements without a database.
+    assert!(!out.contains("no event seen"), "{out}");
+    assert!(!out.contains("24h:"), "{out}");
+    assert!(!out.contains("start a new"), "{out}");
+    assert!(!e.db.exists(), "report-only never creates the database");
+    assert!(!e.db.parent().unwrap().exists());
+
+    let json = e
+        .run(&["doctor", "-o", "json"])
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert!(v["doctor"]["hooks"].is_object(), "{v}");
+    assert_eq!(v["doctor"]["checked"], false);
+    assert!(!e.db.exists());
+}
+
+/// P26-T09 (F9): `--fix` on a machine with no database words the creation
+/// as a creation and counts it as a change; an existing database that was
+/// migrated, including an empty schema-v0 file, is still a migration.
+#[test]
+fn doctor_fix_words_creation() {
+    let e = Env::new("doctor-fix-creation");
+    let out = e
+        .run(&["doctor", "--fix"])
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.starts_with("created the database (schema v7)\n"),
+        "{out}"
+    );
+    assert!(!out.contains("schema migrated"), "{out}");
+    assert_eq!(out.lines().last(), Some("1 change applied"), "{out}");
+
+    let out = e
+        .run(&["doctor", "--fix"])
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8(out).unwrap();
+    assert!(!out.contains("created the database"), "{out}");
+    assert_eq!(out.lines().last(), Some("no changes"), "{out}");
+
+    // A v6 database: still a migration.
+    Connection::open(&e.db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 6;")
+        .unwrap();
+    let out = e
+        .run(&["doctor", "--fix"])
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.starts_with("schema migrated (v6 → v7)\n"), "{out}");
+    assert!(!out.contains("created the database"), "{out}");
+
+    // An existing empty schema-v0 file: still a migration.
+    let e = Env::new("doctor-fix-empty-file");
+    std::fs::create_dir_all(e.db.parent().unwrap()).unwrap();
+    std::fs::File::create(&e.db).unwrap();
+    let out = e
+        .run(&["doctor", "--fix"])
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.starts_with("schema migrated (v0 → v7)\n"), "{out}");
+    assert!(!out.contains("created the database"), "{out}");
+}
+
 #[test]
 fn report_only_never_creates_or_migrates_and_fix_does() {
     // No database yet: reported, and nothing is created.
     let e = Env::new("doctor-missing");
     e.run(&["doctor"]).success().stdout(contains(format!(
-        "no database at {} yet (v0 → v7); run 'brot doctor --fix' to create it",
+        "no database at {} yet: run 'brot doctor --fix' to create it; hooks record nothing until it exists",
         e.db.display()
     )));
     assert!(!e.db.parent().unwrap().exists(), "not even the directory");
