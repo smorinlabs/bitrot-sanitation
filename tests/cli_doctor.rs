@@ -102,7 +102,11 @@ fn doctor_without_database_still_reports_hooks() {
         )),
         "{out}"
     );
-    assert!(out.contains("hooks per harness"), "{out}");
+    assert!(
+        out.contains("\nhooks per harness (machine-wide):\n"),
+        "{out}"
+    );
+    assert!(!out.contains("events since"), "{out}");
     assert!(out.contains("no events recorded yet"), "{out}");
     // Final review W3: no event measurements without a database.
     assert!(!out.contains("no event seen"), "{out}");

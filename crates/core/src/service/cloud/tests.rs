@@ -1845,3 +1845,41 @@ fn only_an_answered_evaluation_makes_an_unevaluated_blocker_fresh() {
     evaluate(&w, 1);
     assert!(!refused(&w), "answered again");
 }
+
+/// P26 U5: each refusal names the caller with the right article
+/// ("an unattributed caller", "an agent caller", "a hook caller").
+#[test]
+fn trust_refusals_use_the_callers_article() {
+    let w = World::new();
+    for source in [
+        Source::Unattributed,
+        Source::Hook,
+        Source::Agent,
+        Source::AgentRequested,
+    ] {
+        let caller = Caller {
+            session: None,
+            source,
+        };
+        let who = format!("{} {source} caller cannot ", source.article());
+        let e =
+            super::require_command_trust(&caller, &update(false, Some(CHECK), None)).unwrap_err();
+        assert!(e.message.starts_with(&who), "{e:?}");
+        if !source.is_explicit() {
+            let e = super::require_command_trust(&caller, &update(true, None, None)).unwrap_err();
+            assert!(
+                e.message.starts_with(&format!("{who}set a delete command")),
+                "{e:?}"
+            );
+            let e = w
+                .svc()
+                .register_with(&caller, &cloud_req(API), &update(true, None, None))
+                .unwrap_err();
+            assert!(
+                e.message
+                    .starts_with(&format!("{who}register a new cloud object")),
+                "{e:?}"
+            );
+        }
+    }
+}

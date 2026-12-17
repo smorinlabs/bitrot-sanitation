@@ -1538,6 +1538,12 @@ fn doctor_without_database_shows_no_event_measurements() {
     );
     h.schema_behind = Some(0);
     let out = h.ok(&["brot", "doctor"]);
+    // P26 U5: no events are counted, so the header names no window.
+    assert!(
+        out.contains("\nhooks per harness (machine-wide):\n"),
+        "{out}"
+    );
+    assert!(!out.contains("events since"), "{out}");
     assert!(out.contains("  no events recorded yet\n"), "{out}");
     assert!(out.contains("  claude-code  declared, trusted\n"), "{out}");
     assert!(

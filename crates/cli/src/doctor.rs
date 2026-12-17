@@ -346,12 +346,17 @@ fn harness_line(e: &HarnessHooks, window: &str, measured: bool) -> String {
 }
 
 fn hooks_table(h: &HooksSection, out: &mut dyn Write) -> io::Result<()> {
-    crate::render::row!(
-        out,
-        "hooks per harness (machine-wide; events since {}, {}):",
-        h.since,
-        h.window
-    )?;
+    // With no database no events are counted, so no window is named.
+    if h.events_note.is_some() {
+        crate::render::row!(out, "hooks per harness (machine-wide):")?;
+    } else {
+        crate::render::row!(
+            out,
+            "hooks per harness (machine-wide; events since {}, {}):",
+            h.since,
+            h.window
+        )?;
+    }
     if let Some(note) = h.scope_note {
         crate::render::row!(out, "  note: {note}")?;
     }

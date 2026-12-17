@@ -271,8 +271,9 @@ fn require_command_trust(caller: &Caller, update: &CommandsUpdate) -> Result<(),
         return Err(BrotError::new(
             ErrorCode::TrustRefused,
             format!(
-                "a {} caller cannot set or change a check command; only a human at a \
+                "{} {} caller cannot set or change a check command; only a human at a \
                  terminal can (FR-CLOUD-7a)",
+                caller.source.article(),
                 caller.source
             ),
         )
@@ -282,7 +283,8 @@ fn require_command_trust(caller: &Caller, update: &CommandsUpdate) -> Result<(),
         return Err(BrotError::new(
             ErrorCode::TrustRefused,
             format!(
-                "a {} caller cannot set a delete command; an agent or a human must",
+                "{} {} caller cannot set a delete command; an agent or a human must",
+                caller.source.article(),
                 caller.source
             ),
         )
@@ -428,8 +430,9 @@ impl Services<'_> {
             BrotError::new(
                 ErrorCode::TrustRefused,
                 format!(
-                    "a {} caller cannot register a new cloud object or set its commands: it \
+                    "{} {} caller cannot register a new cloud object or set its commands: it \
                      needs a delete command, which only an agent or a human may set",
+                    caller.source.article(),
                     caller.source
                 ),
             )
