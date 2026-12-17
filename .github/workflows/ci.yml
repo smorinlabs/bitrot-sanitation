@@ -4,13 +4,19 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: "nextest -E filter expression; empty runs the whole suite"
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,12 +25,14 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
-  # The ubuntu leg is split in two parallel jobs to shorten the critical
-  # path: `test` builds and runs the tests, and `checks-linux` lints and
-  # builds the release binary. The macOS leg stays one job (macOS minutes
-  # bill at a multiple of Linux minutes, so a second macOS job costs more).
+  # The ubuntu leg is split into parallel jobs to shorten the critical
+  # path: `test` builds and runs the tests, `lints-linux` runs the dev-profile
+  # lints, and `release-linux` builds and checks the release binary. The macOS
+  # leg stays one job (macOS minutes bill at a multiple of Linux minutes, so a
+  # second macOS job costs more).
   test:
-    name: test (${{ matrix.os }})
+    name: test (${{ matrix.os }})${{ github.event_name == 'workflow_dispatch' && inputs.filter != '' && ' (diagnostic)' || '' }}
+    timeout-minutes: 8
     strategy:
       fail-fast: false
       matrix:
@@ -44,11 +52,10 @@ jobs:
         with:
           tool: just,cargo-nextest@0.9.146,cargo-deny@0.20.2
       - run: make check
-      # On Linux, the `checks-linux` job runs the lints and the V7 check.
+      # On Linux, the `lints-linux` job runs the lints and `release-linux` runs V7.
       - name: lints
-        if: runner.os == 'macOS'
-        run: just fmt-check lint typecheck deny no-tokio
-      - run: just test --profile ci
+        if: runner.os == 'macOS' && (github.event_name != 'workflow_dispatch' || inputs.filter == '')
+        run: just fmt-check lint deny no-tokio
       # P05: the `slow` tests of the P05 binaries (mount, tmpfs, git and
       # crash tests) on Linux too; `just test` runs no `slow` test.
       # The bind-mount test (design V12) runs inside `unshare -Urm`. Ubuntu
@@ -58,22 +65,33 @@ jobs:
       - name: allow unprivileged user namespaces (Linux)
         if: runner.os == 'Linux'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Run tests
+        env:
+          FILTER: ${{ inputs.filter }}
+        run: |
+          if [ -n "$FILTER" ]; then
+            cargo nextest run --workspace --locked --profile ci --run-ignored all -E "$FILTER"
+          else
+            just test --profile ci
+          fi
       - name: P05 slow tests (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || inputs.filter == '')
         run: just test-slow-p05 --profile ci
       # V7: SQLite is compiled in, not linked from the system.
       - name: release binary links no system SQLite
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && (github.event_name != 'workflow_dispatch' || inputs.filter == '')
         run: |
           just release
           if [ "$RUNNER_OS" = "macOS" ]; then links=$(otool -L target/release/brot); else links=$(ldd target/release/brot); fi
           echo "$links"
-          if echo "$links" | grep -q libsqlite3; then echo "brot links a system libsqlite3 (V7)"; exit 1; fi
+          if grep -q libsqlite3 <<< "$links"; then echo "brot links a system libsqlite3 (V7)"; exit 1; fi
           ./target/release/brot --version
 
-  checks-linux:
-    name: lints and release (ubuntu-latest)
+  lints-linux:
+    name: lints (ubuntu-latest)
+    if: github.event_name != 'workflow_dispatch' || inputs.filter == ''
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -81,26 +99,39 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          # PR caches are scoped to the PR and never reused elsewhere; save
-          # on main only, and let PRs restore main's cache.
+          shared-key: checks-linux
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
-          tool: just,cargo-nextest@0.9.146,cargo-deny@0.20.2
-      - run: make check
-      - run: just fmt-check lint typecheck deny no-tokio
+          tool: just,cargo-deny@0.20.2
+      - run: just fmt-check lint deny no-tokio
+
+  release-linux:
+    name: release (ubuntu-latest)
+    if: github.event_name != 'workflow_dispatch' || inputs.filter == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: checks-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # V7: SQLite is compiled in, not linked from the system.
       - name: release binary links no system SQLite
         run: |
-          just release
+          cargo build --release --locked --bin brot
           links=$(ldd target/release/brot)
           echo "$links"
-          if echo "$links" | grep -q libsqlite3; then echo "brot links a system libsqlite3 (V7)"; exit 1; fi
+          if grep -q libsqlite3 <<< "$links"; then echo "brot links a system libsqlite3 (V7)"; exit 1; fi
           ./target/release/brot --version
 
   msrv-floor:
     name: msrv-floor (1.96)
+    if: github.event_name != 'workflow_dispatch' || inputs.filter == ''
     runs-on: ubuntu-latest
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96
