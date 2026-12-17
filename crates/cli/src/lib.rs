@@ -521,7 +521,7 @@ where
         && !g.quiet
     {
         (rt.warn)(&format!(
-            "note: {} does not exist yet; brot tracks it as active until a clean finds it missing",
+            "{} does not exist yet; brot tracks it as active until a clean finds it missing",
             r.object.locator
         ));
     }

@@ -239,7 +239,7 @@ fn json(s: &str) -> serde_json::Value {
 /// note on stderr and a `missing_on_disk` field, never a refusal.
 #[test]
 fn register_notes_a_missing_path() {
-    let note = "note: /Users/s/tmp/later.csv does not exist yet; brot tracks it as active \
+    let note = "/Users/s/tmp/later.csv does not exist yet; brot tracks it as active \
                 until a clean finds it missing";
     let h = Harness::new();
     let out = h.ok(&[

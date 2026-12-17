@@ -551,3 +551,25 @@ fn session_link_without_a_terminal_is_refused() {
         .stdout("")
         .stderr(contains("\"code\":\"BROT402\""));
 }
+
+/// P26 F4 on the built binary: the stderr line is the library's message
+/// behind the single `warning: ` prefix, and `-q` drops it.
+#[test]
+fn register_of_a_missing_path_warns_once_on_stderr() {
+    let dir = support::temp_dir("e2e-missing");
+    let db = dir.join("db").join("brot.db");
+    let missing = dir.join("later.txt");
+    let path = missing.to_str().unwrap();
+    let run = |extra: &[&str]| {
+        brot()
+            .args(["object", "register", "--type", "file", path])
+            .args(extra)
+            .env("BROT_DB", &db)
+            .assert()
+            .success()
+    };
+    run(&[]).stderr(format!(
+        "warning: {path} does not exist yet; brot tracks it as active until a clean finds it missing\n"
+    ));
+    run(&["-q"]).stderr("");
+}
