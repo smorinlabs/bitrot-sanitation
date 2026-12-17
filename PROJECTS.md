@@ -1438,6 +1438,7 @@ A Muse review comment on a test PR whose first line is `Reviewed commit: <head S
 ## [?] Project P27: Open-PR refusal gate (`BROT504:pr-open`) (version not assigned)
 **Goal/Requirement**: Check whether a pull request is already merged or closed before cleaning, and require an explicit manual override before `brot` closes an open PR (owner decisions, 2026-12-17). Numbered after in-flight `P25` (`feat/p25-ignored-nested-repos`) and `P26` (`feat/p26-cli-usability`, PR #49).
 - **Depends on:** none (first in the `P27`–`P31` cleanup-ergonomics chain).
+- **Version:** the `feat/p27-pr-open-gate` branch declares workspace version `0.10.0`, carried over from P26, which shipped as `v0.10.0` on 2026-12-17. Assign a version above `0.10.0` before release.
 - **Behavior:**
   - `pr` pre-clean check (`crates/core/src/clean/forge.rs`) queries live PR state via `ForgeEffects::pr_info`.
   - **`Merged` or `Closed` PR:** passes with `low` risk, plans `MarkOnly` (no GitHub mutation), and marks the object `cleaned`.
@@ -1471,6 +1472,7 @@ brot object clean obj_3 --force --override BROT504:pr-open   # closes PR, preser
 ## [?] Project P28: Worktree default `archive` mode and backup-ref lifecycle (version not assigned)
 **Goal/Requirement**: Make `archive` the default delete mode for linked worktrees so `brot object restore <id>` works uniformly across local types, keep hidden Git backup refs (`refs/brot/backup/<obj-id>/<k>`) rather than tags, and add first-class visibility and retention-based purging for backup refs (owner decisions, 2026-12-17).
 - **Depends on:** none (foundation for `P29` auto-purge and `P31` remote-branch backup refs).
+- **Version:** the `feat/p28-worktree-archive-backup-refs` branch declares workspace version `0.10.0`, carried over from P26, which shipped as `v0.10.0` on 2026-12-17. Assign a version above `0.10.0` before release.
 - **Owner decisions (2026-12-17):**
   - **Keep hidden refs, never `refs/tags/`:** `refs/brot/backup/<obj-id>/<k>` avoids accidental `git push --tags`, CI tag triggers, and `git describe` / `git tag` clutter. Solve discoverability inside `brot` instead of using Git tags.
   - **Worktree default mode = `archive`:** for a clean worktree, the archive bundle is just a small `manifest.json`, and `brot object restore <id>` works consistently without remembering `--mode archive`. Keep explicit `backup-ref` (lightweight ref-only removal, no archive bundle) and `hard` (no ref, no archive) modes.
@@ -1550,6 +1552,7 @@ auto-purge = "background"   # background | notify | off
 ## [?] Project P30: Local-branch GitHub PR merge auto-check (version not assigned)
 **Goal/Requirement**: Keep `BROT504:unmerged` as the gate against deleting unmerged local branches, and add a deterministic GitHub PR merge auto-check so squash-merged and rebase-merged branches clean without false refusals while still blocking local commits added after merge (owner decisions, 2026-12-17).
 - **Depends on:** `P28` (for unified backup-ref cleanup on deleted local branches).
+- **Version:** the `feat/p30-local-branch-pr-merge-check` branch declares workspace version `0.10.0`, carried over from P26, which shipped as `v0.10.0` on 2026-12-17. Assign a version above `0.10.0` before release.
 - **Behavior:**
   - Keep existing local ancestry (`git merge-base --is-ancestor`) and remote-tracking (`refs/remotes/`) checks first (zero network calls when local Git already proves the branch merged).
   - When local checks report unmerged and a GitHub remote + `gh` are available (controlled by `[clean] check-pr-merge = "auto" | "never"`, default `"auto"`), query `gh pr list --repo <owner/repo> --head <branch> --state merged --json url,headRefOid,mergedAt`.
