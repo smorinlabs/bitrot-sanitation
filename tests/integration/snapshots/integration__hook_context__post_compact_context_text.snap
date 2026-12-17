@@ -1,0 +1,12 @@
+---
+source: tests/integration/hook_context.rs
+expression: text
+---
+brot: tracked objects and blockers after compaction (details: brot object list; brot blocker list --mine)
+Tracked objects (1):
+- obj_1 file · blocked · /w/report.txt (auto-detected; verify before cleanup)
+Cleared since this session last saw them (1):
+- blk_1 path-absent /w/lockfile · satisfied 2026-11-12 09:00Z · on obj_1 file /w/report.txt (auto-detected; verify before cleanup)
+Open blockers (2):
+- blk_3 "wait for design review" · open · on obj_1 file /w/report.txt (auto-detected; verify before cleanup)
+- blk_2 path-absent /w/still-open · open · on obj_1 file /w/report.txt (auto-detected; verify before cleanup)

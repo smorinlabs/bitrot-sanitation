@@ -27,7 +27,7 @@ test-slow:
 # so Linux runs the P05 slow tests). No match is not a failure: the lanes add
 # these binaries.
 test-slow-p05 *options:
-    cargo nextest run --workspace --locked --run-ignored only --no-tests=warn {{options}} -E 'test(/(^|::)slow::/) & binary(/^(clean_|quarantine|p05_|git_run|contract_real_|doctor_recovery|doctor_assume_lost|fs_contract)/)'
+    cargo nextest run --workspace --locked --run-ignored only --no-tests=warn {{options}} -E 'test(/(^|::)slow::/) & binary(=p05)'
 
 test-live:
     cargo nextest run --workspace --locked --run-ignored only -E 'test(/(^|::)live::/)'
