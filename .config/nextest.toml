@@ -9,6 +9,19 @@ retries = 0
 fail-fast = false
 failure-output = "immediate-final"
 
+# Limit concurrency for timing-asserting tests when CI runs with extra workers.
+[test-groups.timing-sensitive]
+max-threads = 1
+
+# Start the 10 s Linux slow timeout test first so it never tails the run.
+[[profile.ci.overrides]]
+filter = 'test(ts23_time_limit_kills_the_whole_group_and_reaps)'
+priority = 100
+
+[[profile.ci.overrides]]
+filter = 'test(sigterm_interrupts_the_busy_wait) | test(cli_evaluate::) | test(cli_hook::) | test(cli_hook_refresh::) | test(command_adapter::)'
+test-group = "timing-sensitive"
+
 # A test in a `slow` module gets a longer cap.
 [[profile.default.overrides]]
 filter = 'test(/(^|::)slow::/)'
