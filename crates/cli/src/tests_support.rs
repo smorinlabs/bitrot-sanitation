@@ -1574,7 +1574,7 @@ fn doctor_reports_a_schema_behind_and_fix_migrates() {
     );
     h.schema_behind = Some(0);
     assert!(h.ok(&["brot", "doctor"]).starts_with(
-        "no database at /Users/s/.local/share/brot/brot.db yet (v0 → v2); run 'brot doctor --fix' to create it\n"
+        "no database at /Users/s/.local/share/brot/brot.db yet: brot creates it on first use, or run 'brot doctor --fix'\n"
     ));
     assert_eq!(action_count(&h), n);
     h.schema_behind = Some(1);

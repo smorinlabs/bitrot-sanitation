@@ -108,6 +108,9 @@ pub struct HooksSection {
     /// Present when a scope flag was given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope_note: Option<&'static str>,
+    /// Present when there is no database to count events in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events_note: Option<&'static str>,
     /// One entry per harness, in a fixed order.
     pub harnesses: Vec<HarnessHooks>,
 }
@@ -309,29 +312,24 @@ fn suspect_meaning(h: Harness) -> String {
     }
 }
 
-/// Both sections from the gathered configuration and the store.
-///
-/// # Errors
-/// Storage failure.
-pub(super) fn sections(
-    r: &dyn StoreRead,
+/// The hooks section from the gathered configuration and the firing-window
+/// event counts. `events_note` says why there are no counts, when there is
+/// no store to count in.
+fn hooks_section(
     configs: &[(Harness, HookConfig)],
+    firing: &[HookEventStats],
     now: Timestamp,
     scoped: bool,
-) -> Result<(HooksSection, AttributionSection), BrotError> {
+    events_note: Option<&'static str>,
+) -> HooksSection {
     let scope_note = scoped.then_some(MACHINE_WIDE_NOTE);
     let firing_since = since(now, FIRING_WINDOW);
-    let attribution_since = since(now, ATTRIBUTION_WINDOW);
-    let firing = r.hook_event_stats(&firing_since)?;
-    let weekly = r.hook_event_stats(&attribution_since)?;
-    let registrations = r.registration_stats(&attribution_since)?;
     let stats = |all: &[HookEventStats], h: Harness| all.iter().find(|s| s.harness == h).cloned();
-
     let harnesses = configs
         .iter()
         .map(|(h, config)| {
             let (h, config) = (*h, config.clone());
-            let s = stats(&firing, h);
+            let s = stats(firing, h);
             let (events, errors) = s.as_ref().map_or((0, 0), |s| (s.events, s.errors));
             let trust = config.trust();
             HarnessHooks {
@@ -356,12 +354,45 @@ pub(super) fn sections(
             }
         })
         .collect();
-    let hooks = HooksSection {
+    HooksSection {
         window: window_label(FIRING_WINDOW),
         since: firing_since,
         scope_note,
+        events_note,
         harnesses,
-    };
+    }
+}
+
+/// The hooks section for a machine with no database yet: the harness
+/// configuration needs no store, so only the event counts are missing.
+#[must_use]
+pub fn hooks_without_store(
+    port: &dyn HarnessConfigPort,
+    now: Timestamp,
+    scoped: bool,
+) -> HooksSection {
+    hooks_section(&gather(port), &[], now, scoped, Some(NO_EVENTS_YET))
+}
+
+/// Why a section built without a store has no event counts.
+const NO_EVENTS_YET: &str = "no events recorded yet";
+
+/// Both sections from the gathered configuration and the store.
+///
+/// # Errors
+/// Storage failure.
+pub(super) fn sections(
+    r: &dyn StoreRead,
+    configs: &[(Harness, HookConfig)],
+    now: Timestamp,
+    scoped: bool,
+) -> Result<(HooksSection, AttributionSection), BrotError> {
+    let firing = r.hook_event_stats(&since(now, FIRING_WINDOW))?;
+    let hooks = hooks_section(configs, &firing, now, scoped, None);
+    let attribution_since = since(now, ATTRIBUTION_WINDOW);
+    let scope_note = scoped.then_some(MACHINE_WIDE_NOTE);
+    let weekly = r.hook_event_stats(&attribution_since)?;
+    let registrations = r.registration_stats(&attribution_since)?;
     let attribution = AttributionSection {
         window: window_label(ATTRIBUTION_WINDOW),
         since: attribution_since,

@@ -52,7 +52,7 @@ pub use doctor::{
 };
 pub use doctor_hooks::{
     ATTRIBUTION_WINDOW, Attribution, AttributionSection, FIRING_WINDOW, HarnessAttribution,
-    HarnessHooks, HooksSection, LastEvent, MACHINE_WIDE_NOTE,
+    HarnessHooks, HooksSection, LastEvent, MACHINE_WIDE_NOTE, hooks_without_store,
 };
 pub use evaluate::{BlockerEvaluation, blocker_hints, legacy_branch_blockers};
 pub use liveness::{Adopted, DEFAULT_STALE_AFTER, LinkKind, LivenessReport, SessionLiveness};

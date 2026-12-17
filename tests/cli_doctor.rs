@@ -88,12 +88,43 @@ fn schema_sql(db: &Path) -> Vec<String> {
         .unwrap()
 }
 
+/// P26-T08 (F8): a machine with no database still gets the hook report,
+/// and the report-only run creates nothing.
+#[test]
+fn doctor_without_database_still_reports_hooks() {
+    let e = Env::new("doctor-nodb-hooks");
+    let out = e.run(&["doctor"]).success().get_output().stdout.clone();
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.starts_with(&format!(
+            "no database at {} yet: brot creates it on first use, or run 'brot doctor --fix'\n",
+            e.db.display()
+        )),
+        "{out}"
+    );
+    assert!(out.contains("hooks per harness"), "{out}");
+    assert!(out.contains("no events recorded yet"), "{out}");
+    assert!(!e.db.exists(), "report-only never creates the database");
+    assert!(!e.db.parent().unwrap().exists());
+
+    let json = e
+        .run(&["doctor", "-o", "json"])
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert!(v["doctor"]["hooks"].is_object(), "{v}");
+    assert_eq!(v["doctor"]["checked"], false);
+    assert!(!e.db.exists());
+}
+
 #[test]
 fn report_only_never_creates_or_migrates_and_fix_does() {
     // No database yet: reported, and nothing is created.
     let e = Env::new("doctor-missing");
     e.run(&["doctor"]).success().stdout(contains(format!(
-        "no database at {} yet (v0 → v7); run 'brot doctor --fix' to create it",
+        "no database at {} yet: brot creates it on first use, or run 'brot doctor --fix'",
         e.db.display()
     )));
     assert!(!e.db.parent().unwrap().exists(), "not even the directory");

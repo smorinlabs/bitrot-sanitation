@@ -387,6 +387,19 @@ impl DoctorReport {
     }
 }
 
+impl DoctorReport {
+    /// [`DoctorReport::unchecked`] for a machine with no database yet, plus
+    /// the hook configuration, which is read from harness files and needs
+    /// no store (design §8.3). No event counts exist, and no attribution.
+    #[must_use]
+    pub fn unchecked_with_hooks(database: DatabaseCheck, hooks: HooksSection) -> Self {
+        Self {
+            hooks: Some(hooks),
+            ..Self::unchecked(database)
+        }
+    }
+}
+
 /// Why a live object found missing becomes `gone`.
 const GONE_REASON: &str = "found missing by doctor";
 

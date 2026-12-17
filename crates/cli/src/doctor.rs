@@ -14,7 +14,7 @@ use bitrot_sanitation_core::ports::Ports;
 use bitrot_sanitation_core::service::{
     Attribution, AttributionSection, Checks, DatabaseCheck, DoctorReport, DoctorRequest,
     HarnessHooks, HooksSection, ObjectCheck, REPORT_ONLY_SKIPS_CHECKS, SchemaCheck, SchemaState,
-    Scope, Services,
+    Scope, Services, hooks_without_store,
 };
 use bitrot_sanitation_core::store::Store;
 use serde_json::{Value, json};
@@ -64,9 +64,19 @@ pub(crate) fn run(
     };
     let database = DatabaseCheck::new(facts.path, facts.filesystem, schema);
     let Some(store) = store else {
-        return Ok(Rendered::Doctor(Box::new(DoctorReport::unchecked(
-            database,
-        ))));
+        // The harness configuration needs no store, so a machine with no
+        // database yet still gets its hook report (and no database).
+        let report = if database.schema.state == SchemaState::Missing {
+            let hooks = hooks_without_store(
+                rt.harness_config,
+                rt.clock.now(),
+                session_flag || a.all || a.object.is_some() || !a.type_.is_empty(),
+            );
+            DoctorReport::unchecked_with_hooks(database, hooks)
+        } else {
+            DoctorReport::unchecked(database)
+        };
+        return Ok(Rendered::Doctor(Box::new(report)));
     };
     let svc = Services {
         store: store.as_ref(),
@@ -158,8 +168,8 @@ fn schema_line(d: &DatabaseCheck) -> Option<String> {
             s.found, s.latest
         )),
         SchemaState::Missing => Some(format!(
-            "no database at {} yet (v0 → v{}); run 'brot doctor --fix' to create it",
-            d.path, s.latest
+            "no database at {} yet: brot creates it on first use, or run 'brot doctor --fix'",
+            d.path
         )),
         SchemaState::Migrated => Some(format!("schema migrated (v{} → v{})", s.found, s.latest)),
     }
@@ -186,6 +196,9 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
         crate::render::row!(out, "{line}")?;
     }
     if !d.checked {
+        if let Some(h) = &d.hooks {
+            hooks_table(h, out)?;
+        }
         return Ok(());
     }
     if let Some(why) = &d.evaluation.skipped {
@@ -330,6 +343,9 @@ fn hooks_table(h: &HooksSection, out: &mut dyn Write) -> io::Result<()> {
     )?;
     if let Some(note) = h.scope_note {
         crate::render::row!(out, "  note: {note}")?;
+    }
+    if let Some(note) = h.events_note {
+        crate::render::row!(out, "  {note}")?;
     }
     for e in &h.harnesses {
         crate::render::row!(out, "{}", harness_line(e, &h.window))?;
