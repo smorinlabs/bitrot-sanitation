@@ -40,7 +40,7 @@ Each row: options considered, consequence, and the recommendation this plan impl
 | F5 | **Heading `needs validation (N):` + label chosen by the source of the newest `hook` or `unattributed` registration (the one that set the flag; trust is a historical maximum, so it cannot decide): `hook` keeps today's text; `unattributed` gets `registered outside any session; verify before cleanup`; no such registration (imported) gets `imported; verify before cleanup`** | Move the list out of `blocker list` entirely. Loses the reminder agents rely on | Neutral text for all. Changes agent hook context (`fyi.rs`) | **A** |
 | F6 | **Word each effect in plain language (`effect: move to quarantine`); unknown effect names fall back to today's generic text.** Nothing hidden; JSON unchanged; the documented `<n>` attempt number (CONFORMANCE R8.6) stays | Hide `effect:`/`capture:` unless `-v`. Rejected: `effect:` is the only description of some actions (`GitBackupRefs`, `GitWorktreeArchive`), and `-v` is documented as stderr diagnostics, so it must not change stdout | Leave as is | **A** |
 | F7 | **Hint names a real session: `run it from an agent session or a terminal, or pass --session <id> of a live session (see 'brot session list')`.** Consequence checked: an invented `--session claude-code:abc123` silently creates `ses_1` as an active session (later presumed dead), so the hint must not invite invented IDs | Hint shows `--session <harness>:<id>` with any id. Litters the session table | Add a `--as-human` flag. Weakens the D-14 trust rule | **A** |
-| F8 | `doctor` creates the DB. Violates "doctor is report-only" | **Show the missing-DB line, then the hook and attribution report as on a live machine; reword: `no database at … yet: brot creates it on first use, or run 'brot doctor --fix'`** | — | **B** |
+| F8 | `doctor` creates the DB. Violates "doctor is report-only" | **Show the missing-DB line, then the hook report from the harness configuration (no attribution section: there are no registrations to count without a database); reword: `no database at … yet: run 'brot doctor --fix' to create it; hooks record nothing until it exists` (final review W3)** | — | **B** |
 | F9 | **Wording only: a v0 start prints `created the database (schema v7)` instead of `schema migrated (v0 → v7)`, and the final line no longer says `no changes` after a creation or migration** | Leave as is: the first line already tells the truth | — | **A** |
 | F10 | **Add a `BROT502` row to the skill's Refusals table that separates its cases: `corrected, run the clean again` → rerun `--dry-run`, apply `[clean] policy` consent again, then clean; `recorded as gone` → report it gone; `nothing was written` / `cannot be confirmed` → report, do not retry.** A blind retry could act on a target that reappeared | Leave it out | — | **A** |
 | Plugin range | Raise floor to `>=0.10.0, <0.11.0`. Forces every user to upgrade `brot` | **Widen to `>=0.9.0, <0.11.0`.** With F3 deferred no exit code changes, so no capability flag is needed; skill text marks 0.10-only wording ("brot 0.10+") | — | **B** |
@@ -274,6 +274,19 @@ Not in P26. Requirements gathered by the Codex adversarial review (2026-12-17), 
 - Batch previews must simulate earlier corrections: a missing child before its registered parent diverges between dry run and real run (`clean.rs:245-263`, `clean/contained.rs:266-312`).
 - `object-cleaned` blockers stay unsatisfied by `gone` (`service/evaluate.rs:38-49`): the skill must report remaining dependencies, not treat exit 0 as cleaned.
 - Needs a capability flag and a plugin outcome handler, released plugin-first.
+
+## Final review changes
+
+Whole-branch reviews (Fable and Codex, 78b32dd..8b14a38) found user-facing text that stated false things in reachable states. The controller's rulings, as shipped (codes, exits and the error envelope unchanged):
+
+- **W1** Validation labels: `auto-detected; verify before cleanup` (newest local hook registration), `registered outside any session; verify before cleanup` (newest local unattributed), `imported; verify before cleanup` (only when a registration came in with a `db import`), and the new `needs validation; verify before cleanup` otherwise.
+- **W2** Register warning: `warning: <path> does not exist; brot records it as gone when 'brot object clean' or 'brot doctor --fix' finds it missing`; not printed when the object is `quarantined`.
+- **W3** No-database doctor: first line `no database at <path> yet: run 'brot doctor --fix' to create it; hooks record nothing until it exists`; no `no event seen` or event counts per harness; a declared harness gets `to do: run 'brot doctor --fix' first; hooks record nothing until the database exists`.
+- **W4** Stored-gone refusal (generic): `{id} is recorded as gone; nothing to clean`, hint `if it is back on disk, register it again` (`BROT503`, exit 5).
+- **W5** Refusal hints: a check-command refusal for a new cloud object says `run the command yourself in a terminal, without --session`; the import refusal says `run the import from an agent session or a terminal`.
+- **W6** Revival hint: `from an agent session or a terminal (or with --session <id> of a live session), run 'brot object validate {id}', then delete it with the command 'brot object clean {id}' prints, then retry`.
+- **W7** Archive effect: `archive the worktree (HEAD backup ref, patches, untracked files except ignored ones)`.
+- **W8** Tests: the hook-path missing-file test now registers an object (its file sits outside any work tree), plus an in-process case on the `claude-code/PostToolUse.write-create.json` fixture.
 
 ## Review log
 
