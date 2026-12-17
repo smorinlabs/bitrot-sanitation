@@ -1389,3 +1389,183 @@ A Muse review comment on a test PR whose first line is `Reviewed commit: <head S
 
 ### Manual Verification
 - The review and fix runs, their comments or PRs, and both policy IDs are recorded, each as a separate status: authored, installed, live review verified, live fix verified
+
+---
+
+## [?] Project P27: Open-PR refusal gate (`BROT504:pr-open`) (version not assigned)
+**Goal/Requirement**: Check whether a pull request is already merged or closed before cleaning, and require an explicit manual override before `brot` closes an open PR (owner decisions, 2026-12-17). Numbered after in-flight `P25` (`feat/p25-ignored-nested-repos`) and `P26` (`feat/p26-cli-usability`, PR #49).
+- **Depends on:** none (first in the `P27`–`P31` cleanup-ergonomics chain).
+- **Behavior:**
+  - `pr` pre-clean check (`crates/core/src/clean/forge.rs`) queries live PR state via `ForgeEffects::pr_info`.
+  - **`Merged` or `Closed` PR:** passes with `low` risk, plans `MarkOnly` (no GitHub mutation), and marks the object `cleaned`.
+  - **`Open` PR:** raises an overridable `soft-risk` refusal `BROT504:pr-open` so neither a user nor an agent under `[clean] policy = "auto"` closes a live PR accidentally.
+  - When explicitly overridden (`--force --override BROT504:pr-open`, or `--force-agent --override BROT504:pr-open --reason "…"`), `close` mode closes the PR via `gh pr close` while preserving its remote head branch (`preserved_branch`, never `--delete-branch`).
+
+**Out of Scope**
+- Deleting remote head branches during PR cleanup (handled by `P31`).
+- Any non-GitHub forge adapter.
+
+### Tests & Tasks
+- [ ] [P27-T00] Scope with the owner and promote `[?]` → `[ ]`: finalize `RefusalKey::PrOpen` wording, dry-run/JSON output, and `docs/design.md` / `CONFORMANCE.md` updates
+- [ ] [P27-TS01] Tests first: open PR refuses `BROT504:pr-open` (`soft-risk`); merged/closed PR cleans as `low` risk (`MarkOnly`); overridden open PR closes while preserving `headRefName`
+- [ ] [P27-T01] Add `RefusalKey::PrOpen`, move PR state check into `clean::forge::check`, and update docs and tests
+- [ ] Regression Test Status
+
+### Deliverable
+```sh
+brot object clean obj_3                                # open PR: refuses with BROT504:pr-open
+brot object clean obj_3 --force --override BROT504:pr-open   # closes PR, preserves remote branch
+```
+
+### Automated Verification
+- `make check`, `just all`, and `just test-slow` pass
+
+### Manual Verification
+- Clean an already-merged PR (marks cleaned) and dry-run an open PR (refuses with `BROT504:pr-open`)
+
+---
+
+## [?] Project P28: Worktree default `archive` mode and backup-ref lifecycle (version not assigned)
+**Goal/Requirement**: Make `archive` the default delete mode for linked worktrees so `brot object restore <id>` works uniformly across local types, keep hidden Git backup refs (`refs/brot/backup/<obj-id>/<k>`) rather than tags, and add first-class visibility and retention-based purging for backup refs (owner decisions, 2026-12-17).
+- **Depends on:** none (foundation for `P29` auto-purge and `P31` remote-branch backup refs).
+- **Owner decisions (2026-12-17):**
+  - **Keep hidden refs, never `refs/tags/`:** `refs/brot/backup/<obj-id>/<k>` avoids accidental `git push --tags`, CI tag triggers, and `git describe` / `git tag` clutter. Solve discoverability inside `brot` instead of using Git tags.
+  - **Worktree default mode = `archive`:** for a clean worktree, the archive bundle is just a small `manifest.json`, and `brot object restore <id>` works consistently without remembering `--mode archive`. Keep explicit `backup-ref` (lightweight ref-only removal, no archive bundle) and `hard` (no ref, no archive) modes.
+  - **Unified retention model:** backup refs share the same default retention window and purge model (`delete.quarantine-retention = "14d"`) as quarantine files and worktree archives. When a worktree archive is purged (for age or `P29` size cap), both the archive bundle and its `refs/brot/backup/…` ref(s) are removed together.
+- **Storage & operations:**
+  - Schema migration adding a `backup_refs` table (`object_id`, `repo_common_dir`, `ref_name`, `sha`, `created_at`, `state`: `held | restored | purged`).
+  - Surface held backup refs in `brot quarantine list` (or a dedicated `brot backup list` view) showing repo, ref/SHA, age, and `brot object restore <id>`.
+  - Purge expired backup refs with `git update-ref -d <ref> <sha>` (handling moved/deleted repos gracefully without aborting the rest of the purge); Git's normal `git gc` reclaims unreachable objects afterward.
+
+**Out of Scope**
+- Running `git gc` or `git prune` inside user repositories.
+- Writing backup refs under `refs/tags/`.
+- Opportunistic background auto-purge and `10GiB` size eviction (`P29`).
+
+### Tests & Tasks
+- [ ] [P28-T00] Scope with the owner and promote `[?]` → `[ ]`: confirm CLI surface (`quarantine list`/`purge` vs `backup` subcommand), worktree `backup-ref` mode spelling, and migration plan
+- [ ] [P28-TS01] Tests first: worktree defaults to `archive` and round-trips through `brot object restore`; `backup_refs` rows are recorded, listed, and purged past retention (and alongside worktree archive purge)
+- [ ] [P28-T01] Add `backup_refs` migration, flip worktree default mode to `archive`, expose backup refs in list/purge, and update `docs/design.md` / `docs/requirements.md` / `README.md`
+- [ ] Regression Test Status
+
+### Deliverable
+```sh
+brot object clean obj_1 --yes     # worktree defaults to archive -> quarantined, restorable via brot object restore obj_1
+brot quarantine list              # shows quarantined files, worktree archives, and held backup refs
+brot quarantine purge             # deletes expired quarantine items and their refs/brot/backup/... refs
+```
+
+### Automated Verification
+- `make check`, `just all`, and `just test-slow` pass (real-git worktree archive/restore and backup-ref purge tests)
+
+### Manual Verification
+- Clean a scratch worktree without `--mode`, verify archive + backup ref appear in list, restore once, clean again, and purge with `--older-than 0s` verifying both bundle and `refs/brot/backup/…` are removed
+
+---
+
+## [?] Project P29: Quarantine auto-purge, `10GiB` size cap, and `stderr` notices (version not assigned)
+**Goal/Requirement**: Make quarantine (including worktree archives and `P28` backup refs) self-maintaining by default via opportunistic background purging (no cron), a `10GiB` oldest-first size cap, and configurable `stderr` reminders when auto-purge is turned off (owner decisions, 2026-12-17).
+- **Depends on:** `P28` (so auto-purge covers files, directories, worktree archives, and backup refs under one unified model).
+- **Owner decisions (2026-12-17):**
+  - **Config keys (user/system only; forbidden in project `.brot/brot_config.toml` with `BROT203`):**
+    - `delete.auto-purge = "background" | "notify" | "off"` — default **`"background"`**.
+    - `delete.quarantine-max-size` — default **`"10GiB"`** (`"0"` / unset disables size eviction).
+    - `delete.quarantine-retention` — keeps existing **`"14d"`** default.
+    - Configurable toggle for non-TTY `stderr` notices (always suppressed under `--quiet` and never written by `brot hook`).
+  - **Size accounting:** record `size_bytes` on `quarantine_items` during the existing capture walk so checking age and total size is a single `<1 ms` SQLite query with zero disk traversal. Standalone Git backup refs have negligible size (~41-byte ref pointers) and expire by age (`14d`); worktree archive bundles count exact `size_bytes` toward `10GiB` and evict bundle + backup ref together.
+  - **Eviction order:** purge rows older than `quarantine-retention`, then evict remaining `held` rows oldest-first (`moved_at ASC`) until `SUM(size_bytes) <= quarantine-max-size`. Never touch `pending` rows or locked objects.
+  - **Opportunistic background runner (no cron):** reuse `src/refresh.rs`'s detached child + `flock` (`<db-dir>/locks/auto-purge.lock`) + `process_group(0)` + watchdog pattern. Triggered on normal CLI commands (and optionally `session-start` hook), **never** on `PreToolUse` / `PostToolUse` tool hooks (preserving `<100 ms` p95 hook latency and zero-`stderr` contract).
+  - **`notify` mode:** when `auto-purge = "notify"` and eligible items exist, print one concise line to `stderr` naming item count, oldest item's age past retention, and total held size.
+
+**Out of Scope**
+- System cron, `launchd`, or `systemd` timer installation.
+- Cross-volume quarantine copy (`P10` stays retired `[-]`).
+
+### Tests & Tasks
+- [ ] [P29-T00] Scope with the owner and promote `[?]` → `[ ]`: finalize config key spellings, byte-size parser (`KiB`/`MiB`/`GiB`/`MB`/`GB`), lock/watchdog timings, and exact `stderr` notice format
+- [ ] [P29-TS01] Tests first: config parsing & project-layer restrictions (`BROT203`); `size_bytes` capture & oldest-first eviction under `quarantine-max-size`; detached background lock prevents concurrent pile-up; `notify` mode `stderr` output & hook silence (`hook_bench` p95 < 100 ms preserved)
+- [ ] [P29-T01] Add `size_bytes` migration, config keys, oldest-first size selection in `quarantine_purge`, detached background purge runner, and `stderr` notifier
+- [ ] Regression Test Status
+
+### Deliverable
+```toml
+# ~/.config/brot/brot_config.toml (built-in defaults)
+[delete]
+quarantine-retention = "14d"
+quarantine-max-size = "10GiB"
+auto-purge = "background"   # background | notify | off
+```
+
+### Automated Verification
+- `make check`, `just all`, and `just test-slow` (including `hook_bench` p95 < 100 ms) pass
+
+### Manual Verification
+- Verify background auto-purge clears expired/oversized scratch quarantine items without blocking CLI output, and `auto-purge = "notify"` prints the summary to `stderr` only
+
+---
+
+## [?] Project P30: Local-branch GitHub PR merge auto-check (version not assigned)
+**Goal/Requirement**: Keep `BROT504:unmerged` as the gate against deleting unmerged local branches, and add a deterministic GitHub PR merge auto-check so squash-merged and rebase-merged branches clean without false refusals while still blocking local commits added after merge (owner decisions, 2026-12-17).
+- **Depends on:** `P28` (for unified backup-ref cleanup on deleted local branches).
+- **Behavior:**
+  - Keep existing local ancestry (`git merge-base --is-ancestor`) and remote-tracking (`refs/remotes/`) checks first (zero network calls when local Git already proves the branch merged).
+  - When local checks report unmerged and a GitHub remote + `gh` are available (controlled by `[clean] check-pr-merge = "auto" | "never"`, default `"auto"`), query `gh pr list --repo <owner/repo> --head <branch> --state merged --json url,headRefOid,mergedAt`.
+  - **Deterministic SHA match:** pass only when `local_sha == pr.headRefOid` (or `local_sha` is an ancestor of `pr.headRefOid`). If local commits exist beyond the merged PR's `headRefOid`, keep `BROT504:unmerged` and name both SHAs and the PR URL in the refusal message.
+  - **Fail-safe offline/unauthenticated:** if `gh` is missing, unauthenticated, or offline, keep `BROT504:unmerged` with a clear hint rather than silently passing. Never run network lookups on `brot hook` tool paths.
+
+**Out of Scope**
+- Auto-running `git fetch` behind the user's back.
+- Non-GitHub forges.
+
+### Tests & Tasks
+- [ ] [P30-T00] Scope with the owner and promote `[?]` → `[ ]`: finalize remote-slug resolution (multi-remote repos, SSH/HTTPS URLs), `clean.check-pr-merge` config key, and plan output line
+- [ ] [P30-TS01] Tests first: squash-merged branch passes when `local_sha == headRefOid`; extra post-merge local commit still refuses `BROT504:unmerged`; offline/`gh` error fails safe; `check-pr-merge = "never"` makes zero `gh` calls
+- [ ] [P30-T01] Extend `ForgeEffects`/`GhCli` with `pr_merged_for_branch`, wire deterministic check into `clean::git::branch`, and update docs
+- [ ] Regression Test Status
+
+### Deliverable
+```sh
+brot object clean obj_2 --dry-run   # squash-merged branch: passes via merged PR #42 (headRefOid match)
+```
+
+### Automated Verification
+- `make check`, `just all`, and `just test-slow` pass
+
+### Manual Verification
+- Test dry-run against a real squash-merged local branch with and without an extra local commit on top
+
+---
+
+## [?] Project P31: Remote-branch PR-aware cleanup (version not assigned)
+**Goal/Requirement**: Supersede retired `P11` by implementing safe, PR-aware remote branch deletion (`FR-DEL-7`) with local backup refs and `--force-with-lease`, automatically cleaning remote branches whose associated PR is merged while gating closed-unmerged and open PRs behind manual overrides (owner decisions, 2026-12-17).
+- **Depends on:** `P28` (`backup_refs` tracking and purge), `P30` (`GhCli` branch-to-PR lookup).
+- **Owner decisions (2026-12-17):**
+  - **Hard stop (never overridable):** refuse deleting the repository's default branch (`refs/remotes/<remote>/HEAD` / default branch).
+  - **Already deleted on remote:** check via `git ls-remote --heads <remote> <name>`; if already absent (e.g. GitHub auto-delete already ran), plan `MarkOnly` and mark `cleaned`.
+  - **Associated PR is `Merged`:** `low` risk — fetch remote branch tip `S` into `refs/brot/backup/<obj-id>/<k>` (tracked in `backup_refs`), run `git push --force-with-lease=refs/heads/<name>:<S> <remote> :refs/heads/<name>`, and prune local tracking ref `refs/remotes/<remote>/<name>`.
+  - **Associated PR is `Closed` (unmerged):** overridable `soft-risk` refusal `BROT504:pr-closed-unmerged` (do not silently wipe remote WIP from a closed-but-unmerged PR without explicit override).
+  - **Associated PR is `Open` or no PR found:** overridable `soft-risk` refusal (`BROT504:pr-open` / `BROT504:unmerged`).
+  - **Restore:** `brot object restore <id>` pushes `refs/brot/backup/<obj-id>/<k>` back to `refs/heads/<name>` (refusing `BROT507` if the remote branch already exists).
+  - **Modes:** default `delete` (backup ref + leased push) when PR check is available, `print` (print-only fallback, also default for non-GitHub remotes), and `hard` (leased push without local backup ref).
+
+**Out of Scope**
+- Deleting remote tags or non-branch refs.
+- Non-GitHub PR state lookups (non-GitHub remotes fall back to `print` mode or explicit override).
+
+### Tests & Tasks
+- [ ] [P31-T00] Scope with the owner and promote `[?]` → `[ ]`: finalize `P11` supersession note, remote-branch mode config (`[delete.mode-by-type]`), crash-recovery probes (`ClaimKind::RemoteBranch`), and `BROT504:pr-closed-unmerged` wording
+- [ ] [P31-TS01] Tests first: default-branch hard stop; already-gone remote branch marks cleaned; merged PR fetches backup ref + leased delete + restore; closed-unmerged PR refuses `BROT504:pr-closed-unmerged`; moved remote SHA rejects push cleanly
+- [ ] [P31-T01] Implement `GitBranchDeleteRemote` effect, PR-aware remote check, `object restore` push-back, crash recovery, and `docs/design.md` / `docs/requirements.md` updates
+- [ ] Regression Test Status
+
+### Deliverable
+```sh
+brot object clean obj_4 --yes       # merged PR remote branch: pins refs/brot/backup/4/1, runs leased delete
+brot object restore obj_4           # pushes backup ref back to origin if needed
+```
+
+### Automated Verification
+- `make check`, `just all`, and `just test-slow` (real local bare-remote git tests + stub `gh`) pass
+
+### Manual Verification
+- End-to-end clean + restore against a disposable remote branch on a test repo (both merged-PR and closed-unmerged-PR cases)
