@@ -1065,7 +1065,7 @@ $ brot hook claude-code session-end < tests/fixtures/hooks/claude-code/SessionEn
 
 ---
 
-## [~] Project P26: CLI usability fixes and plugin sync (v0.10.0)
+## [x] Project P26: CLI usability fixes and plugin sync (v0.10.0)
 **Goal/Requirement**: fix the findings of the 2026-12-17 CLI usability review (`docs/reviews/2026-12-17-cli-usability-review.md`) without changing any exit code, and ship the companion plugin in step. Plan: `docs/plans/2026-12-17-p26-cli-usability.md`.
 - Usage errors keep clap's suggestion, valid values, and the failing subcommand's help path (F1).
 - One clean refusal names every stage-3 gate (F2); a vanished file or directory gets an honest message with no rerun advice (F3, option C).
@@ -1089,8 +1089,8 @@ $ brot hook claude-code session-end < tests/fixtures/hooks/claude-code/SessionEn
 - [x] [P26-T08] Fresh-machine `doctor` shows the hook report (F8)
 - [x] [P26-T09] `doctor --fix` words a creation as a creation (F9)
 - [x] [P26-T10] Docs, `CONFORMANCE.md`, version `0.10.0`
-- [ ] [P26-T11] Companion plugin v0.3.0 (separate repo; after the owner's uncommitted plugin edits land)
-- [ ] Regression Test Status
+- [x] [P26-T11] Companion plugin v0.3.0 (separate repo; released 2026-12-17, tag `v0.3.0`; brot `v0.10.0` tagged on the PR #49 merge)
+- [x] Regression Test Status (`just all`: 1272 passed on the merged head; slow suite 144 passed before the PR review fixes, with `PATH=/usr/bin:$PATH`)
 
 ### Deliverable
 ```sh
