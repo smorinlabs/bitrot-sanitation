@@ -4,27 +4,198 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: "nextest -E filter expression; empty runs normal CI"
+        required: false
+        default: ""
+      os:
+        description: "OS leg to run for workflow_dispatch"
+        type: choice
+        options:
+          - both
+          - ubuntu-latest
+          - macos-latest
+        default: both
+      include_ignored:
+        description: "Also include #[ignore] tests when filter is set (e.g. slow::)"
+        type: boolean
+        default: false
+      release:
+        description: "Run release builds and V7 release linkage checks"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
-  # Line tables only, not full debuginfo, for the dev and test builds: the
-  # ~70 test binaries link and cache faster, and backtraces keep file:line.
+  # Line tables only, not full debuginfo, for dev and test builds: test
+  # binaries link and cache faster while backtraces keep file:line.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
-  # The ubuntu leg is split in two parallel jobs to shorten the critical
-  # path: `test` builds and runs the tests, and `checks-linux` lints and
-  # builds the release binary. The macOS leg stays one job (macOS minutes
-  # bill at a multiple of Linux minutes, so a second macOS job costs more).
-  test:
-    name: test (${{ matrix.os }})
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            # On GitHub's synthetic PR merge commit, HEAD^1 is the exact base.
+            if git rev-parse --verify "HEAD^2" >/dev/null 2>&1; then
+              BASE="HEAD^1"
+            elif [ -n "$PR_BASE" ]; then
+              BASE="$PR_BASE"
+            fi
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            BASE="$PUSH_BEFORE"
+          fi
+          if [ -z "$BASE" ] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          TMP=$(mktemp)
+          trap 'rm -f "$TMP"' EXIT
+          # --no-renames ensures moving code into docs/ still surfaces the source path.
+          git diff --no-renames --name-only -z "$BASE" HEAD > "$TMP"
+          if [ ! -s "$TMP" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CODE=false
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              # tests/integration/traceability.rs reads both files; keep them in the code set.
+              docs/requirements.md|docs/design.md) CODE=true; break ;;
+              README.md|PROJECTS.md|CONFORMANCE.md|docs/*.md) ;;
+              *) CODE=true; break ;;
+            esac
+          done < "$TMP"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+
+  # Linux runs all normal + P05 slow tests overlapped in one invocation (~69 s).
+  # macOS splits by Cargo target (`integration` vs `--lib --bins --test p05`)
+  # so each shard compiles only its targets and runs in parallel (~55–65 s).
+  # V7 bundled-SQLite linkage is checked against the debug binary tests build;
+  # full --release builds run only on v* release tags or release dispatches.
+  test-linux:
+    name: test (ubuntu-latest)${{ github.event_name == 'workflow_dispatch' && inputs.filter != '' && ' (diagnostic)' || '' }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && (github.event_name != 'workflow_dispatch' || inputs.os == 'both' || inputs.os == 'ubuntu-latest')
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 15 || 8 }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.filter == '') }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-nextest@0.9.146
+      - name: allow unprivileged user namespaces (Linux)
+        if: github.event_name != 'workflow_dispatch' || inputs.filter == '' || inputs.include_ignored
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Run tests
+        env:
+          FILTER: ${{ inputs.filter }}
+          INCLUDE_IGNORED: ${{ inputs.include_ignored }}
+        run: |
+          if [ -n "$FILTER" ]; then
+            if [ "$INCLUDE_IGNORED" = "true" ]; then
+              cargo nextest run --workspace --locked --profile ci --run-ignored all -E "$FILTER"
+            else
+              cargo nextest run --workspace --locked --profile ci -E "$FILTER"
+            fi
+          else
+            cargo nextest run --workspace --locked --profile ci --run-ignored all --no-tests=fail \
+              -E 'not test(/(^|::)(slow|live)::/) | (test(/(^|::)slow::/) & binary(=p05))'
+            cargo test --workspace --doc --locked
+          fi
+      - name: binary links no system SQLite (V7)
+        if: github.event_name != 'workflow_dispatch' || inputs.filter == ''
+        run: |
+          links=$(ldd target/debug/brot)
+          echo "$links"
+          if grep -q libsqlite3 <<< "$links"; then echo "brot links a system libsqlite3 (V7)"; exit 1; fi
+          ./target/debug/brot --version
+
+  test-macos:
+    name: test (macos-latest, ${{ matrix.shard }})${{ github.event_name == 'workflow_dispatch' && inputs.filter != '' && ' (diagnostic)' || '' }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && (github.event_name != 'workflow_dispatch' || inputs.os == 'both' || inputs.os == 'macos-latest')
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 15 || 8 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.filter != '' && '["diagnostic"]') || '["integration", "p05"]') }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 'p05' && (github.event_name != 'workflow_dispatch' || inputs.filter == '') }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-nextest@0.9.146
+      - name: Run tests (${{ matrix.shard }})
+        env:
+          FILTER: ${{ inputs.filter }}
+          INCLUDE_IGNORED: ${{ inputs.include_ignored }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          if [ -n "$FILTER" ]; then
+            if [ "$INCLUDE_IGNORED" = "true" ]; then
+              cargo nextest run --workspace --locked --profile ci --run-ignored all -E "$FILTER"
+            else
+              cargo nextest run --workspace --locked --profile ci -E "$FILTER"
+            fi
+          elif [ "$SHARD" = "integration" ]; then
+            cargo nextest run --workspace --locked --profile ci --test-threads 6 --no-tests=fail --test integration
+            cargo test --workspace --doc --locked
+          else
+            cargo nextest run --workspace --locked --profile ci --test-threads 6 --no-tests=fail --lib --bins --test p05
+          fi
+      - name: binary links no system SQLite (V7)
+        if: matrix.shard == 'integration' && (github.event_name != 'workflow_dispatch' || inputs.filter == '')
+        run: |
+          links=$(otool -L target/debug/brot)
+          echo "$links"
+          if grep -q libsqlite3 <<< "$links"; then echo "brot links a system libsqlite3 (V7)"; exit 1; fi
+          ./target/debug/brot --version
+
+  lints:
+    name: lints (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && (github.event_name != 'workflow_dispatch' || inputs.filter == '')
+    timeout-minutes: 6
     strategy:
       fail-fast: false
       matrix:
@@ -34,79 +205,102 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: ${{ matrix.os == 'ubuntu-latest' && 'rustfmt, clippy' || 'clippy' }}
       - uses: Swatinem/rust-cache@v2
         with:
-          # PR caches are scoped to the PR and never reused elsewhere; save
-          # on main only, and let PRs restore main's cache.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.filter == '') }}
       - uses: taiki-e/install-action@v2
         with:
-          tool: just,cargo-nextest@0.9.146,cargo-deny@0.20.2
-      - run: make check
-      # On Linux, the `checks-linux` job runs the lints and the V7 check.
-      - name: lints
-        if: runner.os == 'macOS'
-        run: just fmt-check lint typecheck deny no-tokio
-      - run: just test --profile ci
-      # P05: the `slow` tests of the P05 binaries (mount, tmpfs, git and
-      # crash tests) on Linux too; `just test` runs no `slow` test.
-      # The bind-mount test (design V12) runs inside `unshare -Urm`. Ubuntu
-      # 24.04 restricts unprivileged user namespaces through AppArmor, so
-      # the hosted runner must allow them first. The test fails with
-      # "S6 NOT RUN" when it cannot enter the namespace; it never skips.
-      - name: allow unprivileged user namespaces (Linux)
+          tool: ${{ matrix.os == 'ubuntu-latest' && 'just,cargo-deny@0.20.2' || 'just' }}
+      - name: lints (Linux)
         if: runner.os == 'Linux'
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: P05 slow tests (Linux)
-        if: runner.os == 'Linux'
-        run: just test-slow-p05 --profile ci
-      # V7: SQLite is compiled in, not linked from the system.
-      - name: release binary links no system SQLite
+        run: just fmt-check lint deny no-tokio
+      - name: lints (macOS)
         if: runner.os == 'macOS'
-        run: |
-          just release
-          if [ "$RUNNER_OS" = "macOS" ]; then links=$(otool -L target/release/brot); else links=$(ldd target/release/brot); fi
-          echo "$links"
-          if echo "$links" | grep -q libsqlite3; then echo "brot links a system libsqlite3 (V7)"; exit 1; fi
-          ./target/release/brot --version
-
-  checks-linux:
-    name: lints and release (ubuntu-latest)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # PR caches are scoped to the PR and never reused elsewhere; save
-          # on main only, and let PRs restore main's cache.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just,cargo-nextest@0.9.146,cargo-deny@0.20.2
-      - run: make check
-      - run: just fmt-check lint typecheck deny no-tokio
-      # V7: SQLite is compiled in, not linked from the system.
-      - name: release binary links no system SQLite
-        run: |
-          just release
-          links=$(ldd target/release/brot)
-          echo "$links"
-          if echo "$links" | grep -q libsqlite3; then echo "brot links a system libsqlite3 (V7)"; exit 1; fi
-          ./target/release/brot --version
+        run: just lint no-tokio
 
   msrv-floor:
     name: msrv-floor (1.96)
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && (github.event_name != 'workflow_dispatch' || inputs.filter == '')
     runs-on: ubuntu-latest
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96
       - uses: Swatinem/rust-cache@v2
         with:
-          # PR caches are scoped to the PR and never reused elsewhere; save
-          # on main only, and let PRs restore main's cache.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.filter == '') }}
       - run: cargo check --workspace --all-targets --locked
+
+  # Full optimized release builds run only on v* release tags or explicit
+  # workflow_dispatch with release=true.
+  release:
+    name: release (${{ matrix.os }})
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release)
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+      # V7: SQLite is compiled in, not linked from the system.
+      - name: release binary links no system SQLite
+        run: |
+          cargo build --release --locked --bin brot
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            links=$(otool -L target/release/brot)
+          else
+            links=$(ldd target/release/brot)
+          fi
+          echo "$links"
+          if grep -q libsqlite3 <<< "$links"; then echo "brot links a system libsqlite3 (V7)"; exit 1; fi
+          ./target/release/brot --version
+
+  # Single stable gate job for branch protection: fails if `changes` fails or
+  # if any required downstream job fails/cancels/unexpectedly skips.
+  ci-required:
+    name: ci-required
+    needs: [changes, test-linux, test-macos, lints, msrv-floor, release]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      CHANGES_RESULT: ${{ needs.changes.result }}
+      CODE_CHANGED: ${{ needs.changes.outputs.code }}
+      TEST_LINUX_RESULT: ${{ needs.test-linux.result }}
+      TEST_MACOS_RESULT: ${{ needs.test-macos.result }}
+      LINTS_RESULT: ${{ needs.lints.result }}
+      MSRV_RESULT: ${{ needs.msrv-floor.result }}
+      RELEASE_RESULT: ${{ needs.release.result }}
+      EVENT_NAME: ${{ github.event_name }}
+      FILTER: ${{ inputs.filter }}
+      DISPATCH_OS: ${{ inputs.os }}
+      WANT_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release) }}
+    steps:
+      - run: |
+          echo "changes=$CHANGES_RESULT code=$CODE_CHANGED linux=$TEST_LINUX_RESULT macos=$TEST_MACOS_RESULT lints=$LINTS_RESULT msrv=$MSRV_RESULT release=$RELEASE_RESULT"
+          [ "$CHANGES_RESULT" = "success" ] || { echo "changes job did not succeed"; exit 1; }
+          if [ "$WANT_RELEASE" = "true" ]; then
+            [ "$RELEASE_RESULT" = "success" ] || { echo "release job did not succeed"; exit 1; }
+          else
+            [ "$RELEASE_RESULT" = "skipped" ] || [ "$RELEASE_RESULT" = "success" ] || { echo "unexpected release result: $RELEASE_RESULT"; exit 1; }
+          fi
+          if [ "$CODE_CHANGED" = "false" ]; then
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$FILTER" ]; then
+            [ "$DISPATCH_OS" = "macos-latest" ] || [ "$TEST_LINUX_RESULT" = "success" ] || { echo "test-linux failed"; exit 1; }
+            [ "$DISPATCH_OS" = "ubuntu-latest" ] || [ "$TEST_MACOS_RESULT" = "success" ] || { echo "test-macos failed"; exit 1; }
+            exit 0
+          fi
+          [ "$TEST_LINUX_RESULT" = "success" ] || { echo "test-linux job did not succeed"; exit 1; }
+          [ "$TEST_MACOS_RESULT" = "success" ] || { echo "test-macos job did not succeed"; exit 1; }
+          [ "$LINTS_RESULT" = "success" ] || { echo "lints job did not succeed"; exit 1; }
+          [ "$MSRV_RESULT" = "success" ] || { echo "msrv-floor job did not succeed"; exit 1; }
