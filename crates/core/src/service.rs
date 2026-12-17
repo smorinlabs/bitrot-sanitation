@@ -1365,8 +1365,8 @@ impl Services<'_> {
                 // An unattributed revival needs validation first, which
                 // only an agent or a human may give.
                 format!(
-                    "from an agent session or a terminal, run 'brot object validate {id}', then \
-                     delete it with the command 'brot object clean {id}' prints, then retry"
+                    "from an agent session or a terminal (or with --session <id> of a live \
+                     session), run 'brot object validate {id}', then delete it with the command 'brot object clean {id}' prints, then retry"
                 )
             } else {
                 format!("delete it with the command 'brot object clean {id}' prints, then retry")

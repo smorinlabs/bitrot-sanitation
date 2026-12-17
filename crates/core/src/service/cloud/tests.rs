@@ -264,6 +264,43 @@ fn only_a_human_sets_a_check_command_at_registration() {
     assert_eq!(view.delete_command.unwrap()[0], "gcloud");
 }
 
+/// Final review W5: an unattributed or hook caller refused a new cloud
+/// object is pointed at a route that can work. A check command needs a
+/// human at a terminal, so `--session` cannot help there.
+#[test]
+fn cloud_refusal_hint_names_a_route_that_can_work() {
+    let w = World::new();
+    for source in [Source::Unattributed, Source::Hook] {
+        let caller = Caller {
+            session: None,
+            source,
+        };
+        let e = w
+            .svc()
+            .register_with(&caller, &cloud_req(API), &update(true, Some(CHECK), None))
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::TrustRefused, "{source:?}");
+        assert_eq!(
+            e.hint.as_deref(),
+            Some("run the command yourself in a terminal, without --session"),
+            "{source:?}"
+        );
+        let e = w
+            .svc()
+            .register_with(&caller, &cloud_req(API), &update(true, None, None))
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::TrustRefused, "{source:?}");
+        assert_eq!(
+            e.hint.as_deref(),
+            Some(
+                "register it from an agent session or a terminal, or pass --session <id> of a \
+                 live session (see 'brot session list')"
+            ),
+            "{source:?}"
+        );
+    }
+}
+
 /// P06-TS01: changing a check command, by re-registering or by `object
 /// update`, is human-only too; re-registering without one keeps it.
 #[test]
@@ -1178,6 +1215,17 @@ fn an_unattributed_revival_needs_validation() {
             flagged,
             "{hint}"
         );
+        // Final review W6: the session route is named too.
+        if flagged {
+            assert_eq!(
+                hint,
+                format!(
+                    "from an agent session or a terminal (or with --session <id> of a live \
+                     session), run 'brot object validate {id}', then delete it with the \
+                     command 'brot object clean {id}' prints, then retry"
+                )
+            );
+        }
     }
 }
 
