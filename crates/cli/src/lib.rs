@@ -516,6 +516,15 @@ where
     {
         hints.iter().for_each(|h| (rt.warn)(h));
     }
+    if let render::Rendered::Registered(r) = &result
+        && r.missing_on_disk
+        && !g.quiet
+    {
+        (rt.warn)(&format!(
+            "note: {} does not exist yet; brot tracks it as active until a clean finds it missing",
+            r.object.locator
+        ));
+    }
     finish(&result, format, out)
 }
 

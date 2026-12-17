@@ -253,7 +253,7 @@ fn type_checked(
     let mut contradicted = 0;
     for a in candidates {
         match crate::clean::deny::check_registration_type(&a.locator, ports) {
-            Ok(()) => accepted.push(a),
+            Ok(_) => accepted.push(a),
             Err(e) if e.code == ErrorCode::Usage => contradicted += 1,
             Err(e) => return Err(e),
         }
@@ -676,6 +676,7 @@ impl HookHandler<'_> {
                 origin: &origin,
                 note: None,
                 blockers: Vec::new(),
+                missing_on_disk: false,
             };
             match self.svc.record_registration(tx, who, &prepared, now) {
                 Ok(_) => {}

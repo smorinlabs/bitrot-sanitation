@@ -235,6 +235,87 @@ fn json(s: &str) -> serde_json::Value {
     serde_json::from_str(s).expect("JSON output")
 }
 
+/// P26 F4: registering a path that does not exist yet is legal, so it is a
+/// note on stderr and a `missing_on_disk` field, never a refusal.
+#[test]
+fn register_notes_a_missing_path() {
+    let note = "note: /Users/s/tmp/later.csv does not exist yet; brot tracks it as active \
+                until a clean finds it missing";
+    let h = Harness::new();
+    let out = h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/later.csv",
+        "--type",
+        "file",
+    ]);
+    assert!(out.contains("tmp/later.csv"), "{out}");
+    assert_eq!(*h.warnings.borrow(), vec![note.to_owned()]);
+
+    let h = Harness::new();
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/later.csv",
+        "--type",
+        "file",
+        "-q",
+    ]);
+    assert!(h.warnings.borrow().is_empty(), "-q drops the note");
+
+    let h = Harness::new();
+    let out = h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/later.csv",
+        "--type",
+        "file",
+        "-o",
+        "json",
+    ]);
+    let v = json(&out);
+    assert_eq!(v["missing_on_disk"], serde_json::json!(true), "{out}");
+    assert_eq!(*h.warnings.borrow(), vec![note.to_owned()]);
+
+    let h = Harness::new();
+    let out = h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/out.csv",
+        "--type",
+        "file",
+        "-o",
+        "json",
+    ]);
+    assert!(json(&out).get("missing_on_disk").is_none(), "{out}");
+    assert!(
+        h.warnings.borrow().is_empty(),
+        "an existing path has no note"
+    );
+
+    let h = Harness::new();
+    let out = h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/nowhere",
+        "--type",
+        "directory",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(
+        json(&out)["missing_on_disk"],
+        serde_json::json!(true),
+        "{out}"
+    );
+    assert_eq!(h.warnings.borrow().len(), 1);
+}
+
 /// The design deliverable (PROJECTS.md P02).
 #[test]
 fn deliverable_register_twice_is_idempotent() {

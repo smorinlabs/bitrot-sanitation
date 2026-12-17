@@ -380,6 +380,11 @@ pub struct Registered {
     pub created: bool,
     /// The new registration.
     pub registration: RegistrationId,
+    /// The `file` or `directory` path did not exist when it was registered
+    /// (legal: an agent may register before it creates). Absent from JSON
+    /// when `false`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub missing_on_disk: bool,
 }
 
 /// How `mark-cleaned` verified the object (FR-OBJ-12).
@@ -605,6 +610,8 @@ struct Prepared<'r> {
     origin: &'r str,
     note: Option<&'r str>,
     blockers: Vec<NewBlocker>,
+    /// The path did not exist when it was registered.
+    missing_on_disk: bool,
 }
 
 /// The acting session, resolved inside a write transaction.
@@ -834,8 +841,9 @@ impl Services<'_> {
     fn prepare<'r>(&self, req: &'r RegisterRequest) -> Result<Prepared<'r>, BrotError> {
         let t = self.types.get(&req.type_key)?;
         let loc = t.canonicalize(&req.raw, &self.ports)?;
-        crate::clean::deny::check_registration_type(&loc, &self.ports)?;
+        let on_disk = crate::clean::deny::check_registration_type(&loc, &self.ports)?;
         Ok(Prepared {
+            missing_on_disk: on_disk == crate::clean::deny::OnDisk::Missing,
             loc,
             origin: &req.origin,
             note: req.note.as_deref(),
@@ -933,6 +941,7 @@ impl Services<'_> {
             object,
             created,
             registration: reg,
+            missing_on_disk: req.missing_on_disk,
         })
     }
 

@@ -671,6 +671,29 @@ fn an_unreadable_config_fails_a_file_write_open_and_logs_no_paths() {
     );
 }
 
+/// P26 F4: the registration note belongs to `object register` only; a hook
+/// that registers a path not on disk still exits 0 with empty stderr.
+#[test]
+fn hook_registration_of_missing_path_stays_silent() {
+    let env = Env::new("hook-missing").with_db();
+    let file = env.dir.join("scratch/not-yet.txt");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    assert!(!file.exists());
+    let payload = serde_json::json!({
+        "session_id": "s-1",
+        "cwd": env.dir,
+        "tool_name": "Write",
+        "tool_input": {"file_path": file},
+        "tool_response": {"type": "create"},
+    });
+    let out = env.hook(
+        &["claude-code", "post-tool-use"],
+        payload.to_string().as_bytes(),
+    );
+    assert!(out.stderr.is_empty());
+    assert_eq!(env.rows(), [row("claude-code", "post-tool-use", "ok")]);
+}
+
 /// A `brot hook` child with stdin piped and held open by the test.
 fn spawn_open_stdin(
     env: &Env,
