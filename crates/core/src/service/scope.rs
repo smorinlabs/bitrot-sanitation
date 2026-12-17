@@ -579,6 +579,7 @@ mod tests {
         assert_eq!(short("7f3e9a"), "7f3e…");
         assert_eq!(short("7f3e"), "7f3e");
     }
+
     fn caller_with(source: Source) -> Caller {
         Caller {
             session: None,
