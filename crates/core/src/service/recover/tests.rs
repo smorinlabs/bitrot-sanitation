@@ -238,6 +238,7 @@ impl World {
                 mounts: &*self.fs,
                 git: &self.git_run,
                 forge: &self.forge,
+                check_pr_merge: crate::config::CheckPrMerge::Auto,
                 env: &self.env,
             },
             forge: &self.forge,

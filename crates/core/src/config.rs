@@ -273,11 +273,66 @@ impl std::fmt::Display for CleanPolicy {
     }
 }
 
-/// `[clean]` (design §9, §13; P22).
+/// `clean.check-pr-merge` values (design §6.2, §9, §13; P30).
+///
+/// Ordered strictly from strictest (no network, local git checks only) to most
+/// permissive: `Never < Auto`. A project config file may tighten (`auto -> never`)
+/// or repeat the effective value, and must not loosen `never -> auto` (`BROT203`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CheckPrMerge {
+    /// Never query GitHub during local-branch merge checks (zero `gh` calls).
+    Never,
+    /// Default: when local git checks report a branch unmerged and a GitHub
+    /// remote is configured, query GitHub for a merged PR matching the exact
+    /// local commit SHA.
+    #[default]
+    Auto,
+}
+
+impl CheckPrMerge {
+    /// Every value, from strictest to most permissive.
+    pub const ALL: &'static [CheckPrMerge] = &[CheckPrMerge::Never, CheckPrMerge::Auto];
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "never" => Some(CheckPrMerge::Never),
+            "auto" => Some(CheckPrMerge::Auto),
+            _ => None,
+        }
+    }
+
+    /// The configuration spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CheckPrMerge::Never => "never",
+            CheckPrMerge::Auto => "auto",
+        }
+    }
+}
+
+impl std::str::FromStr for CheckPrMerge {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| format!("'{s}' is not a PR merge check mode (auto, never)"))
+    }
+}
+
+impl std::fmt::Display for CheckPrMerge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `[clean]` (design §9, §13; P22, P30).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CleanConfig {
     /// `clean.policy`; default `auto`.
     pub policy: CleanPolicy,
+    /// `clean.check-pr-merge`; default `auto`.
+    pub check_pr_merge: CheckPrMerge,
 }
 
 /// `guard.mode` values (design §10, §13; P24, FR-HOOK-16/Q-GUARD).
@@ -704,6 +759,30 @@ fn apply_clean(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotE
                     ));
                 }
                 config.clean.policy = parsed;
+            }
+            "check-pr-merge" => {
+                let raw = cx.string(&key, v)?;
+                let parsed = CheckPrMerge::parse(raw).ok_or_else(|| {
+                    cx.invalid(
+                        &key,
+                        format!("'{raw}' is not a PR merge check mode (auto, never)"),
+                    )
+                })?;
+                if cx.layer == Layer::Project && parsed > config.clean.check_pr_merge {
+                    return Err(BrotError::new(
+                        ErrorCode::ConfigInvalid,
+                        format!(
+                            "{key} in {}: project config may not loosen clean.check-pr-merge from '{}' to '{}'",
+                            cx.origin,
+                            config.clean.check_pr_merge.as_str(),
+                            parsed.as_str()
+                        ),
+                    )
+                    .with_hint(
+                        "use 'never' in the project config, or set 'auto' in the user config instead",
+                    ));
+                }
+                config.clean.check_pr_merge = parsed;
             }
             _ => return Err(cx.invalid(&key, "unknown key")),
         }
@@ -1467,6 +1546,79 @@ mod tests {
             assert!(
                 e.message.contains("guard.mode") && e.message.contains("weaken"),
                 "sys={base_mode} proj={proj_mode}: {}",
+                e.message
+            );
+        }
+    }
+
+    /// P30-TS01: `[clean] check-pr-merge` defaults to `auto`, accepts
+    /// `auto`/`never`, rejects invalid values/types with `BROT203`, allows
+    /// project-layer tightening (`auto -> never`) and equal pinning, and
+    /// refuses project-layer loosening (`never -> auto`).
+    #[test]
+    fn p30_ts01_clean_check_pr_merge_parsing_and_layer_rules() {
+        let def = resolve(&[]).unwrap();
+        assert_eq!(def.clean.check_pr_merge, CheckPrMerge::Auto);
+        assert!(CheckPrMerge::Never < CheckPrMerge::Auto);
+
+        for (raw, want) in [("auto", CheckPrMerge::Auto), ("never", CheckPrMerge::Never)] {
+            let c = resolve(&[user(json!({ "clean": { "check-pr-merge": raw } }))]).unwrap();
+            assert_eq!(c.clean.check_pr_merge, want);
+            assert_eq!(c.origins["clean.check-pr-merge"], "/u/brot_config.toml");
+            assert_eq!(c.origin_layers["clean.check-pr-merge"], Layer::User);
+            assert_eq!(raw.parse::<CheckPrMerge>(), Ok(want));
+            assert_eq!(want.to_string(), raw);
+        }
+
+        for bad in [
+            json!({ "clean": { "check-pr-merge": "always" } }),
+            json!({ "clean": { "check-pr-merge": true } }),
+            json!({ "clean": { "check-pr-merge": 1 } }),
+        ] {
+            invalid(&[user(bad)]);
+        }
+
+        // System `never` -> user `auto` is allowed.
+        let user_over_sys = resolve(&[
+            system(json!({ "clean": { "check-pr-merge": "never" } })),
+            user(json!({ "clean": { "check-pr-merge": "auto" } })),
+        ])
+        .unwrap();
+        assert_eq!(user_over_sys.clean.check_pr_merge, CheckPrMerge::Auto);
+
+        // Project tightening and same-level pinning are allowed.
+        for (base_layer, proj_val, want) in [
+            (None, "auto", CheckPrMerge::Auto),
+            (None, "never", CheckPrMerge::Never),
+            (Some("auto"), "never", CheckPrMerge::Never),
+            (Some("auto"), "auto", CheckPrMerge::Auto),
+            (Some("never"), "never", CheckPrMerge::Never),
+        ] {
+            let mut layers = Vec::new();
+            if let Some(v) = base_layer {
+                layers.push(user(json!({ "clean": { "check-pr-merge": v } })));
+            }
+            layers.push(project(json!({ "clean": { "check-pr-merge": proj_val } })));
+            let c = resolve(&layers).unwrap();
+            assert_eq!(
+                c.clean.check_pr_merge, want,
+                "base={base_layer:?} proj={proj_val}"
+            );
+            assert_eq!(c.origin_layers["clean.check-pr-merge"], Layer::Project);
+        }
+
+        // Project loosening `never -> auto` (from user or system) is refused with BROT203.
+        for base in [
+            user(json!({ "clean": { "check-pr-merge": "never" } })),
+            system(json!({ "clean": { "check-pr-merge": "never" } })),
+        ] {
+            let e = invalid(&[
+                base,
+                project(json!({ "clean": { "check-pr-merge": "auto" } })),
+            ]);
+            assert!(
+                e.message.contains("clean.check-pr-merge") && e.message.contains("loosen"),
+                "{}",
                 e.message
             );
         }

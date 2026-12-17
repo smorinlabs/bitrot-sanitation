@@ -105,6 +105,7 @@ pub fn check(obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<TypeCheck, 
                 evidence: vec![target],
             }],
             stale_entry: false,
+            notes: Vec::new(),
         }),
         None => Ok(TypeCheck::pass()),
     }

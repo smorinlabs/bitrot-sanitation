@@ -60,6 +60,7 @@ impl ObjectType for CustomType {
                 ),
             )],
             stale_entry: false,
+            notes: Vec::new(),
         })
     }
 

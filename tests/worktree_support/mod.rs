@@ -379,6 +379,7 @@ impl World {
             mounts: &self.mounts,
             git: &self.run,
             forge: &self.forge,
+            check_pr_merge: bitrot_sanitation_core::config::CheckPrMerge::Auto,
             env: &self.env,
         }
     }

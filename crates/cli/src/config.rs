@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use bitrot_sanitation_core::config::{
-    CleanPolicy, CloudRecognizer, Config, DeleteMode, GuardMode, Layer, Trigger,
+    CheckPrMerge, CleanPolicy, CloudRecognizer, Config, DeleteMode, GuardMode, Layer, Trigger,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -57,6 +57,8 @@ impl OriginInfo {
 pub struct CleanSection {
     /// Effective `clean.policy`.
     pub policy: CleanPolicy,
+    /// Effective `clean.check-pr-merge`.
+    pub check_pr_merge: CheckPrMerge,
 }
 
 /// `[delete]` section in `config view`.
@@ -168,6 +170,7 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
     let mut origins = BTreeMap::new();
     for key in [
         "clean.policy",
+        "clean.check-pr-merge",
         "delete.mode",
         "delete.quarantine-retention",
         "deny.paths",
@@ -188,6 +191,7 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
     ConfigView {
         clean: CleanSection {
             policy: config.clean.policy,
+            check_pr_merge: config.clean.check_pr_merge,
         },
         delete: DeleteSection {
             mode: config.delete.mode,
@@ -257,6 +261,12 @@ pub(crate) fn view_table(v: &ConfigView, out: &mut dyn Write) -> io::Result<()> 
         "clean.policy = {}  {}",
         v.clean.policy,
         origin_tag(v, "clean.policy")
+    )?;
+    row!(
+        out,
+        "clean.check-pr-merge = {}  {}",
+        v.clean.check_pr_merge,
+        origin_tag(v, "clean.check-pr-merge")
     )?;
     row!(
         out,

@@ -5,6 +5,7 @@ expression: value
 {
   "config": {
     "clean": {
+      "check_pr_merge": "auto",
       "policy": "confirm-each"
     },
     "delete": {
@@ -34,6 +35,10 @@ expression: value
       "stale_after": "6h"
     },
     "origins": {
+      "clean.check-pr-merge": {
+        "layer": "default",
+        "path": null
+      },
       "clean.policy": {
         "layer": "project",
         "path": "/Users/s/c/repo/.brot/brot_config.toml"

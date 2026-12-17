@@ -49,6 +49,7 @@ mod slow {
             mounts: &SystemMounts,
             git,
             forge: &forge,
+            check_pr_merge: bitrot_sanitation_core::config::CheckPrMerge::Auto,
             env: &env,
         };
         let common = repo.common_dir();
@@ -487,6 +488,7 @@ mod slow {
                 mounts: &SystemMounts,
                 git: &GitRunner,
                 forge: &self.forge,
+                check_pr_merge: bitrot_sanitation_core::config::CheckPrMerge::Auto,
                 env: &self.env,
             }
         }

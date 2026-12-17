@@ -363,6 +363,61 @@ impl bitrot_sanitation_core::ports::ForgeEffects for GhCli {
             .ok_or_else(|| ForgeFailure::Tool(format!("gh pr view {url} printed no PR state")))
     }
 
+    fn prs_for_branch(
+        &self,
+        repo_slug: &str,
+        branch: &str,
+    ) -> Result<Vec<bitrot_sanitation_core::ports::BranchPrInfo>, ForgeFailure> {
+        if repo_slug.is_empty() || repo_slug.starts_with('-') {
+            return Err(ForgeFailure::Tool(format!(
+                "invalid GitHub repository slug '{repo_slug}'"
+            )));
+        }
+        if branch.is_empty() {
+            return Err(ForgeFailure::Tool(
+                "invalid GitHub branch name ''".to_owned(),
+            ));
+        }
+        let head_eq;
+        let args: Vec<&str> = if branch.starts_with('-') {
+            head_eq = format!("--head={branch}");
+            vec![
+                "pr",
+                "list",
+                "--repo",
+                repo_slug,
+                &head_eq,
+                "--state",
+                "all",
+                "--json",
+                "number,url,state,headRefOid,mergedAt",
+                "--limit",
+                "10",
+            ]
+        } else {
+            vec![
+                "pr",
+                "list",
+                "--repo",
+                repo_slug,
+                "--head",
+                branch,
+                "--state",
+                "all",
+                "--json",
+                "number,url,state,headRefOid,mergedAt",
+                "--limit",
+                "10",
+            ]
+        };
+        let out = self.effect(&args)?;
+        parse_branch_prs(&out.stdout).ok_or_else(|| {
+            ForgeFailure::Tool(format!(
+                "gh pr list --repo {repo_slug} --head {branch} printed invalid PR list"
+            ))
+        })
+    }
+
     fn pr_close(&self, url: &str) -> Result<(), ForgeFailure> {
         // Explicitly never pass `--delete-branch` / `-d`: PR `close` mode
         // preserves the remote head branch (P23).
@@ -443,6 +498,50 @@ fn parse_pr_info(stdout: &[u8]) -> Option<bitrot_sanitation_core::ports::PrInfo>
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     Some(bitrot_sanitation_core::ports::PrInfo { state, head_ref })
+}
+
+/// `[{"number": 42, "url": "...", "state": "MERGED", "headRefOid": "...", "mergedAt": "..."}]`.
+fn parse_branch_prs(stdout: &[u8]) -> Option<Vec<bitrot_sanitation_core::ports::BranchPrInfo>> {
+    let items = serde_json::from_slice::<serde_json::Value>(stdout)
+        .ok()?
+        .as_array()?
+        .clone();
+    let mut out = Vec::with_capacity(items.len());
+    for v in items {
+        let number = v
+            .get("number")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|n| *n > 0)?;
+        let url = v
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())?
+            .to_owned();
+        let state = match v.get("state").and_then(serde_json::Value::as_str)? {
+            "OPEN" => PrState::Open,
+            "MERGED" => PrState::Merged,
+            "CLOSED" => PrState::Closed,
+            _ => return None,
+        };
+        let head_ref_oid = match v.get("headRefOid") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Null) => String::new(),
+            _ => return None,
+        };
+        let merged_at = match v.get("mergedAt") {
+            Some(serde_json::Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            Some(serde_json::Value::String(_) | serde_json::Value::Null) | None => None,
+            _ => return None,
+        };
+        out.push(bitrot_sanitation_core::ports::BranchPrInfo {
+            number,
+            url,
+            state,
+            head_ref_oid,
+            merged_at,
+        });
+    }
+    Some(out)
 }
 
 impl ForgePort for GhCli {

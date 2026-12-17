@@ -73,6 +73,9 @@ const FORBIDDEN: &[&str] = &[
     "blocker_evaluate",
     "CheckCommand",
     "stored_argv",
+    "ForgeEffects",
+    "BranchPrInfo",
+    "prs_for_branch",
 ];
 
 /// Also forbidden, except in the two facade files that legitimately name

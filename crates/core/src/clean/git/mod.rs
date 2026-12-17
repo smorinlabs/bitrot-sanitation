@@ -3,6 +3,7 @@
 //! `stale_entry`, `removal`.
 
 pub mod branch;
+pub use branch::parse_github_slug;
 pub mod call;
 pub mod completeness;
 pub mod parse;

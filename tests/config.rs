@@ -590,3 +590,117 @@ fn p24_ts02_guard_mode_parsing_layer_safety_and_config_view() {
 
     assert!(!s.db().exists(), "config commands must never create a DB");
 }
+
+/// P30-TS01: `[clean] check-pr-merge` (`auto` | `never`, default `auto`)
+/// rejects invalid values (`BROT203`), allows project-layer tightening
+/// (`auto -> never`), refuses project-layer loosening (`never -> auto`,
+/// `BROT203`), and surfaces in `brot config view [--show-origin]` without
+/// creating a database.
+#[test]
+fn p30_ts01_check_pr_merge_config_and_layer_rules() {
+    let s = Sandbox::new("cfg-check-pr-merge");
+    let repo = s.root.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+    // Default is `auto`.
+    let out = s
+        .brot(&repo)
+        .args(["config", "view", "-o", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["config"]["clean"]["check_pr_merge"], "auto");
+    assert_eq!(
+        v["config"]["origins"]["clean.check-pr-merge"]["layer"],
+        "default"
+    );
+    assert_eq!(
+        v["config"]["origins"]["clean.check-pr-merge"]["path"],
+        serde_json::Value::Null
+    );
+
+    // Invalid value -> BROT203, exit 2.
+    write(&s.user_config(), "[clean]\ncheck-pr-merge = \"always\"\n");
+    let out = s
+        .brot(&repo)
+        .args(["config", "validate", "--json"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .get_output()
+        .stderr
+        .clone();
+    let v = envelope(&out);
+    assert_eq!(v["error"]["code"], "BROT203");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("clean.check-pr-merge"),
+        "{v}"
+    );
+
+    // Project tightening (`auto -> never`) is allowed.
+    std::fs::remove_file(s.user_config()).unwrap();
+    let project_path = repo.join(".brot/brot_config.toml");
+    write(&project_path, "[clean]\ncheck-pr-merge = \"never\"\n");
+    let out = s
+        .brot(&repo)
+        .args(["config", "view", "--show-origin", "-o", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["config"]["clean"]["check_pr_merge"], "never");
+    assert_eq!(
+        v["config"]["origins"]["clean.check-pr-merge"]["layer"],
+        "project"
+    );
+    assert_eq!(
+        v["config"]["origins"]["clean.check-pr-merge"]["path"],
+        project_path.display().to_string()
+    );
+
+    let table = s
+        .brot(&repo)
+        .args(["config", "view", "--show-origin"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let table = String::from_utf8(table).unwrap();
+    assert!(
+        table.contains("clean.check-pr-merge = never"),
+        "missing clean.check-pr-merge in table:\n{table}"
+    );
+
+    // Project loosening (`user: never` -> `project: auto`) -> BROT203.
+    write(&s.user_config(), "[clean]\ncheck-pr-merge = \"never\"\n");
+    write(&project_path, "[clean]\ncheck-pr-merge = \"auto\"\n");
+    let out = s
+        .brot(&repo)
+        .args(["config", "validate", "--json"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .get_output()
+        .stderr
+        .clone();
+    let v = envelope(&out);
+    assert_eq!(v["error"]["code"], "BROT203", "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("clean.check-pr-merge"),
+        "{v}"
+    );
+
+    assert!(!s.db().exists(), "config commands must never create a DB");
+}

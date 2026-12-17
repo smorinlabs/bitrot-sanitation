@@ -10,6 +10,7 @@
 #   STUB_GH_EXIT      the exit status (default 0)
 #   STUB_GH_STATE     for `pr view`: prints {"state":"<STUB_GH_STATE>"}
 #   STUB_GH_HEAD_REF  optional headRefName included in `pr view` JSON
+#   STUB_GH_PR_LIST   for `pr list`: raw JSON array printed to stdout
 set -u
 if [ -n "${STUB_GH_LOG:-}" ]; then
   {
@@ -31,6 +32,9 @@ if [ "${1:-} ${2:-}" = "pr view" ] && [ -n "${STUB_GH_STATE:-}" ]; then
   else
     printf '{"state":"%s"}\n' "$STUB_GH_STATE"
   fi
+fi
+if [ "${1:-} ${2:-}" = "pr list" ] && [ -n "${STUB_GH_PR_LIST:-}" ]; then
+  printf '%s\n' "$STUB_GH_PR_LIST"
 fi
 printf '%s' "${STUB_GH_STDERR:-}" >&2
 exit "${STUB_GH_EXIT:-0}"
