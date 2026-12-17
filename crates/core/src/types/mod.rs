@@ -241,8 +241,8 @@ pub struct ObjectView<'a> {
     pub commands: &'a crate::model::ObjectCommands,
 }
 
-/// The ports `check` may use: local reads only, no network (design §9.1
-/// "Network"; local git calls set `GIT_NO_LAZY_FETCH=1`).
+/// The ports `check` may use: local reads plus the forge for PR state checks
+/// (design §6.1, §9.1 "Network"; local git calls set `GIT_NO_LAZY_FETCH=1`).
 #[derive(Clone, Copy)]
 pub struct CheckPorts<'a> {
     /// The P02 local ports.
@@ -253,6 +253,8 @@ pub struct CheckPorts<'a> {
     pub mounts: &'a dyn MountPort,
     /// Argument-level git.
     pub git: &'a dyn GitRunPort,
+    /// The forge, for PR state reads during `check` (design §6.1, P27).
+    pub forge: &'a dyn ForgeEffects,
     /// What the facade resolved once.
     pub env: &'a CleanEnv,
 }
@@ -381,10 +383,12 @@ pub trait ObjectType: Send + Sync {
     }
 
     /// The type check (FR-DEL-4; stage 4 via step 2e, and step 10b). Local
-    /// reads only. Default: not built.
+    /// reads only, except `pr` (which reads live PR state via
+    /// [`CheckPorts::forge`], design §9.1 "Network"). Default: not built.
     ///
     /// # Errors
-    /// `BROT101`/`BROT103` when the check cannot run.
+    /// `BROT101`/`BROT103` when the check cannot run; `BROT102`/`BROT401` from
+    /// a forge state read.
     fn check(
         &self,
         _obj: &ObjectView<'_>,

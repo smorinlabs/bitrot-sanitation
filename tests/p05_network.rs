@@ -162,9 +162,10 @@ mod slow {
         assert!(git(&r.path.parent().unwrap().join("origin.git"), &["branch"]).contains("done"));
     }
 
-    /// A `pr` clean: an open PR calls `gh pr view` (stage 5) and `gh pr
-    /// close` (step 10c) and nothing else; a merged PR only `gh pr view`
-    /// and is marked; a dry run only `gh pr view`.
+    /// A `pr` clean: an open PR without override calls `gh pr view` only and
+    /// refuses `BROT504:pr-open` without closing; with `--override
+    /// BROT504:pr-open`, it calls `gh pr view` and `gh pr close` (once) and
+    /// nothing else; a merged PR only `gh pr view` and is marked.
     #[test]
     #[ignore = "slow: many runs"]
     fn ts21_a_pr_clean_calls_pr_view_and_pr_close_only() {
@@ -172,13 +173,26 @@ mod slow {
         let open = lab.register("https://github.com/example/repo/pull/1", "pr", &[]);
         let merged = lab.register("https://github.com/example/repo/pull/2", "pr", &[]);
         let (o, logs) = run(&lab, &["object", "clean", &open, "--dry-run"], "OPEN");
-        assert_eq!(o.code, Some(0), "{}", o.text());
-        assert!(
-            gh_verbs(&logs.gh).iter().all(|v| v == "pr view"),
-            "{:?}",
-            gh_verbs(&logs.gh)
-        );
+        o.assert_code(5, "BROT504:pr-open");
+        assert_eq!(gh_verbs(&logs.gh), ["pr view"]);
         let (o, logs) = run(&lab, &["object", "clean", &open], "OPEN");
+        o.assert_code(5, "BROT504:pr-open");
+        assert_eq!(gh_verbs(&logs.gh), ["pr view"]);
+        assert_eq!(lab.status(&open), "active");
+        let (o, logs) = run(
+            &lab,
+            &[
+                "object",
+                "clean",
+                &open,
+                "--force-agent",
+                "--override",
+                "BROT504:pr-open",
+                "--reason",
+                "closing open pr in test",
+            ],
+            "OPEN",
+        );
         assert_eq!(o.code, Some(0), "{}", o.text());
         let verbs = gh_verbs(&logs.gh);
         assert!(verbs.contains(&"pr close".to_owned()), "{verbs:?}");

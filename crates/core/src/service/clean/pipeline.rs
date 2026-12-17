@@ -3,7 +3,9 @@
 //! A's seams), override gate (7), dry run (8), confirm (9), and lock,
 //! claim, verify, execute, finish (10).
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
@@ -26,7 +28,10 @@ use crate::model::{
     BlockerId, BlockerState, NewQuarantineItem, ObjectId, ObjectRow, QuarantineItemId,
     QuarantineState, Source, Status,
 };
-use crate::ports::{CleanPorts, EvalPorts, FsAtPort, GitRunPort, LockMode, LockName};
+use crate::ports::{
+    CleanPorts, EvalPorts, ForgeEffects, ForgeFailure, FsAtPort, GitRunPort, LockMode, LockName,
+    PrInfo, PrState,
+};
 use crate::service::clean_tx::ClaimSpec;
 use crate::service::{CleanRequest, Fresh, FreshDeps, Services, require_object};
 use crate::store::{self, StoreRead};
@@ -198,13 +203,73 @@ pub(super) struct Planned {
     pub cleared_unevaluated: Vec<BlockerId>,
 }
 
+/// Shares one `pr_info` read between stage 2 (`check`) and stage 5
+/// (`plan_clean`) within a single `Run::plan` call so cleaning a PR does not
+/// run `gh pr view` twice back-to-back and stage 2 / stage 5 cannot disagree
+/// on the PR's state during `--dry-run`. Never used in stage 10: step 10b
+/// reads live state directly from `self.ports.forge`.
+struct PlanForgeCache<'a> {
+    inner: &'a dyn ForgeEffects,
+    info: Mutex<BTreeMap<String, PrInfo>>,
+}
+
+impl<'a> PlanForgeCache<'a> {
+    fn new(inner: &'a dyn ForgeEffects) -> Self {
+        Self {
+            inner,
+            info: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl ForgeEffects for PlanForgeCache<'_> {
+    fn pr_view(&self, url: &str) -> Result<PrState, ForgeFailure> {
+        if let Some(cached) = self
+            .info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(url)
+        {
+            return Ok(cached.state);
+        }
+        self.inner.pr_view(url)
+    }
+
+    fn pr_info(&self, url: &str) -> Result<PrInfo, ForgeFailure> {
+        if let Some(cached) = self
+            .info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(url)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let info = self.inner.pr_info(url)?;
+        self.info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(url.to_owned(), info.clone());
+        Ok(info)
+    }
+
+    fn pr_close(&self, url: &str) -> Result<(), ForgeFailure> {
+        self.inner.pr_close(url)
+    }
+}
+
 impl Run<'_, '_> {
     pub(super) fn check_ports(&self) -> CheckPorts<'_> {
+        self.check_ports_with_forge(self.ports.forge)
+    }
+
+    fn check_ports_with_forge<'p>(&'p self, forge: &'p dyn ForgeEffects) -> CheckPorts<'p> {
         CheckPorts {
             local: self.svc.ports,
             at: self.ports.at,
             mounts: self.ports.mounts,
             git: self.ports.git,
+            forge,
             env: self.ports.env,
         }
     }
@@ -287,14 +352,35 @@ impl Run<'_, '_> {
         )?;
         self.resolve(&row, t, &stored)?;
 
+        // Validate the delete mode for this object type before stage 2 so an
+        // invalid `--mode` (`BROT201`) or unsupported mode (`BROT203`) fails
+        // before any network call or stage-2 status check.
+        let remote_branch = t.key() == "branch" && stored.fields.contains_key("remote");
+        let mode = mode::resolve(
+            self.req.mode,
+            t.key(),
+            remote_branch,
+            self.req.config,
+            self.ports.trash.supported(),
+        )?;
+
         // Stage 2.
+        // Share one `pr_info` read between stage 2 (`check`) and stage 5
+        // (`plan_clean`) for `pr` objects only, keeping non-PR types on
+        // `self.ports.forge` directly and keeping step 10b uncached.
+        let forge_cache = PlanForgeCache::new(self.ports.forge);
+        let plan_forge: &dyn ForgeEffects = if row.type_key == "pr" {
+            &forge_cache
+        } else {
+            self.ports.forge
+        };
         let deps = FreshDeps {
             caller: self.caller,
             eval: EvalPorts {
                 local: svc.ports,
                 forge: self.req.forge,
             },
-            check: self.check_ports(),
+            check: self.check_ports_with_forge(plan_forge),
             liveness: self.req.liveness,
             config: self.req.config,
             locks: self.ports.locks,
@@ -317,20 +403,12 @@ impl Run<'_, '_> {
             commands: &row.commands,
         };
         let machine_id = store::read(svc.store, |r| r.machine_id())?;
-        let remote_branch = t.key() == "branch" && stored.fields.contains_key("remote");
-        let mode = mode::resolve(
-            self.req.mode,
-            t.key(),
-            remote_branch,
-            self.req.config,
-            self.ports.trash.supported(),
-        )?;
         let plan = t.plan_clean(
             &view,
             mode.unwrap_or(DeleteMode::Quarantine),
             &PlanPorts {
-                check: self.check_ports(),
-                forge: self.ports.forge,
+                check: self.check_ports_with_forge(plan_forge),
+                forge: plan_forge,
                 machine_id: &machine_id,
             },
         )?;

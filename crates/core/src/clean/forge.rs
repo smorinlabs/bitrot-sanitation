@@ -1,7 +1,8 @@
-//! `check` and `plan_clean` of `pr` (design §6.2): stage 5 reads the state
-//! with `ForgeEffects::pr_view`. Lane C1.
+//! `check` and `plan_clean` of `pr` (design §6.2, P27): queries live PR
+//! state with `ForgeEffects::pr_info`, gating open PRs behind the overridable
+//! `BROT504:pr-open` refusal. Lane C1.
 
-use super::model::{CleanPlan, Effect, TypeCheck};
+use super::model::{CleanPlan, Effect, Refusal, RefusalKey, TypeCheck};
 use crate::error::{BrotError, ErrorCode};
 use crate::ports::{ForgeFailure, PrState};
 use crate::types::{CheckPorts, ObjectView, PlanPorts};
@@ -17,12 +18,52 @@ pub fn forge_error(what: &str, f: &ForgeFailure) -> BrotError {
     }
 }
 
-/// The type check of a PR: none, since closing is reversible.
+fn pr_url(obj: &ObjectView<'_>) -> Result<String, BrotError> {
+    obj.locator.fields.get("url").cloned().ok_or_else(|| {
+        BrotError::new(
+            ErrorCode::Unexpected,
+            format!("{} is not a pull request locator", obj.locator.display()),
+        )
+    })
+}
+
+/// The type check of a PR (design §6.2, P27): query live PR state via
+/// `ForgeEffects::pr_info`.
+///
+/// - `Merged` or `Closed`: passes (`low` risk; `plan_clean` plans `MarkOnly`).
+/// - `Open`: raises overridable `soft-risk` refusal `BROT504:pr-open` so
+///   cleaning does not close a live PR without an explicit override.
 ///
 /// # Errors
-/// None.
-pub fn check(_obj: &ObjectView<'_>, _ports: &CheckPorts<'_>) -> Result<TypeCheck, BrotError> {
-    Ok(TypeCheck::pass())
+/// `BROT102`, `BROT103` or `BROT401` from the state read; `BROT000` if the
+/// stored locator lacks `url`.
+pub fn check(obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<TypeCheck, BrotError> {
+    let url = pr_url(obj)?;
+    let info = ports
+        .forge
+        .pr_info(&url)
+        .map_err(|f| forge_error(&format!("reading the state of {url}"), &f))?;
+    match info.state {
+        PrState::Merged | PrState::Closed => Ok(TypeCheck::pass()),
+        PrState::Open => {
+            let mut evidence = vec![url.clone()];
+            if let Some(branch) = info.head_ref {
+                evidence.push(format!("head branch: {branch}"));
+            }
+            Ok(TypeCheck {
+                refusals: vec![Refusal {
+                    key: RefusalKey::PrOpen,
+                    message: format!(
+                        "pull request {url} is still open; closing an open PR requires an \
+                         explicit override (--force --override BROT504:pr-open, or \
+                         --force-agent --override BROT504:pr-open --reason \"...\")"
+                    ),
+                    evidence,
+                }],
+                stale_entry: false,
+            })
+        }
+    }
 }
 
 /// `GhPrClose` for an open PR, `MarkOnly` for a merged or closed one.
@@ -31,14 +72,10 @@ pub fn check(_obj: &ObjectView<'_>, _ports: &CheckPorts<'_>) -> Result<TypeCheck
 /// recording the preserved branch ref in the plan and action log (`P23`).
 ///
 /// # Errors
-/// `BROT102`, `BROT103` or `BROT401` from the state read.
+/// `BROT102`, `BROT103` or `BROT401` from the state read; `BROT000` if the
+/// stored locator lacks `url`.
 pub fn plan_clean(obj: &ObjectView<'_>, ports: &PlanPorts<'_>) -> Result<CleanPlan, BrotError> {
-    let url = obj.locator.fields.get("url").cloned().ok_or_else(|| {
-        BrotError::new(
-            ErrorCode::Unexpected,
-            format!("{} is not a pull request locator", obj.locator.display()),
-        )
-    })?;
+    let url = pr_url(obj)?;
     let info = ports
         .forge
         .pr_info(&url)
@@ -64,7 +101,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::clean::model::End;
+    use crate::clean::model::{End, RiskClass};
     use crate::fakes::{HostCall, RecordingHost};
     use crate::model::{ObjectId, Status};
     use crate::types::contract::ContractWorld;
@@ -81,21 +118,29 @@ mod tests {
         }
     }
 
-    fn plan(w: &ContractWorld) -> Result<CleanPlan, BrotError> {
-        let loc = locator();
-        let obj = ObjectView {
+    fn view(loc: &Locator) -> ObjectView<'_> {
+        ObjectView {
             id: ObjectId(3),
-            locator: &loc,
+            locator: loc,
             stored: Status::Active,
             commands: &crate::model::ObjectCommands::NONE,
-        };
-        assert!(check(&obj, &w.check_ports()).unwrap().passes());
-        plan_clean(&obj, &w.plan_ports())
+        }
+    }
+
+    fn run_check(w: &ContractWorld) -> Result<TypeCheck, BrotError> {
+        let loc = locator();
+        check(&view(&loc), &w.check_ports())
+    }
+
+    fn plan(w: &ContractWorld) -> Result<CleanPlan, BrotError> {
+        let loc = locator();
+        plan_clean(&view(&loc), &w.plan_ports())
     }
 
     fn execute(
         w: &ContractWorld,
         p: CleanPlan,
+        cleared: &[RefusalKey],
         host: &RecordingHost,
     ) -> Result<crate::clean::CleanOutcome, crate::clean::ExecFailure> {
         let ports = w.clean_ports();
@@ -109,13 +154,32 @@ mod tests {
             brot_version: "0.5.0",
             manifests: &[],
         };
-        crate::clean::effects::run(&p.approve(&[]), &cx)
+        crate::clean::effects::run(&p.approve(cleared), &cx)
     }
 
+    /// P27-TS01: an open PR refuses with `BROT504:pr-open` (`soft-risk`,
+    /// overridable), a merged or closed PR passes with `MarkOnly`, and an
+    /// approved open PR closes via `GhPrClose`.
     #[test]
-    fn an_open_pr_is_closed_and_a_finished_one_is_marked() {
+    fn an_open_pr_is_gated_and_a_finished_one_is_marked() {
         let w = ContractWorld::default();
         w.forge_effects.pr(URL, PrState::Open);
+        let c = run_check(&w).unwrap();
+        assert_eq!(c.keys(), [RefusalKey::PrOpen]);
+        assert_eq!(c.refusals[0].key.risk_class(false), RiskClass::SoftRisk);
+        assert!(
+            c.refusals[0].message.contains("still open")
+                && c.refusals[0]
+                    .message
+                    .contains("--force --override BROT504:pr-open")
+                && c.refusals[0]
+                    .message
+                    .contains("--force-agent --override BROT504:pr-open --reason"),
+            "{}",
+            c.refusals[0].message
+        );
+        assert_eq!(c.refusals[0].evidence, [URL]);
+
         let p = plan(&w).unwrap();
         assert_eq!(
             p.effects,
@@ -126,13 +190,14 @@ mod tests {
         );
         assert_eq!(p.mode, Some(crate::config::DeleteMode::Close));
         let host = RecordingHost::new();
-        let out = execute(&w, p, &host).unwrap();
+        let out = execute(&w, p, &[RefusalKey::PrOpen], &host).unwrap();
         assert_eq!(out.end, Some(End::Cleaned));
         assert_eq!(
             w.forge_effects.calls(),
             [
                 ("view".to_owned(), URL.to_owned()),
-                ("close".to_owned(), URL.to_owned())
+                ("view".to_owned(), URL.to_owned()),
+                ("close".to_owned(), URL.to_owned()),
             ]
         );
         assert!(host.calls().contains(&HostCall::Checkpoint(
@@ -142,19 +207,29 @@ mod tests {
         for state in [PrState::Merged, PrState::Closed] {
             let w = ContractWorld::default();
             w.forge_effects.pr(URL, state);
+            assert!(run_check(&w).unwrap().passes(), "{state:?}");
             let p = plan(&w).unwrap();
             assert_eq!(p.effects, [Effect::MarkOnly]);
             assert_eq!(p.mode, Some(crate::config::DeleteMode::Close));
+            assert_eq!(p.lists.preserved_branch, None);
         }
     }
 
-    /// P23-TS04: PR `close` mode closes an open PR without deleting its remote
-    /// head branch and records the preserved branch ref in plan and outcome.
+    /// P23-TS04 + P27-TS01: PR `close` mode gates an open PR with
+    /// `BROT504:pr-open` (carrying the head branch in evidence), and when
+    /// overridden closes it without deleting its remote head branch.
     #[test]
     fn p23_ts04_pr_close_mode_preserves_remote_branch_ref() {
         let w = ContractWorld::default();
         w.forge_effects
             .pr_with_head_ref(URL, PrState::Open, "feat/preserved-branch");
+        let c = run_check(&w).unwrap();
+        assert_eq!(c.keys(), [RefusalKey::PrOpen]);
+        assert_eq!(
+            c.refusals[0].evidence,
+            [URL, "head branch: feat/preserved-branch"]
+        );
+
         let p = plan(&w).unwrap();
         assert_eq!(p.mode, Some(crate::config::DeleteMode::Close));
         assert_eq!(
@@ -169,7 +244,7 @@ mod tests {
             }]
         );
         let host = RecordingHost::new();
-        let out = execute(&w, p, &host).unwrap();
+        let out = execute(&w, p, &[RefusalKey::PrOpen], &host).unwrap();
         assert_eq!(out.end, Some(End::Cleaned));
         assert_eq!(
             out.detail["effects"][0]["detail"]["preserved_branch"],
@@ -182,7 +257,8 @@ mod tests {
         );
     }
 
-    /// P05-TS23 and step 10c: `gh` failures keep their codes.
+    /// P05-TS23, P27-TS01 and step 10c: `gh` failures keep their codes in
+    /// `check`, `plan_clean`, and `execute`.
     #[test]
     fn forge_failures_keep_their_codes() {
         for (f, code) in [
@@ -198,6 +274,11 @@ mod tests {
         ] {
             let w = ContractWorld::default();
             w.forge_effects.fail(f.clone());
+            let check_err = run_check(&w).unwrap_err();
+            assert_eq!(check_err.code, code);
+            if code == ErrorCode::GhUnauthenticated {
+                assert_eq!(check_err.hint.as_deref(), Some("run: gh auth login"));
+            }
             assert_eq!(plan(&w).unwrap_err().code, code);
 
             // The fake fails the state read too: every case releases.
@@ -205,7 +286,7 @@ mod tests {
             w.forge_effects.pr(URL, PrState::Open);
             let p = plan(&w).unwrap();
             w.forge_effects.fail(f);
-            let e = execute(&w, p, &RecordingHost::new()).unwrap_err();
+            let e = execute(&w, p, &[RefusalKey::PrOpen], &RecordingHost::new()).unwrap_err();
             assert_eq!(e.error.code, code);
             assert!(!e.keep_claim);
         }

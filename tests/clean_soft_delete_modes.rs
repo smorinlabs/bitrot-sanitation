@@ -245,8 +245,10 @@ fn p23_ts03_local_branch_backup_ref_and_restore() {
     hard_restore.assert_code(3, "BROT301");
 }
 
-/// P23-TS04: PR `close` mode closes an open PR without `--delete-branch` and
-/// records the preserved remote head branch in plan/outcome JSON and action_log.
+/// P23-TS04 + P27-TS02: PR `close` mode gates open PRs behind `BROT504:pr-open`
+/// (`soft-risk`), and when explicitly overridden closes the PR without
+/// `--delete-branch` and records the preserved remote head branch in
+/// plan/outcome JSON and action_log.
 #[test]
 fn p23_ts04_pr_close_mode_preserves_head_branch() {
     let lab = Lab::new("p23-ts04-pr");
@@ -267,9 +269,11 @@ fn p23_ts04_pr_close_mode_preserves_head_branch() {
     ]);
     bad.assert_code(2, "BROT201");
 
-    // Dry-run with `--mode close` reports mode `close`, risk `low`, and `preserved_branch`.
-    let dry_log = logs.join("dry.log");
-    let dry = run_with_stub_gh(
+    // Dry-run of an open PR WITHOUT override exits 5 (`BROT504:pr-open`),
+    // reports mode `close`, risk `soft-risk`, `preserved_branch`, and makes one
+    // `gh pr view` call (zero `gh pr close` calls).
+    let dry_refused_log = logs.join("dry-refused.log");
+    let dry_refused = run_with_stub_gh(
         &lab,
         &[
             "object",
@@ -283,20 +287,105 @@ fn p23_ts04_pr_close_mode_preserves_head_branch() {
         ],
         "OPEN",
         "feat/keep-remote-branch",
+        &dry_refused_log,
+    );
+    assert_eq!(dry_refused.code, Some(5), "{}", dry_refused.text());
+    let drv = dry_refused.json();
+    let obj = &drv["clean"]["objects"][0];
+    assert_eq!(obj["code"], "BROT504", "{drv}");
+    assert_eq!(obj["risk_class"], "soft-risk", "{drv}");
+    let plan = &obj["plan"];
+    assert_eq!(plan["mode"], "close", "{drv}");
+    assert_eq!(plan["risk_class"], "soft-risk", "{drv}");
+    assert_eq!(plan["preserved_branch"], "feat/keep-remote-branch", "{drv}");
+    assert_eq!(plan["refusals"][0]["key"], "BROT504:pr-open", "{drv}");
+    assert_eq!(plan["refusals"][0]["risk_class"], "soft-risk", "{drv}");
+    assert_eq!(plan["refusals"][0]["cleared"], false, "{drv}");
+    let dry_calls = p05::stub_calls(&dry_refused_log);
+    assert_eq!(
+        dry_calls.len(),
+        1,
+        "dry-run must share one gh pr view read between check and plan: {dry_calls:?}"
+    );
+    assert_eq!(dry_calls[0].args.get(1).map(String::as_str), Some("view"));
+
+    // Real clean of an open PR WITHOUT override refuses `BROT504:pr-open`,
+    // never calls `gh pr close`, and leaves the object `active`.
+    let refused_log = logs.join("refused.log");
+    let refused = run_with_stub_gh(
+        &lab,
+        &["object", "clean", &id, "--mode", "close", "-o", "json"],
+        "OPEN",
+        "feat/keep-remote-branch",
+        &refused_log,
+    );
+    refused.assert_code(5, "BROT504:pr-open");
+    assert_eq!(lab.status(&id), "active");
+    assert!(
+        p05::stub_calls(&refused_log)
+            .iter()
+            .all(|c| c.args.get(1).map(String::as_str) != Some("close")),
+        "refused open PR must never call gh pr close"
+    );
+
+    // Dry-run WITH explicit `--override BROT504:pr-open` exits 0, clears the
+    // refusal, keeps `risk_class == "soft-risk"`, and shows `preserved_branch`.
+    let dry_log = logs.join("dry.log");
+    let dry = run_with_stub_gh(
+        &lab,
+        &[
+            "object",
+            "clean",
+            &id,
+            "--mode",
+            "close",
+            "--force-agent",
+            "--override",
+            "BROT504:pr-open",
+            "--reason",
+            "abandoning superseded PR",
+            "--dry-run",
+            "-o",
+            "json",
+        ],
+        "OPEN",
+        "feat/keep-remote-branch",
         &dry_log,
     );
     assert_eq!(dry.code, Some(0), "{}", dry.text());
     let dv = dry.json();
     let plan = &dv["clean"]["objects"][0]["plan"];
     assert_eq!(plan["mode"], "close", "{dv}");
-    assert_eq!(plan["risk_class"], "low", "{dv}");
+    assert_eq!(plan["risk_class"], "soft-risk", "{dv}");
     assert_eq!(plan["preserved_branch"], "feat/keep-remote-branch", "{dv}");
+    assert_eq!(plan["refusals"][0]["key"], "BROT504:pr-open", "{dv}");
+    assert_eq!(plan["refusals"][0]["cleared"], true, "{dv}");
+    let dry_override_calls = p05::stub_calls(&dry_log);
+    assert_eq!(
+        dry_override_calls.len(),
+        1,
+        "overridden dry-run must make one gh pr view call: {dry_override_calls:?}"
+    );
 
-    // Real clean closes the PR without `--delete-branch` and logs preserved_branch.
+    // Real clean WITH explicit override closes the PR without `--delete-branch`
+    // and logs both `preserved_branch` and the `override` action.
     let clean_log = logs.join("clean.log");
     let cleaned = run_with_stub_gh(
         &lab,
-        &["object", "clean", &id, "--mode", "close", "-o", "json"],
+        &[
+            "object",
+            "clean",
+            &id,
+            "--mode",
+            "close",
+            "--force-agent",
+            "--override",
+            "BROT504:pr-open",
+            "--reason",
+            "abandoning superseded PR",
+            "-o",
+            "json",
+        ],
         "OPEN",
         "feat/keep-remote-branch",
         &clean_log,
@@ -304,6 +393,7 @@ fn p23_ts04_pr_close_mode_preserves_head_branch() {
     assert_eq!(cleaned.code, Some(0), "{}", cleaned.text());
     let cv = cleaned.json();
     assert_eq!(cv["clean"]["objects"][0]["outcome"], "cleaned", "{cv}");
+    assert_eq!(cv["clean"]["objects"][0]["risk_class"], "soft-risk", "{cv}");
     assert_eq!(cv["clean"]["objects"][0]["plan"]["mode"], "close", "{cv}");
     assert_eq!(
         cv["clean"]["objects"][0]["plan"]["preserved_branch"], "feat/keep-remote-branch",
@@ -329,13 +419,174 @@ fn p23_ts04_pr_close_mode_preserves_head_branch() {
         close_call.args
     );
 
-    // Verify `action_log` recorded `preserved_branch`.
+    // Verify `action_log` recorded `preserved_branch` and `override`.
     let clean_actions = lab.actions("clean");
     assert!(
         clean_actions
             .iter()
             .any(|a| a["preserved_branch"] == "feat/keep-remote-branch"),
         "action_log must record preserved_branch: {clean_actions:?}"
+    );
+    let override_actions = lab.actions("override");
+    assert!(
+        override_actions
+            .iter()
+            .any(|a| a["cleared"] == serde_json::json!(["BROT504:pr-open"])),
+        "action_log must record BROT504:pr-open override: {override_actions:?}"
+    );
+}
+
+/// P27-TS02: merged and closed PRs clean as `low` risk (`MarkOnly`, zero
+/// `gh pr close` calls) without overrides, while under `auto-low-risk` an open
+/// PR remains `soft-risk` even when overridden and still requires user
+/// confirmation (`--on-behalf-of user --yes`).
+#[test]
+fn p27_ts02_pr_open_gate_merged_closed_and_auto_low_risk() {
+    let lab = Lab::new("p27-ts02-pr");
+    let logs = support::temp_dir("p27-ts02-logs");
+    write_user_config(&lab, "[clean]\npolicy = \"auto-low-risk\"\n");
+
+    // 1. Merged PR: low risk, MarkOnly, cleans autonomously under auto-low-risk.
+    let merged_id = lab.register("https://github.com/example/repo/pull/101", "pr", &[]);
+    let merged_dry_log = logs.join("merged-dry.log");
+    let merged_dry = run_with_stub_gh(
+        &lab,
+        &["object", "clean", &merged_id, "--dry-run", "-o", "json"],
+        "MERGED",
+        "feat/merged",
+        &merged_dry_log,
+    );
+    assert_eq!(merged_dry.code, Some(0), "{}", merged_dry.text());
+    let mdv = merged_dry.json();
+    let mplan = &mdv["clean"]["objects"][0]["plan"];
+    assert_eq!(mplan["mode"], "close", "{mdv}");
+    assert_eq!(mplan["risk_class"], "low", "{mdv}");
+    assert_eq!(
+        mplan["effects"],
+        serde_json::json!([{ "effect": "MarkOnly" }]),
+        "{mdv}"
+    );
+    assert!(mplan["preserved_branch"].is_null(), "{mdv}");
+    assert!(mplan["refusals"].is_null(), "{mdv}");
+    assert_eq!(p05::stub_calls(&merged_dry_log).len(), 1);
+
+    let merged_clean_log = logs.join("merged-clean.log");
+    let merged_clean = run_with_stub_gh(
+        &lab,
+        &["object", "clean", &merged_id, "-o", "json"],
+        "MERGED",
+        "feat/merged",
+        &merged_clean_log,
+    );
+    assert_eq!(merged_clean.code, Some(0), "{}", merged_clean.text());
+    assert_eq!(
+        merged_clean.json()["clean"]["objects"][0]["outcome"],
+        "cleaned"
+    );
+    assert_eq!(lab.status(&merged_id), "cleaned");
+    assert!(
+        p05::stub_calls(&merged_clean_log)
+            .iter()
+            .all(|c| c.args.get(1).map(String::as_str) == Some("view")),
+        "merged PR clean must never call gh pr close"
+    );
+
+    // 2. Closed PR: low risk, MarkOnly, cleans autonomously without override.
+    let closed_id = lab.register("https://github.com/example/repo/pull/102", "pr", &[]);
+    let closed_clean_log = logs.join("closed-clean.log");
+    let closed_clean = run_with_stub_gh(
+        &lab,
+        &["object", "clean", &closed_id, "-o", "json"],
+        "CLOSED",
+        "feat/closed",
+        &closed_clean_log,
+    );
+    assert_eq!(closed_clean.code, Some(0), "{}", closed_clean.text());
+    let ccv = closed_clean.json();
+    assert_eq!(ccv["clean"]["objects"][0]["outcome"], "cleaned", "{ccv}");
+    assert_eq!(ccv["clean"]["objects"][0]["risk_class"], "low", "{ccv}");
+    assert_eq!(lab.status(&closed_id), "cleaned");
+    assert!(
+        p05::stub_calls(&closed_clean_log)
+            .iter()
+            .all(|c| c.args.get(1).map(String::as_str) == Some("view")),
+        "closed PR clean must never call gh pr close"
+    );
+
+    // 3. Open PR under `auto-low-risk`:
+    //    - without override -> BROT504 (exit 5)
+    //    - with override only (no user approval) -> BROT205 (exit 2), still soft-risk
+    //    - with override + `--on-behalf-of user --yes` -> closes PR preserving branch
+    let open_id = lab.register("https://github.com/example/repo/pull/103", "pr", &[]);
+    let open_no_ov_log = logs.join("open-no-ov.log");
+    let open_no_ov = run_with_stub_gh(
+        &lab,
+        &["object", "clean", &open_id, "-o", "json"],
+        "OPEN",
+        "feat/live",
+        &open_no_ov_log,
+    );
+    open_no_ov.assert_code(5, "BROT504:pr-open");
+    assert_eq!(lab.status(&open_id), "active");
+
+    let open_agent_only_log = logs.join("open-agent-only.log");
+    let open_agent_only = run_with_stub_gh(
+        &lab,
+        &[
+            "object",
+            "clean",
+            &open_id,
+            "--force-agent",
+            "--override",
+            "BROT504:pr-open",
+            "--reason",
+            "stale draft",
+            "--yes",
+            "-o",
+            "json",
+        ],
+        "OPEN",
+        "feat/live",
+        &open_agent_only_log,
+    );
+    open_agent_only.assert_code(2, "BROT205");
+    assert_eq!(lab.status(&open_id), "active");
+    assert!(
+        p05::stub_calls(&open_agent_only_log)
+            .iter()
+            .all(|c| c.args.get(1).map(String::as_str) != Some("close")),
+        "policy-refused open PR must never call gh pr close"
+    );
+
+    let open_approved_log = logs.join("open-approved.log");
+    let open_approved = run_with_stub_gh(
+        &lab,
+        &[
+            "object",
+            "clean",
+            &open_id,
+            "--force-agent",
+            "--override",
+            "BROT504:pr-open",
+            "--reason",
+            "user confirmed closing stale draft",
+            "--on-behalf-of",
+            "user",
+            "--yes",
+            "-o",
+            "json",
+        ],
+        "OPEN",
+        "feat/live",
+        &open_approved_log,
+    );
+    assert_eq!(open_approved.code, Some(0), "{}", open_approved.text());
+    assert_eq!(lab.status(&open_id), "cleaned");
+    assert!(
+        p05::stub_calls(&open_approved_log)
+            .iter()
+            .any(|c| c.args.get(1).map(String::as_str) == Some("close")),
+        "approved overridden open PR must call gh pr close"
     );
 }
 

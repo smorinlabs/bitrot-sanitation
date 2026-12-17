@@ -38,6 +38,7 @@ mod slow {
     /// through `git`: `None` passes, `Some(message)` is the refusal.
     fn check_with(repo: &Repo, shas: &[&str], git: &dyn GitRunPort) -> Option<String> {
         let at = SystemFsAt::new();
+        let forge = FakeForgeEffects::new();
         let env = env();
         let ports = CheckPorts {
             local: Ports {
@@ -47,6 +48,7 @@ mod slow {
             at: &at,
             mounts: &SystemMounts,
             git,
+            forge: &forge,
             env: &env,
         };
         let common = repo.common_dir();
@@ -484,6 +486,7 @@ mod slow {
                 at: &self.at,
                 mounts: &SystemMounts,
                 git: &GitRunner,
+                forge: &self.forge,
                 env: &self.env,
             }
         }

@@ -237,6 +237,7 @@ impl World {
                 at: &*self.fs,
                 mounts: &*self.fs,
                 git: &self.git_run,
+                forge: &self.forge,
                 env: &self.env,
             },
             forge: &self.forge,

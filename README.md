@@ -99,7 +99,7 @@ obj_1 restored to /work/app-fix
 | `worktree` | `git worktree add` | Uncommitted/untracked files, commits reachable from a remote | Default remove (with backup ref), `archive`, `hard` | `brot object restore <id>` requires `archive`. It restores HEAD, patches, and untracked files that Git has not ignored. |
 | `branch` *(local)* | `git branch`, `git checkout -b`, `git switch -c` | Merged into base or reachable from a remote | `backup-ref` *(default)*, `hard` | `brot object restore <id>` (restores from `refs/brot/backup/<id>/<k>`) |
 | `branch` *(remote)* | Explicit registration | Existence via local remote-tracking ref | Print-only | Prints the `git push` delete command; runs nothing |
-| `pr` | `gh pr create` | Live PR state via `gh` | `close` *(default)* | Closes open PR while preserving its remote head branch (`preserved_branch`) |
+| `pr` | `gh pr create` | Live PR state via `gh` (`BROT504:pr-open` if still open) | `close` *(default)* | Marks merged/closed PRs cleaned; open PRs require `--override BROT504:pr-open` and preserve the remote head branch (`preserved_branch`) |
 | `cloud` | Explicit registration | Optional human-supplied `--check-command` | Print-only | Prints stored `--delete-command`; never executes it |
 | `custom` | Explicit (`--subtype`) | Blockers & status | Track-only | Marked cleaned via `brot object mark-cleaned <id>` |
 

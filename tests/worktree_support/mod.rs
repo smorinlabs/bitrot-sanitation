@@ -378,6 +378,7 @@ impl World {
             at: &self.at,
             mounts: &self.mounts,
             git: &self.run,
+            forge: &self.forge,
             env: &self.env,
         }
     }

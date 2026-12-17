@@ -1435,25 +1435,30 @@ A Muse review comment on a test PR whose first line is `Reviewed commit: <head S
 
 ---
 
-## [?] Project P27: Open-PR refusal gate (`BROT504:pr-open`) (version not assigned)
+## [x] Project P27: Open-PR refusal gate (`BROT504:pr-open`) (version not assigned)
 **Goal/Requirement**: Check whether a pull request is already merged or closed before cleaning, and require an explicit manual override before `brot` closes an open PR (owner decisions, 2026-12-17). Numbered after in-flight `P25` (`feat/p25-ignored-nested-repos`) and `P26` (`feat/p26-cli-usability`, PR #49).
 - **Depends on:** none (first in the `P27`–`P31` cleanup-ergonomics chain).
 - **Version:** the `feat/p27-pr-open-gate` branch declares workspace version `0.10.0`, carried over from P26, which shipped as `v0.10.0` on 2026-12-17. Assign a version above `0.10.0` before release.
 - **Behavior:**
-  - `pr` pre-clean check (`crates/core/src/clean/forge.rs`) queries live PR state via `ForgeEffects::pr_info`.
+  - `pr` pre-clean check (`crates/core/src/clean/forge.rs`) queries live PR state via `ForgeEffects::pr_info` (exposed on `CheckPorts.forge`, keeping `canonicalize`/`locate` local-only).
   - **`Merged` or `Closed` PR:** passes with `low` risk, plans `MarkOnly` (no GitHub mutation), and marks the object `cleaned`.
   - **`Open` PR:** raises an overridable `soft-risk` refusal `BROT504:pr-open` so neither a user nor an agent under `[clean] policy = "auto"` closes a live PR accidentally.
-  - When explicitly overridden (`--force --override BROT504:pr-open`, or `--force-agent --override BROT504:pr-open --reason "…"`), `close` mode closes the PR via `gh pr close` while preserving its remote head branch (`preserved_branch`, never `--delete-branch`).
+  - When explicitly overridden (`--force --override BROT504:pr-open`, or `--force-agent --override BROT504:pr-open --reason "…"`), `close` mode closes the PR via `gh pr close` while preserving its remote head branch (`preserved_branch`, never `--delete-branch`), and remains `soft-risk` under `[clean] policy = "auto-low-risk"`.
+  - Stage 2 (`check`) and stage 5 (`plan_clean`) share one `pr_info` read per planned PR via a plan-scoped cache so `--dry-run` and refused runs make one `gh pr view` call and cannot disagree; step 10b always reads live state directly from `ForgeEffects` so a PR reopened before execution refuses `BROT509` and releases the claim.
 
 **Out of Scope**
-- Deleting remote head branches during PR cleanup (handled by `P31`).
-- Any non-GitHub forge adapter.
+- Deleting remote head branches during PR cleanup (handled by `P31`, which will reuse `RefusalKey::PrOpen`).
+- Any non-GitHub forge adapter or SQLite schema migrations.
 
 ### Tests & Tasks
-- [ ] [P27-T00] Scope with the owner and promote `[?]` → `[ ]`: finalize `RefusalKey::PrOpen` wording, dry-run/JSON output, and `docs/design.md` / `CONFORMANCE.md` updates
-- [ ] [P27-TS01] Tests first: open PR refuses `BROT504:pr-open` (`soft-risk`); merged/closed PR cleans as `low` risk (`MarkOnly`); overridden open PR closes while preserving `headRefName`
-- [ ] [P27-T01] Add `RefusalKey::PrOpen`, move PR state check into `clean::forge::check`, and update docs and tests
-- [ ] Regression Test Status
+- [x] [P27-T00] Scope per owner approval (2026-12-17) and promote `[?]` → `[~]`: `RefusalKey::PrOpen` (`BROT504:pr-open`, `soft-risk`, overridable); `CheckPorts.forge` + plan-scoped `PlanForgeCache` (fresh step 10b); `docs/design.md`, `docs/requirements.md`, and `CONFORMANCE.md` updates
+- [x] [P27-TS01] Unit & contract tests first (`clean/model.rs`, `clean/forge.rs`, `clean/policy.rs`, `crates/core/tests/contract_branch.rs`): catalog pins `RefusalKey::PrOpen` (`BROT504:pr-open`, overridable, `soft-risk`); `forge::check` refuses `Open` with URL/branch evidence, passes `Merged`/`Closed`, and preserves `BROT401`/`BROT102`/`BROT103` on forge failures; `PrType` contract clears `PrOpen` for open PRs
+- [x] [P27-TS02] Pipeline & CLI E2E tests first (`service/clean/tests.rs`, `tests/clean_soft_delete_modes.rs`, `tests/p05_e2e.rs`, `tests/p05_network.rs`): open PR refuses `BROT504:pr-open` (`soft-risk`) in dry-run and real clean without closing and makes one `gh pr view` in dry-run; merged/closed PR cleans as `low` risk (`MarkOnly`, zero `gh pr close`); overridden open PR closes preserving `headRefName` and stays `soft-risk` under `auto-low-risk`; a PR reopened before step 10b refuses `BROT509` and releases the claim
+- [x] [P27-T01] Add `RefusalKey::PrOpen` (`BROT504:pr-open`, `soft-risk`, overridable) in `crates/core/src/clean/model.rs`
+- [x] [P27-T02] Add `forge: &'a dyn ForgeEffects` to `CheckPorts`, implement live PR check in `crates/core/src/clean/forge.rs`, and wire plan-scoped `PlanForgeCache` in `crates/core/src/service/clean/pipeline.rs` (keeping step 10b uncached; validate `mode::resolve` right after stage 1 before stage-2 forge calls)
+- [x] [P27-T03] Update `docs/design.md` (§6.2, §9.1, §9.2, §17), `docs/requirements.md` (FR-DEL-4), `CONFORMANCE.md`, and `README.md`
+- [x] Regression Test Status
+      2026-12-17, macOS arm64: `make check`; `just all` (fmt, clippy `-D warnings`, typecheck, 1275/1275 tests, doc tests, cargo-deny bans, no-tokio); `just test-slow` (144/144 slow tests, with `hook_bench` verified standalone at 34.6 ms p50 / 93.3 ms p95); `just msrv` (Rust 1.96).
 
 ### Deliverable
 ```sh

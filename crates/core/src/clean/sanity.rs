@@ -292,13 +292,14 @@ mod tests {
     use crate::clean::CleanEnv;
     use crate::config::Config;
     use crate::fakes::FakeGitRun;
-    use crate::fakes::{FakeFs, FakeGit, FakeRepo};
+    use crate::fakes::{FakeForgeEffects, FakeFs, FakeGit, FakeRepo};
     use crate::ports::Ports;
 
     struct World {
         fs: FakeFs,
         git: FakeGit,
         run: FakeGitRun,
+        forge: FakeForgeEffects,
         env: CleanEnv,
     }
 
@@ -310,6 +311,7 @@ mod tests {
                 fs,
                 git: FakeGit::new(),
                 run: FakeGitRun::new(),
+                forge: FakeForgeEffects::new(),
                 env: crate::clean::deny::tests::env(),
             }
         }
@@ -323,6 +325,7 @@ mod tests {
                 at: &self.fs,
                 mounts: &self.fs,
                 git: &self.run,
+                forge: &self.forge,
                 env: &self.env,
             }
         }

@@ -808,16 +808,41 @@ mod slow {
             0,
             "cleaned",
         );
-        // pr: its check raises no refusal; an override that names a key
-        // of another type clears nothing and the PR is closed (gh stub).
+        // pr: open PR refuses with BROT504:pr-open (overridable, P27);
+        // clearing it closes the PR; a merged PR cleans without an override.
         let pid = lab.register("https://github.com/example/repo/pull/9", "pr", &[]);
         let path = p05::path_with(&p05::stub_bin());
         let o = lab.run_env(
             &["object", "clean", &pid],
             &[("PATH", path.to_str().unwrap()), ("STUB_GH_STATE", "OPEN")],
         );
+        o.assert_code(5, "BROT504:pr-open");
+        assert_eq!(lab.status(&pid), "active");
+        let o = lab.run_env(
+            &[
+                "object",
+                "clean",
+                &pid,
+                "--force-agent",
+                "--override",
+                "BROT504:pr-open",
+                "--reason",
+                "done",
+            ],
+            &[("PATH", path.to_str().unwrap()), ("STUB_GH_STATE", "OPEN")],
+        );
         assert_eq!(o.code, Some(0), "{}", o.text());
         assert_eq!(lab.status(&pid), "cleaned");
+        let mid = lab.register("https://github.com/example/repo/pull/10", "pr", &[]);
+        let o = lab.run_env(
+            &["object", "clean", &mid],
+            &[
+                ("PATH", path.to_str().unwrap()),
+                ("STUB_GH_STATE", "MERGED"),
+            ],
+        );
+        assert_eq!(o.code, Some(0), "{}", o.text());
+        assert_eq!(lab.status(&mid), "cleaned");
     }
 
     // ---- P14: a remote branch whose tracking ref is gone ----------------

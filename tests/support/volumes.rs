@@ -557,6 +557,7 @@ impl Real {
                         at: &self.fs,
                         mounts: &self.mounts,
                         git: &self.git_run,
+                        forge: &self.forge,
                         env: &self.env,
                     },
                     forge: &self.forge,
