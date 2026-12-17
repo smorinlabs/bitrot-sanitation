@@ -404,14 +404,14 @@ where
                     help: group_help(&group),
                 },
                 None => CliError::Failure {
-                    error: usage_error(&e),
+                    error: usage_error(&e, &help_path(&Cli::command(), &args)),
                     format,
                 },
             });
         }
         Err(e) => {
             return Err(CliError::Failure {
-                error: usage_error(&e),
+                error: usage_error(&e, &help_path(&Cli::command(), &args)),
                 format: prescan_format(&args),
             });
         }
@@ -548,7 +548,7 @@ fn print_version(info: &BuildInfo, format: OutputFormat, out: &mut dyn Write) ->
     }
 }
 
-fn usage_error(e: &clap::Error) -> BrotError {
+fn usage_error(e: &clap::Error, path: &str) -> BrotError {
     let rendered = e.render().to_string();
     let first = rendered.lines().next().unwrap_or("invalid arguments");
     let mut message = first
@@ -562,7 +562,57 @@ fn usage_error(e: &clap::Error) -> BrotError {
     {
         message = format!("{} {}", message, missing.join(", "));
     }
-    BrotError::new(ErrorCode::Usage, message).with_hint("run 'brot --help'")
+    // clap lists candidates by ascending similarity, so the best is last.
+    let suggestion = [ContextKind::SuggestedSubcommand, ContextKind::SuggestedArg]
+        .into_iter()
+        .find_map(|kind| match e.get(kind) {
+            Some(ContextValue::Strings(s)) => s.last().cloned(),
+            Some(ContextValue::String(s)) => Some(s.clone()),
+            _ => None,
+        });
+    if let Some(s) = suggestion {
+        message = format!("{message}; did you mean '{s}'?");
+    }
+    if let Some(ContextValue::Strings(values)) = e.get(ContextKind::ValidValue) {
+        message = format!("{message}; possible values: {}", values.join(", "));
+    }
+    BrotError::new(ErrorCode::Usage, message).with_hint(format!("run '{path} --help'"))
+}
+
+/// The command path whose `--help` fits a usage error, such as
+/// `brot object update`; `brot` when no subcommand matched. clap's
+/// `invalid_value` error carries no usage text, so the path comes from argv.
+fn help_path(cmd: &clap::Command, argv: &[OsString]) -> String {
+    let takes_value = |current: &clap::Command, token: &str| {
+        let find = |c: &clap::Command| {
+            c.get_arguments()
+                .find(|a| match token.strip_prefix("--") {
+                    Some(long) => a.get_long() == Some(long),
+                    None => token
+                        .strip_prefix('-')
+                        .and_then(|t| t.chars().next())
+                        .is_some_and(|ch| a.get_short() == Some(ch)),
+                })
+                .map(|a| a.get_action().takes_values())
+        };
+        find(current).or_else(|| find(cmd)).unwrap_or(false)
+    };
+    let mut path = vec!["brot".to_owned()];
+    let mut current = cmd;
+    let mut tokens = argv.iter().skip(1).map(|t| t.to_string_lossy());
+    while let Some(token) = tokens.next() {
+        if token.starts_with('-') {
+            if !token.contains('=') && takes_value(current, &token) {
+                tokens.next();
+            }
+        } else if let Some(sub) = current.find_subcommand(&*token) {
+            path.push(sub.get_name().to_owned());
+            current = sub;
+        } else {
+            break;
+        }
+    }
+    path.join(" ")
 }
 
 fn is_missing_subcommand(e: &clap::Error) -> bool {

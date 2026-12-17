@@ -418,6 +418,52 @@ fn object_commands_round_trip() {
 }
 
 #[test]
+fn usage_errors_carry_suggestion_values_and_path() {
+    fn usage(args: &[&str]) -> (crate::BrotError, crate::OutputFormat) {
+        match Harness::new().run_with(args, &INFO).0 {
+            Err(CliError::Failure { error, format }) => (error, format),
+            other => panic!("{args:?} did not fail: {other:?}"),
+        }
+    }
+    let (e, _) = usage(&["brot", "object", "regster", "x"]);
+    assert_eq!(
+        e.message,
+        "unrecognized subcommand 'regster'; did you mean 'register'?"
+    );
+    assert_eq!(e.hint.as_deref(), Some("run 'brot object --help'"));
+
+    let (e, _) = usage(&["brot", "object", "update", "obj_1", "--status", "bogus"]);
+    assert!(
+        e.message
+            .starts_with("invalid value 'bogus' for '--status <STATUS>'; possible values: "),
+        "{}",
+        e.message
+    );
+    assert!(e.message.contains("active"), "{}", e.message);
+    assert_eq!(e.hint.as_deref(), Some("run 'brot object update --help'"));
+
+    let (e, _) = usage(&["brot", "-o", "json", "object", "regster", "x"]);
+    assert_eq!(e.hint.as_deref(), Some("run 'brot object --help'"));
+
+    let (e, _) = usage(&["brot", "frob"]);
+    assert_eq!(e.hint.as_deref(), Some("run 'brot --help'"));
+
+    let (e, _) = usage(&[
+        "brot", "--config", "/x", "object", "update", "obj_1", "--status", "bogus",
+    ]);
+    assert_eq!(e.hint.as_deref(), Some("run 'brot object update --help'"));
+
+    // The machine form is exactly one JSON line carrying the hint.
+    let (e, format) = usage(&["brot", "-o", "json", "object", "regster", "x"]);
+    let mut buf = Vec::new();
+    crate::render_failure(&e, format, &mut buf).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    let v: serde_json::Value = serde_json::from_str(text.trim_end()).unwrap();
+    assert_eq!(v["error"]["hint"], "run 'brot object --help'");
+}
+
+#[test]
 fn failures_map_to_codes() {
     let h = scenario();
     h.fs.file("/Users/s/tmp/out.csv");
