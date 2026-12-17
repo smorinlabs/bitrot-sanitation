@@ -340,3 +340,5 @@ just all         # fmt-check, clippy -D warnings, check, nextest + doctests, car
 just test-slow   # slow integration, PTY, mount, and hook latency benchmark tests
 just release     # build optimized binary at target/release/brot
 ```
+
+<!-- ci-docs-filter-probe -->
