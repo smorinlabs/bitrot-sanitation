@@ -1,0 +1,404 @@
+# Setup Guide
+
+`brot` is modular: you always install the **`brot` CLI**, and then choose how deeply to connect it to your coding agents—**hooks + skill**, **hooks only**, **skill only**, or **CLI only**.
+
+`brot` never edits harness configuration files. All plugin manifests, hook declarations, and the `brot` skill live in the companion repository [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill).
+
+---
+
+## Step 1: Install the `brot` CLI
+
+### Prerequisites
+
+- **Rust 1.96+** (to build from source)
+- **Git 2.45.0+** (required for cleaning git worktrees and branches)
+- **`gh` CLI** (optional; used for PR blocker checks and closing PRs)
+
+### Install
+
+```sh
+# From a local checkout of bitrot-sanitation
+cargo install --path . --locked
+
+# Or directly from GitHub
+cargo install --git https://github.com/smorinlabs/bitrot-sanitation.git --locked
+```
+
+Confirm the binary is on `PATH` and inspect its capabilities:
+
+```sh
+brot --version -o json
+```
+
+After upgrading `brot` to a newer schema version, migrate your local database once (hooks never create or migrate the database):
+
+```sh
+brot doctor --fix
+```
+
+---
+
+## Step 2: Choose an Integration Mode
+
+| Mode | Auto-capture & reminders | Pre-tool raw-delete guard | Agent skill discipline | Consent / approval |
+|---|---|---|---|---|
+| **[A. Hooks + Skill (Recommended)](#mode-a-hooks-and-skill-recommended)** | Yes | Yes (when `[guard]` enabled) | Yes | Per harness (Codex `/hooks`, Muse `approve`) |
+| **[B. Hooks only](#mode-b-hooks-only-no-skill)** | Yes | Yes (when `[guard]` enabled) | No | Per harness (Codex `/hooks`, Muse `approve`) |
+| **[C. Skill only](#mode-c-skill-only-no-hooks)** | No (explicit registration) | No | Yes | None |
+| **[D. CLI only](#mode-d-cli-only)** | No | No | No | None |
+
+---
+
+## Mode A: Hooks and Skill (Recommended)
+
+Install the `brot` plugin from [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill). Each plugin ships both the thin hooks (`brot hook <harness> <event>`) and the `brot` skill.
+
+### Claude Code
+
+```sh
+claude plugin marketplace add smorinlabs/bitrot-sanitation-skill
+claude plugin install brot@bitrot-sanitation-skill
+```
+
+### Codex
+
+```sh
+codex plugin marketplace add smorinlabs/bitrot-sanitation-skill
+codex plugin add brot@bitrot-sanitation-skill
+```
+
+Then open `/hooks` in Codex and trust the `brot` hooks. (Upgrading the `brot` binary alone requires no re-trust; upgrading the plugin bundle requires re-trusting in `/hooks`.)
+
+### Muse
+
+```sh
+muse plugins marketplace add bitrot-sanitation-skill https://github.com/smorinlabs/bitrot-sanitation-skill.git
+muse plugins install brot@bitrot-sanitation-skill
+muse plugins approve brot
+```
+
+### OpenCode
+
+```sh
+git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
+mkdir -p ~/.config/opencode/plugins ~/.config/opencode/skills
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/opencode/brot.js" ~/.config/opencode/plugins/brot.js
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.config/opencode/skills/brot
+```
+
+### Antigravity
+
+```sh
+git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
+agy plugin install ./bitrot-sanitation-skill/plugins/brot
+```
+
+See [`bitrot-sanitation-skill`'s README](https://github.com/smorinlabs/bitrot-sanitation-skill#readme) for harness-specific upgrade and uninstall commands.
+
+---
+
+## Mode B: Hooks Only (No Skill)
+
+Use this mode if you want automatic object tracking, session/subagent lineage, session-start and post-compaction reminders, and the optional `[guard]` raw-delete guard—without loading the `brot` skill into your agent's instructions.
+
+Every hook command below uses the exact form recognized by `brot doctor` and fails open (exits `0`) if `brot` is missing from `PATH`. See [`hook-contract.md`](hook-contract.md) for the complete event and payload contract.
+
+### Claude Code
+
+Merge this `hooks` block into `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`):
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook claude-code session-start; fi"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook claude-code session-end; fi"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook claude-code pre-tool; fi"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook claude-code post-tool-use; fi"
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook claude-code post-tool-use-failure; fi"
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook claude-code subagent-start; fi"
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook claude-code subagent-stop; fi"
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook claude-code post-compact; fi"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+### Codex
+
+Merge this `hooks` block into `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`), then open `/hooks` in Codex to trust each hook:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook codex session-start; fi"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook codex session-end; fi"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook codex pre-tool; fi"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook codex post-tool-use; fi"
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook codex subagent-start; fi"
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook codex subagent-stop; fi"
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook codex post-compact; fi"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+### OpenCode
+
+OpenCode separates plugin modules from skills naturally. Link only `brot.js` (skip the `skills/brot` symlink):
+
+```sh
+git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
+mkdir -p ~/.config/opencode/plugins
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/opencode/brot.js" ~/.config/opencode/plugins/brot.js
+```
+
+### Antigravity
+
+Merge this `"brot"` hook group into `~/.gemini/config/hooks.json` (global) or `<repo>/.agents/hooks.json` (workspace). The `else printf '{}\n'` fallback satisfies Antigravity's JSON stdout contract when `brot` is absent:
+
+```json
+{
+  "brot": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "if command -v brot >/dev/null 2>&1; then brot hook antigravity session-start; else printf '{}\\n'; fi"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook antigravity pre-tool; else printf '{}\\n'; fi"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|write_file|write_to_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook antigravity post-tool-use; else printf '{}\\n'; fi"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "if command -v brot >/dev/null 2>&1; then brot hook antigravity stop; else printf '{}\\n'; fi"
+      }
+    ]
+  }
+}
+```
+
+### Muse
+
+Muse loads verified hooks through native plugin manifests (`.muse-plugin/plugin.json`). To install hooks without the skill, create a local plugin directory containing only `.muse-plugin/plugin.json` with `capabilities.hooks` (copied from `plugins/brot/.muse-plugin/plugin.json` in `bitrot-sanitation-skill`, omitting `capabilities.skills`), then install and approve it:
+
+```sh
+muse plugins install ./path/to/brot-hooks-only
+muse plugins approve brot
+```
+
+> **Tip:** In hooks-only mode, hook-registered objects start with `needs_validation` because hooks carry lower trust than explicit calls. Run `brot object validate <id>` (or `brot object validate <id> --keep`) before cleaning them.
+
+---
+
+## Mode C: Skill Only (No Hooks)
+
+Use this mode if hooks are disabled in your environment, you want zero hook approval steps, or you are using an agent harness without a `brot` hook adapter.
+
+Clone [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill) and symlink (or copy) **only** the `skills/brot` directory into your agent's skills directory:
+
+```sh
+git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
+
+# Shared agent skills directory (Antigravity, Codex, and tools reading ~/.agents/skills)
+mkdir -p ~/.agents/skills
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.agents/skills/brot
+
+# Claude Code
+mkdir -p ~/.claude/skills
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.claude/skills/brot
+
+# OpenCode
+mkdir -p ~/.config/opencode/skills
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.config/opencode/skills/brot
+```
+
+What changes without hooks:
+- Agents register objects explicitly via `brot object register` instead of relying on automatic capture.
+- Session-start / post-compaction context injection and the `[guard]` pre-tool raw-delete guard do not run.
+- Run `brot doctor --discover` periodically to spot unregistered worktrees or branches in repos where `brot` tracks objects.
+
+---
+
+## Mode D: CLI Only
+
+Install just the `brot` binary from [Step 1](#step-1-install-the-brot-cli). When run interactively from a terminal with no harness session variable set, `brot` records actions as `human` trust and scopes queries (`object list`, `blocker list`, `doctor`) to all objects on the machine.
+
+---
+
+## Step 3: Verify Your Setup
+
+After starting one session in your configured harness, run:
+
+```sh
+brot doctor
+```
+
+Check three sections of the output:
+
+1. **Database:** confirms `$XDG_DATA_HOME/brot/brot.db` (default `~/.local/share/brot/brot.db`) is on a local filesystem and at the latest schema version. If a migration is pending, run `brot doctor --fix`.
+2. **Hooks:** reports per harness whether `brot` hooks are `declared`, their consent/trust status, recent events (24h), and any errors (logged code-only to `$XDG_STATE_HOME/brot/hook.log`).
+3. **Attribution:** confirms explicit `brot` commands run inside your agent's shell resolve to a session (via `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, or `BROT_SESSION`).
+
+To inspect your merged configuration and verify there are no invalid project-config overrides (`BROT203`):
+
+```sh
+brot config view --show-origin
+brot config validate
+```

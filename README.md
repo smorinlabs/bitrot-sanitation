@@ -1,22 +1,287 @@
-# bitrot-sanitation
-brot: a per-machine cleanup registry and safe-delete CLI for coding-agent sessions (Rust + SQLite)
+# bitrot-sanitation (`brot`)
 
-## Cleaning
+**A per-machine cleanup registry and safe-delete CLI for coding-agent sessions.**
 
-From v0.5.0, `brot` deletes what it has registered, after its checks pass:
+Single Rust binary · Bundled SQLite · Zero `unsafe` · Works with **Claude Code**, **Codex**, **Muse**, **OpenCode**, and **Antigravity**
 
-```bash
-brot object clean <id>… --dry-run     # print the plan and every refusal; change nothing
-brot object clean <id>…               # file, directory, worktree, local branch, PR
-brot object restore <id>              # move a quarantined item back
-brot quarantine list                  # held items and the area each is in
-brot quarantine purge [<id>…]         # delete held items past retention, or the named ones now
-brot doctor --fix                     # recover a clean that was interrupted
+[Why](#why-brot) · [See It Work](#see-it-work) · [Features](#what-brot-tracks-and-cleans) · [Setup Modes](#choose-your-setup) · [Install](#installation) · [Usage](#common-usage) · [Safety](#why-you-can-trust-it) · [Config](#configuration) · [Docs](#documentation)
+
+---
+
+## Why `brot`?
+
+Coding agents constantly spin up git worktrees, feature branches, draft PRs, scratch files outside repos, and temporary cloud resources. When a session crashes, compacts, or runs `/clear`, that context disappears—leaving you choosing between lingering debris ("bitrot"), burning tokens to rediscover what is safe to delete, or running raw `rm -rf` / `git branch -D` and wiping out unpushed work.
+
+`brot` solves this with a durable local SQLite registry, machine-checked blockers, and deterministic pre-delete safety checks—with reversible soft-delete modes when it cleans up:
+
+```text
+Coding Agents (Hooks · Skill · Manual CLI)
+        │
+        ▼
+  brot CLI + SQLite (sessions, objects, blockers, trust, audit log)
+        │
+        ▼
+  Safety Gate (fresh checks · blockers · policy · non-overridable deny list)
+        │
+        ▼
+  Reversible Soft-Delete (quarantine · archive · backup-ref · PR close) ◄──► restore
 ```
 
-A file or directory is quarantined by default (`--mode quarantine|trash|hard`). A worktree is removed with `git worktree remove`, and a local branch is deleted, each after a backup ref `refs/brot/backup/<id>/<k>` is written. For a remote branch, `brot` prints the push command and runs nothing. At a terminal `brot` asks before it deletes; `--yes` gives consent without a prompt. The full rules are in `docs/design.md` §9.
+---
 
-Platform notes:
-- Cleaning a worktree or a branch needs git 2.45.0 or newer.
-- `--mode trash` works on macOS only.
-- An item on another volume than the database is quarantined beside itself, in `<parent>/.brot-quarantine-<uid>/`, and stays there.
+## See It Work
+
+### 1. Guardrails & Context Survival Inside Agent Sessions
+
+With hooks enabled, `brot` intercepts raw deletes targeting tracked objects or protected paths (when `[guard] mode` is `warn` or `block`) and re-injects tracked objects and cleared blockers after compaction or session start:
+
+```text
+# Pre-tool guard catches an agent running `rm -rf` or `git worktree remove` directly:
+brot pre-tool guard (blocked): raw delete targets tracked object obj_1 (worktree /work/app-fix). Use 'brot object clean obj_1' instead.
+
+# Post-compaction hook reminds the agent what it still owns after /compact:
+brot: tracked objects and blockers after compaction (details: brot object list; brot blocker list --mine)
+Tracked objects (1):
+- obj_1 worktree · active · /work/app-fix (auto-detected; verify before cleanup)
+Cleared since this session last saw them (1):
+- blk_1 pr-merged-or-closed https://github.com/org/app/pull/42 · satisfied 2026-12-16 09:00Z · on obj_1 worktree /work/app-fix
+```
+
+### 2. Dry-Run Checks, Reversible Cleanup, and Restore
+
+`brot object clean` never trusts stale state—it re-checks existence, blockers, git state, and risk before touching disk:
+
+```sh
+$ brot object clean obj_1 --dry-run
+obj_1 planned BROT504: refused: BROT504:dirty-tree: the worktree /work/app-fix has modified or untracked files …
+  mode: archive
+  policy: auto-low-risk
+  risk: soft-risk
+  …
+  backup ref: refs/brot/backup/1/1 -> 162b95ce…
+  undo: brot object restore obj_1
+  refusal: BROT504:dirty-tree (not cleared) [soft-risk]: the worktree /work/app-fix has modified or untracked files
+    uncommitted.txt
+
+# Once the tree is clean, archive the worktree (backup ref + patches + untracked bundle) and restore anytime:
+$ brot object clean obj_1 --yes
+obj_1 quarantined
+  mode: archive
+  policy: auto-low-risk
+  risk: low
+  backup ref: refs/brot/backup/1/1 -> 162b95ce…
+  undo: brot object restore obj_1
+
+$ brot object restore obj_1
+obj_1 restored to /work/app-fix
+```
+
+---
+
+## What `brot` Tracks and Cleans
+
+| Object type | Auto-captured by hooks | Pre-clean checks | Delete modes (`--mode` / config) | Restore / behavior |
+|---|---|---|---|---|
+| `file`, `directory` | New files created outside any git repo (where reported by the harness, minus exclusions) | Sanity pass, symlink-escape check, deny list | `quarantine` *(default, 14d retention)*, `trash` *(macOS)*, `hard` | `brot object restore <id>` (quarantine) |
+| `worktree` | `git worktree add` | Uncommitted/untracked files, commits reachable from a remote | Default remove (with backup ref), `archive`, `hard` | `brot object restore <id>` (`archive` restores HEAD, patches, untracked files) |
+| `branch` *(local)* | `git branch`, `git checkout -b`, `git switch -c` | Merged into base or reachable from a remote | `backup-ref` *(default)*, `hard` | `brot object restore <id>` (restores from `refs/brot/backup/<id>/<k>`) |
+| `branch` *(remote)* | Explicit registration | Existence via local remote-tracking ref | Print-only | Prints the `git push` delete command; runs nothing |
+| `pr` | `gh pr create` | Live PR state via `gh` | `close` *(default)* | Closes open PR while preserving its remote head branch (`preserved_branch`) |
+| `cloud` | Explicit registration | Optional human-supplied `--check-command` | Print-only | Prints stored `--delete-command`; never executes it |
+| `custom` | Explicit (`--subtype`) | Blockers & status | Track-only | Marked cleaned via `brot object mark-cleaned <id>` |
+
+- **Machine-checked and agent blockers:** Attach checked blockers (`pr-merged-or-closed`, `branch-merged`, `path-absent`, `object-cleaned`, `cloud-gone`) that `brot` evaluates itself, or free-text agent blockers (`--text`) that agents resolve explicitly. Nothing cleans while any blocker is open.
+- **Session lineage & crash survival:** Tracks sessions across `/clear` (`continues`) and subagents (`spawned`), keeps forks isolated with a parent hint, detects crashed/dead sessions (`presumed-dead`), and marks their objects `orphaned` (never auto-cleaned) until a live session adopts them (`brot session adopt`).
+- **Machine-readable everywhere:** Every command supports `--output table|json|jsonl|name` (and `--json`), backed by an append-only action log with session, harness, trust level, and machine provenance.
+
+---
+
+## Choose Your Setup
+
+You always install the **`brot` CLI**, then pick how you want to connect your coding agents:
+
+| Setup | What you get | Best when… |
+|---|---|---|
+| **CLI + Hooks + Skill *(Recommended)*** | Auto-tracking, session-start & post-compaction reminders, optional `[guard]` raw-delete interception, *plus* agent discipline for blockers, `[clean] policy`, restore, and end-of-session reports. | You use Claude Code, Codex, Muse, OpenCode, or Antigravity and want the full workflow. |
+| **CLI + Hooks only** | Silent auto-tracking, session/subagent lineage, reminders, and optional `[guard]` enforcement without adding a skill to your agent's prompt context. | You manage cleanup yourself via CLI or want minimal-prompt guardrails. |
+| **CLI + Skill only** | Agents explicitly register objects, manage blockers, follow `[clean] policy`, and clean/restore only through `brot`—with zero hook setup or harness approval prompts. | Hooks are disabled/restricted, or you use an agent without a hook adapter. |
+| **CLI only** | Local registry, blockers, safe-delete checks, quarantine, and restore from your terminal or scripts. | You want `brot` for manual or scripted workflows. |
+
+---
+
+## Installation
+
+### 1. Install the `brot` CLI
+
+Requires **Rust 1.96+** to build from source, and **Git 2.45.0+** to clean worktrees and branches (`gh` is optional for PR checks/closing).
+
+```sh
+# From a local checkout
+cargo install --path . --locked
+
+# Or directly from GitHub
+cargo install --git https://github.com/smorinlabs/bitrot-sanitation.git --locked
+
+# Verify installation and capabilities
+brot --version -o json
+```
+
+### 2. Connect Your Coding Agent(s)
+
+**Recommended (Hooks + Skill):** Install the plugin from [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill):
+
+```sh
+# Claude Code
+claude plugin marketplace add smorinlabs/bitrot-sanitation-skill
+claude plugin install brot@bitrot-sanitation-skill
+
+# Codex (then open /hooks in Codex to trust the brot hooks)
+codex plugin marketplace add smorinlabs/bitrot-sanitation-skill
+codex plugin add brot@bitrot-sanitation-skill
+
+# Muse
+muse plugins marketplace add bitrot-sanitation-skill https://github.com/smorinlabs/bitrot-sanitation-skill.git
+muse plugins install brot@bitrot-sanitation-skill
+muse plugins approve brot
+
+# OpenCode
+git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
+mkdir -p ~/.config/opencode/plugins ~/.config/opencode/skills
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/opencode/brot.js" ~/.config/opencode/plugins/brot.js
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.config/opencode/skills/brot
+
+# Antigravity
+git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
+agy plugin install ./bitrot-sanitation-skill/plugins/brot
+```
+
+**Skill only** (no hooks): clone `bitrot-sanitation-skill` and symlink only `plugins/brot/skills/brot` into your skills directory (e.g., `~/.agents/skills/brot` or `~/.claude/skills/brot`).
+
+**Hooks only** (no skill): copy the minimal per-harness hook config from **[`docs/setup.md`](docs/setup.md#mode-b-hooks-only-no-skill)** (or symlink only `plugins/brot/opencode/brot.js` on OpenCode).
+
+See **[`docs/setup.md`](docs/setup.md)** for full copy-paste recipes across all four modes, and [`bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill#readme) for harness upgrade and re-trust steps.
+
+### 3. Verify
+
+Start a session in your agent, then run:
+
+```sh
+brot doctor
+```
+
+`brot doctor` reports database health, per-harness hook declarations/consent/recent events, and shell session attribution. After upgrading `brot`, run `brot doctor --fix` once to apply any schema migration.
+
+---
+
+## Common Usage
+
+### Register Objects & Blockers
+
+```sh
+brot object register --type worktree ../app-fix --blocked-by-pr https://github.com/org/app/pull/42
+brot object register --type file ~/tmp/export.csv --note "scratch benchmark output"
+brot blocker add obj_1 --text "wait for QA sign-off"
+brot object list                       # outstanding objects for this session (all objects in a plain terminal)
+brot blocker list --mine               # unresolved blockers, agent blockers first
+brot blocker evaluate                  # evaluate open checked blockers now
+```
+
+### Preview, Clean & Restore
+
+```sh
+brot object clean obj_1 --dry-run      # print plan, policy, risk class, and every refusal; change nothing
+brot object clean obj_1                # prompts on a TTY; pass --yes to skip prompt
+brot object restore obj_1              # restore quarantined file/dir, archived worktree, or backed-up branch
+brot quarantine list                   # list held files and archived worktrees
+brot quarantine purge --dry-run        # preview items past retention (default 14d)
+```
+
+### Track Cloud Resources (Never Auto-Deleted)
+
+```sh
+brot object register --type cloud gcp/my-proj/us-central1/run.service/api \
+  --delete-command '["gcloud","run","services","delete","api","--project","my-proj","--region","us-central1"]'
+brot object clean obj_2                # prints the exact command; never executes it
+brot object mark-cleaned obj_2         # record manual cleanup (runs human-set --check-command if present)
+```
+
+### Health, Discovery, Orphans & Database Maintenance
+
+```sh
+brot doctor                            # report-only check of statuses, blockers, hooks, and attribution
+brot doctor --discover                 # list unregistered worktrees and branches near tracked repos
+brot doctor --fix                      # apply status updates, migrate schema, and recover interrupted cleans
+brot session list                      # list sessions with liveness checks
+brot session adopt ses_1               # adopt a dead session's orphaned objects into this session
+brot db export --output-file backup.json
+brot db prune --cleaned-before 2026-01-01 --dry-run
+```
+
+---
+
+## Why You Can Trust It
+
+- **Non-overridable deny list:** `/`, `$HOME`, every primary git repository root, `/System`, `/usr`, `/bin`, `/sbin`, `/etc`, `/Library`, `~/.ssh`, `~/.gnupg`, and `brot`'s own data directory can never be cleaned—not even with `--force` or `--force-agent`. Symlink escapes out of a target tree are refused too.
+- **Untrusted-repo defense:** Project configs (`.brot/brot_config.toml`) can only *tighten* safety—they can raise `[clean] policy` toward confirmation or `[guard] mode` toward `block`, but trying to loosen policy, weaken guard, enable `hard` delete, or register executable check commands fails validation (`BROT203`).
+- **Fail-open, low-latency hooks:** `brot hook` always exits `0`, writes nothing to stderr, makes zero network calls on tool paths, stays within a `<100 ms` p95 tool-hook budget, and never edits harness config files.
+- **Trust levels on every registration:** Sources rank `human > agent-requested > agent > hook > unattributed`. Hook-detected objects start with `needs_validation` and cannot be cleaned until validated (`brot object validate <id>` or `--keep` to pin).
+- **Crash recovery:** Every clean writes a claim row before acting; an interrupted clean is recovered by `brot doctor --fix` without losing track of partial state.
+
+---
+
+## Configuration
+
+`brot` merges configuration in order: system (`$XDG_CONFIG_DIRS/brot/brot_config.toml`) → user (`$XDG_CONFIG_HOME/brot/brot_config.toml`, default `~/.config/brot/brot_config.toml`, or `--config` / `BROT_CONFIG`) → project (nearest `.brot/brot_config.toml` up to the repo root).
+
+```toml
+[clean]
+# confirm-each < confirm-batch < auto-low-risk < auto (default) < direct
+policy = "auto-low-risk"
+
+[delete]
+mode = "quarantine"               # file/directory default: quarantine | trash | hard
+quarantine-retention = "14d"
+
+[delete.mode-by-type]
+worktree = "archive"              # archive | hard
+branch = "backup-ref"             # backup-ref | hard
+pr = "close"                      # close (keeps remote head branch)
+
+[guard]
+mode = "block"                    # off (default) | warn | block
+```
+
+Inspect the effective merged settings and verify layer rules anytime:
+
+```sh
+brot config view --show-origin
+brot config validate
+```
+
+---
+
+## Platform Notes
+
+- Cleaning a worktree or branch requires **Git 2.45.0+**.
+- `--mode trash` is available on **macOS only**.
+- An item on a different volume from `brot.db` is quarantined beside itself in `<parent>/.brot-quarantine-<uid>/` rather than copied across volumes.
+- Database defaults to `$XDG_DATA_HOME/brot/brot.db` (`~/.local/share/brot/brot.db`; override with `BROT_DB`) and must sit on a local filesystem (WAL mode).
+
+---
+
+## Documentation
+
+- **[`docs/setup.md`](docs/setup.md)** — Complete setup recipes for Hooks + Skill, Hooks only, Skill only, and CLI only across all 5 harnesses
+- **[`docs/hook-contract.md`](docs/hook-contract.md)** — Wire protocol, stdout envelopes, guarantees, and `brot doctor` hook detection rules
+- **[`docs/design.md`](docs/design.md)** — Architecture, SQLite schema, safe-delete pipeline, and configuration rules
+- **[`docs/requirements.md`](docs/requirements.md)** — Functional requirements and decision log
+- **[`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill)** — Companion 5-harness plugin bundle and `brot` skill
+
+## Development
+
+```sh
+make check       # verify Rust >= 1.96, just, git, cargo-nextest, cargo-deny
+just all         # fmt-check, clippy -D warnings, check, nextest + doctests, cargo-deny, no-tokio
+just test-slow   # slow integration, PTY, mount, and hook latency benchmark tests
+just release     # build optimized binary at target/release/brot
+```
