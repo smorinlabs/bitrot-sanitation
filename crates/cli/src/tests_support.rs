@@ -534,14 +534,60 @@ fn usage_errors_carry_suggestion_values_and_path() {
     ]);
     assert_eq!(e.hint.as_deref(), Some("run 'brot object update --help'"));
 
-    // The machine form is exactly one JSON line carrying the hint.
-    let (e, format) = usage(&["brot", "-o", "json", "object", "regster", "x"]);
-    let mut buf = Vec::new();
-    crate::render_failure(&e, format, &mut buf).unwrap();
-    let text = String::from_utf8(buf).unwrap();
-    assert_eq!(text.lines().count(), 1, "{text}");
-    let v: serde_json::Value = serde_json::from_str(text.trim_end()).unwrap();
-    assert_eq!(v["error"]["hint"], "run 'brot object --help'");
+    // The machine form is exactly one JSON line carrying the hint, for
+    // every spelling of the format option (P26 U3).
+    let cases: [(&[&str], &str); 8] = [
+        (
+            &["brot", "-o", "json", "object", "regster", "x"],
+            "brot object",
+        ),
+        (&["brot", "-ojson", "object", "regster", "x"], "brot object"),
+        (
+            &["brot", "-qo", "json", "object", "regster", "x"],
+            "brot object",
+        ),
+        (
+            &["brot", "-qojson", "object", "regster", "x"],
+            "brot object",
+        ),
+        (
+            &["brot", "-o=json", "object", "regster", "x"],
+            "brot object",
+        ),
+        (
+            &["brot", "--output=json", "object", "regster", "x"],
+            "brot object",
+        ),
+        (
+            &[
+                "brot", "object", "-ojson", "update", "obj_1", "--status", "bogus",
+            ],
+            "brot object update",
+        ),
+        (
+            &[
+                "brot", "object", "update", "obj_1", "--status", "bogus", "-o", "json",
+            ],
+            "brot object update",
+        ),
+    ];
+    for (args, path) in cases {
+        let (e, format) = usage(args);
+        assert_eq!(e.code.as_str(), "BROT201", "{args:?}");
+        assert_eq!(e.code.exit().code(), 2, "{args:?}");
+        assert_eq!(format, crate::OutputFormat::Json, "{args:?}");
+        let mut buf = Vec::new();
+        crate::render_failure(&e, format, &mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        let v: serde_json::Value = serde_json::from_str(text.trim_end()).unwrap();
+        assert_eq!(v["error"]["code"], "BROT201", "{args:?}");
+        assert_eq!(
+            v["error"]["hint"],
+            format!("run '{path} --help'"),
+            "{args:?}"
+        );
+    }
 }
 
 #[test]
