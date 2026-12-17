@@ -1079,16 +1079,16 @@ $ brot hook claude-code session-end < tests/fixtures/hooks/claude-code/SessionEn
 - Any exit-code change, any new command or flag.
 
 ### Tests & Tasks
-- [ ] [P26-T01] Usage errors keep clap's guidance (F1)
-- [ ] [P26-T02] One refusal names every clean gate (F2)
-- [ ] [P26-T03] A vanished file or directory gets an honest message (F3)
-- [ ] [P26-T04] Note an absent path at registration; hook path stays silent (F4)
-- [ ] [P26-T05] Validation list heading and source-based label (F5)
-- [ ] [P26-T06] Plain-language effect lines (F6)
-- [ ] [P26-T07] Unattributed hints name a live session (F7)
-- [ ] [P26-T08] Fresh-machine `doctor` shows the hook report (F8)
-- [ ] [P26-T09] `doctor --fix` words a creation as a creation (F9)
-- [ ] [P26-T10] Docs, `CONFORMANCE.md`, version `0.10.0`
+- [x] [P26-T01] Usage errors keep clap's guidance (F1)
+- [x] [P26-T02] One refusal names every clean gate (F2)
+- [x] [P26-T03] A vanished file or directory gets an honest message (F3)
+- [x] [P26-T04] Note an absent path at registration; hook path stays silent (F4)
+- [x] [P26-T05] Validation list heading and source-based label (F5)
+- [x] [P26-T06] Plain-language effect lines (F6)
+- [x] [P26-T07] Unattributed hints name a live session (F7)
+- [x] [P26-T08] Fresh-machine `doctor` shows the hook report (F8)
+- [x] [P26-T09] `doctor --fix` words a creation as a creation (F9)
+- [x] [P26-T10] Docs, `CONFORMANCE.md`, version `0.10.0`
 - [ ] [P26-T11] Companion plugin v0.3.0 (separate repo; after the owner's uncommitted plugin edits land)
 - [ ] Regression Test Status
 

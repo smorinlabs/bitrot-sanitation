@@ -145,7 +145,7 @@ Each row: options considered, consequence, and the recommendation this plan impl
 **Interfaces:**
 - `check_registration_type(loc, ports) -> Result<OnDisk, BrotError>` with `pub enum OnDisk { Present, Missing, NotAPath }`.
 - `Registered` gains `#[serde(skip_serializing_if = "std::ops::Not::not")] pub missing_on_disk: bool`.
-- CLI `object register` (not `brot hook`) writes to stderr, unless `-q`: `note: {path} does not exist yet; brot tracks it as active until a clean finds it missing`.
+- CLI `object register` (not `brot hook`) writes to stderr, unless `-q`: `warning: <path> does not exist yet; brot tracks it as active until a clean finds it missing`.
 
 - [ ] **Step 1: Write failing tests** `register_notes_a_missing_path`: table stderr contains the note; `-q` stderr empty; `-o json` stdout parses and has `"missing_on_disk": true`; an existing path has no field and no note (Review Focus 3). `hook_registration_of_missing_path_stays_silent`: hook path → exit 0, empty stderr (Review Focus 2).
 - [ ] **Step 2:** Run → FAIL. **Step 3:** Implement. **Step 4:** Run → PASS; `cargo nextest run` green.
@@ -248,7 +248,7 @@ Worktree: `git -C ~/c/bitrot-sanitation-skill worktree add ../bitrot-sanitation-
 - `skills/brot/references/cleanup.md`, Refusals table:
   - `BROT503` row: on brot 0.10+, one refusal names every gate (blocker and validation together); "already cleaned" → "already cleaned or already gone".
   - New `BROT502` row (F10), by message: `corrected, run the clean again` → run `--dry-run` again, re-apply `[clean] policy` consent, then clean; `recorded as gone` (0.10+) → report it gone, nothing to restore; `nothing was written` or `cannot be confirmed` → report it to the user, do not retry. Never retry `BROT502` blindly: the target may have reappeared.
-- `skills/brot/references/registration.md`: the `note: … does not exist yet` line when registering before creating is expected; unattributed objects are labelled `registered outside any session`; the scripted route is `--session <id>` of a live session.
+- `skills/brot/references/registration.md`: the `warning: <path> does not exist yet; …` line when registering before creating is expected; unattributed objects are labelled `registered outside any session`; the scripted route is `--session <id>` of a live session.
 - `SKILL.md`: the supported-version text matches the widened range.
 
 - [ ] **Step 1:** Make the edits.
