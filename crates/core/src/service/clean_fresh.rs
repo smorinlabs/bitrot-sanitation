@@ -382,8 +382,8 @@ impl Services<'_> {
             .unwrap_or_else(|e| Existence::Unknown(e.message));
         if again != Existence::Gone {
             return Err(stale(format!(
-                "{}: its existence changed while it was checked; nothing was written; run \
-                 the clean again",
+                "{}: its existence changed while it was checked; nothing was written; check \
+                 what is at its path, then run a dry run again",
                 row.id
             )));
         }

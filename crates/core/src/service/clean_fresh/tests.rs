@@ -835,7 +835,12 @@ fn ts04_a_gone_correction_is_read_again_under_the_lock() {
     let before = w.snapshot();
     let e = w.fresh(id, false).unwrap_err();
     assert_eq!(e.code.as_str(), "BROT502");
-    assert!(e.message.contains("changed while it was checked"), "{e:?}");
+    // P26 U2: something moved under the clean; look before a rerun.
+    assert_eq!(
+        e.message,
+        "obj_1: its existence changed while it was checked; nothing was written; check what \
+         is at its path, then run a dry run again"
+    );
     assert_eq!(w.snapshot(), before);
     assert_eq!(w.row(id).status, Status::Active);
     assert!(
