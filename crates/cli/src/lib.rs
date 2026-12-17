@@ -516,18 +516,25 @@ where
     {
         hints.iter().for_each(|h| (rt.warn)(h));
     }
-    // A quarantined object's path is missing because brot moved it into
-    // its quarantine, so there is nothing to warn about.
+    // Only a live object (`active`, `blocked`, `ready`) is ever recorded as
+    // gone. A pinned one stays pinned. Any other status (`quarantined`,
+    // `cleaning`) has its path missing because a clean moved it.
     if let render::Rendered::Registered(r) = &result
         && r.missing_on_disk
-        && r.object.status != bitrot_sanitation_core::model::Status::Quarantined
         && !g.quiet
     {
-        (rt.warn)(&format!(
-            "{} does not exist; brot records it as gone when 'brot object clean' or \
-             'brot doctor --fix' finds it missing",
-            r.object.locator
-        ));
+        use bitrot_sanitation_core::model::Status;
+        let after = match r.object.status {
+            Status::Active | Status::Blocked | Status::Ready => Some(
+                "brot records it as gone when 'brot object clean' or 'brot doctor --fix' \
+                 finds it missing",
+            ),
+            Status::Keep => Some("it stays pinned (keep), so brot never records it as gone"),
+            _ => None,
+        };
+        if let Some(after) = after {
+            (rt.warn)(&format!("{} does not exist; {after}", r.object.locator));
+        }
     }
     finish(&result, format, out)
 }
@@ -617,6 +624,7 @@ impl Prescan {
                     (
                         a.get_id().as_str().to_owned(),
                         a.get_action().takes_values(),
+                        a.is_allow_hyphen_values_set(),
                     )
                 })
         };
@@ -639,7 +647,16 @@ impl Prescan {
             .skip(1)
             .map(|t| t.to_string_lossy().into_owned())
             .collect();
-        let mut tokens = tokens.iter().map(String::as_str);
+        let mut tokens = tokens.iter().map(String::as_str).peekable();
+        // clap takes the next token as a value only when it is not itself an
+        // option (a lone `-` is a value), unless the argument allows hyphens.
+        let next_value = |tokens: &mut std::iter::Peekable<_>, hyphens: bool| {
+            let is_option = |t: &&str| t.starts_with('-') && *t != "-";
+            match tokens.peek() {
+                Some(t) if is_option(t) && !hyphens => None,
+                _ => tokens.next(),
+            }
+        };
         let mut current = cmd;
         let mut path = vec!["brot".to_owned()];
         let mut descending = true;
@@ -652,9 +669,9 @@ impl Prescan {
                     Some((n, v)) => (n, Some(v)),
                     None => (long, None),
                 };
-                if let Some((id, takes)) = find(current, &|a| a.get_long() == Some(name)) {
+                if let Some((id, takes, hyphens)) = find(current, &|a| a.get_long() == Some(name)) {
                     let value = if takes && inline.is_none() {
-                        tokens.next()
+                        next_value(&mut tokens, hyphens)
                     } else {
                         inline
                     };
@@ -667,12 +684,13 @@ impl Prescan {
                 let mut rest = cluster;
                 while let Some(ch) = rest.chars().next() {
                     rest = &rest[ch.len_utf8()..];
-                    let Some((id, takes)) = find(current, &|a| a.get_short() == Some(ch)) else {
+                    let Some((id, takes, hyphens)) = find(current, &|a| a.get_short() == Some(ch))
+                    else {
                         break;
                     };
                     if takes {
                         let value = if rest.is_empty() {
-                            tokens.next()
+                            next_value(&mut tokens, hyphens)
                         } else {
                             Some(rest.strip_prefix('=').unwrap_or(rest))
                         };
@@ -925,6 +943,25 @@ mod tests {
                 assert_eq!(p(&argv), clap, "{argv:?}");
             }
         }
+        // clap does not take an option as another option's value, so the
+        // `--json` after a value-less `--config` or `--type` still counts.
+        assert_eq!(
+            p(&["brot", "--config", "--json", "object", "list"]),
+            OutputFormat::Json
+        );
+        assert_eq!(
+            p(&["brot", "object", "list", "--type", "--json"]),
+            OutputFormat::Json
+        );
+        assert_eq!(
+            p(&["brot", "object", "list", "-o", "--json"]),
+            OutputFormat::Json
+        );
+        // An attached value is the value, whatever it looks like.
+        assert_eq!(
+            p(&["brot", "--config=--json", "object", "list"]),
+            OutputFormat::Table
+        );
         // A value clap rejects is not read as a format.
         assert_eq!(p(&["brot", "-o", "bogus"]), OutputFormat::Table);
         assert_eq!(p(&["brot", "-qobogus"]), OutputFormat::Table);

@@ -603,6 +603,28 @@ fn register_of_a_missing_path_with_a_blocker_warns_and_says_blocked() {
     );
 }
 
+/// PR #49 review: a pinned (`keep`) object is never recorded as gone, so
+/// registering its missing path again says it stays pinned.
+#[test]
+fn register_of_a_missing_pinned_path_says_it_stays_pinned() {
+    let dir = support::temp_dir("e2e-missing-keep");
+    let db = dir.join("db").join("brot.db");
+    let file = dir.join("keep.txt");
+    std::fs::write(&file, "x").unwrap();
+    let path = file.to_str().unwrap();
+    let cmd = |args: &[&str]| brot().args(args).env("BROT_DB", &db).assert().success();
+    let out = cmd(&["object", "register", "--type", "file", path, "-o", "name"]);
+    let id = String::from_utf8_lossy(&out.get_output().stdout)
+        .trim()
+        .to_owned();
+    cmd(&["object", "update", &id, "--status", "keep"]);
+    std::fs::remove_file(&file).unwrap();
+    cmd(&["object", "register", "--type", "file", path]).stderr(format!(
+        "warning: {path} does not exist; it stays pinned (keep), so brot never records it as \
+         gone\n"
+    ));
+}
+
 /// Final review W2: a quarantined object's path is missing because brot
 /// moved it into its quarantine, so registering it again does not warn.
 #[test]

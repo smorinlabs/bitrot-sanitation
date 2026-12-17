@@ -299,3 +299,9 @@ Follow-up wave (owner decision 2026-12-17; M-6 hook-context labels skipped, `fyi
 ## Review log
 
 - 2026-12-17 Codex `gpt-6.3-astra` adversarial review: verdict *rework*, 15 findings. Verified and applied: #1-#3 (F3 deferred), #6, #7, #8, #10-#15; #4-#5 recorded under Deferred; #9 folded into Task 10.
+
+### PR #49 review changes
+
+- Register warning for a pinned (`keep`) object: `warning: <path> does not exist; it stays pinned (keep), so brot never records it as gone`; the gone clause is printed only for `active`, `blocked` and `ready`, and no line for `quarantined` or `cleaning`.
+- `Prescan` (U3) no longer takes an option as a value-less option's value (`--config --json`, `--type --json`, `-o --json`), matching clap, so those usage errors keep the JSON envelope. An attached value (`--config=--json`) is unchanged.
+- Declined: the `doctor --fix` `created` flag can be wrong if another process creates the database between the probe and the open on a brand-new machine; the only effect is one informational line, and fixing it means changing the database opener's API.
