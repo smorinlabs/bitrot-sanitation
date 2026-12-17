@@ -52,7 +52,7 @@ Cleared since this session last saw them (1):
 `brot object clean` never trusts stale state—it re-checks existence, blockers, git state, and risk before touching disk:
 
 ```sh
-$ brot object clean obj_1 --dry-run
+$ brot object clean obj_1 --mode archive --dry-run
 obj_1 planned BROT504: refused: BROT504:dirty-tree: the worktree /work/app-fix has modified or untracked files …
   mode: archive
   policy: auto-low-risk
@@ -64,7 +64,7 @@ obj_1 planned BROT504: refused: BROT504:dirty-tree: the worktree /work/app-fix h
     uncommitted.txt
 
 # Once the tree is clean, archive the worktree (backup ref + patches + untracked bundle) and restore anytime:
-$ brot object clean obj_1 --yes
+$ brot object clean obj_1 --mode archive --yes
 obj_1 quarantined
   mode: archive
   policy: auto-low-risk
@@ -122,8 +122,9 @@ cargo install --path . --locked
 # Or directly from GitHub
 cargo install --git https://github.com/smorinlabs/bitrot-sanitation.git --locked
 
-# Verify installation and capabilities
+# Verify installation, then initialize brot.db before your first harness session
 brot --version -o json
+brot doctor --fix
 ```
 
 ### 2. Connect Your Coding Agent(s)
@@ -201,8 +202,9 @@ brot quarantine purge --dry-run        # preview items past retention (default 1
 ```sh
 brot object register --type cloud gcp/my-proj/us-central1/run.service/api \
   --delete-command '["gcloud","run","services","delete","api","--project","my-proj","--region","us-central1"]'
-brot object clean obj_2                # prints the exact command; never executes it
-brot object mark-cleaned obj_2         # record manual cleanup (runs human-set --check-command if present)
+# Use the object ID printed above (for example obj_3) in both commands:
+brot object clean <id>                 # prints the exact command; never executes it
+brot object mark-cleaned <id>          # record manual cleanup (runs human-set --check-command if present)
 ```
 
 ### Health, Discovery, Orphans & Database Maintenance
@@ -212,7 +214,7 @@ brot doctor                            # report-only check of statuses, blockers
 brot doctor --discover                 # list unregistered worktrees and branches near tracked repos
 brot doctor --fix                      # apply status updates, migrate schema, and recover interrupted cleans
 brot session list                      # list sessions with liveness checks
-brot session adopt ses_1               # adopt a dead session's orphaned objects into this session
+brot session adopt ses_1 --session ses_2  # adopt ses_1's orphaned objects into ses_2 (omit --session inside an active agent session)
 brot db export --output-file backup.json
 brot db prune --cleaned-before 2026-01-01 --dry-run
 ```

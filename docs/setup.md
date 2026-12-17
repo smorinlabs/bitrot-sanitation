@@ -30,7 +30,7 @@ Confirm the binary is on `PATH` and inspect its capabilities:
 brot --version -o json
 ```
 
-After upgrading `brot` to a newer schema version, migrate your local database once (hooks never create or migrate the database):
+Initialize the local database before starting your first harness session (hooks never create or migrate `brot.db`, so first-session events are skipped until it exists). Run the same command after upgrading `brot` to apply any schema migration:
 
 ```sh
 brot doctor --fix
@@ -42,8 +42,8 @@ brot doctor --fix
 
 | Mode | Auto-capture & reminders | Pre-tool raw-delete guard | Agent skill discipline | Consent / approval |
 |---|---|---|---|---|
-| **[A. Hooks + Skill (Recommended)](#mode-a-hooks-and-skill-recommended)** | Yes | Yes (when `[guard]` enabled) | Yes | Per harness (Codex `/hooks`, Muse `approve`) |
-| **[B. Hooks only](#mode-b-hooks-only-no-skill)** | Yes | Yes (when `[guard]` enabled) | No | Per harness (Codex `/hooks`, Muse `approve`) |
+| **[A. Hooks + Skill (Recommended)](#mode-a-hooks-and-skill-recommended)** | Yes (Antigravity: session-start only; no `post-compact` or subagent hooks) | Yes (when `[guard]` enabled) | Yes | Per harness (Codex `/hooks`, Muse `approve`) |
+| **[B. Hooks only](#mode-b-hooks-only-no-skill)** | Yes (Antigravity: session-start only; no `post-compact` or subagent hooks) | Yes (when `[guard]` enabled) | No | Per harness (Codex `/hooks`, Muse `approve`) |
 | **[C. Skill only](#mode-c-skill-only-no-hooks)** | No (explicit registration) | No | Yes | None |
 | **[D. CLI only](#mode-d-cli-only)** | No | No | No | None |
 
@@ -99,7 +99,7 @@ See [`bitrot-sanitation-skill`'s README](https://github.com/smorinlabs/bitrot-sa
 
 ## Mode B: Hooks Only (No Skill)
 
-Use this mode if you want automatic object tracking, session/subagent lineage, session-start and post-compaction reminders, and the optional `[guard]` raw-delete guard—without loading the `brot` skill into your agent's instructions.
+Use this mode if you want automatic object tracking, session-start reminders, optional `[guard]` raw-delete interception—and, on Claude Code, Codex, Muse, and OpenCode, subagent lineage and post-compaction reminders (Antigravity does not expose `PostCompact` or subagent hook events)—without loading the `brot` skill into your agent's instructions.
 
 Every hook command below uses the exact form recognized by `brot doctor` and fails open (exits `0`) if `brot` is missing from `PATH`. See [`hook-contract.md`](hook-contract.md) for the complete event and payload contract.
 
@@ -343,7 +343,7 @@ muse plugins install ./path/to/brot-hooks-only
 muse plugins approve brot
 ```
 
-> **Tip:** In hooks-only mode, hook-registered objects start with `needs_validation` because hooks carry lower trust than explicit calls. Run `brot object validate <id>` (or `brot object validate <id> --keep`) before cleaning them.
+> **Tip:** In hooks-only mode, hook-registered objects start with `needs_validation` because hooks carry lower trust than explicit calls. Run `brot object validate <id>` before cleaning them, or `brot object validate <id> --keep` to pin an object you want to retain (pinned objects are refused by `brot object clean`).
 
 ---
 
