@@ -288,6 +288,14 @@ Whole-branch reviews (Fable and Codex, 78b32dd..8b14a38) found user-facing text 
 - **W7** Archive effect: `archive the worktree (HEAD backup ref, patches, untracked files except ignored ones)`.
 - **W8** Tests: the hook-path missing-file test now registers an object (its file sits outside any work tree), plus an in-process case on the `claude-code/PostToolUse.write-create.json` fixture.
 
+Follow-up wave (owner decision 2026-12-17; M-6 hook-context labels skipped, `fyi.rs` unchanged):
+
+- **U1** A stale correction to `gone` says `{id}: it is gone ({reason}); recorded as gone; there is nothing left to clean` (dry run: `…; a clean would record it as gone; nothing was written`) whenever stage 1's own decision (`stage1` in `service/clean/pipeline.rs`, shared with stage 2) refuses the corrected object as not cleanable: any type, a deleted branch, a worktree git no longer lists. A worktree git still lists, and one whose listing cannot be read, keep `corrected, run the clean again`. A cloud object with a check command keeps the `mark-cleaned` hint. `BROT502`, exit 5.
+- **U2** The existence race reads `{id}: its existence changed while it was checked; nothing was written; check what is at its path, then run a dry run again`.
+- **U3** `help_path` and `prescan_format` share one pre-parse of argv (`Prescan` in `crates/cli/src/lib.rs`) that reads `-o json`, `-ojson`, `-o=json`, `--output json`, `--output=json`, grouped shorts (`-qo json`, `-qojson`) and `--json`.
+- **U4** The text plan's archive effect line drops `backup_refs` (the `pin backup refs` line lists them; the JSON effect keeps the field). The archive mode's help, config doc and FR-DEL-11 say `untracked files except ignored ones`.
+- **U5** Without a database, doctor prints `hooks per harness (machine-wide):`. Cloud trust refusals use the caller's article (`an unattributed caller`, `an agent caller`).
+
 ## Review log
 
 - 2026-12-17 Codex `gpt-6.3-astra` adversarial review: verdict *rework*, 15 findings. Verified and applied: #1-#3 (F3 deferred), #6, #7, #8, #10-#15; #4-#5 recorded under Deferred; #9 folded into Task 10.
