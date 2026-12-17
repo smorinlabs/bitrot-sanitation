@@ -58,7 +58,9 @@ pub use evaluate::{BlockerEvaluation, blocker_hints, legacy_branch_blockers};
 pub use liveness::{Adopted, DEFAULT_STALE_AFTER, LinkKind, LivenessReport, SessionLiveness};
 pub use quarantine::{HeldItem, PurgeReport, PurgeRequest};
 pub use recover::Recovered;
-pub use scope::{CleanupState, Hint, VALIDATION_LABEL, ValidationItem};
+pub use scope::{
+    CleanupState, Hint, IMPORTED_LABEL, UNATTRIBUTED_LABEL, VALIDATION_LABEL, ValidationItem,
+};
 
 /// Facts about this machine and binary, recorded on every action
 /// (FR-OBJ-11, FR-HOOK-5b). The facade gathers them.

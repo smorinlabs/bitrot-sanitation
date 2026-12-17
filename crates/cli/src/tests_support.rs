@@ -1076,6 +1076,39 @@ fn liveness_orphans_adopt_and_link() {
     );
 }
 
+/// F5: the validation list has a heading, and each label says why.
+#[test]
+fn validation_section_has_heading_and_trust_label() {
+    let mut h = Harness::new();
+    h.env.stdin_tty = false;
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/out.csv",
+        "--type",
+        "file",
+    ]);
+    let out = h.ok(&["brot", "blocker", "list", "--all"]);
+    assert!(out.contains("needs validation (1):"), "{out}");
+    assert!(out.contains("registered outside any session"), "{out}");
+
+    h.ok(&["brot", "object", "register", "tmp/b.csv", "--type", "file"]);
+    h.ok(&["brot", "db", "export", "--output-file", "/x/e.json"]);
+    let bytes = h.files.files.lock().expect("lock")[std::path::Path::new("/x/e.json")].clone();
+    let mut to = Harness::new();
+    to.env.stdin_tty = false;
+    to.files
+        .files
+        .lock()
+        .expect("lock")
+        .insert("/in.json".into(), bytes);
+    to.ok(&["brot", "db", "import", "--file", "/in.json"]);
+    let out = to.ok(&["brot", "blocker", "list", "--all"]);
+    assert!(out.contains("needs validation (2):"), "{out}");
+    assert!(out.contains("imported; verify before cleanup"), "{out}");
+}
+
 /// FR-OBJ-5c: `blocker list` also lists validation work, after the
 /// blockers, in table, json, and jsonl; `name` lists blockers only.
 #[test]
@@ -1113,8 +1146,10 @@ fn blocker_list_shows_validation_work() {
     assert_eq!(
         h.ok(&["brot", "blocker", "list", "--mine"]),
         "blk_1  obj_1  agent  open  \"wait for the demo\"\n\
+         needs validation (1):\n  \
          obj_1  file  /Users/s/tmp/out.csv  blocked · as of 09:00Z  \
-         (unattributed, needs validation)  auto-detected; verify before cleanup\n"
+         (unattributed, needs validation)  \
+         registered outside any session; verify before cleanup\n"
     );
     let v = json(&h.ok(&["brot", "blocker", "list", "--json"]));
     assert_eq!(v["blockers"].as_array().unwrap().len(), 1);
@@ -1122,7 +1157,10 @@ fn blocker_list_shows_validation_work() {
     assert_eq!(nv.len(), 1, "cleaned objects are hidden");
     assert_eq!(nv[0]["id"], "obj_1");
     assert_eq!(nv[0]["kind"], "needs-validation");
-    assert_eq!(nv[0]["label"], "auto-detected; verify before cleanup");
+    assert_eq!(
+        nv[0]["label"],
+        "registered outside any session; verify before cleanup"
+    );
     let lines = h.ok(&["brot", "blocker", "list", "-o", "jsonl"]);
     let lines: Vec<_> = lines.lines().map(json).collect();
     assert_eq!(lines.len(), 2);
