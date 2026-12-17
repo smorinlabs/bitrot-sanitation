@@ -516,12 +516,16 @@ where
     {
         hints.iter().for_each(|h| (rt.warn)(h));
     }
+    // A quarantined object's path is missing because brot moved it into
+    // its quarantine, so there is nothing to warn about.
     if let render::Rendered::Registered(r) = &result
         && r.missing_on_disk
+        && r.object.status != bitrot_sanitation_core::model::Status::Quarantined
         && !g.quiet
     {
         (rt.warn)(&format!(
-            "{} does not exist yet; brot tracks it as active until a clean finds it missing",
+            "{} does not exist; brot records it as gone when 'brot object clean' or \
+             'brot doctor --fix' finds it missing",
             r.object.locator
         ));
     }
