@@ -1065,6 +1065,49 @@ $ brot hook claude-code session-end < tests/fixtures/hooks/claude-code/SessionEn
 
 ---
 
+## [~] Project P26: CLI usability fixes and plugin sync (v0.10.0)
+**Goal/Requirement**: fix the findings of the 2026-12-17 CLI usability review (`docs/reviews/2026-12-17-cli-usability-review.md`) without changing any exit code, and ship the companion plugin in step. Plan: `docs/plans/2026-12-17-p26-cli-usability.md`.
+- Usage errors keep clap's suggestion, valid values, and the failing subcommand's help path (F1).
+- One clean refusal names every stage-3 gate (F2); a vanished file or directory gets an honest message with no rerun advice (F3, option C).
+- Registration notes a path that does not exist yet (F4); the needs-validation list has a heading and a source-based label (F5).
+- Plan effect lines in plain language (F6); unattributed hints name the live-session route (F7).
+- `doctor` reports hooks with no database (F8) and words a creation as a creation (F9).
+- Companion plugin `bitrot-sanitation-skill` v0.3.0: supported range `>=0.9.0, <0.11.0`, `BROT502` guidance by message (F10), released before the brot PR merges.
+
+**Out of Scope**
+- `already-gone` exit 0 for a vanished target (deferred; requirements in the plan's Deferred section).
+- Any exit-code change, any new command or flag.
+
+### Tests & Tasks
+- [ ] [P26-T01] Usage errors keep clap's guidance (F1)
+- [ ] [P26-T02] One refusal names every clean gate (F2)
+- [ ] [P26-T03] A vanished file or directory gets an honest message (F3)
+- [ ] [P26-T04] Note an absent path at registration; hook path stays silent (F4)
+- [ ] [P26-T05] Validation list heading and source-based label (F5)
+- [ ] [P26-T06] Plain-language effect lines (F6)
+- [ ] [P26-T07] Unattributed hints name a live session (F7)
+- [ ] [P26-T08] Fresh-machine `doctor` shows the hook report (F8)
+- [ ] [P26-T09] `doctor --fix` words a creation as a creation (F9)
+- [ ] [P26-T10] Docs, `CONFORMANCE.md`, version `0.10.0`
+- [ ] [P26-T11] Companion plugin v0.3.0 (separate repo; after the owner's uncommitted plugin edits land)
+- [ ] Regression Test Status
+
+### Deliverable
+```sh
+brot object regster x            # error … did you mean 'register'? / hint: run 'brot object --help'
+brot object clean <vanished-id>  # … recorded as gone; there is nothing left to clean
+brot doctor                      # on a new machine: still lists hooks per harness
+```
+
+### Automated Verification
+- `make check`, `just all`, and `just test-slow` pass; plugin `just all` passes
+
+### Manual Verification
+- Fresh-database run of `brot doctor`, a typo'd subcommand, and a vanished-file clean in a scratch `BROT_DB`
+- Both upgrade orders: plugin 0.3.0 with brot 0.9.0, and brot 0.10.0 with plugin 0.2.0
+
+---
+
 ## [x] Project P17: Interactive and Codex-only hook captures (v0.8.4)
 **Goal/Requirement**: replace the documented-only payloads with captured ones, so the adapters are checked against what each harness really sends. Moved from P04-TS01 (owner decision 2026-11-23).
 - Codex subagent (`SubagentStart`, `SubagentStop`) and compaction (`PostCompact`) payloads; they are still in `tests/fixtures/hooks/codex/documented/`.
