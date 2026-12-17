@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 
 use super::doctor::observed_actor;
 use super::{
-    Actor, ObjectSummary, RegisterRequest, Registered, Services, refuse_cleaning, require_object,
-    summary,
+    Actor, ObjectSummary, RegisterRequest, Registered, Services, UNATTRIBUTED_HINT,
+    refuse_cleaning, require_object, summary,
 };
 use crate::cloud::{CheckCommand, CommandsUpdate, argv_json, display_command, stored_argv};
 use crate::context::Caller;
@@ -281,7 +281,7 @@ fn require_command_trust(caller: &Caller, update: &CommandsUpdate) -> Result<(),
                 caller.source
             ),
         )
-        .with_hint("run it from an agent session or a terminal"));
+        .with_hint(UNATTRIBUTED_HINT));
     }
     Ok(())
 }
@@ -428,7 +428,7 @@ impl Services<'_> {
                     caller.source
                 ),
             )
-            .with_hint("register it from an agent session or a terminal")
+            .with_hint("register it from an agent session or a terminal, or pass --session <id> of a live session (see 'brot session list')")
         };
         let unattributed_cloud = req.type_key == "cloud" && !caller.source.is_explicit();
         if unattributed_cloud && !update.is_empty() {

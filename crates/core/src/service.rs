@@ -480,6 +480,10 @@ fn usage(message: impl Into<String>) -> BrotError {
 /// returned to its computed status (P09-T10).
 const REVIVED: &str = "mark-cleaned: its check command says it exists";
 
+/// The hint for an `unattributed` caller refused a verb: it names the scripted
+/// route, `--session <id>` of a live session.
+pub(crate) const UNATTRIBUTED_HINT: &str = "run it from an agent session or a terminal, or pass --session <id> of a live session (see 'brot session list')";
+
 fn summary(r: &dyn StoreRead, o: &ObjectRow) -> Result<ObjectSummary, BrotError> {
     summary_with(r, o, r.newest_action(Action::Import)?.as_ref())
 }
@@ -551,7 +555,7 @@ fn require_explicit(caller: &Caller, verb: &str, id: ObjectId) -> Result<(), Bro
             caller.source
         ),
     )
-    .with_hint("run it from an agent session or a terminal"))
+    .with_hint(UNATTRIBUTED_HINT))
 }
 
 /// Refuse a write to an object that a clean has claimed (design §9 stage 10).
@@ -1625,6 +1629,23 @@ mod tests {
             session: None,
             source,
         }
+    }
+
+    #[test]
+    fn unattributed_hint_names_session_route() {
+        let w = World::new();
+        let id = w.register(Source::Hook).id;
+        let e = w
+            .svc()
+            .object_validate(&caller(Source::Unattributed), id, false)
+            .unwrap_err();
+        assert_eq!(
+            e.hint.as_deref(),
+            Some(
+                "run it from an agent session or a terminal, or pass --session <id> of a live \
+                 session (see 'brot session list')"
+            ),
+        );
     }
 
     #[test]

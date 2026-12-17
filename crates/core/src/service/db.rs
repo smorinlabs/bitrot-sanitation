@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use serde_json::json;
 
-use super::{ObjectSummary, Services, usage};
+use super::{ObjectSummary, Services, UNATTRIBUTED_HINT, usage};
 use crate::context::Caller;
 use crate::dbio::{
     Dump, FORMAT, FORMAT_VERSION, KeepReason, PRUNE_IN_PROGRESS, delete_plan, prune_plan,
@@ -124,7 +124,7 @@ impl Services<'_> {
                     caller.source
                 ),
             )
-            .with_hint("run the import from an agent session or a terminal"));
+            .with_hint("run the import from an agent session or a terminal, or pass --session <id> of a live session (see 'brot session list')"));
         }
         let mut tables = dump.tables.clone();
         let rows: BTreeMap<String, usize> = tables
@@ -218,7 +218,7 @@ impl Services<'_> {
                         caller.source
                     ),
                 )
-                .with_hint("run it from an agent session or a terminal"));
+                .with_hint(UNATTRIBUTED_HINT));
             }
         }
         let cutoff = format_ts(req.cutoff);
