@@ -524,6 +524,45 @@ fn ts04_stages_1_and_3_refuse_and_write_nothing() {
     assert_eq!(w.snapshot(), before);
 }
 
+/// P26 F2: an object with an open blocker that also needs validation is
+/// refused once, naming both gates.
+#[test]
+fn stage3_names_blocker_and_validation_together() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    w.svc()
+        .blocker_add(
+            &w.caller,
+            id,
+            &BlockerSpec::Agent {
+                text: "wait".to_owned(),
+                reference: None,
+            },
+            Path::new("/w"),
+        )
+        .unwrap();
+    store::write(&*w.store, |tx| {
+        let o = crate::service::require_object(tx, id)?;
+        tx.set_status(
+            id,
+            &crate::model::StatusUpdate {
+                status: o.status,
+                reason: o.status_reason,
+                needs_validation: true,
+                checked_at: o.status_checked_at,
+                now: "2026-01-01T00:00:01Z".to_owned(),
+            },
+        )
+    })
+    .unwrap();
+    let e = w.clean_one(id, &dry()).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT503");
+    assert_eq!(
+        e.message,
+        "obj_1 has an unresolved blocker; resolve it or wait for it; it also needs validation: run 'brot object validate obj_1'"
+    );
+}
+
 /// P05-TS04 and P05-TS22, stage 4: a never-overridable key stops at once
 /// with `BROT504`, listing every key, and writes nothing.
 #[test]

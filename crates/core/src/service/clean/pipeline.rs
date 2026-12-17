@@ -28,7 +28,7 @@ use crate::model::{
 };
 use crate::ports::{CleanPorts, EvalPorts, LockMode, LockName};
 use crate::service::clean_tx::ClaimSpec;
-use crate::service::{CleanRequest, FreshDeps, Services, require_object};
+use crate::service::{CleanRequest, Fresh, FreshDeps, Services, require_object};
 use crate::store::{self, StoreRead};
 use crate::types::{CheckPorts, ClaimedItem, ExecCx, Locator, ObjectType, ObjectView, PlanPorts};
 
@@ -46,6 +46,47 @@ pub(super) fn flags<'a>(caller: &Caller, req: &CleanRequest<'a>) -> OverrideFlag
 
 fn not_cleanable(message: String) -> BrotError {
     BrotError::new(ErrorCode::NotCleanable, message)
+}
+
+/// Stage 3: one refusal naming every gate that applies, so a user does not
+/// discover them one at a time. The first gate keeps its own text; a
+/// needs-validation gate behind an open blocker is appended as a clause.
+fn gate_refusal(id: ObjectId, fresh: &Fresh) -> Option<BrotError> {
+    if fresh.status == Status::Blocked {
+        // An open blocker step 2c left out (design §9.3) is named, so a
+        // dry run says it was not evaluated even though no plan exists.
+        let skipped: Vec<String> = fresh
+            .not_evaluated
+            .iter()
+            .filter(|b| b.state == BlockerState::Open)
+            .map(|b| format!("{} ({})", b.blocker, b.condition))
+            .collect();
+        let mut e = not_cleanable(format!(
+            "{id} has an unresolved blocker; resolve it or wait for it"
+        ));
+        if !skipped.is_empty() {
+            e.message.push_str(&format!(
+                "; not evaluated: {}: {}",
+                skipped.join(", "),
+                crate::service::CLEAN_SKIPS_CHECKS
+            ));
+        }
+        if fresh.needs_validation {
+            e.message.push_str(&format!(
+                "; it also needs validation: run 'brot object validate {id}'"
+            ));
+        }
+        return Some(e);
+    }
+    if fresh.needs_validation {
+        return Some(not_cleanable(format!(
+            "{id} needs validation; run 'brot object validate {id}' first"
+        )));
+    }
+    if fresh.status == Status::Keep {
+        return Some(not_cleanable(format!("{id} is pinned keep")));
+    }
+    None
 }
 
 fn claim_refused(message: String) -> BrotError {
@@ -210,34 +251,8 @@ impl Run<'_, '_> {
         let fresh = svc.fresh_status(&row, &deps, self.req.dry_run)?;
 
         // Stage 3.
-        if fresh.status == Status::Blocked {
-            // An open blocker step 2c left out (design §9.3) is named, so a
-            // dry run says it was not evaluated even though no plan exists.
-            let skipped: Vec<String> = fresh
-                .not_evaluated
-                .iter()
-                .filter(|b| b.state == BlockerState::Open)
-                .map(|b| format!("{} ({})", b.blocker, b.condition))
-                .collect();
-            let mut e = not_cleanable(format!(
-                "{id} has an unresolved blocker; resolve it or wait for it"
-            ));
-            if !skipped.is_empty() {
-                e.message.push_str(&format!(
-                    "; not evaluated: {}: {}",
-                    skipped.join(", "),
-                    crate::service::CLEAN_SKIPS_CHECKS
-                ));
-            }
+        if let Some(e) = gate_refusal(id, &fresh) {
             return Err(e);
-        }
-        if fresh.needs_validation {
-            return Err(not_cleanable(format!(
-                "{id} needs validation; run 'brot object validate {id}' first"
-            )));
-        }
-        if fresh.status == Status::Keep {
-            return Err(not_cleanable(format!("{id} is pinned keep")));
         }
 
         // Stage 4.
