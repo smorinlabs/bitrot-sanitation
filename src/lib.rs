@@ -49,3 +49,5 @@ pub fn database_path(
         .filter(|v| !v.is_empty())
         .map_or_else(|| dirs.database(), std::path::PathBuf::from)
 }
+
+// ci-benchmark-marker (temporary)
