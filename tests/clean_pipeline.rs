@@ -126,7 +126,7 @@ fn t03_a_custom_object_is_cleaned_with_its_refusal_cleared_by_name() {
     cmd(&s, &args)
         .assert()
         .success()
-        .stdout(contains(format!("{id} cleaned")).and(contains("effect: MarkOnly")));
+        .stdout(contains(format!("{id} cleaned")).and(contains("effect: record as cleaned")));
     assert_eq!(status(&s, &id), "cleaned");
     assert_eq!(count(&s, "SELECT count(*) FROM clean_claims"), 0);
     assert!(lock_file(&s, &id).is_file(), "the lock file stays");

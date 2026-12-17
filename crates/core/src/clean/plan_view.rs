@@ -345,6 +345,24 @@ pub fn build(v: &ViewInput<'_>) -> PlanView {
     }
 }
 
+/// The plain-language phrase for an effect name, or `None` when unknown
+/// (`PrintCommand` has its own `run:` rendering).
+#[must_use]
+fn effect_phrase(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Quarantine" => "move to quarantine",
+        "Unlink" => "delete permanently after a verified capture",
+        "Trash" => "move to the macOS Trash",
+        "GitBackupRefs" => "pin backup refs under refs/brot/backup/",
+        "GitWorktreeArchive" => "archive the worktree (HEAD backup ref, patches, untracked files)",
+        "GitWorktreeRemove" => "remove the worktree",
+        "GitBranchDeleteLocal" => "delete the local branch",
+        "GhPrClose" => "close the pull request (its head branch is kept)",
+        "MarkOnly" => "record as cleaned; nothing on disk changes",
+        _ => return None,
+    })
+}
+
 /// The plan as lines of text, for the table output and the prompt.
 #[must_use]
 pub fn lines(p: &PlanView) -> Vec<String> {
@@ -380,21 +398,27 @@ pub fn lines(p: &PlanView) -> Vec<String> {
             }
             continue;
         }
+        let phrase = effect_phrase(name);
         let rest: Vec<String> = e
             .as_object()
             .into_iter()
             .flatten()
-            .filter(|(k, _)| k.as_str() != "effect")
+            .filter(|(k, _)| {
+                let k = k.as_str();
+                k != "effect" && (phrase.is_none() || (k != "root" && k != "path"))
+            })
             .map(|(k, v)| match v {
                 Value::String(s) => format!("{k}={s}"),
                 other => format!("{k}={other}"),
             })
             .collect();
-        out.push(
-            format!("  effect: {name} {}", rest.join(" "))
+        out.push(match phrase {
+            Some(ph) if rest.is_empty() => format!("  effect: {ph}"),
+            Some(ph) => format!("  effect: {ph} ({})", rest.join(", ")),
+            None => format!("  effect: {name} {}", rest.join(" "))
                 .trim_end()
                 .to_owned(),
-        );
+        });
     }
     let list = |out: &mut Vec<String>, label: &str, items: &[String]| {
         for i in items {
@@ -855,5 +879,65 @@ mod tests {
         assert_eq!(v.risk_class, RiskClass::HardStop);
         assert_eq!(v.refusals[0].risk_class, RiskClass::HardStop);
         assert!(lines(&v).contains(&"  risk: hard-stop".to_owned()));
+    }
+    fn view_of(effects: Vec<Value>) -> PlanView {
+        let plan = CleanPlan::only(Effect::MarkOnly);
+        let g = gate(&[], &[]);
+        let mut v = build(&ViewInput {
+            object: ObjectId(1),
+            plan: &plan,
+            manifests: &[],
+            collected: &[],
+            gate: &g,
+            orphaned: false,
+            item: None,
+            effective_policy: CleanPolicy::Auto,
+            stale_entry: false,
+        });
+        v.effects = effects;
+        v
+    }
+
+    #[test]
+    fn quarantine_effect_reads_in_plain_language() {
+        let v = view_of(vec![
+            serde_json::json!({"effect": "Quarantine", "root": "/p"}),
+        ]);
+        assert!(lines(&v).contains(&"  effect: move to quarantine".to_owned()));
+    }
+
+    #[test]
+    fn every_effect_variant_has_a_phrase() {
+        for n in [
+            "Quarantine",
+            "Unlink",
+            "Trash",
+            "GitBackupRefs",
+            "GitWorktreeArchive",
+            "GitWorktreeRemove",
+            "GitBranchDeleteLocal",
+            "GhPrClose",
+            "MarkOnly",
+        ] {
+            assert!(effect_phrase(n).is_some(), "{n}");
+        }
+        assert!(effect_phrase("PrintCommand").is_none());
+    }
+
+    #[test]
+    fn unknown_effect_keeps_generic_line() {
+        let v = view_of(vec![serde_json::json!({"effect": "Mystery", "k": "v"})]);
+        assert!(lines(&v).contains(&"  effect: Mystery k=v".to_owned()));
+    }
+
+    #[test]
+    fn effect_phrase_lists_extra_keys_but_not_root_or_path() {
+        let v = view_of(vec![serde_json::json!(
+            {"effect": "GitWorktreeRemove", "common_dir": "/c", "path": "/w", "force": true}
+        )]);
+        assert!(
+            lines(&v)
+                .contains(&"  effect: remove the worktree (common_dir=/c, force=true)".to_owned())
+        );
     }
 }

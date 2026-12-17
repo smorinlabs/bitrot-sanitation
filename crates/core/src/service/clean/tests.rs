@@ -1023,7 +1023,8 @@ fn ts20_the_confirmation() {
     let prompts = w.prompts.lock().unwrap().clone();
     assert_eq!(prompts.len(), 1);
     assert!(
-        prompts[0].contains("effect: MarkOnly") && prompts[0].contains("mode: not applicable"),
+        prompts[0].contains("effect: record as cleaned")
+            && prompts[0].contains("mode: not applicable"),
         "{}",
         prompts[0]
     );
