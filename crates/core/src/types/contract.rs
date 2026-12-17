@@ -141,6 +141,7 @@ impl ContractWorld {
             at: &*self.fs,
             mounts: &*self.fs,
             git: &self.git_run,
+            forge: &self.forge_effects,
             env: &self.env,
         }
     }

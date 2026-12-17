@@ -2101,3 +2101,234 @@ fn gone_cloud_keeps_mark_cleaned_hint() {
         )
     );
 }
+
+/// P27-TS02: open PR refuses `BROT504:pr-open` (`soft-risk`), stage 2 + stage 5
+/// share a single `pr_info` call during planning, human `--force --override
+/// BROT504:pr-open` closes while preserving `head_ref`, merged/closed PRs clean
+/// as `low` risk (`MarkOnly`), and a `ready` open PR demotes to `active` (`BROT502`).
+#[test]
+fn p27_ts02_open_pr_refuses_and_shares_one_view_during_plan() {
+    const OPEN_URL: &str = "https://github.com/o/r/pull/27";
+    const MERGED_URL: &str = "https://github.com/o/r/pull/28";
+    const CLOSED_URL: &str = "https://github.com/o/r/pull/29";
+    const READY_URL: &str = "https://github.com/o/r/pull/30";
+
+    let w = World::new();
+    let open_id = w.insert_canonical("pr", OPEN_URL, Status::Active);
+    w.cw.forge_effects
+        .pr_with_head_ref(OPEN_URL, crate::ports::PrState::Open, "feat/open");
+
+    // Dry-run without override: reports BROT504:pr-open, soft-risk, and makes
+    // exactly one `pr_info` ("view") call across stage 2 + stage 5.
+    let dry_res = w.clean_one(open_id, &dry()).unwrap();
+    assert_eq!(dry_res.outcome, "planned");
+    assert_eq!(dry_res.risk_class, RiskClass::SoftRisk);
+    assert_eq!(dry_res.code, Some("BROT504"));
+    let plan = dry_res.plan.as_ref().unwrap();
+    assert_eq!(plan.mode, "close");
+    assert_eq!(plan.risk_class, RiskClass::SoftRisk);
+    assert_eq!(plan.preserved_branch.as_deref(), Some("feat/open"));
+    assert_eq!(plan.refusals.len(), 1);
+    assert_eq!(plan.refusals[0].key, RefusalKey::PrOpen);
+    assert_eq!(plan.refusals[0].risk_class, RiskClass::SoftRisk);
+    assert!(!plan.refusals[0].cleared);
+    assert_eq!(
+        w.cw.forge_effects.calls(),
+        [("view".to_owned(), OPEN_URL.to_owned())]
+    );
+
+    // Real clean without override: refuses BROT504:pr-open, makes one view and
+    // zero closes, leaves object active.
+    let e = w.clean_one(open_id, &Flags::default()).unwrap_err();
+    assert_eq!(e.code, ErrorCode::TypeCheckRefused);
+    assert!(e.message.contains("BROT504:pr-open"), "{}", e.message);
+    assert_eq!(w.row(open_id).status, Status::Active);
+    assert_eq!(
+        w.cw.forge_effects.calls(),
+        [
+            ("view".to_owned(), OPEN_URL.to_owned()),
+            ("view".to_owned(), OPEN_URL.to_owned()),
+        ]
+    );
+
+    // Human `--force --override BROT504:pr-open` at a TTY (no `--reason`):
+    // clears refusal, closes PR, stays soft-risk, logs override action.
+    let mut human_world = World::new();
+    human_world.caller = Caller {
+        session: None,
+        source: Source::Human,
+    };
+    let hid = human_world.insert_canonical("pr", OPEN_URL, Status::Active);
+    human_world.cw.forge_effects.pr_with_head_ref(
+        OPEN_URL,
+        crate::ports::PrState::Open,
+        "feat/human-close",
+    );
+    let ports = human_world.cw.clean_ports();
+    let confirm = |_: &str| Ok(true);
+    let report = human_world
+        .svc()
+        .object_clean(
+            &human_world.caller,
+            &CleanRequest {
+                ids: &[hid],
+                mode: None,
+                dry_run: false,
+                force: true,
+                force_agent: false,
+                overrides: &[RefusalKey::PrOpen],
+                reason: None,
+                yes: true,
+                fail_fast: false,
+                no_input: false,
+                stdin_tty: true,
+                config: &human_world.config,
+                confirm: &confirm,
+                forge: &human_world.cw.forge,
+                liveness: &human_world.live,
+            },
+            &ports,
+        )
+        .unwrap();
+    let res = &report.objects[0];
+    assert_eq!(res.outcome, "cleaned");
+    assert_eq!(res.risk_class, RiskClass::SoftRisk);
+    assert_eq!(
+        res.plan.as_ref().unwrap().preserved_branch.as_deref(),
+        Some("feat/human-close")
+    );
+    assert_eq!(human_world.row(hid).status, Status::Cleaned);
+    // 1 view in plan + 1 fresh view in step 10b + 1 close in step 10c.
+    assert_eq!(
+        human_world.cw.forge_effects.calls(),
+        [
+            ("view".to_owned(), OPEN_URL.to_owned()),
+            ("view".to_owned(), OPEN_URL.to_owned()),
+            ("close".to_owned(), OPEN_URL.to_owned()),
+        ]
+    );
+    let overrides = human_world.actions(hid, Action::Override);
+    assert_eq!(overrides.len(), 1);
+    assert_eq!(overrides[0]["flag"], "--force");
+    assert_eq!(
+        overrides[0]["cleared"],
+        serde_json::json!(["BROT504:pr-open"])
+    );
+
+    // Merged and closed PRs clean without override as low risk (`MarkOnly`,
+    // zero `pr_close` calls).
+    for (url, state) in [
+        (MERGED_URL, crate::ports::PrState::Merged),
+        (CLOSED_URL, crate::ports::PrState::Closed),
+    ] {
+        let w = World::new();
+        let id = w.insert_canonical("pr", url, Status::Active);
+        w.cw.forge_effects.pr(url, state);
+        let res = w.clean_one(id, &Flags::default()).unwrap();
+        assert_eq!(res.outcome, "cleaned");
+        assert_eq!(res.risk_class, RiskClass::Low);
+        assert_eq!(w.row(id).status, Status::Cleaned);
+        assert_eq!(
+            w.cw.forge_effects.calls(),
+            [
+                ("view".to_owned(), url.to_owned()),
+                ("view".to_owned(), url.to_owned()),
+            ],
+            "1 plan view + 1 step-10b fresh view, zero closes"
+        );
+    }
+
+    // A `ready` open PR demotes to `active` in stage 2 (`BROT502`) because
+    // `check()` now refuses with `BROT504:pr-open`.
+    let w = World::new();
+    let ready_id = w.insert_canonical("pr", READY_URL, Status::Ready);
+    w.cw.forge_effects
+        .pr(READY_URL, crate::ports::PrState::Open);
+    let e = w.clean_one(ready_id, &Flags::default()).unwrap_err();
+    assert_eq!(e.code, ErrorCode::StaleStatus);
+    assert!(e.message.contains("BROT504:pr-open"), "{}", e.message);
+    assert_eq!(w.row(ready_id).status, Status::Active);
+}
+
+/// P27-TS02: step 10b reads live PR state directly (never from the plan cache),
+/// so a closed PR that is reopened between planning and execution refuses with
+/// `BROT509` naming `BROT504:pr-open` and releases the claim.
+#[test]
+fn p27_ts02_pr_reopened_before_step_10b_refuses_brot509_and_releases() {
+    use crate::ports::{ForgeEffects, ForgeFailure, PrInfo, PrState};
+
+    struct SequenceForge {
+        states: Mutex<VecDeque<PrState>>,
+        closes: Mutex<usize>,
+    }
+
+    impl ForgeEffects for SequenceForge {
+        fn pr_view(&self, _url: &str) -> Result<PrState, ForgeFailure> {
+            let mut q = self.states.lock().unwrap();
+            let s = if q.len() > 1 {
+                q.pop_front().unwrap()
+            } else {
+                *q.front().unwrap()
+            };
+            Ok(s)
+        }
+
+        fn pr_info(&self, url: &str) -> Result<PrInfo, ForgeFailure> {
+            Ok(PrInfo {
+                state: self.pr_view(url)?,
+                head_ref: Some("feat/reopened".to_owned()),
+            })
+        }
+
+        fn pr_close(&self, _url: &str) -> Result<(), ForgeFailure> {
+            *self.closes.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    const URL: &str = "https://github.com/o/r/pull/31";
+    let w = World::new();
+    let id = w.insert_canonical("pr", URL, Status::Active);
+    let forge = SequenceForge {
+        // Call 1 (stage 2, cached for stage 5): Closed.
+        // Call 2 (step 10b fresh verification): Open!
+        states: Mutex::new(VecDeque::from([PrState::Closed, PrState::Open])),
+        closes: Mutex::new(0),
+    };
+    let mut ports = w.cw.clean_ports();
+    ports.forge = &forge;
+    let confirm = |_: &str| panic!("non-TTY agent should not prompt");
+    let e = w
+        .svc()
+        .object_clean(
+            &w.caller,
+            &CleanRequest {
+                ids: &[id],
+                mode: None,
+                dry_run: false,
+                force: false,
+                force_agent: false,
+                overrides: &[],
+                reason: None,
+                yes: false,
+                fail_fast: false,
+                no_input: false,
+                stdin_tty: false,
+                config: &w.config,
+                confirm: &confirm,
+                forge: &w.cw.forge,
+                liveness: &w.live,
+            },
+            &ports,
+        )
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::TargetChanged, "{e:?}");
+    assert!(
+        e.message.contains("BROT504:pr-open") && e.message.contains("claim was released"),
+        "{}",
+        e.message
+    );
+    assert_eq!(w.row(id).status, Status::Active);
+    assert_eq!(*forge.closes.lock().unwrap(), 0);
+    assert_eq!(w.claims(), 0, "claim must be released");
+}

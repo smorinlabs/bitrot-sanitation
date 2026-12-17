@@ -60,11 +60,13 @@ mod slow {
     fn printed(repo: &Repo, name: &str) -> Result<(Vec<String>, String), RefusalKey> {
         let at = SystemFsAt::new();
         let env = env();
+        let forge = FakeForgeEffects::new();
         let check = CheckPorts {
             local: local(),
             at: &at,
             mounts: &SystemMounts,
             git: &GitRunner,
+            forge: &forge,
             env: &env,
         };
         let loc = locator(repo, name);
@@ -72,7 +74,6 @@ mod slow {
         if let Some(r) = c.refusals.first() {
             return Err(r.key);
         }
-        let forge = FakeForgeEffects::new();
         let plan = BranchType
             .plan_clean(
                 &view(&loc),

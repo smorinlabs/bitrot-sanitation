@@ -697,12 +697,14 @@ fn ts17_an_unreadable_list_refuses_and_an_old_git_is_brot103() {
     use bitrot_sanitation::mounts::SystemMounts;
     use bitrot_sanitation_core::clean::git::completeness;
     use bitrot_sanitation_core::clean::{CleanEnv, RefusalKey};
+    use bitrot_sanitation_core::fakes::FakeForgeEffects;
     use bitrot_sanitation_core::ports::Ports;
     use bitrot_sanitation_core::types::CheckPorts;
 
     let check = |stub: &Stub| {
         std::fs::create_dir_all(stub.dir.join("objects")).expect("objects dir");
         let at = SystemFsAt::new();
+        let forge = FakeForgeEffects::new();
         let env = CleanEnv {
             db_dir: "/nonexistent/db".into(),
             db_file: "/nonexistent/db/brot.db".into(),
@@ -720,6 +722,7 @@ fn ts17_an_unreadable_list_refuses_and_an_old_git_is_brot103() {
             at: &at,
             mounts: &SystemMounts,
             git: &git,
+            forge: &forge,
             env: &env,
         };
         completeness::check(&stub.dir, &["a".repeat(40).as_str()], &ports)

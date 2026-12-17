@@ -19,6 +19,7 @@ use bitrot_sanitation_core::clean::sanity::{SanityReport, run};
 use bitrot_sanitation_core::clean::{CleanEnv, CleanPlan, Effect, RefusalKey, Root};
 use bitrot_sanitation_core::config::Config;
 use bitrot_sanitation_core::error::{BrotError, ErrorCode};
+use bitrot_sanitation_core::fakes::FakeForgeEffects;
 use bitrot_sanitation_core::ports::Ports;
 use bitrot_sanitation_core::types::CheckPorts;
 
@@ -26,6 +27,7 @@ struct World {
     base: PathBuf,
     env: CleanEnv,
     at: SystemFsAt,
+    forge: FakeForgeEffects,
 }
 
 impl World {
@@ -45,6 +47,7 @@ impl World {
             },
             base,
             at: SystemFsAt::new(),
+            forge: FakeForgeEffects::new(),
         }
     }
 
@@ -57,6 +60,7 @@ impl World {
             at: &self.at,
             mounts: &SystemMounts,
             git: &GitRunner,
+            forge: &self.forge,
             env: &self.env,
         };
         run(plan, &ports, &DenyList::build(&self.env, config).unwrap())

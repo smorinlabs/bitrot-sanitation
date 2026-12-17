@@ -352,6 +352,19 @@ mod tests {
         });
         br_hard.mode = Some(DeleteMode::Hard);
         assert_eq!(classify_plan(&br_hard, &[], false), RiskClass::SoftRisk);
+
+        // P27-TS01: an open PR gated by `BROT504:pr-open` is `soft-risk`,
+        // while a merged/closed PR (`MarkOnly`, zero refusals) stays `low`.
+        let mut pr_close = CleanPlan::only(Effect::GhPrClose {
+            url: "https://github.com/o/r/pull/7".into(),
+            preserved_branch: Some("feat/x".into()),
+        });
+        pr_close.mode = Some(DeleteMode::Close);
+        let pr_open = [Refusal::new(RefusalKey::PrOpen, "still open")];
+        assert_eq!(
+            classify_plan(&pr_close, &pr_open, false),
+            RiskClass::SoftRisk
+        );
     }
 
     /// P22-TS03: pure policy evaluation matrix across all 5 policies, caller

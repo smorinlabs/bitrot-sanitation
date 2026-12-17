@@ -56,7 +56,7 @@ impl std::fmt::Display for RiskClass {
 
 macro_rules! refusal_keys {
     ($($(#[$doc:meta])* $variant:ident => ($code:ident, $text:literal, $never:literal, $force:literal)),+ $(,)?) => {
-        /// The fifteen refusal keys of design §9.2.
+        /// The sixteen refusal keys of design §9.2.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub enum RefusalKey {
             $($(#[$doc])* $variant),+
@@ -132,6 +132,8 @@ refusal_keys! {
     Unmerged => (TypeCheckRefused, "BROT504:unmerged", false, false),
     /// A `custom` object with no check command.
     NoCheck => (TypeCheckRefused, "BROT504:no-check", false, false),
+    /// An open pull request (closing a PR, or deleting a remote branch with an open PR).
+    PrOpen => (TypeCheckRefused, "BROT504:pr-open", false, false),
     /// A symlink in a recursive delete points outside the root (step 6b).
     EscapingSymlink => (SanityRefused, "BROT506:escaping-symlink", false, false),
     /// A claiming plan's `satisfied` blocker that step 2c did not evaluate
@@ -640,7 +642,12 @@ mod tests {
 
     #[test]
     fn the_catalog_matches_design_9_2() {
-        assert_eq!(RefusalKey::ALL.len(), 15);
+        assert_eq!(RefusalKey::ALL.len(), 16);
+        assert_eq!(RefusalKey::PrOpen.as_str(), "BROT504:pr-open");
+        assert_eq!(RefusalKey::PrOpen.code(), ErrorCode::TypeCheckRefused);
+        assert!(!RefusalKey::PrOpen.never_overridable());
+        assert!(!RefusalKey::PrOpen.selects_force());
+        assert_eq!(RefusalKey::PrOpen.risk_class(false), RiskClass::SoftRisk);
         let never: Vec<_> = RefusalKey::ALL
             .iter()
             .filter(|k| k.never_overridable())

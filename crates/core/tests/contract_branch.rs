@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use bitrot_sanitation_core::clean::RefusalKey;
 use bitrot_sanitation_core::config::DeleteMode;
 use bitrot_sanitation_core::fakes::FakeRepo;
 use bitrot_sanitation_core::model::ConditionKind;
@@ -206,8 +207,9 @@ fn pr_world(state: PrState) -> ContractWorld {
     w
 }
 
-/// A PR: open (closed by `GhPrClose`), merged and closed (`MarkOnly`); a
-/// closed PR still locates as it did (C7).
+/// A PR: open (refuses `BROT504:pr-open` until cleared, then closed by
+/// `GhPrClose`), merged and closed (`MarkOnly`, zero refusals); a closed PR
+/// still locates as it did (C7).
 #[test]
 fn ts01_pr_meets_the_object_type_contract() {
     assert_object_type_contract(
@@ -222,8 +224,8 @@ fn ts01_pr_meets_the_object_type_contract() {
                     label: "open",
                     world: || pr_world(PrState::Open),
                     raw: RawLocator::new(URL, "/w"),
-                    mode: DeleteMode::Quarantine,
-                    cleared: Vec::new(),
+                    mode: DeleteMode::Close,
+                    cleared: vec![RefusalKey::PrOpen],
                     post: Post::Unchanged,
                     commands: bitrot_sanitation_core::model::ObjectCommands::NONE,
                 },
@@ -231,7 +233,7 @@ fn ts01_pr_meets_the_object_type_contract() {
                     label: "merged",
                     world: || pr_world(PrState::Merged),
                     raw: RawLocator::new(URL, "/w"),
-                    mode: DeleteMode::Quarantine,
+                    mode: DeleteMode::Close,
                     cleared: Vec::new(),
                     post: Post::Unchanged,
                     commands: bitrot_sanitation_core::model::ObjectCommands::NONE,
@@ -240,7 +242,7 @@ fn ts01_pr_meets_the_object_type_contract() {
                     label: "closed",
                     world: || pr_world(PrState::Closed),
                     raw: RawLocator::new(URL, "/w"),
-                    mode: DeleteMode::Hard,
+                    mode: DeleteMode::Close,
                     cleared: Vec::new(),
                     post: Post::Unchanged,
                     commands: bitrot_sanitation_core::model::ObjectCommands::NONE,
