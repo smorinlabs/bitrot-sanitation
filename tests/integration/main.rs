@@ -1,0 +1,51 @@
+//! Consolidated integration test binary for the facade crate.
+
+#[path = "../support/mod.rs"]
+mod support;
+
+mod cli;
+#[cfg(unix)]
+mod cli_cloud;
+#[cfg(unix)]
+mod cli_cloud_signals;
+#[cfg(unix)]
+mod cli_doctor;
+#[cfg(unix)]
+mod cli_evaluate;
+#[cfg(unix)]
+mod cli_hook;
+#[cfg(unix)]
+mod cli_hook_refresh;
+mod cli_p05;
+#[cfg(unix)]
+mod command_adapter;
+mod config;
+mod db;
+mod db_sqlite;
+mod evaluate_adapters;
+mod git_types;
+#[cfg(unix)]
+mod harness_config;
+mod hook_adapters;
+#[cfg(unix)]
+mod hook_bench;
+mod hook_context;
+mod hook_dispatch;
+mod hook_no_commands;
+#[cfg(unix)]
+mod hook_ports;
+#[cfg(unix)]
+mod liveness_adapter;
+mod migrations;
+#[cfg(unix)]
+mod opencode_records;
+mod p09_followups;
+mod path_types;
+#[cfg(unix)]
+mod recognize_real;
+mod scope_walk;
+mod sqlite_bundled;
+mod sqlite_interrupt;
+mod sqlite_store;
+mod traceability;
+mod workspace_edges;
