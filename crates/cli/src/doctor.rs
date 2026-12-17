@@ -35,6 +35,7 @@ pub(crate) fn run(
 ) -> Result<Rendered, BrotError> {
     let facts = (rt.database_facts)();
     let latest = facts.latest;
+    let mut created = false;
     let (store, schema): (Option<std::sync::Arc<dyn Store>>, SchemaCheck) = {
         let found = (rt.open_unmigrated)()?;
         let check = |found, state| SchemaCheck {
@@ -52,6 +53,7 @@ pub(crate) fn run(
             (_, false) => (None, check(version, state)),
             // `--fix` opens the normal way, which migrates (or creates).
             (found, true) => {
+                created = state == SchemaState::Missing;
                 drop(found);
                 let state = if state == SchemaState::Current {
                     state
@@ -62,7 +64,7 @@ pub(crate) fn run(
             }
         }
     };
-    let database = DatabaseCheck::new(facts.path, facts.filesystem, schema);
+    let database = DatabaseCheck::new(facts.path, facts.filesystem, schema).with_created(created);
     let Some(store) = store else {
         // The harness configuration needs no store, so a machine with no
         // database yet still gets its hook report (and no database).
@@ -161,6 +163,9 @@ fn object_line(o: &ObjectCheck, fix: bool) -> String {
 
 fn schema_line(d: &DatabaseCheck) -> Option<String> {
     let s = d.schema;
+    if d.created {
+        return Some(format!("created the database (schema v{})", s.latest));
+    }
     match s.state {
         SchemaState::Current => None,
         SchemaState::Behind => Some(format!(
@@ -280,7 +285,10 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
     if let Some(a) = &d.attribution {
         attribution_table(a, out)?;
     }
-    match (d.changes, d.fix) {
+    // Creating or migrating the database is itself a change `--fix` made.
+    let applied =
+        usize::from(d.database.created || d.database.schema.state == SchemaState::Migrated);
+    match (d.changes + applied, d.fix) {
         (0, _) => crate::render::row!(out, "no changes"),
         (n, false) => crate::render::row!(
             out,

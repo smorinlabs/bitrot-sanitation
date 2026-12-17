@@ -119,6 +119,66 @@ fn doctor_without_database_still_reports_hooks() {
     assert!(!e.db.exists());
 }
 
+/// P26-T09 (F9): `--fix` on a machine with no database words the creation
+/// as a creation and counts it as a change; an existing database that was
+/// migrated, including an empty schema-v0 file, is still a migration.
+#[test]
+fn doctor_fix_words_creation() {
+    let e = Env::new("doctor-fix-creation");
+    let out = e
+        .run(&["doctor", "--fix"])
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.starts_with("created the database (schema v7)\n"),
+        "{out}"
+    );
+    assert!(!out.contains("schema migrated"), "{out}");
+    assert_eq!(out.lines().last(), Some("1 change applied"), "{out}");
+
+    let out = e
+        .run(&["doctor", "--fix"])
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8(out).unwrap();
+    assert!(!out.contains("created the database"), "{out}");
+    assert_eq!(out.lines().last(), Some("no changes"), "{out}");
+
+    // A v6 database: still a migration.
+    Connection::open(&e.db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 6;")
+        .unwrap();
+    let out = e
+        .run(&["doctor", "--fix"])
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.starts_with("schema migrated (v6 → v7)\n"), "{out}");
+    assert!(!out.contains("created the database"), "{out}");
+
+    // An existing empty schema-v0 file: still a migration.
+    let e = Env::new("doctor-fix-empty-file");
+    std::fs::create_dir_all(e.db.parent().unwrap()).unwrap();
+    std::fs::File::create(&e.db).unwrap();
+    let out = e
+        .run(&["doctor", "--fix"])
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.starts_with("schema migrated (v0 → v7)\n"), "{out}");
+    assert!(!out.contains("created the database"), "{out}");
+}
+
 #[test]
 fn report_only_never_creates_or_migrates_and_fix_does() {
     // No database yet: reported, and nothing is created.

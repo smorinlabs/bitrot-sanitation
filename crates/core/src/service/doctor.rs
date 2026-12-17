@@ -96,6 +96,11 @@ pub struct DatabaseCheck {
     pub network: bool,
     /// The schema check.
     pub schema: SchemaCheck,
+    /// This `--fix` run created the database file: it did not exist
+    /// before (an existing empty file is a migration, not a creation).
+    /// Absent when `false`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub created: bool,
 }
 
 impl DatabaseCheck {
@@ -108,7 +113,15 @@ impl DatabaseCheck {
             filesystem,
             network,
             schema,
+            created: false,
         }
+    }
+
+    /// The same section, recording whether this run created the file.
+    #[must_use]
+    pub const fn with_created(mut self, created: bool) -> Self {
+        self.created = created;
+        self
     }
 }
 
