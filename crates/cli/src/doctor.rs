@@ -173,7 +173,7 @@ fn schema_line(d: &DatabaseCheck) -> Option<String> {
             s.found, s.latest
         )),
         SchemaState::Missing => Some(format!(
-            "no database at {} yet: brot creates it on first use, or run 'brot doctor --fix'",
+            "no database at {} yet: run 'brot doctor --fix' to create it; hooks record nothing until it exists",
             d.path
         )),
         SchemaState::Migrated => Some(format!("schema migrated (v{} → v{})", s.found, s.latest)),
@@ -311,7 +311,8 @@ const fn trust_label(t: Trust) -> &'static str {
 }
 
 /// `claude-code  declared, trusted  last 2026-… post-tool-use (ok)  24h: 3 events, 0 errors`.
-fn harness_line(e: &HarnessHooks, window: &str) -> String {
+/// Without measurements (no database), the event part is left out.
+fn harness_line(e: &HarnessHooks, window: &str, measured: bool) -> String {
     let mut line = format!("  {}  ", e.harness);
     line.push_str(match e.declaration {
         Declaration::Declared => "declared",
@@ -324,18 +325,20 @@ fn harness_line(e: &HarnessHooks, window: &str) -> String {
     if let Some(path) = &e.hooks_disabled {
         line.push_str(&format!(", hooks disabled by disableAllHooks in {path}"));
     }
-    match &e.last_event {
-        Some(l) => line.push_str(&format!(
-            "  last event {} {} ({})",
-            l.at, l.event, l.outcome
-        )),
-        None => line.push_str("  no event seen"),
+    if measured {
+        match &e.last_event {
+            Some(l) => line.push_str(&format!(
+                "  last event {} {} ({})",
+                l.at, l.event, l.outcome
+            )),
+            None => line.push_str("  no event seen"),
+        }
+        line.push_str(&format!(
+            "  {window}: {}, {}",
+            plural(e.events, "event"),
+            plural(e.errors, "error")
+        ));
     }
-    line.push_str(&format!(
-        "  {window}: {}, {}",
-        plural(e.events, "event"),
-        plural(e.errors, "error")
-    ));
     if let Some(v) = &e.plugin_version {
         line.push_str(&format!("  plugin {v}"));
     }
@@ -356,7 +359,11 @@ fn hooks_table(h: &HooksSection, out: &mut dyn Write) -> io::Result<()> {
         crate::render::row!(out, "  {note}")?;
     }
     for e in &h.harnesses {
-        crate::render::row!(out, "{}", harness_line(e, &h.window))?;
+        crate::render::row!(
+            out,
+            "{}",
+            harness_line(e, &h.window, h.events_note.is_none())
+        )?;
         if let Some(why) = &e.declaration_reason {
             crate::render::row!(out, "    {why}")?;
         }

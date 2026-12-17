@@ -186,7 +186,7 @@ If you installed hooks, start a new agent session. Run the health check in your 
 brot doctor
 ```
 
-`brot doctor` reports database health, hook declarations, consent, and recent events. On a machine with no database yet, it says `no database at <path> yet: brot creates it on first use, or run 'brot doctor --fix'`, still lists the hooks per harness, and creates nothing. Its attribution summary covers seven days across the machine. [Verify the current agent shell](docs/setup.md#check-the-current-agent-shell) with a disposable registration. After upgrading `brot`, run `brot doctor --fix` once to apply any schema migration.
+`brot doctor` reports database health, hook declarations, consent, and recent events. On a machine with no database yet, it says `no database at <path> yet: run 'brot doctor --fix' to create it; hooks record nothing until it exists`, still lists the hooks per harness (their declaration and trust, with no event counts), and creates nothing. Its attribution summary covers seven days across the machine. [Verify the current agent shell](docs/setup.md#check-the-current-agent-shell) with a disposable registration. After upgrading `brot`, run `brot doctor --fix` once to apply any schema migration.
 
 ---
 

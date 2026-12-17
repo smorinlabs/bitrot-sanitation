@@ -1464,6 +1464,51 @@ fn doctor_reports_hook_sections_in_every_format() {
     assert!(!h.ok(&["brot", "doctor"]).contains("note: machine-wide"));
 }
 
+/// Final review W3: with no database, the table shows no event counts and
+/// no "start a new session" advice, which would be measurements of
+/// nothing; a declared harness is told to create the database first.
+#[test]
+fn doctor_without_database_shows_no_event_measurements() {
+    use bitrot_sanitation_core::harness_config::{Declaration, HookConfig, HookSource, Trust};
+    use bitrot_sanitation_core::model::Harness as H;
+    let mut h = doctor_scenario();
+    h.harness_config.set(
+        H::ClaudeCode,
+        HookConfig {
+            declaration: Declaration::Declared,
+            reason: None,
+            sources: vec![HookSource {
+                path: "/c/plugin/hooks.json".to_owned(),
+                plugin: Some("brot@t4".to_owned()),
+                version: Some("0.3.0".to_owned()),
+                events: Vec::new(),
+                trust: Trust::Trusted,
+                trust_reason: "enabled".to_owned(),
+            }],
+            read: Vec::new(),
+            plugin_files_read: 0,
+            hooks_disabled: None,
+        },
+    );
+    h.schema_behind = Some(0);
+    let out = h.ok(&["brot", "doctor"]);
+    assert!(out.contains("  no events recorded yet\n"), "{out}");
+    assert!(out.contains("  claude-code  declared, trusted\n"), "{out}");
+    assert!(
+        out.contains("    from /c/plugin/hooks.json (plugin brot@t4 0.3.0): trusted; enabled\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "    to do: run 'brot doctor --fix' first; hooks record nothing until the database exists\n"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("no event seen"), "{out}");
+    assert!(!out.contains("24h:"), "{out}");
+    assert!(!out.contains("start a new"), "{out}");
+}
+
 /// Review G6, G3: values from a database row or a file reach the terminal
 /// without control characters; `disableAllHooks` shows on the harness line.
 #[test]
@@ -1574,7 +1619,7 @@ fn doctor_reports_a_schema_behind_and_fix_migrates() {
     );
     h.schema_behind = Some(0);
     assert!(h.ok(&["brot", "doctor"]).starts_with(
-        "no database at /Users/s/.local/share/brot/brot.db yet: brot creates it on first use, or run 'brot doctor --fix'\n"
+        "no database at /Users/s/.local/share/brot/brot.db yet: run 'brot doctor --fix' to create it; hooks record nothing until it exists\n"
     ));
     assert_eq!(action_count(&h), n);
     h.schema_behind = Some(1);

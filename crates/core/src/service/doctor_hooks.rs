@@ -237,12 +237,18 @@ fn consent_advice(h: Harness, sources: &[HookSource]) -> String {
     }
 }
 
+/// The advice for a declared harness on a machine with no database: there
+/// are no events to measure, so no event-derived advice (final review W3).
+const NO_DATABASE_ADVICE: &str =
+    "run 'brot doctor --fix' first; hooks record nothing until the database exists";
+
 fn advice(
     h: Harness,
     config: &HookConfig,
     trust: Option<Trust>,
     events: usize,
     errors: usize,
+    measured: bool,
 ) -> Vec<String> {
     let name = display(h);
     let mut out = Vec::new();
@@ -277,7 +283,9 @@ fn advice(
             }
         }
     }
-    if config.declaration == Declaration::Declared && events == 0 {
+    if config.declaration == Declaration::Declared && !measured {
+        out.push(NO_DATABASE_ADVICE.to_owned());
+    } else if config.declaration == Declaration::Declared && events == 0 {
         out.push(format!(
             "no event in the last {}; start a new {name} session to check that the hook fires",
             window_label(FIRING_WINDOW)
@@ -337,7 +345,7 @@ fn hooks_section(
                 declaration: config.declaration,
                 declaration_reason: config.reason.clone(),
                 trust,
-                advice: advice(h, &config, trust, events, errors),
+                advice: advice(h, &config, trust, events, errors, events_note.is_none()),
                 sources: config.sources,
                 read: config.read,
                 plugin_files_read: config.plugin_files_read,
@@ -743,6 +751,38 @@ mod tests {
                 assert_eq!(e.declaration_reason, reason, "{h} {state}");
                 assert_eq!(e.advice.first(), Some(&first), "{h} {state}");
             }
+        }
+    }
+
+    /// Final review W3: with no database there are no events to measure,
+    /// so no event-derived advice; a declared harness is told to create the
+    /// database first, and its trust advice is unchanged.
+    #[test]
+    fn without_a_store_declared_hooks_are_told_to_create_the_database() {
+        let port = FakeHarnessConfig::new();
+        port.set(Harness::ClaudeCode, declared(Trust::Trusted));
+        port.set(Harness::Codex, declared(Trust::NotTrusted));
+        let hooks = hooks_without_store(&port, now(), false);
+        assert_eq!(hooks.events_note, Some("no events recorded yet"));
+        let first = "run 'brot doctor --fix' first; hooks record nothing until the database exists";
+        assert_eq!(entry(&hooks, Harness::ClaudeCode).advice, [first]);
+        assert_eq!(
+            entry(&hooks, Harness::Codex).advice,
+            [
+                "trust the hook in Codex: run /hooks in a Codex session",
+                first
+            ]
+        );
+        assert!(
+            entry(&hooks, Harness::Muse).advice[0].starts_with("install the brot plugin"),
+            "an install line is unchanged"
+        );
+        for e in &hooks.harnesses {
+            assert!(
+                e.advice.iter().all(|a| !a.contains("start a new")),
+                "{:?}",
+                e.advice
+            );
         }
     }
 

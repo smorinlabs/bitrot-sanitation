@@ -97,13 +97,17 @@ fn doctor_without_database_still_reports_hooks() {
     let out = String::from_utf8(out).unwrap();
     assert!(
         out.starts_with(&format!(
-            "no database at {} yet: brot creates it on first use, or run 'brot doctor --fix'\n",
+            "no database at {} yet: run 'brot doctor --fix' to create it; hooks record nothing until it exists\n",
             e.db.display()
         )),
         "{out}"
     );
     assert!(out.contains("hooks per harness"), "{out}");
     assert!(out.contains("no events recorded yet"), "{out}");
+    // Final review W3: no event measurements without a database.
+    assert!(!out.contains("no event seen"), "{out}");
+    assert!(!out.contains("24h:"), "{out}");
+    assert!(!out.contains("start a new"), "{out}");
     assert!(!e.db.exists(), "report-only never creates the database");
     assert!(!e.db.parent().unwrap().exists());
 
@@ -184,7 +188,7 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
     // No database yet: reported, and nothing is created.
     let e = Env::new("doctor-missing");
     e.run(&["doctor"]).success().stdout(contains(format!(
-        "no database at {} yet: brot creates it on first use, or run 'brot doctor --fix'",
+        "no database at {} yet: run 'brot doctor --fix' to create it; hooks record nothing until it exists",
         e.db.display()
     )));
     assert!(!e.db.parent().unwrap().exists(), "not even the directory");
