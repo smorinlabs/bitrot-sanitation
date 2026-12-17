@@ -19,7 +19,7 @@ use bitrot_sanitation_core::model::{
     Harness, HookOutcome, Liveness, ObjectRow, RegistrationRow, SessionLinkRow, SessionRow, Source,
     StartSource, Status, StatusUpdate,
 };
-use bitrot_sanitation_core::ports::Ports;
+use bitrot_sanitation_core::ports::{FsPort, Ports};
 use bitrot_sanitation_core::service::hook::{HookHandler, HookPorts, harness_process};
 use bitrot_sanitation_core::service::{HostFacts, Services};
 use bitrot_sanitation_core::store::{InMemoryStore, Store, read, write};
@@ -647,6 +647,36 @@ fn a_hook_revival_of_a_cleaned_object_needs_validation_again() {
     );
     let o = read(&w.store, |r| r.object(o.id)).unwrap().unwrap();
     assert_eq!((o.status, o.needs_validation), (Status::Active, true));
+}
+
+/// Final review W8 (P26 F4): a hook registers a created file that is not
+/// on disk (outside any work tree) like any other, with no problem and no
+/// output beyond what a present file gets; the missing-path note belongs
+/// to `object register` alone, so the hook path adds nothing.
+#[test]
+fn a_hook_registers_a_created_file_missing_from_disk_and_adds_nothing() {
+    let rel = "claude-code/PostToolUse.write-create.json";
+    let present = World::new();
+    present.fs.file(format!("{DEMO}/notes.txt"));
+    let with_file = present.fixture(Harness::ClaudeCode, "post-tool-use", rel);
+
+    let w = World::new();
+    w.fs.dir(DEMO);
+    let missing = w.fixture(Harness::ClaudeCode, "post-tool-use", rel);
+    assert!(
+        w.fs.lstat(Path::new(&format!("{DEMO}/notes.txt")))
+            .unwrap()
+            .is_none(),
+        "the file is not on disk"
+    );
+    let objects = w.objects();
+    assert_eq!(objects.len(), 1, "one object is registered");
+    assert_eq!(objects[0].type_key, "file");
+    assert_eq!(objects[0].status, Status::Active);
+    assert_eq!((missing.outcome, missing.recorded), (HookOutcome::Ok, true));
+    assert_eq!(missing.problem, None, "nothing for hook.log");
+    assert_eq!(missing.output, with_file.output, "no added output");
+    assert_eq!(missing.output, HookOutput::Nothing);
 }
 
 #[test]

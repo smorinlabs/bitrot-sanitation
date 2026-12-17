@@ -673,15 +673,18 @@ fn an_unreadable_config_fails_a_file_write_open_and_logs_no_paths() {
 
 /// P26 F4: the registration note belongs to `object register` only; a hook
 /// that registers a path not on disk still exits 0 with empty stderr.
+/// Final review W8: the test sandbox holds a `.git`, so a file in it is
+/// inside a work tree and the hook would register nothing; the file is
+/// put outside the repository instead, so the hook does register it.
 #[test]
 fn hook_registration_of_missing_path_stays_silent() {
     let env = Env::new("hook-missing").with_db();
-    let file = env.dir.join("scratch/not-yet.txt");
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let outside = outside_any_work_tree("hook-missing");
+    let file = outside.join("not-yet.txt");
     assert!(!file.exists());
     let payload = serde_json::json!({
         "session_id": "s-1",
-        "cwd": env.dir,
+        "cwd": outside,
         "tool_name": "Write",
         "tool_input": {"file_path": file},
         "tool_response": {"type": "create"},
@@ -692,6 +695,36 @@ fn hook_registration_of_missing_path_stays_silent() {
     );
     assert!(out.stderr.is_empty());
     assert_eq!(env.rows(), [row("claude-code", "post-tool-use", "ok")]);
+    let objects: i64 = Connection::open(&env.db)
+        .unwrap()
+        .query_row("SELECT count(*) FROM objects", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(objects, 1, "the hook registered the missing path");
+    std::fs::remove_dir_all(&outside).unwrap();
+}
+
+/// A new directory outside this repository and outside any session
+/// scratchpad (`/tmp/claude-*`, which the hook never registers in).
+fn outside_any_work_tree(label: &str) -> PathBuf {
+    let tmp = std::env::temp_dir();
+    let base = if tmp.to_string_lossy().contains("/tmp/claude-") {
+        PathBuf::from("/var/tmp")
+    } else {
+        tmp
+    };
+    let dir = base.join(format!(
+        "brot-{label}-{}-{}",
+        std::process::id(),
+        jiff::Timestamp::now().as_nanosecond()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = std::fs::canonicalize(&dir).unwrap();
+    assert!(
+        dir.ancestors().skip(1).all(|a| !a.join(".git").exists()),
+        "{} is inside a work tree",
+        dir.display()
+    );
+    dir
 }
 
 /// A `brot hook` child with stdin piped and held open by the test.
