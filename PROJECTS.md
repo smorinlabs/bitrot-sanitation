@@ -1090,7 +1090,7 @@ $ brot hook claude-code session-end < tests/fixtures/hooks/claude-code/SessionEn
 - [x] [P26-T09] `doctor --fix` words a creation as a creation (F9)
 - [x] [P26-T10] Docs, `CONFORMANCE.md`, version `0.10.0`
 - [x] [P26-T11] Companion plugin v0.3.0 (separate repo; released 2026-12-17, tag `v0.3.0`; brot `v0.10.0` tagged on the PR #49 merge)
-- [x] Regression Test Status (`just all`: 1272 passed on the merged head; slow suite 144 passed with `PATH=/usr/bin:$PATH`)
+- [x] Regression Test Status (`just all`: 1272 passed on the merged head; slow suite 144 passed before the PR review fixes, with `PATH=/usr/bin:$PATH`)
 
 ### Deliverable
 ```sh
