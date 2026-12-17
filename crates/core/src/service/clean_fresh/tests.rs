@@ -253,7 +253,7 @@ fn ts04_a_dry_run_reports_the_correction_and_writes_nothing() {
     let before = w.snapshot();
     let e = w.fresh(id, true).unwrap_err();
     assert_eq!(e.code.as_str(), "BROT502");
-    assert!(e.message.contains("dry run"), "{e:?}");
+    assert!(e.message.contains("nothing was written"), "{e:?}");
     assert_eq!(w.snapshot(), before);
 }
 

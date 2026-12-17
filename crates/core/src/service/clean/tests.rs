@@ -1987,3 +1987,110 @@ fn p22_ts03_pipeline_enforces_all_five_policies() {
     );
     assert_eq!(w.row(hard_id).status, Status::Active);
 }
+
+impl World {
+    /// A `type_key` object at `input`, its locator as `canonicalize` makes it.
+    fn insert_canonical(&self, type_key: &str, input: &str, status: Status) -> ObjectId {
+        let loc = self
+            .types
+            .get(type_key)
+            .unwrap()
+            .canonicalize(&RawLocator::new(input, "/w"), &self.cw.ports())
+            .unwrap();
+        store::write(&*self.store, |tx| {
+            tx.insert_object(&NewObject {
+                type_key: loc.type_key.to_owned(),
+                subtype: loc.subtype.clone(),
+                locator_key: loc.key.clone(),
+                locator_json: loc.json(),
+                status,
+                needs_validation: false,
+                status_reason: "seeded".to_owned(),
+                now: "2026-01-01T00:00:00Z".to_owned(),
+            })
+        })
+        .unwrap()
+    }
+}
+
+/// P26 F3: a registered file that vanished is recorded as gone, and the
+/// message does not send the caller to a clean that can only fail.
+#[test]
+fn vanished_file_message_has_no_rerun_advice() {
+    let w = World::new();
+    let id = w.insert_canonical("file", "/w/tree/a", Status::Active);
+    w.cw.fs.remove("/w/tree/a");
+    let f = Flags {
+        yes: true,
+        ..Flags::default()
+    };
+    let e = w.clean_one(id, &f).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT502", "{e:?}");
+    assert!(
+        e.message
+            .ends_with("recorded as gone; there is nothing left to clean"),
+        "{e:?}"
+    );
+    assert!(!e.message.contains("run the clean again"), "{e:?}");
+    assert!(e.hint.is_none(), "{e:?}");
+    assert_eq!(w.row(id).status, Status::Gone);
+}
+
+/// P26 F3: the dry run says what a clean would record and writes nothing.
+#[test]
+fn vanished_file_dry_run_writes_nothing() {
+    let w = World::new();
+    let id = w.insert_canonical("file", "/w/tree/a", Status::Active);
+    w.cw.fs.remove("/w/tree/a");
+    let before = w.snapshot();
+    let e = w.clean_one(id, &dry()).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT502", "{e:?}");
+    assert!(
+        e.message
+            .ends_with("a clean would record it as gone; nothing was written"),
+        "{e:?}"
+    );
+    assert_eq!(w.snapshot(), before);
+    assert_eq!(w.row(id).status, Status::Active);
+}
+
+/// P26 F3: a second clean of a file recorded as gone says so plainly.
+#[test]
+fn second_clean_of_gone_file_says_already_gone() {
+    let w = World::new();
+    let id = w.insert_canonical("file", "/w/tree/a", Status::Active);
+    w.cw.fs.remove("/w/tree/a");
+    assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT502");
+    let e = w.clean_one(id, &Flags::default()).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT503", "{e:?}");
+    assert_eq!(e.message, "obj_1 is already gone; nothing to clean");
+}
+
+/// P26 F3: a `gone` cloud object keeps its `mark-cleaned` way out (P09-T10).
+#[test]
+fn gone_cloud_keeps_mark_cleaned_hint() {
+    let w = World::new();
+    let id = w.insert_canonical("cloud", "gcp/p/r/t/x", Status::Gone);
+    store::write(&*w.store, |tx| {
+        tx.set_commands(
+            id,
+            &crate::model::ObjectCommands {
+                delete_command: Some(r#"["/bin/echo","delete"]"#.to_owned()),
+                check_command: Some(r#"["/usr/bin/true"]"#.to_owned()),
+                check_timeout_ms: None,
+            },
+            "2026-01-01T00:00:01Z",
+        )
+    })
+    .unwrap();
+    let e = w.clean_one(id, &Flags::default()).unwrap_err();
+    assert_eq!(e.code.as_str(), "BROT503", "{e:?}");
+    assert_eq!(e.message, "obj_1 is gone");
+    assert_eq!(
+        e.hint.as_deref(),
+        Some(
+            "if it still exists, run 'brot object mark-cleaned obj_1': it runs the check \
+             command again, and an answer of exists makes it active again"
+        )
+    );
+}

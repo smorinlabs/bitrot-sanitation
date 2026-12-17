@@ -268,8 +268,21 @@ impl Services<'_> {
             } else {
                 None
             };
+            // A live file or directory found missing leaves nothing to
+            // clean: a second clean could only refuse (P26 F3).
+            let vanished = status == Status::Gone
+                && matches!(row.type_key.as_str(), "file" | "directory")
+                && matches!(row.status, Status::Active | Status::Blocked | Status::Ready);
             if dry_run {
-                return Err(stale(format!("{what}; dry run: nothing was written")));
+                return Err(stale(if vanished {
+                    format!(
+                        "{}: it is gone ({reason}); a clean would record it as gone; \
+                         nothing was written",
+                        row.id
+                    )
+                } else {
+                    format!("{what}; dry run: nothing was written")
+                }));
             }
             self.correct(
                 row,
@@ -278,7 +291,14 @@ impl Services<'_> {
                 (status, &reason),
                 needs_validation,
             )?;
-            return Err(stale(format!("{what}; corrected, run the clean again")));
+            return Err(stale(if vanished {
+                format!(
+                    "{}: it is gone ({reason}); recorded as gone; there is nothing left to clean",
+                    row.id
+                )
+            } else {
+                format!("{what}; corrected, run the clean again")
+            }));
         }
         if blockers_changed && !dry_run {
             let now = self.now();

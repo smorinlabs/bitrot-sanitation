@@ -173,6 +173,36 @@ fn ts16_object_clean_on_a_gone_worktree_that_git_lists_runs_the_stale_entry_plan
     assert!(!listed(&repo), "the stale entry is removed");
 }
 
+/// P26 F3: an `active` worktree whose directory vanished while git still
+/// lists it is corrected to `gone` with the advice to clean again (unlike a
+/// vanished file), because the second clean does prune the stale entry.
+#[test]
+fn stale_gone_worktree_still_prunes() {
+    let lab = Lab::new("st-stale-prune");
+    let repo = support::repo::Repo::init("st-stale-prune-repo");
+    repo.add_bare_remote("origin");
+    repo.push("origin", "main");
+    let wt = repo.add_worktree("wt", "topic");
+    support::repo::git(&wt, &["push", "-q", "-u", "origin", "topic"]);
+    let id = lab.register_path(&wt, "worktree");
+    std::fs::remove_dir_all(&wt).unwrap();
+    let o = lab.run(&["object", "clean", &id]);
+    o.assert_code(5, "BROT502");
+    assert!(
+        o.stderr.contains("corrected, run the clean again"),
+        "{}",
+        o.text()
+    );
+    assert_eq!(lab.status(&id), "gone");
+    let o = allowed(&lab, &["object", "clean", &id]);
+    assert!(o.stdout.contains("cleaned"), "{}", o.text());
+    assert_eq!(lab.status(&id), "cleaned");
+    let listed = support::repo::git(&repo.path, &["worktree", "list", "--porcelain"])
+        .lines()
+        .any(|l| l == format!("worktree {}", wt.display()));
+    assert!(!listed, "the stale entry is removed");
+}
+
 /// Step 2b: a stored `gone` worktree that `locate` finds present again is
 /// corrected to `active` with `needs_validation` set and refused with
 /// `BROT502`; nothing is removed.
