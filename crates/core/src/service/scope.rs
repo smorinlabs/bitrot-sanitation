@@ -41,6 +41,11 @@ pub const UNATTRIBUTED_LABEL: &str = "registered outside any session; verify bef
 /// Label for objects that arrived by `db import` with no local registration.
 pub const IMPORTED_LABEL: &str = "imported; verify before cleanup";
 
+/// Label for objects that need validation with no low-trust registration
+/// and no import to explain it, for example a human-registered object
+/// stored as gone that was found present again.
+pub const RECHECK_LABEL: &str = "needs validation; verify before cleanup";
+
 /// One object awaiting validation, as `blocker list` shows it (FR-OBJ-5c).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ValidationItem {
@@ -49,7 +54,8 @@ pub struct ValidationItem {
     /// The object.
     #[serde(flatten)]
     pub object: super::ObjectSummary,
-    /// [`VALIDATION_LABEL`], [`UNATTRIBUTED_LABEL`], or [`IMPORTED_LABEL`].
+    /// [`VALIDATION_LABEL`], [`UNATTRIBUTED_LABEL`], [`IMPORTED_LABEL`], or
+    /// [`RECHECK_LABEL`].
     pub label: &'static str,
 }
 
@@ -201,11 +207,13 @@ impl Services<'_> {
                 .filter(|o| o.needs_validation && o.status.is_outstanding())
                 .map(|o| {
                     let regs = r.registrations(o.id)?;
-                    let (local, _) =
+                    let (local, imported) =
                         super::cloud::registration_provenance(r, o.id, &regs, import.as_ref())?;
                     // Trust is the historical maximum, so a human object
                     // revived by a hook still says `human`; the newest
                     // low-trust registration says why it needs validation.
+                    // Only a registration that came in with an import may
+                    // say `imported`.
                     let label = match local
                         .iter()
                         .rev()
@@ -213,7 +221,8 @@ impl Services<'_> {
                     {
                         Some(Source::Hook) => VALIDATION_LABEL,
                         Some(_) => UNATTRIBUTED_LABEL,
-                        None => IMPORTED_LABEL,
+                        None if imported.is_some() => IMPORTED_LABEL,
+                        None => RECHECK_LABEL,
                     };
                     Ok(ValidationItem {
                         kind: "needs-validation",
@@ -647,8 +656,45 @@ mod tests {
         assert_eq!(labels(&w), vec![VALIDATION_LABEL]);
     }
 
+    /// Export `src` and load it into a new world.
+    fn imported_from(src: &World) -> World {
+        let dump = src.svc().db_export().unwrap();
+        let w = World::new();
+        w.svc()
+            .db_import(&caller_with(Source::Human), &dump)
+            .unwrap();
+        w
+    }
+
+    /// Final review W1: an object whose low-trust registration came in
+    /// with a real `db import` is labelled imported.
     #[test]
-    fn an_object_with_no_hook_or_unattributed_registration_is_labelled_imported() {
+    fn an_object_registered_by_a_hook_elsewhere_and_imported_is_labelled_imported() {
+        let mut src = World::new();
+        src.store = InMemoryStore::with_machine_id("source-machine");
+        register_as(&src, Source::Hook);
+        let w = imported_from(&src);
+        assert_eq!(labels(&w), vec![IMPORTED_LABEL]);
+        assert_eq!(IMPORTED_LABEL, "imported; verify before cleanup");
+    }
+
+    /// Final review W1: a hook registration made here after the import is
+    /// local, so it decides the label.
+    #[test]
+    fn a_local_hook_registration_after_an_import_is_labelled_auto_detected() {
+        let mut src = World::new();
+        src.store = InMemoryStore::with_machine_id("source-machine");
+        register_as(&src, Source::Hook);
+        let w = imported_from(&src);
+        register_as(&w, Source::Hook);
+        assert_eq!(labels(&w), vec![VALIDATION_LABEL]);
+    }
+
+    /// Final review W1: needing validation with no low-trust registration
+    /// and no import (for example a human-registered object stored as
+    /// gone that reappeared) never claims an import.
+    #[test]
+    fn needing_validation_with_no_low_trust_registration_and_no_import_says_recheck() {
         let w = World::new();
         let id = register_as(&w, Source::Human);
         store::write(&w.store, |tx| {
@@ -665,6 +711,7 @@ mod tests {
             )
         })
         .unwrap();
-        assert_eq!(labels(&w), vec![IMPORTED_LABEL]);
+        assert_eq!(labels(&w), vec![RECHECK_LABEL]);
+        assert_eq!(RECHECK_LABEL, "needs validation; verify before cleanup");
     }
 }

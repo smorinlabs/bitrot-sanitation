@@ -59,7 +59,8 @@ pub use liveness::{Adopted, DEFAULT_STALE_AFTER, LinkKind, LivenessReport, Sessi
 pub use quarantine::{HeldItem, PurgeReport, PurgeRequest};
 pub use recover::Recovered;
 pub use scope::{
-    CleanupState, Hint, IMPORTED_LABEL, UNATTRIBUTED_LABEL, VALIDATION_LABEL, ValidationItem,
+    CleanupState, Hint, IMPORTED_LABEL, RECHECK_LABEL, UNATTRIBUTED_LABEL, VALIDATION_LABEL,
+    ValidationItem,
 };
 
 /// Facts about this machine and binary, recorded on every action

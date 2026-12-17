@@ -225,6 +225,14 @@ fn ts16_object_clean_on_a_gone_worktree_found_present_again() {
     assert_eq!(lab.status(&id), "active");
     assert!(lab.needs_validation(&id));
     assert!(wt.join(".git").is_file(), "nothing is removed");
+    // Final review W1: an agent registered it and nothing was imported, so
+    // the validation label claims neither.
+    let listed = lab.ok(&["blocker", "list", "--all"]).stdout;
+    assert!(
+        listed.contains("needs validation; verify before cleanup"),
+        "{listed}"
+    );
+    assert!(!listed.contains("imported"), "{listed}");
 }
 
 /// `object restore`: `BROT301` (no `held` row) for `active`, `blocked`,
