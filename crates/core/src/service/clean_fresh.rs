@@ -268,21 +268,42 @@ impl Services<'_> {
             } else {
                 None
             };
-            // A live file or directory found missing leaves nothing to
-            // clean: a second clean could only refuse (P26 F3).
-            let vanished = status == Status::Gone
-                && matches!(row.type_key.as_str(), "file" | "directory")
-                && matches!(row.status, Status::Active | Status::Blocked | Status::Ready);
+            // A live object found missing leaves nothing to clean when stage
+            // 1 would refuse it as `gone`: a second clean could only refuse
+            // (P26 F3, U1). Stage 1's own decision answers, so the two never
+            // disagree (a worktree git still lists stays cleanable). A
+            // listing that cannot be read is not that refusal.
+            let refused = (status == Status::Gone
+                && matches!(row.status, Status::Active | Status::Blocked | Status::Ready))
+            .then(|| {
+                let corrected = ObjectRow {
+                    status: Status::Gone,
+                    ..row.clone()
+                };
+                super::clean::stage1(&corrected, t, &stored, deps.check.git, deps.check.at).err()
+            })
+            .flatten()
+            .filter(|e| e.code == ErrorCode::NotCleanable);
+            let refused_any = refused.is_some();
+            // A cloud object with a check command keeps stage 1's way out
+            // (`mark-cleaned`, P09-T10); no other hint carries over.
+            let hint = refused
+                .filter(|_| super::cloud::has_check(row))
+                .and_then(|e| e.hint);
+            let vanished = |message: String| match &hint {
+                Some(h) => stale(message).with_hint(h.clone()),
+                None => stale(message),
+            };
             if dry_run {
-                return Err(stale(if vanished {
-                    format!(
+                return Err(if refused_any {
+                    vanished(format!(
                         "{}: it is gone ({reason}); a clean would record it as gone; \
                          nothing was written",
                         row.id
-                    )
+                    ))
                 } else {
-                    format!("{what}; dry run: nothing was written")
-                }));
+                    stale(format!("{what}; dry run: nothing was written"))
+                });
             }
             self.correct(
                 row,
@@ -291,14 +312,14 @@ impl Services<'_> {
                 (status, &reason),
                 needs_validation,
             )?;
-            return Err(stale(if vanished {
-                format!(
+            return Err(if refused_any {
+                vanished(format!(
                     "{}: it is gone ({reason}); recorded as gone; there is nothing left to clean",
                     row.id
-                )
+                ))
             } else {
-                format!("{what}; corrected, run the clean again")
-            }));
+                stale(format!("{what}; corrected, run the clean again"))
+            });
         }
         if blockers_changed && !dry_run {
             let now = self.now();

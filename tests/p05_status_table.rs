@@ -186,6 +186,17 @@ fn stale_gone_worktree_still_prunes() {
     support::repo::git(&wt, &["push", "-q", "-u", "origin", "topic"]);
     let id = lab.register_path(&wt, "worktree");
     std::fs::remove_dir_all(&wt).unwrap();
+    // P26 U1: the dry run keeps its own text and writes nothing.
+    let before = lab.snapshot();
+    let o = lab.run(&["object", "clean", &id, "--dry-run"]);
+    o.assert_code(5, "BROT502");
+    assert!(
+        o.stderr.contains("dry run: nothing was written"),
+        "{}",
+        o.text()
+    );
+    assert!(!o.stderr.contains("nothing left to clean"), "{}", o.text());
+    lab.snapshot().assert_same(&before, "the dry run");
     let o = lab.run(&["object", "clean", &id]);
     o.assert_code(5, "BROT502");
     assert!(
@@ -201,6 +212,74 @@ fn stale_gone_worktree_still_prunes() {
         .lines()
         .any(|l| l == format!("worktree {}", wt.display()));
     assert!(!listed, "the stale entry is removed");
+}
+
+/// P26 U1: the stale correction of a live object that stage 1 would then
+/// refuse says there is nothing left to clean, with a dry run first that
+/// says what a clean would record and writes nothing; the rerun is the
+/// stage-1 `BROT503` refusal `rerun_needle` names.
+fn vanished_says_nothing_left(lab: &Lab, id: &str, rerun_needle: &str) {
+    let before = lab.snapshot();
+    let o = lab.run(&["object", "clean", id, "--dry-run"]);
+    o.assert_code(5, "BROT502");
+    assert!(
+        o.stderr.contains(&format!(
+            "{id}: it is gone (found missing by object clean); a clean would record it as \
+             gone; nothing was written"
+        )),
+        "{}",
+        o.text()
+    );
+    assert!(!o.stderr.contains("hint:"), "{}", o.text());
+    lab.snapshot().assert_same(&before, "the dry run");
+    assert_eq!(lab.status(id), "active");
+    let o = lab.run(&["object", "clean", id]);
+    o.assert_code(5, "BROT502");
+    assert!(
+        o.stderr.contains(&format!(
+            "{id}: it is gone (found missing by object clean); recorded as gone; there is \
+             nothing left to clean"
+        )),
+        "{}",
+        o.text()
+    );
+    assert!(!o.stderr.contains("run the clean again"), "{}", o.text());
+    assert!(!o.stderr.contains("hint:"), "{}", o.text());
+    assert_eq!(lab.status(id), "gone");
+    let o = lab.run(&["object", "clean", id]);
+    o.assert_code(5, "BROT503");
+    assert!(o.stderr.contains(rerun_needle), "{}", o.text());
+}
+
+/// P26 U1: a worktree removed with `git worktree remove` is no longer
+/// listed, so stage 1 refuses it once it is `gone`: nothing left to clean.
+#[test]
+fn stale_removed_worktree_says_nothing_left() {
+    let lab = Lab::new("st-wt-removed");
+    let repo = support::repo::Repo::init("st-wt-removed-repo");
+    repo.add_bare_remote("origin");
+    repo.push("origin", "main");
+    let wt = repo.add_worktree("wt", "topic");
+    support::repo::git(&wt, &["push", "-q", "-u", "origin", "topic"]);
+    let id = lab.register_path(&wt, "worktree");
+    repo.git(&["worktree", "remove", wt.to_str().unwrap()]);
+    vanished_says_nothing_left(&lab, &id, "git no longer lists it");
+}
+
+/// P26 U1: a deleted branch is `gone` and stage 1 refuses it: nothing left
+/// to clean.
+#[test]
+fn stale_deleted_branch_says_nothing_left() {
+    let lab = Lab::new("st-branch-deleted");
+    let repo = support::repo::Repo::init("st-branch-deleted-repo");
+    repo.add_bare_remote("origin");
+    repo.push("origin", "main");
+    repo.git(&["branch", "done"]);
+    repo.push("origin", "done");
+    let repo_s = repo.path.to_str().unwrap().to_owned();
+    let id = lab.register("done", "branch", &["--repo", &repo_s]);
+    repo.git(&["branch", "-D", "done"]);
+    vanished_says_nothing_left(&lab, &id, "is recorded as gone; nothing to clean");
 }
 
 /// Step 2b: a stored `gone` worktree that `locate` finds present again is

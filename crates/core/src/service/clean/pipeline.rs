@@ -26,7 +26,7 @@ use crate::model::{
     BlockerId, BlockerState, NewQuarantineItem, ObjectId, ObjectRow, QuarantineItemId,
     QuarantineState, Source, Status,
 };
-use crate::ports::{CleanPorts, EvalPorts, LockMode, LockName};
+use crate::ports::{CleanPorts, EvalPorts, FsAtPort, GitRunPort, LockMode, LockName};
 use crate::service::clean_tx::ClaimSpec;
 use crate::service::{CleanRequest, Fresh, FreshDeps, Services, require_object};
 use crate::store::{self, StoreRead};
@@ -95,6 +95,57 @@ fn claim_refused(message: String) -> BrotError {
 
 pub(super) fn signal(code: ErrorCode, what: &str) -> BrotError {
     BrotError::new(code, format!("interrupted; {what}"))
+}
+
+/// Stage 1's decision (§9.4): whether the pipeline takes `row` in its
+/// stored status. Stage 2 asks it of a `gone` correction too, so the two
+/// can never disagree about what a second clean would do (P26 U1).
+pub(in crate::service) fn stage1(
+    row: &ObjectRow,
+    t: &dyn ObjectType,
+    stored: &Locator,
+    git: &dyn GitRunPort,
+    at: &dyn FsAtPort,
+) -> Result<(), BrotError> {
+    let id = row.id;
+    match row.status {
+        Status::Active | Status::Blocked | Status::Ready => Ok(()),
+        Status::Cleaning => Err(claim_refused(format!(
+            "{id} is being cleaned, or a clean of it stopped; run 'brot doctor --fix --object {id}'"
+        ))),
+        Status::Gone if t.key() == "worktree" => {
+            let field = |k: &str| stored.fields.get(k).map(Path::new);
+            let (Some(repo), Some(path)) = (field("repo"), field("path")) else {
+                return Err(not_cleanable(format!("{id} is gone")));
+            };
+            // One matcher for every caller; "cannot tell" refuses with
+            // its own error and is never read as "not listed".
+            match crate::clean::git::worktree_listing(repo, path, git, at) {
+                crate::clean::git::Listing::Listed => Ok(()),
+                crate::clean::git::Listing::NotListed => Err(not_cleanable(format!(
+                    "{id} is gone and git no longer lists it"
+                ))),
+                crate::clean::git::Listing::CannotTell(e) => Err(e),
+            }
+        }
+        // A way out for one wrongly marked gone (P09-T10).
+        Status::Gone if crate::service::cloud::has_check(row) => {
+            Err(not_cleanable(format!("{id} is gone")).with_hint(format!(
+                "if it still exists, run 'brot object mark-cleaned {id}': it runs the check \
+                 command again, and an answer of exists makes it active again"
+            )))
+        }
+        Status::Quarantined => Err(not_cleanable(format!(
+            "{id} is quarantined; restore it ('brot object restore {id}') or purge it"
+        ))),
+        Status::Gone => Err(
+            not_cleanable(format!("{id} is recorded as gone; nothing to clean"))
+                .with_hint("if it is back on disk, register it again"),
+        ),
+        other => Err(not_cleanable(format!(
+            "{id} is {other} and cannot be cleaned"
+        ))),
+    }
 }
 
 /// One object's run, with everything the stages share.
@@ -366,46 +417,7 @@ impl Run<'_, '_> {
         t: &dyn ObjectType,
         stored: &Locator,
     ) -> Result<(), BrotError> {
-        let id = row.id;
-        match row.status {
-            Status::Active | Status::Blocked | Status::Ready => Ok(()),
-            Status::Cleaning => Err(claim_refused(format!(
-                "{id} is being cleaned, or a clean of it stopped; run 'brot doctor --fix --object {id}'"
-            ))),
-            Status::Gone if t.key() == "worktree" => {
-                let field = |k: &str| stored.fields.get(k).map(Path::new);
-                let (Some(repo), Some(path)) = (field("repo"), field("path")) else {
-                    return Err(not_cleanable(format!("{id} is gone")));
-                };
-                // One matcher for every caller; "cannot tell" refuses with
-                // its own error and is never read as "not listed".
-                match crate::clean::git::worktree_listing(repo, path, self.ports.git, self.ports.at)
-                {
-                    crate::clean::git::Listing::Listed => Ok(()),
-                    crate::clean::git::Listing::NotListed => Err(not_cleanable(format!(
-                        "{id} is gone and git no longer lists it"
-                    ))),
-                    crate::clean::git::Listing::CannotTell(e) => Err(e),
-                }
-            }
-            // A way out for one wrongly marked gone (P09-T10).
-            Status::Gone if crate::service::cloud::has_check(row) => {
-                Err(not_cleanable(format!("{id} is gone")).with_hint(format!(
-                    "if it still exists, run 'brot object mark-cleaned {id}': it runs the check \
-                     command again, and an answer of exists makes it active again"
-                )))
-            }
-            Status::Quarantined => Err(not_cleanable(format!(
-                "{id} is quarantined; restore it ('brot object restore {id}') or purge it"
-            ))),
-            Status::Gone => Err(not_cleanable(format!(
-                "{id} is recorded as gone; nothing to clean"
-            ))
-            .with_hint("if it is back on disk, register it again")),
-            other => Err(not_cleanable(format!(
-                "{id} is {other} and cannot be cleaned"
-            ))),
-        }
+        stage1(row, t, stored, self.ports.git, self.ports.at)
     }
 
     /// Stage 9 (R8.1, P22): enforce the effective `[clean] policy` for the
