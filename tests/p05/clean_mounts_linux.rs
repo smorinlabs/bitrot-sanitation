@@ -26,7 +26,7 @@ mod slow {
     use bitrot_sanitation_core::ports::{FsAtPort, MountPort, OpenDir};
 
     const CHILD: &str = "BROT_S6_CHILD";
-    const NAME: &str = "slow::s6_same_device_bind_mounts_are_detected";
+    const NAME: &str = "clean_mounts_linux::slow::s6_same_device_bind_mounts_are_detected";
     const DONE: &str = "S6-CHILD-ASSERTIONS-PASSED";
 
     #[test]

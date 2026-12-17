@@ -319,7 +319,7 @@ mod slow {
             .map(|w| {
                 Command::new(&exe)
                     .args([
-                        "slow::concurrent_registrations",
+                        "sqlite_store::slow::concurrent_registrations",
                         "--exact",
                         "--ignored",
                         "--nocapture",
