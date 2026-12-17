@@ -82,7 +82,7 @@ pub enum DeleteMode {
     Trash,
     /// Delete outright (after verified capture for files/dirs; no backup ref for worktrees/branches).
     Hard,
-    /// Archive a linked worktree (HEAD backup ref, staged/unstaged patches, untracked files) before removing it.
+    /// Archive a linked worktree (HEAD backup ref, staged/unstaged patches, untracked files except ignored ones) before removing it.
     Archive,
     /// Delete a local branch while retaining a `refs/brot/backup/<id>/<n>` ref for restore.
     BackupRef,

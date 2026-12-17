@@ -407,7 +407,10 @@ pub fn lines(p: &PlanView) -> Vec<String> {
             .flatten()
             .filter(|(k, _)| {
                 let k = k.as_str();
-                k != "effect" && (phrase.is_none() || (k != "root" && k != "path"))
+                k != "effect"
+                    && (phrase.is_none() || (k != "root" && k != "path"))
+                    // The `pin backup refs` line lists them (P26 U4).
+                    && !(name == "GitWorktreeArchive" && k == "backup_refs")
             })
             .map(|(k, v)| match v {
                 Value::String(s) => format!("{k}={s}"),
@@ -936,6 +939,31 @@ mod tests {
                 "archive the worktree (HEAD backup ref, patches, untracked files except ignored ones)"
             )
         );
+    }
+
+    /// P26 U4: the archive effect line does not repeat the backup refs the
+    /// `pin backup refs` line lists; the JSON effect keeps them.
+    #[test]
+    fn archive_effect_line_does_not_repeat_backup_refs() {
+        let archive = serde_json::json!({
+            "effect": "GitWorktreeArchive",
+            "common_dir": "/c",
+            "path": "/w",
+            "head": "aaa",
+            "branch": "refs/heads/topic",
+            "backup_refs": ["refs/brot/backup/1/1 -> aaa"],
+        });
+        let v = view_of(vec![archive.clone()]);
+        assert!(
+            lines(&v).contains(
+                &"  effect: archive the worktree (HEAD backup ref, patches, untracked files \
+                  except ignored ones) (branch=refs/heads/topic, common_dir=/c, head=aaa)"
+                    .to_owned()
+            ),
+            "{:?}",
+            lines(&v)
+        );
+        assert_eq!(v.effects[0]["backup_refs"], archive["backup_refs"]);
     }
 
     #[test]

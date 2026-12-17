@@ -339,7 +339,7 @@ pub enum ModeArg {
     Trash,
     /// Delete outright (files/dirs after verified capture; worktrees/branches without backup)
     Hard,
-    /// Archive a linked worktree (HEAD backup ref, patches, untracked files) before removing it
+    /// Archive a linked worktree (HEAD backup ref, patches, untracked files except ignored ones) before removing it
     Archive,
     /// Delete a local branch while retaining a `refs/brot/backup/<id>/<n>` ref for restore
     BackupRef,
