@@ -104,13 +104,23 @@ git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
 agy plugin install ./bitrot-sanitation-skill/plugins/brot
 ```
 
+### Borg One (`borg1`)
+
+Link the `brot` skill into `~/.borg1/skills` (or `~/.agents/skills`) and add the `[[hooks.*]]` block from [Mode B → Borg One](#borg-one-borg1-1) to `~/.borg1/config.toml`:
+
+```sh
+git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
+mkdir -p ~/.borg1/skills
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.borg1/skills/brot
+```
+
 See [`bitrot-sanitation-skill`'s README](https://github.com/smorinlabs/bitrot-sanitation-skill#readme) for harness-specific upgrade and uninstall commands.
 
 ---
 
 ## Mode B: Hooks Only (No Skill)
 
-Use this mode if you want automatic object tracking, session-start reminders, optional `[guard]` raw-delete interception—and, on Claude Code, Codex, Muse, and OpenCode, subagent lineage and post-compaction reminders (Antigravity does not expose `PostCompact` or subagent hook events)—without loading the `brot` skill into your agent's instructions.
+Use this mode if you want automatic object tracking, session-start reminders, optional `[guard]` raw-delete interception—and, on Claude Code, Codex, Muse, OpenCode, and Borg One, subagent lineage and post-compaction reminders (Antigravity does not expose `PostCompact` or subagent hook events)—without loading the `brot` skill into your agent's instructions.
 
 Every hook command below uses the exact form recognized by `brot doctor` and fails open (exits `0`) if `brot` is missing from `PATH`. See [`hook-contract.md`](hook-contract.md) for the complete event and payload contract.
 
@@ -360,6 +370,31 @@ muse plugins install ./path/to/brot-hooks-only
 muse plugins approve brot
 ```
 
+### Borg One (`borg1`)
+
+Add these hook entries to `~/.borg1/config.toml` (global, always loaded) or `<repo>/.borg1/config.toml` (project-scoped; run `borg1 trust allow` in the repository so it is trusted in `~/.borg1/trust.toml`). Every hook must set `format = "claude"` because Borg One defaults to `"simple"`, and `SessionEnd` uses `matcher = "*"` so child subagent completions (`subagent_complete`) also fire:
+
+```toml
+[[hooks.SessionStart]]
+format = "claude"
+command = "if command -v brot >/dev/null 2>&1; then brot hook borg1 session-start; fi"
+
+[[hooks.SessionEnd]]
+matcher = "*"
+format = "claude"
+command = "if command -v brot >/dev/null 2>&1; then brot hook borg1 session-end; fi"
+
+[[hooks.PreToolUse]]
+matcher = "Bash|Monitor"
+format = "claude"
+command = "if command -v brot >/dev/null 2>&1; then brot hook borg1 pre-tool; fi"
+
+[[hooks.PostToolUse]]
+matcher = "Bash|Write"
+format = "claude"
+command = "if command -v brot >/dev/null 2>&1; then brot hook borg1 post-tool-use; fi"
+```
+
 > **Tip:** In hooks-only mode, hook-registered objects start with `needs_validation` because hooks carry lower trust than explicit calls. Run `brot object validate <id>` before cleaning them, or `brot object validate <id> --keep` to pin an object you want to retain (pinned objects are refused by `brot object clean`).
 
 ---
@@ -384,6 +419,10 @@ ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.claude/skills/b
 # OpenCode (alternative OpenCode-specific skills directory)
 mkdir -p ~/.config/opencode/skills
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.config/opencode/skills/brot
+
+# Borg One
+mkdir -p ~/.borg1/skills
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.borg1/skills/brot
 ```
 
 What changes without hooks:
@@ -430,7 +469,7 @@ brot session list
 
 Under `registrations:`, find the `agent` row and its `brot` session ID, such as `ses_7`. Find the same ID in `brot session list`. The next two columns must match the harness and session ID of the conversation that ran the command. For example, in Codex, expect `codex` and the current thread ID. The `[not verifiable]` message is expected for a custom object.
 
-If the registration has no session ID or points to another session, check which variable reaches the agent's shell. `BROT_SESSION` takes precedence over `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID`, and `ANTIGRAVITY_CONVERSATION_ID`.
+If the registration has no session ID or points to another session, check which variable reaches the agent's shell. `BROT_SESSION` takes precedence over `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, and `BORG1_SESSION_ID`.
 
 ### Check configuration
 

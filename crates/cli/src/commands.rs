@@ -269,6 +269,8 @@ pub enum RuleHarnessArg {
     OpenCode,
     /// Antigravity (`agy`).
     Antigravity,
+    /// Borg One (`borg1`).
+    Borg1,
 }
 
 impl RuleHarnessArg {
@@ -281,6 +283,7 @@ impl RuleHarnessArg {
             RuleHarnessArg::Muse => Harness::Muse,
             RuleHarnessArg::OpenCode => Harness::OpenCode,
             RuleHarnessArg::Antigravity => Harness::Antigravity,
+            RuleHarnessArg::Borg1 => Harness::Borg1,
         }
     }
 }
@@ -367,13 +370,14 @@ user-prompt-submit, are accepted and ignored.
 Events: claude-code, codex, muse: session-start, session-end, pre-tool, post-tool-use, \
 post-tool-use-failure, subagent-start, subagent-stop, post-compact. opencode: \
 session-created, session-forked, execution-ended, session-deleted, pre-tool, tool-after, \
-post-compact. antigravity: session-start, pre-tool, post-tool-use, stop.";
+post-compact. antigravity: session-start, pre-tool, post-tool-use, stop. borg1: \
+session-start, session-end, pre-tool, post-tool-use, post-tool-use-failure.";
 
 /// `brot hook` arguments. Free strings: an unknown harness or event is
 /// handled fail-open by the facade, never rejected by the parser.
 #[derive(Debug, Args)]
 pub struct HookArgs {
-    /// claude-code, codex, muse, opencode, or antigravity
+    /// claude-code, codex, muse, opencode, antigravity, or borg1
     pub harness: String,
     /// The harness event, for example session-start
     pub event: String,

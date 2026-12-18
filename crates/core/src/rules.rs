@@ -541,7 +541,7 @@ impl HarnessSupportStatus {
     }
 }
 
-/// Per-harness support matrix across all five built-in `brot` harnesses.
+/// Per-harness support matrix across all six built-in `brot` harnesses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HarnessMatrix {
     /// Claude Code (`claude`).
@@ -554,16 +554,19 @@ pub struct HarnessMatrix {
     pub opencode: HarnessSupportStatus,
     /// Antigravity (`agy`).
     pub antigravity: HarnessSupportStatus,
+    /// Borg One (`borg1`).
+    pub borg1: HarnessSupportStatus,
 }
 
 impl HarnessMatrix {
-    /// Supported uniformly across all five harnesses.
+    /// Supported uniformly across all six harnesses.
     pub const ALL: Self = Self {
         claude_code: HarnessSupportStatus::Supported,
         codex: HarnessSupportStatus::Supported,
         muse: HarnessSupportStatus::Supported,
         opencode: HarnessSupportStatus::Supported,
         antigravity: HarnessSupportStatus::Supported,
+        borg1: HarnessSupportStatus::Supported,
     };
 
     /// Look up support for a specific harness.
@@ -575,19 +578,21 @@ impl HarnessMatrix {
             Harness::Muse => self.muse,
             Harness::OpenCode => self.opencode,
             Harness::Antigravity => self.antigravity,
+            Harness::Borg1 => self.borg1,
             Harness::Other => HarnessSupportStatus::Unsupported("custom harness"),
         }
     }
 
     /// Iterate `(harness, status)` in canonical order.
     #[must_use]
-    pub const fn entries(self) -> [(Harness, HarnessSupportStatus); 5] {
+    pub const fn entries(self) -> [(Harness, HarnessSupportStatus); 6] {
         [
             (Harness::ClaudeCode, self.claude_code),
             (Harness::Codex, self.codex),
             (Harness::Muse, self.muse),
             (Harness::OpenCode, self.opencode),
             (Harness::Antigravity, self.antigravity),
+            (Harness::Borg1, self.borg1),
         ]
     }
 }
@@ -844,6 +849,7 @@ pub const RULES: &[RuleSpec] = &[
             antigravity: HarnessSupportStatus::Unsupported(
                 "EnterWorktree is specific to Claude Code",
             ),
+            borg1: HarnessSupportStatus::Unsupported("EnterWorktree is specific to Claude Code"),
         },
         since: "0.11.0",
     },
@@ -953,6 +959,7 @@ pub const RULES: &[RuleSpec] = &[
             antigravity: HarnessSupportStatus::Unsupported(
                 "Codex GitHub MCP tool is specific to Codex",
             ),
+            borg1: HarnessSupportStatus::Unsupported("Codex GitHub MCP tool is specific to Codex"),
         },
         since: "0.11.0",
     },
@@ -1277,6 +1284,7 @@ pub const RULES: &[RuleSpec] = &[
             muse: HarnessSupportStatus::Unsupported("apply_patch is specific to Codex"),
             opencode: HarnessSupportStatus::Unsupported("apply_patch is specific to Codex"),
             antigravity: HarnessSupportStatus::Unsupported("apply_patch is specific to Codex"),
+            borg1: HarnessSupportStatus::Unsupported("apply_patch is specific to Codex"),
         },
         since: "0.11.0",
     },
@@ -1535,6 +1543,7 @@ pub const RULES: &[RuleSpec] = &[
             antigravity: HarnessSupportStatus::Unsupported(
                 "ExitWorktree is specific to Claude Code",
             ),
+            borg1: HarnessSupportStatus::Unsupported("ExitWorktree is specific to Claude Code"),
         },
         since: "0.11.0",
     },
@@ -1593,6 +1602,7 @@ pub const RULES: &[RuleSpec] = &[
             antigravity: HarnessSupportStatus::Unsupported(
                 "Codex GitHub MCP tool is specific to Codex",
             ),
+            borg1: HarnessSupportStatus::Unsupported("Codex GitHub MCP tool is specific to Codex"),
         },
         since: "0.11.0",
     },
@@ -1795,6 +1805,7 @@ pub const RULES: &[RuleSpec] = &[
             antigravity: HarnessSupportStatus::Unsupported(
                 "ExitWorktree is specific to Claude Code",
             ),
+            borg1: HarnessSupportStatus::Unsupported("ExitWorktree is specific to Claude Code"),
         },
         since: "0.11.0",
     },
@@ -1944,6 +1955,7 @@ pub const RULES: &[RuleSpec] = &[
             antigravity: HarnessSupportStatus::Unsupported(
                 "Codex GitHub MCP tool is specific to Codex",
             ),
+            borg1: HarnessSupportStatus::Unsupported("Codex GitHub MCP tool is specific to Codex"),
         },
         since: "0.11.0",
     },
@@ -2088,6 +2100,7 @@ pub const RULES: &[RuleSpec] = &[
             muse: HarnessSupportStatus::Unsupported("apply_patch is specific to Codex"),
             opencode: HarnessSupportStatus::Unsupported("apply_patch is specific to Codex"),
             antigravity: HarnessSupportStatus::Unsupported("apply_patch is specific to Codex"),
+            borg1: HarnessSupportStatus::Unsupported("apply_patch is specific to Codex"),
         },
         since: "0.11.0",
     },

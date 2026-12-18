@@ -222,6 +222,8 @@ text_enum!(
         Muse => "muse",
         /// Antigravity.
         Antigravity => "antigravity",
+        /// Borg One.
+        Borg1 => "borg1",
         /// Any other harness.
         Other => "other",
     }

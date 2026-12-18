@@ -2,7 +2,7 @@
 
 **A per-machine cleanup registry and safe-delete CLI for coding-agent sessions.**
 
-Single Rust binary · Bundled SQLite · Zero `unsafe` · Works with **Claude Code**, **Codex**, **Muse**, **OpenCode**, and **Antigravity**
+Single Rust binary · Bundled SQLite · Zero `unsafe` · Works with **Claude Code**, **Codex**, **Muse**, **OpenCode**, **Antigravity**, and **Borg One**
 
 [Why](#why-brot) · [Hooks vs. Skill](#how-hooks-and-the-skill-work-together) · [See It Work](#see-it-work) · [Features](#what-brot-tracks-and-cleans) · [Setup Modes](#choose-your-setup) · [Install](#installation) · [Usage](#common-usage) · [Safety](#why-you-can-trust-it) · [Config](#configuration) · [Docs](#documentation)
 
@@ -141,7 +141,7 @@ You always install the **`brot` CLI**, then pick how you want to connect your co
 
 | Setup | What you get | Best when… |
 |---|---|---|
-| **CLI + Hooks + Skill *(Recommended)*** | Auto-tracking, session-start & post-compaction reminders, optional `[guard]` raw-delete interception, *plus* agent discipline for blockers, `[clean] policy`, restore, and end-of-session reports. | You use Claude Code, Codex, Muse, OpenCode, or Antigravity and want the full workflow. |
+| **CLI + Hooks + Skill *(Recommended)*** | Auto-tracking, session-start & post-compaction reminders, optional `[guard]` raw-delete interception, *plus* agent discipline for blockers, `[clean] policy`, restore, and end-of-session reports. | You use Claude Code, Codex, Muse, OpenCode, Antigravity, or Borg One and want the full workflow. |
 | **CLI + Hooks only** | Silent auto-tracking, session/subagent lineage, reminders, and optional `[guard]` enforcement without adding a skill to your agent's prompt context. | You manage cleanup yourself via CLI or want minimal-prompt guardrails. |
 | **CLI + Skill only** | Agents explicitly register objects, manage blockers, follow `[clean] policy`, and clean/restore only through `brot`—with zero hook setup or harness approval prompts. | Hooks are disabled/restricted, or you use an agent without a hook adapter. |
 | **CLI only** | Local registry, blockers, safe-delete checks, quarantine, and restore from your terminal or scripts. | You want `brot` for manual or scripted workflows. |
@@ -196,6 +196,11 @@ ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.config/opencode
 # Antigravity
 git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
 agy plugin install ./bitrot-sanitation-skill/plugins/brot
+
+# Borg One (link skill, then add the [[hooks.*]] block from docs/setup.md to ~/.borg1/config.toml)
+git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
+mkdir -p ~/.borg1/skills
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.borg1/skills/brot
 ```
 
 **Skill only** (no hooks): clone `bitrot-sanitation-skill` and symlink only `plugins/brot/skills/brot` into your skills directory (e.g., `~/.agents/skills/brot` or `~/.claude/skills/brot`).

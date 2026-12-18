@@ -1094,9 +1094,11 @@ impl LivenessPort for SystemLiveness {
                     Err(e) => Err(io::Error::other(e)),
                 }
             }
-            Harness::ClaudeCode | Harness::Codex | Harness::Antigravity | Harness::Other => {
-                Ok(None)
-            }
+            Harness::ClaudeCode
+            | Harness::Codex
+            | Harness::Antigravity
+            | Harness::Borg1
+            | Harness::Other => Ok(None),
         }
     }
 }

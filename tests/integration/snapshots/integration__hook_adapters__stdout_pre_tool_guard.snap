@@ -13,6 +13,21 @@ expression: rendered
       "reason": "brot pre-tool guard (warn): raw delete targets tracked object obj_1 (file /w/a). Use 'brot object clean obj_1' instead."
     }
   },
+  "borg1": {
+    "block": {
+      "hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": "brot pre-tool guard (blocked): raw delete targets tracked object obj_1 (file /w/a). Use 'brot object clean obj_1' instead."
+      }
+    },
+    "warn": {
+      "hookSpecificOutput": {
+        "additionalContext": "brot pre-tool guard (warn): raw delete targets tracked object obj_1 (file /w/a). Use 'brot object clean obj_1' instead.",
+        "hookEventName": "PreToolUse"
+      }
+    }
+  },
   "claude-code": {
     "block": {
       "hookSpecificOutput": {

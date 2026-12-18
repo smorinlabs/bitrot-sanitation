@@ -8,7 +8,33 @@ use bitrot_sanitation::sqlite::{SqliteStore, latest_version};
 use bitrot_sanitation_core::ErrorCode;
 use rusqlite::Connection;
 
-/// What migration 10 adds, taken away again: turns a fresh database into a v9
+/// What migration 11 changes, taken away again: turns a fresh database into a
+/// v10 one (without `'borg1'` in `sessions.harness`).
+const UNDO_V11: &str = "PRAGMA foreign_keys = OFF; \
+     CREATE TABLE sessions_v10 (\
+       id INTEGER PRIMARY KEY, \
+       harness TEXT NOT NULL CHECK (harness IN ('claude-code','codex','opencode','muse','antigravity','other')), \
+       harness_session_id TEXT NOT NULL, \
+       start_cwd TEXT, \
+       start_source TEXT CHECK (start_source IN ('startup','resume','clear','compact','fork','subagent','unknown')), \
+       transcript_path TEXT, \
+       harness_pid INTEGER, \
+       harness_pid_started TEXT, \
+       liveness TEXT NOT NULL DEFAULT 'active' CHECK (liveness IN ('active','ended','presumed-dead')), \
+       liveness_checked_at TEXT, \
+       end_reason TEXT, \
+       started_at TEXT NOT NULL, \
+       ended_at TEXT, \
+       last_event_at TEXT, \
+       last_fyi_at TEXT, \
+       UNIQUE (harness, harness_session_id)\
+     ) STRICT; \
+     INSERT INTO sessions_v10 SELECT * FROM sessions; \
+     DROP TABLE sessions; \
+     ALTER TABLE sessions_v10 RENAME TO sessions; \
+     PRAGMA foreign_keys = ON;";
+
+/// What migration 10 adds, taken away again: turns a v10 database into a v9
 /// one (without `objects.close_*` columns/indexes and without the widened
 /// `action_log.action` CHECK constraint).
 const UNDO_V10: &str = "PRAGMA foreign_keys = OFF; \
@@ -51,7 +77,7 @@ const UNDO_V10: &str = "PRAGMA foreign_keys = OFF; \
      CREATE INDEX action_log_action_id ON action_log(action, id); \
      PRAGMA foreign_keys = ON;";
 
-/// What migration 9 adds, taken away again: turns a fresh database into a v8
+/// What migration 9 adds, taken away again: turns a v9 database into a v8
 /// one (without `quarantine_items.size_bytes` and `quarantine_items_state_moved`).
 const UNDO_V9: &str =
     "DROP INDEX quarantine_items_state_moved; ALTER TABLE quarantine_items DROP COLUMN size_bytes;";
@@ -59,7 +85,6 @@ const UNDO_V9: &str =
 /// What migration 8 adds, taken away again: turns a v8 database into a v7
 /// one (without `backup_refs` and its indexes).
 const UNDO_V8: &str = "DROP TABLE backup_refs;";
-
 /// What migration 7 changes, taken away again: turns a fresh database into a
 /// v6 one (without `'archive'`, `'backup-ref'`, `'close'` in `clean_claims.mode`).
 const UNDO_V7: &str = "PRAGMA foreign_keys = OFF; \
@@ -161,6 +186,7 @@ fn a_v1_database_upgrades_to_latest() {
     let db = support::fresh_db("v1");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(UNDO_V10).unwrap();
     conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(UNDO_V8).unwrap();
@@ -207,6 +233,7 @@ fn a_v2_database_upgrades_to_v3_with_a_backup() {
     let db = support::fresh_db("v2");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(UNDO_V10).unwrap();
     conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(UNDO_V8).unwrap();
@@ -329,6 +356,7 @@ fn a_v3_database_upgrades_to_v4_with_a_backup() {
     let db = support::fresh_db("v3");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(UNDO_V10).unwrap();
     conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(UNDO_V8).unwrap();
@@ -435,6 +463,7 @@ fn a_v4_database_upgrades_to_v5_with_a_backup() {
     let db = support::fresh_db("v4");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(UNDO_V10).unwrap();
     conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(UNDO_V8).unwrap();
@@ -475,6 +504,7 @@ fn a_v5_database_upgrades_to_v6_preserving_foreign_keys_and_allowing_antigravity
     let db = support::fresh_db("v5");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(UNDO_V10).unwrap();
     conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(UNDO_V8).unwrap();
@@ -596,6 +626,7 @@ fn a_v6_database_upgrades_to_v7_allowing_soft_delete_modes() {
     let db = support::fresh_db("v6");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(UNDO_V10).unwrap();
     conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(UNDO_V8).unwrap();
@@ -681,6 +712,7 @@ fn a_v7_database_upgrades_to_v8_adding_backup_refs() {
     let db = support::fresh_db("v7");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(UNDO_V10).unwrap();
     conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(
@@ -756,6 +788,7 @@ fn a_v8_database_upgrades_to_v9_adding_size_bytes() {
     let db = support::fresh_db("v8");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(UNDO_V10).unwrap();
     conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(
@@ -777,7 +810,7 @@ fn a_v8_database_upgrades_to_v9_adding_size_bytes() {
 
     drop(SqliteStore::open(&db).unwrap());
     assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
-    assert_eq!(latest_version(), 10);
+    assert_eq!(latest_version(), 11);
     let conn = Connection::open(&db).unwrap();
     let columns: Vec<String> = {
         let mut stmt = conn
@@ -839,6 +872,7 @@ fn a_v9_database_upgrades_to_v10_adding_auto_close_metadata() {
     let db = support::fresh_db("v9");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(UNDO_V10).unwrap();
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
@@ -912,6 +946,142 @@ fn a_v9_database_upgrades_to_v10_adding_auto_close_metadata() {
     );
 }
 
+/// Migration 11: a v10 database rebuilds `sessions` to allow `borg1` while
+/// preserving every referencing table, v8–v10 tables/columns, and foreign-key
+/// enforcement, with a v10 backup taken first.
+#[test]
+fn a_v10_database_upgrades_to_v11_preserving_foreign_keys_and_allowing_borg1() {
+    use bitrot_sanitation_core::model::{Harness, StartSource};
+    use bitrot_sanitation_core::store::{self, Store};
+
+    let db = support::fresh_db("v10");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V11).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         INSERT INTO sessions (id, harness, harness_session_id, start_source, started_at)
+           VALUES (1, 'claude-code', 's1', 'startup', '2026-11-01T00:00:00.000Z'),
+                  (2, 'antigravity', 'a1', 'startup', '2026-11-01T00:01:00.000Z');
+         INSERT INTO session_links VALUES (2, 1, 'continues', 'human', 'manual', '2026-11-01T00:02:00.000Z');
+         INSERT INTO objects (
+           id, type, subtype, locator_key, locator_json, status, orphaned,
+           needs_validation, status_checked_at, status_reason, delete_command,
+           check_command, check_timeout_ms, created_at, updated_at,
+           close_verified, close_rule, close_prior_status, close_bypass
+         ) VALUES (
+           1, 'file', NULL, 'file:/w/a', '{\"path\":\"/w/a\"}', 'active', 0,
+           0, '2026-11-01T00:00:00.000Z', 'registered', NULL,
+           NULL, NULL, '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z',
+           'verified', 'close.rm', 'active', 0
+         );
+         INSERT INTO registrations VALUES (1, 1, 1, 'agent', 'argv:brot', '2026-11-01T00:00:00.000Z');
+         INSERT INTO notes VALUES (1, 1, 1, 'keep', '2026-11-01T00:00:00.000Z');
+         INSERT INTO blockers (id, object_id, kind, text, created_by_session, created_at)
+           VALUES (1, 1, 'agent', 'wait', 1, '2026-11-01T00:00:00.000Z');
+         INSERT INTO hook_events VALUES (1, 1, 'claude-code', 'session-start', 'ok', NULL, '2026-11-01T00:00:00.000Z');
+         INSERT INTO action_log (ts, action, object_id, session_id, harness, trust, hostname, machine_id, os_user, brot_version)
+           VALUES ('2026-11-01T00:00:00.000Z', 'clean-hook', 1, 1, 'claude-code', 'hook', 'h',
+                   (SELECT value FROM meta WHERE key = 'machine_id'), 'u', '0.11.0');
+         INSERT INTO clean_claims (object_id, leader_id, prior_status, prior_reason, session_id, mode, created_at)
+           VALUES (1, 1, 'active', 'r', 1, 'archive', '2026-11-01T00:00:00.000Z');
+         INSERT INTO backup_refs (object_id, quarantine_item_id, repo_common_dir, ref_name, sha, created_at)
+           VALUES (1, NULL, '/r/.git', 'refs/brot/backup/1/1', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '2026-11-01T00:00:00.000Z');
+         PRAGMA user_version = 10;",
+    )
+    .unwrap();
+    // Before migration 11, 'borg1' is rejected by the CHECK constraint.
+    assert!(
+        conn.execute(
+            "INSERT INTO sessions (harness, harness_session_id, started_at) VALUES ('borg1', 'b1', 't')",
+            [],
+        )
+        .is_err()
+    );
+    drop(conn);
+
+    let store = SqliteStore::open(&db).unwrap();
+    assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
+    // After migration 11, inserting a Borg One session through the store works.
+    let borg_id = store::write(&store as &dyn Store, |tx| {
+        tx.insert_session(
+            Harness::Borg1,
+            "20261217-160000-abcdef12",
+            StartSource::Startup,
+            "2026-12-17T16:00:00.000Z",
+        )
+    })
+    .unwrap();
+    let sessions = store::read(&store as &dyn Store, |r| r.sessions()).unwrap();
+    assert_eq!(sessions.len(), 3);
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s.id == borg_id && s.harness == Harness::Borg1)
+    );
+    // Foreign keys must stay enabled on the migrated store connection.
+    let bad_fk = store::write(&store as &dyn Store, |tx| {
+        tx.insert_session_link(
+            &bitrot_sanitation_core::model::SessionLinkRow {
+                src: borg_id,
+                dst: bitrot_sanitation_core::model::SessionId(9999),
+                kind: "continues".to_owned(),
+                link_source: "human".to_owned(),
+                rule: "manual".to_owned(),
+            },
+            "2026-12-17T16:00:00.000Z",
+        )
+    });
+    assert!(
+        bad_fk.is_err(),
+        "PRAGMA foreign_keys must remain ON after migration 11"
+    );
+    drop(store);
+
+    let conn = Connection::open(&db).unwrap();
+    let fk_errors: i64 = conn
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(fk_errors, 0);
+    for table in [
+        "session_links",
+        "registrations",
+        "notes",
+        "blockers",
+        "hook_events",
+        "action_log",
+        "clean_claims",
+        "backup_refs",
+    ] {
+        let n: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "{table} row preserved");
+    }
+    let close_meta: (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT close_verified, close_rule FROM objects WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        close_meta,
+        (Some("verified".to_owned()), Some("close.rm".to_owned()))
+    );
+    let backups = support::files_in(&db.parent().unwrap().join("backups"));
+    assert!(
+        backups.iter().any(|b| b
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("brot-v10-")),
+        "{backups:?}"
+    );
+}
 /// P05-TS24: the one-live index refuses a second `pending` or `held` row
 /// for one object at the SQL level, and allows any number of ended ones.
 #[test]
