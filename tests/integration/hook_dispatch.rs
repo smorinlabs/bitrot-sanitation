@@ -934,6 +934,73 @@ fn compaction_and_ignored_events() {
 }
 
 #[test]
+fn claude_code_compaction_keeps_session_and_defers_fyi_to_session_start_compact() {
+    // Existing session: PostCompact stamps last_event_at without advancing
+    // last_fyi_at; SessionStart(source="compact") keeps the original start_source,
+    // advances last_fyi_at, and creates no links.
+    let w = World::new();
+    w.fixture(
+        Harness::ClaudeCode,
+        "session-start",
+        "claude-code/SessionStart.json",
+    );
+    let after_start = w.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(after_start.start_source, Some(StartSource::Startup));
+    assert!(after_start.last_fyi_at.is_some());
+
+    let pc = w.fixture(
+        Harness::ClaudeCode,
+        "post-compact",
+        "claude-code/PostCompact.manual.json",
+    );
+    assert_eq!(pc.outcome, HookOutcome::Ok);
+    assert_eq!(pc.output, HookOutput::Nothing);
+    let after_pc = w.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(after_pc.last_fyi_at, after_start.last_fyi_at);
+    assert!(after_pc.last_event_at.is_some());
+    assert!(w.links().is_empty());
+
+    let ss = w.fixture(
+        Harness::ClaudeCode,
+        "session-start",
+        "claude-code/SessionStart.compact.json",
+    );
+    assert_eq!(ss.outcome, HookOutcome::Ok);
+    let after_ss = w.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(after_ss.start_source, Some(StartSource::Startup));
+    assert!(after_ss.last_fyi_at.is_some());
+    assert_eq!(w.sessions().len(), 1);
+    assert!(w.links().is_empty());
+
+    // Unseen session: PostCompact creates with StartSource::Unknown and leaves
+    // last_fyi_at NULL; SessionStart(source="compact") upgrades start_source to
+    // Compact and stamps last_fyi_at.
+    let w2 = World::new();
+    let pc2 = w2.fixture(
+        Harness::ClaudeCode,
+        "post-compact",
+        "claude-code/PostCompact.manual.json",
+    );
+    assert_eq!(pc2.outcome, HookOutcome::Ok);
+    assert_eq!(pc2.output, HookOutput::Nothing);
+    let s2 = w2.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(s2.start_source, Some(StartSource::Unknown));
+    assert_eq!(s2.last_fyi_at, None);
+
+    let ss2 = w2.fixture(
+        Harness::ClaudeCode,
+        "session-start",
+        "claude-code/SessionStart.compact.json",
+    );
+    assert_eq!(ss2.outcome, HookOutcome::Ok);
+    let s2_after = w2.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(s2_after.start_source, Some(StartSource::Compact));
+    assert!(s2_after.last_fyi_at.is_some());
+    assert_eq!(w2.sessions().len(), 1);
+    assert!(w2.links().is_empty());
+}
+
+#[test]
 fn a_presumed_dead_session_that_acts_again_is_active() {
     let w = World::new();
     w.fixture(

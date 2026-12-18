@@ -24,10 +24,14 @@
 //! - **Session-start context** (FR-STAT-7): a session start renders the
 //!   context from stored rows ([`super::fyi`]) and stamps `last_fyi_at` in
 //!   the same transaction.
-//! - **Post-compaction context** (P21, T4 `SL-04`): `EventKind::Compacted`
-//!   renders tracked objects and blockers from stored rows ([`super::fyi`]),
-//!   stamps `last_fyi_at` on success, skips context fail-open on read failure,
-//!   and never starts a background refresh (`NFR-2`).
+//! - **Post-compaction context** (P21, T4 `SL-04`): renders tracked objects
+//!   and blockers from stored rows ([`super::fyi`]), stamps `last_fyi_at` on
+//!   success, skips context fail-open on read failure, and never starts a
+//!   background refresh (`NFR-2`). Claude Code discards `PostCompact` stdout
+//!   and immediately fires `SessionStart` (`source = "compact"`), so Claude
+//!   Code renders on `SessionStart` (`StartSource::Compact`) while
+//!   `PostCompact` stamps `last_event_at` only; Codex, Muse, and OpenCode
+//!   render on `EventKind::Compacted`.
 //! - **Background refresh** (FR-STAT-6): when `session-start` is in
 //!   `evaluate.triggers` and the scope has a checked blocker to evaluate,
 //!   `after_commit` asks the [`RefreshPort`] to start the detached refresh.
@@ -699,6 +703,34 @@ impl HookHandler<'_> {
         .collect::<Vec<_>>();
         Ok((actor.id, (!note.is_empty()).then(|| note.join("; "))))
     }
+
+    /// Render and stamp post-compaction context (P21, T4 `SL-04`), skipping
+    /// context and `last_fyi_at` fail-open on read failure while keeping
+    /// earlier writes in the transaction.
+    fn apply_post_compact_fyi(
+        tx: &mut dyn StoreTx,
+        sid: SessionId,
+        now: &str,
+    ) -> StoreResult<(HookOutput, Option<String>)> {
+        match super::fyi::post_compact_fyi(tx, sid) {
+            Err(e) => Ok((
+                HookOutput::Nothing,
+                Some(format!("{}: the post-compact context was skipped", e.code)),
+            )),
+            Ok(fyi) => {
+                let newest = fyi
+                    .cleared
+                    .iter()
+                    .filter_map(|i| i.cleared_at.as_deref())
+                    .max();
+                tx.set_last_fyi(sid, newest.filter(|t| *t > now).unwrap_or(now))?;
+                let output = fyi
+                    .render()
+                    .map_or(HookOutput::Nothing, HookOutput::PostCompactContext);
+                Ok((output, None))
+            }
+        }
+    }
 }
 
 impl HookDispatcher for HookHandler<'_> {
@@ -725,7 +757,10 @@ impl HookDispatcher for HookHandler<'_> {
                 } else {
                     None
                 },
-                refresh_enabled: (self.session_start_trigger)(event.cwd.as_deref()),
+                // Compaction re-injects stored state only and never reads
+                // `evaluate.triggers` or starts a background refresh (NFR-2).
+                refresh_enabled: *source != StartSource::Compact
+                    && (self.session_start_trigger)(event.cwd.as_deref()),
             },
             EventKind::ToolUsed { tool } => self.tool_facts(event, tool),
             EventKind::PreToolUse { command, cwd } => {
@@ -752,37 +787,45 @@ impl HookDispatcher for HookHandler<'_> {
         let session = match &event.kind {
             EventKind::SessionStart { source, .. } => {
                 let sid = self.session_start(tx, event, *source, facts, now)?;
-                // The context is rendered after the links, so a `/clear`
-                // continuation already sees its inherited scope (§7).
-                // A context that cannot be rendered must not cost the
-                // session record (FR-SES-6): the context and its stamp are
-                // skipped, and the session writes commit.
-                match super::fyi::session_fyi(tx, sid) {
-                    Err(e) => {
-                        skipped =
-                            Some(format!("{}: the session-start context was skipped", e.code));
-                    }
-                    Ok(fyi) => {
-                        // A clear written after this hook's start time but before
-                        // its transaction is listed now; stamping the later time
-                        // keeps it from being listed again.
-                        let newest = fyi
-                            .cleared
-                            .iter()
-                            .filter_map(|i| i.cleared_at.as_deref())
-                            .max();
-                        tx.set_last_fyi(sid, newest.filter(|t| *t > now).unwrap_or(now))?;
-                        if let Some(text) = fyi.render() {
-                            output = HookOutput::SessionContext(text);
+                if h == Harness::ClaudeCode && *source == StartSource::Compact {
+                    // Claude Code discards `PostCompact` stdout and delivers
+                    // post-compaction context on the immediately following
+                    // `SessionStart` with `source = "compact"` (P21, T4 SL-04);
+                    // never starts a background refresh (NFR-2).
+                    (output, skipped) = Self::apply_post_compact_fyi(tx, sid, now)?;
+                } else {
+                    // The context is rendered after the links, so a `/clear`
+                    // continuation already sees its inherited scope (§7).
+                    // A context that cannot be rendered must not cost the
+                    // session record (FR-SES-6): the context and its stamp are
+                    // skipped, and the session writes commit.
+                    match super::fyi::session_fyi(tx, sid) {
+                        Err(e) => {
+                            skipped =
+                                Some(format!("{}: the session-start context was skipped", e.code));
                         }
-                        refresh = fyi.checked > 0
-                            && matches!(
-                                facts,
-                                HookFacts::Start {
-                                    refresh_enabled: true,
-                                    ..
-                                }
-                            );
+                        Ok(fyi) => {
+                            // A clear written after this hook's start time but before
+                            // its transaction is listed now; stamping the later time
+                            // keeps it from being listed again.
+                            let newest = fyi
+                                .cleared
+                                .iter()
+                                .filter_map(|i| i.cleared_at.as_deref())
+                                .max();
+                            tx.set_last_fyi(sid, newest.filter(|t| *t > now).unwrap_or(now))?;
+                            if let Some(text) = fyi.render() {
+                                output = HookOutput::SessionContext(text);
+                            }
+                            refresh = fyi.checked > 0
+                                && matches!(
+                                    facts,
+                                    HookFacts::Start {
+                                        refresh_enabled: true,
+                                        ..
+                                    }
+                                );
+                        }
                     }
                 }
                 sid
@@ -872,30 +915,20 @@ impl HookDispatcher for HookHandler<'_> {
                 parent.id
             }
             EventKind::Compacted => {
-                // Compaction keeps the session ID (no link), re-injects
-                // bounded tracked-object and blocker context from stored rows
-                // (P21, T4 SL-04), and never starts a background refresh
-                // (NFR-2). A render failure skips context and `last_fyi_at`
-                // while committing `last_event_at`, matching session-start
-                // fail-open semantics.
+                // Compaction keeps the session ID (no link) and never starts
+                // a background refresh (NFR-2).
                 let sid = self
                     .touch(tx, h, &event.session, StartSource::Unknown, false, now)?
                     .id;
-                match super::fyi::post_compact_fyi(tx, sid) {
-                    Err(e) => {
-                        skipped = Some(format!("{}: the post-compact context was skipped", e.code));
-                    }
-                    Ok(fyi) => {
-                        let newest = fyi
-                            .cleared
-                            .iter()
-                            .filter_map(|i| i.cleared_at.as_deref())
-                            .max();
-                        tx.set_last_fyi(sid, newest.filter(|t| *t > now).unwrap_or(now))?;
-                        if let Some(text) = fyi.render() {
-                            output = HookOutput::PostCompactContext(text);
-                        }
-                    }
+                if h != Harness::ClaudeCode {
+                    // Claude Code discards `PostCompact` stdout and fires
+                    // `SessionStart` (`source = "compact"`) immediately after,
+                    // so Claude Code leaves `last_fyi_at` untouched here and
+                    // emits `post_compact_fyi` on that `SessionStart` instead.
+                    // Codex, Muse, and OpenCode emit bounded post-compaction
+                    // context here (P21, T4 SL-04), skipping context fail-open
+                    // on read failure while committing `last_event_at`.
+                    (output, skipped) = Self::apply_post_compact_fyi(tx, sid, now)?;
                 }
                 sid
             }

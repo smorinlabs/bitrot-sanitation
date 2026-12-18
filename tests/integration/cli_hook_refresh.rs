@@ -271,6 +271,53 @@ fn no_refresh_without_the_session_start_trigger() {
 }
 
 #[test]
+fn no_refresh_on_session_start_compact() {
+    // Even with the default `session-start` trigger enabled and an open
+    // checked PR blocker, Claude Code's compaction sequence (`PostCompact`
+    // then `SessionStart(source="compact")`) emits post-compaction context
+    // and never spawns a background refresh (NFR-2).
+    let env = Env::new("refresh-compact").with_pr_blocker();
+    let pc_payload = format!(
+        r#"{{"session_id":"S1","hook_event_name":"PostCompact","trigger":"manual","cwd":"{}"}}"#,
+        env.dir.display()
+    );
+    let pc = env
+        .cmd()
+        .args(["hook", "claude-code", "post-compact"])
+        .write_stdin(pc_payload)
+        .output()
+        .unwrap();
+    assert_eq!(pc.status.code(), Some(0));
+    assert!(pc.stderr.is_empty(), "{pc:?}");
+    assert_eq!(stdout(&pc), "", "PostCompact prints nothing");
+
+    let ss_payload = format!(
+        r#"{{"session_id":"S1","hook_event_name":"SessionStart","source":"compact","cwd":"{}"}}"#,
+        env.dir.display()
+    );
+    let ss = env
+        .cmd()
+        .args(["hook", "claude-code", "session-start"])
+        .write_stdin(ss_payload)
+        .output()
+        .unwrap();
+    assert_eq!(ss.status.code(), Some(0));
+    assert!(ss.stderr.is_empty(), "{ss:?}");
+    let doc: serde_json::Value = serde_json::from_str(stdout(&ss).trim()).unwrap();
+    assert_eq!(doc["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    let ctx = doc["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx.contains("obj_1"), "{ctx}");
+    assert!(ctx.contains("blk_1"), "{ctx}");
+
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(env.gh_calls(), 0, "compaction must never call gh (NFR-2)");
+    assert!(!env.dir.join("state/brot/refresh").exists());
+    assert_eq!(env.blocker_state(), "open");
+}
+
+#[test]
 fn the_child_answers_only_to_the_session_start_trigger() {
     let env = Env::new("refresh-cli").with_pr_blocker();
     env.triggers(r#"["on-demand"]"#);
