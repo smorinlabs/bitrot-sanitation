@@ -32,7 +32,7 @@ pub(crate) fn run(
     config: &Config,
     quiet: bool,
     session_flag: bool,
-) -> Result<Rendered, BrotError> {
+) -> Result<(Rendered, Option<std::sync::Arc<dyn Store>>), BrotError> {
     let facts = (rt.database_facts)();
     let latest = facts.latest;
     let mut created = false;
@@ -78,7 +78,7 @@ pub(crate) fn run(
         } else {
             DoctorReport::unchecked(database)
         };
-        return Ok(Rendered::Doctor(Box::new(report)));
+        return Ok((Rendered::Doctor(Box::new(report)), None));
     };
     let svc = Services {
         store: store.as_ref(),
@@ -120,7 +120,7 @@ pub(crate) fn run(
             assume_lost: a.assume_lost.zip(a.reason.as_deref()),
         },
     )?;
-    Ok(Rendered::Doctor(Box::new(report)))
+    Ok((Rendered::Doctor(Box::new(report)), Some(store)))
 }
 
 fn plural(n: usize, word: &str) -> String {

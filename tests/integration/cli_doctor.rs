@@ -140,7 +140,7 @@ fn doctor_fix_words_creation() {
         .clone();
     let out = String::from_utf8(out).unwrap();
     assert!(
-        out.starts_with("created the database (schema v8)\n"),
+        out.starts_with("created the database (schema v9)\n"),
         "{out}"
     );
     assert!(!out.contains("schema migrated"), "{out}");
@@ -156,10 +156,14 @@ fn doctor_fix_words_creation() {
     assert!(!out.contains("created the database"), "{out}");
     assert_eq!(out.lines().last(), Some("no changes"), "{out}");
 
-    // A v7 database: still a migration.
+    // A v8 database: still a migration.
     Connection::open(&e.db)
         .unwrap()
-        .execute_batch("DROP TABLE backup_refs; PRAGMA user_version = 7;")
+        .execute_batch(
+            "DROP INDEX quarantine_items_state_moved; \
+             ALTER TABLE quarantine_items DROP COLUMN size_bytes; \
+             PRAGMA user_version = 8;",
+        )
         .unwrap();
     let out = e
         .run(&["doctor", "--fix"])
@@ -168,7 +172,7 @@ fn doctor_fix_words_creation() {
         .stdout
         .clone();
     let out = String::from_utf8(out).unwrap();
-    assert!(out.starts_with("schema migrated (v7 → v8)\n"), "{out}");
+    assert!(out.starts_with("schema migrated (v8 → v9)\n"), "{out}");
     assert!(!out.contains("created the database"), "{out}");
 
     // An existing empty schema-v0 file: still a migration.
@@ -182,7 +186,7 @@ fn doctor_fix_words_creation() {
         .stdout
         .clone();
     let out = String::from_utf8(out).unwrap();
-    assert!(out.starts_with("schema migrated (v0 → v8)\n"), "{out}");
+    assert!(out.starts_with("schema migrated (v0 → v9)\n"), "{out}");
     assert!(!out.contains("created the database"), "{out}");
 }
 
@@ -226,6 +230,8 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
              DROP TABLE sessions; \
              ALTER TABLE sessions_v5 RENAME TO sessions; \
              PRAGMA foreign_keys = ON; \
+             DROP INDEX quarantine_items_state_moved; \
+             ALTER TABLE quarantine_items DROP COLUMN size_bytes; \
              DROP TABLE backup_refs; \
              DROP INDEX action_log_action_id; \
              DROP INDEX quarantine_items_one_live; DROP TABLE clean_claims; \
@@ -245,7 +251,7 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
     let (schema, bytes) = (schema_sql(&e.db), std::fs::read(&e.db).unwrap());
 
     e.run(&["doctor"]).success().stdout(
-        "schema behind (v1 → v8); objects were not checked; run 'brot doctor --fix' to migrate\n",
+        "schema behind (v1 → v9); objects were not checked; run 'brot doctor --fix' to migrate\n",
     );
     let out = e
         .run(&["doctor", "-o", "json"])
@@ -271,8 +277,8 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
 
     e.run(&["doctor", "--fix"])
         .success()
-        .stdout(contains("schema migrated (v1 → v8)\n").and(contains("no objects in scope")));
-    assert_eq!(user_version(&e.db), 8);
+        .stdout(contains("schema migrated (v1 → v9)\n").and(contains("no objects in scope")));
+    assert_eq!(user_version(&e.db), 9);
     let backups = support::files_in(&data.join("backups"));
     assert_eq!(backups.len(), 1, "{backups:?}");
     assert!(

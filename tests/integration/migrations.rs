@@ -8,7 +8,12 @@ use bitrot_sanitation::sqlite::{SqliteStore, latest_version};
 use bitrot_sanitation_core::ErrorCode;
 use rusqlite::Connection;
 
-/// What migration 8 adds, taken away again: turns a fresh database into a v7
+/// What migration 9 adds, taken away again: turns a fresh database into a v8
+/// one (without `quarantine_items.size_bytes` and `quarantine_items_state_moved`).
+const UNDO_V9: &str =
+    "DROP INDEX quarantine_items_state_moved; ALTER TABLE quarantine_items DROP COLUMN size_bytes;";
+
+/// What migration 8 adds, taken away again: turns a v8 database into a v7
 /// one (without `backup_refs` and its indexes).
 const UNDO_V8: &str = "DROP TABLE backup_refs;";
 
@@ -113,6 +118,7 @@ fn a_v1_database_upgrades_to_latest() {
     let db = support::fresh_db("v1");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(UNDO_V8).unwrap();
     conn.execute_batch(UNDO_V7).unwrap();
     conn.execute_batch(UNDO_V6).unwrap();
@@ -157,6 +163,7 @@ fn a_v2_database_upgrades_to_v3_with_a_backup() {
     let db = support::fresh_db("v2");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(UNDO_V8).unwrap();
     conn.execute_batch(UNDO_V7).unwrap();
     conn.execute_batch(UNDO_V6).unwrap();
@@ -277,6 +284,7 @@ fn a_v3_database_upgrades_to_v4_with_a_backup() {
     let db = support::fresh_db("v3");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(UNDO_V8).unwrap();
     conn.execute_batch(UNDO_V7).unwrap();
     conn.execute_batch(UNDO_V6).unwrap();
@@ -320,7 +328,7 @@ fn a_v3_database_upgrades_to_v4_with_a_backup() {
         ]
     );
     assert_eq!(
-        columns("quarantine_items")[9..],
+        columns("quarantine_items")[9..15],
         [
             "attempt_token",
             "area_id",
@@ -381,6 +389,7 @@ fn a_v4_database_upgrades_to_v5_with_a_backup() {
     let db = support::fresh_db("v4");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(UNDO_V8).unwrap();
     conn.execute_batch(UNDO_V7).unwrap();
     conn.execute_batch(UNDO_V6).unwrap();
@@ -419,6 +428,7 @@ fn a_v5_database_upgrades_to_v6_preserving_foreign_keys_and_allowing_antigravity
     let db = support::fresh_db("v5");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(UNDO_V8).unwrap();
     conn.execute_batch(UNDO_V7).unwrap();
     conn.execute_batch(UNDO_V6).unwrap();
@@ -538,6 +548,7 @@ fn a_v6_database_upgrades_to_v7_allowing_soft_delete_modes() {
     let db = support::fresh_db("v6");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(UNDO_V8).unwrap();
     conn.execute_batch(UNDO_V7).unwrap();
     conn.execute_batch(
@@ -621,6 +632,7 @@ fn a_v7_database_upgrades_to_v8_adding_backup_refs() {
     let db = support::fresh_db("v7");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(
         "DROP TABLE IF EXISTS backup_refs;
          INSERT INTO objects VALUES (1,'branch',NULL,'branch:/r/.git#refs/heads/t','{\"repo\":\"/r/.git\",\"ref\":\"refs/heads/t\"}','cleaned',
@@ -632,8 +644,7 @@ fn a_v7_database_upgrades_to_v8_adding_backup_refs() {
     drop(conn);
 
     drop(SqliteStore::open(&db).unwrap());
-    assert_eq!(user_version(&db), 8);
-    assert_eq!(latest_version(), 8);
+    assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
     let conn = Connection::open(&db).unwrap();
     let columns: Vec<String> = {
         let mut stmt = conn
@@ -682,6 +693,88 @@ fn a_v7_database_upgrades_to_v8_adding_backup_refs() {
             .to_str()
             .unwrap()
             .starts_with("brot-v7-")),
+        "{backups:?}"
+    );
+}
+
+/// P29-TS02: Migration 9 adds nullable `size_bytes INTEGER` on
+/// `quarantine_items` and index `quarantine_items_state_moved(state, moved_at)`,
+/// preserving existing v8 rows with `size_bytes IS NULL` and taking a v8
+/// backup first.
+#[test]
+fn a_v8_database_upgrades_to_v9_adding_size_bytes() {
+    let db = support::fresh_db("v8");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V9).unwrap();
+    conn.execute_batch(
+        "INSERT INTO objects VALUES (1,'file',NULL,'file:/w/a','{\"path\":\"/w/a\"}','quarantined',
+           0,0,'2026-11-01T00:00:00.000Z','quarantined by brot',NULL,NULL,NULL,
+           '2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z');
+         INSERT INTO quarantine_items (
+           id, object_id, original_path, quarantine_path, method, state, created_at, moved_at,
+           attempt_token, area_id, capture_started_at, verified_at
+         ) VALUES (
+           1, 1, '/w/a', '/q/a', 'rename', 'held', '2026-11-01T00:00:00.000Z',
+           '2026-11-01T00:00:01.000Z', 'tok-1', 'area-1', '2026-11-01T00:00:00.100Z',
+           '2026-11-01T00:00:00.500Z'
+         );
+         PRAGMA user_version = 8;",
+    )
+    .unwrap();
+    drop(conn);
+
+    drop(SqliteStore::open(&db).unwrap());
+    assert_eq!(user_version(&db), 9);
+    assert_eq!(latest_version(), 9);
+    let conn = Connection::open(&db).unwrap();
+    let columns: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info('quarantine_items') ORDER BY cid")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(columns.last().map(String::as_str), Some("size_bytes"));
+    let legacy_size: Option<i64> = conn
+        .query_row(
+            "SELECT size_bytes FROM quarantine_items WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_size, None, "legacy v8 row stays NULL");
+    let has_index: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'index' \
+             AND name = 'quarantine_items_state_moved'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(has_index, 1);
+    let plan: String = conn
+        .prepare("EXPLAIN QUERY PLAN SELECT COUNT(*) FROM quarantine_items WHERE state = 'held'")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("; ");
+    assert!(
+        plan.contains("quarantine_items_state_moved"),
+        "expected index scan, got: {plan}"
+    );
+    let backups = support::files_in(&db.parent().unwrap().join("backups"));
+    assert!(
+        backups.iter().any(|b| b
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("brot-v8-")),
         "{backups:?}"
     );
 }

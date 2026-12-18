@@ -9,8 +9,11 @@ expression: value
       "policy": "auto"
     },
     "delete": {
+      "auto_purge": "background",
       "mode": "quarantine",
       "mode_by_type": {},
+      "notify_when_non_tty": false,
+      "quarantine_max_size": "10GiB",
       "quarantine_retention": "14d"
     },
     "deny": {
@@ -39,7 +42,19 @@ expression: value
         "layer": "default",
         "path": null
       },
+      "delete.auto-purge": {
+        "layer": "default",
+        "path": null
+      },
       "delete.mode": {
+        "layer": "default",
+        "path": null
+      },
+      "delete.notify-when-non-tty": {
+        "layer": "default",
+        "path": null
+      },
+      "delete.quarantine-max-size": {
         "layer": "default",
         "path": null
       },

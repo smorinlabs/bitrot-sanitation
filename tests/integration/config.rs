@@ -704,3 +704,145 @@ fn p30_ts01_check_pr_merge_config_and_layer_rules() {
 
     assert!(!s.db().exists(), "config commands must never create a DB");
 }
+
+/// P29-TS01: `delete.auto-purge`, `delete.quarantine-max-size`, and
+/// `delete.notify-when-non-tty` defaults, user overrides, `config view`
+/// rendering, invalid values, and project-layer `BROT203` refusals without
+/// opening the database.
+#[test]
+fn p29_ts01_delete_auto_purge_and_max_size_config_cli() {
+    let s = Sandbox::new("cfg-p29-auto-purge");
+    let repo = s.root.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+    // Defaults only.
+    let out = s
+        .brot(&repo)
+        .args(["config", "view", "-o", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["config"]["delete"]["auto_purge"], "background");
+    assert_eq!(v["config"]["delete"]["quarantine_max_size"], "10GiB");
+    assert_eq!(v["config"]["delete"]["notify_when_non_tty"], false);
+    assert_eq!(
+        v["config"]["origins"]["delete.auto-purge"]["layer"],
+        "default"
+    );
+    assert_eq!(
+        v["config"]["origins"]["delete.quarantine-max-size"]["layer"],
+        "default"
+    );
+    assert_eq!(
+        v["config"]["origins"]["delete.notify-when-non-tty"]["layer"],
+        "default"
+    );
+
+    // User config overrides show up in both JSON and table output.
+    write(
+        &s.user_config(),
+        "[delete]\nauto-purge = \"notify\"\nquarantine-max-size = \"512MiB\"\nnotify-when-non-tty = true\n",
+    );
+    let out = s
+        .brot(&repo)
+        .args(["config", "view", "--show-origin", "-o", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["config"]["delete"]["auto_purge"], "notify");
+    assert_eq!(v["config"]["delete"]["quarantine_max_size"], "512MiB");
+    assert_eq!(v["config"]["delete"]["notify_when_non_tty"], true);
+    assert_eq!(v["config"]["origins"]["delete.auto-purge"]["layer"], "user");
+    assert_eq!(
+        v["config"]["origins"]["delete.quarantine-max-size"]["layer"],
+        "user"
+    );
+    assert_eq!(
+        v["config"]["origins"]["delete.notify-when-non-tty"]["layer"],
+        "user"
+    );
+
+    let table = String::from_utf8(
+        s.brot(&repo)
+            .args(["config", "view", "--show-origin"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(table.contains("delete.auto-purge = notify"), "{table}");
+    assert!(
+        table.contains("delete.quarantine-max-size = 512MiB"),
+        "{table}"
+    );
+    assert!(
+        table.contains("delete.notify-when-non-tty = true"),
+        "{table}"
+    );
+
+    // Invalid byte size -> BROT203, exit 2.
+    write(
+        &s.user_config(),
+        "[delete]\nquarantine-max-size = \"10G\"\n",
+    );
+    let out = s
+        .brot(&repo)
+        .args(["config", "validate", "--json"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .get_output()
+        .stderr
+        .clone();
+    let v = envelope(&out);
+    assert_eq!(v["error"]["code"], "BROT203", "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("delete.quarantine-max-size"),
+        "{v}"
+    );
+
+    // Project layer refuses every P29 key with BROT203, exit 2.
+    std::fs::remove_file(s.user_config()).unwrap();
+    let project_path = repo.join(".brot/brot_config.toml");
+    for (key, body) in [
+        ("delete.auto-purge", "[delete]\nauto-purge = \"off\"\n"),
+        (
+            "delete.quarantine-max-size",
+            "[delete]\nquarantine-max-size = \"1KiB\"\n",
+        ),
+        (
+            "delete.notify-when-non-tty",
+            "[delete]\nnotify-when-non-tty = true\n",
+        ),
+    ] {
+        write(&project_path, body);
+        let out = s
+            .brot(&repo)
+            .args(["config", "validate", "--json"])
+            .assert()
+            .code(2)
+            .stdout("")
+            .get_output()
+            .stderr
+            .clone();
+        let v = envelope(&out);
+        assert_eq!(v["error"]["code"], "BROT203", "key={key}: {v}");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains(key),
+            "key={key}: {v}"
+        );
+    }
+
+    assert!(!s.db().exists(), "config commands must never create a DB");
+}

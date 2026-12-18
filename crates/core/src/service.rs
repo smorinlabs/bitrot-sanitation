@@ -57,7 +57,8 @@ pub use doctor_hooks::{
 pub use evaluate::{BlockerEvaluation, blocker_hints, legacy_branch_blockers};
 pub use liveness::{Adopted, DEFAULT_STALE_AFTER, LinkKind, LivenessReport, SessionLiveness};
 pub use quarantine::{
-    HeldBackupRef, HeldItem, PurgeReport, PurgeRequest, PurgedBackupRef, QuarantineList,
+    AutoPurgeAction, AutoPurgeEvalOptions, HeldBackupRef, HeldItem, PurgeReport, PurgeRequest,
+    PurgedBackupRef, QuarantineList, evaluate_auto_purge, format_notify_line,
 };
 pub use recover::Recovered;
 pub use scope::{

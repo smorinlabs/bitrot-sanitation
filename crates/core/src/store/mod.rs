@@ -19,9 +19,9 @@ use crate::model::{
     Action, ActionId, ActionRow, BackupRefId, BackupRefRow, BackupRefState, BlockerId, BlockerRow,
     BlockerState, ClaimRow, Harness, HookEventRow, Liveness, NewBackupRef, NewBlocker, NewObject,
     NewQuarantineItem, NoteRow, ObjectCommands, ObjectId, ObjectLinkRow, ObjectRow,
-    QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState, RegistrationId,
-    RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
-    StartSource, StatusUpdate,
+    QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState, QuarantineSummary,
+    RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess,
+    SessionRow, Source, StartSource, StatusUpdate,
 };
 
 /// Action kinds that do not relate a session to an object by intent, so
@@ -299,6 +299,17 @@ pub trait StoreRead {
         &self,
         item: QuarantineItemId,
     ) -> StoreResult<Vec<BackupRefRow>>;
+
+    /// Fast read-only summary of held quarantine items and expired standalone
+    /// backup refs (P29), used by opportunistic auto-purge and `notify` mode.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn quarantine_summary(
+        &self,
+        cutoff: &str,
+        max_size_bytes: Option<u64>,
+    ) -> StoreResult<QuarantineSummary>;
 }
 
 /// Writes, inside one write transaction. No primitive changes an
@@ -533,6 +544,12 @@ pub trait StoreTx: StoreRead {
         area_id: &str,
         quarantine_path: &str,
     ) -> StoreResult<()>;
+
+    /// Record the item's payload byte size at capture time (migration 9, P29).
+    ///
+    /// # Errors
+    /// No such row, or storage failure.
+    fn set_quarantine_size(&mut self, id: QuarantineItemId, size_bytes: i64) -> StoreResult<()>;
 
     /// Set (`Some`) or clear (`None`) one phase marker.
     ///

@@ -11,6 +11,6 @@ expression: value
     "pre-tool-guard"
   ],
   "commit": "abc1234",
-  "schema_version": 8,
+  "schema_version": 9,
   "version": "0.1.0"
 }

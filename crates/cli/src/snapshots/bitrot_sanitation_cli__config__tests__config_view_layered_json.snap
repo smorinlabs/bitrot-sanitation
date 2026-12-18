@@ -9,10 +9,13 @@ expression: value
       "policy": "confirm-each"
     },
     "delete": {
+      "auto_purge": "background",
       "mode": "quarantine",
       "mode_by_type": {
         "directory": "trash"
       },
+      "notify_when_non_tty": false,
+      "quarantine_max_size": "10GiB",
       "quarantine_retention": "14d"
     },
     "deny": {
@@ -43,6 +46,10 @@ expression: value
         "layer": "project",
         "path": "/Users/s/c/repo/.brot/brot_config.toml"
       },
+      "delete.auto-purge": {
+        "layer": "default",
+        "path": null
+      },
       "delete.mode": {
         "layer": "user",
         "path": "/Users/s/.config/brot/brot_config.toml"
@@ -50,6 +57,14 @@ expression: value
       "delete.mode-by-type.directory": {
         "layer": "user",
         "path": "/Users/s/.config/brot/brot_config.toml"
+      },
+      "delete.notify-when-non-tty": {
+        "layer": "default",
+        "path": null
+      },
+      "delete.quarantine-max-size": {
+        "layer": "default",
+        "path": null
       },
       "delete.quarantine-retention": {
         "layer": "default",

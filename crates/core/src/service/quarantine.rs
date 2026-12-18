@@ -43,6 +43,9 @@ pub struct HeldItem {
     pub area: AreaKind,
     /// When it was captured.
     pub moved_at: Option<String>,
+    /// Recorded payload size in bytes (migration 9, P29).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<i64>,
 }
 
 /// One `held` Git backup ref, as `quarantine list` shows it (P28).
@@ -241,6 +244,9 @@ pub struct PurgeRequest<'a> {
     pub ids: &'a [ObjectId],
     /// The retention window (`delete.quarantine-retention`).
     pub retention: jiff::SignedDuration,
+    /// Optional size cap (`delete.quarantine-max-size`); `None` disables
+    /// oldest-first size eviction. Ignored when `older_than` or `ids` is set.
+    pub max_size_bytes: Option<u64>,
     /// Show what will be purged on stderr and read a yes or no.
     pub confirm: &'a dyn Fn(&str) -> Result<bool, BrotError>,
 }
@@ -334,7 +340,138 @@ fn held_item(row: &QuarantineRow, env: &crate::clean::CleanEnv) -> HeldItem {
         quarantine_path: row.quarantine_path.clone(),
         area,
         moved_at: row.moved_at.clone(),
+        size_bytes: row.size_bytes,
     }
+}
+
+/// Decision made after a CLI command completes for opportunistic quarantine
+/// maintenance (P29).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoPurgeAction {
+    /// No quarantine work to do, or suppressed by mode/command/flags.
+    None,
+    /// Spawn the detached background `brot quarantine purge --yes` child.
+    SpawnBackground,
+    /// Write one concise notice line to `stderr`.
+    Notify(String),
+}
+
+/// Gate flags controlling whether opportunistic auto-purge or `notify` may act
+/// after a CLI command (P29).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoPurgeEvalOptions {
+    /// Whether this command is allowed to spawn a detached background purge.
+    pub allow_background: bool,
+    /// Whether this command is allowed to emit a `notify` stderr line.
+    pub allow_notify: bool,
+    /// `--quiet` suppresses `notify` notices.
+    pub quiet: bool,
+    /// Whether `stderr` is attached to a terminal.
+    pub stderr_tty: bool,
+}
+
+/// Evaluate whether an eligible CLI command should spawn background auto-purge
+/// or print a concise `stderr` notice, using one read-only SQLite summary
+/// query with zero filesystem traversal (P29). Fails open to
+/// [`AutoPurgeAction::None`] on any read error so a CLI command is never
+/// disrupted.
+#[must_use]
+pub fn evaluate_auto_purge(
+    store: &dyn crate::store::Store,
+    clock: &dyn crate::ports::Clock,
+    config: &crate::config::Config,
+    opts: AutoPurgeEvalOptions,
+) -> AutoPurgeAction {
+    use crate::config::AutoPurgeMode;
+
+    match config.delete.auto_purge {
+        AutoPurgeMode::Off => return AutoPurgeAction::None,
+        AutoPurgeMode::Background if !opts.allow_background => return AutoPurgeAction::None,
+        AutoPurgeMode::Notify
+            if !opts.allow_notify
+                || opts.quiet
+                || (!opts.stderr_tty && !config.delete.notify_when_non_tty) =>
+        {
+            return AutoPurgeAction::None;
+        }
+        AutoPurgeMode::Background | AutoPurgeMode::Notify => {}
+    }
+
+    let now = clock.now();
+    let Ok(cutoff) = now.checked_sub(config.delete.quarantine_retention.duration) else {
+        return AutoPurgeAction::None;
+    };
+    let cutoff_str = crate::model::format_ts(cutoff);
+    let max_size = config.delete.quarantine_max_size.bytes;
+    let Ok(summary) = store::read(store, |r| r.quarantine_summary(&cutoff_str, max_size)) else {
+        return AutoPurgeAction::None;
+    };
+    if !summary.has_work() {
+        return AutoPurgeAction::None;
+    }
+
+    match config.delete.auto_purge {
+        AutoPurgeMode::Off => AutoPurgeAction::None,
+        AutoPurgeMode::Background => AutoPurgeAction::SpawnBackground,
+        AutoPurgeMode::Notify => format_notify_line(&summary, now, config)
+            .map_or(AutoPurgeAction::None, AutoPurgeAction::Notify),
+    }
+}
+
+/// Format one concise single-line `stderr` notice for `delete.auto-purge = "notify"` (P29).
+#[must_use]
+pub fn format_notify_line(
+    summary: &crate::model::QuarantineSummary,
+    now: jiff::Timestamp,
+    config: &crate::config::Config,
+) -> Option<String> {
+    if !summary.has_work() {
+        return None;
+    }
+    let items = summary.ready_items();
+    let refs = summary.expired_backup_refs;
+    let subject = match (items, refs) {
+        (0, r) => format!("{r} backup ref(s)"),
+        (i, 0) => format!("{i} item(s)"),
+        (i, r) => format!("{i} item(s) and {r} backup ref(s)"),
+    };
+
+    let retention = &config.delete.quarantine_retention.text;
+    let held_size = crate::config::format_bytes(summary.total_size_bytes);
+    let max_cap = &config.delete.quarantine_max_size.text;
+
+    let oldest_expired = match (
+        summary.oldest_expired_moved_at.as_deref(),
+        summary.oldest_expired_backup_ref_at.as_deref(),
+    ) {
+        (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let mut details: Vec<String> = Vec::new();
+    if let Some(oldest) = oldest_expired {
+        details.push(format!(
+            "oldest {} past {retention} retention",
+            compact_age(oldest, now)
+        ));
+    }
+
+    if summary.size_evict_items > 0 {
+        details.push(format!("{held_size} held exceeds {max_cap} cap"));
+    } else if summary.held_items > 0 {
+        details.push(format!("{held_size} held"));
+    }
+
+    let detail = if details.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", details.join("; "))
+    };
+    Some(format!(
+        "brot: quarantine has {subject} ready to purge{detail}. Run 'brot quarantine purge --dry-run'."
+    ))
 }
 
 /// `BROT508` naming `doctor --fix` for a crashed clean.
@@ -1251,17 +1388,54 @@ impl Services<'_> {
                     ),
                 ));
             }
-            let items = rows
-                .iter()
-                .filter(|r| {
-                    r.destroy_started_at.is_some()
-                        || r.moved_at
-                            .as_deref()
-                            .and_then(|m| m.parse::<jiff::Timestamp>().ok())
-                            .is_some_and(|m| m < cutoff)
-                })
-                .cloned()
-                .collect();
+            let mut items: Vec<QuarantineRow> = Vec::new();
+            let mut remaining: Vec<QuarantineRow> = Vec::new();
+            for r in &rows {
+                let by_age = r.destroy_started_at.is_some()
+                    || r.moved_at
+                        .as_deref()
+                        .and_then(|m| m.parse::<jiff::Timestamp>().ok())
+                        .is_some_and(|m| m < cutoff);
+                if by_age {
+                    items.push(r.clone());
+                } else {
+                    remaining.push(r.clone());
+                }
+            }
+            // Oldest-first size-cap eviction (P29): runs only when no explicit
+            // `--older-than` window overrides retention and a positive cap is
+            // configured. Zero-byte and legacy NULL-size rows do not reclaim
+            // cap space and wait for the retention window instead.
+            if req.older_than.is_none()
+                && let Some(cap) = req.max_size_bytes
+                && cap > 0
+            {
+                let mut total_remaining: u64 = remaining
+                    .iter()
+                    .map(|r| {
+                        r.size_bytes
+                            .and_then(|v| u64::try_from(v).ok())
+                            .unwrap_or(0)
+                    })
+                    .fold(0_u64, u64::saturating_add);
+                if total_remaining > cap {
+                    remaining.sort_by(|a, b| a.moved_at.cmp(&b.moved_at).then(a.id.cmp(&b.id)));
+                    for r in remaining {
+                        if total_remaining <= cap {
+                            break;
+                        }
+                        let sz = r
+                            .size_bytes
+                            .and_then(|v| u64::try_from(v).ok())
+                            .unwrap_or(0);
+                        if sz == 0 {
+                            continue;
+                        }
+                        items.push(r);
+                        total_remaining = total_remaining.saturating_sub(sz);
+                    }
+                }
+            }
             let standalone = held_backup_refs
                 .iter()
                 .filter(|b| {

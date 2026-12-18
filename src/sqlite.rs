@@ -10,9 +10,9 @@ use bitrot_sanitation_core::model::{
     Action, ActionId, ActionRow, BackupRefId, BackupRefRow, BackupRefState, BlockerId, BlockerRow,
     BlockerState, ClaimRow, Harness, HookEventRow, Liveness, NewBackupRef, NewBlocker, NewObject,
     NewQuarantineItem, NoteRow, ObjectCommands, ObjectId, ObjectLinkRow, ObjectRow,
-    QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState, RegistrationId,
-    RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
-    StartSource, StatusUpdate,
+    QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState, QuarantineSummary,
+    RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess,
+    SessionRow, Source, StartSource, StatusUpdate,
 };
 use bitrot_sanitation_core::store::{
     HookEventStats, RegistrationStats, Store, StoreRead, StoreResult, StoreTx, claim_taken,
@@ -61,21 +61,23 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!("migrations/006_antigravity_harness.sql")).foreign_key_check(),
         M::up(include_str!("migrations/007_soft_delete_modes.sql")).foreign_key_check(),
         M::up(include_str!("migrations/008_backup_refs.sql")),
+        M::up(include_str!("migrations/009_quarantine_size_bytes.sql")),
     ])
 }
 
 /// The schema version this binary migrates to.
 #[must_use]
 pub const fn latest_version() -> usize {
-    8
+    9
 }
 
 /// The oldest schema version whose rows fit the latest unchanged:
 /// migrations 2, 3 and 5 add only a trigger and indexes, migration 4 adds a
 /// table and nullable columns, migration 6 only widens `sessions.harness`
 /// to accept `antigravity`, migration 7 only widens `clean_claims.mode`
-/// to accept `archive`, `backup-ref`, and `close`, and migration 8 only
-/// adds the `backup_refs` table, so an export from v1 to v7 imports as it
+/// to accept `archive`, `backup-ref`, and `close`, migration 8 adds the
+/// `backup_refs` table, and migration 9 adds a nullable `size_bytes` column
+/// and index on `quarantine_items`, so an export from v1 to v8 imports as it
 /// is.
 pub const ROWS_FIT_FROM: i64 = 1;
 
@@ -577,7 +579,7 @@ fn claim_row(r: &Row<'_>) -> rusqlite::Result<ClaimRow> {
 
 const QUARANTINE_COLS: &str = "id, object_id, original_path, quarantine_path, state, created_at, \
      moved_at, closed_at, attempt_token, area_id, capture_started_at, verified_at, \
-     destroy_started_at, restore_started_at";
+     destroy_started_at, restore_started_at, size_bytes";
 
 fn quarantine_row(r: &Row<'_>) -> rusqlite::Result<QuarantineRow> {
     Ok(QuarantineRow {
@@ -595,6 +597,7 @@ fn quarantine_row(r: &Row<'_>) -> rusqlite::Result<QuarantineRow> {
         verified_at: r.get(11)?,
         destroy_started_at: r.get(12)?,
         restore_started_at: r.get(13)?,
+        size_bytes: r.get(14)?,
     })
 }
 
@@ -1226,6 +1229,105 @@ impl StoreRead for Db<'_> {
             backup_ref_row,
         )
     }
+
+    fn quarantine_summary(
+        &self,
+        cutoff: &str,
+        max_size_bytes: Option<u64>,
+    ) -> StoreResult<QuarantineSummary> {
+        let (
+            held_items,
+            expired_items,
+            total_size_bytes,
+            remaining_size_bytes,
+            oldest_held_moved_at,
+            oldest_expired_moved_at,
+        ): (i64, i64, i64, i64, Option<String>, Option<String>) = self
+            .conn
+            .query_row(
+                "SELECT \
+                   COUNT(*), \
+                   COALESCE(SUM(CASE WHEN moved_at IS NOT NULL AND moved_at < ?1 THEN 1 ELSE 0 END), 0), \
+                   COALESCE(SUM(CASE WHEN size_bytes > 0 THEN size_bytes ELSE 0 END), 0), \
+                   COALESCE(SUM(CASE WHEN destroy_started_at IS NULL \
+                     AND (moved_at IS NULL OR moved_at >= ?1) \
+                     AND size_bytes > 0 THEN size_bytes ELSE 0 END), 0), \
+                   MIN(moved_at), \
+                   MIN(CASE WHEN moved_at IS NOT NULL AND moved_at < ?1 THEN moved_at END) \
+                 FROM quarantine_items \
+                 WHERE state = 'held'",
+                [cutoff],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .map_err(|e| db_error(&e))?;
+
+        let (expired_backup_refs, oldest_expired_backup_ref_at): (i64, Option<String>) = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*), MIN(b.created_at) \
+                 FROM backup_refs b \
+                 WHERE b.state = 'held' \
+                   AND b.created_at < ?1 \
+                   AND (b.quarantine_item_id IS NULL \
+                        OR NOT EXISTS ( \
+                             SELECT 1 FROM quarantine_items q \
+                             WHERE q.id = b.quarantine_item_id AND q.state = 'held' \
+                           ))",
+                [cutoff],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| db_error(&e))?;
+
+        let remaining_u64 = u64::try_from(remaining_size_bytes).unwrap_or(0);
+        let mut size_evict_items = 0_u64;
+        if let Some(cap) = max_size_bytes
+            && cap > 0
+            && remaining_u64 > cap
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT size_bytes FROM quarantine_items \
+                     WHERE state = 'held' \
+                       AND destroy_started_at IS NULL \
+                       AND (moved_at IS NULL OR moved_at >= ?1) \
+                       AND size_bytes > 0 \
+                     ORDER BY moved_at ASC, id ASC",
+                )
+                .map_err(|e| db_error(&e))?;
+            let mut rows = stmt.query([cutoff]).map_err(|e| db_error(&e))?;
+            let mut cur = remaining_u64;
+            while let Some(r) = rows.next().map_err(|e| db_error(&e))? {
+                if cur <= cap {
+                    break;
+                }
+                let sz = u64::try_from(r.get::<_, i64>(0).map_err(|e| db_error(&e))?).unwrap_or(0);
+                size_evict_items += 1;
+                cur = cur.saturating_sub(sz);
+            }
+        }
+
+        Ok(QuarantineSummary {
+            held_items: u64::try_from(held_items).unwrap_or(0),
+            expired_items: u64::try_from(expired_items).unwrap_or(0),
+            total_size_bytes: u64::try_from(total_size_bytes).unwrap_or(0),
+            remaining_size_bytes: remaining_u64,
+            size_evict_items,
+            oldest_held_moved_at,
+            oldest_expired_moved_at,
+            expired_backup_refs: u64::try_from(expired_backup_refs).unwrap_or(0),
+            oldest_expired_backup_ref_at,
+        })
+    }
 }
 
 impl StoreTx for Db<'_> {
@@ -1614,6 +1716,14 @@ impl StoreTx for Db<'_> {
         let n = self.exec(
             "UPDATE quarantine_items SET area_id = ?2, quarantine_path = ?3 WHERE id = ?1",
             params![id.0, area_id, quarantine_path],
+        )?;
+        one_row(n, || format!("no quarantine item {id}"))
+    }
+
+    fn set_quarantine_size(&mut self, id: QuarantineItemId, size_bytes: i64) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE quarantine_items SET size_bytes = ?2 WHERE id = ?1",
+            params![id.0, size_bytes],
         )?;
         one_row(n, || format!("no quarantine item {id}"))
     }

@@ -695,6 +695,10 @@ fn verify<'a>(
                 return Some(io_err(p, &e));
             }
         }
+        let size_bytes = manifest_size_bytes(&after);
+        if let Err(e) = cx.host.set_quarantine_size(size_bytes) {
+            return Some(e);
+        }
         cx.host.mark(PhaseMarker::Verified).err()
     })();
     let Some(why) = mismatch else {
@@ -737,4 +741,22 @@ fn verify<'a>(
             keep_claim: true,
         }),
     }
+}
+
+/// Total payload size in bytes across walked regular files and symlinks,
+/// deduplicating hard links by `(dev, ino)` and excluding directory metadata.
+pub(crate) fn manifest_size_bytes(manifest: &WalkManifest) -> i64 {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total: u64 = 0;
+    for entry in &manifest.entries {
+        match entry.stat.kind {
+            crate::ports::FileKind::File | crate::ports::FileKind::Symlink => {
+                if seen.insert((entry.stat.id.dev, entry.stat.id.ino)) {
+                    total = total.saturating_add(entry.stat.size);
+                }
+            }
+            crate::ports::FileKind::Dir | crate::ports::FileKind::Other => {}
+        }
+    }
+    i64::try_from(total).unwrap_or(i64::MAX)
 }

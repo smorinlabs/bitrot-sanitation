@@ -197,6 +197,187 @@ impl DurationValue {
     }
 }
 
+/// `delete.auto-purge` modes (design §9.5, §13; P29).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutoPurgeMode {
+    /// Opportunistically spawn a detached background purge after eligible CLI commands.
+    #[default]
+    Background,
+    /// Print one concise notice line to `stderr` when quarantine has work ready to purge.
+    Notify,
+    /// Never auto-purge or emit quarantine notices; only explicit `brot quarantine purge` acts.
+    Off,
+}
+
+impl AutoPurgeMode {
+    /// Parse a `delete.auto-purge` mode spelling.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "background" => Some(Self::Background),
+            "notify" => Some(Self::Notify),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    /// The canonical kebab-case spelling in configuration and JSON output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Notify => "notify",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl std::str::FromStr for AutoPurgeMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+            .ok_or_else(|| format!("'{s}' is not an auto-purge mode (background, notify, off)"))
+    }
+}
+
+impl std::fmt::Display for AutoPurgeMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A byte-size configuration key (for example `delete.quarantine-max-size`):
+/// the text as written and its parsed limit in bytes (`None` when disabled by
+/// `0` or `unlimited`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByteSizeValue {
+    /// As written, for example `10GiB`, `500MiB`, `0`, or `unlimited`.
+    pub text: String,
+    /// Positive byte limit, or `None` when size-cap eviction is disabled.
+    pub bytes: Option<u64>,
+}
+
+impl ByteSizeValue {
+    /// Parse a byte size string (`B`, `KiB`/`KB`, `MiB`/`MB`, `GiB`/`GB`,
+    /// `TiB`/`TB`, plain integer bytes, `0`, or `unlimited`).
+    ///
+    /// # Errors
+    /// Returns a human-readable explanation on malformed, negative, or
+    /// overflowing inputs.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        const HINT: &str =
+            "use B, KiB/KB, MiB/MB, GiB/GB, TiB/TB, 0, or unlimited (for example 10GiB)";
+        if text.is_empty() || text.trim() != text {
+            return Err(format!("'{text}' is not a byte size ({HINT})"));
+        }
+        if text.eq_ignore_ascii_case("unlimited") {
+            return Ok(Self {
+                text: text.to_owned(),
+                bytes: None,
+            });
+        }
+        let split = text
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(text.len());
+        let (num, unit) = text.split_at(split);
+        if num.is_empty() {
+            return Err(format!("'{text}' is not a byte size ({HINT})"));
+        }
+        let mult: u128 = match unit {
+            "" | "B" | "b" => 1,
+            "KiB" | "kib" | "Ki" | "ki" => 1024,
+            "MiB" | "mib" | "Mi" | "mi" => 1024_u128.pow(2),
+            "GiB" | "gib" | "Gi" | "gi" => 1024_u128.pow(3),
+            "TiB" | "tib" | "Ti" | "ti" => 1024_u128.pow(4),
+            "KB" | "kb" | "kB" => 1_000,
+            "MB" | "mb" => 1_000_u128.pow(2),
+            "GB" | "gb" => 1_000_u128.pow(3),
+            "TB" | "tb" => 1_000_u128.pow(4),
+            _ => return Err(format!("'{text}' is not a byte size ({HINT})")),
+        };
+        let total: u128 = if let Some((whole, frac)) = num.split_once('.') {
+            if whole.is_empty()
+                || frac.is_empty()
+                || frac.contains('.')
+                || frac.len() > 9
+                || mult == 1
+            {
+                return Err(format!("'{text}' is not a byte size ({HINT})"));
+            }
+            let w: u128 = whole
+                .parse()
+                .map_err(|_| format!("'{text}' is not a byte size ({HINT})"))?;
+            let f: u128 = frac
+                .parse()
+                .map_err(|_| format!("'{text}' is not a byte size ({HINT})"))?;
+            let denom = 10_u128.pow(u32::try_from(frac.len()).unwrap_or(0));
+            let whole_bytes = w
+                .checked_mul(mult)
+                .ok_or_else(|| format!("'{text}' overflows maximum byte size"))?;
+            let frac_bytes = f
+                .checked_mul(mult)
+                .ok_or_else(|| format!("'{text}' overflows maximum byte size"))?
+                / denom;
+            whole_bytes
+                .checked_add(frac_bytes)
+                .ok_or_else(|| format!("'{text}' overflows maximum byte size"))?
+        } else {
+            let w: u128 = num
+                .parse()
+                .map_err(|_| format!("'{text}' is not a byte size ({HINT})"))?;
+            w.checked_mul(mult)
+                .ok_or_else(|| format!("'{text}' overflows maximum byte size"))?
+        };
+        let total_u64 = u64::try_from(total)
+            .ok()
+            .filter(|&v| v <= i64::MAX as u64)
+            .ok_or_else(|| format!("'{text}' overflows maximum byte size"))?;
+        Ok(Self {
+            text: text.to_owned(),
+            bytes: (total_u64 > 0).then_some(total_u64),
+        })
+    }
+
+    fn default_of(text: &str) -> Self {
+        Self::parse(text).unwrap_or(Self {
+            text: text.to_owned(),
+            bytes: None,
+        })
+    }
+}
+
+/// Format a byte count using binary IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`)
+/// with deterministic integer rounding.
+#[must_use]
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const TIB: u64 = 1024 * 1024 * 1024 * 1024;
+    if bytes < KIB {
+        return format!("{bytes} B");
+    }
+    let (unit, label) = if bytes < MIB {
+        (KIB, "KiB")
+    } else if bytes < GIB {
+        (MIB, "MiB")
+    } else if bytes < TIB {
+        (GIB, "GiB")
+    } else {
+        (TIB, "TiB")
+    };
+    let tenths = (u128::from(bytes) * 10 + u128::from(unit) / 2) / u128::from(unit);
+    let whole = tenths / 10;
+    let frac = tenths % 10;
+    if frac == 0 || whole >= 100 {
+        format!("{whole} {label}")
+    } else {
+        format!("{whole}.{frac} {label}")
+    }
+}
+
 /// `clean.policy` values (design §9, §13; P22, T4 C-2/SK-17/DEP-14).
 ///
 /// Ordered strictly from most confirmation required to most autonomous:
@@ -407,13 +588,19 @@ pub struct EvaluateConfig {
     pub triggers: Vec<Trigger>,
 }
 
-/// `[delete]` (parsed now; its effects arrive in P05).
+/// `[delete]` (design §9.5, §13; P05, P23, P28, P29).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteConfig {
     /// `delete.mode`; default `quarantine`.
     pub mode: DeleteMode,
     /// `delete.quarantine-retention`; default `14d`.
     pub quarantine_retention: DurationValue,
+    /// `delete.quarantine-max-size`; default `10GiB` (`None` when `0` / `unlimited`).
+    pub quarantine_max_size: ByteSizeValue,
+    /// `delete.auto-purge`; default `background`.
+    pub auto_purge: AutoPurgeMode,
+    /// `delete.notify-when-non-tty`; default `false`.
+    pub notify_when_non_tty: bool,
     /// `[delete.mode-by-type]`: type key to mode.
     pub mode_by_type: BTreeMap<String, DeleteMode>,
 }
@@ -525,6 +712,9 @@ impl Default for Config {
             delete: DeleteConfig {
                 mode: DeleteMode::Quarantine,
                 quarantine_retention: DurationValue::default_of("14d"),
+                quarantine_max_size: ByteSizeValue::default_of("10GiB"),
+                auto_purge: AutoPurgeMode::Background,
+                notify_when_non_tty: false,
                 mode_by_type: BTreeMap::new(),
             },
             deny: DenyConfig::default(),
@@ -646,6 +836,15 @@ impl Ctx<'_> {
 
     fn duration(&self, key: &str, v: &Value) -> Result<DurationValue, BrotError> {
         DurationValue::parse(self.string(key, v)?).map_err(|why| self.invalid(key, why))
+    }
+
+    fn byte_size(&self, key: &str, v: &Value) -> Result<ByteSizeValue, BrotError> {
+        ByteSizeValue::parse(self.string(key, v)?).map_err(|why| self.invalid(key, why))
+    }
+
+    fn boolean(&self, key: &str, v: &Value) -> Result<bool, BrotError> {
+        v.as_bool()
+            .ok_or_else(|| self.invalid(key, "expected a boolean"))
     }
 
     fn mode_global(&self, key: &str, v: &Value) -> Result<DeleteMode, BrotError> {
@@ -835,6 +1034,33 @@ fn apply_delete(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), Brot
             "quarantine-retention" => {
                 cx.not_in_project(&key, "a cloned repository may not shorten retention")?;
                 config.delete.quarantine_retention = cx.duration(&key, v)?;
+            }
+            "quarantine-max-size" => {
+                cx.not_in_project(
+                    &key,
+                    "a cloned repository may not change the quarantine size cap",
+                )?;
+                config.delete.quarantine_max_size = cx.byte_size(&key, v)?;
+            }
+            "auto-purge" => {
+                cx.not_in_project(
+                    &key,
+                    "a cloned repository may not change auto-purge behavior",
+                )?;
+                let raw = cx.string(&key, v)?;
+                config.delete.auto_purge = AutoPurgeMode::parse(raw).ok_or_else(|| {
+                    cx.invalid(
+                        &key,
+                        format!("'{raw}' is not an auto-purge mode (background, notify, off)"),
+                    )
+                })?;
+            }
+            "notify-when-non-tty" => {
+                cx.not_in_project(
+                    &key,
+                    "a cloned repository may not change non-TTY stderr notices",
+                )?;
+                config.delete.notify_when_non_tty = cx.boolean(&key, v)?;
             }
             "mode-by-type" => {
                 for (type_key, mode) in cx.table(&key, v)? {
@@ -1636,6 +1862,145 @@ mod tests {
             assert!(
                 e.message.contains("clean.check-pr-merge") && e.message.contains("loosen"),
                 "{}",
+                e.message
+            );
+        }
+    }
+
+    /// P29-TS01: `delete.auto-purge`, `delete.quarantine-max-size` (with
+    /// binary/SI byte-size parsing and `0`/`unlimited`), and
+    /// `delete.notify-when-non-tty` defaults, parsing, formatting, and
+    /// user/system-only project-layer `BROT203` restrictions.
+    #[test]
+    fn p29_ts01_auto_purge_max_size_and_notify_config_and_layer_rules() {
+        let def = resolve(&[]).unwrap();
+        assert_eq!(def.delete.auto_purge, AutoPurgeMode::Background);
+        assert_eq!(def.delete.quarantine_max_size.text, "10GiB");
+        assert_eq!(
+            def.delete.quarantine_max_size.bytes,
+            Some(10 * 1024 * 1024 * 1024)
+        );
+        assert!(!def.delete.notify_when_non_tty);
+
+        for (raw, want) in [
+            ("background", AutoPurgeMode::Background),
+            ("notify", AutoPurgeMode::Notify),
+            ("off", AutoPurgeMode::Off),
+        ] {
+            let c = resolve(&[user(json!({ "delete": { "auto-purge": raw } }))]).unwrap();
+            assert_eq!(c.delete.auto_purge, want);
+            assert_eq!(c.origins["delete.auto-purge"], "/u/brot_config.toml");
+            assert_eq!(c.origin_layers["delete.auto-purge"], Layer::User);
+            assert_eq!(raw.parse::<AutoPurgeMode>(), Ok(want));
+            assert_eq!(want.to_string(), raw);
+        }
+
+        // Byte-size parser: binary, SI, decimals, plain bytes, 0/unlimited.
+        let cases: &[(&str, Option<u64>)] = &[
+            ("0", None),
+            ("0B", None),
+            ("0GiB", None),
+            ("unlimited", None),
+            ("UNLIMITED", None),
+            ("1", Some(1)),
+            ("512B", Some(512)),
+            ("1024b", Some(1024)),
+            ("1KiB", Some(1024)),
+            ("1KB", Some(1_000)),
+            ("2MiB", Some(2 * 1024 * 1024)),
+            ("2MB", Some(2_000_000)),
+            ("10GiB", Some(10 * 1024 * 1024 * 1024)),
+            ("10GB", Some(10_000_000_000)),
+            ("1.5GiB", Some(1_610_612_736)),
+            ("1.5GB", Some(1_500_000_000)),
+            ("1TiB", Some(1024_u64.pow(4))),
+            ("1TB", Some(1_000_u64.pow(4))),
+        ];
+        for &(raw, want) in cases {
+            let c = resolve(&[user(json!({ "delete": { "quarantine-max-size": raw } }))]).unwrap();
+            assert_eq!(c.delete.quarantine_max_size.text, raw);
+            assert_eq!(c.delete.quarantine_max_size.bytes, want, "raw={raw}");
+        }
+
+        // Formatting helper for human-readable byte counts.
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1024), "1 KiB");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(10 * 1024 * 1024), "10 MiB");
+        assert_eq!(format_bytes(1_288_490_189), "1.2 GiB");
+        assert_eq!(format_bytes(10 * 1024 * 1024 * 1024), "10 GiB");
+        assert_eq!(format_bytes(2 * 1024_u64.pow(4)), "2 TiB");
+
+        // `delete.notify-when-non-tty` boolean parsing and system -> user override.
+        let c = resolve(&[
+            system(json!({
+                "delete": {
+                    "auto-purge": "off",
+                    "quarantine-max-size": "1GiB",
+                    "notify-when-non-tty": true,
+                }
+            })),
+            user(json!({
+                "delete": {
+                    "auto-purge": "notify",
+                    "quarantine-max-size": "500MiB",
+                    "notify-when-non-tty": false,
+                }
+            })),
+        ])
+        .unwrap();
+        assert_eq!(c.delete.auto_purge, AutoPurgeMode::Notify);
+        assert_eq!(c.delete.quarantine_max_size.bytes, Some(500 * 1024 * 1024));
+        assert!(!c.delete.notify_when_non_tty);
+
+        // Invalid values and types -> BROT203.
+        for bad in [
+            json!({ "delete": { "auto-purge": "cron" } }),
+            json!({ "delete": { "auto-purge": true } }),
+            json!({ "delete": { "quarantine-max-size": "" } }),
+            json!({ "delete": { "quarantine-max-size": "-1GiB" } }),
+            json!({ "delete": { "quarantine-max-size": "10G" } }),
+            json!({ "delete": { "quarantine-max-size": "10PB" } }),
+            json!({ "delete": { "quarantine-max-size": "1.5B" } }),
+            json!({ "delete": { "quarantine-max-size": ".5GiB" } }),
+            json!({ "delete": { "quarantine-max-size": "5.GiB" } }),
+            json!({ "delete": { "quarantine-max-size": "1.2.3GiB" } }),
+            json!({ "delete": { "quarantine-max-size": " 10GiB" } }),
+            json!({ "delete": { "quarantine-max-size": "999999999999999999TiB" } }),
+            json!({ "delete": { "quarantine-max-size": 1024 } }),
+            json!({ "delete": { "notify-when-non-tty": "yes" } }),
+        ] {
+            invalid(&[user(bad)]);
+        }
+
+        // Project config may NEVER set any of these keys (even to defaults) -> BROT203.
+        for (key, doc) in [
+            (
+                "delete.auto-purge",
+                json!({ "delete": { "auto-purge": "background" } }),
+            ),
+            (
+                "delete.auto-purge",
+                json!({ "delete": { "auto-purge": "off" } }),
+            ),
+            (
+                "delete.quarantine-max-size",
+                json!({ "delete": { "quarantine-max-size": "10GiB" } }),
+            ),
+            (
+                "delete.quarantine-max-size",
+                json!({ "delete": { "quarantine-max-size": "1KiB" } }),
+            ),
+            (
+                "delete.notify-when-non-tty",
+                json!({ "delete": { "notify-when-non-tty": false } }),
+            ),
+        ] {
+            let e = invalid(&[project(doc)]);
+            assert!(
+                e.message.contains(key) && e.message.contains("project config"),
+                "key={key}: {}",
                 e.message
             );
         }

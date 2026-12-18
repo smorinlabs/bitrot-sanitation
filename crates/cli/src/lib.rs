@@ -130,6 +130,8 @@ pub struct CallEnv {
     pub antigravity_conversation_id: Option<String>,
     /// Whether stdin is a terminal.
     pub stdin_tty: bool,
+    /// Whether stderr is a terminal (used by `delete.auto-purge = "notify"`, P29).
+    pub stderr_tty: bool,
     /// The working directory; `None` when it cannot be read (for
     /// example, it was deleted). Only resolving a relative path then fails,
     /// with `BROT101`.
@@ -144,6 +146,10 @@ pub struct CallEnv {
 /// cannot be read: then no project file is read).
 pub type ConfigLoader =
     dyn Fn(Option<&std::path::Path>, Option<&std::path::Path>) -> Result<Config, BrotError>;
+
+/// Opportunistically spawns the detached background auto-purge child (P29),
+/// given the explicit `--config` / `BROT_CONFIG` path if any.
+pub type AutoPurgeSpawner = dyn Fn(Option<&std::path::Path>);
 
 /// What the report-only `doctor` open finds (design §4). That open never
 /// creates, converts, or migrates the database.
@@ -195,6 +201,13 @@ pub struct Runtime<'a> {
     pub command: Option<&'a dyn bitrot_sanitation_core::ports::CommandPort>,
     /// Writes one warning line to stderr (the library owns no stream).
     pub warn: &'a dyn Fn(&str),
+    /// Writes one concise notice line to stderr without a `warning:` prefix (P29).
+    /// `None` disables `notify` evaluation (for example in background child processes).
+    pub notice: Option<&'a dyn Fn(&str)>,
+    /// Opportunistically spawns the detached background auto-purge child (P29),
+    /// given the explicit `--config`/`BROT_CONFIG` path if any.
+    /// `None` disables background auto-purge evaluation.
+    pub spawn_auto_purge: Option<&'a AutoPurgeSpawner>,
     /// Loads the effective configuration (design §13) from the
     /// `--config` / `BROT_CONFIG` file, if given, and the working directory.
     pub load_config: &'a ConfigLoader,
@@ -450,8 +463,28 @@ where
     }
     if let Command::Doctor(a) = &command {
         let scoped = g.session.is_some();
-        let report = doctor::run(a, rt, &caller, &config, g.quiet, scoped).map_err(fail)?;
-        return finish(&report, format, out);
+        let (report, store) =
+            doctor::run(a, rt, &caller, &config, g.quiet, scoped).map_err(fail)?;
+        finish(&report, format, out)?;
+        if let Some(store) = store {
+            maybe_auto_purge(
+                store.as_ref(),
+                rt,
+                &config,
+                explicit,
+                bitrot_sanitation_core::service::AutoPurgeEvalOptions {
+                    // `doctor` / `doctor --fix` runs recovery; never spawn an
+                    // async purge behind it that could race with follow-up
+                    // recovery commands (for example `quarantine purge` or
+                    // `doctor --fix --assume-lost`).
+                    allow_background: false,
+                    allow_notify: true,
+                    quiet: g.quiet,
+                    stderr_tty: rt.env.stderr_tty,
+                },
+            );
+        }
+        return Ok(());
     }
     let needs_clean = matches!(
         &command,
@@ -464,9 +497,25 @@ where
     if let Command::Object(commands::ObjectCmd::Clean(a)) = &command {
         // Before the store opens: `--dry-run` may not create or migrate
         // anything (design §9.3).
-        let report = clean::run(a, rt, &caller, &config, g.no_input).map_err(fail)?;
-        return finish(&render::Rendered::Clean(Box::new(report)), format, out);
+        let (report, store) = clean::run(a, rt, &caller, &config, g.no_input).map_err(fail)?;
+        finish(&render::Rendered::Clean(Box::new(report)), format, out)?;
+        if !a.dry_run {
+            maybe_auto_purge(
+                store.as_ref(),
+                rt,
+                &config,
+                explicit,
+                bitrot_sanitation_core::service::AutoPurgeEvalOptions {
+                    allow_background: true,
+                    allow_notify: true,
+                    quiet: g.quiet,
+                    stderr_tty: rt.env.stderr_tty,
+                },
+            );
+        }
+        return Ok(());
     }
+    let (allow_background, allow_notify) = auto_purge_eligibility(&command);
     let store = (rt.open_store)().map_err(fail)?;
     let svc = Services {
         store: store.as_ref(),
@@ -536,7 +585,60 @@ where
             (rt.warn)(&format!("{} does not exist; {after}", r.object.locator));
         }
     }
-    finish(&result, format, out)
+    finish(&result, format, out)?;
+    maybe_auto_purge(
+        store.as_ref(),
+        rt,
+        &config,
+        explicit,
+        bitrot_sanitation_core::service::AutoPurgeEvalOptions {
+            allow_background,
+            allow_notify,
+            quiet: g.quiet,
+            stderr_tty: rt.env.stderr_tty,
+        },
+    );
+    Ok(())
+}
+
+/// Which commands may trigger opportunistic background auto-purge and/or
+/// `notify` stderr notices after succeeding (P29).
+fn auto_purge_eligibility(command: &Command) -> (bool, bool) {
+    match command {
+        Command::Quarantine(commands::QuarantineCmd::Purge { .. })
+        | Command::Config(_)
+        | Command::Hook(_)
+        | Command::Db(commands::DbCmd::Export { .. } | commands::DbCmd::Import { .. })
+        | Command::Object(commands::ObjectCmd::Restore { .. }) => (false, false),
+        Command::Quarantine(commands::QuarantineCmd::List) => (false, true),
+        Command::Db(commands::DbCmd::Prune { dry_run: true, .. }) => (false, true),
+        _ => (true, true),
+    }
+}
+
+fn maybe_auto_purge(
+    store: &dyn Store,
+    rt: &Runtime<'_>,
+    config: &Config,
+    explicit: Option<&std::path::Path>,
+    mut opts: bitrot_sanitation_core::service::AutoPurgeEvalOptions,
+) {
+    use bitrot_sanitation_core::service::{AutoPurgeAction, evaluate_auto_purge};
+    opts.allow_background = opts.allow_background && rt.spawn_auto_purge.is_some();
+    opts.allow_notify = opts.allow_notify && rt.notice.is_some();
+    match evaluate_auto_purge(store, rt.clock, config, opts) {
+        AutoPurgeAction::None => {}
+        AutoPurgeAction::SpawnBackground => {
+            if let Some(spawn) = rt.spawn_auto_purge {
+                spawn(explicit);
+            }
+        }
+        AutoPurgeAction::Notify(line) => {
+            if let Some(notice) = rt.notice {
+                notice(&line);
+            }
+        }
+    }
 }
 
 /// Print `result`; a result that carries a failure (R6.3) still ends the
@@ -789,6 +891,15 @@ pub fn write_warning(err: &mut dyn Write, warning: &str) -> io::Result<()> {
     writeln!(err, "warning: {}", render::safe_text(warning))
 }
 
+/// Write one concise notice line to `err` without a `warning:` prefix,
+/// sanitized through [`render::safe_text`] (P29).
+///
+/// # Errors
+/// Any error from writing to `err`.
+pub fn write_notice(err: &mut dyn Write, notice: &str) -> io::Result<()> {
+    writeln!(err, "{}", render::safe_text(notice))
+}
+
 /// Render a failure to `err`: the R7.8 JSON envelope for machine formats,
 /// `error[CODE]: message` plus an optional `hint:` line otherwise, each
 /// with [`render::safe_text`]'s replacements.
@@ -840,7 +951,7 @@ mod tests {
         version: "0.1.0",
         commit: "abc1234",
         built: "2026-11-13T00:00:00Z",
-        schema_version: 8,
+        schema_version: 9,
         capabilities: CAPABILITIES,
     };
 
@@ -868,7 +979,7 @@ mod tests {
         let (_, json) = run_str(&["brot", "--version", "-o", "json"]);
         assert_eq!(
             json,
-            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":8,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\"]}\n"
+            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":9,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\"]}\n"
         );
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         insta::assert_json_snapshot!("version_json", value);
