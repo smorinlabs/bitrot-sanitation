@@ -39,6 +39,10 @@ CREATE INDEX quarantine_items_object_id ON quarantine_items(object_id);
 CREATE UNIQUE INDEX quarantine_items_one_live
   ON quarantine_items(object_id) WHERE state IN ('pending','held');
 
+-- index quarantine_items_state_moved
+CREATE INDEX quarantine_items_state_moved
+  ON quarantine_items(state, moved_at);
+
 -- index registrations_object
 CREATE INDEX registrations_object ON registrations(object_id);
 
@@ -162,7 +166,7 @@ CREATE TABLE quarantine_items (
   state TEXT NOT NULL CHECK (state IN ('pending','held','abandoned','restored','purged')),
   created_at TEXT NOT NULL,
   moved_at TEXT, closed_at TEXT
-, attempt_token TEXT, area_id       TEXT, capture_started_at TEXT, verified_at        TEXT, destroy_started_at TEXT, restore_started_at TEXT) STRICT;
+, attempt_token TEXT, area_id       TEXT, capture_started_at TEXT, verified_at        TEXT, destroy_started_at TEXT, restore_started_at TEXT, size_bytes INTEGER) STRICT;
 
 -- table registrations
 CREATE TABLE registrations (

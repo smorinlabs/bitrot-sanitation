@@ -328,6 +328,15 @@ pub trait ExecHost {
     /// The commit failed: the capture rename must not run.
     fn capture_started(&self, area_id: &str, item_path: &Path) -> Result<(), BrotError>;
 
+    /// Record the quarantined item's payload byte size (migration 9, P29)
+    /// before committing `PhaseMarker::Verified`.
+    ///
+    /// # Errors
+    /// The commit failed.
+    fn set_quarantine_size(&self, _size_bytes: i64) -> Result<(), BrotError> {
+        Ok(())
+    }
+
     /// Repeat step 10b in full (design §6.2 "Worktree removal", item 2):
     /// the type check and the walk of every root, compared with step 10b.
     /// `Ok` carries a check whose refusal keys stage 7 all cleared.

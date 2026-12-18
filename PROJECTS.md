@@ -1520,29 +1520,41 @@ brot quarantine purge             # deletes expired quarantine items and their r
 
 ---
 
-## [?] Project P29: Quarantine auto-purge, `10GiB` size cap, and `stderr` notices (version not assigned)
-**Goal/Requirement**: Make quarantine (including worktree archives and `P28` backup refs) self-maintaining by default via opportunistic background purging (no cron), a `10GiB` oldest-first size cap, and configurable `stderr` reminders when auto-purge is turned off (owner decisions, 2026-12-17).
-- **Depends on:** `P28` (so auto-purge covers files, directories, worktree archives, and backup refs under one unified model).
+## [x] Project P29: Quarantine auto-purge, `10GiB` size cap, and `stderr` notices (version not assigned)
+**Goal/Requirement**: Make quarantine (including worktree archives and `P28` backup refs) self-maintaining by default via opportunistic background purging (no cron), a `10GiB` oldest-first size cap, and configurable `stderr` reminders when auto-purge is set to `notify` (owner decisions, 2026-12-17).
+- **Depends on:** `P28` (merged in PR #55; provides `backup_refs` and unified `quarantine_purge` across files, directories, worktree archives, and backup refs).
 - **Owner decisions (2026-12-17):**
   - **Config keys (user/system only; forbidden in project `.brot/brot_config.toml` with `BROT203`):**
     - `delete.auto-purge = "background" | "notify" | "off"` — default **`"background"`**.
-    - `delete.quarantine-max-size` — default **`"10GiB"`** (`"0"` / unset disables size eviction).
+    - `delete.quarantine-max-size` — default **`"10GiB"`** (`"0"` or `"unlimited"` disables size eviction; parses `B`, `KiB`/`KB`, `MiB`/`MB`, `GiB`/`GB`, `TiB`/`TB`).
     - `delete.quarantine-retention` — keeps existing **`"14d"`** default.
-    - Configurable toggle for non-TTY `stderr` notices (always suppressed under `--quiet` and never written by `brot hook`).
-  - **Size accounting:** record `size_bytes` on `quarantine_items` during the existing capture walk so checking age and total size is a single `<1 ms` SQLite query with zero disk traversal. Standalone Git backup refs have negligible size (~41-byte ref pointers) and expire by age (`14d`); worktree archive bundles count exact `size_bytes` toward `10GiB` and evict bundle + backup ref together.
-  - **Eviction order:** purge rows older than `quarantine-retention`, then evict remaining `held` rows oldest-first (`moved_at ASC`) until `SUM(size_bytes) <= quarantine-max-size`. Never touch `pending` rows or locked objects.
-  - **Opportunistic background runner (no cron):** reuse `src/refresh.rs`'s detached child + `flock` (`<db-dir>/locks/auto-purge.lock`) + `process_group(0)` + watchdog pattern. Triggered on normal CLI commands (and optionally `session-start` hook), **never** on `PreToolUse` / `PostToolUse` tool hooks (preserving `<100 ms` p95 hook latency and zero-`stderr` contract).
-  - **`notify` mode:** when `auto-purge = "notify"` and eligible items exist, print one concise line to `stderr` naming item count, oldest item's age past retention, and total held size.
+    - `delete.notify-when-non-tty` — bool, default **`false`** (controls non-TTY `stderr` notices in `notify` mode; always suppressed under `--quiet` and never written by `brot hook` or `brot quarantine purge`).
+  - **Size accounting (Migration 9, `schema_version = 9`):** `src/migrations/009_quarantine_size_bytes.sql` adds nullable `size_bytes INTEGER` on `quarantine_items` and index `quarantine_items_state_moved(state, moved_at)`. Recorded during the existing capture walk for files/directories (deduplicated by `(dev, ino)` across regular files and symlinks) and from written bundle bytes for worktree archives, so checking age and total size is a single `<1 ms` SQLite query with zero disk traversal. Standalone Git backup refs contribute ~0 bytes toward the `10GiB` cap and expire by age (`14d`); worktree archive bundles count exact `size_bytes` toward `10GiB` and evict bundle + linked backup refs together.
+  - **Eviction order:** when purging without explicit IDs, select `held` rows older than the retention window and rows with `destroy_started_at IS NOT NULL`, plus expired standalone `backup_refs`; unless `--older-than` explicitly overrides or `quarantine-max-size` is disabled (`0` / `unlimited`), evict remaining positive-size `held` rows oldest-first (`moved_at ASC`, tie-break `id ASC`) until `SUM(size_bytes) <= quarantine-max-size`. Never touch `pending` rows or locked objects.
+  - **Opportunistic background runner (no cron):** `src/auto_purge.rs` reuses `src/refresh.rs`'s detached child + non-blocking `flock` (`<db-dir>/locks/auto-purge.lock` held via child stdin) + `process_group(0)` + `BROT_AUTO_PURGE_CHILD=1` recursion guard + watchdog deadline (`120s` + `5s` grace, code-only logging to `$XDG_STATE_HOME/brot/auto-purge.log`) pattern. Triggered after eligible normal CLI commands that opened the DB; never triggered on `brot hook` (preserving `<100 ms` p95 hook latency, zero extra spawns, and zero-`stderr` contract), `brot quarantine purge`, `brot quarantine list`, `brot object restore`, `brot config`, `brot db export|import`, `brot doctor`, dry-runs, `--version`, or `--help`.
+  - **`notify` mode:** when `auto-purge = "notify"` and eligible items or backup refs exist (and not `--quiet`, and stderr is a TTY or `delete.notify-when-non-tty = true`), print one concise line to `stderr` naming ready count, trigger (oldest age past retention and/or held size exceeding cap), and `'brot quarantine purge --dry-run'`.
 
 **Out of Scope**
 - System cron, `launchd`, or `systemd` timer installation.
 - Cross-volume quarantine copy (`P10` stays retired `[-]`).
+- Remote-branch cleanup (`P31`, parallel Wave 2 sibling).
+- Running `git gc` or `git prune` inside user repositories.
 
 ### Tests & Tasks
-- [ ] [P29-T00] Scope with the owner and promote `[?]` → `[ ]`: finalize config key spellings, byte-size parser (`KiB`/`MiB`/`GiB`/`MB`/`GB`), lock/watchdog timings, and exact `stderr` notice format
-- [ ] [P29-TS01] Tests first: config parsing & project-layer restrictions (`BROT203`); `size_bytes` capture & oldest-first eviction under `quarantine-max-size`; detached background lock prevents concurrent pile-up; `notify` mode `stderr` output & hook silence (`hook_bench` p95 < 100 ms preserved)
-- [ ] [P29-T01] Add `size_bytes` migration, config keys, oldest-first size selection in `quarantine_purge`, detached background purge runner, and `stderr` notifier
-- [ ] Regression Test Status
+- [x] [P29-T00] Scope and promote `[?]` → `[~]`: finalize config keys (`delete.auto-purge`, `delete.quarantine-max-size`, `delete.notify-when-non-tty`), byte-size parser (`B`, `KiB`/`KB`, `MiB`/`MB`, `GiB`/`GB`, `TiB`/`TB`, `0`, `unlimited`), Migration 9 (`size_bytes` + `quarantine_items_state_moved`), lock/watchdog timings, and `stderr` notice format
+- [x] [P29-TS01] Config & byte-size parser tests: `delete.auto-purge` (`background` default, `notify`, `off`, invalid), `delete.quarantine-max-size` (`10GiB` default, binary/SI units, decimals, `0`/`unlimited`, invalid/negative/overflow), `delete.notify-when-non-tty` (`false` default), project-layer `BROT203` refusals for all three, and `brot config view [--show-origin]` (`crates/core/src/config.rs`, `tests/integration/config.rs`)
+- [x] [P29-TS02] Migration 9, store contract & `size_bytes` capture tests: v8→v9 migration adds nullable `size_bytes` and index preserving legacy rows; `InMemoryStore` and `SqliteStore` contract covers `set_quarantine_size`, `quarantine_summary`, and export/import round-trip; single files, directories (with hard-link dedup), and worktree archive bundles record exact `size_bytes` (`tests/integration/migrations.rs`, `crates/core/src/store/contract/clean.rs`, `crates/core/src/service/quarantine_tests.rs`, `tests/p05/p29_auto_purge.rs`)
+- [x] [P29-TS03] Size-cap oldest-first eviction tests: age-expired rows purge first, then remaining held items evict oldest-first (`moved_at ASC`, tie-break `id ASC`) until `SUM(size_bytes) <= max_size`; worktree archive size eviction removes bundle + linked `backup_refs` together; standalone `backup_refs` expire by retention only; `--older-than` overrides to age-only; `0`/`unlimited` disables size cap; `pending` rows and locked objects never touched (`crates/core/src/service/quarantine_tests.rs`, `tests/p05/p29_auto_purge.rs`)
+- [x] [P29-TS04] Detached background auto-purge runner tests: eligible normal CLI commands asynchronously purge expired and over-cap items without altering stdout/stderr; `<db-dir>/locks/auto-purge.lock` prevents concurrent pile-up; `BROT_AUTO_PURGE_CHILD=1` recursion guard prevents self-spawning; watchdog deadline stops cleanly; missing DB is never created by child; failure logs error code only (no paths) to `auto-purge.log`; `auto-purge = "off"` spawns nothing (`tests/p05/p29_auto_purge.rs`)
+- [x] [P29-TS05] `notify` mode `stderr` formatting, suppression & hook silence tests: `notify` emits one concise line on `stderr` (clean `stdout`) for age, size-cap, and backup-ref triggers; honors `notify-when-non-tty` and suppresses under `--quiet`; never emitted on `brot quarantine purge` or `brot hook`; `hook_bench` p95 < 100 ms and zero-stderr/zero-spawn hook invariants preserved (`crates/core/src/service/quarantine_tests.rs`, `tests/p05/p29_auto_purge.rs`, `tests/integration/hook_bench.rs`)
+- [x] [P29-T01] Add Migration 9 (`src/migrations/009_quarantine_size_bytes.sql`, `schema_version = 9`), `QuarantineRow.size_bytes`, `QuarantineSummary`, `StoreRead::quarantine_summary`, `StoreTx::set_quarantine_size` (`InMemoryStore` + `SqliteStore`), and `dbio` support
+- [x] [P29-T02] Record exact `size_bytes` during file/directory capture walk (`capture.rs`) and worktree archive bundle write (`worktree_archive.rs`) via `ExecHost::set_quarantine_size`, and surface `size_bytes` in `HeldItem`
+- [x] [P29-T03] Add `AutoPurgeMode`, `ByteSizeValue`, `format_bytes`, and `delete.{auto-purge,quarantine-max-size,notify-when-non-tty}` with project-layer `BROT203` restrictions to `crates/core/src/config.rs` and `crates/cli/src/config.rs`
+- [x] [P29-T04] Implement oldest-first size-cap eviction in `Services::quarantine_purge` and `evaluate_auto_purge` / `format_notify_line` in core
+- [x] [P29-T05] Implement detached background auto-purge runner (`src/auto_purge.rs`), watchdog and error-code-only logging in `src/main.rs`, and post-command dispatch in `crates/cli/src/lib.rs`
+- [x] [P29-T06] Update affected schema/config tests and snapshots (`migrations`, `cli_doctor`, `db`, `db_sqlite`, `config_view_*`, `version_json`), plus update `docs/design.md`, `docs/requirements.md`, `README.md`, and `CONFORMANCE.md`
+- [x] Regression Test Status
+      2026-12-17, macOS arm64: `make check`; `just all` (fmt, clippy `-D warnings`, typecheck, 1308/1308 tests, doctests, cargo-deny bans, no-tokio); `just test-slow` (146/146 slow tests including `hook_bench` p95 < 100 ms); `just msrv` (Rust 1.96).
 
 ### Deliverable
 ```toml
@@ -1550,11 +1562,12 @@ brot quarantine purge             # deletes expired quarantine items and their r
 [delete]
 quarantine-retention = "14d"
 quarantine-max-size = "10GiB"
-auto-purge = "background"   # background | notify | off
+auto-purge = "background"          # background | notify | off
+notify-when-non-tty = false
 ```
 
 ### Automated Verification
-- `make check`, `just all`, and `just test-slow` (including `hook_bench` p95 < 100 ms) pass
+- `make check`, `just all`, `just test-slow` (including `hook_bench` p95 < 100 ms), and `just msrv` pass
 
 ### Manual Verification
 - Verify background auto-purge clears expired/oversized scratch quarantine items without blocking CLI output, and `auto-purge = "notify"` prints the summary to `stderr` only

@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use bitrot_sanitation_core::config::{
-    CheckPrMerge, CleanPolicy, CloudRecognizer, Config, DeleteMode, GuardMode, Layer, Trigger,
+    AutoPurgeMode, CheckPrMerge, CleanPolicy, CloudRecognizer, Config, DeleteMode, GuardMode,
+    Layer, Trigger,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -68,6 +69,12 @@ pub struct DeleteSection {
     pub mode: DeleteMode,
     /// Effective `delete.quarantine-retention`.
     pub quarantine_retention: String,
+    /// Effective `delete.quarantine-max-size`.
+    pub quarantine_max_size: String,
+    /// Effective `delete.auto-purge`.
+    pub auto_purge: AutoPurgeMode,
+    /// Effective `delete.notify-when-non-tty`.
+    pub notify_when_non_tty: bool,
     /// Effective `[delete.mode-by-type]`.
     pub mode_by_type: BTreeMap<String, DeleteMode>,
 }
@@ -173,6 +180,9 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
         "clean.check-pr-merge",
         "delete.mode",
         "delete.quarantine-retention",
+        "delete.quarantine-max-size",
+        "delete.auto-purge",
+        "delete.notify-when-non-tty",
         "deny.paths",
         "deny.prefixes",
         "deny.unprotect",
@@ -196,6 +206,9 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
         delete: DeleteSection {
             mode: config.delete.mode,
             quarantine_retention: config.delete.quarantine_retention.text.clone(),
+            quarantine_max_size: config.delete.quarantine_max_size.text.clone(),
+            auto_purge: config.delete.auto_purge,
+            notify_when_non_tty: config.delete.notify_when_non_tty,
             mode_by_type: config.delete.mode_by_type.clone(),
         },
         deny: DenySection {
@@ -279,6 +292,24 @@ pub(crate) fn view_table(v: &ConfigView, out: &mut dyn Write) -> io::Result<()> 
         "delete.quarantine-retention = {}  {}",
         v.delete.quarantine_retention,
         origin_tag(v, "delete.quarantine-retention")
+    )?;
+    row!(
+        out,
+        "delete.quarantine-max-size = {}  {}",
+        v.delete.quarantine_max_size,
+        origin_tag(v, "delete.quarantine-max-size")
+    )?;
+    row!(
+        out,
+        "delete.auto-purge = {}  {}",
+        v.delete.auto_purge,
+        origin_tag(v, "delete.auto-purge")
+    )?;
+    row!(
+        out,
+        "delete.notify-when-non-tty = {}  {}",
+        v.delete.notify_when_non_tty,
+        origin_tag(v, "delete.notify-when-non-tty")
     )?;
     for (type_key, mode) in &v.delete.mode_by_type {
         let key = format!("delete.mode-by-type.{type_key}");

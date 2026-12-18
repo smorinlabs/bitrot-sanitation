@@ -17,8 +17,8 @@ use crate::model::{
     BlockerRow, BlockerState, CLAIM_PRIOR_STATUSES, ClaimRow, Harness, HookEventRow, Liveness,
     NewBackupRef, NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands, ObjectId,
     ObjectLinkRow, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState,
-    RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess,
-    SessionRow, Source, StartSource, StatusUpdate,
+    QuarantineSummary, RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow,
+    SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -443,6 +443,98 @@ impl StoreRead for State {
             .cloned()
             .collect())
     }
+
+    fn quarantine_summary(
+        &self,
+        cutoff: &str,
+        max_size_bytes: Option<u64>,
+    ) -> StoreResult<QuarantineSummary> {
+        let mut summary = QuarantineSummary::default();
+        let mut remaining: Vec<(&QuarantineRow, u64)> = Vec::new();
+        let held_ids: std::collections::BTreeSet<QuarantineItemId> = self
+            .quarantine
+            .iter()
+            .filter(|q| q.state == QuarantineState::Held)
+            .map(|q| q.id)
+            .collect();
+
+        for q in self
+            .quarantine
+            .iter()
+            .filter(|q| q.state == QuarantineState::Held)
+        {
+            summary.held_items += 1;
+            let sz = q
+                .size_bytes
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(0);
+            summary.total_size_bytes = summary.total_size_bytes.saturating_add(sz);
+            if let Some(m) = &q.moved_at
+                && summary
+                    .oldest_held_moved_at
+                    .as_deref()
+                    .is_none_or(|cur| m.as_str() < cur)
+            {
+                summary.oldest_held_moved_at = Some(m.clone());
+            }
+            let expired = q.moved_at.as_deref().is_some_and(|m| m < cutoff);
+            if expired
+                && let Some(m) = &q.moved_at
+                && summary
+                    .oldest_expired_moved_at
+                    .as_deref()
+                    .is_none_or(|cur| m.as_str() < cur)
+            {
+                summary.oldest_expired_moved_at = Some(m.clone());
+            }
+            if expired {
+                summary.expired_items += 1;
+            }
+            if q.destroy_started_at.is_none() && !expired {
+                summary.remaining_size_bytes = summary.remaining_size_bytes.saturating_add(sz);
+                if sz > 0 {
+                    remaining.push((q, sz));
+                }
+            }
+        }
+
+        if let Some(cap) = max_size_bytes
+            && cap > 0
+            && summary.remaining_size_bytes > cap
+        {
+            remaining.sort_by(|(a, _), (b, _)| a.moved_at.cmp(&b.moved_at).then(a.id.cmp(&b.id)));
+            let mut cur = summary.remaining_size_bytes;
+            for (_, sz) in remaining {
+                if cur <= cap {
+                    break;
+                }
+                summary.size_evict_items += 1;
+                cur = cur.saturating_sub(sz);
+            }
+        }
+
+        for b in self
+            .backup_refs
+            .iter()
+            .filter(|b| b.state == BackupRefState::Held)
+        {
+            let linked_to_held = b
+                .quarantine_item_id
+                .is_some_and(|qid| held_ids.contains(&qid));
+            if !linked_to_held && b.created_at.as_str() < cutoff {
+                summary.expired_backup_refs += 1;
+                if summary
+                    .oldest_expired_backup_ref_at
+                    .as_deref()
+                    .is_none_or(|cur| b.created_at.as_str() < cur)
+                {
+                    summary.oldest_expired_backup_ref_at = Some(b.created_at.clone());
+                }
+            }
+        }
+
+        Ok(summary)
+    }
 }
 
 impl StoreTx for State {
@@ -866,6 +958,7 @@ impl StoreTx for State {
             verified_at: None,
             destroy_started_at: None,
             restore_started_at: None,
+            size_bytes: None,
         });
         Ok(id)
     }
@@ -879,6 +972,11 @@ impl StoreTx for State {
         let q = self.quarantine_mut(id)?;
         q.area_id = Some(area_id.to_owned());
         quarantine_path.clone_into(&mut q.quarantine_path);
+        Ok(())
+    }
+
+    fn set_quarantine_size(&mut self, id: QuarantineItemId, size_bytes: i64) -> StoreResult<()> {
+        self.quarantine_mut(id)?.size_bytes = Some(size_bytes);
         Ok(())
     }
 

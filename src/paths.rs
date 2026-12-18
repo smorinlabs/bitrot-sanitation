@@ -89,6 +89,12 @@ impl Dirs {
     pub fn hook_log(&self) -> PathBuf {
         self.state.join("hook.log")
     }
+
+    /// The background auto-purge log (P29).
+    #[must_use]
+    pub fn auto_purge_log(&self) -> PathBuf {
+        self.state.join("auto-purge.log")
+    }
 }
 
 /// `<db-dir>` (design §9 "Identifiers"): the directory that holds the

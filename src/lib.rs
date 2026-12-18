@@ -4,6 +4,7 @@
 //! point is `src/main.rs`; this library holds what it composes.
 
 pub mod adapters;
+pub mod auto_purge;
 pub mod clean_env;
 pub mod command;
 pub mod config;

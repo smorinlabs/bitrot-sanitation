@@ -189,6 +189,8 @@ impl Harness {
             forge: &self.forge,
             command: Some(&self.command),
             warn: &|w| self.warnings.borrow_mut().push(w.to_owned()),
+            notice: None,
+            spawn_auto_purge: None,
             load_config: &load_config,
             dump_files: &self.files,
             liveness: &self.live,
@@ -227,7 +229,7 @@ pub const INFO: BuildInfo = BuildInfo {
     version: "0.2.0",
     commit: "abc1234",
     built: "2026-11-13T00:00:00Z",
-    schema_version: 8,
+    schema_version: 9,
     capabilities: crate::CAPABILITIES,
 };
 

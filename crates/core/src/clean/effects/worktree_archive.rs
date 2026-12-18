@@ -291,13 +291,18 @@ pub(super) fn run(
     }
 
     let written = write_bundle(&attempt, common_dir, path, head, branch, backup_refs, cx);
-    let manifest = match written {
+    let (manifest, size_bytes) = match written {
         Ok(m) => m,
         Err(e) => {
             cleanup_attempt(attempt, cx);
             return Err(release(e));
         }
     };
+
+    if let Err(e) = cx.host.set_quarantine_size(size_bytes) {
+        cleanup_attempt(attempt, cx);
+        return Err(release(e));
+    }
 
     if let Err(e) = cx.host.mark(PhaseMarker::Verified) {
         cleanup_attempt(attempt, cx);
@@ -323,11 +328,12 @@ fn write_bundle(
     branch: &Option<String>,
     backup_refs: &[BackupRef],
     cx: &ExecCx<'_>,
-) -> Result<WorktreeArchiveManifest, BrotError> {
+) -> Result<(WorktreeArchiveManifest, i64), BrotError> {
     let fs = cx.ports.fs;
     let at: &dyn FsAtPort = fs;
     let git = cx.ports.git;
     let uid = cx.ports.env.uid;
+    let mut size_bytes: u64 = 0;
 
     let bundle_path = attempt.place.item_path();
     fs.mkdir_at(attempt.item_dir.id(), &attempt.place.basename, 0o700)
@@ -361,6 +367,7 @@ fn write_bundle(
         }
         fs.create_file_at(bundle.id(), OsStr::new(STAGED_PATCH_FILE), &staged_patch)
             .map_err(|e| io_err(&bundle_path.join(STAGED_PATCH_FILE), &e))?;
+        size_bytes = size_bytes.saturating_add(staged_patch.len() as u64);
     }
 
     // 2. Unstaged diff patch (`INDEX -> WORKTREE`).
@@ -383,6 +390,7 @@ fn write_bundle(
             &unstaged_patch,
         )
         .map_err(|e| io_err(&bundle_path.join(UNSTAGED_PATCH_FILE), &e))?;
+        size_bytes = size_bytes.saturating_add(unstaged_patch.len() as u64);
     }
 
     // 3. Untracked non-ignored files (`git ls-files --others --exclude-standard -z`).
@@ -455,6 +463,7 @@ fn write_bundle(
                 let mode = st.mode & 0o777;
                 fs.create_file_mode_at(dst_parent.id(), OsStr::new(leaf), &bytes, mode)
                     .map_err(|e| io_err(&untracked_base.join(rel), &e))?;
+                size_bytes = size_bytes.saturating_add(bytes.len() as u64);
                 fs.sync_dir(dst_parent.id())
                     .map_err(|e| io_err(&untracked_base, &e))?;
                 untracked.push(ArchivedUntracked::File {
@@ -520,11 +529,12 @@ fn write_bundle(
     })?;
     fs.create_file_at(bundle.id(), OsStr::new(MANIFEST_FILE), &manifest_bytes)
         .map_err(|e| io_err(&bundle_path.join(MANIFEST_FILE), &e))?;
+    size_bytes = size_bytes.saturating_add(manifest_bytes.len() as u64);
     fs.sync_dir(bundle.id())
         .map_err(|e| io_err(&bundle_path, &e))?;
     fs.sync_dir(attempt.item_dir.id())
         .map_err(|e| io_err(&attempt.place.item_dir(), &e))?;
-    Ok(manifest)
+    Ok((manifest, i64::try_from(size_bytes).unwrap_or(i64::MAX)))
 }
 
 /// Validate a held worktree archive bundle before setting `RestoreStarted`.

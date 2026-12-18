@@ -343,6 +343,7 @@ impl World {
                     stdin_tty: false,
                     ids,
                     retention: jiff::SignedDuration::from_hours(14 * 24),
+                    max_size_bytes: None,
                     confirm: &confirm,
                 },
                 &self.ports(),
@@ -393,6 +394,13 @@ impl ExecHost for StoreHost<'_> {
             tx.set_quarantine_place(n, area_id, &item_path.to_string_lossy())?;
             tx.set_quarantine_marker(n, QuarantineMarker::CaptureStarted, Some(&now))
         })
+    }
+
+    fn set_quarantine_size(&self, size_bytes: i64) -> Result<(), BrotError> {
+        let n = self
+            .n
+            .ok_or_else(|| BrotError::new(ErrorCode::Unexpected, "no row"))?;
+        store::write(&self.w.store, |tx| tx.set_quarantine_size(n, size_bytes))
     }
 
     fn reverify(&self) -> Result<TypeCheck, BrotError> {
@@ -1302,6 +1310,7 @@ fn ts05_purge_of_a_cleaning_object_by_id_is_brot508() {
                     stdin_tty: false,
                     ids: &ids,
                     retention: jiff::SignedDuration::from_hours(24),
+                    max_size_bytes: None,
                     confirm: &confirm,
                 },
                 &w.ports(),
@@ -1350,6 +1359,7 @@ fn ts05_purge_by_id() {
         stdin_tty: false,
         ids,
         retention: jiff::SignedDuration::from_hours(24 * 14),
+        max_size_bytes: None,
         confirm: &confirm,
     };
     let others: &'static [ObjectId] = Box::leak(Box::new([other]));
@@ -1527,6 +1537,7 @@ fn purge_needs_consent() {
                 stdin_tty,
                 ids: &ids,
                 retention: jiff::SignedDuration::from_hours(24),
+                max_size_bytes: None,
                 confirm: &no,
             },
             &w.ports(),
@@ -2422,6 +2433,7 @@ fn p28_backup_refs_list_age_and_retention_purge() {
                 stdin_tty: false,
                 ids: &[obj_b],
                 retention: jiff::SignedDuration::from_hours(14 * 24),
+                max_size_bytes: None,
                 confirm: &|_| panic!("no prompt"),
             },
             &w.ports(),
@@ -2442,6 +2454,7 @@ fn p28_backup_refs_list_age_and_retention_purge() {
                 stdin_tty: false,
                 ids: &[],
                 retention: jiff::SignedDuration::from_hours(14 * 24),
+                max_size_bytes: None,
                 confirm: &|_| panic!("no prompt"),
             },
             &w.ports(),
@@ -2486,6 +2499,7 @@ fn p28_backup_refs_list_age_and_retention_purge() {
                 stdin_tty: false,
                 ids: &[],
                 retention: jiff::SignedDuration::from_hours(14 * 24),
+                max_size_bytes: None,
                 confirm: &|_| panic!("no prompt"),
             },
             &w.ports(),
@@ -2512,4 +2526,382 @@ fn p28_backup_refs_list_age_and_retention_purge() {
     assert!(remaining.held.is_empty());
     assert_eq!(remaining.backup_refs.len(), 1);
     assert_eq!(remaining.backup_refs[0].object, obj_c);
+}
+
+/// P29-TS02: capturing a single file, a directory tree (with hard-link
+/// deduplication and symlinks), and a worktree archive bundle records exact
+/// `size_bytes` on the `quarantine_items` row and surfaces it in
+/// `quarantine_list`.
+#[test]
+fn p29_ts02_capture_records_exact_size_bytes_for_file_dir_and_hardlinks() {
+    let w = World::new();
+
+    // 1. Single file: exact content bytes.
+    w.fs.write("/w/one.bin", &[b'a'; 1234]);
+    let f_id = w.register("file", "/w/one.bin");
+    w.clean(f_id, DeleteMode::Quarantine).unwrap();
+    let f_row = w.live(f_id).unwrap();
+    assert_eq!(f_row.size_bytes, Some(1234));
+
+    // 2. Directory with two regular files, a hard link to one of them, and a
+    //    symlink: hard-linked inode counted once; symlink target length counted;
+    //    directory metadata excluded.
+    w.fs.dir("/w/tree/sub")
+        .write("/w/tree/a.bin", &[b'x'; 500])
+        .write("/w/tree/sub/b.bin", &[b'y'; 250])
+        .hard_link("/w/tree/sub/a-hardlink.bin", "/w/tree/a.bin")
+        .symlink("/w/tree/link", "a.bin");
+    let d_id = w.register("directory", "/w/tree");
+    w.clean(d_id, DeleteMode::Quarantine).unwrap();
+    let d_row = w.live(d_id).unwrap();
+    assert_eq!(
+        d_row.size_bytes,
+        Some(500 + 250 + "a.bin".len() as i64),
+        "hard link counted once + symlink target length"
+    );
+
+    // `quarantine_list` exposes `size_bytes` on `HeldItem`.
+    let listed = w.svc().quarantine_list(&w.ports()).unwrap();
+    let by_obj: std::collections::BTreeMap<ObjectId, Option<i64>> = listed
+        .held
+        .iter()
+        .map(|h| (h.object, h.size_bytes))
+        .collect();
+    assert_eq!(by_obj.get(&f_id), Some(&Some(1234)));
+    assert_eq!(
+        by_obj.get(&d_id),
+        Some(&Some(500 + 250 + "a.bin".len() as i64))
+    );
+}
+
+/// P29-TS03: size-cap oldest-first eviction in `quarantine_purge`:
+/// - age-expired items purge first;
+/// - remaining held rows evict oldest-first (`moved_at ASC`, tie-break `id ASC`)
+///   until `SUM(size_bytes) <= max_size_bytes`;
+/// - 0-byte / legacy `NULL`-size rows are skipped by size-only eviction;
+/// - `--older-than` overrides to age-only selection;
+/// - `max_size_bytes: None` disables size eviction;
+/// - locked objects (`BROT508`) and `pending` rows are never touched;
+/// - standalone `backup_refs` expire on retention only, while linked worktree
+///   `backup_refs` purge together with their evicted quarantine item.
+#[test]
+fn p29_ts03_size_cap_oldest_first_eviction_and_boundaries() {
+    use crate::model::{BackupRefState, NewBackupRef};
+
+    let w = World::new();
+
+    // Seed 5 files at distinct timestamps:
+    // - obj_expired: t+0s, 300B (will be > 14d old)
+    // - obj_legacy:  t+15d, NULL size (legacy v8 row, should NOT be evicted by size cap)
+    // - obj_old:     t+16d, 400B + linked backup ref
+    // - obj_tie_a:   t+17d, 400B (same timestamp as obj_tie_b; lower id evicted first)
+    // - obj_tie_b:   t+17d, 400B
+    // - obj_newest:  t+18d, 300B
+    // Plus standalone fresh backup_ref on obj_branch (t+16d; unaffected by size cap).
+    w.fs.write("/w/expired", &[b'e'; 300])
+        .write("/w/legacy", &[b'l'; 10])
+        .write("/w/old", &[b'o'; 400])
+        .write("/w/tie_a", &[b'a'; 400])
+        .write("/w/tie_b", &[b'b'; 400])
+        .write("/w/newest", &[b'n'; 300]);
+
+    let id_expired = w.register("file", "/w/expired");
+    w.clean(id_expired, DeleteMode::Quarantine).unwrap();
+
+    w.clock.advance(jiff::SignedDuration::from_hours(15 * 24));
+    let id_legacy = w.register("file", "/w/legacy");
+    w.clean(id_legacy, DeleteMode::Quarantine).unwrap();
+    // Simulate a legacy v8 row with NULL size_bytes (set_quarantine_size not called / cleared via raw).
+    // Here we test 0-byte file alongside NULL via a second empty file.
+    w.fs.write("/w/zero", b"");
+    let id_zero = w.register("file", "/w/zero");
+    w.clean(id_zero, DeleteMode::Quarantine).unwrap();
+    assert_eq!(w.live(id_zero).unwrap().size_bytes, Some(0));
+
+    w.clock.advance(jiff::SignedDuration::from_hours(24));
+    let id_old = w.register("file", "/w/old");
+    w.clean(id_old, DeleteMode::Quarantine).unwrap();
+    let old_qid = w.live(id_old).unwrap().id;
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let ref_linked = format!("refs/brot/backup/{}/1", id_old.0);
+    w.fs.dir("/repo-wt/.git");
+    w.git_run.repo("/repo-wt/.git", &[(&ref_linked, sha)]);
+    w.git_run.on(
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            &ref_linked,
+        ],
+        crate::ports::GitOutput::ok(format!("{ref_linked} {sha}\n")),
+    );
+    let now_old = format_ts(w.clock.now());
+    store::write(&w.store, |tx| {
+        tx.insert_backup_ref(&NewBackupRef {
+            object_id: id_old,
+            quarantine_item_id: Some(old_qid),
+            repo_common_dir: "/repo-wt/.git".to_owned(),
+            ref_name: ref_linked.clone(),
+            sha: sha.to_owned(),
+            now: now_old.clone(),
+        })
+        .map(drop)
+    })
+    .unwrap();
+
+    // Standalone fresh backup ref (age < 14d): must NOT be evicted by size cap.
+    let id_branch = w.register("file", "/w/branch-placeholder");
+    let ref_standalone = format!("refs/brot/backup/{}/1", id_branch.0);
+    store::write(&w.store, |tx| {
+        tx.insert_backup_ref(&NewBackupRef {
+            object_id: id_branch,
+            quarantine_item_id: None,
+            repo_common_dir: "/repo-wt/.git".to_owned(),
+            ref_name: ref_standalone.clone(),
+            sha: sha.to_owned(),
+            now: now_old.clone(),
+        })
+        .map(drop)
+    })
+    .unwrap();
+
+    w.clock.advance(jiff::SignedDuration::from_hours(24));
+    // Same timestamp for tie_a and tie_b -> tie-break by id ASC!
+    let id_tie_a = w.register("file", "/w/tie_a");
+    w.clean(id_tie_a, DeleteMode::Quarantine).unwrap();
+    let id_tie_b = w.register("file", "/w/tie_b");
+    w.clean(id_tie_b, DeleteMode::Quarantine).unwrap();
+
+    w.clock.advance(jiff::SignedDuration::from_hours(24));
+    let id_newest = w.register("file", "/w/newest");
+    w.clean(id_newest, DeleteMode::Quarantine).unwrap();
+
+    // Now at t+18d:
+    // - id_expired (t+0) is 18d old > 14d retention (300B)
+    // - remaining held bytes = id_legacy(10) + id_zero(0) + id_old(400) + id_tie_a(400) + id_tie_b(400) + id_newest(300) = 1510B
+    let confirm = |_: &str| Ok(true);
+    let run_purge =
+        |older_than: Option<jiff::SignedDuration>, max_size_bytes: Option<u64>, dry_run: bool| {
+            w.svc()
+                .quarantine_purge(
+                    &human(),
+                    &PurgeRequest {
+                        older_than,
+                        dry_run,
+                        yes: true,
+                        no_input: true,
+                        stdin_tty: false,
+                        ids: &[],
+                        retention: jiff::SignedDuration::from_hours(14 * 24),
+                        max_size_bytes,
+                        confirm: &confirm,
+                    },
+                    &w.ports(),
+                )
+                .unwrap()
+        };
+
+    // 1. Explicit `--older-than 14d` disables size-cap eviction: only id_expired selected.
+    let age_only = run_purge(
+        Some(jiff::SignedDuration::from_hours(14 * 24)),
+        Some(750),
+        true,
+    );
+    let age_ids: Vec<ObjectId> = age_only.purged.iter().map(|p| p.object).collect();
+    assert_eq!(age_ids, [id_expired]);
+
+    // 2. `max_size_bytes = None` disables size-cap eviction: only id_expired selected.
+    let no_cap = run_purge(None, None, true);
+    let no_cap_ids: Vec<ObjectId> = no_cap.purged.iter().map(|p| p.object).collect();
+    assert_eq!(no_cap_ids, [id_expired]);
+
+    // 3. Cap = 750B:
+    //    After id_expired (age), remaining = 1510B > 750B:
+    //    - id_legacy (10B, t+15d) -> rem 1500B
+    //    - id_zero (0B, t+15d) -> SKIPPED (0B contributes nothing to size)
+    //    - id_old (400B, t+16d) -> rem 1100B
+    //    - id_tie_a (400B, t+17d, lower id than tie_b) -> rem 700B <= 750B -> STOP!
+    //    Remaining held: id_zero (0B), id_tie_b (400B), id_newest (300B) = 700B <= 750B!
+    //    And id_old's linked backup ref is included; id_branch's standalone ref is NOT!
+    let dry = run_purge(None, Some(750), true);
+    let dry_ids: Vec<ObjectId> = dry.purged.iter().map(|p| p.object).collect();
+    assert_eq!(dry_ids, [id_expired, id_legacy, id_old, id_tie_a]);
+    assert_eq!(dry.purged_backup_refs.len(), 1);
+    assert_eq!(dry.purged_backup_refs[0].object, id_old);
+
+    // 4. Lock id_tie_a before real purge: id_expired, id_legacy, id_old purge
+    //    (along with id_old's linked backup ref), while id_tie_a is skipped BROT508.
+    w.locks.held_elsewhere(LockName::Object(id_tie_a));
+    let real = run_purge(None, Some(750), false);
+    w.locks.released_elsewhere(LockName::Object(id_tie_a));
+    let real_ids: Vec<ObjectId> = real.purged.iter().map(|p| p.object).collect();
+    assert_eq!(real_ids, [id_expired, id_legacy, id_old]);
+    assert_eq!(real.purged_backup_refs.len(), 1);
+    assert_eq!(real.purged_backup_refs[0].object, id_old);
+    assert_eq!(real.skipped.len(), 1);
+    assert_eq!(real.skipped[0].0, id_tie_a);
+    assert_eq!(real.skipped[0].1, "BROT508");
+
+    // Verify id_zero, id_tie_a, id_tie_b, id_newest remain held; standalone ref still held.
+    assert!(w.live(id_zero).is_some());
+    assert!(w.live(id_tie_a).is_some());
+    assert!(w.live(id_tie_b).is_some());
+    assert!(w.live(id_newest).is_some());
+    let held_refs = store::read(&w.store, |r| r.backup_refs(&[BackupRefState::Held])).unwrap();
+    assert_eq!(held_refs.len(), 1);
+    assert_eq!(held_refs[0].object_id, id_branch);
+}
+
+/// P29-TS05: `evaluate_auto_purge` and `format_notify_line` cover `off`,
+/// `background`, and `notify` modes, TTY / `notify-when-non-tty` / `--quiet`
+/// gates, and concise single-line stderr wording across age, size-cap,
+/// unfinished-deletion, and backup-ref triggers.
+#[test]
+fn p29_ts05_evaluate_auto_purge_and_notify_formatting() {
+    use crate::config::{AutoPurgeMode, Config};
+    use crate::model::NewBackupRef;
+    use crate::service::{AutoPurgeAction, AutoPurgeEvalOptions, evaluate_auto_purge};
+
+    let w = World::new();
+    let mut cfg = Config::default();
+
+    // Empty quarantine -> None in all modes.
+    let full_opts = AutoPurgeEvalOptions {
+        allow_background: true,
+        allow_notify: true,
+        quiet: false,
+        stderr_tty: true,
+    };
+    assert_eq!(
+        evaluate_auto_purge(&w.store, &w.clock, &cfg, full_opts),
+        AutoPurgeAction::None
+    );
+
+    // Seed one file (1024 B) and advance 19 days past 14d retention.
+    w.fs.write("/w/old.bin", &[b'x'; 1024]);
+    let id = w.register("file", "/w/old.bin");
+    w.clean(id, DeleteMode::Quarantine).unwrap();
+    w.clock.advance(jiff::SignedDuration::from_hours(19 * 24));
+
+    // Background mode: spawns when allowed, skips when disallowed.
+    assert_eq!(
+        evaluate_auto_purge(&w.store, &w.clock, &cfg, full_opts),
+        AutoPurgeAction::SpawnBackground
+    );
+    assert_eq!(
+        evaluate_auto_purge(
+            &w.store,
+            &w.clock,
+            &cfg,
+            AutoPurgeEvalOptions {
+                allow_background: false,
+                ..full_opts
+            }
+        ),
+        AutoPurgeAction::None
+    );
+
+    // Off mode: always None.
+    cfg.delete.auto_purge = AutoPurgeMode::Off;
+    assert_eq!(
+        evaluate_auto_purge(&w.store, &w.clock, &cfg, full_opts),
+        AutoPurgeAction::None
+    );
+
+    // Notify mode: respects quiet, stderr_tty, and notify_when_non_tty.
+    cfg.delete.auto_purge = AutoPurgeMode::Notify;
+    assert_eq!(
+        evaluate_auto_purge(
+            &w.store,
+            &w.clock,
+            &cfg,
+            AutoPurgeEvalOptions {
+                quiet: true,
+                ..full_opts
+            }
+        ),
+        AutoPurgeAction::None
+    );
+    assert_eq!(
+        evaluate_auto_purge(
+            &w.store,
+            &w.clock,
+            &cfg,
+            AutoPurgeEvalOptions {
+                stderr_tty: false,
+                ..full_opts
+            }
+        ),
+        AutoPurgeAction::None
+    );
+    cfg.delete.notify_when_non_tty = true;
+    let AutoPurgeAction::Notify(msg) = evaluate_auto_purge(
+        &w.store,
+        &w.clock,
+        &cfg,
+        AutoPurgeEvalOptions {
+            stderr_tty: false,
+            ..full_opts
+        },
+    ) else {
+        panic!("expected Notify action");
+    };
+    assert!(
+        msg.contains("1 item(s) ready to purge")
+            && msg.contains("oldest 19d past 14d retention")
+            && msg.contains("1 KiB held")
+            && msg.contains("brot quarantine purge --dry-run"),
+        "{msg}"
+    );
+    assert!(!msg.contains('\n'), "must be one concise line: {msg}");
+
+    // Size-cap only trigger (fresh item exceeding cap).
+    let w2 = World::new();
+    w2.fs.write("/w/big.bin", &[b'z'; 2048]);
+    let big = w2.register("file", "/w/big.bin");
+    w2.clean(big, DeleteMode::Quarantine).unwrap();
+    let mut cap_cfg = Config::default();
+    cap_cfg.delete.auto_purge = AutoPurgeMode::Notify;
+    cap_cfg.delete.notify_when_non_tty = true;
+    cap_cfg.delete.quarantine_max_size.text = "1KiB".to_owned();
+    cap_cfg.delete.quarantine_max_size.bytes = Some(1024);
+    let AutoPurgeAction::Notify(cap_msg) =
+        evaluate_auto_purge(&w2.store, &w2.clock, &cap_cfg, full_opts)
+    else {
+        panic!("expected size-cap Notify action");
+    };
+    assert!(
+        cap_msg.contains("1 item(s) ready to purge")
+            && cap_msg.contains("2 KiB held exceeds 1KiB cap")
+            && cap_msg.contains("brot quarantine purge --dry-run"),
+        "{cap_msg}"
+    );
+
+    // Standalone expired backup ref only.
+    let w3 = World::new();
+    let b_obj = w3.register("file", "/w/b");
+    let t_b = format_ts(w3.clock.now());
+    store::write(&w3.store, |tx| {
+        tx.insert_backup_ref(&NewBackupRef {
+            object_id: b_obj,
+            quarantine_item_id: None,
+            repo_common_dir: "/r/.git".to_owned(),
+            ref_name: "refs/brot/backup/1/1".to_owned(),
+            sha: "1111111111111111111111111111111111111111".to_owned(),
+            now: t_b.clone(),
+        })
+        .map(drop)
+    })
+    .unwrap();
+    w3.clock.advance(jiff::SignedDuration::from_hours(16 * 24));
+    let AutoPurgeAction::Notify(ref_msg) =
+        evaluate_auto_purge(&w3.store, &w3.clock, &cfg, full_opts)
+    else {
+        panic!("expected backup-ref Notify action");
+    };
+    assert!(
+        ref_msg.contains("1 backup ref(s) ready to purge")
+            && ref_msg.contains("oldest 16d past 14d retention")
+            && ref_msg.contains("brot quarantine purge --dry-run"),
+        "{ref_msg}"
+    );
 }

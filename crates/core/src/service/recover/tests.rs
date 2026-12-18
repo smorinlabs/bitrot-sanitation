@@ -417,6 +417,13 @@ impl ExecHost for StoreHost<'_> {
         })
     }
 
+    fn set_quarantine_size(&self, size_bytes: i64) -> Result<(), BrotError> {
+        let n = self
+            .n
+            .ok_or_else(|| BrotError::new(ErrorCode::Unexpected, "no row"))?;
+        store::write(&self.w.store, |tx| tx.set_quarantine_size(n, size_bytes))
+    }
+
     fn reverify(&self) -> Result<TypeCheck, BrotError> {
         Ok(TypeCheck::pass())
     }
@@ -545,6 +552,7 @@ fn ts10_a_replacement_captured_after_10b_is_moved_back_never_purged() {
                 stdin_tty: false,
                 ids: &[],
                 retention: jiff::SignedDuration::from_hours(1),
+                max_size_bytes: None,
                 confirm: &confirm,
             },
             &w.ports(),
@@ -998,6 +1006,7 @@ fn ts10_interrupted_purges_are_finished() {
                     stdin_tty: false,
                     ids: &[id],
                     retention: jiff::SignedDuration::from_hours(1),
+                    max_size_bytes: None,
                     confirm: &confirm,
                 },
                 &w.ports(),

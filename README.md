@@ -232,7 +232,7 @@ To undo the cleanup before the archive is purged, restore the worktree.
 brot object restore "$worktree_id"
 ```
 
-You can also list held quarantine items and Git backup refs (`refs/brot/backup/…`), and preview which ones are past retention (14 days by default). Purging a worktree archive also deletes its linked backup ref(s) without running `git gc`.
+You can also list held quarantine items (with recorded payload sizes) and Git backup refs (`refs/brot/backup/…`), and preview which ones are past retention (`14d` default) or over the `10GiB` oldest-first size cap. By default (`delete.auto-purge = "background"`), eligible CLI commands opportunistically purge expired or over-cap items in a detached background process (never on `brot hook` tool paths); set `delete.auto-purge = "notify"` for a concise `stderr` reminder instead, or `"off"` to purge only manually. Purging a worktree archive also deletes its linked backup ref(s) without running `git gc`.
 
 ```sh
 brot quarantine list
@@ -289,7 +289,7 @@ brot db prune --cleaned-before 2026-01-01 --dry-run
 
 `brot` merges configuration in order: system (`$XDG_CONFIG_DIRS/brot/brot_config.toml`) → user (`$XDG_CONFIG_HOME/brot/brot_config.toml`, default `~/.config/brot/brot_config.toml`, or `--config` / `BROT_CONFIG`) → project (nearest `.brot/brot_config.toml` up to the repo root).
 
-Use this example in your **user configuration** (default `~/.config/brot/brot_config.toml`). Project files cannot set `delete.quarantine-retention`, even to its default. An invalid project configuration fails validation with `BROT203` and can leave the pre-tool guard inactive.
+Use this example in your **user configuration** (default `~/.config/brot/brot_config.toml`). Project files cannot set `delete.quarantine-retention`, `delete.quarantine-max-size`, `delete.auto-purge`, or `delete.notify-when-non-tty`, even to their defaults. An invalid project configuration fails validation with `BROT203` and can leave the pre-tool guard inactive.
 
 ```toml
 [clean]
@@ -299,6 +299,9 @@ policy = "auto-low-risk"
 [delete]
 mode = "quarantine"               # file/directory default: quarantine | trash | hard
 quarantine-retention = "14d"
+quarantine-max-size = "10GiB"     # oldest-first eviction cap (0 or unlimited disables)
+auto-purge = "background"         # background (default) | notify | off
+notify-when-non-tty = false       # emit notify stderr line when non-TTY (still obeys -q)
 
 [delete.mode-by-type]
 worktree = "archive"              # archive (default) | backup-ref | hard

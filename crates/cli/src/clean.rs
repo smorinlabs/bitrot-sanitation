@@ -3,6 +3,7 @@
 //! owns this file after the foundation.
 
 use std::io::{self, Write};
+use std::sync::Arc;
 
 use crate::render::row;
 
@@ -13,6 +14,7 @@ use bitrot_sanitation_core::config::Config;
 use bitrot_sanitation_core::context::Caller;
 use bitrot_sanitation_core::ports::Ports;
 use bitrot_sanitation_core::service::{CleanReport, CleanRequest, Services};
+use bitrot_sanitation_core::store::Store;
 
 use crate::commands::CleanArgs;
 use crate::{Runtime, UnmigratedStore};
@@ -27,7 +29,7 @@ pub(crate) fn run(
     caller: &Caller,
     config: &Config,
     no_input: bool,
-) -> Result<CleanReport, BrotError> {
+) -> Result<(CleanReport, Arc<dyn Store>), BrotError> {
     let store = if a.dry_run {
         match (rt.open_read_only)()? {
             UnmigratedStore::Current(s) => s,
@@ -59,7 +61,7 @@ pub(crate) fn run(
         host: rt.host,
     };
     let mode = a.mode.map(Into::into);
-    svc.object_clean(
+    let report = svc.object_clean(
         caller,
         &CleanRequest {
             ids: &a.ids,
@@ -79,7 +81,8 @@ pub(crate) fn run(
             liveness: rt.liveness,
         },
         rt.clean,
-    )
+    )?;
+    Ok((report, store))
 }
 
 /// The table form: one line per object, then its plan.

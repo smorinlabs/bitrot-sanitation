@@ -41,6 +41,7 @@ mod p05_network;
 mod p05_status_table;
 mod p05_two_process;
 mod p05_writes;
+mod p29_auto_purge;
 #[cfg(unix)]
 mod p30_branch_pr_merge;
 mod quarantine;

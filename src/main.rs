@@ -31,8 +31,8 @@ use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore, Unmigrated, latest_ve
 use bitrot_sanitation::trash::MacTrash;
 use bitrot_sanitation::{BUILD_INFO, config, crash, database_path, logging};
 use bitrot_sanitation_cli::{
-    CallEnv, CliError, DatabaseFacts, OutputFormat, Runtime, UnmigratedStore, render_failure,
-    write_warning,
+    AutoPurgeSpawner, CallEnv, CliError, DatabaseFacts, OutputFormat, Runtime, UnmigratedStore,
+    render_failure, write_notice, write_warning,
 };
 use bitrot_sanitation_core::clean::CleanEnv;
 use bitrot_sanitation_core::ports::{CleanPorts, SignalDeferral, SignalPort};
@@ -193,6 +193,7 @@ struct Parts {
     /// command (design §11, FR-CLOUD-7d).
     command: Option<bitrot_sanitation::command::SystemProcess>,
     refresh_child: bool,
+    auto_purge_child: bool,
     types: TypeRegistry,
     host: HostFacts,
     open: Box<dyn Fn() -> Result<Arc<dyn Store>, BrotError>>,
@@ -213,6 +214,8 @@ struct Parts {
     no_clean_env: CleanEnv,
     /// Stage 9's prompt, ended by a signal.
     prompt: Box<Prompt>,
+    /// Opportunistic detached auto-purge spawner (P29).
+    spawn_auto_purge: Box<AutoPurgeSpawner>,
 }
 
 fn var(key: &str) -> Option<String> {
@@ -224,6 +227,7 @@ fn runtime_parts(
     committed: &Arc<AtomicBool>,
     expired: &Arc<AtomicBool>,
     refresh_child: bool,
+    auto_purge_child: bool,
 ) -> Parts {
     let mut types = TypeRegistry::new();
     register_builtin_types(&mut types);
@@ -235,6 +239,7 @@ fn runtime_parts(
         opencode_session_id: var("OPENCODE_SESSION_ID"),
         antigravity_conversation_id: var("ANTIGRAVITY_CONVERSATION_ID"),
         stdin_tty: io::stdin().is_terminal(),
+        stderr_tty: io::stderr().is_terminal(),
         cwd: std::env::current_dir().ok(),
         // `var_os`: a path need not be UTF-8; empty still means unset.
         brot_config: std::env::var_os("BROT_CONFIG")
@@ -340,6 +345,7 @@ fn runtime_parts(
             }))
         }),
         refresh_child,
+        auto_purge_child,
         types,
         host: host_facts(BUILD_INFO.version),
         open,
@@ -362,6 +368,16 @@ fn runtime_parts(
         prompt: {
             let signals = signals.clone();
             Box::new(move |q: &str| prompt(q, &signals))
+        },
+        spawn_auto_purge: if refresh_child || auto_purge_child {
+            Box::new(|_| {})
+        } else {
+            let db = db.clone();
+            Box::new(move |explicit: Option<&std::path::Path>| {
+                if let Some(db_path) = db.as_deref() {
+                    let _ = bitrot_sanitation::auto_purge::spawn(db_path, explicit);
+                }
+            })
         },
     }
 }
@@ -511,6 +527,18 @@ impl Parts {
                     let _ = write_warning(&mut io::stderr().lock(), w);
                 }
             },
+            notice: if self.refresh_child || self.auto_purge_child {
+                None
+            } else {
+                Some(&|line| {
+                    let _ = write_notice(&mut io::stderr().lock(), line);
+                })
+            },
+            spawn_auto_purge: if self.refresh_child || self.auto_purge_child {
+                None
+            } else {
+                Some(self.spawn_auto_purge.as_ref())
+            },
             load_config: &load_config,
             dump_files: &self.files,
             liveness: &SystemLiveness,
@@ -545,8 +573,12 @@ fn main() -> ExitCode {
     let signals = Signals::install();
     let committed = Arc::new(AtomicBool::new(false));
     let refresh_child = is_refresh_child(&args);
+    let auto_purge_child = bitrot_sanitation::auto_purge::is_child();
     let expired = Arc::new(AtomicBool::new(false));
     if refresh_child && !bitrot_sanitation::refresh::child_may_run() {
+        return ExitCode::SUCCESS;
+    }
+    if auto_purge_child && !bitrot_sanitation::auto_purge::child_may_run() {
         return ExitCode::SUCCESS;
     }
     if refresh_child {
@@ -566,10 +598,31 @@ fn main() -> ExitCode {
             std::process::exit(i32::from(ErrorCode::Terminated.exit().code()));
         });
     }
+    if auto_purge_child {
+        // The background auto-purge child (design §5, §9.5; P29) is bounded
+        // in time. At its deadline, setting `signals.terminate` stops cleanly
+        // between quarantine items (an in-flight row finishes under its
+        // deferral guard), and after grace the process exits anyway.
+        let terminate = Arc::clone(&signals.terminate);
+        let deadline = bitrot_sanitation::auto_purge::deadline();
+        std::thread::spawn(move || {
+            std::thread::sleep(deadline);
+            bitrot_sanitation::auto_purge::log_line("background auto-purge reached its deadline");
+            terminate.store(true, Ordering::SeqCst);
+            std::thread::sleep(bitrot_sanitation::auto_purge::AUTO_PURGE_GRACE);
+            std::process::exit(i32::from(ErrorCode::Terminated.exit().code()));
+        });
+    }
 
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut out = io::stdout().lock();
-        let parts = runtime_parts(&signals, &committed, &expired, refresh_child);
+        let parts = runtime_parts(
+            &signals,
+            &committed,
+            &expired,
+            refresh_child,
+            auto_purge_child,
+        );
         let clean = parts.clean_ports();
         bitrot_sanitation_cli::run(args, &parts.runtime(&clean), &mut out)
             .and_then(|()| out.flush().map_err(CliError::Stdout))
@@ -595,10 +648,16 @@ fn main() -> ExitCode {
             if refresh_child {
                 bitrot_sanitation::refresh::log_failure(error.code);
             }
+            if auto_purge_child {
+                bitrot_sanitation::auto_purge::log_failure(error.code);
+            }
             fail(&error, format)
         }
         // The results were printed; only the status remains.
         Ok(Err(CliError::Reported { error, exit, .. })) => {
+            if auto_purge_child {
+                bitrot_sanitation::auto_purge::log_failure(error.code);
+            }
             exit.map_or_else(|| exit_for(error.code), ExitCode::from)
         }
         Ok(Err(CliError::MissingSubcommand {
@@ -909,6 +968,7 @@ mod tests {
                 &s,
                 &Arc::new(AtomicBool::new(false)),
                 &Arc::new(AtomicBool::new(false)),
+                false,
                 false,
             );
             assert_eq!(parts.forge.signal(), None);

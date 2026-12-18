@@ -63,6 +63,7 @@ pub(crate) fn execute(
                     stdin_tty: call.stdin_tty,
                     ids: &ids,
                     retention: call.config.delete.quarantine_retention.duration,
+                    max_size_bytes: call.config.delete.quarantine_max_size.bytes,
                     confirm: call.prompt,
                 },
                 call.clean,
@@ -86,9 +87,16 @@ pub(crate) fn held_table(list: &QuarantineList, out: &mut dyn Write) -> io::Resu
             AreaKind::Central => "central area",
             AreaKind::BesideItem => "beside-item area",
         };
+        let meta = match i.size_bytes.and_then(|v| u64::try_from(v).ok()) {
+            Some(bytes) => format!(
+                "{area}, {}",
+                bitrot_sanitation_core::config::format_bytes(bytes)
+            ),
+            None => area.to_owned(),
+        };
         row!(
             out,
-            "{} {} -> {} ({area})",
+            "{} {} -> {} ({meta})",
             i.object,
             i.original_path,
             i.quarantine_path

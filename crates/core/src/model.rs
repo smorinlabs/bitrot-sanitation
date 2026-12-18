@@ -748,6 +748,52 @@ pub struct QuarantineRow {
     pub destroy_started_at: Option<String>,
     /// Phase marker: before a restore's rename.
     pub restore_started_at: Option<String>,
+    /// Recorded payload size in bytes at capture time (migration 9, P29).
+    /// `None` for legacy pre-v9 rows or pending captures before verification.
+    pub size_bytes: Option<i64>,
+}
+
+/// Fast read-only summary of held quarantine items and standalone backup refs
+/// (P29), computed without touching the filesystem.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuarantineSummary {
+    /// Total `held` rows in `quarantine_items`.
+    pub held_items: u64,
+    /// `held` rows past retention (`moved_at < cutoff`). Unexpired
+    /// `destroy_started_at` remainders are retried by `quarantine purge` when
+    /// it runs, but do not re-trigger background auto-purge on every command.
+    pub expired_items: u64,
+    /// Total positive `size_bytes` across all `held` rows.
+    pub total_size_bytes: u64,
+    /// Total positive `size_bytes` across `held` rows not already selected by
+    /// age or `destroy_started_at`.
+    pub remaining_size_bytes: u64,
+    /// Number of oldest remaining positive-size `held` rows needed to bring
+    /// `remaining_size_bytes <= max_size_bytes` (`0` when cap is unset or met).
+    pub size_evict_items: u64,
+    /// Oldest `moved_at` across all `held` rows.
+    pub oldest_held_moved_at: Option<String>,
+    /// Oldest `moved_at` across age-expired `held` rows (`moved_at < cutoff`).
+    pub oldest_expired_moved_at: Option<String>,
+    /// Standalone `held` `backup_refs` rows (not linked to a held quarantine
+    /// item) with `created_at < cutoff`.
+    pub expired_backup_refs: u64,
+    /// Oldest `created_at` across standalone expired `backup_refs`.
+    pub oldest_expired_backup_ref_at: Option<String>,
+}
+
+impl QuarantineSummary {
+    /// Total quarantine items ready to purge (age-expired plus size-cap eviction).
+    #[must_use]
+    pub const fn ready_items(&self) -> u64 {
+        self.expired_items.saturating_add(self.size_evict_items)
+    }
+
+    /// Whether auto-purge or `notify` has any work to act on.
+    #[must_use]
+    pub const fn has_work(&self) -> bool {
+        self.expired_items > 0 || self.size_evict_items > 0 || self.expired_backup_refs > 0
+    }
 }
 
 impl QuarantineRow {

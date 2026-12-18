@@ -26,6 +26,7 @@ pub(super) fn run<S: Store>(make: &impl Fn() -> S) {
     prune_removes_claims_and_rows(&make());
     backup_refs_round_trip_and_constraints(&make());
     backup_refs_export_import_and_prune(&make(), &make());
+    quarantine_size_and_summary_contract(&make(), &make());
     fixed_claim_sequences(&make);
 }
 
@@ -542,6 +543,122 @@ fn backup_refs_export_import_and_prune(from: &dyn Store, to: &dyn Store) {
             .expect("backup refs")
             .is_empty()
     );
+}
+
+/// P29-TS02: `set_quarantine_size`, `size_bytes` export/import round-trip,
+/// and `quarantine_summary` parity across `InMemoryStore` and `SqliteStore`.
+fn quarantine_size_and_summary_contract(store: &dyn Store, target: &dyn Store) {
+    let ids = objects(store, 6);
+    let t_old = "2026-11-01T00:00:00.000Z";
+    let t_mid1 = "2026-11-20T00:00:00.000Z";
+    let t_mid2 = "2026-11-21T00:00:00.000Z";
+    let t_new = "2026-11-22T00:00:00.000Z";
+    let cutoff = "2026-11-15T00:00:00.000Z";
+
+    // Seed:
+    // - obj 0: held, expired (t_old), 100 bytes + linked backup ref (should NOT count as standalone)
+    // - obj 1: held, not expired (t_mid1), 400 bytes
+    // - obj 2: held, not expired (t_mid2), 300 bytes
+    // - obj 3: held, not expired (t_new), destroy_started_at set, 200 bytes (counts in ready_by_age_items)
+    // - obj 4: pending (must be ignored by summary)
+    // - obj 5: standalone expired backup_ref (t_old) + fresh standalone backup_ref (t_new)
+    write(store, |tx| {
+        let q0 = tx.insert_quarantine_item(&item(ids[0], "tok-s0"))?;
+        tx.set_quarantine_size(q0, 100)?;
+        tx.set_quarantine_marker(q0, QuarantineMarker::Verified, Some(t_old))?;
+        tx.set_quarantine_state(q0, QuarantineState::Held, t_old)?;
+        tx.insert_backup_ref(&NewBackupRef {
+            object_id: ids[0],
+            quarantine_item_id: Some(q0),
+            repo_common_dir: "/r/.git".to_owned(),
+            ref_name: "refs/brot/backup/1/1".to_owned(),
+            sha: "1111111111111111111111111111111111111111".to_owned(),
+            now: t_old.to_owned(),
+        })?;
+
+        let q1 = tx.insert_quarantine_item(&item(ids[1], "tok-s1"))?;
+        tx.set_quarantine_size(q1, 400)?;
+        tx.set_quarantine_marker(q1, QuarantineMarker::Verified, Some(t_mid1))?;
+        tx.set_quarantine_state(q1, QuarantineState::Held, t_mid1)?;
+
+        let q2 = tx.insert_quarantine_item(&item(ids[2], "tok-s2"))?;
+        tx.set_quarantine_size(q2, 300)?;
+        tx.set_quarantine_marker(q2, QuarantineMarker::Verified, Some(t_mid2))?;
+        tx.set_quarantine_state(q2, QuarantineState::Held, t_mid2)?;
+
+        let q3 = tx.insert_quarantine_item(&item(ids[3], "tok-s3"))?;
+        tx.set_quarantine_size(q3, 200)?;
+        tx.set_quarantine_marker(q3, QuarantineMarker::Verified, Some(t_new))?;
+        tx.set_quarantine_state(q3, QuarantineState::Held, t_new)?;
+        tx.set_quarantine_marker(q3, QuarantineMarker::DestroyStarted, Some(t_new))?;
+
+        let q4 = tx.insert_quarantine_item(&item(ids[4], "tok-s4"))?;
+        tx.set_quarantine_size(q4, 9999)?;
+
+        tx.insert_backup_ref(&NewBackupRef {
+            object_id: ids[5],
+            quarantine_item_id: None,
+            repo_common_dir: "/r/.git".to_owned(),
+            ref_name: "refs/brot/backup/6/1".to_owned(),
+            sha: "2222222222222222222222222222222222222222".to_owned(),
+            now: t_old.to_owned(),
+        })?;
+        tx.insert_backup_ref(&NewBackupRef {
+            object_id: ids[5],
+            quarantine_item_id: None,
+            repo_common_dir: "/r/.git".to_owned(),
+            ref_name: "refs/brot/backup/6/2".to_owned(),
+            sha: "3333333333333333333333333333333333333333".to_owned(),
+            now: t_new.to_owned(),
+        })?;
+        Ok(())
+    })
+    .expect("seed");
+
+    // Verify stored size_bytes and export/import round-trip.
+    let q0_row = read(store, |r| r.live_quarantine_item(ids[0]))
+        .expect("read")
+        .expect("q0");
+    assert_eq!(q0_row.size_bytes, Some(100));
+
+    let snap = read(store, |r| r.snapshot()).expect("export");
+    let tables: crate::dbio::Tables = snap
+        .tables
+        .iter()
+        .filter(|(k, _)| k.as_str() != "meta")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    write(target, |tx| tx.import_tables(&tables)).expect("import");
+    let imported_q0 = read(target, |r| r.live_quarantine_item(ids[0]))
+        .expect("read imported")
+        .expect("q0");
+    assert_eq!(imported_q0.size_bytes, Some(100));
+
+    // Summary with cap 500 bytes:
+    // - held_items = 4 (q0, q1, q2, q3; q4 pending excluded)
+    // - expired_items = 1 (q0 expired; unexpired destroy_started q3 does not trigger auto-purge)
+    // - total_size_bytes = 100 + 400 + 300 + 200 = 1000
+    // - remaining_size_bytes = 400 + 300 = 700 > 500 -> evicting oldest (q1=400) drops to 300 <= 500 -> size_evict_items = 1
+    // - expired_backup_refs = 1 (standalone t_old; linked q0 ref excluded; t_new excluded)
+    let summary = read(store, |r| r.quarantine_summary(cutoff, Some(500))).expect("summary");
+    assert_eq!(summary.held_items, 4);
+    assert_eq!(summary.expired_items, 1);
+    assert_eq!(summary.total_size_bytes, 1000);
+    assert_eq!(summary.remaining_size_bytes, 700);
+    assert_eq!(summary.size_evict_items, 1);
+    assert_eq!(summary.oldest_held_moved_at.as_deref(), Some(t_old));
+    assert_eq!(summary.oldest_expired_moved_at.as_deref(), Some(t_old));
+    assert_eq!(summary.expired_backup_refs, 1);
+    assert_eq!(summary.oldest_expired_backup_ref_at.as_deref(), Some(t_old));
+    assert!(summary.has_work());
+
+    // With cap 1000 (above remaining 700), size_evict_items = 0.
+    let under_cap = read(store, |r| r.quarantine_summary(cutoff, Some(1000))).expect("summary");
+    assert_eq!(under_cap.size_evict_items, 0);
+
+    // With cap disabled (None), size_evict_items = 0.
+    let no_cap = read(store, |r| r.quarantine_summary(cutoff, None)).expect("summary");
+    assert_eq!(no_cap.size_evict_items, 0);
 }
 
 /// P05-TS24 with fixed sequences; the random ones are in

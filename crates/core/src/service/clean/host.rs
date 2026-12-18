@@ -229,6 +229,11 @@ impl ExecHost for PipelineHost<'_, '_, '_> {
         })
     }
 
+    fn set_quarantine_size(&self, size_bytes: i64) -> Result<(), BrotError> {
+        let item = self.item()?;
+        self.write(|tx, _| tx.set_quarantine_size(item, size_bytes))
+    }
+
     fn reverify(&self) -> Result<TypeCheck, BrotError> {
         self.verify_at(true)
     }

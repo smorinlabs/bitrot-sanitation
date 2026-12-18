@@ -700,6 +700,13 @@ impl ExecHost for PrimHost<'_> {
         })
     }
 
+    fn set_quarantine_size(&self, size_bytes: i64) -> Result<(), BrotError> {
+        let n = self
+            .n
+            .ok_or_else(|| BrotError::new(ErrorCode::Unexpected, "no row"))?;
+        store::write(&self.w.store, |tx| tx.set_quarantine_size(n, size_bytes))
+    }
+
     fn reverify(&self) -> Result<TypeCheck, BrotError> {
         Ok(TypeCheck::pass())
     }
@@ -732,6 +739,7 @@ pub fn purge(w: &Real, ids: &[ObjectId]) -> bitrot_sanitation_core::service::Pur
                 stdin_tty: false,
                 ids,
                 retention: jiff::SignedDuration::from_hours(24 * 14),
+                max_size_bytes: None,
                 confirm: &confirm,
             },
             &w.ports(),

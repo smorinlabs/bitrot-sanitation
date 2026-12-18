@@ -163,6 +163,7 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
                     "capture_started_at": x.capture_started_at, "verified_at": x.verified_at,
                     "destroy_started_at": x.destroy_started_at,
                     "restore_started_at": x.restore_started_at,
+                    "size_bytes": x.size_bytes,
                 }))
             })
             .collect(),
@@ -642,6 +643,7 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 "verified_at",
                 "destroy_started_at",
                 "restore_started_at",
+                "size_bytes",
             ])?;
             if c.str("method")? != "rename" {
                 return Err(constraint(
@@ -667,6 +669,7 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 verified_at: c.opt_str("verified_at")?,
                 destroy_started_at: c.opt_str("destroy_started_at")?,
                 restore_started_at: c.opt_str("restore_started_at")?,
+                size_bytes: c.opt_int("size_bytes")?,
             };
             if q.state.is_live()
                 && s.quarantine
