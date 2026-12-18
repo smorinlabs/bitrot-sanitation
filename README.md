@@ -98,7 +98,7 @@ obj_1 restored to /work/app-fix
 | `file`, `directory` | New files created outside any git repo (where reported by the harness, minus exclusions) | Sanity pass, symlink-escape check, deny list | `quarantine` *(default, 14d retention)*, `trash` *(macOS)*, `hard` | `brot object restore <id>` (quarantine) |
 | `worktree` | `git worktree add` | Uncommitted/untracked files, commits reachable from a remote | `archive` *(default, 14d retention; stale entry falls back to `backup-ref`)*, `backup-ref`, `hard` | `brot object restore <id>` (`archive` restores HEAD, patches, and non-ignored untracked files; `backup-ref` restores HEAD/private refs from `refs/brot/backup/<id>/<k>`) |
 | `branch` *(local)* | `git branch`, `git checkout -b`, `git switch -c` | Merged into base or reachable from a remote | `backup-ref` *(default, 14d retention)*, `hard` | `brot object restore <id>` (restores from `refs/brot/backup/<id>/<k>`; managed by `brot quarantine list`/`purge`) |
-| `branch` *(remote)* | Explicit registration | Existence via local remote-tracking ref | Print-only | Prints the `git push` delete command; runs nothing |
+| `branch` *(remote)* | Explicit registration | Default-branch hard stop (`BROT504:default-branch`), remote URL check, repo completeness (`backup-ref`), GitHub PR state via `gh` (`BROT504:pr-open` / `BROT504:pr-closed-unmerged` / `BROT504:unmerged`; auto-passes when already absent or merged PR matches exact remote SHA) | `backup-ref` *(GitHub default, 14d retention)*, `print` *(non-GitHub default)*, `hard` | Fetches exact remote SHA into `refs/brot/backup/<id>/<k>`, deletes via `--force-with-lease=refs/heads/<name>:<sha>`, and restores via `brot object restore <id>` (`print` mode prints the leased command and runs nothing) |
 | `pr` | `gh pr create` | Live PR state via `gh` (`BROT504:pr-open` if still open) | `close` *(default)* | Marks merged/closed PRs cleaned; open PRs require `--override BROT504:pr-open` and preserve the remote head branch (`preserved_branch`) |
 | `cloud` | Explicit registration | Optional human-supplied `--check-command` | Print-only | Prints stored `--delete-command`; never executes it |
 | `custom` | Explicit (`--subtype`) | Blockers & status | Track-only | Marked cleaned via `brot object mark-cleaned <id>` |
@@ -306,6 +306,7 @@ notify-when-non-tty = false       # emit notify stderr line when non-TTY (still 
 [delete.mode-by-type]
 worktree = "archive"              # archive (default) | backup-ref | hard
 branch = "backup-ref"             # backup-ref (default) | hard
+remote-branch = "backup-ref"      # backup-ref (GitHub default) | print (non-GitHub default) | hard
 pr = "close"                      # close (keeps remote head branch)
 
 [guard]

@@ -54,6 +54,8 @@ pub struct ContractWorld {
     pub env: CleanEnv,
     /// Effective `[clean] check-pr-merge` setting for `check_ports` (`P30`).
     pub check_pr_merge: CheckPrMerge,
+    /// Optional resolved delete mode for `check_ports` (`P31`).
+    pub delete_mode: Option<DeleteMode>,
     /// The clock.
     pub clock: FixedClock,
 }
@@ -88,6 +90,7 @@ impl Default for ContractWorld {
                 config_paths: Vec::new(),
             },
             check_pr_merge: CheckPrMerge::Auto,
+            delete_mode: None,
             clock: FixedClock::default_start(),
         }
     }
@@ -146,6 +149,7 @@ impl ContractWorld {
             git: &self.git_run,
             forge: &self.forge_effects,
             check_pr_merge: self.check_pr_merge,
+            delete_mode: self.delete_mode,
             env: &self.env,
         }
     }
@@ -419,8 +423,17 @@ fn clean_case(label: &str, t: &dyn ObjectType, case: &CleanCase) {
         stored: Status::Active,
         commands: &case.commands,
     };
+    let check_ports = CheckPorts {
+        delete_mode: Some(case.mode),
+        ..w.check_ports()
+    };
+    let plan_ports = PlanPorts {
+        check: check_ports,
+        forge: &w.forge_effects,
+        machine_id: ContractWorld::MACHINE_ID,
+    };
     let check = t
-        .check(&obj, &w.check_ports())
+        .check(&obj, &check_ports)
         .unwrap_or_else(|e| panic!("{label}: check: {e:?}"));
     for r in &check.refusals {
         assert!(
@@ -435,10 +448,10 @@ fn clean_case(label: &str, t: &dyn ObjectType, case: &CleanCase) {
         );
     }
     let p1 = t
-        .plan_clean(&obj, case.mode, &w.plan_ports())
+        .plan_clean(&obj, case.mode, &plan_ports)
         .unwrap_or_else(|e| panic!("{label}: plan_clean: {e:?}"));
     let p2 = t
-        .plan_clean(&obj, case.mode, &w.plan_ports())
+        .plan_clean(&obj, case.mode, &plan_ports)
         .unwrap_or_else(|e| panic!("{label}: plan_clean again: {e:?}"));
     assert_eq!(p1, p2, "{label}: C5 two plans differ");
     assert!(
@@ -552,11 +565,17 @@ fn footprint(label: &str, w: &ContractWorld, plan: &CleanPlan) {
         .filter(|e| matches!(e, Effect::GhPrClose { .. }))
         .count();
     assert_eq!(closes, planned, "{label}: C4 PR closes");
-    assert!(
-        w.git_run
-            .calls()
-            .iter()
-            .all(|c| !matches!(c.args.first().map(String::as_str), Some("fetch" | "push"))),
-        "{label}: C4 brot fetches and pushes nothing"
-    );
+    let has_remote_delete = plan
+        .effects
+        .iter()
+        .any(|e| matches!(e, Effect::GitBranchDeleteRemote { .. }));
+    if !has_remote_delete {
+        assert!(
+            w.git_run
+                .calls()
+                .iter()
+                .all(|c| !matches!(c.args.first().map(String::as_str), Some("fetch" | "push"))),
+            "{label}: C4 brot fetches and pushes only for GitBranchDeleteRemote"
+        );
+    }
 }

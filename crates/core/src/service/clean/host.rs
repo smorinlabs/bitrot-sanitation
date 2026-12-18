@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use super::pipeline::{Planned, Run};
+use super::pipeline::{LsRemoteCache, Planned, Run};
 use crate::clean::walk::{MountTable, diff, walk};
 use crate::clean::{Checkpoint, PhaseMarker, RefusalKey, TypeCheck};
 use crate::error::{BrotError, ErrorCode};
@@ -92,7 +92,19 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
     /// the plan's own backup-ref transaction may have run.
     fn verify_at(&self, repeat: bool) -> Result<TypeCheck, BrotError> {
         let c = self.require()?;
-        let cports = self.run.check_ports();
+        // Fresh, single-shot ls-remote cache for this step-10b verification so
+        // `check` and `same_plan` share one live remote probe without ever
+        // reusing stage-2/5 data.
+        let live_git_cache = LsRemoteCache::new(self.run.ports.git);
+        let remote_branch = c.t.key() == "branch" && c.view.locator.fields.contains_key("remote");
+        let verify_git: &dyn crate::ports::GitRunPort = if remote_branch {
+            &live_git_cache
+        } else {
+            self.run.ports.git
+        };
+        let cports =
+            self.run
+                .check_ports_with(verify_git, self.run.ports.forge, Some(c.plan.plan_mode));
         let check = c.t.check(&c.view, &cports)?;
         let cleared = &c.plan.approved.cleared;
         let new: Vec<RefusalKey> = check
@@ -154,16 +166,21 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
                 )));
             }
         }
-        self.same_plan(c, repeat)?;
+        self.same_plan(c, verify_git, repeat)?;
         Ok(check)
     }
 
-    /// For a plan with a git footprint (worktree, local branch): plan again
-    /// and require the plan the caller approved. A ref created, moved or
-    /// deleted, or a file listed, since the plan was shown refuses with
-    /// `BROT509` (review finding B2). Not for `pr` (a second `gh` call) and
-    /// not for path plans, which the walk comparison covers.
-    fn same_plan(&self, c: &Claimed<'_>, repeat: bool) -> Result<(), BrotError> {
+    /// For a plan with a git footprint (worktree, local branch, remote branch):
+    /// plan again and require the plan the caller approved. A ref created,
+    /// moved or deleted, or a file listed, since the plan was shown refuses
+    /// with `BROT509` (review finding B2). Not for `pr` (a second `gh` call)
+    /// and not for path plans, which the walk comparison covers.
+    fn same_plan(
+        &self,
+        c: &Claimed<'_>,
+        verify_git: &dyn crate::ports::GitRunPort,
+        repeat: bool,
+    ) -> Result<(), BrotError> {
         let before = &c.plan.stage5;
         if before.git.is_none() {
             return Ok(());
@@ -172,7 +189,11 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
             &c.view,
             c.plan.plan_mode,
             &PlanPorts {
-                check: self.run.check_ports(),
+                check: self.run.check_ports_with(
+                    verify_git,
+                    self.run.ports.forge,
+                    Some(c.plan.plan_mode),
+                ),
                 forge: self.run.ports.forge,
                 machine_id: &c.plan.machine_id,
             },

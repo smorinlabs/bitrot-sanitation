@@ -565,6 +565,15 @@ impl Services<'_> {
             return self.restore_crashed(caller, id, row, ports);
         }
         if row.is_none() && object.type_key == "branch" {
+            let locator = crate::types::Locator::from_stored(
+                "branch",
+                object.subtype.clone(),
+                &object.locator_key,
+                &object.locator_json,
+            )?;
+            if locator.fields.contains_key("remote") {
+                return self.restore_remote_branch(caller, &object, &locator, ports);
+            }
             return self.restore_local_branch(caller, &object, ports);
         }
         if row.is_none() && object.type_key == "worktree" {
@@ -1209,6 +1218,149 @@ impl Services<'_> {
             original_path: branch_ref.clone(),
             area: None,
             backup_ref: Some(backup_ref),
+        })
+    }
+
+    /// Restore a deleted remote branch by pushing its retained
+    /// `refs/brot/backup/<id>/<k>` ref back to `<remote>` (`remote-branch`
+    /// `backup-ref` mode, P31, FR-DEL-7).
+    fn restore_remote_branch(
+        &self,
+        caller: &Caller,
+        object: &crate::model::ObjectRow,
+        locator: &crate::types::Locator,
+        ports: &CleanPorts<'_>,
+    ) -> Result<super::Restored, BrotError> {
+        let id = object.id;
+        let nothing_held = || {
+            BrotError::new(
+                ErrorCode::NotFound,
+                format!("{id} has nothing held in quarantine"),
+            )
+        };
+        if object.status != Status::Cleaned {
+            return Err(nothing_held());
+        }
+        let (Some(remote), Some(branch_ref)) =
+            (locator.fields.get("remote"), locator.fields.get("ref"))
+        else {
+            return Err(nothing_held());
+        };
+        let held_brefs = store::read(self.store, |r| {
+            r.backup_refs_for_object(id, &[BackupRefState::Held])
+        })?;
+        let Some(bref) = held_brefs.into_iter().next_back() else {
+            return Err(nothing_held());
+        };
+        let common_dir = PathBuf::from(&bref.repo_common_dir);
+        let at: &dyn FsAtPort = ports.fs;
+        OpenDir::open(at, &common_dir).map_err(|e| {
+            changed(format!(
+                "repository {} is not accessible: {e}",
+                common_dir.display()
+            ))
+        })?;
+        match refs::read_ref(&common_dir, &bref.ref_name, ports.git)? {
+            Some(found) if found == bref.sha => {}
+            Some(found) => {
+                return Err(changed(format!(
+                    "backup ref {} points at {found}, not {}; nothing was restored",
+                    bref.ref_name, bref.sha
+                )));
+            }
+            None => {
+                return Err(changed(format!(
+                    "backup ref {} no longer exists in {}; nothing was restored",
+                    bref.ref_name,
+                    common_dir.display()
+                )));
+            }
+        }
+        let expected_url = locator.fields.get("url").map_or("", String::as_str);
+        crate::clean::git::remote::verify_remote_url(&common_dir, remote, expected_url, ports.git)?;
+        if let Some(existing) =
+            crate::clean::git::remote::probe_remote_ref(&common_dir, remote, branch_ref, ports.git)?
+        {
+            return Err(BrotError::new(
+                ErrorCode::TargetMoved,
+                format!(
+                    "{branch_ref} already exists on remote {remote} (at {existing}); nothing was \
+                     restored"
+                ),
+            ));
+        }
+        if let Some(code) = ports.signals.pending() {
+            return Err(BrotError::new(code, "interrupted; nothing was restored"));
+        }
+        let _defer = ports.signals.defer();
+        // Empty lease (`--force-with-lease=<ref>:`) protects against a branch
+        // created concurrently on the remote between `ls-remote` and `push`.
+        let lease = format!("--force-with-lease={branch_ref}:");
+        let refspec = format!("{}:{branch_ref}", bref.ref_name);
+        let args = ["push", &lease, "--", remote.as_str(), &refspec];
+        let c = call::plain(&common_dir, GitClass::Write, &args);
+        let out = ports.git.run(&c).map_err(|e| call::start_error(&c, &e))?;
+        if !out.success() {
+            let lower = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            let looks_occupied = lower.contains("stale info")
+                || lower.contains("already exists")
+                || (lower.contains("[rejected]") && !lower.contains("[remote rejected]"));
+            if looks_occupied
+                && matches!(
+                    crate::clean::git::remote::probe_remote_ref(
+                        &common_dir,
+                        remote,
+                        branch_ref,
+                        ports.git,
+                    ),
+                    Ok(Some(_))
+                )
+            {
+                return Err(BrotError::new(
+                    ErrorCode::TargetMoved,
+                    format!("{branch_ref} already exists on remote {remote}; nothing was restored"),
+                ));
+            }
+            return Err(crate::clean::git::remote::classify_remote_git_error(
+                &c, &out,
+            ));
+        }
+        let now = self.now();
+        store::write(self.store, |tx| {
+            let actor = self.actor(tx, caller, &now)?;
+            tx.set_backup_ref_state(bref.id, BackupRefState::Restored, &now)?;
+            Self::refresh(
+                tx,
+                id,
+                Some((Status::Active, "restored from backup ref")),
+                None,
+                true,
+                &now,
+            )?;
+            self.log(
+                tx,
+                actor,
+                Action::Restore,
+                Some(id),
+                &json!({
+                    "kind": "remote-branch-backup-ref",
+                    "remote": remote,
+                    "branch_ref": branch_ref,
+                    "backup_ref": bref.ref_name,
+                    "sha": bref.sha,
+                }),
+                &now,
+            )?;
+            Ok(())
+        })?;
+        drop(_defer);
+        best_effort_delete_backup_refs(std::slice::from_ref(&bref), ports);
+        Ok(super::Restored {
+            id,
+            item: None,
+            original_path: format!("{branch_ref}@{remote}"),
+            area: None,
+            backup_ref: Some(bref.ref_name),
         })
     }
 

@@ -8,6 +8,7 @@ mod mark;
 mod pr;
 mod print;
 mod quarantine;
+mod remote_branch;
 mod trash;
 mod unlink;
 mod worktree;
@@ -50,6 +51,8 @@ pub fn run(plan: &ApprovedPlan, cx: &ExecCx<'_>) -> Result<CleanOutcome, ExecFai
             Effect::GitWorktreeArchive { .. } => worktree_archive::run(effect, plan, cx)?,
             Effect::GitWorktreeRemove { .. } => worktree::run(effect, plan, cx)?,
             Effect::GitBranchDeleteLocal { .. } => branch::run(effect, cx)?,
+            Effect::GitBranchDeleteRemote { .. } => remote_branch::run_delete(effect, cx)?,
+            Effect::GitTrackingRefPrune { .. } => remote_branch::run_prune_tracking(effect, cx)?,
             Effect::GhPrClose {
                 url,
                 preserved_branch,
@@ -73,7 +76,9 @@ pub fn run(plan: &ApprovedPlan, cx: &ExecCx<'_>) -> Result<CleanOutcome, ExecFai
 /// How a plan whose effects include `effect` ends, when it ran in full.
 const fn effect_end(effect: &Effect) -> Option<super::End> {
     match effect {
-        Effect::PrintCommand { .. } | Effect::GitBackupRefs { .. } => None,
+        Effect::PrintCommand { .. }
+        | Effect::GitBackupRefs { .. }
+        | Effect::GitTrackingRefPrune { .. } => None,
         Effect::Quarantine { .. } | Effect::GitWorktreeArchive { .. } => {
             Some(super::End::Quarantined)
         }

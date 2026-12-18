@@ -44,6 +44,8 @@ mod p05_writes;
 mod p29_auto_purge;
 #[cfg(unix)]
 mod p30_branch_pr_merge;
+#[cfg(unix)]
+mod p31_remote_branch_cleanup;
 mod quarantine;
 mod quarantine_parallel;
 mod quarantine_volumes;

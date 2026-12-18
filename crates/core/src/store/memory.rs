@@ -910,6 +910,11 @@ impl StoreTx for State {
                 "CHECK constraint failed: prior_status IN ('active','ready','gone')",
             ));
         }
+        if c.mode == Some(crate::config::DeleteMode::Print) {
+            return Err(constraint(
+                "CHECK constraint failed: print mode never creates a clean_claims row",
+            ));
+        }
         self.require_object(c.object_id)?;
         self.require_object(c.leader_id)?;
         self.require_session(c.session_id)?;

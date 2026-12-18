@@ -37,13 +37,18 @@ pub enum ClaimKind {
     LocalBranch,
     /// A local branch's `hard` `update-ref` deletion (no backup ref; uses `effect_started_at`).
     LocalBranchHard,
+    /// A remote branch's `backup-ref` leased push delete (uses `effect_started_at` + `ls-remote`, P31).
+    RemoteBranch,
+    /// A remote branch's `hard` leased push delete (no backup ref; uses `effect_started_at` + `ls-remote`, P31).
+    RemoteBranchHard,
     /// `pr` (`gh pr close`) and `custom` (`MarkOnly`): no marker.
     MarkOrClose,
 }
 
 /// The kind of claim an object of `type_key` with `mode` holds; `None` for
-/// a plan that takes no claim (`cloud`, a remote branch: `PrintCommand`)
-/// and for a `file` or `directory` claim without a mode.
+/// a plan that takes no claim (`cloud`, remote branch in `print` mode:
+/// `PrintCommand`) and for a `file`/`directory`/remote-branch claim without a
+/// claiming mode.
 #[must_use]
 pub fn claim_kind(
     type_key: &str,
@@ -60,6 +65,8 @@ pub fn claim_kind(
         ("worktree", _) => Some(ClaimKind::Worktree),
         ("branch", Some(DeleteMode::Hard)) if !remote_branch => Some(ClaimKind::LocalBranchHard),
         ("branch", _) if !remote_branch => Some(ClaimKind::LocalBranch),
+        ("branch", Some(DeleteMode::BackupRef)) if remote_branch => Some(ClaimKind::RemoteBranch),
+        ("branch", Some(DeleteMode::Hard)) if remote_branch => Some(ClaimKind::RemoteBranchHard),
         ("pr" | "custom", _) => Some(ClaimKind::MarkOrClose),
         _ => None,
     }
@@ -147,6 +154,9 @@ pub struct Facts {
     pub worktree_listed: Option<RepoProbe>,
     /// Whether the claim's backup ref exists, once gathered.
     pub backup_ref: Option<RepoProbe>,
+    /// Whether the remote branch still exists on its remote (`ls-remote`, P31),
+    /// once gathered.
+    pub remote_branch_exists: Option<RepoProbe>,
     /// `locate`, once gathered.
     pub located: Option<Located>,
 }
@@ -160,6 +170,8 @@ pub enum Probe {
     WorktreeListed,
     /// Whether the claim's backup ref exists.
     BackupRef,
+    /// Whether the remote branch still exists on its remote (`ls-remote`, P31).
+    RemoteBranchExists,
     /// `locate` on the original path.
     Locate,
 }
@@ -444,6 +456,13 @@ fn other(f: &Facts, c: ClaimFacts, kind: ClaimKind) -> Decision {
             None => Need(Probe::Locate),
             Some(Located::Gone) => Act(Action::FinishCleaned),
             Some(Located::NotGone) => release,
+        },
+        ClaimKind::RemoteBranch | ClaimKind::RemoteBranchHard if !c.effect_started => release,
+        ClaimKind::RemoteBranch | ClaimKind::RemoteBranchHard => match f.remote_branch_exists {
+            None => Need(Probe::RemoteBranchExists),
+            Some(RepoProbe::Unreadable) => Act(Action::Report(Stuck::RepositoryUnreadable)),
+            Some(RepoProbe::No) => Act(Action::FinishCleaned),
+            Some(RepoProbe::Yes) => release,
         },
         ClaimKind::MarkOrClose => release,
         ClaimKind::Capture { .. } | ClaimKind::WorktreeArchive => {

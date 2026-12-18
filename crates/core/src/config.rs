@@ -84,8 +84,10 @@ pub enum DeleteMode {
     Hard,
     /// Archive a linked worktree (HEAD backup ref, staged/unstaged patches, untracked files except ignored ones) before removing it.
     Archive,
-    /// Delete a local branch or linked worktree while retaining a `refs/brot/backup/<id>/<n>` ref for restore.
+    /// Delete a local branch, remote branch, or linked worktree while retaining a `refs/brot/backup/<id>/<n>` ref for restore.
     BackupRef,
+    /// Print the leased push command for a remote branch without executing it (P31; takes no claim).
+    Print,
     /// Close an open pull request without deleting its remote head branch.
     Close,
 }
@@ -100,6 +102,7 @@ impl DeleteMode {
             "hard" => Some(DeleteMode::Hard),
             "archive" => Some(DeleteMode::Archive),
             "backup-ref" => Some(DeleteMode::BackupRef),
+            "print" => Some(DeleteMode::Print),
             "close" => Some(DeleteMode::Close),
             _ => None,
         }
@@ -115,13 +118,14 @@ impl DeleteMode {
             }
             "worktree" => Some(&[DeleteMode::Archive, DeleteMode::BackupRef, DeleteMode::Hard]),
             "branch" => Some(&[DeleteMode::BackupRef, DeleteMode::Hard]),
+            "remote-branch" => Some(&[DeleteMode::BackupRef, DeleteMode::Print, DeleteMode::Hard]),
             "pr" => Some(&[DeleteMode::Close]),
             _ => None,
         }
     }
 
     /// The spelling in configuration, on the command line and in
-    /// `clean_claims.mode` (design §3.2).
+    /// `clean_claims.mode` (design §3.2). `Print` never creates a claim row.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -130,6 +134,7 @@ impl DeleteMode {
             DeleteMode::Hard => "hard",
             DeleteMode::Archive => "archive",
             DeleteMode::BackupRef => "backup-ref",
+            DeleteMode::Print => "print",
             DeleteMode::Close => "close",
         }
     }
@@ -141,7 +146,7 @@ impl std::str::FromStr for DeleteMode {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::parse(s).ok_or_else(|| {
             format!(
-                "'{s}' is not a delete mode (quarantine, trash, hard, archive, backup-ref, close)"
+                "'{s}' is not a delete mode (quarantine, trash, hard, archive, backup-ref, print, close)"
             )
         })
     }
@@ -1065,10 +1070,29 @@ fn apply_delete(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), Brot
             "mode-by-type" => {
                 for (type_key, mode) in cx.table(&key, v)? {
                     let key = format!("{key}.{type_key}");
-                    config
-                        .delete
-                        .mode_by_type
-                        .insert(type_key.clone(), cx.mode_for_type(&key, type_key, mode)?);
+                    let parsed = cx.mode_for_type(&key, type_key, mode)?;
+                    // A project config may not weaken a user/system `remote-branch = "print"`
+                    // setting back to `backup-ref` (which triggers network calls and remote
+                    // branch deletion, P31).
+                    if type_key == "remote-branch"
+                        && cx.layer == Layer::Project
+                        && parsed == DeleteMode::BackupRef
+                        && config.delete.mode_by_type.get("remote-branch")
+                            == Some(&DeleteMode::Print)
+                    {
+                        return Err(BrotError::new(
+                            ErrorCode::ConfigInvalid,
+                            format!(
+                                "{key} in {}: project config may not loosen remote-branch mode \
+                                 from 'print' to 'backup-ref'",
+                                cx.origin
+                            ),
+                        )
+                        .with_hint(
+                            "keep 'print' in the project config, or configure 'backup-ref' in the user config instead",
+                        ));
+                    }
+                    config.delete.mode_by_type.insert(type_key.clone(), parsed);
                     set_origin(config, cx, &key);
                 }
                 continue;
@@ -2001,6 +2025,78 @@ mod tests {
             assert!(
                 e.message.contains(key) && e.message.contains("project config"),
                 "key={key}: {}",
+                e.message
+            );
+        }
+    }
+
+    /// P31-TS01: `[delete.mode-by-type] remote-branch` accepts `backup-ref`,
+    /// `print`, and `hard` in user/system config; keeps local `branch` config
+    /// separate; project config forbids `hard` and forbids loosening an
+    /// explicit user/system `print` to `backup-ref`.
+    #[test]
+    fn p31_ts01_remote_branch_mode_by_type_config_rules() {
+        for (raw, want) in [
+            ("backup-ref", DeleteMode::BackupRef),
+            ("print", DeleteMode::Print),
+            ("hard", DeleteMode::Hard),
+        ] {
+            let c = resolve(&[user(json!({
+                "delete": { "mode-by-type": { "remote-branch": raw } }
+            }))])
+            .unwrap();
+            assert_eq!(c.delete.mode_by_type.get("remote-branch"), Some(&want));
+            assert!(!c.delete.mode_by_type.contains_key("branch"));
+            assert_eq!(raw.parse::<DeleteMode>(), Ok(want));
+        }
+
+        // Invalid modes for remote-branch fail with BROT203.
+        for bad in ["quarantine", "trash", "archive", "close", "delete"] {
+            invalid(&[user(json!({
+                "delete": { "mode-by-type": { "remote-branch": bad } }
+            }))]);
+        }
+
+        // Project config forbids `hard`.
+        invalid(&[project(json!({
+            "delete": { "mode-by-type": { "remote-branch": "hard" } }
+        }))]);
+
+        // Project config allows `print` and `backup-ref` when not loosening explicit `print`.
+        for ok in ["print", "backup-ref"] {
+            let c = resolve(&[project(json!({
+                "delete": { "mode-by-type": { "remote-branch": ok } }
+            }))])
+            .unwrap();
+            assert_eq!(
+                c.delete.mode_by_type.get("remote-branch"),
+                DeleteMode::parse(ok).as_ref()
+            );
+        }
+
+        // Project config allows tightening user `backup-ref` -> `print`.
+        let tightened = resolve(&[
+            user(json!({ "delete": { "mode-by-type": { "remote-branch": "backup-ref" } } })),
+            project(json!({ "delete": { "mode-by-type": { "remote-branch": "print" } } })),
+        ])
+        .unwrap();
+        assert_eq!(
+            tightened.delete.mode_by_type.get("remote-branch"),
+            Some(&DeleteMode::Print)
+        );
+
+        // Project config forbids loosening user/system `print` -> `backup-ref`.
+        for base in [
+            user(json!({ "delete": { "mode-by-type": { "remote-branch": "print" } } })),
+            system(json!({ "delete": { "mode-by-type": { "remote-branch": "print" } } })),
+        ] {
+            let e = invalid(&[
+                base,
+                project(json!({ "delete": { "mode-by-type": { "remote-branch": "backup-ref" } } })),
+            ]);
+            assert!(
+                e.message.contains("remote-branch") && e.message.contains("loosen"),
+                "{}",
                 e.message
             );
         }

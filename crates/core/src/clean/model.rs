@@ -134,6 +134,8 @@ refusal_keys! {
     NoCheck => (TypeCheckRefused, "BROT504:no-check", false, false),
     /// An open pull request (closing a PR, or deleting a remote branch with an open PR).
     PrOpen => (TypeCheckRefused, "BROT504:pr-open", false, false),
+    /// A remote branch whose associated pull request was closed without merging (P31).
+    PrClosedUnmerged => (TypeCheckRefused, "BROT504:pr-closed-unmerged", false, false),
     /// A symlink in a recursive delete points outside the root (step 6b).
     EscapingSymlink => (SanityRefused, "BROT506:escaping-symlink", false, false),
     /// A claiming plan's `satisfied` blocker that step 2c did not evaluate
@@ -153,6 +155,8 @@ refusal_keys! {
     SymbolicRef => (TypeCheckRefused, "BROT504:symbolic-ref", true, false),
     /// The repository does not hold the complete history itself.
     PartialClone => (TypeCheckRefused, "BROT504:partial-clone", true, false),
+    /// The remote's default branch (`HEAD` symref) can never be deleted (P31).
+    DefaultBranch => (TypeCheckRefused, "BROT504:default-branch", true, false),
 }
 
 impl std::fmt::Display for RefusalKey {
@@ -346,9 +350,7 @@ pub struct PlanLists {
     pub preserved_branch: Option<String>,
 }
 
-/// One effect of a plan, P05's set only (design §9.1 step 10c). The
-/// deferred `GitFetchPinned`, `GitPushDeleteLeased` and
-/// `GitTrackingRefDelete` are not declared.
+/// One effect of a plan (design §9.1 step 10c; extended in P23, P31).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     /// Capture `root` into quarantine and keep it `held`.
@@ -413,6 +415,35 @@ pub enum Effect {
         /// The backup ref created in the same transaction (`None` in `hard` mode).
         backup_ref: Option<String>,
     },
+    /// Delete a remote branch via leased push, optionally fetching its exact
+    /// commit into a local `refs/brot/backup/<id>/<k>` ref first, then pruning
+    /// the local tracking ref best effort (`remote-branch` `backup-ref` /
+    /// `hard` modes, P31, FR-DEL-7).
+    GitBranchDeleteRemote {
+        /// The common git directory.
+        common_dir: PathBuf,
+        /// The remote name (e.g. `origin`).
+        remote: String,
+        /// `refs/heads/<name>`.
+        branch_ref: String,
+        /// The exact remote SHA `S` planned for backup and `--force-with-lease`.
+        sha: String,
+        /// Local backup ref fetched before deletion (`None` in `hard` mode).
+        backup_ref: Option<String>,
+        /// Local remote-tracking ref (`refs/remotes/<remote>/<name>`) to prune
+        /// best effort after deletion.
+        tracking_ref: String,
+    },
+    /// Best-effort prune of a stale local remote-tracking ref after confirming
+    /// the remote branch is already absent (P31).
+    GitTrackingRefPrune {
+        /// The common git directory.
+        common_dir: PathBuf,
+        /// `refs/remotes/<remote>/<name>`.
+        tracking_ref: String,
+        /// Expected SHA for compare-and-delete.
+        sha: String,
+    },
     /// `gh pr close <url>` (without `--delete-branch`, preserving the remote
     /// head branch).
     GhPrClose {
@@ -444,6 +475,8 @@ impl Effect {
             Effect::GitWorktreeArchive { .. } => "GitWorktreeArchive",
             Effect::GitWorktreeRemove { .. } => "GitWorktreeRemove",
             Effect::GitBranchDeleteLocal { .. } => "GitBranchDeleteLocal",
+            Effect::GitBranchDeleteRemote { .. } => "GitBranchDeleteRemote",
+            Effect::GitTrackingRefPrune { .. } => "GitTrackingRefPrune",
             Effect::GhPrClose { .. } => "GhPrClose",
             Effect::MarkOnly => "MarkOnly",
             Effect::PrintCommand { .. } => "PrintCommand",
@@ -645,12 +678,37 @@ mod tests {
 
     #[test]
     fn the_catalog_matches_design_9_2() {
-        assert_eq!(RefusalKey::ALL.len(), 16);
+        assert_eq!(RefusalKey::ALL.len(), 18);
         assert_eq!(RefusalKey::PrOpen.as_str(), "BROT504:pr-open");
         assert_eq!(RefusalKey::PrOpen.code(), ErrorCode::TypeCheckRefused);
         assert!(!RefusalKey::PrOpen.never_overridable());
         assert!(!RefusalKey::PrOpen.selects_force());
         assert_eq!(RefusalKey::PrOpen.risk_class(false), RiskClass::SoftRisk);
+        assert_eq!(
+            RefusalKey::PrClosedUnmerged.as_str(),
+            "BROT504:pr-closed-unmerged"
+        );
+        assert_eq!(
+            RefusalKey::PrClosedUnmerged.code(),
+            ErrorCode::TypeCheckRefused
+        );
+        assert!(!RefusalKey::PrClosedUnmerged.never_overridable());
+        assert!(!RefusalKey::PrClosedUnmerged.selects_force());
+        assert_eq!(
+            RefusalKey::PrClosedUnmerged.risk_class(false),
+            RiskClass::SoftRisk
+        );
+        assert_eq!(RefusalKey::DefaultBranch.as_str(), "BROT504:default-branch");
+        assert_eq!(
+            RefusalKey::DefaultBranch.code(),
+            ErrorCode::TypeCheckRefused
+        );
+        assert!(RefusalKey::DefaultBranch.never_overridable());
+        assert!(!RefusalKey::DefaultBranch.selects_force());
+        assert_eq!(
+            RefusalKey::DefaultBranch.risk_class(false),
+            RiskClass::HardStop
+        );
         let never: Vec<_> = RefusalKey::ALL
             .iter()
             .filter(|k| k.never_overridable())
@@ -666,6 +724,7 @@ mod tests {
                 "BROT504:checked-out",
                 "BROT504:symbolic-ref",
                 "BROT504:partial-clone",
+                "BROT504:default-branch",
             ]
         );
         let force: Vec<_> = RefusalKey::ALL

@@ -17,6 +17,7 @@ fn facts(status: Status) -> Facts {
         evidence: None,
         worktree_listed: None,
         backup_ref: None,
+        remote_branch_exists: None,
         located: None,
     }
 }
@@ -730,6 +731,15 @@ fn claim_kinds_follow_the_type_and_mode() {
         Some(ClaimKind::LocalBranchHard)
     );
     assert_eq!(claim_kind("branch", None, true), None);
+    assert_eq!(claim_kind("branch", Some(M::Print), true), None);
+    assert_eq!(
+        claim_kind("branch", Some(M::BackupRef), true),
+        Some(ClaimKind::RemoteBranch)
+    );
+    assert_eq!(
+        claim_kind("branch", Some(M::Hard), true),
+        Some(ClaimKind::RemoteBranchHard)
+    );
     assert_eq!(claim_kind("pr", None, false), Some(ClaimKind::MarkOrClose));
     assert_eq!(
         claim_kind("pr", Some(M::Close), false),
@@ -830,4 +840,40 @@ fn p23_worktree_archive_and_local_branch_hard_recovery() {
     assert_eq!(decide(&br), Decision::Act(Action::FinishCleaned));
     br.located = Some(Located::NotGone);
     assert_eq!(decide(&br), Decision::Act(Action::Release { to: PRIOR }));
+}
+
+/// P31-TS01: remote-branch `backup-ref` and `hard` claims release before
+/// `effect_started_at`, probe `RemoteBranchExists` afterwards, finish as
+/// `cleaned` when absent, release when still present, and report
+/// `RepositoryUnreadable` when unreachable.
+#[test]
+fn p31_remote_branch_recovery() {
+    for (kind, has_backup_ref) in [
+        (ClaimKind::RemoteBranch, true),
+        (ClaimKind::RemoteBranchHard, false),
+    ] {
+        let mut rb = facts(Status::Cleaning);
+        rb.claim = Some(ClaimFacts {
+            leader: O,
+            kind: Some(kind),
+            effect_started: false,
+            has_backup_ref,
+        });
+        assert_eq!(decide(&rb), Decision::Act(Action::Release { to: PRIOR }));
+
+        rb.claim.as_mut().unwrap().effect_started = true;
+        assert_eq!(decide(&rb), Decision::Need(Probe::RemoteBranchExists));
+
+        rb.remote_branch_exists = Some(RepoProbe::No);
+        assert_eq!(decide(&rb), Decision::Act(Action::FinishCleaned));
+
+        rb.remote_branch_exists = Some(RepoProbe::Yes);
+        assert_eq!(decide(&rb), Decision::Act(Action::Release { to: PRIOR }));
+
+        rb.remote_branch_exists = Some(RepoProbe::Unreadable);
+        assert_eq!(
+            decide(&rb),
+            Decision::Act(Action::Report(Stuck::RepositoryUnreadable))
+        );
+    }
 }

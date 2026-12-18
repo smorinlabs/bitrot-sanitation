@@ -207,6 +207,7 @@ impl Gathered {
             evidence: None,
             worktree_listed: None,
             backup_ref: None,
+            remote_branch_exists: None,
             located: None,
         }
     }
@@ -294,6 +295,36 @@ impl Services<'_> {
                         }
                         _ => RepoProbe::Unreadable,
                     });
+                }
+                Decision::Need(Probe::RemoteBranchExists) => {
+                    f.remote_branch_exists =
+                        Some(match (g.field("repo"), g.field("remote"), g.field("ref")) {
+                            (Some(repo), Some(remote), Some(branch_ref)) => {
+                                let expected_url = g.field("url").unwrap_or("");
+                                if crate::clean::git::remote::verify_remote_url(
+                                    Path::new(repo),
+                                    remote,
+                                    expected_url,
+                                    ports.git,
+                                )
+                                .is_err()
+                                {
+                                    RepoProbe::Unreadable
+                                } else {
+                                    match crate::clean::git::remote::probe_remote_ref(
+                                        Path::new(repo),
+                                        remote,
+                                        branch_ref,
+                                        ports.git,
+                                    ) {
+                                        Ok(Some(_)) => RepoProbe::Yes,
+                                        Ok(None) => RepoProbe::No,
+                                        Err(_) => RepoProbe::Unreadable,
+                                    }
+                                }
+                            }
+                            _ => RepoProbe::Unreadable,
+                        });
                 }
                 Decision::Need(Probe::Locate) => {
                     f.located = Some(if self.located(g) == Existence::Gone {
@@ -470,7 +501,38 @@ impl Services<'_> {
                 ports.checkpoints.reach(Checkpoint::AfterMoveBack);
                 self.release(actor, g, to, a)?;
             }
-            Act::Release { to } => self.release(actor, g, to, a)?,
+            Act::Release { to } => {
+                self.release(actor, g, to, a)?;
+                // A crashed remote-branch clean may have fetched its local
+                // backup ref before `git push` succeeded; delete that
+                // untracked ref best-effort so releasing leaves no orphan ref.
+                if g.object.type_key == "branch"
+                    && g.field("remote").is_some()
+                    && let Some(repo) = g.field("repo")
+                    && let Some(backup_ref) = g.claim.as_ref().and_then(|c| c.backup_ref.as_deref())
+                {
+                    let still_held = store::read(self.store, |r| {
+                        r.backup_refs_for_object(id, &[BackupRefState::Held])
+                    })
+                    .is_ok_and(|rows| {
+                        rows.iter()
+                            .any(|b| b.repo_common_dir == repo && b.ref_name == backup_ref)
+                    });
+                    if !still_held
+                        && let Ok(Some(sha)) =
+                            refs::read_ref(Path::new(repo), backup_ref, ports.git)
+                    {
+                        let _ = refs::transaction_outcome(
+                            Path::new(repo),
+                            &[refs::RefUpdate::Delete {
+                                name: backup_ref.to_owned(),
+                                old: sha,
+                            }],
+                            ports.git,
+                        );
+                    }
+                }
+            }
             Act::FinishQuarantined { hard_not_started } => {
                 if hard_not_started {
                     notes.push("the hard deletion did not start; the item is kept".to_owned());
@@ -502,6 +564,25 @@ impl Services<'_> {
                         .is_some()
                 {
                     notes.push(format!("a directory is left over at {p}"));
+                }
+                // Best-effort prune of stale local remote-tracking ref after a
+                // recovered remote-branch delete finished as `cleaned` (P31).
+                if g.object.type_key == "branch"
+                    && let (Some(repo), Some(remote), Some(branch_ref)) =
+                        (g.field("repo"), g.field("remote"), g.field("ref"))
+                    && let Some(name) = branch_ref.strip_prefix("refs/heads/")
+                {
+                    let tracking = format!("refs/remotes/{remote}/{name}");
+                    if let Ok(Some(sha)) = refs::read_ref(Path::new(repo), &tracking, ports.git) {
+                        let _ = refs::transaction_outcome(
+                            Path::new(repo),
+                            &[refs::RefUpdate::Delete {
+                                name: tracking,
+                                old: sha,
+                            }],
+                            ports.git,
+                        );
+                    }
                 }
             }
             Act::EndNeedsValidation {

@@ -124,8 +124,25 @@ impl Services<'_> {
             ))
         })?;
         self.locator_form(t, &stored, &existence)?;
+        let clone_present = stored
+            .fields
+            .get("repo")
+            .is_some_and(|r| matches!(self.ports.fs.lstat(std::path::Path::new(r)), Ok(Some(_))));
+        // In P31 remote-branch delete modes (`backup-ref` / `hard`), brot
+        // probes the remote directly with `git ls-remote` and can fetch into a
+        // backup ref (or mark an already-deleted branch `cleaned`) even when
+        // no local remote-tracking ref exists — provided the local clone itself
+        // is present. In `print` mode, a local tracking ref is still required.
+        let remote_delete_mode = t.key() == "branch"
+            && stored.fields.contains_key("remote")
+            && clone_present
+            && matches!(
+                crate::clean::git::remote::effective_mode(&stored, deps.check.delete_mode),
+                crate::config::DeleteMode::BackupRef | crate::config::DeleteMode::Hard
+            );
         if let Existence::Unknown(why) = &existence
             && !UNKNOWN_BY_NATURE.contains(&t.key())
+            && !remote_delete_mode
         {
             let e = stale(format!(
                 "{}: its existence cannot be confirmed: {why}; nothing was written",
@@ -134,9 +151,6 @@ impl Services<'_> {
             // A remote branch whose clone is there has no tracking ref:
             // name the fetch that creates it, as stage 5 does (design §6.2,
             // P05-TS30; P14 loose end 2).
-            let clone_present = stored.fields.get("repo").is_some_and(|r| {
-                matches!(self.ports.fs.lstat(std::path::Path::new(r)), Ok(Some(_)))
-            });
             return Err(
                 match crate::clean::git::remote::missing_tracking_hint(&stored, row.id) {
                     Some(hint) if t.key() == "branch" && clone_present => e.with_hint(hint),

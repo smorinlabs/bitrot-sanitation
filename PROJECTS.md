@@ -752,7 +752,7 @@ obj_9  quarantined  (moved to the central area)
 ---
 
 ## [-] Project P11: Remote-branch deletion (version not assigned)
-**Retired (owner decision 2026-11-15):** P05 already handles the case safely: a remote branch's leased push is printed for a person to run and never run by brot.
+**Retired (owner decision 2026-11-15); superseded by `P31` (2026-12-17):** P05 kept remote-branch cleanup print-only; `P31` restores scoped `FR-DEL-7` by gating automatic remote-branch deletion on a matching merged GitHub PR (`backup-ref` + `--force-with-lease`, with `print` fallback for non-GitHub remotes and explicit `--mode hard`).
 
 **Goal/Requirement**: brot deletes a remote branch itself, after keeping the branch's history where it can be restored from.
 - Requirement: FR-DEL-7, "`brot` executes git-remote cleanup itself: it deletes remote branches", after fetching the branch and keeping its history under a local backup ref, with the delete leased to the recorded SHA. Design §9.7 records the delete as a departure, deferred by the owner's decision of 2026-11-14. Closing a PR is in P05.
@@ -1617,27 +1617,36 @@ brot object clean obj_2 --dry-run   # squash-merged branch: passes with note `me
 
 ---
 
-## [?] Project P31: Remote-branch PR-aware cleanup (version not assigned)
+## [x] Project P31: Remote-branch PR-aware cleanup (version not assigned)
 **Goal/Requirement**: Supersede retired `P11` by implementing safe, PR-aware remote branch deletion (`FR-DEL-7`) with local backup refs and `--force-with-lease`, automatically cleaning remote branches whose associated PR is merged while gating closed-unmerged and open PRs behind manual overrides (owner decisions, 2026-12-17).
-- **Depends on:** `P28` (`backup_refs` tracking and purge), `P30` (`GhCli` branch-to-PR lookup).
+- **Depends on:** `P27` (`BROT504:pr-open`), `P28` (`backup_refs` tracking and purge), `P30` (`GhCli` branch-to-PR lookup). Zero SQLite migrations (reuses `DeleteMode::BackupRef` / `DeleteMode::Hard` in `clean_claims` and `backup_refs` from Migration 8; `DeleteMode::Print` takes no claim).
+- **Version:** the `feat/p31-remote-branch-pr-cleanup` branch declares workspace version `0.10.0`, carried over from P26 (`v0.10.0`). Assign a version above `0.10.0` before release.
 - **Owner decisions (2026-12-17):**
-  - **Hard stop (never overridable):** refuse deleting the repository's default branch (`refs/remotes/<remote>/HEAD` / default branch).
-  - **Already deleted on remote:** check via `git ls-remote --heads <remote> <name>`; if already absent (e.g. GitHub auto-delete already ran), plan `MarkOnly` and mark `cleaned`.
-  - **Associated PR is `Merged`:** `low` risk — fetch remote branch tip `S` into `refs/brot/backup/<obj-id>/<k>` (tracked in `backup_refs`), run `git push --force-with-lease=refs/heads/<name>:<S> <remote> :refs/heads/<name>`, and prune local tracking ref `refs/remotes/<remote>/<name>`.
+  - **Hard stop (never overridable):** `RefusalKey::DefaultBranch` (`BROT504:default-branch`, `hard-stop`) refuses deleting the repository's default branch (`refs/remotes/<remote>/HEAD` and `git ls-remote --symref <remote> HEAD`).
+  - **Already deleted on remote:** probe via `git ls-remote --symref -- <remote> HEAD refs/heads/<name>`; if `refs/heads/<name>` is already absent (e.g. GitHub auto-delete already ran), pass as `low` risk, plan `Effect::MarkOnly` (plus best-effort `Effect::GitTrackingRefPrune` when a stale local tracking ref still exists), and mark `cleaned`.
+  - **Associated PR is `Merged` matching remote SHA `S`:** `low` risk — verify remote URL matches stored locator (`BROT507` on drift), verify local repo completeness (`BROT504:partial-clone`), fetch exact remote ref into `refs/brot/backup/<obj-id>/<k>` (`git fetch --no-tags --no-write-fetch-head`), verify the backup ref points at `S` (`BROT509` if moved) and passes `rev-list --objects --missing=error`, mark `effect_started_at`, run `git push --force-with-lease=refs/heads/<name>:<S> -- <remote> :refs/heads/<name>`, prune local tracking ref best-effort, and record a held `backup_refs` row. If commits were pushed after merge so `S != pr.head_ref_oid`, treat as unmerged (`BROT504:unmerged`).
   - **Associated PR is `Closed` (unmerged):** overridable `soft-risk` refusal `BROT504:pr-closed-unmerged` (do not silently wipe remote WIP from a closed-but-unmerged PR without explicit override).
-  - **Associated PR is `Open` or no PR found:** overridable `soft-risk` refusal (`BROT504:pr-open` / `BROT504:unmerged`).
-  - **Restore:** `brot object restore <id>` pushes `refs/brot/backup/<obj-id>/<k>` back to `refs/heads/<name>` (refusing `BROT507` if the remote branch already exists).
-  - **Modes:** default `delete` (backup ref + leased push) when PR check is available, `print` (print-only fallback, also default for non-GitHub remotes), and `hard` (leased push without local backup ref).
+  - **Associated PR is `Open` or no PR found / `gh` unavailable:** overridable `soft-risk` refusal (`BROT504:pr-open` for open PRs; `BROT504:unmerged` with clear hint when no PR exists, `gh` fails/offline, `check-pr-merge = "never"`, or non-GitHub remote explicitly forced into delete mode).
+  - **Restore:** `brot object restore <id>` verifies `refs/brot/backup/<obj-id>/<k>` still points at `S`, verifies remote URL has not drifted (`BROT507`), checks remote absence (`BROT507` if occupied), pushes `git push --force-with-lease=refs/heads/<name>: -- <remote> <backup-ref>:refs/heads/<name>`, marks `backup_refs` `restored`, marks object `active`, and removes the consumed local backup ref best-effort.
+  - **Modes (`--mode` and `[delete.mode-by-type] remote-branch`):** `backup-ref` (default for GitHub remote branches: fetch backup ref + leased push delete), `print` (print-only fallback preserving P05 `PrintCommand` behavior; default for non-GitHub remotes), and `hard` (leased push delete without local backup ref; forbidden in project config, `soft-risk`). Local `branch` config remains separate.
+  - **Crash recovery (`ClaimKind::RemoteBranch` / `RemoteBranchHard`):** before `effect_started_at`, release (cleaning up any untracked local `claim.backup_ref` best-effort); after `effect_started_at`, verify remote URL and probe remote via `ls-remote --heads` (absent -> `FinishCleaned` recording any local backup ref and pruning stale tracking ref; present -> `Release` cleaning up any untracked local backup ref; unreachable -> `RepositoryUnreadable`).
 
 **Out of Scope**
 - Deleting remote tags or non-branch refs.
-- Non-GitHub PR state lookups (non-GitHub remotes fall back to `print` mode or explicit override).
+- Non-GitHub PR state lookups (non-GitHub remotes fall back cleanly to `print` mode or explicit override).
+- SQLite schema migrations (`P29` owns Migration 9).
 
 ### Tests & Tasks
-- [ ] [P31-T00] Scope with the owner and promote `[?]` → `[ ]`: finalize `P11` supersession note, remote-branch mode config (`[delete.mode-by-type]`), crash-recovery probes (`ClaimKind::RemoteBranch`), and `BROT504:pr-closed-unmerged` wording
-- [ ] [P31-TS01] Tests first: default-branch hard stop; already-gone remote branch marks cleaned; merged PR fetches backup ref + leased delete + restore; closed-unmerged PR refuses `BROT504:pr-closed-unmerged`; moved remote SHA rejects push cleanly
-- [ ] [P31-T01] Implement `GitBranchDeleteRemote` effect, PR-aware remote check, `object restore` push-back, crash recovery, and `docs/design.md` / `docs/requirements.md` updates
-- [ ] Regression Test Status
+- [x] [P31-T00] Scope and promote `[?]` → `[~]`: record `P11` supersession, finalize `RefusalKey::DefaultBranch` (`BROT504:default-branch`, never-overridable) & `RefusalKey::PrClosedUnmerged` (`BROT504:pr-closed-unmerged`, overridable), `DeleteMode::Print` + `[delete.mode-by-type] remote-branch` (zero migrations), `Effect::GitBranchDeleteRemote` / `GitTrackingRefPrune`, `ClaimKind::RemoteBranch` / `RemoteBranchHard`, and `object restore` push-back
+- [x] [P31-TS01] Model, mode, config, policy & recovery unit tests first (`clean/model.rs`, `clean/overrides.rs`, `clean/mode.rs`, `config.rs`, `clean/policy.rs`, `clean/recovery/tests.rs`): catalog pins `BROT504:pr-closed-unmerged` (`soft-risk`, overridable) and `BROT504:default-branch` (`hard-stop`, never-overridable); remote-branch mode precedence (`--mode` → `remote-branch` config → `backup-ref` for GitHub / `print` for non-GitHub, separate from local `branch`, project config forbids `hard` and `print -> backup-ref` loosening); `ClaimKind::RemoteBranch` / `RemoteBranchHard` recovery table
+- [x] [P31-TS02] Remote branch check/plan/execute/contract unit tests (`clean/git/remote.rs`, `crates/core/tests/integration/contract_branch.rs`): default-branch hard stop (local symref and remote `ls-remote --symref`); remote URL drift refusal (`BROT507`); shallow/partial-clone completeness guard (`BROT504:partial-clone`); already-absent remote marks cleaned + prunes stale tracking ref; merged PR exact SHA match passes (`low` risk) with note; post-merge commit mismatch refuses `BROT504:unmerged`; open PR refuses `BROT504:pr-open`; closed-unmerged PR refuses `BROT504:pr-closed-unmerged`; offline/`gh` error fails safe to `BROT504:unmerged`; `print` mode remains local-only; remote move before backup or on push refuses `BROT509` without leaving orphan backup refs; `BranchType` contract passes for `print`, `backup-ref`, `hard`, and already-gone remote branches
+- [x] [P31-TS03] Real-git + stub-`gh` end-to-end tests (`tests/p05/clean_remote_branch.rs`, `tests/p05/p31_remote_branch_cleanup.rs`): real bare remote behind GitHub SSH URL shim + stub `gh` verifies default-branch hard stop (`BROT504:default-branch`, cannot override), already-gone remote marks `cleaned` (even without local tracking ref), merged PR pins `refs/brot/backup/<id>/<k>`, records `backup_refs`, lists in `quarantine list`, deletes remote branch (preserving same-named tag), restores via `brot object restore <id>` (refusing `BROT507` when occupied or repointed), purges via `quarantine purge`, refuses post-merge extra commit, refuses closed-unmerged (`BROT504:pr-closed-unmerged`) and succeeds on override, refuses open (`BROT504:pr-open`), rejects moved remote SHA cleanly (`BROT509`), supports `--mode hard` and `--mode print` / `[delete.mode-by-type] remote-branch`, and recovers crashed cleans before/during/after remote push without leaving orphan backup refs
+- [x] [P31-T01] Add `RefusalKey::PrClosedUnmerged` & `RefusalKey::DefaultBranch`, `DeleteMode::Print` & `"remote-branch"` config/CLI/mode resolution, and `CheckPorts.delete_mode`
+- [x] [P31-T02] Implement PR-aware remote branch `check()` / `plan_clean_with_mode()`, remote URL drift & completeness checks, `Effect::GitBranchDeleteRemote` & `Effect::GitTrackingRefPrune`, `LsRemoteCache` (`ls-remote` sharing between stages 2 and 5, fresh in step 10b), step-2b missing-tracking-ref allowance for delete modes, and `plan_view` support
+- [x] [P31-T03] Implement `ClaimKind::RemoteBranch` / `RemoteBranchHard` crash recovery (`clean/recovery.rs`, `service/recover.rs`) and remote-branch `brot object restore` push-back (`service/quarantine.rs`)
+- [x] [P31-T04] Update `docs/design.md`, `docs/requirements.md`, `README.md`, `CONFORMANCE.md`, and mark P31 `[x]` in `PROJECTS.md`
+- [x] Regression Test Status
+      2026-12-17, macOS arm64 (rebased onto `origin/main` `cbf7464`): `make check`, `just all` (1,326 tests passed, doctests, `cargo deny`, `no-tokio`), `just test-slow` (146 slow tests passed), and `just msrv` (Rust 1.96) all pass.
 
 ### Deliverable
 ```sh

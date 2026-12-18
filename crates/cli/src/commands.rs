@@ -341,8 +341,10 @@ pub enum ModeArg {
     Hard,
     /// Archive a linked worktree (HEAD backup ref, patches, untracked files except ignored ones) before removing it
     Archive,
-    /// Delete a local branch or linked worktree while retaining a `refs/brot/backup/<id>/<n>` ref for restore
+    /// Delete a local branch, remote branch, or linked worktree while retaining a `refs/brot/backup/<id>/<n>` ref for restore
     BackupRef,
+    /// Print the leased push command for a remote branch without running it
+    Print,
     /// Close an open PR without deleting its remote head branch
     Close,
 }
@@ -355,6 +357,7 @@ impl From<ModeArg> for DeleteMode {
             ModeArg::Hard => DeleteMode::Hard,
             ModeArg::Archive => DeleteMode::Archive,
             ModeArg::BackupRef => DeleteMode::BackupRef,
+            ModeArg::Print => DeleteMode::Print,
             ModeArg::Close => DeleteMode::Close,
         }
     }
@@ -370,7 +373,7 @@ pub struct CleanArgs {
     /// Object IDs (obj_<n>), cleaned one after another
     #[arg(required = true, value_parser = object_id)]
     pub ids: Vec<ObjectId>,
-    /// Delete mode per type: quarantine|trash|hard (files/dirs), archive|backup-ref|hard (worktrees), backup-ref|hard (local branches), close (PRs)
+    /// Delete mode per type: quarantine|trash|hard (files/dirs), archive|backup-ref|hard (worktrees), backup-ref|hard (local branches), backup-ref|print|hard (remote branches), close (PRs)
     #[arg(long, value_enum)]
     pub mode: Option<ModeArg>,
     /// Print the plan and every refusal; change nothing
