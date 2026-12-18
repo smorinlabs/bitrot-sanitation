@@ -8,6 +8,10 @@ use bitrot_sanitation::sqlite::{SqliteStore, latest_version};
 use bitrot_sanitation_core::ErrorCode;
 use rusqlite::Connection;
 
+/// What migration 8 adds, taken away again: turns a fresh database into a v7
+/// one (without `backup_refs` and its indexes).
+const UNDO_V8: &str = "DROP TABLE backup_refs;";
+
 /// What migration 7 changes, taken away again: turns a fresh database into a
 /// v6 one (without `'archive'`, `'backup-ref'`, `'close'` in `clean_claims.mode`).
 const UNDO_V7: &str = "PRAGMA foreign_keys = OFF; \
@@ -109,6 +113,7 @@ fn a_v1_database_upgrades_to_latest() {
     let db = support::fresh_db("v1");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V8).unwrap();
     conn.execute_batch(UNDO_V7).unwrap();
     conn.execute_batch(UNDO_V6).unwrap();
     conn.execute_batch(UNDO_V5).unwrap();
@@ -152,6 +157,7 @@ fn a_v2_database_upgrades_to_v3_with_a_backup() {
     let db = support::fresh_db("v2");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V8).unwrap();
     conn.execute_batch(UNDO_V7).unwrap();
     conn.execute_batch(UNDO_V6).unwrap();
     conn.execute_batch(UNDO_V5).unwrap();
@@ -271,6 +277,7 @@ fn a_v3_database_upgrades_to_v4_with_a_backup() {
     let db = support::fresh_db("v3");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V8).unwrap();
     conn.execute_batch(UNDO_V7).unwrap();
     conn.execute_batch(UNDO_V6).unwrap();
     conn.execute_batch(UNDO_V5).unwrap();
@@ -374,6 +381,7 @@ fn a_v4_database_upgrades_to_v5_with_a_backup() {
     let db = support::fresh_db("v4");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V8).unwrap();
     conn.execute_batch(UNDO_V7).unwrap();
     conn.execute_batch(UNDO_V6).unwrap();
     conn.execute_batch(UNDO_V5).unwrap();
@@ -411,6 +419,7 @@ fn a_v5_database_upgrades_to_v6_preserving_foreign_keys_and_allowing_antigravity
     let db = support::fresh_db("v5");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V8).unwrap();
     conn.execute_batch(UNDO_V7).unwrap();
     conn.execute_batch(UNDO_V6).unwrap();
     conn.execute_batch(
@@ -529,6 +538,7 @@ fn a_v6_database_upgrades_to_v7_allowing_soft_delete_modes() {
     let db = support::fresh_db("v6");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V8).unwrap();
     conn.execute_batch(UNDO_V7).unwrap();
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
@@ -558,7 +568,7 @@ fn a_v6_database_upgrades_to_v7_allowing_soft_delete_modes() {
     drop(conn);
 
     let store = SqliteStore::open(&db).unwrap();
-    assert_eq!(user_version(&db), 7);
+    assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
     let preserved = store::read(&store as &dyn Store, |r| r.claim(ObjectId(1)))
         .unwrap()
         .expect("v6 claim preserved");
@@ -599,6 +609,79 @@ fn a_v6_database_upgrades_to_v7_allowing_soft_delete_modes() {
             .to_str()
             .unwrap()
             .starts_with("brot-v6-")),
+        "{backups:?}"
+    );
+}
+
+/// Migration 8 (P28): a v7 database gains the `backup_refs` table and its
+/// indexes while preserving existing rows and foreign-key enforcement, with
+/// a v7 backup taken first.
+#[test]
+fn a_v7_database_upgrades_to_v8_adding_backup_refs() {
+    let db = support::fresh_db("v7");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS backup_refs;
+         INSERT INTO objects VALUES (1,'branch',NULL,'branch:/r/.git#refs/heads/t','{\"repo\":\"/r/.git\",\"ref\":\"refs/heads/t\"}','cleaned',
+           0,0,'2026-11-01T00:00:00.000Z','cleaned by brot',NULL,NULL,NULL,
+           '2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z');
+         PRAGMA user_version = 7;",
+    )
+    .unwrap();
+    drop(conn);
+
+    drop(SqliteStore::open(&db).unwrap());
+    assert_eq!(user_version(&db), 8);
+    assert_eq!(latest_version(), 8);
+    let conn = Connection::open(&db).unwrap();
+    let columns: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info('backup_refs') ORDER BY cid")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        columns,
+        [
+            "id",
+            "object_id",
+            "quarantine_item_id",
+            "repo_common_dir",
+            "ref_name",
+            "sha",
+            "created_at",
+            "state",
+            "closed_at",
+        ]
+    );
+    // CHECK constraint enforces state IN ('held','restored','purged').
+    conn.execute(
+        "INSERT INTO backup_refs (object_id, quarantine_item_id, repo_common_dir, ref_name, sha, created_at) \
+         VALUES (1, NULL, '/r/.git', 'refs/brot/backup/1/1', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '2026-12-17T00:00:00.000Z')",
+        [],
+    )
+    .unwrap();
+    let bad_state = conn
+        .execute(
+            "INSERT INTO backup_refs (object_id, quarantine_item_id, repo_common_dir, ref_name, sha, created_at, state) \
+             VALUES (1, NULL, '/r/.git', 'refs/brot/backup/1/2', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '2026-12-17T00:00:00.000Z', 'unknown')",
+            [],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(bad_state.contains("CHECK"), "{bad_state}");
+    let backups = support::files_in(&db.parent().unwrap().join("backups"));
+    assert!(
+        backups.iter().any(|b| b
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("brot-v7-")),
         "{backups:?}"
     );
 }

@@ -378,7 +378,9 @@ mod slow {
         );
         o.assert_code(1, "BROT103");
         let dd = diff(&before, &export(&lab));
-        assert_only_the_release(&dd, &id, false, false);
+        // Default worktree `archive` mode writes a pending quarantine row and
+        // abandons it cleanly when `git worktree remove` fails.
+        assert_only_the_release(&dd, &id, false, true);
         assert_eq!(lab.status(&id), "active");
         assert!(wt.is_dir());
     }

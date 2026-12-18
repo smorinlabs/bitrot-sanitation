@@ -1076,7 +1076,7 @@ mod slow {
         .assert()
         .success();
         brot(&["object", "validate", "obj_1"]).assert().success();
-        let out = brot(&["object", "clean", "obj_1", "--yes"])
+        let out = brot(&["object", "clean", "obj_1", "--mode", "backup-ref", "--yes"])
             .env("BROT_TEST_CHECKPOINT", "after-effect:abort")
             .output()
             .unwrap();

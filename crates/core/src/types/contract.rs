@@ -463,10 +463,12 @@ fn clean_case(label: &str, t: &dyn ObjectType, case: &CleanCase) {
     let host = RecordingHost::new();
     let ports = w.clean_ports();
     let token = "0".repeat(32);
-    let quarantines = p1
-        .effects
-        .iter()
-        .any(|e| matches!(e, Effect::Quarantine { .. } | Effect::Unlink { .. }));
+    let quarantines = p1.effects.iter().any(|e| {
+        matches!(
+            e,
+            Effect::Quarantine { .. } | Effect::Unlink { .. } | Effect::GitWorktreeArchive { .. }
+        )
+    });
     let manifests = w.manifests(&p1);
     let cx = ExecCx {
         ports: &ports,

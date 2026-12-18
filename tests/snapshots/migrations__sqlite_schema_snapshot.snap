@@ -11,6 +11,15 @@ CREATE INDEX action_log_object_ts ON action_log(object_id, ts);
 -- index action_log_session_object
 CREATE INDEX action_log_session_object ON action_log(session_id, object_id);
 
+-- index backup_refs_object_state
+CREATE INDEX backup_refs_object_state ON backup_refs (object_id, state);
+
+-- index backup_refs_quarantine_item
+CREATE INDEX backup_refs_quarantine_item ON backup_refs (quarantine_item_id);
+
+-- index backup_refs_state_created
+CREATE INDEX backup_refs_state_created ON backup_refs (state, created_at);
+
 -- index blockers_object_state
 CREATE INDEX blockers_object_state ON blockers(object_id, state);
 
@@ -53,6 +62,19 @@ CREATE TABLE action_log (
   os_user      TEXT NOT NULL,
   brot_version TEXT NOT NULL,
   detail       TEXT NOT NULL DEFAULT '{}'
+) STRICT;
+
+-- table backup_refs
+CREATE TABLE backup_refs (
+  id                 INTEGER PRIMARY KEY,
+  object_id          INTEGER NOT NULL REFERENCES objects(id),
+  quarantine_item_id INTEGER REFERENCES quarantine_items(id),
+  repo_common_dir    TEXT NOT NULL,
+  ref_name           TEXT NOT NULL,
+  sha                TEXT NOT NULL,
+  created_at         TEXT NOT NULL,
+  state              TEXT NOT NULL DEFAULT 'held' CHECK (state IN ('held','restored','purged')),
+  closed_at          TEXT
 ) STRICT;
 
 -- table blockers

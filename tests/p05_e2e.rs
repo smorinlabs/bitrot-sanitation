@@ -161,13 +161,15 @@ fn assert_no_network(calls: &[Vec<String>]) {
 mod slow {
     use super::*;
 
-    /// The Deliverable, worktree half: `brot object clean obj_9 --dry-run`
-    /// prints the plan (the backup ref at HEAD, the worktree removal, the
-    /// ignored files that will be deleted, the undo command; a plan and exit
-    /// 0 are the checks passed) and changes nothing; `brot object clean obj_9` then reports
-    /// `cleaned`, with the same plan, after one `git update-ref --stdin` and
-    /// one `git -c status.showUntrackedFiles=all worktree remove <path>`; the
-    /// branch and the backup ref keep the commit, and the printed undo works.
+    /// The Deliverable, worktree half (updated for P28 default `archive` mode):
+    /// `brot object clean obj_9 --dry-run` prints the plan (the backup ref at
+    /// HEAD, the worktree archive, the worktree removal, the ignored files
+    /// that will be deleted, `brot object restore <id>`) and changes nothing;
+    /// `brot object clean obj_9` then reports `quarantined`, with the same
+    /// plan, after one `git update-ref --stdin` and one
+    /// `git -c status.showUntrackedFiles=all worktree remove <path>`; the
+    /// branch and the backup ref keep the commit, and `brot object restore`
+    /// brings the worktree back.
     #[test]
     #[ignore = "slow: real git, several runs of the binary"]
     fn deliverable_a_worktree_is_planned_then_cleaned() {
@@ -197,6 +199,7 @@ mod slow {
         let dv = dry.json();
         let plan = &dv["clean"]["objects"][0]["plan"];
         assert_eq!(dv["clean"]["objects"][0]["outcome"], "planned", "{dv}");
+        assert_eq!(plan["mode"], "archive", "{plan}");
         assert_eq!(
             plan["backup_refs"],
             serde_json::json!([format!("{backup} -> {}", f.head)]),
@@ -207,10 +210,10 @@ mod slow {
             serde_json::json!([".env", "target/"]),
             "{plan}"
         );
-        let undo = plan["restore_command"].as_str().unwrap();
-        assert!(
-            undo.ends_with(&format!("worktree add {} fix", f.wt.display())),
-            "{undo}"
+        assert_eq!(
+            plan["restore_command"],
+            serde_json::json!(format!("brot object restore {id}")),
+            "{plan}"
         );
         let effects: Vec<&str> = plan["effects"]
             .as_array()
@@ -218,8 +221,12 @@ mod slow {
             .iter()
             .map(|e| e["effect"].as_str().unwrap())
             .collect();
-        assert_eq!(effects, ["GitBackupRefs", "GitWorktreeRemove"], "{plan}");
-        assert_eq!(plan["effects"][1]["force"], false, "{plan}");
+        assert_eq!(
+            effects,
+            ["GitBackupRefs", "GitWorktreeArchive", "GitWorktreeRemove"],
+            "{plan}"
+        );
+        assert_eq!(plan["effects"][2]["force"], false, "{plan}");
         // The table form says the same, with the checks it passed.
         let table = lab.ok(&["object", "clean", &id, "--dry-run"]);
         for needle in [
@@ -227,7 +234,7 @@ mod slow {
             format!("backup ref: {backup} -> {}", f.head),
             "ignored, deleted: .env".to_owned(),
             "ignored, deleted: target/".to_owned(),
-            format!("worktree add {} fix", f.wt.display()),
+            format!("undo: brot object restore {id}"),
         ] {
             assert!(table.stdout.contains(&needle), "{needle}\n{}", table.text());
         }
@@ -251,7 +258,7 @@ mod slow {
         let out = logged(&lab, &["object", "clean", &id, "-o", "json"], &log);
         assert_eq!(out.code, Some(0), "{}", out.text());
         let v = out.json();
-        assert_eq!(v["clean"]["objects"][0]["outcome"], "cleaned", "{v}");
+        assert_eq!(v["clean"]["objects"][0]["outcome"], "quarantined", "{v}");
         let ran = &v["clean"]["objects"][0]["plan"];
         for key in [
             "backup_refs",
@@ -265,7 +272,7 @@ mod slow {
                 "the executed plan's {key} equals the dry run's"
             );
         }
-        assert_eq!(lab.status(&id), "cleaned");
+        assert_eq!(lab.status(&id), "quarantined");
         let calls = commands(&log);
         assert_no_network(&calls);
         let update_refs: Vec<_> = calls
@@ -302,12 +309,12 @@ mod slow {
         );
         assert_eq!(git(&f.x, &["rev-parse", &backup]), f.head);
         assert_eq!(git(&f.x, &["rev-parse", "refs/heads/fix"]), f.head);
-        // The table result line of the transcript.
+        // A second clean refuses because the worktree is quarantined.
         let again = lab.run(&["object", "clean", &id]);
         again.assert_code(5, "BROT503");
-        // "to get it back": the printed undo restores the worktree at the
+        // "to get it back": `brot object restore` restores the worktree at the
         // branch.
-        git(&f.x, &["worktree", "add", f.wt.to_str().unwrap(), "fix"]);
+        lab.ok(&["object", "restore", &id]);
         assert_eq!(git(&f.wt, &["rev-parse", "HEAD"]), f.head);
         let _ = (&f.root, &f.origin);
     }
@@ -652,7 +659,7 @@ mod slow {
         // From the primary checkout: an ordinary tracked directory.
         let o = lab.run_in(&f.x, &["object", "clean", &id]);
         assert_eq!(o.code, Some(0), "{}", o.text());
-        assert!(o.stdout.contains("cleaned"), "{}", o.text());
+        assert!(o.stdout.contains("quarantined"), "{}", o.text());
         // Review m2: the worktree's own config is named in a plan note.
         assert!(
             o.stdout.contains(&format!(
@@ -664,7 +671,7 @@ mod slow {
             o.text()
         );
         assert!(!f.wt.exists());
-        assert_eq!(lab.status(&id), "cleaned");
+        assert_eq!(lab.status(&id), "quarantined");
     }
 
     // ---- P05-TS01 C6, every built-in type --------------------------------
@@ -746,7 +753,7 @@ mod slow {
             &wid,
             &agent_override("BROT504:dirty-tree"),
             0,
-            "cleaned",
+            "quarantined",
         );
         assert!(!f.wt.exists());
         // branch: unmerged (overridable), checked-out (never).
@@ -983,7 +990,7 @@ mod slow {
             real.extend(submodule_override());
             let o = lab.run(&real);
             assert_eq!(o.code, Some(0), "nested={nested}\n{}", o.text());
-            assert_eq!(lab.status(&id), "cleaned");
+            assert_eq!(lab.status(&id), "quarantined");
             assert!(!wt.exists(), "nested={nested}: the worktree is removed");
             let n = p05::num(&id);
             let backups = wts::git(
@@ -1046,7 +1053,7 @@ mod slow {
             "R3-M1",
         ]);
         assert_eq!(o.code, Some(0), "{}", o.text());
-        assert_eq!(lab.status(&id), "cleaned");
+        assert_eq!(lab.status(&id), "quarantined");
         assert!(!wt.exists());
     }
 

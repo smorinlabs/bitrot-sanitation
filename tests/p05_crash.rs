@@ -840,8 +840,8 @@ mod slow {
         assert!(listed(&repo, &wt));
         lab.crash(&["object", "clean", &id], "after-effect");
         assert!(!listed(&repo, &wt), "git removed it before the kill");
-        assert_eq!(action(&fix(&lab), &id), "finished-as-cleaned");
-        ended(&lab, &id, "cleaned");
+        assert_eq!(action(&fix(&lab), &id), "finished-as-quarantined");
+        ended(&lab, &id, "quarantined");
     }
 
     /// Worktree killed after `effect_started_at` while the `git worktree
@@ -883,8 +883,8 @@ mod slow {
         std::fs::write(&go, b"").unwrap();
         p05::wait_until(BOUND, "the git child finishes", || !pids.any_alive());
         assert!(!listed(&repo, &wt));
-        assert_eq!(action(&fix(&lab), &id), "finished-as-cleaned");
-        ended(&lab, &id, "cleaned");
+        assert_eq!(action(&fix(&lab), &id), "finished-as-quarantined");
+        ended(&lab, &id, "quarantined");
     }
 
     /// Worktree killed after `effect_started_at` when git refused (it still

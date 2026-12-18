@@ -225,13 +225,14 @@ pub(crate) fn import_tables(conn: &Connection, tables: &Tables) -> StoreResult<(
 /// One statement per table for the whole delete set, children first so
 /// foreign keys hold at every step. `?1` is the IDs as a JSON array; SQLite
 /// builds the `IN` list once, so each statement is one pass over its table.
-const PRUNE_SQL: [&str; 8] = [
+const PRUNE_SQL: [&str; 9] = [
     "DELETE FROM action_log WHERE object_id IN (SELECT value FROM json_each(?1))",
     "DELETE FROM registrations WHERE object_id IN (SELECT value FROM json_each(?1))",
     "DELETE FROM notes WHERE object_id IN (SELECT value FROM json_each(?1))",
     "DELETE FROM object_links WHERE src IN (SELECT value FROM json_each(?1)) \
      OR dst IN (SELECT value FROM json_each(?1))",
     "DELETE FROM blockers WHERE object_id IN (SELECT value FROM json_each(?1))",
+    "DELETE FROM backup_refs WHERE object_id IN (SELECT value FROM json_each(?1))",
     "DELETE FROM quarantine_items WHERE object_id IN (SELECT value FROM json_each(?1))",
     "DELETE FROM clean_claims WHERE object_id IN (SELECT value FROM json_each(?1)) \
      OR leader_id IN (SELECT value FROM json_each(?1))",

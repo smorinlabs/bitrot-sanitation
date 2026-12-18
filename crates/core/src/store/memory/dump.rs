@@ -14,9 +14,9 @@ use super::{State, constraint};
 use crate::dbio::{ID_FLOOR_PREFIX, Row, Snapshot, TABLES, Tables, id_floor};
 use crate::error::BrotError;
 use crate::model::{
-    ActionId, ActionRow, BlockerId, BlockerRow, ClaimRow, HookEventRow, NoteRow, ObjectCommands,
-    ObjectId, ObjectRow, QuarantineItemId, QuarantineRow, RegistrationId, RegistrationRow,
-    SessionId, SessionLinkRow, SessionRow,
+    ActionId, ActionRow, BackupRefId, BackupRefRow, BlockerId, BlockerRow, ClaimRow, HookEventRow,
+    NoteRow, ObjectCommands, ObjectId, ObjectRow, QuarantineItemId, QuarantineRow, RegistrationId,
+    RegistrationRow, SessionId, SessionLinkRow, SessionRow,
 };
 use crate::store::{StoreRead, StoreResult, StoreTx};
 
@@ -163,6 +163,21 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
                     "capture_started_at": x.capture_started_at, "verified_at": x.verified_at,
                     "destroy_started_at": x.destroy_started_at,
                     "restore_started_at": x.restore_started_at,
+                }))
+            })
+            .collect(),
+    );
+    t.insert(
+        "backup_refs".to_owned(),
+        s.backup_refs
+            .iter()
+            .map(|x| {
+                row(json!({
+                    "id": x.id.0, "object_id": x.object_id.0,
+                    "quarantine_item_id": x.quarantine_item_id.map(|i| i.0),
+                    "repo_common_dir": x.repo_common_dir, "ref_name": x.ref_name,
+                    "sha": x.sha, "created_at": x.created_at,
+                    "state": x.state.as_str(), "closed_at": x.closed_at,
                 }))
             })
             .collect(),
@@ -663,6 +678,37 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
             s.quarantine.push(q);
             Ok(())
         }
+        "backup_refs" => {
+            c.check(&[
+                "id",
+                "object_id",
+                "quarantine_item_id",
+                "repo_common_dir",
+                "ref_name",
+                "sha",
+                "created_at",
+                "state",
+                "closed_at",
+            ])?;
+            let id = BackupRefId(c.int("id")?);
+            unique(s.backup_refs.iter().any(|x| x.id == id), table)?;
+            let object_id = ObjectId(c.int("object_id")?);
+            let quarantine_item_id = c.opt_int("quarantine_item_id")?.map(QuarantineItemId);
+            s.require_object(object_id)?;
+            s.require_quarantine_item(quarantine_item_id)?;
+            s.backup_refs.push(BackupRefRow {
+                id,
+                object_id,
+                quarantine_item_id,
+                repo_common_dir: c.str("repo_common_dir")?,
+                ref_name: c.str("ref_name")?,
+                sha: c.str("sha")?,
+                created_at: c.str("created_at")?,
+                state: c.str_or("state", "held")?.parse().map_err(constraint)?,
+                closed_at: c.opt_str("closed_at")?,
+            });
+            Ok(())
+        }
         "clean_claims" => {
             c.check(&[
                 "object_id",
@@ -729,6 +775,7 @@ fn import_all(s: &mut State, tables: &Tables) -> StoreResult<()> {
     s.actions.sort_by_key(|x| x.id);
     s.hook_events.sort_by_key(|x| x.id);
     s.quarantine.sort_by_key(|x| x.id);
+    s.backup_refs.sort_by_key(|x| x.id);
     Ok(())
 }
 
@@ -764,6 +811,7 @@ pub(super) fn prune_objects(s: &mut State, ids: &[ObjectId]) -> StoreResult<()> 
     s.notes.retain(|n| !gone(&n.object_id));
     s.object_links.retain(|l| !gone(&l.src) && !gone(&l.dst));
     s.blockers.retain(|b| !gone(&b.object_id));
+    s.backup_refs.retain(|b| !gone(&b.object_id));
     s.quarantine.retain(|q| !gone(&q.object_id));
     s.claims
         .retain(|c| !gone(&c.object_id) && !gone(&c.leader_id));

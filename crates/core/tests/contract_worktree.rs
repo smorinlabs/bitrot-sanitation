@@ -107,6 +107,9 @@ fn world(live: bool, list_extra: &str, first: &[(&[&str], GitOutput)]) -> Contra
     g.on(&["rev-list", "HEAD"], GitOutput::ok(""));
     g.on(&["rev-list", "--all"], GitOutput::ok(""));
     g.on(&["diff-index"], GitOutput::ok(""));
+    g.on(&["diff", "--cached"], GitOutput::ok(""));
+    g.on(&["diff"], GitOutput::ok(""));
+    g.on(&["ls-files", "--others"], GitOutput::ok(""));
     // Lane C1's completeness calls and the backup-ref numbering.
     g.on(&["config", "--get", "extensions.partialclone"], exit(1, ""));
     g.on(&["config", "--type=bool"], exit(1, ""));
@@ -277,9 +280,13 @@ fn the_check_and_the_plan_only_read() {
         commands: &bitrot_sanitation_core::model::ObjectCommands::NONE,
     };
     let plan = WorktreeType
-        .plan_clean(&obj, DeleteMode::Quarantine, &w.plan_ports())
+        .plan_clean(&obj, DeleteMode::Archive, &w.plan_ports())
         .unwrap();
-    assert_eq!(plan.mode, None, "a worktree has no delete mode");
+    assert_eq!(
+        plan.mode,
+        Some(DeleteMode::Archive),
+        "a live worktree defaults to archive"
+    );
     let refs: Vec<PathBuf> = vec![PathBuf::from(WT)];
     assert_eq!(
         plan.roots

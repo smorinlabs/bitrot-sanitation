@@ -56,7 +56,9 @@ pub use doctor_hooks::{
 };
 pub use evaluate::{BlockerEvaluation, blocker_hints, legacy_branch_blockers};
 pub use liveness::{Adopted, DEFAULT_STALE_AFTER, LinkKind, LivenessReport, SessionLiveness};
-pub use quarantine::{HeldItem, PurgeReport, PurgeRequest};
+pub use quarantine::{
+    HeldBackupRef, HeldItem, PurgeReport, PurgeRequest, PurgedBackupRef, QuarantineList,
+};
 pub use recover::Recovered;
 pub use scope::{
     CleanupState, Hint, IMPORTED_LABEL, RECHECK_LABEL, UNATTRIBUTED_LABEL, VALIDATION_LABEL,

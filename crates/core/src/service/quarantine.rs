@@ -11,6 +11,7 @@ use serde_json::json;
 use super::{Actor, Services, require_object};
 use crate::clean::effects::worktree_archive;
 use crate::clean::git::branch as git_branch;
+use crate::clean::git::call;
 use crate::clean::git::refs::{self, RefUpdate, TxOutcome};
 use crate::clean::quarantine::capture::{self, rename_back};
 use crate::clean::quarantine::delete::{self, Hooks, delete_attempt};
@@ -21,10 +22,10 @@ use crate::clean::{AreaKind, Checkpoint, contained};
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, ObjectId, QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState, Source,
-    Status,
+    Action, BackupRefId, BackupRefRow, BackupRefState, ObjectId, QuarantineItemId,
+    QuarantineMarker, QuarantineRow, QuarantineState, Source, Status,
 };
-use crate::ports::{CleanPorts, FsAtPort, LockGuard, LockMode, LockName, OpenDir};
+use crate::ports::{CleanPorts, FsAtPort, GitClass, LockGuard, LockMode, LockName, OpenDir};
 use crate::store::{self, StoreTx};
 
 /// One `held` row, as `quarantine list` shows it.
@@ -42,6 +43,186 @@ pub struct HeldItem {
     pub area: AreaKind,
     /// When it was captured.
     pub moved_at: Option<String>,
+}
+
+/// One `held` Git backup ref, as `quarantine list` shows it (P28).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeldBackupRef {
+    /// The `backup_refs` row ID.
+    pub id: BackupRefId,
+    /// The object whose clean created this backup ref.
+    pub object: ObjectId,
+    /// The linked worktree archive `quarantine_items` row, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quarantine_item: Option<QuarantineItemId>,
+    /// The repository's git common directory.
+    pub repo: String,
+    /// Full ref name (`refs/brot/backup/<obj-id>/<k>` or `.private/...`).
+    pub ref_name: String,
+    /// Commit OID the ref points to.
+    pub sha: String,
+    /// When the backup ref was recorded (RFC 3339 UTC).
+    pub created_at: String,
+    /// Age relative to the current clock (`0s`, `5m`, `2h`, `3d`).
+    pub age: String,
+    /// Command to restore the object (`brot object restore <id>`).
+    pub restore_command: String,
+}
+
+/// What `quarantine list` returns: held quarantine items and held Git backup
+/// refs (P28). Serializes with `held` preserved for backwards compatibility
+/// and `backup_refs` alongside it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct QuarantineList {
+    /// Held `quarantine_items` rows.
+    pub held: Vec<HeldItem>,
+    /// Held `backup_refs` rows.
+    pub backup_refs: Vec<HeldBackupRef>,
+}
+
+/// One `backup_refs` row purged (or that would be under `--dry-run`, P28).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PurgedBackupRef {
+    /// The `backup_refs` row ID.
+    pub id: BackupRefId,
+    /// The object.
+    pub object: ObjectId,
+    /// The linked worktree archive `quarantine_items` row, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quarantine_item: Option<QuarantineItemId>,
+    /// The repository's git common directory.
+    pub repo: String,
+    /// Full ref name.
+    pub ref_name: String,
+    /// Commit OID.
+    pub sha: String,
+    /// Explanation when the repo was missing or the ref was already absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Outcome of deleting a tracked `backup_refs` row in Git.
+pub(super) enum RefDeleteOutcome {
+    /// Compare-and-delete committed cleanly.
+    Deleted,
+    /// Repository directory is missing or ref is already absent; safe to mark `purged`.
+    AlreadyGone(String),
+}
+
+/// Delete one tracked `backup_refs` row in Git using atomic compare-and-delete
+/// (`git update-ref --stdin` with `option no-deref`). Never runs `git gc`.
+pub(super) fn delete_backup_ref_in_git(
+    row: &BackupRefRow,
+    ports: &CleanPorts<'_>,
+) -> Result<RefDeleteOutcome, BrotError> {
+    let repo = Path::new(&row.repo_common_dir);
+    let at: &dyn FsAtPort = ports.fs;
+    match OpenDir::open(at, repo) {
+        Ok(_dir) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(RefDeleteOutcome::AlreadyGone(format!(
+                "repository {} is missing; marked purged",
+                repo.display()
+            )));
+        }
+        Err(e) => return Err(io_err(repo, &e)),
+    }
+    match refs::read_ref(repo, &row.ref_name, ports.git)? {
+        None => {
+            return Ok(RefDeleteOutcome::AlreadyGone(format!(
+                "backup ref {} was already absent in {}; marked purged",
+                row.ref_name,
+                repo.display()
+            )));
+        }
+        Some(found) if found != row.sha => {
+            return Err(changed(format!(
+                "backup ref {} points at {found}, not {}; left untouched",
+                row.ref_name, row.sha
+            )));
+        }
+        Some(_) => {}
+    }
+    let outcome = refs::transaction_outcome(
+        repo,
+        &[RefUpdate::Delete {
+            name: row.ref_name.clone(),
+            old: row.sha.clone(),
+        }],
+        ports.git,
+    );
+    match outcome {
+        TxOutcome::Committed => Ok(RefDeleteOutcome::Deleted),
+        TxOutcome::Aborted(e) => match refs::read_ref(repo, &row.ref_name, ports.git)? {
+            None => Ok(RefDeleteOutcome::AlreadyGone(format!(
+                "backup ref {} was already absent in {}; marked purged",
+                row.ref_name,
+                repo.display()
+            ))),
+            Some(found) if found != row.sha => Err(changed(format!(
+                "backup ref {} points at {found}, not {}; left untouched",
+                row.ref_name, row.sha
+            ))),
+            Some(_) => Err(e),
+        },
+        TxOutcome::Uncertain(e) => match refs::read_ref(repo, &row.ref_name, ports.git)? {
+            None => Ok(RefDeleteOutcome::Deleted),
+            Some(_) => Err(e),
+        },
+    }
+}
+
+/// Best-effort deletion of restored backup refs in Git after DB commit.
+/// Uses [`delete_backup_ref_in_git`] so compare-and-delete still protects
+/// against removing a repointed ref.
+pub(super) fn best_effort_delete_backup_refs(rows: &[BackupRefRow], ports: &CleanPorts<'_>) {
+    for row in rows {
+        let _ = delete_backup_ref_in_git(row, ports);
+    }
+}
+
+fn compact_age(created_at: &str, now: jiff::Timestamp) -> String {
+    let Ok(ts) = created_at.parse::<jiff::Timestamp>() else {
+        return "unknown".to_owned();
+    };
+    let secs = now.duration_since(ts).as_secs().max(0);
+    match secs {
+        ..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86_400 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
+fn held_backup_ref(row: &BackupRefRow, now: jiff::Timestamp) -> HeldBackupRef {
+    HeldBackupRef {
+        id: row.id,
+        object: row.object_id,
+        quarantine_item: row.quarantine_item_id,
+        repo: row.repo_common_dir.clone(),
+        ref_name: row.ref_name.clone(),
+        sha: row.sha.clone(),
+        created_at: row.created_at.clone(),
+        age: compact_age(&row.created_at, now),
+        restore_command: format!("brot object restore {}", row.object_id),
+    }
+}
+
+fn purged_backup_ref(row: &BackupRefRow, note: Option<String>) -> PurgedBackupRef {
+    PurgedBackupRef {
+        id: row.id,
+        object: row.object_id,
+        quarantine_item: row.quarantine_item_id,
+        repo: row.repo_common_dir.clone(),
+        ref_name: row.ref_name.clone(),
+        sha: row.sha.clone(),
+        note,
+    }
 }
 
 /// One `quarantine purge` command line.
@@ -69,6 +250,8 @@ pub struct PurgeRequest<'a> {
 pub struct PurgeReport {
     /// Rows purged (or, under `--dry-run`, that would be).
     pub purged: Vec<HeldItem>,
+    /// Git backup refs purged (or, under `--dry-run`, that would be; P28).
+    pub purged_backup_refs: Vec<PurgedBackupRef>,
     /// Rows skipped, with the code and the reason (the command exits 1).
     pub skipped: Vec<(ObjectId, &'static str, String)>,
     /// Whether the command named exactly one object (`purge <id>`): a
@@ -185,13 +368,22 @@ pub(super) fn areas_of(row: &QuarantineRow, env: &crate::clean::CleanEnv) -> Vec
 }
 
 impl Services<'_> {
-    /// Every `held` row.
+    /// Every `held` quarantine row and every `held` Git backup ref (P28).
     ///
     /// # Errors
     /// Storage failure.
-    pub fn quarantine_list(&self, ports: &CleanPorts<'_>) -> Result<Vec<HeldItem>, BrotError> {
-        let rows = store::read(self.store, |r| r.quarantine_items(&[QuarantineState::Held]))?;
-        Ok(rows.iter().map(|r| held_item(r, ports.env)).collect())
+    pub fn quarantine_list(&self, ports: &CleanPorts<'_>) -> Result<QuarantineList, BrotError> {
+        let now = self.clock.now();
+        let (rows, brefs) = store::read(self.store, |r| {
+            Ok((
+                r.quarantine_items(&[QuarantineState::Held])?,
+                r.backup_refs(&[BackupRefState::Held])?,
+            ))
+        })?;
+        Ok(QuarantineList {
+            held: rows.iter().map(|r| held_item(r, ports.env)).collect(),
+            backup_refs: brefs.iter().map(|b| held_backup_ref(b, now)).collect(),
+        })
     }
 
     fn sweep_after(&self, row: &QuarantineRow, ports: &CleanPorts<'_>) -> Vec<PathBuf> {
@@ -237,6 +429,9 @@ impl Services<'_> {
         }
         if row.is_none() && object.type_key == "branch" {
             return self.restore_local_branch(caller, &object, ports);
+        }
+        if row.is_none() && object.type_key == "worktree" {
+            return self.restore_worktree_backup_ref(caller, &object, ports);
         }
         let row = row
             .filter(|r| r.state == QuarantineState::Held)
@@ -468,9 +663,17 @@ impl Services<'_> {
             return Err(err);
         }
         ports.checkpoints.reach(Checkpoint::AfterRestoreRename);
-        store::write(self.store, |tx| {
+        let linked_refs = store::write(self.store, |tx| {
             let actor = self.actor(tx, caller, &now)?;
             tx.set_quarantine_state(row.id, QuarantineState::Restored, &now)?;
+            let linked: Vec<BackupRefRow> = tx
+                .backup_refs_for_quarantine_item(row.id)?
+                .into_iter()
+                .filter(|b| b.state == BackupRefState::Held)
+                .collect();
+            for b in &linked {
+                tx.set_backup_ref_state(b.id, BackupRefState::Restored, &now)?;
+            }
             Self::refresh(
                 tx,
                 id,
@@ -493,18 +696,220 @@ impl Services<'_> {
                 }),
                 &now,
             )?;
-            Ok(())
+            Ok(linked)
         })?;
         drop(_defer);
         drop(bundle);
         drop(item_dir);
         self.finish_attempt(&row, &place, attempt, proved.object, ports);
+        best_effort_delete_backup_refs(&linked_refs, ports);
         Ok(super::Restored {
             id,
             item: Some(row.id),
             original_path: row.original_path.clone(),
             area: Some(place.kind),
             backup_ref: prep.manifest.backup_ref,
+        })
+    }
+
+    /// Restore a worktree cleaned in `backup-ref` mode (including stale-entry
+    /// fallback) from its held `backup_refs` row(s) (P28).
+    fn restore_worktree_backup_ref(
+        &self,
+        caller: &Caller,
+        object: &crate::model::ObjectRow,
+        ports: &CleanPorts<'_>,
+    ) -> Result<super::Restored, BrotError> {
+        let id = object.id;
+        let nothing_held = || {
+            BrotError::new(
+                ErrorCode::NotFound,
+                format!("{id} has nothing held in quarantine"),
+            )
+        };
+        if object.status != Status::Cleaned {
+            return Err(nothing_held());
+        }
+        let held_refs = store::read(self.store, |r| {
+            r.backup_refs_for_object(id, &[BackupRefState::Held])
+        })?;
+        let Some(primary) = held_refs
+            .iter()
+            .rev()
+            .find(|b| !b.ref_name.contains(".private/"))
+            .cloned()
+        else {
+            return Err(nothing_held());
+        };
+        let locator = crate::types::Locator::from_stored(
+            "worktree",
+            object.subtype.clone(),
+            &object.locator_key,
+            &object.locator_json,
+        )?;
+        let Some(path) = locator.fields.get("path").cloned() else {
+            return Err(nothing_held());
+        };
+        let common_dir = PathBuf::from(&primary.repo_common_dir);
+        let worktree_path = PathBuf::from(&path);
+        let (Some(parent_path), Some(wt_name)) =
+            (worktree_path.parent(), worktree_path.file_name())
+        else {
+            return Err(changed(format!(
+                "{} has no parent",
+                worktree_path.display()
+            )));
+        };
+        let private_prefix = format!("{}.private/", primary.ref_name);
+        let private_refs: Vec<BackupRefRow> = held_refs
+            .iter()
+            .filter(|b| b.ref_name.starts_with(&private_prefix))
+            .cloned()
+            .collect();
+
+        let at: &dyn FsAtPort = ports.fs;
+        OpenDir::open(at, &common_dir).map_err(|e| {
+            changed(format!(
+                "repository {} is not accessible: {e}",
+                common_dir.display()
+            ))
+        })?;
+        // Verify primary and private backup refs still exist at their recorded SHAs.
+        for b in std::iter::once(&primary).chain(private_refs.iter()) {
+            match refs::read_ref(&common_dir, &b.ref_name, ports.git)? {
+                Some(found) if found == b.sha => {}
+                Some(found) => {
+                    return Err(changed(format!(
+                        "backup ref {} points at {found}, not {}; nothing was restored",
+                        b.ref_name, b.sha
+                    )));
+                }
+                None => {
+                    return Err(changed(format!(
+                        "backup ref {} no longer exists in {}; nothing was restored",
+                        b.ref_name,
+                        common_dir.display()
+                    )));
+                }
+            }
+        }
+        // Refuse BROT507 when the worktree path is occupied or its parent is missing.
+        let parent = match OpenDir::open(at, parent_path) {
+            Ok(p) => p,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Err(BrotError::new(
+                    ErrorCode::TargetMoved,
+                    format!(
+                        "{} does not exist; nothing was restored",
+                        parent_path.display()
+                    ),
+                ));
+            }
+            Err(e) => return Err(io_err(parent_path, &e)),
+        };
+        if at
+            .stat_at(parent.id(), wt_name)
+            .map_err(|e| io_err(&worktree_path, &e))?
+            .is_some()
+        {
+            return Err(BrotError::new(
+                ErrorCode::TargetMoved,
+                format!(
+                    "{} is occupied; nothing was restored",
+                    worktree_path.display()
+                ),
+            ));
+        }
+        drop(parent);
+        if let Some(code) = ports.signals.pending() {
+            return Err(BrotError::new(code, "interrupted; nothing was restored"));
+        }
+        store::read(self.store, |r| {
+            if let Some(other) =
+                contained::lies_under(&worktree_path, &contained::cleaning_roots(r)?)
+            {
+                return Err(BrotError::new(
+                    ErrorCode::CleanClaimRefused,
+                    format!(
+                        "{} lies under the roots of {other}, which is cleaning",
+                        worktree_path.display()
+                    ),
+                ));
+            }
+            Ok(())
+        })?;
+        let _defer = ports.signals.defer();
+        let wt_str = worktree_path.to_str().ok_or_else(|| {
+            changed(format!(
+                "worktree path {} is not valid UTF-8",
+                worktree_path.display()
+            ))
+        })?;
+        let args = ["worktree", "add", "--detach", wt_str, &primary.ref_name];
+        let c = call::plain(&common_dir, GitClass::Write, &args);
+        let out = call::finished(ports.git, &c)?;
+        if !out.success() {
+            return Err(call::failure(&c, &out));
+        }
+        // Restore any worktree-private refs.
+        if !private_refs.is_empty() {
+            let mut updates = Vec::with_capacity(private_refs.len());
+            for p in &private_refs {
+                if let Some(rest) = p.ref_name.strip_prefix(&private_prefix) {
+                    updates.push(RefUpdate::Create {
+                        name: format!("refs/{rest}"),
+                        new: p.sha.clone(),
+                    });
+                }
+            }
+            if !updates.is_empty() {
+                refs::transaction(&worktree_path, &updates, ports.git)?;
+            }
+        }
+        let mut restored_refs = vec![primary.clone()];
+        restored_refs.extend(private_refs);
+        let now = self.now();
+        store::write(self.store, |tx| {
+            let actor = self.actor(tx, caller, &now)?;
+            for b in &restored_refs {
+                tx.set_backup_ref_state(b.id, BackupRefState::Restored, &now)?;
+            }
+            Self::refresh(
+                tx,
+                id,
+                Some((Status::Active, "restored from backup ref")),
+                None,
+                true,
+                &now,
+            )?;
+            self.log(
+                tx,
+                actor,
+                Action::Restore,
+                Some(id),
+                &json!({
+                    "kind": "worktree-backup-ref",
+                    "to": path,
+                    "backup_ref": primary.ref_name,
+                    "sha": primary.sha,
+                }),
+                &now,
+            )?;
+            Ok(())
+        })?;
+        drop(_defer);
+        best_effort_delete_backup_refs(&restored_refs, ports);
+        Ok(super::Restored {
+            id,
+            item: None,
+            original_path: path,
+            area: None,
+            backup_ref: Some(primary.ref_name),
         })
     }
 
@@ -537,19 +942,39 @@ impl Services<'_> {
         else {
             return Err(nothing_held());
         };
-        let common_dir = PathBuf::from(repo);
-        let actions = store::read(self.store, |r| r.actions(Some(id)))?;
-        // Inspect ONLY the most recent completed clean (ignoring released
-        // attempts), so a later `--mode hard` clean never falls back to an
-        // older clean's backup ref.
-        let newest_clean = actions
+        let (all_brefs, actions) = store::read(self.store, |r| {
+            Ok((r.backup_refs_for_object(id, &[])?, r.actions(Some(id))?))
+        })?;
+        // Prefer tracked `backup_refs` rows (v8+). When the object already has
+        // tracked rows and none are `held` (all `restored` or `purged`), refuse
+        // `BROT301` rather than falling back to historical `action_log` rows.
+        // Fall back to `action_log` only for pre-v8 cleans with zero tracked rows.
+        let (tracked_bref, backup_ref, sha, common_dir) = if let Some(bref) = all_brefs
             .iter()
             .rev()
-            .find(|a| a.action == Action::Clean && !is_released_clean(&a.detail));
-        let Some((backup_ref, sha)) =
-            newest_clean.and_then(|a| extract_branch_backup_ref(&a.detail))
-        else {
+            .find(|b| b.state == BackupRefState::Held)
+            .cloned()
+        {
+            let dir = PathBuf::from(&bref.repo_common_dir);
+            let name = bref.ref_name.clone();
+            let sha = bref.sha.clone();
+            (Some(bref), name, sha, dir)
+        } else if !all_brefs.is_empty() {
             return Err(nothing_held());
+        } else {
+            // Inspect ONLY the most recent completed clean (ignoring released
+            // attempts), so a later `--mode hard` clean never falls back to an
+            // older clean's backup ref.
+            let newest_clean = actions
+                .iter()
+                .rev()
+                .find(|a| a.action == Action::Clean && !is_released_clean(&a.detail));
+            let Some((backup_ref, sha)) =
+                newest_clean.and_then(|a| extract_branch_backup_ref(&a.detail))
+            else {
+                return Err(nothing_held());
+            };
+            (None, backup_ref, sha, PathBuf::from(repo))
         };
         let at: &dyn FsAtPort = ports.fs;
         OpenDir::open(at, &common_dir).map_err(|e| {
@@ -611,6 +1036,9 @@ impl Services<'_> {
         let now = self.now();
         store::write(self.store, |tx| {
             let actor = self.actor(tx, caller, &now)?;
+            if let Some(bref) = &tracked_bref {
+                tx.set_backup_ref_state(bref.id, BackupRefState::Restored, &now)?;
+            }
             Self::refresh(
                 tx,
                 id,
@@ -635,6 +1063,9 @@ impl Services<'_> {
             Ok(())
         })?;
         drop(_defer);
+        if let Some(bref) = &tracked_bref {
+            best_effort_delete_backup_refs(std::slice::from_ref(bref), ports);
+        }
         Ok(super::Restored {
             id,
             item: None,
@@ -770,12 +1201,17 @@ impl Services<'_> {
         })
     }
 
-    /// Purge rows past the window, rows whose deletion started, or the
-    /// named objects' rows.
+    /// Purge quarantine rows and held Git backup refs past the retention
+    /// window, rows whose deletion started, or the named objects' held items
+    /// and backup refs (design §9.5, P28).
     ///
     /// # Errors
-    /// `BROT301` for an ID with no `held` row, `BROT508` for a locked one,
-    /// `BROT205` without consent.
+    /// `BROT301` for an ID with no `held` row or backup ref, `BROT508` for a
+    /// locked/cleaning one, `BROT205` without consent.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unified retention purge covers quarantine items, linked backup refs, and standalone backup refs"
+    )]
     pub fn quarantine_purge(
         &self,
         caller: &Caller,
@@ -787,16 +1223,24 @@ impl Services<'_> {
         let cutoff = now_ts
             .checked_sub(window)
             .map_err(|e| BrotError::new(ErrorCode::Usage, format!("--older-than: {e}")))?;
-        let (rows, pending) = store::read(self.store, |r| {
+        let (rows, pending, held_backup_refs) = store::read(self.store, |r| {
             let held = r.quarantine_items(&[QuarantineState::Held])?;
             let pending = r.quarantine_items(&[QuarantineState::Pending])?;
-            Ok((held, pending))
+            let backup_refs = r.backup_refs(&[BackupRefState::Held])?;
+            Ok((held, pending, backup_refs))
         })?;
+        let is_linked_to_held = |b: &BackupRefRow| {
+            b.quarantine_item_id
+                .is_some_and(|qid| rows.iter().any(|r| r.id == qid))
+        };
         let mut report = PurgeReport {
             single: req.ids.len() == 1,
             ..PurgeReport::default()
         };
-        let chosen: Vec<QuarantineRow> = if req.ids.is_empty() {
+        let (chosen_items, chosen_standalone_refs): (Vec<QuarantineRow>, Vec<BackupRefRow>) = if req
+            .ids
+            .is_empty()
+        {
             for p in &pending {
                 report.skipped.push((
                     p.object_id,
@@ -807,7 +1251,8 @@ impl Services<'_> {
                     ),
                 ));
             }
-            rows.into_iter()
+            let items = rows
+                .iter()
                 .filter(|r| {
                     r.destroy_started_at.is_some()
                         || r.moved_at
@@ -815,9 +1260,23 @@ impl Services<'_> {
                             .and_then(|m| m.parse::<jiff::Timestamp>().ok())
                             .is_some_and(|m| m < cutoff)
                 })
-                .collect()
+                .cloned()
+                .collect();
+            let standalone = held_backup_refs
+                .iter()
+                .filter(|b| {
+                    !is_linked_to_held(b)
+                        && b.created_at
+                            .parse::<jiff::Timestamp>()
+                            .ok()
+                            .is_some_and(|t| t < cutoff)
+                })
+                .cloned()
+                .collect();
+            (items, standalone)
         } else {
-            let mut v = Vec::new();
+            let mut items: Vec<QuarantineRow> = Vec::new();
+            let mut standalone: Vec<BackupRefRow> = Vec::new();
             for id in req.ids {
                 let cleaning = store::read(self.store, |r| {
                     Ok(r.object(*id)?.is_some_and(|o| o.status == Status::Cleaning))
@@ -830,24 +1289,53 @@ impl Services<'_> {
                         ),
                     ));
                 }
-                let row = rows.iter().find(|r| r.object_id == *id).ok_or_else(|| {
-                    BrotError::new(
+                let mut found = false;
+                if let Some(row) = rows.iter().find(|r| r.object_id == *id) {
+                    found = true;
+                    if !items.iter().any(|r| r.id == row.id) {
+                        items.push(row.clone());
+                    }
+                }
+                for b in held_backup_refs
+                    .iter()
+                    .filter(|b| b.object_id == *id && !is_linked_to_held(b))
+                {
+                    found = true;
+                    if !standalone.iter().any(|x| x.id == b.id) {
+                        standalone.push(b.clone());
+                    }
+                }
+                if !found {
+                    return Err(BrotError::new(
                         ErrorCode::NotFound,
                         format!("{id} has nothing held in quarantine"),
-                    )
-                })?;
-                if !v.iter().any(|r: &QuarantineRow| r.id == row.id) {
-                    v.push(row.clone());
+                    ));
                 }
             }
-            v
+            (items, standalone)
         };
         if req.dry_run {
             report.dry_run = true;
-            report.purged = chosen.iter().map(|r| held_item(r, ports.env)).collect();
+            report.purged = chosen_items
+                .iter()
+                .map(|r| held_item(r, ports.env))
+                .collect();
+            let mut preview_refs: Vec<PurgedBackupRef> = Vec::new();
+            for item in &chosen_items {
+                for b in held_backup_refs
+                    .iter()
+                    .filter(|b| b.quarantine_item_id == Some(item.id))
+                {
+                    preview_refs.push(purged_backup_ref(b, None));
+                }
+            }
+            for b in &chosen_standalone_refs {
+                preview_refs.push(purged_backup_ref(b, None));
+            }
+            report.purged_backup_refs = preview_refs;
             return Ok(report);
         }
-        if !chosen.is_empty() && !req.yes {
+        if (!chosen_items.is_empty() || !chosen_standalone_refs.is_empty()) && !req.yes {
             if req.no_input {
                 return Err(BrotError::new(
                     ErrorCode::ConsentUnavailable,
@@ -855,14 +1343,17 @@ impl Services<'_> {
                 ));
             }
             if req.stdin_tty {
-                let text = chosen
+                let mut lines: Vec<String> = chosen_items
                     .iter()
                     .map(|r| format!("  {} {}", r.object_id, r.quarantine_path))
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                    .collect();
+                for b in &chosen_standalone_refs {
+                    lines.push(format!("  {} {} ({})", b.object_id, b.ref_name, b.sha));
+                }
+                let total = chosen_items.len() + chosen_standalone_refs.len();
                 if !(req.confirm)(&format!(
-                    "purge {} quarantined item(s)?\n{text}",
-                    chosen.len()
+                    "purge {total} quarantined item(s)/backup ref(s)?\n{}",
+                    lines.join("\n")
                 ))? {
                     return Err(BrotError::new(
                         ErrorCode::ConsentUnavailable,
@@ -871,7 +1362,7 @@ impl Services<'_> {
                 }
             }
         }
-        for row in &chosen {
+        for row in &chosen_items {
             if let Some(code) = ports.signals.pending() {
                 // The rows already purged stay in the report; the rest are
                 // skipped with the signal's code.
@@ -883,8 +1374,10 @@ impl Services<'_> {
                 continue;
             }
             match self.purge_one(caller, row, ports) {
-                Ok(left) => {
+                Ok((left, purged_refs, ref_skips)) => {
                     report.purged.push(held_item(row, ports.env));
+                    report.purged_backup_refs.extend(purged_refs);
+                    report.skipped.extend(ref_skips);
                     report.left.extend(left);
                 }
                 Err(e) => report
@@ -892,16 +1385,105 @@ impl Services<'_> {
                     .push((row.object_id, e.code.as_str(), e.message)),
             }
         }
+        for bref in &chosen_standalone_refs {
+            if let Some(code) = ports.signals.pending() {
+                report.skipped.push((
+                    bref.object_id,
+                    code.as_str(),
+                    "interrupted before this backup ref".to_owned(),
+                ));
+                continue;
+            }
+            match self.purge_backup_ref_one(caller, bref, ports) {
+                Ok(purged) => report.purged_backup_refs.push(purged),
+                Err(e) => report
+                    .skipped
+                    .push((bref.object_id, e.code.as_str(), e.message)),
+            }
+        }
         Ok(report)
     }
 
-    /// One row of a purge (design §9.5 steps 1 to 5).
+    /// Purge one standalone held `backup_refs` row under its object lock.
+    fn purge_backup_ref_one(
+        &self,
+        caller: &Caller,
+        bref: &BackupRefRow,
+        ports: &CleanPorts<'_>,
+    ) -> Result<PurgedBackupRef, BrotError> {
+        let id = bref.object_id;
+        let Some(_lock) = lock(ports, id)? else {
+            return Err(BrotError::new(
+                ErrorCode::CleanClaimRefused,
+                format!("{id} is locked by another brot process"),
+            ));
+        };
+        let (cleaning, current) = store::read(self.store, |r| {
+            Ok((
+                r.object(id)?.is_some_and(|o| o.status == Status::Cleaning),
+                r.backup_ref(bref.id)?,
+            ))
+        })?;
+        if cleaning {
+            return Err(BrotError::new(
+                ErrorCode::CleanClaimRefused,
+                format!(
+                    "{id} is cleaning; nothing of it is purged (run 'brot doctor --fix --object {id}' if no clean is running)"
+                ),
+            ));
+        }
+        let current = current
+            .filter(|b| b.state == BackupRefState::Held)
+            .ok_or_else(|| changed(format!("backup ref {} is no longer held", bref.id)))?;
+        let _defer = ports.signals.defer();
+        let note = match delete_backup_ref_in_git(&current, ports)? {
+            RefDeleteOutcome::Deleted => None,
+            RefDeleteOutcome::AlreadyGone(msg) => Some(msg),
+        };
+        let now = self.now();
+        store::write(self.store, |tx| {
+            let actor = self.actor(tx, caller, &now)?;
+            tx.set_backup_ref_state(current.id, BackupRefState::Purged, &now)?;
+            self.log(
+                tx,
+                actor,
+                Action::Purge,
+                Some(id),
+                &json!({
+                    "kind": "backup-ref",
+                    "backup_ref_id": current.id.0,
+                    "ref": current.ref_name,
+                    "sha": current.sha,
+                    "repo": current.repo_common_dir,
+                    "note": note,
+                }),
+                &now,
+            )?;
+            Ok(())
+        })?;
+        drop(_defer);
+        Ok(purged_backup_ref(&current, note))
+    }
+
+    /// One row of a purge (design §9.5 steps 1 to 5), also deleting any linked
+    /// `held` Git backup refs (P28).
+    #[expect(
+        clippy::type_complexity,
+        reason = "returns (left dirs, purged linked backup refs, skipped linked backup refs)"
+    )]
     fn purge_one(
         &self,
         caller: &Caller,
         row: &QuarantineRow,
         ports: &CleanPorts<'_>,
-    ) -> Result<Vec<PathBuf>, BrotError> {
+    ) -> Result<
+        (
+            Vec<PathBuf>,
+            Vec<PurgedBackupRef>,
+            Vec<(ObjectId, &'static str, String)>,
+        ),
+        BrotError,
+    > {
         let id = row.object_id;
         let Some(_lock) = lock(ports, id)? else {
             return Err(BrotError::new(
@@ -944,11 +1526,41 @@ impl Services<'_> {
         }
         ports.checkpoints.reach(Checkpoint::AfterDestroyStarted);
         let report = delete::delete_payload(&row, ports)?;
-        store::write(self.store, |tx| self.purged_tx(tx, caller, &row, &now))?;
+        // Delete any linked held Git backup refs (e.g. worktree archive HEAD +
+        // `.private/…` refs). A failure on an individual ref is recorded as a
+        // skip and never aborts purging the archive or sibling refs.
+        let linked: Vec<BackupRefRow> =
+            store::read(self.store, |r| r.backup_refs_for_quarantine_item(row.id))?
+                .into_iter()
+                .filter(|b| b.state == BackupRefState::Held)
+                .collect();
+        let mut purged_refs: Vec<PurgedBackupRef> = Vec::new();
+        let mut purged_ids: Vec<BackupRefId> = Vec::new();
+        let mut ref_skips: Vec<(ObjectId, &'static str, String)> = Vec::new();
+        for b in &linked {
+            match delete_backup_ref_in_git(b, ports) {
+                Ok(RefDeleteOutcome::Deleted) => {
+                    purged_ids.push(b.id);
+                    purged_refs.push(purged_backup_ref(b, None));
+                }
+                Ok(RefDeleteOutcome::AlreadyGone(note)) => {
+                    purged_ids.push(b.id);
+                    purged_refs.push(purged_backup_ref(b, Some(note)));
+                }
+                Err(e) => ref_skips.push((b.object_id, e.code.as_str(), e.message)),
+            }
+        }
+        store::write(self.store, |tx| {
+            self.purged_tx(tx, caller, &row, &now)?;
+            for bid in &purged_ids {
+                tx.set_backup_ref_state(*bid, BackupRefState::Purged, &now)?;
+            }
+            Ok(())
+        })?;
         drop(_defer);
         let mut left = report.left;
         left.extend(self.sweep_after(&row, ports));
-        Ok(left)
+        Ok((left, purged_refs, ref_skips))
     }
 
     /// Step 5 of a purge (design §9.5, §3.4), inside the caller's write

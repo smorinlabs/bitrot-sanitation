@@ -59,7 +59,7 @@ pub enum Rendered {
     /// `object restore` (rendered by `crate::quarantine`).
     Restored(bitrot_sanitation_core::service::Restored),
     /// `quarantine list` (rendered by `crate::quarantine`).
-    Held(Vec<bitrot_sanitation_core::service::HeldItem>),
+    Held(bitrot_sanitation_core::service::QuarantineList),
     /// `quarantine purge` (rendered by `crate::quarantine`).
     Purged(Box<bitrot_sanitation_core::service::PurgeReport>),
     /// `config view` (rendered by `crate::config`).
@@ -437,8 +437,34 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Doctor(d) => crate::doctor::names(d),
         Rendered::Clean(c) => crate::clean::names(c),
         Rendered::Restored(r) => vec![r.id.to_string()],
-        Rendered::Held(h) => h.iter().map(|i| i.object.to_string()).collect(),
-        Rendered::Purged(p) => p.purged.iter().map(|i| i.object.to_string()).collect(),
+        Rendered::Held(h) => {
+            let mut out = Vec::new();
+            for id in h
+                .held
+                .iter()
+                .map(|i| i.object.to_string())
+                .chain(h.backup_refs.iter().map(|b| b.object.to_string()))
+            {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+            out
+        }
+        Rendered::Purged(p) => {
+            let mut out = Vec::new();
+            for id in p
+                .purged
+                .iter()
+                .map(|i| i.object.to_string())
+                .chain(p.purged_backup_refs.iter().map(|b| b.object.to_string()))
+            {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+            out
+        }
         Rendered::ConfigView(v) => crate::config::view_names(v),
         Rendered::ConfigValidated(_) => Vec::new(),
         Rendered::Hinted(inner, _) | Rendered::WithValidation(inner, _) => {
@@ -479,7 +505,7 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::Doctor(d) => json!({ "doctor": d }),
         Rendered::Clean(c) => crate::clean::json(c),
         Rendered::Restored(r) => json!({ "restored": r }),
-        Rendered::Held(h) => json!({ "held": h }),
+        Rendered::Held(h) => json!(h),
         Rendered::Purged(p) => json!({ "purge": p }),
         Rendered::ConfigView(v) => crate::config::view_json(v),
         Rendered::ConfigValidated(v) => json!(v),
@@ -519,7 +545,15 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
             Rendered::Evaluations(v, _) => v.iter().try_for_each(|e| json_line(out, e)),
             Rendered::Doctor(d) => crate::doctor::jsonl(d, out),
             Rendered::Clean(c) => crate::clean::jsonl(c, out),
-            Rendered::Held(h) => h.iter().try_for_each(|i| json_line(out, i)),
+            Rendered::Held(h) => {
+                for i in &h.held {
+                    json_line(out, i)?;
+                }
+                for b in &h.backup_refs {
+                    json_line(out, b)?;
+                }
+                Ok(())
+            }
             Rendered::Hinted(inner, _) => render(inner, format, out),
             Rendered::WithValidation(inner, items) => {
                 render(inner, format, out)?;

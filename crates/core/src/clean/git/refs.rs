@@ -255,6 +255,39 @@ pub fn read_ref(dir: &Path, name: &str, git: &dyn GitRunPort) -> Result<Option<S
     }))
 }
 
+/// List every ref matching `base` or `<base>.private/...` as `(ref_name, sha)`.
+///
+/// # Errors
+/// `BROT103` when git fails.
+pub fn list_backup_group(
+    dir: &Path,
+    base: &str,
+    git: &dyn GitRunPort,
+) -> Result<Vec<(String, String)>, BrotError> {
+    let private_prefix = format!("{base}.private/");
+    let listing = call::read(
+        git,
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            base,
+            &private_prefix,
+        ],
+    )?;
+    Ok(listing
+        .lines()
+        .filter_map(|l| {
+            let (name, sha) = l.trim().split_once(' ')?;
+            if !sha.is_empty() && (name == base || name.starts_with(&private_prefix)) {
+                Some((name.to_owned(), sha.to_owned()))
+            } else {
+                None
+            }
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

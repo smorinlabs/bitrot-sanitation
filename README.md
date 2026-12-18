@@ -51,12 +51,12 @@ Cleared since this session last saw them (1):
 
 ### 2. Dry-Run Checks, Reversible Cleanup, and Restore
 
-`brot object clean` rechecks existence, blockers, Git state, and risk before cleanup. By default, it saves a Git backup ref and removes the worktree without archiving it. Use `--mode archive` to enable `brot object restore` until the archive is purged.
+`brot object clean` rechecks existence, blockers, Git state, and risk before cleanup. Live linked worktrees default to `archive` mode—saving a Git backup ref plus staged/unstaged patches and non-ignored untracked files—so `brot object restore` works uniformly until the archive is purged. Pass `--mode backup-ref` if you prefer lightweight ref-only removal with no archive bundle.
 
 In this example, `obj_1` is a validated worktree with no open blockers.
 
 ```text
-$ brot object clean obj_1 --mode archive --dry-run
+$ brot object clean obj_1 --dry-run
 obj_1 planned BROT504: refused: BROT504:dirty-tree: the worktree /work/app-fix has modified or untracked files …
   mode: archive
   policy: auto
@@ -76,7 +76,7 @@ obj_1 planned BROT504: refused: BROT504:dirty-tree: the worktree /work/app-fix h
 **Check every `ignored, deleted` entry before proceeding.** Cleanup deletes Git-ignored files such as `.env` even in an otherwise clean worktree. The archive excludes them. Save anything you need outside the worktree, resolve the refusal, and repeat the dry run before cleaning.
 
 ```text
-$ brot object clean obj_1 --mode archive --yes
+$ brot object clean obj_1 --yes
 obj_1 quarantined
   mode: archive
   policy: auto
@@ -96,8 +96,8 @@ obj_1 restored to /work/app-fix
 | Object type | Auto-captured by hooks | Pre-clean checks | Delete modes (`--mode` / config) | Restore / behavior |
 |---|---|---|---|---|
 | `file`, `directory` | New files created outside any git repo (where reported by the harness, minus exclusions) | Sanity pass, symlink-escape check, deny list | `quarantine` *(default, 14d retention)*, `trash` *(macOS)*, `hard` | `brot object restore <id>` (quarantine) |
-| `worktree` | `git worktree add` | Uncommitted/untracked files, commits reachable from a remote | Default remove (with backup ref), `archive`, `hard` | `brot object restore <id>` requires `archive`. It restores HEAD, patches, and untracked files that Git has not ignored. |
-| `branch` *(local)* | `git branch`, `git checkout -b`, `git switch -c` | Merged into base or reachable from a remote | `backup-ref` *(default)*, `hard` | `brot object restore <id>` (restores from `refs/brot/backup/<id>/<k>`) |
+| `worktree` | `git worktree add` | Uncommitted/untracked files, commits reachable from a remote | `archive` *(default, 14d retention; stale entry falls back to `backup-ref`)*, `backup-ref`, `hard` | `brot object restore <id>` (`archive` restores HEAD, patches, and non-ignored untracked files; `backup-ref` restores HEAD/private refs from `refs/brot/backup/<id>/<k>`) |
+| `branch` *(local)* | `git branch`, `git checkout -b`, `git switch -c` | Merged into base or reachable from a remote | `backup-ref` *(default, 14d retention)*, `hard` | `brot object restore <id>` (restores from `refs/brot/backup/<id>/<k>`; managed by `brot quarantine list`/`purge`) |
 | `branch` *(remote)* | Explicit registration | Existence via local remote-tracking ref | Print-only | Prints the `git push` delete command; runs nothing |
 | `pr` | `gh pr create` | Live PR state via `gh` (`BROT504:pr-open` if still open) | `close` *(default)* | Marks merged/closed PRs cleaned; open PRs require `--override BROT504:pr-open` and preserve the remote head branch (`preserved_branch`) |
 | `cloud` | Explicit registration | Optional human-supplied `--check-command` | Print-only | Prints stored `--delete-command`; never executes it |
@@ -214,16 +214,16 @@ brot blocker evaluate
 
 ### Preview, Clean & Restore
 
-After QA signs off, run `brot blocker resolve` with the QA blocker ID from `brot blocker list --mine`. Once both blockers have cleared, preview the worktree archive.
+After QA signs off, run `brot blocker resolve` with the QA blocker ID from `brot blocker list --mine`. Once both blockers have cleared, preview the worktree clean (live worktrees default to `archive`; pass `--mode backup-ref` for ref-only removal without an archive bundle).
 
 ```sh
-brot object clean "$worktree_id" --mode archive --dry-run
+brot object clean "$worktree_id" --dry-run
 ```
 
 Check the path and copy any needed files listed as `ignored, deleted` outside the worktree. When the plan looks right, run the cleanup. The default policy can proceed without prompting outside a terminal.
 
 ```sh
-brot object clean "$worktree_id" --mode archive
+brot object clean "$worktree_id"
 ```
 
 To undo the cleanup before the archive is purged, restore the worktree.
@@ -232,7 +232,7 @@ To undo the cleanup before the archive is purged, restore the worktree.
 brot object restore "$worktree_id"
 ```
 
-You can also list held items and preview which ones are past retention (14 days by default).
+You can also list held quarantine items and Git backup refs (`refs/brot/backup/…`), and preview which ones are past retention (14 days by default). Purging a worktree archive also deletes its linked backup ref(s) without running `git gc`.
 
 ```sh
 brot quarantine list
@@ -301,8 +301,8 @@ mode = "quarantine"               # file/directory default: quarantine | trash |
 quarantine-retention = "14d"
 
 [delete.mode-by-type]
-worktree = "archive"              # archive | hard
-branch = "backup-ref"             # backup-ref | hard
+worktree = "archive"              # archive (default) | backup-ref | hard
+branch = "backup-ref"             # backup-ref (default) | hard
 pr = "close"                      # close (keeps remote head branch)
 
 [guard]

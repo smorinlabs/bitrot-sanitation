@@ -1474,18 +1474,18 @@ brot object clean obj_3 --force --override BROT504:pr-open   # closes PR, preser
 
 ---
 
-## [?] Project P28: Worktree default `archive` mode and backup-ref lifecycle (version not assigned)
+## [x] Project P28: Worktree default `archive` mode and backup-ref lifecycle (version not assigned)
 **Goal/Requirement**: Make `archive` the default delete mode for linked worktrees so `brot object restore <id>` works uniformly across local types, keep hidden Git backup refs (`refs/brot/backup/<obj-id>/<k>`) rather than tags, and add first-class visibility and retention-based purging for backup refs (owner decisions, 2026-12-17).
 - **Depends on:** none (foundation for `P29` auto-purge and `P31` remote-branch backup refs).
 - **Version:** the `feat/p28-worktree-archive-backup-refs` branch declares workspace version `0.10.0`, carried over from P26, which shipped as `v0.10.0` on 2026-12-17. Assign a version above `0.10.0` before release.
 - **Owner decisions (2026-12-17):**
   - **Keep hidden refs, never `refs/tags/`:** `refs/brot/backup/<obj-id>/<k>` avoids accidental `git push --tags`, CI tag triggers, and `git describe` / `git tag` clutter. Solve discoverability inside `brot` instead of using Git tags.
-  - **Worktree default mode = `archive`:** for a clean worktree, the archive bundle is just a small `manifest.json`, and `brot object restore <id>` works consistently without remembering `--mode archive`. Keep explicit `backup-ref` (lightweight ref-only removal, no archive bundle) and `hard` (no ref, no archive) modes.
+  - **Worktree default mode = `archive`:** for a clean worktree, the archive bundle is just a small `manifest.json`, and `brot object restore <id>` works consistently without remembering `--mode archive`. Keep explicit `backup-ref` (lightweight ref-only removal, no archive bundle; also used as clean fallback for stale entries whose directory is already missing) and `hard` (no ref, no archive) modes.
   - **Unified retention model:** backup refs share the same default retention window and purge model (`delete.quarantine-retention = "14d"`) as quarantine files and worktree archives. When a worktree archive is purged (for age or `P29` size cap), both the archive bundle and its `refs/brot/backup/…` ref(s) are removed together.
 - **Storage & operations:**
-  - Schema migration adding a `backup_refs` table (`object_id`, `repo_common_dir`, `ref_name`, `sha`, `created_at`, `state`: `held | restored | purged`).
-  - Surface held backup refs in `brot quarantine list` (or a dedicated `brot backup list` view) showing repo, ref/SHA, age, and `brot object restore <id>`.
-  - Purge expired backup refs with `git update-ref -d <ref> <sha>` (handling moved/deleted repos gracefully without aborting the rest of the purge); Git's normal `git gc` reclaims unreachable objects afterward.
+  - Migration 8 (`src/migrations/008_backup_refs.sql`, `schema_version = 8`) adds `backup_refs` (`id`, `object_id`, `quarantine_item_id`, `repo_common_dir`, `ref_name`, `sha`, `created_at`, `state` CHECK IN `'held','restored','purged'`, `closed_at`).
+  - Surface held backup refs in `brot quarantine list` (table + JSON with backwards-compatible `held` + new `backup_refs`, showing object ID, repo, ref name, SHA, age, and `brot object restore <id>`).
+  - Purge expired or named backup refs via atomic compare-and-delete `git update-ref` (handling moved/deleted repos and already-absent refs gracefully without aborting the rest of the purge); Git's normal `git gc` reclaims unreachable objects afterward.
 
 **Out of Scope**
 - Running `git gc` or `git prune` inside user repositories.
@@ -1493,10 +1493,17 @@ brot object clean obj_3 --force --override BROT504:pr-open   # closes PR, preser
 - Opportunistic background auto-purge and `10GiB` size eviction (`P29`).
 
 ### Tests & Tasks
-- [ ] [P28-T00] Scope with the owner and promote `[?]` → `[ ]`: confirm CLI surface (`quarantine list`/`purge` vs `backup` subcommand), worktree `backup-ref` mode spelling, and migration plan
-- [ ] [P28-TS01] Tests first: worktree defaults to `archive` and round-trips through `brot object restore`; `backup_refs` rows are recorded, listed, and purged past retention (and alongside worktree archive purge)
-- [ ] [P28-T01] Add `backup_refs` migration, flip worktree default mode to `archive`, expose backup refs in list/purge, and update `docs/design.md` / `docs/requirements.md` / `README.md`
-- [ ] Regression Test Status
+- [x] [P28-T00] Scope with the owner and promote `[?]` → `[~]`: `quarantine list`/`purge` surface, worktree `archive` (default) / `backup-ref` / `hard` modes with stale-entry fallback, and Migration 8 (`backup_refs`)
+- [x] [P28-TS01] Mode & config tests: worktree defaults to `archive`; explicit `archive`, `backup-ref`, and `hard` accepted via `--mode` and `[delete.mode-by-type]` (`hard` forbidden in project config); stale entry falls back cleanly to `backup-ref` unless `--mode archive` is forced explicitly (`crates/core/src/clean/mode.rs`, `crates/core/src/config.rs`, `tests/backup_refs.rs`)
+- [x] [P28-TS02] Migration 8 & store contract tests: v7→v8 migration adds `backup_refs` preserving existing rows and FKs; `InMemoryStore` and `SqliteStore` contract covers `backup_refs` CRUD, constraints, export/import round-trip, and `db prune` keeping objects with held backup refs (`tests/migrations.rs`, `tests/db_sqlite.rs`, `crates/core/src/store/contract/clean.rs`, `crates/core/src/dbio.rs`)
+- [x] [P28-TS03] Worktree default-archive & backup-ref lifecycle tests (unit + real-git slow): worktree clean without `--mode` creates archive + `backup_refs` row, appears in `quarantine list` (table + JSON), restores cleanly (marking `backup_refs` `restored` and removing the ref), and purges archive + linked `refs/brot/backup/…` together (`tests/backup_refs.rs`, `crates/core/src/service/quarantine_tests.rs`)
+- [x] [P28-TS04] Standalone backup-ref list, restore, and purge tests: local branch and `--mode backup-ref` worktree record `backup_refs`, appear in `quarantine list`, restore cleanly, and purge by retention / `--older-than` / `<id>` while handling moved/deleted repos, already-absent refs, and SHA mismatches without aborting the rest of the purge (`tests/backup_refs.rs`, `crates/core/src/service/quarantine_tests.rs`)
+- [x] [P28-T01] Add Migration 8 (`src/migrations/008_backup_refs.sql`, `schema_version = 8`), `BackupRefRow`/`BackupRefState` model types, `Store` primitives (`InMemoryStore` + `SqliteStore`), and `dbio` export/import/prune support
+- [x] [P28-T02] Flip `worktree` default delete mode to `archive`, add `backup-ref` to `worktree` allowed modes, and add clean stale-entry fallback to `backup-ref`
+- [x] [P28-T03] Record `backup_refs` rows on worktree (`archive` / `backup-ref`) and local-branch (`backup-ref`) cleans (and crash recovery), surface held backup refs in `brot quarantine list`, mark restored & clean up refs on `brot object restore`, and unify linked + standalone backup-ref purging in `brot quarantine purge`
+- [x] [P28-T04] Update existing tests and snapshots affected by default worktree `archive` mode and `schema_version = 8`, plus update `docs/design.md`, `docs/requirements.md`, `README.md`, and `CONFORMANCE.md`
+- [x] Regression Test Status
+      2026-12-17, macOS arm64: `make check`; `just all` (fmt, clippy `-D warnings`, typecheck, 1280/1280 tests, doc tests, cargo-deny bans, no-tokio); `just test-slow` (146/146 slow tests); `just msrv` (Rust 1.96).
 
 ### Deliverable
 ```sh

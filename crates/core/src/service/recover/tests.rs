@@ -313,7 +313,7 @@ impl World {
                 if let Some(end) = outcome.end {
                     store::write(&self.store, |tx| {
                         let actor = svc.actor(tx, &human(), &now)?;
-                        svc.finish_tx(tx, actor, id, end, &outcome.detail, &now)
+                        svc.finish_tx(tx, actor, id, end, &outcome.detail, &[], &now)
                     })
                     .unwrap();
                 }
@@ -761,6 +761,10 @@ fn ts10_both_rows_missing() {
 
 fn worktree(w: &World, effect_started: bool) -> ObjectId {
     w.fs.dir("/r/x/.git").dir("/r/wt");
+    w.git_run.on(
+        &["for-each-ref"],
+        GitOutput::ok("refs/brot/backup/1/1 1111111111111111111111111111111111111111\n"),
+    );
     let id = w.insert(
         "worktree",
         serde_json::json!({"path": "/r/wt", "repo": "/r/x/.git"}),

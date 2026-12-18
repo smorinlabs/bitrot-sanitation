@@ -341,7 +341,7 @@ pub enum ModeArg {
     Hard,
     /// Archive a linked worktree (HEAD backup ref, patches, untracked files except ignored ones) before removing it
     Archive,
-    /// Delete a local branch while retaining a `refs/brot/backup/<id>/<n>` ref for restore
+    /// Delete a local branch or linked worktree while retaining a `refs/brot/backup/<id>/<n>` ref for restore
     BackupRef,
     /// Close an open PR without deleting its remote head branch
     Close,
@@ -370,7 +370,7 @@ pub struct CleanArgs {
     /// Object IDs (obj_<n>), cleaned one after another
     #[arg(required = true, value_parser = object_id)]
     pub ids: Vec<ObjectId>,
-    /// Delete mode per type: quarantine|trash|hard (files/dirs), archive|hard (worktrees), backup-ref|hard (local branches), close (PRs)
+    /// Delete mode per type: quarantine|trash|hard (files/dirs), archive|backup-ref|hard (worktrees), backup-ref|hard (local branches), close (PRs)
     #[arg(long, value_enum)]
     pub mode: Option<ModeArg>,
     /// Print the plan and every refusal; change nothing
@@ -399,11 +399,11 @@ pub struct CleanArgs {
 /// `brot quarantine …` (design §9.5).
 #[derive(Debug, Subcommand)]
 pub enum QuarantineCmd {
-    /// List held items and the area each is in
+    /// List held quarantined items and held Git backup refs
     List,
-    /// Delete held items past the retention window, or the named objects' items now
+    /// Delete held items and Git backup refs past the retention window, or the named objects' items now
     Purge {
-        /// Only items held longer than this (default: delete.quarantine-retention)
+        /// Only items and backup refs held longer than this (default: delete.quarantine-retention)
         #[arg(long, value_name = "DURATION")]
         older_than: Option<String>,
         /// List what would be purged; delete nothing
@@ -412,7 +412,7 @@ pub enum QuarantineCmd {
         /// Consent to delete
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Purge these objects' held items now, whatever their age
+        /// Purge these objects' held items and backup refs now, whatever their age
         #[arg(value_parser = object_id)]
         ids: Vec<ObjectId>,
     },

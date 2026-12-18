@@ -80,7 +80,7 @@ fn snapshot_covers_exactly_the_schema_tables() {
         .unwrap();
     let snap = store::read(&store, |r| r.snapshot()).unwrap();
     assert_eq!(snap.tables.keys().cloned().collect::<Vec<_>>(), schema);
-    assert_eq!(snap.schema_version, 7);
+    assert_eq!(snap.schema_version, 8);
     let s = &snap.tables["sessions"][0];
     assert_eq!(s["harness_pid"], 4242);
     assert_eq!(snap.tables["objects"][1]["check_timeout_ms"], 30000);
@@ -472,6 +472,7 @@ fn every_foreign_key_into_a_pruned_table_is_indexed() {
         "notes",
         "object_links",
         "blockers",
+        "backup_refs",
         "quarantine_items",
         "clean_claims",
         "objects",
@@ -516,5 +517,5 @@ fn every_foreign_key_into_a_pruned_table_is_indexed() {
             );
         }
     }
-    assert_eq!(checked.len(), 9, "{checked:#?}");
+    assert_eq!(checked.len(), 11, "{checked:#?}");
 }
