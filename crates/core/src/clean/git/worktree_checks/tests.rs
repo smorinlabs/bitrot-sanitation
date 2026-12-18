@@ -1661,3 +1661,22 @@ fn r2_an_unprovable_layout_is_refused_by_the_check_before_anything_is_written() 
     assert!(e.message.contains("unsupported repository layout"), "{e:?}");
     assert!(w.git_run.calls().iter().all(|c| c.class == GitClass::Read));
 }
+
+#[test]
+fn p25_ts03_parse_status_preserves_valid_utf8_and_fails_closed_on_lossy_bytes() {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"! .build/\0");
+    raw.extend_from_slice(b"! cache/sub dir/\0");
+    raw.extend_from_slice(b"! bad/\xff/\0");
+    raw.extend_from_slice("! bad/\u{FFFD}/\0".as_bytes());
+    raw.extend_from_slice(b"? untracked.txt\0");
+    let st = parse_status(&raw).unwrap();
+    assert_eq!(st.dirty, vec!["untracked.txt"]);
+    // Human display keeps all 4 entries (lossy for invalid bytes).
+    assert_eq!(st.ignored.len(), 4);
+    // Exact ignore list keeps ONLY lossless valid-UTF-8 entries without U+FFFD.
+    assert_eq!(
+        st.ignored_exact,
+        vec![b".build/".to_vec(), b"cache/sub dir/".to_vec()]
+    );
+}

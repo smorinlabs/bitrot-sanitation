@@ -8,7 +8,8 @@ expression: value
     "post-compact-context",
     "cleanup-policy",
     "soft-delete-modes",
-    "pre-tool-guard"
+    "pre-tool-guard",
+    "ignored-nested-repositories"
   ],
   "commit": "abc1234",
   "schema_version": 9,

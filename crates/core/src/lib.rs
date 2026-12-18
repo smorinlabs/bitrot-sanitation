@@ -21,7 +21,7 @@ pub mod status;
 pub mod store;
 pub mod types;
 
-pub use error::{BrotError, ErrorCode, Exit};
+pub use error::{BrotError, DenialDetail, ErrorCode, ErrorDetails, Exit};
 
 #[cfg(test)]
 mod tests {

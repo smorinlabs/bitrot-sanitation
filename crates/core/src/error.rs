@@ -196,7 +196,32 @@ impl std::fmt::Display for ErrorCode {
     }
 }
 
-/// A classified failure: a stable code, a message, and an optional hint.
+/// One structured denial item attached to a grouped `BROT505` failure (P25).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DenialDetail {
+    /// Machine-readable reason tag (e.g. `primary-repository`, `bare-repository`,
+    /// `repository-hazard`, `alternates-borrower`, `project-config`).
+    pub reason: String,
+    /// Path that triggered this denial.
+    pub path: String,
+    /// Human-readable explanation for this denial.
+    pub detail: String,
+}
+
+/// Structured diagnostic payload attached to an error when applicable (P25).
+/// Omitted from JSON envelopes when absent.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ErrorDetails {
+    /// Distinct machine-readable reason tags present across all denials.
+    pub reasons: Vec<String>,
+    /// Total number of independent denials found (may exceed `denials.len()` when capped).
+    pub total: usize,
+    /// Individual denial items, capped for readability.
+    pub denials: Vec<DenialDetail>,
+}
+
+/// A classified failure: a stable code, a message, an optional hint, and
+/// optional structured details.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct BrotError {
@@ -206,6 +231,8 @@ pub struct BrotError {
     pub message: String,
     /// Optional next step for the reader.
     pub hint: Option<String>,
+    /// Optional structured diagnostic details (for JSON envelopes).
+    pub details: Option<Box<ErrorDetails>>,
 }
 
 impl BrotError {
@@ -215,6 +242,7 @@ impl BrotError {
             code,
             message: message.into(),
             hint: None,
+            details: None,
         }
     }
 
@@ -222,6 +250,13 @@ impl BrotError {
     #[must_use]
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
+        self
+    }
+
+    /// Attach structured details.
+    #[must_use]
+    pub fn with_details(mut self, details: ErrorDetails) -> Self {
+        self.details = Some(Box::new(details));
         self
     }
 }

@@ -294,6 +294,8 @@ mod tests {
             RefusalKey::UnpushedCommits,
             RefusalKey::Unmerged,
             RefusalKey::EscapingSymlink,
+            RefusalKey::IgnoredRepository,
+            RefusalKey::NestedRepository,
         ] {
             assert_eq!(variants(&wt(&[k])), ["GitWorktreeRemove"], "{k}");
         }
