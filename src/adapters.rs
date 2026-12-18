@@ -869,6 +869,59 @@ pub struct HarnessRecords {
     pub muse_session_index_db: Option<PathBuf>,
 }
 
+/// Resolve OpenCode's database path from the process environment:
+/// `OPENCODE_DB`, else `$XDG_DATA_HOME/opencode/opencode.db`.
+#[must_use]
+pub fn default_opencode_db() -> Option<PathBuf> {
+    std::env::var_os("OPENCODE_DB")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            etcetera::base_strategy::choose_base_strategy()
+                .ok()
+                .map(|s| etcetera::BaseStrategy::data_dir(&s).join("opencode/opencode.db"))
+        })
+}
+
+/// Outcome of attempting an immutable, zero-mutation open of OpenCode's
+/// SQLite database.
+enum OpenCodeDb {
+    /// Opened read-only with `immutable=1` (no side files present).
+    Open(rusqlite::Connection),
+    /// The database file does not exist or is not a regular file.
+    Missing,
+    /// One or more SQLite side files (`-wal`, `-shm`, `-journal`) sit beside
+    /// the resolved database path, so opening was skipped to avoid mutating
+    /// `-shm` or reading stale uncheckpointed pages.
+    SideFilesPresent,
+}
+
+/// Open OpenCode's SQLite database read-only without ever creating, removing,
+/// or modifying a file in OpenCode's data directory.
+fn open_opencode_db_readonly(given: &Path) -> io::Result<OpenCodeDb> {
+    // SQLite keeps the side files beside the resolved file, so a symlinked
+    // path is resolved before the check and the open (E3).
+    let Ok(db) = std::fs::canonicalize(given) else {
+        return Ok(OpenCodeDb::Missing);
+    };
+    if !db.is_file() {
+        return Ok(OpenCodeDb::Missing);
+    }
+    if has_side_files(&db) {
+        return Ok(OpenCodeDb::SideFilesPresent);
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        immutable_uri(&db),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(io::Error::other)?;
+    conn.busy_timeout(Duration::from_millis(100))
+        .map_err(io::Error::other)?;
+    Ok(OpenCodeDb::Open(conn))
+}
+
 impl HarnessRecordsPort for HarnessRecords {
     fn forked_from(&self, harness: Harness, id: &str) -> io::Result<Option<String>> {
         let (given, query) = match harness {
@@ -885,23 +938,9 @@ impl HarnessRecordsPort for HarnessRecords {
         let Some(given) = given else {
             return Ok(None);
         };
-        // SQLite keeps the side files beside the resolved file, so a
-        // symlinked path is resolved before the check and the open (E3).
-        let Ok(db) = std::fs::canonicalize(given) else {
+        let OpenCodeDb::Open(conn) = open_opencode_db_readonly(given)? else {
             return Ok(None);
         };
-        if !db.is_file() || has_side_files(&db) {
-            return Ok(None);
-        }
-        let conn = rusqlite::Connection::open_with_flags(
-            immutable_uri(&db),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                | rusqlite::OpenFlags::SQLITE_OPEN_URI
-                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(io::Error::other)?;
-        conn.busy_timeout(Duration::from_millis(100))
-            .map_err(io::Error::other)?;
         let parent: Option<Option<String>> = conn
             .query_row(query, [id], |r| r.get(0))
             .map(Some)
@@ -952,9 +991,25 @@ pub fn host_facts(version: &str) -> HostFacts {
     }
 }
 
-/// Liveness facts from `ps` and the filesystem (design §10.4).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemLiveness;
+/// Liveness facts from `ps`, the filesystem, and read-only harness records
+/// (design §10.4).
+#[derive(Debug, Default, Clone)]
+pub struct SystemLiveness {
+    /// OpenCode's database (`OPENCODE_DB`, else
+    /// `$XDG_DATA_HOME/opencode/opencode.db`), read via `immutable=1` only when
+    /// no `-wal`/`-shm`/`-journal` side files exist beside its resolved path.
+    pub opencode_db: Option<PathBuf>,
+}
+
+impl SystemLiveness {
+    /// Resolve OpenCode's database path from the process environment.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self {
+            opencode_db: default_opencode_db(),
+        }
+    }
+}
 
 impl LivenessPort for SystemLiveness {
     /// `ps -o lstart= -p <pid>` with a fixed locale and time zone, so the
@@ -991,15 +1046,54 @@ impl LivenessPort for SystemLiveness {
         }
     }
 
-    /// Muse (`muse sessions --json`) and OpenCode (`session_v2`) have native
-    /// lists whose formats are not yet verified (design §10.3 ❓), so they
-    /// report an error, which keeps their sessions alive.
-    fn natively_listed(&self, harness: Harness, _id: &str) -> io::Result<Option<bool>> {
+    /// Muse's native list (`muse sessions --json`) is not read in this version
+    /// (keeps sessions alive).
+    ///
+    /// OpenCode's `session_v2` table (verified on v2.5.1) is queried read-only
+    /// via `immutable=1` **only** when `opencode.db` exists and has no
+    /// `-wal`/`-shm`/`-journal` side files beside its resolved path: an
+    /// unarchived row (`time_archived IS NULL`) is listed (`Ok(Some(true))`),
+    /// an archived or deleted row is not (`Ok(Some(false))`). When side files
+    /// exist or the database is absent/unreadable, an error is returned so the
+    /// session stays alive and zero files in OpenCode's data dir are touched.
+    fn natively_listed(&self, harness: Harness, id: &str) -> io::Result<Option<bool>> {
         match harness {
-            Harness::Muse | Harness::OpenCode => Err(io::Error::new(
+            Harness::Muse => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "native session list not read in this version",
             )),
+            Harness::OpenCode => {
+                let Some(given) = &self.opencode_db else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "OpenCode database path is unknown",
+                    ));
+                };
+                let conn = match open_opencode_db_readonly(given)? {
+                    OpenCodeDb::Open(conn) => conn,
+                    OpenCodeDb::Missing => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "OpenCode database not found",
+                        ));
+                    }
+                    OpenCodeDb::SideFilesPresent => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "OpenCode database has active side files; skipped to stay read-only",
+                        ));
+                    }
+                };
+                match conn.query_row(
+                    "SELECT time_archived FROM session_v2 WHERE id = ?1",
+                    [id],
+                    |r| r.get::<_, Option<i64>>(0),
+                ) {
+                    Ok(None) => Ok(Some(true)),
+                    Ok(Some(_)) | Err(rusqlite::Error::QueryReturnedNoRows) => Ok(Some(false)),
+                    Err(e) => Err(io::Error::other(e)),
+                }
+            }
             Harness::ClaudeCode | Harness::Codex | Harness::Antigravity | Harness::Other => {
                 Ok(None)
             }

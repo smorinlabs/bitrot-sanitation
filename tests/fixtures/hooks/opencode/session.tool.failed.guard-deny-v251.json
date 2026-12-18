@@ -1,0 +1,23 @@
+{
+  "id": "evt_287ccf3b7001zK0Kc4wyVAlLoR",
+  "created": 1797574685623,
+  "type": "session.tool.failed",
+  "durable": {
+    "aggregateID": "ses_FAKE6000000000000000000000",
+    "seq": 24,
+    "version": 2
+  },
+  "location": {
+    "directory": "/Users/USER/src/demo"
+  },
+  "data": {
+    "sessionID": "ses_FAKE6000000000000000000000",
+    "assistantMessageID": "msg_287cca8f6001ndrELv5QtR7q1P",
+    "id": "081b2779-6e03-4116-a6e3-004e2107ce0a",
+    "error": {
+      "type": "unknown",
+      "message": "brot pre-tool guard (blocked): raw delete targets tracked object obj_1"
+    },
+    "executed": false
+  }
+}

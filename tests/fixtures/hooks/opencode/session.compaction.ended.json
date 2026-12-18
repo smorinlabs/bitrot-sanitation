@@ -1,0 +1,36 @@
+{
+  "id": "evt_287d0f59c001o0kVnixAGeCHMv",
+  "created": 1797574948252,
+  "metadata": {
+    "keepID": "msg_287d00939001ZpJEIxl2JJQa0r"
+  },
+  "type": "session.compaction.ended",
+  "durable": {
+    "aggregateID": "ses_FAKE7000000000000000000000",
+    "seq": 57,
+    "version": 1
+  },
+  "location": {
+    "directory": "/Users/USER/src/demo"
+  },
+  "data": {
+    "sessionID": "ses_FAKE7000000000000000000000",
+    "reason": "manual",
+    "model": {
+      "id": "big-pickle",
+      "providerID": "opencode",
+      "variant": "default"
+    },
+    "text": "[redacted summary]",
+    "cost": 0,
+    "tokens": {
+      "input": 22702,
+      "output": 379,
+      "reasoning": 1041,
+      "cache": {
+        "read": 0,
+        "write": 0
+      }
+    }
+  }
+}

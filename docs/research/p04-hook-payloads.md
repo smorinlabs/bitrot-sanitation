@@ -8,7 +8,7 @@
 |---|---|---|
 | Claude Code | `2.1.325` | Captured: session, tool, failure, subagent and stop events |
 | Muse | `Muse Code 1.4.20 (1.4.20-R8619.1)` | Captured: session, tool, failure, subagent, batch and stop events |
-| OpenCode | `v2.3.0` | Captured: plugin events, tool/shell hooks and the fork hook. The root `session.created`, `session.forked` and every session-end event were not delivered |
+| OpenCode | `v2.3.0` → **`v2.5.1`** | `v2.3.0` captured plugin events, tool/shell hooks, and the fork hook. **Follow-up capture on `v2.5.1` (2026-12-17)** closed the remaining gaps: root `session.created`, `session.deleted`, `session.execution.interrupted` (`reason: "user"`), `session.compaction.started`/`.ended`, `tool.execute.before` live guard block (`executed: false`), `session.hook("context")` (`e.system` `{type:"text",text}`), and `ctx.session.get` returning `fork.sessionID` + `location.directory` inside the fork hook (`tests/fixtures/hooks/opencode/README.md`, `docs/research/opencode.md`) |
 | Codex | `codex-cli 0.169.0` | **Captured 2026-11-18** (one `codex exec` run with `--dangerously-bypass-hook-trust`, owner-approved): session, prompt, tool and stop events. Subagents, compaction, resume and fork captured 2026-11-23 on codex-cli 0.171.0 (P17; subagent `session_id` is the parent, so brot links them); `/clear` not reached |
 
 **Evidence labels used in the tables.**

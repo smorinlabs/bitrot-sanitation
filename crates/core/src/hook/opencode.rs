@@ -1,4 +1,5 @@
-//! OpenCode adapter (captured plugin inputs from OpenCode 2.3.0; P04-TS01).
+//! OpenCode adapter (captured plugin inputs from OpenCode 2.3.0 and 2.5.1;
+//! P04-TS01 and OpenCode v2.5.1 parity capture).
 //!
 //! OpenCode has no command hooks: the T4 plugin receives in-process objects
 //! and shells out to `brot`. **The contract this adapter defines** (design
@@ -7,16 +8,20 @@
 //!
 //! | Event | Object | Maps to |
 //! |---|---|---|
-//! | `session-created` | the `session.created` event | `parentID` set: subagent start from the parent; else session start, `startup` (FR-HOOK-11) |
-//! | `session-forked` | the `session.hook("fork")` input, `{sessionID}` (the new session), plus an optional top-level `forkedFrom` the plugin adds | session start, `fork`; the original is not in OpenCode's input (D16), so the plugin sends it as `forkedFrom` when it can ask OpenCode for it |
+//! | `session-created` | the `session.created` event | `parentID` set: subagent start from the parent; else session start, `startup` (or `clear` when `clearedFrom` is set; FR-HOOK-11) |
+//! | `session-forked` | the `session.hook("fork")` input `{sessionID}` (plus optional `forkedFrom` and `directory` from `ctx.session.get`) or a `session.forked` event | session start, `fork`; the plugin resolves `fork.sessionID` via `ctx.session.get` and sends it as `forkedFrom` |
 //! | `execution-ended` | a `session.execution.*` event other than `started` | `interrupted` with `reason: "shutdown"`: session end; else one execution ended (FR-HOOK-12, 13) |
-//! | `session-deleted` | the `session.deleted` event (not captured) | session end, `deleted` |
-//! | `tool-after` | the `tool.execute.after` input | `shell` and `write` tool uses |
+//! | `session-deleted` | the `session.deleted` event (`data.sessionID`) | session end, `deleted` |
+//! | `pre-tool` | the `tool.execute.before` input (plus optional `directory`) | pre-tool raw-delete guard for `shell` (P24) |
+//! | `tool-after` | the `tool.execute.after` input (plus optional `directory`) | `shell` and `write` tool uses |
 //! | `post-compact` | a compaction event (`data.sessionID`) or hook input (`sessionID`) | compacted (re-injects bounded context via `{"context": …}`, P21) |
 //!
-//! The plugin may add a top-level `directory` (its `ctx.location.directory`)
-//! to a `tool-after` object; a relative `write` path is joined to it, and
-//! stays relative without it. Any other event name is ignored unread.
+//! The plugin may add a top-level `directory` (the session's directory or
+//! `ctx.location.directory`) to `pre-tool`, `tool-after`, `session-created`,
+//! or `session-forked`; OpenCode 2.5.1 omits `input.workdir` on default-cwd
+//! `shell` calls, so `directory` supplies the working directory, and a
+//! relative `write` path is joined to it (staying relative without it). Any
+//! other event name is ignored unread.
 //!
 //! - The shell tool is `shell`; a non-zero exit is still `status:
 //!   "completed"`, so failure comes from `result.output.exitCode` (D10).
@@ -88,11 +93,17 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
             }
         }
         "session-forked" => (
-            json::required_id(&v, "/sessionID")?,
+            match json::opt_id(&v, "/sessionID")? {
+                Some(id) => id,
+                None => json::required_id(&v, "/data/sessionID")?,
+            },
             EventKind::SessionStart {
                 source: StartSource::Fork,
                 // Used whole: a cut ID would name another session.
-                forked_from: json::opt_id(&v, "/forkedFrom")?,
+                forked_from: match json::opt_id(&v, "/forkedFrom")? {
+                    Some(parent) => Some(parent),
+                    None => json::opt_id(&v, "/data/parentID")?,
+                },
                 cleared_from: None,
             },
         ),
