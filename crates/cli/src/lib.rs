@@ -39,6 +39,7 @@ pub const CAPABILITIES: &[&str] = &[
     "cleanup-policy",
     "soft-delete-modes",
     "pre-tool-guard",
+    "ignored-nested-repositories",
 ];
 
 /// Build facts compiled into the binary by the facade's `build.rs`.
@@ -880,6 +881,8 @@ struct EnvelopeBody<'a> {
     message: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     hint: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<&'a bitrot_sanitation_core::ErrorDetails>,
 }
 
 /// One `warning:` line on `err`, with [`render::safe_text`]'s replacements:
@@ -917,6 +920,7 @@ pub fn render_failure(
                 code: error.code.as_str(),
                 message: &error.message,
                 hint: error.hint.as_deref(),
+                details: error.details.as_deref(),
             },
         };
         serde_json::to_writer(&mut *err, &envelope).map_err(io::Error::other)?;
@@ -979,7 +983,7 @@ mod tests {
         let (_, json) = run_str(&["brot", "--version", "-o", "json"]);
         assert_eq!(
             json,
-            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":9,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\"]}\n"
+            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":9,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\",\"ignored-nested-repositories\"]}\n"
         );
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         insta::assert_json_snapshot!("version_json", value);

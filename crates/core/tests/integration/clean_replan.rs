@@ -475,3 +475,594 @@ fn p15_a_submodule_worktree_added_after_step_10b_stops_the_repeat() {
     );
     assert_ne!(r.status(), Status::Cleaning, "released");
 }
+
+// ---------------------------------------------------------------------------
+// P25-TS05 & P25-TS06: Step 10b / post-backup revalidation without `--force`,
+// override action inventory logging, and borrower-first batch ordering.
+// ---------------------------------------------------------------------------
+
+/// Build a live worktree `/w/wt` with a gitignored checkout + bare mirror under
+/// `.build/SourcePackages/`, plus an optional live sibling worktree `/w/wt2`.
+fn ignored_repo_run(with_sibling: bool, extra_status: Option<Vec<GitOutput>>) -> Run {
+    let list_text = if with_sibling {
+        format!(
+            "worktree /r\0HEAD {H}\0branch refs/heads/main\0\0\
+             worktree {WT}\0HEAD {H}\0branch refs/heads/topic\0\0\
+             worktree /w/wt2\0HEAD {H}\0branch refs/heads/other\0\0"
+        )
+    } else {
+        format!(
+            "worktree /r\0HEAD {H}\0branch refs/heads/main\0\0\
+             worktree {WT}\0HEAD {H}\0branch refs/heads/topic\0\0"
+        )
+    };
+    let status_seq = extra_status.unwrap_or_else(|| vec![GitOutput::ok("! .build/\0")]);
+    // Generous listing count (includes stage 6d + step 10b + post-backup repeat).
+    let mut seqs: Vec<(&[&str], Vec<GitOutput>)> = vec![(&["status"], status_seq)];
+    let mut list_seq = vec![GitOutput::ok(list_text); 12];
+    list_seq.push(primary_only());
+    seqs.push((&["worktree", "list"], list_seq));
+    let mut repos = Vec::new();
+    if with_sibling {
+        repos.push(FakeRepo {
+            common_dir: COMMON.into(),
+            worktrees: vec!["/r".into(), WT.into(), "/w/wt2".into()],
+            ..FakeRepo::default()
+        });
+    }
+    let r = Run::with_repos(true, &seqs, 12, &repos);
+    // Add gitignored checkout + bare mirror inside `/w/wt/.build/SourcePackages/`.
+    r.cw.fs
+        .write(
+            format!("{WT}/.build/SourcePackages/checkouts/pkg/.git/HEAD"),
+            b"ref: refs/heads/main\n",
+        )
+        .dir(format!(
+            "{WT}/.build/SourcePackages/checkouts/pkg/.git/objects"
+        ))
+        .dir(format!(
+            "{WT}/.build/SourcePackages/checkouts/pkg/.git/refs"
+        ))
+        .write(
+            format!("{WT}/.build/SourcePackages/repositories/pkg-1/HEAD"),
+            b"ref: refs/heads/main\n",
+        )
+        .dir(format!(
+            "{WT}/.build/SourcePackages/repositories/pkg-1/objects"
+        ))
+        .dir(format!(
+            "{WT}/.build/SourcePackages/repositories/pkg-1/refs"
+        ));
+    if with_sibling {
+        r.cw.fs
+            .dir("/r/.git/worktrees/wt2")
+            .write("/r/.git/worktrees/wt2/gitdir", b"/w/wt2/.git\n")
+            .dir("/w/wt2")
+            .file("/w/wt2/.git");
+    }
+    r
+}
+
+/// P25-TS05: cleaning a live worktree with gitignored nested repos requires
+/// `--override BROT506:ignored-repository`, executes plain `git worktree remove`
+/// (NO `--force`!), still performs post-backup revalidation, and records the
+/// exact approved `nested_repositories` inventory in the `override` action.
+#[test]
+fn p25_ts05_ignored_repo_cleans_without_force_and_logs_inventory() {
+    let r = ignored_repo_run(false, None);
+    // Without override: refused with BROT506:ignored-repository.
+    let e = r.clean(&[]).expect_err("needs BROT506:ignored-repository");
+    assert_eq!(e.code.as_str(), "BROT506", "{e:?}");
+    assert!(
+        e.message.contains("BROT506:ignored-repository"),
+        "{}",
+        e.message
+    );
+
+    // With override: cleans without `--force`!
+    let r = ignored_repo_run(false, None);
+    // Replace worktree list sequence so after `worktree remove` git lists primary only.
+    let removed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let removed_flag = Arc::clone(&removed);
+    let fs = Arc::clone(&r.cw.fs);
+    r.cw.git_run.then(&["worktree", "remove"], move || {
+        removed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        fs.remove(WT);
+    });
+    // Exact worktree list call count for live clean + Stage 6d + Step 10b + post-backup repeat:
+    // 1. Target::resolve (stage 2/check)
+    // 2. Target::resolve (stage 5/plan)
+    // 3. Stage 6d external alternates
+    // 4. Step 10b check
+    // 5. Step 10b same_plan
+    // 6. Step 10b reverify_with_manifests
+    // 7. Effect `before` list_worktrees
+    // 8. Post-backup repeat check
+    // 9. Post-backup repeat same_plan
+    // 10. Post-backup repeat reverify_with_manifests
+    // 11. Effect `after` list_worktrees -> primary_only()!
+    let live_list = GitOutput::ok(format!(
+        "worktree /r\0HEAD {H}\0branch refs/heads/main\0\0\
+         worktree {WT}\0HEAD {H}\0branch refs/heads/topic\0\0"
+    ));
+    let mut seq = vec![live_list; 10];
+    seq.push(primary_only());
+    let r = {
+        let mut seqs: Vec<(&[&str], Vec<GitOutput>)> = vec![
+            (&["status"], vec![GitOutput::ok("! .build/\0")]),
+            (&["worktree", "list"], seq),
+        ];
+        let r = Run::with_repos(true, &seqs, 10, &[]);
+        r.cw.fs
+            .write(
+                format!("{WT}/.build/SourcePackages/checkouts/pkg/.git/HEAD"),
+                b"ref: refs/heads/main\n",
+            )
+            .dir(format!(
+                "{WT}/.build/SourcePackages/checkouts/pkg/.git/objects"
+            ))
+            .dir(format!(
+                "{WT}/.build/SourcePackages/checkouts/pkg/.git/refs"
+            ))
+            .write(
+                format!("{WT}/.build/SourcePackages/repositories/pkg-1/HEAD"),
+                b"ref: refs/heads/main\n",
+            )
+            .dir(format!(
+                "{WT}/.build/SourcePackages/repositories/pkg-1/objects"
+            ))
+            .dir(format!(
+                "{WT}/.build/SourcePackages/repositories/pkg-1/refs"
+            ));
+        let _ = &mut seqs;
+        r
+    };
+    let report = r
+        .clean(&[RefusalKey::IgnoredRepository])
+        .expect("cleaned without --force");
+    assert_eq!(r.status(), Status::Quarantined);
+    assert_eq!(report.objects[0].outcome, "quarantined");
+    let ran = r.ran();
+    assert!(
+        ran.iter().any(|a| a == &format!("worktree remove {WT}")),
+        "must run plain `worktree remove` without --force: {ran:?}"
+    );
+    assert!(
+        !ran.iter().any(|a| a.contains("worktree remove --force")),
+        "must NOT pass --force: {ran:?}"
+    );
+    // Verify override action logged `nested_repositories`.
+    let actions = store::read(&r.store, |sr| sr.actions(Some(r.id))).unwrap();
+    let ov = actions
+        .iter()
+        .find(|a| a.action == bitrot_sanitation_core::model::Action::Override)
+        .expect("override action logged");
+    let detail: serde_json::Value = serde_json::from_str(&ov.detail).unwrap();
+    let repos = detail["nested_repositories"]
+        .as_array()
+        .expect("nested_repositories recorded in override action");
+    assert_eq!(repos.len(), 2, "{detail}");
+    assert_eq!(repos[0]["rel_path"], ".build/SourcePackages/checkouts/pkg");
+    assert_eq!(
+        repos[1]["rel_path"],
+        ".build/SourcePackages/repositories/pkg-1"
+    );
+}
+
+/// P25-TS05: a surviving sibling acquiring `objects/info/alternates` AFTER
+/// Stage 6 (`AfterClaim`) OR AFTER backup refs (`AfterRefTransaction`) with
+/// `force == false` releases the claim with `BROT509` and never runs
+/// `git worktree remove`.
+#[test]
+fn p25_ts05_post_claim_and_post_backup_sibling_alternates_release_with_brot509() {
+    for (cp, expect_backup) in [
+        (Checkpoint::AfterClaim, false),
+        (Checkpoint::AfterRefTransaction, true),
+    ] {
+        let r = ignored_repo_run(true, None);
+        let fs = Arc::clone(&r.cw.fs);
+        r.cw.checkpoints.at(cp, move || {
+            fs.dir("/w/wt2/.build/SourcePackages/checkouts/pkg/.git/objects/info")
+                .write(
+                    "/w/wt2/.build/SourcePackages/checkouts/pkg/.git/objects/info/alternates",
+                    format!("{WT}/.build/SourcePackages/repositories/pkg-1/objects\n").as_bytes(),
+                );
+        });
+        let e = r
+            .clean(&[RefusalKey::IgnoredRepository])
+            .expect_err("must release with BROT509");
+        assert_eq!(e.code.as_str(), "BROT509", "{cp:?}: {}", e.message);
+        assert!(
+            e.message.contains("alternates") && e.message.contains("/w/wt2"),
+            "{cp:?}: {}",
+            e.message
+        );
+        let ran = r.ran();
+        assert_eq!(
+            ran.iter().any(|a| a.contains("update-ref")),
+            expect_backup,
+            "{cp:?}: {ran:?}"
+        );
+        assert!(
+            !ran.iter().any(|a| a.contains("worktree remove")),
+            "{cp:?}: worktree remove must NOT run: {ran:?}"
+        );
+        assert_ne!(r.status(), Status::Cleaning, "{cp:?}: claim released");
+        assert!(
+            r.cw.fs.lstat(std::path::Path::new(WT)).unwrap().is_some(),
+            "{cp:?}: worktree untouched"
+        );
+    }
+}
+
+/// P25-TS05: a new nested-repo hazard (or file inside `.build/`) appearing
+/// after backup refs (`AfterRefTransaction`) with `force == false` releases the
+/// claim with `BROT509` without starting `git worktree remove`.
+#[test]
+fn p25_ts05_post_backup_mutation_releases_with_brot509_without_force() {
+    let r = ignored_repo_run(false, None);
+    let fs = Arc::clone(&r.cw.fs);
+    r.cw.checkpoints
+        .at(Checkpoint::AfterRefTransaction, move || {
+            fs.file(format!(
+                "{WT}/.build/SourcePackages/checkouts/pkg/.git/MERGE_HEAD"
+            ));
+        });
+    let e = r
+        .clean(&[RefusalKey::IgnoredRepository])
+        .expect_err("post-backup drift must fail with BROT509");
+    assert_eq!(e.code.as_str(), "BROT509", "{}", e.message);
+    let ran = r.ran();
+    assert!(ran.iter().any(|a| a.contains("update-ref")), "{ran:?}");
+    assert!(
+        !ran.iter().any(|a| a.contains("worktree remove")),
+        "worktree remove must NOT run: {ran:?}"
+    );
+    assert_ne!(r.status(), Status::Cleaning);
+}
+
+/// P25-TS05: `.gitignore` mutation between Stage 5 and Step 10b (removing
+/// `.build/` from ignored paths) releases the claim with `BROT509`.
+#[test]
+fn p25_ts05_gitignore_mutation_after_plan_releases_with_brot509() {
+    // status call 1 (stage 2 check): empty or ignored (stage 2 runs without --ignored)
+    // status call 2 (stage 5 plan): `! .build/`
+    // status call 3 (step 10b check): ``
+    // status call 4 (step 10b same_plan): `` (no longer ignored!)
+    let status_seq = vec![
+        GitOutput::ok(""),
+        GitOutput::ok("! .build/\0"),
+        GitOutput::ok(""),
+        GitOutput::ok(""),
+    ];
+    let r = ignored_repo_run(false, Some(status_seq));
+    let e = r
+        .clean(&[RefusalKey::IgnoredRepository])
+        .expect_err("gitignore change must refuse BROT509");
+    assert_eq!(e.code.as_str(), "BROT509", "{}", e.message);
+    assert!(r.ran().is_empty(), "nothing may run: {:?}", r.ran());
+    assert_ne!(r.status(), Status::Cleaning);
+}
+
+/// P25-TS06: multi-worktree batch reorders borrowers before providers in both
+/// `--dry-run` and real runs; a failed borrower still blocks its provider with
+/// hard `BROT505`; a mutual cycle fails closed on both.
+#[test]
+fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
+    fn batch_world(
+        borrower_status: Status,
+        mutual_cycle: bool,
+    ) -> (ContractWorld, InMemoryStore, ObjectId, ObjectId) {
+        let cw = ContractWorld::default();
+        let wt1 = "/w/wt-provider";
+        let wt2 = "/w/wt-borrower";
+        let e1 = "/r/.git/worktrees/wt-provider";
+        let e2 = "/r/.git/worktrees/wt-borrower";
+        cw.git.repo(FakeRepo {
+            common_dir: COMMON.into(),
+            worktrees: vec!["/r".into(), wt1.into(), wt2.into()],
+            ..FakeRepo::default()
+        });
+        cw.fs
+            .file("/db/brot.db")
+            .dir("/r/.git/objects/pack")
+            .dir("/r/.git/objects/ab")
+            .dir("/r/.git/objects/info")
+            .dir("/r/.git/info")
+            .dir(e1)
+            .write(format!("{e1}/gitdir"), format!("{wt1}/.git\n").as_bytes())
+            .dir(e2)
+            .write(format!("{e2}/gitdir"), format!("{wt2}/.git\n").as_bytes())
+            .dir(wt1)
+            .file(format!("{wt1}/.git"))
+            .write(
+                format!("{wt1}/.build/SourcePackages/repositories/pkg/HEAD"),
+                b"ref: refs/heads/main\n",
+            )
+            .dir(format!(
+                "{wt1}/.build/SourcePackages/repositories/pkg/objects"
+            ))
+            .dir(format!("{wt1}/.build/SourcePackages/repositories/pkg/refs"))
+            .dir(wt2)
+            .file(format!("{wt2}/.git"))
+            .write(
+                format!("{wt2}/.build/SourcePackages/checkouts/pkg/.git/HEAD"),
+                b"ref: refs/heads/main\n",
+            )
+            .dir(format!(
+                "{wt2}/.build/SourcePackages/checkouts/pkg/.git/objects/info"
+            ))
+            .dir(format!(
+                "{wt2}/.build/SourcePackages/checkouts/pkg/.git/refs"
+            ))
+            .write(
+                format!("{wt2}/.build/SourcePackages/checkouts/pkg/.git/objects/info/alternates"),
+                format!("{wt1}/.build/SourcePackages/repositories/pkg/objects\n").as_bytes(),
+            );
+        if mutual_cycle {
+            cw.fs
+                .dir(format!(
+                    "{wt1}/.build/SourcePackages/repositories/pkg/objects/info"
+                ))
+                .write(
+                    format!("{wt1}/.build/SourcePackages/repositories/pkg/objects/info/alternates"),
+                    format!("{wt2}/.build/SourcePackages/checkouts/pkg/.git/objects\n").as_bytes(),
+                );
+        }
+
+        let g = &cw.git_run;
+        let both = GitOutput::ok(format!(
+            "worktree /r\0HEAD {H}\0branch refs/heads/main\0\0\
+             worktree {wt1}\0HEAD {H}\0branch refs/heads/p\0\0\
+             worktree {wt2}\0HEAD {H}\0branch refs/heads/b\0\0"
+        ));
+        g.on(&["worktree", "list"], both);
+        g.on(
+            &["rev-parse", "--git-dir"],
+            GitOutput::ok(format!("{e2}\n")),
+        );
+        g.on(&["rev-parse", "--verify"], GitOutput::ok(format!("{H}\n")));
+        g.on(
+            &["for-each-ref", "--format=%(objectname) %(refname)"],
+            GitOutput::ok(""),
+        );
+        g.on(&["status"], GitOutput::ok("! .build/\0"));
+        g.on(&["ls-files", "-v"], GitOutput::ok(""));
+        g.on(&["ls-files", "--stage"], GitOutput::ok(""));
+        g.on(&["rev-list", "HEAD"], GitOutput::ok(""));
+        g.on(&["rev-list", "--all"], GitOutput::ok(""));
+        g.on(&["config", "--get", "extensions.partialclone"], exit(1, ""));
+        g.on(&["config", "--type=bool"], exit(1, ""));
+        g.on(
+            &["rev-parse", "--is-shallow-repository"],
+            GitOutput::ok("false\n"),
+        );
+        g.on(&["rev-list", "--objects"], GitOutput::ok(""));
+        g.on(&["for-each-ref", "--format=%(refname)"], GitOutput::ok(""));
+        g.repo(wt1, &[("HEAD", H)]);
+        g.repo(wt2, &[("HEAD", H)]);
+
+        let loc1 = WorktreeType
+            .canonicalize(&RawLocator::new(wt1, "/w"), &cw.ports())
+            .unwrap();
+        let loc2 = WorktreeType
+            .canonicalize(&RawLocator::new(wt2, "/w"), &cw.ports())
+            .unwrap();
+        let store = InMemoryStore::new();
+        let id1 = store::write(&store, |tx| {
+            tx.insert_object(&NewObject {
+                type_key: "worktree".to_owned(),
+                subtype: None,
+                locator_key: loc1.key.clone(),
+                locator_json: loc1.json(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "seeded".to_owned(),
+                now: "2026-01-01T00:00:00Z".to_owned(),
+            })
+        })
+        .unwrap();
+        let id2 = store::write(&store, |tx| {
+            tx.insert_object(&NewObject {
+                type_key: "worktree".to_owned(),
+                subtype: None,
+                locator_key: loc2.key.clone(),
+                locator_json: loc2.json(),
+                status: borrower_status,
+                needs_validation: false,
+                status_reason: "seeded".to_owned(),
+                now: "2026-01-01T00:00:00Z".to_owned(),
+            })
+        })
+        .unwrap();
+        (cw, store, id1, id2)
+    }
+
+    let run_batch = |cw: &ContractWorld,
+                     store: &InMemoryStore,
+                     ids: &[ObjectId],
+                     dry_run: bool,
+                     overrides: &[RefusalKey]| {
+        let types = builtin_registry();
+        let host = HostFacts {
+            hostname: "h".to_owned(),
+            os_user: "u".to_owned(),
+            brot_version: "0.10.0".to_owned(),
+        };
+        let svc = Services {
+            store,
+            types: &types,
+            ports: cw.ports(),
+            clock: &cw.clock,
+            host: &host,
+        };
+        let config = Config::default();
+        let live = FakeLiveness::new();
+        let confirm = |_: &str| -> Result<bool, BrotError> { panic!("no prompt") };
+        svc.object_clean(
+            &Caller {
+                session: None,
+                source: Source::Agent,
+            },
+            &CleanRequest {
+                ids,
+                mode: None,
+                dry_run,
+                force: false,
+                force_agent: !overrides.is_empty(),
+                overrides,
+                reason: Some("batch"),
+                yes: false,
+                fail_fast: false,
+                no_input: false,
+                stdin_tty: false,
+                config: &config,
+                confirm: &confirm,
+                forge: &cw.forge,
+                liveness: &live,
+            },
+            &cw.clean_ports(),
+        )
+        .unwrap()
+    };
+
+    // 1. Dry-run of [provider, borrower]: reordered to [borrower, provider],
+    //    both reach Stage 8 `planned` (and provider notes the borrower dependency).
+    let (cw, store, provider, borrower) = batch_world(Status::Active, false);
+    let report = run_batch(
+        &cw,
+        &store,
+        &[provider, borrower],
+        true,
+        &[RefusalKey::IgnoredRepository],
+    );
+    assert_eq!(report.reordered, Some(vec![borrower, provider]));
+    assert_eq!(report.objects[0].id, borrower);
+    assert_eq!(report.objects[0].outcome, "planned");
+    assert_eq!(report.objects[1].id, provider);
+    assert_eq!(report.objects[1].outcome, "planned");
+    assert!(report.exit_error().is_none(), "{report:#?}");
+    let p_notes = &report.objects[1].plan.as_ref().unwrap().notes;
+    assert!(
+        p_notes.iter().any(|n| n.contains("/w/wt-borrower")),
+        "{p_notes:?}"
+    );
+
+    // 2. If borrower fails (pinned `keep`), provider STILL hard-blocks with BROT505!
+    let (cw, store, provider, borrower) = batch_world(Status::Keep, false);
+    let report = run_batch(
+        &cw,
+        &store,
+        &[provider, borrower],
+        false,
+        &[RefusalKey::IgnoredRepository],
+    );
+    assert_eq!(report.reordered, Some(vec![borrower, provider]));
+    assert_eq!(report.objects[0].id, borrower);
+    assert_eq!(report.objects[0].code, Some("BROT503"));
+    assert_eq!(report.objects[1].id, provider);
+    assert_eq!(report.objects[1].code, Some("BROT505"));
+    assert!(
+        report.objects[1]
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("/w/wt-borrower"),
+        "{:?}",
+        report.objects[1]
+    );
+
+    // 3. Mutual cycle fails closed with BROT505 on BOTH in dry-run and real run.
+    let (cw, store, a, b) = batch_world(Status::Active, true);
+    for dry in [true, false] {
+        let report = run_batch(&cw, &store, &[a, b], dry, &[RefusalKey::IgnoredRepository]);
+        assert_eq!(report.objects[0].code, Some("BROT505"), "dry={dry}");
+        assert_eq!(report.objects[1].code, Some("BROT505"), "dry={dry}");
+    }
+
+    // 4. `clean.policy = "confirm-batch"` (P22): reorders borrowers before
+    //    providers in the single batch prompt, and if the borrower fails during
+    //    execution, Step 10b releases the provider with `BROT509` (never deleting it).
+    let (cw, store, provider, borrower) = batch_world(Status::Active, false);
+    cw.git_run.on(
+        &["worktree", "remove"],
+        exit(128, "simulated remove failure"),
+    );
+    let types = builtin_registry();
+    let host = HostFacts {
+        hostname: "h".to_owned(),
+        os_user: "u".to_owned(),
+        brot_version: "0.10.0".to_owned(),
+    };
+    let svc = Services {
+        store: &store,
+        types: &types,
+        ports: cw.ports(),
+        clock: &cw.clock,
+        host: &host,
+    };
+    let mut config = Config::default();
+    config.clean.policy = bitrot_sanitation_core::config::CleanPolicy::ConfirmBatch;
+    let live = FakeLiveness::new();
+    let seen_prompt = std::sync::Mutex::new(String::new());
+    let confirm = |text: &str| -> Result<bool, BrotError> {
+        *seen_prompt.lock().unwrap() = text.to_owned();
+        Ok(true)
+    };
+    let report = svc
+        .object_clean(
+            &Caller {
+                session: None,
+                source: Source::Human,
+            },
+            &CleanRequest {
+                ids: &[provider, borrower],
+                mode: Some(bitrot_sanitation_core::config::DeleteMode::BackupRef),
+                dry_run: false,
+                force: true,
+                force_agent: false,
+                overrides: &[RefusalKey::IgnoredRepository],
+                reason: None,
+                yes: false,
+                fail_fast: false,
+                no_input: false,
+                stdin_tty: true,
+                config: &config,
+                confirm: &confirm,
+                forge: &cw.forge,
+                liveness: &live,
+            },
+            &cw.clean_ports(),
+        )
+        .unwrap();
+    assert_eq!(report.reordered, Some(vec![borrower, provider]));
+    let prompt = seen_prompt.lock().unwrap().clone();
+    let b_pos = prompt
+        .find(&format!("{borrower}:\n"))
+        .expect("borrower section in prompt");
+    let p_pos = prompt
+        .find(&format!("{provider}:\n"))
+        .expect("provider section in prompt");
+    assert!(
+        b_pos < p_pos,
+        "prompt must list borrower before provider:\n{prompt}"
+    );
+    assert_eq!(report.objects[0].id, borrower);
+    assert_eq!(report.objects[0].code, Some("BROT103"));
+    assert_eq!(report.objects[1].id, provider);
+    assert_eq!(
+        report.objects[1].code,
+        Some("BROT509"),
+        "{:#?}",
+        report.objects[1]
+    );
+    assert!(
+        report.objects[1]
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("/w/wt-borrower"),
+        "{:?}",
+        report.objects[1]
+    );
+}

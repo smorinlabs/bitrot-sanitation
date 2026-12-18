@@ -87,6 +87,14 @@ pub(crate) fn run(
 
 /// The table form: one line per object, then its plan.
 pub(crate) fn table(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
+    if let Some(order) = &r.reordered {
+        let names: Vec<String> = order.iter().map(ToString::to_string).collect();
+        row!(
+            out,
+            "note: batch reordered borrowers-first: {}",
+            names.join(", ")
+        )?;
+    }
     for o in &r.objects {
         match (&o.code, &o.message) {
             (Some(code), Some(m)) => row!(out, "{} {} {code}: {m}", o.id, o.outcome)?,

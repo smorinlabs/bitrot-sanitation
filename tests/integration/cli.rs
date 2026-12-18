@@ -119,6 +119,10 @@ fn version_json_has_version_commit_built_schema_and_capabilities() {
         caps.contains(&"pre-tool-guard"),
         "missing pre-tool-guard in {caps:?}"
     );
+    assert!(
+        caps.contains(&"ignored-nested-repositories"),
+        "missing ignored-nested-repositories in {caps:?}"
+    );
 }
 
 #[test]
