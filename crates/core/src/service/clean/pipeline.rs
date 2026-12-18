@@ -4,7 +4,7 @@
 //! claim, verify, execute, finish (10).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde_json::{Value, json};
@@ -13,11 +13,12 @@ use super::CleanResult;
 use super::host::PipelineHost;
 use crate::clean::contained::{self, Contained};
 use crate::clean::deny::DenyList;
+use crate::clean::git::nested::RegisteredPeer;
 use crate::clean::overrides::{self, Gate, OverrideFlags};
 use crate::clean::plan_view::{self, NotEvaluated, PlanView, ViewInput};
 use crate::clean::policy::{self, PolicyContext, PolicyDecision};
 use crate::clean::quarantine::sweep::{self, SweepScope};
-use crate::clean::sanity::{self, SanityReport};
+use crate::clean::sanity::{self, SanityContext, SanityReport};
 use crate::clean::{
     ApprovedPlan, Checkpoint, End, Refusal, RefusalKey, RiskClass, TypeCheck, mode,
 };
@@ -160,6 +161,11 @@ pub(super) struct Run<'r, 'a> {
     pub req: &'r CleanRequest<'r>,
     pub ports: &'r CleanPorts<'r>,
     pub flags: OverrideFlags<'r>,
+    /// Earlier batch roots assumed removed ONLY during `--dry-run` previews.
+    /// Always empty on real runs and Step 10b revalidation.
+    pub dry_run_assumed_removed: &'r [PathBuf],
+    /// Optional note shown when a multi-worktree batch was reordered borrowers-first.
+    pub batch_order_note: Option<&'r str>,
 }
 
 /// Failure from cleaning one object, carrying the computed risk class.
@@ -345,6 +351,35 @@ impl Run<'_, '_> {
         }
     }
 
+    /// Brot-registered live peer `worktree` and `directory` objects for
+    /// Stage 6d / Step 10b `objects/info/alternates` borrower scanning (D-H).
+    pub(super) fn registered_peers(&self) -> Result<Vec<RegisteredPeer>, BrotError> {
+        let rows = store::read(self.svc.store, |r| r.objects(None))?;
+        let mut peers = Vec::new();
+        for row in rows {
+            if matches!(row.status, Status::Cleaned | Status::Gone) {
+                continue;
+            }
+            if !matches!(row.type_key.as_str(), "worktree" | "directory") {
+                continue;
+            }
+            let Ok(fields) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(
+                &row.locator_json,
+            ) else {
+                continue;
+            };
+            let Some(path) = fields.get("path").map(PathBuf::from) else {
+                continue;
+            };
+            if !path.is_absolute() {
+                continue;
+            }
+            let repo = fields.get("repo").map(PathBuf::from);
+            peers.push(RegisteredPeer { path, repo });
+        }
+        Ok(peers)
+    }
+
     /// Every stage for object `id`. `Ok` carries a result that may still
     /// hold a failure: a dry run's uncleared refusal, or an error the clean
     /// exits with after step 10d.
@@ -517,7 +552,13 @@ impl Run<'_, '_> {
             (SanityReport::default(), Contained::default())
         } else {
             let deny = DenyList::build(self.ports.env, self.req.config)?;
-            let sanity = sanity::run(&plan, &self.check_ports(), &deny)?;
+            let ctx = SanityContext {
+                registered_peers: self.registered_peers()?,
+                // Non-empty only during `--dry-run` or `confirm-batch` pre-execution
+                // staging; Step 10b (`PipelineHost::verify_at`) ALWAYS uses `Vec::new()`.
+                dry_run_assumed_removed: self.dry_run_assumed_removed.to_vec(),
+            };
+            let sanity = sanity::run_with_context(&plan, &self.check_ports(), &deny, &ctx)?;
             let contained = store::read(svc.store, |r| {
                 contained::find(r, id, &plan, &sanity, svc.types, &svc.ports)
             })?;
@@ -556,12 +597,28 @@ impl Run<'_, '_> {
             effective_policy: self.req.config.clean.policy,
             stale_entry,
         });
+        view.nested_repositories = sanity.nested_repos.clone();
         view.not_evaluated = fresh.not_evaluated;
         view.notes = fresh.check.notes;
         view.notes.extend(plan_view::unloaded_project_configs(
             &sanity.manifests,
             self.req.config.sources.project.as_deref(),
         ));
+        if let Some(note) = self.batch_order_note {
+            view.notes.push(note.to_owned());
+        }
+        if !sanity.assumed_batch_borrowers.is_empty() {
+            let borrowers: Vec<String> = sanity
+                .assumed_batch_borrowers
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            view.notes.push(format!(
+                "object store is borrowed by earlier batch worktree(s): {}; in a real run this \
+                 object cleans only after those borrowers are removed",
+                borrowers.join(", ")
+            ));
+        }
         // A cloud object's printed delete command says who set it (design
         // §11), in a dry run too.
         if row.type_key == "cloud" && !approved.plan.claims() {
@@ -818,6 +875,19 @@ impl Run<'_, '_> {
                         .map(ToString::to_string)
                         .collect();
                     m.insert("unevaluated_blockers".to_owned(), json!(ids));
+                }
+                // Which nested repositories `ignored-repository` / `nested-repository`
+                // cleared (P25, owner decision D-G).
+                let cleared_nested = p.approved.cleared.contains(&RefusalKey::IgnoredRepository)
+                    || p.approved.cleared.contains(&RefusalKey::NestedRepository);
+                if cleared_nested
+                    && !p.sanity.nested_repos.is_empty()
+                    && let Some(m) = d.as_object_mut()
+                {
+                    m.insert(
+                        "nested_repositories".to_owned(),
+                        json!(&p.sanity.nested_repos),
+                    );
                 }
                 d
             });

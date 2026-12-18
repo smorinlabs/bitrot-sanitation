@@ -767,6 +767,7 @@ fn bad_row(e: BrotError) -> BrotError {
             e.message
         ),
         hint: e.hint,
+        details: e.details,
     }
 }
 

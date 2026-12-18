@@ -210,7 +210,7 @@ fn submodule_worktrees(
 ///
 /// # Errors
 /// `BROT101` when `worktrees/` exists and cannot be listed.
-fn linked_worktrees(
+pub(crate) fn linked_worktrees(
     at: &dyn FsAtPort,
     git_dir: &Path,
 ) -> Result<Vec<(PathBuf, Option<PathBuf>)>, BrotError> {
@@ -458,7 +458,7 @@ pub(crate) fn stat_path(at: &dyn FsAtPort, path: &Path) -> io::Result<Option<Ent
 
 /// The identity of the directory `path` names; `None` when absent or not
 /// a directory.
-fn dir_identity(at: &dyn FsAtPort, path: &Path) -> io::Result<Option<FileId>> {
+pub(crate) fn dir_identity(at: &dyn FsAtPort, path: &Path) -> io::Result<Option<FileId>> {
     match OpenDir::open(at, path) {
         Ok(d) => Ok(Some(at.stat_dir(d.id())?.id)),
         Err(e)
@@ -804,7 +804,7 @@ pub(crate) const OPERATION_FILES: &[&str] = &[
 ///
 /// # Errors
 /// `BROT101` when an autostash cannot be checked.
-fn operation_names(
+pub(crate) fn operation_names(
     at: &dyn FsAtPort,
     git_dir: &Path,
     found: &[String],
@@ -842,7 +842,7 @@ fn operation_names(
 
 /// The pseudo-refs of [`OPERATION_FILES`] that the reftable backend keeps
 /// in its ref store instead of as files (P15 review m1).
-const OPERATION_REFS: &[&str] = &["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_AUTOSTASH"];
+pub(crate) const OPERATION_REFS: &[&str] = &["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_AUTOSTASH"];
 
 /// [`operations_in_progress`], and in a git directory that has a
 /// `reftable/` (the reftable backend; a linked worktree's entry has its
@@ -980,8 +980,11 @@ pub(crate) fn private_refs(
 pub(crate) struct Status {
     /// Modified, staged, unmerged and untracked paths.
     pub dirty: Vec<String>,
-    /// Ignored paths (`--ignored=matching`; a directory ends in `/`).
+    /// Ignored paths (`--ignored=matching`; a directory ends in `/`), for display.
     pub ignored: Vec<String>,
+    /// Exact lossless raw bytes of valid UTF-8 ignored paths (excluding any
+    /// non-UTF-8 bytes or literal U+FFFD so ignore matching fails closed, P25).
+    pub ignored_exact: Vec<Vec<u8>>,
 }
 
 /// `git status --porcelain=v2 -z --untracked-files=all
@@ -1004,34 +1007,39 @@ pub(crate) fn status(git: &dyn GitRunPort, p: &Path, ignored: bool) -> Result<St
     parse_status(&out.stdout)
 }
 
-/// Parse `git status --porcelain=v2 -z`.
+/// Parse `git status --porcelain=v2 -z` directly on raw NUL-delimited bytes
+/// so non-UTF-8 bytes are never conflated via lossy decoding (P25).
 pub(crate) fn parse_status(out: &[u8]) -> Result<Status, BrotError> {
-    let text = String::from_utf8_lossy(out);
     let mut st = Status::default();
-    let mut fields = text.split('\0');
+    let mut fields = out.split(|&b| b == 0);
     while let Some(rec) = fields.next() {
-        let path = match rec.as_bytes().first() {
+        let path: Option<&[u8]> = match rec.first() {
             None | Some(b'#') => continue,
-            Some(b'1') => rec.splitn(9, ' ').nth(8),
+            Some(b'1') => rec.splitn(9, |&b| b == b' ').nth(8),
             Some(b'2') => {
                 // A rename or copy: its original path is the next field.
                 let _ = fields.next();
-                rec.splitn(10, ' ').nth(9)
+                rec.splitn(10, |&b| b == b' ').nth(9)
             }
-            Some(b'u') => rec.splitn(11, ' ').nth(10),
-            Some(b'?' | b'!') => rec.get(2..),
+            Some(b'u') => rec.splitn(11, |&b| b == b' ').nth(10),
+            Some(b'?' | b'!') => (rec.get(1) == Some(&b' ')).then(|| &rec[2..]),
             Some(_) => None,
         };
         let Some(path) = path.filter(|p| !p.is_empty()) else {
             return Err(BrotError::new(
                 ErrorCode::ExternalTool,
-                format!("git status printed '{rec}'"),
+                format!("git status printed '{}'", String::from_utf8_lossy(rec)),
             ));
         };
-        if rec.starts_with('!') {
-            st.ignored.push(path.to_owned());
+        if rec.first() == Some(&b'!') {
+            st.ignored.push(String::from_utf8_lossy(path).into_owned());
+            if let Ok(s) = std::str::from_utf8(path)
+                && !s.contains('\u{FFFD}')
+            {
+                st.ignored_exact.push(path.to_vec());
+            }
         } else {
-            st.dirty.push(path.to_owned());
+            st.dirty.push(String::from_utf8_lossy(path).into_owned());
         }
     }
     Ok(st)

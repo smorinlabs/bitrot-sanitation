@@ -67,11 +67,17 @@ pub(super) fn run(
         ));
     }
 
-    // Item 2: under `--force` only, repeat step 10b in full.
+    // Item 2: repeat step 10b in full before `effect_started_at` under `--force`
+    // OR whenever `BROT506:ignored-repository` was cleared (plain `git worktree
+    // remove` deletes gitignored nested repositories without `--force`, P25).
     let mut force = *force && !*stale_entry;
-    if force {
+    let cleared_ignored_repo =
+        !*stale_entry && plan.cleared.contains(&RefusalKey::IgnoredRepository);
+    if force || cleared_ignored_repo {
         let again = cx.host.reverify().map_err(release)?;
-        force = force_after_repeat(&again, plan).map_err(release)?;
+        if force {
+            force = force_after_repeat(&again, plan).map_err(release)?;
+        }
     }
     if let Some(code) = cx.host.interrupted() {
         return Err(release(BrotError::new(

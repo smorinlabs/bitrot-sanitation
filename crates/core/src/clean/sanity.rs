@@ -13,14 +13,42 @@
 //! Only the roots are deletion sources. The quarantine destinations and
 //! the git footprint are not checked here (design §9.1 stage 6).
 
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use super::deny::{Denial, DenyList, Resolved, is_linked_worktree, normalize, separate_git_dir};
-use super::model::{CleanPlan, Effect, Refusal, RefusalKey, Root, WalkManifest};
+use super::deny::{
+    Denial, DenialKind, DenyList, GitFile, Resolved, classify_git_file, is_git_dir, normalize,
+};
+use super::git::nested::{
+    ProviderTarget, RegisteredPeer, check_external_borrowers, check_repo_hazards,
+    enclosing_ignored_dir,
+};
+use super::git::worktree_checks::dir_identity;
+use super::model::{
+    CleanPlan, Effect, NestedRepo, NestedRepoKind, Refusal, RefusalKey, Root, WalkManifest,
+};
 use super::walk::{MountTable, walk};
-use crate::error::{BrotError, ErrorCode};
-use crate::ports::{FileKind, FsAtPort, OpenDir};
+use crate::config::DeleteMode;
+use crate::error::{BrotError, DenialDetail, ErrorCode, ErrorDetails};
+use crate::ports::{FileId, FileKind, FsAtPort, OpenDir};
 use crate::types::CheckPorts;
+
+/// Maximum number of individual Stage 6d denials formatted into the message
+/// and `ErrorDetails.denials` before appending `"and N more"`.
+pub(crate) const MAX_DENIAL_ITEMS: usize = 20;
+
+/// Additional context passed to Stage 6d for nested-repository and
+/// sibling-`alternates` checks (P25).
+#[derive(Debug, Clone, Default)]
+pub struct SanityContext {
+    /// Brot-registered peer worktrees and directories for external
+    /// `objects/info/alternates` borrower scanning (owner decision D-H).
+    pub(crate) registered_peers: Vec<RegisteredPeer>,
+    /// Earlier batch roots assumed removed ONLY during `--dry-run` previews.
+    /// MUST stay empty on real runs and in Step 10b revalidation.
+    pub(crate) dry_run_assumed_removed: Vec<PathBuf>,
+}
 
 /// What steps 6a–6d found for one plan.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -28,52 +56,345 @@ pub struct SanityReport {
     /// Each root with its walk manifest; `None` for a root the plan
     /// requires to be absent (step 6a found nothing there).
     pub manifests: Vec<(PathBuf, Option<WalkManifest>)>,
-    /// The overridable refusals found (`BROT506:escaping-symlink`),
-    /// collected for stage 7.
+    /// The overridable refusals found (`BROT506:*`), collected for stage 7.
     pub refusals: Vec<Refusal>,
+    /// Eligible nested repositories discovered in Stage 6d (P25), sorted by path.
+    pub nested_repos: Vec<NestedRepo>,
+    /// Earlier batch worktrees whose `objects/info/alternates` borrow from
+    /// nested repos here, assumed removed during a `--dry-run` batch preview.
+    pub assumed_batch_borrowers: Vec<PathBuf>,
+}
+
+/// One independent Stage 6d denial collected before grouping/formatting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FoundDenial {
+    /// The path to report for this denial.
+    pub path: PathBuf,
+    /// Structured reason category.
+    pub kind: DenialKind,
+    /// Concise human-readable reason phrase.
+    pub why: String,
+    /// Context for tailoring repository-root hints.
+    pub hint_context: RepoHintContext,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RepoHintContext {
+    #[default]
+    Generic,
+    WorktreeNonIgnored,
+    HardModeNested,
 }
 
 fn io(path: &Path, e: &std::io::Error) -> BrotError {
     BrotError::new(ErrorCode::Io, format!("{}: {e}", path.display()))
 }
 
-fn denied(path: &Path, why: &str) -> BrotError {
-    BrotError::new(
-        ErrorCode::DenyList,
-        format!(
-            "{}: protected by the deny list ({why}); no override clears it",
-            path.display()
-        ),
-    )
-}
-
-/// [`denied`] for a deny-list match; the loaded project config's `.brot/`
-/// also names the way out (P14 loose end 1).
-fn denial(path: &Path, d: &Denial) -> BrotError {
-    let e = denied(path, &d.why);
-    if d.project_config {
-        e.with_hint(
-            "run it from outside this project directory (its .brot/ is this run's project config)",
-        )
+fn single_item_text(d: &FoundDenial, include_no_override: bool) -> String {
+    let suffix = if include_no_override {
+        "; no override clears it"
     } else {
-        e
+        ""
+    };
+    match &d.kind {
+        DenialKind::LinkedWorktree { is_root, worktree } => {
+            let what = if *is_root {
+                "it is a linked worktree; a linked worktree is cleaned only as a worktree object"
+            } else {
+                "a linked worktree lies inside it; clean that worktree first"
+            };
+            format!(
+                "{}: {what} ({}){suffix}",
+                d.path.display(),
+                worktree.display()
+            )
+        }
+        DenialKind::UnconfirmedGitFile { is_root, dir } => {
+            let what = if *is_root {
+                "it has an unconfirmed .git file; a linked worktree is cleaned only as a worktree object"
+            } else {
+                "an unconfirmed .git file lies inside it; inspect or fix it first"
+            };
+            format!("{}: {what} ({}){suffix}", d.path.display(), dir.display())
+        }
+        DenialKind::RepositoryHazard { repo, hazard } => {
+            format!(
+                "{}: nested repository cannot be overridden ({hazard}){suffix}",
+                repo.display()
+            )
+        }
+        DenialKind::AlternatesBorrower {
+            provider,
+            borrower,
+            detail,
+        } => {
+            format!(
+                "{}: object store is borrowed via objects/info/alternates by surviving {} ({detail}){suffix}",
+                provider.display(),
+                borrower.display()
+            )
+        }
+        _ => {
+            if include_no_override {
+                format!(
+                    "{}: protected by the deny list ({}){suffix}",
+                    d.path.display(),
+                    d.why
+                )
+            } else {
+                format!("{} ({})", d.path.display(), d.why)
+            }
+        }
     }
 }
 
-/// Run steps 6a to 6d over every root of `plan`.
+fn category_hint(d: &FoundDenial) -> Option<&'static str> {
+    match &d.kind {
+        DenialKind::ProjectConfig(_) => Some(
+            "run it from outside this project directory (its .brot/ is this run's project config)",
+        ),
+        DenialKind::AlternatesBorrower { .. } => Some(
+            "clean or remove the borrowing worktree(s) first, or pass borrowers and provider together in one 'brot object clean' batch",
+        ),
+        DenialKind::RepositoryHazard { .. } => Some(
+            "resolve the repository hazard (remove nested worktrees, finish or abort paused git operations, or reconcile unaccounted modules) before cleaning",
+        ),
+        DenialKind::LinkedWorktree { .. } => {
+            Some("clean the linked worktree as a 'worktree' object first")
+        }
+        DenialKind::UnconfirmedGitFile { .. } => {
+            Some("inspect or repair the .git entry before cleaning")
+        }
+        DenialKind::PrimaryRepository(_)
+        | DenialKind::BareRepository(_)
+        | DenialKind::SeparateGitDirectory { .. }
+        | DenialKind::RepositoryMetadata(_) => Some(match d.hint_context {
+            RepoHintContext::HardModeNested => {
+                "use a reversible mode ('quarantine' or 'trash') for nested repositories, or add the exact repository root to deny.unprotect in user/system config"
+            }
+            RepoHintContext::WorktreeNonIgnored => {
+                "add the path to .gitignore if it is disposable cache, move or remove the repository, or add its exact root to deny.unprotect in user/system config"
+            }
+            RepoHintContext::Generic => {
+                "move or remove the repository yourself, or add its exact root to deny.unprotect in user/system config"
+            }
+        }),
+        DenialKind::ConfiguredPath(_) => Some(
+            "remove the entry from deny.paths or add the exact path to deny.unprotect in user/system config",
+        ),
+        DenialKind::ProtectedPrefix(_) | DenialKind::FixedPath(_) | DenialKind::QuarantineArea => {
+            None
+        }
+    }
+}
+
+/// Format all collected Stage 6d denials into one `BROT505` error with
+/// structured `ErrorDetails` and category-specific hints (never emitting
+/// `--force-agent` or `--override`).
+pub(crate) fn format_denials(denials: &[FoundDenial]) -> BrotError {
+    debug_assert!(!denials.is_empty());
+    let total = denials.len();
+    let mut reasons = Vec::new();
+    let mut hints = Vec::new();
+    for d in denials {
+        let tag = d.kind.reason_tag().to_owned();
+        if !reasons.contains(&tag) {
+            reasons.push(tag);
+        }
+        if let Some(h) = category_hint(d)
+            && !hints.contains(&h)
+        {
+            hints.push(h);
+        }
+    }
+    let detail_items: Vec<DenialDetail> = denials
+        .iter()
+        .take(MAX_DENIAL_ITEMS)
+        .map(|d| DenialDetail {
+            reason: d.kind.reason_tag().to_owned(),
+            path: match &d.kind {
+                DenialKind::LinkedWorktree { worktree, .. } => worktree.display().to_string(),
+                DenialKind::UnconfirmedGitFile { dir, .. } => dir.display().to_string(),
+                DenialKind::RepositoryHazard { repo, .. } => repo.display().to_string(),
+                DenialKind::AlternatesBorrower { provider, .. } => provider.display().to_string(),
+                _ => d.path.display().to_string(),
+            },
+            detail: d.why.clone(),
+        })
+        .collect();
+    let message = if total == 1 {
+        single_item_text(&denials[0], true)
+    } else {
+        let mut shown: Vec<String> = denials
+            .iter()
+            .take(MAX_DENIAL_ITEMS)
+            .map(|d| single_item_text(d, false))
+            .collect();
+        if total > MAX_DENIAL_ITEMS {
+            shown.push(format!("and {} more", total - MAX_DENIAL_ITEMS));
+        }
+        format!(
+            "protected by the deny list ({total} items; no override clears them): {}",
+            shown.join("; ")
+        )
+    };
+    let mut err = BrotError::new(ErrorCode::DenyList, message).with_details(ErrorDetails {
+        reasons,
+        total,
+        denials: detail_items,
+    });
+    if !hints.is_empty() {
+        err = err.with_hint(hints.join("; "));
+    }
+    err
+}
+
+fn push_unique_denial(denials: &mut Vec<FoundDenial>, item: FoundDenial) {
+    // Collapse descendants matching the same prefix / project-config / quarantine-area /
+    // repo-metadata entry onto the shallowest hit.
+    let duplicate = denials
+        .iter()
+        .any(|existing| match (&existing.kind, &item.kind) {
+            (DenialKind::ProtectedPrefix(a), DenialKind::ProtectedPrefix(b)) => {
+                a == b && item.path.starts_with(&existing.path)
+            }
+            (DenialKind::ProjectConfig(a), DenialKind::ProjectConfig(b)) => {
+                a == b && item.path.starts_with(&existing.path)
+            }
+            (DenialKind::QuarantineArea, DenialKind::QuarantineArea) => {
+                item.path.starts_with(&existing.path)
+            }
+            (DenialKind::RepositoryMetadata(a), DenialKind::RepositoryMetadata(b)) => a == b,
+            (DenialKind::PrimaryRepository(a), DenialKind::RepositoryMetadata(b)) => a == b,
+            (DenialKind::RepositoryHazard { repo: a, .. }, DenialKind::RepositoryMetadata(b)) => {
+                a == b
+            }
+            (
+                DenialKind::AlternatesBorrower { provider: a, .. },
+                DenialKind::RepositoryMetadata(b),
+            ) => a == b,
+            _ => existing.kind == item.kind && existing.path == item.path,
+        });
+    if !duplicate {
+        denials.push(item);
+    }
+}
+
+/// Run steps 6a to 6d over every root of `plan` with default context.
 ///
 /// # Errors
 /// `BROT505` (deny list, mount point, unreadable mount table, nested
-/// linked worktree, brot-owned path); `BROT509` when a root the plan
-/// requires to be absent exists; `BROT101` for I/O.
+/// linked worktree, brot-owned path, nested-repo hazard, surviving alternates
+/// borrower); `BROT509` when a root the plan requires to be absent exists;
+/// `BROT101` for I/O.
 pub fn run(
     plan: &CleanPlan,
     ports: &CheckPorts<'_>,
     deny: &DenyList,
 ) -> Result<SanityReport, BrotError> {
+    run_with_context(plan, ports, deny, &SanityContext::default())
+}
+
+/// Run steps 6a to 6d over every root of `plan` with explicit sibling-peer and
+/// dry-run batch context (P25).
+///
+/// # Errors
+/// As [`run`].
+pub fn run_with_context(
+    plan: &CleanPlan,
+    ports: &CheckPorts<'_>,
+    deny: &DenyList,
+    ctx: &SanityContext,
+) -> Result<SanityReport, BrotError> {
     let fs = ports.local.fs;
     let resolved = deny.resolve(fs)?;
     let mounts = MountTable::read(ports.mounts);
+    let mut manifests = Vec::with_capacity(plan.roots.len());
+    let mut denials = Vec::new();
+    for root in &plan.roots {
+        if let Some(d) = resolved.matches(&root.path, fs)? {
+            push_unique_denial(
+                &mut denials,
+                FoundDenial {
+                    path: root.path.clone(),
+                    kind: d.kind,
+                    why: d.why,
+                    hint_context: RepoHintContext::Generic,
+                },
+            );
+            continue;
+        }
+        let manifest = expand(root, ports, &mounts)?;
+        manifests.push((root.path.clone(), manifest));
+    }
+    if !denials.is_empty() {
+        return Err(format_denials(&denials));
+    }
+    evaluate_manifests(plan, manifests, ports, &resolved, ctx)
+}
+
+/// Re-run Stage 6d & 6b over freshly walked Step 10b manifests without
+/// re-walking the filesystem (P25 Step 10b / post-backup revalidation).
+///
+/// # Errors
+/// As [`run`].
+pub fn reverify_with_manifests(
+    plan: &CleanPlan,
+    manifests: &[(PathBuf, Option<WalkManifest>)],
+    ports: &CheckPorts<'_>,
+    deny: &DenyList,
+    ctx: &SanityContext,
+) -> Result<SanityReport, BrotError> {
+    let fs = ports.local.fs;
+    let resolved = deny.resolve(fs)?;
+    let mut denials = Vec::new();
+    for root in &plan.roots {
+        if let Some(d) = resolved.matches(&root.path, fs)? {
+            push_unique_denial(
+                &mut denials,
+                FoundDenial {
+                    path: root.path.clone(),
+                    kind: d.kind,
+                    why: d.why,
+                    hint_context: RepoHintContext::Generic,
+                },
+            );
+        }
+    }
+    if !denials.is_empty() {
+        return Err(format_denials(&denials));
+    }
+    evaluate_manifests(plan, manifests.to_vec(), ports, &resolved, ctx)
+}
+
+#[derive(Debug, Clone)]
+enum RootEligibility<'a> {
+    LiveWorktree {
+        common_dir: &'a Path,
+        ignored_exact: &'a [Vec<u8>],
+    },
+    ReversibleDirectory,
+    None,
+}
+
+#[derive(Debug, Clone)]
+struct CandidateRepo {
+    rel: PathBuf,
+    abs: PathBuf,
+    git_dir: PathBuf,
+    kind: NestedRepoKind,
+    id: FileId,
+    ignored_dir: Option<String>,
+    refusal_key: RefusalKey,
+}
+
+fn evaluate_manifests(
+    plan: &CleanPlan,
+    manifests: Vec<(PathBuf, Option<WalkManifest>)>,
+    ports: &CheckPorts<'_>,
+    resolved: &Resolved,
+    ctx: &SanityContext,
+) -> Result<SanityReport, BrotError> {
     let worktree_roots: Vec<&Path> = plan
         .effects
         .iter()
@@ -84,16 +405,87 @@ pub fn run(
         .collect();
     let mut report = SanityReport::default();
     let mut escaping = Vec::new();
-    for root in &plan.roots {
-        if let Some(d) = resolved.matches(&root.path, fs)? {
-            return Err(denial(&root.path, &d));
-        }
-        let manifest = expand(root, ports, &mounts)?;
+    let mut denials = Vec::new();
+    let mut ignored_repos: Vec<NestedRepo> = Vec::new();
+    let mut dir_nested_repos: Vec<NestedRepo> = Vec::new();
+    let mut realpath_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+
+    for (root_path, manifest) in manifests {
+        let Some(root) = plan.roots.iter().find(|r| r.path == root_path) else {
+            report.manifests.push((root_path, manifest));
+            continue;
+        };
         if let Some(m) = &manifest {
-            check_entries(root, m, ports, &resolved, &worktree_roots)?;
+            let live_wt_common = plan.effects.iter().find_map(|e| match e {
+                Effect::GitWorktreeRemove {
+                    common_dir,
+                    path,
+                    stale_entry: false,
+                    ..
+                } if path == &root.path => Some(common_dir.as_path()),
+                _ => None,
+            });
+            let is_reversible_dir = plan.mode != Some(DeleteMode::Hard)
+                && m.root().map(|r| r.stat.kind) == Some(FileKind::Dir)
+                && plan.effects.iter().any(|e| {
+                    matches!(
+                        e,
+                        Effect::Quarantine { root: r } | Effect::Trash { root: r } if r == &root.path
+                    )
+                });
+            let eligibility = if let Some(common_dir) = live_wt_common {
+                RootEligibility::LiveWorktree {
+                    common_dir,
+                    ignored_exact: plan.ignored_exact.as_deref().unwrap_or(&[]),
+                }
+            } else if is_reversible_dir {
+                RootEligibility::ReversibleDirectory
+            } else {
+                RootEligibility::None
+            };
+            let hint_ctx = if worktree_roots.contains(&root.path.as_path()) {
+                RepoHintContext::WorktreeNonIgnored
+            } else if plan.mode == Some(DeleteMode::Hard)
+                || plan
+                    .effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::Unlink { root: r } if r == &root.path))
+            {
+                RepoHintContext::HardModeNested
+            } else {
+                RepoHintContext::Generic
+            };
+            let (root_nested, assumed_borrowers) = check_entries(
+                root,
+                m,
+                ports,
+                resolved,
+                &worktree_roots,
+                &eligibility,
+                hint_ctx,
+                ctx,
+                &mut realpath_cache,
+                &mut denials,
+            )?;
+            for (key, repo) in root_nested {
+                match key {
+                    RefusalKey::IgnoredRepository => ignored_repos.push(repo),
+                    RefusalKey::NestedRepository => dir_nested_repos.push(repo),
+                    _ => {}
+                }
+            }
+            for b in assumed_borrowers {
+                if !report.assumed_batch_borrowers.contains(&b) {
+                    report.assumed_batch_borrowers.push(b);
+                }
+            }
             escaping.extend(escaping_links(root, m, ports)?);
         }
-        report.manifests.push((root.path.clone(), manifest));
+        report.manifests.push((root_path, manifest));
+    }
+
+    if !denials.is_empty() {
+        return Err(format_denials(&denials));
     }
     if !escaping.is_empty() {
         let mut r = Refusal::new(
@@ -106,6 +498,35 @@ pub fn run(
         r.evidence = escaping;
         report.refusals.push(r);
     }
+    ignored_repos.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then(a.path.cmp(&b.path)));
+    dir_nested_repos.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then(a.path.cmp(&b.path)));
+    if !ignored_repos.is_empty() {
+        let mut r = Refusal::new(
+            RefusalKey::IgnoredRepository,
+            format!(
+                "{} gitignored nested repository/repositories will be removed with the worktree",
+                ignored_repos.len()
+            ),
+        );
+        r.evidence = ignored_repos.iter().map(NestedRepo::summary).collect();
+        report.refusals.push(r);
+    }
+    if !dir_nested_repos.is_empty() {
+        let mut r = Refusal::new(
+            RefusalKey::NestedRepository,
+            format!(
+                "{} nested repository/repositories inside this directory will be moved in reversible mode",
+                dir_nested_repos.len()
+            ),
+        );
+        r.evidence = dir_nested_repos.iter().map(NestedRepo::summary).collect();
+        report.refusals.push(r);
+    }
+    report.nested_repos.extend(ignored_repos);
+    report.nested_repos.extend(dir_nested_repos);
+    report
+        .nested_repos
+        .sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then(a.path.cmp(&b.path)));
     Ok(report)
 }
 
@@ -172,65 +593,488 @@ pub fn prove_absent(at: &dyn FsAtPort, path: &Path) -> Result<(), BrotError> {
     }
 }
 
-/// Step 6d for every entry below the root, and the linked-worktree rule.
+/// Whether `rel` has an ancestor (or is itself) a walked directory whose name
+/// matches `.git` ASCII case-insensitively.
+fn in_walked_dot_git(rel: &Path, dot_git_dirs: &HashSet<&Path>) -> bool {
+    rel.ancestors()
+        .any(|a| !a.as_os_str().is_empty() && dot_git_dirs.contains(a))
+}
+
+/// Step 6d for every entry below the root, the linked-worktree rule, and
+/// nested-repository inspection (P25).
+#[allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "internal Stage 6d pass threads resolved deny list, eligibility, caches, and accumulators"
+)]
 fn check_entries(
     root: &Root,
     manifest: &WalkManifest,
     ports: &CheckPorts<'_>,
     resolved: &Resolved,
     worktree_roots: &[&Path],
-) -> Result<(), BrotError> {
+    eligibility: &RootEligibility<'_>,
+    hint_ctx: RepoHintContext,
+    ctx: &SanityContext,
+    realpath_cache: &mut HashMap<PathBuf, Option<PathBuf>>,
+    denials: &mut Vec<FoundDenial>,
+) -> Result<(Vec<(RefusalKey, NestedRepo)>, Vec<PathBuf>), BrotError> {
     let fs = ports.local.fs;
+    // Pre-index walked `.git` directories and potential bare repositories in one O(N) pass.
+    let mut dot_git_dirs: HashSet<&Path> = HashSet::new();
+    let mut dot_git_parents: HashMap<&Path, Vec<&Path>> = HashMap::new();
+    let mut bare_masks: HashMap<&Path, u8> = HashMap::new();
+    for e in manifest
+        .entries
+        .iter()
+        .filter(|e| !e.rel.as_os_str().is_empty())
+    {
+        let Some(name) = e.rel.file_name() else {
+            continue;
+        };
+        let parent = e.rel.parent().unwrap_or(Path::new(""));
+        let bytes = name.as_encoded_bytes();
+        if bytes.eq_ignore_ascii_case(b".git") && e.stat.kind == FileKind::Dir {
+            dot_git_dirs.insert(e.rel.as_path());
+            dot_git_parents
+                .entry(parent)
+                .or_default()
+                .push(e.rel.as_path());
+        }
+        let bit = if bytes.eq_ignore_ascii_case(b"HEAD") && e.stat.kind == FileKind::File {
+            1
+        } else if bytes.eq_ignore_ascii_case(b"objects") && e.stat.kind == FileKind::Dir {
+            2
+        } else if bytes.eq_ignore_ascii_case(b"refs") && e.stat.kind == FileKind::Dir {
+            4
+        } else {
+            0
+        };
+        if bit != 0 {
+            *bare_masks.entry(parent).or_insert(0) |= bit;
+        }
+    }
+
+    // 1. Non-repository deny rules on EVERY walked entry (even inside `.git/**`
+    //    or nested repos), so independent `deny.prefixes`, `deny.paths`, loaded
+    //    project `.brot/`, and `.brot-quarantine-*` are never shadowed.
     for e in manifest
         .entries
         .iter()
         .filter(|e| !e.rel.as_os_str().is_empty())
     {
         let path = root.path.join(&e.rel);
-        if let Some(d) = resolved.matches(&path, fs)? {
-            return Err(denial(&path, &d));
+        if let Some(Denial { kind, why, .. }) =
+            resolved.matches_non_repo(&path, fs, realpath_cache)?
+        {
+            push_unique_denial(
+                denials,
+                FoundDenial {
+                    path,
+                    kind,
+                    why,
+                    hint_context: RepoHintContext::Generic,
+                },
+            );
         }
     }
+
+    // 2. `.git` file/symlink entries (ASCII case-insensitive, matching `deny.rs`).
+    //    Collect submodule checkouts so nested submodules inside candidate nested
+    //    repositories can be accounted for and hazard-checked.
+    let mut discovered_submodules: Vec<(PathBuf, PathBuf)> = Vec::new();
     for e in &manifest.entries {
-        let is_git_file = e.rel.file_name().is_some_and(|n| n == ".git")
+        let is_git_file = e
+            .rel
+            .file_name()
+            .is_some_and(|n| n.as_encoded_bytes().eq_ignore_ascii_case(b".git"))
             && matches!(e.stat.kind, FileKind::File | FileKind::Symlink);
         if !is_git_file {
             continue;
         }
+        let exact_name = e.rel.file_name() == Some(OsStr::new(".git"));
         let rel_dir = e.rel.parent().unwrap_or(Path::new(""));
         let dir = root.path.join(rel_dir);
         let is_root = rel_dir.as_os_str().is_empty();
-        if is_root && worktree_roots.contains(&root.path.as_path()) {
+        if is_root && exact_name && worktree_roots.contains(&root.path.as_path()) {
             continue;
         }
-        if is_linked_worktree(&ports.local, &dir)? {
-            let what = if is_root {
-                "it is a linked worktree; a linked worktree is cleaned only as a worktree object"
-            } else {
-                "a linked worktree lies inside it; clean that worktree first"
-            };
-            return Err(BrotError::new(
-                ErrorCode::DenyList,
-                format!(
-                    "{}: {what} ({}); no override clears it",
-                    root.path.display(),
-                    dir.display()
-                ),
-            ));
-        }
-        if let Some(git_dir) = separate_git_dir(&ports.local, &dir)?
-            && !resolved.unprotects(&dir, fs)?
-        {
-            return Err(denied(
-                &dir,
-                &format!(
-                    "a primary repository root, with its git directory at {}",
-                    git_dir.display()
-                ),
-            ));
+        match classify_git_file(&ports.local, &dir)? {
+            GitFile::LinkedWorktree => {
+                push_unique_denial(
+                    denials,
+                    FoundDenial {
+                        path: root.path.clone(),
+                        kind: DenialKind::LinkedWorktree {
+                            is_root,
+                            worktree: dir.clone(),
+                        },
+                        why: if is_root {
+                            "it is a linked worktree; a linked worktree is cleaned only as a worktree object".to_owned()
+                        } else {
+                            format!("a linked worktree lies inside it ({})", dir.display())
+                        },
+                        hint_context: RepoHintContext::Generic,
+                    },
+                );
+            }
+            GitFile::Unconfirmed | GitFile::NotAGitFile => {
+                push_unique_denial(
+                    denials,
+                    FoundDenial {
+                        path: root.path.clone(),
+                        kind: DenialKind::UnconfirmedGitFile {
+                            is_root,
+                            dir: dir.clone(),
+                        },
+                        why: format!(
+                            "unconfirmed .git file at {}",
+                            root.path.join(&e.rel).display()
+                        ),
+                        hint_context: RepoHintContext::Generic,
+                    },
+                );
+            }
+            GitFile::OwnRepository(git_dir) => {
+                if !resolved.unprotects(&dir, fs)? {
+                    push_unique_denial(
+                        denials,
+                        FoundDenial {
+                            path: dir.clone(),
+                            kind: DenialKind::SeparateGitDirectory {
+                                root: dir.clone(),
+                                git_dir: git_dir.clone(),
+                            },
+                            why: format!(
+                                "a primary repository root, with its git directory at {}",
+                                git_dir.display()
+                            ),
+                            hint_context: RepoHintContext::Generic,
+                        },
+                    );
+                }
+            }
+            GitFile::Submodule(target_git_dir) => {
+                // On a case-sensitive filesystem where both `.git` (submodule) and
+                // `.GIT` exist, fail closed on the non-lowercase `.GIT` file.
+                if !exact_name {
+                    let same = fs
+                        .file_id(&dir.join(".git"))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|id| id == e.stat.id);
+                    if !same {
+                        push_unique_denial(
+                            denials,
+                            FoundDenial {
+                                path: root.path.clone(),
+                                kind: DenialKind::UnconfirmedGitFile {
+                                    is_root,
+                                    dir: dir.clone(),
+                                },
+                                why: format!(
+                                    "unconfirmed .git file at {}",
+                                    root.path.join(&e.rel).display()
+                                ),
+                                hint_context: RepoHintContext::Generic,
+                            },
+                        );
+                        continue;
+                    }
+                }
+                if !is_root {
+                    discovered_submodules.push((rel_dir.to_path_buf(), target_git_dir));
+                }
+            }
         }
     }
-    Ok(())
+
+    // 3. Repository-root and bare-repository rules on walked directories below the root.
+    let mut candidates: Vec<CandidateRepo> = Vec::new();
+    for e in manifest
+        .entries
+        .iter()
+        .filter(|e| !e.rel.as_os_str().is_empty() && e.stat.kind == FileKind::Dir)
+    {
+        if in_walked_dot_git(&e.rel, &dot_git_dirs) {
+            continue;
+        }
+        let dir = root.path.join(&e.rel);
+        if let Some(git_children) = dot_git_parents.get(e.rel.as_path()) {
+            if !resolved.unprotects(&dir, fs)? {
+                let exact_dot_git = fs
+                    .lstat(&dir.join(".git"))
+                    .map_err(|err| io(&dir.join(".git"), &err))?
+                    == Some(FileKind::Dir);
+                let unambiguous_exact = exact_dot_git
+                    && git_children.len() == 1
+                    && git_children[0].file_name() == Some(OsStr::new(".git"));
+                if unambiguous_exact {
+                    match eligibility {
+                        RootEligibility::LiveWorktree { ignored_exact, .. } => {
+                            if let Some(ig) = enclosing_ignored_dir(&e.rel, ignored_exact) {
+                                candidates.push(CandidateRepo {
+                                    rel: e.rel.clone(),
+                                    abs: dir.clone(),
+                                    git_dir: dir.join(".git"),
+                                    kind: NestedRepoKind::Checkout,
+                                    id: e.stat.id,
+                                    ignored_dir: Some(ig),
+                                    refusal_key: RefusalKey::IgnoredRepository,
+                                });
+                            } else {
+                                push_unique_denial(
+                                    denials,
+                                    FoundDenial {
+                                        path: dir.clone(),
+                                        kind: DenialKind::PrimaryRepository(dir),
+                                        why: "a primary repository root".to_owned(),
+                                        hint_context: hint_ctx,
+                                    },
+                                );
+                            }
+                        }
+                        RootEligibility::ReversibleDirectory => {
+                            candidates.push(CandidateRepo {
+                                rel: e.rel.clone(),
+                                abs: dir.clone(),
+                                git_dir: dir.join(".git"),
+                                kind: NestedRepoKind::Checkout,
+                                id: e.stat.id,
+                                ignored_dir: None,
+                                refusal_key: RefusalKey::NestedRepository,
+                            });
+                        }
+                        RootEligibility::None => {
+                            push_unique_denial(
+                                denials,
+                                FoundDenial {
+                                    path: dir.clone(),
+                                    kind: DenialKind::PrimaryRepository(dir),
+                                    why: "a primary repository root".to_owned(),
+                                    hint_context: hint_ctx,
+                                },
+                            );
+                        }
+                    }
+                } else if exact_dot_git {
+                    push_unique_denial(
+                        denials,
+                        FoundDenial {
+                            path: dir.clone(),
+                            kind: DenialKind::PrimaryRepository(dir),
+                            why: "a primary repository root".to_owned(),
+                            hint_context: hint_ctx,
+                        },
+                    );
+                } else {
+                    for git_rel in git_children {
+                        let git_path = root.path.join(git_rel);
+                        push_unique_denial(
+                            denials,
+                            FoundDenial {
+                                path: git_path,
+                                kind: DenialKind::RepositoryMetadata(dir.clone()),
+                                why: format!(
+                                    "the git directory of the repository {}",
+                                    dir.display()
+                                ),
+                                hint_context: hint_ctx,
+                            },
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+        if bare_masks.get(e.rel.as_path()).copied() == Some(7)
+            && is_git_dir(fs, &dir)?
+            && !resolved.unprotects(&dir, fs)?
+        {
+            match eligibility {
+                RootEligibility::LiveWorktree { ignored_exact, .. } => {
+                    if let Some(ig) = enclosing_ignored_dir(&e.rel, ignored_exact) {
+                        candidates.push(CandidateRepo {
+                            rel: e.rel.clone(),
+                            abs: dir.clone(),
+                            git_dir: dir,
+                            kind: NestedRepoKind::Bare,
+                            id: e.stat.id,
+                            ignored_dir: Some(ig),
+                            refusal_key: RefusalKey::IgnoredRepository,
+                        });
+                    } else {
+                        push_unique_denial(
+                            denials,
+                            FoundDenial {
+                                path: dir.clone(),
+                                kind: DenialKind::BareRepository(dir),
+                                why: "a bare repository".to_owned(),
+                                hint_context: hint_ctx,
+                            },
+                        );
+                    }
+                }
+                RootEligibility::ReversibleDirectory => {
+                    candidates.push(CandidateRepo {
+                        rel: e.rel.clone(),
+                        abs: dir.clone(),
+                        git_dir: dir,
+                        kind: NestedRepoKind::Bare,
+                        id: e.stat.id,
+                        ignored_dir: None,
+                        refusal_key: RefusalKey::NestedRepository,
+                    });
+                }
+                RootEligibility::None => {
+                    push_unique_denial(
+                        denials,
+                        FoundDenial {
+                            path: dir.clone(),
+                            kind: DenialKind::BareRepository(dir),
+                            why: "a bare repository".to_owned(),
+                            hint_context: hint_ctx,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    // 4. Inspect eligible candidate nested repositories: attach nested submodules,
+    //    run structural/reftable hazard checks, and scan sibling worktrees for
+    //    `objects/info/alternates` borrowers.
+    let mut providers: Vec<ProviderTarget> = Vec::with_capacity(candidates.len());
+    let mut nested_out: Vec<(RefusalKey, NestedRepo)> = Vec::with_capacity(candidates.len());
+
+    for cand in &candidates {
+        let modules_root = normalize(&cand.git_dir.join("modules"));
+        let modules_real = fs.realpath(&modules_root).ok();
+        let mut accounted_ids: Vec<FileId> = Vec::new();
+        let mut sub_git_dirs: Vec<(String, PathBuf)> = Vec::new();
+        let mut sub_names: Vec<String> = Vec::new();
+
+        for (sub_rel, target) in &discovered_submodules {
+            let Ok(rel_in_repo) = sub_rel.strip_prefix(&cand.rel) else {
+                continue;
+            };
+            if rel_in_repo.as_os_str().is_empty() {
+                continue;
+            }
+            let norm_target = normalize(target);
+            let real_target = fs.realpath(&norm_target).ok();
+            let belongs = norm_target.starts_with(&modules_root)
+                || modules_real.as_ref().is_some_and(|mr| {
+                    norm_target.starts_with(mr)
+                        || real_target.as_ref().is_some_and(|rt| rt.starts_with(mr))
+                })
+                || real_target
+                    .as_ref()
+                    .is_some_and(|rt| rt.starts_with(&modules_root));
+            if !belongs {
+                continue;
+            }
+            let sub_label = rel_in_repo.display().to_string();
+            if !sub_names.contains(&sub_label) {
+                sub_names.push(sub_label.clone());
+            }
+            if let Ok(Some(id)) = dir_identity(ports.at, &norm_target)
+                && !accounted_ids.contains(&id)
+            {
+                accounted_ids.push(id);
+            }
+            sub_git_dirs.push((sub_label, norm_target));
+        }
+        sub_names.sort();
+        sub_git_dirs.sort();
+
+        for hazard in check_repo_hazards(ports, &cand.git_dir, &accounted_ids, &sub_git_dirs)? {
+            push_unique_denial(
+                denials,
+                FoundDenial {
+                    path: cand.abs.clone(),
+                    kind: DenialKind::RepositoryHazard {
+                        repo: cand.abs.clone(),
+                        hazard: hazard.clone(),
+                    },
+                    why: hazard,
+                    hint_context: RepoHintContext::Generic,
+                },
+            );
+        }
+
+        providers.push(ProviderTarget::new(
+            cand.abs.clone(),
+            &cand.git_dir,
+            &sub_git_dirs,
+            fs,
+            ports.at,
+        ));
+        let git_dir_id = dir_identity(ports.at, &cand.git_dir).ok().flatten();
+        nested_out.push((
+            cand.refusal_key,
+            NestedRepo {
+                rel_path: cand.rel.display().to_string(),
+                path: cand.abs.display().to_string(),
+                kind: cand.kind,
+                ignored_dir: cand.ignored_dir.clone(),
+                submodules: sub_names,
+                id: Some(cand.id),
+                git_dir_id,
+            },
+        ));
+    }
+
+    let outer_common: Option<PathBuf> = match eligibility {
+        RootEligibility::LiveWorktree { common_dir, .. } => Some(common_dir.to_path_buf()),
+        RootEligibility::ReversibleDirectory => ports
+            .local
+            .git
+            .common_dir(&root.path)
+            .ok()
+            .filter(|c| !normalize(c).starts_with(normalize(&root.path))),
+        RootEligibility::None => None,
+    };
+
+    let mut assumed_borrowers = Vec::new();
+    for hit in check_external_borrowers(
+        ports,
+        &root.path,
+        outer_common.as_deref(),
+        &providers,
+        &ctx.registered_peers,
+        &ctx.dry_run_assumed_removed,
+    ) {
+        if hit.assumed_in_dry_run {
+            if !assumed_borrowers.contains(&hit.borrower) {
+                assumed_borrowers.push(hit.borrower);
+            }
+        } else {
+            push_unique_denial(
+                denials,
+                FoundDenial {
+                    path: hit.provider.clone(),
+                    kind: DenialKind::AlternatesBorrower {
+                        provider: hit.provider,
+                        borrower: hit.borrower.clone(),
+                        detail: hit.detail.clone(),
+                    },
+                    why: format!(
+                        "object store is borrowed via objects/info/alternates by {} ({})",
+                        hit.borrower.display(),
+                        hit.detail
+                    ),
+                    hint_context: RepoHintContext::Generic,
+                },
+            );
+        }
+    }
+
+    Ok((nested_out, assumed_borrowers))
 }
 
 /// Step 6b: the symlinks of a recursive root whose targets lie outside it.
@@ -362,6 +1206,46 @@ mod tests {
                     must_be_absent: false,
                 })
                 .collect(),
+            ..CleanPlan::default()
+        }
+    }
+
+    fn hard_plan(roots: &[&str]) -> CleanPlan {
+        CleanPlan {
+            effects: roots
+                .iter()
+                .map(|r| Effect::Unlink {
+                    root: PathBuf::from(r),
+                })
+                .collect(),
+            roots: roots
+                .iter()
+                .map(|r| Root {
+                    path: PathBuf::from(r),
+                    must_be_absent: false,
+                })
+                .collect(),
+            mode: Some(DeleteMode::Hard),
+            ..CleanPlan::default()
+        }
+    }
+
+    fn trash_plan(roots: &[&str]) -> CleanPlan {
+        CleanPlan {
+            effects: roots
+                .iter()
+                .map(|r| Effect::Trash {
+                    root: PathBuf::from(r),
+                })
+                .collect(),
+            roots: roots
+                .iter()
+                .map(|r| Root {
+                    path: PathBuf::from(r),
+                    must_be_absent: false,
+                })
+                .collect(),
+            mode: Some(DeleteMode::Trash),
             ..CleanPlan::default()
         }
     }
@@ -559,9 +1443,10 @@ mod tests {
         assert!(w.run_with(&plan(&["/Users/s/tmp/holder"]), &c).is_ok());
     }
 
-    /// Coordinator's decision: a bare repository is a repository root. A
-    /// directory holding one refuses, and so does the bare repository as
-    /// the root; unprotecting it by exact path lets it through.
+    /// Bare repositories: as the root itself or in `--mode hard` they stay
+    /// hard `BROT505`; strictly below a reversible (`quarantine`/`trash`)
+    /// directory root they raise `BROT506:nested-repository` (P25, D-F),
+    /// and exact `deny.unprotect` lifts the rule completely.
     #[test]
     fn bare_repositories_refuse() {
         let w = World::new();
@@ -573,24 +1458,52 @@ mod tests {
         .dir("/Users/s/tmp/holder/project.git/refs/heads")
         .write("/Users/s/tmp/notes/HEAD", b"just a file")
         .dir("/Users/s/tmp/notes/refs");
-        for root in ["/Users/s/tmp/holder", "/Users/s/tmp/holder/project.git"] {
-            let e = w.run(&plan(&[root])).unwrap_err();
-            assert_eq!(e.code, ErrorCode::DenyList, "{root}");
+        // Root IS the bare repo -> hard BROT505 in every mode.
+        for p in [
+            plan(&["/Users/s/tmp/holder/project.git"]),
+            hard_plan(&["/Users/s/tmp/holder/project.git"]),
+        ] {
+            let e = w.run(&p).unwrap_err();
+            assert_eq!(e.code, ErrorCode::DenyList);
             assert!(e.message.contains("bare repository"), "{e:?}");
+        }
+        // Nested bare repo in `--mode hard` -> hard BROT505.
+        let e = w.run(&hard_plan(&["/Users/s/tmp/holder"])).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(e.message.contains("bare repository"), "{e:?}");
+        // Nested bare repo in reversible `quarantine` / `trash` -> BROT506:nested-repository.
+        for p in [
+            plan(&["/Users/s/tmp/holder"]),
+            trash_plan(&["/Users/s/tmp/holder"]),
+        ] {
+            let r = w.run(&p).unwrap();
+            assert_eq!(r.refusals.len(), 1, "{r:?}");
+            assert_eq!(r.refusals[0].key, RefusalKey::NestedRepository);
+            assert_eq!(r.nested_repos.len(), 1);
+            assert_eq!(r.nested_repos[0].kind, NestedRepoKind::Bare);
         }
         assert!(w.run(&plan(&["/Users/s/tmp/notes"])).is_ok());
         let mut c = Config::default();
         c.deny.unprotect = vec!["/Users/s/tmp/holder/project.git".into()];
-        assert!(w.run_with(&plan(&["/Users/s/tmp/holder"]), &c).is_ok());
+        let r = w.run_with(&plan(&["/Users/s/tmp/holder"]), &c).unwrap();
+        assert!(
+            r.refusals.is_empty(),
+            "exact unprotect lifts even BROT506: {r:?}"
+        );
+        assert!(w.run_with(&hard_plan(&["/Users/s/tmp/holder"]), &c).is_ok());
         // Unprotect is exact: another case lifts nothing.
         c.deny.unprotect = vec!["/Users/s/tmp/holder/Project.git".into()];
         assert_eq!(
-            code(w.run_with(&plan(&["/Users/s/tmp/holder"]), &c)),
+            code(w.run_with(&hard_plan(&["/Users/s/tmp/holder"]), &c)),
             ErrorCode::DenyList
         );
+        let r = w.run_with(&plan(&["/Users/s/tmp/holder"]), &c).unwrap();
+        assert_eq!(r.refusals[0].key, RefusalKey::NestedRepository);
     }
 
-    /// P05-TS03: deny-list entries refuse at the root and inside the tree.
+    /// P05-TS03 (updated for P25 D-F): deny-list entries refuse at the root and
+    /// inside the tree; strictly nested checkouts refuse with `BROT505` in hard
+    /// mode and raise `BROT506:nested-repository` in reversible `quarantine` mode.
     #[test]
     fn ts03_deny_entries_refuse_roots_and_entries() {
         let w = World::new();
@@ -605,10 +1518,17 @@ mod tests {
             "/Users/s/c/app/.git/objects",
             "/Users/s/.local/share/brot",
             "/Users/s/tmp/q",
-            "/Users/s/tmp/holds",
         ] {
             assert_eq!(code(w.run(&plan(&[root]))), ErrorCode::DenyList, "{root}");
         }
+        // Strictly nested repo: hard mode -> BROT505, reversible quarantine -> BROT506:nested-repository.
+        assert_eq!(
+            code(w.run(&hard_plan(&["/Users/s/tmp/holds"]))),
+            ErrorCode::DenyList
+        );
+        let r = w.run(&plan(&["/Users/s/tmp/holds"])).unwrap();
+        assert_eq!(r.refusals.len(), 1);
+        assert_eq!(r.refusals[0].key, RefusalKey::NestedRepository);
         // A `.brot` directory inside the tree is an ordinary directory
         // unless this run loaded its config (owner decision 2026-11-15,
         // P14); the loaded one refuses at any letter case.
@@ -787,5 +1707,514 @@ mod tests {
         assert!(w.run(&worktree_plan("/Users/s/tmp/wt")).is_ok());
         // A submodule below a root is not a linked worktree.
         assert!(w.run(&plan(&["/Users/s/tmp/holder"])).is_ok());
+    }
+
+    /// P25-TS02: Stage 6d collects all independent denials, collapses `.git/**`
+    /// descendants onto their owning repo root, preserves independent denials
+    /// inside the same subtree, caps at 20 + "and N more", attaches structured
+    /// JSON `details`, and never emits `--force-agent`/`--override` hints.
+    #[test]
+    fn p25_ts02_grouped_denials_collapse_dot_git_and_preserve_independent_denials() {
+        let w = World::new();
+        // Two non-ignored primary repos inside a worktree, each with many `.git/` files,
+        // plus an independent deny.prefixes entry and a quarantine area inside the first repo.
+        w.fs.dir("/Users/s/c/app/.git/worktrees/wt")
+            .file("/Users/s/c/app/.git/worktrees/wt/commondir")
+            .dir("/Users/s/tmp/wt")
+            .file("/Users/s/tmp/wt/.git")
+            .dir("/Users/s/tmp/wt/repo-a/.git/objects/ab")
+            .file("/Users/s/tmp/wt/repo-a/.git/HEAD")
+            .file("/Users/s/tmp/wt/repo-a/.git/objects/ab/deadbeef")
+            .file("/Users/s/tmp/wt/repo-a/.git/refs/heads/main")
+            .dir("/Users/s/tmp/wt/repo-a/secret")
+            .file("/Users/s/tmp/wt/repo-a/secret/key")
+            .dir("/Users/s/tmp/wt/repo-a/.brot-quarantine-501/item")
+            .dir("/Users/s/tmp/wt/repo-b/.git/objects")
+            .file("/Users/s/tmp/wt/repo-b/.git/HEAD");
+        w.git.repo(FakeRepo {
+            common_dir: PathBuf::from("/Users/s/c/app/.git"),
+            worktrees: vec![
+                PathBuf::from("/Users/s/c/app"),
+                PathBuf::from("/Users/s/tmp/wt"),
+            ],
+            ..FakeRepo::default()
+        });
+        let mut c = Config::default();
+        c.deny.prefixes = vec!["/Users/s/tmp/wt/repo-a/secret".to_owned()];
+
+        let e = w
+            .run_with(&worktree_plan("/Users/s/tmp/wt"), &c)
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        // Must report BOTH repos and BOTH independent non-repo denials (4 items total),
+        // without flooding `.git/HEAD`, `.git/objects/ab/deadbeef`, etc.
+        let details = e.details.as_ref().expect("grouped BROT505 carries details");
+        assert_eq!(details.total, 4, "{details:?}\nmsg: {}", e.message);
+        assert_eq!(details.denials.len(), 4, "{details:?}");
+        assert!(
+            e.message.contains("/Users/s/tmp/wt/repo-a"),
+            "{}",
+            e.message
+        );
+        assert!(
+            e.message.contains("/Users/s/tmp/wt/repo-b"),
+            "{}",
+            e.message
+        );
+        assert!(
+            e.message.contains("/Users/s/tmp/wt/repo-a/secret"),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains(".brot-quarantine-501"), "{}", e.message);
+        assert!(
+            !e.message.contains("deadbeef"),
+            "must collapse .git/** onto owning repo: {}",
+            e.message
+        );
+        assert!(details.reasons.contains(&"primary-repository".to_owned()));
+        assert!(details.reasons.contains(&"protected-prefix".to_owned()));
+        assert!(details.reasons.contains(&"quarantine-area".to_owned()));
+        if let Some(h) = &e.hint {
+            assert!(
+                !h.contains("--force-agent"),
+                "no override hint on BROT505: {h}"
+            );
+            assert!(
+                !h.contains("--override"),
+                "no override hint on BROT505: {h}"
+            );
+        }
+    }
+
+    /// P25-TS02: more than 20 independent denials cap display at 20 + "and N more"
+    /// while recording the exact total in `details.total`.
+    #[test]
+    fn p25_ts02_grouped_denials_cap_at_twenty() {
+        let w = World::new();
+        w.fs.dir("/Users/s/c/app/.git/worktrees/wt")
+            .file("/Users/s/c/app/.git/worktrees/wt/commondir")
+            .dir("/Users/s/tmp/wt")
+            .file("/Users/s/tmp/wt/.git");
+        for i in 0..25 {
+            w.fs.dir(format!("/Users/s/tmp/wt/r{i:02}/.git/objects"))
+                .file(format!("/Users/s/tmp/wt/r{i:02}/.git/HEAD"));
+        }
+        w.git.repo(FakeRepo {
+            common_dir: PathBuf::from("/Users/s/c/app/.git"),
+            worktrees: vec![
+                PathBuf::from("/Users/s/c/app"),
+                PathBuf::from("/Users/s/tmp/wt"),
+            ],
+            ..FakeRepo::default()
+        });
+        let e = w.run(&worktree_plan("/Users/s/tmp/wt")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        let details = e.details.as_ref().expect("details present");
+        assert_eq!(details.total, 25);
+        assert_eq!(details.denials.len(), 20);
+        assert!(
+            e.message.contains("and 5 more"),
+            "expected cap suffix: {}",
+            e.message
+        );
+    }
+
+    /// P25-TS02: `.GIT` (uppercase) file inside a tree is matched ASCII
+    /// case-insensitively and refused with `BROT505` on both case-sensitive
+    /// and case-insensitive filesystems (fixes `sanity.rs:195` latent bug).
+    #[test]
+    fn p25_ts02_uppercase_git_file_is_detected_case_insensitively() {
+        // Case-sensitive filesystem: `.GIT` cannot be confirmed by git -> fail closed BROT505.
+        let w = World::new();
+        w.fs.dir("/Users/s/tmp/holder/nested")
+            .write("/Users/s/tmp/holder/nested/.GIT", b"gitdir: /elsewhere");
+        let e = w.run(&plan(&["/Users/s/tmp/holder"])).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList, "{e:?}");
+        let details = e.details.as_ref().expect("details");
+        assert!(
+            details.reasons.contains(&"unconfirmed-git-file".to_owned()),
+            "{details:?}"
+        );
+
+        // Case-insensitive filesystem: `.GIT` resolves as a linked worktree -> BROT505.
+        let mut w = World::new();
+        w.fs = FakeFs::case_insensitive();
+        w.fs.dir("/Users/s/.local/share/brot")
+            .dir("/Users/s/c/app/.git/worktrees/nested")
+            .file("/Users/s/c/app/.git/worktrees/nested/commondir")
+            .dir("/Users/s/tmp/holder/nested")
+            .write(
+                "/Users/s/tmp/holder/nested/.GIT",
+                b"gitdir: /Users/s/c/app/.git/worktrees/nested",
+            );
+        w.git.repo(FakeRepo {
+            common_dir: PathBuf::from("/Users/s/c/app/.git"),
+            worktrees: vec![
+                PathBuf::from("/Users/s/c/app"),
+                PathBuf::from("/Users/s/tmp/holder/nested"),
+            ],
+            ..FakeRepo::default()
+        });
+        let e = w.run(&plan(&["/Users/s/tmp/holder"])).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList, "{e:?}");
+        let details = e.details.as_ref().expect("details");
+        assert!(
+            details.reasons.contains(&"linked-worktree".to_owned()),
+            "{details:?}"
+        );
+    }
+
+    /// Helper: build a live worktree plan with explicit `ignored_exact` entries.
+    fn ignored_worktree_plan(path: &str, ignored: &[&[u8]]) -> CleanPlan {
+        let mut p = worktree_plan(path);
+        p.ignored_exact = Some(ignored.iter().map(|s| (*s).to_vec()).collect());
+        p
+    }
+
+    /// Helper: seed a SwiftPM-like outer repo + live worktree with optional
+    /// sibling worktrees and inner repos (registered first for `FakeGit`).
+    fn swiftpm_world(siblings: &[&str], inner_repos: &[FakeRepo]) -> World {
+        let w = World::new();
+        for r in inner_repos {
+            w.git.repo(r.clone());
+        }
+        w.fs.dir("/Users/s/c/app/.git/worktrees/wt1")
+            .file("/Users/s/c/app/.git/worktrees/wt1/commondir")
+            .dir("/Users/s/tmp/wt1")
+            .file("/Users/s/tmp/wt1/.git");
+        let mut listing = String::from(
+            "worktree /Users/s/c/app\0HEAD 1111111111111111111111111111111111111111\0\0",
+        );
+        listing.push_str(
+            "worktree /Users/s/tmp/wt1\0HEAD 1111111111111111111111111111111111111111\0\0",
+        );
+        let mut wts = vec![
+            PathBuf::from("/Users/s/c/app"),
+            PathBuf::from("/Users/s/tmp/wt1"),
+        ];
+        for s in siblings {
+            listing.push_str(&format!(
+                "worktree {s}\0HEAD 1111111111111111111111111111111111111111\0\0"
+            ));
+            wts.push(PathBuf::from(s));
+        }
+        w.run
+            .on(&["worktree", "list"], crate::ports::GitOutput::ok(listing));
+        w.git.repo(FakeRepo {
+            common_dir: PathBuf::from("/Users/s/c/app/.git"),
+            worktrees: wts,
+            ..FakeRepo::default()
+        });
+        w
+    }
+
+    /// P25-TS03: gitignored checkout + nested submodule + bare mirror inside a
+    /// live worktree raise `BROT506:ignored-repository` with structured
+    /// inventory, while independent `deny.prefixes` or `.brot-quarantine-*`
+    /// inside that ignored repo still refuse with hard `BROT505`.
+    #[test]
+    fn p25_ts03_ignored_checkout_bare_and_nested_submodule_raise_ignored_repository() {
+        let w = swiftpm_world(
+            &[],
+            &[FakeRepo {
+                common_dir: PathBuf::from(
+                    "/Users/s/tmp/wt1/.build/SourcePackages/checkouts/GRDB/.git/modules/SQLiteCustom/src",
+                ),
+                worktrees: vec![PathBuf::from(
+                    "/Users/s/tmp/wt1/.build/SourcePackages/checkouts/GRDB/SQLiteCustom/src",
+                )],
+                ..FakeRepo::default()
+            }],
+        );
+        // Checkout + nested submodule.
+        w.fs.write(
+            "/Users/s/tmp/wt1/.build/SourcePackages/checkouts/GRDB/.git/HEAD",
+            b"ref: refs/heads/main",
+        )
+        .dir("/Users/s/tmp/wt1/.build/SourcePackages/checkouts/GRDB/.git/objects")
+        .dir("/Users/s/tmp/wt1/.build/SourcePackages/checkouts/GRDB/.git/refs")
+        .write(
+            "/Users/s/tmp/wt1/.build/SourcePackages/checkouts/GRDB/.git/modules/SQLiteCustom/src/HEAD",
+            b"ref: refs/heads/main",
+        )
+        .dir("/Users/s/tmp/wt1/.build/SourcePackages/checkouts/GRDB/.git/modules/SQLiteCustom/src/objects")
+        .dir("/Users/s/tmp/wt1/.build/SourcePackages/checkouts/GRDB/.git/modules/SQLiteCustom/src/refs")
+        .write(
+            "/Users/s/tmp/wt1/.build/SourcePackages/checkouts/GRDB/SQLiteCustom/src/.git",
+            b"gitdir: ../../.git/modules/SQLiteCustom/src\n",
+        )
+        // Internal self-contained alternates pointing to sibling mirror in SAME worktree: allowed!
+        .write(
+            "/Users/s/tmp/wt1/.build/SourcePackages/checkouts/GRDB/.git/objects/info/alternates",
+            b"/Users/s/tmp/wt1/.build/SourcePackages/repositories/GRDB-abc/objects\n",
+        )
+        // Bare mirror.
+        .write(
+            "/Users/s/tmp/wt1/.build/SourcePackages/repositories/GRDB-abc/HEAD",
+            b"ref: refs/heads/main",
+        )
+        .dir("/Users/s/tmp/wt1/.build/SourcePackages/repositories/GRDB-abc/objects")
+        .dir("/Users/s/tmp/wt1/.build/SourcePackages/repositories/GRDB-abc/refs");
+
+        let p = ignored_worktree_plan("/Users/s/tmp/wt1", &[b".build/"]);
+        let r = w.run(&p).unwrap();
+        assert_eq!(r.refusals.len(), 1, "{r:?}");
+        assert_eq!(r.refusals[0].key, RefusalKey::IgnoredRepository);
+        assert_eq!(r.nested_repos.len(), 2, "{:#?}", r.nested_repos);
+        assert_eq!(
+            r.nested_repos[0].rel_path,
+            ".build/SourcePackages/checkouts/GRDB"
+        );
+        assert_eq!(r.nested_repos[0].kind, NestedRepoKind::Checkout);
+        assert_eq!(r.nested_repos[0].ignored_dir.as_deref(), Some(".build/"));
+        assert_eq!(r.nested_repos[0].submodules, vec!["SQLiteCustom/src"]);
+        assert_eq!(
+            r.nested_repos[1].rel_path,
+            ".build/SourcePackages/repositories/GRDB-abc"
+        );
+        assert_eq!(r.nested_repos[1].kind, NestedRepoKind::Bare);
+
+        // An independent `deny.prefixes` inside the ignored repo STILL hard-blocks BROT505.
+        w.fs.file("/Users/s/tmp/wt1/.build/SourcePackages/checkouts/GRDB/secret/key");
+        let mut c = Config::default();
+        c.deny.prefixes =
+            vec!["/Users/s/tmp/wt1/.build/SourcePackages/checkouts/GRDB/secret".to_owned()];
+        let e = w.run_with(&p, &c).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList, "{e:?}");
+        assert!(e.message.contains("secret"), "{}", e.message);
+
+        // A `.brot-quarantine-501` inside the ignored repo STILL hard-blocks BROT505.
+        w.fs.dir("/Users/s/tmp/wt1/.build/SourcePackages/checkouts/GRDB/.brot-quarantine-501");
+        let e = w.run(&p).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList, "{e:?}");
+        assert!(e.message.contains(".brot-quarantine-501"), "{}", e.message);
+    }
+
+    /// P25-TS03: every hard hazard stays `BROT505` (wrong-case ignore,
+    /// non-ignored repo, non-empty `worktrees/`, paused operation, paused or
+    /// erroring `reftable/`, unaccounted `modules/`, `--separate-git-dir`,
+    /// nested linked worktree).
+    #[test]
+    fn p25_ts03_nested_repo_hazards_stay_hard_brot505() {
+        // 1. Non-ignored and wrong-case ignore stay hard BROT505.
+        let w = swiftpm_world(&[], &[]);
+        w.fs.write("/Users/s/tmp/wt1/.BUILD/pkg/.git/HEAD", b"ref")
+            .dir("/Users/s/tmp/wt1/.BUILD/pkg/.git/objects")
+            .dir("/Users/s/tmp/wt1/.BUILD/pkg/.git/refs");
+        let e = w
+            .run(&ignored_worktree_plan("/Users/s/tmp/wt1", &[b".build/"]))
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(
+            e.details
+                .as_ref()
+                .unwrap()
+                .reasons
+                .contains(&"primary-repository".to_owned())
+        );
+
+        // 2. Non-empty `worktrees/` inside ignored repo -> hard BROT505 hazard.
+        let w = swiftpm_world(&[], &[]);
+        w.fs.write("/Users/s/tmp/wt1/.build/pkg/.git/HEAD", b"ref")
+            .dir("/Users/s/tmp/wt1/.build/pkg/.git/objects")
+            .dir("/Users/s/tmp/wt1/.build/pkg/.git/refs")
+            .write(
+                "/Users/s/tmp/wt1/.build/pkg/.git/worktrees/other/gitdir",
+                b"/elsewhere/.git\n",
+            );
+        let e = w
+            .run(&ignored_worktree_plan("/Users/s/tmp/wt1", &[b".build/"]))
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(e.message.contains("linked worktree"), "{}", e.message);
+        assert!(
+            e.details
+                .as_ref()
+                .unwrap()
+                .reasons
+                .contains(&"repository-hazard".to_owned())
+        );
+
+        // 3. Paused MERGE_HEAD inside ignored repo -> hard BROT505 hazard.
+        let w = swiftpm_world(&[], &[]);
+        w.fs.write("/Users/s/tmp/wt1/.build/pkg/.git/HEAD", b"ref")
+            .dir("/Users/s/tmp/wt1/.build/pkg/.git/objects")
+            .dir("/Users/s/tmp/wt1/.build/pkg/.git/refs")
+            .file("/Users/s/tmp/wt1/.build/pkg/.git/MERGE_HEAD");
+        let e = w
+            .run(&ignored_worktree_plan("/Users/s/tmp/wt1", &[b".build/"]))
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(e.message.contains("merge"), "{}", e.message);
+
+        // 4. Unaccounted repository inside `.git/modules/orphan` -> hard BROT505 hazard.
+        let w = swiftpm_world(&[], &[]);
+        w.fs.write("/Users/s/tmp/wt1/.build/pkg/.git/HEAD", b"ref")
+            .dir("/Users/s/tmp/wt1/.build/pkg/.git/objects")
+            .dir("/Users/s/tmp/wt1/.build/pkg/.git/refs")
+            .write(
+                "/Users/s/tmp/wt1/.build/pkg/.git/modules/orphan/HEAD",
+                b"ref",
+            );
+        let e = w
+            .run(&ignored_worktree_plan("/Users/s/tmp/wt1", &[b".build/"]))
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(e.message.contains("unaccounted"), "{}", e.message);
+
+        // 5. Paused reftable pseudo-ref -> hard BROT505 hazard; clean reftable -> BROT506.
+        let w = swiftpm_world(&[], &[]);
+        w.fs.write("/Users/s/tmp/wt1/.build/pkg/.git/HEAD", b"ref")
+            .dir("/Users/s/tmp/wt1/.build/pkg/.git/objects")
+            .dir("/Users/s/tmp/wt1/.build/pkg/.git/refs")
+            .dir("/Users/s/tmp/wt1/.build/pkg/.git/reftable");
+        w.run.on(
+            &["show-ref", "--exists", "REVERT_HEAD"],
+            crate::ports::GitOutput::ok(""),
+        );
+        w.run.on(
+            &["show-ref", "--exists"],
+            crate::ports::GitOutput {
+                end: crate::ports::GitEnd::Exit(2),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            },
+        );
+        let e = w
+            .run(&ignored_worktree_plan("/Users/s/tmp/wt1", &[b".build/"]))
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(e.message.contains("REVERT_HEAD"), "{}", e.message);
+
+        let w = swiftpm_world(&[], &[]);
+        w.fs.write("/Users/s/tmp/wt1/.build/pkg/.git/HEAD", b"ref")
+            .dir("/Users/s/tmp/wt1/.build/pkg/.git/objects")
+            .dir("/Users/s/tmp/wt1/.build/pkg/.git/refs")
+            .dir("/Users/s/tmp/wt1/.build/pkg/.git/reftable");
+        w.run.on(
+            &["show-ref", "--exists"],
+            crate::ports::GitOutput {
+                end: crate::ports::GitEnd::Exit(2),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            },
+        );
+        let r = w
+            .run(&ignored_worktree_plan("/Users/s/tmp/wt1", &[b".build/"]))
+            .unwrap();
+        assert_eq!(r.refusals[0].key, RefusalKey::IgnoredRepository);
+
+        // 6. `--separate-git-dir` inside `.build/` stays hard BROT505.
+        let w = swiftpm_world(
+            &[],
+            &[FakeRepo {
+                common_dir: PathBuf::from("/Users/s/sepdata"),
+                worktrees: vec![PathBuf::from("/Users/s/tmp/wt1/.build/sep")],
+                ..FakeRepo::default()
+            }],
+        );
+        w.fs.write("/Users/s/sepdata/HEAD", b"ref")
+            .dir("/Users/s/sepdata/objects")
+            .dir("/Users/s/sepdata/refs")
+            .write(
+                "/Users/s/tmp/wt1/.build/sep/.git",
+                b"gitdir: /Users/s/sepdata\n",
+            );
+        let e = w
+            .run(&ignored_worktree_plan("/Users/s/tmp/wt1", &[b".build/"]))
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(
+            e.details
+                .as_ref()
+                .unwrap()
+                .reasons
+                .contains(&"separate-git-dir".to_owned())
+        );
+    }
+
+    /// P25-TS03: a surviving sibling worktree whose `objects/info/alternates`
+    /// borrows from a nested repository refuses with hard `BROT505` naming the
+    /// borrower and giving an actionable hint (never `--force-agent`/`--override`).
+    #[test]
+    fn p25_ts03_surviving_sibling_alternates_borrower_refuses_hard_brot505() {
+        let w = swiftpm_world(&["/Users/s/tmp/wt2"], &[]);
+        w.fs.write(
+            "/Users/s/tmp/wt1/.build/SourcePackages/repositories/GRDB-abc/HEAD",
+            b"ref: refs/heads/main",
+        )
+        .dir("/Users/s/tmp/wt1/.build/SourcePackages/repositories/GRDB-abc/objects")
+        .dir("/Users/s/tmp/wt1/.build/SourcePackages/repositories/GRDB-abc/refs")
+        // Surviving sibling wt2 borrows from wt1's bare mirror!
+        .dir("/Users/s/tmp/wt2/.build/SourcePackages/checkouts/GRDB/.git/objects/info")
+        .write(
+            "/Users/s/tmp/wt2/.build/SourcePackages/checkouts/GRDB/.git/objects/info/alternates",
+            b"/Users/s/tmp/wt1/.build/SourcePackages/repositories/GRDB-abc/objects\n",
+        );
+        let p = ignored_worktree_plan("/Users/s/tmp/wt1", &[b".build/"]);
+        let e = w.run(&p).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList, "{e:?}");
+        assert!(e.message.contains("/Users/s/tmp/wt2"), "{}", e.message);
+        assert!(e.message.contains("alternates"), "{}", e.message);
+        let details = e.details.as_ref().expect("details");
+        assert!(details.reasons.contains(&"alternates-borrower".to_owned()));
+        let hint = e.hint.as_deref().expect("borrower hint");
+        assert!(hint.contains("batch") || hint.contains("first"), "{hint}");
+        assert!(!hint.contains("--override"), "{hint}");
+        assert!(!hint.contains("--force-agent"), "{hint}");
+
+        // When wt2 is assumed removed in a `--dry-run` batch, wt1 reaches BROT506
+        // and records wt2 in `assumed_batch_borrowers`.
+        let deny = DenyList::build(&w.env, &Config::default()).unwrap();
+        let ctx = SanityContext {
+            registered_peers: Vec::new(),
+            dry_run_assumed_removed: vec![PathBuf::from("/Users/s/tmp/wt2")],
+        };
+        let r = run_with_context(&p, &w.ports(), &deny, &ctx).unwrap();
+        assert_eq!(r.refusals[0].key, RefusalKey::IgnoredRepository);
+        assert_eq!(
+            r.assumed_batch_borrowers,
+            vec![PathBuf::from("/Users/s/tmp/wt2")]
+        );
+    }
+
+    /// P25-TS04: reversible directory plans (`quarantine`/`trash`) raise
+    /// `BROT506:nested-repository` ONLY for strictly nested clean repos; hazards
+    /// and root-is-repo and `--mode hard` stay hard `BROT505`.
+    #[test]
+    fn p25_ts04_directory_nested_repo_hazards_and_hard_mode_stay_brot505() {
+        let w = World::new();
+        w.fs.write("/Users/s/tmp/dir/nested/.git/HEAD", b"ref")
+            .dir("/Users/s/tmp/dir/nested/.git/objects")
+            .dir("/Users/s/tmp/dir/nested/.git/refs");
+        // Clean nested repo in quarantine/trash -> BROT506:nested-repository.
+        for p in [
+            plan(&["/Users/s/tmp/dir"]),
+            trash_plan(&["/Users/s/tmp/dir"]),
+        ] {
+            let r = w.run(&p).unwrap();
+            assert_eq!(r.refusals.len(), 1);
+            assert_eq!(r.refusals[0].key, RefusalKey::NestedRepository);
+        }
+        // `--mode hard` -> hard BROT505.
+        assert_eq!(
+            code(w.run(&hard_plan(&["/Users/s/tmp/dir"]))),
+            ErrorCode::DenyList
+        );
+        // Root IS the repo -> hard BROT505 even in quarantine/trash.
+        assert_eq!(
+            code(w.run(&plan(&["/Users/s/tmp/dir/nested"]))),
+            ErrorCode::DenyList
+        );
+        assert_eq!(
+            code(w.run(&trash_plan(&["/Users/s/tmp/dir/nested"]))),
+            ErrorCode::DenyList
+        );
+        // Add a paused merge hazard -> hard BROT505 even in quarantine!
+        w.fs.file("/Users/s/tmp/dir/nested/.git/MERGE_HEAD");
+        let e = w.run(&plan(&["/Users/s/tmp/dir"])).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(e.message.contains("merge"), "{}", e.message);
     }
 }

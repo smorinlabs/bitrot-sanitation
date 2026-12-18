@@ -607,7 +607,7 @@ mod tests {
             .unwrap();
             let report = SanityReport {
                 manifests: vec![(PathBuf::from("/w/job"), Some(m))],
-                refusals: Vec::new(),
+                ..SanityReport::default()
             };
             (plan, report)
         }
