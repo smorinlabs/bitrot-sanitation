@@ -1,0 +1,20 @@
+{
+  "conversationId": "00000000-0000-4000-8000-000000000001",
+  "rootConversationId": "00000000-0000-4000-8000-000000000001",
+  "cwd": "/Users/USER/src/demo",
+  "workspacePaths": ["/Users/USER/src/demo"],
+  "transcriptPath": "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl",
+  "hookEventName": "PostToolUse",
+  "stepIdx": 13,
+  "error": "",
+  "result": "Command exited with code 0.\n\nCommand output:\nhttps://github.com/acme/demo/pull/42\n",
+  "toolCall": {
+    "id": "toolu_agy_09",
+    "name": "run_command",
+    "args": {
+      "CommandLine": "gh pr create --title \"fix\" --body \"body\"",
+      "Cwd": "/Users/USER/src/demo",
+      "WaitMsBeforeAsync": 5000
+    }
+  }
+}

@@ -13,6 +13,27 @@ expression: snapshot(&c)
       "result": "ignored"
     }
   },
+  "PostToolUse.run-command-exit-nonzero.json": {
+    "event": "post-tool-use",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "antigravity",
+      "kind": {
+        "tool": {
+          "command": "git worktree add wt/x-fix -b x-fix",
+          "cwd": "/Users/USER/src/demo",
+          "failed": true,
+          "output": "fatal: invalid reference\n",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl"
+    }
+  },
   "PostToolUse.run-command-failed.json": {
     "event": "post-tool-use",
     "parsed": {
@@ -24,6 +45,27 @@ expression: snapshot(&c)
           "cwd": "/Users/USER/src/demo",
           "failed": true,
           "output": null,
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl"
+    }
+  },
+  "PostToolUse.run-command-pr.json": {
+    "event": "post-tool-use",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "antigravity",
+      "kind": {
+        "tool": {
+          "command": "gh pr create --title \"fix\" --body \"body\"",
+          "cwd": "/Users/USER/src/demo",
+          "failed": false,
+          "output": "https://github.com/acme/demo/pull/42\n",
           "tool": "shell"
         },
         "type": "tool-used"
@@ -53,6 +95,27 @@ expression: snapshot(&c)
       "session": "00000000-0000-4000-8000-000000000001",
       "subagent": null,
       "transcript": "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl"
+    }
+  },
+  "PostToolUse.subagent-worktree.json": {
+    "event": "post-tool-use",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "antigravity",
+      "kind": {
+        "tool": {
+          "command": "git worktree add wt/x-fix -b x-fix",
+          "cwd": "/Users/USER/src/demo",
+          "failed": false,
+          "output": "Preparing worktree (new branch 'x-fix')\n",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": "00000000-0000-4000-8000-000000000010",
+      "transcript": "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000010/.system_generated/logs/transcript.jsonl"
     }
   },
   "PostToolUse.write-file-append.json": {
@@ -181,6 +244,22 @@ expression: snapshot(&c)
       "transcript": null
     }
   },
+  "PreToolUse.subagent-run-command.json": {
+    "event": "pre-tool",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "antigravity",
+      "kind": {
+        "command": "git worktree add wt/x-fix -b x-fix",
+        "cwd": "/Users/USER/src/demo",
+        "type": "pre-tool-use"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": "00000000-0000-4000-8000-000000000010",
+      "transcript": "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000010/.system_generated/logs/transcript.jsonl"
+    }
+  },
   "SessionStart.json": {
     "event": "session-start",
     "parsed": {
@@ -194,6 +273,21 @@ expression: snapshot(&c)
       "session": "00000000-0000-4000-8000-000000000001",
       "subagent": null,
       "transcript": "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl"
+    }
+  },
+  "SessionStart.subagent.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "antigravity",
+      "kind": {
+        "source": "subagent",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": "00000000-0000-4000-8000-000000000010",
+      "transcript": "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000010/.system_generated/logs/transcript.jsonl"
     }
   },
   "SessionStart.workspace-paths.json": {
@@ -224,6 +318,21 @@ expression: snapshot(&c)
       "session": "00000000-0000-4000-8000-000000000001",
       "subagent": null,
       "transcript": "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl"
+    }
+  },
+  "Stop.subagent.json": {
+    "event": "stop",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "antigravity",
+      "kind": {
+        "reason": "NO_TOOL_CALL",
+        "type": "execution-ended"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": "00000000-0000-4000-8000-000000000010",
+      "transcript": "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000010/.system_generated/logs/transcript.jsonl"
     }
   }
 }
