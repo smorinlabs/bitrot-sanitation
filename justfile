@@ -23,11 +23,10 @@ test *options:
 test-slow:
     cargo nextest run --workspace --locked --run-ignored only -E 'test(/(^|::)slow::/)'
 
-# The `slow` class of the P05 test binaries only (the ubuntu CI leg runs it,
-# so Linux runs the P05 slow tests). No match is not a failure: the lanes add
-# these binaries.
+# The `slow` class of the consolidated P05 integration binary (Linux CI runs
+# it). Fails if zero tests match so a broken filter cannot silently pass.
 test-slow-p05 *options:
-    cargo nextest run --workspace --locked --run-ignored only --no-tests=warn {{options}} -E 'test(/(^|::)slow::/) & binary(/^(clean_|quarantine|p05_|git_run|contract_real_|doctor_recovery|doctor_assume_lost|fs_contract)/)'
+    cargo nextest run --workspace --locked --run-ignored only --no-tests=fail {{options}} -E 'test(/(^|::)slow::/) & binary(=p05)'
 
 test-live:
     cargo nextest run --workspace --locked --run-ignored only -E 'test(/(^|::)live::/)'

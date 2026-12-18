@@ -1,0 +1,27 @@
+---
+source: tests/integration/hook_adapters.rs
+expression: rendered
+---
+{
+  "claude-code": {
+    "hookSpecificOutput": {
+      "additionalContext": "1 tracked object",
+      "hookEventName": "PostCompact"
+    }
+  },
+  "codex": {
+    "hookSpecificOutput": {
+      "additionalContext": "1 tracked object",
+      "hookEventName": "PostCompact"
+    }
+  },
+  "muse": {
+    "hookSpecificOutput": {
+      "additionalContext": "1 tracked object",
+      "hookEventName": "PostCompact"
+    }
+  },
+  "opencode": {
+    "context": "1 tracked object"
+  }
+}

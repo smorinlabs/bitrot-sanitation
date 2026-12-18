@@ -120,7 +120,11 @@ if [ -n "${STUB_GIT_STDIN:-}" ]; then
 fi
 printf '%s' "${STUB_GIT_STDOUT:-}"
 if [ -n "${STUB_GIT_STDOUT_BYTES:-}" ]; then
-  head -c "$STUB_GIT_STDOUT_BYTES" /dev/zero | tr '\0' x
+  if command -v perl >/dev/null 2>&1; then
+    perl -e 'my $n = shift; my $b = "x" x 65536; while ($n >= 65536) { print $b; $n -= 65536; } print "x" x $n if $n > 0;' "$STUB_GIT_STDOUT_BYTES"
+  else
+    head -c "$STUB_GIT_STDOUT_BYTES" /dev/zero | tr '\0' x
+  fi
 fi
 printf '%s' "${STUB_GIT_STDERR:-}" >&2
 exit "${STUB_GIT_EXIT:-0}"

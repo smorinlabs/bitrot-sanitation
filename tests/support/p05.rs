@@ -1,10 +1,10 @@
-//! Helpers for the P05 integration tests (`tests/p05_*.rs`), which run the
+//! Helpers for the P05 integration tests (`tests/p05/`), which run the
 //! real binary end to end. Every run goes through [`Sandbox`]'s
 //! environment; a process a test leaves running is a [`Running`], which
 //! kills and reaps it (and any pid it was told about) when dropped.
 //!
-//! Declared from each P05 test file with
-//! `#[path = "support/p05.rs"] mod p05;` beside `mod support;`.
+//! Declared in `tests/p05/main.rs` as `mod p05_support;` and imported in
+//! P05 test modules as `use crate::p05_support as p05;`.
 #![allow(dead_code, reason = "each test crate uses a different subset")]
 #![allow(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
 

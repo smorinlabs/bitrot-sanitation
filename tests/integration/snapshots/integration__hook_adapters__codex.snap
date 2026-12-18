@@ -1,0 +1,326 @@
+---
+source: tests/integration/hook_adapters.rs
+expression: snapshot(&c)
+---
+{
+  "PostCompact.json": {
+    "event": "post-compact",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "type": "compacted"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.codex/sessions/2026/11/22/rollout-2026-11-22T00-00-00-000000000001.jsonl"
+    }
+  },
+  "PostToolUse.bash-cd.json": {
+    "event": "post-tool-use",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "tool": {
+          "command": "mkdir -p sub && cd sub && pwd",
+          "cwd": "/Users/USER/src/demo",
+          "failed": false,
+          "output": "/Users/USER/src/demo/sub\n",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "PostToolUse.bash-env.json": {
+    "event": "post-tool-use",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "tool": {
+          "command": "env | grep -i codex | cut -d= -f1",
+          "cwd": "/Users/USER/src/demo",
+          "failed": false,
+          "output": "CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS\nCODEX_CI\nCODEX_MANAGED_BY_NPM\nCODEX_MANAGED_PACKAGE_ROOT\nCODEX_SANDBOX\nCODEX_SANDBOX_NETWORK_DISABLED\nCODEX_SESSION_ID\nCODEX_THREAD_ID\nCODEX_TOOL_CALL_ID\nCODEX_VERSION\nOLDPWD\nPATH\nPWD\n__MISE_ORIG_PATH\n__MISE_ZSH_ACTIVATE_PATH\n",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "PostToolUse.bash-false.json": {
+    "event": "post-tool-use",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "tool": {
+          "command": "false",
+          "cwd": "/Users/USER/src/demo",
+          "failed": false,
+          "output": "",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "PostToolUse.bash-worktree.json": {
+    "event": "post-tool-use",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "tool": {
+          "command": "git worktree add wt/x-fix -b x-fix",
+          "cwd": "/Users/USER/src/demo",
+          "failed": false,
+          "output": "Preparing worktree (new branch 'x-fix')\nHEAD is now at 56f00b6 seed\n",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "PostToolUse.bash-write-create.json": {
+    "event": "post-tool-use",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "tool": {
+          "command": "printf '%s\\n' hi > notes.txt",
+          "cwd": "/Users/USER/src/demo",
+          "failed": false,
+          "output": "",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "PostToolUse.bash-write-update.json": {
+    "event": "post-tool-use",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "tool": {
+          "command": "printf '%s\\n' changed > existing.txt",
+          "cwd": "/Users/USER/src/demo",
+          "failed": false,
+          "output": "",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "PreToolUse.bash-worktree.json": {
+    "event": "pre-tool",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "command": "git worktree add wt/x-fix -b x-fix",
+        "cwd": "/Users/USER/src/demo",
+        "type": "pre-tool-use"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "SessionEnd.after-clear.json": {
+    "event": "session-end",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "reason": "other",
+        "type": "session-end"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000031",
+      "subagent": null,
+      "transcript": "/Users/USER/.codex/sessions/2026/11/26/rollout-2026-11-26T14-15-03-00000000-0000-4000-8000-000000000031.jsonl"
+    }
+  },
+  "SessionEnd.json": {
+    "event": "session-end",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "reason": "other",
+        "type": "session-end"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "SessionStart.clear.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "source": "clear",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000031",
+      "subagent": null,
+      "transcript": "/Users/USER/.codex/sessions/2026/11/26/rollout-2026-11-26T14-15-03-00000000-0000-4000-8000-000000000031.jsonl"
+    }
+  },
+  "SessionStart.compact.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "source": "compact",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.codex/sessions/2026/11/22/rollout-2026-11-22T00-00-00-000000000001.jsonl"
+    }
+  },
+  "SessionStart.fork.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "source": "fork",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000004",
+      "subagent": null,
+      "transcript": "/Users/USER/.codex/sessions/2026/11/22/rollout-2026-11-22T00-00-00-000000000004.jsonl"
+    }
+  },
+  "SessionStart.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "source": "startup",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "SessionStart.resume.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "source": "resume",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.codex/sessions/2026/11/22/rollout-2026-11-22T00-00-00-000000000001.jsonl"
+    }
+  },
+  "Stop.json": {
+    "event": "stop",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "SubagentStart.json": {
+    "event": "subagent-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "agent_type": "default",
+        "child": "00000000-0000-4000-8000-000000000003",
+        "type": "subagent-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.codex/sessions/2026/11/22/rollout-2026-11-22T00-00-00-000000000003.jsonl"
+    }
+  },
+  "SubagentStop.json": {
+    "event": "subagent-stop",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "child": "00000000-0000-4000-8000-000000000003",
+        "type": "subagent-stop"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.codex/sessions/2026/11/22/rollout-2026-11-22T00-00-00-000000000001.jsonl"
+    }
+  },
+  "UserPromptSubmit.json": {
+    "event": "user-prompt-submit",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "documented/PostToolUse.apply-patch.json": {
+    "event": "post-tool-use",
+    "parsed": {
+      "reason": {
+        "detail": "apply_patch",
+        "reason": "untracked-tool"
+      },
+      "result": "ignored"
+    }
+  }
+}

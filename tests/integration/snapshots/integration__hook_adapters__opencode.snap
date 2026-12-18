@@ -1,0 +1,479 @@
+---
+source: tests/integration/hook_adapters.rs
+expression: snapshot(&c)
+---
+{
+  "fork/session.hook.fork.json": {
+    "event": "session-forked",
+    "parsed": {
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "source": "fork",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "ses_FORK2000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "location.shutdown.json": {
+    "event": "location.shutdown",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "session.created.clear-root.json": {
+    "event": "session-created",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "opencode",
+      "kind": {
+        "source": "startup",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "ses_FAKE5000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "session.created.json": {
+    "event": "session-created",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "opencode",
+      "kind": {
+        "agent_type": "general",
+        "child": "ses_FAKE2000000000000000000000",
+        "type": "subagent-start"
+      },
+      "result": "event",
+      "session": "ses_FAKE1000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "session.execution.started.json": {
+    "event": "session.execution.started",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "session.execution.succeeded.json": {
+    "event": "execution-ended",
+    "parsed": {
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "reason": "succeeded",
+        "type": "execution-ended"
+      },
+      "result": "event",
+      "session": "ses_FAKE1000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "session.inbox.delivered.json": {
+    "event": "session.inbox.delivered",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "session.inbox.enqueued.json": {
+    "event": "session.inbox.enqueued",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "session.instructions.updated.json": {
+    "event": "session.instructions.updated",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "session.reasoning.ended.json": {
+    "event": "session.reasoning.ended",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "session.reasoning.started.json": {
+    "event": "session.reasoning.started",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "session.renamed.json": {
+    "event": "session.renamed",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "session.step.ended.json": {
+    "event": "session.step.ended",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "session.step.started.json": {
+    "event": "session.step.started",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "session.text.ended.json": {
+    "event": "session.text.ended",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "session.text.started.json": {
+    "event": "session.text.started",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "session.tool.called.json": {
+    "event": "session.tool.called",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "session.tool.input.ended.json": {
+    "event": "session.tool.input.ended",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "session.tool.input.started.json": {
+    "event": "session.tool.input.started",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "session.tool.success.json": {
+    "event": "session.tool.success",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "shell.create.before.json": {
+    "event": "shell.create.before",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "shell.created.json": {
+    "event": "shell.created",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "shell.exited.json": {
+    "event": "shell.exited",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
+  "tool.execute.after.shell-env.json": {
+    "event": "tool-after",
+    "parsed": {
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "tool": {
+          "command": "env | grep -E '^(MUSE|CODEX|CLAUDE|OPENCODE|BROT)[A-Z_]*(SESSION|THREAD)[A-Z_]*=' | sort",
+          "cwd": "/Users/USER/src/demo",
+          "failed": false,
+          "output": "OPENCODE_SESSION_ID=ses_FAKE1000000000000000000000\n",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "ses_FAKE1000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "tool.execute.after.shell-false.json": {
+    "event": "tool-after",
+    "parsed": {
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "tool": {
+          "command": "false",
+          "cwd": "/Users/USER/src/demo",
+          "failed": true,
+          "output": "(no output)",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "ses_FAKE1000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "tool.execute.after.shell-ls-subagent.json": {
+    "event": "tool-after",
+    "parsed": {
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "tool": {
+          "command": "ls",
+          "cwd": "/Users/USER/src/demo",
+          "failed": false,
+          "output": "existing.txt\nnotes.txt\nwt\n",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "ses_FAKE2000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "tool.execute.after.shell-worktree.json": {
+    "event": "tool-after",
+    "parsed": {
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "tool": {
+          "command": "git worktree add wt/x-fix -b x-fix",
+          "cwd": "/Users/USER/src/demo",
+          "failed": false,
+          "output": "Preparing worktree (new branch 'x-fix')\nHEAD is now at c2183f0 init\n",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "ses_FAKE1000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "tool.execute.after.subagent.json": {
+    "event": "tool-after",
+    "parsed": {
+      "reason": {
+        "detail": "subagent",
+        "reason": "untracked-tool"
+      },
+      "result": "ignored"
+    }
+  },
+  "tool.execute.after.write-create.json": {
+    "event": "tool-after",
+    "parsed": {
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "tool": {
+          "change": "unknown",
+          "path": {
+            "kind": "relative",
+            "path": "notes.txt"
+          },
+          "tool": "file-write"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "ses_FAKE1000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "tool.execute.after.write-update.json": {
+    "event": "tool-after",
+    "parsed": {
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "tool": {
+          "change": "unknown",
+          "path": {
+            "kind": "relative",
+            "path": "existing.txt"
+          },
+          "tool": "file-write"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "ses_FAKE1000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "tool.execute.before.shell-env.json": {
+    "event": "pre-tool",
+    "parsed": {
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "command": "env | grep -E '^(MUSE|CODEX|CLAUDE|OPENCODE|BROT)[A-Z_]*(SESSION|THREAD)[A-Z_]*=' | sort",
+        "cwd": "/Users/USER/src/demo",
+        "type": "pre-tool-use"
+      },
+      "result": "event",
+      "session": "ses_FAKE1000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "tool.execute.before.shell-false.json": {
+    "event": "pre-tool",
+    "parsed": {
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "command": "false",
+        "cwd": "/Users/USER/src/demo",
+        "type": "pre-tool-use"
+      },
+      "result": "event",
+      "session": "ses_FAKE1000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "tool.execute.before.shell-ls-subagent.json": {
+    "event": "pre-tool",
+    "parsed": {
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "command": "ls",
+        "cwd": "/Users/USER/src/demo",
+        "type": "pre-tool-use"
+      },
+      "result": "event",
+      "session": "ses_FAKE2000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "tool.execute.before.shell-worktree.json": {
+    "event": "pre-tool",
+    "parsed": {
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "command": "git worktree add wt/x-fix -b x-fix",
+        "cwd": "/Users/USER/src/demo",
+        "type": "pre-tool-use"
+      },
+      "result": "event",
+      "session": "ses_FAKE1000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "tool.execute.before.subagent.json": {
+    "event": "pre-tool",
+    "parsed": {
+      "reason": {
+        "detail": "subagent",
+        "reason": "untracked-tool"
+      },
+      "result": "ignored"
+    }
+  },
+  "tool.execute.before.write-create.json": {
+    "event": "pre-tool",
+    "parsed": {
+      "reason": {
+        "detail": "write",
+        "reason": "untracked-tool"
+      },
+      "result": "ignored"
+    }
+  },
+  "tool.execute.before.write-update.json": {
+    "event": "pre-tool",
+    "parsed": {
+      "reason": {
+        "detail": "write",
+        "reason": "untracked-tool"
+      },
+      "result": "ignored"
+    }
+  },
+  "vcs.branch.updated.json": {
+    "event": "vcs.branch.updated",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  }
+}
