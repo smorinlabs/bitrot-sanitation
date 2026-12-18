@@ -1400,8 +1400,9 @@ fn p21_ts01_ts02_post_compact_emits_envelopes_when_populated_and_empty_when_clea
         out
     };
 
-    // P21-TS02: with no related objects, post-compact emits empty stdout and
-    // still stamps last_event_at.
+    // P21-TS02: with no related objects, Claude Code post-compact emits empty
+    // stdout and stamps last_event_at without advancing last_fyi_at; then
+    // session-start(source="compact") emits empty stdout and stamps last_fyi_at.
     let empty_cc = run_hook(
         "claude-code",
         "post-compact",
@@ -1413,47 +1414,96 @@ fn p21_ts01_ts02_post_compact_emits_envelopes_when_populated_and_empty_when_clea
         String::from_utf8_lossy(&empty_cc.stdout)
     );
     let conn = Connection::open(&env.db).unwrap();
-    let last_event: Option<String> = conn
+    let (last_event, last_fyi): (Option<String>, Option<String>) = conn
         .query_row(
-            "SELECT last_event_at FROM sessions WHERE harness = 'claude-code' \
+            "SELECT last_event_at, last_fyi_at FROM sessions WHERE harness = 'claude-code' \
+             AND harness_session_id = '00000000-0000-4000-8000-000000000001'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(last_event.is_some(), "last_event_at must be stamped");
+    assert_eq!(
+        last_fyi, None,
+        "Claude Code post-compact must not stamp last_fyi_at"
+    );
+
+    let empty_cc_start = run_hook(
+        "claude-code",
+        "session-start",
+        &fixture("claude-code/SessionStart.compact.json"),
+    );
+    assert!(
+        empty_cc_start.stdout.is_empty(),
+        "empty scope must print nothing on SessionStart(compact): {}",
+        String::from_utf8_lossy(&empty_cc_start.stdout)
+    );
+    let last_fyi_after_empty_start: Option<String> = conn
+        .query_row(
+            "SELECT last_fyi_at FROM sessions WHERE harness = 'claude-code' \
              AND harness_session_id = '00000000-0000-4000-8000-000000000001'",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert!(last_event.is_some(), "last_event_at must be stamped");
+    assert!(
+        last_fyi_after_empty_start.is_some(),
+        "SessionStart(compact) must stamp last_fyi_at"
+    );
 
     // P21-TS01: register a file + open blocker per harness and verify the
-    // harness-native PostCompact / OpenCode context envelope on stdout.
+    // harness-native post-compaction context envelope on stdout:
+    // - Claude Code: PostCompact prints empty stdout (leaving last_fyi_at
+    //   unchanged), then SessionStart(source="compact") prints SessionStart envelope.
+    // - Codex, Muse: PostCompact prints PostCompact envelope.
+    // - OpenCode: post-compact prints {"context": ...}.
     let file = env.dir.join("scratch-p21.txt");
     std::fs::write(&file, "hi").unwrap();
-    let cases: [(&str, &str, Vec<u8>, bool); 4] = [
-        (
-            "claude-code",
-            "00000000-0000-4000-8000-000000000001",
-            fixture("claude-code/PostCompact.manual.json"),
-            false,
-        ),
-        (
-            "codex",
-            "00000000-0000-4000-8000-000000000001",
-            fixture("codex/PostCompact.json"),
-            false,
-        ),
-        (
-            "muse",
-            "00000000-0000-7000-8000-000000000031",
-            fixture("muse/PostCompact.manual.json"),
-            false,
-        ),
-        (
-            "opencode",
-            "ses_OC_COMPACT_1",
-            br#"{"data":{"sessionID":"ses_OC_COMPACT_1"}}"#.to_vec(),
-            true,
-        ),
+    struct CompactCase<'a> {
+        harness: &'a str,
+        sid: &'a str,
+        pc_payload: Vec<u8>,
+        cc_start_payload: Option<Vec<u8>>,
+        is_opencode: bool,
+    }
+    let cases = [
+        CompactCase {
+            harness: "claude-code",
+            sid: "00000000-0000-4000-8000-000000000001",
+            pc_payload: fixture("claude-code/PostCompact.manual.json"),
+            cc_start_payload: Some(fixture("claude-code/SessionStart.compact.json")),
+            is_opencode: false,
+        },
+        CompactCase {
+            harness: "codex",
+            sid: "00000000-0000-4000-8000-000000000001",
+            pc_payload: fixture("codex/PostCompact.json"),
+            cc_start_payload: None,
+            is_opencode: false,
+        },
+        CompactCase {
+            harness: "muse",
+            sid: "00000000-0000-7000-8000-000000000031",
+            pc_payload: fixture("muse/PostCompact.manual.json"),
+            cc_start_payload: None,
+            is_opencode: false,
+        },
+        CompactCase {
+            harness: "opencode",
+            sid: "ses_OC_COMPACT_1",
+            pc_payload: br#"{"data":{"sessionID":"ses_OC_COMPACT_1"}}"#.to_vec(),
+            cc_start_payload: None,
+            is_opencode: true,
+        },
     ];
-    for (harness, sid, payload, is_opencode) in cases {
+    for CompactCase {
+        harness,
+        sid,
+        pc_payload,
+        cc_start_payload,
+        is_opencode,
+    } in cases
+    {
         let session_flag = format!("{harness}:{sid}");
         env.cmd()
             .args([
@@ -1480,19 +1530,50 @@ fn p21_ts01_ts02_post_compact_emits_envelopes_when_populated_and_empty_when_clea
             .assert()
             .success();
 
-        let out = run_hook(harness, "post-compact", &payload);
+        let (out, want_event_name) = if let Some(start_payload) = cc_start_payload {
+            let fyi_before: Option<String> = conn
+                .query_row(
+                    "SELECT last_fyi_at FROM sessions WHERE harness = ?1 AND harness_session_id = ?2",
+                    [harness, sid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let pc_out = run_hook(harness, "post-compact", &pc_payload);
+            assert!(
+                pc_out.stdout.is_empty(),
+                "claude-code post-compact must emit empty stdout: {}",
+                String::from_utf8_lossy(&pc_out.stdout)
+            );
+            let fyi_after_pc: Option<String> = conn
+                .query_row(
+                    "SELECT last_fyi_at FROM sessions WHERE harness = ?1 AND harness_session_id = ?2",
+                    [harness, sid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                fyi_after_pc, fyi_before,
+                "claude-code post-compact must not advance last_fyi_at"
+            );
+            (
+                run_hook(harness, "session-start", &start_payload),
+                "SessionStart",
+            )
+        } else {
+            (
+                run_hook(harness, "post-compact", &pc_payload),
+                "PostCompact",
+            )
+        };
         let stdout = String::from_utf8(out.stdout).unwrap();
-        assert!(
-            !stdout.is_empty(),
-            "{harness} post-compact must emit context"
-        );
+        assert!(!stdout.is_empty(), "{harness} compaction must emit context");
         let doc: serde_json::Value = serde_json::from_str(&stdout)
             .unwrap_or_else(|e| panic!("{harness}: invalid JSON ({e}): {stdout:?}"));
         let text = if is_opencode {
             doc["context"].as_str().expect("opencode context string")
         } else {
             assert_eq!(
-                doc["hookSpecificOutput"]["hookEventName"], "PostCompact",
+                doc["hookSpecificOutput"]["hookEventName"], want_event_name,
                 "{harness}: {doc}"
             );
             doc["hookSpecificOutput"]["additionalContext"]
@@ -1541,10 +1622,25 @@ fn p21_ts03_post_compact_render_failure_skips_context_and_commits_last_event() {
     )
     .unwrap();
 
-    // `env.hook` already asserts exit 0, empty stderr, and empty stdout.
+    // First Claude Code fires PostCompact: does not render context, commits
+    // last_event_at, leaves last_fyi_at NULL, and writes no log line.
     env.hook(
         &["claude-code", "post-compact"],
         &fixture("claude-code/PostCompact.manual.json"),
+    );
+    assert!(env.log().is_empty(), "{:?}", env.log());
+    conn.execute(
+        "UPDATE sessions SET last_event_at = '2020-01-01T00:00:00.000Z' \
+         WHERE harness_session_id = '00000000-0000-4000-8000-000000000001'",
+        [],
+    )
+    .unwrap();
+
+    // Then Claude Code fires SessionStart(source="compact"): post-compact render
+    // fails open, skipping context and last_fyi_at while committing last_event_at.
+    env.hook(
+        &["claude-code", "session-start"],
+        &fixture("claude-code/SessionStart.compact.json"),
     );
 
     assert_eq!(
@@ -1552,6 +1648,7 @@ fn p21_ts03_post_compact_render_failure_skips_context_and_commits_last_event() {
         [
             row("claude-code", "session-start", "ok"),
             row("claude-code", "post-compact", "ok"),
+            row("claude-code", "session-start", "ok"),
         ]
     );
     let (last_event_at, last_fyi_at, event_session): (Option<String>, Option<String>, Option<i64>) =
@@ -1586,6 +1683,51 @@ fn p21_ts03_post_compact_render_failure_skips_context_and_commits_last_event() {
         "code only, no error message: {log:?}"
     );
     assert_clean(&log);
+
+    // Non-Claude-Code harnesses (e.g. Muse) still render on `post-compact` and
+    // keep the exact same fail-open behavior there.
+    let muse_env = Env::new("hook-p21-fail-open-muse").with_db();
+    muse_env.hook(
+        &["muse", "post-compact"],
+        &fixture("muse/PostCompact.manual.json"),
+    );
+    let mconn = Connection::open(&muse_env.db).unwrap();
+    mconn
+        .execute_batch(
+            "UPDATE sessions SET last_event_at = '2020-01-01T00:00:00.000Z', last_fyi_at = NULL \
+               WHERE harness = 'muse';
+             INSERT INTO objects (id, type, locator_key, locator_json, status, status_checked_at, \
+               status_reason, created_at, updated_at) VALUES (1, 'file', 'file:/x', '{}', 'blocked', \
+               't', 'r', 't', 't');
+             INSERT INTO action_log (ts, action, object_id, session_id, trust, hostname, machine_id, \
+               os_user, brot_version) SELECT 't', 'register', 1, id, 'hook', 'h', 'm', 'u', 'v' \
+               FROM sessions WHERE harness = 'muse';
+             INSERT INTO blockers (object_id, kind, condition, reference, state, created_at) \
+               VALUES (1, 'checked', 'from-a-future-version', 'x', 'open', 't');",
+        )
+        .unwrap();
+    muse_env.hook(
+        &["muse", "post-compact"],
+        &fixture("muse/PostCompact.manual.json"),
+    );
+    let (m_last_event, m_last_fyi): (Option<String>, Option<String>) = mconn
+        .query_row(
+            "SELECT last_event_at, last_fyi_at FROM sessions WHERE harness = 'muse'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_ne!(m_last_event.as_deref(), Some("2020-01-01T00:00:00.000Z"));
+    assert_eq!(m_last_fyi, None);
+    let mlog = muse_env.log();
+    assert_eq!(mlog.len(), 1, "{mlog:?}");
+    assert!(
+        mlog[0].contains("post-compact context was skipped"),
+        "{mlog:?}"
+    );
+    assert!(mlog[0].contains("outcome=\"ok\""), "{mlog:?}");
+    assert!(!mlog[0].contains("from-a-future-version"), "{mlog:?}");
+    assert_clean(&mlog);
 }
 
 #[test]

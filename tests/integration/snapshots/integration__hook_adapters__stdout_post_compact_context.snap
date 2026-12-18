@@ -6,7 +6,7 @@ expression: rendered
   "claude-code": {
     "hookSpecificOutput": {
       "additionalContext": "1 tracked object",
-      "hookEventName": "PostCompact"
+      "hookEventName": "SessionStart"
     }
   },
   "codex": {
