@@ -7,7 +7,9 @@ use crate::render::row;
 
 use bitrot_sanitation_core::clean::AreaKind;
 use bitrot_sanitation_core::model::ObjectId;
-use bitrot_sanitation_core::service::{HeldItem, PurgeReport, PurgeRequest, Restored, Services};
+use bitrot_sanitation_core::service::{
+    PurgeReport, PurgeRequest, QuarantineList, Restored, Services,
+};
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 
 use crate::commands::{Call, QuarantineCmd};
@@ -75,11 +77,11 @@ pub(crate) fn restored_table(r: &Restored, out: &mut dyn Write) -> io::Result<()
 }
 
 /// `quarantine list`, as a table.
-pub(crate) fn held_table(items: &[HeldItem], out: &mut dyn Write) -> io::Result<()> {
-    if items.is_empty() {
+pub(crate) fn held_table(list: &QuarantineList, out: &mut dyn Write) -> io::Result<()> {
+    if list.held.is_empty() && list.backup_refs.is_empty() {
         return row!(out, "nothing is held in quarantine");
     }
-    items.iter().try_for_each(|i| {
+    for i in &list.held {
         let area = match i.area {
             AreaKind::Central => "central area",
             AreaKind::BesideItem => "beside-item area",
@@ -90,8 +92,24 @@ pub(crate) fn held_table(items: &[HeldItem], out: &mut dyn Write) -> io::Result<
             i.object,
             i.original_path,
             i.quarantine_path
-        )
-    })
+        )?;
+    }
+    if !list.backup_refs.is_empty() {
+        row!(out, "backup refs:")?;
+        for b in &list.backup_refs {
+            row!(
+                out,
+                "  {}  {}  {} -> {}  (age {}, restore: {})",
+                b.object,
+                b.repo,
+                b.ref_name,
+                b.sha,
+                b.age,
+                b.restore_command
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// `quarantine purge`, as a table.
@@ -100,13 +118,30 @@ pub(crate) fn purge_table(r: &PurgeReport, out: &mut dyn Write) -> io::Result<()
     for i in &r.purged {
         row!(out, "{} {verb} {}", i.object, i.quarantine_path)?;
     }
+    for b in &r.purged_backup_refs {
+        match &b.note {
+            Some(note) => row!(
+                out,
+                "{} {verb} backup ref {} ({note})",
+                b.object,
+                b.ref_name
+            )?,
+            None => row!(
+                out,
+                "{} {verb} backup ref {} -> {}",
+                b.object,
+                b.ref_name,
+                b.sha
+            )?,
+        }
+    }
     for (id, code, why) in &r.skipped {
         row!(out, "{id} skipped {code}: {why}")?;
     }
     for p in &r.left {
         row!(out, "left for a person: {}", p.display())?;
     }
-    if r.purged.is_empty() && r.skipped.is_empty() {
+    if r.purged.is_empty() && r.purged_backup_refs.is_empty() && r.skipped.is_empty() {
         row!(out, "nothing to purge")?;
     }
     Ok(())

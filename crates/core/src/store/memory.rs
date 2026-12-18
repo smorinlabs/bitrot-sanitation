@@ -13,12 +13,12 @@ use super::{
 };
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState,
-    CLAIM_PRIOR_STATUSES, ClaimRow, Harness, HookEventRow, Liveness, NewBlocker, NewObject,
-    NewQuarantineItem, NoteRow, ObjectCommands, ObjectId, ObjectLinkRow, ObjectRow,
-    QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState, RegistrationId,
-    RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
-    StartSource, StatusUpdate,
+    Action, ActionId, ActionRow, BackupRefId, BackupRefRow, BackupRefState, BlockerId, BlockerKind,
+    BlockerRow, BlockerState, CLAIM_PRIOR_STATUSES, ClaimRow, Harness, HookEventRow, Liveness,
+    NewBackupRef, NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands, ObjectId,
+    ObjectLinkRow, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState,
+    RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess,
+    SessionRow, Source, StartSource, StatusUpdate,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -37,6 +37,8 @@ struct State {
     claims: Vec<ClaimRow>,
     /// `quarantine_items`, in ID order.
     quarantine: Vec<QuarantineRow>,
+    /// `backup_refs`, in ID order.
+    backup_refs: Vec<BackupRefRow>,
     /// `session_links.created_at`, by `(src, dst, kind)`; the row type does
     /// not carry it.
     link_times: std::collections::BTreeMap<(SessionId, SessionId, String), String>,
@@ -107,6 +109,23 @@ impl State {
             Some(s) if !self.sessions.iter().any(|row| row.id == s) => Err(constraint(FOREIGN_KEY)),
             _ => Ok(()),
         }
+    }
+
+    /// The nullable `REFERENCES quarantine_items(id)` check SQLite applies.
+    fn require_quarantine_item(&self, id: Option<QuarantineItemId>) -> StoreResult<()> {
+        match id {
+            Some(q) if !self.quarantine.iter().any(|row| row.id == q) => {
+                Err(constraint(FOREIGN_KEY))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn backup_ref_mut(&mut self, id: BackupRefId) -> StoreResult<&mut BackupRefRow> {
+        self.backup_refs
+            .iter_mut()
+            .find(|b| b.id == id)
+            .ok_or_else(|| constraint(format!("no backup ref {id}")))
     }
 }
 
@@ -385,6 +404,44 @@ impl StoreRead for State {
             .actions
             .iter()
             .any(|a| a.object_id == Some(object) && a.action == Action::Override))
+    }
+
+    fn backup_ref(&self, id: BackupRefId) -> StoreResult<Option<BackupRefRow>> {
+        Ok(self.backup_refs.iter().find(|b| b.id == id).cloned())
+    }
+
+    fn backup_refs(&self, states: &[BackupRefState]) -> StoreResult<Vec<BackupRefRow>> {
+        Ok(self
+            .backup_refs
+            .iter()
+            .filter(|b| states.is_empty() || states.contains(&b.state))
+            .cloned()
+            .collect())
+    }
+
+    fn backup_refs_for_object(
+        &self,
+        object: ObjectId,
+        states: &[BackupRefState],
+    ) -> StoreResult<Vec<BackupRefRow>> {
+        Ok(self
+            .backup_refs
+            .iter()
+            .filter(|b| b.object_id == object && (states.is_empty() || states.contains(&b.state)))
+            .cloned()
+            .collect())
+    }
+
+    fn backup_refs_for_quarantine_item(
+        &self,
+        item: QuarantineItemId,
+    ) -> StoreResult<Vec<BackupRefRow>> {
+        Ok(self
+            .backup_refs
+            .iter()
+            .filter(|b| b.quarantine_item_id == Some(item))
+            .cloned()
+            .collect())
     }
 }
 
@@ -868,6 +925,39 @@ impl StoreTx for State {
                 q.closed_at = Some(at.to_owned());
             }
             QuarantineState::Pending => {}
+        }
+        Ok(())
+    }
+
+    fn insert_backup_ref(&mut self, item: &NewBackupRef) -> StoreResult<BackupRefId> {
+        self.require_object(item.object_id)?;
+        self.require_quarantine_item(item.quarantine_item_id)?;
+        let id = BackupRefId(next_id(self.backup_refs.iter().map(|b| b.id.0)));
+        self.backup_refs.push(BackupRefRow {
+            id,
+            object_id: item.object_id,
+            quarantine_item_id: item.quarantine_item_id,
+            repo_common_dir: item.repo_common_dir.clone(),
+            ref_name: item.ref_name.clone(),
+            sha: item.sha.clone(),
+            created_at: item.now.clone(),
+            state: BackupRefState::Held,
+            closed_at: None,
+        });
+        Ok(id)
+    }
+
+    fn set_backup_ref_state(
+        &mut self,
+        id: BackupRefId,
+        state: BackupRefState,
+        at: &str,
+    ) -> StoreResult<()> {
+        let b = self.backup_ref_mut(id)?;
+        b.state = state;
+        match state {
+            BackupRefState::Held => b.closed_at = None,
+            BackupRefState::Restored | BackupRefState::Purged => b.closed_at = Some(at.to_owned()),
         }
         Ok(())
     }

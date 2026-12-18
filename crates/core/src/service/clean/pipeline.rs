@@ -25,8 +25,8 @@ use crate::config::DeleteMode;
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    BlockerId, BlockerState, NewQuarantineItem, ObjectId, ObjectRow, QuarantineItemId,
-    QuarantineState, Source, Status,
+    BlockerId, BlockerState, NewBackupRef, NewQuarantineItem, ObjectId, ObjectRow,
+    QuarantineItemId, QuarantineState, Source, Status,
 };
 use crate::ports::{
     BranchPrInfo, CleanPorts, EvalPorts, ForgeEffects, ForgeFailure, FsAtPort, GitRunPort,
@@ -412,6 +412,24 @@ impl Run<'_, '_> {
             commands: &row.commands,
         };
         let machine_id = store::read(svc.store, |r| r.machine_id())?;
+        // Explicit `--mode archive` on a stale worktree entry refuses `BROT503`:
+        // there is no directory on disk to archive. Default or configured
+        // `archive` falls back cleanly to `backup-ref` in `removal`.
+        if self.req.mode == Some(DeleteMode::Archive)
+            && t.key() == "worktree"
+            && fresh.check.stale_entry
+        {
+            let path = stored
+                .fields
+                .get("path")
+                .map_or(stored.key.as_str(), String::as_str);
+            return Err(not_cleanable(format!(
+                "cannot archive {path}: the worktree directory is missing"
+            ))
+            .with_hint(format!(
+                "clean without --mode archive (or with --mode backup-ref) to remove the stale entry: brot object clean {id}"
+            )));
+        }
         let plan = t.plan_clean(
             &view,
             mode.unwrap_or(DeleteMode::Quarantine),
@@ -926,9 +944,32 @@ impl Run<'_, '_> {
         let detail = Value::Object(detail);
         ports.checkpoints.reach(Checkpoint::BeforeFinish);
         let now = self.svc.now();
+        let new_backup_refs: Vec<NewBackupRef> = p
+            .approved
+            .plan
+            .git
+            .as_ref()
+            .map(|g| {
+                let common = g.common_dir.display().to_string();
+                p.approved
+                    .plan
+                    .backup_refs
+                    .iter()
+                    .map(|r| NewBackupRef {
+                        object_id: id,
+                        quarantine_item_id: None,
+                        repo_common_dir: common.clone(),
+                        ref_name: r.name.clone(),
+                        sha: r.target.clone(),
+                        now: now.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         store::write(self.svc.store, |tx| {
             let actor = self.svc.actor(tx, self.caller, &now)?;
-            self.svc.finish_tx(tx, actor, id, end, &detail, &now)
+            self.svc
+                .finish_tx(tx, actor, id, end, &detail, &new_backup_refs, &now)
         })?;
         ports.checkpoints.reach(Checkpoint::AfterFinish);
         let exit = outcome.exit.or_else(|| {

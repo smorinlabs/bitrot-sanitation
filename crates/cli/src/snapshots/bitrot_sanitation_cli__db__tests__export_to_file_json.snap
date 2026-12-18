@@ -2,4 +2,4 @@
 source: crates/cli/src/db.rs
 expression: "h.ok(&[\"brot\", \"db\", \"export\", \"--output-file\", \"/x/e.json\", \"--json\"])"
 ---
-{"export":{"path":"/x/e.json","rows":{"action_log":5,"blockers":0,"clean_claims":0,"hook_events":0,"meta":1,"notes":0,"object_links":0,"objects":3,"quarantine_items":0,"registrations":3,"session_links":0,"sessions":0}}}
+{"export":{"path":"/x/e.json","rows":{"action_log":5,"backup_refs":0,"blockers":0,"clean_claims":0,"hook_events":0,"meta":1,"notes":0,"object_links":0,"objects":3,"quarantine_items":0,"registrations":3,"session_links":0,"sessions":0}}}

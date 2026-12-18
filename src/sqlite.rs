@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bitrot_sanitation_core::model::{
-    Action, ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, ClaimRow, Harness,
-    HookEventRow, Liveness, NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands,
-    ObjectId, ObjectLinkRow, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow,
-    QuarantineState, RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow,
-    SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
+    Action, ActionId, ActionRow, BackupRefId, BackupRefRow, BackupRefState, BlockerId, BlockerRow,
+    BlockerState, ClaimRow, Harness, HookEventRow, Liveness, NewBackupRef, NewBlocker, NewObject,
+    NewQuarantineItem, NoteRow, ObjectCommands, ObjectId, ObjectLinkRow, ObjectRow,
+    QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState, RegistrationId,
+    RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
+    StartSource, StatusUpdate,
 };
 use bitrot_sanitation_core::store::{
     HookEventStats, RegistrationStats, Store, StoreRead, StoreResult, StoreTx, claim_taken,
@@ -59,21 +60,23 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!("migrations/005_action_log_action_id.sql")),
         M::up(include_str!("migrations/006_antigravity_harness.sql")).foreign_key_check(),
         M::up(include_str!("migrations/007_soft_delete_modes.sql")).foreign_key_check(),
+        M::up(include_str!("migrations/008_backup_refs.sql")),
     ])
 }
 
 /// The schema version this binary migrates to.
 #[must_use]
 pub const fn latest_version() -> usize {
-    7
+    8
 }
 
 /// The oldest schema version whose rows fit the latest unchanged:
 /// migrations 2, 3 and 5 add only a trigger and indexes, migration 4 adds a
 /// table and nullable columns, migration 6 only widens `sessions.harness`
-/// to accept `antigravity`, and migration 7 only widens `clean_claims.mode`
-/// to accept `archive`, `backup-ref`, and `close`, so an export from v1 to
-/// v6 imports as it is.
+/// to accept `antigravity`, migration 7 only widens `clean_claims.mode`
+/// to accept `archive`, `backup-ref`, and `close`, and migration 8 only
+/// adds the `backup_refs` table, so an export from v1 to v7 imports as it
+/// is.
 pub const ROWS_FIT_FROM: i64 = 1;
 
 fn db_error(e: &rusqlite::Error) -> BrotError {
@@ -592,6 +595,23 @@ fn quarantine_row(r: &Row<'_>) -> rusqlite::Result<QuarantineRow> {
         verified_at: r.get(11)?,
         destroy_started_at: r.get(12)?,
         restore_started_at: r.get(13)?,
+    })
+}
+
+const BACKUP_REF_COLS: &str = "id, object_id, quarantine_item_id, repo_common_dir, ref_name, sha, \
+     created_at, state, closed_at";
+
+fn backup_ref_row(r: &Row<'_>) -> rusqlite::Result<BackupRefRow> {
+    Ok(BackupRefRow {
+        id: BackupRefId(r.get(0)?),
+        object_id: ObjectId(r.get(1)?),
+        quarantine_item_id: r.get::<_, Option<i64>>(2)?.map(QuarantineItemId),
+        repo_common_dir: r.get(3)?,
+        ref_name: r.get(4)?,
+        sha: r.get(5)?,
+        created_at: r.get(6)?,
+        state: parsed(r, 7)?,
+        closed_at: r.get(8)?,
     })
 }
 
@@ -1150,6 +1170,62 @@ impl StoreRead for Db<'_> {
             )?
             .is_some())
     }
+
+    fn backup_ref(&self, id: BackupRefId) -> StoreResult<Option<BackupRefRow>> {
+        self.one(
+            &format!("SELECT {BACKUP_REF_COLS} FROM backup_refs WHERE id = ?1"),
+            [id.0],
+            backup_ref_row,
+        )
+    }
+
+    fn backup_refs(&self, states: &[BackupRefState]) -> StoreResult<Vec<BackupRefRow>> {
+        let wanted = serde_json::to_string(&states.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+            .map_err(|e| BrotError::new(ErrorCode::Unexpected, e.to_string()))?;
+        self.all(
+            &format!(
+                "SELECT {BACKUP_REF_COLS} FROM backup_refs \
+                 WHERE json_array_length(?1) = 0 \
+                    OR state IN (SELECT value FROM json_each(?1)) ORDER BY id"
+            ),
+            [wanted],
+            backup_ref_row,
+        )
+    }
+
+    fn backup_refs_for_object(
+        &self,
+        object: ObjectId,
+        states: &[BackupRefState],
+    ) -> StoreResult<Vec<BackupRefRow>> {
+        let wanted = serde_json::to_string(&states.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+            .map_err(|e| BrotError::new(ErrorCode::Unexpected, e.to_string()))?;
+        self.all(
+            &format!(
+                "SELECT {BACKUP_REF_COLS} FROM backup_refs \
+                 WHERE object_id = ?1 \
+                   AND (json_array_length(?2) = 0 \
+                        OR state IN (SELECT value FROM json_each(?2))) \
+                 ORDER BY id"
+            ),
+            params![object.0, wanted],
+            backup_ref_row,
+        )
+    }
+
+    fn backup_refs_for_quarantine_item(
+        &self,
+        item: QuarantineItemId,
+    ) -> StoreResult<Vec<BackupRefRow>> {
+        self.all(
+            &format!(
+                "SELECT {BACKUP_REF_COLS} FROM backup_refs \
+                 WHERE quarantine_item_id = ?1 ORDER BY id"
+            ),
+            [item.0],
+            backup_ref_row,
+        )
+    }
 }
 
 impl StoreTx for Db<'_> {
@@ -1592,6 +1668,40 @@ impl StoreTx for Db<'_> {
             || live_row_taken(row.object_id),
         )?;
         one_row(n, || format!("no quarantine item {id}"))
+    }
+
+    fn insert_backup_ref(&mut self, item: &NewBackupRef) -> StoreResult<BackupRefId> {
+        self.insert(
+            "INSERT INTO backup_refs (object_id, quarantine_item_id, repo_common_dir, ref_name, \
+             sha, created_at, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'held')",
+            params![
+                item.object_id.0,
+                item.quarantine_item_id.map(|q| q.0),
+                item.repo_common_dir,
+                item.ref_name,
+                item.sha,
+                item.now,
+            ],
+        )
+        .map(BackupRefId)
+    }
+
+    fn set_backup_ref_state(
+        &mut self,
+        id: BackupRefId,
+        state: BackupRefState,
+        at: &str,
+    ) -> StoreResult<()> {
+        let sql = match state {
+            BackupRefState::Held => {
+                "UPDATE backup_refs SET state = ?2, closed_at = NULL WHERE id = ?1 AND ?3 = ?3"
+            }
+            BackupRefState::Restored | BackupRefState::Purged => {
+                "UPDATE backup_refs SET state = ?2, closed_at = ?3 WHERE id = ?1"
+            }
+        };
+        let n = self.exec(sql, params![id.0, state.as_str(), at])?;
+        one_row(n, || format!("no backup ref {id}"))
     }
 }
 

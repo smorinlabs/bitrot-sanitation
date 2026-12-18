@@ -16,11 +16,12 @@ pub use memory::InMemoryStore;
 use crate::dbio::{Snapshot, Tables};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, ActionId, ActionRow, BlockerId, BlockerRow, BlockerState, ClaimRow, Harness,
-    HookEventRow, Liveness, NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands,
-    ObjectId, ObjectLinkRow, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow,
-    QuarantineState, RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow,
-    SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
+    Action, ActionId, ActionRow, BackupRefId, BackupRefRow, BackupRefState, BlockerId, BlockerRow,
+    BlockerState, ClaimRow, Harness, HookEventRow, Liveness, NewBackupRef, NewBlocker, NewObject,
+    NewQuarantineItem, NoteRow, ObjectCommands, ObjectId, ObjectLinkRow, ObjectRow,
+    QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState, RegistrationId,
+    RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
+    StartSource, StatusUpdate,
 };
 
 /// Action kinds that do not relate a session to an object by intent, so
@@ -265,6 +266,39 @@ pub trait StoreRead {
     /// # Errors
     /// Storage failure.
     fn has_override(&self, object: ObjectId) -> StoreResult<bool>;
+
+    /// One `backup_refs` row (design §3.2, migration 8).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn backup_ref(&self, id: BackupRefId) -> StoreResult<Option<BackupRefRow>>;
+
+    /// `backup_refs` rows in any of `states` (every row when `states` is
+    /// empty), ordered by ID.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn backup_refs(&self, states: &[BackupRefState]) -> StoreResult<Vec<BackupRefRow>>;
+
+    /// `backup_refs` rows for one object in any of `states` (every state
+    /// when `states` is empty), ordered by ID.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn backup_refs_for_object(
+        &self,
+        object: ObjectId,
+        states: &[BackupRefState],
+    ) -> StoreResult<Vec<BackupRefRow>>;
+
+    /// `backup_refs` rows linked to one `quarantine_items` row, ordered by ID.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn backup_refs_for_quarantine_item(
+        &self,
+        item: QuarantineItemId,
+    ) -> StoreResult<Vec<BackupRefRow>>;
 }
 
 /// Writes, inside one write transaction. No primitive changes an
@@ -522,6 +556,25 @@ pub trait StoreTx: StoreRead {
         &mut self,
         id: QuarantineItemId,
         state: QuarantineState,
+        at: &str,
+    ) -> StoreResult<()>;
+
+    /// Insert a `held` `backup_refs` row (design §3.2, migration 8).
+    ///
+    /// # Errors
+    /// Foreign-key violation (unknown object or quarantine item), or
+    /// storage failure.
+    fn insert_backup_ref(&mut self, item: &NewBackupRef) -> StoreResult<BackupRefId>;
+
+    /// Move a `backup_refs` row to `state` at `at`: `restored` and `purged`
+    /// write `closed_at`; `held` clears `closed_at`.
+    ///
+    /// # Errors
+    /// No such row, or storage failure.
+    fn set_backup_ref_state(
+        &mut self,
+        id: BackupRefId,
+        state: BackupRefState,
         at: &str,
     ) -> StoreResult<()>;
 }

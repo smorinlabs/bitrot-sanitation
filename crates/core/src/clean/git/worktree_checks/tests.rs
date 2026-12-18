@@ -560,7 +560,7 @@ fn t13_the_live_plan_backs_up_head_and_private_refs_in_the_worktree_then_removes
     assert_eq!(p.backup_refs, refs);
     assert_eq!(p.roots.len(), 1);
     assert!(!p.roots[0].must_be_absent);
-    assert_eq!(p.mode, None);
+    assert_eq!(p.mode, Some(crate::config::DeleteMode::BackupRef));
     assert!(p.captures.is_empty());
     let g = p.git.unwrap();
     assert_eq!(g.common_dir, PathBuf::from(COMMON));

@@ -309,7 +309,7 @@ impl World {
                 if let Some(end) = outcome.end {
                     store::write(&self.store, |tx| {
                         let actor = svc.actor(tx, &human(), &now)?;
-                        svc.finish_tx(tx, actor, id, end, &outcome.detail, &now)
+                        svc.finish_tx(tx, actor, id, end, &outcome.detail, &[], &now)
                     })
                     .unwrap();
                 }
@@ -475,8 +475,8 @@ fn ts05_a_same_volume_item_is_renamed_into_the_central_area() {
     assert_eq!(renames.len(), 1, "one exclusive rename");
     assert_eq!(w.object(id).status, Status::Quarantined);
     let list = w.svc().quarantine_list(&w.ports()).unwrap();
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0].area, AreaKind::Central);
+    assert_eq!(list.held.len(), 1);
+    assert_eq!(list.held[0].area, AreaKind::Central);
 }
 
 /// P05-TS05: `record.json` is written and flushed, with its directory,
@@ -799,7 +799,7 @@ fn ts05_another_volume_is_held_beside_the_item() {
     );
     assert!(!w.exists(format!("/db/quarantine/{MID}")));
     assert_eq!(
-        w.svc().quarantine_list(&w.ports()).unwrap()[0].area,
+        w.svc().quarantine_list(&w.ports()).unwrap().held[0].area,
         AreaKind::BesideItem
     );
     assert_eq!(
@@ -1559,7 +1559,7 @@ fn ts19_hard_leaves_no_held_row() {
     assert_eq!(w.row(QuarantineItemId(1)).state, QuarantineState::Purged);
     assert_eq!(w.object(id).status, Status::Cleaned);
     assert!(!w.exists("/w/f.txt"));
-    assert!(w.svc().quarantine_list(&w.ports()).unwrap().is_empty());
+    assert!(w.svc().quarantine_list(&w.ports()).unwrap().held.is_empty());
 }
 
 /// P05-TS19: `trash` moves the item to the Trash with `effect_started_at`
@@ -2340,4 +2340,176 @@ fn read(fs: &FakeFs, p: impl AsRef<Path>) -> Vec<u8> {
 
 fn flags(fs: &FakeFs, p: impl AsRef<Path>) -> u32 {
     entry(fs, p.as_ref()).flags
+}
+
+/// P28-TS04 (fake level): `quarantine_list` computes ages and restore commands
+/// for held backup refs; `quarantine_purge` requires consent even when only
+/// standalone backup refs match, previews linked + standalone refs in
+/// `--dry-run`, respects retention window, and handles missing repo / absent
+/// ref / SHA mismatch gracefully without aborting sibling rows.
+#[test]
+fn p28_backup_refs_list_age_and_retention_purge() {
+    use crate::model::NewBackupRef;
+    use crate::ports::GitOutput;
+
+    let w = World::new();
+    w.fs.dir("/repo-ok/.git").write("/w/a.txt", b"a");
+    let obj_a = w.register("file", "/w/a.txt");
+    let obj_b = w.register("file", "/w/b.txt");
+    let obj_c = w.register("file", "/w/c.txt");
+
+    // Clean `obj_a` into quarantine so we can attach a linked backup ref.
+    w.clean(obj_a, DeleteMode::Quarantine).unwrap();
+    let q_id = w.live(obj_a).unwrap().id;
+    let created = format_ts(w.clock.now());
+    let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let sha_c = "cccccccccccccccccccccccccccccccccccccccc";
+
+    store::write(&w.store, |tx| {
+        tx.insert_backup_ref(&NewBackupRef {
+            object_id: obj_a,
+            quarantine_item_id: Some(q_id),
+            repo_common_dir: "/repo-ok/.git".to_owned(),
+            ref_name: format!("refs/brot/backup/{}/1", obj_a.0),
+            sha: sha_a.to_owned(),
+            now: created.clone(),
+        })?;
+        tx.insert_backup_ref(&NewBackupRef {
+            object_id: obj_b,
+            quarantine_item_id: None,
+            repo_common_dir: "/repo-missing/.git".to_owned(),
+            ref_name: format!("refs/brot/backup/{}/1", obj_b.0),
+            sha: sha_b.to_owned(),
+            now: created.clone(),
+        })?;
+        tx.insert_backup_ref(&NewBackupRef {
+            object_id: obj_c,
+            quarantine_item_id: None,
+            repo_common_dir: "/repo-ok/.git".to_owned(),
+            ref_name: format!("refs/brot/backup/{}/1", obj_c.0),
+            sha: sha_c.to_owned(),
+            now: created.clone(),
+        })?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Advance clock by 3 hours -> age should read "3h".
+    w.clock.advance(jiff::SignedDuration::from_hours(3));
+    let listed = w.svc().quarantine_list(&w.ports()).unwrap();
+    assert_eq!(listed.held.len(), 1);
+    assert_eq!(listed.backup_refs.len(), 3);
+    assert_eq!(listed.backup_refs[0].age, "3h");
+    assert_eq!(
+        listed.backup_refs[0].restore_command,
+        format!("brot object restore {obj_a}")
+    );
+    assert_eq!(listed.backup_refs[0].quarantine_item, Some(q_id));
+    assert_eq!(listed.backup_refs[1].quarantine_item, None);
+
+    // Consent check: `--no-input` without `--yes` refuses when targeting a
+    // standalone backup ref.
+    let no_consent = w
+        .svc()
+        .quarantine_purge(
+            &human(),
+            &PurgeRequest {
+                older_than: None,
+                dry_run: false,
+                yes: false,
+                no_input: true,
+                stdin_tty: false,
+                ids: &[obj_b],
+                retention: jiff::SignedDuration::from_hours(14 * 24),
+                confirm: &|_| panic!("no prompt"),
+            },
+            &w.ports(),
+        )
+        .unwrap_err();
+    assert_eq!(no_consent.code, ErrorCode::ConsentUnavailable);
+
+    // Dry-run past 1h previews both the linked and standalone backup refs.
+    let dry = w
+        .svc()
+        .quarantine_purge(
+            &human(),
+            &PurgeRequest {
+                older_than: Some(jiff::SignedDuration::from_hours(1)),
+                dry_run: true,
+                yes: false,
+                no_input: true,
+                stdin_tty: false,
+                ids: &[],
+                retention: jiff::SignedDuration::from_hours(14 * 24),
+                confirm: &|_| panic!("no prompt"),
+            },
+            &w.ports(),
+        )
+        .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.purged.len(), 1);
+    assert_eq!(dry.purged_backup_refs.len(), 3);
+
+    // Script FakeGitRun:
+    // - obj_a's ref matches sha_a (deleted cleanly)
+    // - obj_c's ref points to a different sha (SHA mismatch -> skipped BROT509)
+    let ref_a = format!("refs/brot/backup/{}/1", obj_a.0);
+    let ref_c = format!("refs/brot/backup/{}/1", obj_c.0);
+    w.git_run.repo(
+        "/repo-ok/.git",
+        &[
+            (&ref_a, sha_a),
+            (&ref_c, "dddddddddddddddddddddddddddddddddddddddd"),
+        ],
+    );
+    w.git_run.on(
+        &["for-each-ref", "--format=%(refname) %(objectname)", &ref_a],
+        GitOutput::ok(format!("{ref_a} {sha_a}\n")),
+    );
+    w.git_run.on(
+        &["for-each-ref", "--format=%(refname) %(objectname)", &ref_c],
+        GitOutput::ok(format!(
+            "{ref_c} dddddddddddddddddddddddddddddddddddddddd\n"
+        )),
+    );
+
+    let rep = w
+        .svc()
+        .quarantine_purge(
+            &human(),
+            &PurgeRequest {
+                older_than: Some(jiff::SignedDuration::from_hours(1)),
+                dry_run: false,
+                yes: true,
+                no_input: true,
+                stdin_tty: false,
+                ids: &[],
+                retention: jiff::SignedDuration::from_hours(14 * 24),
+                confirm: &|_| panic!("no prompt"),
+            },
+            &w.ports(),
+        )
+        .unwrap();
+    assert_eq!(rep.purged.len(), 1);
+    assert_eq!(rep.purged_backup_refs.len(), 2, "{rep:?}");
+    assert!(
+        rep.purged_backup_refs
+            .iter()
+            .any(|b| b.object == obj_a && b.note.is_none())
+    );
+    assert!(
+        rep.purged_backup_refs
+            .iter()
+            .any(|b| b.object == obj_b && b.note.is_some())
+    );
+    assert_eq!(rep.skipped.len(), 1, "{rep:?}");
+    assert_eq!(rep.skipped[0].0, obj_c);
+    assert_eq!(rep.skipped[0].1, "BROT509");
+
+    // Only obj_c's mismatched backup ref remains held.
+    let remaining = w.svc().quarantine_list(&w.ports()).unwrap();
+    assert!(remaining.held.is_empty());
+    assert_eq!(remaining.backup_refs.len(), 1);
+    assert_eq!(remaining.backup_refs[0].object, obj_c);
 }

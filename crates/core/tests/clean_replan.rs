@@ -123,6 +123,9 @@ fn world(
     g.on(&["rev-list", "HEAD"], GitOutput::ok(""));
     g.on(&["rev-list", "--all"], GitOutput::ok(""));
     g.on(&["diff-index"], GitOutput::ok(""));
+    g.on(&["diff", "--cached"], GitOutput::ok(""));
+    g.on(&["diff"], GitOutput::ok(""));
+    g.on(&["ls-files", "--others"], GitOutput::ok(""));
     g.on(&["config", "--get", "extensions.partialclone"], exit(1, ""));
     g.on(&["config", "--type=bool"], exit(1, ""));
     g.on(
@@ -266,15 +269,15 @@ fn refused(r: &Run, overrides: &[RefusalKey], phrase: &str) {
 #[test]
 fn b2_an_unchanged_world_passes() {
     let r = Run::new(true, &[], 5);
-    r.clean(&[]).expect("cleaned");
-    assert_eq!(r.status(), Status::Cleaned);
+    r.clean(&[]).expect("quarantined");
+    assert_eq!(r.status(), Status::Quarantined);
     assert!(r.ran().iter().any(|a| a.contains("worktree remove")));
     // Under a cleared `dirty-tree`, `--force` makes the effect repeat step
     // 10b after the backup refs were written: still equal.
     let dirty = "? new.txt\0";
     let r = Run::new(true, &[(&["status"], vec![GitOutput::ok(dirty)])], 7);
     r.clean(&[RefusalKey::DirtyTree])
-        .expect("cleaned under --force");
+        .expect("quarantined under --force");
     let calls = r.ran();
     assert!(
         calls.iter().any(|a| a.contains("worktree remove --force")),

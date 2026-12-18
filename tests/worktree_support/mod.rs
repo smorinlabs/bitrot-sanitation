@@ -424,9 +424,9 @@ impl World {
         WorktreeType.check(&view(loc), &self.check_ports())
     }
 
-    /// The plan.
+    /// The plan (type-level P05 removal tests use `backup-ref` mode).
     pub fn plan(&self, loc: &Locator) -> Result<CleanPlan, BrotError> {
-        WorktreeType.plan_clean(&view(loc), DeleteMode::Quarantine, &self.plan_ports())
+        WorktreeType.plan_clean(&view(loc), DeleteMode::BackupRef, &self.plan_ports())
     }
 
     /// Stage 4, stage 7 with `cleared`, stage 5, then `execute`: what the

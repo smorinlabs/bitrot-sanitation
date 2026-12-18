@@ -33,9 +33,9 @@ fn invalid_mode(
 }
 
 /// The delete mode for one object: `--mode`, then `[delete.mode-by-type]`,
-/// then the type's default (`delete.mode` for `file`/`directory`, `None` for
-/// `worktree` preserving P05 default removal, `backup-ref` for local `branch`,
-/// `close` for `pr`, and `None` for remote `branch`, `cloud`, and `custom`).
+/// then the type's default (`delete.mode` for `file`/`directory`, `archive`
+/// for `worktree`, `backup-ref` for local `branch`, `close` for `pr`, and
+/// `None` for remote `branch`, `cloud`, and `custom`).
 ///
 /// # Errors
 /// - `BROT201` when `--mode` names a mode not valid for this object type.
@@ -67,7 +67,7 @@ pub fn resolve(
         (None, Some(m)) => (Some(*m), format!("delete.mode-by-type.{type_key}"), false),
         (None, None) => match type_key {
             "file" | "directory" => (Some(config.delete.mode), "delete.mode".to_owned(), false),
-            "worktree" => (None, String::new(), false),
+            "worktree" => (Some(DeleteMode::Archive), "default".to_owned(), false),
             "branch" => (Some(DeleteMode::BackupRef), "default".to_owned(), false),
             "pr" => (Some(DeleteMode::Close), "default".to_owned(), false),
             _ => (None, String::new(), false),
@@ -167,31 +167,36 @@ mod tests {
     fn p23_ts01_mode_resolution_per_object_type() {
         let d = Config::default();
 
-        // Worktree: default None (P05 default), selectable `archive` / `hard`.
-        assert_eq!(resolve(None, "worktree", false, &d, true), Ok(None));
+        // Worktree: default `archive` (P28), selectable `archive` / `backup-ref` / `hard`.
+        assert_eq!(
+            resolve(None, "worktree", false, &d, true),
+            Ok(Some(DeleteMode::Archive))
+        );
         assert_eq!(
             resolve(Some(DeleteMode::Archive), "worktree", false, &d, true),
             Ok(Some(DeleteMode::Archive))
         );
         assert_eq!(
+            resolve(Some(DeleteMode::BackupRef), "worktree", false, &d, true),
+            Ok(Some(DeleteMode::BackupRef))
+        );
+        assert_eq!(
             resolve(Some(DeleteMode::Hard), "worktree", false, &d, true),
             Ok(Some(DeleteMode::Hard))
         );
-        let wt_cfg = config(DeleteMode::Quarantine, &[("worktree", DeleteMode::Archive)]);
+        let wt_cfg = config(
+            DeleteMode::Quarantine,
+            &[("worktree", DeleteMode::BackupRef)],
+        );
         assert_eq!(
             resolve(None, "worktree", false, &wt_cfg, true),
-            Ok(Some(DeleteMode::Archive))
+            Ok(Some(DeleteMode::BackupRef))
         );
         assert_eq!(
             resolve(Some(DeleteMode::Hard), "worktree", false, &wt_cfg, true),
             Ok(Some(DeleteMode::Hard))
         );
-        for bad in [
-            DeleteMode::Quarantine,
-            DeleteMode::Trash,
-            DeleteMode::BackupRef,
-            DeleteMode::Close,
-        ] {
+        for bad in [DeleteMode::Quarantine, DeleteMode::Trash, DeleteMode::Close] {
             let e = resolve(Some(bad), "worktree", false, &d, true).unwrap_err();
             assert_eq!(e.code, ErrorCode::Usage, "worktree + {bad}: {e:?}");
         }

@@ -84,7 +84,7 @@ pub enum DeleteMode {
     Hard,
     /// Archive a linked worktree (HEAD backup ref, staged/unstaged patches, untracked files except ignored ones) before removing it.
     Archive,
-    /// Delete a local branch while retaining a `refs/brot/backup/<id>/<n>` ref for restore.
+    /// Delete a local branch or linked worktree while retaining a `refs/brot/backup/<id>/<n>` ref for restore.
     BackupRef,
     /// Close an open pull request without deleting its remote head branch.
     Close,
@@ -113,7 +113,7 @@ impl DeleteMode {
             "file" | "directory" => {
                 Some(&[DeleteMode::Quarantine, DeleteMode::Trash, DeleteMode::Hard])
             }
-            "worktree" => Some(&[DeleteMode::Archive, DeleteMode::Hard]),
+            "worktree" => Some(&[DeleteMode::Archive, DeleteMode::BackupRef, DeleteMode::Hard]),
             "branch" => Some(&[DeleteMode::BackupRef, DeleteMode::Hard]),
             "pr" => Some(&[DeleteMode::Close]),
             _ => None,
@@ -1412,7 +1412,6 @@ mod tests {
             ("directory", "close"),
             ("worktree", "quarantine"),
             ("worktree", "trash"),
-            ("worktree", "backup-ref"),
             ("worktree", "close"),
             ("branch", "quarantine"),
             ("branch", "trash"),
@@ -1430,7 +1429,7 @@ mod tests {
             invalid(&[user(json!({ "delete": { "mode-by-type": { ty: mode } } }))]);
         }
 
-        // Project config allows soft modes per type.
+        // Project config allows soft modes per type (including worktree `backup-ref`, P28).
         let proj = resolve(&[project(json!({
             "delete": {
                 "mode-by-type": {
@@ -1446,6 +1445,24 @@ mod tests {
         assert_eq!(proj.delete.mode_by_type["worktree"], DeleteMode::Archive);
         assert_eq!(proj.delete.mode_by_type["branch"], DeleteMode::BackupRef);
         assert_eq!(proj.delete.mode_by_type["pr"], DeleteMode::Close);
+
+        // P28-TS01: worktree `backup-ref` is valid in user and project config.
+        let wt_bref_user = resolve(&[user(json!({
+            "delete": { "mode-by-type": { "worktree": "backup-ref" } }
+        }))])
+        .unwrap();
+        assert_eq!(
+            wt_bref_user.delete.mode_by_type["worktree"],
+            DeleteMode::BackupRef
+        );
+        let wt_bref_proj = resolve(&[project(json!({
+            "delete": { "mode-by-type": { "worktree": "backup-ref" } }
+        }))])
+        .unwrap();
+        assert_eq!(
+            wt_bref_proj.delete.mode_by_type["worktree"],
+            DeleteMode::BackupRef
+        );
 
         // Project config still disallows `hard` on every type (BROT203).
         for ty in ["file", "directory", "worktree", "branch"] {

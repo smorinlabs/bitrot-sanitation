@@ -9,7 +9,7 @@ use crate::clean::model::{
     AreaKind, BackupRef, CleanPlan, Effect, GitFootprint, PlanLists, PlannedCapture, Root,
 };
 use crate::config::DeleteMode;
-use crate::error::{BrotError, ErrorCode};
+use crate::error::BrotError;
 use crate::model::ObjectId;
 use crate::ports::GitRunPort;
 use crate::types::{ObjectView, PlanPorts};
@@ -17,20 +17,27 @@ use crate::types::{ObjectView, PlanPorts};
 /// `refs::next_backup_ref`, passed in so the plan can be tested alone.
 pub(crate) type NextRef = fn(&Path, ObjectId, &dyn GitRunPort) -> Result<String, BrotError>;
 
-/// The default worktree plan (P05: backup refs + `git worktree remove`, `mode: None`).
+/// The default worktree plan: `archive` for a live linked worktree, falling
+/// back cleanly to `backup-ref` for a stale entry whose directory is missing
+/// (P28).
 ///
 /// # Errors
 /// As `ObjectType::plan_clean`.
 pub fn plan_clean(obj: &ObjectView<'_>, ports: &PlanPorts<'_>) -> Result<CleanPlan, BrotError> {
-    plan_with_mode(obj, None, ports, super::refs::next_backup_ref)
+    plan_with_mode(
+        obj,
+        Some(DeleteMode::Archive),
+        ports,
+        super::refs::next_backup_ref,
+    )
 }
 
-/// The worktree plan for a selectable delete mode (`Archive`, `Hard`, or `None`
-/// for the default P05 removal; P23).
+/// The worktree plan for a selectable delete mode (`Archive`, `BackupRef`, or
+/// `Hard`; `None` resolves as `Archive` for a live worktree and `BackupRef`
+/// for a stale entry; P23, P28).
 ///
 /// # Errors
-/// As `ObjectType::plan_clean`, or `BROT503` when `--mode archive` targets a
-/// stale entry whose directory is missing.
+/// As `ObjectType::plan_clean`.
 pub fn plan_clean_with_mode(
     obj: &ObjectView<'_>,
     mode: Option<DeleteMode>,
@@ -39,14 +46,16 @@ pub fn plan_clean_with_mode(
     plan_with_mode(obj, mode, ports, super::refs::next_backup_ref)
 }
 
-/// [`plan_clean`] with the backup-ref numbering given.
+/// [`plan_clean`] with the backup-ref numbering given (defaults to
+/// `BackupRef` so P05 worktree-removal tests exercise ref-only removal;
+/// see [`plan_with_mode`] for `Archive` and `Hard`).
 #[cfg(test)]
 pub(crate) fn plan_with(
     obj: &ObjectView<'_>,
     ports: &PlanPorts<'_>,
     next_ref: NextRef,
 ) -> Result<CleanPlan, BrotError> {
-    plan_with_mode(obj, None, ports, next_ref)
+    plan_with_mode(obj, Some(DeleteMode::BackupRef), ports, next_ref)
 }
 
 /// [`plan_clean_with_mode`] with the backup-ref numbering given.
@@ -60,19 +69,18 @@ pub(crate) fn plan_with_mode(
     let t = Target::resolve(obj, cp)?;
     let head = read_head(cp.git, &t.git_cwd)?;
 
-    if mode == Some(DeleteMode::Archive) && !t.live {
-        return Err(BrotError::new(
-            ErrorCode::NotCleanable,
-            format!(
-                "cannot archive {}: the worktree directory is missing",
-                t.path.display()
-            ),
-        )
-        .with_hint(format!(
-            "clean without --mode archive to remove the stale entry: brot object clean {}",
-            obj.id
-        )));
-    }
+    // Resolve the effective mode: `Archive` on a stale entry whose directory
+    // is already missing falls back cleanly to `BackupRef` (explicit
+    // `--mode archive` on a stale entry is refused earlier in the clean
+    // pipeline with `BROT503`).
+    let effective_mode = match (mode, t.live) {
+        (Some(DeleteMode::Hard), _) => DeleteMode::Hard,
+        (Some(DeleteMode::BackupRef), _) => DeleteMode::BackupRef,
+        (Some(DeleteMode::Archive) | None, true) => DeleteMode::Archive,
+        (Some(DeleteMode::Archive) | None, false) => DeleteMode::BackupRef,
+        (Some(_), true) => DeleteMode::Archive,
+        (Some(_), false) => DeleteMode::BackupRef,
+    };
 
     let mut lists = PlanLists::default();
     if t.live {
@@ -84,7 +92,7 @@ pub(crate) fn plan_with_mode(
         lists.staged = stale_entry::staged(cp, &t.entry)?;
     }
 
-    if mode == Some(DeleteMode::Hard) {
+    if effective_mode == DeleteMode::Hard {
         return Ok(CleanPlan {
             effects: vec![Effect::GitWorktreeRemove {
                 common_dir: t.common.clone(),
@@ -136,7 +144,7 @@ pub(crate) fn plan_with_mode(
         common_dir: t.git_cwd.clone(),
         refs: refs.clone(),
     }];
-    let captures = if mode == Some(DeleteMode::Archive) {
+    let captures = if effective_mode == DeleteMode::Archive {
         effects.push(Effect::GitWorktreeArchive {
             common_dir: t.common.clone(),
             path: t.path.clone(),
@@ -178,7 +186,7 @@ pub(crate) fn plan_with_mode(
         }),
         backup_refs: refs,
         lists,
-        mode,
+        mode: Some(effective_mode),
     })
 }
 

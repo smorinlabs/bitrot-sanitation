@@ -13,9 +13,11 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::json;
 
-use super::quarantine::areas_of;
+use super::quarantine::{
+    RefDeleteOutcome, areas_of, best_effort_delete_backup_refs, delete_backup_ref_in_git,
+};
 use super::{Actor, Services, require_object};
-use crate::clean::git::{Listing, ref_exists, worktree_listing};
+use crate::clean::git::{Listing, ref_exists, refs, worktree_listing};
 use crate::clean::quarantine::sweep::{self, SweepScope};
 use crate::clean::quarantine::{capture, delete, identity};
 use crate::clean::recovery::{
@@ -26,7 +28,8 @@ use crate::clean::{Checkpoint, End};
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, ClaimRow, ObjectId, ObjectRow, QuarantineMarker, QuarantineRow, QuarantineState, Status,
+    Action, BackupRefId, BackupRefRow, BackupRefState, ClaimRow, NewBackupRef, ObjectId, ObjectRow,
+    QuarantineMarker, QuarantineRow, QuarantineState, Status,
 };
 use crate::ports::{CleanPorts, FsPort, LockMode, LockName};
 use crate::store::{self, StoreTx};
@@ -472,25 +475,25 @@ impl Services<'_> {
                 if hard_not_started {
                     notes.push("the hard deletion did not start; the item is kept".to_owned());
                 }
-                self.finish(actor, g, End::Quarantined, a)?;
+                self.finish(actor, g, End::Quarantined, a, ports)?;
             }
             Act::FinishCaptureDeletion => {
                 let r = row.ok_or_else(no_row)?;
                 match delete::delete_payload(r, ports) {
                     Ok(rep) => {
                         notes.extend(rep.left.iter().map(|p| format!("left: {}", p.display())));
-                        self.finish(actor, g, End::Purged, a)?;
+                        self.finish(actor, g, End::Purged, a, ports)?;
                     }
                     Err(e) => {
                         notes.push(format!("the deletion failed again: {}", e.message));
                         let fallback = Act::FinishQuarantinedAfterFailedDeletion;
-                        self.finish(actor, g, End::Quarantined, fallback)?;
+                        self.finish(actor, g, End::Quarantined, fallback, ports)?;
                         return Ok(fallback);
                     }
                 }
             }
             Act::FinishCleaned => {
-                self.finish(actor, g, End::Cleaned, a)?;
+                self.finish(actor, g, End::Cleaned, a, ports)?;
                 if g.object.type_key == "worktree"
                     && let Some(p) = g.field("path")
                     && FsPort::lstat(self.ports.fs, Path::new(p))
@@ -515,11 +518,33 @@ impl Services<'_> {
                 match delete::delete_payload(r, ports) {
                     Ok(rep) => {
                         notes.extend(rep.left.iter().map(|p| format!("left: {}", p.display())));
+                        let linked: Vec<BackupRefRow> =
+                            store::read(self.store, |sr| sr.backup_refs_for_quarantine_item(r.id))?
+                                .into_iter()
+                                .filter(|b| b.state == BackupRefState::Held)
+                                .collect();
+                        let mut purged_ids: Vec<BackupRefId> = Vec::new();
+                        for b in &linked {
+                            match delete_backup_ref_in_git(b, ports) {
+                                Ok(RefDeleteOutcome::Deleted) => purged_ids.push(b.id),
+                                Ok(RefDeleteOutcome::AlreadyGone(msg)) => {
+                                    purged_ids.push(b.id);
+                                    notes.push(msg);
+                                }
+                                Err(e) => notes.push(format!(
+                                    "backup ref {} was not deleted: {}",
+                                    b.ref_name, e.message
+                                )),
+                            }
+                        }
                         let now = self.now();
                         store::write(self.store, |tx| {
                             // Lane B's rule: the row `purged`, the object `cleaned` unless
                             // something was recorded after the hold (by the action log).
                             self.purged_tx(tx, caller, r, &now)?;
+                            for bid in &purged_ids {
+                                tx.set_backup_ref_state(*bid, BackupRefState::Purged, &now)?;
+                            }
                             self.fixed(tx, actor, id, a, Some(r), &now)
                         })?;
                     }
@@ -543,8 +568,16 @@ impl Services<'_> {
             Act::CompleteRestore => {
                 let r = row.ok_or_else(no_row)?;
                 let now = self.now();
-                store::write(self.store, |tx| {
+                let linked = store::write(self.store, |tx| {
                     tx.set_quarantine_state(r.id, QuarantineState::Restored, &now)?;
+                    let linked: Vec<BackupRefRow> = tx
+                        .backup_refs_for_quarantine_item(r.id)?
+                        .into_iter()
+                        .filter(|b| b.state == BackupRefState::Held)
+                        .collect();
+                    for b in &linked {
+                        tx.set_backup_ref_state(b.id, BackupRefState::Restored, &now)?;
+                    }
                     Self::refresh(
                         tx,
                         id,
@@ -561,8 +594,10 @@ impl Services<'_> {
                         &json!({ "item": r.id.0, "to": r.original_path, "outcome": "recovered" }),
                         &now,
                     )?;
-                    self.fixed(tx, actor, id, a, Some(r), &now)
+                    self.fixed(tx, actor, id, a, Some(r), &now)?;
+                    Ok(linked)
                 })?;
+                best_effort_delete_backup_refs(&linked, ports);
             }
             Act::LockHeld
             | Act::NotLeader(_)
@@ -627,13 +662,39 @@ impl Services<'_> {
     /// "Finish": with a claim row, step 10d's `finish_tx` with `detail`
     /// `{"outcome":"recovered"}`; without one (the "Missing rows" table),
     /// the same final state written directly.
-    fn finish(&self, actor: Actor, g: &Gathered, end: End, a: Act) -> Result<(), BrotError> {
+    fn finish(
+        &self,
+        actor: Actor,
+        g: &Gathered,
+        end: End,
+        a: Act,
+        ports: &CleanPorts<'_>,
+    ) -> Result<(), BrotError> {
         let id = g.object.id;
         let now = self.now();
         let detail = json!({ "outcome": "recovered", "recovery": label(a) });
+        let backup_refs: Vec<NewBackupRef> = if let (Some(repo), Some(base)) = (
+            g.field("repo"),
+            g.claim.as_ref().and_then(|c| c.backup_ref.as_deref()),
+        ) {
+            refs::list_backup_group(Path::new(repo), base, ports.git)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(ref_name, sha)| NewBackupRef {
+                    object_id: id,
+                    quarantine_item_id: None,
+                    repo_common_dir: repo.to_owned(),
+                    ref_name,
+                    sha,
+                    now: now.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         store::write(self.store, |tx| {
             if g.claim.is_some() {
-                self.finish_tx(tx, actor, id, end, &detail, &now)?;
+                self.finish_tx(tx, actor, id, end, &detail, &backup_refs, &now)?;
             } else {
                 let (state, status, why) = match end {
                     End::Quarantined => (

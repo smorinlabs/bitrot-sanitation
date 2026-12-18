@@ -47,7 +47,7 @@ mod slow {
             0
         );
         let list = w.svc().quarantine_list(&w.ports()).expect("test step");
-        assert_eq!(list[0].area, AreaKind::BesideItem);
+        assert_eq!(list.held[0].area, AreaKind::BesideItem);
         let r = restore(&w, id).expect("test step");
         assert_eq!(r.area, Some(AreaKind::BesideItem));
         assert_eq!(

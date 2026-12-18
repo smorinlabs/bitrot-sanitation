@@ -8,8 +8,9 @@ use crate::clean::End;
 use crate::config::DeleteMode;
 use crate::error::ErrorCode;
 use crate::model::{
-    Action, ActionRow, ClaimRow, NewQuarantineItem, ObjectId, QuarantineItemId, QuarantineMarker,
-    QuarantineState, SessionId, Source, StartSource, Status,
+    Action, ActionRow, BackupRefId, BackupRefState, ClaimRow, NewBackupRef, NewQuarantineItem,
+    ObjectId, QuarantineItemId, QuarantineMarker, QuarantineState, SessionId, Source, StartSource,
+    Status,
 };
 use crate::service::ClaimOp;
 use crate::store::{Store, read, write};
@@ -23,6 +24,8 @@ pub(super) fn run<S: Store>(make: &impl Fn() -> S) {
     overrides_are_seen(&make());
     claims_and_rows_export_and_import(&make(), &make());
     prune_removes_claims_and_rows(&make());
+    backup_refs_round_trip_and_constraints(&make());
+    backup_refs_export_import_and_prune(&make(), &make());
     fixed_claim_sequences(&make);
 }
 
@@ -366,6 +369,179 @@ fn prune_removes_claims_and_rows(store: &dyn Store) {
             .is_empty()
     );
     assert!(read(store, |r| r.claims(None)).expect("claims").is_empty());
+}
+
+fn new_backup_ref(
+    object: ObjectId,
+    q: Option<QuarantineItemId>,
+    ref_name: &str,
+    sha: &str,
+) -> NewBackupRef {
+    NewBackupRef {
+        object_id: object,
+        quarantine_item_id: q,
+        repo_common_dir: "/repos/demo/.git".to_owned(),
+        ref_name: ref_name.to_owned(),
+        sha: sha.to_owned(),
+        now: T.to_owned(),
+    }
+}
+
+/// P28-TS02: `backup_refs` CRUD, filtering, FK constraints, and state updates.
+fn backup_refs_round_trip_and_constraints(store: &dyn Store) {
+    let ids = objects(store, 2);
+    let (a, b) = (ids[0], ids[1]);
+    let q = write(store, |tx| tx.insert_quarantine_item(&item(a, "tok-br"))).expect("quarantine");
+    let br1 = write(store, |tx| {
+        tx.insert_backup_ref(&new_backup_ref(
+            a,
+            Some(q),
+            "refs/brot/backup/1/1",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ))
+    })
+    .expect("insert br1");
+    let br2 = write(store, |tx| {
+        tx.insert_backup_ref(&new_backup_ref(
+            b,
+            None,
+            "refs/brot/backup/2/1",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ))
+    })
+    .expect("insert br2");
+
+    // Foreign-key constraints on object_id and quarantine_item_id.
+    assert!(
+        write(store, |tx| {
+            tx.insert_backup_ref(&new_backup_ref(
+                ObjectId(999),
+                None,
+                "refs/brot/backup/999/1",
+                "cccccccccccccccccccccccccccccccccccccccc",
+            ))
+        })
+        .is_err()
+    );
+    assert!(
+        write(store, |tx| {
+            tx.insert_backup_ref(&new_backup_ref(
+                b,
+                Some(QuarantineItemId(999)),
+                "refs/brot/backup/2/2",
+                "cccccccccccccccccccccccccccccccccccccccc",
+            ))
+        })
+        .is_err()
+    );
+
+    let row1 = read(store, |r| r.backup_ref(br1))
+        .expect("read")
+        .expect("row1");
+    assert_eq!(row1.object_id, a);
+    assert_eq!(row1.quarantine_item_id, Some(q));
+    assert_eq!(row1.state, BackupRefState::Held);
+    assert_eq!(row1.closed_at, None);
+    assert_eq!(
+        read(store, |r| r.backup_refs_for_quarantine_item(q)).expect("by q"),
+        vec![row1.clone()]
+    );
+    assert_eq!(
+        read(store, |r| r.backup_refs(&[BackupRefState::Held]))
+            .expect("held")
+            .len(),
+        2
+    );
+
+    write(store, |tx| {
+        tx.set_backup_ref_state(br1, BackupRefState::Restored, "t-restored")?;
+        tx.set_backup_ref_state(br2, BackupRefState::Purged, "t-purged")
+    })
+    .expect("transitions");
+    assert!(
+        read(store, |r| r.backup_refs(&[BackupRefState::Held]))
+            .expect("held")
+            .is_empty()
+    );
+    let r1 = read(store, |r| r.backup_ref(br1))
+        .expect("read")
+        .expect("r1");
+    assert_eq!(
+        (r1.state, r1.closed_at.as_deref()),
+        (BackupRefState::Restored, Some("t-restored"))
+    );
+    let r2 = read(store, |r| r.backup_ref(br2))
+        .expect("read")
+        .expect("r2");
+    assert_eq!(
+        (r2.state, r2.closed_at.as_deref()),
+        (BackupRefState::Purged, Some("t-purged"))
+    );
+    assert_eq!(
+        read(store, |r| r
+            .backup_refs_for_object(a, &[BackupRefState::Restored]))
+        .expect("by obj")
+        .len(),
+        1
+    );
+    assert_eq!(
+        read(store, |r| r
+            .backup_refs_for_object(a, &[BackupRefState::Held]))
+        .expect("by obj held")
+        .len(),
+        0
+    );
+    assert!(
+        read(store, |r| r.backup_ref(BackupRefId(999)))
+            .expect("missing")
+            .is_none()
+    );
+    assert!(
+        write(store, |tx| {
+            tx.set_backup_ref_state(BackupRefId(999), BackupRefState::Purged, T)
+        })
+        .is_err()
+    );
+}
+
+/// P28-TS02: `backup_refs` round-trips through export/import and is removed
+/// by `prune_objects`.
+fn backup_refs_export_import_and_prune(from: &dyn Store, to: &dyn Store) {
+    let ids = objects(from, 2);
+    write(from, |tx| {
+        let q = tx.insert_quarantine_item(&item(ids[0], "tok-q"))?;
+        let br1 = tx.insert_backup_ref(&new_backup_ref(
+            ids[0],
+            Some(q),
+            "refs/brot/backup/1/1",
+            "1111111111111111111111111111111111111111",
+        ))?;
+        let _br2 = tx.insert_backup_ref(&new_backup_ref(
+            ids[1],
+            None,
+            "refs/brot/backup/2/1",
+            "2222222222222222222222222222222222222222",
+        ))?;
+        tx.set_backup_ref_state(br1, BackupRefState::Purged, "t-closed")
+    })
+    .expect("seed");
+    let snap = read(from, |r| r.snapshot()).expect("export");
+    assert_eq!(snap.tables["backup_refs"].len(), 2);
+    let tables: crate::dbio::Tables = snap
+        .tables
+        .iter()
+        .filter(|(k, _)| k.as_str() != "meta")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    write(to, |tx| tx.import_tables(&tables)).expect("import");
+    let back = read(to, |r| r.snapshot()).expect("re-export");
+    assert_eq!(back.tables["backup_refs"], snap.tables["backup_refs"]);
+    write(to, |tx| tx.prune_objects(&ids)).expect("prune");
+    assert!(
+        read(to, |r| r.backup_refs(&[]))
+            .expect("backup refs")
+            .is_empty()
+    );
 }
 
 /// P05-TS24 with fixed sequences; the random ones are in

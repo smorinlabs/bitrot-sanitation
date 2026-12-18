@@ -152,8 +152,10 @@ impl ObjectType for WorktreeType {
         ports: &super::PlanPorts<'_>,
     ) -> Result<crate::clean::CleanPlan, BrotError> {
         let wt_mode = match mode {
-            crate::config::DeleteMode::Archive | crate::config::DeleteMode::Hard => Some(mode),
-            _ => None,
+            crate::config::DeleteMode::Archive
+            | crate::config::DeleteMode::BackupRef
+            | crate::config::DeleteMode::Hard => Some(mode),
+            _ => Some(crate::config::DeleteMode::Archive),
         };
         crate::clean::git::removal::plan_clean_with_mode(obj, wt_mode, ports)
     }

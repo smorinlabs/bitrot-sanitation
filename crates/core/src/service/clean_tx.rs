@@ -12,8 +12,8 @@ use crate::clean::End;
 use crate::config::DeleteMode;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, CLAIM_PRIOR_STATUSES, ClaimRow, NewQuarantineItem, ObjectId, QuarantineItemId,
-    QuarantineState, Status,
+    Action, CLAIM_PRIOR_STATUSES, ClaimRow, NewBackupRef, NewQuarantineItem, ObjectId,
+    QuarantineItemId, QuarantineState, Status,
 };
 use crate::store::{Store, StoreTx, claim_taken};
 
@@ -103,6 +103,10 @@ impl Services<'_> {
     /// caller leaves the filesystem as it is and reports both paths), or
     /// when `End::Cleaned` is asked over a `pending` row (a capture ends as
     /// `quarantined` or `purged`); storage failure.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "step-10d commit combines actor, end state, detail, backup refs, and timestamp in one transaction"
+    )]
     pub(super) fn finish_tx(
         &self,
         tx: &mut dyn StoreTx,
@@ -110,6 +114,7 @@ impl Services<'_> {
         leader: ObjectId,
         end: End,
         detail: &Value,
+        backup_refs: &[NewBackupRef],
         now: &str,
     ) -> Result<(), BrotError> {
         let claims = tx.claims(Some(leader))?;
@@ -127,6 +132,7 @@ impl Services<'_> {
                  purged, never as cleaned"
             )));
         }
+        let mut held_item_id: Option<QuarantineItemId> = None;
         if matches!(end, End::Quarantined | End::Purged) {
             let row = tx
                 .live_quarantine_item(leader)?
@@ -138,11 +144,17 @@ impl Services<'_> {
                     ))
                 })?;
             let state = if end == End::Quarantined {
+                held_item_id = Some(row.id);
                 QuarantineState::Held
             } else {
                 QuarantineState::Purged
             };
             tx.set_quarantine_state(row.id, state, now)?;
+        }
+        for b in backup_refs {
+            let mut row = b.clone();
+            row.quarantine_item_id = held_item_id;
+            tx.insert_backup_ref(&row)?;
         }
         for c in &claims {
             let (status, reason) = if c.object_id != leader {
@@ -341,7 +353,7 @@ impl Services<'_> {
                     )
                 }
                 ClaimOp::Finish { leader, end } => {
-                    self.finish_tx(tx, actor, pick(*leader), *end, &json!({}), &now)
+                    self.finish_tx(tx, actor, pick(*leader), *end, &json!({}), &[], &now)
                 }
                 ClaimOp::Release { leader } => {
                     self.release_tx(tx, actor, pick(*leader), ErrorCode::TargetChanged, &now)
@@ -352,7 +364,7 @@ impl Services<'_> {
                         .live_quarantine_item(l)?
                         .is_some_and(|q| q.verified_at.is_some());
                     if verified {
-                        self.finish_tx(tx, actor, l, End::Quarantined, &json!({}), &now)
+                        self.finish_tx(tx, actor, l, End::Quarantined, &json!({}), &[], &now)
                     } else {
                         self.release_tx(tx, actor, l, ErrorCode::Unexpected, &now)
                     }

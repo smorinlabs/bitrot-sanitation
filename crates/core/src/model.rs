@@ -806,6 +806,68 @@ pub struct ClaimRow {
 /// `clean_claims.prior_status` CHECK).
 pub const CLAIM_PRIOR_STATUSES: &[Status] = &[Status::Active, Status::Ready, Status::Gone];
 
+/// A `backup_refs` row (design §3.2, migration 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct BackupRefId(pub i64);
+
+impl fmt::Display for BackupRefId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+text_enum!(
+    /// `backup_refs.state` (design §3.2, migration 8).
+    BackupRefState {
+        /// Recorded by a clean and held in the Git repository.
+        Held => "held",
+        /// Restored by `object restore` (and removed from Git if possible).
+        Restored => "restored",
+        /// Deleted by `quarantine purge` (or already absent in Git / repo missing).
+        Purged => "purged",
+    }
+);
+
+/// A stored `backup_refs` row (design §3.2, migration 8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupRefRow {
+    /// Identity.
+    pub id: BackupRefId,
+    /// The object whose clean created this backup ref.
+    pub object_id: ObjectId,
+    /// The linked worktree archive `quarantine_items` row, if any.
+    pub quarantine_item_id: Option<QuarantineItemId>,
+    /// The repository's git common directory (`git rev-parse --git-common-dir`).
+    pub repo_common_dir: String,
+    /// Full ref name under `refs/brot/backup/...` (never `refs/tags/...`).
+    pub ref_name: String,
+    /// Commit OID the ref points to.
+    pub sha: String,
+    /// When the backup ref was recorded.
+    pub created_at: String,
+    /// Lifecycle state.
+    pub state: BackupRefState,
+    /// When the row became `restored` or `purged`.
+    pub closed_at: Option<String>,
+}
+
+/// A new `held` backup-ref row, written when a clean creates a Git backup ref.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewBackupRef {
+    /// The object whose clean created this backup ref.
+    pub object_id: ObjectId,
+    /// The linked worktree archive `quarantine_items` row, if any.
+    pub quarantine_item_id: Option<QuarantineItemId>,
+    /// The repository's git common directory (`git rev-parse --git-common-dir`).
+    pub repo_common_dir: String,
+    /// Full ref name under `refs/brot/backup/...`.
+    pub ref_name: String,
+    /// Commit OID the ref points to.
+    pub sha: String,
+    /// Creation time (`created_at`).
+    pub now: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -861,6 +923,9 @@ mod tests {
         assert_eq!(Action::ALL.len(), 19);
         for q in QuarantineState::ALL {
             assert_eq!(q.as_str().parse::<QuarantineState>(), Ok(*q));
+        }
+        for b in BackupRefState::ALL {
+            assert_eq!(b.as_str().parse::<BackupRefState>(), Ok(*b));
         }
     }
 

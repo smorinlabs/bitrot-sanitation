@@ -156,7 +156,7 @@ mod slow {
                 );
             }
         }
-        assert_eq!(lab.status(&objects[2].1), "cleaned", "the worktree");
+        assert_eq!(lab.status(&objects[2].1), "quarantined", "the worktree");
         assert_eq!(lab.status(&objects[3].1), "cleaned", "the local branch");
         // The remote still has the branch: brot pushed nothing.
         assert!(git(&r.path.parent().unwrap().join("origin.git"), &["branch"]).contains("done"));
