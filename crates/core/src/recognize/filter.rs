@@ -15,6 +15,7 @@ const HOME_EXCLUSIONS: &[&str] = &[
     ".gemini",
     ".local/share/muse",
     ".local/share/opencode",
+    ".pi",
     ".cache",
     "Library/Caches",
 ];

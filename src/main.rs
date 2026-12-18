@@ -234,6 +234,7 @@ fn runtime_parts(
         muse_session_id: var("MUSE_SESSION_ID"),
         opencode_session_id: var("OPENCODE_SESSION_ID"),
         antigravity_conversation_id: var("ANTIGRAVITY_CONVERSATION_ID"),
+        pi_session_id: var("PI_SESSION_ID"),
         stdin_tty: io::stdin().is_terminal(),
         cwd: std::env::current_dir().ok(),
         // `var_os`: a path need not be UTF-8; empty still means unset.

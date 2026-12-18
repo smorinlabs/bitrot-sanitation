@@ -39,23 +39,25 @@ pub fn files_in(dir: &std::path::Path) -> Vec<PathBuf> {
 
 /// The variables that pick the caller's session (design §10.2); binary
 /// tests remove them so they do not depend on the runner's environment.
-pub const SESSION_ENV: [&str; 6] = [
+pub const SESSION_ENV: [&str; 7] = [
     "BROT_SESSION",
     "CLAUDE_CODE_SESSION_ID",
     "CODEX_THREAD_ID",
     "MUSE_SESSION_ID",
     "OPENCODE_SESSION_ID",
     "ANTIGRAVITY_CONVERSATION_ID",
+    "PI_SESSION_ID",
 ];
 
 /// The variables that locate each harness's own configuration, which
 /// `doctor` reads (design §10.5). Binary tests that run `doctor` remove
 /// them and set `HOME` to a temp directory, so the owner's real harness
 /// configuration is never read.
-pub const HARNESS_CONFIG_ENV: [&str; 4] = [
+pub const HARNESS_CONFIG_ENV: [&str; 5] = [
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "OPENCODE_CONFIG_DIR",
+    "PI_CODING_AGENT_DIR",
     "XDG_DATA_HOME",
 ];
 

@@ -602,17 +602,17 @@ fn logged(tokens: &[Js]) -> Vec<bool> {
     out
 }
 
-/// The detection rule over an OpenCode plugin's source text, comments
-/// removed (`docs/hook-contract.md` §8): it declares the hook when, outside
-/// the arguments of a logging call ([`logged`]),
+/// The detection rule over a JavaScript/TypeScript plugin or extension's source
+/// text (OpenCode, Pi), comments removed (`docs/hook-contract.md` §8): it
+/// declares the hook for `harness` when, outside the arguments of a logging
+/// call ([`logged`]),
 /// - a string literal is itself a shell command that matches
 ///   [`command_hook_event`] (`` $`brot hook opencode tool-after` ``,
-///   `"brot hook opencode " + e`);
+///   `"brot hook pi " + e`);
 /// - an array literal's leading string elements match [`brot_hook_event`]
 ///   (`["brot", "hook", "opencode", e]`); or
 /// - a call's first argument is a `brot` string and its second an array
-///   starting `"hook", "opencode"` (`spawn("brot", ["hook", "opencode",
-///   e])`).
+///   starting `"hook", "<harness>"` (`spawn("brot", ["hook", "pi", e])`).
 ///
 /// The logging rule applies to plain string and untagged template
 /// literals only: a tagged template (`` $`…` ``, any `` tag`…` ``) runs its
@@ -624,12 +624,12 @@ fn logged(tokens: &[Js]) -> Vec<bool> {
 /// as a word ([`names_brot`]: `const BIN = "brot"`) gives
 /// [`SourceMatch::Unclear`]; a logged string counts for nothing.
 #[must_use]
-pub fn opencode_plugin_match(text: &str) -> SourceMatch {
+pub fn js_plugin_match(text: &str, harness: Harness) -> SourceMatch {
     let Some(tokens) = js_tokens(text) else {
         return SourceMatch::Uncertain;
     };
     let logged = logged(&tokens);
-    let h = Harness::OpenCode;
+    let h = harness;
     // A tagged template runs its text, so the logging rule skips it.
     let code = |i: usize| !logged[i] || tag(&tokens, i) == Tag::Tagged;
     let found = tokens.iter().enumerate().any(|(i, t)| {
@@ -665,6 +665,18 @@ pub fn opencode_plugin_match(text: &str) -> SourceMatch {
     } else {
         SourceMatch::DoesNot
     }
+}
+
+/// [`js_plugin_match`] for OpenCode plugins.
+#[must_use]
+pub fn opencode_plugin_match(text: &str) -> SourceMatch {
+    js_plugin_match(text, Harness::OpenCode)
+}
+
+/// [`js_plugin_match`] for Pi extensions.
+#[must_use]
+pub fn pi_extension_match(text: &str) -> SourceMatch {
+    js_plugin_match(text, Harness::Pi)
 }
 
 /// [`opencode_plugin_match`] as "declares?": [`SourceMatch::Unclear`] is
@@ -762,6 +774,38 @@ mod tests {
                 "// the plugin's shape\n/* it's */ run(\"brot\", [\"hook\", \"opencode\", e])"
             ),
             "an apostrophe in a comment opens no literal"
+        );
+    }
+
+    #[test]
+    fn the_pi_rule_reads_literals_and_rejects_other_harnesses() {
+        assert_eq!(
+            pi_extension_match(r#"spawn("brot", ["hook", "pi", event], { stdio: "pipe" })"#),
+            SourceMatch::Declares
+        );
+        assert_eq!(
+            pi_extension_match(r#"spawn("/opt/homebrew/bin/brot", ["hook", "pi", "pre-tool"])"#),
+            SourceMatch::Declares
+        );
+        assert_eq!(
+            pi_extension_match(r#"const argv = ["brot", "hook", "pi", "session-start"];"#),
+            SourceMatch::Declares
+        );
+        assert_eq!(
+            pi_extension_match(r#"spawn("brot", ["hook", "opencode", event])"#),
+            SourceMatch::Unclear
+        );
+        assert_eq!(
+            pi_extension_match(r#"const BIN = "brot"; spawn(BIN, ["hook", "pi", event])"#),
+            SourceMatch::Unclear
+        );
+        assert_eq!(
+            pi_extension_match(r#"console.log("brot hook pi session-start")"#),
+            SourceMatch::DoesNot
+        );
+        assert_eq!(
+            pi_extension_match("const s = 'unclosed brot"),
+            SourceMatch::Uncertain
         );
     }
 

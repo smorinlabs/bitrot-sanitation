@@ -177,15 +177,17 @@ fn binary_name(command: &str) -> &str {
 
 /// Whether `command` is the harness's own binary (design §10.4, V8): as
 /// captured, `claude` for Claude Code, `muse-bin-<version>` for Muse (D11),
-/// and the native `codex` binary for Codex (P18). OpenCode runs no hook
-/// process of its own (the plugin lives in its server), so it never
-/// matches: its harness PID stays NULL rather than being guessed.
+/// the native `codex` binary for Codex (P18), and standalone `pi` binaries
+/// for Pi (Node-hosted Pi installs report `node` and keep `harness_pid = NULL`,
+/// relying on `transcript_path` mtime). OpenCode and Antigravity never match:
+/// their harness PID stays NULL rather than being guessed.
 fn is_harness_binary(harness: Harness, command: &str) -> bool {
     let name = binary_name(command);
     match harness {
         Harness::ClaudeCode => name == "claude",
         Harness::Muse => name.starts_with("muse-bin-"),
         Harness::Codex => name == "codex",
+        Harness::Pi => name == "pi",
         Harness::OpenCode | Harness::Antigravity | Harness::Other => false,
     }
 }
@@ -216,9 +218,11 @@ const fn spawn_rule(harness: Harness) -> &'static str {
     match harness {
         Harness::Muse => "env.MUSE_SESSION_ID",
         Harness::OpenCode => "payload.data.parentID",
-        Harness::ClaudeCode | Harness::Codex | Harness::Antigravity | Harness::Other => {
-            "payload.agent_id"
-        }
+        Harness::ClaudeCode
+        | Harness::Codex
+        | Harness::Antigravity
+        | Harness::Pi
+        | Harness::Other => "payload.agent_id",
     }
 }
 
@@ -231,6 +235,7 @@ const fn fork_rule(harness: Harness) -> &'static str {
         | Harness::Codex
         | Harness::Muse
         | Harness::Antigravity
+        | Harness::Pi
         | Harness::Other => "harness-records",
     }
 }

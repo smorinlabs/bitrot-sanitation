@@ -222,6 +222,8 @@ text_enum!(
         Muse => "muse",
         /// Antigravity.
         Antigravity => "antigravity",
+        /// Pi (`@earendil-works/pi`).
+        Pi => "pi",
         /// Any other harness.
         Other => "other",
     }

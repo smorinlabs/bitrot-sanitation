@@ -1515,6 +1515,120 @@ fn p21_ts01_ts02_post_compact_emits_envelopes_when_populated_and_empty_when_clea
 }
 
 #[test]
+fn pi_hook_emits_json_and_reads_package_version_and_shell_attribution() {
+    let env = Env::new("hook-pi").with_db();
+    let run_pi = |event: &str, stdin: &[u8], extra: &[(&str, &str)]| -> Output {
+        let mut cmd = env.cmd();
+        cmd.args(["hook", "pi", event]).write_stdin(stdin.to_vec());
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "hook must exit 0: {out:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    // 1. Plugin version discovery from `package.json` via `PLUGIN_ROOT`.
+    let pkg_root = env.dir.join("pi-pkg");
+    std::fs::create_dir_all(&pkg_root).unwrap();
+    std::fs::write(
+        pkg_root.join("package.json"),
+        r#"{"name":"@smorinlabs/brot-pi","version":"0.10.0"}"#,
+    )
+    .unwrap();
+
+    // Empty session-start emits empty stdout.
+    let out = run_pi(
+        "session-start",
+        &fixture("pi/SessionStart.json"),
+        &[("PLUGIN_ROOT", pkg_root.to_str().unwrap())],
+    );
+    assert!(out.stdout.is_empty(), "stdout: {:?}", out.stdout);
+
+    // Reload keeps the session active and emits empty stdout.
+    let out = run_pi("session-end", &fixture("pi/SessionEnd.reload.json"), &[]);
+    assert!(out.stdout.is_empty());
+
+    // Unhandled Pi event emits empty stdout.
+    let out = run_pi("turn-end", b"{}", &[]);
+    assert!(out.stdout.is_empty());
+
+    // 2. Shell attribution via `PI_SESSION_ID`: an explicit registration +
+    //    open agent blocker attributes to the Pi session, and both
+    //    `session-start` and `post-compact` emit `{"context": ...}`.
+    let note_file = env.dir.join("scratch.txt");
+    std::fs::write(&note_file, "hi").unwrap();
+    let pi_id = "00000000-0000-4000-8000-000000000001";
+    env.cmd()
+        .env("PI_SESSION_ID", pi_id)
+        .args([
+            "object",
+            "register",
+            note_file.to_str().unwrap(),
+            "--type",
+            "file",
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .env("PI_SESSION_ID", pi_id)
+        .args([
+            "blocker",
+            "add",
+            "obj_1",
+            "--text",
+            "confirm before cleanup",
+        ])
+        .assert()
+        .success();
+
+    let out = run_pi("session-start", &fixture("pi/SessionStart.json"), &[]);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        doc["context"]
+            .as_str()
+            .unwrap()
+            .contains("confirm before cleanup"),
+        "{doc}"
+    );
+
+    let out = run_pi("post-compact", &fixture("pi/PostCompact.json"), &[]);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        doc["context"].as_str().unwrap().contains("obj_1"),
+        "post-compact context: {doc}"
+    );
+
+    // Quit marks the session ended.
+    let out = run_pi("session-end", &fixture("pi/SessionEnd.quit.json"), &[]);
+    assert!(out.stdout.is_empty());
+
+    let conn = Connection::open(&env.db).unwrap();
+    let version: Option<String> = conn
+        .query_row(
+            "SELECT plugin_version FROM hook_events WHERE harness = 'pi' AND event = 'session-start' ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version.as_deref(), Some("0.10.0"));
+    let (harness, liveness): (String, String) = conn
+        .query_row(
+            "SELECT harness, liveness FROM sessions WHERE harness_session_id = ?1",
+            [pi_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((harness.as_str(), liveness.as_str()), ("pi", "ended"));
+    assert!(env.log().is_empty(), "{:?}", env.log());
+}
+
+#[test]
 fn p21_ts03_post_compact_render_failure_skips_context_and_commits_last_event() {
     let env = Env::new("hook-p21-fail-open").with_db();
     env.hook(
@@ -1713,13 +1827,27 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
                     "args": { "CommandLine": command, "Cwd": cwd },
                 },
             }),
+            "pi" => serde_json::json!({
+                "type": "tool_call",
+                "sessionId": "s-guard",
+                "cwd": cwd,
+                "toolName": "bash",
+                "input": { "command": command },
+            }),
             other => panic!("unexpected harness {other}"),
         }
     };
 
     let rm_tracked = format!("rm -f {}", tracked.display());
-    // 1. Default (`off`): pass-through across all 5 harnesses.
-    for harness in ["claude-code", "codex", "muse", "opencode", "antigravity"] {
+    // 1. Default (`off`): pass-through across all 6 harnesses.
+    for harness in [
+        "claude-code",
+        "codex",
+        "muse",
+        "opencode",
+        "antigravity",
+        "pi",
+    ] {
         let out = run_pre(harness, make_payload(harness, &rm_tracked, &work), None);
         if harness == "antigravity" {
             assert_eq!(
@@ -1736,9 +1864,16 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
         }
     }
 
-    // 2. `warn` mode across all 5 harnesses.
+    // 2. `warn` mode across all 6 harnesses.
     std::fs::write(&cfg_path, "[guard]\nmode = \"warn\"\n").unwrap();
-    for harness in ["claude-code", "codex", "muse", "opencode", "antigravity"] {
+    for harness in [
+        "claude-code",
+        "codex",
+        "muse",
+        "opencode",
+        "antigravity",
+        "pi",
+    ] {
         let out = run_pre(
             harness,
             make_payload(harness, &rm_tracked, &work),
@@ -1757,7 +1892,7 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
                     .as_str()
                     .unwrap()
             }
-            "opencode" => {
+            "opencode" | "pi" => {
                 assert_eq!(doc["decision"], "warn");
                 assert_eq!(doc["context"], doc["reason"]);
                 doc["reason"].as_str().unwrap()
@@ -1787,9 +1922,16 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
         }
     }
 
-    // 3. `block` mode across all 5 harnesses, plus worktree/branch/PR/deny-list targets.
+    // 3. `block` mode across all 6 harnesses, plus worktree/branch/PR/deny-list targets.
     std::fs::write(&cfg_path, "[guard]\nmode = \"block\"\n").unwrap();
-    for harness in ["claude-code", "codex", "muse", "opencode", "antigravity"] {
+    for harness in [
+        "claude-code",
+        "codex",
+        "muse",
+        "opencode",
+        "antigravity",
+        "pi",
+    ] {
         let out = run_pre(
             harness,
             make_payload(harness, &rm_tracked, &work),
@@ -1805,7 +1947,7 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
                     .as_str()
                     .unwrap()
             }
-            "opencode" | "antigravity" => {
+            "opencode" | "antigravity" | "pi" => {
                 assert_eq!(doc["decision"], "deny");
                 doc["reason"].as_str().unwrap()
             }

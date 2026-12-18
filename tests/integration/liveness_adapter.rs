@@ -76,6 +76,7 @@ fn only_muse_and_opencode_have_native_lists() {
         Harness::ClaudeCode,
         Harness::Codex,
         Harness::Antigravity,
+        Harness::Pi,
         Harness::Other,
     ] {
         assert_eq!(SystemLiveness.natively_listed(h, "x").unwrap(), None);

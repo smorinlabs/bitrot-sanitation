@@ -1,0 +1,16 @@
+{
+  "type": "tool_result",
+  "sessionId": "00000000-0000-4000-8000-000000000001",
+  "cwd": "/Users/USER/src/demo",
+  "toolCallId": "call_4",
+  "toolName": "bash",
+  "input": {
+    "command": "git worktree add wt/x-fix -b x-fix"
+  },
+  "isError": true,
+  "structuredContent": {
+    "output": "fatal: a branch named 'x-fix' already exists\n",
+    "truncated": false,
+    "exit_code": 128
+  }
+}

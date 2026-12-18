@@ -2,7 +2,7 @@
 
 **A per-machine cleanup registry and safe-delete CLI for coding-agent sessions.**
 
-Single Rust binary · Bundled SQLite · Zero `unsafe` · Works with **Claude Code**, **Codex**, **Muse**, **OpenCode**, and **Antigravity**
+Single Rust binary · Bundled SQLite · Zero `unsafe` · Works with **Claude Code**, **Codex**, **Muse**, **OpenCode**, **Antigravity**, and **Pi**
 
 [Why](#why-brot) · [See It Work](#see-it-work) · [Features](#what-brot-tracks-and-cleans) · [Setup Modes](#choose-your-setup) · [Install](#installation) · [Usage](#common-usage) · [Safety](#why-you-can-trust-it) · [Config](#configuration) · [Docs](#documentation)
 
@@ -115,7 +115,7 @@ You always install the **`brot` CLI**, then pick how you want to connect your co
 
 | Setup | What you get | Best when… |
 |---|---|---|
-| **CLI + Hooks + Skill *(Recommended)*** | Auto-tracking, session-start & post-compaction reminders, optional `[guard]` raw-delete interception, *plus* agent discipline for blockers, `[clean] policy`, restore, and end-of-session reports. | You use Claude Code, Codex, Muse, OpenCode, or Antigravity and want the full workflow. |
+| **CLI + Hooks + Skill *(Recommended)*** | Auto-tracking, session-start & post-compaction reminders, optional `[guard]` raw-delete interception, *plus* agent discipline for blockers, `[clean] policy`, restore, and end-of-session reports. | You use Claude Code, Codex, Muse, OpenCode, Antigravity, or Pi and want the full workflow. |
 | **CLI + Hooks only** | Silent auto-tracking, session/subagent lineage, reminders, and optional `[guard]` enforcement without adding a skill to your agent's prompt context. | You manage cleanup yourself via CLI or want minimal-prompt guardrails. |
 | **CLI + Skill only** | Agents explicitly register objects, manage blockers, follow `[clean] policy`, and clean/restore only through `brot`—with zero hook setup or harness approval prompts. | Hooks are disabled/restricted, or you use an agent without a hook adapter. |
 | **CLI only** | Local registry, blockers, safe-delete checks, quarantine, and restore from your terminal or scripts. | You want `brot` for manual or scripted workflows. |
@@ -170,11 +170,17 @@ ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.config/opencode
 # Antigravity
 git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
 agy plugin install ./bitrot-sanitation-skill/plugins/brot
+
+# Pi
+git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
+mkdir -p ~/.pi/agent/extensions ~/.pi/agent/skills
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/pi/brot.ts" ~/.pi/agent/extensions/brot.ts
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.pi/agent/skills/brot
 ```
 
 **Skill only** (no hooks): clone `bitrot-sanitation-skill` and symlink only `plugins/brot/skills/brot` into your skills directory (e.g., `~/.agents/skills/brot` or `~/.claude/skills/brot`).
 
-**Hooks only** (no skill): copy the minimal per-harness hook config from **[`docs/setup.md`](docs/setup.md#mode-b-hooks-only-no-skill)** (or symlink only `plugins/brot/opencode/brot.js` on OpenCode).
+**Hooks only** (no skill): copy the minimal per-harness hook config from **[`docs/setup.md`](docs/setup.md#mode-b-hooks-only-no-skill)** (or symlink only `plugins/brot/opencode/brot.js` on OpenCode / `plugins/brot/pi/brot.ts` on Pi).
 
 See **[`docs/setup.md`](docs/setup.md)** for full copy-paste recipes across all four modes, and [`bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill#readme) for harness upgrade and re-trust steps.
 
@@ -329,11 +335,11 @@ brot config validate
 
 ## Documentation
 
-- **[`docs/setup.md`](docs/setup.md)** — Complete setup recipes for Hooks + Skill, Hooks only, Skill only, and CLI only across all 5 harnesses
+- **[`docs/setup.md`](docs/setup.md)** — Complete setup recipes for Hooks + Skill, Hooks only, Skill only, and CLI only across all 6 harnesses
 - **[`docs/hook-contract.md`](docs/hook-contract.md)** — Wire protocol, stdout envelopes, guarantees, and `brot doctor` hook detection rules
 - **[`docs/design.md`](docs/design.md)** — Architecture, SQLite schema, safe-delete pipeline, and configuration rules
 - **[`docs/requirements.md`](docs/requirements.md)** — Functional requirements and decision log
-- **[`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill)** — Companion 5-harness plugin bundle and `brot` skill
+- **[`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill)** — Companion 6-harness plugin bundle and `brot` skill
 
 ## Development
 

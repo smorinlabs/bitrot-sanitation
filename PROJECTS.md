@@ -1637,3 +1637,27 @@ brot object restore obj_4           # pushes backup ref back to origin if needed
 
 ### Manual Verification
 - End-to-end clean + restore against a disposable remote branch on a test repo (both merged-PR and closed-unmerged-PR cases)
+
+---
+
+## [x] Project P32: Pi (`@earendil-works/pi`) harness support (schema v9; version not assigned)
+**Goal/Requirement**: add first-class support for Pi (`@earendil-works/pi`) as a 6th harness across hook ingestion, session/fork/new lineage, post-compaction context, pre-tool raw-delete guard, `PI_SESSION_ID` attribution, `~/.pi` home exclusion, schema migration, and read-only `brot doctor` detection.
+- Research & contract: `docs/research/pi.md` (C1–C13 gap table verified against Pi 1.10.0 source and live isolated probes).
+- Hook events: `session-start` (`session_start` with `startup`/`resume`/`reload`/`new`/`fork`, `forkedFrom` including CLI `pi --fork`, `clearedFrom`), `session-end` (`session_shutdown`, with `reason: "reload"` mapped to `ExecutionEnded` so active sessions stay open), `pre-tool` (`tool_call` on `bash`), `post-tool-use` (`tool_result` on `bash` and `write` as `FileChange::Unknown` per D5; `powershell` untracked), `post-compact` (`session_compact`).
+- Output contract: JSON envelopes on stdout matching OpenCode (`{"context":"…"}` on `session-start`/`post-compact`, `{"context":"…","decision":"warn","reason":"…"}` / `{"decision":"deny","reason":"…"}` on `pre-tool`, empty stdout otherwise).
+- Attribution via `PI_SESSION_ID`; `~/.pi` excluded from automatic file registration; liveness via `sessionFile` mtime (plus `harness_pid` on standalone `pi` binaries; Node-hosted installs keep `harness_pid = NULL`).
+- `brot doctor` inspects global `$PI_CODING_AGENT_DIR` (default `~/.pi/agent`) `extensions/` and `settings.json` (`extensions`, local/`npm:`/`git:` `packages`), plus project `<cwd>/.pi/` gated by `<agent_dir>/trust.json` and global `defaultProjectTrust`.
+
+**Out of Scope**
+- Built-in subagent lifecycle events (Pi core has no subagent runtime).
+- Parsing PowerShell syntax in `powershell` tool calls (POSIX shell lexer only).
+
+### Tests & Tasks
+- [x] [P32-TS01] Adapter, dispatcher, context-envelope, migration v9, pre-tool guard, and `doctor` fixture tests (`tests/fixtures/hooks/pi/`, `tests/fixtures/harness-config/pi/`, `tests/integration/{hook_adapters,hook_dispatch,hook_context,cli_hook,cli_doctor,harness_config,migrations,liveness_adapter,db,db_sqlite}.rs`)
+- [x] [P32-T01] `Harness::Pi`, `src/migrations/009_pi_harness.sql`, `crates/core/src/hook/pi.rs`, `crates/core/src/hook/output.rs`, `PI_SESSION_ID` context resolution, `~/.pi` exclusion, `src/harness_config.rs`, `crates/core/src/service/doctor_hooks.rs`, and `docs/{research/pi,hook-contract,setup}.md` + `README.md`
+- [x] [P32-T02] Companion Pi TypeScript extension (`plugins/brot/pi/brot.ts`), Pi package manifest (`plugins/brot/package.json`), Node tests, and docs in `bitrot-sanitation-skill` (`feat/pi-hooks-support`)
+
+### Automated Verification
+- `make check`, `just all`, and targeted `just test-slow` pass in `bitrot-sanitation`
+- `just all` and live isolated `pi -e plugins/brot/pi/brot.ts` smoke tests pass in `bitrot-sanitation-skill`
+

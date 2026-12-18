@@ -1,0 +1,11 @@
+{
+  "type": "tool_result",
+  "sessionId": "00000000-0000-4000-8000-000000000001",
+  "cwd": "/Users/USER/src/demo",
+  "toolCallId": "call_5",
+  "toolName": "write",
+  "input": {
+    "path": "/Users/USER/src/demo/notes.txt"
+  },
+  "isError": false
+}

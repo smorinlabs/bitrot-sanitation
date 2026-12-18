@@ -1,7 +1,7 @@
 //! `brot hook <harness> <event>` (design §10; FR-HOOK-1, 8, 10).
 //!
 //! - [`event`]: the harness-neutral model every adapter produces.
-//! - [`antigravity`], [`claude_code`], [`codex`], [`muse`], [`opencode`]: one
+//! - [`antigravity`], [`claude_code`], [`codex`], [`muse`], [`opencode`], [`pi`]: one
 //!   pure adapter per harness, from (event name, payload bytes, [`HookEnv`])
 //!   to [`Parsed`]. They do no I/O.
 //! - [`output`]: what the hook prints on stdout, per harness.
@@ -20,6 +20,7 @@ mod json;
 pub mod muse;
 pub mod opencode;
 pub mod output;
+pub mod pi;
 
 pub use event::{
     EventKind, FileChange, HookEvent, IgnoreReason, Ignored, Parsed, ToolUse, WritePath,
@@ -48,6 +49,7 @@ pub fn reads_payload(harness: Harness, event: &str) -> bool {
         }
         Harness::OpenCode => opencode::EVENTS.contains(&event),
         Harness::Antigravity => antigravity::EVENTS.contains(&event),
+        Harness::Pi => pi::EVENTS.contains(&event),
         Harness::Other => false,
     }
 }
@@ -80,6 +82,7 @@ pub fn parse(
         Harness::Muse => muse::parse(event, payload, env),
         Harness::OpenCode => opencode::parse(event, payload),
         Harness::Antigravity => antigravity::parse(event, payload),
+        Harness::Pi => pi::parse(event, payload),
         Harness::Other => Err(json::bad("the harness 'other' has no hook adapter")),
     }
 }

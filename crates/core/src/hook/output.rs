@@ -47,7 +47,7 @@ pub fn is_session_start(harness: Harness, event: &str) -> bool {
 pub fn is_post_compact(harness: Harness, event: &str) -> bool {
     matches!(
         harness,
-        Harness::ClaudeCode | Harness::Codex | Harness::Muse | Harness::OpenCode
+        Harness::ClaudeCode | Harness::Codex | Harness::Muse | Harness::OpenCode | Harness::Pi
     ) && event == "post-compact"
 }
 
@@ -61,6 +61,7 @@ pub fn is_pre_tool(harness: Harness, event: &str) -> bool {
             | Harness::Muse
             | Harness::OpenCode
             | Harness::Antigravity
+            | Harness::Pi
     ) && event == "pre-tool"
 }
 
@@ -75,8 +76,9 @@ pub fn is_pre_tool(harness: Harness, event: &str) -> bool {
 ///     "PreToolUse","additionalContext":…}}`
 ///   - `pre-tool` (`PreToolBlock`): `{"hookSpecificOutput":{"hookEventName":
 ///     "PreToolUse","permissionDecision":"deny","permissionDecisionReason":…}}`
-/// - OpenCode:
-///   - `session-created`, `session-forked`, `post-compact`: `{"context":…}`
+/// - OpenCode, Pi:
+///   - `session-created`, `session-forked` (OpenCode), `session-start` (Pi),
+///     `post-compact`: `{"context":…}`
 ///   - `pre-tool` (`PreToolWarn`): `{"context":…,"decision":"warn","reason":…}`
 ///   - `pre-tool` (`PreToolBlock`): `{"decision":"deny","reason":…}`
 /// - Antigravity:
@@ -126,7 +128,7 @@ pub fn render(harness: Harness, event: &str, output: &HookOutput) -> Option<Stri
         }
         HookOutput::PreToolWarn(text) if is_pre_tool(harness, event) => {
             let v = match harness {
-                Harness::OpenCode => json!({
+                Harness::OpenCode | Harness::Pi => json!({
                     "decision": "warn",
                     "reason": text,
                     "context": text,
@@ -142,7 +144,7 @@ pub fn render(harness: Harness, event: &str, output: &HookOutput) -> Option<Stri
         }
         HookOutput::PreToolBlock(text) if is_pre_tool(harness, event) => {
             let v = match harness {
-                Harness::OpenCode => json!({
+                Harness::OpenCode | Harness::Pi => json!({
                     "decision": "deny",
                     "reason": text,
                 }),
@@ -162,7 +164,7 @@ pub fn render(harness: Harness, event: &str, output: &HookOutput) -> Option<Stri
 
 fn context_envelope(harness: Harness, hook_event_name: &str, text: &str) -> String {
     match harness {
-        Harness::OpenCode => json!({ "context": text }).to_string(),
+        Harness::OpenCode | Harness::Pi => json!({ "context": text }).to_string(),
         _ => json!({
             "hookSpecificOutput": {
                 "hookEventName": hook_event_name,

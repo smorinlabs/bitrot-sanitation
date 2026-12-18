@@ -465,12 +465,13 @@ fn open_store(dirs: Option<&Dirs>) -> Result<SqliteStore, String> {
 /// failure gives `None`.
 fn plugin_version() -> Option<String> {
     const ROOTS: [&str; 3] = ["MUSE_PLUGIN_ROOT", "CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT"];
-    const MANIFESTS: [&str; 5] = [
+    const MANIFESTS: [&str; 6] = [
         ".claude-plugin/plugin.json",
         ".muse-plugin/plugin.json",
         ".codex-plugin/plugin.json",
         ".antigravity-plugin/plugin.json",
         "plugin.json",
+        "package.json",
     ];
     ROOTS.iter().filter_map(|k| var(k)).find_map(|root| {
         MANIFESTS

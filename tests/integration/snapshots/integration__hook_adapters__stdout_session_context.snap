@@ -32,5 +32,8 @@ expression: rendered
   },
   "opencode": {
     "context": "2 objects outstanding"
+  },
+  "pi": {
+    "context": "2 objects outstanding"
   }
 }

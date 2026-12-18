@@ -1,0 +1,13 @@
+{
+  "type": "tool_result",
+  "sessionId": "00000000-0000-4000-8000-000000000001",
+  "cwd": "/Users/USER/src/demo",
+  "toolCallId": "call_3",
+  "toolName": "bash",
+  "input": {
+    "command": "gh pr create --fill"
+  },
+  "isError": false,
+  "exitCode": 0,
+  "output": "https://github.com/acme/demo/pull/42\n"
+}

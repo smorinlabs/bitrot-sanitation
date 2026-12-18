@@ -24,13 +24,14 @@ fn without_session_env(cmd: &mut Command) {
     }
 }
 
-const SESSION_ENV: [&str; 6] = [
+const SESSION_ENV: [&str; 7] = [
     "BROT_SESSION",
     "CLAUDE_CODE_SESSION_ID",
     "CODEX_THREAD_ID",
     "MUSE_SESSION_ID",
     "OPENCODE_SESSION_ID",
     "ANTIGRAVITY_CONVERSATION_ID",
+    "PI_SESSION_ID",
 ];
 
 #[test]
@@ -177,6 +178,7 @@ fn register_twice_is_idempotent_end_to_end() {
             .env_remove("MUSE_SESSION_ID")
             .env_remove("OPENCODE_SESSION_ID")
             .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("PI_SESSION_ID")
             .assert()
     };
     let path = file.to_str().unwrap();

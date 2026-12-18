@@ -34,12 +34,18 @@ expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\",\n\"json\"]))[\"doctor\"]
         "hook_events": 0,
         "resolved": 0,
         "verdict": "no-hook-events"
+      },
+      {
+        "harness": "pi",
+        "hook_events": 0,
+        "resolved": 0,
+        "verdict": "no-hook-events"
       }
     ],
     "note": "an unattributed registration names no session, so it cannot be assigned to a harness",
     "since": "2026-11-05T09:00:00.015Z",
     "unattributed": 1,
-    "unattributed_causes": "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)",
+    "unattributed_causes": "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID, PI_SESSION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)",
     "window": "7d"
   },
   "hooks": {
@@ -166,6 +172,19 @@ expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\",\n\"json\"]))[\"doctor\"]
         "events": 0,
         "firing": false,
         "harness": "antigravity",
+        "read": [],
+        "sources": []
+      },
+      {
+        "advice": [
+          "install the brot plugin for Pi, which declares the hooks (docs/hook-contract.md §2); brot never writes Pi's configuration"
+        ],
+        "declaration": "not-declared",
+        "declaration_reason": "no configuration",
+        "errors": 0,
+        "events": 0,
+        "firing": false,
+        "harness": "pi",
         "read": [],
         "sources": []
       }

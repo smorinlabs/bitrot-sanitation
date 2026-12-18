@@ -61,22 +61,23 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!("migrations/006_antigravity_harness.sql")).foreign_key_check(),
         M::up(include_str!("migrations/007_soft_delete_modes.sql")).foreign_key_check(),
         M::up(include_str!("migrations/008_backup_refs.sql")),
+        M::up(include_str!("migrations/009_pi_harness.sql")).foreign_key_check(),
     ])
 }
 
 /// The schema version this binary migrates to.
 #[must_use]
 pub const fn latest_version() -> usize {
-    8
+    9
 }
 
 /// The oldest schema version whose rows fit the latest unchanged:
 /// migrations 2, 3 and 5 add only a trigger and indexes, migration 4 adds a
 /// table and nullable columns, migration 6 only widens `sessions.harness`
 /// to accept `antigravity`, migration 7 only widens `clean_claims.mode`
-/// to accept `archive`, `backup-ref`, and `close`, and migration 8 only
-/// adds the `backup_refs` table, so an export from v1 to v7 imports as it
-/// is.
+/// to accept `archive`, `backup-ref`, and `close`, migration 8 only adds
+/// the `backup_refs` table, and migration 9 only widens `sessions.harness`
+/// to accept `pi`, so an export from v1 to v8 imports as it is.
 pub const ROWS_FIT_FROM: i64 = 1;
 
 fn db_error(e: &rusqlite::Error) -> BrotError {

@@ -189,7 +189,7 @@ CREATE TABLE session_links (
 -- table sessions
 CREATE TABLE "sessions" (
   id                  INTEGER PRIMARY KEY,
-  harness             TEXT NOT NULL CHECK (harness IN ('claude-code','codex','opencode','muse','antigravity','other')),
+  harness             TEXT NOT NULL CHECK (harness IN ('claude-code','codex','opencode','muse','antigravity','pi','other')),
   harness_session_id  TEXT NOT NULL,
   start_cwd           TEXT,
   start_source        TEXT CHECK (start_source IN ('startup','resume','clear','compact','fork','subagent','unknown')),

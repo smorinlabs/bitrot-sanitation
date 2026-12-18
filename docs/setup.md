@@ -93,13 +93,24 @@ git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
 agy plugin install ./bitrot-sanitation-skill/plugins/brot
 ```
 
+### Pi
+
+```sh
+git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
+mkdir -p ~/.pi/agent/extensions ~/.pi/agent/skills
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/pi/brot.ts" ~/.pi/agent/extensions/brot.ts
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.pi/agent/skills/brot
+```
+
+(Or install the Pi package directly with `pi install "$PWD/bitrot-sanitation-skill/plugins/brot"`.)
+
 See [`bitrot-sanitation-skill`'s README](https://github.com/smorinlabs/bitrot-sanitation-skill#readme) for harness-specific upgrade and uninstall commands.
 
 ---
 
 ## Mode B: Hooks Only (No Skill)
 
-Use this mode if you want automatic object tracking, session-start reminders, optional `[guard]` raw-delete interception—and, on Claude Code, Codex, Muse, and OpenCode, subagent lineage and post-compaction reminders (Antigravity does not expose `PostCompact` or subagent hook events)—without loading the `brot` skill into your agent's instructions.
+Use this mode if you want automatic object tracking, session-start reminders, optional `[guard]` raw-delete interception—and, on Claude Code, Codex, Muse, OpenCode, and Pi, post-compaction reminders (plus subagent lineage on harnesses with built-in subagents)—without loading the `brot` skill into your agent's instructions.
 
 Every hook command below uses the exact form recognized by `brot doctor` and fails open (exits `0`) if `brot` is missing from `PATH`. See [`hook-contract.md`](hook-contract.md) for the complete event and payload contract.
 
@@ -289,6 +300,16 @@ mkdir -p ~/.config/opencode/plugins
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/opencode/brot.js" ~/.config/opencode/plugins/brot.js
 ```
 
+### Pi
+
+Pi separates extension modules from skills. Link only `brot.ts` into `~/.pi/agent/extensions/` (skip the `skills/brot` symlink):
+
+```sh
+git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
+mkdir -p ~/.pi/agent/extensions
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/pi/brot.ts" ~/.pi/agent/extensions/brot.ts
+```
+
 ### Antigravity
 
 Merge this `"brot"` hook group into `~/.gemini/config/hooks.json` (global) or `<repo>/.agents/hooks.json` (workspace). The `else printf '{}\n'` fallback satisfies Antigravity's JSON stdout contract when `brot` is absent:
@@ -356,7 +377,7 @@ Clone [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitro
 ```sh
 git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
 
-# Shared agent skills directory (Antigravity, Codex, and tools reading ~/.agents/skills)
+# Shared agent skills directory (Antigravity, Codex, Pi, and tools reading ~/.agents/skills)
 mkdir -p ~/.agents/skills
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.agents/skills/brot
 
@@ -413,7 +434,7 @@ brot session list
 
 Under `registrations:`, find the `agent` row and its `brot` session ID, such as `ses_7`. Find the same ID in `brot session list`. The next two columns must match the harness and session ID of the conversation that ran the command. For example, in Codex, expect `codex` and the current thread ID. The `[not verifiable]` message is expected for a custom object.
 
-If the registration has no session ID or points to another session, check which variable reaches the agent's shell. `BROT_SESSION` takes precedence over `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID`, and `ANTIGRAVITY_CONVERSATION_ID`.
+If the registration has no session ID or points to another session, check which variable reaches the agent's shell. `BROT_SESSION` takes precedence over `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, and `PI_SESSION_ID`.
 
 ### Check configuration
 

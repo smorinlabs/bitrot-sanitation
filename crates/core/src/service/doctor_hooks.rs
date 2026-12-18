@@ -33,12 +33,13 @@ const fn is_zero(n: &usize) -> bool {
 }
 
 /// The harnesses brot has hooks for, in report order.
-const HARNESSES: [Harness; 5] = [
+const HARNESSES: [Harness; 6] = [
     Harness::ClaudeCode,
     Harness::Codex,
     Harness::Muse,
     Harness::OpenCode,
     Harness::Antigravity,
+    Harness::Pi,
 ];
 
 /// Printed, in both sections, when a scope flag was given.
@@ -179,7 +180,7 @@ pub const UNATTRIBUTED_NOTE: &str =
     "an unattributed registration names no session, so it cannot be assigned to a harness";
 
 /// The possible causes of unattributed registrations, machine-wide.
-pub const UNATTRIBUTED_CAUSES: &str = "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)";
+pub const UNATTRIBUTED_CAUSES: &str = "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID, PI_SESSION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)";
 
 /// What the facade reads for the sections: the harness configuration.
 /// Gathered before any transaction.
@@ -211,6 +212,7 @@ const fn display(h: Harness) -> &'static str {
         Harness::Muse => "Muse",
         Harness::OpenCode => "OpenCode",
         Harness::Antigravity => "Antigravity",
+        Harness::Pi => "Pi",
         Harness::Other => "the harness",
     }
 }
@@ -233,6 +235,13 @@ fn consent_advice(h: Harness, sources: &[HookSource]) -> String {
                 "enable the hook in Antigravity's hooks.json (remove \"enabled\": false); see {CONTRACT}"
             ),
         },
+        Harness::Pi => {
+            if sources.iter().any(|s| s.trust_reason.contains("disabled")) {
+                format!("enable the brot extension in Pi's settings.json; see {CONTRACT}")
+            } else {
+                "trust the project in Pi (run pi in the project directory and choose Trust, or install the extension globally under ~/.pi/agent/extensions/)".to_owned()
+            }
+        }
         Harness::OpenCode | Harness::Other => format!("see {CONTRACT}"),
     }
 }
@@ -316,6 +325,7 @@ fn suspect_meaning(h: Harness) -> String {
         Harness::Antigravity => {
             format!("{base}: ANTIGRAVITY_CONVERSATION_ID may not reach the shell")
         }
+        Harness::Pi => format!("{base}: PI_SESSION_ID may not reach the shell"),
         Harness::Other => base.to_owned(),
     }
 }
@@ -695,6 +705,11 @@ mod tests {
                 "Antigravity",
                 "enable the plugin in Antigravity: agy plugin enable brot",
             ),
+            (
+                Harness::Pi,
+                "Pi",
+                "trust the project in Pi (run pi in the project directory and choose Trust, or install the extension globally under ~/.pi/agent/extensions/)",
+            ),
         ];
         for (h, name, enable) in consent {
             let silent = format!(
@@ -873,6 +888,7 @@ mod tests {
                 // rows cannot be tied to OpenCode (review G5).
                 (Harness::OpenCode, 1, 0, Attribution::Unclear),
                 (Harness::Antigravity, 0, 0, Attribution::NoHookEvents),
+                (Harness::Pi, 0, 0, Attribution::NoHookEvents),
             ]
         );
         assert_eq!(a.harnesses[3].meaning, None);
@@ -880,6 +896,7 @@ mod tests {
         assert!(
             causes.contains("OPENCODE_SESSION_ID")
                 && causes.contains("ANTIGRAVITY_CONVERSATION_ID")
+                && causes.contains("PI_SESSION_ID")
                 && causes.contains("BROT_SESSION=opencode:<id>")
         );
         assert_eq!(a.harnesses[0].meaning, None);
