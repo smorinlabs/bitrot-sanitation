@@ -1359,6 +1359,74 @@ fn antigravity_hook_emits_json_and_reads_plugin_version_and_shell_attribution() 
 }
 
 #[test]
+fn antigravity_v1_5_22_pr_result_subagent_link_and_backfill_persist_in_sqlite() {
+    let env = Env::new("hook-antigravity-v1522").with_db();
+    let run_agy = |event: &str, stdin: &[u8]| {
+        let mut cmd = env.cmd();
+        let out = cmd
+            .args(["hook", "antigravity", event])
+            .write_stdin(stdin.to_vec())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "hook must exit 0: {out:?}");
+        assert!(out.stderr.is_empty());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "{}\n");
+    };
+
+    // 1. Cold PostToolUse with `result` registers the PR and backfills `start_cwd` + `transcript_path`.
+    run_agy(
+        "post-tool-use",
+        &fixture("antigravity/PostToolUse.run-command-pr.json"),
+    );
+
+    // 2. Subagent SessionStart creates `root spawned child` with rule `payload.rootConversationId`.
+    run_agy(
+        "session-start",
+        &fixture("antigravity/SessionStart.subagent.json"),
+    );
+
+    let conn = Connection::open(&env.db).unwrap();
+    let pr_key: String = conn
+        .query_row(
+            "SELECT locator_key FROM objects WHERE type = 'pr'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pr_key, "pr:https://github.com/acme/demo/pull/42");
+
+    let (start_source, start_cwd, transcript_path): (String, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT start_source, start_cwd, transcript_path FROM sessions \
+             WHERE harness = 'antigravity' AND harness_session_id = '00000000-0000-4000-8000-000000000001'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(start_source, "unknown");
+    assert_eq!(start_cwd.as_deref(), Some("/Users/USER/src/demo"));
+    assert_eq!(
+        transcript_path.as_deref(),
+        Some(
+            "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl"
+        )
+    );
+
+    let (kind, link_source, rule): (String, String, String) = conn
+        .query_row(
+            "SELECT kind, link_source, rule FROM session_links",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (kind.as_str(), link_source.as_str(), rule.as_str()),
+        ("spawned", "hook", "payload.rootConversationId")
+    );
+    assert!(env.log().is_empty(), "{:?}", env.log());
+}
+
+#[test]
 fn p20_unstarted_session_end_fixture_is_ignored_without_creating_a_session() {
     let env = Env::new("hook-p20-unstarted").with_db();
     env.hook(
