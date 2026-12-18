@@ -324,6 +324,7 @@ mod tests {
             DeleteMode::Trash,
             DeleteMode::Archive,
             DeleteMode::BackupRef,
+            DeleteMode::Print,
             DeleteMode::Close,
         ] {
             let mut plan = CleanPlan::only(Effect::MarkOnly);
@@ -334,6 +335,33 @@ mod tests {
                 "soft mode {mode} should be low risk"
             );
         }
+
+        // P31-TS01: remote-branch `backup-ref` is `low` risk when clean, `hard`
+        // is `soft-risk`, `pr-closed-unmerged` is `soft-risk`, and `default-branch`
+        // is `hard-stop`.
+        let mut rb_backup = CleanPlan::only(Effect::GitBranchDeleteRemote {
+            common_dir: PathBuf::from("/repo/.git"),
+            remote: "origin".into(),
+            branch_ref: "refs/heads/feat".into(),
+            sha: "a".repeat(40),
+            backup_ref: Some("refs/brot/backup/1/1".into()),
+            tracking_ref: "refs/remotes/origin/feat".into(),
+        });
+        rb_backup.mode = Some(DeleteMode::BackupRef);
+        assert_eq!(classify_plan(&rb_backup, &[], false), RiskClass::Low);
+        let closed = [Refusal::new(RefusalKey::PrClosedUnmerged, "closed")];
+        assert_eq!(
+            classify_plan(&rb_backup, &closed, false),
+            RiskClass::SoftRisk
+        );
+        let default_br = [Refusal::new(RefusalKey::DefaultBranch, "default")];
+        assert_eq!(
+            classify_plan(&rb_backup, &default_br, false),
+            RiskClass::HardStop
+        );
+        let mut rb_hard = rb_backup.clone();
+        rb_hard.mode = Some(DeleteMode::Hard);
+        assert_eq!(classify_plan(&rb_hard, &[], false), RiskClass::SoftRisk);
 
         let mut wt_hard = CleanPlan::only(Effect::GitWorktreeRemove {
             common_dir: PathBuf::from("/repo/.git"),

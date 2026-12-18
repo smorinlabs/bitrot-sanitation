@@ -219,6 +219,32 @@ pub fn effect_view(e: &Effect) -> Value {
             "sha": sha,
             "backup_ref": backup_ref,
         }),
+        Effect::GitBranchDeleteRemote {
+            common_dir,
+            remote,
+            branch_ref,
+            sha,
+            backup_ref,
+            tracking_ref,
+        } => json!({
+            "effect": e.name(),
+            "common_dir": p(common_dir),
+            "remote": remote,
+            "ref": branch_ref,
+            "sha": sha,
+            "backup_ref": backup_ref,
+            "tracking_ref": tracking_ref,
+        }),
+        Effect::GitTrackingRefPrune {
+            common_dir,
+            tracking_ref,
+            sha,
+        } => json!({
+            "effect": e.name(),
+            "common_dir": p(common_dir),
+            "tracking_ref": tracking_ref,
+            "sha": sha,
+        }),
         Effect::GhPrClose {
             url,
             preserved_branch,
@@ -359,6 +385,8 @@ fn effect_phrase(name: &str) -> Option<&'static str> {
         }
         "GitWorktreeRemove" => "remove the worktree",
         "GitBranchDeleteLocal" => "delete the local branch",
+        "GitBranchDeleteRemote" => "delete the remote branch",
+        "GitTrackingRefPrune" => "prune the stale local tracking ref",
         "GhPrClose" => "close the pull request (its head branch is kept)",
         "MarkOnly" => "record as cleaned; nothing on disk changes",
         _ => return None,
@@ -512,6 +540,10 @@ fn backup_base(plan: &CleanPlan) -> Option<String> {
                 Effect::GitBranchDeleteLocal {
                     backup_ref: Some(r),
                     ..
+                }
+                | Effect::GitBranchDeleteRemote {
+                    backup_ref: Some(r),
+                    ..
                 } => Some(r.as_str()),
                 _ => None,
             })
@@ -543,6 +575,10 @@ pub fn renumber_backups(before: &mut CleanPlan, now: &CleanPlan) {
                 backup_refs.iter_mut().for_each(|r| f(&mut r.name));
             }
             Effect::GitBranchDeleteLocal {
+                backup_ref: Some(r),
+                ..
+            }
+            | Effect::GitBranchDeleteRemote {
                 backup_ref: Some(r),
                 ..
             } => f(r),
@@ -613,6 +649,21 @@ pub fn first_difference(before: &CleanPlan, now: &CleanPlan) -> Option<String> {
         {
             return Some(format!(
                 "{branch_ref} moved since the plan was shown: {a} -> {b}"
+            ));
+        }
+        if let (
+            Effect::GitBranchDeleteRemote {
+                remote,
+                branch_ref,
+                sha: a,
+                ..
+            },
+            Effect::GitBranchDeleteRemote { sha: b, .. },
+        ) = (e0, e1)
+            && a != b
+        {
+            return Some(format!(
+                "{branch_ref} on remote {remote} moved since the plan was shown: {a} -> {b}"
             ));
         }
     }

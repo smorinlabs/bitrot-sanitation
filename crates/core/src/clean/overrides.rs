@@ -238,7 +238,7 @@ mod tests {
             .copied()
             .filter(|k| k.never_overridable())
             .collect();
-        assert_eq!(never.len(), 7);
+        assert_eq!(never.len(), 8);
         for n in never {
             let keys = [RefusalKey::NoCheck, n];
             assert_eq!(code(&agent(&keys)), Some(ErrorCode::Usage), "{n}");

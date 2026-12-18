@@ -172,7 +172,7 @@ pub struct BranchType;
 /// A `scheme://` URL loses its whole userinfo (user and password). Other
 /// forms (scp-like `[user@]host:path`, which has no password field, and
 /// local paths) are returned exactly as git reported them.
-pub(super) fn strip_credentials(url: &str) -> String {
+pub(crate) fn strip_credentials(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_owned();
     };
@@ -405,7 +405,7 @@ impl ObjectType for BranchType {
         ports: &super::PlanPorts<'_>,
     ) -> Result<crate::clean::CleanPlan, BrotError> {
         if obj.locator.fields.contains_key("remote") {
-            crate::clean::git::remote::plan_clean(obj, ports)
+            crate::clean::git::remote::plan_clean_with_mode(obj, mode, ports)
         } else {
             let br_mode = match mode {
                 crate::config::DeleteMode::Hard => crate::config::DeleteMode::Hard,

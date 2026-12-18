@@ -34,8 +34,10 @@ fn invalid_mode(
 
 /// The delete mode for one object: `--mode`, then `[delete.mode-by-type]`,
 /// then the type's default (`delete.mode` for `file`/`directory`, `archive`
-/// for `worktree`, `backup-ref` for local `branch`, `close` for `pr`, and
-/// `None` for remote `branch`, `cloud`, and `custom`).
+/// for `worktree`, `backup-ref` for local `branch`, `backup-ref` for GitHub
+/// remote `branch` and `print` for non-GitHub remote `branch` via
+/// `remote-branch` config key, `close` for `pr`, and `None` for `cloud` and
+/// `custom`).
 ///
 /// # Errors
 /// - `BROT201` when `--mode` names a mode not valid for this object type.
@@ -45,30 +47,39 @@ pub fn resolve(
     flag: Option<DeleteMode>,
     type_key: &str,
     remote_branch: bool,
+    github_remote: bool,
     config: &Config,
     trash_supported: bool,
 ) -> Result<Option<DeleteMode>, BrotError> {
-    if type_key == "branch" && remote_branch {
-        return match flag {
-            Some(m) => Err(invalid_mode(true, "--mode", m, "remote branch", None)),
-            None => Ok(None),
-        };
-    }
+    let (config_key, type_label) = if type_key == "branch" && remote_branch {
+        ("remote-branch", "remote branch")
+    } else {
+        (type_key, type_key)
+    };
 
-    let Some(allowed) = DeleteMode::allowed_for_type(type_key) else {
+    let Some(allowed) = DeleteMode::allowed_for_type(config_key) else {
         return match flag {
-            Some(m) => Err(invalid_mode(true, "--mode", m, type_key, None)),
+            Some(m) => Err(invalid_mode(true, "--mode", m, type_label, None)),
             None => Ok(None),
         };
     };
 
-    let (mode, from, from_flag) = match (flag, config.delete.mode_by_type.get(type_key)) {
+    let (mode, from, from_flag) = match (flag, config.delete.mode_by_type.get(config_key)) {
         (Some(m), _) => (Some(m), "--mode".to_owned(), true),
-        (None, Some(m)) => (Some(*m), format!("delete.mode-by-type.{type_key}"), false),
-        (None, None) => match type_key {
+        (None, Some(m)) => (Some(*m), format!("delete.mode-by-type.{config_key}"), false),
+        (None, None) => match config_key {
             "file" | "directory" => (Some(config.delete.mode), "delete.mode".to_owned(), false),
             "worktree" => (Some(DeleteMode::Archive), "default".to_owned(), false),
             "branch" => (Some(DeleteMode::BackupRef), "default".to_owned(), false),
+            "remote-branch" => (
+                Some(if github_remote {
+                    DeleteMode::BackupRef
+                } else {
+                    DeleteMode::Print
+                }),
+                "default".to_owned(),
+                false,
+            ),
             "pr" => (Some(DeleteMode::Close), "default".to_owned(), false),
             _ => (None, String::new(), false),
         },
@@ -83,7 +94,7 @@ pub fn resolve(
             from_flag,
             &from,
             mode,
-            type_key,
+            type_label,
             Some(allowed),
         ));
     }
@@ -118,25 +129,32 @@ mod tests {
     fn ts19_mode_precedence_is_flag_type_key_global_default() {
         let d = Config::default();
         assert_eq!(
-            resolve(None, "file", false, &d, true),
+            resolve(None, "file", false, false, &d, true),
             Ok(Some(DeleteMode::Quarantine))
         );
         let c = config(DeleteMode::Hard, &[]);
         assert_eq!(
-            resolve(None, "file", false, &c, true),
+            resolve(None, "file", false, false, &c, true),
             Ok(Some(DeleteMode::Hard))
         );
         let c = config(DeleteMode::Hard, &[("directory", DeleteMode::Trash)]);
         assert_eq!(
-            resolve(None, "directory", false, &c, true),
+            resolve(None, "directory", false, false, &c, true),
             Ok(Some(DeleteMode::Trash))
         );
         assert_eq!(
-            resolve(None, "file", false, &c, true),
+            resolve(None, "file", false, false, &c, true),
             Ok(Some(DeleteMode::Hard))
         );
         assert_eq!(
-            resolve(Some(DeleteMode::Quarantine), "directory", false, &c, true),
+            resolve(
+                Some(DeleteMode::Quarantine),
+                "directory",
+                false,
+                false,
+                &c,
+                true
+            ),
             Ok(Some(DeleteMode::Quarantine))
         );
     }
@@ -149,39 +167,55 @@ mod tests {
             Some(DeleteMode::Trash),
             "file",
             false,
+            false,
             &Config::default(),
             false,
         )
         .unwrap_err();
         assert_eq!(e.code, ErrorCode::ConfigInvalid);
         let c = config(DeleteMode::Trash, &[]);
-        let e = resolve(None, "directory", false, &c, false).unwrap_err();
+        let e = resolve(None, "directory", false, false, &c, false).unwrap_err();
         assert_eq!(e.code, ErrorCode::ConfigInvalid);
         assert!(e.message.contains("delete.mode"), "{e:?}");
     }
 
-    /// P23-TS01: per-object-type mode resolution across `file`, `directory`,
-    /// `worktree`, local and remote `branch`, `pr`, `cloud`, and `custom`;
-    /// invalid `--mode` fails with `BROT201` and invalid config fails with `BROT203`.
+    /// P23-TS01 & P31-TS01: per-object-type mode resolution across `file`,
+    /// `directory`, `worktree`, local and remote `branch`, `pr`, `cloud`, and
+    /// `custom`; invalid `--mode` fails with `BROT201` and invalid config
+    /// fails with `BROT203`.
     #[test]
     fn p23_ts01_mode_resolution_per_object_type() {
         let d = Config::default();
 
         // Worktree: default `archive` (P28), selectable `archive` / `backup-ref` / `hard`.
         assert_eq!(
-            resolve(None, "worktree", false, &d, true),
+            resolve(None, "worktree", false, false, &d, true),
             Ok(Some(DeleteMode::Archive))
         );
         assert_eq!(
-            resolve(Some(DeleteMode::Archive), "worktree", false, &d, true),
+            resolve(
+                Some(DeleteMode::Archive),
+                "worktree",
+                false,
+                false,
+                &d,
+                true
+            ),
             Ok(Some(DeleteMode::Archive))
         );
         assert_eq!(
-            resolve(Some(DeleteMode::BackupRef), "worktree", false, &d, true),
+            resolve(
+                Some(DeleteMode::BackupRef),
+                "worktree",
+                false,
+                false,
+                &d,
+                true
+            ),
             Ok(Some(DeleteMode::BackupRef))
         );
         assert_eq!(
-            resolve(Some(DeleteMode::Hard), "worktree", false, &d, true),
+            resolve(Some(DeleteMode::Hard), "worktree", false, false, &d, true),
             Ok(Some(DeleteMode::Hard))
         );
         let wt_cfg = config(
@@ -189,72 +223,143 @@ mod tests {
             &[("worktree", DeleteMode::BackupRef)],
         );
         assert_eq!(
-            resolve(None, "worktree", false, &wt_cfg, true),
+            resolve(None, "worktree", false, false, &wt_cfg, true),
             Ok(Some(DeleteMode::BackupRef))
         );
         assert_eq!(
-            resolve(Some(DeleteMode::Hard), "worktree", false, &wt_cfg, true),
+            resolve(
+                Some(DeleteMode::Hard),
+                "worktree",
+                false,
+                false,
+                &wt_cfg,
+                true
+            ),
             Ok(Some(DeleteMode::Hard))
         );
-        for bad in [DeleteMode::Quarantine, DeleteMode::Trash, DeleteMode::Close] {
-            let e = resolve(Some(bad), "worktree", false, &d, true).unwrap_err();
+        for bad in [
+            DeleteMode::Quarantine,
+            DeleteMode::Trash,
+            DeleteMode::Print,
+            DeleteMode::Close,
+        ] {
+            let e = resolve(Some(bad), "worktree", false, false, &d, true).unwrap_err();
             assert_eq!(e.code, ErrorCode::Usage, "worktree + {bad}: {e:?}");
         }
 
         // Local branch: default `backup-ref`, selectable `backup-ref` / `hard`.
         assert_eq!(
-            resolve(None, "branch", false, &d, true),
+            resolve(None, "branch", false, false, &d, true),
             Ok(Some(DeleteMode::BackupRef))
         );
         assert_eq!(
-            resolve(Some(DeleteMode::BackupRef), "branch", false, &d, true),
+            resolve(
+                Some(DeleteMode::BackupRef),
+                "branch",
+                false,
+                false,
+                &d,
+                true
+            ),
             Ok(Some(DeleteMode::BackupRef))
         );
         assert_eq!(
-            resolve(Some(DeleteMode::Hard), "branch", false, &d, true),
+            resolve(Some(DeleteMode::Hard), "branch", false, false, &d, true),
             Ok(Some(DeleteMode::Hard))
         );
         let br_cfg = config(DeleteMode::Quarantine, &[("branch", DeleteMode::Hard)]);
         assert_eq!(
-            resolve(None, "branch", false, &br_cfg, true),
+            resolve(None, "branch", false, false, &br_cfg, true),
             Ok(Some(DeleteMode::Hard))
         );
         assert_eq!(
-            resolve(Some(DeleteMode::BackupRef), "branch", false, &br_cfg, true),
+            resolve(
+                Some(DeleteMode::BackupRef),
+                "branch",
+                false,
+                false,
+                &br_cfg,
+                true
+            ),
             Ok(Some(DeleteMode::BackupRef))
         );
         for bad in [
             DeleteMode::Quarantine,
             DeleteMode::Trash,
             DeleteMode::Archive,
+            DeleteMode::Print,
             DeleteMode::Close,
         ] {
-            let e = resolve(Some(bad), "branch", false, &d, true).unwrap_err();
+            let e = resolve(Some(bad), "branch", false, false, &d, true).unwrap_err();
             assert_eq!(e.code, ErrorCode::Usage, "branch + {bad}: {e:?}");
         }
 
-        // Remote branch: no selectable mode; local branch config does not fail it,
-        // while an explicit `--mode` flag fails with BROT201.
-        assert_eq!(resolve(None, "branch", true, &br_cfg, true), Ok(None));
+        // Remote branch (P31): default `backup-ref` for GitHub remotes, `print`
+        // for non-GitHub remotes; selectable `backup-ref` / `print` / `hard`;
+        // local `branch` config does NOT affect remote branches, and
+        // `remote-branch` config does NOT affect local branches.
+        assert_eq!(
+            resolve(None, "branch", true, true, &d, true),
+            Ok(Some(DeleteMode::BackupRef))
+        );
+        assert_eq!(
+            resolve(None, "branch", true, false, &d, true),
+            Ok(Some(DeleteMode::Print))
+        );
+        assert_eq!(
+            resolve(None, "branch", true, true, &br_cfg, true),
+            Ok(Some(DeleteMode::BackupRef))
+        );
+        assert_eq!(
+            resolve(None, "branch", true, false, &br_cfg, true),
+            Ok(Some(DeleteMode::Print))
+        );
+        let rb_cfg = config(
+            DeleteMode::Quarantine,
+            &[("remote-branch", DeleteMode::Print)],
+        );
+        assert_eq!(
+            resolve(None, "branch", true, true, &rb_cfg, true),
+            Ok(Some(DeleteMode::Print))
+        );
+        assert_eq!(
+            resolve(None, "branch", false, false, &rb_cfg, true),
+            Ok(Some(DeleteMode::BackupRef))
+        );
+        for ok in [DeleteMode::BackupRef, DeleteMode::Print, DeleteMode::Hard] {
+            assert_eq!(
+                resolve(Some(ok), "branch", true, true, &rb_cfg, true),
+                Ok(Some(ok))
+            );
+            assert_eq!(
+                resolve(Some(ok), "branch", true, false, &d, true),
+                Ok(Some(ok))
+            );
+        }
         for bad in [
             DeleteMode::Quarantine,
             DeleteMode::Trash,
-            DeleteMode::Hard,
             DeleteMode::Archive,
-            DeleteMode::BackupRef,
             DeleteMode::Close,
         ] {
-            let e = resolve(Some(bad), "branch", true, &d, true).unwrap_err();
+            let e = resolve(Some(bad), "branch", true, true, &d, true).unwrap_err();
             assert_eq!(e.code, ErrorCode::Usage, "remote branch + {bad}: {e:?}");
+            let bad_cfg = config(DeleteMode::Quarantine, &[("remote-branch", bad)]);
+            let e = resolve(None, "branch", true, true, &bad_cfg, true).unwrap_err();
+            assert_eq!(
+                e.code,
+                ErrorCode::ConfigInvalid,
+                "remote branch cfg {bad}: {e:?}"
+            );
         }
 
         // PR: default `close`, selectable `close` only.
         assert_eq!(
-            resolve(None, "pr", false, &d, true),
+            resolve(None, "pr", false, false, &d, true),
             Ok(Some(DeleteMode::Close))
         );
         assert_eq!(
-            resolve(Some(DeleteMode::Close), "pr", false, &d, true),
+            resolve(Some(DeleteMode::Close), "pr", false, false, &d, true),
             Ok(Some(DeleteMode::Close))
         );
         for bad in [
@@ -263,8 +368,9 @@ mod tests {
             DeleteMode::Hard,
             DeleteMode::Archive,
             DeleteMode::BackupRef,
+            DeleteMode::Print,
         ] {
-            let e = resolve(Some(bad), "pr", false, &d, true).unwrap_err();
+            let e = resolve(Some(bad), "pr", false, false, &d, true).unwrap_err();
             assert_eq!(e.code, ErrorCode::Usage, "pr + {bad}: {e:?}");
         }
 
@@ -273,20 +379,21 @@ mod tests {
             for bad in [
                 DeleteMode::Archive,
                 DeleteMode::BackupRef,
+                DeleteMode::Print,
                 DeleteMode::Close,
             ] {
-                let e = resolve(Some(bad), ty, false, &d, true).unwrap_err();
+                let e = resolve(Some(bad), ty, false, false, &d, true).unwrap_err();
                 assert_eq!(e.code, ErrorCode::Usage, "{ty} + {bad}: {e:?}");
                 let bad_cfg = config(DeleteMode::Quarantine, &[(ty, bad)]);
-                let e = resolve(None, ty, false, &bad_cfg, true).unwrap_err();
+                let e = resolve(None, ty, false, false, &bad_cfg, true).unwrap_err();
                 assert_eq!(e.code, ErrorCode::ConfigInvalid, "{ty} cfg {bad}: {e:?}");
             }
         }
 
         // Cloud and custom have no selectable mode: None -> Ok(None), flag -> BROT201.
         for ty in ["cloud", "custom"] {
-            assert_eq!(resolve(None, ty, false, &d, true), Ok(None));
-            let e = resolve(Some(DeleteMode::Hard), ty, false, &d, true).unwrap_err();
+            assert_eq!(resolve(None, ty, false, false, &d, true), Ok(None));
+            let e = resolve(Some(DeleteMode::Hard), ty, false, false, &d, true).unwrap_err();
             assert_eq!(e.code, ErrorCode::Usage, "{ty} + hard: {e:?}");
         }
     }

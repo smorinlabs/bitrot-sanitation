@@ -380,6 +380,7 @@ impl World {
             git: &self.run,
             forge: &self.forge,
             check_pr_merge: bitrot_sanitation_core::config::CheckPrMerge::Auto,
+            delete_mode: None,
             env: &self.env,
         }
     }

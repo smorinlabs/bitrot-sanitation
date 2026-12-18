@@ -29,8 +29,8 @@ use crate::model::{
     QuarantineItemId, QuarantineState, Source, Status,
 };
 use crate::ports::{
-    BranchPrInfo, CleanPorts, EvalPorts, ForgeEffects, ForgeFailure, FsAtPort, GitRunPort,
-    LockMode, LockName, PrInfo, PrState,
+    BranchPrInfo, CleanPorts, EvalPorts, ForgeEffects, ForgeFailure, FsAtPort, GitCall, GitClass,
+    GitOutput, GitRunPort, LockMode, LockName, PrInfo, PrState,
 };
 use crate::service::clean_tx::ClaimSpec;
 use crate::service::{CleanRequest, Fresh, FreshDeps, Services, require_object};
@@ -266,19 +266,81 @@ impl ForgeEffects for PlanForgeCache<'_> {
     }
 }
 
-impl Run<'_, '_> {
-    pub(super) fn check_ports(&self) -> CheckPorts<'_> {
-        self.check_ports_with_forge(self.ports.forge)
+/// Shares read-only `git ls-remote` answers between stage 2 (`check`) and
+/// stage 5 (`plan_clean`) within one `Run::plan` (or one step-10b `verify_at`)
+/// so the two stages see one consistent remote ref snapshot and do not double
+/// remote round-trips (`P31`). Never shared across planning and stage 10.
+pub(super) struct LsRemoteCache<'a> {
+    inner: &'a dyn GitRunPort,
+    cache: Mutex<BTreeMap<(std::path::PathBuf, Vec<String>), GitOutput>>,
+}
+
+impl<'a> LsRemoteCache<'a> {
+    pub(super) fn new(inner: &'a dyn GitRunPort) -> Self {
+        Self {
+            inner,
+            cache: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl GitRunPort for LsRemoteCache<'_> {
+    fn run(&self, call: &GitCall<'_>) -> std::io::Result<GitOutput> {
+        let cacheable = call.class == GitClass::Read
+            && call.stdin.is_none()
+            && call.git_dir.is_none()
+            && call.config.is_empty()
+            && call.args.first() == Some(&"ls-remote");
+        if !cacheable {
+            return self.inner.run(call);
+        }
+        let key = (
+            call.cwd.to_path_buf(),
+            call.args.iter().map(|s| (*s).to_owned()).collect(),
+        );
+        if let Some(hit) = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+        let out = self.inner.run(call)?;
+        if out.success() {
+            self.cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, out.clone());
+        }
+        Ok(out)
     }
 
-    fn check_ports_with_forge<'p>(&'p self, forge: &'p dyn ForgeEffects) -> CheckPorts<'p> {
+    fn alternates_env_set(&self) -> bool {
+        self.inner.alternates_env_set()
+    }
+}
+
+impl Run<'_, '_> {
+    pub(super) fn check_ports(&self) -> CheckPorts<'_> {
+        self.check_ports_with(self.ports.git, self.ports.forge, None)
+    }
+
+    pub(super) fn check_ports_with<'p>(
+        &'p self,
+        git: &'p dyn GitRunPort,
+        forge: &'p dyn ForgeEffects,
+        delete_mode: Option<DeleteMode>,
+    ) -> CheckPorts<'p> {
         CheckPorts {
             local: self.svc.ports,
             at: self.ports.at,
             mounts: self.ports.mounts,
-            git: self.ports.git,
+            git,
             forge,
             check_pr_merge: self.req.config.clean.check_pr_merge,
+            delete_mode,
             env: self.ports.env,
         }
     }
@@ -365,23 +427,32 @@ impl Run<'_, '_> {
         // invalid `--mode` (`BROT201`) or unsupported mode (`BROT203`) fails
         // before any network call or stage-2 status check.
         let remote_branch = t.key() == "branch" && stored.fields.contains_key("remote");
+        let github_remote = remote_branch && crate::clean::git::remote::is_github_remote(&stored);
         let mode = mode::resolve(
             self.req.mode,
             t.key(),
             remote_branch,
+            github_remote,
             self.req.config,
             self.ports.trash.supported(),
         )?;
 
         // Stage 2.
-        // Share one `pr_info` read between stage 2 (`check`) and stage 5
-        // (`plan_clean`) for `pr` objects only, keeping non-PR types on
-        // `self.ports.forge` directly and keeping step 10b uncached.
+        // Share one `pr_info` read (for `pr`) and one `ls-remote` read (for
+        // remote `branch`) between stage 2 (`check`) and stage 5 (`plan_clean`)
+        // so `--dry-run` stays consistent and avoids duplicate round trips;
+        // step 10b always reads live state without this cache.
         let forge_cache = PlanForgeCache::new(self.ports.forge);
         let plan_forge: &dyn ForgeEffects = if row.type_key == "pr" {
             &forge_cache
         } else {
             self.ports.forge
+        };
+        let git_cache = LsRemoteCache::new(self.ports.git);
+        let plan_git: &dyn GitRunPort = if remote_branch {
+            &git_cache
+        } else {
+            self.ports.git
         };
         let deps = FreshDeps {
             caller: self.caller,
@@ -389,7 +460,7 @@ impl Run<'_, '_> {
                 local: svc.ports,
                 forge: self.req.forge,
             },
-            check: self.check_ports_with_forge(plan_forge),
+            check: self.check_ports_with(plan_git, plan_forge, mode),
             liveness: self.req.liveness,
             config: self.req.config,
             locks: self.ports.locks,
@@ -434,7 +505,7 @@ impl Run<'_, '_> {
             &view,
             mode.unwrap_or(DeleteMode::Quarantine),
             &PlanPorts {
-                check: self.check_ports_with_forge(plan_forge),
+                check: self.check_ports_with(plan_git, plan_forge, mode),
                 forge: plan_forge,
                 machine_id: &machine_id,
             },

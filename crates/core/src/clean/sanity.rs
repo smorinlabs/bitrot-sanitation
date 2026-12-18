@@ -327,6 +327,7 @@ mod tests {
                 git: &self.run,
                 forge: &self.forge,
                 check_pr_merge: crate::config::CheckPrMerge::Auto,
+                delete_mode: None,
                 env: &self.env,
             }
         }

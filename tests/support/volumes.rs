@@ -559,6 +559,7 @@ impl Real {
                         git: &self.git_run,
                         forge: &self.forge,
                         check_pr_merge: bitrot_sanitation_core::config::CheckPrMerge::Auto,
+                        delete_mode: Some(mode),
                         env: &self.env,
                     },
                     forge: &self.forge,

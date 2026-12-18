@@ -10,7 +10,7 @@ use bitrot_sanitation_core::clean::RefusalKey;
 use bitrot_sanitation_core::config::DeleteMode;
 use bitrot_sanitation_core::fakes::FakeRepo;
 use bitrot_sanitation_core::model::ConditionKind;
-use bitrot_sanitation_core::ports::{GitEnd, GitOutput, PrState};
+use bitrot_sanitation_core::ports::{BranchPrInfo, GitEnd, GitOutput, PrState};
 use bitrot_sanitation_core::types::contract::{
     CleanCase, ContractWorld, Post, TypeFixtures, assert_object_type_contract,
 };
@@ -68,8 +68,92 @@ fn remote_raw() -> RawLocator {
     raw
 }
 
-/// A remote branch: local reads only, a `PrintCommand` plan that takes no
-/// claim and changes nothing (C7), and no fetch or push (C4).
+/// A remote branch: `print` mode stays local-only with `PrintCommand` (C7, C4);
+/// `backup-ref`, `hard`, and already-gone (`MarkOnly`) GitHub remote branches
+/// satisfy the full `ObjectType` contract (P31).
+fn gh_repo_world() -> ContractWorld {
+    let w = ContractWorld::default();
+    w.fs.dir("/r/.git/objects");
+    w.git.repo(FakeRepo {
+        common_dir: "/r/.git".into(),
+        worktrees: vec!["/r".into()],
+        remotes: BTreeMap::from([("origin".to_owned(), "https://github.com/o/r.git".to_owned())]),
+        refs: BTreeSet::from([
+            "refs/heads/main".to_owned(),
+            "refs/remotes/origin/fix".to_owned(),
+        ]),
+    });
+    w
+}
+
+fn gh_remote_world(present: bool) -> ContractWorld {
+    let w = gh_repo_world();
+    let tip = sha('c');
+    w.git_run.on(
+        &["remote", "get-url", "--", "origin"],
+        GitOutput::ok("https://github.com/o/r.git\n"),
+    );
+    w.git_run
+        .on(&["config", "--get", "extensions.partialclone"], exit(1));
+    w.git_run.on(&["config", "--type=bool"], exit(1));
+    w.git_run.on(
+        &["rev-parse", "--is-shallow-repository"],
+        GitOutput::ok("false\n"),
+    );
+    w.git_run.on(&["rev-list"], GitOutput::ok(""));
+    w.git_run
+        .on(&["symbolic-ref", "-q", "refs/remotes/origin/fix"], exit(1));
+    w.git_run
+        .on(&["symbolic-ref", "-q", "refs/remotes/origin/HEAD"], exit(1));
+    let ls = if present {
+        format!(
+            "ref: refs/heads/main\tHEAD\n{}\tHEAD\n{tip}\trefs/heads/fix\n",
+            sha('1')
+        )
+    } else {
+        format!("ref: refs/heads/main\tHEAD\n{}\tHEAD\n", sha('1'))
+    };
+    w.git_run.on(&["ls-remote", "--symref"], GitOutput::ok(ls));
+    w.git_run.on(
+        &["for-each-ref", "--format=%(refname)", "refs/brot/backup/1/"],
+        GitOutput::ok(""),
+    );
+    w.git_run.on_seq(
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/brot/backup/1/1",
+        ],
+        vec![
+            GitOutput::ok(""),
+            GitOutput::ok(format!("refs/brot/backup/1/1 {tip}\n")),
+        ],
+    );
+    w.git_run.on(
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/remotes/origin/fix",
+        ],
+        GitOutput::ok(""),
+    );
+    w.git_run.on(&["rev-parse", "--verify", "--quiet"], exit(1));
+    w.git_run.on(&["fetch"], GitOutput::ok(""));
+    w.git_run.on(&["push"], GitOutput::ok(""));
+    w.forge_effects.branch_prs(
+        "o/r",
+        "fix",
+        vec![BranchPrInfo {
+            number: 42,
+            url: "https://github.com/o/r/pull/42".into(),
+            state: PrState::Merged,
+            head_ref_oid: tip,
+            merged_at: Some("2026-12-17T00:00:00Z".into()),
+        }],
+    );
+    w
+}
+
 #[test]
 fn ts01_remote_branch_meets_the_object_type_contract() {
     assert_object_type_contract(
@@ -79,15 +163,44 @@ fn ts01_remote_branch_meets_the_object_type_contract() {
             world: repo_world,
             raws: vec![remote_raw()],
             references: Vec::new(),
-            cleans: vec![CleanCase {
-                label: "print only",
-                world: remote_world,
-                raw: remote_raw(),
-                mode: DeleteMode::Quarantine,
-                cleared: Vec::new(),
-                post: Post::Unchanged,
-                commands: bitrot_sanitation_core::model::ObjectCommands::NONE,
-            }],
+            cleans: vec![
+                CleanCase {
+                    label: "print only",
+                    world: remote_world,
+                    raw: remote_raw(),
+                    mode: DeleteMode::Print,
+                    cleared: Vec::new(),
+                    post: Post::Unchanged,
+                    commands: bitrot_sanitation_core::model::ObjectCommands::NONE,
+                },
+                CleanCase {
+                    label: "github merged backup-ref",
+                    world: || gh_remote_world(true),
+                    raw: remote_raw(),
+                    mode: DeleteMode::BackupRef,
+                    cleared: Vec::new(),
+                    post: Post::Unchanged,
+                    commands: bitrot_sanitation_core::model::ObjectCommands::NONE,
+                },
+                CleanCase {
+                    label: "github merged hard",
+                    world: || gh_remote_world(true),
+                    raw: remote_raw(),
+                    mode: DeleteMode::Hard,
+                    cleared: Vec::new(),
+                    post: Post::Unchanged,
+                    commands: bitrot_sanitation_core::model::ObjectCommands::NONE,
+                },
+                CleanCase {
+                    label: "github already absent",
+                    world: || gh_remote_world(false),
+                    raw: remote_raw(),
+                    mode: DeleteMode::BackupRef,
+                    cleared: Vec::new(),
+                    post: Post::Unchanged,
+                    commands: bitrot_sanitation_core::model::ObjectCommands::NONE,
+                },
+            ],
         },
     );
 }

@@ -869,6 +869,7 @@ fn ts17_an_unreadable_list_refuses_and_an_old_git_is_brot103() {
             git: &git,
             forge: &forge,
             check_pr_merge: bitrot_sanitation_core::config::CheckPrMerge::Auto,
+            delete_mode: None,
             env: &env,
         };
         completeness::check(&stub.dir, &["a".repeat(40).as_str()], &ports)

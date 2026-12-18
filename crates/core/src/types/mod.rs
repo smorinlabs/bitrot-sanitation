@@ -29,6 +29,7 @@ use crate::ports::{
 
 pub use cloud::CloudType;
 pub use custom::CustomType;
+pub(crate) use git::strip_credentials;
 pub use git::{
     BranchMergedRef, BranchType, WorktreeType, branch_merged_reference, is_legacy_branch_merged,
 };
@@ -260,6 +261,10 @@ pub struct CheckPorts<'a> {
     pub forge: &'a dyn ForgeEffects,
     /// Effective `[clean] check-pr-merge` setting (`auto` or `never`, P30).
     pub check_pr_merge: CheckPrMerge,
+    /// Resolved delete mode for this object, when known (`P31` remote branches
+    /// stay local-only in `print` mode and probe the remote + GitHub PRs in
+    /// `backup-ref` / `hard` modes).
+    pub delete_mode: Option<DeleteMode>,
     /// What the facade resolved once.
     pub env: &'a CleanEnv,
 }
