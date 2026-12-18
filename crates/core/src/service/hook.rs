@@ -200,7 +200,9 @@ fn is_harness_binary(harness: Harness, command: &str) -> bool {
         Harness::Codex => name == "codex",
         Harness::Borg1 => name == "borg1",
         Harness::Pi => name == "pi",
-        Harness::OpenCode | Harness::Antigravity | Harness::Other => false,
+        Harness::OpenCode | Harness::Antigravity | Harness::DeepSeekHarness | Harness::Other => {
+            false
+        }
     }
 }
 
@@ -232,6 +234,7 @@ const fn spawn_rule(harness: Harness) -> &'static str {
         Harness::OpenCode => "payload.data.parentID",
         Harness::Antigravity => "payload.rootConversationId",
         Harness::Borg1 => "payload.parent_session_id",
+        Harness::DeepSeekHarness => "payload.parentSessionId",
         Harness::ClaudeCode | Harness::Codex | Harness::Pi | Harness::Other => "payload.agent_id",
     }
 }
@@ -263,6 +266,7 @@ const fn fork_rule(harness: Harness) -> &'static str {
         | Harness::Antigravity
         | Harness::Borg1
         | Harness::Pi
+        | Harness::DeepSeekHarness
         | Harness::Other => "harness-records",
     }
 }

@@ -1154,6 +1154,7 @@ fn p21_ts01_post_compact_per_harness_output_snapshots() {
         (Harness::Codex, "post-compact"),
         (Harness::Muse, "post-compact"),
         (Harness::OpenCode, "post-compact"),
+        (Harness::DeepSeekHarness, "post-compact"),
     ] {
         let out = render(h, event, &HookOutput::PostCompactContext(text.clone())).unwrap();
         rendered.insert(h.as_str().to_owned(), serde_json::from_str(&out).unwrap());
@@ -1211,6 +1212,11 @@ fn p21_ts02_post_compact_empty_or_cleaned_scope_emits_nothing_and_stamps_last_ev
             Harness::OpenCode,
             "oc-empty",
             r#"{"data":{"sessionID":"oc-empty"}}"#,
+        ),
+        (
+            Harness::DeepSeekHarness,
+            "dsh-empty",
+            r#"{"sessionId":"dsh-empty"}"#,
         ),
     ];
     for (h, sid, payload) in cases {

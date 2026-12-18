@@ -1,0 +1,5 @@
+- insert:
+    - id: brot
+      name: ./plugins/brot.mjs
+    - id: other
+      name: ./plugins/other.mjs

@@ -65,13 +65,14 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!("migrations/010_auto_close_and_reconcile.sql")).foreign_key_check(),
         M::up(include_str!("migrations/011_borg1_harness.sql")).foreign_key_check(),
         M::up(include_str!("migrations/012_pi_harness.sql")).foreign_key_check(),
+        M::up(include_str!("migrations/013_deepseek_harness.sql")).foreign_key_check(),
     ])
 }
 
 /// The schema version this binary migrates to.
 #[must_use]
 pub const fn latest_version() -> usize {
-    12
+    13
 }
 
 /// The oldest schema version whose rows fit the latest unchanged:
@@ -82,9 +83,10 @@ pub const fn latest_version() -> usize {
 /// `backup_refs` table, migration 9 adds a nullable `size_bytes` column
 /// and index on `quarantine_items`, migration 10 adds nullable/defaulted
 /// auto-close columns on `objects` and widens `action_log.action`,
-/// migration 11 widens `sessions.harness` to accept `borg1`, and
-/// migration 12 only widens `sessions.harness` to accept `pi`, so an
-/// export from v1 to v11 imports as it is.
+/// migration 11 widens `sessions.harness` to accept `borg1`,
+/// migration 12 widens `sessions.harness` to accept `pi`, and
+/// migration 13 only widens `sessions.harness` to accept
+/// `deepseek-harness`, so an export from v1 to v12 imports as it is.
 pub const ROWS_FIT_FROM: i64 = 1;
 
 fn db_error(e: &rusqlite::Error) -> BrotError {

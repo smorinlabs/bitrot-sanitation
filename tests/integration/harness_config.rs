@@ -45,6 +45,7 @@ fn fixture_tree(label: &str) -> PathBuf {
         "antigravity",
         "borg1",
         "pi",
+        "deepseek-harness",
     ] {
         let to = dir.join(h);
         copy(&Path::new(FIXTURES).join(h), &to, &to);
@@ -62,6 +63,7 @@ fn adapter(dir: &Path) -> HarnessConfigFiles {
         ("XDG_DATA_HOME", dir.join("muse").join("data-root")),
         ("OPENCODE_CONFIG_DIR", dir.join("opencode")),
         ("PI_CODING_AGENT_DIR", dir.join("pi")),
+        ("DSH_HOME", dir.join("deepseek-harness")),
     ]
     .into_iter()
     .map(|(k, v)| (k, v.into_os_string()))
@@ -135,7 +137,7 @@ fn no_secrets(c: &HookConfig) {
     assert!(!text.contains("FIXTURE_SECRET_DO_NOT_PRINT"), "{text}");
     // Other plugins' names and paths say what else is installed: never
     // reported, whether read fine or failing.
-    for other in ["lint", "other.js", "/other/"] {
+    for other in ["lint", "other.js", "other.mjs", "/other/"] {
         assert!(!text.contains(other), "{other} reported: {text}");
     }
 }
@@ -225,6 +227,18 @@ fn declared_and_trusted_per_harness() {
     assert_eq!(pi.sources[0].plugin.as_deref(), Some("brot"));
     assert!(pi.sources[0].path.ends_with("pi/extensions/brot.ts"));
     assert_eq!(pi.sources[0].trust, Trust::NotApplicable);
+
+    let dsh = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(dsh.declaration, Declaration::Declared, "{dsh:?}");
+    assert_eq!(dsh.sources.len(), 1, "other.mjs declares no brot hook");
+    assert!(
+        dsh.sources[0]
+            .path
+            .ends_with("deepseek-harness/plugins/brot.mjs")
+    );
+    assert_eq!(dsh.sources[0].plugin.as_deref(), Some("brot"));
+    assert_eq!(dsh.sources[0].version.as_deref(), Some("0.4.0"));
+    assert_eq!(dsh.sources[0].trust, Trust::NotApplicable);
 }
 
 #[test]
@@ -294,6 +308,7 @@ fn not_declared_per_harness() {
     std::fs::remove_dir_all(dir.join("antigravity/plugins/brot")).unwrap();
     std::fs::remove_file(dir.join("borg1/config.toml")).unwrap();
     std::fs::remove_file(dir.join("pi/extensions/brot.ts")).unwrap();
+    std::fs::remove_file(dir.join("deepseek-harness/cordis.patch.yml")).unwrap();
     for h in [
         Harness::ClaudeCode,
         Harness::Codex,
@@ -302,6 +317,7 @@ fn not_declared_per_harness() {
         Harness::Antigravity,
         Harness::Borg1,
         Harness::Pi,
+        Harness::DeepSeekHarness,
     ] {
         let c = check(&dir, h);
         assert_eq!(c.declaration, Declaration::NotDeclared, "{h}: {c:?}");
@@ -318,6 +334,7 @@ fn not_declared_per_harness() {
         Harness::Antigravity,
         Harness::Borg1,
         Harness::Pi,
+        Harness::DeepSeekHarness,
     ] {
         assert_eq!(
             check(&empty, h).declaration,
@@ -341,11 +358,13 @@ fn unreadable_is_unknown_never_installed() {
     lock("codex/config.toml");
     lock("muse/data/plugins/installed.json");
     lock("opencode/plugins");
+    lock("deepseek-harness/cordis.patch.yml");
     for h in [
         Harness::ClaudeCode,
         Harness::Codex,
         Harness::Muse,
         Harness::OpenCode,
+        Harness::DeepSeekHarness,
     ] {
         let c = check(&dir, h);
         assert_eq!(c.declaration, Declaration::Unknown, "{h}: {c:?}");
@@ -443,6 +462,7 @@ fn locations_follow_each_harness_variables() {
     std::fs::rename(dir.join("borg1"), home.join(".borg1")).unwrap();
     std::fs::create_dir_all(home.join(".pi")).unwrap();
     std::fs::rename(dir.join("pi"), home.join(".pi/agent")).unwrap();
+    std::fs::rename(dir.join("deepseek-harness"), home.join(".dsh")).unwrap();
     // Fix the installPath placeholders that pointed at the old location.
     let registry = home.join(".claude/plugins/installed_plugins.json");
     let text = std::fs::read_to_string(&registry).unwrap().replace(
@@ -454,6 +474,7 @@ fn locations_follow_each_harness_variables() {
         ("HOME", home.clone().into_os_string()),
         ("CLAUDE_CONFIG_DIR", OsString::new()),
         ("CODEX_HOME", OsString::new()),
+        ("DSH_HOME", OsString::new()),
     ]
     .into_iter()
     .collect();
@@ -466,6 +487,7 @@ fn locations_follow_each_harness_variables() {
         Harness::Antigravity,
         Harness::Borg1,
         Harness::Pi,
+        Harness::DeepSeekHarness,
     ] {
         let c = a.hook_config(h);
         assert_eq!(c.declaration, Declaration::Declared, "{h}: {c:?}");
@@ -1822,4 +1844,132 @@ export default function(pi: any) {
     assert_eq!(c.sources[0].trust, Trust::NotApplicable);
     assert_eq!(c.sources[1].trust, Trust::NotTrusted);
     assert_eq!(c.trust(), Some(Trust::Mixed));
+}
+
+#[test]
+fn deepseek_harness_profiles_bundles_disabled_and_dynamic_patches() {
+    // 1. Disabled in home cordis.patch.yml -> Declared + NotTrusted.
+    let dir = fixture_tree("hc-dsh-disabled");
+    std::fs::write(
+        dir.join("deepseek-harness/cordis.patch.yml"),
+        "- insert:\n    - id: brot\n      name: ./plugins/brot.mjs\n      disabled: true\n",
+    )
+    .unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert!(c.sources[0].trust_reason.contains("disabled in"));
+
+    // 2. Profile patch declares brot, then home patch disables `brot`.
+    let dir = support::temp_dir("hc-dsh-profile");
+    let dsh = dir.join("deepseek-harness");
+    let prof = dsh.join("profiles/work");
+    std::fs::create_dir_all(prof.join("local")).unwrap();
+    std::fs::write(
+        prof.join("local/brot.mjs"),
+        "import { spawn } from 'node:child_process';\nexport function apply() { spawn('brot', ['hook', 'deepseek-harness', 'tool-after']); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        prof.join("cordis.patch.yml"),
+        "- insert:\n    - id: brot\n      name: ./local/brot.mjs\n",
+    )
+    .unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].trust, Trust::NotApplicable);
+
+    // Home cordis.patch.yml outranks profile patch and disables brot.
+    std::fs::write(
+        dsh.join("cordis.patch.yml"),
+        "- id: brot\n  disabled: true\n",
+    )
+    .unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+
+    // 3. Profile bundle in package.json (`dsh.profile.bundles`) -> node_modules bundle patch.
+    let dir = support::temp_dir("hc-dsh-bundle");
+    let dsh = dir.join("deepseek-harness");
+    let prof = dsh.join("profiles/default");
+    let bundle = prof.join("node_modules/brot-dsh-bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(
+        prof.join("package.json"),
+        r#"{"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base","brot-dsh-bundle"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bundle.join("package.json"),
+        r#"{"name":"brot-dsh-bundle","version":"0.10.0","dsh":{"bundle":{"patch":"./cordis.patch.yml"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bundle.join("cordis.patch.yml"),
+        "- insert:\n    - id: brot\n      name: ./brot.mjs\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bundle.join("brot.mjs"),
+        "import { spawn } from 'node:child_process';\nexport const name = 'brot';\nexport function apply() { spawn('brot', ['hook', 'deepseek-harness', 'session-start']); }\n",
+    )
+    .unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources.len(), 1);
+    assert_eq!(c.sources[0].plugin.as_deref(), Some("brot"));
+    assert_eq!(c.sources[0].version.as_deref(), Some("0.10.0"));
+    assert_eq!(c.sources[0].trust, Trust::NotApplicable);
+
+    // 4. `file://` URL specifier resolves to the local plugin file.
+    let dir = fixture_tree("hc-dsh-file-url");
+    let plugin_abs = dir.join("deepseek-harness/plugins/brot.mjs");
+    std::fs::write(
+        dir.join("deepseek-harness/cordis.patch.yml"),
+        format!(
+            "- insert:\n    - id: brot\n      name: file://{}\n",
+            plugin_abs.display()
+        ),
+    )
+    .unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert!(c.sources[0].path.ends_with("plugins/brot.mjs"));
+
+    // 5. Dynamic `!!js` disabled expression yields Trust::Unknown and quotes nothing.
+    let dir = fixture_tree("hc-dsh-dynamic");
+    std::fs::write(
+        dir.join("deepseek-harness/cordis.patch.yml"),
+        format!(
+            "- insert:\n    - id: brot\n      name: ./plugins/brot.mjs\n      disabled: !!js 'process.env.X === \"{SECRET}\"'\n"
+        ),
+    )
+    .unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].trust, Trust::Unknown);
+    assert!(c.sources[0].trust_reason.contains("dynamic"));
+
+    // 6. Malformed YAML fails closed to Unknown and quotes nothing.
+    let dir = fixture_tree("hc-dsh-malformed");
+    std::fs::write(
+        dir.join("deepseek-harness/cordis.patch.yml"),
+        format!("not a list: \"{SECRET}\"\n"),
+    )
+    .unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.declaration, Declaration::Unknown, "{c:?}");
+
+    // 7. A mention in brot.mjs is not a declaration.
+    let dir = fixture_tree("hc-dsh-mention");
+    std::fs::write(
+        dir.join("deepseek-harness/plugins/brot.mjs"),
+        "// TODO: call brot hook deepseek-harness\nconsole.log('brot hook deepseek-harness');\n",
+    )
+    .unwrap();
+    assert_eq!(
+        check(&dir, Harness::DeepSeekHarness).declaration,
+        Declaration::NotDeclared
+    );
 }

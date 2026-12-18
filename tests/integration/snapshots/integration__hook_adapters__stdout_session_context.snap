@@ -30,6 +30,9 @@ expression: rendered
       "hookEventName": "SessionStart"
     }
   },
+  "deepseek-harness": {
+    "context": "2 objects outstanding"
+  },
   "muse": {
     "hookSpecificOutput": {
       "additionalContext": "2 objects outstanding",

@@ -311,6 +311,9 @@ pub enum IgnoreReason {
     /// A `pre-tool` event arrived while `[guard] mode = "off"` (the default,
     /// preserving v1 pass-through behavior; P24).
     GuardDisabled,
+    /// A tool call targeted a remote execution host (`exec.host` set in
+    /// DeepSeek Harness), so its paths do not belong to the local machine.
+    RemoteHost,
 }
 
 impl Ignored {

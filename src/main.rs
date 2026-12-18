@@ -245,6 +245,7 @@ fn runtime_parts(
         antigravity_conversation_id: var("ANTIGRAVITY_CONVERSATION_ID"),
         borg1_session_id: var("BORG1_SESSION_ID"),
         pi_session_id: var("PI_SESSION_ID"),
+        dsh_session_id: var("DSH_SESSION_ID"),
         stdin_tty: io::stdin().is_terminal(),
         stderr_tty: io::stderr().is_terminal(),
         cwd: std::env::current_dir().ok(),

@@ -273,6 +273,9 @@ pub enum RuleHarnessArg {
     Borg1,
     /// Pi (`@earendil-works/pi`).
     Pi,
+    /// DeepSeek Harness (`dsh`).
+    #[value(name = "deepseek-harness")]
+    DeepSeekHarness,
 }
 
 impl RuleHarnessArg {
@@ -287,6 +290,7 @@ impl RuleHarnessArg {
             RuleHarnessArg::Antigravity => Harness::Antigravity,
             RuleHarnessArg::Borg1 => Harness::Borg1,
             RuleHarnessArg::Pi => Harness::Pi,
+            RuleHarnessArg::DeepSeekHarness => Harness::DeepSeekHarness,
         }
     }
 }
@@ -375,13 +379,14 @@ post-tool-use-failure, subagent-start, subagent-stop, post-compact. opencode: \
 session-created, session-forked, execution-ended, session-deleted, pre-tool, tool-after, \
 post-compact. antigravity: session-start, pre-tool, post-tool-use, stop. borg1: \
 session-start, session-end, pre-tool, post-tool-use, post-tool-use-failure. pi: \
-session-start, session-end, pre-tool, post-tool-use, post-compact.";
+session-start, session-end, pre-tool, post-tool-use, post-compact. deepseek-harness: \
+session-start, session-end, pre-tool, tool-after, subagent-start, subagent-stop, post-compact.";
 
 /// `brot hook` arguments. Free strings: an unknown harness or event is
 /// handled fail-open by the facade, never rejected by the parser.
 #[derive(Debug, Args)]
 pub struct HookArgs {
-    /// claude-code, codex, muse, opencode, antigravity, borg1, or pi
+    /// claude-code, codex, muse, opencode, antigravity, borg1, pi, or deepseek-harness
     pub harness: String,
     /// The harness event, for example session-start
     pub event: String,

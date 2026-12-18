@@ -2224,6 +2224,192 @@ fn pi_session_end_reload_stays_active_and_quit_ends_session() {
     assert_eq!(after_quit.end_reason.as_deref(), Some("quit"));
 }
 
+// ---- DeepSeek Harness ----------------------------------------------------
+
+#[test]
+fn deepseek_harness_session_start_records_transcript_and_skips_pid() {
+    let w = World::new().under_claude();
+    let r = w.fixture(
+        Harness::DeepSeekHarness,
+        "session-start",
+        "deepseek-harness/SessionStart.json",
+    );
+    assert_eq!(r.outcome, HookOutcome::Ok);
+    let s = w.session(Harness::DeepSeekHarness, CC_ID);
+    assert_eq!(s.start_source, Some(StartSource::Startup));
+    assert_eq!(s.start_cwd.as_deref(), Some(DEMO));
+    assert_eq!(
+        s.transcript_path.as_deref(),
+        Some(
+            "/Users/USER/.dsh/sessions/--Users-USER-src-demo--/00000000-0000-4000-8000-000000000001/session.v4.jsonl.zstd"
+        )
+    );
+    assert_eq!(
+        s.harness_pid, None,
+        "dsh runs in-process without a harness PID"
+    );
+    assert_eq!(s.harness_pid_started, None);
+    assert_eq!(s.liveness, Liveness::Active);
+
+    // Rewind/fork creates a forked_from link from parentSession.
+    let fork = w.fixture(
+        Harness::DeepSeekHarness,
+        "session-start",
+        "deepseek-harness/SessionStart.fork-rewind.json",
+    );
+    assert_eq!(fork.outcome, HookOutcome::Ok);
+    assert_eq!(
+        w.links()
+            .iter()
+            .map(|l| link_tuple(&w, l))
+            .collect::<Vec<_>>(),
+        [tuple(
+            "00000000-0000-4000-8000-000000000002",
+            "forked_from",
+            CC_ID,
+            "hook",
+            "payload.forkedFrom",
+        )]
+    );
+
+    // SessionEnd marks the started session ended with reason "disposed".
+    let ended = w.fixture(
+        Harness::DeepSeekHarness,
+        "session-end",
+        "deepseek-harness/SessionEnd.json",
+    );
+    assert_eq!(ended.outcome, HookOutcome::Ok);
+    let after = w.session(Harness::DeepSeekHarness, CC_ID);
+    assert_eq!(after.liveness, Liveness::Ended);
+    assert_eq!(after.end_reason.as_deref(), Some("disposed"));
+}
+
+#[test]
+fn deepseek_harness_tools_register_worktree_pr_and_files_and_exclude_dsh_home() {
+    let w = World::new().with_repo();
+    w.fixture(
+        Harness::DeepSeekHarness,
+        "tool-after",
+        "deepseek-harness/ToolAfter.bash-worktree.json",
+    );
+    let objs = w.objects();
+    let types: Vec<&str> = objs.iter().map(|o| o.type_key.as_str()).collect();
+    assert_eq!(types, ["worktree", "branch"]);
+    assert!(objs.iter().all(|o| o.needs_validation));
+
+    // Failed bash, background bash, persistent PTY failure, and remote host register nothing.
+    for rel in [
+        "deepseek-harness/ToolAfter.bash-failed.json",
+        "deepseek-harness/ToolAfter.bash-background.json",
+        "deepseek-harness/ToolAfter.bash-pty-failed.json",
+        "deepseek-harness/ToolAfter.bash-remote.json",
+    ] {
+        let before = w.objects().len();
+        w.fixture(Harness::DeepSeekHarness, "tool-after", rel);
+        assert_eq!(w.objects().len(), before, "{rel} must register nothing");
+    }
+
+    // `gh pr create` stdout registers the PR object.
+    w.fixture(
+        Harness::DeepSeekHarness,
+        "tool-after",
+        "deepseek-harness/ToolAfter.bash-pr-create.json",
+    );
+    assert!(
+        w.objects()
+            .iter()
+            .any(|o| o.type_key == "pr" && o.locator_key.contains("acme/demo/pull/42"))
+    );
+
+    // File writes outside a git work tree: `write` create registers, `update` does not.
+    let w2 = World::new();
+    w2.fs.file(format!("{DEMO}/notes.txt"));
+    w2.fs.file(format!("{DEMO}/existing.txt"));
+    w2.fs.file(format!("{DEMO}/created.txt"));
+    w2.fixture(
+        Harness::DeepSeekHarness,
+        "tool-after",
+        "deepseek-harness/ToolAfter.write-create.json",
+    );
+    assert_eq!(w2.objects().len(), 1);
+    w2.fixture(
+        Harness::DeepSeekHarness,
+        "tool-after",
+        "deepseek-harness/ToolAfter.write-update.json",
+    );
+    assert_eq!(w2.objects().len(), 1, "write update must not register");
+    w2.fixture(
+        Harness::DeepSeekHarness,
+        "tool-after",
+        "deepseek-harness/ToolAfter.str-replace-create.json",
+    );
+    assert_eq!(w2.objects().len(), 2, "str_replace_editor create registers");
+
+    // Internal files under ~/.dsh are excluded from automatic registration.
+    let w3 = World::new();
+    let internal = format!("{HOME}/.dsh/sessions/--Users-USER--/s1/session.v4.jsonl");
+    w3.fs.file(&internal);
+    let payload = serde_json::json!({
+        "sessionId": CC_ID,
+        "cwd": DEMO,
+        "tool": "write",
+        "input": { "file_path": internal },
+        "result": {
+            "isError": false,
+            "value": { "path": internal, "operation": "create" }
+        }
+    });
+    w3.hook(
+        Harness::DeepSeekHarness,
+        "tool-after",
+        payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert!(w3.objects().is_empty(), "~/.dsh internals are excluded");
+}
+
+#[test]
+fn deepseek_harness_subagent_lifecycle_links_parent_and_ends_child() {
+    let w = World::new();
+    let child_id = "00000000-0000-4000-8000-000000000003";
+    w.fixture(
+        Harness::DeepSeekHarness,
+        "session-start",
+        "deepseek-harness/SessionStart.json",
+    );
+    w.fixture(
+        Harness::DeepSeekHarness,
+        "subagent-start",
+        "deepseek-harness/SubagentStart.json",
+    );
+    assert_eq!(
+        w.links()
+            .iter()
+            .map(|l| link_tuple(&w, l))
+            .collect::<Vec<_>>(),
+        [tuple(
+            CC_ID,
+            "spawned",
+            child_id,
+            "hook",
+            "payload.parentSessionId",
+        )]
+    );
+    assert_eq!(
+        w.session(Harness::DeepSeekHarness, child_id).liveness,
+        Liveness::Active
+    );
+    w.fixture(
+        Harness::DeepSeekHarness,
+        "subagent-stop",
+        "deepseek-harness/SubagentStop.json",
+    );
+    assert_eq!(
+        w.session(Harness::DeepSeekHarness, child_id).liveness,
+        Liveness::Ended
+    );
+}
+
 // ---- P18: /clear continuation links beyond Claude Code ---------------------
 
 impl World {
@@ -2399,6 +2585,11 @@ fn p20_ts01_unstarted_session_end_is_ignored_without_creating_a_session() {
             Harness::OpenCode,
             "session-deleted",
             br#"{"data":{"sessionID":"never-started-oc"}}"#.as_slice(),
+        ),
+        (
+            Harness::DeepSeekHarness,
+            "session-end",
+            br#"{"sessionId":"never-started-dsh","reason":"disposed"}"#.as_slice(),
         ),
     ] {
         let r = w.hook(harness, event, payload, &HookEnv::default());
