@@ -1554,29 +1554,39 @@ auto-purge = "background"   # background | notify | off
 
 ---
 
-## [?] Project P30: Local-branch GitHub PR merge auto-check (version not assigned)
+## [x] Project P30: Local-branch GitHub PR merge auto-check (version not assigned)
 **Goal/Requirement**: Keep `BROT504:unmerged` as the gate against deleting unmerged local branches, and add a deterministic GitHub PR merge auto-check so squash-merged and rebase-merged branches clean without false refusals while still blocking local commits added after merge (owner decisions, 2026-12-17).
-- **Depends on:** `P28` (for unified backup-ref cleanup on deleted local branches).
+- **Depends on:** none (stands alone on `main` with zero schema migrations; `ForgeEffects::prs_for_branch` uses `--state all` so Wave 2 `P31` reuses the same lookup).
 - **Version:** the `feat/p30-local-branch-pr-merge-check` branch declares workspace version `0.10.0`, carried over from P26, which shipped as `v0.10.0` on 2026-12-17. Assign a version above `0.10.0` before release.
 - **Behavior:**
   - Keep existing local ancestry (`git merge-base --is-ancestor`) and remote-tracking (`refs/remotes/`) checks first (zero network calls when local Git already proves the branch merged).
-  - When local checks report unmerged and a GitHub remote + `gh` are available (controlled by `[clean] check-pr-merge = "auto" | "never"`, default `"auto"`), query `gh pr list --repo <owner/repo> --head <branch> --state merged --json url,headRefOid,mergedAt`.
-  - **Deterministic SHA match:** pass only when `local_sha == pr.headRefOid` (or `local_sha` is an ancestor of `pr.headRefOid`). If local commits exist beyond the merged PR's `headRefOid`, keep `BROT504:unmerged` and name both SHAs and the PR URL in the refusal message.
-  - **Fail-safe offline/unauthenticated:** if `gh` is missing, unauthenticated, or offline, keep `BROT504:unmerged` with a clear hint rather than silently passing. Never run network lookups on `brot hook` tool paths.
+  - Controlled by `[clean] check-pr-merge = "auto" | "never"` (default `"auto"`, strictly ordered `never < auto`: a project config may tighten `auto -> never` and must not loosen `never -> auto`, `BROT203`).
+  - Resolve the GitHub `<owner>/<repo>` slug from the branch's upstream remote URL (`branch.<name>.remote`), falling back to `origin`, handling `https://github.com/o/r(.git)`, `ssh://git@github.com/o/r(.git)`, and `git@github.com:o/r(.git)` while ignoring non-GitHub remotes.
+  - When local checks report unmerged, `check-pr-merge == "auto"`, and a GitHub slug resolves, query `gh pr list --repo <owner/repo> --head <branch> --state all --json number,url,state,headRefOid,mergedAt --limit 10` (bounded timeout, `GH_PROMPT_DISABLED=1`, never a shell) and filter for `PrState::Merged`.
+  - **Deterministic SHA match:** pass only when `local_sha == pr.headRefOid` or (`pr.headRefOid` exists locally and `git merge-base --is-ancestor local_sha pr.headRefOid` exits 0). Surface `merged via PR #<n> (<url>)` in plan notes/output when cleared. If a merged PR exists for the branch name but local commits exist beyond or diverged from `pr.headRefOid`, keep `BROT504:unmerged` and explicitly name both SHAs and the PR URL.
+  - **Fail-safe offline/unauthenticated:** if `gh` is missing, unauthenticated, or offline, keep `BROT504:unmerged` with a clear hint rather than crashing or silently passing. Never run `gh` calls on `brot hook` paths.
 
 **Out of Scope**
 - Auto-running `git fetch` behind the user's back.
 - Non-GitHub forges.
+- Remote-branch deletion (`P31`) or SQLite schema migrations.
 
 ### Tests & Tasks
-- [ ] [P30-T00] Scope with the owner and promote `[?]` → `[ ]`: finalize remote-slug resolution (multi-remote repos, SSH/HTTPS URLs), `clean.check-pr-merge` config key, and plan output line
-- [ ] [P30-TS01] Tests first: squash-merged branch passes when `local_sha == headRefOid`; extra post-merge local commit still refuses `BROT504:unmerged`; offline/`gh` error fails safe; `check-pr-merge = "never"` makes zero `gh` calls
-- [ ] [P30-T01] Extend `ForgeEffects`/`GhCli` with `pr_merged_for_branch`, wire deterministic check into `clean::git::branch`, and update docs
-- [ ] Regression Test Status
+- [x] [P30-T00] Scope and promote `[?]` → `[~]`: finalized remote-slug resolution (upstream remote with `origin` fallback, HTTPS/SSH/SCP GitHub URLs), `[clean] check-pr-merge` config key with project-layer anti-loosening guard, reusable `ForgeEffects::prs_for_branch` (`--state all`), and `merged via PR #<n> (<url>)` plan note
+- [x] [P30-TS01] Config tests: `[clean] check-pr-merge = "auto" | "never"` defaults to `"auto"`, rejects invalid values/types with `BROT203`, allows project-layer tightening (`auto -> never`), refuses project-layer loosening (`never -> auto`), and surfaces in `brot config view [--show-origin]` without opening the database
+- [x] [P30-TS02] Forge adapter & URL parser tests: `parse_github_slug` covers HTTPS/SSH/SCP GitHub URLs and ignores non-GitHub/malformed URLs; `GhCli::prs_for_branch` runs `gh pr list --repo <o/r> --head <branch> --state all --json number,url,state,headRefOid,mergedAt --limit 10` bounded in its own process group, parses all states, and classifies auth/network/tool failures
+- [x] [P30-TS03] Branch check unit tests: local merged/remote-tracking passes make zero `gh` calls; squash-merged exact `local_sha == headRefOid` and local ancestor match pass with `merged via PR #<n> (<url>)`; post-merge extra commit refuses `BROT504:unmerged` naming both SHAs and PR URL; open/closed-unmerged PRs refuse `BROT504:unmerged`; offline/`gh` failure keeps `BROT504:unmerged` + hint; `check-pr-merge = "never"` and non-GitHub remotes make zero `gh` calls
+- [x] [P30-TS04] End-to-end integration & hook-isolation tests: real `brot` + real `git` + stub `gh` verify `--dry-run` and real clean for squash-merged/ancestor-matched branches, post-merge extra commit refusal, offline/missing-`gh` fail-safe + `--override BROT504:unmerged`, `check-pr-merge = "never"`, and zero `gh` calls on `brot hook` paths
+- [x] [P30-T01] Add `CheckPrMerge` (`[clean] check-pr-merge`) in `crates/core/src/config.rs` and expose it in `crates/cli/src/config.rs` (`config view` table, JSON, and snapshots)
+- [x] [P30-T02] Add `BranchPrInfo` and `ForgeEffects::prs_for_branch` in `crates/core/src/ports.rs`, implement `GhCli::prs_for_branch` in `src/adapters.rs`, and extend `FakeForgeEffects` in `crates/core/src/fakes/clean.rs`
+- [x] [P30-T03] Add `parse_github_slug`, wire `forge` + `check_pr_merge` into `CheckPorts` and `notes` into `TypeCheck` / `PlanView`, and implement deterministic PR merge auto-check in `crates/core/src/clean/git/branch.rs`
+- [x] [P30-T04] Update `docs/design.md`, `docs/requirements.md`, `CONFORMANCE.md`, and `PROJECTS.md`
+- [x] Regression Test Status
+      2026-12-17, macOS arm64: `make check`, `just all` (1,285 tests passed, doctests, `cargo deny`, `no-tokio`), `just test-slow` (144 passed, including `hook_bench`, `p05_network`, `clean_branch`, `p05_e2e`), and `just msrv` (Rust 1.96) all pass.
 
 ### Deliverable
 ```sh
-brot object clean obj_2 --dry-run   # squash-merged branch: passes via merged PR #42 (headRefOid match)
+brot object clean obj_2 --dry-run   # squash-merged branch: passes with note `merged via PR #42 (https://github.com/o/r/pull/42)`
 ```
 
 ### Automated Verification

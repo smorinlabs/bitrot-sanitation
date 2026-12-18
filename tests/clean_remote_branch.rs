@@ -67,6 +67,7 @@ mod slow {
             mounts: &SystemMounts,
             git: &GitRunner,
             forge: &forge,
+            check_pr_merge: bitrot_sanitation_core::config::CheckPrMerge::Auto,
             env: &env,
         };
         let loc = locator(repo, name);

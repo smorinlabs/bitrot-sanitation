@@ -812,6 +812,25 @@ pub struct PrInfo {
     pub head_ref: Option<String>,
 }
 
+/// One pull request associated with a branch head, read from the forge (`P30`, `P31`).
+///
+/// Returned by [`ForgeEffects::prs_for_branch`] across all PR states so local-branch
+/// merge checks (`P30`) can match `PrState::Merged` while remote-branch cleanup (`P31`)
+/// can distinguish `Merged`, `Closed`, and `Open` PRs using the same lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchPrInfo {
+    /// Pull request number.
+    pub number: u64,
+    /// Pull request URL.
+    pub url: String,
+    /// Whether the PR is open, merged, or closed.
+    pub state: PrState,
+    /// Head commit SHA recorded on the PR (`headRefOid`).
+    pub head_ref_oid: String,
+    /// RFC 3339 merge timestamp (`mergedAt`), when merged.
+    pub merged_at: Option<String>,
+}
+
 /// The forge calls of the clean pipeline (design §9.1 "Network").
 pub trait ForgeEffects: Send + Sync {
     /// The PR's state, read in stage 5 (`gh pr view <url> --json state`).
@@ -831,6 +850,23 @@ pub trait ForgeEffects: Send + Sync {
             state: self.pr_view(url)?,
             head_ref: None,
         })
+    }
+
+    /// Pull requests whose head branch is `branch` in GitHub repository
+    /// `repo_slug` (`<owner>/<repo>`), across all states (`open`, `merged`,
+    /// `closed`), newest first (`P30`, `P31`).
+    ///
+    /// Defaults to `Ok(Vec::new())` so existing test stubs that only implement
+    /// `pr_view` and `pr_close` keep compiling.
+    ///
+    /// # Errors
+    /// As [`ForgeFailure`].
+    fn prs_for_branch(
+        &self,
+        _repo_slug: &str,
+        _branch: &str,
+    ) -> Result<Vec<BranchPrInfo>, ForgeFailure> {
+        Ok(Vec::new())
     }
 
     /// Close the PR, the one network effect of step 10c (`gh pr close`, without

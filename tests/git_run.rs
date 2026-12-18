@@ -687,6 +687,151 @@ fn ts23_gh_effects_read_and_close() {
     assert_eq!(e.code(), bitrot_sanitation_core::ErrorCode::ExternalTool);
 }
 
+/// P30-TS02: `GhCli::prs_for_branch` runs `gh pr list --repo <o/r> --head <branch>
+/// --state all --json number,url,state,headRefOid,mergedAt --limit 10` in its own
+/// process group, parses all states, handles empty/invalid responses, defends against
+/// leading-dash branch names, and preserves auth/network/tool failure classification.
+#[test]
+fn p30_ts02_gh_prs_for_branch_args_parsing_and_failures() {
+    use bitrot_sanitation::adapters::GhCli;
+    use bitrot_sanitation_core::ErrorCode;
+    use bitrot_sanitation_core::ports::{BranchPrInfo, ForgeEffects, PrState};
+
+    let sha1 = "a".repeat(40);
+    let sha2 = "b".repeat(40);
+    let sha3 = "c".repeat(40);
+    let payload = format!(
+        r#"[
+            {{"number":42,"url":"https://github.com/o/r/pull/42","state":"MERGED","headRefOid":"{sha1}","mergedAt":"2026-12-17T10:00:00Z"}},
+            {{"number":41,"url":"https://github.com/o/r/pull/41","state":"CLOSED","headRefOid":"{sha2}","mergedAt":null}},
+            {{"number":43,"url":"https://github.com/o/r/pull/43","state":"OPEN","headRefOid":"{sha3}","mergedAt":null}}
+        ]"#
+    );
+    let (gh, log) = gh_stub("gh-branch-prs", &[("STUB_GH_PR_LIST", &payload)]);
+    let prs = GhCli::with_program(&gh)
+        .prs_for_branch("o/r", "feat/topic")
+        .unwrap();
+    assert_eq!(
+        prs,
+        vec![
+            BranchPrInfo {
+                number: 42,
+                url: "https://github.com/o/r/pull/42".to_owned(),
+                state: PrState::Merged,
+                head_ref_oid: sha1,
+                merged_at: Some("2026-12-17T10:00:00Z".to_owned()),
+            },
+            BranchPrInfo {
+                number: 41,
+                url: "https://github.com/o/r/pull/41".to_owned(),
+                state: PrState::Closed,
+                head_ref_oid: sha2,
+                merged_at: None,
+            },
+            BranchPrInfo {
+                number: 43,
+                url: "https://github.com/o/r/pull/43".to_owned(),
+                state: PrState::Open,
+                head_ref_oid: sha3,
+                merged_at: None,
+            },
+        ]
+    );
+    let calls = gh_log(&log);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, calls[0].1, "gh leads its own process group");
+    assert_eq!(
+        calls[0].2,
+        [
+            "pr",
+            "list",
+            "--repo",
+            "o/r",
+            "--head",
+            "feat/topic",
+            "--state",
+            "all",
+            "--json",
+            "number,url,state,headRefOid,mergedAt",
+            "--limit",
+            "10",
+        ]
+    );
+
+    // Empty array parses to empty vec.
+    let (gh, _) = gh_stub("gh-branch-prs-empty", &[("STUB_GH_PR_LIST", "[]")]);
+    assert_eq!(
+        GhCli::with_program(&gh)
+            .prs_for_branch("o/r", "none")
+            .unwrap(),
+        Vec::new()
+    );
+
+    // Leading-dash branch name uses `--head=<branch>` so pflag cannot treat it as a flag.
+    let (gh, log) = gh_stub("gh-branch-prs-dash", &[("STUB_GH_PR_LIST", "[]")]);
+    GhCli::with_program(&gh)
+        .prs_for_branch("o/r", "-odd")
+        .unwrap();
+    assert_eq!(
+        gh_log(&log)[0].2,
+        [
+            "pr",
+            "list",
+            "--repo",
+            "o/r",
+            "--head=-odd",
+            "--state",
+            "all",
+            "--json",
+            "number,url,state,headRefOid,mergedAt",
+            "--limit",
+            "10",
+        ]
+    );
+
+    // Invalid JSON -> ExternalTool.
+    let (gh, _) = gh_stub("gh-branch-prs-bad", &[("STUB_GH_PR_LIST", "not-json")]);
+    assert_eq!(
+        GhCli::with_program(&gh)
+            .prs_for_branch("o/r", "topic")
+            .unwrap_err()
+            .code(),
+        ErrorCode::ExternalTool
+    );
+
+    // Unauthenticated / network / tool failures keep their classifications.
+    for (vars, code) in [
+        (
+            vec![
+                ("STUB_GH_EXIT", "4"),
+                ("STUB_GH_STDERR", "please run: gh auth login"),
+            ],
+            ErrorCode::GhUnauthenticated,
+        ),
+        (
+            vec![
+                ("STUB_GH_EXIT", "1"),
+                ("STUB_GH_STDERR", "error connecting to api.github.com"),
+            ],
+            ErrorCode::Transport,
+        ),
+        (
+            vec![("STUB_GH_EXIT", "1"), ("STUB_GH_STDERR", "HTTP 404")],
+            ErrorCode::ExternalTool,
+        ),
+    ] {
+        let (gh, _) = gh_stub("gh-branch-prs-fail", &vars);
+        assert_eq!(
+            GhCli::with_program(&gh)
+                .prs_for_branch("o/r", "topic")
+                .unwrap_err()
+                .code(),
+            code,
+            "{vars:?}"
+        );
+    }
+}
+
 /// P05-TS17: when git's `--local-env-vars` list cannot be read, the
 /// completeness check refuses with `partial-clone` (not `BROT103`); a git
 /// below the version floor is `BROT103`.
@@ -723,6 +868,7 @@ fn ts17_an_unreadable_list_refuses_and_an_old_git_is_brot103() {
             mounts: &SystemMounts,
             git: &git,
             forge: &forge,
+            check_pr_merge: bitrot_sanitation_core::config::CheckPrMerge::Auto,
             env: &env,
         };
         completeness::check(&stub.dir, &["a".repeat(40).as_str()], &ports)

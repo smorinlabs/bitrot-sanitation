@@ -3,6 +3,7 @@ source: crates/cli/src/config.rs
 expression: table
 ---
 clean.policy = confirm-each  (project: /Users/s/c/repo/.brot/brot_config.toml)
+clean.check-pr-merge = auto  (default)
 delete.mode = quarantine  (user: /Users/s/.config/brot/brot_config.toml)
 delete.quarantine-retention = 14d  (default)
 delete.mode-by-type.directory = trash  (user: /Users/s/.config/brot/brot_config.toml)

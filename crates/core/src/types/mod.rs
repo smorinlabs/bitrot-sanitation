@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::clean::{
     ApprovedPlan, CleanEnv, CleanOutcome, CleanPlan, ExecFailure, TypeCheck, WalkManifest,
 };
-use crate::config::DeleteMode;
+use crate::config::{CheckPrMerge, DeleteMode};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{ConditionKind, ObjectId, QuarantineItemId, Status};
 use crate::ports::{
@@ -241,8 +241,10 @@ pub struct ObjectView<'a> {
     pub commands: &'a crate::model::ObjectCommands,
 }
 
-/// The ports `check` may use: local reads plus the forge for PR state checks
-/// (design §6.1, §9.1 "Network"; local git calls set `GIT_NO_LAZY_FETCH=1`).
+/// The ports `check` may use: local reads plus read-only forge checks for
+/// `pr` state (P27) and local-branch PR merge auto-checks when
+/// `check_pr_merge == Auto` (P30) (design §6.1, §9.1 "Network"; local git
+/// calls set `GIT_NO_LAZY_FETCH=1`).
 #[derive(Clone, Copy)]
 pub struct CheckPorts<'a> {
     /// The P02 local ports.
@@ -253,8 +255,11 @@ pub struct CheckPorts<'a> {
     pub mounts: &'a dyn MountPort,
     /// Argument-level git.
     pub git: &'a dyn GitRunPort,
-    /// The forge, for PR state reads during `check` (design §6.1, P27).
+    /// The forge, for read-only PR state and branch-PR checks during `check`
+    /// (design §6.1, P27, P30).
     pub forge: &'a dyn ForgeEffects,
+    /// Effective `[clean] check-pr-merge` setting (`auto` or `never`, P30).
+    pub check_pr_merge: CheckPrMerge,
     /// What the facade resolved once.
     pub env: &'a CleanEnv,
 }
@@ -384,7 +389,9 @@ pub trait ObjectType: Send + Sync {
 
     /// The type check (FR-DEL-4; stage 4 via step 2e, and step 10b). Local
     /// reads only, except `pr` (which reads live PR state via
-    /// [`CheckPorts::forge`], design §9.1 "Network"). Default: not built.
+    /// [`CheckPorts::forge`], P27) and local `branch` (optional fallback PR
+    /// merge check when [`CheckPorts::check_pr_merge`] is `Auto`, P30; design
+    /// §9.1 "Network"). Default: not built.
     ///
     /// # Errors
     /// `BROT101`/`BROT103` when the check cannot run; `BROT102`/`BROT401` from

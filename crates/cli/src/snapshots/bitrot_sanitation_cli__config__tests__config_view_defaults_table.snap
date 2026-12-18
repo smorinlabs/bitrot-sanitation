@@ -3,6 +3,7 @@ source: crates/cli/src/config.rs
 expression: table
 ---
 clean.policy = auto  (default)
+clean.check-pr-merge = auto  (default)
 delete.mode = quarantine  (default)
 delete.quarantine-retention = 14d  (default)
 deny.paths = []  (default)

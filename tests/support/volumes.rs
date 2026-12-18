@@ -558,6 +558,7 @@ impl Real {
                         mounts: &self.mounts,
                         git: &self.git_run,
                         forge: &self.forge,
+                        check_pr_merge: bitrot_sanitation_core::config::CheckPrMerge::Auto,
                         env: &self.env,
                     },
                     forge: &self.forge,

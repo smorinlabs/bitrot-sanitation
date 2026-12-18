@@ -5,6 +5,7 @@ expression: value
 {
   "config": {
     "clean": {
+      "check_pr_merge": "auto",
       "policy": "auto"
     },
     "delete": {
@@ -30,6 +31,10 @@ expression: value
       "stale_after": "6h"
     },
     "origins": {
+      "clean.check-pr-merge": {
+        "layer": "default",
+        "path": null
+      },
       "clean.policy": {
         "layer": "default",
         "path": null

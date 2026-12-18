@@ -209,6 +209,9 @@ pub struct TypeCheck {
     pub refusals: Vec<Refusal>,
     /// The worktree check took the stale-entry plan (§6.2).
     pub stale_entry: bool,
+    /// Informational notes from the type check to surface on the plan
+    /// (e.g., `merged via PR #42 (https://github.com/o/r/pull/42)`, P30).
+    pub notes: Vec<String>,
 }
 
 impl TypeCheck {

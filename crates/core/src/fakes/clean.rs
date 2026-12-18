@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use crate::clean::{Checkpoint, PhaseMarker, TypeCheck};
 use crate::error::{BrotError, ErrorCode};
 use crate::ports::{
-    CheckpointPort, ForgeEffects, ForgeFailure, LockGuard, LockMode, LockName, LockPort, PrInfo,
-    PrState, SignalDeferral, SignalPort, TokenPort, TrashPort,
+    BranchPrInfo, CheckpointPort, ForgeEffects, ForgeFailure, LockGuard, LockMode, LockName,
+    LockPort, PrInfo, PrState, SignalDeferral, SignalPort, TokenPort, TrashPort,
 };
 use crate::types::ExecHost;
 
@@ -315,6 +315,7 @@ impl TrashPort for FakeTrash {
 pub struct FakeForgeEffects {
     states: Mutex<BTreeMap<String, PrState>>,
     head_refs: Mutex<BTreeMap<String, String>>,
+    branch_prs: Mutex<BTreeMap<(String, String), Vec<BranchPrInfo>>>,
     failure: Mutex<Option<ForgeFailure>>,
     calls: Mutex<Vec<(String, String)>>,
 }
@@ -353,6 +354,28 @@ impl FakeForgeEffects {
             .expect("fake forge effects")
             .get(url)
             .cloned()
+    }
+
+    /// Record the pull requests returned by [`ForgeEffects::prs_for_branch`]
+    /// for `(repo_slug, branch)`.
+    pub fn branch_prs(&self, repo_slug: &str, branch: &str, prs: Vec<BranchPrInfo>) -> &Self {
+        self.branch_prs
+            .lock()
+            .expect("fake forge effects")
+            .insert((repo_slug.to_owned(), branch.to_owned()), prs);
+        self
+    }
+
+    /// Append one pull request to the list returned by
+    /// [`ForgeEffects::prs_for_branch`] for `(repo_slug, branch)`.
+    pub fn add_branch_pr(&self, repo_slug: &str, branch: &str, pr: BranchPrInfo) -> &Self {
+        self.branch_prs
+            .lock()
+            .expect("fake forge effects")
+            .entry((repo_slug.to_owned(), branch.to_owned()))
+            .or_default()
+            .push(pr);
+        self
     }
 
     /// Make every later call fail with `failure`.
@@ -394,6 +417,21 @@ impl ForgeEffects for FakeForgeEffects {
         let state = self.pr_view(url)?;
         let head_ref = self.head_ref(url);
         Ok(PrInfo { state, head_ref })
+    }
+
+    fn prs_for_branch(
+        &self,
+        repo_slug: &str,
+        branch: &str,
+    ) -> Result<Vec<BranchPrInfo>, ForgeFailure> {
+        self.enter("list-branch-prs", &format!("{repo_slug}:{branch}"))?;
+        Ok(self
+            .branch_prs
+            .lock()
+            .expect("fake forge effects")
+            .get(&(repo_slug.to_owned(), branch.to_owned()))
+            .cloned()
+            .unwrap_or_default())
     }
 
     fn pr_close(&self, url: &str) -> Result<(), ForgeFailure> {

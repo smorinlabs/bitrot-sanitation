@@ -101,6 +101,7 @@ pub(crate) fn check_with(
     Ok(TypeCheck {
         refusals,
         stale_entry: !target.live,
+        notes: Vec::new(),
     })
 }
 

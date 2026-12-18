@@ -17,7 +17,7 @@ use super::{
 };
 use crate::clean::walk::{MountTable, walk};
 use crate::clean::{CleanEnv, CleanPlan, Effect, RefusalKey, WalkManifest};
-use crate::config::DeleteMode;
+use crate::config::{CheckPrMerge, DeleteMode};
 use crate::fakes::{
     FakeCheckpoints, FakeForge, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun, FakeLocks,
     FakeSignals, FakeTrash, FixedClock, FixedTokens, FsOp, RecordingHost,
@@ -52,6 +52,8 @@ pub struct ContractWorld {
     pub checkpoints: FakeCheckpoints,
     /// The pipeline's environment.
     pub env: CleanEnv,
+    /// Effective `[clean] check-pr-merge` setting for `check_ports` (`P30`).
+    pub check_pr_merge: CheckPrMerge,
     /// The clock.
     pub clock: FixedClock,
 }
@@ -85,6 +87,7 @@ impl Default for ContractWorld {
                 data_dir: PathBuf::from("/home/u/.local/share/brot"),
                 config_paths: Vec::new(),
             },
+            check_pr_merge: CheckPrMerge::Auto,
             clock: FixedClock::default_start(),
         }
     }
@@ -142,6 +145,7 @@ impl ContractWorld {
             mounts: &*self.fs,
             git: &self.git_run,
             forge: &self.forge_effects,
+            check_pr_merge: self.check_pr_merge,
             env: &self.env,
         }
     }
@@ -452,8 +456,8 @@ fn clean_case(label: &str, t: &dyn ObjectType, case: &CleanCase) {
         w.forge_effects
             .calls()
             .iter()
-            .all(|(verb, _)| verb == "view"),
-        "{label}: C5 plan_clean closed a PR"
+            .all(|(verb, _)| matches!(verb.as_str(), "view" | "list-branch-prs")),
+        "{label}: C5 plan_clean mutated on the forge"
     );
     let approved = p1.clone().approve(&case.cleared);
     let host = RecordingHost::new();

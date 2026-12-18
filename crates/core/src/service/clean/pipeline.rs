@@ -29,8 +29,8 @@ use crate::model::{
     QuarantineState, Source, Status,
 };
 use crate::ports::{
-    CleanPorts, EvalPorts, ForgeEffects, ForgeFailure, FsAtPort, GitRunPort, LockMode, LockName,
-    PrInfo, PrState,
+    BranchPrInfo, CleanPorts, EvalPorts, ForgeEffects, ForgeFailure, FsAtPort, GitRunPort,
+    LockMode, LockName, PrInfo, PrState,
 };
 use crate::service::clean_tx::ClaimSpec;
 use crate::service::{CleanRequest, Fresh, FreshDeps, Services, require_object};
@@ -253,6 +253,14 @@ impl ForgeEffects for PlanForgeCache<'_> {
         Ok(info)
     }
 
+    fn prs_for_branch(
+        &self,
+        repo_slug: &str,
+        branch: &str,
+    ) -> Result<Vec<BranchPrInfo>, ForgeFailure> {
+        self.inner.prs_for_branch(repo_slug, branch)
+    }
+
     fn pr_close(&self, url: &str) -> Result<(), ForgeFailure> {
         self.inner.pr_close(url)
     }
@@ -270,6 +278,7 @@ impl Run<'_, '_> {
             mounts: self.ports.mounts,
             git: self.ports.git,
             forge,
+            check_pr_merge: self.req.config.clean.check_pr_merge,
             env: self.ports.env,
         }
     }
@@ -459,10 +468,11 @@ impl Run<'_, '_> {
             stale_entry,
         });
         view.not_evaluated = fresh.not_evaluated;
-        view.notes = plan_view::unloaded_project_configs(
+        view.notes = fresh.check.notes;
+        view.notes.extend(plan_view::unloaded_project_configs(
             &sanity.manifests,
             self.req.config.sources.project.as_deref(),
-        );
+        ));
         // A cloud object's printed delete command says who set it (design
         // §11), in a dry run too.
         if row.type_key == "cloud" && !approved.plan.claims() {

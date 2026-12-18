@@ -61,6 +61,7 @@ impl World {
             mounts: &SystemMounts,
             git: &GitRunner,
             forge: &self.forge,
+            check_pr_merge: bitrot_sanitation_core::config::CheckPrMerge::Auto,
             env: &self.env,
         };
         run(plan, &ports, &DenyList::build(&self.env, config).unwrap())
