@@ -7,6 +7,7 @@ mod support;
 #[path = "../worktree_support/mod.rs"]
 mod wts;
 
+mod backup_refs;
 mod clean_branch;
 mod clean_claims;
 mod clean_dry_run;
@@ -40,6 +41,8 @@ mod p05_network;
 mod p05_status_table;
 mod p05_two_process;
 mod p05_writes;
+#[cfg(unix)]
+mod p30_branch_pr_merge;
 mod quarantine;
 mod quarantine_parallel;
 mod quarantine_volumes;

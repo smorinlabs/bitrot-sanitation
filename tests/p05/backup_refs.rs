@@ -11,9 +11,8 @@
 //!   while handling missing/moved repos, already-absent refs, and SHA
 //!   mismatches gracefully without aborting the rest of the purge.
 #![allow(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
-#[path = "support/p05.rs"]
-mod p05;
-mod support;
+use crate::p05_support as p05;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 

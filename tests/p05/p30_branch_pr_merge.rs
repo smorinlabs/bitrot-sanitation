@@ -1,11 +1,9 @@
 //! P30-TS04: end-to-end tests of deterministic GitHub PR merge auto-check for
 //! local branches, through the real `brot` binary, real `git`, and the logging
 //! `gh` stub (`tests/fixtures/bin/gh`). Zero real network calls.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
-#[path = "support/p05.rs"]
-mod p05;
-mod support;
+use crate::p05_support as p05;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 
