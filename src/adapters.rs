@@ -892,9 +892,11 @@ impl LivenessPort for SystemLiveness {
                 io::ErrorKind::Unsupported,
                 "native session list not read in this version",
             )),
-            Harness::ClaudeCode | Harness::Codex | Harness::Antigravity | Harness::Other => {
-                Ok(None)
-            }
+            Harness::ClaudeCode
+            | Harness::Codex
+            | Harness::Antigravity
+            | Harness::Borg1
+            | Harness::Other => Ok(None),
         }
     }
 }

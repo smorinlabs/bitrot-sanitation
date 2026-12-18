@@ -671,6 +671,7 @@ fn per_harness_output_snapshots() {
         (Harness::Muse, "session-start"),
         (Harness::OpenCode, "session-created"),
         (Harness::Antigravity, "session-start"),
+        (Harness::Borg1, "session-start"),
     ] {
         let out = render(h, event, &HookOutput::SessionContext(text.clone())).unwrap();
         rendered.insert(h.as_str().to_owned(), serde_json::from_str(&out).unwrap());
@@ -699,6 +700,7 @@ fn every_harness_prints_nothing_for_an_empty_scope() {
             "session-start",
             "antigravity/SessionStart.json",
         ),
+        (Harness::Borg1, "session-start", "borg1/SessionStart.json"),
     ] {
         let w = World::new();
         let payload = std::fs::read_to_string(root.join(rel)).unwrap();
@@ -1179,4 +1181,127 @@ fn p21_ts02_post_compact_empty_or_cleaned_scope_emits_nothing_and_stamps_last_ev
     let after = w.last_event(Harness::ClaudeCode, "A");
     assert!(after.is_some());
     assert_ne!(after, before, "last_event_at must advance");
+}
+
+#[test]
+fn borg1_compact_session_start_emits_post_compact_fyi_without_refresh() {
+    let w = World::new();
+    let caller = Caller {
+        session: Some(SessionRef::Harness(Harness::Borg1, "b1-compact".to_owned())),
+        source: Source::Agent,
+    };
+    w.fs.file("/w/tracked.txt")
+        .file("/w/cleared-gate")
+        .file("/w/still-open-gate");
+    let obj = w
+        .svc()
+        .register(
+            &caller,
+            &RegisterRequest {
+                type_key: "file".to_owned(),
+                raw: RawLocator::new("/w/tracked.txt", PathBuf::from("/w")),
+                origin: "argv:brot object register /w/tracked.txt --type file".to_owned(),
+                note: None,
+                blockers: Vec::new(),
+            },
+        )
+        .unwrap()
+        .object
+        .id;
+    w.svc()
+        .blocker_add(
+            &caller,
+            obj,
+            &BlockerSpec::Checked {
+                condition: ConditionKind::PathAbsent,
+                reference: "/w/cleared-gate".to_owned(),
+                base: None,
+            },
+            Path::new("/w"),
+        )
+        .unwrap();
+    w.svc()
+        .blocker_add(
+            &caller,
+            obj,
+            &BlockerSpec::Checked {
+                condition: ConditionKind::PathAbsent,
+                reference: "/w/still-open-gate".to_owned(),
+                base: None,
+            },
+            Path::new("/w"),
+        )
+        .unwrap();
+    w.svc()
+        .blocker_add(
+            &caller,
+            obj,
+            &BlockerSpec::Agent {
+                text: "wait for manual review".to_owned(),
+                reference: None,
+            },
+            Path::new("/w"),
+        )
+        .unwrap();
+    w.fs.remove("/w/cleared-gate");
+    w.svc()
+        .blocker_evaluate(
+            &caller,
+            Scope::Caller,
+            &FakeForge::new(),
+            bitrot_sanitation_core::service::NO_CHECKS,
+        )
+        .unwrap();
+
+    // `source: "compact"` renders `post_compact_fyi` (including tracked objects
+    // AND checked blockers, not just `session_fyi`), wraps in `SessionStart`
+    // `additionalContext`, stamps `last_fyi_at`, and starts NO background refresh!
+    let out = w.hook(
+        Harness::Borg1,
+        "session-start",
+        r#"{"session_id":"b1-compact","cwd":"/w","hook_event_name":"SessionStart","source":"compact"}"#,
+    );
+    let HookOutput::SessionContext(text) = out else {
+        panic!("expected SessionContext, got {out:?}");
+    };
+    assert!(
+        text.contains("Tracked objects (1):"),
+        "must include tracked objects from post_compact_fyi: {text}"
+    );
+    assert!(text.contains("/w/tracked.txt"), "{text}");
+    assert!(text.contains("/w/cleared-gate"), "{text}");
+    assert!(text.contains("wait for manual review"), "{text}");
+    assert!(
+        text.contains("/w/still-open-gate"),
+        "must include still-open checked blockers: {text}"
+    );
+    assert!(
+        w.refresh.started().is_empty(),
+        "compact must never trigger background refresh"
+    );
+
+    let envelope = render(
+        Harness::Borg1,
+        "session-start",
+        &HookOutput::SessionContext(text),
+    )
+    .expect("SessionStart envelope");
+    let v: serde_json::Value = serde_json::from_str(&envelope).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    assert!(
+        v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("Tracked objects (1):")
+    );
+
+    // By contrast, a normal `resume` SessionStart with checked blockers DOES
+    // start a background refresh.
+    let out = w.hook(
+        Harness::Borg1,
+        "session-start",
+        r#"{"session_id":"b1-compact","cwd":"/w","hook_event_name":"SessionStart","source":"resume"}"#,
+    );
+    assert!(matches!(out, HookOutput::SessionContext(_)));
+    assert_eq!(w.refresh.started().len(), 1);
 }

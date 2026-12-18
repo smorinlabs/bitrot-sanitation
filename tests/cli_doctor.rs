@@ -141,7 +141,7 @@ fn doctor_fix_words_creation() {
         .clone();
     let out = String::from_utf8(out).unwrap();
     assert!(
-        out.starts_with("created the database (schema v7)\n"),
+        out.starts_with("created the database (schema v8)\n"),
         "{out}"
     );
     assert!(!out.contains("schema migrated"), "{out}");
@@ -157,10 +157,10 @@ fn doctor_fix_words_creation() {
     assert!(!out.contains("created the database"), "{out}");
     assert_eq!(out.lines().last(), Some("no changes"), "{out}");
 
-    // A v6 database: still a migration.
+    // A v7 database: still a migration.
     Connection::open(&e.db)
         .unwrap()
-        .execute_batch("PRAGMA user_version = 6;")
+        .execute_batch("PRAGMA user_version = 7;")
         .unwrap();
     let out = e
         .run(&["doctor", "--fix"])
@@ -169,7 +169,7 @@ fn doctor_fix_words_creation() {
         .stdout
         .clone();
     let out = String::from_utf8(out).unwrap();
-    assert!(out.starts_with("schema migrated (v6 → v7)\n"), "{out}");
+    assert!(out.starts_with("schema migrated (v7 → v8)\n"), "{out}");
     assert!(!out.contains("created the database"), "{out}");
 
     // An existing empty schema-v0 file: still a migration.
@@ -183,7 +183,7 @@ fn doctor_fix_words_creation() {
         .stdout
         .clone();
     let out = String::from_utf8(out).unwrap();
-    assert!(out.starts_with("schema migrated (v0 → v7)\n"), "{out}");
+    assert!(out.starts_with("schema migrated (v0 → v8)\n"), "{out}");
     assert!(!out.contains("created the database"), "{out}");
 }
 
@@ -245,7 +245,7 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
     let (schema, bytes) = (schema_sql(&e.db), std::fs::read(&e.db).unwrap());
 
     e.run(&["doctor"]).success().stdout(
-        "schema behind (v1 → v7); objects were not checked; run 'brot doctor --fix' to migrate\n",
+        "schema behind (v1 → v8); objects were not checked; run 'brot doctor --fix' to migrate\n",
     );
     let out = e
         .run(&["doctor", "-o", "json"])
@@ -271,8 +271,8 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
 
     e.run(&["doctor", "--fix"])
         .success()
-        .stdout(contains("schema migrated (v1 → v7)\n").and(contains("no objects in scope")));
-    assert_eq!(user_version(&e.db), 7);
+        .stdout(contains("schema migrated (v1 → v8)\n").and(contains("no objects in scope")));
+    assert_eq!(user_version(&e.db), 8);
     let backups = support::files_in(&data.join("backups"));
     assert_eq!(backups.len(), 1, "{backups:?}");
     assert!(
@@ -445,6 +445,8 @@ fn harness_fixtures(dir: &Path) -> PathBuf {
         &dir.join(".gemini/config"),
         &dir.join(".gemini/config"),
     );
+    // Borg One lives at `$HOME/.borg1`.
+    copy(&src.join("borg1"), &dir.join(".borg1"), &dir.join(".borg1"));
     root
 }
 
@@ -480,6 +482,7 @@ fn hook_sections_read_harness_config_and_write_nothing() {
         .unwrap();
     let files = tree(&root);
     let agy_files = tree(&e.dir.join(".gemini/config"));
+    let borg1_files = tree(&e.dir.join(".borg1"));
     let before = e.export_tables();
 
     let out = e
@@ -508,6 +511,7 @@ fn hook_sections_read_harness_config_and_write_nothing() {
             ("muse", "declared", "trusted"),
             ("opencode", "declared", "not-applicable"),
             ("antigravity", "declared", "not-applicable"),
+            ("borg1", "declared", "not-applicable"),
         ]
     );
     assert_eq!(hooks[0]["events"], 1);
@@ -541,6 +545,11 @@ fn hook_sections_read_harness_config_and_write_nothing() {
         agy_files,
         "Antigravity configuration is unchanged"
     );
+    assert_eq!(
+        tree(&e.dir.join(".borg1")),
+        borg1_files,
+        "Borg One configuration is unchanged"
+    );
 
     // The table form, and `--fix`: still nothing written to the fixtures.
     e.run_env(&["doctor"], &vars)
@@ -554,5 +563,10 @@ fn hook_sections_read_harness_config_and_write_nothing() {
         tree(&e.dir.join(".gemini/config")),
         agy_files,
         "--fix changes no Antigravity configuration"
+    );
+    assert_eq!(
+        tree(&e.dir.join(".borg1")),
+        borg1_files,
+        "--fix changes no Borg One configuration"
     );
 }

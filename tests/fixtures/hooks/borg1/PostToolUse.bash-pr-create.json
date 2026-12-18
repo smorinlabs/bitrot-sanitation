@@ -1,0 +1,16 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "transcript_path": "/Users/USER/.borg1/sessions/00000000-0000-4000-8000-000000000001.jsonl",
+  "cwd": "/Users/USER/src/demo",
+  "permission_mode": "default",
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_use_id": "toolu_borg1_04",
+  "tool_input": {
+    "command": "gh pr create --fill"
+  },
+  "tool_response": "https://github.com/acme/demo/pull/42\n\n[stderr]\nCreating pull request for x-fix into main in acme/demo",
+  "tool_ok": true,
+  "tool_stdout": "https://github.com/acme/demo/pull/42\n",
+  "tool_stderr": "Creating pull request for x-fix into main in acme/demo"
+}

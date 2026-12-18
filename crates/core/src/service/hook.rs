@@ -177,15 +177,16 @@ fn binary_name(command: &str) -> &str {
 
 /// Whether `command` is the harness's own binary (design §10.4, V8): as
 /// captured, `claude` for Claude Code, `muse-bin-<version>` for Muse (D11),
-/// and the native `codex` binary for Codex (P18). OpenCode runs no hook
-/// process of its own (the plugin lives in its server), so it never
-/// matches: its harness PID stays NULL rather than being guessed.
+/// the native `codex` binary for Codex (P18), and `borg1` for Borg One.
+/// OpenCode runs no hook process of its own (the plugin lives in its server),
+/// so it never matches: its harness PID stays NULL rather than being guessed.
 fn is_harness_binary(harness: Harness, command: &str) -> bool {
     let name = binary_name(command);
     match harness {
         Harness::ClaudeCode => name == "claude",
         Harness::Muse => name.starts_with("muse-bin-"),
         Harness::Codex => name == "codex",
+        Harness::Borg1 => name == "borg1",
         Harness::OpenCode | Harness::Antigravity | Harness::Other => false,
     }
 }
@@ -216,9 +217,26 @@ const fn spawn_rule(harness: Harness) -> &'static str {
     match harness {
         Harness::Muse => "env.MUSE_SESSION_ID",
         Harness::OpenCode => "payload.data.parentID",
+        Harness::Borg1 => "payload.parent_session_id",
         Harness::ClaudeCode | Harness::Codex | Harness::Antigravity | Harness::Other => {
             "payload.agent_id"
         }
+    }
+}
+
+/// The rule recorded on a `continues` link named in the hook payload.
+const fn clear_payload_rule(harness: Harness) -> &'static str {
+    match harness {
+        Harness::Borg1 => "payload.cleared_from",
+        _ => "payload.clearedFrom",
+    }
+}
+
+/// The rule recorded on a `forked_from` link named in the hook payload.
+const fn fork_payload_rule(harness: Harness) -> &'static str {
+    match harness {
+        Harness::Borg1 => "payload.forked_from",
+        _ => "payload.forkedFrom",
     }
 }
 
@@ -231,6 +249,7 @@ const fn fork_rule(harness: Harness) -> &'static str {
         | Harness::Codex
         | Harness::Muse
         | Harness::Antigravity
+        | Harness::Borg1
         | Harness::Other => "harness-records",
     }
 }
@@ -483,7 +502,9 @@ impl HookHandler<'_> {
     /// - Claude Code: ended with reason `clear`;
     /// - Muse: ended, for any reason (Muse ends it with `other`);
     /// - Codex: is still open and not a subagent (Codex sends no end); it is
-    ///   then ended with reason `clear`.
+    ///   then ended with reason `clear`;
+    /// - Borg One: ended with reason `clear` or `new_session` (fallback when
+    ///   `cleared_from` was not provided in the payload).
     ///
     /// With no such session, or more than one, no link is made.
     fn continued(
@@ -499,6 +520,9 @@ impl HookHandler<'_> {
                 Harness::ClaudeCode => ended && s.end_reason.as_deref() == Some("clear"),
                 Harness::Muse => ended,
                 Harness::Codex => !ended && s.start_source != Some(StartSource::Subagent),
+                Harness::Borg1 => {
+                    ended && matches!(s.end_reason.as_deref(), Some("clear" | "new_session"))
+                }
                 _ => false,
             };
             let same = s.harness == row.harness
@@ -584,22 +608,17 @@ impl HookHandler<'_> {
                 harness_pid_started: process.map(|p| p.started.clone()),
             },
         )?;
-        if let (
-            Some(process),
-            Harness::ClaudeCode | Harness::Muse | Harness::Codex,
-            StartSource::Clear,
-        ) = (process, h, source)
-        {
-            Self::continued(tx, &row, process, now)?;
-        }
-        // OpenCode has no hook process: the plugin names the session that
-        // /clear replaced (`clearedFrom`, P18).
-        if let EventKind::SessionStart {
-            cleared_from: Some(old),
-            ..
-        } = &event.kind
-            && *old != event.session
-        {
+        // When the payload explicitly names the cleared session (`clearedFrom`
+        // on OpenCode, `cleared_from` on Borg One), record the authoritative
+        // `hook` link; otherwise fall back to the same-process `/clear` rule.
+        let payload_cleared = match &event.kind {
+            EventKind::SessionStart {
+                cleared_from: Some(old),
+                ..
+            } if *old != event.session => Some(old.as_str()),
+            _ => None,
+        };
+        if let Some(old) = payload_cleared {
             let dst = match tx.session_by_harness(h, old)? {
                 Some(s) => s.id,
                 None => tx.insert_session(h, old, StartSource::Unknown, now)?,
@@ -610,10 +629,17 @@ impl HookHandler<'_> {
                     dst,
                     kind: "continues".to_owned(),
                     link_source: "hook".to_owned(),
-                    rule: "payload.clearedFrom".to_owned(),
+                    rule: clear_payload_rule(h).to_owned(),
                 },
                 now,
             )?;
+        } else if let (
+            Some(process),
+            Harness::ClaudeCode | Harness::Muse | Harness::Codex | Harness::Borg1,
+            StartSource::Clear,
+        ) = (process, h, source)
+        {
+            Self::continued(tx, &row, process, now)?;
         }
         // The payload's parent (`hook`) wins; the records' (`inferred`)
         // are read only without one (see `gather`).
@@ -621,7 +647,7 @@ impl HookHandler<'_> {
             EventKind::SessionStart {
                 forked_from: Some(p),
                 ..
-            } => Some((p.as_str(), "hook", "payload.forkedFrom")),
+            } => Some((p.as_str(), "hook", fork_payload_rule(h))),
             _ => forked_from.map(|p| (p, "inferred", fork_rule(h))),
         };
         if let Some((parent, link_source, rule)) = named.filter(|(p, ..)| *p != event.session) {
@@ -725,7 +751,13 @@ impl HookDispatcher for HookHandler<'_> {
                 } else {
                     None
                 },
-                refresh_enabled: (self.session_start_trigger)(event.cwd.as_deref()),
+                refresh_enabled: if event.harness == Harness::Borg1
+                    && *source == StartSource::Compact
+                {
+                    false
+                } else {
+                    (self.session_start_trigger)(event.cwd.as_deref())
+                },
             },
             EventKind::ToolUsed { tool } => self.tool_facts(event, tool),
             EventKind::PreToolUse { command, cwd } => {
@@ -757,32 +789,56 @@ impl HookDispatcher for HookHandler<'_> {
                 // A context that cannot be rendered must not cost the
                 // session record (FR-SES-6): the context and its stamp are
                 // skipped, and the session writes commit.
-                match super::fyi::session_fyi(tx, sid) {
-                    Err(e) => {
-                        skipped =
-                            Some(format!("{}: the session-start context was skipped", e.code));
-                    }
-                    Ok(fyi) => {
-                        // A clear written after this hook's start time but before
-                        // its transaction is listed now; stamping the later time
-                        // keeps it from being listed again.
-                        let newest = fyi
-                            .cleared
-                            .iter()
-                            .filter_map(|i| i.cleared_at.as_deref())
-                            .max();
-                        tx.set_last_fyi(sid, newest.filter(|t| *t > now).unwrap_or(now))?;
-                        if let Some(text) = fyi.render() {
-                            output = HookOutput::SessionContext(text);
+                if h == Harness::Borg1 && *source == StartSource::Compact {
+                    // Borg One signals post-compaction through `SessionStart`
+                    // with `source == "compact"`: emit `post_compact_fyi` via
+                    // `SessionStart` `additionalContext` without starting a
+                    // background refresh (NFR-2).
+                    match super::fyi::post_compact_fyi(tx, sid) {
+                        Err(e) => {
+                            skipped =
+                                Some(format!("{}: the post-compact context was skipped", e.code));
                         }
-                        refresh = fyi.checked > 0
-                            && matches!(
-                                facts,
-                                HookFacts::Start {
-                                    refresh_enabled: true,
-                                    ..
-                                }
-                            );
+                        Ok(fyi) => {
+                            let newest = fyi
+                                .cleared
+                                .iter()
+                                .filter_map(|i| i.cleared_at.as_deref())
+                                .max();
+                            tx.set_last_fyi(sid, newest.filter(|t| *t > now).unwrap_or(now))?;
+                            if let Some(text) = fyi.render() {
+                                output = HookOutput::SessionContext(text);
+                            }
+                        }
+                    }
+                } else {
+                    match super::fyi::session_fyi(tx, sid) {
+                        Err(e) => {
+                            skipped =
+                                Some(format!("{}: the session-start context was skipped", e.code));
+                        }
+                        Ok(fyi) => {
+                            // A clear written after this hook's start time but before
+                            // its transaction is listed now; stamping the later time
+                            // keeps it from being listed again.
+                            let newest = fyi
+                                .cleared
+                                .iter()
+                                .filter_map(|i| i.cleared_at.as_deref())
+                                .max();
+                            tx.set_last_fyi(sid, newest.filter(|t| *t > now).unwrap_or(now))?;
+                            if let Some(text) = fyi.render() {
+                                output = HookOutput::SessionContext(text);
+                            }
+                            refresh = fyi.checked > 0
+                                && matches!(
+                                    facts,
+                                    HookFacts::Start {
+                                        refresh_enabled: true,
+                                        ..
+                                    }
+                                );
+                        }
                     }
                 }
                 sid
@@ -792,24 +848,45 @@ impl HookDispatcher for HookHandler<'_> {
                 // example Claude Code's spurious SessionEnd on `--resume` or
                 // `--fork-session`, P20): leave `sessions` untouched and record
                 // the audit row as `ignored`.
-                let Some(existing) = tx.session_by_harness(h, &event.session)? else {
-                    return Ok(Applied {
-                        ignored: Some(IgnoreReason::UnstartedSession),
-                        ..Applied::default()
-                    });
-                };
-                super::liveness::revive(tx, existing.id, now)?;
-                tx.set_last_event(existing.id, now)?;
-                if existing.liveness != Liveness::Ended {
-                    tx.set_session_end(
-                        existing.id,
-                        Some(&SessionEnd {
-                            reason: reason.clone(),
-                            at: now.to_owned(),
-                        }),
-                    )?;
+                if let Some(child) = event.subagent.as_ref().filter(|c| **c != event.session) {
+                    let Some(existing) = tx.session_by_harness(h, child)? else {
+                        return Ok(Applied {
+                            ignored: Some(IgnoreReason::UnstartedSession),
+                            ..Applied::default()
+                        });
+                    };
+                    let (_parent, child_row) =
+                        self.spawned(tx, h, &event.session, child, true, now)?;
+                    if child_row.liveness != Liveness::Ended {
+                        tx.set_session_end(
+                            child_row.id,
+                            Some(&SessionEnd {
+                                reason: reason.clone(),
+                                at: now.to_owned(),
+                            }),
+                        )?;
+                    }
+                    existing.id
+                } else {
+                    let Some(existing) = tx.session_by_harness(h, &event.session)? else {
+                        return Ok(Applied {
+                            ignored: Some(IgnoreReason::UnstartedSession),
+                            ..Applied::default()
+                        });
+                    };
+                    super::liveness::revive(tx, existing.id, now)?;
+                    tx.set_last_event(existing.id, now)?;
+                    if existing.liveness != Liveness::Ended {
+                        tx.set_session_end(
+                            existing.id,
+                            Some(&SessionEnd {
+                                reason: reason.clone(),
+                                at: now.to_owned(),
+                            }),
+                        )?;
+                    }
+                    existing.id
                 }
-                existing.id
             }
             EventKind::ToolUsed { .. } => {
                 let (session, note) = self.tool_used(tx, event, facts, now)?;

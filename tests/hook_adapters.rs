@@ -642,6 +642,134 @@ fn antigravity_fixtures() {
     insta::assert_json_snapshot!("antigravity", snapshot(&c));
 }
 
+#[test]
+fn borg1_fixtures() {
+    let c = cases(Harness::Borg1);
+    let start = event(&c, "SessionStart.json");
+    assert_eq!(start.session, "00000000-0000-4000-8000-000000000001");
+    assert_eq!(
+        start.cwd.as_deref(),
+        Some(Path::new("/Users/USER/src/demo"))
+    );
+    assert!(start.transcript.is_some());
+    assert_eq!(
+        start.kind,
+        EventKind::SessionStart {
+            source: StartSource::Startup,
+            forked_from: None,
+            cleared_from: None,
+        }
+    );
+    assert_eq!(
+        event(&c, "SessionStart.compact.json").kind,
+        EventKind::SessionStart {
+            source: StartSource::Compact,
+            forked_from: None,
+            cleared_from: None,
+        }
+    );
+    assert_eq!(
+        event(&c, "SessionStart.fork.json").kind,
+        EventKind::SessionStart {
+            source: StartSource::Fork,
+            forked_from: Some("00000000-0000-4000-8000-000000000001".to_owned()),
+            cleared_from: None,
+        }
+    );
+    assert_eq!(
+        event(&c, "SessionStart.clear.json").kind,
+        EventKind::SessionStart {
+            source: StartSource::Clear,
+            forked_from: None,
+            cleared_from: Some("00000000-0000-4000-8000-000000000001".to_owned()),
+        }
+    );
+    let sub_start = event(&c, "SessionStart.subagent.json");
+    assert_eq!(sub_start.session, "00000000-0000-4000-8000-000000000001");
+    assert_eq!(
+        sub_start.kind,
+        EventKind::SubagentStart {
+            child: "00000000-0000-4000-8000-000000000010".to_owned(),
+            agent_type: None,
+        }
+    );
+    let sub_end = event(&c, "SessionEnd.subagent.json");
+    assert_eq!(sub_end.session, "00000000-0000-4000-8000-000000000001");
+    assert_eq!(
+        sub_end.subagent.as_deref(),
+        Some("00000000-0000-4000-8000-000000000010")
+    );
+    assert_eq!(
+        sub_end.kind,
+        EventKind::SessionEnd {
+            reason: "subagent_complete".to_owned(),
+        }
+    );
+    assert!(matches!(
+        &event(&c, "PreToolUse.bash.json").kind,
+        EventKind::PreToolUse { command, cwd }
+            if command == "git worktree add wt/x-fix -b x-fix"
+                && cwd.as_deref() == Some(Path::new("/Users/USER/src/demo"))
+    ));
+    assert!(matches!(
+        &event(&c, "PreToolUse.monitor.json").kind,
+        EventKind::PreToolUse { command, cwd }
+            if command == "rm -rf /Users/USER/src/demo/scratch.txt"
+                && cwd.as_deref() == Some(Path::new("/Users/USER/src/demo"))
+    ));
+    match tool(&c, "PostToolUse.bash-pr-create.json") {
+        ToolUse::Shell {
+            command,
+            failed,
+            output,
+            cwd,
+        } => {
+            assert_eq!(command, "gh pr create --fill");
+            assert!(!failed);
+            assert_eq!(
+                output.as_deref(),
+                Some("https://github.com/acme/demo/pull/42\n")
+            );
+            assert_eq!(cwd.as_deref(), Some(Path::new("/Users/USER/src/demo")));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        tool(&c, "PostToolUse.bash-failed.json"),
+        ToolUse::Shell { failed: true, .. }
+    ));
+    assert!(matches!(
+        tool(&c, "PostToolUse.bash-legacy-failed.json"),
+        ToolUse::Shell { failed: true, .. }
+    ));
+    assert_eq!(
+        tool(&c, "PostToolUse.write-create.json"),
+        ToolUse::FileWrite {
+            path: WritePath::Absolute("/Users/USER/src/demo/notes.txt".into()),
+            change: FileChange::Created,
+        }
+    );
+    assert_eq!(
+        tool(&c, "PostToolUse.write-overwrite.json"),
+        ToolUse::FileWrite {
+            path: WritePath::Absolute("/Users/USER/src/demo/notes.txt".into()),
+            change: FileChange::Modified,
+        }
+    );
+    assert_eq!(
+        tool(&c, "PostToolUse.write-legacy.json"),
+        ToolUse::FileWrite {
+            path: WritePath::Absolute("/Users/USER/src/demo/notes.txt".into()),
+            change: FileChange::Unknown,
+        }
+    );
+    assert_eq!(
+        ignored(&c, "PostToolUse.read.json"),
+        IgnoreReason::UntrackedTool("Read".to_owned())
+    );
+    insta::assert_json_snapshot!("borg1", snapshot(&c));
+}
+
 /// A Codex response that does carry a non-zero `exit_code` still counts as
 /// failed; one without it counts as succeeded.
 #[test]
@@ -677,6 +805,7 @@ fn stdout_is_harness_correct() {
         Harness::Muse,
         Harness::OpenCode,
         Harness::Antigravity,
+        Harness::Borg1,
     ] {
         let start = match h {
             Harness::OpenCode => "session-created",
@@ -754,6 +883,12 @@ fn payload_ids_are_bounded_and_directories_must_be_absolute() {
                 Harness::Antigravity,
                 "session-start",
                 json!({"conversationId": bad}),
+            ),
+            (Harness::Borg1, "session-start", json!({"session_id": bad})),
+            (
+                Harness::Borg1,
+                "session-start",
+                json!({"session_id": "c", "parent_session_id": bad, "is_subagent": true}),
             ),
         ] {
             assert!(
@@ -938,7 +1073,12 @@ fn claude_code_needs_a_tool_response_and_a_matching_event_name() {
 #[test]
 fn a_missing_tool_name_or_an_array_command_is_ignored() {
     let env = HookEnv::default();
-    for h in [Harness::ClaudeCode, Harness::Codex, Harness::Muse] {
+    for h in [
+        Harness::ClaudeCode,
+        Harness::Codex,
+        Harness::Muse,
+        Harness::Borg1,
+    ] {
         let no_tool = json!({"session_id": "s"});
         assert!(
             matches!(
@@ -1044,6 +1184,11 @@ fn p21_post_compact_adapter_and_stdout_envelopes() {
         None,
         "Antigravity does not handle post-compact"
     );
+    assert_eq!(
+        render(Harness::Borg1, "post-compact", &compact),
+        None,
+        "Borg One uses session-start with source=compact rather than post-compact"
+    );
     assert_eq!(render(Harness::Other, "post-compact", &compact), None);
     insta::assert_json_snapshot!("stdout_post_compact_context", rendered);
 }
@@ -1121,6 +1266,7 @@ fn p24_ts03_pre_tool_adapter_and_stdout_envelopes() {
         Harness::Muse,
         Harness::OpenCode,
         Harness::Antigravity,
+        Harness::Borg1,
     ] {
         // Off / nothing.
         if h == Harness::Antigravity {

@@ -1323,6 +1323,7 @@ fn the_default_exclusion_list() {
         .map(|p| p.display().to_string())
         .collect();
     for want in [
+        "/home/u/.borg1",
         "/home/u/.claude",
         "/home/u/.codex",
         "/home/u/.config/opencode",

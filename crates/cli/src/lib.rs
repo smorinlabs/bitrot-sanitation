@@ -128,6 +128,8 @@ pub struct CallEnv {
     pub opencode_session_id: Option<String>,
     /// `ANTIGRAVITY_CONVERSATION_ID`.
     pub antigravity_conversation_id: Option<String>,
+    /// `BORG1_SESSION_ID`.
+    pub borg1_session_id: Option<String>,
     /// Whether stdin is a terminal.
     pub stdin_tty: bool,
     /// The working directory; `None` when it cannot be read (for
@@ -437,6 +439,7 @@ where
         muse_session_id: rt.env.muse_session_id.clone(),
         opencode_session_id: rt.env.opencode_session_id.clone(),
         antigravity_conversation_id: rt.env.antigravity_conversation_id.clone(),
+        borg1_session_id: rt.env.borg1_session_id.clone(),
         stdin_tty: rt.env.stdin_tty,
         as_human: g.as_human,
         on_behalf_of: g.on_behalf_of.clone(),

@@ -61,15 +61,16 @@ pub fn is_pre_tool(harness: Harness, event: &str) -> bool {
             | Harness::Muse
             | Harness::OpenCode
             | Harness::Antigravity
+            | Harness::Borg1
     ) && event == "pre-tool"
 }
 
 /// The exact stdout for `output`, or `None` to print nothing.
 ///
-/// - Claude Code, Codex, Muse:
+/// - Claude Code, Codex, Muse, Borg One:
 ///   - `session-start`: `{"hookSpecificOutput":{"hookEventName":
 ///     "SessionStart","additionalContext":…}}`
-///   - `post-compact`: `{"hookSpecificOutput":{"hookEventName":
+///   - `post-compact` (Claude Code, Codex, Muse): `{"hookSpecificOutput":{"hookEventName":
 ///     "PostCompact","additionalContext":…}}`
 ///   - `pre-tool` (`PreToolWarn`): `{"hookSpecificOutput":{"hookEventName":
 ///     "PreToolUse","additionalContext":…}}`

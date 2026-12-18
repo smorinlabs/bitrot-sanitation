@@ -3,7 +3,7 @@
 //!
 //! It reads only the files design §10.5 names for the installed versions
 //! (Claude Code 2.1.325, Codex 0.169.0, Muse 1.4.20, OpenCode 2.3.0,
-//! Antigravity 1.5.16), and in
+//! Antigravity 1.5.16, Borg One), and in
 //! them looks only for a brot hook declaration, by the rule in
 //! [`bitrot_sanitation_core::harness_config`]. It runs no harness, opens
 //! every file read-only with a size bound, and writes, creates, and repairs
@@ -50,8 +50,11 @@ pub struct HarnessConfigFiles {
     /// `~/.gemini/config` (Antigravity global `hooks.json`, `config.json`,
     /// and `plugins/`).
     pub antigravity: Option<PathBuf>,
-    /// Optional workspace root whose `.agents/hooks.json` and
-    /// `.agents/plugins/*/hooks.json` are also scanned for Antigravity.
+    /// `~/.borg1` (Borg One global `config.toml` and `trust.toml`).
+    pub borg1: Option<PathBuf>,
+    /// Optional workspace root scanned for workspace-level hooks
+    /// (Antigravity `.agents/hooks.json` / `.agents/plugins/*/hooks.json`,
+    /// and Borg One `.borg1/config.toml`).
     pub workspace: Option<PathBuf>,
 }
 
@@ -72,11 +75,12 @@ impl HarnessConfigFiles {
             opencode: get("OPENCODE_CONFIG_DIR")
                 .or_else(|| config_home.map(|d| d.join("opencode"))),
             antigravity: under_home(".gemini/config"),
+            borg1: under_home(".borg1"),
             workspace: None,
         }
     }
 
-    /// Also scan workspace-level Antigravity hooks under `<cwd>/.agents`.
+    /// Also scan workspace-level hooks (Antigravity `<cwd>/.agents` and Borg One `<repo>/.borg1`).
     #[must_use]
     pub fn with_workspace(mut self, cwd: Option<PathBuf>) -> Self {
         self.workspace = cwd;
@@ -112,6 +116,10 @@ impl HarnessConfigPort for HarnessConfigFiles {
             Harness::Antigravity => self.antigravity.as_deref().map_or_else(
                 || HookConfig::unknown("no configuration directory: HOME is not set", Vec::new()),
                 |dir| antigravity(dir, self.workspace.as_deref()),
+            ),
+            Harness::Borg1 => self.borg1.as_deref().map_or_else(
+                || HookConfig::unknown("no configuration directory: HOME is not set", Vec::new()),
+                |dir| borg1(dir, self.workspace.as_deref()),
             ),
             Harness::Other => {
                 HookConfig::not_declared("brot has no hook for this harness", Vec::new())
@@ -1321,6 +1329,267 @@ fn antigravity(dir: &Path, workspace: Option<&Path>) -> HookConfig {
              plugins in {}",
             hooks_path.display(),
             plugins_dir.display(),
+        ),
+    };
+    scan.finish(none)
+}
+
+/// What one Borg One `config.toml` `[hooks]` table declares, tracking whether
+/// each matched brot hook sets `format = "claude"` (Borg One defaults to
+/// `"simple"`, which does not send Claude-format JSON payloads).
+#[derive(Default)]
+struct Borg1Commands {
+    commands: Commands,
+    claude_format: usize,
+    total: usize,
+}
+
+impl Borg1Commands {
+    fn format_issue(&self) -> Option<String> {
+        let missing = self.total.saturating_sub(self.claude_format);
+        if missing == 0 {
+            None
+        } else if self.claude_format == 0 {
+            Some(
+                "brot hooks in config.toml require format = \"claude\" (Borg One defaults to \"simple\")"
+                    .to_owned(),
+            )
+        } else {
+            Some(format!(
+                "{missing} of {} brot hooks in config.toml omit format = \"claude\" (Borg One defaults to \"simple\")",
+                self.total
+            ))
+        }
+    }
+}
+
+/// Parse Borg One's `[hooks]` table: optional `monitor_inherits_bash_hooks`
+/// boolean plus `[[hooks.<Event>]]` arrays of tables (`command`, optional
+/// `format`).
+fn borg1_toml(hooks: &toml::Table) -> Result<Borg1Commands, &'static str> {
+    let mut out = Borg1Commands::default();
+    for (key, value) in hooks {
+        if key == "monitor_inherits_bash_hooks" {
+            if !value.is_bool() {
+                return Err("hooks.monitor_inherits_bash_hooks is not a boolean");
+            }
+            continue;
+        }
+        let list = value.as_array().ok_or("a [hooks] event is not a list")?;
+        for item in list {
+            let table = item.as_table().ok_or("a [hooks] entry is not a table")?;
+            let hit = match table.get("command") {
+                Some(toml::Value::String(c)) => command_match(c, Harness::Borg1),
+                Some(toml::Value::Array(a)) => {
+                    let argv: Vec<&str> = a.iter().filter_map(toml::Value::as_str).collect();
+                    argv_match(&argv, Harness::Borg1)
+                }
+                _ => CommandMatch::NoHook,
+            };
+            if matches!(hit, CommandMatch::Hook(_)) {
+                out.total += 1;
+                if table.get("format").and_then(toml::Value::as_str) == Some("claude") {
+                    out.claude_format += 1;
+                }
+            }
+            out.commands.push(hit);
+        }
+    }
+    Ok(out)
+}
+
+/// Read one Borg One `config.toml` and extract its brot hook commands.
+fn borg1_config_file(scan: &mut Scan, path: &Path) -> Option<Borg1Commands> {
+    let file = fixed(path);
+    let Ok(Some(bytes)) = scan.bytes(&file) else {
+        return None;
+    };
+    let Some(table) = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|t| t.parse::<toml::Table>().ok())
+    else {
+        // Never quote TOML parse errors: config.toml can hold provider credentials.
+        scan.fail(&file, "is not valid TOML");
+        return None;
+    };
+    match table.get("hooks") {
+        None => None,
+        Some(toml::Value::Table(hooks)) => match borg1_toml(hooks) {
+            Err(what) => {
+                scan.shape(&file, what);
+                None
+            }
+            Ok(parsed) => {
+                if parsed.commands.unclear {
+                    scan.unclear(&file);
+                }
+                parsed.commands.found.then_some(parsed)
+            }
+        },
+        Some(_) => {
+            scan.shape(&file, "hooks is not a table");
+            None
+        }
+    }
+}
+
+/// Parsed `[projects]` map from `~/.borg1/trust.toml`.
+enum Borg1TrustStore {
+    Loaded(std::collections::BTreeMap<String, bool>),
+    Unreadable,
+}
+
+fn borg1_trust_store(scan: &mut Scan, trust_path: &Path) -> Borg1TrustStore {
+    let file = fixed(trust_path);
+    let bytes = match scan.bytes(&file) {
+        Err(()) => return Borg1TrustStore::Unreadable,
+        Ok(None) => return Borg1TrustStore::Loaded(std::collections::BTreeMap::new()),
+        Ok(Some(b)) => b,
+    };
+    let Some(table) = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|t| t.parse::<toml::Table>().ok())
+    else {
+        scan.fail(&file, "is not valid TOML");
+        return Borg1TrustStore::Unreadable;
+    };
+    match table.get("projects") {
+        None => Borg1TrustStore::Loaded(std::collections::BTreeMap::new()),
+        Some(toml::Value::Table(projects)) => {
+            let mut out = std::collections::BTreeMap::new();
+            for (k, v) in projects {
+                let Some(b) = v.as_bool() else {
+                    scan.shape(&file, "a [projects] trust value is not a boolean");
+                    return Borg1TrustStore::Unreadable;
+                };
+                out.insert(k.clone(), b);
+            }
+            Borg1TrustStore::Loaded(out)
+        }
+        Some(_) => {
+            scan.shape(&file, "projects is not a table");
+            Borg1TrustStore::Unreadable
+        }
+    }
+}
+
+/// Resolve the repository root Borg One uses for project hooks and `trust.toml`:
+/// `workspace` directly when `<workspace>/.borg1/config.toml` is present, else
+/// the nearest ancestor holding `.git`, else `workspace`.
+fn borg1_project_root(workspace: &Path) -> PathBuf {
+    let direct = workspace.join(".borg1/config.toml");
+    if !matches!(
+        std::fs::metadata(&direct),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return workspace.to_path_buf();
+    }
+    for dir in workspace.ancestors() {
+        if std::fs::symlink_metadata(dir.join(".git")).is_ok() {
+            return dir.to_path_buf();
+        }
+    }
+    workspace.to_path_buf()
+}
+
+/// Borg One: global `~/.borg1/config.toml` (always loaded, no consent step) and
+/// optional project `<repo>/.borg1/config.toml` gated on `~/.borg1/trust.toml`
+/// `[projects]` keyed by canonical repository root.
+fn borg1(dir: &Path, workspace: Option<&Path>) -> HookConfig {
+    let mut scan = Scan::default();
+    let user_config = dir.join("config.toml");
+    let trust_path = dir.join("trust.toml");
+    if let Some(parsed) = borg1_config_file(&mut scan, &user_config) {
+        let (trust, why) = match parsed.format_issue() {
+            None => (
+                Trust::NotApplicable,
+                "Borg One runs user hooks in config.toml without a consent step".to_owned(),
+            ),
+            Some(issue) => (Trust::Unknown, issue),
+        };
+        scan.sources.push(source(
+            &user_config,
+            None,
+            None,
+            parsed.commands.events,
+            trust,
+            why,
+        ));
+    }
+    let project_config = workspace.map(|ws| {
+        let root = borg1_project_root(ws);
+        (root.clone(), root.join(".borg1/config.toml"))
+    });
+    if let Some((ref repo_root, ref proj_cfg)) = project_config
+        && let Some(parsed) = borg1_config_file(&mut scan, proj_cfg)
+    {
+        let trust_name = trust_path.display().to_string();
+        let store = borg1_trust_store(&mut scan, &trust_path);
+        let fmt_issue = parsed.format_issue();
+        let (trust, why) = match std::fs::canonicalize(repo_root)
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned))
+        {
+            None => (
+                Trust::Unknown,
+                format!(
+                    "cannot canonicalize {} to check {trust_name}",
+                    repo_root.display()
+                ),
+            ),
+            Some(key) => match store {
+                Borg1TrustStore::Unreadable => {
+                    (Trust::Unknown, format!("{trust_name} could not be read"))
+                }
+                Borg1TrustStore::Loaded(map) => match map.get(&key) {
+                    Some(true) => match fmt_issue {
+                        None => (
+                            Trust::Trusted,
+                            format!("trusted in {trust_name} [projects]"),
+                        ),
+                        Some(issue) => (
+                            Trust::Unknown,
+                            format!("trusted in {trust_name} [projects], but {issue}"),
+                        ),
+                    },
+                    Some(false) => {
+                        let mut msg = format!("explicitly untrusted in {trust_name} [projects]");
+                        if let Some(issue) = fmt_issue {
+                            msg.push_str("; ");
+                            msg.push_str(&issue);
+                        }
+                        (Trust::NotTrusted, msg)
+                    }
+                    None => {
+                        let mut msg =
+                            format!("repository is not trusted in {trust_name} [projects]");
+                        if let Some(issue) = fmt_issue {
+                            msg.push_str("; ");
+                            msg.push_str(&issue);
+                        }
+                        (Trust::NotTrusted, msg)
+                    }
+                },
+            },
+        };
+        scan.sources.push(source(
+            proj_cfg,
+            None,
+            None,
+            parsed.commands.events,
+            trust,
+            why,
+        ));
+    }
+    let none = match project_config {
+        Some((_, ref proj_cfg)) => format!(
+            "no brot hook command (brot hook borg1 …) in {} or {}",
+            user_config.display(),
+            proj_cfg.display(),
+        ),
+        None => format!(
+            "no brot hook command (brot hook borg1 …) in {}",
+            user_config.display(),
         ),
     };
     scan.finish(none)

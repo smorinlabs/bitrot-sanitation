@@ -1,0 +1,15 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "transcript_path": "/Users/USER/.borg1/sessions/00000000-0000-4000-8000-000000000001.jsonl",
+  "cwd": "/Users/USER/src/demo",
+  "permission_mode": "default",
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_use_id": "toolu_borg1_03",
+  "tool_input": {
+    "command": "git worktree add wt/x-fix -b x-fix"
+  },
+  "tool_response": "Preparing worktree (new branch 'x-fix')\nHEAD is now at 134338c init",
+  "tool_ok": true,
+  "tool_stdout": "Preparing worktree (new branch 'x-fix')\nHEAD is now at 134338c init"
+}

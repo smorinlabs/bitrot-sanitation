@@ -38,7 +38,14 @@ fn fixture_tree(label: &str) -> PathBuf {
         }
     }
     let dir = support::temp_dir(label);
-    for h in ["claude-code", "codex", "muse", "opencode", "antigravity"] {
+    for h in [
+        "claude-code",
+        "codex",
+        "muse",
+        "opencode",
+        "antigravity",
+        "borg1",
+    ] {
         let to = dir.join(h);
         copy(&Path::new(FIXTURES).join(h), &to, &to);
     }
@@ -76,6 +83,16 @@ fn adapter(dir: &Path) -> HarnessConfigFiles {
         let link = gemini.join("config");
         if std::fs::symlink_metadata(&link).is_err() {
             std::os::unix::fs::symlink(&agy_src, link).unwrap();
+        }
+    }
+    // Borg One's global directory is `$HOME/.borg1`.
+    let borg1_src = dir.join("borg1");
+    if borg1_src.exists() {
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let link = home.join(".borg1");
+        if std::fs::symlink_metadata(&link).is_err() {
+            std::os::unix::fs::symlink(&borg1_src, link).unwrap();
         }
     }
     HarnessConfigFiles::from_env(|k| vars.get(k).cloned())
@@ -189,6 +206,17 @@ fn declared_and_trusted_per_harness() {
     assert_eq!(s.events, ["post-tool-use", "session-start", "stop"]);
     assert_eq!(s.trust, Trust::NotApplicable);
     assert!(s.path.ends_with(".gemini/config/plugins/brot/hooks.json"));
+
+    let borg1 = check(&dir, Harness::Borg1);
+    assert_eq!(borg1.declaration, Declaration::Declared, "{borg1:?}");
+    assert_eq!(borg1.sources.len(), 1);
+    let s = &borg1.sources[0];
+    assert_eq!(
+        s.events,
+        ["post-tool-use", "pre-tool", "session-end", "session-start"]
+    );
+    assert_eq!(s.trust, Trust::NotApplicable);
+    assert!(s.path.ends_with(".borg1/config.toml"));
 }
 
 #[test]
@@ -256,12 +284,14 @@ fn not_declared_per_harness() {
     .unwrap();
     std::fs::remove_file(dir.join("opencode/plugins/brot.js")).unwrap();
     std::fs::remove_dir_all(dir.join("antigravity/plugins/brot")).unwrap();
+    std::fs::remove_file(dir.join("borg1/config.toml")).unwrap();
     for h in [
         Harness::ClaudeCode,
         Harness::Codex,
         Harness::Muse,
         Harness::OpenCode,
         Harness::Antigravity,
+        Harness::Borg1,
     ] {
         let c = check(&dir, h);
         assert_eq!(c.declaration, Declaration::NotDeclared, "{h}: {c:?}");
@@ -276,6 +306,7 @@ fn not_declared_per_harness() {
         Harness::Muse,
         Harness::OpenCode,
         Harness::Antigravity,
+        Harness::Borg1,
     ] {
         assert_eq!(
             check(&empty, h).declaration,
@@ -398,6 +429,7 @@ fn locations_follow_each_harness_variables() {
     std::fs::rename(dir.join("opencode"), home.join(".config/opencode")).unwrap();
     std::fs::create_dir_all(home.join(".gemini")).unwrap();
     std::fs::rename(dir.join("antigravity"), home.join(".gemini/config")).unwrap();
+    std::fs::rename(dir.join("borg1"), home.join(".borg1")).unwrap();
     // Fix the installPath placeholders that pointed at the old location.
     let registry = home.join(".claude/plugins/installed_plugins.json");
     let text = std::fs::read_to_string(&registry).unwrap().replace(
@@ -419,6 +451,7 @@ fn locations_follow_each_harness_variables() {
         Harness::Muse,
         Harness::OpenCode,
         Harness::Antigravity,
+        Harness::Borg1,
     ] {
         let c = a.hook_config(h);
         assert_eq!(c.declaration, Declaration::Declared, "{h}: {c:?}");
@@ -956,4 +989,168 @@ fn antigravity_global_plugin_disable_and_workspace_hooks() {
     assert_eq!(c.sources[1].events, ["stop"]);
     assert_eq!(c.sources[1].trust, Trust::NotApplicable);
     assert_eq!(c.trust(), Some(Trust::NotApplicable));
+}
+
+#[test]
+fn borg1_format_validation_and_project_trust_gate() {
+    // 1. User config omitting `format = "claude"` (or setting `format = "simple"`)
+    //    reports Trust::Unknown with a clear reason naming `format = "claude"`.
+    let dir = fixture_tree("hc-borg1-format");
+    std::fs::write(
+        dir.join("borg1/config.toml"),
+        r#"
+[providers.anthropic]
+api_key = "fixture-secret-do-not-print"
+
+[[hooks.SessionStart]]
+command = "brot hook borg1 session-start"
+"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Borg1);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].events, ["session-start"]);
+    assert_eq!(c.sources[0].trust, Trust::Unknown);
+    assert!(
+        c.sources[0].trust_reason.contains("format = \"claude\""),
+        "{c:?}"
+    );
+
+    // Partial format mismatch (1 of 2 missing `format = "claude"`).
+    std::fs::write(
+        dir.join("borg1/config.toml"),
+        r#"
+[hooks]
+monitor_inherits_bash_hooks = true
+
+[[hooks.SessionStart]]
+format = "claude"
+command = "brot hook borg1 session-start"
+
+[[hooks.PostToolUse]]
+format = "simple"
+command = "brot hook borg1 post-tool-use"
+"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Borg1);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].events, ["post-tool-use", "session-start"]);
+    assert_eq!(c.sources[0].trust, Trust::Unknown);
+    assert!(c.sources[0].trust_reason.contains("1 of 2"), "{c:?}");
+
+    // 2. Unclear command and malformed TOML fail safe without quoting secrets.
+    std::fs::write(
+        dir.join("borg1/config.toml"),
+        "[[hooks.SessionStart]]\nformat = \"claude\"\ncommand = \"sudo brot hook borg1 session-start\"\n",
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Borg1);
+    assert_eq!(c.declaration, Declaration::Unknown, "{c:?}");
+    assert!(c.reason.unwrap().contains("not in a form brot can check"));
+
+    std::fs::write(
+        dir.join("borg1/config.toml"),
+        format!("api_key = \"{SECRET}\" [broken"),
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Borg1);
+    assert_eq!(c.declaration, Declaration::Unknown, "{c:?}");
+    assert!(c.reason.unwrap().contains("is not valid TOML"));
+
+    // 3. Project `<repo>/.borg1/config.toml` gated on `~/.borg1/trust.toml`.
+    let dir = support::temp_dir("hc-borg1-project");
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join(".borg1")).unwrap();
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join(".borg1")).unwrap();
+    std::fs::create_dir_all(repo.join("crates/sub")).unwrap();
+    std::fs::write(
+        repo.join(".borg1/config.toml"),
+        r#"
+[[hooks.SessionStart]]
+format = "claude"
+command = "if command -v brot >/dev/null 2>&1; then brot hook borg1 session-start; fi"
+"#,
+    )
+    .unwrap();
+    let canon = std::fs::canonicalize(&repo).unwrap();
+    let run_ws = |ws: &Path| {
+        let a =
+            HarnessConfigFiles::from_env(|k| (k == "HOME").then(|| home.clone().into_os_string()))
+                .with_workspace(Some(ws.to_path_buf()));
+        let before = snapshot(&dir);
+        let c = a.hook_config(Harness::Borg1);
+        assert_eq!(snapshot(&dir), before, "workspace scan writes nothing");
+        no_secrets(&c);
+        c
+    };
+
+    // Missing trust.toml -> NotTrusted.
+    let c = run_ws(&repo);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert!(c.sources[0].trust_reason.contains("not trusted"));
+
+    // Explicitly false in trust.toml -> NotTrusted.
+    std::fs::write(
+        home.join(".borg1/trust.toml"),
+        format!("[projects]\n\"{}\" = false\n", canon.display()),
+    )
+    .unwrap();
+    let c = run_ws(&repo);
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert!(c.sources[0].trust_reason.contains("explicitly untrusted"));
+
+    // Trusted in trust.toml -> Trusted (also works when invoked from a subdirectory!).
+    std::fs::write(
+        home.join(".borg1/trust.toml"),
+        format!("[projects]\n\"{}\" = true\n", canon.display()),
+    )
+    .unwrap();
+    for ws in [&repo, &repo.join("crates/sub")] {
+        let c = run_ws(ws);
+        assert_eq!(c.declaration, Declaration::Declared, "{ws:?}: {c:?}");
+        assert_eq!(c.sources[0].trust, Trust::Trusted, "{ws:?}: {c:?}");
+        assert!(c.sources[0].path.ends_with(".borg1/config.toml"));
+    }
+
+    // Trusted repo whose project hook omits `format = "claude"` -> Unknown.
+    std::fs::write(
+        repo.join(".borg1/config.toml"),
+        "[[hooks.SessionStart]]\ncommand = \"brot hook borg1 session-start\"\n",
+    )
+    .unwrap();
+    let c = run_ws(&repo);
+    assert_eq!(c.sources[0].trust, Trust::Unknown);
+    assert!(c.sources[0].trust_reason.contains("format = \"claude\""));
+
+    // Malformed trust.toml with a secret -> Unknown without leaking the secret.
+    std::fs::write(
+        repo.join(".borg1/config.toml"),
+        "[[hooks.SessionStart]]\nformat = \"claude\"\ncommand = \"brot hook borg1 session-start\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".borg1/trust.toml"),
+        format!("[projects]\n\"{SECRET}\" = [not-a-bool"),
+    )
+    .unwrap();
+    let c = run_ws(&repo);
+    assert_eq!(c.declaration, Declaration::Declared);
+    assert_eq!(c.sources[0].trust, Trust::Unknown);
+
+    // Mixed: valid user hook + untrusted project hook -> Trust::Mixed.
+    std::fs::write(
+        home.join(".borg1/config.toml"),
+        "[[hooks.SessionStart]]\nformat = \"claude\"\ncommand = \"brot hook borg1 session-start\"\n",
+    )
+    .unwrap();
+    std::fs::remove_file(home.join(".borg1/trust.toml")).unwrap();
+    let c = run_ws(&repo);
+    assert_eq!(c.sources.len(), 2);
+    assert_eq!(c.sources[0].trust, Trust::NotApplicable);
+    assert_eq!(c.sources[1].trust, Trust::NotTrusted);
+    assert_eq!(c.trust(), Some(Trust::Mixed));
 }
