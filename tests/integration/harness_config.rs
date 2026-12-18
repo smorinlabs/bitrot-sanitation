@@ -44,6 +44,7 @@ fn fixture_tree(label: &str) -> PathBuf {
         "opencode",
         "antigravity",
         "borg1",
+        "pi",
     ] {
         let to = dir.join(h);
         copy(&Path::new(FIXTURES).join(h), &to, &to);
@@ -60,6 +61,7 @@ fn adapter(dir: &Path) -> HarnessConfigFiles {
         ("XDG_CONFIG_HOME", dir.join("muse").join("config-root")),
         ("XDG_DATA_HOME", dir.join("muse").join("data-root")),
         ("OPENCODE_CONFIG_DIR", dir.join("opencode")),
+        ("PI_CODING_AGENT_DIR", dir.join("pi")),
     ]
     .into_iter()
     .map(|(k, v)| (k, v.into_os_string()))
@@ -216,6 +218,13 @@ fn declared_and_trusted_per_harness() {
     );
     assert_eq!(s.trust, Trust::NotApplicable);
     assert!(s.path.ends_with(".borg1/config.toml"));
+
+    let pi = check(&dir, Harness::Pi);
+    assert_eq!(pi.declaration, Declaration::Declared, "{pi:?}");
+    assert_eq!(pi.sources.len(), 1);
+    assert_eq!(pi.sources[0].plugin.as_deref(), Some("brot"));
+    assert!(pi.sources[0].path.ends_with("pi/extensions/brot.ts"));
+    assert_eq!(pi.sources[0].trust, Trust::NotApplicable);
 }
 
 #[test]
@@ -284,6 +293,7 @@ fn not_declared_per_harness() {
     std::fs::remove_file(dir.join("opencode/plugins/brot.js")).unwrap();
     std::fs::remove_dir_all(dir.join("antigravity/plugins/brot")).unwrap();
     std::fs::remove_file(dir.join("borg1/config.toml")).unwrap();
+    std::fs::remove_file(dir.join("pi/extensions/brot.ts")).unwrap();
     for h in [
         Harness::ClaudeCode,
         Harness::Codex,
@@ -291,6 +301,7 @@ fn not_declared_per_harness() {
         Harness::OpenCode,
         Harness::Antigravity,
         Harness::Borg1,
+        Harness::Pi,
     ] {
         let c = check(&dir, h);
         assert_eq!(c.declaration, Declaration::NotDeclared, "{h}: {c:?}");
@@ -306,6 +317,7 @@ fn not_declared_per_harness() {
         Harness::OpenCode,
         Harness::Antigravity,
         Harness::Borg1,
+        Harness::Pi,
     ] {
         assert_eq!(
             check(&empty, h).declaration,
@@ -429,6 +441,8 @@ fn locations_follow_each_harness_variables() {
     std::fs::create_dir_all(home.join(".gemini")).unwrap();
     std::fs::rename(dir.join("antigravity"), home.join(".gemini/config")).unwrap();
     std::fs::rename(dir.join("borg1"), home.join(".borg1")).unwrap();
+    std::fs::create_dir_all(home.join(".pi")).unwrap();
+    std::fs::rename(dir.join("pi"), home.join(".pi/agent")).unwrap();
     // Fix the installPath placeholders that pointed at the old location.
     let registry = home.join(".claude/plugins/installed_plugins.json");
     let text = std::fs::read_to_string(&registry).unwrap().replace(
@@ -451,6 +465,7 @@ fn locations_follow_each_harness_variables() {
         Harness::OpenCode,
         Harness::Antigravity,
         Harness::Borg1,
+        Harness::Pi,
     ] {
         let c = a.hook_config(h);
         assert_eq!(c.declaration, Declaration::Declared, "{h}: {c:?}");
@@ -1343,4 +1358,160 @@ command = "if command -v brot >/dev/null 2>&1; then brot hook borg1 session-star
     assert_eq!(c.sources[0].trust, Trust::NotApplicable);
     assert_eq!(c.sources[1].trust, Trust::NotTrusted);
     assert_eq!(c.trust(), Some(Trust::Mixed));
+}
+
+#[test]
+fn pi_global_packages_exclusions_and_project_trust() {
+    let ext_src = r#"import { spawn } from "node:child_process";
+export default function(pi: any) {
+  spawn("brot", ["hook", "pi", "session-start"]);
+}"#;
+
+    // 1. Global exclusion (`-extensions/brot.ts` and `!**/brot.ts`) marks global extension NotTrusted.
+    let dir = fixture_tree("hc-pi-excluded");
+    std::fs::write(
+        dir.join("pi/settings.json"),
+        r#"{"extensions": ["-extensions/brot.ts"]}"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Pi);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert!(c.sources[0].trust_reason.contains("disabled"));
+
+    std::fs::write(
+        dir.join("pi/settings.json"),
+        r#"{"extensions": ["!**/brot.ts"]}"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Pi);
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+
+    // 2. Installed Pi packages (`npm:`, `git:`, and local path with `pi.extensions`),
+    //    plus `extensions: []` disabling a package's extensions and path-traversal guard.
+    let dir = support::temp_dir("hc-pi-packages");
+    let pi_dir = dir.join("pi");
+    let npm_pkg = pi_dir.join("npm/node_modules/@smorinlabs/brot-pi");
+    std::fs::create_dir_all(npm_pkg.join("pi")).unwrap();
+    std::fs::write(
+        npm_pkg.join("package.json"),
+        r#"{"name":"@smorinlabs/brot-pi","version":"0.10.0","pi":{"extensions":["./pi/brot.ts","../escape.ts"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(npm_pkg.join("pi/brot.ts"), ext_src).unwrap();
+    std::fs::write(
+        pi_dir.join("npm/node_modules/@smorinlabs/escape.ts"),
+        ext_src,
+    )
+    .unwrap();
+
+    let git_pkg = pi_dir.join("git/github.com/smorinlabs/brot-pi");
+    std::fs::create_dir_all(git_pkg.join("extensions")).unwrap();
+    std::fs::write(
+        git_pkg.join("package.json"),
+        r#"{"name":"brot-git","version":"0.10.1"}"#,
+    )
+    .unwrap();
+    std::fs::write(git_pkg.join("extensions/brot.ts"), ext_src).unwrap();
+
+    std::fs::write(
+        pi_dir.join("settings.json"),
+        r#"{
+          "packages": [
+            "npm:@smorinlabs/brot-pi@0.10.0",
+            { "source": "git:github.com/smorinlabs/brot-pi@v0.10.1", "extensions": [] }
+          ]
+        }"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Pi);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(
+        c.sources.len(),
+        2,
+        "traversal ../escape.ts must be ignored: {c:?}"
+    );
+    assert_eq!(c.sources[0].plugin.as_deref(), Some("brot-pi"));
+    assert_eq!(c.sources[0].version.as_deref(), Some("0.10.0"));
+    assert_eq!(c.sources[0].trust, Trust::NotApplicable);
+    assert_eq!(c.sources[1].plugin.as_deref(), Some("brot-git"));
+    assert_eq!(c.sources[1].version.as_deref(), Some("0.10.1"));
+    assert_eq!(c.sources[1].trust, Trust::NotTrusted);
+    assert_eq!(c.trust(), Some(Trust::Mixed));
+
+    // 3. Project-local `<cwd>/.pi/extensions/brot.ts` gated by `<agent_dir>/trust.json`
+    //    (nearest ancestor) and global `defaultProjectTrust`.
+    let dir = support::temp_dir("hc-pi-project-trust");
+    let pi_dir = dir.join("pi");
+    let parent = dir.join("projects");
+    let ws = parent.join("repo");
+    std::fs::create_dir_all(&pi_dir).unwrap();
+    std::fs::create_dir_all(ws.join(".pi/extensions")).unwrap();
+    std::fs::write(ws.join(".pi/extensions/brot.ts"), ext_src).unwrap();
+
+    let run_ws = |d: &Path| {
+        let a = adapter(d).with_workspace(Some(ws.clone()));
+        let before = snapshot(d);
+        let c = a.hook_config(Harness::Pi);
+        assert_eq!(snapshot(d), before, "Pi project scan writes nothing");
+        no_secrets(&c);
+        c
+    };
+
+    // Unrecorded trust (defaultProjectTrust unset = "ask") -> NotTrusted.
+    let c = run_ws(&dir);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources.len(), 1);
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+
+    // Ancestor trusted in `trust.json` -> Trusted.
+    std::fs::write(
+        pi_dir.join("trust.json"),
+        serde_json::json!({ parent.display().to_string(): true }).to_string(),
+    )
+    .unwrap();
+    let c = run_ws(&dir);
+    assert_eq!(c.sources[0].trust, Trust::Trusted);
+
+    // Explicit `false` on child overrides ancestor `true` -> NotTrusted.
+    std::fs::write(
+        pi_dir.join("trust.json"),
+        serde_json::json!({
+            parent.display().to_string(): true,
+            ws.display().to_string(): false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let c = run_ws(&dir);
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+
+    // Without matching trust.json entry, `defaultProjectTrust: "always"` -> Trusted.
+    std::fs::remove_file(pi_dir.join("trust.json")).unwrap();
+    std::fs::write(
+        pi_dir.join("settings.json"),
+        r#"{"defaultProjectTrust":"always"}"#,
+    )
+    .unwrap();
+    let c = run_ws(&dir);
+    assert_eq!(c.sources[0].trust, Trust::Trusted);
+
+    // `defaultProjectTrust: "never"` -> NotTrusted.
+    std::fs::write(
+        pi_dir.join("settings.json"),
+        r#"{"defaultProjectTrust":"never"}"#,
+    )
+    .unwrap();
+    let c = run_ws(&dir);
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+
+    // Malformed `trust.json` with secret -> Unknown, no secret leaked.
+    std::fs::write(
+        pi_dir.join("trust.json"),
+        format!("{{\"secret\":\"{SECRET}\" ,,,"),
+    )
+    .unwrap();
+    let c = run_ws(&dir);
+    assert_eq!(c.declaration, Declaration::Declared);
+    assert_eq!(c.sources[0].trust, Trust::Unknown);
 }

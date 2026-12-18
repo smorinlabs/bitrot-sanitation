@@ -1,0 +1,7 @@
+{
+  "type": "session_start",
+  "reason": "startup",
+  "sessionId": "00000000-0000-4000-8000-000000000001",
+  "cwd": "/Users/USER/src/demo",
+  "sessionFile": "/Users/USER/.pi/agent/sessions/--Users-USER-src-demo--/2026-12-17T00-00-00-000Z_00000000-0000-4000-8000-000000000001.jsonl"
+}

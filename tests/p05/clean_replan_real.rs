@@ -83,6 +83,7 @@ mod slow {
             .env_remove("OPENCODE_SESSION_ID")
             .env_remove("ANTIGRAVITY_CONVERSATION_ID")
             .env_remove("BORG1_SESSION_ID")
+            .env_remove("PI_SESSION_ID")
             .env("CODEX_THREAD_ID", "lane-d-replan")
             .env("BROT_TEST_CHECKPOINT", "after-lock:wait")
             .env("BROT_TEST_CHECKPOINT_RESUME", &resume)
