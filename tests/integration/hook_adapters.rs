@@ -639,6 +639,51 @@ fn antigravity_fixtures() {
             if command == "git worktree add wt/x-fix -b x-fix"
                 && cwd.as_deref() == Some(Path::new("/Users/USER/src/demo"))
     ));
+    // Antigravity v1.5.22+: PostToolUse.result output & non-zero exit code,
+    // and rootConversationId subagent attribution.
+    let pr = event(&c, "PostToolUse.run-command-pr.json");
+    assert_eq!(
+        (pr.session.as_str(), pr.subagent.as_deref()),
+        ("00000000-0000-4000-8000-000000000001", None)
+    );
+    match tool(&c, "PostToolUse.run-command-pr.json") {
+        ToolUse::Shell { failed, output, .. } => {
+            assert!(!failed);
+            assert_eq!(
+                output.as_deref(),
+                Some("https://github.com/acme/demo/pull/42\n")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        tool(&c, "PostToolUse.run-command-exit-nonzero.json"),
+        ToolUse::Shell { failed: true, .. }
+    ));
+    for file in [
+        "SessionStart.subagent.json",
+        "PreToolUse.subagent-run-command.json",
+        "PostToolUse.subagent-worktree.json",
+        "Stop.subagent.json",
+    ] {
+        let ev = event(&c, file);
+        assert_eq!(
+            (ev.session.as_str(), ev.subagent.as_deref()),
+            (
+                "00000000-0000-4000-8000-000000000001",
+                Some("00000000-0000-4000-8000-000000000010")
+            ),
+            "{file}"
+        );
+    }
+    assert_eq!(
+        event(&c, "SessionStart.subagent.json").kind,
+        EventKind::SessionStart {
+            source: StartSource::Subagent,
+            forked_from: None,
+            cleared_from: None,
+        }
+    );
     insta::assert_json_snapshot!("antigravity", snapshot(&c));
 }
 
@@ -754,6 +799,11 @@ fn payload_ids_are_bounded_and_directories_must_be_absolute() {
                 Harness::Antigravity,
                 "session-start",
                 json!({"conversationId": bad}),
+            ),
+            (
+                Harness::Antigravity,
+                "session-start",
+                json!({"conversationId": "c", "rootConversationId": bad}),
             ),
         ] {
             assert!(

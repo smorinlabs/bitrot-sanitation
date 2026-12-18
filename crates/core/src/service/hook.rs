@@ -216,9 +216,8 @@ const fn spawn_rule(harness: Harness) -> &'static str {
     match harness {
         Harness::Muse => "env.MUSE_SESSION_ID",
         Harness::OpenCode => "payload.data.parentID",
-        Harness::ClaudeCode | Harness::Codex | Harness::Antigravity | Harness::Other => {
-            "payload.agent_id"
-        }
+        Harness::Antigravity => "payload.rootConversationId",
+        Harness::ClaudeCode | Harness::Codex | Harness::Other => "payload.agent_id",
     }
 }
 
@@ -432,6 +431,78 @@ impl HookHandler<'_> {
         Ok(())
     }
 
+    /// Backfill missing `start_cwd` and `transcript_path` on `row` from a
+    /// non-start event without overwriting existing non-null values or
+    /// changing `start_source`, `harness_pid`, or `harness_pid_started`.
+    fn backfill_session_meta(
+        tx: &mut dyn StoreTx,
+        row: &SessionRow,
+        cwd: Option<&Path>,
+        transcript: Option<&Path>,
+    ) -> StoreResult<()> {
+        if row.start_cwd.is_none()
+            && let Some(cwd) = cwd
+        {
+            let source = row.start_source.unwrap_or(StartSource::Unknown);
+            let cwd_str = cwd.to_string_lossy();
+            tx.set_session_start(row.id, source, Some(cwd_str.as_ref()))?;
+        }
+        if row.transcript_path.is_none()
+            && let Some(transcript) = transcript
+        {
+            tx.set_session_process(
+                row.id,
+                &SessionProcess {
+                    transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                    harness_pid: row.harness_pid,
+                    harness_pid_started: row.harness_pid_started.clone(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Touch the acting session for a non-start event, linking `parent spawned
+    /// child` when the event came from a subagent, and backfill missing
+    /// `start_cwd` / `transcript_path` on the session that owns them without
+    /// overwriting existing values or changing `harness_pid`.
+    fn touch_actor(
+        &self,
+        tx: &mut dyn StoreTx,
+        event: &HookEvent,
+        now: &str,
+    ) -> StoreResult<SessionId> {
+        let h = event.harness;
+        let cwd = event.cwd.as_deref();
+        let transcript = event.transcript.as_deref();
+        match event.subagent.as_ref().filter(|c| **c != event.session) {
+            Some(child) => {
+                let (parent, child_row) = self.spawned(tx, h, &event.session, child, false, now)?;
+                match h {
+                    // In Antigravity (and Muse, whose transcript is null),
+                    // the payload's transcriptPath and cwd belong to the
+                    // subagent conversation itself.
+                    Harness::Antigravity | Harness::Muse => {
+                        Self::backfill_session_meta(tx, &child_row, cwd, transcript)?;
+                    }
+                    // In Claude Code and Codex, `transcript_path` on a
+                    // subagent tool event is the parent session's transcript,
+                    // not the subagent's.
+                    _ => {
+                        Self::backfill_session_meta(tx, &parent, cwd, transcript)?;
+                        Self::backfill_session_meta(tx, &child_row, cwd, None)?;
+                    }
+                }
+                Ok(child_row.id)
+            }
+            None => {
+                let row = self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?;
+                Self::backfill_session_meta(tx, &row, cwd, transcript)?;
+                Ok(row.id)
+            }
+        }
+    }
+
     /// Ensure `parent spawned child` (design §10.3); idempotent.
     fn spawned(
         &self,
@@ -567,8 +638,19 @@ impl HookHandler<'_> {
             _ => (None, None),
         };
         let h = event.harness;
-        let row = self.touch(tx, h, &event.session, source, false, now)?;
-        Self::started(tx, &row, source, event.cwd.as_deref())?;
+        let subagent = event.subagent.as_deref().filter(|c| *c != event.session);
+        let (row, effective_source) = match subagent {
+            Some(child) => {
+                let (_parent, child_row) =
+                    self.spawned(tx, h, &event.session, child, false, now)?;
+                (child_row, StartSource::Subagent)
+            }
+            None => (
+                self.touch(tx, h, &event.session, source, false, now)?,
+                source,
+            ),
+        };
+        Self::started(tx, &row, effective_source, event.cwd.as_deref())?;
         // Recorded at every start: a resume may run in a new process, and
         // an unknown process is NULL rather than the previous one.
         tx.set_session_process(
@@ -588,7 +670,7 @@ impl HookHandler<'_> {
             Some(process),
             Harness::ClaudeCode | Harness::Muse | Harness::Codex,
             StartSource::Clear,
-        ) = (process, h, source)
+        ) = (process, h, effective_source)
         {
             Self::continued(tx, &row, process, now)?;
         }
@@ -598,7 +680,7 @@ impl HookHandler<'_> {
             cleared_from: Some(old),
             ..
         } = &event.kind
-            && *old != event.session
+            && *old != row.harness_session_id
         {
             let dst = match tx.session_by_harness(h, old)? {
                 Some(s) => s.id,
@@ -624,7 +706,9 @@ impl HookHandler<'_> {
             } => Some((p.as_str(), "hook", "payload.forkedFrom")),
             _ => forked_from.map(|p| (p, "inferred", fork_rule(h))),
         };
-        if let Some((parent, link_source, rule)) = named.filter(|(p, ..)| *p != event.session) {
+        if let Some((parent, link_source, rule)) =
+            named.filter(|(p, ..)| *p != row.harness_session_id)
+        {
             let dst = match tx.session_by_harness(h, parent)? {
                 Some(s) => s.id,
                 None => tx.insert_session(h, parent, StartSource::Unknown, now)?,
@@ -653,19 +737,16 @@ impl HookHandler<'_> {
         now: &str,
     ) -> StoreResult<(SessionId, Option<String>)> {
         let h = event.harness;
-        let actor = match event.subagent.as_ref().filter(|c| **c != event.session) {
-            Some(child) => self.spawned(tx, h, &event.session, child, false, now)?.1,
-            None => self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?,
-        };
+        let actor_id = self.touch_actor(tx, event, now)?;
         let HookFacts::Tool {
             accepted,
             contradicted,
         } = facts
         else {
-            return Ok((actor.id, None));
+            return Ok((actor_id, None));
         };
         let who = Actor {
-            session: Some((actor.id, h)),
+            session: Some((actor_id, h)),
             source: Source::Hook,
         };
         let mut busy = 0;
@@ -697,7 +778,7 @@ impl HookHandler<'_> {
         .filter(|(_, n)| *n > 0)
         .map(|(code, n)| format!("{code}: {n} candidate(s) of the event were not registered"))
         .collect::<Vec<_>>();
-        Ok((actor.id, (!note.is_empty()).then(|| note.join("; "))))
+        Ok((actor_id, (!note.is_empty()).then(|| note.join("; "))))
     }
 }
 
@@ -714,7 +795,7 @@ impl HookDispatcher for HookHandler<'_> {
                 process: harness_process(event.harness, &self.ports),
                 // A parent the payload names is used as is (`hook`); the
                 // harness's records are read only without one.
-                forked_from: if forked_from.is_some() {
+                forked_from: if forked_from.is_some() || event.subagent.is_some() {
                     None
                 } else if *source == StartSource::Fork {
                     self.ports
@@ -823,22 +904,9 @@ impl HookDispatcher for HookHandler<'_> {
                         ..Applied::default()
                     });
                 }
-                HookFacts::PreToolBenign => {
-                    let actor = match event.subagent.as_ref().filter(|c| **c != event.session) {
-                        Some(child) => self.spawned(tx, h, &event.session, child, false, now)?.1,
-                        None => {
-                            self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?
-                        }
-                    };
-                    actor.id
-                }
+                HookFacts::PreToolBenign => self.touch_actor(tx, event, now)?,
                 HookFacts::PreTool { mode, prepared } => {
-                    let actor = match event.subagent.as_ref().filter(|c| **c != event.session) {
-                        Some(child) => self.spawned(tx, h, &event.session, child, false, now)?.1,
-                        None => {
-                            self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?
-                        }
-                    };
+                    let actor_id = self.touch_actor(tx, event, now)?;
                     let found = super::guard::match_store(tx, prepared)?;
                     if let Some(msg) = super::guard::render_message(*mode, &found) {
                         output = match mode {
@@ -848,12 +916,9 @@ impl HookDispatcher for HookHandler<'_> {
                         };
                     }
                     skipped.clone_from(&prepared.skipped);
-                    actor.id
+                    actor_id
                 }
-                _ => {
-                    self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?
-                        .id
-                }
+                _ => self.touch_actor(tx, event, now)?,
             },
             EventKind::SubagentStart { child, .. } if *child != event.session => {
                 self.spawned(tx, h, &event.session, child, false, now)?.0.id
@@ -878,9 +943,7 @@ impl HookDispatcher for HookHandler<'_> {
                 // (NFR-2). A render failure skips context and `last_fyi_at`
                 // while committing `last_event_at`, matching session-start
                 // fail-open semantics.
-                let sid = self
-                    .touch(tx, h, &event.session, StartSource::Unknown, false, now)?
-                    .id;
+                let sid = self.touch_actor(tx, event, now)?;
                 match super::fyi::post_compact_fyi(tx, sid) {
                     Err(e) => {
                         skipped = Some(format!("{}: the post-compact context was skipped", e.code));
@@ -899,9 +962,11 @@ impl HookDispatcher for HookHandler<'_> {
                 }
                 sid
             }
-            // An OpenCode execution that ended leaves the session active
-            // (FR-HOOK-12); a subagent event naming one session as both ends
-            // links nothing.
+            // An OpenCode execution that ended or an Antigravity turn-end Stop
+            // leaves the session active (FR-HOOK-12) while still linking a
+            // subagent and backfilling missing session metadata.
+            EventKind::ExecutionEnded { .. } => self.touch_actor(tx, event, now)?,
+            // A subagent event naming one session as both ends links nothing.
             _ => {
                 self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?
                     .id
