@@ -161,10 +161,10 @@ muse plugins marketplace add bitrot-sanitation-skill https://github.com/smorinla
 muse plugins install brot@bitrot-sanitation-skill
 muse plugins approve brot
 
-# OpenCode
+# OpenCode (v2.5.1+: installs packaged plugin; link skills/brot to ~/.agents/skills or ~/.config/opencode/skills)
+opencode plugin add 'github:smorinlabs/bitrot-sanitation-skill#main::path:plugins/brot/opencode'
 git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
-mkdir -p ~/.config/opencode/plugins ~/.config/opencode/skills
-ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/opencode/brot.js" ~/.config/opencode/plugins/brot.js
+mkdir -p ~/.config/opencode/skills
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.config/opencode/skills/brot
 
 # Antigravity
@@ -174,7 +174,7 @@ agy plugin install ./bitrot-sanitation-skill/plugins/brot
 
 **Skill only** (no hooks): clone `bitrot-sanitation-skill` and symlink only `plugins/brot/skills/brot` into your skills directory (e.g., `~/.agents/skills/brot` or `~/.claude/skills/brot`).
 
-**Hooks only** (no skill): copy the minimal per-harness hook config from **[`docs/setup.md`](docs/setup.md#mode-b-hooks-only-no-skill)** (or symlink only `plugins/brot/opencode/brot.js` on OpenCode).
+**Hooks only** (no skill): copy the minimal per-harness hook config from **[`docs/setup.md`](docs/setup.md#mode-b-hooks-only-no-skill)** (or run `opencode plugin add 'github:smorinlabs/bitrot-sanitation-skill#main::path:plugins/brot/opencode'` on OpenCode).
 
 See **[`docs/setup.md`](docs/setup.md)** for full copy-paste recipes across all four modes, and [`bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill#readme) for harness upgrade and re-trust steps.
 

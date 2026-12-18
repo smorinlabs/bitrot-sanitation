@@ -233,7 +233,15 @@ fn consent_advice(h: Harness, sources: &[HookSource]) -> String {
                 "enable the hook in Antigravity's hooks.json (remove \"enabled\": false); see {CONTRACT}"
             ),
         },
-        Harness::OpenCode | Harness::Other => format!("see {CONTRACT}"),
+        Harness::OpenCode => match sources.iter().find_map(|s| s.plugin.as_deref()) {
+            Some(p) => format!(
+                "enable the plugin in OpenCode: remove the \"-{p}\" entry from opencode.json / opencode.jsonc"
+            ),
+            None => format!(
+                "enable the plugin in OpenCode: remove its disabled \"-…\" entry from opencode.json / opencode.jsonc; see {CONTRACT}"
+            ),
+        },
+        Harness::Other => format!("see {CONTRACT}"),
     }
 }
 
@@ -689,7 +697,11 @@ mod tests {
                 "Muse",
                 "approve the plugin's hooks: muse plugins approve brot",
             ),
-            (Harness::OpenCode, "OpenCode", "see docs/hook-contract.md"),
+            (
+                Harness::OpenCode,
+                "OpenCode",
+                "enable the plugin in OpenCode: remove the \"-brot\" entry from opencode.json / opencode.jsonc",
+            ),
             (
                 Harness::Antigravity,
                 "Antigravity",

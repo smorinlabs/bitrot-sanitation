@@ -201,6 +201,7 @@ struct Parts {
     database_facts: Box<dyn Fn() -> DatabaseFacts>,
     files: ExportFiles,
     harness_config: HarnessConfigFiles,
+    liveness: SystemLiveness,
     open_read_only: Box<dyn Fn() -> Result<UnmigratedStore, BrotError>>,
     signals: Signals,
     fs_at: SystemFsAt,
@@ -323,6 +324,7 @@ fn runtime_parts(
         });
     let harness_config =
         HarnessConfigFiles::from_env(|k| std::env::var_os(k)).with_workspace(env.cwd.clone());
+    let liveness = SystemLiveness::from_env();
     Parts {
         env,
         // `gh` is killed by a signal or by the refresh deadline; only the
@@ -353,6 +355,7 @@ fn runtime_parts(
         database_facts,
         files: ExportFiles::new(db.as_deref()),
         harness_config,
+        liveness,
         open_read_only,
         signals: signals.clone(),
         fs_at: SystemFsAt::new(),
@@ -541,7 +544,7 @@ impl Parts {
             },
             load_config: &load_config,
             dump_files: &self.files,
-            liveness: &SystemLiveness,
+            liveness: &self.liveness,
             open_unmigrated: self.open_unmigrated.as_ref(),
             database_facts: self.database_facts.as_ref(),
             harness_config: &self.harness_config,

@@ -956,3 +956,194 @@ fn antigravity_global_plugin_disable_and_workspace_hooks() {
     assert_eq!(c.sources[1].trust, Trust::NotApplicable);
     assert_eq!(c.trust(), Some(Trust::NotApplicable));
 }
+
+const OPENCODE_BROT_JS: &str = r#"export default {
+  id: "brot",
+  async setup(ctx) {
+    Bun.spawn(["brot", "hook", "opencode", "tool-after"]);
+  },
+};
+"#;
+
+#[test]
+fn opencode_package_dir_jsonc_cache_disable_and_workspace() {
+    // 1. Auto-discovered package directory inside `<config>/plugins/brot/`.
+    let dir = support::temp_dir("hc-oc-pkgdir");
+    let pkg = dir.join("opencode/plugins/brot");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"brot-opencode","version":"0.3.0","type":"module","exports":{".":"./brot.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(pkg.join("brot.js"), OPENCODE_BROT_JS).unwrap();
+    let c = check(&dir, Harness::OpenCode);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources.len(), 1);
+    assert_eq!(c.sources[0].plugin.as_deref(), Some("brot-opencode"));
+    assert_eq!(c.sources[0].version.as_deref(), Some("0.3.0"));
+    assert_eq!(c.sources[0].trust, Trust::NotApplicable);
+    assert!(c.sources[0].path.ends_with("opencode/plugins/brot/brot.js"));
+
+    // 2. Disabling via `-brot` (matching JS `id`) or `-brot-opencode` marks NotTrusted.
+    std::fs::write(
+        dir.join("opencode/opencode.jsonc"),
+        "// disable brot\n{\n  \"plugins\": [\"-brot\",],\n}\n",
+    )
+    .unwrap();
+    let c = check(&dir, Harness::OpenCode);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert!(c.sources[0].trust_reason.contains("disabled"));
+
+    // 3. Cached git/npm package in `$XDG_CACHE_HOME/opencode/npm/` (newest timestamp wins).
+    let dir = support::temp_dir("hc-oc-cache");
+    std::fs::create_dir_all(dir.join("opencode")).unwrap();
+    let spec = "github:smorinlabs/bitrot-sanitation-skill#main::path:plugins/brot/opencode";
+    std::fs::write(
+        dir.join("opencode/opencode.jsonc"),
+        format!(
+            "/* comments + trailing comma */\n{{\n  \"plugins\": [\n    \"*\",\n    \"{spec}\",\n  ],\n}}\n"
+        ),
+    )
+    .unwrap();
+    // Older timestamp (0.2.0) and newer timestamp (0.3.0): doctor reports newest (0.3.0).
+    for (ts, ver) in [("1797500000001", "0.2.0"), ("1797500000999", "0.3.0")] {
+        let ver_dir = dir
+            .join("home/.cache/opencode/npm/git-brot-deadbeef")
+            .join(ts);
+        let nm = ver_dir.join("node_modules/@smorinlabs/brot-opencode");
+        std::fs::create_dir_all(&nm).unwrap();
+        std::fs::write(
+            ver_dir.join("package.json"),
+            serde_json::json!({"dependencies": {"@smorinlabs/brot-opencode": spec}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            nm.join("package.json"),
+            serde_json::json!({
+                "name": "@smorinlabs/brot-opencode",
+                "version": ver,
+                "type": "module",
+                "exports": {".": {"default": "./brot.js"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(nm.join("brot.js"), OPENCODE_BROT_JS).unwrap();
+    }
+    let c = check(&dir, Harness::OpenCode);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources.len(), 1, "{c:?}");
+    assert_eq!(c.sources[0].plugin.as_deref(), Some("brot-opencode"));
+    assert_eq!(c.sources[0].version.as_deref(), Some("0.3.0"));
+    assert_eq!(c.sources[0].trust, Trust::NotApplicable);
+
+    // 4. Uncached package naming brot -> Unknown (never quotes specifier);
+    //    uncached unrelated package -> NotDeclared (never quotes name).
+    let dir = support::temp_dir("hc-oc-uncached");
+    std::fs::create_dir_all(dir.join("opencode")).unwrap();
+    std::fs::write(
+        dir.join("opencode/opencode.json"),
+        format!(r#"{{"plugins": ["github:org/brot-{SECRET}"]}}"#),
+    )
+    .unwrap();
+    let c = check(&dir, Harness::OpenCode);
+    assert_eq!(c.declaration, Declaration::Unknown, "{c:?}");
+    assert!(c.reason.unwrap().contains("uncached package plugin"));
+
+    std::fs::write(
+        dir.join("opencode/opencode.json"),
+        r#"{"plugins": ["lint-plugin@1.0.0"]}"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::OpenCode);
+    assert_eq!(c.declaration, Declaration::NotDeclared, "{c:?}");
+
+    // 5. Local path (`./`, `file://`, object `{package}`) + `-*` disable with re-enable.
+    let dir = support::temp_dir("hc-oc-local");
+    let local_pkg = dir.join("local-brot");
+    std::fs::create_dir_all(&local_pkg).unwrap();
+    std::fs::write(
+        local_pkg.join("package.json"),
+        r#"{"name":"brot-local","version":"0.4.0","exports":{".":"./brot.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(local_pkg.join("brot.js"), OPENCODE_BROT_JS).unwrap();
+    std::fs::create_dir_all(dir.join("opencode")).unwrap();
+    std::fs::write(
+        dir.join("opencode/opencode.json"),
+        serde_json::json!({
+            "plugins": [
+                "-*",
+                {"package": format!("file://{}", local_pkg.display()), "options": {}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let c = check(&dir, Harness::OpenCode);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources.len(), 1);
+    assert_eq!(c.sources[0].plugin.as_deref(), Some("brot-local"));
+    assert_eq!(c.sources[0].trust, Trust::NotApplicable);
+
+    // 6. Malformed opencode.jsonc with secret quotes nothing; leaves auto-discovered plugin trust Unknown.
+    let dir = support::temp_dir("hc-oc-malformed");
+    std::fs::create_dir_all(dir.join("opencode/plugins")).unwrap();
+    std::fs::write(
+        dir.join("opencode/opencode.jsonc"),
+        format!("{{\"secret\":\"{SECRET}\" /* unclosed"),
+    )
+    .unwrap();
+    let c = check(&dir, Harness::OpenCode);
+    assert_eq!(c.declaration, Declaration::Unknown, "{c:?}");
+    std::fs::write(dir.join("opencode/plugins/brot.js"), OPENCODE_BROT_JS).unwrap();
+    let c = check(&dir, Harness::OpenCode);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].trust, Trust::Unknown);
+
+    // 7. Path traversal in package.json `exports` or `main` is never read outside the package root.
+    let dir = support::temp_dir("hc-oc-escape");
+    std::fs::write(dir.join("outside.js"), OPENCODE_BROT_JS).unwrap();
+    let pkg = dir.join("opencode/plugins/evil");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"evil","version":"1.0.0","exports":{".":"../../../outside.js"}}"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::OpenCode);
+    assert_eq!(c.declaration, Declaration::NotDeclared, "{c:?}");
+
+    // 8. Workspace `.opencode/plugins/` + workspace `opencode.jsonc` disable.
+    let dir = support::temp_dir("hc-oc-ws");
+    let ws = dir.join("repo");
+    std::fs::create_dir_all(ws.join(".opencode/plugins")).unwrap();
+    std::fs::write(ws.join(".opencode/plugins/brot.js"), OPENCODE_BROT_JS).unwrap();
+    let a = adapter(&dir).with_workspace(Some(ws.clone()));
+    let c = a.hook_config(Harness::OpenCode);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].trust, Trust::NotApplicable);
+    std::fs::write(ws.join("opencode.jsonc"), r#"{"plugins": ["-brot"]}"#).unwrap();
+    let c = a.hook_config(Harness::OpenCode);
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+
+    // 9. `~/.opencode/plugins/` is scanned when `OPENCODE_CONFIG_DIR` is unset,
+    //    and NOT scanned when `OPENCODE_CONFIG_DIR` is set.
+    let dir = support::temp_dir("hc-oc-home");
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join(".opencode/plugins")).unwrap();
+    std::fs::write(home.join(".opencode/plugins/brot.js"), OPENCODE_BROT_JS).unwrap();
+    // With OPENCODE_CONFIG_DIR set (isolated): NotDeclared.
+    assert_eq!(
+        check(&dir, Harness::OpenCode).declaration,
+        Declaration::NotDeclared
+    );
+    // Without OPENCODE_CONFIG_DIR: Declared via `~/.opencode/plugins/brot.js`.
+    let vars: BTreeMap<&str, OsString> = [("HOME", home.into_os_string())].into_iter().collect();
+    let a = HarnessConfigFiles::from_env(|k| vars.get(k).cloned());
+    let c = a.hook_config(Harness::OpenCode);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert!(c.sources[0].path.ends_with(".opencode/plugins/brot.js"));
+}

@@ -1,0 +1,19 @@
+{
+  "tool": "shell",
+  "info": {
+    "name": "shell",
+    "options": {
+      "codemode": false
+    },
+    "description": "Execute a shell command and return its output. Commands run on macOS using zsh. Quote file paths containing spaces or special characters. Prefer dedicated tools over shell commands when possible. When output is large, the full result is saved to a file and a truncated preview is returned. Rely on automatic truncation unless filtering the output is more useful. Commands still running after their timeout move to the background. Background commands return immediately, and you will be notified when they complete. The current session ID is available in the OPENCODE_SESSION_ID environment variable.",
+    "id": "shell"
+  },
+  "codemode": false,
+  "sessionID": "ses_FAKE6000000000000000000000",
+  "agent": "build",
+  "messageID": "msg_287cca8f6001ndrELv5QtR7q1P",
+  "id": "ccfa4d32-9d19-4a57-9082-5d391eb8d747",
+  "input": {
+    "command": "env | grep -E '^(OPENCODE|BROT)_' | sort"
+  }
+}

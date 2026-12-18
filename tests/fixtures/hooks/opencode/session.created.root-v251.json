@@ -1,0 +1,24 @@
+{
+  "id": "evt_287c8dd71001BU3YCOQmCcTUrp",
+  "created": 1797574417777,
+  "type": "session.created",
+  "durable": {
+    "aggregateID": "ses_FAKE8000000000000000000000",
+    "seq": 0,
+    "version": 1
+  },
+  "location": {
+    "directory": "/Users/USER/src/demo"
+  },
+  "data": {
+    "sessionID": "ses_FAKE8000000000000000000000",
+    "projectID": "4a35b60cc4d1d6b3e2686404e02b7f937e3ee27b",
+    "location": {
+      "directory": "/Users/USER/src/demo"
+    },
+    "subpath": "",
+    "slug": "eager-forest",
+    "title": "probe-create-delete",
+    "version": "2.5.1"
+  }
+}
