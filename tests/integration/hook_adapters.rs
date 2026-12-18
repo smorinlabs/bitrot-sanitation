@@ -77,6 +77,7 @@ fn opencode_event(rel: &str, payload: &Value) -> String {
         match payload["type"].as_str().unwrap() {
             "session.created" => "session-created".to_owned(),
             "session.deleted" => "session-deleted".to_owned(),
+            "session.compaction.ended" => "post-compact".to_owned(),
             t if t.starts_with("session.execution.") && t != "session.execution.started" => {
                 "execution-ended".to_owned()
             }
@@ -424,29 +425,90 @@ fn opencode_fixtures() {
             cleared_from: None,
         }
     );
-    // The plugin may add the parent it asked OpenCode for (P04 contract).
-    let with_parent = bitrot_sanitation_core::hook::opencode::parse(
-        "session-forked",
-        br#"{"sessionID":"ses_FORK","forkedFrom":"ses_ORIG"}"#,
-    )
-    .unwrap();
-    assert!(matches!(
-        with_parent,
-        Parsed::Event(bitrot_sanitation_core::hook::HookEvent {
-            kind: EventKind::SessionStart {
-                source: StartSource::Fork,
-                forked_from: Some(ref p),
+    // The plugin may add the parent it asked OpenCode for (P04 contract), or
+    // forward a raw `session.forked` event envelope.
+    for raw in [
+        br#"{"sessionID":"ses_FORK","forkedFrom":"ses_ORIG","directory":"/Users/USER/src/demo"}"#.as_slice(),
+        br#"{"type":"session.forked","location":{"directory":"/Users/USER/src/demo"},"data":{"sessionID":"ses_FORK","parentID":"ses_ORIG"}}"#.as_slice(),
+    ] {
+        let with_parent =
+            bitrot_sanitation_core::hook::opencode::parse("session-forked", raw).unwrap();
+        assert!(matches!(
+            with_parent,
+            Parsed::Event(bitrot_sanitation_core::hook::HookEvent {
+                ref session,
+                cwd: Some(ref cwd),
+                kind: EventKind::SessionStart {
+                    source: StartSource::Fork,
+                    forked_from: Some(ref p),
+                    ..
+                },
                 ..
-            },
-            ..
-        }) if p == "ses_ORIG"
-    ));
+            }) if session == "ses_FORK" && p == "ses_ORIG" && cwd == Path::new("/Users/USER/src/demo")
+        ));
+    }
     assert_eq!(
         event(&c, "session.execution.succeeded.json").kind,
         EventKind::ExecutionEnded {
             reason: "succeeded".to_owned()
         }
     );
+    // Live v2.5.1 captures: root session.created, session.deleted,
+    // session.execution.interrupted (reason: "user"), session.compaction.ended
+    // -> post-compact, tool.execute.before -> pre-tool (without input.workdir),
+    // and tool.execute.after with OPENCODE_SESSION_ID.
+    let v251_root = event(&c, "session.created.root-v251.json");
+    assert_eq!(v251_root.session, "ses_FAKE8000000000000000000000");
+    assert_eq!(
+        v251_root.cwd.as_deref(),
+        Some(Path::new("/Users/USER/src/demo"))
+    );
+    assert_eq!(
+        v251_root.kind,
+        EventKind::SessionStart {
+            source: StartSource::Startup,
+            forked_from: None,
+            cleared_from: None,
+        }
+    );
+    assert_eq!(
+        event(&c, "session.deleted.json").kind,
+        EventKind::SessionEnd {
+            reason: "deleted".to_owned()
+        }
+    );
+    assert_eq!(
+        event(&c, "session.execution.interrupted.user.json").kind,
+        EventKind::ExecutionEnded {
+            reason: "user".to_owned()
+        }
+    );
+    assert_eq!(
+        event(&c, "session.compaction.ended.json").kind,
+        EventKind::Compacted
+    );
+    assert_eq!(
+        ignored(&c, "session.compaction.started.json"),
+        IgnoreReason::UnknownEvent
+    );
+    assert_eq!(
+        ignored(&c, "session.tool.failed.guard-deny-v251.json"),
+        IgnoreReason::UnknownEvent
+    );
+    assert!(matches!(
+        &event(&c, "tool.execute.before.shell-v251.json").kind,
+        EventKind::PreToolUse { command, cwd }
+            if command.contains("OPENCODE|BROT") && cwd.is_none()
+    ));
+    assert!(matches!(
+        tool(&c, "tool.execute.after.shell-env-v251.json"),
+        ToolUse::Shell {
+            failed: false,
+            output: Some(ref out),
+            cwd: None,
+            ..
+        } if out.contains("OPENCODE_SESSION_ID=ses_FAKE6000000000000000000000")
+    ));
     // Not forwarded by the plugin: ignored, never an error.
     assert_eq!(
         ignored(&c, "location.shutdown.json"),

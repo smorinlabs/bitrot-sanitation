@@ -321,6 +321,21 @@ fn the_plugin_version_is_read_from_the_manifest() {
             c.env("CLAUDE_PLUGIN_ROOT", &root);
         },
     );
+    // OpenCode plugins package their version in `package.json` via `PLUGIN_ROOT`.
+    let oc_root = env.dir.join("opencode-plugin");
+    std::fs::create_dir_all(&oc_root).unwrap();
+    std::fs::write(
+        oc_root.join("package.json"),
+        r#"{"name":"brot-opencode","version":"0.3.0","type":"module"}"#,
+    )
+    .unwrap();
+    env.hook_with(
+        &["opencode", "session-created"],
+        &fixture("opencode/session.created.root-v251.json"),
+        |c| {
+            c.env("PLUGIN_ROOT", &oc_root);
+        },
+    );
     // Without a plugin root: no version.
     env.hook(&["claude-code", "user-prompt-submit"], b"{}");
     let conn = Connection::open(&env.db).unwrap();
@@ -332,7 +347,10 @@ fn the_plugin_version_is_read_from_the_manifest() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(got, [Some("0.4.0".to_owned()), None]);
+    assert_eq!(
+        got,
+        [Some("0.4.0".to_owned()), Some("0.3.0".to_owned()), None]
+    );
 }
 
 #[test]

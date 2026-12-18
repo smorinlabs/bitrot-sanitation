@@ -87,3 +87,23 @@ Earlier, one `opencode models` call (to list model names) ran without `--standal
 ## Interactive `/clear` (P17, 2026-11-26)
 
 `session.created.clear-root.json`: in the TUI (`opencode --standalone`, scratch config with a capture plugin), `/clear` delivered a new root `session.created` (no `parentID`) and nothing for the old session.
+
+## OpenCode v2.5.1 parity capture (2026-12-17)
+
+Captured on `opencode v2.5.1` in a fully isolated scratch `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`, and `OPENCODE_CONFIG_DIR` (zero writes to `~/.config/opencode/` or `~/.local/share/opencode/`):
+
+| File | Source | Notes |
+|---|---|---|
+| `session.created.root-v251.json` | event (server API) | Root `session.created` (`version: "2.5.1"`, no `parentID`, `location.directory` set) |
+| `session.deleted.json` | event (`ctx.session.remove`) | Real `session.deleted` payload (`data.sessionID`), closing the previously uncaptured gap in `docs/hook-contract.md` §6 |
+| `session.execution.interrupted.user.json` | event (`ctx.session.interrupt`, tools disabled) | Real `session.execution.interrupted` payload (`data.sessionID`, `data.reason: "user"`). On `SIGTERM` mid-execution in `opencode run --standalone`, `v2.5.1` sets `session_v2.time_suspended` and delivers `location.shutdown` instead of `reason: "shutdown"` |
+| `session.compaction.started.json`, `session.compaction.ended.json` | events (`ctx.session.compact`, tools disabled) | Real compaction payloads (`location.directory`, `data.sessionID`, `data.reason: "manual"`; summary text redacted) |
+| `tool.execute.before.shell-v251.json`, `tool.execute.after.shell-env-v251.json` | tool hooks | `v2.5.1` adds `info` and `codemode: false`, omits `input.workdir` when default (making the plugin's `directory` field essential), and officially documents and exports `OPENCODE_SESSION_ID` in the shell tool |
+| `session.tool.failed.guard-deny-v251.json` | event (`execute.before` throw) | Confirms throwing `Error` in `tool.execute.before` blocks command execution (`executed: false`) and returns the guard reason in `data.error.message` |
+
+Additional `v2.5.1` probes (recorded in `docs/research/opencode.md`, not fixture files):
+- **Fork (`ctx.session.get`):** inside `ctx.session.hook("fork")` (tools disabled), `await ctx.session.get({ sessionID })` returned `fork.sessionID` (the exact parent session ID) and `location.directory`, enabling live `forkedFrom` links without touching SQLite.
+- **Context injection (`ctx.session.hook("context")`):** `e.sessionID` is set and every entry in `e.system` is `{ type: "text", text }`.
+- **Plugin packaging (`opencode plugin add`):** local `git+file://…#main::path:plugins/brot/opencode` installed cleanly to `$XDG_CACHE_HOME/opencode/npm/<slug>/<timestamp>/node_modules/<pkg>/` with wrapper `package.json` `"dependencies"` and added the specifier to `opencode.json` `"plugins"`. Auto-discovered package directories under `<config>/plugins/<dir>/` and local directory entries in `opencode.jsonc` also loaded.
+- **Database side files:** `opencode.db-wal` (0 B) and `opencode.db-shm` (32 KiB) remained on disk even after a clean `opencode run --standalone` exit.
+

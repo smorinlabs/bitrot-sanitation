@@ -677,6 +677,74 @@ pub fn opencode_plugin_declares(text: &str) -> SourceMatch {
     }
 }
 
+/// The literal string `id` property of an OpenCode plugin object (e.g.
+/// `export default { id: "brot", … }` or `Plugin.define({ id: "brot", … })`),
+/// comments removed. `None` when the file cannot be tokenized or declares no
+/// literal string `id`.
+#[must_use]
+pub fn opencode_plugin_id(text: &str) -> Option<String> {
+    let tokens = js_tokens(text)?;
+    let is_id_key =
+        |t: &Js| matches!(t, Js::Word(w) if w == "id") || matches!(t, Js::Str(s) if s == "id");
+    for i in 0..tokens.len() {
+        if matches!(&tokens[i], Js::Word(w) if w == "export")
+            && matches!(tokens.get(i + 1), Some(Js::Word(w)) if w == "default")
+        {
+            let obj_start = match tokens.get(i + 2) {
+                Some(Js::Punct('{')) => Some(i + 2),
+                Some(Js::Word(_))
+                    if tokens.get(i + 3) == Some(&Js::Punct('('))
+                        && tokens.get(i + 4) == Some(&Js::Punct('{')) =>
+                {
+                    Some(i + 4)
+                }
+                _ => None,
+            };
+            if let Some(start) = obj_start {
+                let mut depth = 0usize;
+                for k in start..tokens.len() {
+                    match &tokens[k] {
+                        Js::Punct('{') => depth += 1,
+                        Js::Punct('}') => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ if depth == 1
+                            && matches!(
+                                tokens.get(k.saturating_sub(1)),
+                                Some(Js::Punct('{' | ','))
+                            )
+                            && is_id_key(&tokens[k])
+                            && tokens.get(k + 1) == Some(&Js::Punct(':')) =>
+                        {
+                            if let Some(Js::Str(s)) = tokens.get(k + 2)
+                                && !s.is_empty()
+                            {
+                                return Some(s.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return None;
+            }
+        }
+    }
+    for k in 1..tokens.len() {
+        if matches!(tokens[k - 1], Js::Punct('{' | ','))
+            && is_id_key(&tokens[k])
+            && tokens.get(k + 1) == Some(&Js::Punct(':'))
+            && let Some(Js::Str(s)) = tokens.get(k + 2)
+            && !s.is_empty()
+        {
+            return Some(s.clone());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,5 +1077,33 @@ mod tests {
         for t in still {
             assert_eq!(opencode_plugin_match(t), SourceMatch::Declares, "{t}");
         }
+    }
+
+    #[test]
+    fn opencode_plugin_id_reads_literal_id() {
+        assert_eq!(
+            opencode_plugin_id("export default { id: 'brot', async setup() {} }").as_deref(),
+            Some("brot")
+        );
+        assert_eq!(
+            opencode_plugin_id(
+                "// id: 'comment'\nexport default Plugin.define({ async setup() { const o = { id: 'inner' }; }, \"id\": \"brot-opencode\" });"
+            )
+            .as_deref(),
+            Some("brot-opencode")
+        );
+        assert_eq!(
+            opencode_plugin_id(
+                "const plugin = { id: 'brot', async setup() {} }; export default plugin;"
+            )
+            .as_deref(),
+            Some("brot")
+        );
+        assert_eq!(
+            opencode_plugin_id("export default { async setup() { const o = { id: 'inner' }; } }"),
+            None
+        );
+        assert_eq!(opencode_plugin_id("export default { id: SOME_VAR }"), None);
+        assert_eq!(opencode_plugin_id("const s = 'unclosed"), None);
     }
 }
