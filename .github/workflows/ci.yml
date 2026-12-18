@@ -295,9 +295,13 @@ jobs:
           if [ "$CODE_CHANGED" = "false" ]; then
             exit 0
           fi
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$FILTER" ]; then
-            [ "$DISPATCH_OS" = "macos-latest" ] || [ "$TEST_LINUX_RESULT" = "success" ] || { echo "test-linux failed"; exit 1; }
-            [ "$DISPATCH_OS" = "ubuntu-latest" ] || [ "$TEST_MACOS_RESULT" = "success" ] || { echo "test-macos failed"; exit 1; }
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            [ "$DISPATCH_OS" = "macos-latest" ] || [ "$TEST_LINUX_RESULT" = "success" ] || { echo "test-linux job did not succeed"; exit 1; }
+            [ "$DISPATCH_OS" = "ubuntu-latest" ] || [ "$TEST_MACOS_RESULT" = "success" ] || { echo "test-macos job did not succeed"; exit 1; }
+            if [ -z "$FILTER" ]; then
+              [ "$LINTS_RESULT" = "success" ] || { echo "lints job did not succeed"; exit 1; }
+              [ "$MSRV_RESULT" = "success" ] || { echo "msrv-floor job did not succeed"; exit 1; }
+            fi
             exit 0
           fi
           [ "$TEST_LINUX_RESULT" = "success" ] || { echo "test-linux job did not succeed"; exit 1; }

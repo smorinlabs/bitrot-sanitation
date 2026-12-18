@@ -137,3 +137,30 @@ fn every_consolidated_test_file_is_declared_in_its_main_rs() {
         );
     }
 }
+
+#[test]
+fn macos_ci_shards_cover_all_workspace_integration_binaries() {
+    let m = metadata();
+    let mut binaries = BTreeSet::new();
+    for pkg in m["packages"].as_array().expect("packages") {
+        let pkg_name = pkg["name"].as_str().expect("package name");
+        for target in pkg["targets"].as_array().expect("targets") {
+            let kinds = target["kind"].as_array().expect("target kinds");
+            if kinds.iter().any(|k| k.as_str() == Some("test")) {
+                let name = target["name"].as_str().expect("target name");
+                binaries.insert(format!("{pkg_name}::{name}"));
+            }
+        }
+    }
+    let expected: BTreeSet<String> = [
+        format!("{FACADE}::integration"),
+        format!("{FACADE}::p05"),
+        format!("{CORE}::integration"),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        binaries, expected,
+        "integration test binaries changed; update consolidated main.rs or .github/workflows/ci.yml test-macos shard flags"
+    );
+}
