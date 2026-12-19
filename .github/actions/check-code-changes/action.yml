@@ -1,0 +1,76 @@
+name: Check code changes
+description: Classify whether the triggering event touches code or code-tested docs (fail-safe to code=true).
+
+inputs:
+  event_name:
+    description: GitHub event name
+    required: true
+  git_ref:
+    description: GitHub ref
+    required: true
+  pr_base:
+    description: Pull request base SHA (empty for non-PR events)
+    required: false
+    default: ""
+  push_before:
+    description: Push before SHA (empty for non-push events)
+    required: false
+    default: ""
+
+outputs:
+  code:
+    description: "'true' if Rust/CI/code-tested files changed, 'false' for docs-only changes"
+    value: ${{ steps.filter.outputs.code }}
+
+runs:
+  using: composite
+  steps:
+    - id: filter
+      shell: bash
+      env:
+        EVENT_NAME: ${{ inputs.event_name }}
+        GITHUB_REF: ${{ inputs.git_ref }}
+        PR_BASE: ${{ inputs.pr_base }}
+        PUSH_BEFORE: ${{ inputs.push_before }}
+      run: |
+        set -euo pipefail
+        if [ "$EVENT_NAME" = "workflow_dispatch" ] || [[ "$GITHUB_REF" == refs/tags/* ]]; then
+          echo "code=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        BASE=""
+        if [ "$EVENT_NAME" = "pull_request" ]; then
+          # On GitHub's synthetic PR merge commit, HEAD^1 is the exact base.
+          if git rev-parse --verify "HEAD^2" >/dev/null 2>&1; then
+            BASE="HEAD^1"
+          elif [ -n "$PR_BASE" ]; then
+            BASE="$PR_BASE"
+          fi
+        elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+          BASE="$PUSH_BEFORE"
+        fi
+        if [ -n "$BASE" ] && ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+          git fetch --no-tags --depth=1 origin "$BASE" >/dev/null 2>&1 || true
+        fi
+        if [ -z "$BASE" ] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+          echo "code=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        TMP=$(mktemp)
+        trap 'rm -f "$TMP"' EXIT
+        # --no-renames ensures moving code into docs/ still surfaces the source path.
+        git diff --no-renames --name-only -z "$BASE" HEAD > "$TMP"
+        if [ ! -s "$TMP" ]; then
+          echo "code=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        CODE=false
+        while IFS= read -r -d '' f; do
+          case "$f" in
+            # tests/integration/traceability.rs reads both files; keep them in the code set.
+            docs/requirements.md|docs/design.md) CODE=true; break ;;
+            README.md|PROJECTS.md|CONFORMANCE.md|docs/*.md) ;;
+            *) CODE=true; break ;;
+          esac
+        done < "$TMP"
+        echo "code=$CODE" >> "$GITHUB_OUTPUT"
