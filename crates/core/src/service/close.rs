@@ -1254,8 +1254,9 @@ mod tests {
             match &tri {
                 crate::types::Tri::Unknown(msg) => {
                     assert!(
-                        msg.contains("brot reconcile --verify-only"),
-                        "unverified close blocker message should hint reconcile: {msg}"
+                        msg.contains("brot reconcile --verify-only --all")
+                            && msg.contains("--network"),
+                        "unverified close blocker message should hint --all and --network: {msg}"
                     );
                 }
                 other => {

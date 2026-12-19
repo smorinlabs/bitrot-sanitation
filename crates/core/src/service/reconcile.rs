@@ -435,12 +435,41 @@ fn load_backoff(r: &dyn StoreRead) -> BTreeMap<i64, String> {
         .collect()
 }
 
-fn save_backoff(
+#[derive(Debug, Clone)]
+enum BackoffOp {
+    /// Failed network probe recorded at `ts` (never overwrites a newer failure).
+    Fail(String),
+    /// Completed probe at `ts` (clears only an older failure `<= ts`).
+    Clear(String),
+}
+
+fn merge_and_save_backoff(
     tx: &mut dyn crate::store::StoreTx,
-    backoff: &BTreeMap<i64, String>,
+    ops: &BTreeMap<i64, BackoffOp>,
     now: jiff::Timestamp,
 ) -> Result<(), BrotError> {
-    let pruned: BTreeMap<String, &String> = backoff
+    let mut current = load_backoff(tx);
+    for (&id, op) in ops {
+        match op {
+            BackoffOp::Fail(ts) => {
+                if current
+                    .get(&id)
+                    .is_none_or(|cur| cur.as_str() < ts.as_str())
+                {
+                    current.insert(id, ts.clone());
+                }
+            }
+            BackoffOp::Clear(ts) => {
+                if current
+                    .get(&id)
+                    .is_some_and(|cur| cur.as_str() <= ts.as_str())
+                {
+                    current.remove(&id);
+                }
+            }
+        }
+    }
+    let pruned: BTreeMap<String, &String> = current
         .iter()
         .filter(|(_, ts)| {
             age_since(ts, now).is_some_and(|age| age.as_secs() < PROBE_BACKOFF_TTL_SECS)
@@ -561,6 +590,7 @@ pub(crate) fn summary_in_tx(
     Ok(summary)
 }
 
+#[derive(Debug)]
 enum ProbeOutcome {
     Alive,
     Absent(String),
@@ -652,13 +682,18 @@ fn probe_network(
         };
         let expected_url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
         let common_dir = PathBuf::from(repo_s);
-        if remote::verify_remote_url(&common_dir, remote_name, expected_url, git).is_err() {
+        let Ok(verified_url) =
+            remote::resolve_verified_remote_url(&common_dir, remote_name, expected_url, git)
+        else {
             return ProbeOutcome::Unknown;
-        }
+        };
         if forge.cancelled() || forge.expired() {
             return ProbeOutcome::Unknown;
         }
-        return match remote::probe_remote_ref(&common_dir, remote_name, ref_name, git) {
+        // Probe the resolved, verified URL directly so a concurrent `git remote set-url`
+        // cannot redirect `ls-remote` to a different repository; keep `verified_url` out
+        // of reports/logs in case it carries credentials.
+        return match remote::probe_remote_ref(&common_dir, &verified_url, ref_name, git) {
             Ok(Some(_sha)) => ProbeOutcome::Alive,
             Ok(None) => {
                 ProbeOutcome::Absent(format!("remote branch {ref_name} absent on {remote_name}"))
@@ -701,7 +736,7 @@ impl Services<'_> {
         let max_net = req.config.max_network_checks;
 
         // Snapshot objects in scope, throttle timestamps, close snapshots, and backoff map.
-        let (scoped_objects, last_local, last_network, mut backoff, close_snaps) =
+        let (scoped_objects, last_local, last_network, backoff, close_snaps) =
             store::read(self.store, |r| {
                 let objs = Self::scoped_objects(r, caller, req.scope)?;
                 let last_local = r.meta_get(META_LAST_LOCAL_AT)?;
@@ -717,7 +752,7 @@ impl Services<'_> {
                 }
                 Ok((objs, last_local, last_network, backoff, snaps))
             })?;
-        let mut backoff_dirty = false;
+        let mut backoff_ops: BTreeMap<i64, BackoffOp> = BTreeMap::new();
         let local_pass_due = !req.background
             || last_local
                 .as_deref()
@@ -814,6 +849,10 @@ impl Services<'_> {
                     ));
                 }
                 if req.forge.expired() {
+                    if needs_net && matches!(probe, ProbeOutcome::Unknown) {
+                        let fail_ts = format_ts(self.clock.now());
+                        backoff_ops.insert(row.id.0, BackoffOp::Fail(fail_ts));
+                    }
                     deadline_expired = true;
                     verify_skipped += 1;
                     continue;
@@ -822,8 +861,9 @@ impl Services<'_> {
                 let prior_needs_validation = snap.and_then(|s| s.prior_needs_validation);
                 match probe {
                     ProbeOutcome::Absent(reason) => {
-                        if backoff.remove(&row.id.0).is_some() {
-                            backoff_dirty = true;
+                        if backoff.contains_key(&row.id.0) || needs_net {
+                            backoff_ops
+                                .insert(row.id.0, BackoffOp::Clear(format_ts(self.clock.now())));
                         }
                         verify_decisions.push(VerifyDecision::Confirm {
                             row: Box::new(row.clone()),
@@ -832,8 +872,9 @@ impl Services<'_> {
                         });
                     }
                     ProbeOutcome::Alive => {
-                        if backoff.remove(&row.id.0).is_some() {
-                            backoff_dirty = true;
+                        if backoff.contains_key(&row.id.0) || needs_net {
+                            backoff_ops
+                                .insert(row.id.0, BackoffOp::Clear(format_ts(self.clock.now())));
                         }
                         let reason = if row.type_key == "pr" {
                             "PR is still open on forge".to_owned()
@@ -851,8 +892,8 @@ impl Services<'_> {
                     }
                     ProbeOutcome::Unknown => {
                         if needs_net {
-                            backoff.insert(row.id.0, now.clone());
-                            backoff_dirty = true;
+                            backoff_ops
+                                .insert(row.id.0, BackoffOp::Fail(format_ts(self.clock.now())));
                         }
                         verify_skipped += 1;
                         verify_decisions.push(VerifyDecision::Skipped);
@@ -953,14 +994,18 @@ impl Services<'_> {
                     ));
                 }
                 if req.forge.expired() {
+                    if needs_net && matches!(probe, ProbeOutcome::Unknown) {
+                        backoff_ops.insert(row.id.0, BackoffOp::Fail(format_ts(self.clock.now())));
+                    }
                     deadline_expired = true;
                     open_skipped += 1;
                     continue;
                 }
                 match probe {
                     ProbeOutcome::Absent(reason) => {
-                        if backoff.remove(&row.id.0).is_some() {
-                            backoff_dirty = true;
+                        if backoff.contains_key(&row.id.0) || needs_net {
+                            backoff_ops
+                                .insert(row.id.0, BackoffOp::Clear(format_ts(self.clock.now())));
                         }
                         let new_status = if row.type_key == "pr" {
                             Status::Cleaned
@@ -975,8 +1020,9 @@ impl Services<'_> {
                         });
                     }
                     ProbeOutcome::Alive => {
-                        if backoff.remove(&row.id.0).is_some() {
-                            backoff_dirty = true;
+                        if backoff.contains_key(&row.id.0) || needs_net {
+                            backoff_ops
+                                .insert(row.id.0, BackoffOp::Clear(format_ts(self.clock.now())));
                         }
                         open_decisions.push(OpenDecision::Alive {
                             id: row.id,
@@ -987,8 +1033,8 @@ impl Services<'_> {
                     }
                     ProbeOutcome::Unknown => {
                         if needs_net {
-                            backoff.insert(row.id.0, now.clone());
-                            backoff_dirty = true;
+                            backoff_ops
+                                .insert(row.id.0, BackoffOp::Fail(format_ts(self.clock.now())));
                         }
                         open_skipped += 1;
                         open_decisions.push(OpenDecision::Skipped);
@@ -1268,17 +1314,22 @@ impl Services<'_> {
                     }
                 }
 
-                if backoff_dirty {
-                    save_backoff(tx, &backoff, now_ts)?;
+                if !backoff_ops.is_empty() {
+                    merge_and_save_backoff(tx, &backoff_ops, self.clock.now())?;
                 }
 
                 // Update background cadence throttle stamps when the pass finished cleanly.
-                if !deadline_expired
+                // Defer `META_LAST_LOCAL_AT` until after any locked local corrections finish
+                // so a busy lock, expiry, or write error leaves the local scan eligible for retry.
+                let stamp_window_eligible = !deadline_expired
                     && !req.verify_only
                     && req.older_than.is_none()
-                    && req.scope == Scope::All
-                {
-                    if local_pass_due && (!req.background || local_open_checked > 0) {
+                    && req.scope == Scope::All;
+                if stamp_window_eligible {
+                    if local_pass_due
+                        && deferred_local.is_empty()
+                        && (!req.background || local_open_checked > 0)
+                    {
                         tx.meta_set(META_LAST_LOCAL_AT, &now)?;
                     }
                     if network_pass_due
@@ -1294,15 +1345,50 @@ impl Services<'_> {
             // Apply deferred local vanished-item updates one object lock at a time,
             // re-verifying local absence under the lock so concurrent cleans or
             // re-registrations are never overwritten.
-            if let Some(locks) = req.locks {
+            if let Some(locks) = req.locks
+                && !deferred_local.is_empty()
+            {
+                let mut deferred_incomplete = false;
                 for (row, new_status, reason) in deferred_local {
+                    if req.forge.cancelled() {
+                        return Err(BrotError::new(
+                            req.forge.signal().unwrap_or(ErrorCode::Interrupted),
+                            "reconcile interrupted",
+                        ));
+                    }
+                    if req.forge.expired() {
+                        deadline_expired = true;
+                        deferred_incomplete = true;
+                        open_skipped += 1;
+                        continue;
+                    }
                     let Ok(Some(_guard)) =
                         locks.try_lock(LockName::Object(row.id), LockMode::Exclusive)
                     else {
+                        deferred_incomplete = true;
                         open_skipped += 1;
                         continue;
                     };
-                    if !matches!(probe_local(self, &row), ProbeOutcome::Absent(_)) {
+                    if req.forge.expired() {
+                        deadline_expired = true;
+                        deferred_incomplete = true;
+                        open_skipped += 1;
+                        continue;
+                    }
+                    let probe = probe_local(self, &row);
+                    if req.forge.cancelled() {
+                        return Err(BrotError::new(
+                            req.forge.signal().unwrap_or(ErrorCode::Interrupted),
+                            "reconcile interrupted",
+                        ));
+                    }
+                    if req.forge.expired() {
+                        deadline_expired = true;
+                        deferred_incomplete = true;
+                        open_skipped += 1;
+                        continue;
+                    }
+                    if !matches!(probe, ProbeOutcome::Absent(_)) {
                         continue;
                     }
                     if let Some(rec) = store::write(self.store, |tx| {
@@ -1311,6 +1397,16 @@ impl Services<'_> {
                     })? {
                         reconciled_open.push(rec);
                     }
+                }
+                if !deferred_incomplete
+                    && !deadline_expired
+                    && !req.verify_only
+                    && req.older_than.is_none()
+                    && req.scope == Scope::All
+                    && local_pass_due
+                    && (!req.background || local_open_checked > 0)
+                {
+                    store::write(self.store, |tx| tx.meta_set(META_LAST_LOCAL_AT, &now))?;
                 }
             }
         }
@@ -2490,6 +2586,344 @@ mod tests {
         store::read(&store, |r| {
             assert_eq!(r.object(file_id)?.unwrap().status, Status::Active);
             assert_eq!(r.object(pr_id)?.unwrap().status, Status::Cleaned);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn pr71_review_regressions_verified_url_backoff_merge_and_deferred_local_guards() {
+        use crate::fakes::{FakeFs, FakeGit, FakeGitRun, FakeLocks};
+        use crate::model::{NewObject, ObjectCommands, Status};
+        use crate::ports::{
+            Clock, ForgePort, GitEnd, GitOutput, LockMode, LockName, LockPort, PrState,
+        };
+        use crate::store::{self, InMemoryStore};
+        use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+
+        // Stepping clock so probe failures record their own timestamp (T4).
+        struct StepClock(AtomicI64);
+        impl Clock for StepClock {
+            fn now(&self) -> jiff::Timestamp {
+                let s = self.0.fetch_add(120, Ordering::SeqCst);
+                jiff::Timestamp::from_second(s).unwrap()
+            }
+        }
+
+        // Forge that expires mid-flight on PR 101 to verify T3 (record backoff on expired probe)
+        // and also exercises T5 (concurrent backoff map merge).
+        struct ExpiringForge<'a> {
+            store: &'a InMemoryStore,
+            other_id: ObjectId,
+            expired: AtomicBool,
+        }
+        impl ForgePort for ExpiringForge<'_> {
+            fn pr_state(&self, _url: &str) -> std::io::Result<PrState> {
+                // Simulate a concurrent session writing a failure for `other_id` before we commit.
+                store::write(self.store, |tx| {
+                    tx.meta_set(
+                        META_PROBE_BACKOFF,
+                        &format!(r#"{{"{}":"2026-12-19T12:00:05Z"}}"#, self.other_id.0),
+                    )
+                })
+                .unwrap();
+                self.expired.store(true, Ordering::SeqCst);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "watchdog expired",
+                ))
+            }
+            fn expired(&self) -> bool {
+                self.expired.load(Ordering::SeqCst)
+            }
+        }
+
+        let store = InMemoryStore::new();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let git_run = FakeGitRun::default();
+        let locks = FakeLocks::default();
+        let base_ts: jiff::Timestamp = "2026-12-19T12:00:00Z".parse().unwrap();
+        let clock = StepClock(AtomicI64::new(base_ts.as_second()));
+        let host = HostFacts {
+            hostname: "host-a".to_owned(),
+            os_user: "dev".to_owned(),
+            brot_version: "0.11.0".to_owned(),
+        };
+        let types = builtin_registry();
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+
+        // 1. T2: `probe_network` must pass the resolved verified URL to `git ls-remote`,
+        //    never the mutable remote name `origin`, and never leak credentials in reason.
+        git_run.on(
+            &["remote", "get-url", "--", "origin"],
+            GitOutput {
+                end: GitEnd::Exit(0),
+                stdout: b"https://tok:secret@github.com/acme/web-app.git\n".to_vec(),
+                stderr: Vec::new(),
+            },
+        );
+        git_run.on(
+            &[
+                "ls-remote",
+                "--heads",
+                "--",
+                "https://tok:secret@github.com/acme/web-app.git",
+                "refs/heads/feat/gone",
+            ],
+            GitOutput {
+                end: GitEnd::Exit(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            },
+        );
+        let rb_row = ObjectRow {
+            id: ObjectId(900),
+            type_key: "branch".to_owned(),
+            subtype: None,
+            locator_key:
+                "branch:/repo/.git#refs/heads/feat/gone@origin=https://github.com/acme/web-app.git"
+                    .to_owned(),
+            locator_json: json!({
+                "repo": "/repo/.git",
+                "remote": "origin",
+                "ref": "refs/heads/feat/gone",
+                "url": "https://github.com/acme/web-app.git"
+            })
+            .to_string(),
+            status: Status::Active,
+            orphaned: false,
+            needs_validation: false,
+            status_checked_at: "2026-12-18T00:00:00Z".to_owned(),
+            status_reason: "test".to_owned(),
+            created_at: "2026-12-18T00:00:00Z".to_owned(),
+            updated_at: "2026-12-18T00:00:00Z".to_owned(),
+            commands: ObjectCommands::default(),
+            close: CloseMetadata::NONE,
+        };
+        let noop_forge = crate::fakes::FakeForge::default();
+        match probe_network(&rb_row, &noop_forge, Some(&git_run)) {
+            ProbeOutcome::Absent(reason) => {
+                assert!(
+                    !reason.contains("secret") && reason.contains("origin"),
+                    "reason must name remote without leaking credentials: {reason}"
+                );
+            }
+            other => panic!("expected Absent using verified URL, got {other:?}"),
+        }
+
+        // 2. T3 + T4 + T5: in-flight network failure cut by watchdog records backoff
+        //    at probe failure time (later than run start) and merges with concurrent entries.
+        let (pr_id, other_id) = store::write(&store, |tx| {
+            let pr_id = tx.insert_object(&NewObject {
+                type_key: "pr".to_owned(),
+                subtype: None,
+                locator_key: "pr:https://github.com/acme/app/pull/101".to_owned(),
+                locator_json: json!({ "url": "https://github.com/acme/app/pull/101" }).to_string(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "test".to_owned(),
+                now: "2026-12-18T00:00:00Z".to_owned(),
+            })?;
+            let other_id = tx.insert_object(&NewObject {
+                type_key: "pr".to_owned(),
+                subtype: None,
+                locator_key: "pr:https://github.com/acme/app/pull/102".to_owned(),
+                locator_json: json!({ "url": "https://github.com/acme/app/pull/102" }).to_string(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "test".to_owned(),
+                now: "2026-12-18T00:00:00Z".to_owned(),
+            })?;
+            Ok((pr_id, other_id))
+        })
+        .unwrap();
+
+        let forge = ExpiringForge {
+            store: &store,
+            other_id,
+            expired: AtomicBool::new(false),
+        };
+        let cfg = ReconcileConfig::default();
+        let rep = svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: false,
+                    network_override: Some(true),
+                    verify_only: false,
+                    open_only: true,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: false,
+                    config: &cfg,
+                    forge: &forge,
+                    git_run: None,
+                    locks: Some(&locks),
+                },
+            )
+            .unwrap();
+        assert!(rep.deadline_expired);
+        store::read(&store, |r| {
+            let map = load_backoff(r);
+            assert!(
+                map.contains_key(&other_id.0),
+                "concurrent backoff entry for other_id must be preserved: {map:?}"
+            );
+            let pr_ts = map
+                .get(&pr_id.0)
+                .expect("watchdog-cut in-flight network probe must record backoff");
+            assert!(
+                pr_ts.as_str() > "2026-12-19T12:00:00Z",
+                "backoff timestamp must reflect failure clock time, not run start: {pr_ts}"
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        // 3. T6 + T7: isolated local store with one missing file (parent `/tmp` exists).
+        fs.dir("/tmp");
+        let local_store = InMemoryStore::new();
+        let local_svc = Services {
+            store: &local_store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+        let locked_file_id = store::write(&local_store, |tx| {
+            tx.insert_object(&NewObject {
+                type_key: "file".to_owned(),
+                subtype: None,
+                locator_key: "file:/tmp/busy-lock.txt".to_owned(),
+                locator_json: json!({ "path": "/tmp/busy-lock.txt" }).to_string(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "test".to_owned(),
+                now: "2026-12-18T00:00:00Z".to_owned(),
+            })
+        })
+        .unwrap();
+
+        // 3a. T6: busy object lock on deferred local item must NOT stamp `META_LAST_LOCAL_AT`.
+        let _busy = locks
+            .try_lock(LockName::Object(locked_file_id), LockMode::Exclusive)
+            .unwrap()
+            .expect("hold object lock");
+        let rep_busy = local_svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: false,
+                    network_override: Some(false),
+                    verify_only: false,
+                    open_only: true,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: false,
+                    config: &cfg,
+                    forge: &noop_forge,
+                    git_run: None,
+                    locks: Some(&locks),
+                },
+            )
+            .unwrap();
+        assert!(rep_busy.reconciled_open.is_empty());
+        assert!(rep_busy.open_skipped >= 1);
+        store::read(&local_store, |r| {
+            assert!(
+                r.meta_get(META_LAST_LOCAL_AT)?.is_none(),
+                "busy deferred local lock must not stamp META_LAST_LOCAL_AT"
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        // 3b. T7: watchdog expiry right before deferred local reprobe skips commit,
+        //     sets `deadline_expired = true`, and does NOT stamp `META_LAST_LOCAL_AT`.
+        struct ExpireOnDeferredForge(AtomicI64);
+        impl ForgePort for ExpireOnDeferredForge {
+            fn pr_state(&self, _url: &str) -> std::io::Result<PrState> {
+                Ok(PrState::Open)
+            }
+            fn expired(&self) -> bool {
+                // Pass 2 calls `expired()` twice for the single local object (before & after probe);
+                // flip expired on the 3rd call (inside the deferred_local loop).
+                self.0.fetch_add(1, Ordering::SeqCst) >= 2
+            }
+        }
+        drop(_busy);
+        let exp_def_forge = ExpireOnDeferredForge(AtomicI64::new(0));
+        let rep_exp_def = local_svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: false,
+                    network_override: Some(false),
+                    verify_only: false,
+                    open_only: true,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: false,
+                    config: &cfg,
+                    forge: &exp_def_forge,
+                    git_run: None,
+                    locks: Some(&locks),
+                },
+            )
+            .unwrap();
+        assert!(
+            rep_exp_def.deadline_expired,
+            "expiry inside deferred_local must set deadline_expired"
+        );
+        assert!(
+            rep_exp_def.reconciled_open.is_empty(),
+            "expired deferred_local must not commit gone"
+        );
+        store::read(&local_store, |r| {
+            assert!(
+                r.meta_get(META_LAST_LOCAL_AT)?.is_none(),
+                "expired deferred_local must not stamp META_LAST_LOCAL_AT"
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        // Once unlocked and unexpired, local reconcile completes and stamps `META_LAST_LOCAL_AT`.
+        let rep_done = local_svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: false,
+                    network_override: Some(false),
+                    verify_only: false,
+                    open_only: true,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: false,
+                    config: &cfg,
+                    forge: &noop_forge,
+                    git_run: None,
+                    locks: Some(&locks),
+                },
+            )
+            .unwrap();
+        assert_eq!(rep_done.reconciled_open.len(), 1);
+        store::read(&local_store, |r| {
+            assert!(
+                r.meta_get(META_LAST_LOCAL_AT)?.is_some(),
+                "completed deferred local scan must stamp META_LAST_LOCAL_AT"
+            );
             Ok(())
         })
         .unwrap();
