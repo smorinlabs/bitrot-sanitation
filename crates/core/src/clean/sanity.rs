@@ -50,6 +50,10 @@ pub struct SanityContext {
     pub(crate) dry_run_assumed_removed: Vec<PathBuf>,
 }
 
+/// Maximum number of escaping-symlink paths kept in `BROT506:escaping-symlink`
+/// refusal evidence before appending `(+ N more)`.
+const MAX_ESCAPING_EVIDENCE: usize = 10;
+
 /// What steps 6a–6d found for one plan.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SanityReport {
@@ -63,6 +67,9 @@ pub struct SanityReport {
     /// Earlier batch worktrees whose `objects/info/alternates` borrow from
     /// nested repos here, assumed removed during a `--dry-run` batch preview.
     pub assumed_batch_borrowers: Vec<PathBuf>,
+    /// Informational notes from stage 6 (for example, escaping symlinks inside
+    /// gitignored worktree directories whose targets are untouched).
+    pub notes: Vec<String>,
 }
 
 /// One independent Stage 6d denial collected before grouping/formatting.
@@ -407,6 +414,7 @@ fn evaluate_manifests(
         .collect();
     let mut report = SanityReport::default();
     let mut escaping = Vec::new();
+    let mut ignored_escaping = Vec::new();
     let mut ignored_repos: Vec<NestedRepo> = Vec::new();
     let mut dir_nested_repos: Vec<NestedRepo> = Vec::new();
     let mut realpath_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
@@ -480,7 +488,14 @@ fn evaluate_manifests(
                     report.assumed_batch_borrowers.push(b);
                 }
             }
-            escaping.extend(escaping_links(root, m, ports)?);
+            let ignored_exact = match &eligibility {
+                RootEligibility::LiveWorktree { ignored_exact, .. } => Some(*ignored_exact),
+                RootEligibility::ReversibleDirectory | RootEligibility::None => None,
+            };
+            let (root_escaping, root_ignored_escaping) =
+                escaping_links(root, m, ports, ignored_exact)?;
+            escaping.extend(root_escaping);
+            ignored_escaping.extend(root_ignored_escaping);
         }
         report.manifests.push((root_path, manifest));
     }
@@ -488,15 +503,38 @@ fn evaluate_manifests(
     if !denials.is_empty() {
         return Err(format_denials(&denials));
     }
+    if !ignored_escaping.is_empty() {
+        let n = ignored_escaping.len();
+        let shown: Vec<&str> = ignored_escaping
+            .iter()
+            .take(3)
+            .map(String::as_str)
+            .collect();
+        let extra = n.saturating_sub(shown.len());
+        let sample = if extra > 0 {
+            format!("{}, (+ {extra} more)", shown.join(", "))
+        } else {
+            shown.join(", ")
+        };
+        let noun = if n == 1 {
+            "escaping symlink"
+        } else {
+            "escaping symlinks"
+        };
+        report.notes.push(format!(
+            "{n} {noun} inside gitignored worktree directories will be unlinked \
+             (targets untouched): {sample}"
+        ));
+    }
     if !escaping.is_empty() {
+        let total = escaping.len();
         let mut r = Refusal::new(
             RefusalKey::EscapingSymlink,
             format!(
-                "{} symlink(s) point outside the root; the links are removed, never their targets",
-                escaping.len()
+                "{total} symlink(s) point outside the root; the links are removed, never their targets"
             ),
         );
-        r.evidence = escaping;
+        r.evidence = cap_evidence(escaping, MAX_ESCAPING_EVIDENCE);
         report.refusals.push(r);
     }
     ignored_repos.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then(a.path.cmp(&b.path)));
@@ -655,6 +693,21 @@ fn check_entries(
             *bare_masks.entry(parent).or_insert(0) |= bit;
         }
     }
+    // Only treat `.git` directories with git directory structure (`HEAD` file,
+    // `objects/` dir, `refs/` dir) as repository roots/metadata, matching
+    // `deny::is_git_dir` and bare-repo checks. Empty `.git` marker directories
+    // (for example `target/tmp/sandbox/.git` test ceilings) are plain dirs.
+    let mut real_dot_git = HashSet::new();
+    for &d in &dot_git_dirs {
+        if bare_masks.get(d).copied() == Some(7) && is_git_dir(fs, &root.path.join(d))? {
+            real_dot_git.insert(d);
+        }
+    }
+    dot_git_dirs = real_dot_git;
+    dot_git_parents.retain(|_, children| {
+        children.retain(|d| dot_git_dirs.contains(d));
+        !children.is_empty()
+    });
 
     // 1. Non-repository deny rules on EVERY walked entry (even inside `.git/**`
     //    or nested repos), so independent `deny.prefixes`, `deny.paths`, loaded
@@ -832,7 +885,8 @@ fn check_entries(
                 let exact_dot_git = fs
                     .lstat(&dir.join(".git"))
                     .map_err(|err| io(&dir.join(".git"), &err))?
-                    == Some(FileKind::Dir);
+                    == Some(FileKind::Dir)
+                    && is_git_dir(fs, &dir.join(".git"))?;
                 let unambiguous_exact = exact_dot_git
                     && git_children.len() == 1
                     && git_children[0].file_name() == Some(OsStr::new(".git"));
@@ -1104,14 +1158,32 @@ fn check_entries(
     Ok((nested_out, assumed_borrowers))
 }
 
+/// Cap evidence lists to `limit` items, appending `(+ N more)` when truncated.
+fn cap_evidence(mut items: Vec<String>, limit: usize) -> Vec<String> {
+    if items.len() > limit {
+        let extra = items.len() - limit;
+        items.truncate(limit);
+        items.push(format!("(+ {extra} more)"));
+    }
+    items
+}
+
 /// Step 6b: the symlinks of a recursive root whose targets lie outside it.
+///
+/// For live worktrees (`ignored_exact.is_some()`), escaping symlinks whose
+/// parent directory lies inside a gitignored directory (for example
+/// `.venv/bin/python -> /usr/bin/python3`) are returned in the second vector
+/// so stage 6 surfaces them in `SanityReport.notes` instead of blocking on
+/// `BROT506:escaping-symlink`. All non-ignored worktree symlinks and every
+/// directory-plan symlink stay in the first vector (`BROT506:escaping-symlink`).
 fn escaping_links(
     root: &Root,
     manifest: &WalkManifest,
     ports: &CheckPorts<'_>,
-) -> Result<Vec<String>, BrotError> {
+    ignored_exact: Option<&[Vec<u8>]>,
+) -> Result<(Vec<String>, Vec<String>), BrotError> {
     if manifest.root().map(|r| r.stat.kind) != Some(FileKind::Dir) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let fs = ports.local.fs;
     // "Inside the root's tree" is decided exactly, because "inside" lets
@@ -1130,6 +1202,7 @@ fn escaping_links(
         .collect();
     let under = |p: &Path| inside.iter().any(|i| p.starts_with(i));
     let mut out = Vec::new();
+    let mut ignored_out = Vec::new();
     for e in &manifest.entries {
         let Some(target) = &e.link_target else {
             continue;
@@ -1147,14 +1220,21 @@ fn escaping_links(
             Err(_) => false,
         };
         if !within {
-            out.push(format!(
-                "{} -> {}",
-                link.display(),
-                Path::new(target).display()
-            ));
+            let entry = format!("{} -> {}", link.display(), Path::new(target).display());
+            let in_ignored_dir = ignored_exact.is_some_and(|ig| {
+                e.rel
+                    .parent()
+                    .and_then(|parent| enclosing_ignored_dir(parent, ig))
+                    .is_some()
+            });
+            if in_ignored_dir {
+                ignored_out.push(entry);
+            } else {
+                out.push(entry);
+            }
         }
     }
-    Ok(out)
+    Ok((out, ignored_out))
 }
 
 #[cfg(test)]
@@ -1534,10 +1614,14 @@ mod tests {
     #[test]
     fn ts03_deny_entries_refuse_roots_and_entries() {
         let w = World::new();
-        w.fs.dir("/Users/s/c/app/.git/objects")
+        w.fs.file("/Users/s/c/app/.git/HEAD")
+            .dir("/Users/s/c/app/.git/objects")
+            .dir("/Users/s/c/app/.git/refs")
             .dir("/Users/s/tmp/job/.brot")
             .dir("/Users/s/tmp/q/.brot-quarantine-501")
-            .dir("/Users/s/tmp/holds/app/.git");
+            .file("/Users/s/tmp/holds/app/.git/HEAD")
+            .dir("/Users/s/tmp/holds/app/.git/objects")
+            .dir("/Users/s/tmp/holds/app/.git/refs");
         for root in [
             "/Users/s",
             "/Users/s/c/app",
@@ -1623,13 +1707,15 @@ mod tests {
     fn ts03_unprotecting_a_repository_root_lets_its_clean_through() {
         let w = World::new();
         w.fs.write("/Users/s/c/old-clone/.git/HEAD", b"ref")
+            .dir("/Users/s/c/old-clone/.git/objects")
+            .dir("/Users/s/c/old-clone/.git/refs")
             .file("/Users/s/c/old-clone/README");
         let p = plan(&["/Users/s/c/old-clone"]);
         assert_eq!(code(w.run(&p)), ErrorCode::DenyList);
         let mut c = Config::default();
         c.deny.unprotect = vec!["/Users/s/c/old-clone".into()];
         let r = w.run_with(&p, &c).unwrap();
-        assert_eq!(r.manifests[0].1.as_ref().unwrap().entries.len(), 4);
+        assert_eq!(r.manifests[0].1.as_ref().unwrap().entries.len(), 6);
     }
 
     /// P05-TS03: a root that is a mount point, a tree with a mounted
@@ -1757,6 +1843,7 @@ mod tests {
             .file("/Users/s/tmp/wt/repo-a/secret/key")
             .dir("/Users/s/tmp/wt/repo-a/.brot-quarantine-501/item")
             .dir("/Users/s/tmp/wt/repo-b/.git/objects")
+            .dir("/Users/s/tmp/wt/repo-b/.git/refs")
             .file("/Users/s/tmp/wt/repo-b/.git/HEAD");
         w.git.repo(FakeRepo {
             common_dir: PathBuf::from("/Users/s/c/app/.git"),
@@ -1825,6 +1912,7 @@ mod tests {
             .file("/Users/s/tmp/wt/.git");
         for i in 0..25 {
             w.fs.dir(format!("/Users/s/tmp/wt/r{i:02}/.git/objects"))
+                .dir(format!("/Users/s/tmp/wt/r{i:02}/.git/refs"))
                 .file(format!("/Users/s/tmp/wt/r{i:02}/.git/HEAD"));
         }
         w.git.repo(FakeRepo {
@@ -2318,5 +2406,92 @@ mod tests {
         assert_eq!(details2.total, 2, "{details2:?}\nmsg: {}", e2.message);
         assert!(details2.reasons.contains(&"configured-path".to_owned()));
         assert!(details2.reasons.contains(&"protected-prefix".to_owned()));
+    }
+
+    /// Empty or partial `.git/` marker directories (such as a test-sandbox
+    /// ceiling `target/tmp/sandbox/.git`) are not real git directories and
+    /// must not trigger `BROT505` or `BROT506:*`.
+    #[test]
+    fn empty_dot_git_marker_dir_is_not_treated_as_a_repository() {
+        let w = World::new();
+        w.fs.dir("/Users/s/tmp/tree/target/tmp/sandbox/.git")
+            .dir("/Users/s/tmp/tree/partial/.git/objects")
+            .file("/Users/s/tmp/tree/README.md");
+        let r = w.run(&plan(&["/Users/s/tmp/tree"])).unwrap();
+        assert!(r.refusals.is_empty(), "{r:?}");
+        assert!(r.nested_repos.is_empty(), "{r:?}");
+        assert!(w.run(&hard_plan(&["/Users/s/tmp/tree"])).is_ok());
+
+        // Real git directory inside the empty `.git/` marker is still caught.
+        w.fs.file("/Users/s/tmp/tree/target/tmp/sandbox/.git/inner/.git/HEAD")
+            .dir("/Users/s/tmp/tree/target/tmp/sandbox/.git/inner/.git/objects")
+            .dir("/Users/s/tmp/tree/target/tmp/sandbox/.git/inner/.git/refs");
+        assert_eq!(
+            code(w.run(&hard_plan(&["/Users/s/tmp/tree"]))),
+            ErrorCode::DenyList
+        );
+    }
+
+    /// Option 2: escaping symlinks strictly inside gitignored directories of a
+    /// live worktree (e.g. `.venv/bin/python -> /usr/bin/python3`) are surfaced
+    /// in `SanityReport.notes` instead of `BROT506:escaping-symlink`, while
+    /// non-ignored worktree symlinks, symlinks at the ignored name itself, and
+    /// directory plans keep `BROT506:escaping-symlink` (evidence capped at 10).
+    #[test]
+    fn ignored_worktree_escaping_symlinks_are_noted_not_refused() {
+        let w = World::new();
+        w.fs.file("/usr/bin/python3")
+            .dir("/Users/s/c/app/.git/worktrees/wt")
+            .file("/Users/s/c/app/.git/worktrees/wt/commondir")
+            .dir("/Users/s/tmp/wt")
+            .file("/Users/s/tmp/wt/.git")
+            .dir("/Users/s/tmp/wt/.venv/bin")
+            .symlink("/Users/s/tmp/wt/.venv/bin/python", "/usr/bin/python3")
+            .symlink("/Users/s/tmp/wt/.venv/bin/python3", "python")
+            .symlink("/Users/s/tmp/wt/.venv/bin/python3.12", "python")
+            .symlink("/Users/s/tmp/wt/.venv/bin/py", "python");
+        w.git.repo(FakeRepo {
+            common_dir: PathBuf::from("/Users/s/c/app/.git"),
+            worktrees: vec![
+                PathBuf::from("/Users/s/c/app"),
+                PathBuf::from("/Users/s/tmp/wt"),
+            ],
+            ..FakeRepo::default()
+        });
+
+        // 1. Live worktree with `.venv/` ignored: zero refusals, one summary note.
+        let p = ignored_worktree_plan("/Users/s/tmp/wt", &[b".venv/"]);
+        let r = w.run(&p).unwrap();
+        assert!(r.refusals.is_empty(), "{:?}", r.refusals);
+        assert_eq!(r.notes.len(), 1, "{:?}", r.notes);
+        assert!(r.notes[0].contains("4 escaping symlinks"), "{}", r.notes[0]);
+        assert!(r.notes[0].contains("(+ 1 more)"), "{}", r.notes[0]);
+
+        // 2. Directory plan on the same tree still refuses with BROT506:escaping-symlink.
+        w.fs.dir("/Users/s/tmp/plain/.venv/bin")
+            .symlink("/Users/s/tmp/plain/.venv/bin/python", "/usr/bin/python3");
+        let dir_r = w.run(&plan(&["/Users/s/tmp/plain"])).unwrap();
+        assert_eq!(dir_r.refusals.len(), 1);
+        assert_eq!(dir_r.refusals[0].key, RefusalKey::EscapingSymlink);
+        assert!(dir_r.notes.is_empty());
+
+        // 3. A non-ignored escaping symlink in the same worktree still refuses,
+        //    and a symlink at an ignored name itself (not inside it) still refuses.
+        w.fs.symlink("/Users/s/tmp/wt/tracked-link", "/usr/bin/python3")
+            .symlink("/Users/s/tmp/wt/top-ignored", "/usr/bin/python3");
+        let p2 = ignored_worktree_plan("/Users/s/tmp/wt", &[b".venv/", b"top-ignored/"]);
+        let r2 = w.run(&p2).unwrap();
+        assert_eq!(r2.refusals.len(), 1);
+        assert_eq!(r2.refusals[0].key, RefusalKey::EscapingSymlink);
+        assert_eq!(r2.refusals[0].evidence.len(), 2, "{:?}", r2.refusals[0]);
+        assert_eq!(r2.notes.len(), 1);
+
+        // 4. Evidence caps at MAX_ESCAPING_EVIDENCE + `(+ N more)`.
+        for i in 0..12 {
+            w.fs.symlink(format!("/Users/s/tmp/wt/link-{i:02}"), "/usr/bin/python3");
+        }
+        let r3 = w.run(&p2).unwrap();
+        assert_eq!(r3.refusals[0].evidence.len(), MAX_ESCAPING_EVIDENCE + 1);
+        assert_eq!(r3.refusals[0].evidence.last().unwrap(), "(+ 4 more)");
     }
 }

@@ -105,7 +105,9 @@ fn p22_ts02_dry_run_reports_risk_classes_and_effective_policy() {
     let custom_id = register_custom(&s, "job-soft");
     // A primary git repo root: always deny-listed (`BROT505`, `hard-stop`).
     let repo = s.dir.join("work/primary-repo");
-    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join(".git/objects")).unwrap();
+    std::fs::create_dir_all(repo.join(".git/refs")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     let out = agent(
         &s,
         &[
@@ -381,7 +383,9 @@ fn p22_ts03_auto_low_risk_and_direct_enforcement() {
 
     // Primary repo root for hard-stop test under `direct`.
     let repo = s.dir.join("work/repo");
-    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join(".git/objects")).unwrap();
+    std::fs::create_dir_all(repo.join(".git/refs")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     let out = agent(
         &s,
         &[

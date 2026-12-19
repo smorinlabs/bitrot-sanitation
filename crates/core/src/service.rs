@@ -1260,26 +1260,67 @@ impl Services<'_> {
         id: ObjectId,
         keep: bool,
     ) -> Result<ObjectSummary, BrotError> {
-        require_explicit(caller, "validate", id)?;
+        let mut out = self.object_validate_many(caller, &[id], keep)?;
+        out.pop()
+            .ok_or_else(|| BrotError::new(ErrorCode::Unexpected, "missing validated object"))
+    }
+
+    /// `object validate <id>...` (FR-OBJ-5b): clear `needs_validation` for one
+    /// or more objects atomically in a single transaction, deduplicating repeat
+    /// IDs while preserving first-seen order.
+    ///
+    /// # Errors
+    /// `BROT201` if `ids` is empty; `BROT402` for a `hook` or `unattributed`
+    /// caller; `BROT301`; `BROT508` for a `cleaning` object; `BROT503` for
+    /// `--keep` on an object that is not `active`, `blocked`, or `ready`;
+    /// storage failure.
+    pub fn object_validate_many(
+        &self,
+        caller: &Caller,
+        ids: &[ObjectId],
+        keep: bool,
+    ) -> Result<Vec<ObjectSummary>, BrotError> {
+        let Some(&first) = ids.first() else {
+            return Err(usage("object validate requires at least one object ID"));
+        };
+        require_explicit(caller, "validate", first)?;
+        let mut unique = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
         let now = self.now();
         store::write(self.store, |tx| {
-            let current = require_object(tx, id)?.status;
-            if keep {
-                refuse_transition(current, pinnable(current), "validate --keep", id)?;
-            } else {
-                refuse_cleaning(current, "validate", id)?;
+            let mut summaries = Vec::with_capacity(unique.len());
+            let mut actor = None;
+            for &id in &unique {
+                let current = require_object(tx, id)?.status;
+                if keep {
+                    refuse_transition(current, pinnable(current), "validate --keep", id)?;
+                } else {
+                    refuse_cleaning(current, "validate", id)?;
+                }
+                let act = match actor {
+                    Some(a) => a,
+                    None => {
+                        let a = self.actor(tx, caller, &now)?;
+                        actor = Some(a);
+                        a
+                    }
+                };
+                self.log(
+                    tx,
+                    act,
+                    Action::Validate,
+                    Some(id),
+                    &json!({"keep": keep}),
+                    &now,
+                )?;
+                let requested = keep.then_some((Status::Keep, "validated: keep"));
+                summaries.push(Self::refresh(tx, id, requested, Some(false), false, &now)?);
             }
-            let actor = self.actor(tx, caller, &now)?;
-            self.log(
-                tx,
-                actor,
-                Action::Validate,
-                Some(id),
-                &json!({"keep": keep}),
-                &now,
-            )?;
-            let requested = keep.then_some((Status::Keep, "validated: keep"));
-            Self::refresh(tx, id, requested, Some(false), false, &now)
+            Ok(summaries)
         })
     }
 
