@@ -172,17 +172,18 @@ brot doctor --fix
 
 The canonical agent workflow guide ships inside the `brot` binary with built-in progressive disclosure (`brot skill view`, `brot skill list`, `brot skill view <topic>`), and the companion `brot` skill is a thin wrapper pointing at it—so upgrading `brot` keeps agent guidance automatically up to date without plugin re-trust churn.
 
-**Option A — One-command CLI setup (direct stubs + hooks where no plugin is installed):**
+**Option A — One-command CLI setup (direct stubs + hooks where no plugin or existing hook covers that harness):**
 
 ```sh
-brot skill status                # inspect per-harness plugin vs. direct status
-brot skill install --dry-run     # preview planned changes
-brot skill install               # install thin SKILL.md stubs + clean direct hooks (hands off Muse hooks to native plugin)
-# Or skill stubs only (no hooks):
+brot skill status                        # inspect per-harness plugin vs. direct status
+brot skill install --dry-run             # preview planned changes
+brot skill install                       # install thin SKILL.md stubs + clean direct hooks (hands off Muse hooks to native plugin)
+# Or target one harness / install skill stubs only:
+brot skill install --harness opencode
 brot skill install --skill-only
 ```
 
-**Option B — Marketplace plugin bundle (Hooks + Skill):** Install the plugin from [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill) (`brot skill install` detects installed plugins and skips them automatically):
+**Option B — Marketplace plugin bundle (Hooks + Skill):** Install the plugin from [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill) (`brot skill install` detects installed plugins, Mode C symlinks, and custom hooks and skips them automatically):
 
 ```sh
 # Claude Code

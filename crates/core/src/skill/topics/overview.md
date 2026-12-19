@@ -8,16 +8,19 @@ handle judgment: registering what hooks miss, validating captures, managing
 blockers and `[clean] policy`, running reversible clean/restore, and writing the
 end-of-session report.
 
-> **NEVER DELETE A TRACKED OBJECT EXCEPT THROUGH `brot object clean`.** No raw
-> `rm`, `git worktree remove`, `git branch -D`, `gh pr close`, or cloud delete
-> for anything `brot` tracks. Register untracked objects first, then clean
-> through `brot` — no exceptions.
+> **NEVER RAW-DELETE A TRACKED OBJECT.** Use `brot object clean` for every local
+> or Git object (for cloud objects, run only the user-approved printed delete
+> command, then `brot object mark-cleaned`). Register untracked items first.
 
 ## Core rules
 
-- **Dry run first:** Always run `brot object clean <obj> --dry-run` (or `-o json`)
-  and read `effective_policy`, `risk_class`, `mode`, `restore_command`, and every
-  refusal before cleaning.
+- **Verify hooks on first use:** Check the `Harness hooks` line above and, after
+  creating a tracked artifact, confirm `brot object list -o json` recorded it.
+  If hooks are missing or silent, load `brot skill view degraded-modes` and
+  report each cause once per session.
+- **Dry run first:** Always run `brot object clean <obj> --dry-run -o json`
+  (`-o json` selects output format only and never replaces `--dry-run`). Read
+  `effective_policy`, `risk_class`, `mode`, `restore_command`, and `refusals[]`.
 - **Follow `[clean] policy`:** Under `confirm-each`, `confirm-batch`, or
   `auto-low-risk` on a `soft-risk` item, show the dry-run plan, get explicit user
   approval, and pass `--on-behalf-of user --yes`. Never pass `--on-behalf-of user`
@@ -52,8 +55,8 @@ For exact flags and live state, use Layer 3 CLI introspection instead of guessin
 
 | Thought | Reality |
 |---|---|
-| "It's just a scratch file, `rm` is fine" | If tracked, `rm` skips safety checks, leaves stale state, and trips `[guard]`. Clean through `brot object clean`. |
-| "The hook probably registered it" | Hooks fail silently. Check with `brot object list` and see `brot skill view degraded-modes`. |
+| "It's just a scratch file, `rm` is fine" | If tracked, `rm` skips safety checks, leaves stale state, and trips `[guard]` when enabled. Clean through `brot object clean`. |
+| "The hook probably registered it" | Hooks fail silently. Verify with `brot object list` and see `brot skill view degraded-modes`. |
 | "Dry run looks fine, pass `--on-behalf-of user --yes`" | Check `effective_policy` and `risk_class`. Only explicit user confirmation authorizes `--on-behalf-of user --yes`. |
 | "A hard stop, I'll pass `--force-agent`" | Hard stops cannot be bypassed under any policy, and `--force-agent` requires explicit user instruction as `--reason`. |
 | "This orphaned worktree is dead, clean it" | Ask first and adopt it (`brot object adopt <obj>`) before cleaning. |

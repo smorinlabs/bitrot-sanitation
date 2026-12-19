@@ -1,30 +1,31 @@
 //! `brot skill view|list|status|install|uninstall` front end.
 //!
-//! Dispatched before opening SQLite (and with fail-open config loading on
-//! `view`) so reading or installing the built-in agent guide never creates or
-//! migrates a database and keeps working even if a user's config is broken.
+//! Dispatched before opening SQLite read-write (and with fail-open config
+//! loading on `view`) so reading or installing the built-in agent guide never
+//! creates, migrates, or checkpoints `brot.db` and keeps working even if a
+//! user's config is broken.
 
 use std::io::{self, Write};
 
 use bitrot_sanitation_core::config::Config;
 use bitrot_sanitation_core::context::{Caller, SessionRef};
 use bitrot_sanitation_core::harness_config::{Declaration, Trust};
-use bitrot_sanitation_core::model::Harness;
+use bitrot_sanitation_core::model::{Action, Harness};
 use bitrot_sanitation_core::skill::catalog::{
     LiveEnvironmentSummary, OVERVIEW_MD, STUB_VERSION, TOPICS, TopicSummary, find_topic,
     render_all_static, render_overview_with_live_header, suggest_topic,
 };
 use bitrot_sanitation_core::skill::install::{
-    ActionOutcome, HarnessSkillStatus, InstallOptions, ItemStatus, SkillAction,
-    SkillMutationReport, SkillStatusReport, UninstallOptions, foreign_paths_requiring_consent,
-    install as run_install, status as run_status, uninstall as run_uninstall,
+    ActionOutcome, ConsentItem, ExitDecision, HarnessSkillStatus, InstallOptions, ItemStatus,
+    SkillAction, SkillMutationReport, SkillStatusReport, UninstallOptions, execute_plan,
+    plan_install, plan_uninstall, status as run_status,
 };
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::commands::{SkillCmd, SkillHarnessArg};
-use crate::render::{Rendered, ReportedExit, json_line, row};
+use crate::render::{Rendered, ReportedExit, json_line, row, safe_text};
 use crate::{Runtime, UnmigratedStore};
 
 /// Rendered payload for `brot skill view [<topic>] [--all] [--static]`.
@@ -59,7 +60,7 @@ pub struct SkillListPayload {
     pub topics: Vec<TopicSummary>,
 }
 
-/// Execute `brot skill …` before SQLite open or fatal config validation.
+/// Execute `brot skill …` before read-write SQLite open or fatal config load.
 pub(crate) fn run(
     cmd: &SkillCmd,
     rt: &Runtime<'_>,
@@ -72,89 +73,14 @@ pub(crate) fn run(
             topic,
             all,
             static_only,
-        } => {
-            let topics: Vec<TopicSummary> = TOPICS.iter().map(TopicSummary::from).collect();
-            let capabilities = rt.info.capabilities.to_vec();
-            let version = rt.info.version.to_owned();
-
-            if let Some(slug) = topic {
-                let Some(spec) = find_topic(slug) else {
-                    let mut err = BrotError::new(
-                        ErrorCode::NotFound,
-                        format!("unknown skill topic '{slug}'"),
-                    );
-                    if let Some(suggestion) = suggest_topic(slug) {
-                        err = err.with_hint(format!(
-                            "did you mean '{suggestion}'? Run 'brot skill list' to see all topics"
-                        ));
-                    } else {
-                        err = err.with_hint("run 'brot skill list' to see all topics");
-                    }
-                    return Err(err);
-                };
-                return Ok(Rendered::SkillView(Box::new(SkillViewPayload {
-                    version,
-                    stub_version: STUB_VERSION,
-                    capabilities,
-                    mode: "topic",
-                    topic: Some(spec.slug),
-                    environment: None,
-                    topics,
-                    content: spec.body.to_owned(),
-                })));
-            }
-
-            if *all {
-                let environment = if *static_only {
-                    None
-                } else {
-                    Some(probe_environment(rt, caller, explicit_config))
-                };
-                let content = match &environment {
-                    Some(env) => {
-                        let mut full = render_overview_with_live_header(env);
-                        full = full.trim_end().to_owned();
-                        for spec in TOPICS {
-                            full.push_str("\n\n---\n\n");
-                            full.push_str(spec.body.trim_end());
-                        }
-                        full.push('\n');
-                        full
-                    }
-                    None => render_all_static(),
-                };
-                return Ok(Rendered::SkillView(Box::new(SkillViewPayload {
-                    version,
-                    stub_version: STUB_VERSION,
-                    capabilities,
-                    mode: "all",
-                    topic: None,
-                    environment,
-                    topics,
-                    content,
-                })));
-            }
-
-            let environment = if *static_only {
-                None
-            } else {
-                Some(probe_environment(rt, caller, explicit_config))
-            };
-            let content = match &environment {
-                Some(env) => render_overview_with_live_header(env),
-                None => OVERVIEW_MD.to_owned(),
-            };
-            Ok(Rendered::SkillView(Box::new(SkillViewPayload {
-                version,
-                stub_version: STUB_VERSION,
-                capabilities,
-                mode: "overview",
-                topic: None,
-                environment,
-                topics,
-                content,
-            })))
-        }
+        } => run_view(
+            topic.as_deref(),
+            *all,
+            *static_only,
+            rt,
+            caller,
+            explicit_config,
+        ),
         SkillCmd::List => Ok(Rendered::SkillList(SkillListPayload {
             version: rt.info.version.to_owned(),
             topics: TOPICS.iter().map(TopicSummary::from).collect(),
@@ -179,54 +105,192 @@ pub(crate) fn run(
                 dry_run: *dry_run,
                 force: *force,
             };
-            // R8.1 / R8.2: `--force` overrides the foreign-file guard, but does
-            // not supply routine consent when replacing foreign files.
-            if *force && !*dry_run && !*yes {
-                let foreign =
-                    foreign_paths_requiring_consent(rt.skill_install, rt.harness_config, &opts);
-                if !foreign.is_empty() {
-                    if no_input || !rt.env.stdin_tty {
-                        return Err(BrotError::new(
-                            ErrorCode::ConsentUnavailable,
-                            format!(
-                                "replacing foreign file(s) requires consent: {}",
-                                foreign.join(", ")
-                            ),
-                        )
-                        .with_hint("pass --yes with --force to confirm replacing foreign files"));
-                    }
-                    let question = format!(
-                        "replace foreign file(s) not installed by brot?\n  {}\nproceed?",
-                        foreign.join("\n  ")
-                    );
-                    if !(rt.prompt)(&question)? {
-                        return Err(BrotError::new(
-                            ErrorCode::ConsentUnavailable,
-                            "declined replacing foreign file(s); nothing was changed",
-                        ));
-                    }
-                }
+            let plan = plan_install(rt.skill_install, rt.harness_config, &opts);
+            if *dry_run {
+                return finish_mutation_report(plan.into_dry_run_report());
             }
-            let report = run_install(rt.skill_install, rt.harness_config, &opts);
-            Ok(Rendered::SkillMutation(report))
+            let consent_items = plan.consent_items();
+            if !consent_items.is_empty() && !*yes {
+                // R8.1 / R8.2: replacing foreign files under `--force` NEVER
+                // proceeds silently without consent, even when non-TTY (`H5`).
+                obtain_consent(
+                    rt,
+                    &consent_items,
+                    "replace foreign or modified file(s)?",
+                    "pass --yes with --force to confirm replacing foreign files",
+                    no_input || !rt.env.stdin_tty,
+                )?;
+            }
+            let report = execute_plan(plan, rt.skill_install, rt.clean.signals);
+            finish_mutation_report(report)
         }
         SkillCmd::Uninstall {
             harness,
             project,
             skill_only,
             dry_run,
-            yes: _,
+            yes,
         } => {
-            // `uninstall` only removes files carrying brot's own ownership
-            // markers and leaves foreign files and plugins untouched, so it is
-            // safely idempotent without a destructive foreign-overwrite prompt.
             let opts = UninstallOptions {
                 harnesses: map_harnesses(harness),
                 project: *project,
                 skill_only: *skill_only,
                 dry_run: *dry_run,
             };
-            let report = run_uninstall(rt.skill_install, rt.harness_config, &opts);
+            let plan = plan_uninstall(rt.skill_install, rt.harness_config, &opts);
+            if *dry_run {
+                return finish_mutation_report(plan.into_dry_run_report());
+            }
+            let consent_items = plan.consent_items();
+            if !consent_items.is_empty() && !*yes {
+                // R8.1 / R8.2 (`H4`): destructive removals require consent on a
+                // TTY or under `--no-input` (`BROT205`); non-TTY without
+                // `--no-input` proceeds (matching `object clean` / `quarantine purge`).
+                if no_input {
+                    return Err(BrotError::new(
+                        ErrorCode::ConsentUnavailable,
+                        format!(
+                            "removing {} brot-managed item(s) requires --yes under --no-input",
+                            consent_items.len()
+                        ),
+                    )
+                    .with_hint("pass --yes to confirm removal non-interactively"));
+                }
+                if rt.env.stdin_tty {
+                    obtain_consent(
+                        rt,
+                        &consent_items,
+                        "remove CLI-installed brot skill/hook item(s)?",
+                        "pass --yes to confirm removal non-interactively",
+                        false,
+                    )?;
+                }
+            }
+            let report = execute_plan(plan, rt.skill_install, rt.clean.signals);
+            finish_mutation_report(report)
+        }
+    }
+}
+
+fn run_view(
+    topic: Option<&str>,
+    all: bool,
+    static_only: bool,
+    rt: &Runtime<'_>,
+    caller: &Caller,
+    explicit_config: Option<&std::path::Path>,
+) -> Result<Rendered, BrotError> {
+    let topics: Vec<TopicSummary> = TOPICS.iter().map(TopicSummary::from).collect();
+    let capabilities = rt.info.capabilities.to_vec();
+    let version = rt.info.version.to_owned();
+
+    if let Some(slug) = topic {
+        let Some(spec) = find_topic(slug) else {
+            let mut err =
+                BrotError::new(ErrorCode::NotFound, format!("unknown skill topic '{slug}'"));
+            if let Some(suggestion) = suggest_topic(slug) {
+                err = err.with_hint(format!(
+                    "did you mean '{suggestion}'? Run 'brot skill list' to see all topics"
+                ));
+            } else {
+                err = err.with_hint("run 'brot skill list' to see all topics");
+            }
+            return Err(err);
+        };
+        return Ok(Rendered::SkillView(Box::new(SkillViewPayload {
+            version,
+            stub_version: STUB_VERSION,
+            capabilities,
+            mode: "topic",
+            topic: Some(spec.slug),
+            environment: None,
+            topics,
+            content: spec.body.to_owned(),
+        })));
+    }
+
+    let environment = (!static_only).then(|| probe_environment(rt, caller, explicit_config));
+
+    if all {
+        let content = match &environment {
+            Some(env) => {
+                let mut full = render_overview_with_live_header(env).trim_end().to_owned();
+                for spec in TOPICS {
+                    full.push_str("\n\n---\n\n");
+                    full.push_str(spec.body.trim_end());
+                }
+                full.push('\n');
+                full
+            }
+            None => render_all_static(),
+        };
+        return Ok(Rendered::SkillView(Box::new(SkillViewPayload {
+            version,
+            stub_version: STUB_VERSION,
+            capabilities,
+            mode: "all",
+            topic: None,
+            environment,
+            topics,
+            content,
+        })));
+    }
+
+    let content = match &environment {
+        Some(env) => render_overview_with_live_header(env),
+        None => OVERVIEW_MD.to_owned(),
+    };
+    Ok(Rendered::SkillView(Box::new(SkillViewPayload {
+        version,
+        stub_version: STUB_VERSION,
+        capabilities,
+        mode: "overview",
+        topic: None,
+        environment,
+        topics,
+        content,
+    })))
+}
+
+fn obtain_consent(
+    rt: &Runtime<'_>,
+    items: &[ConsentItem],
+    heading: &str,
+    hint: &str,
+    cannot_prompt: bool,
+) -> Result<(), BrotError> {
+    let safe_paths: Vec<String> = items.iter().map(|i| safe_text(&i.path)).collect();
+    if cannot_prompt {
+        return Err(BrotError::new(
+            ErrorCode::ConsentUnavailable,
+            format!("confirmation required for: {}", safe_paths.join(", ")),
+        )
+        .with_hint(hint));
+    }
+    let lines: Vec<String> = items
+        .iter()
+        .map(|i| format!("  {} ({})", safe_text(&i.path), safe_text(&i.detail)))
+        .collect();
+    let question = format!("{heading}\n{}\nproceed?", lines.join("\n"));
+    if !(rt.prompt)(&question)? {
+        return Err(BrotError::new(
+            ErrorCode::ConsentUnavailable,
+            "declined; nothing was changed",
+        ));
+    }
+    Ok(())
+}
+
+/// Route single-target failures and signal interrupts to `Err(BrotError)` so
+/// stdout stays empty and stderr gets the standard error envelope (`H12`–`H14`).
+fn finish_mutation_report(report: SkillMutationReport) -> Result<Rendered, BrotError> {
+    match report.exit_decision() {
+        ExitDecision::Interrupted(sig) => Err(BrotError::new(
+            sig,
+            "interrupted by signal; remaining skill changes skipped",
+        )),
+        ExitDecision::SingleFailure(err) => Err(err),
+        ExitDecision::Success | ExitDecision::BatchFailure { .. } => {
             Ok(Rendered::SkillMutation(report))
         }
     }
@@ -245,20 +309,41 @@ fn probe_environment(
     explicit_config: Option<&std::path::Path>,
 ) -> LiveEnvironmentSummary {
     let cfg_res = (rt.load_config)(explicit_config, rt.env.cwd.as_deref());
-    let (config_status, config_warning, clean_policy, delete_mode, guard_mode) = match cfg_res {
-        Ok(cfg) => extract_config_fields(&cfg),
-        Err(err) => (
-            "invalid".to_owned(),
-            Some(format!("{} — run 'brot config validate'", err.message)),
-            None,
-            None,
-            None,
-        ),
-    };
+    let (config_status, config_warning, clean_policy, delete_mode, delete_mode_by_type, guard_mode) =
+        match cfg_res {
+            Ok(cfg) => extract_config_fields(&cfg),
+            Err(err) => (
+                "invalid".to_owned(),
+                // M1: fixed code-only diagnostic; never echo untrusted raw TOML values.
+                Some(format!("{} — run 'brot config validate'", err.code)),
+                None,
+                None,
+                Vec::new(),
+                None,
+            ),
+        };
 
+    // H8: strictly read-only probe (`open_read_only`), never checkpoints WAL or
+    // writes to SQLite, and verifies the registry tables exist.
     let facts = (rt.database_facts)();
-    let (db_status, db_note) = match (rt.open_unmigrated)() {
-        Ok(UnmigratedStore::Current(_)) => ("ready".to_owned(), None),
+    let (db_status, db_note) = match (rt.open_read_only)() {
+        Ok(UnmigratedStore::Current(store)) => {
+            match bitrot_sanitation_core::store::read(&*store, |tx| {
+                tx.machine_id()?;
+                tx.object_by_locator("branch", "")?;
+                tx.newest_action(Action::Register)?;
+                Ok(())
+            }) {
+                Ok(()) => ("ready".to_owned(), None),
+                Err(err) => (
+                    "unreadable".to_owned(),
+                    Some(format!(
+                        "{} — database schema incomplete; run 'brot doctor'",
+                        err.code
+                    )),
+                ),
+            }
+        }
         Ok(UnmigratedStore::Missing) => (
             "missing".to_owned(),
             Some(
@@ -268,11 +353,14 @@ fn probe_environment(
         Ok(UnmigratedStore::Behind(v)) => (
             "behind".to_owned(),
             Some(format!(
-                "schema v{v} < v{}; run 'brot doctor --fix' to migrate",
+                "schema v{v} < v{}; run 'brot doctor' then 'brot doctor --fix' to migrate",
                 facts.latest
             )),
         ),
-        Err(err) => ("unreadable".to_owned(), Some(err.message)),
+        Err(err) => (
+            "unreadable".to_owned(),
+            Some(format!("{} — run 'brot doctor'", err.code)),
+        ),
     };
 
     let current_harness = detect_current_harness(rt, caller);
@@ -287,10 +375,17 @@ fn probe_environment(
 
     LiveEnvironmentSummary {
         version: rt.info.version.to_owned(),
+        capabilities: rt
+            .info
+            .capabilities
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
         config_status,
         config_warning,
         clean_policy,
         delete_mode,
+        delete_mode_by_type,
         guard_mode,
         db_status,
         db_note,
@@ -299,25 +394,34 @@ fn probe_environment(
     }
 }
 
-fn extract_config_fields(
-    cfg: &Config,
-) -> (
+type ExtractedConfig = (
     String,
     Option<String>,
     Option<String>,
     Option<String>,
+    Vec<(String, String)>,
     Option<String>,
-) {
+);
+
+fn extract_config_fields(cfg: &Config) -> ExtractedConfig {
     let guard = if !cfg.guard.enabled {
         "disabled".to_owned()
     } else {
         cfg.guard.mode.as_str().to_owned()
     };
+    let mut mode_by_type: Vec<(String, String)> = cfg
+        .delete
+        .mode_by_type
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_str().to_owned()))
+        .collect();
+    mode_by_type.sort_by(|a, b| a.0.cmp(&b.0));
     (
         "ok".to_owned(),
         None,
         Some(cfg.clean.policy.as_str().to_owned()),
         Some(cfg.delete.mode.as_str().to_owned()),
+        mode_by_type,
         Some(guard),
     )
 }
@@ -374,17 +478,25 @@ fn summarize_harness_hooks(
     }
 }
 
-/// Exit error for `brot skill install` / `uninstall` after results print (R6.3).
+/// Exit error for multi-target `brot skill install` / `uninstall` batches after
+/// results have been printed on stdout (R6.3, `H13`).
 #[must_use]
 pub(crate) fn exit_error(report: &SkillMutationReport) -> Option<ReportedExit> {
-    let error = report.first_error()?;
-    let failures = report
-        .actions
-        .iter()
-        .filter(|a| matches!(a.outcome, ActionOutcome::Conflict | ActionOutcome::Failed))
-        .count();
-    let status = if failures > 1 { Some(1) } else { None };
-    Some(ReportedExit { error, status })
+    match report.exit_decision() {
+        ExitDecision::BatchFailure { error, status } => Some(ReportedExit {
+            error,
+            status: Some(status),
+        }),
+        ExitDecision::SingleFailure(error) => Some(ReportedExit {
+            error,
+            status: None,
+        }),
+        ExitDecision::Interrupted(sig) => Some(ReportedExit {
+            error: BrotError::new(sig, "interrupted by signal"),
+            status: None,
+        }),
+        ExitDecision::Success => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -398,6 +510,7 @@ pub(crate) fn view_table(v: &SkillViewPayload, out: &mut dyn Write) -> io::Resul
 pub(crate) fn list_table(v: &SkillListPayload, out: &mut dyn Write) -> io::Result<()> {
     for t in &v.topics {
         row!(out, "{:<16}  {}", t.slug, t.summary)?;
+        row!(out, "{:<16}  when: {}", "", t.when_to_read)?;
     }
     Ok(())
 }
@@ -423,7 +536,9 @@ pub(crate) fn status_table(report: &SkillStatusReport, out: &mut dyn Write) -> i
 
 fn render_harness_status(h: &HarnessSkillStatus, out: &mut dyn Write) -> io::Result<()> {
     let presence = if h.detected { "found" } else { "not found" };
-    row!(out, "\n{} ({presence})", h.display_name)?;
+    // N1: write blank line directly instead of putting `\n` inside `row!`.
+    writeln!(out)?;
+    row!(out, "{} ({presence})", h.display_name)?;
     let skill_loc = h.skill_path.as_deref().unwrap_or("-");
     row!(out, "  skill  {:<22}  {skill_loc}", h.skill_status.as_str())?;
     let hook_loc = h
@@ -461,15 +576,18 @@ pub(crate) fn mutation_table(report: &SkillMutationReport, out: &mut dyn Write) 
     let mode = if report.dry_run { " (dry run)" } else { "" };
     row!(
         out,
-        "brot skill {} [{}]{mode}",
+        "brot skill {} [{}]{mode} ({})",
         report.operation,
-        report.scope
+        report.scope,
+        report.validation
     )?;
     for action in &report.actions {
-        render_action(action, out)?;
+        render_action(action, report.dry_run, out)?;
     }
     if !report.next_steps.is_empty() {
-        row!(out, "\nNext steps:")?;
+        // N1: separate blank line so `row!` does not turn `\n` into `?`.
+        writeln!(out)?;
+        row!(out, "Next steps:")?;
         for step in &report.next_steps {
             row!(out, "  {step}")?;
         }
@@ -477,11 +595,15 @@ pub(crate) fn mutation_table(report: &SkillMutationReport, out: &mut dyn Write) 
     Ok(())
 }
 
-fn render_action(a: &SkillAction, out: &mut dyn Write) -> io::Result<()> {
+fn render_action(a: &SkillAction, dry_run: bool, out: &mut dyn Write) -> io::Result<()> {
     let outcome = match a.outcome {
+        ActionOutcome::Installed if dry_run => "would-install",
         ActionOutcome::Installed => "installed",
+        ActionOutcome::Updated if dry_run => "would-update",
         ActionOutcome::Updated => "updated",
+        ActionOutcome::Replaced if dry_run => "would-replace",
         ActionOutcome::Replaced => "replaced",
+        ActionOutcome::Removed if dry_run => "would-remove",
         ActionOutcome::Removed => "removed",
         ActionOutcome::Unchanged => "unchanged",
         ActionOutcome::Skipped => "skipped",
@@ -489,11 +611,16 @@ fn render_action(a: &SkillAction, out: &mut dyn Write) -> io::Result<()> {
         ActionOutcome::Conflict => "conflict",
         ActionOutcome::Failed => "failed",
     };
+    let consumers = if a.harnesses.len() > 1 {
+        a.harnesses.join(",")
+    } else {
+        a.harness.to_owned()
+    };
     match &a.path {
         Some(p) => row!(
             out,
-            "  {:<12}  {:<5}  {:<10}  {} ({})",
-            a.harness,
+            "  {:<12}  {:<5}  {:<13}  {} ({})",
+            consumers,
             a.target,
             outcome,
             p,
@@ -501,8 +628,8 @@ fn render_action(a: &SkillAction, out: &mut dyn Write) -> io::Result<()> {
         ),
         None => row!(
             out,
-            "  {:<12}  {:<5}  {:<10}  {}",
-            a.harness,
+            "  {:<12}  {:<5}  {:<13}  {}",
+            consumers,
             a.target,
             outcome,
             a.detail
@@ -510,21 +637,55 @@ fn render_action(a: &SkillAction, out: &mut dyn Write) -> io::Result<()> {
     }
 }
 
+/// `-o name` emits only mutated (or planned-to-mutate under `--dry-run`) paths,
+/// sanitized single-line (`M1`, `M5`).
 pub(crate) fn mutation_names(report: &SkillMutationReport) -> Vec<String> {
     let mut out = Vec::new();
     for a in &report.actions {
-        if let Some(p) = &a.path
-            && !out.contains(p)
-        {
-            out.push(p.clone());
+        let mutated = matches!(
+            a.outcome,
+            ActionOutcome::Installed
+                | ActionOutcome::Updated
+                | ActionOutcome::Replaced
+                | ActionOutcome::Removed
+        );
+        if mutated && let Some(p) = &a.path {
+            let clean = safe_text(p);
+            if !out.contains(&clean) {
+                out.push(clean);
+            }
         }
     }
     out
 }
 
+/// `-o jsonl` preserves `operation`, `scope`, `dry_run`, `validation`, and
+/// `next_steps` alongside each action record (`M5`).
 pub(crate) fn mutation_jsonl(report: &SkillMutationReport, out: &mut dyn Write) -> io::Result<()> {
     for a in &report.actions {
-        json_line(out, a)?;
+        json_line(
+            out,
+            &json!({
+                "kind": "action",
+                "operation": report.operation,
+                "scope": report.scope,
+                "dry_run": report.dry_run,
+                "validation": report.validation,
+                "action": a,
+            }),
+        )?;
+    }
+    if !report.next_steps.is_empty() {
+        json_line(
+            out,
+            &json!({
+                "kind": "next-steps",
+                "operation": report.operation,
+                "scope": report.scope,
+                "dry_run": report.dry_run,
+                "next_steps": report.next_steps,
+            }),
+        )?;
     }
     Ok(())
 }
@@ -540,15 +701,16 @@ pub(crate) fn list_json(v: &SkillListPayload) -> Value {
 #[cfg(test)]
 mod tests {
     use bitrot_sanitation_core::skill::catalog::{
-        OVERVIEW_MD, THIN_STUB_CLI_MD, THIN_STUB_PLUGIN_MD, TOPICS,
+        MAX_LIVE_OVERVIEW_LINES, MAX_OVERVIEW_LINES, OVERVIEW_MD, THIN_STUB_CLI_MD,
+        THIN_STUB_PLUGIN_MD, TOPICS,
     };
     use clap::Parser;
 
     use crate::Cli;
 
-    /// Extract every `brot ...` command snippet (from fenced `sh` blocks and
-    /// inline backticks) and verify it parses against the real `clap` grammar.
-    /// This guarantees embedded skill guidance cannot drift from the CLI.
+    /// Extract every `brot ...` command snippet across all embedded skill docs
+    /// and verify it parses against the real `clap` grammar using distinct
+    /// role-specific placeholders (`M11`).
     #[test]
     fn every_brot_command_in_embedded_skill_docs_parses_in_clap() {
         let mut docs: Vec<(&str, &str)> = vec![
@@ -560,12 +722,15 @@ mod tests {
             docs.push((t.slug, t.body));
         }
 
-        let mut checked = 0usize;
+        let mut total_checked = 0usize;
         for (source, text) in docs {
-            for cmd in extract_brot_commands(text) {
+            let cmds = extract_brot_commands(text);
+            assert!(
+                !cmds.is_empty(),
+                "expected at least one runnable brot command in '{source}'"
+            );
+            for cmd in cmds {
                 let argv = instantiate_placeholders(&cmd);
-                // `brot <cmd> --help` is explicitly valid help output (`DisplayHelp`),
-                // so accept Ok(_) or Err(DisplayHelp).
                 match Cli::try_parse_from(&argv) {
                     Ok(_) => {}
                     Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => {}
@@ -573,12 +738,12 @@ mod tests {
                         "embedded skill doc '{source}' has invalid CLI snippet:\n  snippet: {cmd}\n  argv: {argv:?}\n  clap error: {e}"
                     ),
                 }
-                checked += 1;
+                total_checked += 1;
             }
         }
         assert!(
-            checked >= 35,
-            "expected to validate at least 35 embedded brot commands, checked {checked}"
+            total_checked >= 40,
+            "expected to validate at least 40 embedded brot commands, checked {total_checked}"
         );
     }
 
@@ -597,7 +762,7 @@ mod tests {
                     continuation.clear();
                 } else {
                     if !continuation.is_empty() {
-                        push_if_brot_cmd(&mut cmds, &continuation);
+                        push_if_brot_cmd(&mut cmds, &continuation, true);
                         continuation.clear();
                     }
                     in_fence = false;
@@ -614,11 +779,10 @@ mod tests {
                     continuation.push(' ');
                 } else {
                     continuation.push_str(trimmed);
-                    push_if_brot_cmd(&mut cmds, &continuation);
+                    push_if_brot_cmd(&mut cmds, &continuation, true);
                     continuation.clear();
                 }
             } else {
-                // Inline backticks on non-fenced lines.
                 let mut rest = line;
                 while let Some(start) = rest.find('`') {
                     let after = &rest[start + 1..];
@@ -626,7 +790,7 @@ mod tests {
                         break;
                     };
                     let snippet = after[..end].trim();
-                    push_if_brot_cmd(&mut cmds, snippet);
+                    push_if_brot_cmd(&mut cmds, snippet, false);
                     rest = &after[end + 1..];
                 }
             }
@@ -634,19 +798,21 @@ mod tests {
         cmds
     }
 
-    fn push_if_brot_cmd(out: &mut Vec<String>, snippet: &str) {
+    fn push_if_brot_cmd(out: &mut Vec<String>, snippet: &str, fenced: bool) {
         let s = snippet.trim();
         if !s.starts_with("brot ") {
             return;
         }
-        // Skip prose templates with literal ellipsis or metavariable command slots
-        // (`brot <cmd> --help`, `brot object clean` without required args when used as a noun phrase).
-        if s.contains('…')
-            || s.contains("...")
-            || s.starts_with("brot <")
-            || s == "brot object clean"
-            || s == "brot object register"
-            || s == "brot quarantine purge"
+        // Fenced shell snippets must ALL be directly runnable without ellipsis.
+        if !fenced
+            && (s.contains('…')
+                || s.contains("...")
+                || s.starts_with("brot <")
+                || s == "brot object clean"
+                || s == "brot object register"
+                || s == "brot object mark-cleaned"
+                || s == "brot object restore"
+                || s == "brot quarantine purge")
         {
             return;
         }
@@ -658,9 +824,11 @@ mod tests {
         tokens
             .into_iter()
             .map(|tok| match tok.as_str() {
-                "<obj>" | "<id>" => "obj_1".to_owned(),
+                "<obj>" | "<id>" | "<blocked-obj>" => "obj_1".to_owned(),
+                "<prereq-obj>" => "obj_2".to_owned(),
                 "<blk>" => "blk_1".to_owned(),
-                "<ses>" => "ses_1".to_owned(),
+                "<ses>" | "<dst-ses>" => "ses_1".to_owned(),
+                "<src-ses>" => "ses_2".to_owned(),
                 "<topic>" => "cleanup".to_owned(),
                 "<harness>" => "claude-code".to_owned(),
                 "<event>" => "session-start".to_owned(),
@@ -704,29 +872,44 @@ mod tests {
 
     #[test]
     fn skill_view_live_static_topic_all_and_unknown_suggestion() {
-        use bitrot_sanitation_core::config::CleanPolicy;
-        use bitrot_sanitation_core::skill::catalog::MAX_OVERVIEW_LINES;
+        use bitrot_sanitation_core::config::{CleanPolicy, DeleteMode};
 
         let mut h = crate::tests_support::Harness::new();
         h.config.clean.policy = CleanPolicy::ConfirmBatch;
+        h.config
+            .delete
+            .mode_by_type
+            .insert("file".to_owned(), DeleteMode::Trash);
         h.env.claude_code_session_id = Some("sess-1".to_owned());
 
-        // Live overview includes active policy and detected harness hooks, never opens migrating store.
+        // Live overview uses read-only open (never migrating open) and stays within budget (`H8`, `L1`).
         let live = h.ok(&["brot", "skill", "view"]);
         assert!(live.contains("## Environment snapshot"));
         assert!(live.contains("policy = confirm-batch"));
+        assert!(live.contains("per-type: file=trash"));
         assert!(live.contains("claude-code"));
         assert!(live.contains("brot skill view cleanup"));
+        assert!(live.lines().count() <= MAX_LIVE_OVERVIEW_LINES);
         assert_eq!(
             h.opens.get(),
             0,
             "skill view must never open migrating store"
         );
+        assert_eq!(
+            h.read_only_opens.get(),
+            1,
+            "live skill view must probe via open_read_only"
+        );
 
-        // Static overview omits Environment snapshot and stays within line budget.
+        // Static overview omits Environment snapshot and does not open DB at all.
         let stat = h.ok(&["brot", "skill", "view", "--static"]);
         assert!(!stat.contains("## Environment snapshot"));
         assert!(stat.lines().count() <= MAX_OVERVIEW_LINES);
+        assert_eq!(
+            h.read_only_opens.get(),
+            1,
+            "static skill view must not probe DB"
+        );
 
         // JSON output separates environment from content and omits it under --static.
         let live_json: serde_json::Value =
@@ -777,8 +960,17 @@ mod tests {
     }
 
     #[test]
-    fn skill_list_supports_all_output_formats_and_ls_alias() {
-        let h = crate::tests_support::Harness::new();
+    fn skill_list_status_and_mutation_tables_have_clean_headings_without_question_marks() {
+        use bitrot_sanitation_core::fakes::FakeSkillInstall;
+        use bitrot_sanitation_core::model::Harness;
+
+        let mut h = crate::tests_support::Harness::new();
+        let list = h.ok(&["brot", "skill", "list"]);
+        assert!(
+            list.contains("when:"),
+            "skill list table should include when_to_read"
+        );
+
         let names = h.ok(&["brot", "skill", "list", "-o", "name"]);
         let ls_names = h.ok(&["brot", "skill", "ls", "-o", "name"]);
         assert_eq!(names, ls_names);
@@ -788,10 +980,26 @@ mod tests {
 
         let jsonl = h.ok(&["brot", "skill", "list", "-o", "jsonl"]);
         assert_eq!(jsonl.lines().count(), TOPICS.len());
+
+        // N1: Verify table headings NEVER begin with `?`.
+        h.skill_install = FakeSkillInstall::with_detected(&[Harness::Codex]);
+        let st = h.ok(&["brot", "skill", "status"]);
+        assert!(st.contains("\nCodex (found)\n"), "unexpected status:\n{st}");
+        assert!(!st.contains("?Codex"), "leading ? regression:\n{st}");
+
+        let inst = h.ok(&["brot", "skill", "install", "--harness", "codex"]);
+        assert!(
+            inst.contains("\nNext steps:\n"),
+            "unexpected install table:\n{inst}"
+        );
+        assert!(
+            !inst.contains("?Next steps:"),
+            "leading ? regression:\n{inst}"
+        );
     }
 
     #[test]
-    fn skill_install_force_requires_consent_for_foreign_files() {
+    fn skill_install_and_uninstall_enforce_consent_and_single_failure_stderr() {
         use bitrot_sanitation_core::fakes::FakeSkillInstall;
         use bitrot_sanitation_core::model::Harness;
 
@@ -799,6 +1007,26 @@ mod tests {
         h.skill_install = FakeSkillInstall::with_detected(&[Harness::ClaudeCode]);
         h.skill_install
             .seed_file("/home/.claude/skills/brot/SKILL.md", "# foreign skill\n");
+
+        // Single foreign conflict returns CliError::Failure with EMPTY stdout (`H12`).
+        let (res, out) = h.run_with(
+            &[
+                "brot",
+                "skill",
+                "install",
+                "--harness",
+                "claude-code",
+                "--skill-only",
+                "-o",
+                "json",
+            ],
+            &crate::tests_support::INFO,
+        );
+        assert!(
+            out.is_empty(),
+            "single failure must emit empty stdout, got: {out}"
+        );
+        assert!(matches!(res, Err(crate::CliError::Failure { .. })));
 
         // --force with --no-input and no --yes fails BROT205 without touching the file.
         assert_eq!(
@@ -825,5 +1053,46 @@ mod tests {
                 .as_deref(),
             Some(THIN_STUB_CLI_MD)
         );
+
+        // Uninstall with --no-input and no --yes fails BROT205 (`H4`).
+        assert_eq!(
+            h.err(&[
+                "brot",
+                "skill",
+                "uninstall",
+                "--harness",
+                "claude-code",
+                "--no-input"
+            ]),
+            "BROT205"
+        );
+        // Uninstall on TTY declined fails BROT205 (`H4`).
+        h.answers.borrow_mut().push(false);
+        assert_eq!(
+            h.err(&["brot", "skill", "uninstall", "--harness", "claude-code"]),
+            "BROT205"
+        );
+        // Uninstall with --yes succeeds.
+        let un_out = h.ok(&[
+            "brot",
+            "skill",
+            "uninstall",
+            "--harness",
+            "claude-code",
+            "--yes",
+            "--no-input",
+        ]);
+        assert!(un_out.contains("removed"));
+
+        // Second uninstall (empty no-op) does NOT prompt or fail BROT205 (`H4`).
+        let noop = h.ok(&[
+            "brot",
+            "skill",
+            "uninstall",
+            "--harness",
+            "claude-code",
+            "--no-input",
+        ]);
+        assert!(noop.contains("unchanged"));
     }
 }

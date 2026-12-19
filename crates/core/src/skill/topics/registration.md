@@ -75,7 +75,7 @@ session, give the user the command to run (check exact flags with
 `brot session link --help`):
 
 ```sh
-brot session link <ses> --continues <ses>
+brot session link <src-ses> --continues <dst-ses>
 ```
 
 ## See also

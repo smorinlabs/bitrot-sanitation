@@ -295,7 +295,7 @@ pub enum SkillCmd {
         /// Show planned removals without modifying any files
         #[arg(long)]
         dry_run: bool,
-        /// Non-interactive consent flag (no-op for owned brot files)
+        /// Confirm removal without prompting (required with --no-input when removing items)
         #[arg(short = 'y', long)]
         yes: bool,
     },

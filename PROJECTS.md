@@ -1687,7 +1687,7 @@ brot object restore obj_4           # pushes backup ref back to origin if needed
 - [x] [P32-T05] Amend `D-16`/`FR-HOOK-17` in `docs/requirements.md`, update `docs/design.md`, `CONFORMANCE.md`, `docs/setup.md`, `README.md`, and verify `just all`
 - [x] [P32-T06] Cut over `smorinlabs/bitrot-sanitation-skill` (worktree `../bitrot-sanitation-skill-p32`) to thin `SKILL.md` wrapper, remove `references/*.md`, bump `compat.toml` to `>=0.11.0, <0.12.0`, add template parity tests, and update plugin docs
 - [x] Regression Test Status
-      2026-12-18, macOS arm64: `make check`, `just all` (1,372 tests passed including clap command-drift test and 5 real-binary `cli_skill` tests, doctests, `cargo deny`, `no-tokio`), and cross-repo `bitrot-sanitation-skill` gate (`harness-kit gen --check`, `tests/hooks.py` with 108 corpus replays across 27 scenarios, `tests/parity.py` live CLI parity across all 5 templates, and 13/13 `tests/opencode.test.mjs` tests) all pass.
+      2026-12-19, macOS arm64 (post-Codex Astra 6.3 remediation): `just all` (1,384 tests passed including clap command-drift test, 17 core `skill` unit tests, 4 CLI `skill` unit tests, 2 OS-adapter `skill_install` unit tests, and 11 real-binary `cli_skill` integration tests, doctests, `cargo deny`, `no-tokio`), and cross-repo `bitrot-sanitation-skill` gate (`harness-kit gen --check`, `tests/hooks.py` with 75 fixture replays + 108 corpus replays across 27 scenarios + 51 matcher routing checks, offline & live `tests/parity.py` across both stub paths / 4 hook templates / all 7 `brot skill view <topic>` modules, and 14/14 `tests/opencode.test.mjs` tests) all pass.
 
 ### Deliverable
 ```sh

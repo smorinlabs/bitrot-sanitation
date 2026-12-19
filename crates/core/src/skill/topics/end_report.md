@@ -5,26 +5,37 @@ live state first:
 
 ```sh
 brot object list -o json
+brot object list --all -o json
 brot blocker list -o json
 brot quarantine list -o json
 ```
 
+Note: `brot object list` and `brot blocker list` may trigger background
+auto-purge (`[delete] auto-purge = "background"` by default) for expired or
+over-cap quarantine items, whereas `brot quarantine list` is notification-only.
+Report recoverability as of the check.
+
 ## What to include
 
-1. **Outstanding objects created by this session.** For each one, report:
+1. **Outstanding objects in session scope.** Inspect creator attribution before
+   claiming this session created every object returned by `brot object list`
+   (which includes continued and spawned sessions). For each object, report:
    - its object ID (`obj_<n>`), type, and locator;
-   - its current status (`active`, `blocked`, `needs_validation`, `keep`);
+   - its lifecycle status (`active`, `blocked`, `keep`, etc.) and any separate
+     boolean flags (`needs_validation`, `orphaned`, `overridden`); note that a
+     `keep` object stays `keep` even when open blockers exist;
    - every open blocker (agent blockers first, then checked blockers);
    - the exact `brot object clean <obj>` command that will clean it once
      unblocked.
-2. **Orphaned objects in the current directory/workspace.** List them separately
-   and offer to adopt them (`brot object adopt <obj>` or
-   `brot session adopt <ses>`). Never clean an orphaned object this session has
-   not adopted.
+2. **Orphaned objects in the current directory/workspace.** Filter the
+   `brot object list --all -o json` output by workspace path and `orphaned: true`
+   so unrelated orphans in the same workspace are not missed. Offer to adopt
+   them (`brot object adopt <obj>` or `brot session adopt <ses>`). Never clean
+   an orphaned object this session has not adopted.
 3. **Held quarantine items and backup refs.** Mention how many items/archives
-   and Git backup refs are held (`brot quarantine list`), noting that they stay
-   recoverable via `brot object restore <obj>` until auto-purge or an explicit
-   human `brot quarantine purge`.
+   and Git backup refs are held (`brot quarantine list`), noting that held items
+   stay recoverable as of the check until automatic retention/size-cap eviction
+   or an explicit human `brot quarantine purge`.
 
 ## Scope boundary
 

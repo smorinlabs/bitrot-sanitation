@@ -19,35 +19,36 @@ Project config (`.brot/brot_config.toml`) may tighten policy but never loosen it
 | `confirm-each` | Every object individually | Show `--dry-run`, get approval per object, run one object per call with `--on-behalf-of user --yes` |
 | `confirm-batch` | Once for the batch | Show `--dry-run` for the batch, get approval, run with `--on-behalf-of user --yes` |
 | `auto-low-risk` | Any `soft-risk` item (`low` items run autonomously) | For `soft-risk`: show `--dry-run`, get approval, run with `--on-behalf-of user --yes` |
-| `auto` (default) | Non-TTY clean plans proceed when checks pass | Run normally; report every clean, mode, restore command, and accepted soft risk |
-| `direct` | Promptless even on a TTY when checks pass | Run normally; hard stops still apply and are never bypassed |
+| `auto` (default) | Non-TTY runs proceed when checks pass; explicit `--no-input` without `--yes` fails `BROT205` | Run normally (pass `--yes` when non-interactive/TTY permits); report every clean, mode, restore path, and accepted soft risk |
+| `direct` | Promptless even on a TTY or `--no-input` when checks pass | Run normally; hard stops still apply and are never bypassed |
 
 Never pass `--on-behalf-of user` without explicit user approval in this session.
 
 ## Cleanup sequence
 
-1. **Plan:** Run `brot object clean <obj> --dry-run -o json`. Read
+1. **Plan:** Run `brot object clean <obj> --dry-run -o json` (never omit
+   `--dry-run` when previewing; `-o json` only selects format). Read
    `effective_policy`, `risk_class` (`low`, `soft-risk`, `hard-stop`), `mode`,
    touched paths/refs, ignored files that will be deleted, `restore_command`,
-   `preserved_branch` (for PRs), and every refusal key.
+   `preserved_branch` (for PRs), and every entry in `refusals[]`.
 2. **Confirm when required:** Under `confirm-each`, `confirm-batch`, or
    `auto-low-risk` on a `soft-risk` item, present the plan and wait for explicit
    user approval.
-3. **Execute:** Run `brot object clean <obj>` (adding `--yes` if the agent shell
-   has a TTY and policy permits, or `--on-behalf-of user --yes` after approval;
-   one object per command under `confirm-each`).
+3. **Execute:** Run `brot object clean <obj>` (adding `--yes` when policy permits
+   on a TTY or `--no-input`, or `--on-behalf-of user --yes` after approval; one
+   object per command under `confirm-each`).
 4. **Report:** State every cleaned object, `mode`, `effective_policy`, any soft
-   risk accepted, `preserved_branch` (for PRs), and exact `brot object restore <obj>`
-   command for anything soft-deleted.
+   risk accepted, `preserved_branch` (for PRs), and the actual `restore_command`
+   from `brot` when present (for macOS `trash`, report manual Trash recovery).
 
 ## Modes by object type (`[delete.mode-by-type]` and `--mode`)
 
 | Type | Soft modes (`low` risk when checks pass) | Hard mode (`soft-risk`) | Notes / restore |
 |---|---|---|---|
-| `file`, `directory` | `quarantine` (default), `trash` (macOS) | `hard` | `quarantine`: `brot object restore <obj>`; `trash`: restore from Trash; `hard`: irreversible |
+| `file`, `directory` | `quarantine` (default), `trash` (macOS) | `hard` | `quarantine`: `brot object restore <obj>`; `trash`: restore manually from macOS Trash (no `brot object restore`); `hard`: irreversible |
 | `worktree` | `archive` (default for live worktrees; HEAD backup ref + patches + non-ignored untracked files), `backup-ref` (HEAD ref only; fallback for stale entries) | `hard` | Git-ignored files (e.g. `.env`) are deleted and not archived; report every `ignored, deleted` line from `--dry-run`. Restore with `brot object restore <obj>` |
 | local `branch` | `backup-ref` (default; pins `refs/brot/backup/<id>/<n>`) | `hard` | Auto-checks GitHub PR merges when `[clean] check-pr-merge = "auto"`. Restore with `brot object restore <obj>` |
-| remote `branch` | `backup-ref` (default for GitHub remotes: verifies merged PR at exact remote SHA, fetches backup ref, deletes with `--force-with-lease`), `print` (default for non-GitHub remotes: prints leased push without running it) | `hard` (leased push without local backup ref) | Default branch is a hard stop (`BROT504:default-branch`). Restore `backup-ref` with `brot object restore <obj>` (pushes backup ref back if remote is absent) |
+| remote `branch` | `backup-ref` (default for GitHub remotes: verifies default-branch guard and merged PR at exact remote SHA, fetches backup ref, deletes with `--force-with-lease`; already-absent remotes mark cleaned without creating a backup), `print` (default for non-GitHub remotes: local-only, prints leased push without checking default branch or running it) | `hard` (verifies default-branch guard, leased push without local backup ref) | Executing modes (`backup-ref`/`hard`) hard-stop on default branch (`BROT504:default-branch`); in `print` mode verify the branch is not default before acting. Restore `backup-ref` with `brot object restore <obj>` |
 | `pr` | `close` (sole valid mode; runs `gh pr close` without deleting head branch) | — | Open PRs refuse `BROT504:pr-open` until overridden; records `preserved_branch` |
 | `cloud` | print-only (never executed by `brot`) | — | See `brot skill view cloud`; mark done with `brot object mark-cleaned <obj>` |
 
@@ -61,17 +62,18 @@ brot object restore <obj>
 ```
 
 Restores quarantined files/directories, archived worktrees, backed-up local
-branches, and `backup-ref` remote branches. Refuses with `BROT507` if the
-destination or branch already exists, or `BROT509` if backup verification fails.
+branches, and `backup-ref` remote branches (not macOS `trash`). Refuses with
+`BROT507` if the destination or branch already exists, or `BROT509` if backup
+verification fails.
 
 ## Refusals and overrides
 
-Decide by error code and JSON fields (`code`, `outcome`, `risk_class`), not
-message prose (except distinguishing the `BROT502` cases below):
+Decide by error code and JSON fields (`code`, `outcome`, `risk_class`, and each
+key in `refusals[]`), not message prose (except distinguishing `BROT502` below):
 
 | Code / class | Meaning | Required action |
 |---|---|---|
-| `BROT504:*` (`soft-risk`) | Overridable check failure (`dirty-tree`, `unmerged`, `unpushed`, `pr-open`, `pr-closed-unmerged`, escaping symlink, etc.) | Show refusal and exact terminal override: `brot object clean <obj> --force --override BROT504:dirty-tree` |
+| Overridable checks (`soft-risk` in `refusals[]`) | Type/sanity refusals such as `BROT504:dirty-tree`, `BROT504:unpushed-commits`, `BROT504:unmerged`, `BROT504:pr-open`, `BROT504:pr-closed-unmerged`, `BROT506:escaping-symlink`, or `BROT503:unevaluated-blocker` | Re-evaluate stale blockers first; otherwise show the exact refusal key(s) from `refusals[]` and terminal command `brot object clean <obj> --force --override <key>` |
 | `hard-stop` (`BROT504:locked`, `BROT504:default-branch`, operation in progress, checked-out branch, partial clone) | Never bypassed under any policy, including `direct` | Report reason verbatim, state what clears it, and stop |
 | `BROT505` (`hard-stop`) | Deny-listed protected path | Final. Report it and show no force command |
 | `BROT503` | Open blockers, `needs_validation`, pinned `keep`, already cleaned/gone, or stale worktree with `--mode archive` | Resolve every named cause (validate, resolve blockers, change mode, or re-register) |
@@ -81,13 +83,13 @@ message prose (except distinguishing the `BROT502` cases below):
 
 - `recorded as gone; there is nothing left to clean` → report it gone; do not retry.
 - `a clean would record it as gone; nothing was written` → dry-run preview of a vanished item; a real clean only records it gone.
-- `corrected, run the clean again` → re-run `--dry-run`, re-apply `[clean] policy` consent, then clean.
-- `dry run: nothing was written` → run `brot doctor --fix` (updates records, deletes nothing), then re-run `--dry-run`.
+- `corrected, run the clean again` → re-run `--dry-run -o json`, re-apply `[clean] policy` consent, then clean.
+- `dry run: nothing was written` → run report-only `brot doctor` first to inspect pending status/recovery updates, then `brot doctor --fix` once reviewed (note: `doctor --fix` also finishes interrupted clean/purge recoveries), then re-run `--dry-run -o json`.
 - `its existence changed while it was checked` / `nothing was written` → inspect the path, tell the user, do not retry blindly.
 
 **`--force-agent`** clears overridable refusals without a terminal. Never use it
 on your own; only use it when the user explicitly requests it, quoting their
-request as `--reason`:
+request as `--reason` and passing the exact key(s) from `refusals[]`:
 
 ```sh
 brot object clean <obj> --force-agent --override BROT504:dirty-tree --reason "user approved deleting scratch changes"
@@ -99,7 +101,9 @@ brot object clean <obj> --force-agent --override BROT504:dirty-tree --reason "us
   or `brot session adopt <ses>`). Never clean an unadopted orphan.
 - **Cleaned outside `brot`:** Record with `brot object mark-cleaned <obj> --note "removed manually"`.
 - **Purging:** Never run `brot quarantine purge` unless the user asks. Inspect
-  held items and backup refs with `brot quarantine list`.
+  held items and backup refs with `brot quarantine list`. Note that default
+  `[delete] auto-purge = "background"` can evict expired or over-cap items on
+  subsequent commands, so report recoverability as of the check.
 
 ## See also
 

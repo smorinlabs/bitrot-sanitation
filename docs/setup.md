@@ -2,16 +2,17 @@
 
 `brot` is modular: you always install the **`brot` CLI**, and then choose how deeply to connect it to your coding agents—**hooks + skill**, **hooks only**, **skill only**, or **CLI only**.
 
-The agent workflow guide ships directly inside the `brot` binary (`brot skill view` and `brot skill list`), so upgrading `brot` automatically keeps agent instructions in sync. You can connect your harnesses either via **one-command CLI setup** (`brot skill install` — writes thin `SKILL.md` stubs and clean direct hooks where no plugin is installed, leaving Muse hooks to Muse's native plugin manager) or via the **companion plugin marketplace** ([`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill)). `brot doctor` and `brot hook` remain strictly read-only on harness config files; `brot skill install` detects existing plugins and skips them so hooks and skills are never double-installed.
+The agent workflow guide ships directly inside the `brot` binary (`brot skill view` and `brot skill list`), so upgrading `brot` automatically keeps agent instructions in sync. You can connect your harnesses either via **one-command CLI setup** (`brot skill install` — writes thin `SKILL.md` stubs and clean direct hooks where no plugin or non-plugin hook already covers that harness, leaving Muse hooks to Muse's native plugin manager) or via the **companion plugin marketplace** ([`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill)). `brot doctor` and `brot hook` remain strictly read-only on harness config files; `brot skill install` detects existing user or project plugins (as well as symlinked Mode C stubs and custom hooks) and leaves them untouched so hooks and skills are never double-installed or overwritten.
 
 ### Quick CLI setup (`brot skill install`)
 
 ```sh
-brot skill status                    # inspect plugin vs. direct skill and hook status
-brot skill install --dry-run         # preview changes without writing anything
-brot skill install                   # install thin skill stubs + direct hooks (skips plugin-managed harnesses)
-brot skill install --skill-only      # install thin skill stubs only (no hooks)
-brot skill uninstall                 # remove direct brot-owned stubs and hooks (leaves plugins untouched)
+brot skill status                        # inspect plugin vs. direct skill and hook status
+brot skill install --dry-run             # preview changes without writing anything
+brot skill install                       # install thin skill stubs + direct hooks (skips plugin-managed harnesses)
+brot skill install --harness opencode    # target a single harness
+brot skill install --skill-only          # install thin skill stubs only (no hooks)
+brot skill uninstall                     # remove CLI-owned stubs and exact CLI-owned hooks (leaves plugins/symlinks untouched)
 ```
 
 Agents with only the CLI installed can read the same progressive-disclosure guide directly:

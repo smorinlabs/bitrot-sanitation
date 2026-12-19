@@ -12,14 +12,27 @@ pub const MAX_STUB_LINES: usize = 25;
 /// Maximum allowed line count for the Layer 1 static overview (`overview.md`).
 pub const MAX_OVERVIEW_LINES: usize = 100;
 
+/// Maximum allowed line count for the Layer 1 overview including the compact
+/// live environment snapshot (`L1`).
+pub const MAX_LIVE_OVERVIEW_LINES: usize = 115;
+
 /// Layer 0 thin `SKILL.md` stub written by `brot skill install`.
 pub const THIN_STUB_CLI_MD: &str = include_str!("templates/skill_stub_cli.md");
 
 /// Layer 0 thin `SKILL.md` stub shipped by `smorinlabs/bitrot-sanitation-skill`.
 pub const THIN_STUB_PLUGIN_MD: &str = include_str!("templates/skill_stub_plugin.md");
 
-/// Canonical OpenCode V2 plugin JavaScript with `// brot-managed: v1` header.
-pub const OPENCODE_BROT_JS: &str = include_str!("templates/opencode_brot.js");
+/// Canonical OpenCode V2 plugin JavaScript (unmanaged/plugin copy, byte-identical
+/// to `bitrot-sanitation-skill/plugins/brot/opencode/brot.js`).
+pub const OPENCODE_BROT_JS_PLUGIN: &str = include_str!("templates/opencode_brot.js");
+
+/// Canonical OpenCode V2 plugin JavaScript written by `brot skill install`,
+/// prefixed with `// brot-managed: v1` to distinguish CLI-owned copies from
+/// manually copied or symlinked plugin files.
+pub const OPENCODE_BROT_JS_CLI: &str = concat!(
+    "// brot-managed: v1\n",
+    include_str!("templates/opencode_brot.js")
+);
 
 /// Canonical Claude Code hook declarations (`hooks/hooks.json`).
 pub const CLAUDE_HOOKS_JSON: &str = include_str!("templates/claude_hooks.json");
@@ -162,7 +175,6 @@ pub fn suggest_topic(input: &str) -> Option<&'static str> {
         return None;
     }
 
-    // 1. Exact keyword or case-insensitive slug match.
     for topic in TOPICS {
         if topic.slug.eq_ignore_ascii_case(&needle)
             || topic
@@ -174,7 +186,6 @@ pub fn suggest_topic(input: &str) -> Option<&'static str> {
         }
     }
 
-    // 2. Nearest slug by Levenshtein edit distance (bounded by 3).
     let mut best: Option<(&'static str, usize)> = None;
     for topic in TOPICS {
         let dist = levenshtein(&needle, topic.slug);
@@ -186,7 +197,6 @@ pub fn suggest_topic(input: &str) -> Option<&'static str> {
         return Some(slug);
     }
 
-    // 3. Substring match on slug for phrases like "degraded" -> "degraded-modes".
     TOPICS
         .iter()
         .find(|topic| topic.slug.contains(&needle))
@@ -210,15 +220,51 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[n]
 }
 
+/// Replace control characters, newlines, bidi/invisible characters, and inline
+/// Markdown delimiters (`\``, `\r`, `\n`) so dynamic values cannot inject
+/// lines or control sequences into the rendered guide (`M1`).
+#[must_use]
+pub fn sanitize_inline_markdown(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars));
+    for (count, c) in s.chars().enumerate() {
+        if count >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        let unsafe_char = c.is_control()
+            || matches!(
+                c,
+                '\u{00AD}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202F}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+                    | '\u{3164}'
+                    | '\u{FE00}'..='\u{FE0F}'
+                    | '\u{E0000}'..='\u{E007F}'
+            );
+        if unsafe_char {
+            out.push('?');
+        } else if c == '`' {
+            out.push('\'');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Compact read-only live environment snapshot prepended to the Layer 1
 /// overview (omitted under `--static`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LiveEnvironmentSummary {
     /// Installed `brot` version.
     pub version: String,
+    /// Machine-readable capabilities advertised by this binary (`L1`).
+    pub capabilities: Vec<String>,
     /// `ok` or `invalid` (fail-open when config fails to parse/validate).
     pub config_status: String,
-    /// Config diagnostic when `config_status != "ok"`.
+    /// Fixed/sanitized config diagnostic when `config_status != "ok"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_warning: Option<String>,
     /// Effective `[clean] policy` when config loaded cleanly.
@@ -227,10 +273,13 @@ pub struct LiveEnvironmentSummary {
     /// Effective default delete mode (`[delete] mode`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delete_mode: Option<String>,
+    /// Effective `[delete.mode-by-type]` overrides (`L1`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub delete_mode_by_type: Vec<(String, String)>,
     /// Effective `[guard] mode` (or `"disabled"` when `guard.enabled = false`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guard_mode: Option<String>,
-    /// Local DB state (`ready`, `missing`, `unreadable`).
+    /// Local DB state (`ready`, `missing`, `behind`, `unreadable`).
     pub db_status: String,
     /// Actionable hint when `db_status != "ready"`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -244,39 +293,65 @@ pub struct LiveEnvironmentSummary {
 }
 
 impl LiveEnvironmentSummary {
-    /// Render the compact ~6-line markdown environment block.
+    /// Render the compact, single-line-per-bullet markdown environment block
+    /// with every dynamic field sanitized against control-char or newline
+    /// injection (`M1`).
     #[must_use]
     pub fn render_markdown(&self) -> String {
         let mut out = String::new();
         out.push_str("## Environment snapshot\n\n");
-        out.push_str(&format!("- **brot:** `{}`\n", self.version));
+        let ver = sanitize_inline_markdown(&self.version, 64);
+        let caps = sanitize_inline_markdown(&self.capabilities.join(", "), 240);
+        out.push_str(&format!("- **brot:** `{ver}` (capabilities: `{caps}`)\n"));
         if self.config_status == "ok" {
-            let policy = self.clean_policy.as_deref().unwrap_or("auto");
-            let delete_mode = self.delete_mode.as_deref().unwrap_or("quarantine");
-            let guard = self.guard_mode.as_deref().unwrap_or("off");
+            let policy =
+                sanitize_inline_markdown(self.clean_policy.as_deref().unwrap_or("auto"), 64);
+            let delete_mode =
+                sanitize_inline_markdown(self.delete_mode.as_deref().unwrap_or("quarantine"), 64);
+            let guard = sanitize_inline_markdown(self.guard_mode.as_deref().unwrap_or("off"), 64);
+            let overrides = if self.delete_mode_by_type.is_empty() {
+                String::new()
+            } else {
+                let pairs: Vec<String> = self
+                    .delete_mode_by_type
+                    .iter()
+                    .map(|(k, v)| {
+                        format!(
+                            "{}={}",
+                            sanitize_inline_markdown(k, 32),
+                            sanitize_inline_markdown(v, 32)
+                        )
+                    })
+                    .collect();
+                format!(" · per-type: {}", pairs.join(", "))
+            };
             out.push_str(&format!(
-                "- **Policy & modes:** `[clean] policy = {policy}` · default `[delete] mode = {delete_mode}` · `[guard] = {guard}`\n"
+                "- **Policy & modes:** `[clean] policy = {policy}` · default `[delete] mode = {delete_mode}`{overrides} · `[guard] = {guard}`\n"
             ));
         } else {
-            let warn = self
-                .config_warning
-                .as_deref()
-                .unwrap_or("run 'brot config validate'");
-            out.push_str(&format!(
-                "- **Config:** `{}` ({warn})\n",
-                self.config_status
-            ));
+            let status = sanitize_inline_markdown(&self.config_status, 32);
+            let warn = sanitize_inline_markdown(
+                self.config_warning
+                    .as_deref()
+                    .unwrap_or("run 'brot config validate'"),
+                160,
+            );
+            out.push_str(&format!("- **Config:** `{status}` ({warn})\n"));
         }
+        let db_status = sanitize_inline_markdown(&self.db_status, 32);
         if let Some(note) = &self.db_note {
-            out.push_str(&format!("- **Database:** `{}` ({note})\n", self.db_status));
+            let safe_note = sanitize_inline_markdown(note, 160);
+            out.push_str(&format!("- **Database:** `{db_status}` ({safe_note})\n"));
         } else {
-            out.push_str(&format!("- **Database:** `{}`\n", self.db_status));
+            out.push_str(&format!("- **Database:** `{db_status}`\n"));
         }
         if let (Some(harness), Some(hooks)) = (&self.harness, &self.hooks) {
-            out.push_str(&format!("- **Harness hooks (`{harness}`):** {hooks}\n"));
+            let safe_h = sanitize_inline_markdown(harness, 32);
+            let safe_hooks = sanitize_inline_markdown(hooks, 180);
+            out.push_str(&format!("- **Harness hooks (`{safe_h}`):** {safe_hooks}\n"));
         }
         out.push_str(
-            "- *Snapshot as of this call; always run `brot object clean <obj> --dry-run` before mutating.*\n",
+            "- *Snapshot as of this call; always run `brot object clean <obj> --dry-run -o json` before mutating.*\n",
         );
         out
     }
@@ -314,8 +389,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn thin_stubs_stay_within_line_budget_and_share_body() {
-        for (name, stub) in [("cli", THIN_STUB_CLI_MD), ("plugin", THIN_STUB_PLUGIN_MD)] {
+    fn thin_stubs_stay_within_line_budget_and_distinguish_origin() {
+        for (name, stub, expected_owner) in [
+            ("cli", THIN_STUB_CLI_MD, "brot-managed-by: \"cli\""),
+            ("plugin", THIN_STUB_PLUGIN_MD, "brot-managed-by: \"plugin\""),
+        ] {
             let lines = stub.lines().count();
             assert!(
                 lines <= MAX_STUB_LINES,
@@ -326,38 +404,27 @@ mod tests {
                 "{name} stub missing brot-stub marker"
             );
             assert!(
-                stub.contains("brot skill view"),
-                "{name} stub missing brot skill view instruction"
+                stub.contains(expected_owner),
+                "{name} stub missing {expected_owner}"
+            );
+            assert!(
+                stub.contains("brot skill view -o table"),
+                "{name} stub must invoke `brot skill view -o table` (immune to BROT_OUTPUT)"
             );
             assert!(
                 stub.contains("brot object clean"),
                 "{name} stub missing hard clean invariant"
             );
         }
-
-        // Frontmatter and body after the single origin comment line must be identical.
-        let cli_lines: Vec<&str> = THIN_STUB_CLI_MD.lines().collect();
-        let plugin_lines: Vec<&str> = THIN_STUB_PLUGIN_MD.lines().collect();
-        assert_eq!(cli_lines.len(), plugin_lines.len());
-        let diffs: Vec<usize> = cli_lines
-            .iter()
-            .zip(plugin_lines.iter())
-            .enumerate()
-            .filter_map(|(idx, (a, b))| (a != b).then_some(idx))
-            .collect();
-        assert_eq!(
-            diffs,
-            vec![6],
-            "only the single origin HTML comment line should differ between CLI and plugin stubs"
-        );
+        assert_ne!(THIN_STUB_CLI_MD, THIN_STUB_PLUGIN_MD);
     }
 
     #[test]
-    fn overview_stays_within_line_budget_and_routes_every_topic() {
-        let lines = OVERVIEW_MD.lines().count();
+    fn overview_and_live_overview_stay_within_line_budgets_and_route_every_topic() {
+        let static_lines = OVERVIEW_MD.lines().count();
         assert!(
-            lines <= MAX_OVERVIEW_LINES,
-            "overview.md has {lines} lines (budget <= {MAX_OVERVIEW_LINES})"
+            static_lines <= MAX_OVERVIEW_LINES,
+            "overview.md has {static_lines} lines (budget <= {MAX_OVERVIEW_LINES})"
         );
         for topic in TOPICS {
             let cmd = format!("`brot skill view {}`", topic.slug);
@@ -366,6 +433,57 @@ mod tests {
                 "overview.md must route to {cmd}"
             );
         }
+
+        let live = render_overview_with_live_header(&LiveEnvironmentSummary {
+            version: "0.11.0".to_owned(),
+            capabilities: vec![
+                "post-compact-context".to_owned(),
+                "cleanup-policy".to_owned(),
+                "cli-skill-guide".to_owned(),
+            ],
+            config_status: "ok".to_owned(),
+            config_warning: None,
+            clean_policy: Some("auto".to_owned()),
+            delete_mode: Some("quarantine".to_owned()),
+            delete_mode_by_type: vec![
+                ("worktree".to_owned(), "archive".to_owned()),
+                ("file".to_owned(), "trash".to_owned()),
+            ],
+            guard_mode: Some("warn".to_owned()),
+            db_status: "ready".to_owned(),
+            db_note: None,
+            harness: Some("claude-code".to_owned()),
+            hooks: Some("declared (active)".to_owned()),
+        });
+        assert!(
+            live.lines().count() <= MAX_LIVE_OVERVIEW_LINES,
+            "live overview has {} lines (budget <= {MAX_LIVE_OVERVIEW_LINES})",
+            live.lines().count()
+        );
+    }
+
+    #[test]
+    fn live_markdown_sanitizes_newlines_control_chars_and_backticks() {
+        let env = LiveEnvironmentSummary {
+            version: "0.11.0".to_owned(),
+            capabilities: vec!["cli-skill-guide".to_owned()],
+            config_status: "invalid".to_owned(),
+            config_warning: Some("bad\n# Injected Heading\x1b[31m `cmd`".to_owned()),
+            clean_policy: None,
+            delete_mode: None,
+            delete_mode_by_type: Vec::new(),
+            guard_mode: None,
+            db_status: "unreadable".to_owned(),
+            db_note: Some("err\nsecond line".to_owned()),
+            harness: Some("claude-code".to_owned()),
+            hooks: Some("disabled in /tmp/a\nb".to_owned()),
+        };
+        let md = env.render_markdown();
+        assert!(!md.lines().any(|l| l.trim_start().starts_with("# Injected")));
+        assert!(!md.contains('\x1b'));
+        assert!(!md.contains("`cmd`"));
+        assert!(!md.lines().any(|l| l.trim_start() == "second line"));
+        assert!(!md.lines().any(|l| l.trim_start() == "b"));
     }
 
     #[test]
@@ -410,7 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_hook_templates_are_valid_json() {
+    fn canonical_hook_templates_are_valid_json_and_opencode_header_only_on_cli() {
         for (name, raw) in [
             ("claude", CLAUDE_HOOKS_JSON),
             ("codex", CODEX_HOOKS_JSON),
@@ -423,6 +541,11 @@ mod tests {
                 "{name} hook template must be a JSON object"
             );
         }
-        assert!(OPENCODE_BROT_JS.starts_with("// brot-managed: v1\n"));
+        assert!(!OPENCODE_BROT_JS_PLUGIN.starts_with("// brot-managed:"));
+        assert!(OPENCODE_BROT_JS_CLI.starts_with("// brot-managed: v1\n"));
+        assert_eq!(
+            OPENCODE_BROT_JS_CLI.strip_prefix("// brot-managed: v1\n"),
+            Some(OPENCODE_BROT_JS_PLUGIN)
+        );
     }
 }
