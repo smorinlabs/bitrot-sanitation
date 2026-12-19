@@ -192,9 +192,142 @@ pub enum Command {
     /// Inspect built-in auto-capture, guard, and parser rules
     #[command(subcommand)]
     Rule(RuleCmd),
+    /// Read the built-in agent workflow guide and manage agent integration setup
+    #[command(subcommand)]
+    Skill(SkillCmd),
     /// Harness hook entry point (hidden; see `brot help hook`)
     #[command(hide = true, long_about = HOOK_ABOUT)]
     Hook(HookArgs),
+}
+
+/// Harness selector for `brot skill status|install|uninstall --harness`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SkillHarnessArg {
+    /// Claude Code.
+    #[value(name = "claude-code")]
+    ClaudeCode,
+    /// Codex.
+    #[value(name = "codex")]
+    Codex,
+    /// Muse.
+    #[value(name = "muse")]
+    Muse,
+    /// OpenCode.
+    #[value(name = "opencode")]
+    OpenCode,
+    /// Antigravity (`agy`).
+    #[value(name = "antigravity")]
+    Antigravity,
+    /// Borg One (`borg1`).
+    #[value(name = "borg1")]
+    Borg1,
+    /// Pi (`@earendil-works/pi`).
+    #[value(name = "pi")]
+    Pi,
+    /// DeepSeek Harness (`dsh`).
+    #[value(name = "deepseek-harness")]
+    DeepSeekHarness,
+}
+
+impl SkillHarnessArg {
+    /// Convert into core [`Harness`].
+    #[must_use]
+    pub const fn into_harness(self) -> Harness {
+        match self {
+            Self::ClaudeCode => Harness::ClaudeCode,
+            Self::Codex => Harness::Codex,
+            Self::Muse => Harness::Muse,
+            Self::OpenCode => Harness::OpenCode,
+            Self::Antigravity => Harness::Antigravity,
+            Self::Borg1 => Harness::Borg1,
+            Self::Pi => Harness::Pi,
+            Self::DeepSeekHarness => Harness::DeepSeekHarness,
+        }
+    }
+}
+
+/// `brot skill …`: built-in progressive-disclosure agent guide and plugin-aware
+/// harness setup.
+#[derive(Debug, Subcommand)]
+pub enum SkillCmd {
+    /// Print the agent workflow overview or one focused topic module
+    #[command(
+        after_help = "Examples:\n  brot skill view -o table\n  brot skill view cleanup -o table\n  brot skill view --static -o json"
+    )]
+    View {
+        /// Topic slug to view (see `brot skill list`); omit for the Layer 1 overview
+        #[arg(value_name = "TOPIC", conflicts_with = "all")]
+        topic: Option<String>,
+        /// Print the overview followed by every topic module in canonical order
+        #[arg(long)]
+        all: bool,
+        /// Omit the live local config/DB/hook snapshot and print the static guide only
+        #[arg(long = "static")]
+        static_only: bool,
+    },
+    /// List every available progressive-disclosure topic in canonical order
+    #[command(
+        visible_alias = "ls",
+        after_help = "Examples:\n  brot skill list\n  brot skill list -o name"
+    )]
+    List,
+    /// Report per-harness skill and hook installation status (plugin vs. direct)
+    #[command(
+        after_help = "Examples:\n  brot skill status\n  brot skill status --project -o json\n  brot skill status --harness claude-code --harness codex"
+    )]
+    Status {
+        /// Limit to one or more harnesses (repeatable)
+        #[arg(long, value_enum)]
+        harness: Vec<SkillHarnessArg>,
+        /// Inspect the current repository workspace instead of your account
+        #[arg(long)]
+        project: bool,
+    },
+    /// Install the thin skill stub and clean direct hooks where no brot plugin is installed
+    #[command(
+        after_help = "Examples:\n  brot skill install --dry-run\n  brot skill install --harness opencode\n  brot skill install --project --skill-only"
+    )]
+    Install {
+        /// Limit to one or more harnesses (repeatable; default: detected harnesses)
+        #[arg(long, value_enum)]
+        harness: Vec<SkillHarnessArg>,
+        /// Install into the current repository workspace instead of your account
+        #[arg(long)]
+        project: bool,
+        /// Install thin SKILL.md stubs only; do not write hooks
+        #[arg(long)]
+        skill_only: bool,
+        /// Show planned changes without writing any files
+        #[arg(long)]
+        dry_run: bool,
+        /// Replace an existing foreign SKILL.md or foreign hook file not owned by brot
+        #[arg(short = 'f', long)]
+        force: bool,
+        /// Confirm replacing foreign files without prompting
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Remove direct brot skill stubs and hook entries (leaves plugins and foreign files untouched)
+    #[command(
+        after_help = "Examples:\n  brot skill uninstall --dry-run\n  brot skill uninstall --harness codex --yes\n  brot skill uninstall --project --yes"
+    )]
+    Uninstall {
+        /// Limit to one or more harnesses (repeatable; default: all managed harnesses)
+        #[arg(long, value_enum)]
+        harness: Vec<SkillHarnessArg>,
+        /// Remove from the current repository workspace instead of your account
+        #[arg(long)]
+        project: bool,
+        /// Remove thin SKILL.md stubs only; leave hooks untouched
+        #[arg(long)]
+        skill_only: bool,
+        /// Show planned removals without modifying any files
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm removal without prompting (required with --no-input when removing items)
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
 }
 
 /// `brot config …` (design §12.1, §13; R5.7, R5.8).
@@ -1180,6 +1313,12 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             return Err(BrotError::new(
                 bitrot_sanitation_core::ErrorCode::Unexpected,
                 "rule is dispatched before the store is opened",
+            ));
+        }
+        Command::Skill(_) => {
+            return Err(BrotError::new(
+                bitrot_sanitation_core::ErrorCode::Unexpected,
+                "skill is dispatched before the store is opened",
             ));
         }
         Command::Hook(_) => {

@@ -561,8 +561,11 @@ mod tests {
     }
 
     fn source(plugin: &str, trust: Trust) -> HookSource {
+        let path = format!("/cfg/{plugin}/hooks.json");
         HookSource {
-            path: format!("/cfg/{plugin}/hooks.json"),
+            raw_path: std::path::PathBuf::from(&path),
+            scope: crate::harness_config::SourceScope::User,
+            path,
             plugin: Some(plugin.to_owned()),
             version: Some("0.4.0".to_owned()),
             events: vec!["session-start".to_owned(), "post-tool-use".to_owned()],

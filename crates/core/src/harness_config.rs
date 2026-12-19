@@ -6,9 +6,22 @@
 //! reads files and nothing else; this module holds only what it reports and
 //! the matcher, so every harness uses one rule.
 
+use std::path::{Path, PathBuf};
+
 use serde::Serialize;
 
 use crate::model::Harness;
+
+/// Whether a discovered hook source lives at user scope or workspace scope
+/// (`NEW-H2`, `H10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SourceScope {
+    /// User-level configuration or user-installed plugin.
+    #[default]
+    User,
+    /// Workspace/project-level configuration or project-scoped plugin.
+    Workspace,
+}
 
 /// Whether a brot hook is declared in the configuration brot reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -80,6 +93,13 @@ impl Trust {
 pub struct HookSource {
     /// The file holding the declaration.
     pub path: String,
+    /// Exact OS path of the declaration when known (preserves non-UTF-8 bytes;
+    /// falls back to `Path::new(&self.path)` when empty in unit-test fakes).
+    #[serde(skip)]
+    pub raw_path: PathBuf,
+    /// User vs. workspace scope of this declaration (`H10`, `NEW-H2`).
+    #[serde(skip)]
+    pub scope: SourceScope,
     /// The plugin that ships it, when it comes from a plugin.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin: Option<String>,
@@ -94,6 +114,18 @@ pub struct HookSource {
     /// Where that consent was read from, or why it is not known: fixed
     /// text, never file content.
     pub trust_reason: String,
+}
+
+impl HookSource {
+    /// Exact OS path for identity comparison (`M7`).
+    #[must_use]
+    pub fn effective_path(&self) -> &Path {
+        if self.raw_path.as_os_str().is_empty() {
+            Path::new(&self.path)
+        } else {
+            &self.raw_path
+        }
+    }
 }
 
 /// What the adapter found for one harness.
@@ -881,6 +913,8 @@ mod tests {
     fn source(trust: Trust) -> HookSource {
         HookSource {
             path: "/p".to_owned(),
+            raw_path: PathBuf::from("/p"),
+            scope: SourceScope::User,
             plugin: None,
             version: None,
             events: Vec::new(),

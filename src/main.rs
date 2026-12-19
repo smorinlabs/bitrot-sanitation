@@ -27,6 +27,7 @@ use bitrot_sanitation::locks::FileLocks;
 use bitrot_sanitation::mounts::SystemMounts;
 use bitrot_sanitation::paths::Dirs;
 use bitrot_sanitation::refresh::DeadlineForge;
+use bitrot_sanitation::skill_install::SystemSkillInstall;
 use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore, Unmigrated, latest_version};
 use bitrot_sanitation::trash::MacTrash;
 use bitrot_sanitation::{BUILD_INFO, config, crash, database_path, logging};
@@ -202,6 +203,7 @@ struct Parts {
     database_facts: Box<dyn Fn() -> DatabaseFacts>,
     files: ExportFiles,
     harness_config: HarnessConfigFiles,
+    skill_install: SystemSkillInstall,
     liveness: SystemLiveness,
     open_read_only: Box<dyn Fn() -> Result<UnmigratedStore, BrotError>>,
     signals: Signals,
@@ -349,8 +351,15 @@ fn runtime_parts(
                 format!("resolving the database directory: {e}"),
             )
         });
-    let harness_config =
-        HarnessConfigFiles::from_env(|k| std::env::var_os(k)).with_workspace(env.cwd.clone());
+    // NEW-H3: resolve the Git workspace root once so harness discovery and
+    // skill installation inspect and write against the exact same root.
+    let resolved_workspace = env
+        .cwd
+        .as_deref()
+        .map(bitrot_sanitation::skill_install::resolve_workspace_root);
+    let harness_config = HarnessConfigFiles::from_env(|k| std::env::var_os(k))
+        .with_workspace(resolved_workspace.clone());
+    let skill_install = SystemSkillInstall::from_env(|k| std::env::var_os(k), resolved_workspace);
     let liveness = SystemLiveness::from_env();
     Parts {
         env,
@@ -383,6 +392,7 @@ fn runtime_parts(
         database_facts,
         files: ExportFiles::new(db.as_deref()),
         harness_config,
+        skill_install,
         liveness,
         open_read_only,
         signals: signals.clone(),
@@ -595,6 +605,7 @@ impl Parts {
             open_unmigrated: self.open_unmigrated.as_ref(),
             database_facts: self.database_facts.as_ref(),
             harness_config: &self.harness_config,
+            skill_install: &self.skill_install,
             clean,
             prompt: self.prompt.as_ref(),
             open_read_only: self.open_read_only.as_ref(),
@@ -725,8 +736,17 @@ fn main() -> ExitCode {
             }
             fail(&error, format)
         }
-        // The results were printed; only the status remains.
-        Ok(Err(CliError::Reported { error, exit, .. })) => {
+        // The results were printed; emit stderr diagnostic when stdout omitted
+        // failed items (R6.3 `-o name` partial failure), then return exit code.
+        Ok(Err(CliError::Reported {
+            error,
+            format,
+            exit,
+            emit_stderr,
+        })) => {
+            if emit_stderr {
+                let _ = render_failure(&error, format, &mut io::stderr().lock());
+            }
             if auto_purge_child {
                 bitrot_sanitation::auto_purge::log_failure(error.code);
             }

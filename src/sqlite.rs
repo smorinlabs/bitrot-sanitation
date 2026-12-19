@@ -1344,6 +1344,41 @@ impl StoreRead for Db<'_> {
         })
     }
 
+    fn verify_schema_tables(&self) -> StoreResult<()> {
+        const REQUIRED_TABLES: &[&str] = &[
+            "action_log",
+            "backup_refs",
+            "blockers",
+            "clean_claims",
+            "hook_events",
+            "meta",
+            "notes",
+            "object_links",
+            "objects",
+            "quarantine_items",
+            "registrations",
+            "session_links",
+            "sessions",
+        ];
+        let existing: std::collections::HashSet<String> = self
+            .all(
+                "SELECT name FROM sqlite_master WHERE type = 'table'",
+                [],
+                |r| r.get::<_, String>(0),
+            )?
+            .into_iter()
+            .collect();
+        for table in REQUIRED_TABLES {
+            if !existing.contains(*table) {
+                return Err(BrotError::new(
+                    ErrorCode::Io,
+                    format!("database schema is missing required table '{table}'"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn meta_get(&self, key: &str) -> StoreResult<Option<String>> {
         self.one("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
     }

@@ -74,6 +74,14 @@ pub enum Rendered {
     RuleDetail(Box<crate::rule::RuleDetailView>),
     /// `rule explain` (rendered by `crate::rule`).
     RuleExplain(Box<crate::rule::RuleExplainView>),
+    /// `skill view` (rendered by `crate::skill`).
+    SkillView(Box<crate::skill::SkillViewPayload>),
+    /// `skill list` (rendered by `crate::skill`).
+    SkillList(crate::skill::SkillListPayload),
+    /// `skill status` (rendered by `crate::skill`).
+    SkillStatus(bitrot_sanitation_core::skill::install::SkillStatusReport),
+    /// `skill install` / `skill uninstall` (rendered by `crate::skill`).
+    SkillMutation(bitrot_sanitation_core::skill::install::SkillMutationReport),
 }
 
 impl Rendered {
@@ -96,6 +104,7 @@ impl Rendered {
             Rendered::Clean(c) => crate::clean::exit_error(c),
             Rendered::Purged(p) => crate::quarantine::exit_error(p),
             Rendered::Doctor(d) => crate::doctor::exit_error(d),
+            Rendered::SkillMutation(m) => crate::skill::exit_error(m),
             _ => None,
         }
     }
@@ -431,6 +440,10 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::RuleList(v) => crate::rule::list_table(v, out),
         Rendered::RuleDetail(v) => crate::rule::detail_table(v, out),
         Rendered::RuleExplain(v) => crate::rule::explain_table(v, out),
+        Rendered::SkillView(v) => crate::skill::view_table(v, out),
+        Rendered::SkillList(v) => crate::skill::list_table(v, out),
+        Rendered::SkillStatus(v) => crate::skill::status_table(v, out),
+        Rendered::SkillMutation(v) => crate::skill::mutation_table(v, out),
         Rendered::WithValidation(inner, items) => {
             table(inner, out)?;
             if items.is_empty() {
@@ -499,6 +512,12 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::RuleList(v) => crate::rule::list_names(v),
         Rendered::RuleDetail(v) => vec![v.id.to_owned()],
         Rendered::RuleExplain(v) => crate::rule::explain_names(v),
+        Rendered::SkillView(v) => v
+            .topic
+            .map_or_else(|| vec![v.mode.to_owned()], |t| vec![t.to_owned()]),
+        Rendered::SkillList(v) => crate::skill::list_names(v),
+        Rendered::SkillStatus(v) => crate::skill::status_names(v),
+        Rendered::SkillMutation(v) => crate::skill::mutation_names(v),
         Rendered::Hinted(inner, _) | Rendered::WithValidation(inner, _) => {
             return names(inner, out);
         }
@@ -545,6 +564,10 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::RuleList(v) => crate::rule::list_json(v),
         Rendered::RuleDetail(v) => json!({ "rule": v }),
         Rendered::RuleExplain(v) => json!({ "explain": v }),
+        Rendered::SkillView(v) => crate::skill::view_json(v),
+        Rendered::SkillList(v) => crate::skill::list_json(v),
+        Rendered::SkillStatus(v) => json!(v),
+        Rendered::SkillMutation(v) => json!(v),
         Rendered::WithValidation(inner, items) => {
             let mut doc = json_document(inner);
             if let Some(map) = doc.as_object_mut() {
@@ -583,6 +606,9 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
             Rendered::Reconcile(r) => crate::reconcile::jsonl(r, out),
             Rendered::Clean(c) => crate::clean::jsonl(c, out),
             Rendered::RuleList(v) => crate::rule::list_jsonl(v, out),
+            Rendered::SkillList(v) => crate::skill::list_jsonl(v, out),
+            Rendered::SkillStatus(v) => crate::skill::status_jsonl(v, out),
+            Rendered::SkillMutation(v) => crate::skill::mutation_jsonl(v, out),
             Rendered::Held(h) => {
                 for i in &h.held {
                     json_line(out, i)?;

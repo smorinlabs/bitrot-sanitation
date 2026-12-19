@@ -17,7 +17,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use bitrot_sanitation_core::harness_config::{
-    CommandMatch, Declaration, HookConfig, HookSource, SourceMatch, Trust, argv_match,
+    CommandMatch, Declaration, HookConfig, HookSource, SourceMatch, SourceScope, Trust, argv_match,
     command_match, js_plugin_match, names_brot, opencode_plugin_id, opencode_plugin_match,
     pi_extension_match,
 };
@@ -141,14 +141,14 @@ impl HarnessConfigPort for HarnessConfigFiles {
             )
         };
         match harness {
-            Harness::ClaudeCode => self
-                .claude_code
-                .as_deref()
-                .map_or_else(|| no_dir("CLAUDE_CONFIG_DIR"), claude_code),
-            Harness::Codex => self
-                .codex
-                .as_deref()
-                .map_or_else(|| no_dir("CODEX_HOME"), codex),
+            Harness::ClaudeCode => self.claude_code.as_deref().map_or_else(
+                || no_dir("CLAUDE_CONFIG_DIR"),
+                |dir| claude_code(dir, self.workspace.as_deref()),
+            ),
+            Harness::Codex => self.codex.as_deref().map_or_else(
+                || no_dir("CODEX_HOME"),
+                |dir| codex(dir, self.workspace.as_deref()),
+            ),
             Harness::Muse => match (&self.muse_config, &self.muse_data) {
                 (Some(c), Some(d)) => muse(c, d),
                 _ => no_dir("XDG_CONFIG_HOME/XDG_DATA_HOME"),
@@ -443,6 +443,18 @@ fn source(
     path: &Path,
     plugin: Option<&str>,
     version: Option<&str>,
+    events: Vec<String>,
+    trust: Trust,
+    why: String,
+) -> HookSource {
+    source_scoped(path, SourceScope::User, plugin, version, events, trust, why)
+}
+
+fn source_scoped(
+    path: &Path,
+    scope: SourceScope,
+    plugin: Option<&str>,
+    version: Option<&str>,
     mut events: Vec<String>,
     trust: Trust,
     why: String,
@@ -450,6 +462,8 @@ fn source(
     events.sort();
     HookSource {
         path: path.display().to_string(),
+        raw_path: path.to_path_buf(),
+        scope,
         plugin: plugin.and_then(token),
         version: version.and_then(token),
         events,
@@ -460,6 +474,16 @@ fn source(
 
 /// A settings file's own `hooks` (no consent step for settings hooks).
 fn settings_source(scan: &mut Scan, path: &Path, settings: &Map<String, Value>, harness: Harness) {
+    settings_source_scoped(scan, path, SourceScope::User, settings, harness);
+}
+
+fn settings_source_scoped(
+    scan: &mut Scan,
+    path: &Path,
+    scope: SourceScope,
+    settings: &Map<String, Value>,
+    harness: Harness,
+) {
     let Some(h) = settings.get("hooks") else {
         return;
     };
@@ -470,8 +494,9 @@ fn settings_source(scan: &mut Scan, path: &Path, settings: &Map<String, Value>, 
                 scan.unclear(&fixed(path));
             }
             if c.found {
-                scan.sources.push(source(
+                scan.sources.push(source_scoped(
                     path,
+                    scope,
                     None,
                     None,
                     c.events,
@@ -486,8 +511,9 @@ fn settings_source(scan: &mut Scan, path: &Path, settings: &Map<String, Value>, 
 /// Claude Code: `settings.json` (`hooks`, `enabledPlugins`), the plugin
 /// registry `plugins/installed_plugins.json` (`plugins.<name>[] = {scope,
 /// installPath, version, …}`), and each installed plugin's
-/// `hooks/hooks.json`. A plugin runs when `enabledPlugins.<name>` is true.
-fn claude_code(dir: &Path) -> HookConfig {
+/// `hooks/hooks.json`, plus optional workspace `<ws>/.claude/settings.json`.
+/// A plugin runs when `enabledPlugins.<name>` is true.
+fn claude_code(dir: &Path, workspace: Option<&Path>) -> HookConfig {
     let mut scan = Scan::default();
     let settings_path = dir.join("settings.json");
     let registry_path = dir.join("plugins").join("installed_plugins.json");
@@ -545,6 +571,26 @@ fn claude_code(dir: &Path) -> HookConfig {
             );
         }
         for (name, install) in installs.into_iter().take(MAX_PLUGINS) {
+            let scope = install
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("user");
+            // H10: Check project/local `projectPath` BEFORE reading plugin files
+            // so a broken/malformed plugin in repo A never affects repo B.
+            if scope != "user"
+                && let Some(pp) = install.get("projectPath").and_then(Value::as_str)
+            {
+                let matches_ws = workspace.is_some_and(|ws| {
+                    let ws_canon = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
+                    let pp_path = Path::new(pp);
+                    let pp_canon =
+                        std::fs::canonicalize(pp_path).unwrap_or_else(|_| pp_path.to_path_buf());
+                    ws_canon == pp_canon
+                });
+                if !matches_ws {
+                    continue;
+                }
+            }
             let Some(root) = install
                 .get("installPath")
                 .and_then(Value::as_str)
@@ -587,10 +633,6 @@ fn claude_code(dir: &Path) -> HookConfig {
                     c.events
                 }
             };
-            let scope = install
-                .get("scope")
-                .and_then(Value::as_str)
-                .unwrap_or("user");
             let (trust, why) = if scope == "user" {
                 enabled(name)
             } else {
@@ -607,8 +649,35 @@ fn claude_code(dir: &Path) -> HookConfig {
                 )
             };
             let version = install.get("version").and_then(Value::as_str);
-            scan.sources
-                .push(source(&hooks_path, Some(name), version, events, trust, why));
+            let source_scope = if scope == "user" {
+                SourceScope::User
+            } else {
+                SourceScope::Workspace
+            };
+            scan.sources.push(source_scoped(
+                &hooks_path,
+                source_scope,
+                Some(name),
+                version,
+                events,
+                trust,
+                why,
+            ));
+        }
+    }
+    if let Some(ws) = workspace {
+        let ws_claude = ws.join(".claude");
+        if ws_claude != dir {
+            let ws_settings = ws_claude.join("settings.json");
+            if let Ok(Some(s)) = scan.object(&fixed(&ws_settings)) {
+                settings_source_scoped(
+                    &mut scan,
+                    &ws_settings,
+                    SourceScope::Workspace,
+                    &s,
+                    Harness::ClaudeCode,
+                );
+            }
         }
     }
     let none = format!(
@@ -659,11 +728,11 @@ fn codex_toml(hooks: &toml::Table) -> Result<(Commands, bool), &'static str> {
 /// runs a non-managed hook only once its definition's hash is trusted;
 /// brot does not compute that hash, so trust is "not trusted" only when no
 /// trust is recorded at all, and otherwise unknown.
-fn codex(dir: &Path) -> HookConfig {
+fn codex(dir: &Path, workspace: Option<&Path>) -> HookConfig {
     let mut scan = Scan::default();
     let hooks_path = dir.join("hooks.json");
     let config_path = dir.join("config.toml");
-    let mut found: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    let mut found: Vec<(PathBuf, SourceScope, Vec<String>)> = Vec::new();
     if let Ok(Some(v)) = scan.object(&fixed(&hooks_path)) {
         match v.get("hooks").map(|h| settings_hooks(h, Harness::Codex)) {
             None => scan.shape(&fixed(&hooks_path), "no hooks object"),
@@ -673,7 +742,7 @@ fn codex(dir: &Path) -> HookConfig {
                     scan.unclear(&fixed(&hooks_path));
                 }
                 if c.found {
-                    found.push((hooks_path.clone(), c.events));
+                    found.push((hooks_path.clone(), SourceScope::User, c.events));
                 }
             }
         }
@@ -704,7 +773,7 @@ fn codex(dir: &Path) -> HookConfig {
                             scan.unclear(&fixed(&config_path));
                         }
                         if c.found {
-                            found.push((config_path.clone(), c.events));
+                            found.push((config_path.clone(), SourceScope::User, c.events));
                         }
                         Some(trusted)
                     }
@@ -716,6 +785,50 @@ fn codex(dir: &Path) -> HookConfig {
             },
         },
     };
+    if let Some(ws) = workspace {
+        let ws_codex = ws.join(".codex");
+        if ws_codex != dir {
+            let ws_hooks = ws_codex.join("hooks.json");
+            if let Ok(Some(v)) = scan.object(&fixed(&ws_hooks)) {
+                match v.get("hooks").map(|h| settings_hooks(h, Harness::Codex)) {
+                    None => scan.shape(&fixed(&ws_hooks), "no hooks object"),
+                    Some(Err(what)) => scan.shape(&fixed(&ws_hooks), what),
+                    Some(Ok(c)) => {
+                        if c.unclear {
+                            scan.unclear(&fixed(&ws_hooks));
+                        }
+                        if c.found {
+                            found.push((ws_hooks, SourceScope::Workspace, c.events));
+                        }
+                    }
+                }
+            }
+            let ws_config = ws_codex.join("config.toml");
+            if let Ok(Some(b)) = scan.bytes(&fixed(&ws_config)) {
+                match std::str::from_utf8(&b)
+                    .ok()
+                    .and_then(|t| t.parse::<toml::Table>().ok())
+                {
+                    None => scan.fail(&fixed(&ws_config), "is not valid TOML"),
+                    Some(table) => match table.get("hooks") {
+                        None => {}
+                        Some(toml::Value::Table(hooks)) => match codex_toml(hooks) {
+                            Err(what) => scan.shape(&fixed(&ws_config), what),
+                            Ok((c, _)) => {
+                                if c.unclear {
+                                    scan.unclear(&fixed(&ws_config));
+                                }
+                                if c.found {
+                                    found.push((ws_config, SourceScope::Workspace, c.events));
+                                }
+                            }
+                        },
+                        Some(_) => scan.shape(&fixed(&ws_config), "hooks is not a table"),
+                    },
+                }
+            }
+        }
+    }
     let config_name = config_path.display();
     let (trust, why) = match trusted {
         None => (
@@ -734,9 +847,16 @@ fn codex(dir: &Path) -> HookConfig {
             ),
         ),
     };
-    for (path, events) in found {
-        scan.sources
-            .push(source(&path, None, None, events, trust, why.clone()));
+    for (path, scope, events) in found {
+        scan.sources.push(source_scoped(
+            &path,
+            scope,
+            None,
+            None,
+            events,
+            trust,
+            why.clone(),
+        ));
     }
     if let Some(table) = &config {
         codex_plugins(&mut scan, dir, table, &config_name.to_string());
@@ -1421,6 +1541,7 @@ fn find_cached_opencode_pkg(cache_root: &Path, spec: &str) -> Option<(PathBuf, S
 struct OpenCodeCandidate {
     key: PathBuf,
     path: PathBuf,
+    scope: SourceScope,
     plugin: Option<String>,
     version: Option<String>,
     ids: Vec<String>,
@@ -1442,6 +1563,7 @@ struct OpenCodeScan {
     unreadable_configs: Vec<(String, usize)>,
     seen_dirs: Vec<PathBuf>,
     seen_configs: Vec<PathBuf>,
+    current_scope: SourceScope,
     seq: usize,
 }
 
@@ -1518,6 +1640,7 @@ impl OpenCodeScan {
                 self.push_candidate(OpenCodeCandidate {
                     key: Self::canonical_key(path),
                     path: path.to_path_buf(),
+                    scope: self.current_scope,
                     plugin,
                     version: meta.version.and_then(|v| token(&v)),
                     ids,
@@ -1775,8 +1898,9 @@ impl OpenCodeScan {
                     "OpenCode loads plugins without a consent step".to_owned(),
                 )
             };
-            scan.sources.push(source(
+            scan.sources.push(source_scoped(
                 &c.path,
+                c.scope,
                 c.plugin.as_deref(),
                 c.version.as_deref(),
                 Vec::new(),
@@ -1800,7 +1924,10 @@ fn opencode(
     workspace: Option<&Path>,
 ) -> HookConfig {
     let mut scan = Scan::default();
-    let mut state = OpenCodeScan::default();
+    let mut state = OpenCodeScan {
+        current_scope: SourceScope::User,
+        ..Default::default()
+    };
     let plugins = dir.join("plugins");
     state.scan_plugins_dir(&mut scan, &plugins);
     if let Some(home_dir) = opencode_home {
@@ -1809,6 +1936,7 @@ fn opencode(
     state.scan_config_file(&mut scan, &dir.join("opencode.json"), cache);
     state.scan_config_file(&mut scan, &dir.join("opencode.jsonc"), cache);
     if let Some(ws) = workspace {
+        state.current_scope = SourceScope::Workspace;
         state.scan_plugins_dir(&mut scan, &ws.join(".opencode").join("plugins"));
         state.scan_config_file(&mut scan, &ws.join("opencode.json"), cache);
         state.scan_config_file(&mut scan, &ws.join("opencode.jsonc"), cache);
@@ -1949,7 +2077,7 @@ impl AntigravityPluginConfig {
 
 /// Read one standalone Antigravity `hooks.json` (global `~/.gemini/config/hooks.json`
 /// or workspace `<cwd>/.agents/hooks.json`).
-fn antigravity_hooks_file(scan: &mut Scan, path: &Path) {
+fn antigravity_hooks_file(scan: &mut Scan, path: &Path, scope: SourceScope) {
     let file = fixed(path);
     let Ok(Some(map)) = scan.object(&file) else {
         return;
@@ -1964,8 +2092,15 @@ fn antigravity_hooks_file(scan: &mut Scan, path: &Path) {
                 let (trust, why) = c.hook_group_trust(
                     "Antigravity runs enabled hooks.json declarations without a consent step",
                 );
-                scan.sources
-                    .push(source(path, None, None, c.commands.events, trust, why));
+                scan.sources.push(source_scoped(
+                    path,
+                    scope,
+                    None,
+                    None,
+                    c.commands.events,
+                    trust,
+                    why,
+                ));
             }
         }
     }
@@ -1999,6 +2134,7 @@ fn antigravity_manifest(
 fn antigravity_plugins(
     scan: &mut Scan,
     plugins_dir: &Path,
+    scope: SourceScope,
     cfg: &AntigravityPluginConfig,
     config_name: &str,
 ) {
@@ -2095,8 +2231,9 @@ fn antigravity_plugins(
                 }
             }
         };
-        scan.sources.push(source(
+        scan.sources.push(source_scoped(
             &hooks_path,
+            scope,
             Some(plugin_name),
             version,
             parsed.commands.events,
@@ -2116,7 +2253,7 @@ fn antigravity(dir: &Path, workspace: Option<&Path>) -> HookConfig {
     let hooks_path = dir.join("hooks.json");
     let config_path = dir.join("config.json");
     let plugins_dir = dir.join("plugins");
-    antigravity_hooks_file(&mut scan, &hooks_path);
+    antigravity_hooks_file(&mut scan, &hooks_path, SourceScope::User);
     let cfg = match scan.object(&fixed(&config_path)) {
         Err(()) => AntigravityPluginConfig::Unreadable,
         Ok(None) => AntigravityPluginConfig::Loaded(Map::new()),
@@ -2130,11 +2267,27 @@ fn antigravity(dir: &Path, workspace: Option<&Path>) -> HookConfig {
         },
     };
     let config_name = config_path.display().to_string();
-    antigravity_plugins(&mut scan, &plugins_dir, &cfg, &config_name);
+    antigravity_plugins(
+        &mut scan,
+        &plugins_dir,
+        SourceScope::User,
+        &cfg,
+        &config_name,
+    );
     if let Some(ws) = workspace {
         let agents = ws.join(".agents");
-        antigravity_hooks_file(&mut scan, &agents.join("hooks.json"));
-        antigravity_plugins(&mut scan, &agents.join("plugins"), &cfg, &config_name);
+        antigravity_hooks_file(
+            &mut scan,
+            &agents.join("hooks.json"),
+            SourceScope::Workspace,
+        );
+        antigravity_plugins(
+            &mut scan,
+            &agents.join("plugins"),
+            SourceScope::Workspace,
+            &cfg,
+            &config_name,
+        );
     }
     let none = match workspace {
         Some(ws) => format!(
@@ -3093,8 +3246,9 @@ fn borg1(dir: &Path, workspace: Option<&Path>) -> HookConfig {
                 },
             },
         };
-        scan.sources.push(source(
+        scan.sources.push(source_scoped(
             proj_cfg,
+            SourceScope::Workspace,
             None,
             None,
             parsed.commands.events,
@@ -4130,6 +4284,7 @@ fn pi_inspect_candidates<F>(
     candidates: Vec<PiCandidate>,
     exclusions: &[String],
     scope_dir: &Path,
+    source_scope: SourceScope,
     home: Option<&Path>,
     settings_path: &Path,
     seen: &mut HashSet<PathBuf>,
@@ -4166,8 +4321,9 @@ fn pi_inspect_candidates<F>(
                         .then(|| format!("disabled in {settings_name}"))
                 });
                 let (trust, why) = trust_for(scan, disabled.as_deref());
-                scan.sources.push(source(
+                scan.sources.push(source_scoped(
                     &c.path,
+                    source_scope,
                     c.plugin.as_deref(),
                     c.version.as_deref(),
                     Vec::new(),
@@ -4204,6 +4360,7 @@ fn pi(dir: &Path, home: Option<&Path>, workspace: Option<&Path>) -> HookConfig {
         global_candidates,
         &global_exclusions,
         dir,
+        SourceScope::User,
         home,
         &settings_path,
         &mut global_seen,
@@ -4236,6 +4393,7 @@ fn pi(dir: &Path, home: Option<&Path>, workspace: Option<&Path>) -> HookConfig {
             project_candidates,
             &project_exclusions,
             &project_dir,
+            SourceScope::Workspace,
             home,
             &project_settings_path,
             &mut project_seen,

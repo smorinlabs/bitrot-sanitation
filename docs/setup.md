@@ -2,7 +2,26 @@
 
 `brot` is modular: you always install the **`brot` CLI**, and then choose how deeply to connect it to your coding agents—**hooks + skill**, **hooks only**, **skill only**, or **CLI only**.
 
-`brot` never edits harness configuration files. All plugin manifests, hook declarations, and the `brot` skill live in the companion repository [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill).
+The agent workflow guide ships directly inside the `brot` binary (`brot skill view` and `brot skill list`), so upgrading `brot` automatically keeps agent instructions in sync. You can connect your harnesses either via **one-command CLI setup** (`brot skill install` — writes thin `SKILL.md` stubs and direct JSON/JS hooks where no plugin or discovered non-plugin hook already covers that harness, leaving Muse hooks to Muse's native plugin manager, Borg One hooks to `~/.borg1/config.toml`, Pi extensions to `pi install` / `~/.pi/agent/extensions/`, and DeepSeek Harness Cordis plugins to `dsh plugin` / `~/.dsh/cordis.patch.yml`) or via the **companion plugin marketplace** ([`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill)). `brot doctor` and `brot hook` remain strictly read-only on harness config files; `brot skill install` skips detected user/project plugins and symlinked Mode C stubs, refuses conflicts (`BROT503`) on foreign `SKILL.md` files, foreign OpenCode `brot.js`, or foreign Antigravity `"brot"` groups unless `--force` is passed, and always preserves customized Claude Code / Codex hooks even with `--force`; `brot skill uninstall` removes CLI-owned stubs and exact canonical hook handlers (preview with `--dry-run` before switching modes).
+
+### Quick CLI setup (`brot skill install`)
+
+```sh
+brot skill status                        # inspect plugin vs. direct skill and hook status
+brot skill install --dry-run             # preview changes without writing anything
+brot skill install                       # install thin skill stubs + direct hooks (skips plugin-managed harnesses)
+brot skill install --harness opencode    # target a single harness
+brot skill install --skill-only          # install thin skill stubs only (no hooks)
+brot skill uninstall                     # remove CLI-owned stubs and exact CLI-owned hooks (leaves plugins/symlinks untouched)
+```
+
+Agents with only the CLI installed can read the same progressive-disclosure guide directly:
+
+```sh
+brot skill view                      # Layer 1 overview + live policy/DB/hook snapshot
+brot skill list                      # list Layer 2 topic slugs
+brot skill view cleanup              # drill into one static topic module
+```
 
 ---
 
@@ -183,7 +202,7 @@ Merge this `hooks` block into `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|ExitWorktree",
         "hooks": [
           {
             "type": "command",
@@ -194,7 +213,7 @@ Merge this `hooks` block into `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/
     ],
     "PostToolUse": [
       {
-        "matcher": "Bash|Write",
+        "matcher": "Bash|Write|EnterWorktree|ExitWorktree",
         "hooks": [
           {
             "type": "command",
@@ -205,7 +224,7 @@ Merge this `hooks` block into `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/
     ],
     "PostToolUseFailure": [
       {
-        "matcher": "Bash|Write",
+        "matcher": "Bash|Write|EnterWorktree|ExitWorktree",
         "hooks": [
           {
             "type": "command",
@@ -277,7 +296,7 @@ Merge this `hooks` block into `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|apply_patch|mcp__codex_apps__github_update_pull_request",
         "hooks": [
           {
             "type": "command",
@@ -288,6 +307,7 @@ Merge this `hooks` block into `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`
     ],
     "PostToolUse": [
       {
+        "matcher": "Bash|apply_patch|mcp__codex_apps__github_create_pull_request|mcp__codex_apps__github_update_pull_request",
         "hooks": [
           {
             "type": "command",

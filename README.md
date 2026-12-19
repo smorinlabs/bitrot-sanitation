@@ -171,7 +171,20 @@ brot doctor --fix
 
 ### 2. Connect Your Coding Agent(s)
 
-**Recommended (Hooks + Skill):** Install the plugin from [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill):
+The canonical agent workflow guide ships inside the `brot` binary with built-in progressive disclosure (`brot skill view`, `brot skill list`, `brot skill view <topic>`), and the companion `brot` skill is a thin wrapper pointing at it—so upgrading `brot` keeps agent guidance automatically up to date without plugin re-trust churn.
+
+**Option A — One-command CLI setup (direct stubs + hooks where no detected plugin or existing hook covers that harness):**
+
+```sh
+brot skill status                        # inspect per-harness plugin vs. direct status
+brot skill install --dry-run             # preview planned changes
+brot skill install                       # install thin SKILL.md stubs + direct hooks (hands off Muse, Borg One, Pi & DeepSeek Harness hooks)
+# Or target one harness / install skill stubs only:
+brot skill install --harness opencode
+brot skill install --skill-only
+```
+
+**Option B — Marketplace plugin bundle (Hooks + Skill):** Install the plugin from [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill) (`brot skill install` skips detected plugins and Mode C symlinks, refuses conflicts `BROT503` on foreign files/groups unless `--force` is passed, and always preserves customized Claude Code / Codex hooks even with `--force`; preview with `--dry-run` before switching modes):
 
 ```sh
 # Claude Code
