@@ -850,12 +850,16 @@ impl SkillInstallPort for SystemSkillInstall {
                 Ok(())
             } else {
                 commit_exchange_existing(
-                    &parent_fd,
-                    tmp_name.as_os_str(),
-                    tmp_id,
-                    target_name,
-                    path,
-                    expected,
+                    &ExchangeTarget {
+                        parent_fd: &parent_fd,
+                        parent,
+                        tmp_name: tmp_name.as_os_str(),
+                        tmp_id,
+                        proposed_content: content,
+                        target_name,
+                        path,
+                        expected,
+                    },
                     &mut guard,
                 )
             }
@@ -958,7 +962,7 @@ impl SkillInstallPort for SystemSkillInstall {
                 ));
             }
 
-            stage_verify_and_remove(&parent_fd, target_name, path, expected)?;
+            stage_verify_and_remove(&parent_fd, parent, target_name, path, expected)?;
             drop(parent_fd);
             if path.file_name().and_then(|n| n.to_str()) == Some("SKILL.md")
                 && parent.file_name().and_then(|n| n.to_str()) == Some("brot")
@@ -1000,20 +1004,79 @@ impl SkillInstallPort for SystemSkillInstall {
     }
 }
 
+#[cfg(unix)]
+fn is_unmodified_proposed(state: &FileState, tmp_id: (u64, u64), proposed: &str) -> bool {
+    matches!(
+        state,
+        FileState::File {
+            content,
+            file_id: Some(id),
+        } if *id == tmp_id && content == proposed
+    )
+}
+
+#[cfg(unix)]
+fn recovery_conflict_error(path: &Path, recovery: &Path, context: &str) -> BrotError {
+    BrotError::new(
+        ErrorCode::TargetChanged,
+        format!(
+            "{} changed concurrently during {context}; displaced concurrent edit preserved at {}",
+            path.display(),
+            recovery.display()
+        ),
+    )
+}
+
+#[cfg(unix)]
+struct ExchangeTarget<'a> {
+    parent_fd: &'a OwnedFd,
+    parent: &'a Path,
+    tmp_name: &'a OsStr,
+    tmp_id: (u64, u64),
+    proposed_content: &'a str,
+    target_name: &'a OsStr,
+    path: &'a Path,
+    expected: &'a ExpectedPrior,
+}
+
 /// Atomically swap `tmp_name` and `target_name` via `RENAME_EXCHANGE` (`RENAME_SWAP`
 /// on macOS, `RENAME_EXCHANGE` on Linux), verify the displaced prior file still matches
 /// `expected` (content + `(dev, ino)`), and atomically roll back with zero data loss if
 /// a concurrent writer raced the final window (`H5`).
+///
+/// Before discarding any temp file after rollback, verifies BOTH `(dev, ino)` AND exact
+/// `proposed_content` so a second concurrent writer editing the destination in place
+/// (same inode, different bytes) is never overwritten or deleted; uncertain files are
+/// preserved on disk with their exact recovery path reported in `BROT509`.
 #[cfg(unix)]
 fn commit_exchange_existing(
-    parent_fd: &OwnedFd,
-    tmp_name: &OsStr,
-    tmp_id: (u64, u64),
-    target_name: &OsStr,
-    path: &Path,
-    expected: &ExpectedPrior,
+    tx: &ExchangeTarget<'_>,
     guard: &mut DirTempFileGuard<'_>,
 ) -> Result<(), BrotError> {
+    commit_exchange_existing_with_hooks(tx, guard, || {}, || {})
+}
+
+#[cfg(unix)]
+fn commit_exchange_existing_with_hooks<F1, F2>(
+    tx: &ExchangeTarget<'_>,
+    guard: &mut DirTempFileGuard<'_>,
+    before_precheck: F1,
+    before_rollback: F2,
+) -> Result<(), BrotError>
+where
+    F1: FnOnce(),
+    F2: FnOnce(),
+{
+    let ExchangeTarget {
+        parent_fd,
+        parent,
+        tmp_name,
+        tmp_id,
+        proposed_content,
+        target_name,
+        path,
+        expected,
+    } = *tx;
     rustix::fs::renameat_with(
         parent_fd,
         tmp_name,
@@ -1040,16 +1103,26 @@ fn commit_exchange_existing(
 
     let swapped_prior = read_file_at(parent_fd, tmp_name, path);
     if let Err(drift_err) = revalidate_prior(path, expected, &swapped_prior) {
-        let target_still_ours = matches!(
-            read_file_at(parent_fd, target_name, path),
-            FileState::File { file_id: Some(id), .. } if id == tmp_id
+        let recovery_path = parent.join(tmp_name);
+        before_precheck();
+        let target_still_ours = is_unmodified_proposed(
+            &read_file_at(parent_fd, target_name, path),
+            tmp_id,
+            proposed_content,
         );
         if !target_still_ours {
-            // Never delete a concurrent writer's file left at `tmp_name`.
+            // A second concurrent writer already modified `target_name` (via
+            // rename OR in-place write): keep their newer edit live and
+            // preserve the first displaced edit at `recovery_path`.
             guard.disarm();
             let _ = rustix::fs::fsync(parent_fd);
-            return Err(drift_err);
+            return Err(recovery_conflict_error(
+                path,
+                &recovery_path,
+                "write rollback",
+            ));
         }
+        before_rollback();
         if rustix::fs::renameat_with(
             parent_fd,
             tmp_name,
@@ -1061,14 +1134,21 @@ fn commit_exchange_existing(
         {
             guard.disarm();
             let _ = rustix::fs::fsync(parent_fd);
-            return Err(drift_err);
+            return Err(recovery_conflict_error(
+                path,
+                &recovery_path,
+                "write rollback",
+            ));
         }
-        let tmp_is_ours = matches!(
-            read_file_at(parent_fd, tmp_name, path),
-            FileState::File { file_id: Some(id), .. } if id == tmp_id
+        let tmp_is_ours = is_unmodified_proposed(
+            &read_file_at(parent_fd, tmp_name, path),
+            tmp_id,
+            proposed_content,
         );
         if !tmp_is_ours {
-            // Another writer raced rollback; restore their newer file and preserve `tmp_name`.
+            // Another writer modified `target_name` (in-place or via rename)
+            // between our precheck and rollback exchange: swap their newer edit
+            // back to `target_name`, disarm cleanup, and report `recovery_path`.
             let _ = rustix::fs::renameat_with(
                 parent_fd,
                 tmp_name,
@@ -1077,6 +1157,12 @@ fn commit_exchange_existing(
                 rustix::fs::RenameFlags::EXCHANGE,
             );
             guard.disarm();
+            let _ = rustix::fs::fsync(parent_fd);
+            return Err(recovery_conflict_error(
+                path,
+                &recovery_path,
+                "write rollback",
+            ));
         }
         let _ = rustix::fs::fsync(parent_fd);
         return Err(drift_err);
@@ -1089,13 +1175,31 @@ fn commit_exchange_existing(
 /// Atomically move `target_name` to a private staging name via `renameat_with(NOREPLACE)`,
 /// verify exact bytes and `(dev, ino)` privately, and either unlink the verified file or
 /// restore it with `NOREPLACE` if a concurrent writer modified/replaced it (`H5`).
+/// If another writer already recreated `target_name` before restoration, preserves the
+/// displaced edit at its staging path and reports that recovery path in `BROT509`.
 #[cfg(unix)]
 fn stage_verify_and_remove(
     parent_fd: &OwnedFd,
+    parent: &Path,
     target_name: &OsStr,
     path: &Path,
     expected: &ExpectedPrior,
 ) -> Result<(), BrotError> {
+    stage_verify_and_remove_with_hook(parent_fd, parent, target_name, path, expected, || {})
+}
+
+#[cfg(unix)]
+fn stage_verify_and_remove_with_hook<F>(
+    parent_fd: &OwnedFd,
+    parent: &Path,
+    target_name: &OsStr,
+    path: &Path,
+    expected: &ExpectedPrior,
+    before_restore: F,
+) -> Result<(), BrotError>
+where
+    F: FnOnce(),
+{
     let base_name = target_name.to_str().unwrap_or("brot");
     let mut staged_name = None;
     for _ in 0..64 {
@@ -1140,7 +1244,8 @@ fn stage_verify_and_remove(
 
     let staged = read_file_at(parent_fd, stage_name.as_os_str(), path);
     if let Err(drift_err) = revalidate_prior(path, expected, &staged) {
-        let _ = rustix::fs::renameat_with(
+        before_restore();
+        let restore_res = rustix::fs::renameat_with(
             parent_fd,
             stage_name.as_os_str(),
             parent_fd,
@@ -1148,6 +1253,14 @@ fn stage_verify_and_remove(
             rustix::fs::RenameFlags::NOREPLACE,
         );
         let _ = rustix::fs::fsync(parent_fd);
+        if restore_res.is_err() {
+            let recovery_path = parent.join(&stage_name);
+            return Err(recovery_conflict_error(
+                path,
+                &recovery_path,
+                "removal rollback",
+            ));
+        }
         return Err(drift_err);
     }
 
@@ -1585,13 +1698,18 @@ mod tests {
                 content: "{\"original\":1}\n".to_owned(),
                 file_id: None,
             };
+            let proposed = "{\"brot\":\"stale-write\"}\n";
             let ex_err = commit_exchange_existing(
-                &parent_fd,
-                tmp_name.as_os_str(),
-                tmp_id,
-                target_name,
-                &race_target,
-                &stale_expected,
+                &ExchangeTarget {
+                    parent_fd: &parent_fd,
+                    parent: &base,
+                    tmp_name: tmp_name.as_os_str(),
+                    tmp_id,
+                    proposed_content: proposed,
+                    target_name,
+                    path: &race_target,
+                    expected: &stale_expected,
+                },
                 &mut guard,
             )
             .unwrap_err();
@@ -1607,15 +1725,172 @@ mod tests {
                 "discarded temp file must be cleaned up after rollback"
             );
 
+            // H5 double-writer test #1: second writer overwrites `target` IN-PLACE
+            // (preserving `tmp_id`!) before pre-rollback check -> `v2` stays live,
+            // `v1` is preserved at recovery path, and BROT509 reports the recovery path.
+            let dw1_target = base.join("dw1-settings.json");
+            let dw1_name = OsStr::new("dw1-settings.json");
+            fs::write(&dw1_target, "{\"edit\":1}\n").unwrap();
+            let (mut dw1_tmp, dw1_tmp_name) =
+                create_private_temp_at(&parent_fd, dw1_name, &dw1_target).unwrap();
+            dw1_tmp.write_all(proposed.as_bytes()).unwrap();
+            dw1_tmp.sync_all().unwrap();
+            let dw1_meta = dw1_tmp.metadata().unwrap();
+            let dw1_tmp_id = (dw1_meta.dev(), dw1_meta.ino());
+            drop(dw1_tmp);
+            let mut dw1_guard = DirTempFileGuard::new(&parent_fd, dw1_tmp_name.clone());
+            let dw1_err = commit_exchange_existing_with_hooks(
+                &ExchangeTarget {
+                    parent_fd: &parent_fd,
+                    parent: &base,
+                    tmp_name: dw1_tmp_name.as_os_str(),
+                    tmp_id: dw1_tmp_id,
+                    proposed_content: proposed,
+                    target_name: dw1_name,
+                    path: &dw1_target,
+                    expected: &stale_expected,
+                },
+                &mut dw1_guard,
+                || {
+                    // In-place truncate+write keeps the exact same (dev, ino) == dw1_tmp_id!
+                    let mut f = OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&dw1_target)
+                        .unwrap();
+                    f.write_all(b"{\"edit\":2-inplace}\n").unwrap();
+                    f.sync_all().unwrap();
+                },
+                || {},
+            )
+            .unwrap_err();
+            drop(dw1_guard);
+            let dw1_recovery = base.join(&dw1_tmp_name);
+            assert_eq!(dw1_err.code, ErrorCode::TargetChanged);
+            assert!(
+                dw1_err
+                    .message
+                    .contains(&dw1_recovery.display().to_string()),
+                "BROT509 must report recovery path: {}",
+                dw1_err.message
+            );
+            assert_eq!(
+                fs::read_to_string(&dw1_target).unwrap(),
+                "{\"edit\":2-inplace}\n",
+                "second writer's in-place edit must remain live"
+            );
+            assert_eq!(
+                fs::read_to_string(&dw1_recovery).unwrap(),
+                "{\"edit\":1}\n",
+                "first displaced edit must be preserved at recovery path"
+            );
+
+            // H5 double-writer test #2: second writer overwrites `target` IN-PLACE
+            // BETWEEN precheck and rollback exchange -> post-rollback content check
+            // swaps `v2` right back to destination and preserves `v1` at recovery path!
+            let dw2_target = base.join("dw2-settings.json");
+            let dw2_name = OsStr::new("dw2-settings.json");
+            fs::write(&dw2_target, "{\"edit\":1}\n").unwrap();
+            let (mut dw2_tmp, dw2_tmp_name) =
+                create_private_temp_at(&parent_fd, dw2_name, &dw2_target).unwrap();
+            dw2_tmp.write_all(proposed.as_bytes()).unwrap();
+            dw2_tmp.sync_all().unwrap();
+            let dw2_meta = dw2_tmp.metadata().unwrap();
+            let dw2_tmp_id = (dw2_meta.dev(), dw2_meta.ino());
+            drop(dw2_tmp);
+            let mut dw2_guard = DirTempFileGuard::new(&parent_fd, dw2_tmp_name.clone());
+            let dw2_err = commit_exchange_existing_with_hooks(
+                &ExchangeTarget {
+                    parent_fd: &parent_fd,
+                    parent: &base,
+                    tmp_name: dw2_tmp_name.as_os_str(),
+                    tmp_id: dw2_tmp_id,
+                    proposed_content: proposed,
+                    target_name: dw2_name,
+                    path: &dw2_target,
+                    expected: &stale_expected,
+                },
+                &mut dw2_guard,
+                || {},
+                || {
+                    let mut f = OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&dw2_target)
+                        .unwrap();
+                    f.write_all(b"{\"edit\":2-mid-rollback}\n").unwrap();
+                    f.sync_all().unwrap();
+                },
+            )
+            .unwrap_err();
+            drop(dw2_guard);
+            let dw2_recovery = base.join(&dw2_tmp_name);
+            assert_eq!(dw2_err.code, ErrorCode::TargetChanged);
+            assert!(
+                dw2_err
+                    .message
+                    .contains(&dw2_recovery.display().to_string()),
+                "BROT509 must report recovery path: {}",
+                dw2_err.message
+            );
+            assert_eq!(
+                fs::read_to_string(&dw2_target).unwrap(),
+                "{\"edit\":2-mid-rollback}\n",
+                "second writer's mid-rollback in-place edit must be restored to destination"
+            );
+            assert_eq!(
+                fs::read_to_string(&dw2_recovery).unwrap(),
+                "{\"edit\":1}\n",
+                "first displaced edit must be preserved at recovery path"
+            );
+
             // Stage-verify-remove rollback restores concurrent edit intact on uninstall.
-            let rm_err =
-                stage_verify_and_remove(&parent_fd, target_name, &race_target, &stale_expected)
-                    .unwrap_err();
+            let rm_err = stage_verify_and_remove(
+                &parent_fd,
+                &base,
+                target_name,
+                &race_target,
+                &stale_expected,
+            )
+            .unwrap_err();
             assert_eq!(rm_err.code, ErrorCode::TargetChanged);
             assert_eq!(
                 fs::read_to_string(&race_target).unwrap(),
                 "{\"concurrent\":\"user-edit\"}\n",
                 "stage_verify_and_remove rollback must restore concurrent writer's edit intact"
+            );
+
+            // H5 double-writer test #3: destination recreated before removal rollback
+            // -> preserves recreated file live, keeps displaced edit at staging path,
+            // and reports the exact staging recovery path in BROT509.
+            let dw3_target = base.join("dw3-settings.json");
+            let dw3_name = OsStr::new("dw3-settings.json");
+            fs::write(&dw3_target, "{\"rm-edit\":1}\n").unwrap();
+            let dw3_err = stage_verify_and_remove_with_hook(
+                &parent_fd,
+                &base,
+                dw3_name,
+                &dw3_target,
+                &stale_expected,
+                || {
+                    fs::write(&dw3_target, "{\"rm-edit\":2-recreated}\n").unwrap();
+                },
+            )
+            .unwrap_err();
+            assert_eq!(dw3_err.code, ErrorCode::TargetChanged);
+            assert_eq!(
+                fs::read_to_string(&dw3_target).unwrap(),
+                "{\"rm-edit\":2-recreated}\n"
+            );
+            let recovery_str = dw3_err
+                .message
+                .split("preserved at ")
+                .nth(1)
+                .expect("BROT509 must report staging recovery path");
+            assert_eq!(
+                fs::read_to_string(recovery_str).unwrap(),
+                "{\"rm-edit\":1}\n",
+                "displaced prior edit must be preserved at reported recovery path"
             );
 
             // Clean exchange succeeds when prior matches and cleans up the superseded file.

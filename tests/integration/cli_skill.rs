@@ -1102,7 +1102,8 @@ fn plugin_scope_precedence_inline_codex_hooks_and_error_envelopes() {
         assert!(stderr.contains("BROT503"), "fmt={fmt}: {stderr}");
     }
 
-    // H12: Multi-harness batch with 1 success (antigravity) + 1 conflict (codex) exits 1.
+    // H13: Codex + Antigravity share `~/.agents/skills/brot/SKILL.md`, so malformed
+    // Codex hooks block the shared group (exit 5, zero half-installed Antigravity hooks).
     fs::create_dir_all(home.join(".gemini/config")).unwrap();
     brot_in(&home, &home)
         .args([
@@ -1114,7 +1115,33 @@ fn plugin_scope_precedence_inline_codex_hooks_and_error_envelopes() {
             "antigravity",
         ])
         .assert()
+        .code(5)
+        .stdout("");
+    assert!(!home.join(".gemini/config/hooks.json").exists());
+
+    // H12: Multi-harness batch across independent skill groups — 1 clean success
+    // (claude-code in a home without a Claude plugin) + 1 conflict (codex) — exits 1.
+    let batch_home = tmp.join("batch-home");
+    fs::create_dir_all(batch_home.join(".claude")).unwrap();
+    fs::create_dir_all(batch_home.join(".codex")).unwrap();
+    fs::write(
+        batch_home.join(".codex/config.toml"),
+        "[hooks.session_start]\ncommand = \"brot hook codex session-start\"\n",
+    )
+    .unwrap();
+    brot_in(&batch_home, &batch_home)
+        .args([
+            "skill",
+            "install",
+            "--harness",
+            "codex",
+            "--harness",
+            "claude-code",
+        ])
+        .assert()
         .code(1);
+    assert!(batch_home.join(".claude/settings.json").exists());
+    assert!(batch_home.join(".claude/skills/brot/SKILL.md").exists());
 
     // H13: Directory at `.codex/hooks.json` fails BROT101 (exit 1) on BOTH install and uninstall.
     fs::remove_file(home.join(".codex/config.toml")).unwrap();
@@ -2376,12 +2403,13 @@ fn skill_p32_v3_final_polish_regressions() {
     let tmp = crate::support::temp_dir("skill-v3-polish");
 
     // 1. H7: Shared-skill uninstall ownership is scoped strictly to consumers of
-    // `~/.agents/skills/brot/SKILL.md`. Claude Code's own `~/.claude/settings.json`
-    // hooks must NEVER authorize deleting the shared stub when `--harness muse
-    // --harness claude-code` is passed and Codex still owns/uses the shared stub.
+    // `~/.agents/skills/brot/SKILL.md`. Do NOT create `.codex` so the earlier
+    // unselected-detected guard is inactive and execution reaches the exact
+    // `consumer_owns_brot_hooks` branch: Claude Code's separate hooks must NEVER
+    // authorize deleting the shared stub when `--harness muse --harness claude-code`
+    // is passed.
     let h7_home = tmp.join("h7-home");
     fs::create_dir_all(h7_home.join(".claude")).unwrap();
-    fs::create_dir_all(h7_home.join(".codex")).unwrap();
     fs::create_dir_all(h7_home.join(".config/muse")).unwrap();
     brot_in(&h7_home, &h7_home)
         .args(["skill", "install", "--harness", "claude-code", "-o", "json"])
@@ -2399,33 +2427,51 @@ fn skill_p32_v3_final_polish_regressions() {
         ])
         .assert()
         .success();
+    assert!(!h7_home.join(".codex").exists());
     assert!(h7_home.join(".agents/skills/brot/SKILL.md").exists());
-    brot_in(&h7_home, &h7_home)
-        .args([
-            "skill",
-            "uninstall",
-            "--harness",
-            "muse",
-            "--harness",
-            "claude-code",
-            "--yes",
-            "-o",
-            "json",
-        ])
-        .assert()
-        .success();
+    let h7_un: Value = serde_json::from_slice(
+        &brot_in(&h7_home, &h7_home)
+            .args([
+                "skill",
+                "uninstall",
+                "--harness",
+                "muse",
+                "--harness",
+                "claude-code",
+                "--yes",
+                "-o",
+                "json",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
     assert!(
         !h7_home.join(".claude/skills/brot/SKILL.md").exists(),
         "Claude Code's own skill stub should be removed"
     );
     assert!(
         h7_home.join(".agents/skills/brot/SKILL.md").exists(),
-        "H7: shared stub must survive uninstall --harness muse --harness claude-code when Codex still uses it"
+        "H7: shared stub must survive uninstall --harness muse --harness claude-code"
+    );
+    assert!(
+        h7_un["actions"].as_array().unwrap().iter().any(|a| {
+            a["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("shared skill ownership is ambiguous"))
+        }),
+        "H7 test must exercise the consumer_owns_brot_hooks ambiguity branch: {h7_un}"
     );
 
-    // 2. H13: Symmetric preflight on shared-skill install: malformed Codex hooks
-    // must suppress replacing a foreign shared `~/.agents/skills/brot/SKILL.md`
-    // even when Muse is also selected and `--force --yes` is passed.
+    // 2. H13: Symmetric preflight across shared-skill consumer groups:
+    // (a) malformed Codex hooks + Muse + foreign shared skill + `--force --yes`
+    // suppresses replacing the foreign shared skill (exit 5);
+    // (b) malformed Codex hooks + OpenCode WITHOUT `--force` (both when shared
+    // skill is foreign AND when absent) suppresses OpenCode `brot.js` (exit 5);
+    // (c) malformed Codex hooks + OpenCode on uninstall suppresses removing
+    // OpenCode `brot.js` as well as the shared skill (exit 5).
     let h13_home = tmp.join("h13-home");
     fs::create_dir_all(h13_home.join(".codex")).unwrap();
     fs::create_dir_all(h13_home.join(".config/muse")).unwrap();
@@ -2455,6 +2501,107 @@ fn skill_p32_v3_final_polish_regressions() {
         fs::read_to_string(h13_home.join(".agents/skills/brot/SKILL.md")).unwrap(),
         "# foreign shared skill\n",
         "H13: malformed Codex hooks must suppress replacing shared SKILL.md"
+    );
+
+    // H13(b1): malformed Codex hooks + OpenCode + foreign shared skill (no --force) -> exit 5, no brot.js.
+    let h13_oc_foreign = tmp.join("h13-oc-foreign");
+    fs::create_dir_all(h13_oc_foreign.join(".codex")).unwrap();
+    fs::create_dir_all(h13_oc_foreign.join(".config/opencode")).unwrap();
+    fs::create_dir_all(h13_oc_foreign.join(".agents/skills/brot")).unwrap();
+    fs::write(h13_oc_foreign.join(".codex/hooks.json"), "{ invalid json").unwrap();
+    fs::write(
+        h13_oc_foreign.join(".agents/skills/brot/SKILL.md"),
+        "# foreign shared skill\n",
+    )
+    .unwrap();
+    brot_in(&h13_oc_foreign, &h13_oc_foreign)
+        .args([
+            "skill",
+            "install",
+            "--harness",
+            "codex",
+            "--harness",
+            "opencode",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .code(5);
+    assert!(
+        !h13_oc_foreign
+            .join(".config/opencode/plugins/brot.js")
+            .exists(),
+        "H13: OpenCode brot.js must not be half-installed when shared group is blocked by Codex hooks"
+    );
+    assert_eq!(
+        fs::read_to_string(h13_oc_foreign.join(".agents/skills/brot/SKILL.md")).unwrap(),
+        "# foreign shared skill\n"
+    );
+
+    // H13(b2): malformed Codex hooks + OpenCode + absent shared skill -> exit 5, no brot.js.
+    let h13_oc_absent = tmp.join("h13-oc-absent");
+    fs::create_dir_all(h13_oc_absent.join(".codex")).unwrap();
+    fs::create_dir_all(h13_oc_absent.join(".config/opencode")).unwrap();
+    fs::write(h13_oc_absent.join(".codex/hooks.json"), "{ invalid json").unwrap();
+    brot_in(&h13_oc_absent, &h13_oc_absent)
+        .args([
+            "skill",
+            "install",
+            "--harness",
+            "codex",
+            "--harness",
+            "opencode",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .code(5);
+    assert!(
+        !h13_oc_absent
+            .join(".config/opencode/plugins/brot.js")
+            .exists(),
+        "H13: OpenCode brot.js must not be installed when shared skill is absent and blocked by Codex hooks"
+    );
+    assert!(!h13_oc_absent.join(".agents/skills/brot/SKILL.md").exists());
+
+    // H13(c): uninstall symmetry — Codex + OpenCode installed, then Codex hooks break ->
+    // `uninstall --harness codex --harness opencode --yes` exits 5 and leaves BOTH
+    // shared skill AND OpenCode brot.js intact.
+    let h13_un = tmp.join("h13-oc-uninstall");
+    fs::create_dir_all(h13_un.join(".codex")).unwrap();
+    fs::create_dir_all(h13_un.join(".config/opencode")).unwrap();
+    brot_in(&h13_un, &h13_un)
+        .args([
+            "skill",
+            "install",
+            "--harness",
+            "codex",
+            "--harness",
+            "opencode",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .success();
+    fs::write(h13_un.join(".codex/hooks.json"), "{ invalid json").unwrap();
+    brot_in(&h13_un, &h13_un)
+        .args([
+            "skill",
+            "uninstall",
+            "--harness",
+            "codex",
+            "--harness",
+            "opencode",
+            "--yes",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .code(5);
+    assert!(h13_un.join(".agents/skills/brot/SKILL.md").exists());
+    assert!(
+        h13_un.join(".config/opencode/plugins/brot.js").exists(),
+        "H13: uninstall must keep OpenCode brot.js intact when shared group is blocked by Codex hooks"
     );
 
     // 3. M6: Second-pass decimal drift (`1.0e-23`, `10e-31`) must be rejected

@@ -74,6 +74,8 @@ const HISTORICAL_CLI_OPENCODE_JS_SHA256: &[&str] = &[
     "0e58b01d7cd6ee7a5046d239d65728cc2db82daf403854a44812e8a1ef0b7dd7",
     // P32 commit 0c87d29
     "422aae11ff5cc16c0c105551760b4c2e56118ce018d72c7bbaea7a678e53e84c",
+    // P32 commit b79842b
+    "68627c51221e1994f33f5e94f2a179e2a34fa872a2145105503ae633ef3879d2",
 ];
 
 /// Outcome of reading a single path through [`SkillInstallPort`].
@@ -1478,12 +1480,27 @@ pub fn plan_install(
         }
     }
 
+    // H13 symmetric preflight on install: any harness sharing a skill
+    // destination with a harness whose hooks preflight failed is blocked as
+    // part of that consumer group so neither its skill target(s) nor its hooks
+    // can be half-installed.
+    let mut blocked_group_harnesses: BTreeSet<&'static str> = harness_hook_failed.clone();
+    for consumers in skill_consumers.values() {
+        if consumers.iter().any(|h| harness_hook_failed.contains(h)) {
+            for h in consumers {
+                blocked_group_harnesses.insert(*h);
+            }
+        }
+    }
+
     for (path, consumers) in skill_consumers {
-        // H13 symmetric preflight on install: if ANY consumer of this skill
-        // destination failed its hooks preflight, suppress mutating the skill
-        // (symmetric with uninstall).
-        let any_hook_failed = consumers.iter().any(|h| harness_hook_failed.contains(h));
+        let any_hook_failed = consumers
+            .iter()
+            .any(|h| blocked_group_harnesses.contains(h));
         if any_hook_failed {
+            for h in &consumers {
+                harness_skill_failed.insert(*h);
+            }
             planned_skills.push(skipped_target(
                 consumers,
                 "skill",
@@ -1638,12 +1655,26 @@ pub fn plan_uninstall(
 
     let shared_path = install_port.shared_skill_path(opts.project);
 
+    // H13 symmetric preflight on uninstall: propagate failed hooks preflight
+    // across every consumer sharing the same skill destination so sibling
+    // consumers in that group are never half-uninstalled.
+    let mut blocked_group_harnesses: BTreeSet<&'static str> = harness_hook_failed.clone();
+    for consumers in skill_consumers.values() {
+        if consumers.iter().any(|h| harness_hook_failed.contains(h)) {
+            for h in consumers {
+                blocked_group_harnesses.insert(*h);
+            }
+        }
+    }
+
     for (path, consumers) in skill_consumers {
-        // H13 symmetric preflight on uninstall: if ANY consumer of this skill
-        // path failed its hooks preflight, do not delete the skill either so a
-        // dependent harness with a broken hook config never loses its skill.
-        let any_hook_failed = consumers.iter().any(|h| harness_hook_failed.contains(h));
+        let any_hook_failed = consumers
+            .iter()
+            .any(|h| blocked_group_harnesses.contains(h));
         if any_hook_failed {
+            for h in &consumers {
+                harness_skill_failed.insert(*h);
+            }
             planned_skills.push(skipped_target(
                 consumers,
                 "skill",

@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const startedRoots = new Set(); // sessions brot has seen start
+const startedRoots = new Map(); // sessionID -> instanceId that reserved/started the session
 const liveRootsByDir = new Map(); // directory -> Set<sessionID> open in that workspace
 const pendingContext = new Map(); // sessionID -> Array<string> hook text not yet shown
 const writeExistedBefore = new Map(); // callKey -> boolean pre-stat for write tool
@@ -298,7 +298,7 @@ export default {
     // session starts it.
     async function startRoot(sessionID, directory) {
       if (!sessionID || disposed || startedRoots.has(sessionID)) return;
-      startedRoots.add(sessionID);
+      startedRoots.set(sessionID, instanceId);
       // Only a delivered session.created can be a /clear (P17 capture); a root
       // first seen through its tool events is counted as live, never linked.
       trackInstanceRoot(sessionID, directory);
@@ -318,7 +318,7 @@ export default {
               const id = ev.data && ev.data.sessionID;
               if (id) closedSessions.delete(id);
               rememberDir(id, evDir);
-              if (id) startedRoots.add(id);
+              if (id) startedRoots.set(id, instanceId);
               const base = withResolvedDirectory(ev, evDir);
               if (ev.data && ev.data.parentID) void brot("session-created", base, false);
               else if (id) {
@@ -331,7 +331,7 @@ export default {
             } else if (type === "session.forked") {
               const id = ev.data && ev.data.sessionID;
               if (id && !startedRoots.has(id)) {
-                startedRoots.add(id);
+                startedRoots.set(id, instanceId);
                 trackInstanceRoot(id, evDir);
                 const base = withResolvedDirectory(ev, evDir);
                 keepContextIfAlive(id, await brot("session-forked", base, true));
@@ -441,12 +441,20 @@ export default {
 
     ctx.session.hook("fork", async (e) => {
       if (!e || !e.sessionID || disposed || startedRoots.has(e.sessionID)) return;
-      startedRoots.add(e.sessionID);
+      startedRoots.set(e.sessionID, instanceId);
       pendingForks.add(e.sessionID);
       try {
         const { forkedFrom, directory } = await resolveForkInfo(ctx, e);
-        if (disposed || closedSessions.has(e.sessionID)) {
-          if (pendingForks.delete(e.sessionID) && !sessionOwners.has(e.sessionID)) {
+        if (
+          disposed ||
+          closedSessions.has(e.sessionID) ||
+          startedRoots.get(e.sessionID) !== instanceId
+        ) {
+          if (
+            pendingForks.delete(e.sessionID) &&
+            startedRoots.get(e.sessionID) === instanceId &&
+            !sessionOwners.has(e.sessionID)
+          ) {
             startedRoots.delete(e.sessionID);
           }
           return;
@@ -473,7 +481,9 @@ export default {
       disposed = true;
       controller.abort();
       for (const sid of pendingForks) {
-        startedRoots.delete(sid);
+        if (startedRoots.get(sid) === instanceId && !sessionOwners.has(sid)) {
+          startedRoots.delete(sid);
+        }
       }
       pendingForks.clear();
       // Only flush sessions currently owned by THIS plugin instance so disposing
