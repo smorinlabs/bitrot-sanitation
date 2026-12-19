@@ -200,7 +200,9 @@ fn is_harness_binary(harness: Harness, command: &str) -> bool {
         Harness::Codex => name == "codex",
         Harness::Borg1 => name == "borg1",
         Harness::Pi => name == "pi",
-        Harness::OpenCode | Harness::Antigravity | Harness::Other => false,
+        Harness::OpenCode | Harness::Antigravity | Harness::DeepSeekHarness | Harness::Other => {
+            false
+        }
     }
 }
 
@@ -232,6 +234,7 @@ const fn spawn_rule(harness: Harness) -> &'static str {
         Harness::OpenCode => "payload.data.parentID",
         Harness::Antigravity => "payload.rootConversationId",
         Harness::Borg1 => "payload.parent_session_id",
+        Harness::DeepSeekHarness => "payload.parentSessionId",
         Harness::ClaudeCode | Harness::Codex | Harness::Pi | Harness::Other => "payload.agent_id",
     }
 }
@@ -263,6 +266,7 @@ const fn fork_rule(harness: Harness) -> &'static str {
         | Harness::Antigravity
         | Harness::Borg1
         | Harness::Pi
+        | Harness::DeepSeekHarness
         | Harness::Other => "harness-records",
     }
 }
@@ -1276,7 +1280,19 @@ impl HookDispatcher for HookHandler<'_> {
                 _ => self.touch_actor(tx, event, now)?,
             },
             EventKind::SubagentStart { child, .. } if *child != event.session => {
-                self.spawned(tx, h, &event.session, child, false, now)?.0.id
+                let (parent, child_row) = self.spawned(tx, h, &event.session, child, false, now)?;
+                if h == Harness::DeepSeekHarness {
+                    // DeepSeek Harness `agent/created` with `origin: "subagent"`
+                    // supplies the child's own cwd and transcript path (not the
+                    // parent's), so backfill them on the child for liveness.
+                    Self::backfill_session_meta(
+                        tx,
+                        &child_row,
+                        event.cwd.as_deref(),
+                        event.transcript.as_deref(),
+                    )?;
+                }
+                parent.id
             }
             EventKind::SubagentStop { child } if *child != event.session => {
                 // Ignore a SubagentStop for a child brot never saw start (for

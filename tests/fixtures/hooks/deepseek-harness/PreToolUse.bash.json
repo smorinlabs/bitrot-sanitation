@@ -1,0 +1,9 @@
+{
+  "sessionId": "00000000-0000-4000-8000-000000000001",
+  "callId": "call_001",
+  "tool": "bash",
+  "cwd": "/Users/USER/src/demo",
+  "input": {
+    "command": "git worktree add wt/x-fix -b x-fix"
+  }
+}

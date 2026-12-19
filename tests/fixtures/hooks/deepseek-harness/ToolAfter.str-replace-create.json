@@ -1,0 +1,19 @@
+{
+  "sessionId": "00000000-0000-4000-8000-000000000001",
+  "callId": "call_012",
+  "tool": "str_replace_editor",
+  "cwd": "/Users/USER/src/demo",
+  "input": {
+    "command": "create",
+    "path": "/Users/USER/src/demo/created.txt"
+  },
+  "result": {
+    "isError": false,
+    "content": [
+      {
+        "type": "text",
+        "text": "File created successfully"
+      }
+    ]
+  }
+}

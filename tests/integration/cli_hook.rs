@@ -1445,6 +1445,122 @@ fn antigravity_v1_5_22_pr_result_subagent_link_and_backfill_persist_in_sqlite() 
 }
 
 #[test]
+fn deepseek_harness_hook_reads_package_json_version_and_dsh_session_id() {
+    let env = Env::new("hook-deepseek-harness").with_db();
+    let run_dsh = |event: &str, stdin: &[u8], extra: &[(&str, &str)]| -> Output {
+        let mut cmd = env.cmd();
+        cmd.args(["hook", "deepseek-harness", event])
+            .write_stdin(stdin.to_vec());
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "hook must exit 0: {out:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    // 1. Plugin version discovery from `package.json` via `PLUGIN_ROOT`.
+    let plugin_root = env.dir.join("dsh-plugin");
+    std::fs::create_dir_all(&plugin_root).unwrap();
+    std::fs::write(
+        plugin_root.join("package.json"),
+        r#"{"name":"brot-deepseek-harness","version":"0.10.0"}"#,
+    )
+    .unwrap();
+
+    // Empty session-start emits empty stdout.
+    let out = run_dsh(
+        "session-start",
+        &fixture("deepseek-harness/SessionStart.json"),
+        &[("PLUGIN_ROOT", plugin_root.to_str().unwrap())],
+    );
+    assert!(out.stdout.is_empty(), "stdout: {:?}", out.stdout);
+
+    // 2. Shell attribution via `DSH_SESSION_ID`: registering an object + open
+    //    agent blocker attributes to the DeepSeek Harness session, and the
+    //    next `session-start` and `post-compact` emit `{"context": ...}`.
+    let note_file = env.dir.join("scratch.txt");
+    std::fs::write(&note_file, "hi").unwrap();
+    let dsh_id = "00000000-0000-4000-8000-000000000001";
+    env.cmd()
+        .env("DSH_SESSION_ID", dsh_id)
+        .args([
+            "object",
+            "register",
+            note_file.to_str().unwrap(),
+            "--type",
+            "file",
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .env("DSH_SESSION_ID", dsh_id)
+        .args([
+            "blocker",
+            "add",
+            "obj_1",
+            "--text",
+            "confirm before dsh cleanup",
+        ])
+        .assert()
+        .success();
+
+    let out = run_dsh(
+        "session-start",
+        &fixture("deepseek-harness/SessionStart.json"),
+        &[],
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let msg = doc["context"].as_str().unwrap();
+    assert!(msg.contains("confirm before dsh cleanup"), "{doc}");
+
+    let out = run_dsh(
+        "post-compact",
+        &fixture("deepseek-harness/PostCompact.json"),
+        &[],
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let msg = doc["context"].as_str().unwrap();
+    assert!(msg.contains("obj_1"), "{doc}");
+    assert!(msg.contains("confirm before dsh cleanup"), "{doc}");
+
+    // 3. SessionEnd marks the session ended with reason "disposed".
+    let out = run_dsh(
+        "session-end",
+        &fixture("deepseek-harness/SessionEnd.json"),
+        &[],
+    );
+    assert!(out.stdout.is_empty());
+
+    let conn = Connection::open(&env.db).unwrap();
+    let version: Option<String> = conn
+        .query_row(
+            "SELECT plugin_version FROM hook_events ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version.as_deref(), Some("0.10.0"));
+    let (harness, liveness, end_reason): (String, String, Option<String>) = conn
+        .query_row(
+            "SELECT harness, liveness, end_reason FROM sessions WHERE harness_session_id = ?1",
+            [dsh_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (harness.as_str(), liveness.as_str(), end_reason.as_deref()),
+        ("deepseek-harness", "ended", Some("disposed"))
+    );
+    assert!(env.log().is_empty(), "{:?}", env.log());
+}
+
+#[test]
 fn p20_unstarted_session_end_fixture_is_ignored_without_creating_a_session() {
     let env = Env::new("hook-p20-unstarted").with_db();
     env.hook(
@@ -1578,6 +1694,13 @@ fn p21_ts01_ts02_post_compact_emits_envelopes_when_populated_and_empty_when_clea
             harness: "opencode",
             sid: "ses_OC_COMPACT_1",
             pc_payload: br#"{"data":{"sessionID":"ses_OC_COMPACT_1"}}"#.to_vec(),
+            cc_start_payload: None,
+            is_opencode: true,
+        },
+        CompactCase {
+            harness: "deepseek-harness",
+            sid: "00000000-0000-4000-8000-000000000001",
+            pc_payload: fixture("deepseek-harness/PostCompact.json"),
             cc_start_payload: None,
             is_opencode: true,
         },
@@ -2062,6 +2185,12 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
                 "toolName": "bash",
                 "input": { "command": command },
             }),
+            "deepseek-harness" => serde_json::json!({
+                "sessionId": "s-guard",
+                "cwd": cwd,
+                "tool": "bash",
+                "input": { "command": command, "workdir": cwd },
+            }),
             other => panic!("unexpected harness {other}"),
         }
     };
@@ -2076,6 +2205,7 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
         "antigravity",
         "borg1",
         "pi",
+        "deepseek-harness",
     ] {
         let out = run_pre(harness, make_payload(harness, &rm_tracked, &work), None);
         if harness == "antigravity" {
@@ -2103,6 +2233,7 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
         "antigravity",
         "borg1",
         "pi",
+        "deepseek-harness",
     ] {
         let out = run_pre(
             harness,
@@ -2122,7 +2253,7 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
                     .as_str()
                     .unwrap()
             }
-            "opencode" | "pi" => {
+            "opencode" | "pi" | "deepseek-harness" => {
                 assert_eq!(doc["decision"], "warn");
                 assert_eq!(doc["context"], doc["reason"]);
                 doc["reason"].as_str().unwrap()
@@ -2162,6 +2293,7 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
         "antigravity",
         "borg1",
         "pi",
+        "deepseek-harness",
     ] {
         let out = run_pre(
             harness,
@@ -2178,7 +2310,7 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
                     .as_str()
                     .unwrap()
             }
-            "opencode" | "antigravity" | "pi" => {
+            "opencode" | "antigravity" | "pi" | "deepseek-harness" => {
                 assert_eq!(doc["decision"], "deny");
                 doc["reason"].as_str().unwrap()
             }

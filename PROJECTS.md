@@ -1742,3 +1742,39 @@ brot object restore obj_4           # pushes backup ref back to origin if needed
 ### Automated Verification
 - `make check`, `just all`, `just test-ci`, `just check-no-sqlite`, and `just msrv` pass in `bitrot-sanitation`
 - `just all` and live isolated `pi -e plugins/brot/pi/brot.ts` smoke tests pass in `bitrot-sanitation-skill`
+
+---
+
+## [~] Project P32: DeepSeek Harness (`dsh`) support (schema v13; version not assigned)
+**Goal/Requirement**: add first-class support for DeepSeek Harness (`deepseek-harness` / `@deepseek-ai/dsh`, built on `@deepseek-ai/cordis`) as an 8th harness across research, core model, SQLite migration, hook ingestion, pre-tool raw-delete guard, post-compaction context injection, `DSH_SESSION_ID` shell attribution, `.dsh` home-dir exclusion, transcript mtime liveness, and read-only `brot doctor` detection (`docs/research/deepseek-harness.md`).
+- **Architecture decision (native Cordis plugin vs experimental command-hook bridges):** ship a native zero-dependency ESM Cordis plugin (`plugins/brot/deepseek-harness/brot.mjs` + `dsh.bundle` manifest in `bitrot-sanitation-skill`) rather than relying on `packages/experimental/hooks-{claude-code,codex}`, because the experimental bridges run inside `dsh`'s workspace shell sandbox (blocking `$XDG_DATA_HOME/brot/brot.db` and stripping `DSH_*`), omit `PostCompact`/`SessionEnd`/`PostToolUseFailure`, drop `parentSessionId`, and flatten structured `write` creation vs update metadata.
+- **Events:** `session-start` (`agent/created`, including `origin: "subagent"` and `origin: "side"|"rewind"` / `isSeeded` forks), `session-end` (`agent/disposed`), `pre-tool` (`tools/pre-execute` for local `bash`/`pwsh`), `tool-after` (`tools/result` for local `bash`/`pwsh` one-shot & persistent PTY, structured `write` `create`/`update`, and `str_replace_editor` `create`; remote `host` calls ignored as `remote-host`), `subagent-start` (`subagent/start`), `subagent-stop` (`subagent/end`), `post-compact` (`session/event` `compaction/end`).
+- **Output envelopes:** matches OpenCode's in-process plugin JSON contract (`{"context": …}` on `session-start` and `post-compact`; `{"decision":"warn","reason":…,"context":…}` / `{"decision":"deny","reason":…}` on `pre-tool`; empty stdout otherwise).
+- **Attribution, exclusions, liveness & `doctor`:** `DSH_SESSION_ID` shell attribution, `~/.dsh` home-dir exclusion, `transcriptPath` mtime liveness (`harness_pid = NULL`), `package.json` fallback in `PLUGIN_ROOT` version discovery, `HarnessMatrix` / `RuleHarnessArg` / detached-runner env scrubbing, and read-only `brot doctor` scanning of `$DSH_HOME/cordis.patch.yml`, `$DSH_HOME/profiles/*/cordis.patch.yml`, and non-builtin bundle patches (`dsh.profile.bundles` → `dsh.bundle.patch`) with `disabled: true` / `!!js` tracking.
+
+**Out of Scope**
+- Live `dsh` capture (all payloads are source-verified against `deepseek-ai/deepseek-harness@9e7a0955` / `@deepseek-ai/dsh@0.3.0-rc.4` and flagged in `docs/hook-contract.md` §6).
+- Mutating `$DSH_HOME` / `~/.dsh` (`FR-HOOK-17`).
+
+### Tests & Tasks
+- [x] [P32-T00] Inspect upstream `deepseek-ai/deepseek-harness@9e7a0955` and author `docs/research/deepseek-harness.md` (C1–C13 gap table, Cordis vs experimental bridge decision, canonical slug `deepseek-harness`)
+- [x] [P32-TS01] Add documented fixtures (`tests/fixtures/hooks/deepseek-harness/`, `tests/fixtures/harness-config/deepseek-harness/`), migration v12→v13 test, adapter/dispatcher/context/CLI/doctor integration tests, and updated `insta` snapshots
+- [x] [P32-T01] Add `Harness::DeepSeekHarness`, `src/migrations/013_deepseek_harness.sql` (`latest_version() -> 13`), `crates/core/src/hook/deepseek_harness.rs`, output envelopes, `HarnessMatrix` / `RuleHarnessArg`, `DSH_SESSION_ID` attribution & detached-runner scrubbing, `.dsh` exclusion, `transcript_path` liveness, `package.json` plugin-version fallback, and read-only `src/harness_config.rs` Cordis patch scanner
+- [x] [P32-T02] Update `docs/hook-contract.md`, `docs/setup.md`, `docs/design.md`, `README.md`, and `PROJECTS.md`
+- [x] [P32-T03] Ship companion Cordis plugin + `dsh.bundle` package, Node test suite, and docs in `bitrot-sanitation-skill` (`feat/deepseek-harness-hooks-support`)
+- [x] Regression Test Status
+      2026-12-19, macOS arm64 (rebased onto `origin/main` `896e089`): `make check`, `just fmt-check`, `just lint` (`-D warnings`), `just typecheck`, `just deny`, `just no-tokio`, `just msrv` (Rust 1.96), full `cargo nextest` suite, `hook_bench::slow::hook_latency_is_within_budget`, and `bitrot-sanitation-skill` `just ci-local` with `BROT_FIXTURES` real-`brot` replay all pass.
+- [ ] Support non-JSON YAML flow collections (e.g. `[{insert: [{name: './brot.mjs'}]}]`) in the DeepSeek Harness `cordis.patch.yml` scanner (PR #79 review thread `4989705364`)
+- [ ] Avoid suffix `String` allocation when scanning `/* ... */` block-comment terminators in `crates/core/src/harness_config.rs` (`js_tokens`, PR #79 outside-diff note)
+
+### Deliverable
+```sh
+brot hook deepseek-harness session-start < tests/fixtures/hooks/deepseek-harness/SessionStart.json
+brot doctor    # reports deepseek-harness Cordis plugin declaration, trust, events, and DSH_SESSION_ID attribution
+```
+
+### Automated Verification
+- `make check`, `just all`, targeted `just test-slow`, and `bitrot-sanitation-skill` tests pass
+
+### Manual Verification
+- Live isolated `DSH_HOME` capture against `@deepseek-ai/dsh` (verify `agent.inject`, `compaction/end`, `DSH_SESSION_ID` in PTY, and `session.v4.jsonl.zstd` mtime)

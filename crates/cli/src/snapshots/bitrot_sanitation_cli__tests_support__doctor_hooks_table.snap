@@ -31,8 +31,11 @@ hooks per harness (machine-wide; events since 2026-11-11T09:00:00.011Z, 24h):
   pi  not declared  no event seen  24h: 0 events, 0 errors
     no configuration
     to do: install the brot plugin for Pi, which declares the hooks (docs/hook-contract.md §2); brot never writes Pi's configuration
+  deepseek-harness  not declared  no event seen  24h: 0 events, 0 errors
+    no configuration
+    to do: install the brot plugin for DeepSeek Harness, which declares the hooks (docs/hook-contract.md §2); brot never writes DeepSeek Harness's configuration
 attribution per harness (machine-wide; registrations since 2026-11-05T09:00:00.011Z, 7d): 1 unattributed registration (an unattributed registration names no session, so it cannot be assigned to a harness)
-  possible causes: an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID, BORG1_SESSION_ID, PI_SESSION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)
+  possible causes: an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID, BORG1_SESSION_ID, PI_SESSION_ID, DSH_SESSION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)
   claude-code  working  1 resolved, 2 hook events
   codex  no hook events
   muse  unclear  0 resolved, 1 hook event
@@ -40,5 +43,6 @@ attribution per harness (machine-wide; registrations since 2026-11-05T09:00:00.0
   antigravity  no hook events
   borg1  no hook events
   pi  no hook events
+  deepseek-harness  no hook events
 reconcile (machine-wide): 0 past SLA, 0 unverified closes, 0 out-of-band bypasses  (last local: never, last network: never)
 2 changes; run 'brot doctor --fix' to apply

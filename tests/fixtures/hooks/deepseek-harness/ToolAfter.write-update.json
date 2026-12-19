@@ -1,0 +1,20 @@
+{
+  "sessionId": "00000000-0000-4000-8000-000000000001",
+  "callId": "call_010",
+  "tool": "write",
+  "cwd": "/Users/USER/src/demo",
+  "input": {
+    "file_path": "/Users/USER/src/demo/existing.txt"
+  },
+  "result": {
+    "isError": false,
+    "value": {
+      "path": "/Users/USER/src/demo/existing.txt",
+      "operation": "update"
+    },
+    "meta": {
+      "path": "/Users/USER/src/demo/existing.txt",
+      "operation": "update"
+    }
+  }
+}
