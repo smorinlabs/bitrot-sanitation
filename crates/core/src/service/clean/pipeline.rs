@@ -631,6 +631,7 @@ impl Run<'_, '_> {
         view.nested_repositories = sanity.nested_repos.clone();
         view.not_evaluated = fresh.not_evaluated;
         view.notes = fresh.check.notes;
+        view.notes.extend(sanity.notes.iter().cloned());
         view.notes.extend(plan_view::unloaded_project_configs(
             &sanity.manifests,
             self.req.config.sources.project.as_deref(),

@@ -484,9 +484,9 @@ pub enum ObjectCmd {
     },
     /// Clear needs-validation
     Validate {
-        /// Object ID (obj_<n>)
-        #[arg(value_parser = object_id)]
-        id: ObjectId,
+        /// Object IDs (obj_<n>), validated atomically in order
+        #[arg(required = true, value_parser = object_id)]
+        ids: Vec<ObjectId>,
         /// Also pin the object (status keep)
         #[arg(long)]
         keep: bool,
@@ -1055,8 +1055,12 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
         Command::Object(ObjectCmd::Link { id, depends_on }) => {
             Rendered::Object(svc.object_link(caller, id, depends_on)?)
         }
-        Command::Object(ObjectCmd::Validate { id, keep }) => {
-            Rendered::Object(svc.object_validate(caller, id, keep)?)
+        Command::Object(ObjectCmd::Validate { ids, keep }) => {
+            if ids.len() == 1 {
+                Rendered::Object(svc.object_validate(caller, ids[0], keep)?)
+            } else {
+                Rendered::Objects(svc.object_validate_many(caller, &ids, keep)?)
+            }
         }
         Command::Object(ObjectCmd::MarkCleaned { id, note }) => Rendered::MarkCleaned(
             svc.object_mark_cleaned(caller, id, note.as_deref(), call.checks())?,

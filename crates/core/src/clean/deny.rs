@@ -782,7 +782,10 @@ impl Resolved {
             let named_git = ancestor
                 .file_name()
                 .is_some_and(|n| n.as_encoded_bytes().eq_ignore_ascii_case(b".git"));
-            if !named_git || kind(fs, ancestor)? != Some(FileKind::Dir) {
+            if !named_git
+                || kind(fs, ancestor)? != Some(FileKind::Dir)
+                || !is_git_dir(fs, ancestor)?
+            {
                 continue;
             }
             let repo = ancestor.parent().unwrap_or(ancestor);
@@ -799,7 +802,9 @@ impl Resolved {
         if kind(fs, source)? != Some(FileKind::Dir) {
             return Ok(None);
         }
-        if kind(fs, &source.join(".git"))? == Some(FileKind::Dir)
+        let dot_git = source.join(".git");
+        if kind(fs, &dot_git)? == Some(FileKind::Dir)
+            && is_git_dir(fs, &dot_git)?
             && !self.is_unprotected(&exact_forms(source, fs)?)
         {
             return Ok(Some(Denial::new(
@@ -811,12 +816,14 @@ impl Resolved {
         // structure is a repository root too. Inside or at a `.git`
         // directory the rule above governs, with its own unprotect.
         // The skip is taken only where the `.git` rule above ran (same
-        // name test, a directory) and found its repository unprotected.
+        // name test, a git directory by structure) and found its repository
+        // unprotected.
         let mut in_dot_git = false;
         for a in source.ancestors() {
             if a.file_name()
                 .is_some_and(|n| n.as_encoded_bytes().eq_ignore_ascii_case(b".git"))
                 && kind(fs, a)? == Some(FileKind::Dir)
+                && is_git_dir(fs, a)?
             {
                 in_dot_git = true;
             }
@@ -964,7 +971,9 @@ pub(crate) mod tests {
     #[test]
     fn ts03_a_symlink_to_a_checkout_is_not_a_repository_root() {
         let fs = FakeFs::new();
-        fs.dir("/Users/s/c/app/.git")
+        fs.file("/Users/s/c/app/.git/HEAD")
+            .dir("/Users/s/c/app/.git/objects")
+            .dir("/Users/s/c/app/.git/refs")
             .dir("/Users/s/tmp")
             .symlink("/Users/s/tmp/app-link", "/Users/s/c/app");
         let list = DenyList::build(&env(), &Config::default()).unwrap();
@@ -1004,14 +1013,21 @@ pub(crate) mod tests {
 
     /// P05-TS03: a primary repository root and every path in its git
     /// directory, including `<repo>/.git` itself; a linked worktree, whose
-    /// `.git` is a file, is not a repository root.
+    /// `.git` is a file, is not a repository root; an empty or incomplete
+    /// `.git` directory without git structure (`HEAD`, `objects/`, `refs/`)
+    /// is not a repository root either.
     #[test]
     fn ts03_primary_repositories_and_their_git_directories() {
         let fs = FakeFs::new();
-        fs.dir("/Users/s/c/app/.git/objects")
+        fs.file("/Users/s/c/app/.git/HEAD")
+            .dir("/Users/s/c/app/.git/objects")
+            .dir("/Users/s/c/app/.git/refs")
             .file("/Users/s/c/app/README")
             .dir("/Users/s/c/wt")
-            .file("/Users/s/c/wt/.git");
+            .file("/Users/s/c/wt/.git")
+            .dir("/Users/s/c/empty-marker/.git")
+            .file("/Users/s/c/partial-marker/.git/HEAD")
+            .dir("/Users/s/c/partial-marker/.git/objects");
         let list = DenyList::build(&env(), &Config::default()).unwrap();
         for p in [
             "/Users/s/c/app",
@@ -1024,6 +1040,15 @@ pub(crate) mod tests {
         assert!(!denied(&list, &fs, "/Users/s/c/app/README"));
         assert!(!denied(&list, &fs, "/Users/s/c/wt"));
         assert!(!denied(&list, &fs, "/Users/s/c/wt/.git"));
+        for p in [
+            "/Users/s/c/empty-marker",
+            "/Users/s/c/empty-marker/.git",
+            "/Users/s/c/partial-marker",
+            "/Users/s/c/partial-marker/.git",
+            "/Users/s/c/partial-marker/.git/HEAD",
+        ] {
+            assert!(!denied(&list, &fs, p), "{p}");
+        }
     }
 
     /// P05-TS03: `deny.unprotect` removes one exact entry; unprotecting a
@@ -1032,8 +1057,12 @@ pub(crate) mod tests {
     #[test]
     fn ts03_unprotect_lifts_one_exact_entry_and_a_repository() {
         let fs = FakeFs::new();
-        fs.dir("/Users/s/c/old-clone/.git/refs")
-            .dir("/Users/s/c/other/.git");
+        fs.file("/Users/s/c/old-clone/.git/HEAD")
+            .dir("/Users/s/c/old-clone/.git/objects")
+            .dir("/Users/s/c/old-clone/.git/refs")
+            .file("/Users/s/c/other/.git/HEAD")
+            .dir("/Users/s/c/other/.git/objects")
+            .dir("/Users/s/c/other/.git/refs");
         let list = DenyList::build(
             &env(),
             &config(
