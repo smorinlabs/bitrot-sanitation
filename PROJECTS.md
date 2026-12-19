@@ -1659,3 +1659,43 @@ brot object restore obj_4           # pushes backup ref back to origin if needed
 
 ### Manual Verification
 - End-to-end clean + restore against a disposable remote branch on a test repo (both merged-PR and closed-unmerged-PR cases)
+
+---
+
+## [~] Project P32: Built-in `brot skill` command and plugin-aware setup (target v0.11.0)
+**Goal/Requirement**: Ship the canonical agent workflow guide with progressive disclosure directly inside the `brot` binary (`brot skill view`, `brot skill list`), provide Rex-style plugin-aware harness setup (`brot skill status`, `brot skill install`, `brot skill uninstall`), and cut `smorinlabs/bitrot-sanitation-skill` over to a thin `SKILL.md` wrapper so CLI upgrades keep agent guidance automatically up to date without plugin re-trust churn.
+- **Plan:** `docs/plans/2026-12-18-p32-skill-command.md`
+- **CLI Standard:** CLI Design Standard v1.4.15 (`standard` tier, Standard noun-verb profile; zero R2.1 waivers).
+- **Owner decisions (2026-12-18):**
+  - **Command verbs:** `brot skill view [<topic>] [--all] [--static]`, `brot skill list` (`ls`), `brot skill status`, `brot skill install`, `brot skill uninstall`.
+  - **Guide mode:** Compact live environment header (version, capabilities, `[clean] policy`, soft-delete defaults, `[guard] mode`, DB readiness, current harness hook health; read-only, fail-open, zero network) by default on `brot skill view`, purely static on Layer 2 topic pages (`brot skill view <topic>`), and `--static` to suppress live state.
+  - **Setup mode (amending `D-16` / `FR-HOOK-17`):** `doctor` and `hook` remain strictly read-only; explicit user-invoked `brot skill install` / `uninstall` writes thin skill stubs and clean direct hooks (OpenCode standalone `brot.js`, Antigravity `"brot"` group, Claude Code `settings.json` merge, Codex `hooks.json` merge) only when no `brot` plugin is installed for that harness, never edits Muse's Orca-owned `managed_hooks_path` (hands off to native Muse plugin commands), and always supports `--dry-run`, `--skill-only`, `--project`, `--harness`, `-f/--force`, and `-y/--yes`.
+  - **Plugin cutover:** `bitrot-sanitation-skill` drops duplicated `references/*.md`, ships the Layer 0 thin `SKILL.md` stub, bumps `compat.toml` floor to `>=0.11.0, <0.12.0`, and retains `--help` fallback instructions for older binaries.
+  - **Deferred:** JIT `brot skill view <topic>` pointers in `SessionStart` / `PostCompact` / `[guard]` output (keeps existing hook/clean snapshots untouched in P32).
+
+**Out of Scope**
+- Auto-invoking external marketplace CLIs (`claude plugin install`, `muse plugins install`) as subprocesses.
+- Modifying `SessionStart` / `PostCompact` / `[guard]` hook output text.
+- Adding harnesses beyond the five currently in `Harness` (`claude-code`, `codex`, `muse`, `opencode`, `antigravity`).
+
+### Tests & Tasks
+- [x] [P32-T00] Save plan (`docs/plans/2026-12-18-p32-skill-command.md`), register `P32` in `PROJECTS.md`, and spin up worktree `../bitrot-sanitation-p32`
+- [ ] [P32-T01] Build core skill catalog, embedded Layer 0 stub, Layer 1 overview (≤100 lines), and 7 Layer 2 topic modules in `crates/core/src/skill/`
+- [ ] [P32-T02] Implement `brot skill view` (live header + `--static` + `--all` + fail-open) and `brot skill list` (`ls`) with `-o table|json|jsonl|name`, `CAPABILITIES` `"cli-skill-guide"`, clap command-drift test, size-budget test, and snapshots
+- [ ] [P32-T03] Build `SkillInstallPort`, `FakeSkillInstallPort`, pure plugin-aware reconciliation & JSON hook patching in `crates/core/src/skill/install.rs`, and atomic OS adapter `src/skill_install.rs`
+- [ ] [P32-T04] Wire `brot skill status`, `brot skill install`, and `brot skill uninstall` with `"skill-setup"` capability, plugin-wins precedence, duplicate detection, Muse handoff, `--dry-run`/`--force`/`--yes`/`--no-input`, and integration tests
+- [ ] [P32-T05] Amend `D-16`/`FR-HOOK-17` in `docs/requirements.md`, update `docs/design.md`, `CONFORMANCE.md`, `docs/setup.md`, `README.md`, and verify `just all`
+- [ ] [P32-T06] Cut over `smorinlabs/bitrot-sanitation-skill` (worktree `../bitrot-sanitation-skill-p32`) to thin `SKILL.md` wrapper, remove `references/*.md`, bump `compat.toml` to `>=0.11.0, <0.12.0`, add template parity tests, and update plugin docs
+
+### Deliverable
+```sh
+brot skill view                     # compact live-context overview + topic routing table
+brot skill view cleanup             # focused static topic module
+brot skill list                     # list progressive-disclosure topics
+brot skill status                   # plugin-aware audit across all 5 harnesses
+brot skill install --dry-run        # preview thin stub + clean direct hook install
+```
+
+### Automated Verification
+- `make check`, `just all` (including clap command-drift test, size-budget test, `workspace_edges`, `cargo deny`, `no-tokio`) in `bitrot-sanitation`
+- `just` / `uv` hook, OpenCode, and template-parity tests in `bitrot-sanitation-skill`
