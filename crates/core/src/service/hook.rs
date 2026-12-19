@@ -665,9 +665,15 @@ impl HookHandler<'_> {
             child_stopping,
             now,
         )?;
-        if c.start_source == Some(StartSource::Unknown) {
+        let c = if c.start_source == Some(StartSource::Unknown) {
             tx.set_session_start(c.id, StartSource::Subagent, c.start_cwd.as_deref())?;
-        }
+            SessionRow {
+                start_source: Some(StartSource::Subagent),
+                ..c
+            }
+        } else {
+            c
+        };
         tx.insert_session_link(
             &SessionLinkRow {
                 src: p.id,

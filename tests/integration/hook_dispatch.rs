@@ -2013,6 +2013,50 @@ fn missed_session_start_backfills_transcript_and_start_cwd_without_overwriting()
     );
 }
 
+#[test]
+fn antigravity_promoted_subagent_keeps_subagent_source_when_backfilling_cwd() {
+    let w = World::new();
+    // 1. Child first seen via Stop without rootConversationId and without cwd:
+    //    stored with StartSource::Unknown and start_cwd = None.
+    let cold_child = serde_json::json!({
+        "conversationId": "00000000-0000-4000-8000-000000000099",
+        "hookEventName": "Stop",
+    });
+    let r1 = w.hook(
+        Harness::Antigravity,
+        "stop",
+        cold_child.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(r1.outcome, HookOutcome::Ok);
+    let before = w.session(Harness::Antigravity, "00000000-0000-4000-8000-000000000099");
+    assert_eq!(before.start_source, Some(StartSource::Unknown));
+    assert_eq!(before.start_cwd, None);
+
+    // 2. Later Stop supplies rootConversationId and cwd: spawned() promotes
+    //    Unknown -> Subagent and backfill_session_meta must keep Subagent.
+    let promoted = serde_json::json!({
+        "conversationId": "00000000-0000-4000-8000-000000000099",
+        "rootConversationId": "00000000-0000-4000-8000-000000000001",
+        "hookEventName": "Stop",
+        "cwd": DEMO,
+    });
+    let r2 = w.hook(
+        Harness::Antigravity,
+        "stop",
+        promoted.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(r2.outcome, HookOutcome::Ok);
+    let after = w.session(Harness::Antigravity, "00000000-0000-4000-8000-000000000099");
+    assert_eq!(
+        after.start_source,
+        Some(StartSource::Subagent),
+        "backfilling start_cwd must not revert promoted Subagent back to Unknown"
+    );
+    assert_eq!(after.start_cwd.as_deref(), Some(DEMO));
+}
+
 // ---- P18: /clear continuation links beyond Claude Code ---------------------
 
 impl World {
