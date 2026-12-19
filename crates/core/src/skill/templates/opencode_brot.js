@@ -316,11 +316,20 @@ export default {
             const evDir = resolveEventDirectory(ctx, ev);
             if (type === "session.created") {
               const id = ev.data && ev.data.sessionID;
+              const isSubagent = Boolean(ev.data && ev.data.parentID);
+              const existingOwner = id ? sessionOwners.get(id) : undefined;
+              if (id && !isSubagent && existingOwner && existingOwner.instanceId !== instanceId) {
+                // Another live instance already owns this root (e.g., started via
+                // tool.execute.after on instance A before a delayed `session.created`
+                // reached instance B): suppress duplicate start and preserve owner,
+                // while still allowing same-instance session resume (`L2`).
+                continue;
+              }
               if (id) closedSessions.delete(id);
               rememberDir(id, evDir);
               if (id) startedRoots.set(id, instanceId);
               const base = withResolvedDirectory(ev, evDir);
-              if (ev.data && ev.data.parentID) void brot("session-created", base, false);
+              if (isSubagent) void brot("session-created", base, false);
               else if (id) {
                 const old = clearedFrom(id, evDir, instanceId);
                 keepContextIfAlive(

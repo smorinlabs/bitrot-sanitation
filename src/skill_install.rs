@@ -1041,13 +1041,14 @@ struct ExchangeTarget<'a> {
 
 /// Atomically swap `tmp_name` and `target_name` via `RENAME_EXCHANGE` (`RENAME_SWAP`
 /// on macOS, `RENAME_EXCHANGE` on Linux), verify the displaced prior file still matches
-/// `expected` (content + `(dev, ino)`), and atomically roll back with zero data loss if
-/// a concurrent writer raced the final window (`H5`).
+/// `expected` (content + `(dev, ino)`), and roll back if a concurrent writer raced the
+/// final window (`H5`).
 ///
-/// Before discarding any temp file after rollback, verifies BOTH `(dev, ino)` AND exact
-/// `proposed_content` so a second concurrent writer editing the destination in place
-/// (same inode, different bytes) is never overwritten or deleted; uncertain files are
-/// preserved on disk with their exact recovery path reported in `BROT509`.
+/// On any post-exchange rollback, `tmp_id` was transiently visible at `target_name`, so
+/// we verify BOTH `(dev, ino)` AND exact `proposed_content` before deciding whether to
+/// restore `v1` vs. leave a newer concurrent edit `v2` live, and we ALWAYS disarm temp
+/// cleanup (`guard.disarm()`) and report the exact recovery path in `BROT509` so even a
+/// late write through a surviving non-truncating open file descriptor is never unlinked.
 #[cfg(unix)]
 fn commit_exchange_existing(
     tx: &ExchangeTarget<'_>,
@@ -1102,7 +1103,7 @@ where
     })?;
 
     let swapped_prior = read_file_at(parent_fd, tmp_name, path);
-    if let Err(drift_err) = revalidate_prior(path, expected, &swapped_prior) {
+    if revalidate_prior(path, expected, &swapped_prior).is_err() {
         let recovery_path = parent.join(tmp_name);
         before_precheck();
         let target_still_ours = is_unmodified_proposed(
@@ -1164,8 +1165,18 @@ where
                 "write rollback",
             ));
         }
+        // Even when `tmp_name` still matches `tmp_id` + `proposed_content`, an
+        // external editor could have opened a non-truncating writable FD while
+        // `tmp_id` was transiently visible at `target_name`. Disarm cleanup on
+        // every post-exchange rollback and report `recovery_path` so any late
+        // write through a surviving open FD lands intact on disk (`H5`).
+        guard.disarm();
         let _ = rustix::fs::fsync(parent_fd);
-        return Err(drift_err);
+        return Err(recovery_conflict_error(
+            path,
+            &recovery_path,
+            "write rollback",
+        ));
     }
     // `tmp_name` now holds the verified superseded prior file; `guard` unlinks it.
     let _ = rustix::fs::fsync(parent_fd);
@@ -1714,15 +1725,87 @@ mod tests {
             )
             .unwrap_err();
             drop(guard);
+            let race_recovery = base.join(&tmp_name);
             assert_eq!(ex_err.code, ErrorCode::TargetChanged);
+            assert!(
+                ex_err
+                    .message
+                    .contains(&race_recovery.display().to_string()),
+                "BROT509 on post-exchange rollback must report recovery path: {}",
+                ex_err.message
+            );
             assert_eq!(
                 fs::read_to_string(&race_target).unwrap(),
                 "{\"concurrent\":\"user-edit\"}\n",
                 "RENAME_EXCHANGE rollback must restore concurrent writer's edit intact"
             );
             assert!(
-                !base.join(&tmp_name).exists(),
-                "discarded temp file must be cleaned up after rollback"
+                race_recovery.exists(),
+                "post-exchange rollback must preserve tmp file on disk for any surviving open FD"
+            );
+
+            // H5 surviving open-FD test: an editor opens a non-truncating writable
+            // FD while `tmp_id` is transiently at `target`, rollback finishes and
+            // returns BROT509 with recovery path, and the editor writes AFTER
+            // rollback + guard drop -> late write lands intact at recovery path!
+            let dw4_target = base.join("dw4-settings.json");
+            let dw4_name = OsStr::new("dw4-settings.json");
+            fs::write(&dw4_target, "{\"edit\":1}\n").unwrap();
+            let (mut dw4_tmp, dw4_tmp_name) =
+                create_private_temp_at(&parent_fd, dw4_name, &dw4_target).unwrap();
+            dw4_tmp.write_all(proposed.as_bytes()).unwrap();
+            dw4_tmp.sync_all().unwrap();
+            let dw4_meta = dw4_tmp.metadata().unwrap();
+            let dw4_tmp_id = (dw4_meta.dev(), dw4_meta.ino());
+            drop(dw4_tmp);
+            let mut dw4_guard = DirTempFileGuard::new(&parent_fd, dw4_tmp_name.clone());
+            let mut held_writer_fd: Option<File> = None;
+            let dw4_err = commit_exchange_existing_with_hooks(
+                &ExchangeTarget {
+                    parent_fd: &parent_fd,
+                    parent: &base,
+                    tmp_name: dw4_tmp_name.as_os_str(),
+                    tmp_id: dw4_tmp_id,
+                    proposed_content: proposed,
+                    target_name: dw4_name,
+                    path: &dw4_target,
+                    expected: &stale_expected,
+                },
+                &mut dw4_guard,
+                || {},
+                || {
+                    // Open for writing WITHOUT truncating while `tmp_id` is at `dw4_target`.
+                    held_writer_fd =
+                        Some(OpenOptions::new().write(true).open(&dw4_target).unwrap());
+                },
+            )
+            .unwrap_err();
+            drop(dw4_guard);
+            let dw4_recovery = base.join(&dw4_tmp_name);
+            assert_eq!(dw4_err.code, ErrorCode::TargetChanged);
+            assert!(
+                dw4_err
+                    .message
+                    .contains(&dw4_recovery.display().to_string()),
+                "BROT509 must report recovery path for surviving FD: {}",
+                dw4_err.message
+            );
+            // Editor writes AFTER rollback and guard drop complete!
+            {
+                let mut f = held_writer_fd.take().unwrap();
+                f.set_len(0).unwrap();
+                f.write_all(b"{\"late-fd-write\":true}\n").unwrap();
+                f.sync_all().unwrap();
+            }
+            assert_eq!(
+                fs::read_to_string(&dw4_target).unwrap(),
+                "{\"edit\":1}\n",
+                "first edit must remain restored at destination"
+            );
+            assert_eq!(
+                fs::read_to_string(&dw4_recovery).unwrap(),
+                "{\"late-fd-write\":true}\n",
+                "late write through surviving open FD must persist intact at recovery path"
             );
 
             // H5 double-writer test #1: second writer overwrites `target` IN-PLACE

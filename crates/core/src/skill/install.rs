@@ -76,6 +76,8 @@ const HISTORICAL_CLI_OPENCODE_JS_SHA256: &[&str] = &[
     "422aae11ff5cc16c0c105551760b4c2e56118ce018d72c7bbaea7a678e53e84c",
     // P32 commit b79842b
     "68627c51221e1994f33f5e94f2a179e2a34fa872a2145105503ae633ef3879d2",
+    // P32 commit 06c0c42
+    "b21a6e454a14dc8d214548c5c30de89c84463e81ac879eb2e7f39939a72cd935",
 ];
 
 /// Outcome of reading a single path through [`SkillInstallPort`].
