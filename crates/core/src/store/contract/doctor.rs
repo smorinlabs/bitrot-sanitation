@@ -143,6 +143,7 @@ fn config() -> &'static FakeHarnessConfig {
                     events: vec!["session-start".to_owned()],
                     trust: Trust::Trusted,
                     trust_reason: "enabled".to_owned(),
+                    block_causes: Vec::new(),
                 }],
                 read: Vec::new(),
                 plugin_files_read: 0,

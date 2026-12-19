@@ -12,7 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use bitrot_sanitation::harness_config::HarnessConfigFiles;
-use bitrot_sanitation_core::harness_config::{Declaration, HookConfig, Trust};
+use bitrot_sanitation_core::harness_config::{ConsentBlockCause, Declaration, HookConfig, Trust};
 use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::ports::HarnessConfigPort;
 
@@ -166,6 +166,7 @@ fn declared_and_trusted_per_harness() {
     assert_eq!(s.version.as_deref(), Some("0.4.0"));
     assert_eq!(s.events, ["post-tool-use", "session-end", "session-start"]);
     assert_eq!(s.trust, Trust::Trusted);
+    assert!(s.block_causes.is_empty());
     assert!(
         s.path
             .ends_with("claude-code/plugins/cache/t4/brot/0.4.0/hooks/hooks.json")
@@ -194,6 +195,10 @@ fn declared_and_trusted_per_harness() {
     assert_eq!(codex.declaration, Declaration::Declared, "{codex:?}");
     assert_eq!(codex.sources[0].events, ["post-tool-use", "session-start"]);
     assert_eq!(codex.sources[0].trust, Trust::Unknown);
+    assert_eq!(
+        codex.sources[0].block_causes,
+        [ConsentBlockCause::HookUntrusted]
+    );
     assert!(codex.sources[0].trust_reason.contains("hash"));
 
     let agy = check(&dir, Harness::Antigravity);
@@ -909,7 +914,48 @@ fn antigravity_global_plugin_disable_and_workspace_hooks() {
     let c = check(&dir, Harness::Antigravity);
     assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
     assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert_eq!(
+        c.sources[0].block_causes,
+        [ConsentBlockCause::PluginDisabled]
+    );
     assert!(c.sources[0].trust_reason.contains("disabled"));
+
+    // 1b. Enabled Antigravity plugin whose own hooks.json has `"enabled": false`
+    //     carries HookGroupDisabled (not PluginDisabled); disabling the plugin too
+    //     carries both causes.
+    let dir = fixture_tree("hc-agy-plugin-group-disabled");
+    std::fs::write(
+        dir.join("antigravity/plugins/brot/hooks.json"),
+        r#"{
+          "brot-off": {
+            "enabled": false,
+            "SessionStart": [{"type": "command", "command": "brot hook antigravity session-start"}]
+          }
+        }"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Antigravity);
+    assert_eq!(c.sources[0].plugin.as_deref(), Some("brot"));
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert_eq!(
+        c.sources[0].block_causes,
+        [ConsentBlockCause::HookGroupDisabled]
+    );
+
+    std::fs::write(
+        dir.join("antigravity/config.json"),
+        r#"{"plugins":{"brot":{"enabled":false}}}"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Antigravity);
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert_eq!(
+        c.sources[0].block_causes,
+        [
+            ConsentBlockCause::PluginDisabled,
+            ConsentBlockCause::HookGroupDisabled,
+        ]
+    );
 
     // 2. Plugin ships `"disabled": true` in root `plugin.json` when unlisted
     //    in `config.json`, then overridden by `config.json` `enabled: true`.
@@ -963,6 +1009,10 @@ fn antigravity_global_plugin_disable_and_workspace_hooks() {
     assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
     assert_eq!(c.sources[0].events, ["session-start"]);
     assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert_eq!(
+        c.sources[0].block_causes,
+        [ConsentBlockCause::HookGroupDisabled]
+    );
 
     std::fs::write(
         dir.join("antigravity/hooks.json"),
@@ -1238,6 +1288,10 @@ command = "brot hook borg1 session-start"
     assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
     assert_eq!(c.sources[0].events, ["session-start"]);
     assert_eq!(c.sources[0].trust, Trust::Unknown);
+    assert_eq!(
+        c.sources[0].block_causes,
+        [ConsentBlockCause::MissingClaudeFormat]
+    );
     assert!(
         c.sources[0].trust_reason.contains("format = \"claude\""),
         "{c:?}"
@@ -1351,7 +1405,23 @@ command = "if command -v brot >/dev/null 2>&1; then brot hook borg1 session-star
     .unwrap();
     let c = run_ws(&repo);
     assert_eq!(c.sources[0].trust, Trust::Unknown);
+    assert_eq!(
+        c.sources[0].block_causes,
+        [ConsentBlockCause::MissingClaudeFormat]
+    );
     assert!(c.sources[0].trust_reason.contains("format = \"claude\""));
+
+    // Untrusted repo whose project hook ALSO omits `format = "claude"` carries BOTH causes.
+    std::fs::remove_file(home.join(".borg1/trust.toml")).unwrap();
+    let c = run_ws(&repo);
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert_eq!(
+        c.sources[0].block_causes,
+        [
+            ConsentBlockCause::ProjectUntrusted,
+            ConsentBlockCause::MissingClaudeFormat,
+        ]
+    );
 
     // Malformed trust.toml with a secret -> Unknown without leaking the secret.
     std::fs::write(
@@ -1399,6 +1469,10 @@ export default function(pi: any) {
     let c = check(&dir, Harness::Pi);
     assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
     assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert_eq!(
+        c.sources[0].block_causes,
+        [ConsentBlockCause::PluginDisabled]
+    );
     assert!(c.sources[0].trust_reason.contains("disabled"));
 
     std::fs::write(
@@ -1526,6 +1600,10 @@ export default function(pi: any) {
     .unwrap();
     let c = run_ws(&dir);
     assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert_eq!(
+        c.sources[0].block_causes,
+        [ConsentBlockCause::ProjectTrustNever]
+    );
 
     // Malformed `trust.json` with secret -> Unknown, no secret leaked.
     std::fs::write(
@@ -1858,6 +1936,10 @@ fn deepseek_harness_profiles_bundles_disabled_and_dynamic_patches() {
     let c = check(&dir, Harness::DeepSeekHarness);
     assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
     assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert_eq!(
+        c.sources[0].block_causes,
+        [ConsentBlockCause::PluginDisabled]
+    );
     assert!(c.sources[0].trust_reason.contains("disabled in"));
 
     // 2. Profile patch declares brot, then home patch disables `brot`.
@@ -2026,6 +2108,12 @@ fn deepseek_harness_profiles_bundles_disabled_and_dynamic_patches() {
     .unwrap();
     let c = check(&dir, Harness::DeepSeekHarness);
     assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert_eq!(
+        c.sources[0].block_causes,
+        [ConsentBlockCause::DisabledInPatchFile(
+            bundle.join("override.yml").display().to_string()
+        )]
+    );
     assert!(
         c.sources[0].trust_reason.ends_with("override.yml"),
         "expected override.yml in trust_reason, got {:?}",

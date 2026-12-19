@@ -44,10 +44,7 @@ impl Sandbox {
             .env_remove("BROT_OUTPUT")
             .env_remove("BROT_CONFIG")
             .current_dir(cwd.map_or_else(super::isolated_cwd, Path::to_path_buf));
-        for key in super::SESSION_ENV
-            .into_iter()
-            .chain(super::HARNESS_CONFIG_ENV)
-        {
+        for key in super::session_env().chain(super::HARNESS_CONFIG_ENV) {
             if key != "XDG_DATA_HOME" {
                 cmd.env_remove(key);
             }

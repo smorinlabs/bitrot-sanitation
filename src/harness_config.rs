@@ -17,9 +17,9 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use bitrot_sanitation_core::harness_config::{
-    CommandMatch, Declaration, HookConfig, HookSource, SourceMatch, SourceScope, Trust, argv_match,
-    command_match, js_plugin_match, names_brot, opencode_plugin_id, opencode_plugin_match,
-    pi_extension_match,
+    CommandMatch, ConsentBlockCause, Declaration, HookConfig, HookSource, SourceMatch, SourceScope,
+    Trust, argv_match, command_match, js_plugin_match, names_brot, opencode_plugin_id,
+    opencode_plugin_match, pi_extension_match,
 };
 use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::ports::HarnessConfigPort;
@@ -446,10 +446,24 @@ fn source(
     events: Vec<String>,
     trust: Trust,
     why: String,
+    block_causes: Vec<ConsentBlockCause>,
 ) -> HookSource {
-    source_scoped(path, SourceScope::User, plugin, version, events, trust, why)
+    source_scoped(
+        path,
+        SourceScope::User,
+        plugin,
+        version,
+        events,
+        trust,
+        why,
+        block_causes,
+    )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal HookSource builder mirroring HookSource fields"
+)]
 fn source_scoped(
     path: &Path,
     scope: SourceScope,
@@ -458,6 +472,7 @@ fn source_scoped(
     mut events: Vec<String>,
     trust: Trust,
     why: String,
+    block_causes: Vec<ConsentBlockCause>,
 ) -> HookSource {
     events.sort();
     HookSource {
@@ -469,6 +484,7 @@ fn source_scoped(
         events,
         trust,
         trust_reason: why,
+        block_causes,
     }
 }
 
@@ -502,6 +518,7 @@ fn settings_source_scoped(
                     c.events,
                     Trust::NotApplicable,
                     "settings hooks run without a consent step".to_owned(),
+                    Vec::new(),
                 ));
             }
         }
@@ -527,10 +544,18 @@ fn claude_code(dir: &Path, workspace: Option<&Path>) -> HookConfig {
         }
     }
     let settings_name = settings_path.display().to_string();
-    let enabled = |name: &str| -> (Trust, String) {
+    let enabled = |name: &str| -> (Trust, String, Vec<ConsentBlockCause>) {
         match &settings {
-            Err(()) => (Trust::Unknown, format!("{settings_name} could not be read")),
-            Ok(None) => (Trust::Unknown, format!("there is no {settings_name}")),
+            Err(()) => (
+                Trust::Unknown,
+                format!("{settings_name} could not be read"),
+                vec![ConsentBlockCause::PluginDisabled],
+            ),
+            Ok(None) => (
+                Trust::Unknown,
+                format!("there is no {settings_name}"),
+                vec![ConsentBlockCause::PluginDisabled],
+            ),
             Ok(Some(s)) => match s
                 .get("enabledPlugins")
                 .and_then(|m| m.get(name))
@@ -539,14 +564,17 @@ fn claude_code(dir: &Path, workspace: Option<&Path>) -> HookConfig {
                 Some(true) => (
                     Trust::Trusted,
                     format!("enabled in {settings_name} enabledPlugins"),
+                    Vec::new(),
                 ),
                 Some(false) => (
                     Trust::NotTrusted,
                     format!("disabled in {settings_name} enabledPlugins"),
+                    vec![ConsentBlockCause::PluginDisabled],
                 ),
                 None => (
                     Trust::Unknown,
                     format!("not listed in {settings_name} enabledPlugins"),
+                    vec![ConsentBlockCause::PluginDisabled],
                 ),
             },
         }
@@ -633,7 +661,7 @@ fn claude_code(dir: &Path, workspace: Option<&Path>) -> HookConfig {
                     c.events
                 }
             };
-            let (trust, why) = if scope == "user" {
+            let (trust, why, causes) = if scope == "user" {
                 enabled(name)
             } else {
                 (
@@ -646,6 +674,7 @@ fn claude_code(dir: &Path, workspace: Option<&Path>) -> HookConfig {
                             "other than user"
                         }
                     ),
+                    vec![ConsentBlockCause::PluginDisabled],
                 )
             };
             let version = install.get("version").and_then(Value::as_str);
@@ -662,6 +691,7 @@ fn claude_code(dir: &Path, workspace: Option<&Path>) -> HookConfig {
                 events,
                 trust,
                 why,
+                causes,
             ));
         }
     }
@@ -830,14 +860,16 @@ fn codex(dir: &Path, workspace: Option<&Path>) -> HookConfig {
         }
     }
     let config_name = config_path.display();
-    let (trust, why) = match trusted {
+    let (trust, why, causes) = match trusted {
         None => (
             Trust::Unknown,
             format!("{config_name} could not be read, so its hook trust is unknown"),
+            vec![ConsentBlockCause::HookUntrusted],
         ),
         Some(false) => (
             Trust::NotTrusted,
             format!("{config_name} records no hook trust ([hooks.state])"),
+            vec![ConsentBlockCause::HookUntrusted],
         ),
         Some(true) => (
             Trust::Unknown,
@@ -845,6 +877,7 @@ fn codex(dir: &Path, workspace: Option<&Path>) -> HookConfig {
                 "Codex records trust as a hash of each hook definition ({config_name} \
                  [hooks.state]); brot does not compute it"
             ),
+            vec![ConsentBlockCause::HookUntrusted],
         ),
     };
     for (path, scope, events) in found {
@@ -856,6 +889,7 @@ fn codex(dir: &Path, workspace: Option<&Path>) -> HookConfig {
             events,
             trust,
             why.clone(),
+            causes.clone(),
         ));
     }
     if let Some(table) = &config {
@@ -987,10 +1021,11 @@ fn codex_plugins(scan: &mut Scan, dir: &Path, config: &toml::Table, config_name:
                     }
                 };
                 let prefix = format!("{key}:{rel}:");
-                let (trust, why) = if !enabled {
+                let (trust, why, causes) = if !enabled {
                     (
                         Trust::NotTrusted,
                         format!("disabled in {config_name} [plugins]"),
+                        vec![ConsentBlockCause::PluginDisabled],
                     )
                 } else if state.iter().any(|k| k.starts_with(&prefix)) {
                     (
@@ -999,6 +1034,7 @@ fn codex_plugins(scan: &mut Scan, dir: &Path, config: &toml::Table, config_name:
                             "Codex records trust as a hash of each hook definition ({config_name} \
                              [hooks.state]); brot does not compute it"
                         ),
+                        vec![ConsentBlockCause::HookUntrusted],
                     )
                 } else {
                     (
@@ -1006,6 +1042,7 @@ fn codex_plugins(scan: &mut Scan, dir: &Path, config: &toml::Table, config_name:
                         format!(
                             "{config_name} records no trust for this plugin's hooks; run /hooks in Codex"
                         ),
+                        vec![ConsentBlockCause::HookUntrusted],
                     )
                 };
                 scan.sources.push(source(
@@ -1015,6 +1052,7 @@ fn codex_plugins(scan: &mut Scan, dir: &Path, config: &toml::Table, config_name:
                     events,
                     trust,
                     why,
+                    causes,
                 ));
             }
         }
@@ -1112,23 +1150,35 @@ fn muse(config: &Path, data: &Path) -> HookConfig {
                 continue;
             }
             let events = commands.events;
-            let (trust, why) = if p.get("enabled").and_then(Value::as_bool) == Some(false) {
+            let (trust, why, causes) = if p.get("enabled").and_then(Value::as_bool) == Some(false) {
                 (
                     Trust::NotTrusted,
                     format!("the plugin is disabled in {}", registry_path.display()),
+                    vec![ConsentBlockCause::PluginDisabled],
                 )
             } else if let Some(caps) = caps {
                 let approved = ids.iter().filter(|h| muse_approved(caps, id, h)).count();
+                let trust = Trust::of(approved, ids.len());
+                let causes = if trust == Trust::Trusted {
+                    Vec::new()
+                } else {
+                    vec![ConsentBlockCause::PluginHookUnapproved]
+                };
                 (
-                    Trust::of(approved, ids.len()),
+                    trust,
                     format!(
                         "approval recorded for {approved} of {} brot hooks in {settings_name} \
-                         runtime_capabilities (the recorded hash is not checked)",
+                             runtime_capabilities (the recorded hash is not checked)",
                         ids.len()
                     ),
+                    causes,
                 )
             } else {
-                (Trust::Unknown, format!("{settings_name} could not be read"))
+                (
+                    Trust::Unknown,
+                    format!("{settings_name} could not be read"),
+                    vec![ConsentBlockCause::PluginHookUnapproved],
+                )
             };
             let version = p.get("version").and_then(Value::as_str);
             scan.sources.push(source(
@@ -1138,6 +1188,7 @@ fn muse(config: &Path, data: &Path) -> HookConfig {
                 events,
                 trust,
                 why,
+                causes,
             ));
         }
     }
@@ -1883,19 +1934,28 @@ impl OpenCodeScan {
                     && (c.ids.iter().any(|id| wildcard_match(pat, id))
                         || (c.ids.is_empty() && pat == "*"))
             });
-            let (trust, why) = if let Some((_, cfg, _)) = disabled {
-                (Trust::NotTrusted, format!("disabled in {cfg} plugins"))
+            let (trust, why, causes) = if let Some((_, cfg, _)) = disabled {
+                (
+                    Trust::NotTrusted,
+                    format!("disabled in {cfg} plugins"),
+                    vec![ConsentBlockCause::PluginDisabled],
+                )
             } else if let Some((cfg, _)) = self
                 .unreadable_configs
                 .iter()
                 .rev()
                 .find(|(_, u_seq)| *u_seq > c.seq)
             {
-                (Trust::Unknown, format!("{cfg} could not be read"))
+                (
+                    Trust::Unknown,
+                    format!("{cfg} could not be read"),
+                    vec![ConsentBlockCause::PluginDisabled],
+                )
             } else {
                 (
                     Trust::NotApplicable,
                     "OpenCode loads plugins without a consent step".to_owned(),
+                    Vec::new(),
                 )
             };
             scan.sources.push(source_scoped(
@@ -1906,6 +1966,7 @@ impl OpenCodeScan {
                 Vec::new(),
                 trust,
                 why,
+                causes,
             ));
         }
         scan.finish(none)
@@ -1989,13 +2050,14 @@ impl AntigravityCommands {
         Ok(())
     }
 
-    fn hook_group_trust(&self, active_reason: &str) -> (Trust, String) {
+    fn hook_group_trust(&self, active_reason: &str) -> (Trust, String, Vec<ConsentBlockCause>) {
         if self.total > 0 && self.enabled == self.total {
-            (Trust::NotApplicable, active_reason.to_owned())
+            (Trust::NotApplicable, active_reason.to_owned(), Vec::new())
         } else if self.enabled == 0 {
             (
                 Trust::NotTrusted,
                 "disabled in hooks.json (enabled: false)".to_owned(),
+                vec![ConsentBlockCause::HookGroupDisabled],
             )
         } else {
             (
@@ -2004,6 +2066,7 @@ impl AntigravityCommands {
                     "{} of {} brot hooks enabled in hooks.json",
                     self.enabled, self.total
                 ),
+                vec![ConsentBlockCause::HookGroupDisabled],
             )
         }
     }
@@ -2089,7 +2152,7 @@ fn antigravity_hooks_file(scan: &mut Scan, path: &Path, scope: SourceScope) {
                 scan.unclear(&file);
             }
             if c.commands.found {
-                let (trust, why) = c.hook_group_trust(
+                let (trust, why, causes) = c.hook_group_trust(
                     "Antigravity runs enabled hooks.json declarations without a consent step",
                 );
                 scan.sources.push(source_scoped(
@@ -2100,6 +2163,7 @@ fn antigravity_hooks_file(scan: &mut Scan, path: &Path, scope: SourceScope) {
                     c.commands.events,
                     trust,
                     why,
+                    causes,
                 ));
             }
         }
@@ -2205,11 +2269,23 @@ fn antigravity_plugins(
             .and_then(|m| m.get("disabled"))
             .and_then(Value::as_bool)
             == Some(true);
-        let (trust, why) = match cfg.enabled(dir_name) {
-            Err(()) => (Trust::Unknown, format!("{config_name} could not be read")),
+        let plugin_causes = || {
+            let mut causes = vec![ConsentBlockCause::PluginDisabled];
+            if parsed.total > 0 && parsed.enabled < parsed.total {
+                causes.push(ConsentBlockCause::HookGroupDisabled);
+            }
+            causes
+        };
+        let (trust, why, causes) = match cfg.enabled(dir_name) {
+            Err(()) => (
+                Trust::Unknown,
+                format!("{config_name} could not be read"),
+                plugin_causes(),
+            ),
             Ok(Some(false)) => (
                 Trust::NotTrusted,
                 format!("disabled in {config_name} plugins"),
+                plugin_causes(),
             ),
             Ok(Some(true)) => parsed
                 .hook_group_trust("Antigravity runs enabled plugin hooks without a consent step"),
@@ -2218,11 +2294,13 @@ fn antigravity_plugins(
                     (
                         Trust::Unknown,
                         "the plugin manifest could not be read".to_owned(),
+                        plugin_causes(),
                     )
                 } else if manifest_disabled {
                     (
                         Trust::NotTrusted,
                         "the plugin manifest declares disabled: true".to_owned(),
+                        plugin_causes(),
                     )
                 } else {
                     parsed.hook_group_trust(
@@ -2239,6 +2317,7 @@ fn antigravity_plugins(
             parsed.commands.events,
             trust,
             why,
+            causes,
         ));
     }
 }
@@ -2748,7 +2827,7 @@ fn dsh_check_inserts(
             SourceMatch::Uncertain => scan.fail(&file, "could not be parsed with certainty"),
             SourceMatch::Unclear => scan.unclear(&file),
             SourceMatch::Declares => {
-                let (trust, why) = dsh_entry_trust(entry, &origin_path, override_layers);
+                let (trust, why, causes) = dsh_entry_trust(entry, &origin_path, override_layers);
                 let plugin_name = entry
                     .id
                     .as_deref()
@@ -2764,6 +2843,7 @@ fn dsh_check_inserts(
                     Vec::new(),
                     trust,
                     why,
+                    causes,
                 ));
             }
         }
@@ -2771,13 +2851,14 @@ fn dsh_check_inserts(
 }
 
 /// Resolve one Cordis node's effective `disabled` state and the patch path
-/// that supplied it across ascending-precedence override layers.
+/// that supplied it across ascending-precedence override layers. On an
+/// unreadable layer, returns `Err((reason, layer_path))`.
 fn dsh_node_state(
     id: Option<&str>,
     initial: DisabledState,
     origin_path: &str,
     layers: &[&OverrideLayer],
-) -> Result<(DisabledState, String), String> {
+) -> Result<(DisabledState, String), (String, String)> {
     let mut state = Ok((initial, origin_path.to_owned()));
     if let Some(id) = id {
         for layer in layers {
@@ -2788,12 +2869,23 @@ fn dsh_node_state(
                     }
                 }
                 OverrideLayer::Unreadable { path } => {
-                    state = Err(format!("{path} could not be read"));
+                    state = Err((format!("{path} could not be read"), path.clone()));
                 }
             }
         }
     }
     state
+}
+
+/// Classify a DeepSeek Harness patch file path as either the standard
+/// `cordis.patch.yml` (`PluginDisabled`) or a custom bundle patch file
+/// (`DisabledInPatchFile`).
+fn dsh_block_cause(where_path: &str) -> ConsentBlockCause {
+    if Path::new(where_path).file_name().and_then(|n| n.to_str()) == Some("cordis.patch.yml") {
+        ConsentBlockCause::PluginDisabled
+    } else {
+        ConsentBlockCause::DisabledInPatchFile(where_path.to_owned())
+    }
 }
 
 /// Classify a matched DeepSeek Harness plugin entry: evaluate enclosing groups
@@ -2803,8 +2895,8 @@ fn dsh_entry_trust(
     entry: &CordisEntry,
     origin_path: &str,
     layers: &[&OverrideLayer],
-) -> (Trust, String) {
-    let mut ancestor_unknown: Option<String> = None;
+) -> (Trust, String, Vec<ConsentBlockCause>) {
+    let mut ancestor_unknown: Option<(String, String)> = None;
     for (anc_id, anc_initial) in &entry.ancestors {
         match dsh_node_state(anc_id.as_deref(), *anc_initial, origin_path, layers) {
             Ok((DisabledState::Disabled, path)) => {
@@ -2812,13 +2904,14 @@ fn dsh_entry_trust(
             }
             Ok((DisabledState::Dynamic, path)) => {
                 if ancestor_unknown.is_none() {
-                    ancestor_unknown = Some(dsh_trust_for_state(DisabledState::Dynamic, &path).1);
+                    let why = dsh_trust_for_state(DisabledState::Dynamic, &path).1;
+                    ancestor_unknown = Some((why, path));
                 }
             }
             Ok((DisabledState::Enabled, _)) => {}
-            Err(why) => {
+            Err((why, path)) => {
                 if ancestor_unknown.is_none() {
-                    ancestor_unknown = Some(why);
+                    ancestor_unknown = Some((why, path));
                 }
             }
         }
@@ -2827,26 +2920,35 @@ fn dsh_entry_trust(
     if let Ok((DisabledState::Disabled, path)) = &own {
         return dsh_trust_for_state(DisabledState::Disabled, path);
     }
-    if let Some(why) = ancestor_unknown {
-        return (Trust::Unknown, why);
+    if let Some((why, path)) = ancestor_unknown {
+        return (Trust::Unknown, why, vec![dsh_block_cause(&path)]);
     }
     match own {
         Ok((state, path)) => dsh_trust_for_state(state, &path),
-        Err(why) => (Trust::Unknown, why),
+        Err((why, path)) => (Trust::Unknown, why, vec![dsh_block_cause(&path)]),
     }
 }
 
-fn dsh_trust_for_state(state: DisabledState, where_path: &str) -> (Trust, String) {
+fn dsh_trust_for_state(
+    state: DisabledState,
+    where_path: &str,
+) -> (Trust, String, Vec<ConsentBlockCause>) {
     match state {
         DisabledState::Enabled => (
             Trust::NotApplicable,
             "DeepSeek Harness loads Cordis plugins in cordis.patch.yml without a consent step"
                 .to_owned(),
+            Vec::new(),
         ),
-        DisabledState::Disabled => (Trust::NotTrusted, format!("disabled in {where_path}")),
+        DisabledState::Disabled => (
+            Trust::NotTrusted,
+            format!("disabled in {where_path}"),
+            vec![dsh_block_cause(where_path)],
+        ),
         DisabledState::Dynamic => (
             Trust::Unknown,
             format!("disabled is a dynamic !!js expression in {where_path}"),
+            vec![dsh_block_cause(where_path)],
         ),
     }
 }
@@ -3174,12 +3276,17 @@ fn borg1(dir: &Path, workspace: Option<&Path>) -> HookConfig {
     let user_config = dir.join("config.toml");
     let trust_path = dir.join("trust.toml");
     if let Some(parsed) = borg1_config_file(&mut scan, &user_config) {
-        let (trust, why) = match parsed.format_issue() {
+        let (trust, why, causes) = match parsed.format_issue() {
             None => (
                 Trust::NotApplicable,
                 "Borg One runs user hooks in config.toml without a consent step".to_owned(),
+                Vec::new(),
             ),
-            Some(issue) => (Trust::Unknown, issue),
+            Some(issue) => (
+                Trust::Unknown,
+                issue,
+                vec![ConsentBlockCause::MissingClaudeFormat],
+            ),
         };
         scan.sources.push(source(
             &user_config,
@@ -3188,6 +3295,7 @@ fn borg1(dir: &Path, workspace: Option<&Path>) -> HookConfig {
             parsed.commands.events,
             trust,
             why,
+            causes,
         ));
     }
     let project_config = workspace.map(|ws| {
@@ -3200,7 +3308,13 @@ fn borg1(dir: &Path, workspace: Option<&Path>) -> HookConfig {
         let trust_name = trust_path.display().to_string();
         let store = borg1_trust_store(&mut scan, &trust_path);
         let fmt_issue = parsed.format_issue();
-        let (trust, why) = match std::fs::canonicalize(repo_root)
+        let with_format = |mut causes: Vec<ConsentBlockCause>| {
+            if fmt_issue.is_some() {
+                causes.push(ConsentBlockCause::MissingClaudeFormat);
+            }
+            causes
+        };
+        let (trust, why, causes) = match std::fs::canonicalize(repo_root)
             .ok()
             .and_then(|p| p.to_str().map(str::to_owned))
         {
@@ -3210,38 +3324,51 @@ fn borg1(dir: &Path, workspace: Option<&Path>) -> HookConfig {
                     "cannot canonicalize {} to check {trust_name}",
                     repo_root.display()
                 ),
+                with_format(vec![ConsentBlockCause::ProjectUntrusted]),
             ),
             Some(key) => match store {
-                Borg1TrustStore::Unreadable => {
-                    (Trust::Unknown, format!("{trust_name} could not be read"))
-                }
+                Borg1TrustStore::Unreadable => (
+                    Trust::Unknown,
+                    format!("{trust_name} could not be read"),
+                    with_format(vec![ConsentBlockCause::ProjectUntrusted]),
+                ),
                 Borg1TrustStore::Loaded(map) => match map.get(&key) {
                     Some(true) => match fmt_issue {
                         None => (
                             Trust::Trusted,
                             format!("trusted in {trust_name} [projects]"),
+                            Vec::new(),
                         ),
                         Some(issue) => (
                             Trust::Unknown,
                             format!("trusted in {trust_name} [projects], but {issue}"),
+                            vec![ConsentBlockCause::MissingClaudeFormat],
                         ),
                     },
                     Some(false) => {
                         let mut msg = format!("explicitly untrusted in {trust_name} [projects]");
-                        if let Some(issue) = fmt_issue {
+                        if let Some(issue) = fmt_issue.as_deref() {
                             msg.push_str("; ");
-                            msg.push_str(&issue);
+                            msg.push_str(issue);
                         }
-                        (Trust::NotTrusted, msg)
+                        (
+                            Trust::NotTrusted,
+                            msg,
+                            with_format(vec![ConsentBlockCause::ProjectUntrusted]),
+                        )
                     }
                     None => {
                         let mut msg =
                             format!("repository is not trusted in {trust_name} [projects]");
-                        if let Some(issue) = fmt_issue {
+                        if let Some(issue) = fmt_issue.as_deref() {
                             msg.push_str("; ");
-                            msg.push_str(&issue);
+                            msg.push_str(issue);
                         }
-                        (Trust::NotTrusted, msg)
+                        (
+                            Trust::NotTrusted,
+                            msg,
+                            with_format(vec![ConsentBlockCause::ProjectUntrusted]),
+                        )
                     }
                 },
             },
@@ -3254,6 +3381,7 @@ fn borg1(dir: &Path, workspace: Option<&Path>) -> HookConfig {
             parsed.commands.events,
             trust,
             why,
+            causes,
         ));
     }
     let none = match project_config {
@@ -4201,11 +4329,17 @@ fn pi_project_trust(
     global_settings: &Found<Map<String, Value>>,
     global_settings_path: &Path,
     workspace: &Path,
-) -> (Trust, String) {
+) -> (Trust, String, Vec<ConsentBlockCause>) {
     let trust_path = agent_dir.join("trust.json");
     let trust_name = trust_path.display().to_string();
     let map = match scan.object(&fixed(&trust_path)) {
-        Err(()) => return (Trust::Unknown, format!("{trust_name} could not be read")),
+        Err(()) => {
+            return (
+                Trust::Unknown,
+                format!("{trust_name} could not be read"),
+                vec![ConsentBlockCause::ProjectUntrusted],
+            );
+        }
         Ok(m) => m,
     };
     if let Some(map) = map {
@@ -4223,6 +4357,7 @@ fn pi_project_trust(
                     return (
                         Trust::Unknown,
                         format!("{trust_name} has a non-boolean trust value"),
+                        vec![ConsentBlockCause::ProjectUntrusted],
                     );
                 }
             }
@@ -4231,11 +4366,16 @@ fn pi_project_trust(
         for ancestor in target.ancestors() {
             if let Some((_, decision)) = entries.iter().find(|(k, _)| k == ancestor) {
                 return if *decision {
-                    (Trust::Trusted, format!("project trusted in {trust_name}"))
+                    (
+                        Trust::Trusted,
+                        format!("project trusted in {trust_name}"),
+                        Vec::new(),
+                    )
                 } else {
                     (
                         Trust::NotTrusted,
                         format!("project marked untrusted in {trust_name}"),
+                        vec![ConsentBlockCause::ProjectUntrusted],
                     )
                 };
             }
@@ -4243,32 +4383,42 @@ fn pi_project_trust(
     }
     let settings_name = global_settings_path.display().to_string();
     match global_settings {
-        Err(()) => (Trust::Unknown, format!("{settings_name} could not be read")),
+        Err(()) => (
+            Trust::Unknown,
+            format!("{settings_name} could not be read"),
+            vec![ConsentBlockCause::ProjectUntrusted],
+        ),
         Ok(Some(s)) => match s.get("defaultProjectTrust") {
             None => (
                 Trust::NotTrusted,
                 format!("no project trust recorded in {trust_name}; trust the project in Pi"),
+                vec![ConsentBlockCause::ProjectUntrusted],
             ),
             Some(Value::String(v)) if v == "always" => (
                 Trust::Trusted,
                 format!("defaultProjectTrust is \"always\" in {settings_name}"),
+                Vec::new(),
             ),
             Some(Value::String(v)) if v == "never" => (
                 Trust::NotTrusted,
                 format!("defaultProjectTrust is \"never\" in {settings_name}"),
+                vec![ConsentBlockCause::ProjectTrustNever],
             ),
             Some(Value::String(v)) if v == "ask" => (
                 Trust::NotTrusted,
                 format!("no project trust recorded in {trust_name}; trust the project in Pi"),
+                vec![ConsentBlockCause::ProjectUntrusted],
             ),
             Some(_) => (
                 Trust::Unknown,
                 format!("{settings_name} has an unexpected defaultProjectTrust value"),
+                vec![ConsentBlockCause::ProjectUntrusted],
             ),
         },
         Ok(None) => (
             Trust::NotTrusted,
             format!("no project trust recorded in {trust_name}; trust the project in Pi"),
+            vec![ConsentBlockCause::ProjectUntrusted],
         ),
     }
 }
@@ -4291,7 +4441,7 @@ fn pi_inspect_candidates<F>(
     remaining: &mut usize,
     mut trust_for: F,
 ) where
-    F: FnMut(&mut Scan, Option<&str>) -> (Trust, String),
+    F: FnMut(&mut Scan, Option<&str>) -> (Trust, String, Vec<ConsentBlockCause>),
 {
     let settings_name = settings_path.display().to_string();
     let label_dir = scope_dir.display().to_string();
@@ -4320,7 +4470,7 @@ fn pi_inspect_candidates<F>(
                     pi_is_excluded(&c.path, scope_dir, home, exclusions)
                         .then(|| format!("disabled in {settings_name}"))
                 });
-                let (trust, why) = trust_for(scan, disabled.as_deref());
+                let (trust, why, causes) = trust_for(scan, disabled.as_deref());
                 scan.sources.push(source_scoped(
                     &c.path,
                     source_scope,
@@ -4329,6 +4479,7 @@ fn pi_inspect_candidates<F>(
                     Vec::new(),
                     trust,
                     why,
+                    causes,
                 ));
             }
         }
@@ -4366,10 +4517,15 @@ fn pi(dir: &Path, home: Option<&Path>, workspace: Option<&Path>) -> HookConfig {
         &mut global_seen,
         &mut remaining,
         |_, disabled| match disabled {
-            Some(why) => (Trust::NotTrusted, why.to_owned()),
+            Some(why) => (
+                Trust::NotTrusted,
+                why.to_owned(),
+                vec![ConsentBlockCause::PluginDisabled],
+            ),
             None => (
                 Trust::NotApplicable,
                 "Pi loads global extensions without a consent step".to_owned(),
+                Vec::new(),
             ),
         },
     );
@@ -4387,7 +4543,7 @@ fn pi(dir: &Path, home: Option<&Path>, workspace: Option<&Path>) -> HookConfig {
             &mut budget,
         );
         let mut project_seen = HashSet::new();
-        let mut cached_trust: Option<(Trust, String)> = None;
+        let mut cached_trust: Option<(Trust, String, Vec<ConsentBlockCause>)> = None;
         pi_inspect_candidates(
             &mut scan,
             project_candidates,
@@ -4400,7 +4556,11 @@ fn pi(dir: &Path, home: Option<&Path>, workspace: Option<&Path>) -> HookConfig {
             &mut remaining,
             |scan, disabled| {
                 if let Some(why) = disabled {
-                    return (Trust::NotTrusted, why.to_owned());
+                    return (
+                        Trust::NotTrusted,
+                        why.to_owned(),
+                        vec![ConsentBlockCause::PluginDisabled],
+                    );
                 }
                 cached_trust
                     .get_or_insert_with(|| {

@@ -61,7 +61,7 @@ impl Env {
             .env("BROT_SESSION", "claude-code:S1")
             .env_remove("BROT_OUTPUT")
             .env_remove("BROT_CONFIG");
-        for key in &support::SESSION_ENV[1..] {
+        for key in support::harness_session_env() {
             cmd.env_remove(key);
         }
         let out = cmd.args(args).output().unwrap();

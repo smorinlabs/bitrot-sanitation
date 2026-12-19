@@ -71,13 +71,14 @@ pub fn migrations() -> Migrations<'static> {
             crate::dbio::rekey_v14_sqlite,
         )
         .foreign_key_check(),
+        M::up(include_str!("migrations/015_open_sessions_harness.sql")).foreign_key_check(),
     ])
 }
 
 /// The schema version this binary migrates to.
 #[must_use]
 pub const fn latest_version() -> usize {
-    14
+    15
 }
 
 /// The oldest schema version whose rows fit the latest unchanged:
@@ -93,8 +94,11 @@ pub const fn latest_version() -> usize {
 /// migration 13 widens `sessions.harness` to accept `deepseek-harness`, and
 /// migration 14 adds only nullable or defaulted columns (`objects.revision`,
 /// `objects.lifetime`, `registrations.seen_count`, `registrations.last_seen_at`,
-/// `registrations.lifetime`, `hook_events.delivery_key`), so an export from
-/// v1 to v13 imports as it is (with PR keys rekeyed on import).
+/// `registrations.lifetime`, `hook_events.delivery_key`), and migration 15
+/// replaces the closed `sessions.harness` enum CHECK with a structural
+/// lowercase-slug CHECK (known-harness validation runs in
+/// `dbio::check_harness_columns`), so an export from v1 to v14 imports as it
+/// is (with PR keys rekeyed on import).
 pub const ROWS_FIT_FROM: i64 = 1;
 
 fn db_error(e: &rusqlite::Error) -> BrotError {

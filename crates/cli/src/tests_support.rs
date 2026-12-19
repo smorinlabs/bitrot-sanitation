@@ -234,7 +234,7 @@ pub const INFO: BuildInfo = BuildInfo {
     version: "0.2.0",
     commit: "abc1234",
     built: "2026-11-13T00:00:00Z",
-    schema_version: 13,
+    schema_version: 15,
     capabilities: crate::CAPABILITIES,
 };
 
@@ -1371,9 +1371,15 @@ fn doctor_reports_in_every_format() {
 /// each: declared and trusted (Claude Code), declared with trust unknown
 /// (Codex), declared and partly approved (Muse), unreadable (OpenCode).
 fn hook_states(h: &Harness) {
-    use bitrot_sanitation_core::harness_config::{Declaration, HookConfig, HookSource, Trust};
+    use bitrot_sanitation_core::harness_config::{
+        ConsentBlockCause, Declaration, HookConfig, HookSource, Trust,
+    };
     use bitrot_sanitation_core::model::Harness as H;
-    let declared = |path: &str, plugin: Option<&str>, trust, why: &str| HookConfig {
+    let declared = |path: &str,
+                    plugin: Option<&str>,
+                    trust,
+                    why: &str,
+                    block_causes: Vec<ConsentBlockCause>| HookConfig {
         declaration: Declaration::Declared,
         reason: None,
         sources: vec![HookSource {
@@ -1385,6 +1391,7 @@ fn hook_states(h: &Harness) {
             events: vec!["post-tool-use".to_owned(), "session-start".to_owned()],
             trust,
             trust_reason: why.to_owned(),
+            block_causes,
         }],
         read: vec![path.to_owned()],
         plugin_files_read: 0,
@@ -1398,6 +1405,7 @@ fn hook_states(h: &Harness) {
                 Some("brot@t4"),
                 Trust::Trusted,
                 "enabled in /Users/s/.claude/settings.json enabledPlugins",
+                Vec::new(),
             ),
         )
         .set(
@@ -1407,6 +1415,7 @@ fn hook_states(h: &Harness) {
                 None,
                 Trust::Unknown,
                 "Codex records trust as a hash of each hook definition (/Users/s/.codex/config.toml [hooks.state]); brot does not compute it",
+                vec![ConsentBlockCause::HookUntrusted],
             ),
         )
         .set(
@@ -1416,6 +1425,7 @@ fn hook_states(h: &Harness) {
                 Some("brot"),
                 Trust::PartlyTrusted,
                 "approval recorded for 1 of 2 brot hooks in /Users/s/.config/muse/settings.json runtime_capabilities (the recorded hash is not checked)",
+                vec![ConsentBlockCause::PluginHookUnapproved],
             ),
         )
         .set(
@@ -1488,9 +1498,15 @@ fn doctor_reports_hook_sections_in_every_format() {
     // for Claude Code. (The scenario's `--session` registration does not
     // count: a flag says nothing about the environment.)
     h.fs.file("/Users/s/tmp/a.txt");
-    h.env.claude_code_session_id = Some("7f3e".to_owned());
+    h.env.set_harness_session(
+        bitrot_sanitation_core::model::Harness::ClaudeCode,
+        Some("7f3e"),
+    );
     h.ok(&["brot", "object", "register", "tmp/a.txt", "--type", "file"]);
-    h.env.claude_code_session_id = None;
+    h.env.set_harness_session(
+        bitrot_sanitation_core::model::Harness::ClaudeCode,
+        None::<&str>,
+    );
     h.env.stdin_tty = true;
     insta::assert_snapshot!("doctor_hooks_table", h.ok(&["brot", "doctor"]));
     insta::assert_json_snapshot!(
@@ -1542,6 +1558,7 @@ fn doctor_without_database_shows_no_event_measurements() {
                 events: Vec::new(),
                 trust: Trust::Trusted,
                 trust_reason: "enabled".to_owned(),
+                block_causes: Vec::new(),
             }],
             read: Vec::new(),
             plugin_files_read: 0,
@@ -1594,6 +1611,7 @@ fn doctor_table_prints_no_control_characters() {
                 events: Vec::new(),
                 trust: Trust::Trusted,
                 trust_reason: "enabled\u{7}".to_owned(),
+                block_causes: Vec::new(),
             }],
             read: Vec::new(),
             plugin_files_read: 0,
@@ -2061,6 +2079,9 @@ fn doctor_table_newlines_in_values_forge_no_row() {
                 events: Vec::new(),
                 trust: Trust::NotTrusted,
                 trust_reason: "x\nFORGED reason".to_owned(),
+                block_causes: vec![
+                    bitrot_sanitation_core::harness_config::ConsentBlockCause::PluginDisabled,
+                ],
             }],
             read: Vec::new(),
             plugin_files_read: 0,

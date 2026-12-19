@@ -3,26 +3,14 @@
 use std::path::{Component, Path, PathBuf};
 
 use super::{Candidate, Rule, join_logical};
+use crate::model::Harness;
 use crate::ports::{FileKind, Ports};
 use crate::types::{Locator, TypeRegistry};
 
-/// The built-in exclusions under the home directory (FR-OBJ-9a): harness
-/// paths and cache directories.
-const HOME_EXCLUSIONS: &[&str] = &[
-    ".borg1",
-    ".claude",
-    ".codex",
-    ".config/opencode",
-    ".dsh",
-    ".gemini",
-    ".local/share/muse",
-    ".local/share/opencode",
-    ".local/state/opencode",
-    ".opencode",
-    ".pi",
-    ".cache",
-    "Library/Caches",
-];
+/// Non-harness cache directories under the home directory that are never
+/// auto-registered as files (FR-OBJ-9a). Harness-specific exclusions come
+/// from [`Harness::home_exclusions`].
+const CACHE_HOME_EXCLUSIONS: &[&str] = &[".cache", "Library/Caches"];
 
 /// The FR-OBJ-9a exclusion list: path prefixes under which a new file is
 /// never registered. Besides [`Exclusions::prefixes`], a session
@@ -46,7 +34,11 @@ impl Exclusions {
     pub fn new(home: Option<&Path>, configured: &[String]) -> Self {
         let mut prefixes: Vec<PathBuf> = home
             .into_iter()
-            .flat_map(|h| HOME_EXCLUSIONS.iter().map(move |e| h.join(e)))
+            .flat_map(|h| {
+                Harness::home_exclusions()
+                    .chain(CACHE_HOME_EXCLUSIONS.iter().copied())
+                    .map(move |e| h.join(e))
+            })
             .collect();
         for entry in configured {
             let p = if entry == "~" {

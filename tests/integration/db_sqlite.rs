@@ -80,7 +80,7 @@ fn snapshot_covers_exactly_the_schema_tables() {
         .unwrap();
     let snap = store::read(&store, |r| r.snapshot()).unwrap();
     assert_eq!(snap.tables.keys().cloned().collect::<Vec<_>>(), schema);
-    assert_eq!(snap.schema_version, 14);
+    assert_eq!(snap.schema_version, 15);
     let s = &snap.tables["sessions"][0];
     assert_eq!(s["harness_pid"], 4242);
     assert_eq!(snap.tables["objects"][1]["check_timeout_ms"], 30000);
@@ -135,6 +135,48 @@ fn import_refuses_unknown_columns_without_running_their_sql() {
         store::write(&to, |tx| tx.import_tables(&meta)).is_err(),
         "only id_floor.* meta keys are imported"
     );
+}
+
+#[test]
+fn import_refuses_unknown_harness_slug_with_brot201() {
+    let (_, from) = seeded("harness-import-from");
+    let mut base = store::read(&from, |r| r.snapshot()).unwrap().tables;
+    base.remove("meta");
+
+    // Verify Migration 15's SQLite CHECK itself accepts arbitrary valid
+    // lowercase slugs, while `db import` rejects unknown ones with BROT201
+    // so SqliteStore can never import a session it cannot read back.
+    let raw_db = support::fresh_db("harness-raw-check");
+    drop(SqliteStore::open(&raw_db).unwrap());
+    Connection::open(&raw_db)
+        .unwrap()
+        .execute(
+            "INSERT INTO sessions (harness, harness_session_id, started_at) \
+             VALUES ('future-harness', 'fh-1', '2026-12-19T00:00:00.000Z')",
+            [],
+        )
+        .expect("SQLite CHECK accepts valid lowercase slug");
+
+    for (table, row_idx) in [("sessions", 0usize), ("hook_events", 0), ("action_log", 0)] {
+        let mut bad = base.clone();
+        bad.get_mut(table).unwrap()[row_idx].insert(
+            "harness".to_owned(),
+            serde_json::Value::from("future-harness"),
+        );
+        let to_db = support::fresh_db(&format!("harness-import-reject-{table}"));
+        let to = SqliteStore::open(&to_db).unwrap();
+        let err = store::write(&to, |tx| tx.import_tables(&bad)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Usage, "{table}: {err:?}");
+        assert!(
+            err.message.contains("future-harness") && err.message.contains(table),
+            "{table}: {}",
+            err.message
+        );
+        assert!(
+            store::read(&to, |r| r.snapshot()).unwrap().is_empty(),
+            "{table}: rejected import loads nothing"
+        );
+    }
 }
 
 #[test]
@@ -376,7 +418,7 @@ mod slow {
         drop(bitrot_sanitation::sqlite::SqliteStore::open(&db).unwrap());
         seed(&db);
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_brot"));
-        for key in super::support::SESSION_ENV {
+        for key in super::support::session_env() {
             cmd.env_remove(key);
         }
         let started = std::time::Instant::now();

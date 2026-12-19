@@ -432,25 +432,12 @@ fn detect_current_harness(rt: &Runtime<'_>, caller: &Caller) -> Option<Harness> 
     {
         return Some(*harness);
     }
-    if rt.env.claude_code_session_id.is_some() {
-        Some(Harness::ClaudeCode)
-    } else if rt.env.codex_thread_id.is_some() {
-        Some(Harness::Codex)
-    } else if rt.env.muse_session_id.is_some() {
-        Some(Harness::Muse)
-    } else if rt.env.opencode_session_id.is_some() {
-        Some(Harness::OpenCode)
-    } else if rt.env.antigravity_conversation_id.is_some() {
-        Some(Harness::Antigravity)
-    } else if rt.env.borg1_session_id.is_some() {
-        Some(Harness::Borg1)
-    } else if rt.env.pi_session_id.is_some() {
-        Some(Harness::Pi)
-    } else if rt.env.dsh_session_id.is_some() {
-        Some(Harness::DeepSeekHarness)
-    } else {
-        None
-    }
+    Harness::KNOWN.iter().copied().find(|h| {
+        rt.env
+            .harness_sessions
+            .get(h)
+            .is_some_and(|v| !v.is_empty())
+    })
 }
 
 fn summarize_harness_hooks(
@@ -931,7 +918,10 @@ mod tests {
             .delete
             .mode_by_type
             .insert("file".to_owned(), DeleteMode::Trash);
-        h.env.claude_code_session_id = Some("sess-1".to_owned());
+        h.env.set_harness_session(
+            bitrot_sanitation_core::model::Harness::ClaudeCode,
+            Some("sess-1"),
+        );
 
         // Live overview uses read-only open (never migrating open) and stays within budget (`H8`, `L1`).
         let live = h.ok(&["brot", "skill", "view"]);

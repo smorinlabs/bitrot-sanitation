@@ -8,7 +8,34 @@ use bitrot_sanitation::sqlite::{SqliteStore, latest_version};
 use bitrot_sanitation_core::ErrorCode;
 use rusqlite::Connection;
 
-/// What migration 14 adds, taken away again: turns a fresh v14 database into a
+/// What migration 15 changes, taken away again: turns a fresh v15 database
+/// into a v14 one (closed `sessions.harness` CHECK including
+/// `'deepseek-harness'`).
+const UNDO_V15: &str = "PRAGMA foreign_keys = OFF; \
+     CREATE TABLE sessions_v14 (\
+       id INTEGER PRIMARY KEY, \
+       harness TEXT NOT NULL CHECK (harness IN ('claude-code','codex','opencode','muse','antigravity','borg1','pi','deepseek-harness','other')), \
+       harness_session_id TEXT NOT NULL, \
+       start_cwd TEXT, \
+       start_source TEXT CHECK (start_source IN ('startup','resume','clear','compact','fork','subagent','unknown')), \
+       transcript_path TEXT, \
+       harness_pid INTEGER, \
+       harness_pid_started TEXT, \
+       liveness TEXT NOT NULL DEFAULT 'active' CHECK (liveness IN ('active','ended','presumed-dead')), \
+       liveness_checked_at TEXT, \
+       end_reason TEXT, \
+       started_at TEXT NOT NULL, \
+       ended_at TEXT, \
+       last_event_at TEXT, \
+       last_fyi_at TEXT, \
+       UNIQUE (harness, harness_session_id)\
+     ) STRICT; \
+     INSERT INTO sessions_v14 SELECT * FROM sessions; \
+     DROP TABLE sessions; \
+     ALTER TABLE sessions_v14 RENAME TO sessions; \
+     PRAGMA foreign_keys = ON;";
+
+/// What migration 14 adds, taken away again: turns a v14 database into a
 /// v13 one (without `objects.revision`, `objects.lifetime`,
 /// `registrations.seen_count`, `registrations.last_seen_at`,
 /// `registrations.lifetime`, `hook_events.delivery_key`, and
@@ -252,6 +279,7 @@ fn a_v1_database_upgrades_to_latest() {
     let db = support::fresh_db("v1");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -302,6 +330,7 @@ fn a_v2_database_upgrades_to_v3_with_a_backup() {
     let db = support::fresh_db("v2");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -428,6 +457,7 @@ fn a_v3_database_upgrades_to_v4_with_a_backup() {
     let db = support::fresh_db("v3");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -538,6 +568,7 @@ fn a_v4_database_upgrades_to_v5_with_a_backup() {
     let db = support::fresh_db("v4");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -582,6 +613,7 @@ fn a_v5_database_upgrades_to_v6_preserving_foreign_keys_and_allowing_antigravity
     let db = support::fresh_db("v5");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -707,6 +739,7 @@ fn a_v6_database_upgrades_to_v7_allowing_soft_delete_modes() {
     let db = support::fresh_db("v6");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -796,6 +829,7 @@ fn a_v7_database_upgrades_to_v8_adding_backup_refs() {
     let db = support::fresh_db("v7");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -875,6 +909,7 @@ fn a_v8_database_upgrades_to_v9_adding_size_bytes() {
     let db = support::fresh_db("v8");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -900,7 +935,7 @@ fn a_v8_database_upgrades_to_v9_adding_size_bytes() {
 
     drop(SqliteStore::open(&db).unwrap());
     assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
-    assert_eq!(latest_version(), 14);
+    assert_eq!(latest_version(), 15);
     let conn = Connection::open(&db).unwrap();
     let columns: Vec<String> = {
         let mut stmt = conn
@@ -962,6 +997,7 @@ fn a_v9_database_upgrades_to_v10_adding_auto_close_metadata() {
     let db = support::fresh_db("v9");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -1050,6 +1086,7 @@ fn a_v10_database_upgrades_to_v11_preserving_foreign_keys_and_allowing_borg1() {
     let db = support::fresh_db("v10");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -1190,6 +1227,7 @@ fn a_v11_database_upgrades_to_v12_preserving_foreign_keys_and_allowing_pi() {
     let db = support::fresh_db("v11");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -1351,6 +1389,7 @@ fn a_v12_database_upgrades_to_v13_preserving_foreign_keys_and_allowing_deepseek_
     let db = support::fresh_db("v12");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(
@@ -1405,8 +1444,8 @@ fn a_v12_database_upgrades_to_v13_preserving_foreign_keys_and_allowing_deepseek_
     drop(conn);
 
     let store = SqliteStore::open(&db).unwrap();
-    assert_eq!(user_version(&db), 14);
-    assert_eq!(latest_version(), 14);
+    assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
+    assert_eq!(latest_version(), 15);
     let dsh_id = store::write(&store as &dyn Store, |tx| {
         tx.insert_session(
             Harness::DeepSeekHarness,
@@ -1493,6 +1532,171 @@ fn a_v12_database_upgrades_to_v13_preserving_foreign_keys_and_allowing_deepseek_
             .to_str()
             .unwrap()
             .starts_with("brot-v12-")),
+        "{backups:?}"
+    );
+}
+
+/// Migration 15: a v14 database rebuilds `sessions` to replace the closed
+/// `harness` enum CHECK with a structural lowercase-slug CHECK while preserving
+/// every existing session (including `deepseek-harness`), every referencing
+/// table, and foreign-key enforcement, with a v14 backup taken first.
+#[test]
+fn a_v14_database_upgrades_to_v15_opening_sessions_harness_check() {
+    use bitrot_sanitation_core::model::{Harness, StartSource};
+    use bitrot_sanitation_core::store::{self, Store};
+
+    let db = support::fresh_db("v14");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         INSERT INTO sessions (id, harness, harness_session_id, start_source, started_at)
+           VALUES (1, 'claude-code', 's1', 'startup', '2026-11-01T00:00:00.000Z'),
+                  (2, 'borg1', 'b1', 'startup', '2026-11-01T00:01:00.000Z'),
+                  (3, 'pi', 'p1', 'startup', '2026-11-01T00:02:00.000Z'),
+                  (4, 'deepseek-harness', 'd1', 'startup', '2026-11-01T00:03:00.000Z');
+         INSERT INTO session_links VALUES (4, 1, 'continues', 'human', 'manual', '2026-11-01T00:04:00.000Z');
+         INSERT INTO objects (
+           id, type, subtype, locator_key, locator_json, status, orphaned,
+           needs_validation, status_checked_at, status_reason, delete_command,
+           check_command, check_timeout_ms, created_at, updated_at,
+           close_verified, close_rule, close_prior_status, close_bypass
+         ) VALUES (
+           1, 'file', NULL, 'file:/w/a', '{\"path\":\"/w/a\"}', 'active', 0,
+           0, '2026-11-01T00:00:00.000Z', 'registered', NULL,
+           NULL, NULL, '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z',
+           'verified', 'close.rm', 'active', 0
+         );
+         INSERT INTO registrations (id, object_id, session_id, source, origin, created_at)
+           VALUES (1, 1, 4, 'agent', 'argv:brot', '2026-11-01T00:03:00.000Z');
+         INSERT INTO notes VALUES (1, 1, 4, 'keep', '2026-11-01T00:03:00.000Z');
+         INSERT INTO blockers (id, object_id, kind, text, created_by_session, created_at)
+           VALUES (1, 1, 'agent', 'wait', 4, '2026-11-01T00:03:00.000Z');
+         INSERT INTO hook_events (id, session_id, harness, event, outcome, plugin_version, received_at)
+           VALUES (1, 4, 'deepseek-harness', 'session-start', 'ok', NULL, '2026-11-01T00:03:00.000Z');
+         INSERT INTO action_log (ts, action, object_id, session_id, harness, trust, hostname, machine_id, os_user, brot_version)
+           VALUES ('2026-11-01T00:03:00.000Z', 'clean-hook', 1, 4, 'deepseek-harness', 'hook', 'h',
+                   (SELECT value FROM meta WHERE key = 'machine_id'), 'u', '0.11.0');
+         INSERT INTO clean_claims (object_id, leader_id, prior_status, prior_reason, session_id, mode, created_at)
+           VALUES (1, 1, 'active', 'r', 4, 'archive', '2026-11-01T00:03:00.000Z');
+         INSERT INTO backup_refs (object_id, quarantine_item_id, repo_common_dir, ref_name, sha, created_at)
+           VALUES (1, NULL, '/r/.git', 'refs/brot/backup/1/1', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '2026-11-01T00:03:00.000Z');
+         INSERT INTO quarantine_items (
+           id, object_id, original_path, quarantine_path, method, state, created_at, moved_at,
+           attempt_token, area_id, capture_started_at, verified_at, size_bytes
+         ) VALUES (
+           1, 1, '/w/a', '/q/a', 'rename', 'held', '2026-11-01T00:03:00.000Z',
+           '2026-11-01T00:03:01.000Z', 'tok-1', 'area-1', '2026-11-01T00:03:00.100Z',
+           '2026-11-01T00:03:00.500Z', 4096
+         );
+         PRAGMA user_version = 14;",
+    )
+    .unwrap();
+    // Before migration 15, an unknown lowercase slug is rejected by v14's closed CHECK.
+    assert!(
+        conn.execute(
+            "INSERT INTO sessions (harness, harness_session_id, started_at) VALUES ('future-harness', 'f1', 't')",
+            [],
+        )
+        .is_err()
+    );
+    drop(conn);
+
+    let store = SqliteStore::open(&db).unwrap();
+    assert_eq!(user_version(&db), 15);
+    assert_eq!(latest_version(), 15);
+    let sessions = store::read(&store as &dyn Store, |r| r.sessions()).unwrap();
+    assert_eq!(sessions.len(), 4);
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s.harness == Harness::DeepSeekHarness && s.harness_session_id == "d1")
+    );
+    // Every built-in Harness variant still inserts cleanly via the store.
+    for &h in Harness::ALL {
+        store::write(&store as &dyn Store, |tx| {
+            tx.insert_session(
+                h,
+                &format!("v15-check-{}", h.as_str()),
+                StartSource::Startup,
+                "2026-12-19T00:00:00.000Z",
+            )
+        })
+        .unwrap_or_else(|e| panic!("insert_session failed for {h}: {e}"));
+    }
+    // Foreign keys must stay enabled on the migrated store connection.
+    let bad_fk = store::write(&store as &dyn Store, |tx| {
+        tx.insert_session_link(
+            &bitrot_sanitation_core::model::SessionLinkRow {
+                src: bitrot_sanitation_core::model::SessionId(4),
+                dst: bitrot_sanitation_core::model::SessionId(9999),
+                kind: "continues".to_owned(),
+                link_source: "human".to_owned(),
+                rule: "manual".to_owned(),
+            },
+            "2026-12-19T00:00:00.000Z",
+        )
+    });
+    assert!(
+        bad_fk.is_err(),
+        "PRAGMA foreign_keys must remain ON after migration 15"
+    );
+    drop(store);
+
+    let conn = Connection::open(&db).unwrap();
+    let fk_errors: i64 = conn
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(fk_errors, 0);
+    for table in [
+        "session_links",
+        "registrations",
+        "notes",
+        "blockers",
+        "hook_events",
+        "action_log",
+        "clean_claims",
+        "backup_refs",
+        "quarantine_items",
+    ] {
+        let n: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "{table} row preserved");
+    }
+
+    // Structural CHECK accepts valid lowercase slugs, including future harnesses.
+    for valid in ["future-harness", "x1", "a", "a-b-c-9"] {
+        conn.execute(
+            "INSERT INTO sessions (harness, harness_session_id, started_at) VALUES (?1, 'ok', 't')",
+            [valid],
+        )
+        .unwrap_or_else(|e| panic!("expected CHECK to accept {valid:?}: {e}"));
+    }
+
+    // Structural CHECK rejects malformed slugs.
+    for invalid in ["", "Pi", "bad_slug", "foo bar", "-bad", "bad-", "a:b", "-"] {
+        let err = conn
+            .execute(
+                "INSERT INTO sessions (harness, harness_session_id, started_at) VALUES (?1, 'bad', 't')",
+                [invalid],
+            )
+            .expect_err(&format!("expected CHECK to reject {invalid:?}"))
+            .to_string();
+        assert!(err.contains("CHECK"), "{invalid:?}: {err}");
+    }
+
+    let backups = support::files_in(&db.parent().unwrap().join("backups"));
+    assert!(
+        backups.iter().any(|b| b
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("brot-v14-")),
         "{backups:?}"
     );
 }
@@ -1835,6 +2039,7 @@ fn a_v12_database_upgrades_to_v13_rekeying_and_merging_prs() {
     let db = support::fresh_db("v12-rekey");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(
@@ -1901,9 +2106,9 @@ fn a_v12_database_upgrades_to_v13_rekeying_and_merging_prs() {
     .unwrap();
     drop(conn);
 
-    // Opening runs migrations 13–14 atomically with automatic v12 backup and FK check.
+    // Opening runs migrations 13–15 atomically with automatic v12 backup and FK check.
     let store = SqliteStore::open(&db).unwrap();
-    assert_eq!(user_version(&db), 14);
+    assert_eq!(user_version(&db), 15);
     let backups = support::files_in(&db.parent().unwrap().join("backups"));
     assert!(
         backups.iter().any(|b| b
@@ -2262,6 +2467,7 @@ fn fresh_v12_db(label: &str) -> std::path::PathBuf {
     let db = support::fresh_db(label);
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch("PRAGMA user_version = 12;").unwrap();
@@ -2273,6 +2479,7 @@ fn fresh_v13_db(label: &str) -> std::path::PathBuf {
     let db = support::fresh_db(label);
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch("PRAGMA user_version = 13;").unwrap();
     db
@@ -3323,7 +3530,7 @@ fn a_v13_deepseek_database_upgrades_to_v14_preserving_sessions_and_rekeying_prs(
     }
 
     let store = SqliteStore::open(&db).unwrap();
-    assert_eq!(user_version(&db), 14);
+    assert_eq!(user_version(&db), 15);
     let (sessions, obj, regs) = read(&store, |r| {
         Ok((
             r.sessions()?,

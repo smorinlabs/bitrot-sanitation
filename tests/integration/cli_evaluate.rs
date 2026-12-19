@@ -43,7 +43,7 @@ fn blocker_evaluate_uses_gh_from_path_and_records_the_result() {
             .env_remove("BROT_CONFIG")
             .envs(support::config_env())
             .current_dir(support::isolated_cwd());
-        for key in support::SESSION_ENV {
+        for key in support::session_env() {
             cmd.env_remove(key);
         }
         cmd.assert()
@@ -141,7 +141,7 @@ fn blocker_add_on_a_branch_already_in_its_base_warns_on_stderr() {
             .env_remove("BROT_OUTPUT")
             .env_remove("BROT_CONFIG")
             .envs(support::config_env());
-        for key in support::SESSION_ENV {
+        for key in support::session_env() {
             cmd.env_remove(key);
         }
         cmd.assert()
@@ -204,7 +204,7 @@ fn sigterm_stops_blocker_evaluate_promptly() {
             .env_remove("BROT_OUTPUT")
             .env_remove("BROT_CONFIG")
             .envs(support::config_env());
-        for key in support::SESSION_ENV {
+        for key in support::session_env() {
             cmd.env_remove(key);
         }
         cmd

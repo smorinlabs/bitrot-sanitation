@@ -101,6 +101,47 @@ pub fn check_command_columns(tables: &Tables) -> Result<(), BrotError> {
     Ok(())
 }
 
+/// Refuse an import row whose `harness` column is not a known
+/// [`crate::model::Harness`] slug (`sessions.harness`, `hook_events.harness`,
+/// and non-null `action_log.harness`).
+///
+/// Both stores call it so `SqliteStore` (whose `sessions.harness` CHECK
+/// enforces only lowercase-slug shape since migration 15) and `InMemoryStore`
+/// stay in lockstep and `SqliteStore` can never import a row it cannot read
+/// back.
+///
+/// # Errors
+/// `BROT201` naming the table and column.
+pub fn check_harness_columns(tables: &Tables) -> Result<(), BrotError> {
+    let bad = |what: String| {
+        BrotError::new(
+            ErrorCode::Usage,
+            format!("the import file's rows do not fit the schema: {what}"),
+        )
+    };
+    for (table, required) in [
+        ("sessions", true),
+        ("hook_events", true),
+        ("action_log", false),
+    ] {
+        for row in tables.get(table).into_iter().flatten() {
+            match row.get("harness") {
+                None | Some(Value::Null) if !required => {}
+                Some(Value::String(s)) if s.parse::<crate::model::Harness>().is_ok() => {}
+                None => {
+                    return Err(bad(format!(
+                        "{table}.harness: missing required harness slug"
+                    )));
+                }
+                Some(v) => {
+                    return Err(bad(format!("{table}.harness: {v} is not a known harness")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuse an import whose row IDs or ID floors are above [`MAX_ID`], or
 /// whose `id_floor.*` rows are malformed: past that bound every later
 /// insert into the table would fail.
@@ -1119,17 +1160,6 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
         "gone",
         "keep",
     ];
-    const HARNESSES: &[&str] = &[
-        "claude-code",
-        "codex",
-        "opencode",
-        "muse",
-        "antigravity",
-        "borg1",
-        "pi",
-        "deepseek-harness",
-        "other",
-    ];
     const START_SOURCES: &[&str] = &[
         "startup", "resume", "clear", "compact", "fork", "subagent", "unknown",
     ];
@@ -1165,6 +1195,7 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
         return Err(bad(format!("no such table: {name}")));
     }
     check_command_columns(tables)?;
+    check_harness_columns(tables)?;
 
     // sessions
     let mut session_ids: HashSet<i64> = HashSet::new();
@@ -1196,7 +1227,6 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
             return Err(bad(format!("duplicate sessions.id {id}")));
         }
         let harness = req_str("sessions", row, "harness")?;
-        check_enum("sessions", "harness", harness, HARNESSES)?;
         let hsid = req_str("sessions", row, "harness_session_id")?;
         if !session_keys.insert((harness, hsid)) {
             return Err(bad(format!(

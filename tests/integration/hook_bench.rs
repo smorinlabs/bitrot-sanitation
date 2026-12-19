@@ -52,7 +52,7 @@ mod slow {
                 .env_remove("MUSE_PLUGIN_ROOT")
                 .env_remove("CLAUDE_PLUGIN_ROOT")
                 .env_remove("PLUGIN_ROOT");
-            for key in support::SESSION_ENV {
+            for key in support::session_env() {
                 c.env_remove(key);
             }
             c

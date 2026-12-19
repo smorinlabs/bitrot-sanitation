@@ -16,6 +16,7 @@ pub mod render;
 mod rule;
 mod skill;
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -23,6 +24,7 @@ use std::sync::Arc;
 
 use bitrot_sanitation_core::config::Config;
 use bitrot_sanitation_core::context::{self, ContextInputs};
+use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::ports::{Clock, ForgePort, FsPort, GitPort, LivenessPort, Ports};
 use bitrot_sanitation_core::service::{HostFacts, Services, origin_from_argv};
 use bitrot_sanitation_core::store::Store;
@@ -128,22 +130,9 @@ pub enum LogLevel {
 pub struct CallEnv {
     /// `BROT_SESSION`.
     pub brot_session: Option<String>,
-    /// `CLAUDE_CODE_SESSION_ID`.
-    pub claude_code_session_id: Option<String>,
-    /// `CODEX_THREAD_ID`.
-    pub codex_thread_id: Option<String>,
-    /// `MUSE_SESSION_ID`.
-    pub muse_session_id: Option<String>,
-    /// `OPENCODE_SESSION_ID`.
-    pub opencode_session_id: Option<String>,
-    /// `ANTIGRAVITY_CONVERSATION_ID`.
-    pub antigravity_conversation_id: Option<String>,
-    /// `BORG1_SESSION_ID`.
-    pub borg1_session_id: Option<String>,
-    /// `PI_SESSION_ID`.
-    pub pi_session_id: Option<String>,
-    /// `DSH_SESSION_ID`.
-    pub dsh_session_id: Option<String>,
+    /// Per-harness session environment variables (populated via
+    /// [`Harness::collect_session_env`]).
+    pub harness_sessions: BTreeMap<Harness, String>,
     /// Whether stdin is a terminal.
     pub stdin_tty: bool,
     /// Whether stderr is a terminal (used by `delete.auto-purge = "notify"`, P29).
@@ -155,6 +144,20 @@ pub struct CallEnv {
     /// `BROT_CONFIG`, when set and not empty: the `--config` default. Read
     /// here rather than by clap, so an empty value means unset.
     pub brot_config: Option<PathBuf>,
+}
+
+impl CallEnv {
+    /// Set or clear one harness's session environment value.
+    pub fn set_harness_session(&mut self, harness: Harness, id: Option<impl Into<String>>) {
+        match id {
+            Some(v) => {
+                self.harness_sessions.insert(harness, v.into());
+            }
+            None => {
+                self.harness_sessions.remove(&harness);
+            }
+        }
+    }
 }
 
 /// Loads the effective configuration (design §13): the `--config` /
@@ -474,14 +477,7 @@ where
     let caller = context::resolve(&ContextInputs {
         flag: g.session.clone(),
         brot_session: rt.env.brot_session.clone(),
-        claude_code_session_id: rt.env.claude_code_session_id.clone(),
-        codex_thread_id: rt.env.codex_thread_id.clone(),
-        muse_session_id: rt.env.muse_session_id.clone(),
-        opencode_session_id: rt.env.opencode_session_id.clone(),
-        antigravity_conversation_id: rt.env.antigravity_conversation_id.clone(),
-        borg1_session_id: rt.env.borg1_session_id.clone(),
-        pi_session_id: rt.env.pi_session_id.clone(),
-        dsh_session_id: rt.env.dsh_session_id.clone(),
+        harness_sessions: rt.env.harness_sessions.clone(),
         stdin_tty: rt.env.stdin_tty,
         as_human: g.as_human,
         on_behalf_of: g.on_behalf_of.clone(),
@@ -1096,7 +1092,7 @@ mod tests {
         version: "0.1.0",
         commit: "abc1234",
         built: "2026-11-13T00:00:00Z",
-        schema_version: 13,
+        schema_version: 15,
         capabilities: CAPABILITIES,
     };
 
@@ -1124,7 +1120,7 @@ mod tests {
         let (_, json) = run_str(&["brot", "--version", "-o", "json"]);
         assert_eq!(
             json,
-            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":13,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\",\"rule-registry\",\"custom-rules\",\"auto-close-capture\",\"reconcile\",\"ignored-nested-repositories\",\"cli-skill-guide\",\"skill-setup\"]}\n"
+            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":15,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\",\"rule-registry\",\"custom-rules\",\"auto-close-capture\",\"reconcile\",\"ignored-nested-repositories\",\"cli-skill-guide\",\"skill-setup\"]}\n"
         );
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         insta::assert_json_snapshot!("version_json", value);

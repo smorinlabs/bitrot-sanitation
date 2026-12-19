@@ -1719,7 +1719,7 @@ impl EvalWorld {
 
     fn base_cmd(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_brot"));
-        for k in support::SESSION_ENV {
+        for k in support::session_env() {
             cmd.env_remove(k);
         }
         for k in support::HARNESS_CONFIG_ENV {

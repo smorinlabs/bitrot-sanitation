@@ -362,10 +362,7 @@ impl Lab {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for key in crate::support::SESSION_ENV
-            .into_iter()
-            .chain(crate::support::HARNESS_CONFIG_ENV)
-        {
+        for key in crate::support::session_env().chain(crate::support::HARNESS_CONFIG_ENV) {
             if key != "XDG_DATA_HOME" && key != "CODEX_THREAD_ID" {
                 c.env_remove(key);
             }

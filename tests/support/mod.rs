@@ -388,19 +388,20 @@ pub fn files_in(dir: &std::path::Path) -> Vec<PathBuf> {
     v
 }
 
-/// The variables that pick the caller's session (design §10.2); binary
-/// tests remove them so they do not depend on the runner's environment.
-pub const SESSION_ENV: [&str; 9] = [
-    "BROT_SESSION",
-    "CLAUDE_CODE_SESSION_ID",
-    "CODEX_THREAD_ID",
-    "MUSE_SESSION_ID",
-    "OPENCODE_SESSION_ID",
-    "ANTIGRAVITY_CONVERSATION_ID",
-    "BORG1_SESSION_ID",
-    "PI_SESSION_ID",
-    "DSH_SESSION_ID",
-];
+/// The variables that pick the caller's session (design §10.2), derived from
+/// [`bitrot_sanitation_core::model::Harness::session_env_vars`]; binary tests
+/// remove them so they do not depend on the runner's environment.
+pub fn session_env() -> impl Iterator<Item = &'static str> {
+    bitrot_sanitation_core::model::Harness::session_env_vars()
+}
+
+/// Only the per-harness session environment variables (excluding
+/// `BROT_SESSION`), for tests that pass `BROT_SESSION` explicitly.
+pub fn harness_session_env() -> impl Iterator<Item = &'static str> {
+    bitrot_sanitation_core::model::Harness::KNOWN
+        .iter()
+        .filter_map(|h| h.session_env_var())
+}
 
 /// The variables that locate each harness's own configuration, which
 /// `doctor` reads (design §10.5). Binary tests that run `doctor` remove

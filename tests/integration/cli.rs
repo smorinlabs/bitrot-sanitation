@@ -19,22 +19,10 @@ fn brot() -> Command {
 /// Clear the variables that pick the caller's session (design §10.2), so
 /// tests do not depend on the runner's environment.
 fn without_session_env(cmd: &mut Command) {
-    for key in SESSION_ENV {
+    for key in support::session_env() {
         cmd.env_remove(key);
     }
 }
-
-const SESSION_ENV: [&str; 9] = [
-    "BROT_SESSION",
-    "CLAUDE_CODE_SESSION_ID",
-    "CODEX_THREAD_ID",
-    "MUSE_SESSION_ID",
-    "OPENCODE_SESSION_ID",
-    "ANTIGRAVITY_CONVERSATION_ID",
-    "BORG1_SESSION_ID",
-    "PI_SESSION_ID",
-    "DSH_SESSION_ID",
-];
 
 #[test]
 fn bare_invocation_prints_help_to_stdout() {
@@ -394,7 +382,7 @@ mod signals {
 
     fn spawn(db: &Path, cwd: &Path, args: &[&str]) -> Child {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_brot"));
-        for key in super::SESSION_ENV {
+        for key in support::session_env() {
             cmd.env_remove(key);
         }
         cmd.args(args)

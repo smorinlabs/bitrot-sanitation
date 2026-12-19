@@ -37,7 +37,7 @@ impl Sandbox {
             .env("BROT_DB", self.db(name))
             .env_remove("BROT_CONFIG")
             .env_remove("BROT_OUTPUT");
-        for key in support::SESSION_ENV {
+        for key in support::session_env() {
             cmd.env_remove(key);
         }
         cmd.env("CLAUDE_CODE_SESSION_ID", "s-1");
@@ -398,7 +398,7 @@ fn an_import_row_that_breaks_the_schema_is_brot201() {
     assert_eq!(v["error"]["code"], "BROT201");
 }
 
-/// An export from an older schema whose rows still fit (v1–v11: migrations
+/// An export from an older schema whose rows still fit (v1–v13: migrations
 /// 2, 3 and 5 add only a trigger and indexes, migration 4 a table and
 /// nullable columns, migration 6 widens `sessions.harness` to allow
 /// `antigravity`, migration 7 widens `clean_claims.mode` to allow
@@ -408,15 +408,18 @@ fn an_import_row_that_breaks_the_schema_is_brot201() {
 /// widens `action_log.action`, migration 11 widens `sessions.harness` to
 /// allow `borg1`, migration 12 widens `sessions.harness` to allow `pi`,
 /// migration 13 widens `sessions.harness` to allow `deepseek-harness`, and
-/// migration 14 adds nullable/defaulted registration idempotency columns)
-/// imports into the current one; a newer one is refused.
+/// migration 14 adds nullable/defaulted registration idempotency columns, and
+/// migration 15 replaces the closed `sessions.harness` enum CHECK with a
+/// structural lowercase-slug CHECK) imports into the current one; a newer
+/// one is refused.
 #[test]
 fn an_older_export_imports_and_a_newer_one_is_refused() {
     let s = Sandbox::new("db-versions");
     s.seed("a", 1);
     let export: Value = serde_json::from_slice(&s.ok("a", &["db", "export"])).unwrap();
-    assert_eq!(export["schema_version"], 14);
+    assert_eq!(export["schema_version"], 15);
     for (version, ok) in [
+        (14, true),
         (13, true),
         (12, true),
         (11, true),
@@ -430,7 +433,7 @@ fn an_older_export_imports_and_a_newer_one_is_refused() {
         (3, true),
         (2, true),
         (1, true),
-        (15, false),
+        (16, false),
     ] {
         let mut old = export.clone();
         old["schema_version"] = Value::from(version);
