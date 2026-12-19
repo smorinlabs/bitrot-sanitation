@@ -1302,6 +1302,7 @@ fn doctor_typed(
         scoped: false,
         clean: Some(&ports),
         assume_lost,
+        reconcile: None,
     };
     w.svc().doctor(caller, &req)
 }
@@ -1651,6 +1652,7 @@ fn doctor_assume_lost_writes_nothing_when_the_scope_is_refused() {
         scoped: false,
         clean: Some(&ports),
         assume_lost: Some((id, "gone")),
+        reconcile: None,
     };
     let e = w.svc().doctor(&human(), &req).unwrap_err();
     assert_eq!(e.code, ErrorCode::NotFound);
@@ -2018,6 +2020,7 @@ fn doctor_fix_marks_gone_one_lock_at_a_time_and_under_it() {
         scoped: false,
         clean: Some(&ports),
         assume_lost: None,
+        reconcile: None,
     };
     svc.doctor(&human(), &req).unwrap();
     for id in &ids {
@@ -2131,6 +2134,7 @@ fn doctor_fix_still_corrects_a_busy_objects_blockers() {
             scoped: false,
             clean: Some(&ports),
             assume_lost: None,
+            reconcile: None,
         };
         let r = svc.doctor(&human(), &req).unwrap();
         assert_eq!(w.object(id).status, Status::Active, "held {held}");

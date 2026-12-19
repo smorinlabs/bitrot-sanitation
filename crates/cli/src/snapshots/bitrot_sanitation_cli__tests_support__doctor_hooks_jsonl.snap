@@ -201,6 +201,13 @@ expression: lines
       "since": "2026-11-11T09:00:00.019Z",
       "window": "24h"
     },
-    "kind": "summary"
+    "kind": "summary",
+    "reconcile": {
+      "bypasses": 0,
+      "due_unverified_closes": 0,
+      "open_objects": 5,
+      "past_sla": 0,
+      "unverified_closes": 0
+    }
   }
 ]

@@ -298,6 +298,10 @@ brot rule view close.gh-pr-merge                # same rule by full ID (unique s
 brot rule explain "gh pr merge 42 --squash"     # preview capture, close & guard matches under active config
 brot object list --all --bypassed               # audit out-of-band closes that bypassed keep/blockers/cleaning/quarantine
 brot object list --all --unverified-close       # list remote/PR auto-closes awaiting verification
+brot object list --all --older-than 14d         # list outstanding objects at least 14 days old
+brot object list --all --past-sla               # list outstanding objects past their effective SLA
+brot reconcile --all --dry-run                  # preview unverified-close checks, stale-open sync, and SLA status
+brot reconcile --all                            # verify unverified closes once, sync drifted open objects, report SLA
 ```
 
 ### Health, Discovery, Orphans & Database Maintenance
@@ -330,7 +334,7 @@ brot db prune --cleaned-before 2026-01-01 --dry-run
 
 `brot` merges configuration in order: system (`$XDG_CONFIG_DIRS/brot/brot_config.toml`) → user (`$XDG_CONFIG_HOME/brot/brot_config.toml`, default `~/.config/brot/brot_config.toml`, or `--config` / `BROT_CONFIG`) → project (nearest `.brot/brot_config.toml` up to the repo root).
 
-Use this example in your **user configuration** (default `~/.config/brot/brot_config.toml`). Project files cannot set `delete.quarantine-retention`, `delete.quarantine-max-size`, `delete.auto-purge`, or `delete.notify-when-non-tty`, even to their defaults. An invalid project configuration fails validation with `BROT203` and can leave the pre-tool guard inactive.
+Use this example in your **user configuration** (default `~/.config/brot/brot_config.toml`). Project files cannot set `delete.quarantine-retention`, `delete.quarantine-max-size`, `delete.auto-purge`, `delete.notify-when-non-tty`, `[close]`, or `[reconcile]` runner/network/interval keys, even to their defaults (project files may only tighten `[reconcile] sla` / `[reconcile.sla-by-type]` shorter than the effective user/system SLA). An invalid project configuration fails validation with `BROT203` and can leave the pre-tool guard inactive.
 
 ```toml
 [clean]
@@ -366,6 +370,22 @@ enabled = true                    # post-tool auto-close capture (user/system co
 [close.rules]
 # Disable individual auto-close rules by short name or fixed code (on | off):
 X202 = "on"                       # record `gh pr merge` (with or without `--delete-branch`)
+
+[reconcile]
+mode = "background"               # background (default) | notify | off (user/system only)
+notify-when-non-tty = false       # emit notify stderr line when non-TTY (still obeys -q)
+local-interval = "6h"             # cadence between background local open-item scans
+network = true                    # enable background gh/remote checks (user/system only)
+network-interval = "24h"          # cadence between background network open-item scans
+verify-after = "1m"               # settle delay before verifying an unverified hook close
+verify-window = "24h"             # window during which unverified closes auto-verify once
+max-network-checks = 50           # per-run cap on gh/remote calls
+sla = "14d"                       # global open-item SLA ("0" or "off" disables; projects may only tighten)
+
+[reconcile.sla-by-type]
+# Optional per-type SLA overrides (file, directory, worktree, branch, remote-branch, pr, cloud, custom):
+worktree = "7d"
+pr = "7d"
 
 [recognize]
 enabled = true                    # set false to turn off all auto-capture rules

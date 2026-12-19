@@ -211,19 +211,16 @@ fn parse_ls_remote(stdout: &str, full_ref: &str) -> Result<RemoteProbe, BrotErro
     Ok(probe)
 }
 
-/// Verify that `git remote get-url -- <remote>` still matches the stored
-/// credential-stripped locator URL before touching the network (`P31`).
-/// Refuses with `BROT507` if the remote was removed or repointed to a
-/// different repository.
-pub(crate) fn verify_remote_url(
+/// Resolve `git remote get-url -- <remote>`, verify that its credential-stripped
+/// URL matches `expected_url` (when non-empty), and return the exact raw URL so
+/// subsequent `git ls-remote` probes target the validated URL rather than the
+/// mutable remote name. Never log or report the returned raw URL directly.
+pub(crate) fn resolve_verified_remote_url(
     common_dir: &Path,
     remote: &str,
     expected_url: &str,
     git: &dyn GitRunPort,
-) -> Result<(), BrotError> {
-    if expected_url.is_empty() {
-        return Ok(());
-    }
+) -> Result<String, BrotError> {
     let args = ["remote", "get-url", "--", remote];
     let c = call::plain(common_dir, GitClass::Read, &args);
     let out = git.run(&c).map_err(|e| call::start_error(&c, &e))?;
@@ -246,17 +243,36 @@ pub(crate) fn verify_remote_url(
             format!("git remote get-url {remote} printed output that is not UTF-8"),
         )
     })?;
-    let actual = crate::types::strip_credentials(actual_raw.trim());
-    if actual != expected_url {
-        return Err(BrotError::new(
-            ErrorCode::TargetMoved,
-            format!(
-                "remote {remote} now points to {actual}, not {expected_url}; refusing to act on \
-                 a different remote"
-            ),
-        ));
+    let trimmed = actual_raw.trim();
+    if !expected_url.is_empty() {
+        let actual = crate::types::strip_credentials(trimmed);
+        if actual != expected_url {
+            return Err(BrotError::new(
+                ErrorCode::TargetMoved,
+                format!(
+                    "remote {remote} now points to {actual}, not {expected_url}; refusing to act on \
+                     a different remote"
+                ),
+            ));
+        }
     }
-    Ok(())
+    Ok(trimmed.to_owned())
+}
+
+/// Verify that `git remote get-url -- <remote>` still matches the stored
+/// credential-stripped locator URL before touching the network (`P31`).
+/// Refuses with `BROT507` if the remote was removed or repointed to a
+/// different repository.
+pub(crate) fn verify_remote_url(
+    common_dir: &Path,
+    remote: &str,
+    expected_url: &str,
+    git: &dyn GitRunPort,
+) -> Result<(), BrotError> {
+    if expected_url.is_empty() {
+        return Ok(());
+    }
+    resolve_verified_remote_url(common_dir, remote, expected_url, git).map(|_| ())
 }
 
 /// Probe remote `HEAD` symref and `full_ref` in one `git ls-remote --symref` call.

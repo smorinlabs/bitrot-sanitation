@@ -11,7 +11,8 @@ expression: value
     "pre-tool-guard",
     "rule-registry",
     "custom-rules",
-    "auto-close-capture"
+    "auto-close-capture",
+    "reconcile"
   ],
   "commit": "abc1234",
   "schema_version": 10,

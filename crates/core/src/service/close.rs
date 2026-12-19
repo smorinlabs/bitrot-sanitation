@@ -1248,14 +1248,15 @@ mod tests {
         .unwrap();
 
         // 1. `object-cleaned` checked blocker returns Unknown (not True!) for an unverified close,
-        //    and does NOT mention PR 2's `brot reconcile --verify-only` in PR 1.
+        //    pointing to `brot reconcile --verify-only`.
         store::read(&store, |r| {
             let tri = super::super::evaluate::object_cleaned(r, Some(&pr_id.to_string()))?;
             match &tri {
                 crate::types::Tri::Unknown(msg) => {
                     assert!(
-                        !msg.contains("brot reconcile"),
-                        "PR 1 blocker message must not reference PR 2 command: {msg}"
+                        msg.contains("brot reconcile --verify-only --all")
+                            && msg.contains("--network"),
+                        "unverified close blocker message should hint --all and --network: {msg}"
                     );
                 }
                 other => {

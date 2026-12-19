@@ -48,7 +48,7 @@ pub(super) fn object_cleaned(r: &dyn StoreRead, reference: Option<&str>) -> Resu
                 && o.close.verified == Some(crate::model::CloseVerification::Unverified) =>
         {
             Tri::Unknown(
-                "target auto-close is unverified; verify the external resource is gone before satisfying this blocker"
+                "target auto-close is unverified; run 'brot reconcile --verify-only --all' (add '--network' for PRs or remote branches if network checks are disabled)"
                     .to_owned(),
             )
         }

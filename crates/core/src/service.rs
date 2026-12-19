@@ -38,6 +38,7 @@ pub mod guard;
 pub mod hook;
 mod liveness;
 mod quarantine;
+pub mod reconcile;
 mod recover;
 mod scope;
 
@@ -61,6 +62,11 @@ pub use liveness::{Adopted, DEFAULT_STALE_AFTER, LinkKind, LivenessReport, Sessi
 pub use quarantine::{
     AutoPurgeAction, AutoPurgeEvalOptions, HeldBackupRef, HeldItem, PurgeReport, PurgeRequest,
     PurgedBackupRef, QuarantineList, evaluate_auto_purge, format_notify_line,
+};
+pub use reconcile::{
+    AutoReconcileAction, AutoReconcileEvalOptions, META_LAST_LOCAL_AT, META_LAST_NETWORK_AT,
+    ReconcileReport, ReconcileRequest, ReconcileSummary, ReconciledOpen, ReopenedClose, SlaItem,
+    VerifiedClose, evaluate_auto_reconcile, format_reconcile_notify_line,
 };
 pub use recover::Recovered;
 pub use scope::{
@@ -173,6 +179,12 @@ pub struct ListQuery {
     pub bypassed_only: bool,
     /// Only auto-closed objects awaiting one-shot close verification (`close_verified = unverified`).
     pub unverified_close_only: bool,
+    /// Only objects whose age (`now - created_at`) is at least this duration (`--older-than`).
+    pub older_than: Option<jiff::SignedDuration>,
+    /// Only outstanding objects past their effective SLA (`--past-sla`).
+    pub past_sla_only: bool,
+    /// Effective `[reconcile]` config used to compute per-type SLAs when `past_sla_only` is set.
+    pub reconcile_config: Option<crate::config::ReconcileConfig>,
     /// Order.
     pub sort: SortBy,
 }
@@ -1011,6 +1023,9 @@ impl Services<'_> {
         caller: &Caller,
         q: &ListQuery,
     ) -> Result<Vec<ObjectSummary>, BrotError> {
+        let now_ts = (q.older_than.is_some() || q.past_sla_only).then(|| self.clock.now());
+        let default_rec_cfg = crate::config::ReconcileConfig::default();
+        let rec_cfg = q.reconcile_config.as_ref().unwrap_or(&default_rec_cfg);
         let mut rows = store::read(self.store, |r| {
             let import = r.newest_action(Action::Import)?;
             let marks = match Self::scope_session(r, caller, q.scope)? {
@@ -1036,6 +1051,17 @@ impl Services<'_> {
                     !q.unverified_close_only
                         || (o.status == Status::Cleaned
                             && o.close.verified == Some(CloseVerification::Unverified))
+                })
+                .filter(|o| {
+                    q.older_than.is_none_or(|min_age| {
+                        now_ts
+                            .and_then(|now| reconcile::age_since(&o.created_at, now))
+                            .is_some_and(|a| a >= min_age)
+                    })
+                })
+                .filter(|o| {
+                    !q.past_sla_only
+                        || now_ts.is_some_and(|now| reconcile::is_past_sla(o, rec_cfg, now))
                 })
                 .map(|o| {
                     let mut s = summary_with(r, o, import.as_ref())?;
