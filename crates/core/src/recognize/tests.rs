@@ -1154,6 +1154,7 @@ fn cand(type_key: &'static str, input: &str, rule: Rule) -> Candidate {
         type_key,
         raw: RawLocator::new(input, CWD),
         rule,
+        custom: None,
     }
 }
 
@@ -2786,6 +2787,7 @@ fn pr2_filter_excludes_scratchpad_clone_repos_but_keeps_real_repo_worktrees_in_s
                 type_key: "branch",
                 raw: RawLocator::with_cwd("refs/heads/feat/temp", Some(oc_repo)),
                 rule: Rule::GitBranch,
+                custom: None,
             },
             Candidate {
                 type_key: "worktree",
@@ -2794,6 +2796,7 @@ fn pr2_filter_excludes_scratchpad_clone_repos_but_keeps_real_repo_worktrees_in_s
                     Some(real_repo),
                 ),
                 rule: Rule::GitWorktreeAdd,
+                custom: None,
             },
         ],
         &builtin_registry(),

@@ -30,12 +30,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bitrot_sanitation_core::config::{
-    Layer, LayerTable, RecognizeConfig, resolve as resolve_config,
-};
+use bitrot_sanitation_core::config::{Config, Layer, LayerTable, resolve as resolve_config};
 use bitrot_sanitation_core::recognize::{
     CommandCall, DeleteCall, DeleteRule, DeleteTarget, recognize_command_with_config,
-    recognize_deletes_with_vars,
+    recognize_deletes_with_config,
 };
 use bitrot_sanitation_core::rules;
 use rusqlite::Connection;
@@ -819,38 +817,67 @@ fn substitute_synthetic(s: &str) -> String {
         .replace("{{DENY_DIR}}", "/Users/dev/protected")
 }
 
-fn recognize_config_from_json(cfg: &Value) -> RecognizeConfig {
+fn config_from_json(cfg: &Value) -> Config {
+    let mut root = serde_json::Map::new();
+
+    let mut guard = serde_json::Map::new();
+    if let Some(b) = cfg.get("guard_enabled").and_then(Value::as_bool) {
+        guard.insert("enabled".to_owned(), Value::Bool(b));
+    }
+    if let Some(m) = cfg.get("guard_mode").and_then(Value::as_str) {
+        guard.insert("mode".to_owned(), Value::String(m.to_owned()));
+    }
+    if let Some(cr) = cfg.get("guard_custom_rules").and_then(Value::as_array)
+        && !cr.is_empty()
+    {
+        guard.insert("custom-rules".to_owned(), Value::Array(cr.clone()));
+    }
+    if let Some(rm) = cfg.get("guard_rules").and_then(Value::as_object)
+        && !rm.is_empty()
+    {
+        guard.insert("rules".to_owned(), Value::Object(rm.clone()));
+    }
+    if !guard.is_empty() {
+        root.insert("guard".to_owned(), Value::Object(guard));
+    }
+
     let mut recognize = serde_json::Map::new();
     if let Some(b) = cfg.get("recognize_enabled").and_then(Value::as_bool) {
         recognize.insert("enabled".to_owned(), Value::Bool(b));
     }
-    if let Some(rules_map) = cfg.get("recognize_rules").and_then(Value::as_object)
-        && !rules_map.is_empty()
+    if let Some(cr) = cfg.get("recognize_custom_rules").and_then(Value::as_array)
+        && !cr.is_empty()
     {
-        recognize.insert("rules".to_owned(), Value::Object(rules_map.clone()));
+        recognize.insert("custom-rules".to_owned(), Value::Array(cr.clone()));
     }
-    if let Some(parse_map) = cfg.get("recognize_parse").and_then(Value::as_object)
-        && !parse_map.is_empty()
+    if let Some(rm) = cfg.get("recognize_rules").and_then(Value::as_object)
+        && !rm.is_empty()
     {
-        recognize.insert("parse".to_owned(), Value::Object(parse_map.clone()));
+        recognize.insert("rules".to_owned(), Value::Object(rm.clone()));
     }
-    if let Some(clouds) = cfg.get("recognize_cloud").and_then(Value::as_array)
-        && !clouds.is_empty()
+    if let Some(pm) = cfg.get("recognize_parse").and_then(Value::as_object)
+        && !pm.is_empty()
     {
-        recognize.insert("cloud".to_owned(), Value::Array(clouds.clone()));
+        recognize.insert("parse".to_owned(), Value::Object(pm.clone()));
     }
-    if recognize.is_empty() {
-        return RecognizeConfig::default();
+    if let Some(cl) = cfg.get("recognize_cloud").and_then(Value::as_array)
+        && !cl.is_empty()
+    {
+        recognize.insert("cloud".to_owned(), Value::Array(cl.clone()));
     }
-    let mut root = serde_json::Map::new();
-    root.insert("recognize".to_owned(), Value::Object(recognize));
+    if !recognize.is_empty() {
+        root.insert("recognize".to_owned(), Value::Object(recognize));
+    }
+
+    if root.is_empty() {
+        return Config::default();
+    }
     resolve_config(&[LayerTable {
         layer: Layer::User,
         origin: "eval".to_owned(),
         table: Value::Object(root),
     }])
-    .expect("eval recognize config must resolve cleanly")
-    .recognize
+    .expect("eval config must resolve cleanly")
 }
 
 fn delete_target_summary(t: &DeleteTarget) -> (DeleteRule, String, Option<bool>) {
@@ -900,6 +927,24 @@ fn delete_target_summary(t: &DeleteTarget) -> (DeleteRule, String, Option<bool>)
             format!("{owner_repo}:{ref_name}"),
             None,
         ),
+        DeleteTarget::CustomPath {
+            path, recursive, ..
+        } => (
+            DeleteRule::Custom,
+            path.display().to_string(),
+            Some(*recursive),
+        ),
+        DeleteTarget::CustomCommand { config_key, .. } => {
+            (DeleteRule::Custom, config_key.clone(), None)
+        }
+    }
+}
+
+fn delete_target_rule_key(t: &DeleteTarget) -> String {
+    match t {
+        DeleteTarget::CustomPath { config_key, .. }
+        | DeleteTarget::CustomCommand { config_key, .. } => config_key.clone(),
+        _ => t.rule().as_str().to_owned(),
     }
 }
 
@@ -919,7 +964,8 @@ fn eval_layer_a_pure_recognizer_and_guard_replay() {
                 continue;
             };
             let cfg_json = step.get("config_override").unwrap_or(base_cfg);
-            let rec_cfg = recognize_config_from_json(cfg_json);
+            let full_cfg = config_from_json(cfg_json);
+            let rec_cfg = &full_cfg.recognize;
 
             if let Some(want_rules) = expect.get("layer_a_rules").and_then(Value::as_array) {
                 let cmd = substitute_synthetic(step["command"].as_str().expect("command"));
@@ -941,10 +987,22 @@ fn eval_layer_a_pure_recognizer_and_guard_replay() {
                         home: Some(home),
                         git_env: false,
                     },
-                    &rec_cfg,
+                    rec_cfg,
                 );
-                let got: Vec<&str> = rec.candidates.iter().map(|c| c.rule.as_str()).collect();
-                let want: Vec<&str> = want_rules.iter().filter_map(Value::as_str).collect();
+                let got: Vec<String> = rec
+                    .candidates
+                    .iter()
+                    .map(|c| {
+                        c.custom
+                            .as_ref()
+                            .map_or_else(|| c.rule.as_str().to_owned(), |cr| cr.config_key.clone())
+                    })
+                    .collect();
+                let want: Vec<String> = want_rules
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
                 assert_eq!(
                     got, want,
                     "Layer A create mismatch in {sid}::{step_id}\ncmd: {cmd}"
@@ -994,17 +1052,21 @@ fn eval_layer_a_pure_recognizer_and_guard_replay() {
                     .get("cwd")
                     .and_then(Value::as_str)
                     .map(substitute_synthetic);
-                let targets = recognize_deletes_with_vars(
+                let targets = recognize_deletes_with_config(
                     &DeleteCall {
                         command: &cmd,
                         cwd: cwd.as_deref().map(Path::new),
                         home: Some(home),
                         git_env: false,
                     },
-                    rec_cfg.parse.static_var_assign,
+                    &full_cfg,
                 );
-                let got: Vec<&str> = targets.iter().map(|t| t.rule().as_str()).collect();
-                let want: Vec<&str> = want_del.iter().filter_map(Value::as_str).collect();
+                let got: Vec<String> = targets.iter().map(delete_target_rule_key).collect();
+                let want: Vec<String> = want_del
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
                 assert_eq!(
                     got, want,
                     "Layer A delete mismatch in {sid}::{step_id}\ncmd: {cmd}"
@@ -1289,12 +1351,20 @@ impl EvalWorld {
         toml.push_str(&format!(
             "[guard]\nenabled = {guard_enabled}\nmode = \"{guard_mode}\"\n"
         ));
+        if let Some(gcustom) = cfg.get("guard_custom_rules").and_then(Value::as_array) {
+            for rule in gcustom {
+                toml.push_str("\n[[guard.custom-rules]]\n");
+                for (k, v) in rule.as_object().expect("guard custom rule object") {
+                    self.write_toml_field(&mut toml, k, v);
+                }
+            }
+        }
         if let Some(grules) = cfg.get("guard_rules").and_then(Value::as_object)
             && !grules.is_empty()
         {
             toml.push_str("\n[guard.rules]\n");
             for (k, v) in grules {
-                toml.push_str(&format!("{k} = \"{}\"\n", v.as_str().expect("str")));
+                toml.push_str(&format!("{k:?} = {:?}\n", v.as_str().expect("str")));
             }
         }
         toml.push('\n');
@@ -1315,12 +1385,20 @@ impl EvalWorld {
                 .collect();
             toml.push_str(&format!("file-exclude-prefixes = [{}]\n", items.join(", ")));
         }
+        if let Some(rcustom) = cfg.get("recognize_custom_rules").and_then(Value::as_array) {
+            for rule in rcustom {
+                toml.push_str("\n[[recognize.custom-rules]]\n");
+                for (k, v) in rule.as_object().expect("recognize custom rule object") {
+                    self.write_toml_field(&mut toml, k, v);
+                }
+            }
+        }
         if let Some(rrules) = cfg.get("recognize_rules").and_then(Value::as_object)
             && !rrules.is_empty()
         {
             toml.push_str("\n[recognize.rules]\n");
             for (k, v) in rrules {
-                toml.push_str(&format!("{k} = \"{}\"\n", v.as_str().expect("str")));
+                toml.push_str(&format!("{k:?} = {:?}\n", v.as_str().expect("str")));
             }
         }
         if let Some(rparse) = cfg.get("recognize_parse").and_then(Value::as_object)
@@ -1369,6 +1447,33 @@ impl EvalWorld {
         }
 
         fs::write(cfg_dir.join("brot_config.toml"), toml).expect("write brot_config.toml");
+    }
+
+    fn write_toml_field(&self, toml: &mut String, k: &str, v: &Value) {
+        match v {
+            Value::String(s) => {
+                toml.push_str(&format!("{k} = {:?}\n", self.substitute(s)));
+            }
+            Value::Bool(b) => {
+                toml.push_str(&format!("{k} = {b}\n"));
+            }
+            Value::Number(n) => {
+                toml.push_str(&format!("{k} = {n}\n"));
+            }
+            Value::Array(arr) => {
+                let items: Vec<String> = arr
+                    .iter()
+                    .map(|item| match item {
+                        Value::String(s) => format!("{:?}", self.substitute(s)),
+                        Value::Bool(b) => b.to_string(),
+                        Value::Number(n) => n.to_string(),
+                        other => panic!("unsupported array item in custom rule {k}: {other}"),
+                    })
+                    .collect();
+                toml.push_str(&format!("{k} = [{}]\n", items.join(", ")));
+            }
+            other => panic!("unsupported custom rule TOML field {k}: {other}"),
+        }
     }
 
     fn apply_fixture_ops(&self, ops: &[Value]) {
@@ -3291,8 +3396,8 @@ fn run_layer_b_for_harness(harness: &'static str) {
     );
 
     assert_eq!(
-        score.regression_sims, 20,
-        "expected 20 regression sims on {harness}"
+        score.regression_sims, 21,
+        "expected 21 regression sims on {harness}"
     );
     assert_eq!(
         score.holdout_sims, 6,

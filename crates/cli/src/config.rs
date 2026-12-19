@@ -11,7 +11,9 @@ use bitrot_sanitation_core::config::{
     AutoPurgeMode, CheckPrMerge, CleanPolicy, CloudRecognizer, Config, DeleteMode, GuardMode,
     Layer, ParseConfig, Trigger,
 };
-use bitrot_sanitation_core::rules::{CaptureRuleAction, GuardRuleAction};
+use bitrot_sanitation_core::rules::{
+    CaptureRuleAction, CustomCaptureRule, CustomGuardRule, GuardRuleAction,
+};
 use serde::Serialize;
 use serde_json::json;
 
@@ -111,6 +113,9 @@ pub struct GuardSection {
     pub mode: GuardMode,
     /// Explicit per-rule overrides under `[guard.rules]`.
     pub rules: BTreeMap<String, GuardRuleAction>,
+    /// User-defined pre-tool guard rules (`[[guard.custom-rules]]`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_rules: Vec<CustomGuardRule>,
 }
 
 /// `[recognize]` section in `config view`.
@@ -124,6 +129,9 @@ pub struct RecognizeSection {
     pub cloud: Vec<CloudRecognizer>,
     /// Explicit per-rule overrides under `[recognize.rules]`.
     pub rules: BTreeMap<String, CaptureRuleAction>,
+    /// User-defined post-tool capture/hint rules (`[[recognize.custom-rules]]`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_rules: Vec<CustomCaptureRule>,
     /// Effective `[recognize.parse]` normalizer switches.
     pub parse: ParseConfig,
 }
@@ -232,6 +240,18 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
         let key = format!("recognize.rules.{rule_key}");
         origins.insert(key.clone(), OriginInfo::for_key(config, &key));
     }
+    if !config.guard.custom_rules.is_empty() {
+        origins.insert(
+            "guard.custom-rules".to_owned(),
+            OriginInfo::for_key(config, "guard.custom-rules"),
+        );
+    }
+    if !config.recognize.custom_rules.is_empty() {
+        origins.insert(
+            "recognize.custom-rules".to_owned(),
+            OriginInfo::for_key(config, "recognize.custom-rules"),
+        );
+    }
     ConfigView {
         clean: CleanSection {
             policy: config.clean.policy,
@@ -257,12 +277,14 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
             enabled: config.guard.enabled,
             mode: config.guard.mode,
             rules: config.guard.rules.clone(),
+            custom_rules: config.guard.custom_rules.clone(),
         },
         recognize: RecognizeSection {
             enabled: config.recognize.enabled,
             file_exclude_prefixes: config.recognize.file_exclude_prefixes.clone(),
             cloud: config.recognize.cloud.clone(),
             rules: config.recognize.rules.clone(),
+            custom_rules: config.recognize.custom_rules.clone(),
             parse: config.recognize.parse,
         },
         liveness: LivenessSection {
@@ -401,6 +423,14 @@ pub(crate) fn view_table(v: &ConfigView, out: &mut dyn Write) -> io::Result<()> 
         let key = format!("guard.rules.{rule_key}");
         row!(out, "{key} = {}  {}", action.as_str(), origin_tag(v, &key))?;
     }
+    if !v.guard.custom_rules.is_empty() {
+        row!(
+            out,
+            "guard.custom-rules = {} rule(s)  {}",
+            v.guard.custom_rules.len(),
+            origin_tag(v, "guard.custom-rules")
+        )?;
+    }
     row!(
         out,
         "recognize.enabled = {}  {}",
@@ -422,6 +452,14 @@ pub(crate) fn view_table(v: &ConfigView, out: &mut dyn Write) -> io::Result<()> 
     for (rule_key, action) in &v.recognize.rules {
         let key = format!("recognize.rules.{rule_key}");
         row!(out, "{key} = {}  {}", action.as_str(), origin_tag(v, &key))?;
+    }
+    if !v.recognize.custom_rules.is_empty() {
+        row!(
+            out,
+            "recognize.custom-rules = {} rule(s)  {}",
+            v.recognize.custom_rules.len(),
+            origin_tag(v, "recognize.custom-rules")
+        )?;
     }
     row!(
         out,

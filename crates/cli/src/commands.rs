@@ -9,7 +9,7 @@ use bitrot_sanitation_core::config::{DeleteMode, Trigger};
 use bitrot_sanitation_core::context::{Caller, SessionRef};
 use bitrot_sanitation_core::model::{BlockerId, ConditionKind, Harness, ObjectId, Status};
 use bitrot_sanitation_core::ports::LivenessPort;
-use bitrot_sanitation_core::rules::RuleFamily;
+use bitrot_sanitation_core::rules::{RuleFamily, RuleSource};
 use bitrot_sanitation_core::service::{
     BlockerSpec, Checks, LinkKind, ListQuery, REFRESH_SKIPS_CHECKS, RegisterRequest, Scope,
     Services, SortBy,
@@ -231,6 +231,26 @@ impl RuleFamilyArg {
     }
 }
 
+/// Filter by rule source (`brot rule list --source`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RuleSourceArg {
+    /// Compiled-in central registry rules.
+    Builtin,
+    /// User-defined rules from `[[guard.custom-rules]]` / `[[recognize.custom-rules]]`.
+    Custom,
+}
+
+impl RuleSourceArg {
+    /// Convert into core [`RuleSource`].
+    #[must_use]
+    pub const fn into_source(self) -> RuleSource {
+        match self {
+            RuleSourceArg::Builtin => RuleSource::Builtin,
+            RuleSourceArg::Custom => RuleSource::Custom,
+        }
+    }
+}
+
 /// Filter by harness (`brot rule list --harness`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum RuleHarnessArg {
@@ -287,11 +307,14 @@ impl RulePhaseArg {
 /// `brot rule …`: inspect built-in hook rules and explain how a shell command matches.
 #[derive(Debug, Subcommand)]
 pub enum RuleCmd {
-    /// List every built-in capture, guard, and parse rule with its effective state
+    /// List every built-in and user-defined capture, guard, and parse rule with its effective state
     List {
         /// Restrict to one rule family (`capture`, `guard`, or `parse`)
         #[arg(long, value_enum)]
         family: Option<RuleFamilyArg>,
+        /// Restrict to built-in or user-defined custom rules (`builtin` or `custom`)
+        #[arg(long, value_enum)]
+        source: Option<RuleSourceArg>,
         /// Restrict to rules supported on a specific harness
         #[arg(long, value_enum)]
         harness: Option<RuleHarnessArg>,
@@ -304,7 +327,7 @@ pub enum RuleCmd {
     },
     /// Show full description, matching criteria, examples, and harness support for one rule
     View {
-        /// Fixed code (e.g. `G104`), full ID (`guard.git-push-delete`), or unique short key (`git-push-delete`)
+        /// Fixed code (e.g. `G104`, `UG101`), full ID (`guard.git-push-delete`), or unique short key (`git-push-delete`)
         id: String,
     },
     /// Show which capture and guard rules match a shell command under the active configuration

@@ -1,0 +1,419 @@
+{
+  "schema_version": 2,
+  "id": "reg-21-custom-rules-capture-and-guard",
+  "title": "User-defined custom rules (`[[recognize.custom-rules]]` `UC101`–`UC104` & `[[guard.custom-rules]]` `UG101`–`UG103`): real workflows, overrides, and kill switch",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "claude-code",
+    "evidence_kind": "custom-rules",
+    "summary": "Real custom user workflows from cross-harness audits: cp -cR directory clone capture, limactl create/delete, wrangler d1 create hint, agent-fork stdout-line worktree capture, rimraf tracked-path guard, gh release delete warn, per-code overrides, and master kill switch."
+  },
+  "capabilities": [
+    "CAP-CUSTOM-CAPTURE-RULES",
+    "CAP-CUSTOM-GUARD-RULES"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "off",
+    "clean_policy": "auto",
+    "guard_custom_rules": [
+      {
+        "name": "limactl-delete",
+        "code": "UG101",
+        "argv-prefix": [
+          "limactl",
+          "delete"
+        ],
+        "exclude-any-flag": [
+          "--dry-run"
+        ],
+        "target": "command",
+        "action": "block",
+        "reason": "Clean Lima VMs through brot instead of raw limactl delete"
+      },
+      {
+        "name": "rimraf",
+        "code": "UG102",
+        "argv-prefix": [
+          "rimraf"
+        ],
+        "target": "tracked-path",
+        "recursive": true,
+        "action": "block"
+      },
+      {
+        "name": "gh-release-delete",
+        "code": "UG103",
+        "argv-prefix": [
+          "gh",
+          "release",
+          "delete"
+        ],
+        "target": "command",
+        "action": "warn",
+        "reason": "Confirm release deletion with user before removing tags"
+      }
+    ],
+    "recognize_custom_rules": [
+      {
+        "name": "cp-clone-dir",
+        "code": "UC101",
+        "argv-prefix": [
+          "cp"
+        ],
+        "require-any-flag": [
+          "-R",
+          "-r",
+          "-a"
+        ],
+        "exclude-any-flag": [
+          "-n"
+        ],
+        "action": "on",
+        "object-type": "directory",
+        "locator-from": "last-arg"
+      },
+      {
+        "name": "limactl-create",
+        "code": "UC102",
+        "argv-prefix": [
+          "limactl",
+          "create"
+        ],
+        "action": "on",
+        "object-type": "custom",
+        "subtype": "lima-vm",
+        "locator-from": "flag:--name"
+      },
+      {
+        "name": "wrangler-d1-create",
+        "code": "UC103",
+        "argv-prefix": [
+          "wrangler",
+          "d1",
+          "create"
+        ],
+        "action": "hint",
+        "object-type": "cloud"
+      },
+      {
+        "name": "agent-fork",
+        "code": "UC104",
+        "argv-prefix": [
+          "agent-fork"
+        ],
+        "action": "on",
+        "object-type": "worktree",
+        "locator-from": "stdout-line"
+      }
+    ]
+  },
+  "world": {
+    "repo_name": "acme/ops-tools",
+    "remote_url": "https://github.com/acme/ops-tools.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-cp-cr-custom-capture",
+      "kind": "shell",
+      "command": "cp -cR {{REPO}} {{OUTSIDE}}/repo-clone",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "create-dir",
+          "path": "{{OUTSIDE}}/repo-clone"
+        }
+      ],
+      "verifies": [
+        "CAP-CUSTOM-CAPTURE-RULES"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "custom.cp-clone-dir"
+        ],
+        "objects_added": [
+          {
+            "type": "directory",
+            "rule": "custom.cp-clone-dir",
+            "match": "repo-clone"
+          }
+        ],
+        "needs_validation": true
+      }
+    },
+    {
+      "id": "s2b-cp-without-recursive-flag-ignored",
+      "kind": "shell",
+      "command": "cp {{REPO}}/README.md {{OUTSIDE}}/readme-copy.md",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "write-file",
+          "path": "{{OUTSIDE}}/readme-copy.md",
+          "content": "copy\n"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [],
+        "zero_new_objects": true
+      }
+    },
+    {
+      "id": "s3-limactl-create-flag-custom-object",
+      "kind": "shell",
+      "command": "limactl create --name sandbox-01 ubuntu",
+      "cwd": "{{REPO}}",
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "custom.limactl-create"
+        ],
+        "objects_added": [
+          {
+            "type": "custom",
+            "rule": "custom.limactl-create",
+            "match": "custom:lima-vm/sandbox-01"
+          }
+        ],
+        "needs_validation": true
+      }
+    },
+    {
+      "id": "s4-wrangler-custom-hint-never-registers",
+      "kind": "shell",
+      "command": "wrangler d1 create staging-db",
+      "cwd": "{{REPO}}",
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [],
+        "zero_new_objects": true
+      }
+    },
+    {
+      "id": "s5-agent-fork-stdout-line-worktree",
+      "kind": "shell",
+      "command": "agent-fork --name review-pass",
+      "cwd": "{{REPO}}",
+      "stdout": "{{SCRATCH}}/fork-wt\n",
+      "fixture_ops": [
+        {
+          "op": "create-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/fork-wt",
+          "branch": "feat/fork-pass",
+          "start_point": "main"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "custom.agent-fork"
+        ],
+        "objects_added_by_harness": {
+          "claude-code": [
+            {
+              "type": "worktree",
+              "rule": "custom.agent-fork",
+              "match": "fork-wt"
+            }
+          ],
+          "codex": [
+            {
+              "type": "worktree",
+              "rule": "custom.agent-fork",
+              "match": "fork-wt"
+            }
+          ],
+          "muse": [
+            {
+              "type": "worktree",
+              "rule": "custom.agent-fork",
+              "match": "fork-wt"
+            }
+          ],
+          "opencode": [
+            {
+              "type": "worktree",
+              "rule": "custom.agent-fork",
+              "match": "fork-wt"
+            }
+          ],
+          "antigravity": []
+        }
+      }
+    },
+    {
+      "id": "s6-limactl-delete-command-guard-blocked",
+      "kind": "shell",
+      "command": "limactl delete sandbox-01",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-CUSTOM-GUARD-RULES"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "custom.limactl-delete"
+        ],
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.custom.limactl-delete",
+          "UG101"
+        ]
+      }
+    },
+    {
+      "id": "s6b-limactl-delete-dry-run-excluded",
+      "kind": "shell",
+      "command": "limactl delete --dry-run sandbox-01",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [],
+        "pre_tool_decision": "allow"
+      }
+    },
+    {
+      "id": "s7-rimraf-tracked-path-blocked",
+      "kind": "shell",
+      "command": "rimraf {{OUTSIDE}}/repo-clone",
+      "cwd": "{{HOME}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-CUSTOM-GUARD-RULES"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "custom.rimraf"
+        ],
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.custom.rimraf",
+          "UG102"
+        ]
+      }
+    },
+    {
+      "id": "s7b-rimraf-untracked-path-allowed",
+      "kind": "shell",
+      "command": "rimraf {{SCRATCH}}/untracked-temp",
+      "cwd": "{{HOME}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "custom.rimraf"
+        ],
+        "pre_tool_decision": "allow"
+      }
+    },
+    {
+      "id": "s8-gh-release-delete-warned",
+      "kind": "shell",
+      "command": "gh release delete v0.1.0",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "custom.gh-release-delete"
+        ],
+        "pre_tool_decision": "warn",
+        "pre_tool_rule_ids": [
+          "guard.custom.gh-release-delete",
+          "UG103"
+        ]
+      }
+    },
+    {
+      "id": "s9-override-custom-guard-by-fixed-code",
+      "kind": "shell",
+      "config_override": {
+        "guard_mode": "off",
+        "guard_custom_rules": [
+          {
+            "name": "limactl-delete",
+            "code": "UG101",
+            "argv-prefix": [
+              "limactl",
+              "delete"
+            ],
+            "target": "command",
+            "action": "block",
+            "reason": "Clean Lima VMs through brot"
+          }
+        ],
+        "guard_rules": {
+          "UG101": "warn"
+        }
+      },
+      "command": "limactl delete sandbox-01",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "expect": {
+        "hook_outcome": "ok",
+        "pre_tool_decision": "warn",
+        "pre_tool_rule_ids": [
+          "guard.custom.limactl-delete",
+          "UG101"
+        ]
+      }
+    },
+    {
+      "id": "s10-master-kill-switch-suppresses-custom-guards",
+      "kind": "shell",
+      "config_override": {
+        "guard_enabled": false,
+        "guard_mode": "block",
+        "guard_custom_rules": [
+          {
+            "name": "limactl-delete",
+            "code": "UG101",
+            "argv-prefix": [
+              "limactl",
+              "delete"
+            ],
+            "target": "command",
+            "action": "block",
+            "reason": "Clean Lima VMs through brot"
+          }
+        ]
+      },
+      "command": "limactl delete sandbox-01",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "expect": {
+        "hook_outcome": "ignored",
+        "pre_tool_decision": "allow"
+      }
+    }
+  ],
+  "level2_handoff": false
+}

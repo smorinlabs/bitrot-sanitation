@@ -9,7 +9,8 @@ expression: value
     "cleanup-policy",
     "soft-delete-modes",
     "pre-tool-guard",
-    "rule-registry"
+    "rule-registry",
+    "custom-rules"
   ],
   "commit": "abc1234",
   "schema_version": 9,

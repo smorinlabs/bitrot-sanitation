@@ -2149,7 +2149,9 @@ fn p24_guard_message_sanitizes_control_and_bidi_chars_and_bounds_length() {
             PathBuf::from("/Users/s/.ssh\nbad"),
             "deny prefix".to_owned(),
         )],
-        rules: vec!["guard.rm", "guard.deny-list"],
+        custom_commands: Vec::new(),
+        rules: vec!["guard.rm".to_owned(), "guard.deny-list".to_owned()],
+        custom_codes: Default::default(),
         effective_action: bitrot_sanitation_core::rules::GuardRuleAction::Block,
     };
     let msg = render_message(GuardMode::Block, &found).unwrap();
