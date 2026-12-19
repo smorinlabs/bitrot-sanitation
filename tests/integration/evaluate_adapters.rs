@@ -282,12 +282,17 @@ mod real_git {
 
     impl Repo {
         fn new(label: &str) -> Self {
+            let template = support::ensure_template_dir("eval-adapters-repo-v1", |staging| {
+                let dir = staging.join("x");
+                std::fs::create_dir(&dir).expect("template repo dir");
+                git(&dir, &["init", "-q", "-b", "main"]);
+                std::fs::write(dir.join("init.txt"), "init").expect("template init file");
+                git(&dir, &["add", "-A"]);
+                git(&dir, &["commit", "-q", "-m", "init"]);
+            });
             let dir = support::temp_dir(label).join("x");
-            std::fs::create_dir(&dir).expect("test repository");
-            let r = Self { dir };
-            r.git(&["init", "-q", "-b", "main"]);
-            r.commit("init");
-            r
+            support::copy_dir_all(&template.join("x"), &dir);
+            Self { dir }
         }
 
         fn git(&self, args: &[&str]) {

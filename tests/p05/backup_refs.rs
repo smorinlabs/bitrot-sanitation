@@ -25,14 +25,30 @@ struct GitFixture {
 }
 
 fn init_repo(label: &str) -> GitFixture {
+    const PLACEHOLDER: &str = "__BROT_P28_ORIGIN__";
+    let template = support::ensure_template_dir("p28-backup-repo-v1", |staging| {
+        git(
+            staging,
+            &["init", "-q", "--bare", "-b", "main", "origin.git"],
+        );
+        git(staging, &["clone", "-q", "origin.git", "repo"]);
+        let repo = staging.join("repo");
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "base"]);
+        git(&repo, &["push", "-q", "origin", "HEAD:main"]);
+        git(&repo, &["remote", "set-url", "origin", PLACEHOLDER]);
+    });
     let root = support::temp_dir(label);
-    git(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
-    git(&root, &["clone", "-q", "origin.git", "repo"]);
+    let origin = root.join("origin.git");
     let repo = root.join("repo");
-    std::fs::write(repo.join("base.txt"), "base\n").unwrap();
-    git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "-q", "-m", "base"]);
-    git(&repo, &["push", "-q", "origin", "HEAD:main"]);
+    support::copy_dir_all(&template.join("origin.git"), &origin);
+    support::copy_dir_all(&template.join("repo"), &repo);
+    let cfg_path = repo.join(".git/config");
+    let cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    let updated = cfg.replace(PLACEHOLDER, origin.to_str().unwrap());
+    assert_ne!(updated, cfg, "retarget p28 origin url");
+    std::fs::write(&cfg_path, updated).unwrap();
     GitFixture { _root: root, repo }
 }
 

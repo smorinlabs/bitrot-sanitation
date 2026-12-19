@@ -28,6 +28,108 @@ pub fn fresh_db(label: &str) -> PathBuf {
     temp_dir(label).join("brot.db")
 }
 
+/// Recursively copy `src` into `dst` (which must not yet exist), preserving
+/// regular files, directories, file permissions, and Unix symlinks without
+/// spawning a subprocess.
+pub fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
+    std::fs::create_dir_all(dst).expect("create copy dest dir");
+    for entry in std::fs::read_dir(src).expect("read template dir") {
+        let entry = entry.expect("dir entry");
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = std::fs::symlink_metadata(&src_path).expect("symlink_metadata");
+        if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = std::fs::read_link(&src_path).expect("read_link");
+                std::os::unix::fs::symlink(target, &dst_path).expect("symlink");
+            }
+        } else if meta.is_dir() {
+            copy_dir_all(&src_path, &dst_path);
+        } else {
+            std::fs::copy(&src_path, &dst_path).expect("copy template file");
+            #[cfg(unix)]
+            {
+                let _ = std::fs::set_permissions(&dst_path, meta.permissions());
+            }
+        }
+    }
+}
+
+/// Return an immutable on-disk template directory under
+/// `CARGO_TARGET_TMPDIR/templates/<name>`, building it once atomically across
+/// parallel test processes. Callers must treat the returned directory as
+/// read-only and copy from it into their own temp dir.
+pub fn ensure_template_dir(name: &str, build: impl FnOnce(&std::path::Path)) -> PathBuf {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("templates");
+    let final_dir = root.join(name);
+    if final_dir.is_dir() {
+        return final_dir;
+    }
+    std::fs::create_dir_all(&root).expect("create templates root");
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let tmp = root.join(format!(
+        ".tmp-{name}-{}-{n}-{}",
+        std::process::id(),
+        jiff::Timestamp::now().as_nanosecond()
+    ));
+    std::fs::create_dir_all(&tmp).expect("create template staging dir");
+    build(&tmp);
+    match std::fs::rename(&tmp, &final_dir) {
+        Ok(()) => final_dir,
+        Err(_) if final_dir.is_dir() => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            final_dir
+        }
+        Err(e) => panic!(
+            "publish template dir {} -> {}: {e}",
+            tmp.display(),
+            final_dir.display()
+        ),
+    }
+}
+
+/// Path to a pre-migrated empty SQLite database template (shared read-only
+/// across tests in this target dir, versioned by schema `user_version`).
+pub fn empty_migrated_db_template() -> PathBuf {
+    let name = format!(
+        "empty-migrated-v{}",
+        bitrot_sanitation::sqlite::latest_version()
+    );
+    let dir = ensure_template_dir(&name, |staging| {
+        let db = staging.join("brot.db");
+        drop(
+            bitrot_sanitation::sqlite::SqliteStore::open(&db)
+                .expect("build empty migrated db template"),
+        );
+    });
+    dir.join("brot.db")
+}
+
+/// Copy the pre-migrated empty SQLite template into `dst` (creating parent
+/// directories and setting private `0o600` permissions on Unix).
+pub fn copy_migrated_db_to(dst: &std::path::Path) {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).expect("create db parent dir");
+    }
+    std::fs::copy(empty_migrated_db_template(), dst).expect("copy migrated db template");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod copied db");
+    }
+}
+
+/// A fresh pre-migrated database file inside a fresh temp dir (skips repeating
+/// full schema migrations in high-iteration store/proptest cases).
+pub fn fresh_migrated_db(label: &str) -> PathBuf {
+    let db = fresh_db(label);
+    copy_migrated_db_to(&db);
+    db
+}
+
 /// Every file in `dir`, sorted (empty when `dir` is missing).
 pub fn files_in(dir: &std::path::Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)

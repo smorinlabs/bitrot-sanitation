@@ -126,17 +126,33 @@ pub struct Repo {
 }
 
 impl Repo {
-    /// A fresh fixture.
+    /// A fresh fixture (copied from an immutable template and retargeted to
+    /// its own copied bare `origin.git` to avoid 6 git spawns per test).
     pub fn new(label: &str) -> Self {
+        const PLACEHOLDER: &str = "__BROT_TEMPLATE_ORIGIN_URL__";
+        let template = crate::support::ensure_template_dir("wts-repo-v1", |staging| {
+            git(staging, &["init", "-q", "--bare", "origin.git"]);
+            git(staging, &["clone", "-q", "origin.git", "main"]);
+            let main = staging.join("main");
+            write(&main, "a.txt", "a\n");
+            write(&main, ".gitignore", ".env\nbuild/\n");
+            commit_all(&main, "base");
+            git(&main, &["push", "-q", "origin", "main"]);
+            git(&main, &["remote", "set-url", "origin", PLACEHOLDER]);
+        });
         let root = bitrot_sanitation_test_support_temp_dir(label);
         let origin = root.join("origin.git");
-        git(&root, &["init", "-q", "--bare", "origin.git"]);
-        git(&root, &["clone", "-q", "origin.git", "main"]);
         let main = root.join("main");
-        write(&main, "a.txt", "a\n");
-        write(&main, ".gitignore", ".env\nbuild/\n");
-        commit_all(&main, "base");
-        git(&main, &["push", "-q", "origin", "main"]);
+        crate::support::copy_dir_all(&template.join("origin.git"), &origin);
+        crate::support::copy_dir_all(&template.join("main"), &main);
+        let cfg_path = main.join(".git/config");
+        let cfg = std::fs::read_to_string(&cfg_path).expect("read copied git config");
+        let updated = cfg.replace(PLACEHOLDER, origin.to_str().expect("utf-8 origin"));
+        assert_ne!(
+            updated, cfg,
+            "failed to retarget origin url in copied template config"
+        );
+        std::fs::write(&cfg_path, updated).expect("write retargeted git config");
         Self { root, origin, main }
     }
 

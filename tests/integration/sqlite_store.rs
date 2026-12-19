@@ -7,10 +7,10 @@ use bitrot_sanitation_core::store::contract::assert_store_contract;
 use bitrot_sanitation_core::store::{self, Store};
 use rusqlite::Connection;
 
-/// P02-TS01: the shared contract, one fresh database file per case.
+/// P02-TS01: the shared contract, one fresh pre-migrated database file per case.
 #[test]
 fn sqlite_store_meets_the_store_contract() {
-    assert_store_contract(|| SqliteStore::open(&support::fresh_db("contract")).unwrap());
+    assert_store_contract(|| SqliteStore::open(&support::fresh_migrated_db("contract")).unwrap());
 }
 
 /// P02-TS01: the triggers refuse raw UPDATE and DELETE on `action_log`

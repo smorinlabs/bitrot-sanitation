@@ -31,23 +31,43 @@ impl GhRemoteFixture {
     /// Create a local bare repo + clone whose `origin` URL is
     /// `git@github.com:o/r.git` and whose `core.sshCommand` routes
     /// `git-upload-pack` / `git-receive-pack` directly to `bare` (zero network).
+    /// Cloned from an immutable template to avoid 10 git spawns per test.
     fn new(label: &str) -> Self {
+        const SSH_PLACEHOLDER: &str = "__BROT_P31_SSH_SHIM__";
+        let template = support::ensure_template_dir("p31-gh-remote-v1", |staging| {
+            let bare = staging.join("origin.git");
+            git(
+                staging,
+                &["init", "-q", "--bare", "-b", "main", "origin.git"],
+            );
+            let ssh_script = staging.join("fake-ssh.sh");
+            write_ssh_shim(&ssh_script, &bare, None);
+
+            let repo_dir = staging.join("repo");
+            git(staging, &["init", "-q", "-b", "main", "repo"]);
+            let repo = Repo::at(staging, &repo_dir);
+            repo.git(&["config", "user.email", "test@example.invalid"]);
+            repo.git(&["config", "user.name", "Test"]);
+            repo.git(&["config", "core.sshCommand", ssh_script.to_str().unwrap()]);
+            repo.git(&["remote", "add", "origin", "git@github.com:o/r.git"]);
+            repo.commit("base.txt", "base\n", "init");
+            repo.git(&["push", "-q", "-u", "origin", "main"]);
+            repo.git(&["remote", "set-head", "origin", "main"]);
+            repo.git(&["config", "core.sshCommand", SSH_PLACEHOLDER]);
+        });
         let root = support::temp_dir(label);
         let bare = root.join("origin.git");
-        git(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+        let repo_dir = root.join("repo");
+        support::copy_dir_all(&template.join("origin.git"), &bare);
+        support::copy_dir_all(&template.join("repo"), &repo_dir);
         let ssh_script = root.join("fake-ssh.sh");
         write_ssh_shim(&ssh_script, &bare, None);
-
-        let repo_dir = root.join("repo");
-        git(&root, &["init", "-q", "-b", "main", "repo"]);
+        let cfg_path = repo_dir.join(".git/config");
+        let cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        let updated = cfg.replace(SSH_PLACEHOLDER, ssh_script.to_str().unwrap());
+        assert_ne!(updated, cfg, "retarget p31 core.sshCommand");
+        std::fs::write(&cfg_path, updated).unwrap();
         let repo = Repo::at(&root, &repo_dir);
-        repo.git(&["config", "user.email", "test@example.invalid"]);
-        repo.git(&["config", "user.name", "Test"]);
-        repo.git(&["config", "core.sshCommand", ssh_script.to_str().unwrap()]);
-        repo.git(&["remote", "add", "origin", "git@github.com:o/r.git"]);
-        repo.commit("base.txt", "base\n", "init");
-        repo.git(&["push", "-q", "-u", "origin", "main"]);
-        repo.git(&["remote", "set-head", "origin", "main"]);
         Self {
             _root: root,
             bare,
@@ -139,6 +159,36 @@ fn write_ssh_shim(path: &Path, bare: &Path, on_receive_hook: Option<&str>) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// Run `brot` with ONLY `gh` stubbed (real `git` runs directly without the
+/// shell logging wrapper) when the assertion does not inspect `STUB_GIT_LOG`.
+fn run_with_gh_stub(
+    lab: &Lab,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    cwd: Option<&Path>,
+) -> (Out, PathBuf) {
+    let dir = support::temp_dir("p31-gh-log");
+    let gh_log = dir.join("gh.log");
+    let path = p05::path_with(&p05::gh_stub_bin());
+    let mut envs: Vec<(&str, &str)> = vec![
+        ("PATH", path.to_str().unwrap()),
+        ("STUB_GH_LOG", gh_log.to_str().unwrap()),
+    ];
+    envs.extend_from_slice(extra_env);
+    let mut cmd = lab.cmd(args, &envs);
+    if let Some(d) = cwd {
+        cmd.current_dir(d);
+    }
+    let output = cmd.output().unwrap();
+    let out = Out {
+        code: output.status.code(),
+        signal: std::os::unix::process::ExitStatusExt::signal(&output.status),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    };
+    (out, gh_log)
+}
+
 fn run_with_stubs(
     lab: &Lab,
     args: &[&str],
@@ -215,19 +265,19 @@ fn p31_default_branch_hard_stop_cannot_be_overridden() {
     );
 
     // Local refs/remotes/origin/HEAD catches default branch immediately.
-    let (out, _) = run_with_stubs(&lab, &["object", "clean", &id, "--yes"], &[], None);
+    let (out, _) = run_with_gh_stub(&lab, &["object", "clean", &id, "--yes"], &[], None);
     out.assert_code(5, "BROT504:default-branch");
     assert!(f.bare_refs().contains("refs/heads/main "));
 
     // Even when local refs/remotes/origin/HEAD is deleted, remote ls-remote --symref catches it.
     f.repo
         .git(&["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
-    let (out, _) = run_with_stubs(&lab, &["object", "clean", &id, "--dry-run"], &[], None);
+    let (out, _) = run_with_gh_stub(&lab, &["object", "clean", &id, "--dry-run"], &[], None);
     out.assert_code(5, "BROT504:default-branch");
     assert!(f.bare_refs().contains("refs/heads/main "));
 
     // Never overridable: --override BROT504:default-branch fails with BROT201 (exit 2).
-    let (out, _) = run_with_stubs(
+    let (out, _) = run_with_gh_stub(
         &lab,
         &[
             "object",
@@ -282,7 +332,7 @@ fn p31_already_gone_remote_branch_marks_cleaned_and_prunes_tracking() {
     ]);
 
     // Case 1: stale local tracking ref exists -> marks cleaned (`MarkOnly`) & prunes tracking ref.
-    let (out1, logs1) = run_with_stubs(
+    let (out1, gh_log1) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id1, "--yes", "-o", "json"],
         &[],
@@ -303,12 +353,12 @@ fn p31_already_gone_remote_branch_marks_cleaned_and_prunes_tracking() {
         "stale local tracking ref should be pruned"
     );
     assert!(
-        p05::stub_calls(&logs1.gh).is_empty(),
+        p05::stub_calls(&gh_log1).is_empty(),
         "already-gone remote branch needs no gh call"
     );
 
     // Case 2: no local tracking ref at all -> still succeeds (NOT BROT502!) and marks cleaned.
-    let (out2, logs2) = run_with_stubs(
+    let (out2, gh_log2) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id2, "--yes", "-o", "json"],
         &[],
@@ -323,7 +373,7 @@ fn p31_already_gone_remote_branch_marks_cleaned_and_prunes_tracking() {
         "MarkOnly"
     );
     assert_eq!(lab.status(&id2), "cleaned");
-    assert!(p05::stub_calls(&logs2.gh).is_empty());
+    assert!(p05::stub_calls(&gh_log2).is_empty());
 }
 
 #[test]
@@ -359,7 +409,7 @@ fn p31_merged_pr_backup_ref_leased_delete_restore_and_purge() {
     .to_string();
 
     // Dry run: low risk, backup-ref mode, PR note, undo command, zero mutations, 1 gh call.
-    let (dry, dry_logs) = run_with_stubs(
+    let (dry, dry_gh_log) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id, "--dry-run", "-o", "json"],
         &[("STUB_GH_PR_LIST", &pr_json)],
@@ -379,7 +429,7 @@ fn p31_merged_pr_backup_ref_leased_delete_restore_and_purge() {
         dry_obj["plan"]["notes"],
         json!(["merged via PR #42 (https://github.com/o/r/pull/42)"])
     );
-    assert_eq!(p05::stub_calls(&dry_logs.gh).len(), 1);
+    assert_eq!(p05::stub_calls(&dry_gh_log).len(), 1);
     assert!(
         f.bare_refs()
             .contains(&format!("refs/heads/feat/merged {sha}"))
@@ -387,7 +437,7 @@ fn p31_merged_pr_backup_ref_leased_delete_restore_and_purge() {
     assert!(!f.repo_refs().contains(&bref1));
 
     // Real clean: fetches backup ref, records backup_refs row, deletes remote branch, keeps tag.
-    let (clean, _) = run_with_stubs(
+    let (clean, _) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id, "--yes", "-o", "json"],
         &[("STUB_GH_PR_LIST", &pr_json)],
@@ -419,7 +469,8 @@ fn p31_merged_pr_backup_ref_leased_delete_restore_and_purge() {
     );
 
     // `object restore`: pushes backup ref back to remote, marks restored, object active, deletes backup ref.
-    let (restored, _) = run_with_stubs(&lab, &["object", "restore", &id, "-o", "json"], &[], None);
+    let (restored, _) =
+        run_with_gh_stub(&lab, &["object", "restore", &id, "-o", "json"], &[], None);
     assert_eq!(restored.code, Some(0), "{}", restored.text());
     assert_eq!(lab.status(&id), "active");
     assert!(
@@ -440,7 +491,7 @@ fn p31_merged_pr_backup_ref_leased_delete_restore_and_purge() {
 
     // Clean a second time -> restore deleted the consumed git backup ref, so
     // the second clean pins `refs/brot/backup/<n>/1` again with a new held row.
-    let (clean2, _) = run_with_stubs(
+    let (clean2, _) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id, "--yes"],
         &[("STUB_GH_PR_LIST", &pr_json)],
@@ -460,7 +511,7 @@ fn p31_merged_pr_backup_ref_leased_delete_restore_and_purge() {
         &f.bare,
         &["update-ref", "refs/heads/feat/merged", &main_sha],
     );
-    let (occupied, _) = run_with_stubs(&lab, &["object", "restore", &id], &[], None);
+    let (occupied, _) = run_with_gh_stub(&lab, &["object", "restore", &id], &[], None);
     occupied.assert_code(5, "BROT507");
     assert_eq!(
         git(&f.bare, &["rev-parse", "refs/heads/feat/merged"]),
@@ -501,7 +552,7 @@ fn p31_post_merge_commits_on_remote_refuse_unmerged() {
     }])
     .to_string();
 
-    let (out, _) = run_with_stubs(
+    let (out, _) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id, "--yes"],
         &[("STUB_GH_PR_LIST", &pr_json)],
@@ -542,7 +593,7 @@ fn p31_closed_unmerged_pr_refuses_and_succeeds_on_override() {
     }])
     .to_string();
 
-    let (dry, _) = run_with_stubs(
+    let (dry, _) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id, "--dry-run", "-o", "json"],
         &[("STUB_GH_PR_LIST", &pr_json)],
@@ -556,7 +607,7 @@ fn p31_closed_unmerged_pr_refuses_and_succeeds_on_override() {
         "BROT504:pr-closed-unmerged"
     );
 
-    let (refused, _) = run_with_stubs(
+    let (refused, _) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id, "--yes", "-o", "json"],
         &[("STUB_GH_PR_LIST", &pr_json)],
@@ -568,7 +619,7 @@ fn p31_closed_unmerged_pr_refuses_and_succeeds_on_override() {
             .contains(&format!("refs/heads/feat/abandoned {sha}"))
     );
 
-    let (ok, _) = run_with_stubs(
+    let (ok, _) = run_with_gh_stub(
         &lab,
         &[
             "object",
@@ -589,7 +640,7 @@ fn p31_closed_unmerged_pr_refuses_and_succeeds_on_override() {
     assert!(!f.bare_refs().contains("refs/heads/feat/abandoned "));
 
     // Backup ref was still pinned so restore brings the abandoned WIP back.
-    let (restored, _) = run_with_stubs(&lab, &["object", "restore", &id], &[], None);
+    let (restored, _) = run_with_gh_stub(&lab, &["object", "restore", &id], &[], None);
     assert_eq!(restored.code, Some(0), "{}", restored.text());
     assert!(
         f.bare_refs()
@@ -626,7 +677,7 @@ fn p31_open_pr_refuses_pr_open_even_with_older_merged_pr_and_succeeds_on_overrid
     ])
     .to_string();
 
-    let (refused, _) = run_with_stubs(
+    let (refused, _) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id, "--yes"],
         &[("STUB_GH_PR_LIST", &pr_json)],
@@ -638,7 +689,7 @@ fn p31_open_pr_refuses_pr_open_even_with_older_merged_pr_and_succeeds_on_overrid
             .contains(&format!("refs/heads/feat/live {sha}"))
     );
 
-    let (ok, _) = run_with_stubs(
+    let (ok, _) = run_with_gh_stub(
         &lab,
         &[
             "object",
@@ -671,7 +722,7 @@ fn p31_no_pr_and_offline_gh_fail_safe_to_unmerged() {
     );
 
     // No PR found -> BROT504:unmerged.
-    let (empty, _) = run_with_stubs(
+    let (empty, _) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id, "--yes"],
         &[("STUB_GH_PR_LIST", "[]")],
@@ -684,7 +735,7 @@ fn p31_no_pr_and_offline_gh_fail_safe_to_unmerged() {
     );
 
     // Unauthenticated / offline `gh` -> fail-safe BROT504:unmerged with hint.
-    let (offline, _) = run_with_stubs(
+    let (offline, _) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id, "--yes"],
         &[
@@ -761,7 +812,7 @@ fn p31_moved_remote_sha_rejects_lease_cleanly_without_leaving_backup_ref() {
     }])
     .to_string();
 
-    let (out, _) = run_with_stubs(
+    let (out, _) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id, "--yes"],
         &[("STUB_GH_PR_LIST", &pr_json)],
@@ -813,7 +864,7 @@ fn p31_modes_hard_print_config_and_non_github_fallback() {
         "mergedAt": "2026-12-17T10:00:00Z"
     }])
     .to_string();
-    let (hard_out, _) = run_with_stubs(
+    let (hard_out, _) = run_with_gh_stub(
         &lab,
         &[
             "object", "clean", &id_hard, "--mode", "hard", "--yes", "-o", "json",
@@ -920,7 +971,7 @@ fn p31_modes_hard_print_config_and_non_github_fallback() {
     );
     assert_no_network_git(&p05::stub_calls(&ng_logs.git));
 
-    let (ng_refused, _) = run_with_stubs(
+    let (ng_refused, _) = run_with_gh_stub(
         &lab2,
         &["object", "clean", &ng_id, "--mode", "backup-ref", "--yes"],
         &[],
@@ -928,7 +979,7 @@ fn p31_modes_hard_print_config_and_non_github_fallback() {
     );
     ng_refused.assert_code(5, "BROT504:unmerged");
 
-    let (ng_ok, _) = run_with_stubs(
+    let (ng_ok, _) = run_with_gh_stub(
         &lab2,
         &[
             "object",
@@ -949,7 +1000,7 @@ fn p31_modes_hard_print_config_and_non_github_fallback() {
     assert_eq!(ng_ok.code, Some(0), "{}", ng_ok.text());
     assert!(!git(&non_gh_bare, &["for-each-ref"]).contains("refs/heads/feat/local-remote"));
 
-    let (ng_restore, _) = run_with_stubs(&lab2, &["object", "restore", &ng_id], &[], None);
+    let (ng_restore, _) = run_with_gh_stub(&lab2, &["object", "restore", &ng_id], &[], None);
     assert_eq!(ng_restore.code, Some(0), "{}", ng_restore.text());
     assert_eq!(
         git(&non_gh_bare, &["rev-parse", "refs/heads/feat/local-remote"]),
@@ -994,7 +1045,7 @@ fn p31_crash_recovery_before_and_after_remote_push() {
 
     // 1. Crash before effect_started_at (`after-claim`): doctor --fix releases back to active.
     let pr1 = pr_for(201, &sha1);
-    let (c1, _) = run_with_stubs(
+    let (c1, _) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id1, "--yes"],
         &[
@@ -1015,7 +1066,7 @@ fn p31_crash_recovery_before_and_after_remote_push() {
 
     // 2. Crash at `after-effect-started` (push did not run): doctor --fix probes ls-remote -> still present -> releases!
     let pr2 = pr_for(202, &sha2);
-    let (c2, _) = run_with_stubs(
+    let (c2, _) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id2, "--yes"],
         &[
@@ -1045,7 +1096,7 @@ fn p31_crash_recovery_before_and_after_remote_push() {
 
     // 3. Crash at `after-effect` (push succeeded, remote deleted!): doctor --fix probes ls-remote -> absent -> finishes cleaned & records backup_refs!
     let pr3 = pr_for(203, &sha3);
-    let (c3, _) = run_with_stubs(
+    let (c3, _) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id3, "--yes"],
         &[
@@ -1073,14 +1124,14 @@ fn p31_crash_recovery_before_and_after_remote_push() {
         "origin",
         "git@github.com:other/repo.git",
     ]);
-    let (repointed_restore, _) = run_with_stubs(&lab, &["object", "restore", &id3], &[], None);
+    let (repointed_restore, _) = run_with_gh_stub(&lab, &["object", "restore", &id3], &[], None);
     repointed_restore.assert_code(5, "BROT507");
     assert_eq!(lab.status(&id3), "cleaned");
     f.repo
         .git(&["remote", "set-url", "origin", "git@github.com:o/r.git"]);
 
     // And the backup ref recorded during crash recovery restores the branch cleanly!
-    let (r3, _) = run_with_stubs(&lab, &["object", "restore", &id3], &[], None);
+    let (r3, _) = run_with_gh_stub(&lab, &["object", "restore", &id3], &[], None);
     assert_eq!(r3.code, Some(0), "{}", r3.text());
     assert_eq!(lab.status(&id3), "active");
     assert!(

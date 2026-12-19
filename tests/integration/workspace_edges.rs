@@ -161,6 +161,6 @@ fn macos_ci_shards_cover_all_workspace_integration_binaries() {
     .collect();
     assert_eq!(
         binaries, expected,
-        "integration test binaries changed; update consolidated main.rs or .github/workflows/ci.yml test-macos shard flags"
+        "integration test binaries changed; update consolidated main.rs or .github/workflows/ci.yml test-linux / test-macos shard flags"
     );
 }
