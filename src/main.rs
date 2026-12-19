@@ -27,6 +27,7 @@ use bitrot_sanitation::locks::FileLocks;
 use bitrot_sanitation::mounts::SystemMounts;
 use bitrot_sanitation::paths::Dirs;
 use bitrot_sanitation::refresh::DeadlineForge;
+use bitrot_sanitation::skill_install::SystemSkillInstall;
 use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore, Unmigrated, latest_version};
 use bitrot_sanitation::trash::MacTrash;
 use bitrot_sanitation::{BUILD_INFO, config, crash, database_path, logging};
@@ -201,6 +202,7 @@ struct Parts {
     database_facts: Box<dyn Fn() -> DatabaseFacts>,
     files: ExportFiles,
     harness_config: HarnessConfigFiles,
+    skill_install: SystemSkillInstall,
     open_read_only: Box<dyn Fn() -> Result<UnmigratedStore, BrotError>>,
     signals: Signals,
     fs_at: SystemFsAt,
@@ -323,6 +325,7 @@ fn runtime_parts(
         });
     let harness_config =
         HarnessConfigFiles::from_env(|k| std::env::var_os(k)).with_workspace(env.cwd.clone());
+    let skill_install = SystemSkillInstall::from_env(|k| std::env::var_os(k), env.cwd.clone());
     Parts {
         env,
         // `gh` is killed by a signal or by the refresh deadline; only the
@@ -353,6 +356,7 @@ fn runtime_parts(
         database_facts,
         files: ExportFiles::new(db.as_deref()),
         harness_config,
+        skill_install,
         open_read_only,
         signals: signals.clone(),
         fs_at: SystemFsAt::new(),
@@ -545,6 +549,7 @@ impl Parts {
             open_unmigrated: self.open_unmigrated.as_ref(),
             database_facts: self.database_facts.as_ref(),
             harness_config: &self.harness_config,
+            skill_install: &self.skill_install,
             clean,
             prompt: self.prompt.as_ref(),
             open_read_only: self.open_read_only.as_ref(),

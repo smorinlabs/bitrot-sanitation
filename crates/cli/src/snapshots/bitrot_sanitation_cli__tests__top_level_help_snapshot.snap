@@ -15,6 +15,7 @@ Commands:
   doctor      Recompute statuses from the facts and report what is stale (`--fix` writes)
   config      Inspect and validate the effective configuration
   rule        Inspect built-in auto-capture, guard, and parser rules
+  skill       Read the built-in agent workflow guide and manage agent integration setup
   help        Print this message or the help of the given subcommand(s)
 
 Options:

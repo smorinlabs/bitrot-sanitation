@@ -2,7 +2,25 @@
 
 `brot` is modular: you always install the **`brot` CLI**, and then choose how deeply to connect it to your coding agents—**hooks + skill**, **hooks only**, **skill only**, or **CLI only**.
 
-`brot` never edits harness configuration files. All plugin manifests, hook declarations, and the `brot` skill live in the companion repository [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill).
+The agent workflow guide ships directly inside the `brot` binary (`brot skill view` and `brot skill list`), so upgrading `brot` automatically keeps agent instructions in sync. You can connect your harnesses either via **one-command CLI setup** (`brot skill install` — writes thin `SKILL.md` stubs and clean direct hooks where no plugin is installed, leaving Muse hooks to Muse's native plugin manager) or via the **companion plugin marketplace** ([`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill)). `brot doctor` and `brot hook` remain strictly read-only on harness config files; `brot skill install` detects existing plugins and skips them so hooks and skills are never double-installed.
+
+### Quick CLI setup (`brot skill install`)
+
+```sh
+brot skill status                    # inspect plugin vs. direct skill and hook status
+brot skill install --dry-run         # preview changes without writing anything
+brot skill install                   # install thin skill stubs + direct hooks (skips plugin-managed harnesses)
+brot skill install --skill-only      # install thin skill stubs only (no hooks)
+brot skill uninstall                 # remove direct brot-owned stubs and hooks (leaves plugins untouched)
+```
+
+Agents with only the CLI installed can read the same progressive-disclosure guide directly:
+
+```sh
+brot skill view                      # Layer 1 overview + live policy/DB/hook snapshot
+brot skill list                      # list Layer 2 topic slugs
+brot skill view cleanup              # drill into one static topic module
+```
 
 ---
 

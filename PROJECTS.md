@@ -1680,12 +1680,14 @@ brot object restore obj_4           # pushes backup ref back to origin if needed
 
 ### Tests & Tasks
 - [x] [P32-T00] Save plan (`docs/plans/2026-12-18-p32-skill-command.md`), register `P32` in `PROJECTS.md`, and spin up worktree `../bitrot-sanitation-p32`
-- [ ] [P32-T01] Build core skill catalog, embedded Layer 0 stub, Layer 1 overview (≤100 lines), and 7 Layer 2 topic modules in `crates/core/src/skill/`
-- [ ] [P32-T02] Implement `brot skill view` (live header + `--static` + `--all` + fail-open) and `brot skill list` (`ls`) with `-o table|json|jsonl|name`, `CAPABILITIES` `"cli-skill-guide"`, clap command-drift test, size-budget test, and snapshots
-- [ ] [P32-T03] Build `SkillInstallPort`, `FakeSkillInstallPort`, pure plugin-aware reconciliation & JSON hook patching in `crates/core/src/skill/install.rs`, and atomic OS adapter `src/skill_install.rs`
-- [ ] [P32-T04] Wire `brot skill status`, `brot skill install`, and `brot skill uninstall` with `"skill-setup"` capability, plugin-wins precedence, duplicate detection, Muse handoff, `--dry-run`/`--force`/`--yes`/`--no-input`, and integration tests
-- [ ] [P32-T05] Amend `D-16`/`FR-HOOK-17` in `docs/requirements.md`, update `docs/design.md`, `CONFORMANCE.md`, `docs/setup.md`, `README.md`, and verify `just all`
-- [ ] [P32-T06] Cut over `smorinlabs/bitrot-sanitation-skill` (worktree `../bitrot-sanitation-skill-p32`) to thin `SKILL.md` wrapper, remove `references/*.md`, bump `compat.toml` to `>=0.11.0, <0.12.0`, add template parity tests, and update plugin docs
+- [x] [P32-T01] Build core skill catalog, embedded Layer 0 stub, Layer 1 overview (≤100 lines), and 7 Layer 2 topic modules in `crates/core/src/skill/`
+- [x] [P32-T02] Implement `brot skill view` (live header + `--static` + `--all` + fail-open) and `brot skill list` (`ls`) with `-o table|json|jsonl|name`, `CAPABILITIES` `"cli-skill-guide"`, clap command-drift test, size-budget test, and snapshots
+- [x] [P32-T03] Build `SkillInstallPort`, `FakeSkillInstallPort`, pure plugin-aware reconciliation & JSON hook patching in `crates/core/src/skill/install.rs`, and atomic OS adapter `src/skill_install.rs`
+- [x] [P32-T04] Wire `brot skill status`, `brot skill install`, and `brot skill uninstall` with `"skill-setup"` capability, plugin-wins precedence, duplicate detection, Muse handoff, `--dry-run`/`--force`/`--yes`/`--no-input`, and integration tests
+- [x] [P32-T05] Amend `D-16`/`FR-HOOK-17` in `docs/requirements.md`, update `docs/design.md`, `CONFORMANCE.md`, `docs/setup.md`, `README.md`, and verify `just all`
+- [x] [P32-T06] Cut over `smorinlabs/bitrot-sanitation-skill` (worktree `../bitrot-sanitation-skill-p32`) to thin `SKILL.md` wrapper, remove `references/*.md`, bump `compat.toml` to `>=0.11.0, <0.12.0`, add template parity tests, and update plugin docs
+- [x] Regression Test Status
+      2026-12-18, macOS arm64: `make check`, `just all` (1,372 tests passed including clap command-drift test and 5 real-binary `cli_skill` tests, doctests, `cargo deny`, `no-tokio`), and cross-repo `bitrot-sanitation-skill` gate (`harness-kit gen --check`, `tests/hooks.py` with 108 corpus replays across 27 scenarios, `tests/parity.py` live CLI parity across all 5 templates, and 13/13 `tests/opencode.test.mjs` tests) all pass.
 
 ### Deliverable
 ```sh

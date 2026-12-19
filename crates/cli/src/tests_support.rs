@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bitrot_sanitation_core::fakes::{
     FakeCheckpoints, FakeForge, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun, FakeHarnessConfig,
-    FakeLiveness, FakeLocks, FakeSignals, FakeTrash, FixedClock, FixedTokens,
+    FakeLiveness, FakeLocks, FakeSignals, FakeSkillInstall, FakeTrash, FixedClock, FixedTokens,
 };
 use bitrot_sanitation_core::service::HostFacts;
 use bitrot_sanitation_core::store::{InMemoryStore, Store};
@@ -35,6 +35,8 @@ pub struct Harness {
     pub opens: std::cell::Cell<usize>,
     /// The harnesses' configuration, for `doctor`.
     pub harness_config: FakeHarnessConfig,
+    /// Harness skill/hook filesystem fake for `brot skill`.
+    pub skill_install: FakeSkillInstall,
     /// Check commands (design §11).
     pub command: bitrot_sanitation_core::fakes::FakeCommand,
     /// P05: argument-level git.
@@ -92,6 +94,7 @@ impl Harness {
             filesystem: Some("apfs".to_owned()),
             opens: std::cell::Cell::new(0),
             harness_config: FakeHarnessConfig::new(),
+            skill_install: FakeSkillInstall::default(),
             command: bitrot_sanitation_core::fakes::FakeCommand::new(),
             git_run: FakeGitRun::new(),
             forge_effects: FakeForgeEffects::new(),
@@ -197,6 +200,7 @@ impl Harness {
             open_unmigrated: &open_unmigrated,
             database_facts: &database_facts,
             harness_config: &self.harness_config,
+            skill_install: &self.skill_install,
             clean: &clean,
             prompt: &prompt,
             open_read_only: &open_read_only,
