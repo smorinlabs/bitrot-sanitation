@@ -47,8 +47,8 @@ jobs:
   # pass in ~6-10 s across every matrix cell).
   #
   # Linux shards 2-way (`p05` with slow tests vs `--lib --bins --test integration`).
-  # macOS shards 3-way (`integration`, `p05`, `unit`) so each shard compiles
-  # only its targets and runs in parallel (4 macOS runners total incl. lints).
+  # macOS shards 2-way (`integration` vs `--lib --bins --test p05`) so total
+  # concurrent macOS jobs stay at 3 (incl. lints) and avoid runner-pool queuing.
   # V7 bundled-SQLite linkage is checked against the debug binary tests build;
   # full --release builds run only on v* release tags or release dispatches.
   test-linux:
@@ -63,7 +63,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'push' && 0 || 2 }}
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
       - id: changes
         uses: ./.github/actions/check-code-changes
         with:
@@ -112,12 +112,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.filter != '' && '["diagnostic"]') || '["integration", "p05", "unit"]') }}
+        shard: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.filter != '' && '["diagnostic"]') || '["integration", "p05"]') }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'push' && 0 || 2 }}
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
       - id: changes
         uses: ./.github/actions/check-code-changes
         with:
@@ -168,7 +168,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'push' && 0 || 2 }}
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
       - id: changes
         uses: ./.github/actions/check-code-changes
         with:
@@ -203,7 +203,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'push' && 0 || 2 }}
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
       - id: changes
         uses: ./.github/actions/check-code-changes
         with:

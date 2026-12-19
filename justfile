@@ -57,7 +57,7 @@ msrv:
         rustup run "$tc" cargo check --workspace --all-targets --locked
     fi
 
-# Run the OS-appropriate CI nextest + doctest suite (optional shard: integration|p05 on Linux; integration|p05|unit on macOS)
+# Run the OS-appropriate CI nextest + doctest suite (optional shard: integration|p05)
 test-ci shard="":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -85,16 +85,13 @@ test-ci shard="":
                 cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --test integration
                 cargo test --workspace --doc --locked
             elif [ "$shard" = "p05" ]; then
-                cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --test p05
-            elif [ "$shard" = "unit" ]; then
-                cargo nextest run --workspace --locked --profile ci --test-threads 6 --no-tests=fail --lib --bins
+                cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --lib --bins --test p05
             elif [ -z "$shard" ]; then
                 cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --test integration
                 cargo test --workspace --doc --locked
-                cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --test p05
-                cargo nextest run --workspace --locked --profile ci --test-threads 6 --no-tests=fail --lib --bins
+                cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --lib --bins --test p05
             else
-                echo "Unknown macOS test shard: $shard (expected integration, p05, or unit)" >&2
+                echo "Unknown macOS test shard: $shard (expected integration or p05)" >&2
                 exit 2
             fi
             ;;
