@@ -32,7 +32,10 @@ use crate::ports::Ports;
 use crate::recognize::{DeleteRule, DeleteTarget};
 use crate::rules::CloseRuleAction;
 use crate::store::{StoreResult, StoreTx};
-use crate::types::{RawLocator, TypeRegistry};
+use crate::types::{
+    RawLocator, TypeRegistry, canonical_pr_url, local_branch_locator_key, pr_locator_key,
+    remote_branch_locator_key,
+};
 
 /// A resolved filesystem target whose deletion may close tracked `file`,
 /// `directory`, `worktree`, or tampered `quarantined` rows.
@@ -419,7 +422,7 @@ pub fn prepare(
                         &mut out.keys,
                         PreparedCloseKey {
                             type_key: "branch".to_owned(),
-                            key: format!("branch:{common_str}#{ref_name}"),
+                            key: local_branch_locator_key(common_str, ref_name),
                             rule_code: rule.close_code().to_owned(),
                             rule_id: rule.close_rule_id().to_owned(),
                             verified: CloseVerification::Verified,
@@ -446,12 +449,16 @@ pub fn prepare(
                     && let Ok(remote_url) = ports.git.remote_url(&common, remote)
                     && let Some(common_str) = common.to_str()
                 {
-                    let url = crate::types::strip_credentials(&remote_url);
                     push_close_key(
                         &mut out.keys,
                         PreparedCloseKey {
                             type_key: "branch".to_owned(),
-                            key: format!("branch:{common_str}#{ref_name}@{remote}={url}"),
+                            key: remote_branch_locator_key(
+                                common_str,
+                                ref_name,
+                                remote,
+                                &remote_url,
+                            ),
                             rule_code: rule.close_code().to_owned(),
                             rule_id: rule.close_rule_id().to_owned(),
                             verified: CloseVerification::Unverified,
@@ -477,7 +484,7 @@ pub fn prepare(
                     continue;
                 }
                 let resolved = if let Some(u) = url {
-                    Some(u.clone())
+                    canonical_pr_url(u).ok()
                 } else if let Some(n) = *number {
                     resolve_pr_number(n, repo.as_deref(), cwd.as_deref(), &mut common_for, ports)
                 } else {
@@ -488,7 +495,7 @@ pub fn prepare(
                         &mut out.keys,
                         PreparedCloseKey {
                             type_key: "pr".to_owned(),
-                            key: format!("pr:{u}"),
+                            key: pr_locator_key(&u),
                             rule_code: rule.close_code().to_owned(),
                             rule_id: rule.close_rule_id().to_owned(),
                             verified: CloseVerification::Unverified,
@@ -519,12 +526,16 @@ pub fn prepare(
                     && format!("{owner}/{repo}").eq_ignore_ascii_case(owner_repo)
                     && let Some(common_str) = common.to_str()
                 {
-                    let url = crate::types::strip_credentials(&remote_url);
                     push_close_key(
                         &mut out.keys,
                         PreparedCloseKey {
                             type_key: "branch".to_owned(),
-                            key: format!("branch:{common_str}#{ref_name}@origin={url}"),
+                            key: remote_branch_locator_key(
+                                common_str,
+                                ref_name,
+                                "origin",
+                                &remote_url,
+                            ),
                             rule_code: rule.close_code().to_owned(),
                             rule_id: rule.close_rule_id().to_owned(),
                             verified: CloseVerification::Unverified,
@@ -603,7 +614,7 @@ pub fn prepare(
                                 &mut out.keys,
                                 PreparedCloseKey {
                                     type_key: "branch".to_owned(),
-                                    key: format!("branch:{common_str}#{ref_name}"),
+                                    key: local_branch_locator_key(common_str, &ref_name),
                                     rule_code: rule_code.clone(),
                                     rule_id: rule_id.clone(),
                                     verified: CloseVerification::Verified,

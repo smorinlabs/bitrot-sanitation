@@ -1469,3 +1469,79 @@ mod evaluate {
         assert_eq!(e.code, ErrorCode::Usage);
     }
 }
+
+#[test]
+fn canonical_pr_url_equivalence_separation_and_api_fallback() {
+    // Equivalent web variants all fold to one canonical URL.
+    let expected = "https://github.com/octocat/hello-world/pull/42";
+    for raw in [
+        "https://github.com/octocat/hello-world/pull/42",
+        "HTTPS://GitHub.COM/OctoCat/Hello-World/pull/0042",
+        "http://www.github.com/OctoCat/Hello-World/pull/42/files?w=1#diff-1",
+        "https://www.github.com:443/OCTOCAT/HELLO-WORLD/pull/42/commits/abc123/",
+        "http://github.com:80/octocat/hello-world/pull/42#issuecomment-1",
+    ] {
+        assert_eq!(canonical_pr_url(raw).unwrap(), expected, "raw={raw}");
+        assert_eq!(
+            canonical_pr_url(&canonical_pr_url(raw).unwrap()).unwrap(),
+            expected,
+            "idempotent raw={raw}"
+        );
+    }
+
+    // Bracketed IPv6 default port stripping vs non-default port preservation.
+    assert_eq!(
+        canonical_pr_url("https://[::1]:443/Org/Repo/pull/7").unwrap(),
+        "https://[::1]/org/repo/pull/7"
+    );
+    assert_eq!(
+        canonical_pr_url("https://[::1]:8443/Org/Repo/pull/7").unwrap(),
+        "https://[::1]:8443/org/repo/pull/7"
+    );
+
+    // Distinct ports, hosts, or PR numbers stay separate.
+    let p8443 = canonical_pr_url("https://ghe.corp:8443/Org/Repo/pull/42").unwrap();
+    let p443 = canonical_pr_url("https://ghe.corp:443/Org/Repo/pull/42").unwrap();
+    let p80_on_https = canonical_pr_url("https://ghe.corp:80/Org/Repo/pull/42").unwrap();
+    assert_eq!(p8443, "https://ghe.corp:8443/org/repo/pull/42");
+    assert_eq!(p443, "https://ghe.corp/org/repo/pull/42");
+    assert_eq!(p80_on_https, "https://ghe.corp:80/org/repo/pull/42");
+    assert_ne!(p8443, p443);
+    assert_ne!(p80_on_https, p443);
+    assert_ne!(
+        canonical_pr_url("https://github.com/o/r/pull/42").unwrap(),
+        canonical_pr_url("https://github.com/o/r/pull/43").unwrap()
+    );
+
+    // API URLs are rejected by web-only `canonical_pr_url` and accepted by
+    // explicit `canonical_pr_url_or_api`.
+    let api_gh = "https://api.github.com/repos/OctoCat/Hello-World/pulls/042";
+    assert!(canonical_pr_url(api_gh).is_err());
+    assert_eq!(canonical_pr_url_or_api(api_gh).unwrap(), expected);
+
+    let api_ghes = "https://GHE.Corp:8443/api/v3/repos/Org/Repo/pulls/9";
+    assert!(canonical_pr_url(api_ghes).is_err());
+    assert_eq!(
+        canonical_pr_url_or_api(api_ghes).unwrap(),
+        "https://ghe.corp:8443/org/repo/pull/9"
+    );
+
+    // Key builder agreement.
+    assert_eq!(
+        pr_locator_key(expected),
+        "pr:https://github.com/octocat/hello-world/pull/42"
+    );
+    assert_eq!(
+        local_branch_locator_key("/r/.git", "refs/heads/feat"),
+        "branch:/r/.git#refs/heads/feat"
+    );
+    assert_eq!(
+        remote_branch_locator_key(
+            "/r/.git",
+            "refs/heads/feat",
+            "origin",
+            "https://user:secret@github.com/o/r.git"
+        ),
+        "branch:/r/.git#refs/heads/feat@origin=https://github.com/o/r.git"
+    );
+}

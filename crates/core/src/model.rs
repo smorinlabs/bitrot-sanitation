@@ -430,6 +430,9 @@ pub struct ObjectRow {
     pub commands: ObjectCommands,
     /// Auto-close provenance and bypass eval metadata (schema v10).
     pub close: CloseMetadata,
+    /// Monotonic mutation counter bumped on every object mutation and every
+    /// coalesced hook registration (schema v13), used by `reconcile` CAS guards.
+    pub revision: i64,
 }
 
 /// An object's stored commands (design §3.2 `objects.delete_command`,
@@ -506,8 +509,14 @@ pub struct RegistrationRow {
     pub source: Source,
     /// Hook event and rule, or argv.
     pub origin: String,
-    /// Time.
+    /// Time of first registration (preserved on coalesced hook repeats).
     pub created_at: String,
+    /// Number of times this registration was observed (`1` initially; incremented
+    /// on coalesced hook repeats, schema v13).
+    pub seen_count: i64,
+    /// Timestamp of the most recent coalesced observation, if seen more than once
+    /// (schema v13).
+    pub last_seen_at: Option<String>,
 }
 
 /// A stored session (design §3.2 `sessions`, the P02 subset).
@@ -712,6 +721,9 @@ pub struct HookEventRow {
     pub plugin_version: Option<String>,
     /// When the hook process received the event.
     pub received_at: String,
+    /// Exact-once delivery deduplication key for committed `ToolUsed` events
+    /// (`{harness}:{session}:{event}:{call_id}`), `None` otherwise (schema v13).
+    pub delivery_key: Option<String>,
 }
 
 /// A `quarantine_items` row, the `<n>` of design §9 "Identifiers": it names

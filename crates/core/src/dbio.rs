@@ -583,6 +583,602 @@ pub fn delete_plan(
     }
 }
 
+/// The `meta` key recording the summary of the v13 PR locator rekey migration,
+/// written only when migration 13 actually rekeyed, merged, or skipped rows.
+pub const REKEY_V13_META_KEY: &str = "rekey.v13";
+
+/// Summary of v13 PR locator rekeying and safe duplicate merging.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RekeyV13Report {
+    /// Non-colliding `pr` objects rewritten to canonical v13 keys.
+    pub rekeyed: usize,
+    /// Duplicate `pr` loser rows merged into the lowest-ID winner.
+    pub merged: usize,
+    /// Colliding `pr` groups skipped because a member was claimed, quarantined,
+    /// or held backup refs (reported by `brot doctor`).
+    pub skipped_collisions: usize,
+    /// `pr-merged-or-closed` blocker references rewritten to canonical v13 URLs.
+    pub blockers_updated: usize,
+}
+
+impl RekeyV13Report {
+    /// Whether no rows were rewritten, merged, or skipped.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.rekeyed == 0
+            && self.merged == 0
+            && self.skipped_collisions == 0
+            && self.blockers_updated == 0
+    }
+}
+
+/// Frozen v13 PR URL canonicalizer used by schema migration 13 and `db import`.
+///
+/// Kept self-contained from [`crate::types::canonical_pr_url`] so later
+/// canonicalizer changes never retroactively alter historical migration 13
+/// behavior.
+#[must_use]
+pub fn canonical_pr_url_v13(input: &str) -> Option<String> {
+    let s = input.trim();
+    let lower = s.to_ascii_lowercase();
+    let (rest, default_port) = if lower.starts_with("https://") {
+        (&s[8..], "443")
+    } else if lower.starts_with("http://") {
+        (&s[7..], "80")
+    } else {
+        return None;
+    };
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (raw_host, path) = rest.split_once('/')?;
+    if raw_host.is_empty() || raw_host.contains('@') || raw_host.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let host_lower = raw_host.to_ascii_lowercase();
+    let stripped = if host_lower.starts_with('[') {
+        let close = host_lower.find(']')?;
+        let host_part = &host_lower[..=close];
+        let after = &host_lower[close + 1..];
+        if after.is_empty() {
+            host_part
+        } else {
+            let port = after.strip_prefix(':')?;
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            if port == default_port {
+                host_part
+            } else {
+                &host_lower
+            }
+        }
+    } else if let Some((h, port)) = host_lower.rsplit_once(':') {
+        if h.is_empty() || port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        if port == default_port { h } else { &host_lower }
+    } else {
+        &host_lower
+    };
+    if stripped.is_empty() {
+        return None;
+    }
+    let host = if stripped == "www.github.com" {
+        "github.com"
+    } else {
+        stripped
+    };
+    let segs: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    match segs.as_slice() {
+        [owner, repo, "pull", n, ..]
+            if !owner.chars().any(char::is_whitespace)
+                && !repo.chars().any(char::is_whitespace) =>
+        {
+            let n: u64 = n.parse().ok().filter(|n| *n > 0)?;
+            Some(format!(
+                "https://{host}/{}/{}/pull/{n}",
+                owner.to_ascii_lowercase(),
+                repo.to_ascii_lowercase()
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Extract the canonical v13 PR URL for a stored `pr` object row from its
+/// `locator_key` (falling back to `locator_json["url"]`).
+#[must_use]
+pub fn pr_url_from_row_v13(locator_key: &str, locator_json: &str) -> Option<String> {
+    if let Some(raw) = locator_key.strip_prefix("pr:")
+        && let Some(canon) = canonical_pr_url_v13(raw)
+    {
+        return Some(canon);
+    }
+    let parsed: Value = serde_json::from_str(locator_json).ok()?;
+    let url = parsed.get("url")?.as_str()?;
+    canonical_pr_url_v13(url)
+}
+
+/// Canonical v13 `objects.locator_key` and `objects.locator_json` for a PR URL.
+#[must_use]
+pub fn pr_locator_pair_v13(canonical_url: &str) -> (String, String) {
+    let key = format!("pr:{canonical_url}");
+    let json = serde_json::json!({ "url": canonical_url }).to_string();
+    (key, json)
+}
+
+/// One `pr` object row participating in a v13 collision merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrMergeMember {
+    /// Object ID.
+    pub id: i64,
+    /// Lifecycle status text.
+    pub status: String,
+    /// `orphaned` flag.
+    pub orphaned: bool,
+    /// `needs_validation` flag.
+    pub needs_validation: bool,
+    /// `status_checked_at`.
+    pub status_checked_at: String,
+    /// `status_reason`.
+    pub status_reason: String,
+    /// `created_at`.
+    pub created_at: String,
+    /// `updated_at`.
+    pub updated_at: String,
+    /// `close_verified`.
+    pub close_verified: Option<String>,
+    /// `close_rule`.
+    pub close_rule: Option<String>,
+    /// `close_prior_status`.
+    pub close_prior_status: Option<String>,
+    /// `close_bypass`.
+    pub close_bypass: bool,
+    /// `revision`.
+    pub revision: i64,
+}
+
+/// Winning `objects` fields computed from merging a colliding PR group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedPrState {
+    /// Merged lifecycle status.
+    pub status: String,
+    /// Merged `orphaned` flag.
+    pub orphaned: bool,
+    /// Merged `needs_validation` flag.
+    pub needs_validation: bool,
+    /// Merged `status_checked_at`.
+    pub status_checked_at: String,
+    /// Merged `status_reason`.
+    pub status_reason: String,
+    /// Earliest `created_at` across all merged members.
+    pub created_at: String,
+    /// Latest `updated_at` across all merged members.
+    pub updated_at: String,
+    /// Preserved `close_verified` (only when merged status is terminal).
+    pub close_verified: Option<String>,
+    /// Preserved `close_rule` (only when merged status is terminal).
+    pub close_rule: Option<String>,
+    /// Preserved `close_prior_status` (only when merged status is terminal).
+    pub close_prior_status: Option<String>,
+    /// Preserved `close_bypass` (only when merged status is terminal).
+    pub close_bypass: bool,
+    /// Monotonic `revision` strictly greater than every merged member.
+    pub revision: i64,
+}
+
+/// Compute the winning `objects` state for a safe PR collision merge:
+/// `keep` > live (`blocked` when open blockers remain, else `ready` if all live
+/// members were `ready`, else `active`) > newest terminal (`cleaned`/`gone`,
+/// preserving its `close_*` metadata). Earliest `created_at` is kept;
+/// `needs_validation` clears if any member was already validated.
+#[must_use]
+pub fn merge_pr_members_v13(members: &[PrMergeMember], has_open_blockers: bool) -> MergedPrState {
+    debug_assert!(!members.is_empty());
+    let created_at = members
+        .iter()
+        .map(|m| m.created_at.as_str())
+        .min()
+        .unwrap_or("")
+        .to_owned();
+    let updated_at = members
+        .iter()
+        .map(|m| m.updated_at.as_str())
+        .max()
+        .unwrap_or("")
+        .to_owned();
+    let status_checked_at = members
+        .iter()
+        .map(|m| m.status_checked_at.as_str())
+        .max()
+        .unwrap_or("")
+        .to_owned();
+    let orphaned = members.iter().all(|m| m.orphaned);
+    let needs_validation = members.iter().all(|m| m.needs_validation);
+    let revision = members.iter().map(|m| m.revision).max().unwrap_or(0) + 1;
+
+    fn newest(iter: Vec<&PrMergeMember>) -> Option<&PrMergeMember> {
+        iter.into_iter()
+            .max_by(|a, b| a.updated_at.cmp(&b.updated_at).then(a.id.cmp(&b.id)))
+    }
+
+    let keeps: Vec<&PrMergeMember> = members.iter().filter(|m| m.status == "keep").collect();
+    if let Some(chosen) = newest(keeps) {
+        return MergedPrState {
+            status: "keep".to_owned(),
+            orphaned,
+            needs_validation,
+            status_checked_at,
+            status_reason: chosen.status_reason.clone(),
+            created_at,
+            updated_at,
+            close_verified: None,
+            close_rule: None,
+            close_prior_status: None,
+            close_bypass: false,
+            revision,
+        };
+    }
+
+    let live: Vec<&PrMergeMember> = members
+        .iter()
+        .filter(|m| matches!(m.status.as_str(), "active" | "blocked" | "ready"))
+        .collect();
+    if !live.is_empty() {
+        let (status, status_reason) = if has_open_blockers {
+            let blocked: Vec<&PrMergeMember> = live
+                .iter()
+                .copied()
+                .filter(|m| m.status == "blocked")
+                .collect();
+            let reason = newest(blocked)
+                .map_or_else(|| "open blocker".to_owned(), |m| m.status_reason.clone());
+            ("blocked".to_owned(), reason)
+        } else {
+            let all_ready = live.iter().all(|m| m.status == "ready");
+            let chosen = newest(live);
+            let reason = chosen.map_or_else(String::new, |m| m.status_reason.clone());
+            (
+                if all_ready { "ready" } else { "active" }.to_owned(),
+                reason,
+            )
+        };
+        return MergedPrState {
+            status,
+            orphaned,
+            needs_validation,
+            status_checked_at,
+            status_reason,
+            created_at,
+            updated_at,
+            close_verified: None,
+            close_rule: None,
+            close_prior_status: None,
+            close_bypass: false,
+            revision,
+        };
+    }
+
+    // All members are terminal (`cleaned` / `gone`); preserve the newest one's
+    // status, reason, and auto-close metadata verbatim.
+    let chosen = newest(members.iter().collect());
+    MergedPrState {
+        status: chosen.map_or_else(|| "cleaned".to_owned(), |m| m.status.clone()),
+        orphaned,
+        needs_validation,
+        status_checked_at,
+        status_reason: chosen.map_or_else(String::new, |m| m.status_reason.clone()),
+        created_at,
+        updated_at,
+        close_verified: chosen.and_then(|m| m.close_verified.clone()),
+        close_rule: chosen.and_then(|m| m.close_rule.clone()),
+        close_prior_status: chosen.and_then(|m| m.close_prior_status.clone()),
+        close_bypass: chosen.is_some_and(|m| m.close_bypass),
+        revision,
+    }
+}
+
+fn member_from_row(row: &Row) -> Option<PrMergeMember> {
+    Some(PrMergeMember {
+        id: int(row, "id")?,
+        status: text(row, "status")?.to_owned(),
+        orphaned: int(row, "orphaned").unwrap_or(0) != 0,
+        needs_validation: int(row, "needs_validation").unwrap_or(0) != 0,
+        status_checked_at: text(row, "status_checked_at")?.to_owned(),
+        status_reason: text(row, "status_reason")?.to_owned(),
+        created_at: text(row, "created_at")?.to_owned(),
+        updated_at: text(row, "updated_at")?.to_owned(),
+        close_verified: text(row, "close_verified").map(str::to_owned),
+        close_rule: text(row, "close_rule").map(str::to_owned),
+        close_prior_status: text(row, "close_prior_status").map(str::to_owned),
+        close_bypass: int(row, "close_bypass").unwrap_or(0) != 0,
+        revision: int(row, "revision").unwrap_or(0),
+    })
+}
+
+/// Apply the v13 PR locator canonicalization and safe duplicate merge in place
+/// on an exported [`Tables`] map (used by `db import` before `import_tables`).
+/// Idempotent: already-canonical tables are returned unchanged.
+pub fn rekey_v13_tables(tables: &mut Tables) -> RekeyV13Report {
+    let mut report = RekeyV13Report::default();
+
+    // Collect object IDs unsafe to merge automatically.
+    let mut protected: HashSet<i64> = HashSet::new();
+    for c in rows_of(tables, "clean_claims") {
+        if let Some(id) = int(c, "object_id") {
+            protected.insert(id);
+        }
+        if let Some(id) = int(c, "leader_id") {
+            protected.insert(id);
+        }
+    }
+    for q in rows_of(tables, "quarantine_items") {
+        if let Some(id) = int(q, "object_id") {
+            protected.insert(id);
+        }
+    }
+    for b in rows_of(tables, "backup_refs") {
+        if let Some(id) = int(b, "object_id") {
+            protected.insert(id);
+        }
+    }
+    for o in rows_of(tables, "objects") {
+        if matches!(text(o, "status"), Some("cleaning" | "quarantined"))
+            && let Some(id) = int(o, "id")
+        {
+            protected.insert(id);
+        }
+    }
+
+    // Group `pr` objects by their canonical v13 key.
+    let mut groups: BTreeMap<String, (String, Vec<usize>)> = BTreeMap::new();
+    for (idx, row) in rows_of(tables, "objects").iter().enumerate() {
+        if text(row, "type") != Some("pr") {
+            continue;
+        }
+        let (Some(_id), Some(key), Some(json)) = (
+            int(row, "id"),
+            text(row, "locator_key"),
+            text(row, "locator_json"),
+        ) else {
+            continue;
+        };
+        let Some(canon_url) = pr_url_from_row_v13(key, json) else {
+            continue;
+        };
+        let (canon_key, _) = pr_locator_pair_v13(&canon_url);
+        groups
+            .entry(canon_key)
+            .or_insert_with(|| (canon_url, Vec::new()))
+            .1
+            .push(idx);
+    }
+
+    let mut simple_rewrites: Vec<(usize, String, String)> = Vec::new();
+    let mut loser_to_winner: HashMap<i64, i64> = HashMap::new();
+    let mut winner_merges: BTreeMap<i64, (String, String, Vec<PrMergeMember>)> = BTreeMap::new();
+
+    if let Some(objects) = tables.get("objects") {
+        for (canon_key, (canon_url, mut indices)) in groups {
+            let (_, canon_json) = pr_locator_pair_v13(&canon_url);
+            if indices.len() == 1 {
+                let idx = indices[0];
+                let row = &objects[idx];
+                if text(row, "locator_key") != Some(canon_key.as_str())
+                    || text(row, "locator_json") != Some(canon_json.as_str())
+                {
+                    simple_rewrites.push((idx, canon_key, canon_json));
+                    report.rekeyed += 1;
+                }
+                continue;
+            }
+            indices.sort_by_key(|&i| int(&objects[i], "id").unwrap_or(i64::MAX));
+            let ids: Vec<i64> = indices
+                .iter()
+                .filter_map(|&i| int(&objects[i], "id"))
+                .collect();
+            if ids.len() != indices.len() || ids.iter().any(|id| protected.contains(id)) {
+                report.skipped_collisions += 1;
+                continue;
+            }
+            let members: Option<Vec<PrMergeMember>> = indices
+                .iter()
+                .map(|&i| member_from_row(&objects[i]))
+                .collect();
+            let Some(members) = members else {
+                report.skipped_collisions += 1;
+                continue;
+            };
+            let winner_id = ids[0];
+            for &loser_id in &ids[1..] {
+                loser_to_winner.insert(loser_id, winner_id);
+                report.merged += 1;
+            }
+            winner_merges.insert(winner_id, (canon_key, canon_json, members));
+        }
+    }
+
+    if let Some(objects) = tables.get_mut("objects") {
+        for (idx, canon_key, canon_json) in simple_rewrites {
+            objects[idx].insert("locator_key".to_owned(), Value::String(canon_key));
+            objects[idx].insert("locator_json".to_owned(), Value::String(canon_json));
+        }
+    }
+
+    if !loser_to_winner.is_empty() {
+        let remap = |id: i64| *loser_to_winner.get(&id).unwrap_or(&id);
+        let max_loser = loser_to_winner.keys().copied().max().unwrap_or(0);
+
+        for table in ["registrations", "notes", "action_log"] {
+            if let Some(rows) = tables.get_mut(table) {
+                for row in rows {
+                    if let Some(oid) = int(row, "object_id") {
+                        let mapped = remap(oid);
+                        if mapped != oid {
+                            row.insert("object_id".to_owned(), Value::from(mapped));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(blockers) = tables.get_mut("blockers") {
+            for row in blockers.iter_mut() {
+                if let Some(oid) = int(row, "object_id") {
+                    let mapped = remap(oid);
+                    if mapped != oid {
+                        row.insert("object_id".to_owned(), Value::from(mapped));
+                    }
+                }
+                if text(row, "condition") == Some("object-cleaned")
+                    && let Some(ref_str) = text(row, "reference")
+                    && let Ok(ref_id) = ref_str.parse::<ObjectId>()
+                    && let Some(&winner) = loser_to_winner.get(&ref_id.0)
+                {
+                    row.insert(
+                        "reference".to_owned(),
+                        Value::String(ObjectId(winner).to_string()),
+                    );
+                }
+            }
+            blockers.retain(|row| {
+                if text(row, "condition") != Some("object-cleaned") {
+                    return true;
+                }
+                let Some(oid) = int(row, "object_id") else {
+                    return true;
+                };
+                text(row, "reference")
+                    .and_then(|r| r.parse::<ObjectId>().ok())
+                    .is_none_or(|target| target.0 != oid)
+            });
+        }
+
+        if let Some(links) = tables.get_mut("object_links") {
+            let mut dedup: BTreeMap<(i64, i64, String), Row> = BTreeMap::new();
+            for mut row in std::mem::take(links) {
+                let (Some(src), Some(dst)) = (int(&row, "src"), int(&row, "dst")) else {
+                    continue;
+                };
+                let new_src = remap(src);
+                let new_dst = remap(dst);
+                if new_src == new_dst {
+                    continue;
+                }
+                row.insert("src".to_owned(), Value::from(new_src));
+                row.insert("dst".to_owned(), Value::from(new_dst));
+                let kind = text(&row, "kind").unwrap_or("depends_on").to_owned();
+                let key = (new_src, new_dst, kind);
+                match dedup.get(&key) {
+                    Some(existing)
+                        if text(existing, "created_at").unwrap_or("")
+                            <= text(&row, "created_at").unwrap_or("") => {}
+                    _ => {
+                        dedup.insert(key, row);
+                    }
+                }
+            }
+            *links = dedup.into_values().collect();
+        }
+
+        // Compute which winners still have open blockers after repointing & self-drop.
+        let winners_with_open_blockers: HashSet<i64> = rows_of(tables, "blockers")
+            .iter()
+            .filter(|b| text(b, "state") == Some("open"))
+            .filter_map(|b| int(b, "object_id"))
+            .collect();
+
+        if let Some(objects) = tables.get_mut("objects") {
+            objects
+                .retain(|row| int(row, "id").is_none_or(|id| !loser_to_winner.contains_key(&id)));
+            for row in objects.iter_mut() {
+                let Some(id) = int(row, "id") else {
+                    continue;
+                };
+                let Some((canon_key, canon_json, members)) = winner_merges.get(&id) else {
+                    continue;
+                };
+                let merged =
+                    merge_pr_members_v13(members, winners_with_open_blockers.contains(&id));
+                row.insert("locator_key".to_owned(), Value::String(canon_key.clone()));
+                row.insert("locator_json".to_owned(), Value::String(canon_json.clone()));
+                row.insert("status".to_owned(), Value::String(merged.status));
+                row.insert(
+                    "orphaned".to_owned(),
+                    Value::from(i64::from(merged.orphaned)),
+                );
+                row.insert(
+                    "needs_validation".to_owned(),
+                    Value::from(i64::from(merged.needs_validation)),
+                );
+                row.insert(
+                    "status_checked_at".to_owned(),
+                    Value::String(merged.status_checked_at),
+                );
+                row.insert(
+                    "status_reason".to_owned(),
+                    Value::String(merged.status_reason),
+                );
+                row.insert("created_at".to_owned(), Value::String(merged.created_at));
+                row.insert("updated_at".to_owned(), Value::String(merged.updated_at));
+                row.insert(
+                    "close_verified".to_owned(),
+                    merged.close_verified.map_or(Value::Null, Value::String),
+                );
+                row.insert(
+                    "close_rule".to_owned(),
+                    merged.close_rule.map_or(Value::Null, Value::String),
+                );
+                row.insert(
+                    "close_prior_status".to_owned(),
+                    merged.close_prior_status.map_or(Value::Null, Value::String),
+                );
+                row.insert(
+                    "close_bypass".to_owned(),
+                    Value::from(i64::from(merged.close_bypass)),
+                );
+                row.insert("revision".to_owned(), Value::from(merged.revision));
+            }
+        }
+
+        // Retire deleted loser object IDs via `id_floor.objects`.
+        let meta = tables.entry("meta".to_owned()).or_default();
+        let key_name = format!("{ID_FLOOR_PREFIX}objects");
+        if let Some(existing) = meta
+            .iter_mut()
+            .find(|r| text(r, "key") == Some(key_name.as_str()))
+        {
+            let cur = text(existing, "value")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0);
+            existing.insert(
+                "value".to_owned(),
+                Value::String(cur.max(max_loser).to_string()),
+            );
+        } else {
+            let mut floor_row = Row::new();
+            floor_row.insert("key".to_owned(), Value::String(key_name));
+            floor_row.insert("value".to_owned(), Value::String(max_loser.to_string()));
+            meta.push(floor_row);
+        }
+    }
+
+    // Rewrite `pr-merged-or-closed` blocker references to canonical v13 URLs.
+    if let Some(blockers) = tables.get_mut("blockers") {
+        for row in blockers {
+            if text(row, "condition") == Some("pr-merged-or-closed")
+                && let Some(ref_str) = text(row, "reference")
+                && let Some(canon) = canonical_pr_url_v13(ref_str)
+                && canon != ref_str
+            {
+                row.insert("reference".to_owned(), Value::String(canon));
+                report.blockers_updated += 1;
+            }
+        }
+    }
+
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

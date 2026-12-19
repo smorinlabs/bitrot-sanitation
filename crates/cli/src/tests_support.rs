@@ -1429,6 +1429,7 @@ fn hook_states(h: &Harness) {
             outcome,
             plugin_version: version.map(str::to_owned),
             received_at: at.to_owned(),
+            delivery_key: None,
         };
         for r in [
             row(
@@ -1598,6 +1599,7 @@ fn doctor_table_prints_no_control_characters() {
             outcome: HookOutcome::Ok,
             plugin_version: Some("0.4\u{1b}[31m".to_owned()),
             received_at: "2026-11-12T08:00:00.000Z".to_owned(),
+            delivery_key: None,
         })
         .map(|_| ())
     })

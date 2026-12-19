@@ -27,6 +27,7 @@ fn row(session: Option<SessionId>, event: &str, outcome: HookOutcome) -> HookEve
         outcome,
         plugin_version: None,
         received_at: "2026-11-14T09:00:00.000Z".to_owned(),
+        delivery_key: None,
     }
 }
 

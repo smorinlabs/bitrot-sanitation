@@ -639,14 +639,45 @@ impl HookHandler<'_> {
                 closes,
             };
         }
+        // Stage 1 in-event dedup: drop exact raw duplicates before git/FS
+        // canonicalization while preserving distinct origins.
+        let mut seen_raw = std::collections::HashSet::new();
+        let candidates: Vec<Candidate> = candidates
+            .into_iter()
+            .filter(|c| {
+                seen_raw.insert((
+                    c.type_key,
+                    c.raw.input.clone(),
+                    c.raw.cwd.clone(),
+                    c.raw.repo.clone(),
+                    c.origin(self.event_name),
+                ))
+            })
+            .collect();
         let exclusions = Exclusions::new(self.home, &rec_cfg.file_exclude_prefixes);
         let filtered = filter_candidates(candidates, self.svc.types, &self.svc.ports, &exclusions);
         match type_checked(filtered.accepted, &self.svc.ports) {
-            Ok((accepted, contradicted)) => HookFacts::Tool {
-                accepted,
-                contradicted,
-                closes,
-            },
+            Ok((accepted, contradicted)) => {
+                // Stage 2 in-event dedup: drop canonical duplicates produced
+                // by the same rule origin within one tool call (for example
+                // two URL forms of the same PR in one command's stdout).
+                let mut seen_canon = std::collections::HashSet::new();
+                let accepted: Vec<Accepted> = accepted
+                    .into_iter()
+                    .filter(|a| {
+                        seen_canon.insert((
+                            a.locator.type_key,
+                            a.locator.key.clone(),
+                            a.candidate.origin(self.event_name),
+                        ))
+                    })
+                    .collect();
+                HookFacts::Tool {
+                    accepted,
+                    contradicted,
+                    closes,
+                }
+            }
             Err(e) => HookFacts::Failed(e),
         }
     }

@@ -127,17 +127,18 @@ impl Services<'_> {
             .with_hint("run the import from an agent session or a terminal"));
         }
         let mut tables = dump.tables.clone();
-        let rows: BTreeMap<String, usize> = tables
-            .iter()
-            .filter(|(k, _)| k.as_str() != "meta")
-            .map(|(k, v)| (k.clone(), v.len()))
-            .collect();
         // Of `meta`, only the ID floors travel: the target keeps its identity.
         if let Some(meta) = tables.get_mut("meta") {
             meta.retain(|r| crate::dbio::id_floor(r).is_some());
         }
         let dropped = drop_check_commands(&mut tables);
         let dropped_ids: Vec<ObjectId> = dropped.iter().map(|(id, _)| *id).collect();
+        let rekey = crate::dbio::rekey_v13_tables(&mut tables);
+        let rows: BTreeMap<String, usize> = tables
+            .iter()
+            .filter(|(k, _)| k.as_str() != "meta")
+            .map(|(k, v)| (k.clone(), v.len()))
+            .collect();
         store::write(self.store, |tx| {
             let target = tx.snapshot()?;
             // An older export imports when no migration since changed a
@@ -159,23 +160,22 @@ impl Services<'_> {
             tx.import_tables(&tables)?;
             let now = self.now();
             let actor = self.actor(tx, caller, &now)?;
-            let action = self.log(
-                tx,
-                actor,
-                Action::Import,
-                None,
-                &json!({
-                    "exported_at": dump.exported_at,
-                    "source_machine_id": dump.machine_id,
-                    "source_brot_version": dump.brot_version,
-                    "rows": rows,
-                    "check_commands_dropped": dropped
-                        .iter()
-                        .map(|(id, argv)| json!({"object": id, "check_command": argv}))
-                        .collect::<Vec<_>>(),
-                }),
-                &now,
-            )?;
+            let mut detail = json!({
+                "exported_at": dump.exported_at,
+                "source_machine_id": dump.machine_id,
+                "source_brot_version": dump.brot_version,
+                "rows": rows,
+                "check_commands_dropped": dropped
+                    .iter()
+                    .map(|(id, argv)| json!({"object": id, "check_command": argv}))
+                    .collect::<Vec<_>>(),
+            });
+            if !rekey.is_empty()
+                && let Some(obj) = detail.as_object_mut()
+            {
+                obj.insert("rekey_v13".to_owned(), json!(rekey));
+            }
+            let action = self.log(tx, actor, Action::Import, None, &detail, &now)?;
             Ok(ImportReport {
                 rows: rows.clone(),
                 exported_at: dump.exported_at.clone(),

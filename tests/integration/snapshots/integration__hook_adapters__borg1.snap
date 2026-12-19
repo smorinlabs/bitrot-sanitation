@@ -1,11 +1,13 @@
 ---
 source: tests/integration/hook_adapters.rs
+assertion_line: 894
 expression: snapshot(&c)
 ---
 {
   "PostToolUse.bash-failed.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_borg1_05",
       "cwd": "/Users/USER/src/demo",
       "harness": "borg1",
       "kind": {
@@ -27,6 +29,7 @@ expression: snapshot(&c)
   "PostToolUse.bash-legacy-failed.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_borg1_06",
       "cwd": "/Users/USER/src/demo",
       "harness": "borg1",
       "kind": {
@@ -48,6 +51,7 @@ expression: snapshot(&c)
   "PostToolUse.bash-pr-create.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_borg1_04",
       "cwd": "/Users/USER/src/demo",
       "harness": "borg1",
       "kind": {
@@ -69,6 +73,7 @@ expression: snapshot(&c)
   "PostToolUse.bash-worktree.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_borg1_03",
       "cwd": "/Users/USER/src/demo",
       "harness": "borg1",
       "kind": {
@@ -100,6 +105,7 @@ expression: snapshot(&c)
   "PostToolUse.write-create.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_borg1_07",
       "cwd": "/Users/USER/src/demo",
       "harness": "borg1",
       "kind": {
@@ -122,6 +128,7 @@ expression: snapshot(&c)
   "PostToolUse.write-legacy.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_borg1_09",
       "cwd": "/Users/USER/src/demo",
       "harness": "borg1",
       "kind": {
@@ -144,6 +151,7 @@ expression: snapshot(&c)
   "PostToolUse.write-overwrite.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_borg1_08",
       "cwd": "/Users/USER/src/demo",
       "harness": "borg1",
       "kind": {

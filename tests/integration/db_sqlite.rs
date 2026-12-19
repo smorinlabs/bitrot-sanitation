@@ -17,15 +17,15 @@ const SEED: &str = r#"
 INSERT INTO sessions VALUES (1,'claude-code','s-1','/w','startup','/t.jsonl',4242,'2026-11-01T00:00:00.000Z','active','2026-11-01T00:00:01.000Z',NULL,'2026-11-01T00:00:00.000Z',NULL,'2026-11-01T00:00:02.000Z','2026-11-01T00:00:03.000Z');
 INSERT INTO sessions VALUES (2,'codex','t-2',NULL,'fork',NULL,NULL,NULL,'presumed-dead',NULL,'gone','2026-11-01T00:00:00.000Z','2026-11-02T00:00:00.000Z',NULL,NULL);
 INSERT INTO session_links VALUES (2,1,'forked_from','hook','codex.session_meta.forked_from_id','2026-11-01T00:00:00.000Z');
-INSERT INTO objects VALUES (1,'file',NULL,'/w/a','{"path":"/w/a"}','cleaned',0,0,'2026-11-01T00:00:00.000Z','marked cleaned',NULL,NULL,NULL,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z','verified','X301','keep',1);
-INSERT INTO objects VALUES (2,'cloud','run.service','gcp/p/r/s','{}','active',1,1,'2026-11-01T00:00:00.000Z','registered','["gcloud","run","services","delete","s"]','["gcloud","run","services","describe","s"]',30000,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z',NULL,NULL,NULL,0);
-INSERT INTO registrations VALUES (1,1,1,'agent','argv:brot object register a','2026-11-01T00:00:00.000Z');
+INSERT INTO objects VALUES (1,'file',NULL,'/w/a','{"path":"/w/a"}','cleaned',0,0,'2026-11-01T00:00:00.000Z','marked cleaned',NULL,NULL,NULL,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z','verified','X301','keep',1,0);
+INSERT INTO objects VALUES (2,'cloud','run.service','gcp/p/r/s','{}','active',1,1,'2026-11-01T00:00:00.000Z','registered','["gcloud","run","services","delete","s"]','["gcloud","run","services","describe","s"]',30000,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z',NULL,NULL,NULL,0,0);
+INSERT INTO registrations VALUES (1,1,1,'agent','argv:brot object register a','2026-11-01T00:00:00.000Z',1,NULL);
 INSERT INTO notes VALUES (7,1,1,'a note','2026-11-01T00:00:00.000Z');
 INSERT INTO object_links VALUES (2,1,'depends_on','2026-11-01T00:00:00.000Z');
 INSERT INTO blockers VALUES (1,2,'checked','object-cleaned','obj_1',NULL,'satisfied','true','2026-11-01T00:00:00.000Z',1,NULL,NULL,'2026-11-01T00:00:00.000Z',NULL);
 INSERT INTO quarantine_items (id, object_id, original_path, quarantine_path, method, state, created_at, moved_at, closed_at, attempt_token, area_id, capture_started_at, verified_at, destroy_started_at, restore_started_at, size_bytes) VALUES (1,1,'/w/a','/q/a','rename','purged','2026-11-01T00:00:00.000Z','2026-11-01T00:00:01.000Z','2026-11-02T00:00:00.000Z','tok-1','area-1','2026-11-01T00:00:00.500Z','2026-11-01T00:00:00.900Z','2026-11-01T00:00:01.500Z',NULL,4096);
 INSERT INTO clean_claims VALUES (2,2,'active','registered',1,'quarantine','refs/brot/backup/2/1','2026-11-01T00:00:00.700Z','2026-11-01T00:00:00.000Z');
-INSERT INTO hook_events VALUES (1,1,'claude-code','SessionStart','ok','0.4.0','2026-11-01T00:00:00.000Z');
+INSERT INTO hook_events VALUES (1,1,'claude-code','SessionStart','ok','0.4.0','2026-11-01T00:00:00.000Z',NULL);
 INSERT INTO action_log VALUES (1,'2026-11-01T00:00:00.000Z','register',1,1,'claude-code','agent','h','m','u','0.3.0','{"x":1.5}');
 INSERT INTO action_log VALUES (2,'2026-11-01T00:00:00.000Z','doctor',NULL,NULL,NULL,'human','h','m','u','0.3.0','{}');
 "#;
@@ -80,7 +80,7 @@ fn snapshot_covers_exactly_the_schema_tables() {
         .unwrap();
     let snap = store::read(&store, |r| r.snapshot()).unwrap();
     assert_eq!(snap.tables.keys().cloned().collect::<Vec<_>>(), schema);
-    assert_eq!(snap.schema_version, 12);
+    assert_eq!(snap.schema_version, 13);
     let s = &snap.tables["sessions"][0];
     assert_eq!(s["harness_pid"], 4242);
     assert_eq!(snap.tables["objects"][1]["check_timeout_ms"], 30000);

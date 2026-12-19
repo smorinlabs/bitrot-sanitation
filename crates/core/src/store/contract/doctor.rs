@@ -176,6 +176,7 @@ fn report_only_appends_one_action_and_nothing_else(store: &dyn Store) {
             outcome: HookOutcome::Error,
             plugin_version: Some("0.4.0".to_owned()),
             received_at: "2026-11-14T08:59:00.000Z".to_owned(),
+            delivery_key: None,
         })
         .map(|_| ())
     })

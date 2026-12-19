@@ -158,6 +158,26 @@ impl HookReport {
     }
 }
 
+/// Construct an injective exact-once delivery key for committed `ToolUsed`
+/// events that carry a tool-call identifier (schema v13).
+///
+/// Pre-tool events never get a delivery key (guards must always evaluate live
+/// state, and `PreToolUse`/`PostToolUse` share the same `tool_use_id`).
+fn delivery_key(event: &HookEvent, bounded_event: &str) -> Option<String> {
+    if !matches!(event.kind, super::event::EventKind::ToolUsed { .. }) {
+        return None;
+    }
+    let call_id = event.call_id.as_deref()?;
+    serde_json::to_string(&[
+        event.harness.as_str(),
+        event.session.as_str(),
+        event.subagent.as_deref().unwrap_or(""),
+        bounded_event,
+        call_id,
+    ])
+    .ok()
+}
+
 /// Parse, dispatch, and record one event. Never fails: every failure is in
 /// the report. `store` is `None` when the facade found no usable database
 /// (missing, behind, locked at open); the event is then parsed and
@@ -167,14 +187,16 @@ pub fn handle<D: HookDispatcher>(
     dispatcher: &D,
     req: &HookRequest<'_>,
 ) -> HookReport {
-    let row = |outcome, session| HookEventRow {
+    let bounded_event = bounded(req.event, MAX_NAME);
+    let row = |outcome, session, key| HookEventRow {
         id: None,
         session_id: session,
         harness: req.harness,
-        event: bounded(req.event, MAX_NAME),
+        event: bounded_event.clone(),
         outcome,
         plugin_version: req.plugin_version.clone(),
         received_at: req.received_at.clone(),
+        delivery_key: key,
     };
     let mut report = HookReport {
         outcome: HookOutcome::Ok,
@@ -201,24 +223,63 @@ pub fn handle<D: HookDispatcher>(
         return report;
     };
     let Some(event) = event else {
-        match crate::store::write(store, |tx| tx.insert_hook_event(&row(report.outcome, None))) {
+        match crate::store::write(store, |tx| {
+            tx.insert_hook_event(&row(report.outcome, None, None))
+        }) {
             Ok(_) => report.recorded = true,
             Err(e) => report.problem = Some(not_recorded(report.problem.take(), e.code)),
         }
         return report;
     };
 
+    // Fast read-only duplicate delivery pre-check: skips `gather` (git/FS I/O)
+    // completely when this exact tool-call delivery was already committed.
+    let key = delivery_key(&event, &bounded_event);
+    let actor_session_key = event.subagent.as_deref().unwrap_or(&event.session);
+    if let Some(ref k) = key
+        && crate::store::read(store, |r| r.has_delivery_key(k)).unwrap_or(false)
+    {
+        report.outcome = HookOutcome::Ignored;
+        report.ignored = Some(IgnoreReason::DuplicateDelivery);
+        match crate::store::write(store, |tx| {
+            let sid = tx
+                .session_by_harness(event.harness, actor_session_key)?
+                .map(|s| s.id);
+            tx.insert_hook_event(&row(HookOutcome::Ignored, sid, None))
+        }) {
+            Ok(_) => report.recorded = true,
+            Err(e) => report.problem = Some(not_recorded(None, e.code)),
+        }
+        return report;
+    }
+
     let facts = dispatcher.gather(&event);
     let mut applied_ran = false;
     let result = crate::store::write(store, |tx| {
         applied_ran = true;
+        // Atomic re-check inside `BEGIN IMMEDIATE` so concurrent duplicate
+        // deliveries never both apply side effects.
+        if let Some(ref k) = key
+            && tx.has_delivery_key(k)?
+        {
+            let sid = tx
+                .session_by_harness(event.harness, actor_session_key)?
+                .map(|s| s.id);
+            tx.insert_hook_event(&row(HookOutcome::Ignored, sid, None))?;
+            return Ok(Applied {
+                session: sid,
+                ignored: Some(IgnoreReason::DuplicateDelivery),
+                ..Applied::default()
+            });
+        }
         let applied = dispatcher.apply(tx, &event, &facts, &req.received_at)?;
         let outcome = if applied.ignored.is_some() {
             HookOutcome::Ignored
         } else {
             HookOutcome::Ok
         };
-        tx.insert_hook_event(&row(outcome, applied.session))?;
+        let persisted_key = (outcome == HookOutcome::Ok).then(|| key.clone()).flatten();
+        tx.insert_hook_event(&row(outcome, applied.session, persisted_key))?;
         Ok(applied)
     });
     match result {
@@ -241,7 +302,7 @@ pub fn handle<D: HookDispatcher>(
                 e.code
             ));
             if crate::store::write(store, |tx| {
-                tx.insert_hook_event(&row(HookOutcome::Error, None))
+                tx.insert_hook_event(&row(HookOutcome::Error, None, None))
             })
             .is_ok()
             {

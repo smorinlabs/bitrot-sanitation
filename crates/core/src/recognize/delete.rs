@@ -1812,6 +1812,7 @@ fn parse_gh_pr_target(
     out: &mut Vec<DeleteTarget>,
 ) {
     let mut repo: Option<String> = None;
+    let mut repo_unresolvable = false;
     let mut delete_branch = !require_delete_branch;
     let mut auto_queue_only = false;
     let mut positional: Vec<&str> = Vec::new();
@@ -1830,10 +1831,16 @@ fn parse_gh_pr_target(
         if options && a.starts_with('-') && a != "-" {
             match a {
                 "-R" | "--repo" => {
-                    repo = rest
-                        .get(i + 1)
-                        .and_then(Option::as_deref)
-                        .map(str::to_owned);
+                    match rest.get(i + 1).and_then(Option::as_deref) {
+                        Some(val) if !val.is_empty() => {
+                            repo = Some(val.to_owned());
+                            repo_unresolvable = false;
+                        }
+                        _ => {
+                            repo = None;
+                            repo_unresolvable = true;
+                        }
+                    }
                     i += 2;
                 }
                 "-c"
@@ -1865,7 +1872,19 @@ fn parse_gh_pr_target(
                     i += 1;
                 }
                 _ if a.starts_with("--repo=") => {
-                    repo = Some(a["--repo=".len()..].to_owned());
+                    let val = &a["--repo=".len()..];
+                    if val.is_empty() {
+                        repo = None;
+                        repo_unresolvable = true;
+                    } else {
+                        repo = Some(val.to_owned());
+                        repo_unresolvable = false;
+                    }
+                    i += 1;
+                }
+                _ if a.starts_with("-R") && a.len() > 2 => {
+                    repo = Some(a[2..].to_owned());
+                    repo_unresolvable = false;
                     i += 1;
                 }
                 _ => i += 1,
@@ -1890,7 +1909,8 @@ fn parse_gh_pr_target(
             cwd: cwd.map(Path::to_path_buf),
             rule,
         });
-    } else if let Ok(number) = target.trim_start_matches('#').parse::<u64>()
+    } else if !repo_unresolvable
+        && let Ok(number) = target.trim_start_matches('#').parse::<u64>()
         && number > 0
     {
         out.push(DeleteTarget::Pr {
@@ -2011,13 +2031,15 @@ fn parse_gh_api_delete_ref(
     {
         let repo_lc = owner_repo.to_ascii_lowercase();
         let host = hostname.as_deref().unwrap_or("github.com");
-        out.push(DeleteTarget::Pr {
-            url: Some(format!("https://{host}/{repo_lc}/pull/{number}")),
-            number: Some(number),
-            repo: Some(repo_lc),
-            cwd: cwd.map(Path::to_path_buf),
-            rule: DeleteRule::GhApiPrClose,
-        });
+        if let Ok(url) = canonical_pr_url(&format!("https://{host}/{repo_lc}/pull/{number}")) {
+            out.push(DeleteTarget::Pr {
+                url: Some(url),
+                number: Some(number),
+                repo: Some(repo_lc),
+                cwd: cwd.map(Path::to_path_buf),
+                rule: DeleteRule::GhApiPrClose,
+            });
+        }
     }
 }
 

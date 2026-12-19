@@ -1336,6 +1336,23 @@ fn object_check(
     {
         notes.push(format!("{} changes, but a pinned object stays keep", b.id));
     }
+    if o.type_key == "pr" {
+        let raw_url = display_locator(&o.locator_key);
+        match crate::types::canonical_pr_url(raw_url) {
+            Ok(canon) => {
+                let expected = crate::types::pr_locator_key(&canon);
+                if o.locator_key != expected {
+                    notes.push(format!(
+                        "non-canonical PR locator key (expected {expected}); likely a skipped \
+                         claimed collision during migration v13 or a manual edit"
+                    ));
+                }
+            }
+            Err(_) => {
+                notes.push("malformed PR locator key; cannot canonicalize URL".to_owned());
+            }
+        }
+    }
     let fix_recommended = !changes.is_empty();
     ObjectCheck {
         id: o.id,

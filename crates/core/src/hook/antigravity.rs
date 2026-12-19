@@ -96,12 +96,16 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
             Err(reason) => return Ok(Ignored::parsed(reason)),
         },
     };
+    let call_id = matches!(kind, EventKind::ToolUsed { .. })
+        .then(|| json::opt_call_id(&v, "/toolCall/id"))
+        .flatten();
     Ok(Parsed::Event(HookEvent {
         harness: Harness::Antigravity,
         session,
         subagent,
         cwd,
         transcript: path_at(&v, "/transcriptPath"),
+        call_id,
         kind,
     }))
 }
@@ -304,6 +308,7 @@ mod tests {
                 subagent: None,
                 cwd: Some(PathBuf::from("/w/cwd")),
                 transcript: Some(PathBuf::from("/t/log.jsonl")),
+                call_id: None,
                 kind: EventKind::SessionStart {
                     source: StartSource::Startup,
                     forked_from: None,
@@ -349,6 +354,7 @@ mod tests {
                 subagent: None,
                 cwd: Some(PathBuf::from("/w/ws")),
                 transcript: None,
+                call_id: Some("t1".to_owned()),
                 kind: EventKind::ToolUsed {
                     tool: ToolUse::Shell {
                         command: "git branch feat".to_owned(),
@@ -491,6 +497,7 @@ mod tests {
                 subagent: None,
                 cwd: Some(PathBuf::from("/w")),
                 transcript: None,
+                call_id: None,
                 kind: EventKind::ExecutionEnded {
                     reason: "NO_TOOL_CALL".to_owned(),
                 },

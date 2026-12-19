@@ -1,13 +1,16 @@
 //! SQLite halves of the export, import, and prune primitives, and the
 //! production [`DumpFiles`] (NFR-STO-4, 7).
 
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use std::io::{Read, Write};
 
 use bitrot_sanitation_core::dbio::{
-    ID_FLOOR_PREFIX, ID_TABLES, MAX_ID, PRUNE_IN_PROGRESS, Row, Snapshot, TABLES, Tables, id_floor,
+    ID_FLOOR_PREFIX, ID_TABLES, MAX_ID, PRUNE_IN_PROGRESS, PrMergeMember, REKEY_V13_META_KEY,
+    RekeyV13Report, Row, Snapshot, TABLES, Tables, canonical_pr_url_v13, id_floor,
+    merge_pr_members_v13, pr_locator_pair_v13, pr_url_from_row_v13,
 };
 use bitrot_sanitation_core::model::ObjectId;
 use bitrot_sanitation_core::ports::DumpFiles;
@@ -275,6 +278,296 @@ pub(crate) fn prune_objects(conn: &Connection, ids: &[ObjectId]) -> StoreResult<
     // anything here or after it fails.
     let cleared = set_key(false);
     deleted.and(cleared)
+}
+
+/// Schema migration 13 hook: rekey legacy `pr` locators to the frozen v13
+/// canonical format, merge safe duplicate PRs into the lowest ID while
+/// preserving provenance and retiring deleted IDs, and canonicalize
+/// `pr-merged-or-closed` blocker references.
+pub(crate) fn rekey_v13_sqlite(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration::HookResult {
+    let mut report = RekeyV13Report::default();
+
+    struct PrRow {
+        locator_key: String,
+        locator_json: String,
+        member: PrMergeMember,
+    }
+
+    let pr_rows: Vec<PrRow> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, locator_key, locator_json, status, orphaned, needs_validation, \
+             status_checked_at, status_reason, created_at, updated_at, \
+             close_verified, close_rule, close_prior_status, close_bypass, revision \
+             FROM objects WHERE type = 'pr' ORDER BY id",
+        )?;
+        let iter = stmt.query_map([], |r| {
+            Ok(PrRow {
+                locator_key: r.get(1)?,
+                locator_json: r.get(2)?,
+                member: PrMergeMember {
+                    id: r.get(0)?,
+                    status: r.get(3)?,
+                    orphaned: r.get::<_, i64>(4)? != 0,
+                    needs_validation: r.get::<_, i64>(5)? != 0,
+                    status_checked_at: r.get(6)?,
+                    status_reason: r.get(7)?,
+                    created_at: r.get(8)?,
+                    updated_at: r.get(9)?,
+                    close_verified: r.get(10)?,
+                    close_rule: r.get(11)?,
+                    close_prior_status: r.get(12)?,
+                    close_bypass: r.get::<_, i64>(13)? != 0,
+                    revision: r.get(14)?,
+                },
+            })
+        })?;
+        iter.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut groups: BTreeMap<String, (String, Vec<usize>)> = BTreeMap::new();
+    for (idx, row) in pr_rows.iter().enumerate() {
+        if let Some(canon_url) = pr_url_from_row_v13(&row.locator_key, &row.locator_json) {
+            let (canon_key, _) = pr_locator_pair_v13(&canon_url);
+            groups
+                .entry(canon_key)
+                .or_insert_with(|| (canon_url, Vec::new()))
+                .1
+                .push(idx);
+        }
+    }
+
+    let has_collisions = groups.values().any(|(_, idxs)| idxs.len() > 1);
+    let mut protected: HashSet<i64> = HashSet::new();
+    if has_collisions {
+        let mut stmt = tx.prepare(
+            "SELECT object_id FROM clean_claims \
+             UNION SELECT leader_id FROM clean_claims \
+             UNION SELECT object_id FROM quarantine_items \
+             UNION SELECT object_id FROM backup_refs",
+        )?;
+        for id in stmt.query_map([], |r| r.get::<_, i64>(0))? {
+            protected.insert(id?);
+        }
+        for row in &pr_rows {
+            if matches!(row.member.status.as_str(), "cleaning" | "quarantined") {
+                protected.insert(row.member.id);
+            }
+        }
+    }
+
+    let mut simple_rewrites: Vec<(i64, String, String)> = Vec::new();
+    let mut loser_to_winner: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut winner_merges: BTreeMap<i64, (String, String, Vec<PrMergeMember>)> = BTreeMap::new();
+
+    for (canon_key, (canon_url, indices)) in groups {
+        let (_, canon_json) = pr_locator_pair_v13(&canon_url);
+        if indices.len() == 1 {
+            let row = &pr_rows[indices[0]];
+            if row.locator_key != canon_key || row.locator_json != canon_json {
+                simple_rewrites.push((row.member.id, canon_key, canon_json));
+                report.rekeyed += 1;
+            }
+            continue;
+        }
+        let ids: Vec<i64> = indices.iter().map(|&i| pr_rows[i].member.id).collect();
+        if ids.iter().any(|id| protected.contains(id)) {
+            report.skipped_collisions += 1;
+            continue;
+        }
+        let winner_id = ids[0];
+        for &loser_id in &ids[1..] {
+            loser_to_winner.insert(loser_id, winner_id);
+            report.merged += 1;
+        }
+        let members: Vec<PrMergeMember> =
+            indices.iter().map(|&i| pr_rows[i].member.clone()).collect();
+        winner_merges.insert(winner_id, (canon_key, canon_json, members));
+    }
+
+    for (id, canon_key, canon_json) in simple_rewrites {
+        tx.execute(
+            "UPDATE objects SET locator_key = ?2, locator_json = ?3 WHERE id = ?1",
+            rusqlite::params![id, canon_key, canon_json],
+        )?;
+    }
+
+    if !loser_to_winner.is_empty() {
+        let max_loser = loser_to_winner.keys().copied().max().unwrap_or(0);
+        let touching: HashSet<i64> = loser_to_winner
+            .keys()
+            .copied()
+            .chain(winner_merges.keys().copied())
+            .collect();
+        let remap = |id: i64| *loser_to_winner.get(&id).unwrap_or(&id);
+
+        // Temporarily lift `action_log_no_update` inside the migration
+        // transaction so merged loser history stays attached to the winner.
+        tx.execute_batch("DROP TRIGGER action_log_no_update;")?;
+        for (&loser, &winner) in &loser_to_winner {
+            let winner_ref = ObjectId(winner).to_string();
+            let loser_ref = ObjectId(loser).to_string();
+            tx.execute(
+                "UPDATE registrations SET object_id = ?1 WHERE object_id = ?2",
+                rusqlite::params![winner, loser],
+            )?;
+            tx.execute(
+                "UPDATE notes SET object_id = ?1 WHERE object_id = ?2",
+                rusqlite::params![winner, loser],
+            )?;
+            tx.execute(
+                "UPDATE blockers SET object_id = ?1 WHERE object_id = ?2",
+                rusqlite::params![winner, loser],
+            )?;
+            tx.execute(
+                "UPDATE blockers SET reference = ?1 \
+                 WHERE condition = 'object-cleaned' AND reference = ?2",
+                rusqlite::params![winner_ref, loser_ref],
+            )?;
+            tx.execute(
+                "UPDATE action_log SET object_id = ?1 WHERE object_id = ?2",
+                rusqlite::params![winner, loser],
+            )?;
+        }
+        tx.execute_batch(
+            "CREATE TRIGGER action_log_no_update BEFORE UPDATE ON action_log\n  \
+             BEGIN SELECT RAISE(ABORT, 'action_log is append-only'); END;",
+        )?;
+
+        for &winner in winner_merges.keys() {
+            let winner_ref = ObjectId(winner).to_string();
+            tx.execute(
+                "DELETE FROM blockers \
+                 WHERE object_id = ?1 AND condition = 'object-cleaned' AND reference = ?2",
+                rusqlite::params![winner, winner_ref],
+            )?;
+        }
+
+        // Rebuild all `object_links` touching any merged winner/loser: drops
+        // self-links and deduplicates colliding `(src, dst, kind)` pairs.
+        let links: Vec<(i64, i64, String, String)> = {
+            let mut stmt = tx.prepare("SELECT src, dst, kind, created_at FROM object_links")?;
+            let iter = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            iter.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut dedup: BTreeMap<(i64, i64, String), String> = BTreeMap::new();
+        let mut to_delete: Vec<(i64, i64, String)> = Vec::new();
+        for (src, dst, kind, created_at) in links {
+            if !touching.contains(&src) && !touching.contains(&dst) {
+                continue;
+            }
+            to_delete.push((src, dst, kind.clone()));
+            let new_src = remap(src);
+            let new_dst = remap(dst);
+            if new_src == new_dst {
+                continue;
+            }
+            let key = (new_src, new_dst, kind);
+            match dedup.get(&key) {
+                Some(existing) if existing.as_str() <= created_at.as_str() => {}
+                _ => {
+                    dedup.insert(key, created_at);
+                }
+            }
+        }
+        for (src, dst, kind) in to_delete {
+            tx.execute(
+                "DELETE FROM object_links WHERE src = ?1 AND dst = ?2 AND kind = ?3",
+                rusqlite::params![src, dst, kind],
+            )?;
+        }
+        for ((src, dst, kind), created_at) in dedup {
+            tx.execute(
+                "INSERT INTO object_links (src, dst, kind, created_at) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![src, dst, kind, created_at],
+            )?;
+        }
+
+        // Delete losers BEFORE rewriting winners' locator_key (a loser may
+        // already own the exact canonical key).
+        for &loser in loser_to_winner.keys() {
+            tx.execute("DELETE FROM objects WHERE id = ?1", [loser])?;
+        }
+
+        // Retire deleted loser object IDs so they are never assigned again.
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE \
+             SET value = CAST(max(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT)",
+            rusqlite::params![format!("{ID_FLOOR_PREFIX}objects"), max_loser.to_string()],
+        )?;
+
+        for (winner, (canon_key, canon_json, members)) in winner_merges {
+            let has_open_blockers: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM blockers WHERE object_id = ?1 AND state = 'open')",
+                [winner],
+                |r| r.get::<_, i64>(0),
+            )? != 0;
+            let merged = merge_pr_members_v13(&members, has_open_blockers);
+            tx.execute(
+                "UPDATE objects \
+                 SET locator_key = ?2, locator_json = ?3, status = ?4, orphaned = ?5, \
+                     needs_validation = ?6, status_checked_at = ?7, status_reason = ?8, \
+                     created_at = ?9, updated_at = ?10, close_verified = ?11, \
+                     close_rule = ?12, close_prior_status = ?13, close_bypass = ?14, \
+                     revision = ?15 \
+                 WHERE id = ?1",
+                rusqlite::params![
+                    winner,
+                    canon_key,
+                    canon_json,
+                    merged.status,
+                    i64::from(merged.orphaned),
+                    i64::from(merged.needs_validation),
+                    merged.status_checked_at,
+                    merged.status_reason,
+                    merged.created_at,
+                    merged.updated_at,
+                    merged.close_verified,
+                    merged.close_rule,
+                    merged.close_prior_status,
+                    i64::from(merged.close_bypass),
+                    merged.revision,
+                ],
+            )?;
+        }
+    }
+
+    // Rewrite `pr-merged-or-closed` blocker references to canonical v13 URLs.
+    let blocker_updates: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, reference FROM blockers \
+             WHERE condition = 'pr-merged-or-closed' AND reference IS NOT NULL",
+        )?;
+        let iter = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut updates = Vec::new();
+        for pair in iter {
+            let (id, reference) = pair?;
+            if let Some(canon) = canonical_pr_url_v13(&reference)
+                && canon != reference
+            {
+                updates.push((id, canon));
+            }
+        }
+        updates
+    };
+    for (id, canon) in blocker_updates {
+        tx.execute(
+            "UPDATE blockers SET reference = ?2 WHERE id = ?1",
+            rusqlite::params![id, canon],
+        )?;
+        report.blockers_updated += 1;
+    }
+
+    if !report.is_empty()
+        && let Ok(summary) = serde_json::to_string(&report)
+    {
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![REKEY_V13_META_KEY, summary],
+        )?;
+    }
+
+    Ok(())
 }
 
 /// Export files on disk; pre-prune exports go to `<db-dir>/backups/`, next

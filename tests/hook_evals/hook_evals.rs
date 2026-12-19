@@ -2174,6 +2174,7 @@ impl EvalWorld {
                     )
                 };
                 let mut v = fixture_json(rel);
+                v["tool_use_id"] = json!(format!("eval-call-{step_idx}"));
                 v["session_id"] = json!(parent_sid);
                 v["cwd"] = json!(cwd);
                 v["tool_input"]["command"] = json!(command);
@@ -2203,6 +2204,7 @@ impl EvalWorld {
                     ("codex/PostToolUse.bash-worktree.json", json!(stdout))
                 };
                 let mut v = fixture_json(rel);
+                v["tool_use_id"] = json!(format!("eval-call-{step_idx}"));
                 v["session_id"] = json!(subagent_id.unwrap_or(&parent_sid));
                 v["cwd"] = json!(cwd);
                 v["tool_input"]["command"] = json!(command);
@@ -2219,6 +2221,7 @@ impl EvalWorld {
                     ("post-tool-use", "muse/PostToolUse.bash-worktree.json")
                 };
                 let mut v = fixture_json(rel);
+                v["tool_use_id"] = json!(format!("eval-call-{step_idx}"));
                 let effective_sid = child_session_id.or(subagent_id).unwrap_or(&parent_sid);
                 v["session_id"] = json!(effective_sid);
                 v["cwd"] = json!(cwd);
@@ -2263,6 +2266,7 @@ impl EvalWorld {
                     "opencode/tool.execute.after.shell-worktree.json"
                 };
                 let mut v = fixture_json(rel);
+                v["id"] = json!(format!("eval-call-{step_idx}"));
                 v["sessionID"] = json!(subagent_id.unwrap_or(&parent_sid));
                 v["input"]["command"] = json!(command);
                 v["input"]["workdir"] = json!(cwd);
@@ -2285,6 +2289,7 @@ impl EvalWorld {
                     "antigravity/PostToolUse.run-command-worktree.json"
                 };
                 let mut v = fixture_json(rel);
+                v["toolCall"]["id"] = json!(format!("eval-call-{step_idx}"));
                 v["conversationId"] = json!(parent_sid);
                 v["cwd"] = json!(cwd);
                 v["workspacePaths"] = json!([cwd]);
@@ -2326,6 +2331,7 @@ impl EvalWorld {
                     "claude-code/PostToolUse.write-update.json"
                 };
                 let mut v = fixture_json(rel);
+                v["tool_use_id"] = json!(format!("eval-call-{step_idx}"));
                 v["session_id"] = json!(sid);
                 v["cwd"] = json!(cwd);
                 v["tool_input"]["file_path"] = json!(path);
@@ -2340,6 +2346,7 @@ impl EvalWorld {
             "codex" => {
                 // Authentic documented `apply_patch` shape uses `tool_input.command`.
                 let mut v = fixture_json("codex/documented/PostToolUse.apply-patch.json");
+                v["tool_use_id"] = json!(format!("eval-call-{step_idx}"));
                 v["session_id"] = json!(sid);
                 v["cwd"] = json!(cwd);
                 if change == "created" {
@@ -2360,6 +2367,7 @@ impl EvalWorld {
             "muse" => {
                 // Authentic captured Muse shape has RELATIVE `tool_input.path` and absolute `tool_response.filePath`.
                 let mut v = fixture_json("muse/PostToolUse.write-create.json");
+                v["tool_use_id"] = json!(format!("eval-call-{step_idx}"));
                 v["session_id"] = json!(sid);
                 v["cwd"] = json!(cwd);
                 v["tool_input"]["path"] = json!(rel_name);
@@ -2368,6 +2376,7 @@ impl EvalWorld {
             }
             "opencode" => {
                 let mut v = fixture_json("opencode/tool.execute.after.write-create.json");
+                v["id"] = json!(format!("eval-call-{step_idx}"));
                 v["sessionID"] = json!(sid);
                 v["directory"] = json!(cwd);
                 v["input"]["path"] = json!(path);
@@ -2385,6 +2394,7 @@ impl EvalWorld {
                     _ => "antigravity/PostToolUse.write-file-create.json",
                 };
                 let mut v = fixture_json(rel);
+                v["toolCall"]["id"] = json!(format!("eval-call-{step_idx}"));
                 v["conversationId"] = json!(sid);
                 v["workspacePaths"] = json!([cwd]);
                 v["stepIdx"] = json!(step_idx);

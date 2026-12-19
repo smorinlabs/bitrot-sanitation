@@ -624,6 +624,7 @@ enum OpenDecision {
         observed_status: Status,
         observed_updated_at: String,
         observed_checked_at: String,
+        observed_revision: i64,
     },
     Skipped,
 }
@@ -1029,6 +1030,7 @@ impl Services<'_> {
                             observed_status: row.status,
                             observed_updated_at: row.updated_at.clone(),
                             observed_checked_at: row.status_checked_at.clone(),
+                            observed_revision: row.revision,
                         });
                     }
                     ProbeOutcome::Unknown => {
@@ -1148,6 +1150,7 @@ impl Services<'_> {
                             if cur.status != Status::Cleaned
                                 || cur.close != row.close
                                 || cur.updated_at != row.updated_at
+                                || cur.revision != row.revision
                                 || latest_clean_hook(tx, &cur)?.action_id
                                     != *observed_clean_action_id
                             {
@@ -1199,6 +1202,7 @@ impl Services<'_> {
                             if cur.status != Status::Cleaned
                                 || cur.close != row.close
                                 || cur.updated_at != row.updated_at
+                                || cur.revision != row.revision
                                 || latest_clean_hook(tx, &cur)?.action_id
                                     != *observed_clean_action_id
                             {
@@ -1288,12 +1292,14 @@ impl Services<'_> {
                             observed_status,
                             observed_updated_at,
                             observed_checked_at,
+                            observed_revision,
                         } => {
-                            // CAS guard: never overwrite newer status/timestamps.
+                            // CAS guard: never overwrite newer status/timestamps/revision.
                             if let Some(cur) = tx.object(*id)?
                                 && cur.status == *observed_status
                                 && cur.updated_at == *observed_updated_at
                                 && cur.status_checked_at == *observed_checked_at
+                                && cur.revision == *observed_revision
                                 && is_reconcilable_open(cur.status)
                             {
                                 tx.set_status(
@@ -1547,6 +1553,7 @@ impl Services<'_> {
         if cur.status != observed.status
             || cur.updated_at != observed.updated_at
             || cur.status_checked_at != observed.status_checked_at
+            || cur.revision != observed.revision
             || !is_reconcilable_open(cur.status)
         {
             return Ok(None);
@@ -2706,6 +2713,7 @@ mod tests {
             updated_at: "2026-12-18T00:00:00Z".to_owned(),
             commands: ObjectCommands::default(),
             close: CloseMetadata::NONE,
+            revision: 0,
         };
         let noop_forge = crate::fakes::FakeForge::default();
         match probe_network(&rb_row, &noop_forge, Some(&git_run)) {

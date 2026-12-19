@@ -203,6 +203,7 @@ CREATE TABLE objects (
   check_timeout_ms   INTEGER,
   created_at         TEXT NOT NULL,
   updated_at         TEXT NOT NULL,
+  revision           INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0), -- schema v13: bumped on object writes & coalesced hook repeats (reconcile CAS guard)
   UNIQUE (type, locator_key)                        -- FR-OBJ-8 idempotency
 ) STRICT;
 
@@ -212,7 +213,9 @@ CREATE TABLE registrations (        -- FR-OBJ-5, 10
   session_id  INTEGER REFERENCES sessions(id),     -- NULL for human / unattributed
   source      TEXT NOT NULL CHECK (source IN ('human','agent-requested','agent','hook','unattributed')),
   origin      TEXT NOT NULL,                       -- hook event name + recognizer rule, or argv
-  created_at  TEXT NOT NULL
+  created_at  TEXT NOT NULL,
+  seen_count  INTEGER NOT NULL DEFAULT 1 CHECK (seen_count >= 1), -- schema v13: coalesced hook repeat counter
+  last_seen_at TEXT                                -- schema v13: monotonic timestamp of latest coalesced repeat
 ) STRICT;
 
 CREATE TABLE notes (                -- FR-OBJ-3
@@ -256,7 +259,8 @@ CREATE TABLE quarantine_items (     -- FR-DEL-11, 14
 CREATE TABLE hook_events (          -- FR-HOOK-9 "last event seen"; T4 DEP-13
   id INTEGER PRIMARY KEY, session_id INTEGER REFERENCES sessions(id),
   harness TEXT NOT NULL, event TEXT NOT NULL, outcome TEXT NOT NULL CHECK (outcome IN ('ok','ignored','error')),
-  plugin_version TEXT, received_at TEXT NOT NULL
+  plugin_version TEXT, received_at TEXT NOT NULL,
+  delivery_key TEXT                 -- schema v13: unique per committed ToolUsed call_id (partial unique index WHERE NOT NULL)
 ) STRICT;
 
 CREATE TABLE action_log (           -- FR-OBJ-11, append-only
@@ -1528,7 +1532,7 @@ Inside a subagent, Claude Code tool events keep the parent `session_id` and add 
   | `SessionEnd` (Claude Code, Codex, Muse, Borg One `session-end`; Pi `session-end` with non-`reload` reason; OpenCode `session-deleted`, `shutdown` interrupt) | For an already-registered session: `liveness=ended`, `end_reason`, `ended_at` (a second end keeps the first; nothing is deleted). Since P20 (`v0.8.6`), a `SessionEnd` for a session `brot` has never seen (such as Claude Code's `--resume`/`--fork-session` unstarted end) leaves `sessions` untouched and records `hook_events.outcome = 'ignored'` (`unstarted-session`, `session_id = NULL`). |
   | `SubagentStart` (OpenCode child `session-created`) | Parent (`start_source=unknown` if new) and child (`subagent`) sessions, `parent spawned child` (`hook`); an ended child is reopened. |
   | `SubagentStop` | The same link, then the child `ended` with reason `subagent-stop`; repeats change nothing (D3). |
-  | `ToolUsed` | The acting session (the child inside a subagent, with the parent and the `spawned` link ensured from the same payload fields), then one registration per accepted candidate: `source=hook`, `origin=<event>:<rule>`, through `Services::record_registration`, the in-transaction half of `object register`, so idempotence, `needs_validation`, the revival of `cleaned`/`gone` objects and the `register` action are one implementation. |
+  | `ToolUsed` | The acting session (the child inside a subagent, with the parent and the `spawned` link ensured from the same payload fields), then one registration per accepted (two-stage in-event deduplicated) candidate: `source=hook`, `origin=<event>:<rule>`, through `Services::record_registration`. Repeated `PostToolUse` deliveries with an already-committed `delivery_key` are ignored (`duplicate-delivery`) before `gather` and atomically inside the write transaction. Distinct tool calls from the same session and rule origin for an already-live object within the same resource lifetime coalesce into the existing local hook registration (`seen_count += 1`, monotonic `last_seen_at`, `objects.revision += 1`, preserving `created_at`/`updated_at`/`status_checked_at`). Already `cleaned`/`gone` `pr` objects are never revived by hooks. |
   | `Compacted` | Compaction keeps the session ID (no link) and never starts a background refresh (`NFR-2`). On Claude Code: stamps `last_event_at` only (leaves `last_fyi_at` untouched and prints nothing, deferring post-compaction context to the immediately following `SessionStart` with `source = "compact"`). On Codex, Muse, OpenCode, and Pi: stamps `last_event_at` and (on successful context render, P21) `last_fyi_at`, emits bounded post-compaction context (§10.1), and skips context fail-open on read failure while committing `last_event_at`. |
   | `ExecutionEnded` | `last_event_at` only. An OpenCode execution end, Antigravity `Stop`, or Pi `session_shutdown` with `reason: "reload"` leaves the session `active` (FR-HOOK-12). |
   | Ignored or unknown | Only the `hook_events` row. |

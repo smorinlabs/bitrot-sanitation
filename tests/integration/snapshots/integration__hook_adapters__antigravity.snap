@@ -1,5 +1,6 @@
 ---
 source: tests/integration/hook_adapters.rs
+assertion_line: 762
 expression: snapshot(&c)
 ---
 {
@@ -16,6 +17,7 @@ expression: snapshot(&c)
   "PostToolUse.run-command-exit-nonzero.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_agy_10",
       "cwd": "/Users/USER/src/demo",
       "harness": "antigravity",
       "kind": {
@@ -37,6 +39,7 @@ expression: snapshot(&c)
   "PostToolUse.run-command-failed.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_agy_02",
       "cwd": "/Users/USER/src/demo",
       "harness": "antigravity",
       "kind": {
@@ -58,6 +61,7 @@ expression: snapshot(&c)
   "PostToolUse.run-command-pr.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_agy_09",
       "cwd": "/Users/USER/src/demo",
       "harness": "antigravity",
       "kind": {
@@ -79,6 +83,7 @@ expression: snapshot(&c)
   "PostToolUse.run-command-worktree.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_agy_01",
       "cwd": "/Users/USER/src/demo",
       "harness": "antigravity",
       "kind": {
@@ -100,6 +105,7 @@ expression: snapshot(&c)
   "PostToolUse.subagent-worktree.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_agy_sub_01",
       "cwd": "/Users/USER/src/demo",
       "harness": "antigravity",
       "kind": {
@@ -121,6 +127,7 @@ expression: snapshot(&c)
   "PostToolUse.write-file-append.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_agy_05",
       "cwd": "/Users/USER/src/demo",
       "harness": "antigravity",
       "kind": {
@@ -143,6 +150,7 @@ expression: snapshot(&c)
   "PostToolUse.write-file-create.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_agy_03",
       "cwd": "/Users/USER/src/demo",
       "harness": "antigravity",
       "kind": {
@@ -165,6 +173,7 @@ expression: snapshot(&c)
   "PostToolUse.write-file-overwrite.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_agy_04",
       "cwd": "/Users/USER/src/demo",
       "harness": "antigravity",
       "kind": {
@@ -187,6 +196,7 @@ expression: snapshot(&c)
   "PostToolUse.write-to-file-create.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_agy_06",
       "cwd": "/Users/USER/src/demo",
       "harness": "antigravity",
       "kind": {
@@ -209,6 +219,7 @@ expression: snapshot(&c)
   "PostToolUse.write-to-file-overwrite.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_agy_07",
       "cwd": "/Users/USER/src/demo",
       "harness": "antigravity",
       "kind": {

@@ -305,6 +305,13 @@ impl StoreRead for State {
             .collect())
     }
 
+    fn has_delivery_key(&self, key: &str) -> StoreResult<bool> {
+        Ok(self
+            .hook_events
+            .iter()
+            .any(|e| e.delivery_key.as_deref() == Some(key)))
+    }
+
     fn hook_events(&self) -> StoreResult<Vec<HookEventRow>> {
         Ok(self.hook_events.clone())
     }
@@ -582,6 +589,7 @@ impl StoreTx for State {
             updated_at: o.now.clone(),
             commands: ObjectCommands::default(),
             close: CloseMetadata::NONE,
+            revision: 0,
         });
         Ok(id)
     }
@@ -597,6 +605,7 @@ impl StoreTx for State {
         o.needs_validation = u.needs_validation;
         o.status_checked_at.clone_from(&u.checked_at);
         o.updated_at.clone_from(&u.now);
+        o.revision += 1;
         Ok(())
     }
 
@@ -607,6 +616,7 @@ impl StoreTx for State {
             .find(|o| o.id == id)
             .ok_or_else(|| constraint(format!("no object {id}")))?;
         o.close = close.clone();
+        o.revision += 1;
         Ok(())
     }
 
@@ -653,8 +663,37 @@ impl StoreTx for State {
             source,
             origin: origin.to_owned(),
             created_at: now.to_owned(),
+            seen_count: 1,
+            last_seen_at: None,
         });
+        if let Some(o) = self.objects.iter_mut().find(|o| o.id == object) {
+            o.revision += 1;
+        }
         Ok(id)
+    }
+
+    fn bump_registration(
+        &mut self,
+        object: ObjectId,
+        id: RegistrationId,
+        now: &str,
+    ) -> StoreResult<()> {
+        let reg = self
+            .registrations
+            .iter_mut()
+            .find(|r| r.id == id && r.object_id == object)
+            .ok_or_else(|| constraint(format!("no registration {id} for {object}")))?;
+        reg.seen_count += 1;
+        if reg.last_seen_at.as_deref().is_none_or(|cur| now > cur) {
+            reg.last_seen_at = Some(now.to_owned());
+        }
+        let o = self
+            .objects
+            .iter_mut()
+            .find(|o| o.id == object)
+            .ok_or_else(|| constraint(format!("no object {object}")))?;
+        o.revision += 1;
+        Ok(())
     }
 
     fn insert_session(
@@ -926,6 +965,7 @@ impl StoreTx for State {
             .ok_or_else(|| constraint(format!("no object {id}")))?;
         o.commands = commands.clone();
         o.updated_at = now.to_owned();
+        o.revision += 1;
         Ok(())
     }
 
@@ -937,11 +977,22 @@ impl StoreTx for State {
             .ok_or_else(|| constraint(format!("no object {id}")))?;
         o.orphaned = orphaned;
         o.updated_at = now.to_owned();
+        o.revision += 1;
         Ok(())
     }
 
     fn insert_hook_event(&mut self, event: &HookEventRow) -> StoreResult<i64> {
         self.require_session(event.session_id)?;
+        if let Some(ref key) = event.delivery_key
+            && self
+                .hook_events
+                .iter()
+                .any(|e| e.delivery_key.as_deref() == Some(key.as_str()))
+        {
+            return Err(constraint(
+                "UNIQUE constraint failed: hook_events.delivery_key",
+            ));
+        }
         let id = next_id(self.hook_events.iter().filter_map(|e| e.id));
         let mut row = event.clone();
         row.id = Some(id);

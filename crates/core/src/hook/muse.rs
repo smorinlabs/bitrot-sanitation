@@ -129,12 +129,16 @@ pub fn parse(event: &str, payload: &[u8], env: &HookEnv) -> Result<Parsed, BrotE
             }
         }
     };
+    let call_id = matches!(kind, EventKind::ToolUsed { .. })
+        .then(|| json::opt_call_id(&v, "/tool_use_id"))
+        .flatten();
     Ok(Parsed::Event(HookEvent {
         harness: Harness::Muse,
         session,
         subagent,
         cwd,
         transcript: path_at(&v, "/transcript_path"),
+        call_id,
         kind,
     }))
 }

@@ -96,6 +96,11 @@ pub(super) fn parse_shaped_with_pre(
             Err(reason) => return Ok(Ignored::parsed(reason)),
         },
     };
+    let call_id = matches!(kind, EventKind::ToolUsed { .. })
+        .then(|| {
+            json::opt_call_id(&v, "/tool_use_id").or_else(|| json::opt_call_id(&v, "/call_id"))
+        })
+        .flatten();
     let subagent = match kind {
         EventKind::SubagentStart { .. } | EventKind::SubagentStop { .. } => None,
         _ => agent,
@@ -106,6 +111,7 @@ pub(super) fn parse_shaped_with_pre(
         subagent,
         cwd: path_at(&v, "/cwd"),
         transcript: path_at(&v, "/transcript_path"),
+        call_id,
         kind,
     }))
 }

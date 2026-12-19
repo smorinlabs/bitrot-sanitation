@@ -94,6 +94,7 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
                     "close_rule": x.close.rule,
                     "close_prior_status": opt(x.close.prior_status.as_ref()),
                     "close_bypass": i64::from(x.close.bypass),
+                    "revision": x.revision,
                 }))
             })
             .collect(),
@@ -107,6 +108,7 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
                     "id": x.id.0, "object_id": x.object_id.0,
                     "session_id": x.session_id.map(|i| i.0), "source": x.source.as_str(),
                     "origin": x.origin, "created_at": x.created_at,
+                    "seen_count": x.seen_count, "last_seen_at": x.last_seen_at,
                 }))
             })
             .collect(),
@@ -212,7 +214,7 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
                     "id": x.id, "session_id": x.session_id.map(|i| i.0),
                     "harness": x.harness.as_str(), "event": x.event,
                     "outcome": x.outcome.as_str(), "plugin_version": x.plugin_version,
-                    "received_at": x.received_at,
+                    "received_at": x.received_at, "delivery_key": x.delivery_key,
                 }))
             })
             .collect(),
@@ -283,6 +285,14 @@ impl Cols<'_> {
 
     fn int(&self, col: &str) -> StoreResult<i64> {
         self.opt_int(col)?.ok_or_else(|| self.bad(col))
+    }
+
+    /// An integer column with a schema `DEFAULT`, used when it is left out.
+    fn int_or(&self, col: &str, default: i64) -> StoreResult<i64> {
+        if self.row.get(col).is_none() {
+            return Ok(default);
+        }
+        self.int(col)
     }
 
     /// A `0`/`1` column whose schema default is `0`.
@@ -427,6 +437,7 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 "close_rule",
                 "close_prior_status",
                 "close_bypass",
+                "revision",
             ])?;
             let id = ObjectId(c.int("id")?);
             unique(s.objects.iter().any(|x| x.id == id), table)?;
@@ -436,6 +447,10 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 return Err(constraint(
                     "UNIQUE constraint failed: objects.type, objects.locator_key",
                 ));
+            }
+            let revision = c.int_or("revision", 0)?;
+            if revision < 0 {
+                return Err(constraint("CHECK constraint failed: revision >= 0"));
             }
             s.objects.push(ObjectRow {
                 id,
@@ -461,6 +476,7 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                     prior_status: c.opt_parsed("close_prior_status")?,
                     bypass: c.bool_or_false("close_bypass")?,
                 },
+                revision,
             });
             Ok(())
         }
@@ -472,6 +488,8 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 "source",
                 "origin",
                 "created_at",
+                "seen_count",
+                "last_seen_at",
             ])?;
             let id = RegistrationId(c.int("id")?);
             unique(s.registrations.iter().any(|x| x.id == id), table)?;
@@ -479,6 +497,10 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
             let session_id = c.opt_int("session_id")?.map(SessionId);
             s.require_object(object_id)?;
             s.require_session(session_id)?;
+            let seen_count = c.int_or("seen_count", 1)?;
+            if seen_count < 1 {
+                return Err(constraint("CHECK constraint failed: seen_count >= 1"));
+            }
             s.registrations.push(RegistrationRow {
                 id,
                 object_id,
@@ -486,6 +508,8 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 source: c.parsed("source")?,
                 origin: c.str("origin")?,
                 created_at: c.str("created_at")?,
+                seen_count,
+                last_seen_at: c.opt_str("last_seen_at")?,
             });
             Ok(())
         }
@@ -624,11 +648,22 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 "outcome",
                 "plugin_version",
                 "received_at",
+                "delivery_key",
             ])?;
             let id = c.int("id")?;
             unique(s.hook_events.iter().any(|x| x.id == Some(id)), table)?;
             let session_id = c.opt_int("session_id")?.map(SessionId);
             s.require_session(session_id)?;
+            let delivery_key = c.opt_str("delivery_key")?;
+            if let Some(ref key) = delivery_key
+                && s.hook_events
+                    .iter()
+                    .any(|x| x.delivery_key.as_deref() == Some(key.as_str()))
+            {
+                return Err(constraint(
+                    "UNIQUE constraint failed: hook_events.delivery_key",
+                ));
+            }
             s.hook_events.push(HookEventRow {
                 id: Some(id),
                 session_id,
@@ -637,6 +672,7 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 outcome: c.parsed("outcome")?,
                 plugin_version: c.opt_str("plugin_version")?,
                 received_at: c.str("received_at")?,
+                delivery_key,
             });
             Ok(())
         }

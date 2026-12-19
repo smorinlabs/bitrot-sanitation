@@ -22,7 +22,10 @@ use crate::ports::Ports;
 use crate::recognize::DeleteTarget;
 use crate::rules::GuardRuleAction;
 use crate::store::{StoreRead, StoreResult};
-use crate::types::{RawLocator, TypeRegistry, canonical_pr_url, display_locator};
+use crate::types::{
+    RawLocator, TypeRegistry, canonical_pr_url, display_locator, local_branch_locator_key,
+    pr_locator_key, remote_branch_locator_key,
+};
 
 /// Maximum objects listed individually in a guard message.
 const MAX_SHOWN_OBJECTS: usize = 5;
@@ -106,7 +109,7 @@ pub struct PreparedGuard {
     pub paths: Vec<PreparedPath>,
     /// Resolved `git worktree remove` and stale `git worktree prune` targets.
     pub worktrees: Vec<PreparedWorktree>,
-    /// Canonical `branch:<common_dir>[?remote=<r>]#<ref>` locator keys to look up.
+    /// Canonical `branch:<common_dir>#<ref>[@<remote>=<url>]` locator keys to look up.
     pub branches: Vec<PreparedKey>,
     /// Canonical `pr:<url>` locator keys to look up.
     pub prs: Vec<PreparedKey>,
@@ -317,7 +320,7 @@ pub fn prepare(
                 if let Some(common) = common_for(dir)
                     && let Some(common_str) = common.to_str()
                 {
-                    let key = format!("branch:{common_str}#{ref_name}");
+                    let key = local_branch_locator_key(common_str, ref_name);
                     push_prepared_key(&mut out.branches, key, action, rule_id);
                 }
             }
@@ -337,8 +340,7 @@ pub fn prepare(
                     && let Ok(remote_url) = ports.git.remote_url(&common, remote)
                     && let Some(common_str) = common.to_str()
                 {
-                    let url = crate::types::strip_credentials(&remote_url);
-                    let key = format!("branch:{common_str}#{ref_name}@{remote}={url}");
+                    let key = remote_branch_locator_key(common_str, ref_name, remote, &remote_url);
                     push_prepared_key(&mut out.branches, key, action, rule_id);
                 }
             }
@@ -353,14 +355,14 @@ pub fn prepare(
                     continue;
                 }
                 let resolved = if let Some(u) = url {
-                    Some(u.clone())
+                    canonical_pr_url(u).ok()
                 } else if let Some(n) = *number {
                     resolve_pr_number(n, repo.as_deref(), cwd.as_deref(), &mut common_for, ports)
                 } else {
                     None
                 };
                 if let Some(u) = resolved {
-                    let key = format!("pr:{u}");
+                    let key = pr_locator_key(&u);
                     push_prepared_key(&mut out.prs, key, action, rule_id);
                 }
             }
@@ -384,8 +386,8 @@ pub fn prepare(
                     && format!("{owner}/{repo}").eq_ignore_ascii_case(owner_repo)
                     && let Some(common_str) = common.to_str()
                 {
-                    let url = crate::types::strip_credentials(&remote_url);
-                    let key = format!("branch:{common_str}#{ref_name}@origin={url}");
+                    let key =
+                        remote_branch_locator_key(common_str, ref_name, "origin", &remote_url);
                     push_prepared_key(&mut out.branches, key, action, rule_id);
                 }
             }
@@ -816,30 +818,93 @@ pub(super) fn resolve_pr_number(
     canonical_pr_url(&format!("https://{host}/{owner}/{repo}/pull/{number}")).ok()
 }
 
-fn parse_repo_flag(spec: &str) -> Option<(&str, &str, &str)> {
-    let parts: Vec<&str> = spec
-        .trim()
+fn parse_repo_flag(spec: &str) -> Option<(String, String, String)> {
+    let trimmed = spec.trim();
+    if trimmed.contains("://") || trimmed.contains(':') {
+        return parse_remote_repo_url(trimmed);
+    }
+    let parts: Vec<&str> = trimmed
         .trim_matches('/')
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
     match parts.as_slice() {
-        [owner, repo] => Some(("github.com", *owner, repo.trim_end_matches(".git"))),
-        [host, owner, repo] => Some((*host, *owner, repo.trim_end_matches(".git"))),
+        [owner, repo] => {
+            let repo = repo.strip_suffix(".git").unwrap_or(repo);
+            (!owner.is_empty() && !repo.is_empty()).then(|| {
+                (
+                    "github.com".to_owned(),
+                    (*owner).to_owned(),
+                    repo.to_owned(),
+                )
+            })
+        }
+        [host, owner, repo] => {
+            let repo = repo.strip_suffix(".git").unwrap_or(repo);
+            (!host.is_empty() && !owner.is_empty() && !repo.is_empty()).then(|| {
+                (
+                    host.to_ascii_lowercase(),
+                    (*owner).to_owned(),
+                    repo.to_owned(),
+                )
+            })
+        }
         _ => None,
     }
 }
 
+/// Extract host (preserving non-default ports and IPv6 brackets) from an authority
+/// component for `scheme` (`https`, `http`, `ssh`, `git`).
+fn normalize_authority_host(scheme: &str, authority: &str) -> Option<String> {
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if hostport.is_empty() || hostport.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = hostport.to_ascii_lowercase();
+    let default_port = match scheme {
+        "https" => Some("443"),
+        "http" => Some("80"),
+        "ssh" => Some("22"),
+        "git" => Some("9418"),
+        _ => None,
+    };
+    if lower.starts_with('[') {
+        let close = lower.find(']')?;
+        let host_part = &lower[..=close];
+        let after = &lower[close + 1..];
+        if after.is_empty() {
+            return Some(host_part.to_owned());
+        }
+        let port = after.strip_prefix(':')?;
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        return Some(if default_port == Some(port) {
+            host_part.to_owned()
+        } else {
+            lower
+        });
+    }
+    if let Some((h, port)) = lower.rsplit_once(':') {
+        if h.is_empty() || port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        return Some(if default_port == Some(port) {
+            h.to_owned()
+        } else {
+            lower
+        });
+    }
+    Some(lower)
+}
+
 pub(super) fn parse_remote_repo_url(url: &str) -> Option<(String, String, String)> {
     let s = url.trim();
-    if let Some((_, rest)) = s.split_once("://") {
+    if let Some((scheme, rest)) = s.split_once("://") {
+        let scheme_lc = scheme.to_ascii_lowercase();
         let rest = rest.split(['?', '#']).next().unwrap_or("");
         let (authority, path) = rest.split_once('/')?;
-        let host = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, h)| h)
-            .split(':')
-            .next()?;
+        let host = normalize_authority_host(&scheme_lc, authority)?;
         let segs: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
         let [owner, repo] = segs.as_slice() else {
             return None;
@@ -848,14 +913,13 @@ pub(super) fn parse_remote_repo_url(url: &str) -> Option<(String, String, String
         if host.is_empty() || owner.is_empty() || repo.is_empty() {
             return None;
         }
-        return Some((
-            host.to_ascii_lowercase(),
-            (*owner).to_owned(),
-            repo.to_owned(),
-        ));
+        return Some((host, (*owner).to_owned(), repo.to_owned()));
     }
     // SCP-like syntax: `[user@]host:owner/repo[.git]`.
     let (left, path) = s.split_once(':')?;
+    if left.contains('/') {
+        return None;
+    }
     let host = left.rsplit_once('@').map_or(left, |(_, h)| h);
     let segs: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     let [owner, repo] = segs.as_slice() else {

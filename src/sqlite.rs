@@ -65,13 +65,18 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!("migrations/010_auto_close_and_reconcile.sql")).foreign_key_check(),
         M::up(include_str!("migrations/011_borg1_harness.sql")).foreign_key_check(),
         M::up(include_str!("migrations/012_pi_harness.sql")).foreign_key_check(),
+        M::up_with_hook(
+            include_str!("migrations/013_registration_idempotency.sql"),
+            crate::dbio::rekey_v13_sqlite,
+        )
+        .foreign_key_check(),
     ])
 }
 
 /// The schema version this binary migrates to.
 #[must_use]
 pub const fn latest_version() -> usize {
-    12
+    13
 }
 
 /// The oldest schema version whose rows fit the latest unchanged:
@@ -82,9 +87,11 @@ pub const fn latest_version() -> usize {
 /// `backup_refs` table, migration 9 adds a nullable `size_bytes` column
 /// and index on `quarantine_items`, migration 10 adds nullable/defaulted
 /// auto-close columns on `objects` and widens `action_log.action`,
-/// migration 11 widens `sessions.harness` to accept `borg1`, and
-/// migration 12 only widens `sessions.harness` to accept `pi`, so an
-/// export from v1 to v11 imports as it is.
+/// migration 11 widens `sessions.harness` to accept `borg1`, migration 12
+/// widens `sessions.harness` to accept `pi`, and migration 13 adds only
+/// nullable or defaulted columns (`objects.revision`, `registrations.seen_count`,
+/// `registrations.last_seen_at`, `hook_events.delivery_key`), so an export
+/// from v1 to v12 imports as it is (with PR keys rekeyed on import).
 pub const ROWS_FIT_FROM: i64 = 1;
 
 fn db_error(e: &rusqlite::Error) -> BrotError {
@@ -633,7 +640,7 @@ fn is_constraint(e: &rusqlite::Error, extended: std::ffi::c_int) -> bool {
 const OBJECT_COLS: &str = "id, type, subtype, locator_key, locator_json, status, orphaned, \
      needs_validation, status_checked_at, status_reason, created_at, updated_at, \
      delete_command, check_command, check_timeout_ms, \
-     close_verified, close_rule, close_prior_status, close_bypass";
+     close_verified, close_rule, close_prior_status, close_bypass, revision";
 
 fn object_row(r: &Row<'_>) -> rusqlite::Result<ObjectRow> {
     Ok(ObjectRow {
@@ -660,6 +667,7 @@ fn object_row(r: &Row<'_>) -> rusqlite::Result<ObjectRow> {
             prior_status: parsed_opt(r, 17)?,
             bypass: r.get::<_, i64>(18)? != 0,
         },
+        revision: r.get(19)?,
     })
 }
 
@@ -845,8 +853,8 @@ impl StoreRead for Db<'_> {
 
     fn registrations(&self, object: ObjectId) -> StoreResult<Vec<RegistrationRow>> {
         self.all(
-            "SELECT id, object_id, session_id, source, origin, created_at FROM registrations \
-             WHERE object_id = ?1 ORDER BY id",
+            "SELECT id, object_id, session_id, source, origin, created_at, seen_count, \
+             last_seen_at FROM registrations WHERE object_id = ?1 ORDER BY id",
             [object.0],
             |r| {
                 Ok(RegistrationRow {
@@ -856,6 +864,8 @@ impl StoreRead for Db<'_> {
                     source: parsed::<Source>(r, 3)?,
                     origin: r.get(4)?,
                     created_at: r.get(5)?,
+                    seen_count: r.get(6)?,
+                    last_seen_at: r.get(7)?,
                 })
             },
         )
@@ -1013,10 +1023,20 @@ impl StoreRead for Db<'_> {
         )
     }
 
+    fn has_delivery_key(&self, key: &str) -> StoreResult<bool> {
+        Ok(self
+            .one(
+                "SELECT 1 FROM hook_events WHERE delivery_key = ?1 LIMIT 1",
+                [key],
+                |r| r.get::<_, i64>(0),
+            )?
+            .is_some())
+    }
+
     fn hook_events(&self) -> StoreResult<Vec<HookEventRow>> {
         self.all(
-            "SELECT id, session_id, harness, event, outcome, plugin_version, received_at \
-             FROM hook_events ORDER BY id",
+            "SELECT id, session_id, harness, event, outcome, plugin_version, received_at, \
+             delivery_key FROM hook_events ORDER BY id",
             [],
             |r| {
                 Ok(HookEventRow {
@@ -1027,6 +1047,7 @@ impl StoreRead for Db<'_> {
                     outcome: parsed(r, 4)?,
                     plugin_version: r.get(5)?,
                     received_at: r.get(6)?,
+                    delivery_key: r.get(7)?,
                 })
             },
         )
@@ -1055,8 +1076,8 @@ impl StoreRead for Db<'_> {
         for (last_id, events, errors, version_id) in groups {
             let last = self
                 .one(
-                    "SELECT id, session_id, harness, event, outcome, plugin_version, received_at \
-                     FROM hook_events WHERE id = ?1",
+                    "SELECT id, session_id, harness, event, outcome, plugin_version, received_at, \
+                     delivery_key FROM hook_events WHERE id = ?1",
                     [last_id],
                     |r| {
                         Ok(HookEventRow {
@@ -1067,6 +1088,7 @@ impl StoreRead for Db<'_> {
                             outcome: parsed(r, 4)?,
                             plugin_version: r.get(5)?,
                             received_at: r.get(6)?,
+                            delivery_key: r.get(7)?,
                         })
                     },
                 )?
@@ -1372,7 +1394,7 @@ impl StoreTx for Db<'_> {
     fn set_status(&mut self, id: ObjectId, u: &StatusUpdate) -> StoreResult<()> {
         let n = self.exec(
             "UPDATE objects SET status = ?2, status_reason = ?3, needs_validation = ?4, \
-             status_checked_at = ?6, updated_at = ?5 WHERE id = ?1",
+             status_checked_at = ?6, updated_at = ?5, revision = revision + 1 WHERE id = ?1",
             params![
                 id.0,
                 u.status.as_str(),
@@ -1392,7 +1414,7 @@ impl StoreTx for Db<'_> {
     fn set_close_metadata(&mut self, id: ObjectId, close: &CloseMetadata) -> StoreResult<()> {
         let n = self.exec(
             "UPDATE objects SET close_verified = ?2, close_rule = ?3, \
-             close_prior_status = ?4, close_bypass = ?5 WHERE id = ?1",
+             close_prior_status = ?4, close_bypass = ?5, revision = revision + 1 WHERE id = ?1",
             params![
                 id.0,
                 close
@@ -1426,19 +1448,47 @@ impl StoreTx for Db<'_> {
         now: &str,
     ) -> StoreResult<RegistrationId> {
         let id = crate::dbio::next_id(self.conn, "registrations")?;
-        self.insert(
-            "INSERT INTO registrations (id, object_id, session_id, source, origin, created_at) \
-             VALUES (?6, ?1, ?2, ?3, ?4, ?5)",
-            params![
-                object.0,
-                session.map(|s| s.0),
-                source.as_str(),
-                origin,
-                now,
-                id
-            ],
-        )
-        .map(RegistrationId)
+        let rid = self
+            .insert(
+                "INSERT INTO registrations (id, object_id, session_id, source, origin, created_at) \
+                 VALUES (?6, ?1, ?2, ?3, ?4, ?5)",
+                params![
+                    object.0,
+                    session.map(|s| s.0),
+                    source.as_str(),
+                    origin,
+                    now,
+                    id
+                ],
+            )
+            .map(RegistrationId)?;
+        self.exec(
+            "UPDATE objects SET revision = revision + 1 WHERE id = ?1",
+            [object.0],
+        )?;
+        Ok(rid)
+    }
+
+    fn bump_registration(
+        &mut self,
+        object: ObjectId,
+        id: RegistrationId,
+        now: &str,
+    ) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE registrations \
+             SET seen_count = seen_count + 1, \
+                 last_seen_at = CASE WHEN last_seen_at IS NULL OR ?3 > last_seen_at \
+                                     THEN ?3 ELSE last_seen_at END \
+             WHERE id = ?1 AND object_id = ?2",
+            params![id.0, object.0, now],
+        )?;
+        one_row(n, || format!("no registration {id} for {object}"))?;
+        let m = self.exec(
+            "UPDATE objects SET revision = revision + 1 WHERE id = ?1",
+            [object.0],
+        )?;
+        one_row(m, || format!("no object {object}"))
     }
 
     fn insert_session(
@@ -1666,7 +1716,7 @@ impl StoreTx for Db<'_> {
     fn set_commands(&mut self, id: ObjectId, c: &ObjectCommands, now: &str) -> StoreResult<()> {
         let n = self.exec(
             "UPDATE objects SET delete_command = ?2, check_command = ?3, check_timeout_ms = ?4, \
-             updated_at = ?5 WHERE id = ?1",
+             updated_at = ?5, revision = revision + 1 WHERE id = ?1",
             params![
                 id.0,
                 c.delete_command,
@@ -1680,7 +1730,8 @@ impl StoreTx for Db<'_> {
 
     fn set_orphaned(&mut self, id: ObjectId, orphaned: bool, now: &str) -> StoreResult<()> {
         let n = self.exec(
-            "UPDATE objects SET orphaned = ?2, updated_at = ?3 WHERE id = ?1",
+            "UPDATE objects SET orphaned = ?2, updated_at = ?3, revision = revision + 1 \
+             WHERE id = ?1",
             params![id.0, orphaned, now],
         )?;
         one_row(n, || format!("no object {id}"))
@@ -1689,7 +1740,7 @@ impl StoreTx for Db<'_> {
     fn insert_hook_event(&mut self, e: &HookEventRow) -> StoreResult<i64> {
         self.insert(
             "INSERT INTO hook_events (session_id, harness, event, outcome, plugin_version, \
-             received_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             received_at, delivery_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 e.session_id.map(|s| s.0),
                 e.harness.as_str(),
@@ -1697,6 +1748,7 @@ impl StoreTx for Db<'_> {
                 e.outcome.as_str(),
                 e.plugin_version,
                 e.received_at,
+                e.delivery_key,
             ],
         )
     }

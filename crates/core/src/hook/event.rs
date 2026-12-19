@@ -49,6 +49,10 @@ pub struct HookEvent {
     /// The session transcript, when the payload gives one (Muse sends
     /// `null`, D6; OpenCode has none).
     pub transcript: Option<PathBuf>,
+    /// Bounded tool-call identifier from the harness payload for `ToolUsed`
+    /// events, used for exact-once delivery deduplication (schema v13).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
     /// What happened.
     pub kind: EventKind,
 }
@@ -311,6 +315,9 @@ pub enum IgnoreReason {
     /// A `pre-tool` event arrived while `[guard] mode = "off"` (the default,
     /// preserving v1 pass-through behavior; P24).
     GuardDisabled,
+    /// A `PostToolUse`-class event whose delivery key was already committed
+    /// (schema v13 exact-once delivery deduplication).
+    DuplicateDelivery,
 }
 
 impl Ignored {

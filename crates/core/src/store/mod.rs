@@ -211,6 +211,13 @@ pub trait StoreRead {
     /// Storage failure.
     fn related_objects(&self, session: SessionId) -> StoreResult<Vec<ObjectRow>>;
 
+    /// Whether a committed `hook_events` row already carries this delivery key
+    /// (schema v13 exact-once hook delivery deduplication).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn has_delivery_key(&self, key: &str) -> StoreResult<bool>;
+
     /// Every `hook_events` row, ordered by ID (FR-HOOK-9).
     ///
     /// # Errors
@@ -361,6 +368,21 @@ pub trait StoreTx: StoreRead {
         origin: &str,
         now: &str,
     ) -> StoreResult<RegistrationId>;
+
+    /// Record a coalesced repeat on an existing registration (schema v13):
+    /// increments `registrations.seen_count`, advances `registrations.last_seen_at`
+    /// monotonically (`max(last_seen_at, now)`), and bumps `objects.revision`
+    /// without altering `objects.created_at`, `objects.updated_at`,
+    /// `objects.status_checked_at`, or `registrations.created_at`.
+    ///
+    /// # Errors
+    /// Storage failure, or the registration does not belong to `object`.
+    fn bump_registration(
+        &mut self,
+        object: ObjectId,
+        id: RegistrationId,
+        now: &str,
+    ) -> StoreResult<()>;
 
     /// Insert a session; fails if (harness, harness session ID) exists.
     ///

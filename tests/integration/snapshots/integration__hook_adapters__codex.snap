@@ -1,6 +1,6 @@
 ---
 source: tests/integration/hook_adapters.rs
-assertion_line: 550
+assertion_line: 620
 expression: snapshot(&c)
 ---
 {
@@ -21,6 +21,7 @@ expression: snapshot(&c)
   "PostToolUse.bash-cd.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "exec-00000000-0000-4000-8000-000000000008",
       "cwd": "/Users/USER/src/demo",
       "harness": "codex",
       "kind": {
@@ -43,6 +44,7 @@ expression: snapshot(&c)
   "PostToolUse.bash-env.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "exec-00000000-0000-4000-8000-000000000009",
       "cwd": "/Users/USER/src/demo",
       "harness": "codex",
       "kind": {
@@ -65,6 +67,7 @@ expression: snapshot(&c)
   "PostToolUse.bash-false.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "exec-00000000-0000-4000-8000-000000000005",
       "cwd": "/Users/USER/src/demo",
       "harness": "codex",
       "kind": {
@@ -87,6 +90,7 @@ expression: snapshot(&c)
   "PostToolUse.bash-worktree.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "exec-00000000-0000-4000-8000-000000000004",
       "cwd": "/Users/USER/src/demo",
       "harness": "codex",
       "kind": {
@@ -109,6 +113,7 @@ expression: snapshot(&c)
   "PostToolUse.bash-write-create.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "exec-00000000-0000-4000-8000-000000000006",
       "cwd": "/Users/USER/src/demo",
       "harness": "codex",
       "kind": {
@@ -131,6 +136,7 @@ expression: snapshot(&c)
   "PostToolUse.bash-write-update.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "exec-00000000-0000-4000-8000-000000000007",
       "cwd": "/Users/USER/src/demo",
       "harness": "codex",
       "kind": {
@@ -323,6 +329,7 @@ expression: snapshot(&c)
   "documented/PostToolUse.apply-patch.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "call_documented_2",
       "cwd": "/Users/USER/src/demo",
       "harness": "codex",
       "kind": {

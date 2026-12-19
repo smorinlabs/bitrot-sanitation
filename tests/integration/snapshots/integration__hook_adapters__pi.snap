@@ -1,5 +1,6 @@
 ---
 source: tests/integration/hook_adapters.rs
+assertion_line: 1016
 expression: snapshot(&c)
 ---
 {
@@ -20,6 +21,7 @@ expression: snapshot(&c)
   "PostToolUse.bash-failed.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "call_4",
       "cwd": "/Users/USER/src/demo",
       "harness": "pi",
       "kind": {
@@ -41,6 +43,7 @@ expression: snapshot(&c)
   "PostToolUse.bash-pr.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "call_3",
       "cwd": "/Users/USER/src/demo",
       "harness": "pi",
       "kind": {
@@ -62,6 +65,7 @@ expression: snapshot(&c)
   "PostToolUse.bash-worktree.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "call_1",
       "cwd": "/Users/USER/src/demo",
       "harness": "pi",
       "kind": {
@@ -93,6 +97,7 @@ expression: snapshot(&c)
   "PostToolUse.write.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "call_5",
       "cwd": "/Users/USER/src/demo",
       "harness": "pi",
       "kind": {

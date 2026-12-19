@@ -123,6 +123,61 @@ impl Provenance {
     }
 }
 
+/// IDs of `regs` (object `id`'s registrations) that were made on this machine
+/// (after the newest `import` action, written with this machine's `machine_id`),
+/// plus who imported the others when any registration came in with an import.
+/// With no import (`import` is `None`), all registrations are local.
+///
+/// # Errors
+/// Storage failure.
+pub(super) fn local_registration_ids(
+    r: &dyn crate::store::StoreRead,
+    id: ObjectId,
+    regs: &[crate::model::RegistrationRow],
+    import: Option<&ActionRow>,
+) -> Result<
+    (
+        std::collections::BTreeSet<crate::model::RegistrationId>,
+        Option<SetBy>,
+    ),
+    BrotError,
+> {
+    let Some(import) = import else {
+        return Ok((regs.iter().map(|g| g.id).collect(), None));
+    };
+    let machine_id = r.machine_id()?;
+    let named: std::collections::BTreeSet<String> = r
+        .actions(Some(id))?
+        .iter()
+        .filter(|a| a.action == Action::Register && a.id > import.id)
+        .filter(|a| a.machine_id == machine_id)
+        .filter_map(|a| {
+            serde_json::from_str::<Value>(&a.detail)
+                .ok()?
+                .get("registration")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    let mut local = std::collections::BTreeSet::new();
+    let mut has_imported = false;
+    for g in regs {
+        if named.contains(&g.id.to_string()) {
+            local.insert(g.id);
+        } else {
+            has_imported = true;
+        }
+    }
+    let by = has_imported.then(|| SetBy {
+        trust: import.trust,
+        session: import.session_id,
+        at: import.ts.clone(),
+        action: import.id,
+        imported: true,
+    });
+    Ok((local, by))
+}
+
 /// Which of `regs` (object `id`'s registrations) were made on this
 /// machine, by their sources, and who imported the others (P09-T09). A
 /// registration is local only when a `register` action newer than the
@@ -139,32 +194,13 @@ pub(super) fn registration_provenance(
     regs: &[crate::model::RegistrationRow],
     import: Option<&ActionRow>,
 ) -> Result<(Vec<Source>, Option<SetBy>), BrotError> {
-    let Some(import) = import else {
-        return Ok((regs.iter().map(|g| g.source).collect(), None));
-    };
-    let machine_id = r.machine_id()?;
-    let named: Vec<Value> = r
-        .actions(Some(id))?
+    let (local_ids, by) = local_registration_ids(r, id, regs, import)?;
+    let local = regs
         .iter()
-        .filter(|a| a.action == Action::Register && a.id > import.id)
-        .filter(|a| a.machine_id == machine_id)
-        .filter_map(|a| {
-            serde_json::from_str::<Value>(&a.detail)
-                .ok()?
-                .get("registration")
-                .cloned()
-        })
+        .filter(|g| local_ids.contains(&g.id))
+        .map(|g| g.source)
         .collect();
-    let (local, imported): (Vec<_>, Vec<_>) =
-        regs.iter().partition(|g| named.contains(&json!(g.id)));
-    let by = (!imported.is_empty()).then(|| SetBy {
-        trust: import.trust,
-        session: import.session_id,
-        at: import.ts.clone(),
-        action: import.id,
-        imported: true,
-    });
-    Ok((local.iter().map(|g| g.source).collect(), by))
+    Ok((local, by))
 }
 
 /// Who set an object's current `field` (`delete_command` or

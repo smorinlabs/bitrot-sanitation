@@ -162,12 +162,16 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
             )
         }
     };
+    let call_id = matches!(kind, EventKind::ToolUsed { .. })
+        .then(|| json::opt_call_id(&v, "/tool_use_id"))
+        .flatten();
     Ok(Parsed::Event(HookEvent {
         harness: Harness::Borg1,
         session,
         subagent,
         cwd,
         transcript,
+        call_id,
         kind,
     }))
 }
@@ -349,6 +353,7 @@ mod tests {
                 subagent: None,
                 cwd: Some(PathBuf::from("/w/demo")),
                 transcript: Some(PathBuf::from("/Users/u/.borg1/sessions/b-1.jsonl")),
+                call_id: None,
                 kind: EventKind::SessionStart {
                     source: StartSource::Startup,
                     forked_from: None,
@@ -370,6 +375,7 @@ mod tests {
                 subagent: None,
                 cwd: None,
                 transcript: None,
+                call_id: None,
                 kind: EventKind::SessionStart {
                     source: StartSource::Fork,
                     forked_from: Some("b-1".to_owned()),
@@ -442,6 +448,7 @@ mod tests {
                 subagent: None,
                 cwd: Some(PathBuf::from("/w/demo")),
                 transcript: None,
+                call_id: None,
                 kind: EventKind::SubagentStart {
                     child: "sub-1".to_owned(),
                     agent_type: None,
@@ -465,6 +472,7 @@ mod tests {
                 subagent: None,
                 cwd: Some(PathBuf::from("/w/demo")),
                 transcript: Some(PathBuf::from("/Users/u/.borg1/b-1.jsonl")),
+                call_id: None,
                 kind: EventKind::SessionEnd {
                     reason: "new_session".to_owned(),
                 },
@@ -485,6 +493,7 @@ mod tests {
                 subagent: None,
                 cwd: None,
                 transcript: None,
+                call_id: None,
                 kind: EventKind::SessionEnd {
                     reason: "exit".to_owned(),
                 },
@@ -505,6 +514,7 @@ mod tests {
                 subagent: Some("sub-1".to_owned()),
                 cwd: None,
                 transcript: None,
+                call_id: None,
                 kind: EventKind::SessionEnd {
                     reason: "subagent_complete".to_owned(),
                 },
@@ -527,6 +537,7 @@ mod tests {
                     subagent: Some("sub-1".to_owned()),
                     cwd: Some(PathBuf::from("/w/demo")),
                     transcript: None,
+                    call_id: None,
                     kind: EventKind::PreToolUse {
                         command: "rm -rf /w/demo/x".to_owned(),
                         cwd: Some(PathBuf::from("/w/demo")),

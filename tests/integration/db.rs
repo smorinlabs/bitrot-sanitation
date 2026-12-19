@@ -413,8 +413,9 @@ fn an_older_export_imports_and_a_newer_one_is_refused() {
     let s = Sandbox::new("db-versions");
     s.seed("a", 1);
     let export: Value = serde_json::from_slice(&s.ok("a", &["db", "export"])).unwrap();
-    assert_eq!(export["schema_version"], 12);
+    assert_eq!(export["schema_version"], 13);
     for (version, ok) in [
+        (12, true),
         (11, true),
         (10, true),
         (9, true),
@@ -426,7 +427,7 @@ fn an_older_export_imports_and_a_newer_one_is_refused() {
         (3, true),
         (2, true),
         (1, true),
-        (13, false),
+        (14, false),
     ] {
         let mut old = export.clone();
         old["schema_version"] = Value::from(version);

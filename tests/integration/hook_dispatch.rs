@@ -640,10 +640,16 @@ fn a_hook_revival_of_a_cleaned_object_needs_validation_again() {
         )
     })
     .unwrap();
-    w.fixture(
+    // A second distinct tool call (new `tool_use_id`) recreates the worktree
+    // after it was cleaned and revives the object with `needs_validation = true`.
+    let mut second: serde_json::Value =
+        serde_json::from_slice(&fixture("claude-code/PostToolUse.bash-worktree.json")).unwrap();
+    second["tool_use_id"] = serde_json::json!("toolu_revival_second_call");
+    w.hook(
         Harness::ClaudeCode,
         "post-tool-use",
-        "claude-code/PostToolUse.bash-worktree.json",
+        second.to_string().as_bytes(),
+        &env_of("claude-code/PostToolUse.bash-worktree.json"),
     );
     let o = read(&w.store, |r| r.object(o.id)).unwrap().unwrap();
     assert_eq!((o.status, o.needs_validation), (Status::Active, true));
@@ -797,10 +803,16 @@ fn a_candidate_being_cleaned_drops_only_that_candidate() {
         )
     })
     .unwrap();
+    // A second distinct tool call (new `tool_use_id`) drops only the `cleaning`
+    // candidate (`BROT508`); the active branch candidate still runs and
+    // coalesces into its existing local hook registration (`seen_count == 2`).
+    let mut second: serde_json::Value =
+        serde_json::from_slice(&fixture("claude-code/PostToolUse.bash-worktree.json")).unwrap();
+    second["tool_use_id"] = serde_json::json!("toolu_cleaning_second_call");
     let r = w.hook(
         Harness::ClaudeCode,
         "post-tool-use",
-        &fixture("claude-code/PostToolUse.bash-worktree.json"),
+        second.to_string().as_bytes(),
         &env_of("claude-code/PostToolUse.bash-worktree.json"),
     );
     assert_eq!((r.outcome, r.recorded), (HookOutcome::Ok, true));
@@ -809,7 +821,22 @@ fn a_candidate_being_cleaned_drops_only_that_candidate() {
         Some("BROT508: 1 candidate(s) of the event were not registered")
     );
     assert_eq!(w.registrations(&wt).len(), 1, "the cleaning one is not");
-    assert_eq!(w.registrations(&branch).len(), 2, "the other one is");
+    assert_eq!(
+        w.registrations(&wt)[0].seen_count,
+        1,
+        "the cleaning one is not bumped either"
+    );
+    let branch_regs = w.registrations(&branch);
+    assert_eq!(
+        branch_regs.len(),
+        1,
+        "the active one coalesces into its existing hook registration"
+    );
+    assert_eq!(
+        branch_regs[0].seen_count, 2,
+        "the active one's repeat is counted"
+    );
+    assert!(branch_regs[0].last_seen_at.is_some());
     let events = read(&w.store, |r| r.hook_events()).unwrap();
     assert_eq!(events.last().unwrap().outcome, HookOutcome::Ok);
 }
@@ -2740,6 +2767,7 @@ fn p24_guard_message_sanitizes_control_and_bidi_chars_and_bounds_length() {
             updated_at: "t".to_owned(),
             commands: ObjectCommands::default(),
             close: bitrot_sanitation_core::model::CloseMetadata::NONE,
+            revision: 0,
         });
     }
     let found = GuardMatch {
@@ -3094,5 +3122,450 @@ fn borg1_post_tool_use_registers_worktree_branch_pr_and_created_files_only() {
             "hook",
             "payload.parent_session_id",
         )]
+    );
+}
+
+/// Exact-once hook delivery deduplication across all 7 harnesses, plus
+/// non-collision for `PreToolUse` vs `PostToolUse` and sibling subagents, plus
+/// two-stage in-event PR deduplication.
+#[test]
+fn v13_exact_once_delivery_dedup_across_all_seven_harnesses_and_in_event_dedup() {
+    let cases: &[(Harness, &str, &str)] = &[
+        (
+            Harness::ClaudeCode,
+            "post-tool-use",
+            "claude-code/PostToolUse.bash-worktree.json",
+        ),
+        (
+            Harness::Codex,
+            "post-tool-use",
+            "codex/PostToolUse.bash-worktree.json",
+        ),
+        (
+            Harness::Muse,
+            "post-tool-use",
+            "muse/PostToolUse.bash-worktree.json",
+        ),
+        (
+            Harness::Borg1,
+            "post-tool-use",
+            "borg1/PostToolUse.bash-worktree.json",
+        ),
+        (
+            Harness::Antigravity,
+            "post-tool-use",
+            "antigravity/PostToolUse.run-command-worktree.json",
+        ),
+        (
+            Harness::OpenCode,
+            "tool-after",
+            "opencode/tool.execute.after.shell-worktree.json",
+        ),
+        (
+            Harness::Pi,
+            "post-tool-use",
+            "pi/PostToolUse.bash-worktree.json",
+        ),
+    ];
+
+    for &(harness, event, rel) in cases {
+        let w = World::new().with_repo();
+        let first = w.fixture(harness, event, rel);
+        assert_eq!(
+            (first.outcome, first.recorded),
+            (HookOutcome::Ok, true),
+            "{harness}"
+        );
+        let obj_count = w.objects().len();
+        assert!(obj_count >= 1, "{harness}: expected registered object(s)");
+
+        // Replaying the exact same payload (same call_id) is ignored as
+        // `DuplicateDelivery`, leaves `seen_count == 1`, and writes one
+        // `ignored` audit row with `delivery_key = None`.
+        let dup = w.fixture(harness, event, rel);
+        let dup_needs_log = dup.needs_log();
+        assert_eq!(
+            (dup.outcome, dup.ignored, dup.recorded, dup_needs_log),
+            (
+                HookOutcome::Ignored,
+                Some(bitrot_sanitation_core::hook::IgnoreReason::DuplicateDelivery),
+                true,
+                false
+            ),
+            "{harness}"
+        );
+        assert_eq!(w.objects().len(), obj_count, "{harness}");
+        for o in w.objects() {
+            let regs = w.registrations(&o);
+            assert_eq!(regs.len(), 1, "{harness}");
+            assert_eq!(regs[0].seen_count, 1, "{harness}");
+            assert_eq!(regs[0].last_seen_at, None, "{harness}");
+        }
+        let events = read(&w.store, |r| r.hook_events()).unwrap();
+        assert_eq!(events.len(), 2, "{harness}");
+        assert!(events[0].delivery_key.is_some(), "{harness}");
+        assert_eq!(events[1].outcome, HookOutcome::Ignored, "{harness}");
+        assert_eq!(events[1].delivery_key, None, "{harness}");
+    }
+
+    // Two-stage in-event PR dedup: one `gh pr create` command whose stdout
+    // prints two equivalent URL spellings registers one PR once (`seen_count == 1`).
+    let w = World::new();
+    let payload = serde_json::json!({
+        "session_id": CC_ID,
+        "tool_use_id": "toolu_pr_in_event_1",
+        "cwd": DEMO,
+        "tool_name": "Bash",
+        "tool_input": { "command": "gh pr create --fill" },
+        "tool_response": {
+            "stdout": "https://WWW.GitHub.com:443/Acme/Demo/pull/0042/files\nhttp://github.com/acme/demo/pull/42\n"
+        }
+    });
+    let r1 = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(r1.outcome, HookOutcome::Ok);
+    let objs = w.objects();
+    assert_eq!(objs.len(), 1);
+    assert_eq!(
+        objs[0].locator_key,
+        "pr:https://github.com/acme/demo/pull/42"
+    );
+    let regs = w.registrations(&objs[0]);
+    assert_eq!(regs.len(), 1);
+    assert_eq!(regs[0].seen_count, 1, "in-event dedup prevents self-bump");
+
+    // Second distinct tool call (`toolu_pr_in_event_2`) for another URL variant
+    // coalesces cleanly into the same PR registration (`seen_count == 2`).
+    let payload2 = serde_json::json!({
+        "session_id": CC_ID,
+        "tool_use_id": "toolu_pr_in_event_2",
+        "cwd": DEMO,
+        "tool_name": "Bash",
+        "tool_input": { "command": "gh pr create --fill" },
+        "tool_response": {
+            "stdout": "https://GITHUB.COM/ACME/DEMO/pull/42\n"
+        }
+    });
+    let r2 = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        payload2.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(r2.outcome, HookOutcome::Ok);
+    assert_eq!(w.objects().len(), 1);
+    let regs = w.registrations(&w.objects()[0]);
+    assert_eq!(regs.len(), 1);
+    assert_eq!(regs[0].seen_count, 2);
+
+    // PreToolUse and PostToolUse with the SAME `tool_use_id` do not collide.
+    let pre_payload = serde_json::json!({
+        "session_id": CC_ID,
+        "tool_use_id": "toolu_shared_pre_post",
+        "cwd": DEMO,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "gh pr create --fill" }
+    });
+    let post_payload = serde_json::json!({
+        "session_id": CC_ID,
+        "tool_use_id": "toolu_shared_pre_post",
+        "cwd": DEMO,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "gh pr create --fill" },
+        "tool_response": { "stdout": "https://github.com/acme/demo/pull/99\n" }
+    });
+    let _ = w.hook(
+        Harness::ClaudeCode,
+        "pre-tool",
+        pre_payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    let post = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        post_payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(post.outcome, HookOutcome::Ok);
+    assert_eq!(w.objects().len(), 2, "PR #99 registered after PreToolUse");
+
+    // Sibling subagents with identical `call_id` do not collide.
+    for (sub, pr_num) in [("sub-a", 101), ("sub-b", 102)] {
+        let p = serde_json::json!({
+            "session_id": CC_ID,
+            "agent_id": sub,
+            "tool_use_id": "call-1",
+            "cwd": DEMO,
+            "tool_name": "Bash",
+            "tool_input": { "command": "gh pr create --fill" },
+            "tool_response": { "stdout": format!("https://github.com/acme/demo/pull/{pr_num}\n") }
+        });
+        let r = w.hook(
+            Harness::ClaudeCode,
+            "post-tool-use",
+            p.to_string().as_bytes(),
+            &HookEnv::default(),
+        );
+        assert_eq!(r.outcome, HookOutcome::Ok, "{sub}");
+    }
+    assert_eq!(w.objects().len(), 4);
+}
+
+/// Concurrent SQLite hook invocations firing duplicate `call_id`s and distinct
+/// `call_id`s for equivalent PR URL spellings serialize cleanly via SQLite
+/// `BEGIN IMMEDIATE` without duplicates or errors.
+#[test]
+fn v13_concurrent_sqlite_hooks_dedup_and_coalesce_atomically() {
+    use bitrot_sanitation::sqlite::SqliteStore;
+    use std::sync::{Arc, Barrier};
+
+    let db = crate::support::fresh_db("v13-concurrent-hooks");
+    drop(SqliteStore::open(&db).unwrap());
+
+    // 4 threads fire the exact same `tool_use_id` (only 1 should apply),
+    // and 4 threads fire distinct `tool_use_id`s with different URL spellings
+    // of the SAME PR (all 4 should coalesce into `seen_count == 5`).
+    let total_threads = 8;
+    let barrier = Arc::new(Barrier::new(total_threads));
+    let mut handles = Vec::new();
+    let urls = [
+        "https://github.com/Acme/Race/pull/42",
+        "HTTPS://WWW.GitHub.com:443/acme/race/pull/0042/files",
+        "http://github.com:80/ACME/RACE/pull/42#top",
+        "https://github.com/acme/race/pull/42?w=1",
+    ];
+
+    for i in 0..total_threads {
+        let db = db.clone();
+        let barrier = Arc::clone(&barrier);
+        let call_id = if i < 4 {
+            "toolu_shared_race".to_owned()
+        } else {
+            format!("toolu_distinct_{i}")
+        };
+        let url = urls[i % urls.len()].to_owned();
+        handles.push(std::thread::spawn(move || {
+            let store = SqliteStore::open(&db).unwrap();
+            let types = bitrot_sanitation_core::types::builtin_registry();
+            let fs = FakeFs::new();
+            let git = FakeGit::new();
+            let clock = FixedClock::default_start();
+            let host = HostFacts {
+                hostname: "h".to_owned(),
+                os_user: "u".to_owned(),
+                brot_version: "0.10.0".to_owned(),
+            };
+            let procs = FakeProcesses::new();
+            let liveness = FakeLiveness::new();
+            let records = FakeHarnessRecords::new();
+            let refresh = FakeRefresh::default();
+            let rec_loader = |_: Option<&Path>| Ok(RecognizeConfig::default());
+            let guard_loader =
+                |_: Option<&Path>| Ok(bitrot_sanitation_core::config::Config::default());
+            let clean_loader = || None;
+            let trig_loader = |_: Option<&Path>| false;
+            let handler = HookHandler {
+                svc: Services {
+                    store: &store,
+                    types: &types,
+                    ports: Ports { fs: &fs, git: &git },
+                    clock: &clock,
+                    host: &host,
+                },
+                ports: HookPorts {
+                    processes: &procs,
+                    liveness: &liveness,
+                    records: &records,
+                },
+                event_name: "post-tool-use",
+                home: Some(Path::new(HOME)),
+                git_env: false,
+                recognize: &rec_loader,
+                guard_config: &guard_loader,
+                clean_env: &clean_loader,
+                session_start_trigger: &trig_loader,
+                refresh: &refresh,
+            };
+            let payload = serde_json::json!({
+                "session_id": "race-ses-1",
+                "tool_use_id": call_id,
+                "cwd": DEMO,
+                "tool_name": "Bash",
+                "tool_input": { "command": "gh pr create --fill" },
+                "tool_response": { "stdout": format!("{url}\n") }
+            })
+            .to_string();
+            let env = HookEnv::default();
+            barrier.wait();
+            handle(
+                Some(&store),
+                &handler,
+                &HookRequest {
+                    harness: Harness::ClaudeCode,
+                    event: "post-tool-use",
+                    payload: payload.as_bytes(),
+                    env: &env,
+                    plugin_version: None,
+                    received_at: format!("2026-11-14T09:00:0{i}.000Z"),
+                },
+            )
+        }));
+    }
+
+    let reports: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let ok_count = reports
+        .iter()
+        .filter(|r| r.outcome == HookOutcome::Ok)
+        .count();
+    let dup_count = reports
+        .iter()
+        .filter(|r| {
+            r.outcome == HookOutcome::Ignored
+                && r.ignored == Some(bitrot_sanitation_core::hook::IgnoreReason::DuplicateDelivery)
+        })
+        .count();
+    assert_eq!(
+        ok_count, 5,
+        "1 from shared group + 4 distinct: {reports:#?}"
+    );
+    assert_eq!(dup_count, 3, "3 duplicates from shared group: {reports:#?}");
+
+    let store = SqliteStore::open(&db).unwrap();
+    let objs = read(&store, |r| r.objects(None)).unwrap();
+    assert_eq!(objs.len(), 1);
+    assert_eq!(
+        objs[0].locator_key,
+        "pr:https://github.com/acme/race/pull/42"
+    );
+    let regs = read(&store, |r| r.registrations(objs[0].id)).unwrap();
+    assert_eq!(regs.len(), 1);
+    assert_eq!(regs[0].seen_count, 5);
+    assert_eq!(
+        regs[0]
+            .last_seen_at
+            .as_deref()
+            .map(|s| s >= "2026-11-14T09:00:00.000Z"),
+        Some(true)
+    );
+}
+
+/// Regression tests for `-R "$VAR"` (no wrong fallback to `origin`), URL-form
+/// `-R`, attached `-R<val>`, and non-default port / IPv6 remote URL parsing.
+#[test]
+fn v13_guard_and_close_pr_resolution_hardening() {
+    use bitrot_sanitation_core::config::Config;
+    use bitrot_sanitation_core::recognize::{
+        DeleteCall, DeleteTarget, recognize_deletes_with_config,
+    };
+
+    let mut cfg = Config::default();
+    cfg.guard.mode = bitrot_sanitation_core::config::GuardMode::Block;
+    // Unresolvable dynamic `-R "$VAR"` must NOT emit a repo-less PR target
+    // that falls back to `origin`.
+    let dynamic_repo = recognize_deletes_with_config(
+        &DeleteCall {
+            command: r#"gh pr close 42 -R "$TARGET_REPO""#,
+            cwd: Some(Path::new(DEMO)),
+            home: Some(Path::new(HOME)),
+            git_env: false,
+        },
+        &cfg,
+    );
+    assert!(
+        dynamic_repo.is_empty(),
+        "unresolvable -R must not fall back to origin: {dynamic_repo:?}"
+    );
+
+    // Attached short flag `-ROrg/Repo` and URL-form `-R https://...` both work.
+    for cmd in [
+        "gh pr close 42 -RAcme/Demo",
+        "gh pr close 42 -R https://GitHub.com/Acme/Demo.git",
+        "gh pr close 42 --repo https://ghe.corp:8443/Acme/Demo",
+    ] {
+        let targets = recognize_deletes_with_config(
+            &DeleteCall {
+                command: cmd,
+                cwd: Some(Path::new(DEMO)),
+                home: Some(Path::new(HOME)),
+                git_env: false,
+            },
+            &cfg,
+        );
+        assert!(
+            matches!(
+                targets.as_slice(),
+                [DeleteTarget::Pr {
+                    number: Some(42),
+                    repo: Some(_),
+                    ..
+                }]
+            ),
+            "cmd={cmd} targets={targets:?}"
+        );
+    }
+
+    // Key agreement: guard resolves `gh pr close 42 -R https://ghe.corp:8443/Acme/Demo`
+    // and `gh pr close 42` with an IPv6+port remote to the exact canonical key
+    // stored by `register`.
+    let w = World::new();
+    w.fs.dir(DEMO).dir(format!("{DEMO}/.git"));
+    w.git.repo(FakeRepo {
+        common_dir: format!("{DEMO}/.git").into(),
+        worktrees: vec![DEMO.into()],
+        remotes: [(
+            "origin".to_owned(),
+            "https://[::1]:8443/Acme/Demo.git".to_owned(),
+        )]
+        .into(),
+        refs: ["refs/heads/main".to_owned()].into(),
+    });
+    let types = bitrot_sanitation_core::types::builtin_registry();
+    let ports = Ports {
+        fs: &w.fs,
+        git: &w.git,
+    };
+    let targets = recognize_deletes_with_config(
+        &DeleteCall {
+            command: "gh pr close 42",
+            cwd: Some(Path::new(DEMO)),
+            home: Some(Path::new(HOME)),
+            git_env: false,
+        },
+        &cfg,
+    );
+    let prepared =
+        bitrot_sanitation_core::service::guard::prepare(&targets, &cfg, None, &types, &ports);
+    assert_eq!(prepared.prs.len(), 1);
+    assert_eq!(
+        prepared.prs[0].key,
+        "pr:https://[::1]:8443/acme/demo/pull/42"
+    );
+
+    let url_flag_targets = recognize_deletes_with_config(
+        &DeleteCall {
+            command: "gh pr close 42 -R https://ghe.corp:8443/Acme/Demo.git",
+            cwd: Some(Path::new(DEMO)),
+            home: Some(Path::new(HOME)),
+            git_env: false,
+        },
+        &cfg,
+    );
+    let prepared_flag = bitrot_sanitation_core::service::guard::prepare(
+        &url_flag_targets,
+        &cfg,
+        None,
+        &types,
+        &ports,
+    );
+    assert_eq!(prepared_flag.prs.len(), 1);
+    assert_eq!(
+        prepared_flag.prs[0].key,
+        "pr:https://ghe.corp:8443/acme/demo/pull/42"
     );
 }

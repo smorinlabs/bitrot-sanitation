@@ -8,6 +8,16 @@ use bitrot_sanitation::sqlite::{SqliteStore, latest_version};
 use bitrot_sanitation_core::ErrorCode;
 use rusqlite::Connection;
 
+/// What migration 13 adds, taken away again: turns a fresh v13 database into a
+/// v12 one (without `objects.revision`, `registrations.seen_count`,
+/// `registrations.last_seen_at`, `hook_events.delivery_key`, and
+/// `hook_events_delivery_key`).
+const UNDO_V13: &str = "DROP INDEX hook_events_delivery_key; \
+     ALTER TABLE hook_events DROP COLUMN delivery_key; \
+     ALTER TABLE registrations DROP COLUMN last_seen_at; \
+     ALTER TABLE registrations DROP COLUMN seen_count; \
+     ALTER TABLE objects DROP COLUMN revision;";
+
 /// What migration 12 changes, taken away again: turns a fresh database into a
 /// v11 one (without `'pi'` in `sessions.harness`, keeping `'borg1'`).
 const UNDO_V12: &str = "PRAGMA foreign_keys = OFF; \
@@ -212,6 +222,7 @@ fn a_v1_database_upgrades_to_latest() {
     let db = support::fresh_db("v1");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
     conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(UNDO_V10).unwrap();
@@ -260,6 +271,7 @@ fn a_v2_database_upgrades_to_v3_with_a_backup() {
     let db = support::fresh_db("v2");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
     conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(UNDO_V10).unwrap();
@@ -384,6 +396,7 @@ fn a_v3_database_upgrades_to_v4_with_a_backup() {
     let db = support::fresh_db("v3");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
     conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(UNDO_V10).unwrap();
@@ -492,6 +505,7 @@ fn a_v4_database_upgrades_to_v5_with_a_backup() {
     let db = support::fresh_db("v4");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
     conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(UNDO_V10).unwrap();
@@ -534,6 +548,7 @@ fn a_v5_database_upgrades_to_v6_preserving_foreign_keys_and_allowing_antigravity
     let db = support::fresh_db("v5");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
     conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(UNDO_V10).unwrap();
@@ -657,6 +672,7 @@ fn a_v6_database_upgrades_to_v7_allowing_soft_delete_modes() {
     let db = support::fresh_db("v6");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
     conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(UNDO_V10).unwrap();
@@ -744,6 +760,7 @@ fn a_v7_database_upgrades_to_v8_adding_backup_refs() {
     let db = support::fresh_db("v7");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
     conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(UNDO_V10).unwrap();
@@ -821,6 +838,7 @@ fn a_v8_database_upgrades_to_v9_adding_size_bytes() {
     let db = support::fresh_db("v8");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
     conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(UNDO_V10).unwrap();
@@ -844,7 +862,7 @@ fn a_v8_database_upgrades_to_v9_adding_size_bytes() {
 
     drop(SqliteStore::open(&db).unwrap());
     assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
-    assert_eq!(latest_version(), 12);
+    assert_eq!(latest_version(), 13);
     let conn = Connection::open(&db).unwrap();
     let columns: Vec<String> = {
         let mut stmt = conn
@@ -906,6 +924,7 @@ fn a_v9_database_upgrades_to_v10_adding_auto_close_metadata() {
     let db = support::fresh_db("v9");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
     conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(UNDO_V10).unwrap();
@@ -992,6 +1011,7 @@ fn a_v10_database_upgrades_to_v11_preserving_foreign_keys_and_allowing_borg1() {
     let db = support::fresh_db("v10");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
     conn.execute_batch(UNDO_V11).unwrap();
     conn.execute_batch(
@@ -1130,6 +1150,7 @@ fn a_v11_database_upgrades_to_v12_preserving_foreign_keys_and_allowing_pi() {
     let db = support::fresh_db("v11");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
@@ -1602,4 +1623,436 @@ fn the_unmigrated_open_finds_side_files_through_a_symlink() {
         ["-wal", "-shm"],
         "leftovers beside the real file are kept"
     );
+}
+
+/// Schema v13 migration: unambiguous legacy PRs + `pr-merged-or-closed`
+/// blockers are rekeyed in place; safe colliding PRs merge into the lowest ID
+/// even when the loser already owns the canonical key; child rows,
+/// `action_log`, and `object_links` are repointed cleanly, `id_floor.objects`
+/// retires deleted loser IDs, `action_log_no_update` remains enforced, and
+/// claimed collisions are skipped safely and reported by `doctor`.
+#[test]
+fn a_v12_database_upgrades_to_v13_rekeying_and_merging_prs() {
+    let db = support::fresh_db("v12-rekey");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V13).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions (id, harness, harness_session_id, start_source, started_at) \
+           VALUES (1, 'claude-code', 's-1', 'startup', '2026-11-01T00:00:00.000Z');
+         INSERT INTO objects (id, type, locator_key, locator_json, status, orphaned, \
+           needs_validation, status_checked_at, status_reason, created_at, updated_at) \
+           VALUES (1, 'pr', 'pr:HTTPS://WWW.GitHub.com:443/Acme/Solo/pull/0009/files', \
+           '{\"url\":\"HTTPS://WWW.GitHub.com:443/Acme/Solo/pull/0009/files\"}', 'active', \
+           0, 1, '2026-11-01T00:00:00.000Z', 'registered', '2026-11-01T00:00:00.000Z', \
+           '2026-11-01T00:00:00.000Z');
+         INSERT INTO objects (id, type, locator_key, locator_json, status, orphaned, \
+           needs_validation, status_checked_at, status_reason, created_at, updated_at) \
+           VALUES (2, 'pr', 'pr:https://github.com/Acme/Dup/pull/7', \
+           '{\"url\":\"https://github.com/Acme/Dup/pull/7\"}', 'active', 0, 1, \
+           '2026-11-01T00:00:00.000Z', 'registered', '2026-11-01T00:00:00.000Z', \
+           '2026-11-01T00:00:00.000Z');
+         INSERT INTO objects (id, type, locator_key, locator_json, status, orphaned, \
+           needs_validation, status_checked_at, status_reason, created_at, updated_at) \
+           VALUES (3, 'pr', 'pr:https://github.com/acme/dup/pull/7', \
+           '{\"url\":\"https://github.com/acme/dup/pull/7\"}', 'keep', 0, 0, \
+           '2026-11-02T00:00:00.000Z', 'updated: keep', '2026-10-31T00:00:00.000Z', \
+           '2026-11-02T00:00:00.000Z');
+         INSERT INTO objects (id, type, locator_key, locator_json, status, orphaned, \
+           needs_validation, status_checked_at, status_reason, created_at, updated_at) \
+           VALUES (4, 'pr', 'pr:https://github.com/Acme/Busy/pull/5', \
+           '{\"url\":\"https://github.com/Acme/Busy/pull/5\"}', 'cleaning', 0, 0, \
+           '2026-11-01T00:00:00.000Z', 'cleaning', '2026-11-01T00:00:00.000Z', \
+           '2026-11-01T00:00:00.000Z');
+         INSERT INTO objects (id, type, locator_key, locator_json, status, orphaned, \
+           needs_validation, status_checked_at, status_reason, created_at, updated_at) \
+           VALUES (5, 'pr', 'pr:https://github.com/acme/busy/pull/5', \
+           '{\"url\":\"https://github.com/acme/busy/pull/5\"}', 'active', 0, 0, \
+           '2026-11-01T00:00:00.000Z', 'registered', '2026-11-01T00:00:00.000Z', \
+           '2026-11-01T00:00:00.000Z');
+         INSERT INTO clean_claims (object_id, leader_id, prior_status, prior_reason, \
+           session_id, mode, created_at) \
+           VALUES (4, 4, 'active', 'registered', 1, 'close', '2026-11-01T00:00:00.000Z');
+         INSERT INTO registrations (id, object_id, session_id, source, origin, created_at) \
+           VALUES (1, 2, 1, 'hook', 'post-tool-use:gh-pr-create', '2026-11-01T00:00:00.000Z');
+         INSERT INTO registrations (id, object_id, session_id, source, origin, created_at) \
+           VALUES (2, 3, 1, 'human', 'argv:brot object register', '2026-11-02T00:00:00.000Z');
+         INSERT INTO notes (id, object_id, session_id, body, created_at) \
+           VALUES (1, 3, 1, 'loser note', '2026-11-02T00:00:00.000Z');
+         INSERT INTO object_links (src, dst, kind, created_at) \
+           VALUES (2, 3, 'depends_on', '2026-11-01T00:00:00.000Z');
+         INSERT INTO object_links (src, dst, kind, created_at) \
+           VALUES (1, 2, 'depends_on', '2026-11-01T00:00:00.000Z');
+         INSERT INTO object_links (src, dst, kind, created_at) \
+           VALUES (1, 3, 'depends_on', '2026-11-02T00:00:00.000Z');
+         INSERT INTO blockers (id, object_id, kind, condition, reference, state, created_at) \
+           VALUES (1, 1, 'checked', 'pr-merged-or-closed', \
+           'HTTPS://GitHub.com/Acme/Solo/pull/0009/files', 'open', '2026-11-01T00:00:00.000Z');
+         INSERT INTO blockers (id, object_id, kind, condition, reference, state, created_at) \
+           VALUES (2, 2, 'checked', 'object-cleaned', 'obj_3', 'open', '2026-11-01T00:00:00.000Z');
+         INSERT INTO blockers (id, object_id, kind, condition, reference, state, created_at) \
+           VALUES (3, 1, 'checked', 'object-cleaned', 'obj_3', 'open', '2026-11-01T00:00:00.000Z');
+         INSERT INTO action_log (id, ts, action, object_id, session_id, harness, trust, \
+           hostname, machine_id, os_user, brot_version, detail) \
+           VALUES (1, '2026-11-01T00:00:00.000Z', 'register', 3, 1, 'claude-code', 'human', \
+           'h', 'm', 'u', '0.10.0', '{}');
+         PRAGMA user_version = 12;",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Opening runs migration 13 atomically with automatic v12 backup and FK check.
+    let store = SqliteStore::open(&db).unwrap();
+    assert_eq!(user_version(&db), 13);
+    let backups = support::files_in(&db.parent().unwrap().join("backups"));
+    assert!(
+        backups.iter().any(|b| b
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("brot-v12-")),
+        "{backups:?}"
+    );
+
+    let conn = Connection::open(&db).unwrap();
+    // Group A rekeyed in place.
+    let (k1, j1): (String, String) = conn
+        .query_row(
+            "SELECT locator_key, locator_json FROM objects WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(k1, "pr:https://github.com/acme/solo/pull/9");
+    assert_eq!(j1, r#"{"url":"https://github.com/acme/solo/pull/9"}"#);
+
+    // Group B merged into obj_2 (lowest id); obj_3 deleted; earliest created_at,
+    // keep status, and cleared needs_validation preserved.
+    let obj3_exists: i64 = conn
+        .query_row("SELECT count(*) FROM objects WHERE id = 3", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(obj3_exists, 0);
+    let (k2, st2, nv2, cr2): (String, String, i64, String) = conn
+        .query_row(
+            "SELECT locator_key, status, needs_validation, created_at FROM objects WHERE id = 2",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(k2, "pr:https://github.com/acme/dup/pull/7");
+    assert_eq!(st2, "keep");
+    assert_eq!(nv2, 0);
+    assert_eq!(cr2, "2026-10-31T00:00:00.000Z");
+
+    // Child rows repointed, self-link and self-blocker dropped, duplicate link deduped.
+    let regs_on_2: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM registrations WHERE object_id = 2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(regs_on_2, 2);
+    let notes_on_2: i64 = conn
+        .query_row("SELECT count(*) FROM notes WHERE object_id = 2", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(notes_on_2, 1);
+    let links: Vec<(i64, i64, String)> = {
+        let mut s = conn
+            .prepare("SELECT src, dst, created_at FROM object_links ORDER BY src, dst")
+            .unwrap();
+        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(links, vec![(1, 2, "2026-11-01T00:00:00.000Z".to_owned())]);
+    let pr_blk_ref: String = conn
+        .query_row("SELECT reference FROM blockers WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(pr_blk_ref, "https://github.com/acme/solo/pull/9");
+    let self_blk: i64 = conn
+        .query_row("SELECT count(*) FROM blockers WHERE id = 2", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(self_blk, 0, "self-blocking object-cleaned row dropped");
+    let repointed_blk_ref: String = conn
+        .query_row("SELECT reference FROM blockers WHERE id = 3", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(repointed_blk_ref, "obj_2");
+    let act_oid: i64 = conn
+        .query_row("SELECT object_id FROM action_log WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(act_oid, 2);
+
+    // `action_log_no_update` trigger was restored and still blocks raw updates.
+    assert!(
+        conn.execute("UPDATE action_log SET detail = '{}' WHERE id = 1", [])
+            .is_err()
+    );
+
+    // Group C (claimed collision) stayed untouched.
+    let k4: String = conn
+        .query_row("SELECT locator_key FROM objects WHERE id = 4", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(k4, "pr:https://github.com/Acme/Busy/pull/5");
+
+    // `meta['rekey.v13']` summary recorded, and `id_floor.objects >= 3`.
+    let summary: serde_json::Value = serde_json::from_str(
+        &conn
+            .query_row("SELECT value FROM meta WHERE key = 'rekey.v13'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        summary,
+        serde_json::json!({
+            "rekeyed": 1,
+            "merged": 1,
+            "skipped_collisions": 1,
+            "blockers_updated": 1,
+        })
+    );
+    let floor: i64 = conn
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'id_floor.objects'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(floor >= 3, "floor={floor}");
+
+    // Doctor reports the skipped claimed collision's non-canonical PR key.
+    let types = bitrot_sanitation_core::types::builtin_registry();
+    let fs = bitrot_sanitation_core::fakes::FakeFs::new();
+    let git = bitrot_sanitation_core::fakes::FakeGit::new();
+    let clock = bitrot_sanitation_core::fakes::FixedClock::default_start();
+    let host = bitrot_sanitation_core::service::HostFacts {
+        hostname: "h".to_owned(),
+        os_user: "u".to_owned(),
+        brot_version: "0.10.0".to_owned(),
+    };
+    let svc = bitrot_sanitation_core::service::Services {
+        store: &store,
+        types: &types,
+        ports: bitrot_sanitation_core::ports::Ports { fs: &fs, git: &git },
+        clock: &clock,
+        host: &host,
+    };
+    let forge = bitrot_sanitation_core::fakes::FakeForge::new();
+    let liveness = bitrot_sanitation_core::fakes::FakeLiveness::new();
+    let hc = bitrot_sanitation_core::fakes::FakeHarnessConfig::new();
+    let doc = svc
+        .doctor(
+            &bitrot_sanitation_core::context::Caller {
+                session: None,
+                source: bitrot_sanitation_core::model::Source::Human,
+            },
+            &bitrot_sanitation_core::service::DoctorRequest {
+                checks: bitrot_sanitation_core::service::NO_CHECKS,
+                scope: bitrot_sanitation_core::service::Scope::All,
+                object: None,
+                types: Vec::new(),
+                fix: false,
+                discover: false,
+                evaluate: false,
+                stale_after: bitrot_sanitation_core::service::DEFAULT_STALE_AFTER,
+                forge: &forge,
+                liveness: &liveness,
+                warn: &|_| {},
+                database: bitrot_sanitation_core::service::DatabaseCheck::new(
+                    db.display().to_string(),
+                    None,
+                    bitrot_sanitation_core::service::SchemaCheck {
+                        found: 13,
+                        latest: 13,
+                        state: bitrot_sanitation_core::service::SchemaState::Current,
+                    },
+                ),
+                harness_config: &hc,
+                scoped: false,
+                clean: None,
+                assume_lost: None,
+                reconcile: None,
+            },
+        )
+        .unwrap();
+    let obj4 = doc
+        .objects
+        .iter()
+        .find(|o| o.id == bitrot_sanitation_core::model::ObjectId(4))
+        .unwrap();
+    assert!(
+        obj4.notes
+            .iter()
+            .any(|n| n.contains("non-canonical PR locator key")),
+        "{:?}",
+        obj4.notes
+    );
+}
+
+/// Legacy v12 export with mixed-case / colliding PRs imports cleanly into a
+/// fresh v13 database, rekeying and merging duplicates before insert.
+#[test]
+fn importing_a_v12_export_rekeys_and_merges_legacy_prs() {
+    let to_db = support::fresh_db("v12-import-rekey");
+    let store = SqliteStore::open(&to_db).unwrap();
+    let types = bitrot_sanitation_core::types::builtin_registry();
+    let fs = bitrot_sanitation_core::fakes::FakeFs::new();
+    let git = bitrot_sanitation_core::fakes::FakeGit::new();
+    let clock = bitrot_sanitation_core::fakes::FixedClock::default_start();
+    let host = bitrot_sanitation_core::service::HostFacts {
+        hostname: "h".to_owned(),
+        os_user: "u".to_owned(),
+        brot_version: "0.10.0".to_owned(),
+    };
+    let svc = bitrot_sanitation_core::service::Services {
+        store: &store,
+        types: &types,
+        ports: bitrot_sanitation_core::ports::Ports { fs: &fs, git: &git },
+        clock: &clock,
+        host: &host,
+    };
+    let dump = bitrot_sanitation_core::dbio::Dump::from_json(
+        serde_json::json!({
+            "format": "brot-export",
+            "format_version": 1,
+            "schema_version": 12,
+            "brot_version": "0.10.0",
+            "exported_at": "2026-11-12T00:00:00.000Z",
+            "machine_id": "old-machine",
+            "tables": {
+                "meta": [],
+                "sessions": [{
+                    "id": 1,
+                    "harness": "claude-code",
+                    "harness_session_id": "s-1",
+                    "start_source": "startup",
+                    "liveness": "active",
+                    "started_at": "2026-11-01T00:00:00.000Z"
+                }],
+                "objects": [
+                    {
+                        "id": 1,
+                        "type": "pr",
+                        "subtype": null,
+                        "locator_key": "pr:HTTPS://GitHub.com/Acme/App/pull/0042/files",
+                        "locator_json": "{\"url\":\"HTTPS://GitHub.com/Acme/App/pull/0042/files\"}",
+                        "status": "active",
+                        "orphaned": 0,
+                        "needs_validation": 1,
+                        "status_checked_at": "2026-11-01T00:00:00.000Z",
+                        "status_reason": "registered",
+                        "created_at": "2026-11-01T00:00:00.000Z",
+                        "updated_at": "2026-11-01T00:00:00.000Z"
+                    },
+                    {
+                        "id": 2,
+                        "type": "pr",
+                        "subtype": null,
+                        "locator_key": "pr:https://github.com/acme/app/pull/42",
+                        "locator_json": "{\"url\":\"https://github.com/acme/app/pull/42\"}",
+                        "status": "active",
+                        "orphaned": 0,
+                        "needs_validation": 0,
+                        "status_checked_at": "2026-11-02T00:00:00.000Z",
+                        "status_reason": "registered",
+                        "created_at": "2026-11-02T00:00:00.000Z",
+                        "updated_at": "2026-11-02T00:00:00.000Z"
+                    }
+                ],
+                "registrations": [
+                    {
+                        "id": 1,
+                        "object_id": 1,
+                        "session_id": 1,
+                        "source": "hook",
+                        "origin": "post-tool-use:gh-pr-create",
+                        "created_at": "2026-11-01T00:00:00.000Z"
+                    },
+                    {
+                        "id": 2,
+                        "object_id": 2,
+                        "session_id": 1,
+                        "source": "human",
+                        "origin": "argv:brot object register",
+                        "created_at": "2026-11-02T00:00:00.000Z"
+                    }
+                ]
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+
+    let report = svc
+        .db_import(
+            &bitrot_sanitation_core::context::Caller {
+                session: None,
+                source: bitrot_sanitation_core::model::Source::Human,
+            },
+            &dump,
+        )
+        .unwrap();
+    assert_eq!(report.rows["objects"], 1, "merged into one PR object");
+    assert_eq!(report.rows["registrations"], 2, "both registrations kept");
+
+    let objs = bitrot_sanitation_core::store::read(&store, |r| r.objects(None)).unwrap();
+    assert_eq!(objs.len(), 1);
+    assert_eq!(objs[0].id, bitrot_sanitation_core::model::ObjectId(1));
+    assert_eq!(
+        objs[0].locator_key,
+        "pr:https://github.com/acme/app/pull/42"
+    );
+    assert!(!objs[0].needs_validation);
+
+    // Imported hook registration must NOT be coalesced with a local hook repeat
+    // (provenance boundary: imported vs local).
+    let hook_caller = bitrot_sanitation_core::context::Caller {
+        session: Some(bitrot_sanitation_core::context::SessionRef::Harness(
+            bitrot_sanitation_core::model::Harness::ClaudeCode,
+            "s-1".to_owned(),
+        )),
+        source: bitrot_sanitation_core::model::Source::Hook,
+    };
+    let pr_req = bitrot_sanitation_core::service::RegisterRequest {
+        type_key: "pr".to_owned(),
+        raw: bitrot_sanitation_core::types::RawLocator::new(
+            "https://github.com/acme/app/pull/42",
+            std::path::PathBuf::from("/"),
+        ),
+        origin: "post-tool-use:gh-pr-create".to_owned(),
+        note: None,
+        blockers: Vec::new(),
+    };
+    let local1 = svc.register(&hook_caller, &pr_req).unwrap();
+    assert!(
+        !local1.deduplicated,
+        "must not coalesce into imported hook registration"
+    );
+    assert_eq!(local1.object.registrations, 3);
+    let local2 = svc.register(&hook_caller, &pr_req).unwrap();
+    assert!(
+        local2.deduplicated,
+        "second local repeat coalesces into the local hook registration"
+    );
+    assert_eq!(local2.registration, local1.registration);
+    assert_eq!(local2.object.registrations, 3);
 }
