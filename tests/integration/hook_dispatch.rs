@@ -2408,6 +2408,52 @@ fn deepseek_harness_subagent_lifecycle_links_parent_and_ends_child() {
         w.session(Harness::DeepSeekHarness, child_id).liveness,
         Liveness::Ended
     );
+
+    // Subagent-origin `agent/created` (`session-start` with `origin: "subagent"`,
+    // `parentSession`, and `transcriptPath`) links parent -> child and stores
+    // the child's own transcript/cwd on the child (never on the parent) while
+    // emitting no stdout context.
+    let w2 = World::new();
+    let child_transcript = "/home/u/.dsh/sessions/--Users-u-demo--/child-1/session.v4.jsonl.zstd";
+    let payload = serde_json::json!({
+        "sessionId": "child-1",
+        "source": "startup",
+        "origin": "subagent",
+        "parentSession": "parent-1",
+        "cwd": "/Users/u/demo/sub",
+        "transcriptPath": child_transcript
+    });
+    let report = w2.hook(
+        Harness::DeepSeekHarness,
+        "session-start",
+        payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(
+        report.output,
+        HookOutput::Nothing,
+        "subagent-origin start must emit empty stdout"
+    );
+    let parent = w2.session(Harness::DeepSeekHarness, "parent-1");
+    let child = w2.session(Harness::DeepSeekHarness, "child-1");
+    assert_eq!(parent.transcript_path, None);
+    assert_eq!(parent.start_cwd, None);
+    assert_eq!(child.transcript_path.as_deref(), Some(child_transcript));
+    assert_eq!(child.start_cwd.as_deref(), Some("/Users/u/demo/sub"));
+    assert_eq!(child.start_source, Some(StartSource::Subagent));
+    assert_eq!(
+        w2.links()
+            .iter()
+            .map(|l| link_tuple(&w2, l))
+            .collect::<Vec<_>>(),
+        [tuple(
+            "parent-1",
+            "spawned",
+            "child-1",
+            "hook",
+            "payload.parentSessionId",
+        )]
+    );
 }
 
 // ---- P18: /clear continuation links beyond Claude Code ---------------------

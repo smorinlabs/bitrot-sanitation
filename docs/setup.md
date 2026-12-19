@@ -127,15 +127,16 @@ ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.pi/agent/skills
 
 ### DeepSeek Harness (`dsh`)
 
-Install the Cordis plugin globally across all profiles (via `~/.dsh/cordis.patch.yml`, or into one profile with `dsh plugin --profile <name> add ./bitrot-sanitation-skill/plugins/brot/deepseek-harness`) and symlink the skill into `~/.dsh/skills/brot` (or `~/.agents/skills/brot`):
+Install the Cordis plugin globally across all profiles (via `${DSH_HOME:-~/.dsh}/cordis.patch.yml`, or into one profile with `dsh plugin --profile <name> add ./bitrot-sanitation-skill/plugins/brot/deepseek-harness`) and symlink the skill into `${DSH_HOME:-~/.dsh}/skills/brot` (or `~/.agents/skills/brot`):
 
 ```sh
 git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
-mkdir -p ~/.dsh/skills
-ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.dsh/skills/brot
+DSH_HOME_DIR="${DSH_HOME:-$HOME/.dsh}"
+mkdir -p "$DSH_HOME_DIR/skills"
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" "$DSH_HOME_DIR/skills/brot"
 ```
 
-Then add this entry to `~/.dsh/cordis.patch.yml` (creating it if absent; if it already contains a list, append the `- insert:` block):
+Then add this entry to `"$DSH_HOME_DIR/cordis.patch.yml"` (default `~/.dsh/cordis.patch.yml`, creating it if absent; if it already contains a list, append the `- insert:` block):
 
 ```yaml
 - insert:
@@ -436,7 +437,7 @@ command = "if command -v brot >/dev/null 2>&1; then brot hook borg1 post-tool-us
 
 ### DeepSeek Harness (`dsh`)
 
-DeepSeek Harness separates Cordis plugins from skills naturally. Add only the plugin entry in `~/.dsh/cordis.patch.yml` (or run `dsh plugin --profile <name> add ./bitrot-sanitation-skill/plugins/brot/deepseek-harness`) and skip the `~/.dsh/skills/brot` symlink:
+DeepSeek Harness separates Cordis plugins from skills naturally. Add only the plugin entry in `${DSH_HOME:-~/.dsh}/cordis.patch.yml` (or run `dsh plugin --profile <name> add ./bitrot-sanitation-skill/plugins/brot/deepseek-harness`) and skip the `${DSH_HOME:-~/.dsh}/skills/brot` symlink:
 
 ```yaml
 - insert:
@@ -462,8 +463,9 @@ mkdir -p ~/.agents/skills
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.agents/skills/brot
 
 # DeepSeek Harness (dsh-specific skills directory)
-mkdir -p ~/.dsh/skills
-ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.dsh/skills/brot
+DSH_HOME_DIR="${DSH_HOME:-$HOME/.dsh}"
+mkdir -p "$DSH_HOME_DIR/skills"
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" "$DSH_HOME_DIR/skills/brot"
 
 # Claude Code
 mkdir -p ~/.claude/skills

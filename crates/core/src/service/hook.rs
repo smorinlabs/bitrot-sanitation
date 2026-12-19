@@ -1280,7 +1280,19 @@ impl HookDispatcher for HookHandler<'_> {
                 _ => self.touch_actor(tx, event, now)?,
             },
             EventKind::SubagentStart { child, .. } if *child != event.session => {
-                self.spawned(tx, h, &event.session, child, false, now)?.0.id
+                let (parent, child_row) = self.spawned(tx, h, &event.session, child, false, now)?;
+                if h == Harness::DeepSeekHarness {
+                    // DeepSeek Harness `agent/created` with `origin: "subagent"`
+                    // supplies the child's own cwd and transcript path (not the
+                    // parent's), so backfill them on the child for liveness.
+                    Self::backfill_session_meta(
+                        tx,
+                        &child_row,
+                        event.cwd.as_deref(),
+                        event.transcript.as_deref(),
+                    )?;
+                }
+                parent.id
             }
             EventKind::SubagentStop { child } if *child != event.session => {
                 // Ignore a SubagentStop for a child brot never saw start (for

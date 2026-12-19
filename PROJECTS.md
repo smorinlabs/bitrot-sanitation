@@ -1758,12 +1758,14 @@ brot object restore obj_4           # pushes backup ref back to origin if needed
 
 ### Tests & Tasks
 - [x] [P32-T00] Inspect upstream `deepseek-ai/deepseek-harness@9e7a0955` and author `docs/research/deepseek-harness.md` (C1–C13 gap table, Cordis vs experimental bridge decision, canonical slug `deepseek-harness`)
-- [x] [P32-TS01] Add documented fixtures (`tests/fixtures/hooks/deepseek-harness/`, `tests/fixtures/harness-config/deepseek-harness/`), migration v11→v12 test, adapter/dispatcher/context/CLI/doctor integration tests, and updated `insta` snapshots
-- [x] [P32-T01] Add `Harness::DeepSeekHarness`, `src/migrations/012_deepseek_harness.sql` (`latest_version() -> 12`), `crates/core/src/hook/deepseek_harness.rs`, output envelopes, `HarnessMatrix` / `RuleHarnessArg`, `DSH_SESSION_ID` attribution & detached-runner scrubbing, `.dsh` exclusion, `transcript_path` liveness, `package.json` plugin-version fallback, and read-only `src/harness_config.rs` Cordis patch scanner
+- [x] [P32-TS01] Add documented fixtures (`tests/fixtures/hooks/deepseek-harness/`, `tests/fixtures/harness-config/deepseek-harness/`), migration v12→v13 test, adapter/dispatcher/context/CLI/doctor integration tests, and updated `insta` snapshots
+- [x] [P32-T01] Add `Harness::DeepSeekHarness`, `src/migrations/013_deepseek_harness.sql` (`latest_version() -> 13`), `crates/core/src/hook/deepseek_harness.rs`, output envelopes, `HarnessMatrix` / `RuleHarnessArg`, `DSH_SESSION_ID` attribution & detached-runner scrubbing, `.dsh` exclusion, `transcript_path` liveness, `package.json` plugin-version fallback, and read-only `src/harness_config.rs` Cordis patch scanner
 - [x] [P32-T02] Update `docs/hook-contract.md`, `docs/setup.md`, `docs/design.md`, `README.md`, and `PROJECTS.md`
 - [x] [P32-T03] Ship companion Cordis plugin + `dsh.bundle` package, Node test suite, and docs in `bitrot-sanitation-skill` (`feat/deepseek-harness-hooks-support`)
 - [x] Regression Test Status
-      2026-12-19, macOS arm64 (rebased onto `origin/main` `399cd83`): `make check`, `just fmt-check`, `just lint` (`-D warnings`), `just typecheck`, `just deny`, `just no-tokio`, `just msrv` (Rust 1.96), full `cargo nextest` suite, `hook_bench::slow::hook_latency_is_within_budget`, and `bitrot-sanitation-skill` `just ci-local` with `BROT_FIXTURES` real-`brot` replay all pass.
+      2026-12-19, macOS arm64 (rebased onto `origin/main` `896e089`): `make check`, `just fmt-check`, `just lint` (`-D warnings`), `just typecheck`, `just deny`, `just no-tokio`, `just msrv` (Rust 1.96), full `cargo nextest` suite, `hook_bench::slow::hook_latency_is_within_budget`, and `bitrot-sanitation-skill` `just ci-local` with `BROT_FIXTURES` real-`brot` replay all pass.
+- [ ] Support non-JSON YAML flow collections (e.g. `[{insert: [{name: './brot.mjs'}]}]`) in the DeepSeek Harness `cordis.patch.yml` scanner (PR #79 review thread `4989705364`)
+- [ ] Avoid suffix `String` allocation when scanning `/* ... */` block-comment terminators in `crates/core/src/harness_config.rs` (`js_tokens`, PR #79 outside-diff note)
 
 ### Deliverable
 ```sh

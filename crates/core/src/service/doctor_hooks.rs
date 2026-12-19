@@ -7,6 +7,8 @@
 //! reads; they write nothing, and `--fix` changes nothing in them, because
 //! brot never writes harness configuration (FR-HOOK-17).
 
+use std::path::Path;
+
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 
@@ -295,9 +297,33 @@ fn consent_advice(h: Harness, sources: &[HookSource]) -> Vec<String> {
             }
             lines
         }
-        Harness::DeepSeekHarness => vec![format!(
-            "enable the brot plugin in DeepSeek Harness's cordis.patch.yml (remove disabled: true); see {CONTRACT}"
-        )],
+        Harness::DeepSeekHarness => {
+            let mut custom_paths: Vec<&str> = Vec::new();
+            let mut has_default = false;
+            for s in sources {
+                if let Some(path) = s.trust_reason.strip_prefix("disabled in ") {
+                    if Path::new(path).file_name().and_then(|n| n.to_str())
+                        == Some("cordis.patch.yml")
+                    {
+                        has_default = true;
+                    } else if !custom_paths.contains(&path) {
+                        custom_paths.push(path);
+                    }
+                }
+            }
+            let mut lines = Vec::new();
+            for path in custom_paths {
+                lines.push(format!(
+                    "enable the brot plugin in {path} (remove disabled: true); see {CONTRACT}"
+                ));
+            }
+            if has_default || lines.is_empty() {
+                lines.push(format!(
+                    "enable the brot plugin in DeepSeek Harness's cordis.patch.yml (remove disabled: true); see {CONTRACT}"
+                ));
+            }
+            lines
+        }
         Harness::Other => vec![format!("see {CONTRACT}")],
     }
 }
@@ -1163,6 +1189,40 @@ mod tests {
             e.advice
                 .iter()
                 .any(|a| a.contains("run pi in the project directory and choose Trust")),
+            "{:?}",
+            e.advice
+        );
+    }
+
+    #[test]
+    fn deepseek_harness_disabled_advice_names_custom_bundle_patch_path() {
+        let mut custom = declared(Trust::NotTrusted);
+        custom.sources[0].trust_reason =
+            "disabled in /home/u/.dsh/profiles/work/node_modules/my-bundle/hooks.yml".to_owned();
+        let port = FakeHarnessConfig::new();
+        port.set(Harness::DeepSeekHarness, custom);
+        let (hooks, _) = run(&InMemoryStore::new(), &port, false);
+        let e = entry(&hooks, Harness::DeepSeekHarness);
+        assert_eq!(
+            e.advice.first().map(String::as_str),
+            Some(
+                "enable the brot plugin in /home/u/.dsh/profiles/work/node_modules/my-bundle/hooks.yml (remove disabled: true); see docs/hook-contract.md"
+            ),
+            "{:?}",
+            e.advice
+        );
+
+        let mut standard = declared(Trust::NotTrusted);
+        standard.sources[0].trust_reason = "disabled in /home/u/.dsh/cordis.patch.yml".to_owned();
+        let port = FakeHarnessConfig::new();
+        port.set(Harness::DeepSeekHarness, standard);
+        let (hooks, _) = run(&InMemoryStore::new(), &port, false);
+        let e = entry(&hooks, Harness::DeepSeekHarness);
+        assert_eq!(
+            e.advice.first().map(String::as_str),
+            Some(
+                "enable the brot plugin in DeepSeek Harness's cordis.patch.yml (remove disabled: true); see docs/hook-contract.md"
+            ),
             "{:?}",
             e.advice
         );

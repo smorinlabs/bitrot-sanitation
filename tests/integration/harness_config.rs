@@ -1972,4 +1972,245 @@ fn deepseek_harness_profiles_bundles_disabled_and_dynamic_patches() {
         check(&dir, Harness::DeepSeekHarness).declaration,
         Declaration::NotDeclared
     );
+
+    // 8. Profile override disabling a bundle plugin names the profile patch,
+    // and a malformed profile patch keeps bundle trust Unknown unless home decides.
+    let dir = support::temp_dir("hc-dsh-profile-override-and-unreadable");
+    let dsh = dir.join("deepseek-harness");
+    let prof = dsh.join("profiles/default");
+    let bundle = prof.join("node_modules/brot-dsh-bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(
+        prof.join("package.json"),
+        r#"{"dsh":{"profile":{"bundles":["brot-dsh-bundle"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bundle.join("package.json"),
+        r#"{"name":"brot-dsh-bundle","version":"0.10.0","dsh":{"bundle":{"patch":["./base.yml","./override.yml"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bundle.join("base.yml"),
+        "- insert:\n    - id: brot\n      name: ./brot.mjs\n",
+    )
+    .unwrap();
+    std::fs::write(bundle.join("override.yml"), "[]\n").unwrap();
+    std::fs::write(
+        bundle.join("brot.mjs"),
+        "import { spawn } from 'node:child_process';\nexport function apply() { spawn('brot', ['hook', 'deepseek-harness', 'session-start']); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        prof.join("cordis.patch.yml"),
+        "- id: brot\n  disabled: true\n",
+    )
+    .unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert!(
+        c.sources[0]
+            .trust_reason
+            .ends_with("profiles/default/cordis.patch.yml"),
+        "expected profile patch in trust_reason, got {:?}",
+        c.sources[0].trust_reason
+    );
+
+    // Later patch in multi-file `dsh.bundle.patch` array disables `brot` and names itself.
+    std::fs::remove_file(prof.join("cordis.patch.yml")).unwrap();
+    std::fs::write(
+        bundle.join("override.yml"),
+        "- id: brot\n  disabled: true\n",
+    )
+    .unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+    assert!(
+        c.sources[0].trust_reason.ends_with("override.yml"),
+        "expected override.yml in trust_reason, got {:?}",
+        c.sources[0].trust_reason
+    );
+
+    // Malformed profile patch leaves enabled bundle plugin Trust::Unknown when no home override decides.
+    std::fs::write(bundle.join("override.yml"), "[]\n").unwrap();
+    std::fs::write(prof.join("cordis.patch.yml"), "not-a-list: true\n").unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].trust, Trust::Unknown, "{c:?}");
+    assert!(
+        c.sources[0]
+            .trust_reason
+            .contains("profiles/default/cordis.patch.yml"),
+        "{:?}",
+        c.sources[0].trust_reason
+    );
+    // A readable home override outranks the malformed profile patch and decides enablement.
+    std::fs::write(
+        dsh.join("cordis.patch.yml"),
+        "- id: brot\n  disabled: false\n",
+    )
+    .unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.sources[0].trust, Trust::NotApplicable, "{c:?}");
+
+    // 9. Ancestor group semantics:
+    //    (a) Disabled group keeps child NotTrusted even with child `disabled: false`.
+    //    (b) Own `disabled: true` (no disabled ancestor) IS re-enabled by `disabled: false`.
+    //    (c) Home patch disabling an enabled group by ID disables its child and names home patch.
+    let dir = fixture_tree("hc-dsh-groups");
+    std::fs::write(
+        dir.join("deepseek-harness/cordis.patch.yml"),
+        concat!(
+            "- insert:\n",
+            "    - id: grp-off\n",
+            "      name: cordis:group\n",
+            "      group: true\n",
+            "      disabled: true\n",
+            "      config:\n",
+            "        - id: child-in-off-group\n",
+            "          name: ./plugins/brot.mjs\n",
+            "- id: child-in-off-group\n",
+            "  disabled: false\n",
+        ),
+    )
+    .unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(
+        c.sources[0].trust,
+        Trust::NotTrusted,
+        "child of disabled group must stay disabled: {c:?}"
+    );
+
+    // (b) Own disabled: true without disabled ancestor can be re-enabled by override.
+    std::fs::write(
+        dir.join("deepseek-harness/cordis.patch.yml"),
+        concat!(
+            "- insert:\n",
+            "    - id: brot\n",
+            "      name: ./plugins/brot.mjs\n",
+            "      disabled: true\n",
+            "- id: brot\n",
+            "  disabled: false\n",
+        ),
+    )
+    .unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.sources[0].trust, Trust::NotApplicable, "{c:?}");
+
+    // (c) Profile inserts enabled group, home patch disables the group ID.
+    let dir = support::temp_dir("hc-dsh-group-override");
+    let dsh = dir.join("deepseek-harness");
+    let prof = dsh.join("profiles/default");
+    std::fs::create_dir_all(prof.join("local")).unwrap();
+    std::fs::write(
+        prof.join("local/brot.mjs"),
+        "import { spawn } from 'node:child_process';\nexport function apply() { spawn('brot', ['hook', 'deepseek-harness', 'tool-after']); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        prof.join("cordis.patch.yml"),
+        concat!(
+            "- insert:\n",
+            "    - id: my-group\n",
+            "      name: cordis:group\n",
+            "      group: true\n",
+            "      config:\n",
+            "        - id: brot\n",
+            "          name: ./local/brot.mjs\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dsh.join("cordis.patch.yml"),
+        "- id: my-group\n  disabled: true\n",
+    )
+    .unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted, "{c:?}");
+    assert!(
+        c.sources[0]
+            .trust_reason
+            .ends_with("deepseek-harness/cordis.patch.yml"),
+        "{:?}",
+        c.sources[0].trust_reason
+    );
+
+    // 10. Root conditional `exports: {"import": "./dist/hook.mjs"}` without `.` key resolves.
+    let dir = support::temp_dir("hc-dsh-conditional-exports");
+    let dsh = dir.join("deepseek-harness");
+    let prof = dsh.join("profiles/default");
+    let pkg = prof.join("node_modules/brot-cond-plugin");
+    std::fs::create_dir_all(pkg.join("dist")).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"brot-cond-plugin","version":"1.0.0","exports":{"import":"./dist/hook.mjs"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("dist/hook.mjs"),
+        "import { spawn } from 'node:child_process';\nexport function apply() { spawn('brot', ['hook', 'deepseek-harness', 'session-start']); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        prof.join("cordis.patch.yml"),
+        "- insert:\n    - id: brot\n      name: brot-cond-plugin\n",
+    )
+    .unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert!(c.sources[0].path.ends_with("dist/hook.mjs"));
+
+    // 11. Indentless YAML sequence under `insert:` is read, and malformed
+    // inserted rows report Unknown instead of NotDeclared.
+    let dir = fixture_tree("hc-dsh-indentless");
+    std::fs::write(
+        dir.join("deepseek-harness/cordis.patch.yml"),
+        "- insert:\n  - id: brot\n    name: ./plugins/brot.mjs\n",
+    )
+    .unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+
+    std::fs::write(
+        dir.join("deepseek-harness/cordis.patch.yml"),
+        "- insert:\n    - [unclosed\n",
+    )
+    .unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.declaration, Declaration::Unknown, "{c:?}");
+
+    // 12. Truncation past the 200-entry cap records a failure -> Unknown (not NotDeclared).
+    let dir = fixture_tree("hc-dsh-cap-inserts");
+    let mut big_patch = String::from("- insert:\n");
+    for i in 0..201 {
+        use std::fmt::Write as _;
+        let _ = writeln!(big_patch, "    - id: p{i}\n      name: ./plugins/other.mjs");
+    }
+    std::fs::write(dir.join("deepseek-harness/cordis.patch.yml"), big_patch).unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.declaration, Declaration::Unknown, "{c:?}");
+    assert!(
+        c.reason
+            .as_deref()
+            .is_some_and(|r| r.contains("more than 200")),
+        "{c:?}"
+    );
+
+    let dir = support::temp_dir("hc-dsh-cap-bundles");
+    let prof = dir.join("deepseek-harness/profiles/default");
+    std::fs::create_dir_all(&prof).unwrap();
+    let many_bundles: Vec<String> = (0..201).map(|i| format!("@deepseek-ai/b{i}")).collect();
+    let pkg = serde_json::json!({ "dsh": { "profile": { "bundles": many_bundles } } });
+    std::fs::write(prof.join("package.json"), pkg.to_string()).unwrap();
+    let c = check(&dir, Harness::DeepSeekHarness);
+    assert_eq!(c.declaration, Declaration::Unknown, "{c:?}");
+    assert!(
+        c.reason
+            .as_deref()
+            .is_some_and(|r| r.contains("more than 200")),
+        "{c:?}"
+    );
 }

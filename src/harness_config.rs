@@ -89,22 +89,15 @@ impl HarnessConfigFiles {
             Some(raw) => expand_tilde_env(raw, home.as_deref()),
             None => under_home(".pi/agent"),
         };
-        // DeepSeek Harness treats whitespace-only `DSH_HOME` as unset and
-        // expands leading `~` / `~/` against `HOME` (`resolveDshHome`).
+        // DeepSeek Harness treats whitespace-only `DSH_HOME` as unset,
+        // preserves whitespace in nonblank values, and expands leading
+        // `~` / `~/` against `HOME` (`resolveDshHome`).
         let deepseek_harness = var("DSH_HOME")
             .and_then(|v| {
-                let s = v.to_str()?;
-                let trimmed = s.trim();
-                if trimmed.is_empty() {
+                if v.to_str().is_some_and(|s| s.trim().is_empty()) {
                     return None;
                 }
-                if trimmed == "~" {
-                    home.clone()
-                } else if let Some(rest) = trimmed.strip_prefix("~/") {
-                    home.as_ref().map(|h| h.join(rest))
-                } else {
-                    Some(PathBuf::from(trimmed))
-                }
+                expand_tilde_env(v, home.as_deref())
             })
             .or_else(|| under_home(".dsh"));
         Self {
@@ -2203,7 +2196,10 @@ enum DisabledState {
 struct CordisEntry {
     id: Option<String>,
     name: String,
+    /// Own `disabled` state on the entry itself.
     disabled: DisabledState,
+    /// Enclosing `group: true` ancestors (outermost first): `(group_id, initial_disabled)`.
+    ancestors: Vec<(Option<String>, DisabledState)>,
 }
 
 /// Parsed subset of a DeepSeek Harness `cordis.patch.yml` needed for `doctor`.
@@ -2213,22 +2209,31 @@ struct CordisPatch {
     overrides: Vec<(String, DisabledState)>,
 }
 
-/// State of the home-level `$DSH_HOME/cordis.patch.yml` overrides.
-enum HomeOverrides {
-    Loaded(Vec<(String, DisabledState)>),
-    Unreadable,
+/// Override entries from one Cordis patch layer (bundle patch, profile patch, or home patch).
+enum OverrideLayer {
+    Loaded {
+        path: String,
+        overrides: Vec<(String, DisabledState)>,
+    },
+    Unreadable {
+        path: String,
+    },
 }
 
-impl HomeOverrides {
-    fn override_for(&self, id: &str) -> Result<Option<DisabledState>, ()> {
-        match self {
-            Self::Unreadable => Err(()),
-            Self::Loaded(list) => Ok(list
-                .iter()
-                .rev()
-                .find(|(k, _)| k == id)
-                .map(|(_, state)| *state)),
+impl OverrideLayer {
+    fn loaded(path: String, overrides: Vec<(String, DisabledState)>) -> Self {
+        Self::Loaded { path, overrides }
+    }
+
+    fn empty(path: String) -> Self {
+        Self::Loaded {
+            path,
+            overrides: Vec::new(),
         }
+    }
+
+    fn unreadable(path: String) -> Self {
+        Self::Unreadable { path }
     }
 }
 
@@ -2289,12 +2294,12 @@ fn deepseek_harness(dir: &Path) -> HookConfig {
         Ok(None) => Ok(None),
         Err(()) => Err(()),
     };
-    let home_overrides = match &home_patch {
-        Ok(Some(p)) => HomeOverrides::Loaded(p.overrides.clone()),
-        Ok(None) => HomeOverrides::Loaded(Vec::new()),
-        Err(()) => HomeOverrides::Unreadable,
-    };
     let home_name = home_patch_path.display().to_string();
+    let home_layer = match &home_patch {
+        Ok(Some(p)) => OverrideLayer::loaded(home_name.clone(), p.overrides.clone()),
+        Ok(None) => OverrideLayer::empty(home_name),
+        Err(()) => OverrideLayer::unreadable(home_name),
+    };
 
     if let Ok(Some(patch)) = &home_patch {
         dsh_check_inserts(
@@ -2304,20 +2309,36 @@ fn deepseek_harness(dir: &Path) -> HookConfig {
             patch,
             None,
             None,
-            &[],
-            &HomeOverrides::Loaded(patch.overrides.clone()),
-            &home_name,
+            &[&home_layer],
         );
     }
 
     scan.read.push(profiles_dir.display().to_string());
     match std::fs::read_dir(&profiles_dir) {
         Ok(entries) => {
-            let mut dirs: Vec<PathBuf> = entries
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir()))
-                .collect();
+            let mut dirs = Vec::new();
+            let mut enum_failed = false;
+            for entry in entries {
+                match entry {
+                    Ok(e) => {
+                        let path = e.path();
+                        match std::fs::metadata(&path) {
+                            Ok(m) if m.is_dir() => dirs.push(path),
+                            Ok(_) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(_) => enum_failed = true,
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => enum_failed = true,
+                }
+            }
+            if enum_failed {
+                scan.failures.push(format!(
+                    "{} had an entry that could not be inspected",
+                    profiles_dir.display()
+                ));
+            }
             dirs.sort();
             if dirs.len() > MAX_PLUGINS {
                 scan.failures.push(format!(
@@ -2326,13 +2347,7 @@ fn deepseek_harness(dir: &Path) -> HookConfig {
                 ));
             }
             for profile_dir in dirs.into_iter().take(MAX_PLUGINS) {
-                dsh_profile(
-                    &mut scan,
-                    &profile_dir,
-                    &profiles_dir,
-                    &home_overrides,
-                    &home_name,
-                );
+                dsh_profile(&mut scan, &profile_dir, &profiles_dir, &home_layer);
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -2360,8 +2375,7 @@ fn dsh_profile(
     scan: &mut Scan,
     profile_dir: &Path,
     profiles_dir: &Path,
-    home_overrides: &HomeOverrides,
-    home_name: &str,
+    home_layer: &OverrideLayer,
 ) {
     let profile_patch_path = profile_dir.join("cordis.patch.yml");
     let profile_file = plugin_file(
@@ -2379,12 +2393,12 @@ fn dsh_profile(
         Ok(None) => Ok(None),
         Err(()) => Err(()),
     };
-    let profile_overrides: Vec<(String, DisabledState)> = profile_patch
-        .as_ref()
-        .ok()
-        .and_then(Option::as_ref)
-        .map(|p| p.overrides.clone())
-        .unwrap_or_default();
+    let profile_name = profile_patch_path.display().to_string();
+    let profile_layer = match &profile_patch {
+        Ok(Some(p)) => OverrideLayer::loaded(profile_name, p.overrides.clone()),
+        Ok(None) => OverrideLayer::empty(profile_name),
+        Err(()) => OverrideLayer::unreadable(profile_name),
+    };
 
     // 1. Installed out-of-tree bundles listed in `<profile>/package.json`.
     let pkg_path = profile_dir.join("package.json");
@@ -2399,6 +2413,12 @@ fn dsh_profile(
             .and_then(|p| p.get("bundles"))
             .and_then(Value::as_array)
     {
+        if bundles.len() > MAX_PLUGINS {
+            scan.fail(
+                &pkg_file,
+                format!("lists more than {MAX_PLUGINS} bundles; not every one was read"),
+            );
+        }
         for spec in bundles.iter().filter_map(Value::as_str).take(MAX_PLUGINS) {
             if spec.starts_with("@deepseek-ai/") || !valid_npm_package(spec) {
                 continue;
@@ -2420,33 +2440,62 @@ fn dsh_profile(
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or(spec);
-            for rel in dsh_bundle_patch_files(&bundle_pkg) {
+            let patch_rels = dsh_bundle_patch_files(&bundle_pkg);
+            let mut loaded_patches: Vec<(PathBuf, Option<CordisPatch>)> =
+                Vec::with_capacity(patch_rels.len());
+            let mut bundle_layers: Vec<OverrideLayer> = Vec::with_capacity(patch_rels.len());
+            for rel in patch_rels {
                 let patch_path = bundle_dir.join(&rel);
+                let patch_path_str = patch_path.display().to_string();
                 let patch_file = plugin_file(
                     &patch_path,
                     format!("a bundle cordis.patch.yml in {}", profiles_dir.display()),
                 );
-                let Ok(Some(bytes)) = scan.bytes(&patch_file) else {
+                match scan.bytes(&patch_file) {
+                    Ok(Some(bytes)) => match parse_cordis_patch(&bytes) {
+                        Ok(patch) => {
+                            bundle_layers.push(OverrideLayer::loaded(
+                                patch_path_str,
+                                patch.overrides.clone(),
+                            ));
+                            loaded_patches.push((patch_path, Some(patch)));
+                        }
+                        Err(why) => {
+                            scan.shape(&patch_file, why);
+                            bundle_layers.push(OverrideLayer::unreadable(patch_path_str));
+                            loaded_patches.push((patch_path, None));
+                        }
+                    },
+                    Ok(None) => {
+                        bundle_layers.push(OverrideLayer::empty(patch_path_str));
+                        loaded_patches.push((patch_path, None));
+                    }
+                    Err(()) => {
+                        bundle_layers.push(OverrideLayer::unreadable(patch_path_str));
+                        loaded_patches.push((patch_path, None));
+                    }
+                }
+            }
+            for (idx, (patch_path, maybe_patch)) in loaded_patches.iter().enumerate() {
+                let Some(patch) = maybe_patch else {
                     continue;
                 };
-                match parse_cordis_patch(&bytes) {
-                    Ok(patch) => {
-                        let mut combined_overrides = patch.overrides.clone();
-                        combined_overrides.extend(profile_overrides.iter().cloned());
-                        dsh_check_inserts(
-                            scan,
-                            &patch_file,
-                            &patch_path,
-                            &patch,
-                            Some(profile_dir),
-                            Some((&bundle_dir, bundle_name, bundle_ver.as_deref())),
-                            &combined_overrides,
-                            home_overrides,
-                            home_name,
-                        );
-                    }
-                    Err(why) => scan.shape(&patch_file, why),
-                }
+                let patch_file = plugin_file(
+                    patch_path,
+                    format!("a bundle cordis.patch.yml in {}", profiles_dir.display()),
+                );
+                let mut layers: Vec<&OverrideLayer> = bundle_layers[idx..].iter().collect();
+                layers.push(&profile_layer);
+                layers.push(home_layer);
+                dsh_check_inserts(
+                    scan,
+                    &patch_file,
+                    patch_path,
+                    patch,
+                    Some(profile_dir),
+                    Some((&bundle_dir, bundle_name, bundle_ver.as_deref())),
+                    &layers,
+                );
             }
         }
     }
@@ -2460,9 +2509,7 @@ fn dsh_profile(
             patch,
             Some(profile_dir),
             None,
-            &patch.overrides,
-            home_overrides,
-            home_name,
+            &[&profile_layer, home_layer],
         );
     }
 }
@@ -2493,10 +2540,6 @@ fn dsh_bundle_patch_files(manifest: &Map<String, Value>) -> Vec<String> {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper threading scan, patch context, and override layers"
-)]
 fn dsh_check_inserts(
     scan: &mut Scan,
     patch_file: &Named<'_>,
@@ -2504,11 +2547,16 @@ fn dsh_check_inserts(
     patch: &CordisPatch,
     profile_dir: Option<&Path>,
     bundle: Option<(&Path, &str, Option<&str>)>,
-    layer_overrides: &[(String, DisabledState)],
-    home_overrides: &HomeOverrides,
-    home_name: &str,
+    override_layers: &[&OverrideLayer],
 ) {
     let patch_dir = patch_path.parent().unwrap_or_else(|| Path::new("/"));
+    let origin_path = patch_path.display().to_string();
+    if patch.inserts.len() > MAX_PLUGINS {
+        scan.fail(
+            patch_file,
+            format!("lists more than {MAX_PLUGINS} entries; not every one was read"),
+        );
+    }
     for entry in patch.inserts.iter().take(MAX_PLUGINS) {
         if entry.name == "cordis:group"
             || entry.name == "cordis:include"
@@ -2547,26 +2595,7 @@ fn dsh_check_inserts(
             SourceMatch::Uncertain => scan.fail(&file, "could not be parsed with certainty"),
             SourceMatch::Unclear => scan.unclear(&file),
             SourceMatch::Declares => {
-                let mut effective = entry.disabled;
-                let mut disabled_in = patch_path.display().to_string();
-                if let Some(id) = entry.id.as_deref()
-                    && let Some((_, state)) = layer_overrides.iter().rev().find(|(k, _)| k == id)
-                {
-                    effective = *state;
-                }
-                let (trust, why) = match entry
-                    .id
-                    .as_deref()
-                    .map(|id| home_overrides.override_for(id))
-                {
-                    Some(Err(())) => (Trust::Unknown, format!("{home_name} could not be read")),
-                    Some(Ok(Some(state))) => {
-                        effective = state;
-                        disabled_in = home_name.to_owned();
-                        dsh_trust_for_state(effective, &disabled_in)
-                    }
-                    _ => dsh_trust_for_state(effective, &disabled_in),
-                };
+                let (trust, why) = dsh_entry_trust(entry, &origin_path, override_layers);
                 let plugin_name = entry
                     .id
                     .as_deref()
@@ -2585,6 +2614,72 @@ fn dsh_check_inserts(
                 ));
             }
         }
+    }
+}
+
+/// Resolve one Cordis node's effective `disabled` state and the patch path
+/// that supplied it across ascending-precedence override layers.
+fn dsh_node_state(
+    id: Option<&str>,
+    initial: DisabledState,
+    origin_path: &str,
+    layers: &[&OverrideLayer],
+) -> Result<(DisabledState, String), String> {
+    let mut state = Ok((initial, origin_path.to_owned()));
+    if let Some(id) = id {
+        for layer in layers {
+            match layer {
+                OverrideLayer::Loaded { path, overrides } => {
+                    if let Some((_, next)) = overrides.iter().rev().find(|(k, _)| k == id) {
+                        state = Ok((*next, path.clone()));
+                    }
+                }
+                OverrideLayer::Unreadable { path } => {
+                    state = Err(format!("{path} could not be read"));
+                }
+            }
+        }
+    }
+    state
+}
+
+/// Classify a matched DeepSeek Harness plugin entry: evaluate enclosing groups
+/// first (children of a disabled group never initialize, even if a child
+/// override sets `disabled: false`), then the entry itself.
+fn dsh_entry_trust(
+    entry: &CordisEntry,
+    origin_path: &str,
+    layers: &[&OverrideLayer],
+) -> (Trust, String) {
+    let mut ancestor_unknown: Option<String> = None;
+    for (anc_id, anc_initial) in &entry.ancestors {
+        match dsh_node_state(anc_id.as_deref(), *anc_initial, origin_path, layers) {
+            Ok((DisabledState::Disabled, path)) => {
+                return dsh_trust_for_state(DisabledState::Disabled, &path);
+            }
+            Ok((DisabledState::Dynamic, path)) => {
+                if ancestor_unknown.is_none() {
+                    ancestor_unknown = Some(dsh_trust_for_state(DisabledState::Dynamic, &path).1);
+                }
+            }
+            Ok((DisabledState::Enabled, _)) => {}
+            Err(why) => {
+                if ancestor_unknown.is_none() {
+                    ancestor_unknown = Some(why);
+                }
+            }
+        }
+    }
+    let own = dsh_node_state(entry.id.as_deref(), entry.disabled, origin_path, layers);
+    if let Ok((DisabledState::Disabled, path)) = &own {
+        return dsh_trust_for_state(DisabledState::Disabled, path);
+    }
+    if let Some(why) = ancestor_unknown {
+        return (Trust::Unknown, why);
+    }
+    match own {
+        Ok((state, path)) => dsh_trust_for_state(state, &path),
+        Err(why) => (Trust::Unknown, why),
     }
 }
 
@@ -2742,7 +2837,15 @@ fn resolve_npm_entry(pkg_dir: &Path, subpath: Option<&str>) -> Option<PathBuf> {
         if let Some(exports) = pkg.get("exports") {
             let target = match exports {
                 Value::String(s) if subpath.is_none() => Some(s.as_str()),
-                Value::Object(map) => map.get(&export_key).and_then(extract_export_target),
+                Value::Object(map) => {
+                    if let Some(entry) = map.get(&export_key) {
+                        extract_export_target(entry)
+                    } else if subpath.is_none() && map.keys().all(|k| !k.starts_with('.')) {
+                        extract_export_target(exports)
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             };
             if let Some(t) = target {
@@ -2805,7 +2908,7 @@ fn parse_cordis_patch_json(value: &Value) -> Result<CordisPatch, &'static str> {
         let obj = item.as_object().ok_or("a patch entry is not an object")?;
         if let Some(ins) = obj.get("insert") {
             let list = ins.as_array().ok_or("insert is not a list")?;
-            collect_json_entries(list, DisabledState::Enabled, &mut out.inserts)?;
+            collect_json_entries(list, &[], &mut out.inserts)?;
         } else if let Some(id) = obj.get("id").and_then(Value::as_str)
             && !id.is_empty()
             && let Some(d) = obj.get("disabled")
@@ -4168,7 +4271,7 @@ fn pi(dir: &Path, home: Option<&Path>, workspace: Option<&Path>) -> HookConfig {
 
 fn collect_json_entries(
     list: &[Value],
-    parent_disabled: DisabledState,
+    ancestors: &[(Option<String>, DisabledState)],
     out: &mut Vec<CordisEntry>,
 ) -> Result<(), &'static str> {
     for item in list {
@@ -4178,7 +4281,6 @@ fn collect_json_entries(
         let own_disabled = obj
             .get("disabled")
             .map_or(DisabledState::Enabled, disabled_from_json);
-        let effective = combine_disabled(parent_disabled, own_disabled);
         let id = obj
             .get("id")
             .and_then(Value::as_str)
@@ -4188,15 +4290,18 @@ fn collect_json_entries(
             && !name.is_empty()
         {
             out.push(CordisEntry {
-                id,
+                id: id.clone(),
                 name: name.to_owned(),
-                disabled: effective,
+                disabled: own_disabled,
+                ancestors: ancestors.to_vec(),
             });
         }
         if obj.get("group").and_then(Value::as_bool) == Some(true)
             && let Some(children) = obj.get("config").and_then(Value::as_array)
         {
-            collect_json_entries(children, effective, out)?;
+            let mut child_ancestors = ancestors.to_vec();
+            child_ancestors.push((id, own_disabled));
+            collect_json_entries(children, &child_ancestors, out)?;
         }
     }
     Ok(())
@@ -4207,14 +4312,6 @@ fn disabled_from_json(v: &Value) -> DisabledState {
         Value::Bool(true) => DisabledState::Disabled,
         Value::Bool(false) | Value::Null => DisabledState::Enabled,
         _ => DisabledState::Dynamic,
-    }
-}
-
-fn combine_disabled(parent: DisabledState, own: DisabledState) -> DisabledState {
-    match (parent, own) {
-        (DisabledState::Disabled, _) | (_, DisabledState::Disabled) => DisabledState::Disabled,
-        (DisabledState::Dynamic, _) | (_, DisabledState::Dynamic) => DisabledState::Dynamic,
-        (DisabledState::Enabled, DisabledState::Enabled) => DisabledState::Enabled,
     }
 }
 
@@ -4457,7 +4554,7 @@ fn parse_patch_item(item: &[YamlLine<'_>], out: &mut CordisPatch) -> Result<(), 
                     let v: Value =
                         serde_json::from_str(val).map_err(|_| "invalid flow insert list")?;
                     let arr = v.as_array().ok_or("insert is not a list")?;
-                    collect_json_entries(arr, DisabledState::Enabled, &mut out.inserts)?;
+                    collect_json_entries(arr, &[], &mut out.inserts)?;
                 } else {
                     return Err("insert must be a list");
                 }
@@ -4465,15 +4562,15 @@ fn parse_patch_item(item: &[YamlLine<'_>], out: &mut CordisPatch) -> Result<(), 
             } else {
                 let child_start = idx + 1;
                 let mut child_end = child_start;
-                while child_end < item.len() && item[child_end].indent > line_indent {
+                while child_end < item.len()
+                    && (item[child_end].indent > line_indent
+                        || (item[child_end].indent == line_indent
+                            && is_seq_marker(item[child_end].text)))
+                {
                     child_end += 1;
                 }
                 if child_start < child_end {
-                    parse_entry_sequence(
-                        &item[child_start..child_end],
-                        DisabledState::Enabled,
-                        &mut out.inserts,
-                    )?;
+                    parse_entry_sequence(&item[child_start..child_end], &[], &mut out.inserts)?;
                 }
                 idx = child_end;
             }
@@ -4502,10 +4599,14 @@ fn parse_patch_item(item: &[YamlLine<'_>], out: &mut CordisPatch) -> Result<(), 
                 }
             }
         }
-        // Skip nested children under `config:` or other mappings.
+        // Skip nested children under `config:` or other mappings (including
+        // indentless sequences at `line_indent`).
         if val.is_empty() {
             let mut next = idx + 1;
-            while next < item.len() && item[next].indent > line_indent {
+            while next < item.len()
+                && (item[next].indent > line_indent
+                    || (item[next].indent == line_indent && is_seq_marker(item[next].text)))
+            {
                 if let Some((_, child_val)) = split_yaml_kv(
                     item[next]
                         .text
@@ -4533,7 +4634,7 @@ fn parse_patch_item(item: &[YamlLine<'_>], out: &mut CordisPatch) -> Result<(), 
 /// into `group: true` `config:` lists).
 fn parse_entry_sequence(
     lines: &[YamlLine<'_>],
-    parent_disabled: DisabledState,
+    ancestors: &[(Option<String>, DisabledState)],
     out: &mut Vec<CordisEntry>,
 ) -> Result<(), &'static str> {
     if lines.is_empty() {
@@ -4548,22 +4649,31 @@ fn parse_entry_sequence(
         let start = i;
         i += 1;
         while i < lines.len() && (lines[i].indent > seq_indent || !is_seq_marker(lines[i].text)) {
+            if lines[i].indent < seq_indent {
+                return Err("inconsistent YAML indentation");
+            }
+            if lines[i].indent == seq_indent && !is_seq_marker(lines[i].text) {
+                return Err("unexpected mapping in insert entry sequence");
+            }
             i += 1;
         }
-        parse_entry_item(&lines[start..i], parent_disabled, out)?;
+        parse_entry_item(&lines[start..i], ancestors, out)?;
     }
     Ok(())
 }
 
 fn parse_entry_item(
     item: &[YamlLine<'_>],
-    parent_disabled: DisabledState,
+    ancestors: &[(Option<String>, DisabledState)],
     out: &mut Vec<CordisEntry>,
 ) -> Result<(), &'static str> {
     let first = item[0].text.strip_prefix('-').unwrap_or("").trim();
     if first.starts_with('{') {
         let v: Value = serde_json::from_str(first).map_err(|_| "invalid flow entry object")?;
-        return collect_json_entries(&[v], parent_disabled, out);
+        return collect_json_entries(&[v], ancestors, out);
+    }
+    if first.is_empty() && item.len() == 1 {
+        return Err("malformed insert entry");
     }
     let item_indent = item[0].indent;
     let mut id: Option<String> = None;
@@ -4584,12 +4694,14 @@ fn parse_entry_item(
             (item[idx].indent, item[idx].text)
         };
         let Some((key, val)) = split_yaml_kv(text) else {
-            idx += 1;
-            continue;
+            return Err("malformed insert entry");
         };
         let mut next = idx + 1;
         if val.is_empty() {
-            while next < item.len() && item[next].indent > line_indent {
+            while next < item.len()
+                && (item[next].indent > line_indent
+                    || (item[next].indent == line_indent && is_seq_marker(item[next].text)))
+            {
                 next += 1;
             }
         }
@@ -4623,19 +4735,21 @@ fn parse_entry_item(
         }
         idx = next;
     }
-    let effective = combine_disabled(parent_disabled, own_disabled);
     if let Some(name) = name {
         out.push(CordisEntry {
-            id,
+            id: id.clone(),
             name,
-            disabled: effective,
+            disabled: own_disabled,
+            ancestors: ancestors.to_vec(),
         });
     }
     if is_group
         && let Some(children) = config_slice
         && children.first().is_some_and(|l| is_seq_marker(l.text))
     {
-        parse_entry_sequence(children, effective, out)?;
+        let mut child_ancestors = ancestors.to_vec();
+        child_ancestors.push((id, own_disabled));
+        parse_entry_sequence(children, &child_ancestors, out)?;
     }
     Ok(())
 }
@@ -4853,27 +4967,85 @@ mod tests {
                     id: Some("brot".to_owned()),
                     name: "/opt/brot/deepseek-harness/brot.mjs".to_owned(),
                     disabled: DisabledState::Enabled,
+                    ancestors: Vec::new(),
                 },
                 CordisEntry {
                     id: Some("nested".to_owned()),
                     name: "cordis:group".to_owned(),
                     disabled: DisabledState::Disabled,
+                    ancestors: Vec::new(),
                 },
                 CordisEntry {
                     id: Some("child".to_owned()),
                     name: "./child.mjs".to_owned(),
-                    disabled: DisabledState::Disabled,
+                    disabled: DisabledState::Enabled,
+                    ancestors: vec![(Some("nested".to_owned()), DisabledState::Disabled)],
                 },
                 CordisEntry {
                     id: Some("dyn".to_owned()),
                     name: "./dyn.mjs".to_owned(),
                     disabled: DisabledState::Dynamic,
+                    ancestors: Vec::new(),
                 },
             ]
         );
         assert_eq!(
             parsed.overrides,
             vec![("brot".to_owned(), DisabledState::Disabled)]
+        );
+
+        // Indentless YAML sequences under `insert:` and nested `config:`.
+        let indentless = br#"
+- insert:
+  - id: brot
+    name: ./brot.mjs
+  - id: grp
+    name: cordis:group
+    group: true
+    config:
+    - id: inner
+      name: ./inner.mjs
+  otherKey: ignored
+- id: brot
+  disabled: false
+"#;
+        let parsed_indentless = parse_cordis_patch(indentless).expect("indentless yaml patch");
+        assert_eq!(parsed_indentless.inserts.len(), 3);
+        assert_eq!(parsed_indentless.inserts[0].name, "./brot.mjs");
+        assert_eq!(parsed_indentless.inserts[2].name, "./inner.mjs");
+        assert_eq!(
+            parsed_indentless.inserts[2].ancestors,
+            vec![(Some("grp".to_owned()), DisabledState::Enabled)]
+        );
+        assert_eq!(
+            parsed_indentless.overrides,
+            vec![("brot".to_owned(), DisabledState::Enabled)]
+        );
+
+        // Malformed inserted rows must fail parsing instead of being skipped.
+        assert!(parse_cordis_patch(b"- insert:\n    - [unclosed\n").is_err());
+        assert!(parse_cordis_patch(b"- insert:\n    - bare-scalar\n").is_err());
+        assert!(parse_cordis_patch(b"- insert:\n    -\n").is_err());
+
+        // DSH_HOME preserves whitespace in nonblank values while treating
+        // whitespace-only values as unset (matching upstream resolveDshHome).
+        let spaced = HarnessConfigFiles::from_env(|k| match k {
+            "HOME" => Some(OsString::from("/Users/alice")),
+            "DSH_HOME" => Some(OsString::from("/tmp/dsh home ")),
+            _ => None,
+        });
+        assert_eq!(
+            spaced.deepseek_harness.as_deref(),
+            Some(Path::new("/tmp/dsh home "))
+        );
+        let blank = HarnessConfigFiles::from_env(|k| match k {
+            "HOME" => Some(OsString::from("/Users/alice")),
+            "DSH_HOME" => Some(OsString::from("   ")),
+            _ => None,
+        });
+        assert_eq!(
+            blank.deepseek_harness.as_deref(),
+            Some(Path::new("/Users/alice/.dsh"))
         );
 
         let json =

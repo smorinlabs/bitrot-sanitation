@@ -208,11 +208,12 @@ mkdir -p ~/.pi/agent/extensions ~/.pi/agent/skills
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/pi/brot.ts" ~/.pi/agent/extensions/brot.ts
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.pi/agent/skills/brot
 
-# DeepSeek Harness (dsh): symlink skill + mount Cordis plugin in ~/.dsh/cordis.patch.yml
+# DeepSeek Harness (dsh): symlink skill + mount Cordis plugin in ${DSH_HOME:-~/.dsh}/cordis.patch.yml
 git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
-mkdir -p ~/.dsh/skills
-ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.dsh/skills/brot
-# See docs/setup.md for the 3-line ~/.dsh/cordis.patch.yml entry (or `dsh plugin --profile <name> add`)
+DSH_HOME_DIR="${DSH_HOME:-$HOME/.dsh}"
+mkdir -p "$DSH_HOME_DIR/skills"
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" "$DSH_HOME_DIR/skills/brot"
+# See docs/setup.md for the 3-line "$DSH_HOME_DIR/cordis.patch.yml" entry (or `dsh plugin --profile <name> add`)
 ```
 
 **Skill only** (no hooks): clone `bitrot-sanitation-skill` and symlink only `plugins/brot/skills/brot` into your skills directory (e.g., `~/.agents/skills/brot` or `~/.claude/skills/brot`).
