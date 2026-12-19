@@ -90,21 +90,106 @@ pub fn ensure_template_dir(name: &str, build: impl FnOnce(&std::path::Path)) -> 
     }
 }
 
-/// Path to a pre-migrated empty SQLite database template (shared read-only
-/// across tests in this target dir, versioned by schema `user_version`).
-pub fn empty_migrated_db_template() -> PathBuf {
-    let name = format!(
-        "empty-migrated-v{}",
-        bitrot_sanitation::sqlite::latest_version()
+/// Deterministic 64-bit FNV-1a update for fingerprinting on-disk test templates.
+pub fn fnv1a_64_update(state: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *state ^= u64::from(b);
+        *state = state.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+/// Deterministic 64-bit FNV-1a hash of `bytes`.
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    fnv1a_64_update(&mut h, bytes);
+    h
+}
+
+/// Encode `value` as a double-quoted `git-config(1)` value so characters such
+/// as `#`, `;`, spaces, quotes, and backslashes survive verbatim.
+pub fn encode_git_config_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// POSIX single-quote `value` for safe interpolation into shell-evaluated git
+/// settings such as `core.sshCommand`.
+pub fn shell_quote_posix(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Replace `placeholder` inside a copied `.git/config` file with `value`
+/// encoded as a valid `git-config(1)` value.
+pub fn retarget_git_config_placeholder(cfg_path: &std::path::Path, placeholder: &str, value: &str) {
+    let cfg = std::fs::read_to_string(cfg_path).expect("read copied git config");
+    let encoded = encode_git_config_value(value);
+    let updated = cfg.replace(placeholder, &encoded);
+    assert_ne!(
+        updated,
+        cfg,
+        "failed to retarget placeholder {placeholder} in {}",
+        cfg_path.display()
     );
-    let dir = ensure_template_dir(&name, |staging| {
-        let db = staging.join("brot.db");
-        drop(
-            bitrot_sanitation::sqlite::SqliteStore::open(&db)
-                .expect("build empty migrated db template"),
-        );
-    });
-    dir.join("brot.db")
+    std::fs::write(cfg_path, updated).expect("write retargeted git config");
+}
+
+/// Path to a pre-migrated empty SQLite database template (shared read-only
+/// across tests in this target dir, keyed by schema `user_version`, crate
+/// version, and a content fingerprint of `src/migrations/` + `src/sqlite.rs`).
+pub fn empty_migrated_db_template() -> PathBuf {
+    static TEMPLATE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            let mut h = 0xcbf2_9ce4_8422_2325_u64;
+            fnv1a_64_update(
+                &mut h,
+                &bitrot_sanitation::sqlite::latest_version().to_le_bytes(),
+            );
+            fnv1a_64_update(&mut h, env!("CARGO_PKG_VERSION").as_bytes());
+            fnv1a_64_update(&mut h, &[0]);
+            let mut migration_files = files_in(&root.join("src/migrations"));
+            migration_files.sort();
+            for path in migration_files {
+                if path.is_file() {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        fnv1a_64_update(&mut h, name.as_bytes());
+                    }
+                    fnv1a_64_update(&mut h, &[0]);
+                    let bytes = std::fs::read(&path).expect("read migration file for fingerprint");
+                    fnv1a_64_update(&mut h, &bytes);
+                    fnv1a_64_update(&mut h, &[0]);
+                }
+            }
+            let sqlite_rs = std::fs::read(root.join("src/sqlite.rs")).expect("read src/sqlite.rs");
+            fnv1a_64_update(&mut h, &sqlite_rs);
+
+            let name = format!(
+                "empty-migrated-v{}-{h:016x}",
+                bitrot_sanitation::sqlite::latest_version()
+            );
+            let dir = ensure_template_dir(&name, |staging| {
+                let db = staging.join("brot.db");
+                drop(
+                    bitrot_sanitation::sqlite::SqliteStore::open(&db)
+                        .expect("build empty migrated db template"),
+                );
+            });
+            dir.join("brot.db")
+        })
+        .clone()
 }
 
 /// Copy the pre-migrated empty SQLite template into `dst` (creating parent

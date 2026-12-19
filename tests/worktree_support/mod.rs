@@ -145,14 +145,11 @@ impl Repo {
         let main = root.join("main");
         crate::support::copy_dir_all(&template.join("origin.git"), &origin);
         crate::support::copy_dir_all(&template.join("main"), &main);
-        let cfg_path = main.join(".git/config");
-        let cfg = std::fs::read_to_string(&cfg_path).expect("read copied git config");
-        let updated = cfg.replace(PLACEHOLDER, origin.to_str().expect("utf-8 origin"));
-        assert_ne!(
-            updated, cfg,
-            "failed to retarget origin url in copied template config"
+        crate::support::retarget_git_config_placeholder(
+            &main.join(".git/config"),
+            PLACEHOLDER,
+            origin.to_str().expect("utf-8 origin"),
         );
-        std::fs::write(&cfg_path, updated).expect("write retargeted git config");
         Self { root, origin, main }
     }
 

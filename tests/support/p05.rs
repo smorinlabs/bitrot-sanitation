@@ -638,18 +638,27 @@ pub fn stub_bin() -> PathBuf {
 
 /// A directory containing ONLY the stub `gh` (no `git` wrapper), so tests
 /// that stub `gh` without asserting on `STUB_GIT_LOG` run real `git` directly.
+/// Keyed by a content fingerprint of `tests/fixtures/bin/gh` so edits to the
+/// fixture immediately invalidate any cached copy.
 #[must_use]
 pub fn gh_stub_bin() -> PathBuf {
-    crate::support::ensure_template_dir("gh-stub-bin-v1", |staging| {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
         let src = stub_bin().join("gh");
-        let dst = staging.join("gh");
-        std::fs::copy(&src, &dst).expect("copy stub gh");
-        #[cfg(unix)]
-        {
-            let perms = std::fs::metadata(&src).expect("stat stub gh").permissions();
-            std::fs::set_permissions(&dst, perms).expect("chmod stub gh");
-        }
+        let bytes = std::fs::read(&src).expect("read stub gh for fingerprint");
+        let hash = crate::support::fnv1a_64(&bytes);
+        let key = format!("gh-stub-bin-{hash:016x}");
+        crate::support::ensure_template_dir(&key, |staging| {
+            let dst = staging.join("gh");
+            std::fs::write(&dst, &bytes).expect("write stub gh");
+            #[cfg(unix)]
+            {
+                let perms = std::fs::metadata(&src).expect("stat stub gh").permissions();
+                std::fs::set_permissions(&dst, perms).expect("chmod stub gh");
+            }
+        })
     })
+    .clone()
 }
 
 /// The real `git` on `PATH` (for `STUB_GIT_REAL`), resolved once per process.

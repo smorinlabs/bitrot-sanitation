@@ -44,11 +44,11 @@ fn init_repo(label: &str) -> GitFixture {
     let repo = root.join("repo");
     support::copy_dir_all(&template.join("origin.git"), &origin);
     support::copy_dir_all(&template.join("repo"), &repo);
-    let cfg_path = repo.join(".git/config");
-    let cfg = std::fs::read_to_string(&cfg_path).unwrap();
-    let updated = cfg.replace(PLACEHOLDER, origin.to_str().unwrap());
-    assert_ne!(updated, cfg, "retarget p28 origin url");
-    std::fs::write(&cfg_path, updated).unwrap();
+    support::retarget_git_config_placeholder(
+        &repo.join(".git/config"),
+        PLACEHOLDER,
+        origin.to_str().unwrap(),
+    );
     GitFixture { _root: root, repo }
 }
 

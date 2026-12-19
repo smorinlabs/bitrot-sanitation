@@ -121,11 +121,7 @@ fn repo_with_github_origin(label: &str, url: &str) -> (Repo, String) {
     let root = support::temp_dir(label);
     let path = root.join("repo");
     support::copy_dir_all(&template.join("repo"), &path);
-    let cfg_path = path.join(".git/config");
-    let cfg = std::fs::read_to_string(&cfg_path).unwrap();
-    let updated = cfg.replace(PLACEHOLDER, url);
-    assert_ne!(updated, cfg, "retarget p30 origin url");
-    std::fs::write(&cfg_path, updated).unwrap();
+    support::retarget_git_config_placeholder(&path.join(".git/config"), PLACEHOLDER, url);
     let tip = std::fs::read_to_string(template.join("tip.txt"))
         .unwrap()
         .trim()

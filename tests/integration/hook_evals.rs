@@ -1260,11 +1260,11 @@ impl EvalWorld {
             let bare = root.join("origin.git");
             support::copy_dir_all(&template.join("origin.git"), &bare);
             support::copy_dir_all(&template.join("repo"), &repo);
-            let cfg_path = repo.join(".git/config");
-            let git_cfg = fs::read_to_string(&cfg_path).expect("read eval git config");
-            let updated = git_cfg.replace(BARE_PLACEHOLDER, &bare.to_string_lossy());
-            assert_ne!(updated, git_cfg, "retarget eval bare origin url");
-            fs::write(&cfg_path, updated).expect("write eval git config");
+            support::retarget_git_config_placeholder(
+                &repo.join(".git/config"),
+                BARE_PLACEHOLDER,
+                &bare.to_string_lossy(),
+            );
             Some(bare)
         } else {
             let template = support::ensure_template_dir("hook-eval-repo-v1", |staging| {
@@ -1282,8 +1282,9 @@ impl EvalWorld {
                 .unwrap_or("https://github.com/acme/web-app.git");
             let cfg_path = repo.join(".git/config");
             let mut git_cfg = fs::read_to_string(&cfg_path).expect("read eval git config");
+            let encoded_url = support::encode_git_config_value(url);
             git_cfg.push_str(&format!(
-                "[remote \"origin\"]\n\turl = {url}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
+                "[remote \"origin\"]\n\turl = {encoded_url}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
             ));
             fs::write(&cfg_path, git_cfg).expect("write eval git config");
             None

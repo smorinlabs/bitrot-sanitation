@@ -48,7 +48,8 @@ impl GhRemoteFixture {
             let repo = Repo::at(staging, &repo_dir);
             repo.git(&["config", "user.email", "test@example.invalid"]);
             repo.git(&["config", "user.name", "Test"]);
-            repo.git(&["config", "core.sshCommand", ssh_script.to_str().unwrap()]);
+            let ssh_cmd = support::shell_quote_posix(ssh_script.to_str().unwrap());
+            repo.git(&["config", "core.sshCommand", &ssh_cmd]);
             repo.git(&["remote", "add", "origin", "git@github.com:o/r.git"]);
             repo.commit("base.txt", "base\n", "init");
             repo.git(&["push", "-q", "-u", "origin", "main"]);
@@ -62,11 +63,12 @@ impl GhRemoteFixture {
         support::copy_dir_all(&template.join("repo"), &repo_dir);
         let ssh_script = root.join("fake-ssh.sh");
         write_ssh_shim(&ssh_script, &bare, None);
-        let cfg_path = repo_dir.join(".git/config");
-        let cfg = std::fs::read_to_string(&cfg_path).unwrap();
-        let updated = cfg.replace(SSH_PLACEHOLDER, ssh_script.to_str().unwrap());
-        assert_ne!(updated, cfg, "retarget p31 core.sshCommand");
-        std::fs::write(&cfg_path, updated).unwrap();
+        let ssh_cmd = support::shell_quote_posix(ssh_script.to_str().unwrap());
+        support::retarget_git_config_placeholder(
+            &repo_dir.join(".git/config"),
+            SSH_PLACEHOLDER,
+            &ssh_cmd,
+        );
         let repo = Repo::at(&root, &repo_dir);
         Self {
             _root: root,

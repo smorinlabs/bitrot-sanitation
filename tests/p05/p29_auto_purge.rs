@@ -71,11 +71,11 @@ fn init_repo(label: &str) -> (PathBuf, PathBuf) {
     let repo = root.join("repo");
     support::copy_dir_all(&template.join("origin.git"), &origin);
     support::copy_dir_all(&template.join("repo"), &repo);
-    let cfg_path = repo.join(".git/config");
-    let cfg = fs::read_to_string(&cfg_path).unwrap();
-    let updated = cfg.replace(PLACEHOLDER, origin.to_str().unwrap());
-    assert_ne!(updated, cfg, "retarget p29 origin url");
-    fs::write(&cfg_path, updated).unwrap();
+    support::retarget_git_config_placeholder(
+        &repo.join(".git/config"),
+        PLACEHOLDER,
+        origin.to_str().unwrap(),
+    );
     (root, repo)
 }
 
