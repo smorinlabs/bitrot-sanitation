@@ -47,8 +47,8 @@ jobs:
   # pass in ~6-10 s across every matrix cell).
   #
   # Linux shards 2-way (`p05` with slow tests vs `--lib --bins --test integration`).
-  # macOS shards 2-way (`integration` vs `--lib --bins --test p05`) so total
-  # concurrent macOS jobs stay at 3 (incl. lints) and avoid runner-pool queuing.
+  # macOS shards 3-way (`integration`, `p05`, `unit`) so each shard compiles
+  # only its targets and runs in parallel (~60-75 s vs ~86 s unsplit p05+unit).
   # V7 bundled-SQLite linkage is checked against the debug binary tests build;
   # full --release builds run only on v* release tags or release dispatches.
   test-linux:
@@ -112,7 +112,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.filter != '' && '["diagnostic"]') || '["integration", "p05"]') }}
+        shard: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.filter != '' && '["diagnostic"]') || '["integration", "p05", "unit"]') }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
