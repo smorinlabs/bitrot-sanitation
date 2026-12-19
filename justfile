@@ -45,9 +45,17 @@ no-tokio:
 msrv:
     #!/usr/bin/env bash
     set -euo pipefail
-    command -v rustup >/dev/null 2>&1 || { echo "Missing prerequisite: rustup (https://rustup.rs)" >&2; exit 1; }
-    rustup toolchain list | grep -q '^1\.96' || { echo "Missing Rust 1.96 toolchain; run: rustup toolchain install 1.96" >&2; exit 1; }
-    rustup run 1.96 cargo check --workspace --all-targets --locked
+    if command -v rustc >/dev/null 2>&1 && rustc --version | grep -qE '^rustc 1\.96(\.| )'; then
+        cargo check --workspace --all-targets --locked
+    else
+        command -v rustup >/dev/null 2>&1 || { echo "Missing prerequisite: rustup (https://rustup.rs)" >&2; exit 1; }
+        tc=$(rustup toolchain list | awk '/^1\.96(\.0)?(-|$)/ {print $1; exit}')
+        if [ -z "$tc" ]; then
+            echo "Missing Rust 1.96 toolchain; run: rustup toolchain install 1.96" >&2
+            exit 1
+        fi
+        rustup run "$tc" cargo check --workspace --all-targets --locked
+    fi
 
 # Run the OS-appropriate CI nextest + doctest suite (optional shard: integration|p05 on macOS)
 test-ci shard="":
@@ -136,8 +144,10 @@ ci-local *args:
         cargo nextest --version >/dev/null 2>&1 || { echo "Missing prerequisite: cargo-nextest 0.9.146 (cargo install cargo-nextest --locked)" >&2; exit 1; }
         if [ "$target_os" = "linux" ]; then
             cargo deny --version >/dev/null 2>&1 || { echo "Missing prerequisite: cargo-deny (cargo install cargo-deny --locked)" >&2; exit 1; }
-            command -v rustup >/dev/null 2>&1 || { echo "Missing prerequisite: rustup (https://rustup.rs)" >&2; exit 1; }
-            rustup toolchain list | grep -q '^1\.96' || { echo "Missing Rust 1.96 toolchain; run: rustup toolchain install 1.96" >&2; exit 1; }
+            if ! (command -v rustc >/dev/null 2>&1 && rustc --version | grep -qE '^rustc 1\.96(\.| )'); then
+                command -v rustup >/dev/null 2>&1 || { echo "Missing prerequisite: rustup (https://rustup.rs)" >&2; exit 1; }
+                rustup toolchain list | grep -qE '^1\.96(\.0)?(-|$)' || { echo "Missing Rust 1.96 toolchain; run: rustup toolchain install 1.96" >&2; exit 1; }
+            fi
         fi
     fi
     echo "[ci-local] target_os=${target_os}"
