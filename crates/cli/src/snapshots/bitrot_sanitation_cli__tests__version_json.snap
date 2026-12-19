@@ -12,7 +12,8 @@ expression: value
     "rule-registry",
     "custom-rules",
     "auto-close-capture",
-    "reconcile"
+    "reconcile",
+    "ignored-nested-repositories"
   ],
   "commit": "abc1234",
   "schema_version": 10,

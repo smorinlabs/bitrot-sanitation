@@ -268,6 +268,14 @@ fn sandbox() -> PathBuf {
     root
 }
 
+/// Canonical path to the shared sandbox root, used for `GIT_CEILING_DIRECTORIES`
+/// so `git` invocations inside test directories never ascend into the host
+/// checkout and its sibling worktrees.
+pub fn sandbox_root() -> PathBuf {
+    let root = sandbox();
+    std::fs::canonicalize(&root).unwrap_or(root)
+}
+
 /// A working directory for binary tests that need none of their own; its
 /// project-config walk ends inside the sandbox.
 pub fn isolated_cwd() -> PathBuf {

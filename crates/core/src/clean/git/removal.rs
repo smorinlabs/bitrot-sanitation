@@ -83,10 +83,12 @@ pub(crate) fn plan_with_mode(
     };
 
     let mut lists = PlanLists::default();
+    let mut ignored_exact = None;
     if t.live {
         let st = status(cp.git, &t.path, true)?;
         lists.ignored = st.ignored;
         lists.dirty = st.dirty;
+        ignored_exact = Some(st.ignored_exact);
         lists.submodule_commits = submodules(cp, &t.path)?.unpushed;
     } else if head.is_some() {
         lists.staged = stale_entry::staged(cp, &t.entry)?;
@@ -115,6 +117,7 @@ pub(crate) fn plan_with_mode(
             backup_refs: Vec::new(),
             lists,
             mode: Some(DeleteMode::Hard),
+            ignored_exact,
         });
     }
 
@@ -187,6 +190,7 @@ pub(crate) fn plan_with_mode(
         backup_refs: refs,
         lists,
         mode: Some(effective_mode),
+        ignored_exact,
     })
 }
 

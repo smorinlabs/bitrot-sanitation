@@ -11,16 +11,20 @@ mod tests;
 
 pub(super) use pipeline::stage1;
 
+use std::path::PathBuf;
+
 use serde::Serialize;
 
 use super::Services;
+use crate::clean::git::nested::batch_worktree_order;
 use crate::clean::plan_view::{self, PlanView};
 use crate::clean::{AreaKind, RefusalKey, RiskClass};
 use crate::config::{CleanPolicy, Config, DeleteMode};
 use crate::context::Caller;
-use crate::error::{BrotError, ErrorCode};
-use crate::model::{ObjectId, QuarantineItemId, Source};
+use crate::error::{BrotError, ErrorCode, ErrorDetails};
+use crate::model::{ObjectId, QuarantineItemId, Source, Status};
 use crate::ports::{CleanPorts, ForgePort, LivenessPort};
+use crate::store;
 
 /// One `object clean` command line (design §9, §12.1a).
 pub struct CleanRequest<'a> {
@@ -77,6 +81,9 @@ pub struct CleanResult {
     /// The message that goes with it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Structured diagnostic details when the failure carries them (P25).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<ErrorDetails>,
     /// The plan, once stage 5 made one and stage 7 decided it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanView>,
@@ -104,6 +111,7 @@ impl CleanResult {
                 Some(h) => format!("{} ({h})", e.message),
                 None => e.message.clone(),
             }),
+            details: error.as_ref().and_then(|e| e.details.as_deref().cloned()),
             plan,
             error,
         }
@@ -138,6 +146,10 @@ pub struct CleanReport {
     pub effective_policy: CleanPolicy,
     /// One entry per object handled, in order.
     pub objects: Vec<CleanResult>,
+    /// When a multi-worktree batch was topologically reordered borrowers-first,
+    /// the resulting execution order (P25; omitted when unchanged).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reordered: Option<Vec<ObjectId>>,
     /// The command line named more than one object (R6.3).
     #[serde(skip)]
     pub batch: bool,
@@ -220,13 +232,43 @@ impl Services<'_> {
         crate::clean::overrides::validate(&flags)?;
         let policy = req.config.clean.policy;
         let batch = req.ids.len() > 1;
-        let mut unique_ids = Vec::new();
+        let mut unique_ids: Vec<ObjectId> = Vec::new();
         for &id in req.ids {
             if !unique_ids.contains(&id) {
                 unique_ids.push(id);
             }
         }
-        let multi_object = unique_ids.len() > 1;
+        let ordered_ids = if unique_ids.len() > 1 {
+            let wt_paths = store::read(self.store, |r| {
+                let mut paths = Vec::with_capacity(unique_ids.len());
+                for &id in &unique_ids {
+                    let wt_path = r.object(id)?.and_then(|row| {
+                        if row.type_key != "worktree"
+                            || matches!(row.status, Status::Cleaned | Status::Gone)
+                        {
+                            return None;
+                        }
+                        let fields: std::collections::BTreeMap<String, String> =
+                            serde_json::from_str(&row.locator_json).ok()?;
+                        let p = PathBuf::from(fields.get("path")?);
+                        p.is_absolute().then_some(p)
+                    });
+                    paths.push(wt_path);
+                }
+                Ok(paths)
+            })
+            .unwrap_or_else(|_| vec![None; unique_ids.len()]);
+            let perm = batch_worktree_order(ports.at, self.ports.fs, &wt_paths);
+            perm.into_iter().map(|i| unique_ids[i]).collect()
+        } else {
+            unique_ids.clone()
+        };
+        let reordered = (ordered_ids != unique_ids).then(|| ordered_ids.clone());
+        let batch_order_note = reordered.as_ref().map(|order| {
+            let names: Vec<String> = order.iter().map(ToString::to_string).collect();
+            format!("batch reordered borrowers-first: {}", names.join(", "))
+        });
+        let multi_object = ordered_ids.len() > 1;
         let interactive_confirm_batch = !req.dry_run
             && policy == CleanPolicy::ConfirmBatch
             && multi_object
@@ -235,16 +277,27 @@ impl Services<'_> {
             && req.stdin_tty
             && matches!(caller.source, Source::Human | Source::AgentRequested);
         if interactive_confirm_batch {
-            return self.clean_confirm_batch(caller, req, ports, flags, &unique_ids, batch);
+            return self.clean_confirm_batch(
+                caller,
+                req,
+                ports,
+                flags,
+                &ordered_ids,
+                reordered,
+                batch_order_note.as_deref(),
+                batch,
+            );
         }
         let mut report = CleanReport {
             effective_policy: policy,
             objects: Vec::new(),
+            reordered,
             batch,
             fail_fast: req.fail_fast,
         };
         let mut seen = Vec::new();
-        for &id in &unique_ids {
+        let mut dry_run_assumed_removed: Vec<PathBuf> = Vec::new();
+        for &id in &ordered_ids {
             seen.push(id);
             let run = pipeline::Run {
                 svc: self,
@@ -252,12 +305,27 @@ impl Services<'_> {
                 req,
                 ports,
                 flags,
+                dry_run_assumed_removed: &dry_run_assumed_removed,
+                batch_order_note: batch_order_note.as_deref(),
             };
             let result = match run.clean_one(id, multi_object) {
                 Ok(r) => r,
                 Err(e) if !batch => return Err(e.error),
                 Err(e) => CleanResult::refused_with_risk(id, policy, e.risk, e.error),
             };
+            if req.dry_run
+                && result.outcome == "planned"
+                && result.error.is_none()
+                && let Some(plan) = &result.plan
+                && plan.mode != "quarantine"
+            {
+                for root in &plan.roots {
+                    let p = PathBuf::from(root);
+                    if !dry_run_assumed_removed.contains(&p) {
+                        dry_run_assumed_removed.push(p);
+                    }
+                }
+            }
             let stop = result
                 .error
                 .as_ref()
@@ -267,7 +335,7 @@ impl Services<'_> {
                 break;
             }
             if let Some(code) = ports.signals.pending() {
-                if let Some(next) = unique_ids.iter().find(|i| !seen.contains(i)) {
+                if let Some(next) = ordered_ids.iter().find(|i| !seen.contains(i)) {
                     report.objects.push(CleanResult::refused(
                         *next,
                         policy,
@@ -283,13 +351,19 @@ impl Services<'_> {
     /// `clean.policy = "confirm-batch"` on an interactive multi-object batch:
     /// plan all objects first (stages 1–7), ask ONCE for the whole batch of
     /// claiming plans, and then execute each approved object through stage 10.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper forwarding batch order metadata from object_clean"
+    )]
     fn clean_confirm_batch(
         &self,
         caller: &Caller,
         req: &CleanRequest<'_>,
         ports: &CleanPorts<'_>,
         flags: crate::clean::overrides::OverrideFlags<'_>,
-        unique_ids: &[ObjectId],
+        ordered_ids: &[ObjectId],
+        reordered: Option<Vec<ObjectId>>,
+        batch_order_note: Option<&str>,
         batch: bool,
     ) -> Result<CleanReport, BrotError> {
         enum Staged {
@@ -299,19 +373,22 @@ impl Services<'_> {
         }
 
         let policy = req.config.clean.policy;
-        let run = pipeline::Run {
-            svc: self,
-            caller,
-            req,
-            ports,
-            flags,
-        };
         let mut staged = Vec::new();
         let mut stopped_early = false;
         let mut seen = Vec::new();
-        for &id in unique_ids {
+        let mut staged_assumed_removed: Vec<PathBuf> = Vec::new();
+        for &id in ordered_ids {
             seen.push(id);
-            match run.plan(id) {
+            let plan_run = pipeline::Run {
+                svc: self,
+                caller,
+                req,
+                ports,
+                flags,
+                dry_run_assumed_removed: &staged_assumed_removed,
+                batch_order_note,
+            };
+            match plan_run.plan(id) {
                 Ok(p) => {
                     if let Some(e) = p.gate.error() {
                         let stop = req.fail_fast || e.code.is_signal();
@@ -328,6 +405,13 @@ impl Services<'_> {
                     } else if !p.approved.plan.claims() {
                         staged.push(Staged::PrintOnly(id, Box::new(p)));
                     } else {
+                        if p.approved.plan.mode != Some(DeleteMode::Quarantine) {
+                            for root in &p.approved.plan.roots {
+                                if !staged_assumed_removed.contains(&root.path) {
+                                    staged_assumed_removed.push(root.path.clone());
+                                }
+                            }
+                        }
                         staged.push(Staged::Claim(id, Box::new(p)));
                     }
                 }
@@ -341,7 +425,7 @@ impl Services<'_> {
                 }
             }
             if let Some(code) = ports.signals.pending() {
-                if let Some(next) = unique_ids.iter().find(|i| !seen.contains(i)) {
+                if let Some(next) = ordered_ids.iter().find(|i| !seen.contains(i)) {
                     staged.push(Staged::Done(Box::new(CleanResult::refused(
                         *next,
                         policy,
@@ -356,6 +440,7 @@ impl Services<'_> {
         let mut report = CleanReport {
             effective_policy: policy,
             objects: Vec::new(),
+            reordered,
             batch,
             fail_fast: req.fail_fast,
         };
@@ -407,6 +492,15 @@ impl Services<'_> {
             }
         }
 
+        let exec_run = pipeline::Run {
+            svc: self,
+            caller,
+            req,
+            ports,
+            flags,
+            dry_run_assumed_removed: &[],
+            batch_order_note,
+        };
         let prompt_signalled = prompt_err.as_ref().is_some_and(|e| e.code.is_signal());
         let mut executed = Vec::new();
         for item in staged {
@@ -420,7 +514,7 @@ impl Services<'_> {
                     if let Some(err) = prompt_err.as_ref().filter(|_| prompt_signalled) {
                         CleanResult::refused_with_risk(id, policy, p.view.risk_class, err.clone())
                     } else {
-                        match run.execute_print_only(id, &p) {
+                        match exec_run.execute_print_only(id, &p) {
                             Ok(r) => r,
                             Err(e) => {
                                 CleanResult::refused_with_risk(id, policy, p.view.risk_class, e)
@@ -441,7 +535,7 @@ impl Services<'_> {
                         .with_hint("pass --yes to consent without a prompt");
                         CleanResult::refused_with_risk(id, policy, risk, err)
                     } else {
-                        match run.execute_claimed(id, *p) {
+                        match exec_run.execute_claimed(id, *p) {
                             Ok(r) => r,
                             Err(e) => CleanResult::refused_with_risk(id, policy, risk, e),
                         }
@@ -457,7 +551,7 @@ impl Services<'_> {
                 break;
             }
             if let Some(code) = ports.signals.pending() {
-                if let Some(next) = unique_ids.iter().find(|i| !executed.contains(i)) {
+                if let Some(next) = ordered_ids.iter().find(|i| !executed.contains(i)) {
                     report.objects.push(CleanResult::refused(
                         *next,
                         policy,

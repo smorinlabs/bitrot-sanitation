@@ -270,10 +270,13 @@ fn ts03_real_git_worktrees_submodules_and_repositories() {
     assert!(m.entries.iter().any(|e| e.rel.starts_with(".git")));
 }
 
-/// Coordinator's decision, through the binary: a `directory` object that
-/// holds a bare repository refuses with `BROT505` in `quarantine` and in
-/// `hard` mode and nothing is moved; a bare repository as the object
-/// refuses too; unprotecting it by exact path lets its clean through.
+/// Bare repositories through the binary (updated for P25 D-F):
+/// - a bare repository at the root itself (`obj_2`) refuses with `BROT505` in
+///   both `quarantine` and `hard` mode (lifted only by exact `deny.unprotect`);
+/// - a `directory` object holding a nested bare repository (`obj_1`) refuses
+///   with `BROT505` in `hard` mode, and raises `BROT506:nested-repository` in
+///   reversible `quarantine` mode (exit 5, untouched without override; cleared
+///   and restorable when `--override BROT506:nested-repository` is passed).
 #[test]
 fn a_bare_repository_refuses_in_every_mode() {
     use support::brot::Sandbox;
@@ -295,22 +298,72 @@ fn a_bare_repository_refuses_in_every_mode() {
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     };
-    for (path, id) in [(&holder, "obj_1"), (&bare, "obj_2")] {
-        let (c, err) = brot(&[
-            "object",
-            "register",
-            path.to_str().unwrap(),
-            "--type",
-            "directory",
-        ]);
-        assert_eq!(c, 0, "{err}");
-        for mode in ["quarantine", "hard"] {
-            let (c, err) = brot(&["object", "clean", id, "--mode", mode, "--yes"]);
-            assert_eq!(c, 5, "{id} {mode}: {err}");
-            assert!(err.contains("BROT505"), "{id} {mode}: {err}");
-            assert!(bare.join("HEAD").is_file(), "{id} {mode}: nothing moved");
-        }
+    // 1. Register `holder` (`obj_1`) first (before registering the nested bare repo
+    //    as its own object, which triggers Step 6e contained-object protection).
+    let (c, err) = brot(&[
+        "object",
+        "register",
+        holder.to_str().unwrap(),
+        "--type",
+        "directory",
+    ]);
+    assert_eq!(c, 0, "{err}");
+    // Hard mode stays hard BROT505.
+    let (c, err) = brot(&["object", "clean", "obj_1", "--mode", "hard", "--yes"]);
+    assert_eq!(c, 5, "obj_1 hard: {err}");
+    assert!(err.contains("BROT505"), "obj_1 hard: {err}");
+    assert!(bare.join("HEAD").is_file(), "obj_1 hard: nothing moved");
+    // Reversible quarantine raises BROT506:nested-repository and leaves files
+    // untouched until explicitly overridden.
+    let (c, err) = brot(&["object", "clean", "obj_1", "--mode", "quarantine", "--yes"]);
+    assert_eq!(c, 5, "obj_1 quarantine: {err}");
+    assert!(
+        err.contains("BROT506:nested-repository"),
+        "obj_1 quarantine: {err}"
+    );
+    assert!(
+        bare.join("HEAD").is_file(),
+        "obj_1 quarantine: nothing moved without override"
+    );
+    // Explicit override clears `BROT506:nested-repository` in reversible quarantine,
+    // and `object restore` brings it back cleanly.
+    let (c, err) = brot(&[
+        "object",
+        "clean",
+        "obj_1",
+        "--mode",
+        "quarantine",
+        "--force-agent",
+        "--override",
+        "BROT506:nested-repository",
+        "--reason",
+        "reversible quarantine",
+        "--yes",
+    ]);
+    assert_eq!(c, 0, "obj_1 overridden quarantine: {err}");
+    assert!(!holder.exists(), "quarantined");
+    let (c, err) = brot(&["object", "restore", "obj_1"]);
+    assert_eq!(c, 0, "obj_1 restore: {err}");
+    assert!(bare.join("HEAD").is_file(), "restored intact");
+
+    // 2. Register the bare repo itself (`obj_2`): root-level bare repo stays
+    //    hard BROT505 in both modes until exact `deny.unprotect`.
+    let (c, err) = brot(&[
+        "object",
+        "register",
+        bare.to_str().unwrap(),
+        "--type",
+        "directory",
+    ]);
+    assert_eq!(c, 0, "{err}");
+    for mode in ["quarantine", "hard"] {
+        let (c, err) = brot(&["object", "clean", "obj_2", "--mode", mode, "--yes"]);
+        assert_eq!(c, 5, "obj_2 {mode}: {err}");
+        assert!(err.contains("BROT505"), "obj_2 {mode}: {err}");
+        assert!(bare.join("HEAD").is_file(), "obj_2 {mode}: nothing moved");
     }
+
+    // Exact `deny.unprotect` still lets the root-level bare repo clean without override.
     let config = sb.dir.join("config/brot/brot_config.toml");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     std::fs::write(

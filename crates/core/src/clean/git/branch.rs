@@ -637,6 +637,7 @@ pub fn plan_clean_with_mode(
             backup_refs: Vec::new(),
             lists: PlanLists::default(),
             mode: Some(crate::config::DeleteMode::Hard),
+            ignored_exact: None,
         });
     }
     let backup = refs::next_backup_ref(&b.common_dir, obj.id, git)?;
@@ -667,6 +668,7 @@ pub fn plan_clean_with_mode(
             ..PlanLists::default()
         },
         mode: Some(crate::config::DeleteMode::BackupRef),
+        ignored_exact: None,
     })
 }
 

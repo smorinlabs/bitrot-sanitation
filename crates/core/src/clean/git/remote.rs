@@ -685,6 +685,7 @@ pub fn plan_clean_with_mode(
                 backup_refs: Vec::new(),
                 lists: PlanLists::default(),
                 mode: Some(mode),
+                ignored_exact: None,
             });
         }
         return Ok(CleanPlan {
@@ -716,6 +717,7 @@ pub fn plan_clean_with_mode(
             backup_refs: Vec::new(),
             lists: PlanLists::default(),
             mode: Some(DeleteMode::Hard),
+            ignored_exact: None,
         });
     }
 
@@ -749,6 +751,7 @@ pub fn plan_clean_with_mode(
             ..PlanLists::default()
         },
         mode: Some(DeleteMode::BackupRef),
+        ignored_exact: None,
     })
 }
 
