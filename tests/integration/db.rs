@@ -406,15 +406,17 @@ fn an_import_row_that_breaks_the_schema_is_brot201() {
 /// migration 9 adds nullable `size_bytes` and an index on `quarantine_items`,
 /// migration 10 adds nullable/defaulted auto-close metadata on `objects` and
 /// widens `action_log.action`, migration 11 widens `sessions.harness` to
-/// allow `borg1`, and migration 12 widens `sessions.harness` to allow `pi`)
+/// allow `borg1`, migration 12 widens `sessions.harness` to allow `pi`, and
+/// migration 13 widens `sessions.harness` to allow `deepseek-harness`)
 /// imports into the current one; a newer one is refused.
 #[test]
 fn an_older_export_imports_and_a_newer_one_is_refused() {
     let s = Sandbox::new("db-versions");
     s.seed("a", 1);
     let export: Value = serde_json::from_slice(&s.ok("a", &["db", "export"])).unwrap();
-    assert_eq!(export["schema_version"], 12);
+    assert_eq!(export["schema_version"], 13);
     for (version, ok) in [
+        (12, true),
         (11, true),
         (10, true),
         (9, true),
@@ -426,7 +428,7 @@ fn an_older_export_imports_and_a_newer_one_is_refused() {
         (3, true),
         (2, true),
         (1, true),
-        (13, false),
+        (14, false),
     ] {
         let mut old = export.clone();
         old["schema_version"] = Value::from(version);

@@ -41,6 +41,7 @@ pub const MANAGED_HARNESSES: &[Harness] = &[
     Harness::Antigravity,
     Harness::Borg1,
     Harness::Pi,
+    Harness::DeepSeekHarness,
 ];
 
 /// Ownership prefix stamped on line 1 of CLI-managed OpenCode `brot.js`.
@@ -633,6 +634,7 @@ pub const fn harness_display_name(harness: Harness) -> &'static str {
         Harness::Antigravity => "Antigravity",
         Harness::Borg1 => "Borg One",
         Harness::Pi => "Pi",
+        Harness::DeepSeekHarness => "DeepSeek Harness",
         Harness::Other => "Other",
     }
 }
@@ -1059,6 +1061,15 @@ fn inspect_harness(
                     next_steps.push("Pi: trust this project folder in Pi".to_owned());
                 }
             }
+            (Harness::DeepSeekHarness, Trust::NotTrusted | Trust::PartlyTrusted) => {
+                notes.push(
+                    "DeepSeek Harness Cordis plugin is disabled in cordis.patch.yml".to_owned(),
+                );
+                next_steps.push(
+                    "DeepSeek Harness: remove disabled: true for brot in cordis.patch.yml"
+                        .to_owned(),
+                );
+            }
             _ => {}
         }
     }
@@ -1081,6 +1092,12 @@ fn inspect_harness(
                     .to_owned(),
             );
             next_steps.extend(pi_manual_hook_steps());
+        } else if harness == Harness::DeepSeekHarness {
+            notes.push(
+                "DeepSeek Harness Cordis plugins are managed via 'dsh plugin' or ~/.dsh/cordis.patch.yml"
+                    .to_owned(),
+            );
+            next_steps.extend(dsh_manual_hook_steps());
         }
     }
 
@@ -1193,7 +1210,7 @@ fn detect_effective_plugin(
                 });
             (found.clone(), found)
         }
-        Harness::Borg1 | Harness::Pi | Harness::Other => (None, None),
+        Harness::Borg1 | Harness::Pi | Harness::DeepSeekHarness | Harness::Other => (None, None),
     }
 }
 
@@ -1207,7 +1224,12 @@ fn detect_external_hook_blocker(
     has_hook_plugin: bool,
     project: bool,
 ) -> Option<ExternalHookBlocker> {
-    if has_hook_plugin || matches!(harness, Harness::Muse | Harness::Borg1 | Harness::Pi) {
+    if has_hook_plugin
+        || matches!(
+            harness,
+            Harness::Muse | Harness::Borg1 | Harness::Pi | Harness::DeepSeekHarness
+        )
+    {
         return None;
     }
     if hook_cfg.declaration == Declaration::Unknown {
@@ -1250,7 +1272,7 @@ fn inspect_direct_hooks(
 ) -> ItemStatus {
     match harness {
         Harness::Muse => ItemStatus::ManualPluginRequired,
-        Harness::Borg1 | Harness::Pi => match hook_cfg.declaration {
+        Harness::Borg1 | Harness::Pi | Harness::DeepSeekHarness => match hook_cfg.declaration {
             Declaration::Declared => ItemStatus::Current,
             Declaration::Unknown => ItemStatus::Unreadable,
             Declaration::NotDeclared => ItemStatus::ManualPluginRequired,
@@ -2145,6 +2167,34 @@ fn plan_harness_hook_install(
                 execution: None,
             }
         }
+        Harness::DeepSeekHarness => {
+            if insp.status.hook_status == ItemStatus::Current {
+                return unchanged_target(
+                    vec![slug],
+                    "hooks",
+                    None,
+                    "DeepSeek Harness brot Cordis plugin is already declared".to_owned(),
+                );
+            }
+            for step in dsh_manual_hook_steps() {
+                push_unique(next_steps, step);
+            }
+            PlannedTarget {
+                action: SkillAction {
+                    harness: slug,
+                    harnesses: vec![slug],
+                    target: "hooks",
+                    path: None,
+                    outcome: ActionOutcome::ManualRequired,
+                    detail: "DeepSeek Harness Cordis plugins are installed via 'dsh plugin' or ~/.dsh/cordis.patch.yml".to_owned(),
+                    error_code: None,
+                    requires_consent: false,
+                },
+                error_code: None,
+                error_hint: None,
+                execution: None,
+            }
+        }
         Harness::OpenCode => {
             let Some(path) = insp.paths.hook_path.as_deref() else {
                 return error_target(
@@ -2519,6 +2569,29 @@ fn plan_harness_hook_uninstall(
                     "Pi extension is managed separately; remove via 'pi remove' or ~/.pi/agent/extensions/brot.ts".to_owned()
                 } else {
                     "no Pi extension managed by CLI".to_owned()
+                },
+                error_code: None,
+                requires_consent: false,
+            },
+            error_code: None,
+            error_hint: None,
+            execution: None,
+        },
+        Harness::DeepSeekHarness => PlannedTarget {
+            action: SkillAction {
+                harness: slug,
+                harnesses: vec![slug],
+                target: "hooks",
+                path: None,
+                outcome: if insp.status.hook_status == ItemStatus::Current {
+                    ActionOutcome::ManualRequired
+                } else {
+                    ActionOutcome::Unchanged
+                },
+                detail: if insp.status.hook_status == ItemStatus::Current {
+                    "DeepSeek Harness Cordis plugin is managed separately; remove via 'dsh plugin' or ~/.dsh/cordis.patch.yml".to_owned()
+                } else {
+                    "no DeepSeek Harness Cordis plugin managed by CLI".to_owned()
                 },
                 error_code: None,
                 requires_consent: false,
@@ -2978,6 +3051,12 @@ fn pi_manual_hook_steps() -> Vec<String> {
     ]
 }
 
+fn dsh_manual_hook_steps() -> Vec<String> {
+    vec![
+        "DeepSeek Harness: install the brot Cordis plugin from smorinlabs/bitrot-sanitation-skill via 'dsh plugin --profile <name> add <checkout>/plugins/brot/deepseek-harness' or add it to ~/.dsh/cordis.patch.yml".to_owned(),
+    ]
+}
+
 fn bare_plugin_id(plugin_id: &str) -> &str {
     plugin_id.split('@').next().unwrap_or(plugin_id)
 }
@@ -3015,6 +3094,10 @@ fn native_plugin_uninstall_hint(
         }
         Harness::Pi => {
             "Pi extension is managed separately; remove via 'pi remove' or ~/.pi/agent/extensions/brot.ts"
+                .to_owned()
+        }
+        Harness::DeepSeekHarness => {
+            "DeepSeek Harness Cordis plugin is managed separately; remove via 'dsh plugin' or ~/.dsh/cordis.patch.yml"
                 .to_owned()
         }
         Harness::Other => format!("plugin ({display}): uninstall via harness"),

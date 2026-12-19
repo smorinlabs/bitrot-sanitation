@@ -1,0 +1,13 @@
+{
+  "sessionId": "00000000-0000-4000-8000-000000000001",
+  "callId": "call_006",
+  "tool": "bash",
+  "cwd": "/Users/USER/src/demo",
+  "input": {
+    "command": "git branch feat/fail"
+  },
+  "result": {
+    "isError": false,
+    "value": "fatal: a branch named 'feat/fail' already exists\n[Command finished with exit code 128]"
+  }
+}

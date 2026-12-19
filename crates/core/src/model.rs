@@ -226,6 +226,8 @@ text_enum!(
         Borg1 => "borg1",
         /// Pi (`@earendil-works/pi`).
         Pi => "pi",
+        /// DeepSeek Harness (`dsh`).
+        DeepSeekHarness => "deepseek-harness",
         /// Any other harness.
         Other => "other",
     }

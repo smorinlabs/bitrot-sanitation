@@ -2,12 +2,12 @@
 
 `brot` is a per-machine registry of objects coding agents create, paired with a
 safe cleanup pipeline. Harness hooks (`brot hook <harness> <event>` across
-Claude Code, Codex, Muse, OpenCode, Antigravity, Borg One, and Pi) auto-capture
-supported creations (`C*`), auto-close tracked objects on external deletes
-(`X*`), preserve session/post-compact context, and run the optional pre-tool
-raw-delete guard (`G*`). You handle judgment: registering missed objects,
-validating captures, managing blockers, `[clean] policy`, `brot reconcile`,
-reversible clean/restore, and the end-of-session report.
+Claude Code, Codex, Muse, OpenCode, Antigravity, Borg One, Pi, and DeepSeek
+Harness) auto-capture supported creations (`C*`), auto-close tracked objects on
+external deletes (`X*`), preserve session/post-compact context, and run the
+optional pre-tool raw-delete guard (`G*`). You handle judgment: registering
+missed objects, validating captures, managing blockers, `[clean] policy`,
+`brot reconcile`, reversible clean/restore, and the end-of-session report.
 
 > **NEVER RAW-DELETE A TRACKED OBJECT.** Use `brot object clean` for every local
 > or Git object (for cloud objects, run only the user-approved printed delete

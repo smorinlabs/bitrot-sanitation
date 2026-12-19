@@ -635,16 +635,17 @@ fn logged(tokens: &[Js]) -> Vec<bool> {
 }
 
 /// The detection rule over a JavaScript/TypeScript plugin or extension's source
-/// text (OpenCode, Pi), comments removed (`docs/hook-contract.md` §8): it
-/// declares the hook for `harness` when, outside the arguments of a logging
-/// call ([`logged`]),
+/// text (OpenCode, Pi, DeepSeek Harness Cordis plugins), comments removed
+/// (`docs/hook-contract.md` §8): it declares the hook for `harness` when,
+/// outside the arguments of a logging call ([`logged`]),
 /// - a string literal is itself a shell command that matches
 ///   [`command_hook_event`] (`` $`brot hook opencode tool-after` ``,
-///   `"brot hook pi " + e`);
+///   `"brot hook pi " + e`, `"brot hook deepseek-harness " + e`);
 /// - an array literal's leading string elements match [`brot_hook_event`]
 ///   (`["brot", "hook", "opencode", e]`); or
 /// - a call's first argument is a `brot` string and its second an array
-///   starting `"hook", "<harness>"` (`spawn("brot", ["hook", "pi", e])`).
+///   starting `"hook", "<harness>"` (`spawn("brot", ["hook", "pi", e])`,
+///   `spawn("brot", ["hook", "deepseek-harness", e])`).
 ///
 /// The logging rule applies to plain string and untagged template
 /// literals only: a tagged template (`` $`…` ``, any `` tag`…` ``) runs its
@@ -661,14 +662,13 @@ pub fn js_plugin_match(text: &str, harness: Harness) -> SourceMatch {
         return SourceMatch::Uncertain;
     };
     let logged = logged(&tokens);
-    let h = harness;
     // A tagged template runs its text, so the logging rule skips it.
     let code = |i: usize| !logged[i] || tag(&tokens, i) == Tag::Tagged;
     let found = tokens.iter().enumerate().any(|(i, t)| {
         code(i)
             && match t {
                 Js::Str(s) | Js::Tpl(s) => {
-                    command_hook_event(s, h).is_some()
+                    command_hook_event(s, harness).is_some()
                         || (i > 0
                             && tokens[i - 1] == Js::Punct('(')
                             && base(s) == "brot"
@@ -677,10 +677,12 @@ pub fn js_plugin_match(text: &str, harness: Harness) -> SourceMatch {
                             && {
                                 let mut argv = vec![s.as_str()];
                                 argv.extend(array_strings(&tokens[i + 3..]));
-                                brot_hook_event(&argv, h).is_some()
+                                brot_hook_event(&argv, harness).is_some()
                             })
                 }
-                Js::Punct('[') => brot_hook_event(&array_strings(&tokens[i + 1..]), h).is_some(),
+                Js::Punct('[') => {
+                    brot_hook_event(&array_strings(&tokens[i + 1..]), harness).is_some()
+                }
                 _ => false,
             }
     });
@@ -699,18 +701,17 @@ pub fn js_plugin_match(text: &str, harness: Harness) -> SourceMatch {
     }
 }
 
-/// [`js_plugin_match`] for OpenCode plugins.
+/// [`js_plugin_match`] specialized to [`Harness::OpenCode`].
 #[must_use]
 pub fn opencode_plugin_match(text: &str) -> SourceMatch {
     js_plugin_match(text, Harness::OpenCode)
 }
 
-/// [`js_plugin_match`] for Pi extensions.
+/// [`js_plugin_match`] specialized to [`Harness::Pi`].
 #[must_use]
 pub fn pi_extension_match(text: &str) -> SourceMatch {
     js_plugin_match(text, Harness::Pi)
 }
-
 /// [`opencode_plugin_match`] as "declares?": [`SourceMatch::Unclear`] is
 /// reported as [`SourceMatch::DoesNot`].
 #[must_use]

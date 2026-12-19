@@ -60,6 +60,7 @@ pub struct SystemSkillInstall {
     antigravity: Option<PathBuf>,
     borg1: Option<PathBuf>,
     pi: Option<PathBuf>,
+    deepseek_harness: Option<PathBuf>,
     workspace: Option<PathBuf>,
     lock_dir: Option<PathBuf>,
 }
@@ -98,6 +99,10 @@ impl SystemSkillInstall {
             .filter(|v| !v.is_empty())
             .and_then(|v| expand_tilde(v, home.as_deref()))
             .or_else(|| under_home(".pi/agent"));
+        let deepseek_harness = var("DSH_HOME")
+            .filter(|v| !v.is_empty())
+            .and_then(|v| expand_tilde(v, home.as_deref()))
+            .or_else(|| under_home(".dsh"));
         Self {
             claude_code: get("CLAUDE_CONFIG_DIR").or_else(|| under_home(".claude")),
             codex: get("CODEX_HOME").or_else(|| under_home(".codex")),
@@ -108,6 +113,7 @@ impl SystemSkillInstall {
             antigravity: under_home(".gemini/config"),
             borg1: under_home(".borg1"),
             pi,
+            deepseek_harness,
             lock_dir: state_home.map(|d| d.join("brot/locks")),
             home,
             workspace,
@@ -135,13 +141,14 @@ impl SystemSkillInstall {
             Harness::Antigravity => self.antigravity.as_deref().is_some_and(Path::is_dir),
             Harness::Borg1 => self.borg1.as_deref().is_some_and(Path::is_dir),
             Harness::Pi => self.pi.as_deref().is_some_and(Path::is_dir),
+            Harness::DeepSeekHarness => self.deepseek_harness.as_deref().is_some_and(Path::is_dir),
             Harness::Other => false,
         }
     }
 
     /// The deepest managed root containing `path`.
     fn managed_root_for(&self, path: &Path) -> Option<&Path> {
-        let candidates: [Option<&Path>; 10] = [
+        let candidates: [Option<&Path>; 11] = [
             self.workspace.as_deref(),
             self.claude_code.as_deref(),
             self.codex.as_deref(),
@@ -151,6 +158,7 @@ impl SystemSkillInstall {
             self.muse_config.as_deref(),
             self.borg1.as_deref(),
             self.pi.as_deref(),
+            self.deepseek_harness.as_deref(),
             self.home.as_deref(),
         ];
         candidates
@@ -502,6 +510,7 @@ impl SkillInstallPort for SystemSkillInstall {
                     }
                     Harness::Borg1 => ws.join(".borg1").is_dir(),
                     Harness::Pi => ws.join(".pi").is_dir(),
+                    Harness::DeepSeekHarness => ws.join(".dsh").is_dir(),
                     _ => false,
                 };
             let (skill_path, hook_path, reason) = match harness {
@@ -539,6 +548,14 @@ impl SkillInstallPort for SystemSkillInstall {
                     Some(ws.join(".agents/skills/brot/SKILL.md")),
                     None,
                     Some("Pi extensions are managed via pi install or .pi/extensions/".to_owned()),
+                ),
+                Harness::DeepSeekHarness => (
+                    Some(ws.join(".agents/skills/brot/SKILL.md")),
+                    None,
+                    Some(
+                        "DeepSeek Harness Cordis plugins are managed via dsh plugin or ~/.dsh/cordis.patch.yml"
+                            .to_owned(),
+                    ),
                 ),
                 Harness::Other => (None, None, Some("unsupported harness".to_owned())),
             };
@@ -593,6 +610,14 @@ impl SkillInstallPort for SystemSkillInstall {
                         .to_owned(),
                 ),
             ),
+            Harness::DeepSeekHarness => (
+                shared_skill,
+                None,
+                Some(
+                    "DeepSeek Harness Cordis plugins are managed via dsh plugin or ~/.dsh/cordis.patch.yml"
+                        .to_owned(),
+                ),
+            ),
             Harness::Other => (None, None, Some("unsupported harness".to_owned())),
         };
         HarnessTargetPaths {
@@ -625,6 +650,7 @@ impl SkillInstallPort for SystemSkillInstall {
                 match harness {
                     Harness::Borg1 => push_unique(ws.join(".borg1/skills/brot/SKILL.md")),
                     Harness::Pi => push_unique(ws.join(".pi/skills/brot/SKILL.md")),
+                    Harness::DeepSeekHarness => push_unique(ws.join(".dsh/skills/brot/SKILL.md")),
                     _ => {}
                 }
             }
@@ -650,6 +676,11 @@ impl SkillInstallPort for SystemSkillInstall {
             }
             Harness::Pi => {
                 if let Some(d) = &self.pi {
+                    push_unique(d.join("skills/brot/SKILL.md"));
+                }
+            }
+            Harness::DeepSeekHarness => {
+                if let Some(d) = &self.deepseek_harness {
                     push_unique(d.join("skills/brot/SKILL.md"));
                 }
             }

@@ -9,17 +9,18 @@ calls as `needs_validation`:
 - branches (`git checkout -b`, `git switch -c`, `git branch <name>`);
 - pull requests (`gh pr create`; on Antigravity `PostToolUse` omits command stdout,
   so register PRs created there by hand);
-- newly created files where the harness reports create-vs-update (Claude Code
-  `Write`, Borg One `Write` when `file_created` is `true`, OpenCode `write`,
-  Antigravity `write_file` / `write_to_file` without `Overwrite`/`Append`;
-  harness paths such as `~/.gemini`, `~/.opencode`, `~/.local/state/opencode`,
-  and `~/.pi` are excluded by default).
+- newly created files outside a git work tree where the harness reports
+  create-vs-update (Claude Code `Write`, Borg One `Write` when `file_created`
+  is `true`, OpenCode `write`, Antigravity `write_file` / `write_to_file`
+  without `Overwrite`/`Append`, DeepSeek Harness `write` create and
+  `str_replace_editor` create; harness paths such as `~/.gemini`, `~/.opencode`,
+  `~/.local/state/opencode`, `~/.pi`, and `~/.dsh` are excluded by default).
 
 Explicit `brot` calls attribute automatically to the current session via harness
 environment variables (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`,
 `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`,
-`BORG1_SESSION_ID`, `PI_SESSION_ID`). Unattributed callers can target a live
-session with `--session <id>` from `brot session list`.
+`BORG1_SESSION_ID`, `PI_SESSION_ID`, `DSH_SESSION_ID`). Unattributed callers can
+target a live session with `--session <id>` from `brot session list`.
 
 ## Validating hook captures (`needs_validation`)
 

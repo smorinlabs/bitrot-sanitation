@@ -1,0 +1,20 @@
+{
+  "sessionId": "00000000-0000-4000-8000-000000000001",
+  "callId": "call_003",
+  "tool": "bash",
+  "cwd": "/Users/USER/src/demo",
+  "input": {
+    "command": "gh pr create --fill"
+  },
+  "result": {
+    "isError": false,
+    "value": {
+      "kind": "foreground",
+      "cwd": "/Users/USER/src/demo",
+      "exitCode": 0,
+      "stdout": {
+        "text": "https://github.com/acme/demo/pull/42\n"
+      }
+    }
+  }
+}

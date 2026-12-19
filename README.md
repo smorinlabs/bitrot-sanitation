@@ -2,7 +2,7 @@
 
 **A per-machine cleanup registry and safe-delete CLI for coding-agent sessions.**
 
-Single Rust binary · Bundled SQLite · Zero `unsafe` · Works with **Claude Code**, **Codex**, **Muse**, **OpenCode**, **Antigravity**, **Borg One**, and **Pi**
+Single Rust binary · Bundled SQLite · Zero `unsafe` · Works with **Claude Code**, **Codex**, **Muse**, **OpenCode**, **Antigravity**, **Borg One**, **Pi**, and **DeepSeek Harness**
 
 [Why](#why-brot) · [Hooks vs. Skill](#how-hooks-and-the-skill-work-together) · [See It Work](#see-it-work) · [Features](#what-brot-tracks-and-cleans) · [Setup Modes](#choose-your-setup) · [Install](#installation) · [Usage](#common-usage) · [Safety](#why-you-can-trust-it) · [Config](#configuration) · [Docs](#documentation)
 
@@ -141,7 +141,7 @@ You always install the **`brot` CLI**, then pick how you want to connect your co
 
 | Setup | What you get | Best when… |
 |---|---|---|
-| **CLI + Hooks + Skill *(Recommended)*** | Auto-tracking, session-start & post-compaction reminders, optional `[guard]` raw-delete interception, *plus* agent discipline for blockers, `[clean] policy`, restore, and end-of-session reports. | You use Claude Code, Codex, Muse, OpenCode, Antigravity, Borg One, or Pi and want the full workflow. |
+| **CLI + Hooks + Skill *(Recommended)*** | Auto-tracking, session-start & post-compaction reminders, optional `[guard]` raw-delete interception, *plus* agent discipline for blockers, `[clean] policy`, restore, and end-of-session reports. | You use Claude Code, Codex, Muse, OpenCode, Antigravity, Borg One, Pi, or DeepSeek Harness and want the full workflow. |
 | **CLI + Hooks only** | Silent auto-tracking, session/subagent lineage, reminders, and optional `[guard]` enforcement without adding a skill to your agent's prompt context. | You manage cleanup yourself via CLI or want minimal-prompt guardrails. |
 | **CLI + Skill only** | Agents explicitly register objects, manage blockers, follow `[clean] policy`, and clean/restore only through `brot`—with zero hook setup or harness approval prompts. | Hooks are disabled/restricted, or you use an agent without a hook adapter. |
 | **CLI only** | Local registry, blockers, safe-delete checks, quarantine, and restore from your terminal or scripts. | You want `brot` for manual or scripted workflows. |
@@ -178,7 +178,7 @@ The canonical agent workflow guide ships inside the `brot` binary with built-in 
 ```sh
 brot skill status                        # inspect per-harness plugin vs. direct status
 brot skill install --dry-run             # preview planned changes
-brot skill install                       # install thin SKILL.md stubs + direct hooks (hands off Muse, Borg One & Pi hooks)
+brot skill install                       # install thin SKILL.md stubs + direct hooks (hands off Muse, Borg One, Pi & DeepSeek Harness hooks)
 # Or target one harness / install skill stubs only:
 brot skill install --harness opencode
 brot skill install --skill-only
@@ -220,6 +220,13 @@ git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
 mkdir -p ~/.pi/agent/extensions ~/.pi/agent/skills
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/pi/brot.ts" ~/.pi/agent/extensions/brot.ts
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.pi/agent/skills/brot
+
+# DeepSeek Harness (dsh): symlink skill + mount Cordis plugin in ${DSH_HOME:-~/.dsh}/cordis.patch.yml
+git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
+DSH_HOME_DIR="${DSH_HOME:-$HOME/.dsh}"
+mkdir -p "$DSH_HOME_DIR/skills"
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" "$DSH_HOME_DIR/skills/brot"
+# See docs/setup.md for the 3-line "$DSH_HOME_DIR/cordis.patch.yml" entry (or `dsh plugin --profile <name> add`)
 ```
 
 **Skill only** (no hooks): clone `bitrot-sanitation-skill` and symlink only `plugins/brot/skills/brot` into your skills directory (e.g., `~/.agents/skills/brot` or `~/.claude/skills/brot`).

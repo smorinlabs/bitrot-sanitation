@@ -47,12 +47,17 @@ pub fn is_session_start(harness: Harness, event: &str) -> bool {
 /// Claude Code and Borg One deliver post-compaction context on `SessionStart`
 /// (`source = "compact"`), so their post-compaction output slot is
 /// `session-start` (Claude Code discards `PostCompact` stdout; Borg One has no
-/// `PostCompact` event). Codex, Muse, OpenCode, and Pi emit on `post-compact`.
+/// `PostCompact` event). Codex, Muse, OpenCode, Pi, and DeepSeek Harness emit
+/// on `post-compact`.
 #[must_use]
 pub fn is_post_compact(harness: Harness, event: &str) -> bool {
     match harness {
         Harness::ClaudeCode | Harness::Borg1 => event == "session-start",
-        Harness::Codex | Harness::Muse | Harness::OpenCode | Harness::Pi => event == "post-compact",
+        Harness::Codex
+        | Harness::Muse
+        | Harness::OpenCode
+        | Harness::Pi
+        | Harness::DeepSeekHarness => event == "post-compact",
         Harness::Antigravity | Harness::Other => false,
     }
 }
@@ -69,6 +74,7 @@ pub fn is_pre_tool(harness: Harness, event: &str) -> bool {
             | Harness::Antigravity
             | Harness::Borg1
             | Harness::Pi
+            | Harness::DeepSeekHarness
     ) && event == "pre-tool"
 }
 
@@ -93,9 +99,9 @@ pub fn is_pre_tool(harness: Harness, event: &str) -> bool {
 ///     "PreToolUse","additionalContext":…}}`
 ///   - `pre-tool` (`PreToolBlock`): `{"hookSpecificOutput":{"hookEventName":
 ///     "PreToolUse","permissionDecision":"deny","permissionDecisionReason":…}}`
-/// - OpenCode, Pi:
-///   - `session-created`, `session-forked` (OpenCode), `session-start` (Pi),
-///     `post-compact`: `{"context":…}`
+/// - OpenCode, Pi, DeepSeek Harness (in-process JS/TS/Cordis plugins):
+///   - `session-created` / `session-forked` (OpenCode), `session-start`
+///     (Pi, DeepSeek Harness), `post-compact`: `{"context":…}`
 ///   - `pre-tool` (`PreToolWarn`): `{"context":…,"decision":"warn","reason":…}`
 ///   - `pre-tool` (`PreToolBlock`): `{"decision":"deny","reason":…}`
 /// - Antigravity:
@@ -150,7 +156,7 @@ pub fn render(harness: Harness, event: &str, output: &HookOutput) -> Option<Stri
         }
         HookOutput::PreToolWarn(text) if is_pre_tool(harness, event) => {
             let v = match harness {
-                Harness::OpenCode | Harness::Pi => json!({
+                Harness::OpenCode | Harness::Pi | Harness::DeepSeekHarness => json!({
                     "decision": "warn",
                     "reason": text,
                     "context": text,
@@ -166,7 +172,7 @@ pub fn render(harness: Harness, event: &str, output: &HookOutput) -> Option<Stri
         }
         HookOutput::PreToolBlock(text) if is_pre_tool(harness, event) => {
             let v = match harness {
-                Harness::OpenCode | Harness::Pi => json!({
+                Harness::OpenCode | Harness::Pi | Harness::DeepSeekHarness => json!({
                     "decision": "deny",
                     "reason": text,
                 }),
@@ -186,7 +192,9 @@ pub fn render(harness: Harness, event: &str, output: &HookOutput) -> Option<Stri
 
 fn context_envelope(harness: Harness, hook_event_name: &str, text: &str) -> String {
     match harness {
-        Harness::OpenCode | Harness::Pi => json!({ "context": text }).to_string(),
+        Harness::OpenCode | Harness::Pi | Harness::DeepSeekHarness => {
+            json!({ "context": text }).to_string()
+        }
         _ => json!({
             "hookSpecificOutput": {
                 "hookEventName": hook_event_name,

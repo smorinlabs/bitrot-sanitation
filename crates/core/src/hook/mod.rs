@@ -1,9 +1,10 @@
 //! `brot hook <harness> <event>` (design §10; FR-HOOK-1, 8, 10).
 //!
 //! - [`event`]: the harness-neutral model every adapter produces.
-//! - [`antigravity`], [`borg1`], [`claude_code`], [`codex`], [`muse`],
-//!   [`opencode`], [`pi`]: one pure adapter per harness, from (event name,
-//!   payload bytes, [`HookEnv`]) to [`Parsed`]. They do no I/O.
+//! - [`antigravity`], [`borg1`], [`claude_code`], [`codex`],
+//!   [`deepseek_harness`], [`muse`], [`opencode`], [`pi`]: one pure adapter per
+//!   harness, from (event name, payload bytes, [`HookEnv`]) to [`Parsed`]. They
+//!   do no I/O.
 //! - [`output`]: what the hook prints on stdout, per harness.
 //! - [`dispatch`]: the [`dispatch::HookDispatcher`] extension point and
 //!   [`dispatch::handle`], which records every event in `hook_events`.
@@ -15,6 +16,7 @@ pub mod antigravity;
 pub mod borg1;
 pub mod claude_code;
 pub mod codex;
+pub mod deepseek_harness;
 pub mod dispatch;
 pub mod event;
 mod json;
@@ -52,6 +54,7 @@ pub fn reads_payload(harness: Harness, event: &str) -> bool {
         Harness::Antigravity => antigravity::EVENTS.contains(&event),
         Harness::Borg1 => borg1::EVENTS.contains(&event),
         Harness::Pi => pi::EVENTS.contains(&event),
+        Harness::DeepSeekHarness => deepseek_harness::EVENTS.contains(&event),
         Harness::Other => false,
     }
 }
@@ -86,6 +89,7 @@ pub fn parse(
         Harness::Antigravity => antigravity::parse(event, payload),
         Harness::Borg1 => borg1::parse(event, payload),
         Harness::Pi => pi::parse(event, payload),
+        Harness::DeepSeekHarness => deepseek_harness::parse(event, payload),
         Harness::Other => Err(json::bad("the harness 'other' has no hook adapter")),
     }
 }

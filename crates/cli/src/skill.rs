@@ -446,6 +446,8 @@ fn detect_current_harness(rt: &Runtime<'_>, caller: &Caller) -> Option<Harness> 
         Some(Harness::Borg1)
     } else if rt.env.pi_session_id.is_some() {
         Some(Harness::Pi)
+    } else if rt.env.dsh_session_id.is_some() {
+        Some(Harness::DeepSeekHarness)
     } else {
         None
     }
@@ -487,6 +489,9 @@ fn summarize_harness_hooks(
                         "declared (project untrusted — trust project in Pi)".to_owned()
                     }
                 }
+                Harness::DeepSeekHarness => {
+                    "declared (disabled in cordis.patch.yml — remove disabled: true)".to_owned()
+                }
                 _ => "declared (not trusted — run 'brot doctor')".to_owned(),
             },
             Some(Trust::Mixed) => "declared (mixed trust — run 'brot doctor')".to_owned(),
@@ -501,6 +506,9 @@ fn summarize_harness_hooks(
             }
             Harness::Pi => {
                 "not declared (install brot Pi extension via 'pi install' or ~/.pi/agent/extensions/brot.ts)".to_owned()
+            }
+            Harness::DeepSeekHarness => {
+                "not declared (install brot Cordis plugin via 'dsh plugin' or ~/.dsh/cordis.patch.yml)".to_owned()
             }
             _ => format!(
                 "not declared (run 'brot skill install --harness {}')",

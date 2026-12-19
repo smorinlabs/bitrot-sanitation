@@ -26,12 +26,14 @@ brot doctor --fix
 Hooks fail silently when a plugin is disabled, Codex hooks are untrusted, Muse
 hooks are unapproved, Antigravity hooks are disabled, OpenCode disables the
 plugin (`-brot`/`-brot-opencode` in `opencode.json[c]`), Borg One hooks are
-missing from `~/.borg1/config.toml` or project repo lacks trust, or `brot.db`
-is missing.
+missing from `~/.borg1/config.toml` or project repo lacks trust, Pi extension
+is disabled or project untrusted, DeepSeek Harness Cordis plugin is missing or
+`disabled: true` in `cordis.patch.yml`, or `brot.db` is missing.
 
 1. **Start check:** Run `brot session view <ses> -o json` (e.g.
    `claude-code:$CLAUDE_CODE_SESSION_ID`, `borg1:$BORG1_SESSION_ID`,
-   `pi:$PI_SESSION_ID`) and inspect `session.start_source`. A missing session,
+   `pi:$PI_SESSION_ID`, `deepseek-harness:$DSH_SESSION_ID`) and inspect
+   `session.start_source`. A missing session,
    absent `start_source`, or `start_source: "unknown"` (which can occur either
    when created via an explicit command or when a start hook carried an
    unrecognized source) cannot establish that the start hook fired — treat
@@ -59,8 +61,10 @@ is missing.
    version/capabilities out of range → DB missing/outdated → plugin/hooks not
    installed or disabled (Antigravity `agy plugin enable brot`; OpenCode remove
    `"-brot"`/`"-brot-opencode"` from `opencode.json[c]`; Borg One merge
-   `hooks/borg1-hooks.toml` into `~/.borg1/config.toml` or `borg1 trust allow`)
-   → Codex `/hooks` untrusted → Muse `muse plugins approve brot` needed.
+   `hooks/borg1-hooks.toml` into `~/.borg1/config.toml` or `borg1 trust allow`;
+   DeepSeek Harness add to `~/.dsh/cordis.patch.yml` without `disabled: true`
+   or `dsh plugin --profile <name> add`) → Codex `/hooks` untrusted → Muse
+   `muse plugins approve brot` needed → Pi project folder untrusted.
 5. **Keep working:** Register missed objects manually
    (`brot skill view registration -o table`) so the registry stays complete.
 

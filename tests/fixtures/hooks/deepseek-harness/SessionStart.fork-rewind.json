@@ -1,0 +1,9 @@
+{
+  "sessionId": "00000000-0000-4000-8000-000000000002",
+  "source": "startup",
+  "origin": "rewind",
+  "isSeeded": true,
+  "parentSession": "00000000-0000-4000-8000-000000000001",
+  "cwd": "/Users/USER/src/demo",
+  "transcriptPath": "/Users/USER/.dsh/sessions/--Users-USER-src-demo--/00000000-0000-4000-8000-000000000002/session.v4.jsonl.zstd"
+}

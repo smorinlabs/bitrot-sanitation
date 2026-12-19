@@ -234,7 +234,7 @@ pub const INFO: BuildInfo = BuildInfo {
     version: "0.2.0",
     commit: "abc1234",
     built: "2026-11-13T00:00:00Z",
-    schema_version: 10,
+    schema_version: 13,
     capabilities: crate::CAPABILITIES,
 };
 
@@ -1346,8 +1346,8 @@ fn doctor_reports_in_every_format() {
         .lines()
         .map(|l| json(l)["kind"].as_str().unwrap().to_owned())
         .collect();
-    let hooks = ["hooks"; 7];
-    let attribution = ["attribution"; 7];
+    let hooks = ["hooks"; 8];
+    let attribution = ["attribution"; 8];
     let want: Vec<&str> = ["object", "object", "object", "session"]
         .into_iter()
         .chain(hooks)

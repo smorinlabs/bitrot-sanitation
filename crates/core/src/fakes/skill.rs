@@ -136,6 +136,14 @@ impl SkillInstallPort for FakeSkillInstall {
                     None,
                     Some("Pi extensions are managed via pi install or .pi/extensions/".to_owned()),
                 ),
+                Harness::DeepSeekHarness => (
+                    Some(PathBuf::from("/repo/.agents/skills/brot/SKILL.md")),
+                    None,
+                    Some(
+                        "DeepSeek Harness Cordis plugins are managed via dsh plugin or ~/.dsh/cordis.patch.yml"
+                            .to_owned(),
+                    ),
+                ),
                 Harness::Other => (None, None, Some("unsupported harness".to_owned())),
             };
             return HarnessTargetPaths {
@@ -182,6 +190,14 @@ impl SkillInstallPort for FakeSkillInstall {
                 None,
                 Some(
                     "Pi extensions are managed via pi install or ~/.pi/agent/extensions/"
+                        .to_owned(),
+                ),
+            ),
+            Harness::DeepSeekHarness => (
+                Some(PathBuf::from("/home/.agents/skills/brot/SKILL.md")),
+                None,
+                Some(
+                    "DeepSeek Harness Cordis plugins are managed via dsh plugin or ~/.dsh/cordis.patch.yml"
                         .to_owned(),
                 ),
             ),

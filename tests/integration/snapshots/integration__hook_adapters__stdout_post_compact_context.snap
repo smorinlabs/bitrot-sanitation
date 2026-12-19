@@ -15,6 +15,9 @@ expression: rendered
       "hookEventName": "PostCompact"
     }
   },
+  "deepseek-harness": {
+    "context": "1 tracked object"
+  },
   "muse": {
     "hookSpecificOutput": {
       "additionalContext": "1 tracked object",

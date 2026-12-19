@@ -142,6 +142,8 @@ pub struct CallEnv {
     pub borg1_session_id: Option<String>,
     /// `PI_SESSION_ID`.
     pub pi_session_id: Option<String>,
+    /// `DSH_SESSION_ID`.
+    pub dsh_session_id: Option<String>,
     /// Whether stdin is a terminal.
     pub stdin_tty: bool,
     /// Whether stderr is a terminal (used by `delete.auto-purge = "notify"`, P29).
@@ -479,6 +481,7 @@ where
         antigravity_conversation_id: rt.env.antigravity_conversation_id.clone(),
         borg1_session_id: rt.env.borg1_session_id.clone(),
         pi_session_id: rt.env.pi_session_id.clone(),
+        dsh_session_id: rt.env.dsh_session_id.clone(),
         stdin_tty: rt.env.stdin_tty,
         as_human: g.as_human,
         on_behalf_of: g.on_behalf_of.clone(),
@@ -1093,7 +1096,7 @@ mod tests {
         version: "0.1.0",
         commit: "abc1234",
         built: "2026-11-13T00:00:00Z",
-        schema_version: 10,
+        schema_version: 13,
         capabilities: CAPABILITIES,
     };
 
@@ -1121,7 +1124,7 @@ mod tests {
         let (_, json) = run_str(&["brot", "--version", "-o", "json"]);
         assert_eq!(
             json,
-            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":10,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\",\"rule-registry\",\"custom-rules\",\"auto-close-capture\",\"reconcile\",\"ignored-nested-repositories\",\"cli-skill-guide\",\"skill-setup\"]}\n"
+            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":13,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\",\"rule-registry\",\"custom-rules\",\"auto-close-capture\",\"reconcile\",\"ignored-nested-repositories\",\"cli-skill-guide\",\"skill-setup\"]}\n"
         );
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         insta::assert_json_snapshot!("version_json", value);
