@@ -427,10 +427,10 @@ impl Scanner {
             self.cmd.stdout_redirected = true;
         }
         let next = self.peek(1);
-        if c == '>' && next != Some('&') {
+        self.end_word()?;
+        if c == '>' && next != Some('&') && next != Some('(') {
             self.write_redirect_target = true;
         }
-        self.end_word()?;
         if next == Some('(') {
             // Process substitution: an argument that is not static.
             let end = self.paren_end(self.i + 1)?;

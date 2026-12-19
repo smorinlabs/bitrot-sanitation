@@ -58,7 +58,7 @@ GH_URL_RE = re.compile(
 GH_BARE_HOST_RE = re.compile(r"\bgithub\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)")
 GH_REPO_FLAG_RE = re.compile(
     r"(?:(?<!\S)(?:-R|--repo)(?:=|\s+)|(?<!\S)repos/|gh\s+repo\s+create\s+)"
-    r"(?:[A-Za-z0-9.-]+\.[A-Za-z]{2,}/)?([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)"
+    r"""['"`]?(?:[A-Za-z0-9.-]+\.[A-Za-z]{2,}/)?([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)"""
 )
 SRC_REPO_RE = re.compile(
     r"(?:\{\{HOME\}\}|/(?:Users|home)/dev)/(?:src|c|code|projects|repos)/([A-Za-z0-9._-]+)"
@@ -178,11 +178,26 @@ def check_value(root_label: str, value: Any, extra_forbidden: list[str], pointer
     return errs
 
 
+class _DuplicateKeyError(ValueError):
+    """Raised when a JSON object contains duplicate keys (without echoing key text)."""
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise _DuplicateKeyError("duplicate JSON object key")
+        out[k] = v
+    return out
+
+
 def check_text(path: Path, text: str, extra_forbidden: list[str]) -> list[str]:
     """Validate a file's text (and decoded JSON structure when `.json`)."""
     if path.suffix == ".json":
         try:
-            parsed = json.loads(text)
+            parsed = json.loads(text, object_pairs_hook=_no_duplicate_keys)
+        except _DuplicateKeyError:
+            return [f"{path}: duplicate JSON object key rejected (category=duplicate-json-key)"]
         except json.JSONDecodeError as exc:
             return [f"{path}: invalid JSON: {exc}"]
         return check_value(str(path), parsed, extra_forbidden)

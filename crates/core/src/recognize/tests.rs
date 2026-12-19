@@ -2211,12 +2211,29 @@ fn new_audit_guard_rules_detect_targets() {
     assert_eq!(
         detect("gh api -X DELETE repos/acme/demo/git/refs/heads/feat/old"),
         vec![DeleteTarget::ApiRemoteRef {
+            hostname: None,
+            owner_repo: "acme/demo".to_owned(),
+            ref_name: "refs/heads/feat/old".to_owned(),
+            cwd: Some(PathBuf::from("/r/demo")),
+        }]
+    );
+    assert_eq!(
+        detect(
+            "gh api --hostname ghe.example.com -X DELETE repos/acme/demo/git/refs/heads/feat/old"
+        ),
+        vec![DeleteTarget::ApiRemoteRef {
+            hostname: Some("ghe.example.com".to_owned()),
             owner_repo: "acme/demo".to_owned(),
             ref_name: "refs/heads/feat/old".to_owned(),
             cwd: Some(PathBuf::from("/r/demo")),
         }]
     );
     assert!(detect("gh api repos/acme/demo/git/refs/heads/feat/old").is_empty());
+
+    // find -name '-delete' is a predicate value, NOT the -delete action.
+    assert!(detect("find /tmp/tracked -name '-delete'").is_empty());
+    assert!(detect("find /tmp/tracked -exec echo -delete \\;").is_empty());
+    assert_eq!(detect("find /tmp/tracked -name '*.tmp' -delete").len(), 1);
 }
 
 #[test]
@@ -2396,5 +2413,94 @@ fn parse_rules_and_opt_in_capture_rules_respect_config() {
         recognize_command_with_config(&push_call, &opt_cfg)
             .candidates
             .is_empty()
+    );
+
+    // 4. Review regressions: attached `>`, terminal `/.git` clone, `touch -r`,
+    //    conditional `&& cd` under `set -e`, redirected `bash -c` stdout.
+    let mut reg_cfg = RecognizeConfig::default();
+    reg_cfg
+        .rules
+        .insert("shell-file-create".to_owned(), CaptureRuleAction::On);
+    reg_cfg
+        .rules
+        .insert("git-clone".to_owned(), CaptureRuleAction::On);
+
+    let attached_redir = recognize_command_with_config(
+        &CommandCall {
+            command: "echo hi>/tmp/scratch/attached.txt",
+            cwd: Some(Path::new("/r/demo")),
+            stdout: None,
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &reg_cfg,
+    );
+    assert_eq!(attached_redir.candidates.len(), 1);
+    assert_eq!(
+        attached_redir.candidates[0].raw.input,
+        "/tmp/scratch/attached.txt"
+    );
+
+    let dot_git_clone = recognize_command_with_config(
+        &CommandCall {
+            command: "git clone ../origin/normal/.git",
+            cwd: Some(Path::new("/tmp/scratch")),
+            stdout: None,
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &reg_cfg,
+    );
+    assert_eq!(dot_git_clone.candidates.len(), 1);
+    assert_eq!(dot_git_clone.candidates[0].raw.input, "normal");
+
+    let touch_ref = recognize_command_with_config(
+        &CommandCall {
+            command: "touch -r /tmp/scratch/ref.txt /tmp/scratch/new.txt",
+            cwd: Some(Path::new("/r/demo")),
+            stdout: None,
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &reg_cfg,
+    );
+    assert_eq!(touch_ref.candidates.len(), 1);
+    assert_eq!(touch_ref.candidates[0].raw.input, "/tmp/scratch/new.txt");
+
+    let cond_cd = recognize_command_with_config(
+        &CommandCall {
+            command: "set -e; false && cd /r/other; git branch topic",
+            cwd: Some(Path::new("/r/demo")),
+            stdout: None,
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &on_cfg,
+    );
+    assert!(
+        cond_cd.candidates.is_empty(),
+        "conditional `&& cd` must not carry cwd into next list: {:?}",
+        cond_cd.candidates
+    );
+
+    let redir_wrapper = recognize_command_with_config(
+        &CommandCall {
+            command: "echo https://github.com/acme/demo/pull/1 && bash -c 'gh pr create --title x' > /tmp/out",
+            cwd: Some(Path::new("/r/demo")),
+            stdout: Some("https://github.com/acme/demo/pull/1\n"),
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &on_cfg,
+    );
+    assert!(
+        redir_wrapper.candidates.is_empty(),
+        "redirected bash -c wrapper must not receive outer stdout: {:?}",
+        redir_wrapper.candidates
     );
 }

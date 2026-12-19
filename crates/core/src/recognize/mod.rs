@@ -385,6 +385,7 @@ impl State<'_> {
     ) {
         let mut local = self.cwd.clone();
         let mut moved = false;
+        let mut cd_conditional = false;
         let quiet = list.iter().any(|(_, op)| *op == Some(Op::Or));
         let has_bg = list.iter().any(|(_, op)| *op == Some(Op::Background));
         let mut start = 0;
@@ -407,6 +408,11 @@ impl State<'_> {
                         moved = true;
                     }
                     Effect::Cd(to) => {
+                        if start > 0 {
+                            // `a && cd /dir` under `set -e` suppresses errexit on `a`,
+                            // so `cd` might not have run; do not carry past this list.
+                            cd_conditional = true;
+                        }
                         local = self.apply_cd(local.take(), to);
                         moved = true;
                     }
@@ -419,10 +425,15 @@ impl State<'_> {
             start = end + 1;
         }
         if moved {
-            // Under `set -e` (when `parse.multiline-errexit-cd` is on), a
-            // failed `cd` outside `||`/background aborts the script, so later
-            // lines only run in `local`.
-            if self.config.parse.multiline_errexit_cd && self.errexit && !quiet && !has_bg {
+            // Under `set -e` (when `parse.multiline-errexit-cd` is on), an
+            // unconditional `cd` outside `||`/background aborts the script on
+            // failure, so later lines only run in `local`.
+            if self.config.parse.multiline_errexit_cd
+                && self.errexit
+                && !quiet
+                && !has_bg
+                && !cd_conditional
+            {
                 self.cwd = local;
             } else {
                 // Whether the cd ran is not known past its list.
@@ -489,7 +500,9 @@ impl State<'_> {
             raw_name
         };
         let static_argv: Option<Vec<String>> = argv.iter().cloned().collect();
-        if let Some(argv) = static_argv.as_ref().filter(|_| !quiet) {
+        if self.config.effective_rule(Rule::Cloud.as_str()) != CaptureRuleAction::Off
+            && let Some(argv) = static_argv.as_ref().filter(|_| !quiet)
+        {
             for r in self
                 .config
                 .cloud
@@ -521,7 +534,11 @@ impl State<'_> {
                     let sub_call = CommandCall {
                         command: inner,
                         cwd,
-                        stdout: if self.last { self.stdout } else { None },
+                        stdout: if self.last && !cmd.stdout_redirected {
+                            self.stdout
+                        } else {
+                            None
+                        },
                         failed: false,
                         home: self.home,
                         git_env: self.git_env || assigned_git_env,
@@ -574,7 +591,12 @@ impl State<'_> {
             {
                 let type_key = if name == "mkdir" { "directory" } else { "file" };
                 let mut opts = true;
+                let mut skip_next = false;
                 for arg in &argv[1..] {
+                    if skip_next {
+                        skip_next = false;
+                        continue;
+                    }
                     let Some(a) = arg.as_deref() else {
                         continue;
                     };
@@ -583,6 +605,38 @@ impl State<'_> {
                         continue;
                     }
                     if opts && a.starts_with('-') && a != "-" {
+                        let takes_val = match name {
+                            "touch" => {
+                                matches!(a, "-d" | "--date" | "-r" | "--reference" | "-t")
+                                    || (a.starts_with('-')
+                                        && !a.starts_with("--")
+                                        && a.len() > 2
+                                        && a[1..].chars().all(|c| {
+                                            matches!(
+                                                c,
+                                                'a' | 'c' | 'f' | 'h' | 'm' | 'd' | 'r' | 't'
+                                            )
+                                        })
+                                        && !a[1..a.len() - 1]
+                                            .chars()
+                                            .any(|c| matches!(c, 'd' | 'r' | 't'))
+                                        && a.ends_with(['d', 'r', 't']))
+                            }
+                            "mkdir" => {
+                                matches!(a, "-m" | "--mode" | "-Z" | "--context")
+                                    || (a.starts_with('-')
+                                        && !a.starts_with("--")
+                                        && a.len() > 2
+                                        && a[1..].chars().all(|c| matches!(c, 'p' | 'v' | 'm'))
+                                        && !a[1..a.len() - 1].contains('m')
+                                        && a.ends_with('m'))
+                            }
+                            "tee" => a == "--output-error",
+                            _ => false,
+                        };
+                        if takes_val {
+                            skip_next = true;
+                        }
                         continue;
                     }
                     if !a.is_empty() && (Path::new(a).is_absolute() || cwd.is_some()) {

@@ -193,6 +193,8 @@ pub enum DeleteTarget {
     },
     /// A remote branch ref targeted by `gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<branch>`.
     ApiRemoteRef {
+        /// Optional `--hostname` value (defaults to `github.com` when `None`).
+        hostname: Option<String>,
         /// Canonical lowercase `owner/repo` pair.
         owner_repo: String,
         /// Full ref (`refs/heads/<branch>`).
@@ -737,10 +739,7 @@ fn parse_mv_to_trash(
 }
 
 fn parse_find_delete(args: &[Option<String>], cwd: Option<&Path>, out: &mut Vec<DeleteTarget>) {
-    let has_delete = args.iter().any(|a| a.as_deref() == Some("-delete"));
-    if !has_delete {
-        return;
-    }
+    let mut paths: Vec<PathBuf> = Vec::new();
     let mut i = 0;
     // Skip leading find flags (`-H`, `-L`, `-P`, `-E`, `-O...`, `-f <path>`).
     while let Some(word) = args.get(i) {
@@ -752,13 +751,7 @@ fn parse_find_delete(args: &[Option<String>], cwd: Option<&Path>, out: &mut Vec<
             i += 1;
         } else if a == "-f" {
             if let Some(p) = args.get(i + 1).and_then(Option::as_deref) {
-                let path = resolve_path(cwd, p).unwrap_or_else(|| PathBuf::from(p));
-                out.push(DeleteTarget::Path {
-                    path,
-                    cwd: cwd.map(Path::to_path_buf),
-                    recursive: true,
-                    rule: DeleteRule::FindDelete,
-                });
+                paths.push(resolve_path(cwd, p).unwrap_or_else(|| PathBuf::from(p)));
             }
             i += 2;
         } else {
@@ -774,14 +767,94 @@ fn parse_find_delete(args: &[Option<String>], cwd: Option<&Path>, out: &mut Vec<
         if a.starts_with('-') || matches!(a, "!" | "(" | ")") {
             break;
         }
-        let path = resolve_path(cwd, a).unwrap_or_else(|| PathBuf::from(a));
+        paths.push(resolve_path(cwd, a).unwrap_or_else(|| PathBuf::from(a)));
+        i += 1;
+    }
+    // Walk expressions and recognize `-delete` ONLY in action position (not as
+    // a predicate value such as `-name -delete` or inside `-exec ... \;`).
+    let mut has_delete = false;
+    while let Some(word) = args.get(i) {
+        let Some(a) = word.as_deref() else {
+            i += 1;
+            continue;
+        };
+        if a == "-delete" {
+            has_delete = true;
+            i += 1;
+        } else if matches!(a, "-exec" | "-execdir" | "-ok" | "-okdir") {
+            i += 1;
+            while let Some(w) = args.get(i) {
+                i += 1;
+                if matches!(w.as_deref(), Some(";" | "+")) {
+                    break;
+                }
+            }
+        } else if matches!(a, "-fprintf") {
+            // `-fprintf file format` takes 2 arguments.
+            i += 3;
+        } else if matches!(
+            a,
+            "-name"
+                | "-iname"
+                | "-path"
+                | "-ipath"
+                | "-wholename"
+                | "-iwholename"
+                | "-regex"
+                | "-iregex"
+                | "-lname"
+                | "-ilname"
+                | "-type"
+                | "-xtype"
+                | "-perm"
+                | "-user"
+                | "-group"
+                | "-uid"
+                | "-gid"
+                | "-size"
+                | "-mtime"
+                | "-atime"
+                | "-ctime"
+                | "-Btime"
+                | "-mmin"
+                | "-amin"
+                | "-cmin"
+                | "-Bmin"
+                | "-maxdepth"
+                | "-mindepth"
+                | "-newer"
+                | "-anewer"
+                | "-cnewer"
+                | "-Bnewer"
+                | "-samefile"
+                | "-inum"
+                | "-links"
+                | "-printf"
+                | "-fls"
+                | "-fprint"
+                | "-fprint0"
+                | "-fstype"
+                | "-context"
+                | "-regextype"
+                | "-used"
+                | "-files0-from"
+        ) || a.starts_with("-newer")
+        {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if !has_delete {
+        return;
+    }
+    for path in paths {
         out.push(DeleteTarget::Path {
             path,
             cwd: cwd.map(Path::to_path_buf),
             recursive: true,
             rule: DeleteRule::FindDelete,
         });
-        i += 1;
     }
 }
 
@@ -1120,6 +1193,7 @@ fn parse_gh_api_delete_ref(
     out: &mut Vec<DeleteTarget>,
 ) {
     let mut is_delete = false;
+    let mut hostname: Option<String> = None;
     let mut positional: Vec<&str> = Vec::new();
     let mut options = true;
     let mut i = 0;
@@ -1145,13 +1219,28 @@ fn parse_gh_api_delete_ref(
                     }
                     i += 2;
                 }
+                "--hostname" => {
+                    hostname = rest
+                        .get(i + 1)
+                        .and_then(Option::as_deref)
+                        .filter(|h| !h.is_empty())
+                        .map(str::to_ascii_lowercase);
+                    i += 2;
+                }
                 "-H" | "--header" | "-f" | "--raw-field" | "-F" | "--field" | "-q" | "--jq"
-                | "-t" | "--template" | "--input" | "--hostname" => {
+                | "-t" | "--template" | "--input" => {
                     i += 2;
                 }
                 _ if a.starts_with("--method=") => {
                     if a["--method=".len()..].eq_ignore_ascii_case("DELETE") {
                         is_delete = true;
+                    }
+                    i += 1;
+                }
+                _ if a.starts_with("--hostname=") => {
+                    let h = &a["--hostname=".len()..];
+                    if !h.is_empty() {
+                        hostname = Some(h.to_ascii_lowercase());
                     }
                     i += 1;
                 }
@@ -1179,6 +1268,7 @@ fn parse_gh_api_delete_ref(
         return;
     }
     out.push(DeleteTarget::ApiRemoteRef {
+        hostname,
         owner_repo: owner_repo.to_ascii_lowercase(),
         ref_name: format!("refs/heads/{branch}"),
         cwd: cwd.map(Path::to_path_buf),

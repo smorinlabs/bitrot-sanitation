@@ -1362,6 +1362,15 @@ fn apply_recognize(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), B
                             format!("'{raw}' is not a capture rule state (on, hint, off)"),
                         )
                     })?;
+                    if spec.config_key == "cloud-cli" && action == CaptureRuleAction::On {
+                        return Err(cx.invalid(
+                            &raw_full_key,
+                            format!(
+                                "capture rule {} ({}) is hint-only and does not support 'on' (use 'hint' or 'off')",
+                                spec.code, spec.id
+                            ),
+                        ));
+                    }
                     let canonical_full = format!("{key}.{}", spec.config_key);
                     config
                         .recognize
@@ -2627,6 +2636,30 @@ mod tests {
         invalid(&[user(json!({
             "recognize": { "parse": { "P101": false, "abs-bin-path": true } }
         }))]);
+
+        // C401 (`capture.cloud-cli`) is hint-only: `on` is rejected with BROT203 naming C401.
+        let err = resolve(&[user(json!({
+            "recognize": { "rules": { "C401": "on" } }
+        }))])
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ConfigInvalid);
+        assert!(err.message.contains("C401"), "{}", err.message);
+        let c401_hint = resolve(&[user(json!({
+            "recognize": { "rules": { "C401": "hint" } }
+        }))])
+        .unwrap();
+        assert_eq!(
+            c401_hint.recognize.effective_rule("cloud-cli"),
+            CaptureRuleAction::Hint
+        );
+        let c401_off = resolve(&[user(json!({
+            "recognize": { "rules": { "C401": "off" } }
+        }))])
+        .unwrap();
+        assert_eq!(
+            c401_off.recognize.effective_rule("cloud-cli"),
+            CaptureRuleAction::Off
+        );
 
         // Cross-alias project-layer weakening (user sets G104="block", project sets git-push-delete="warn") -> BROT203.
         invalid(&[

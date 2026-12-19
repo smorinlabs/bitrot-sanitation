@@ -378,10 +378,10 @@ fn push_remote(args: &[String], dir: Option<&Path>) -> Vec<Candidate> {
         if spec.is_empty() || spec.starts_with(':') {
             continue;
         }
-        let target = match spec.split_once(':') {
-            Some((_, dst)) if !dst.is_empty() => dst,
+        let (explicit_dst, target) = match spec.split_once(':') {
+            Some((_, dst)) if !dst.is_empty() => (true, dst),
             Some(_) => continue,
-            None => spec,
+            None => (false, spec),
         };
         if target == "HEAD" {
             continue;
@@ -390,8 +390,12 @@ fn push_remote(args: &[String], dir: Option<&Path>) -> Vec<Candidate> {
             target.to_owned()
         } else if target.starts_with("refs/") {
             continue;
-        } else {
+        } else if explicit_dst {
             full_ref(target)
+        } else {
+            // Keep unqualified refspecs bare so `filter_candidates` can verify
+            // that `refs/heads/<name>` actually exists locally (avoiding tag-only pushes).
+            target.to_owned()
         };
         let mut raw = RawLocator::with_cwd(full, Some(dir.to_path_buf()));
         raw.remote = Some(remote.to_owned());
@@ -474,12 +478,9 @@ fn clone_dir(args: &[String], dir: Option<&Path>) -> Vec<Candidate> {
         [_, dest] if !dest.is_empty() => (*dest).to_owned(),
         [url] => {
             let trimmed = url.trim_end_matches('/');
-            let leaf = trimmed
-                .rsplit(['/', ':'])
-                .next()
-                .unwrap_or("")
-                .strip_suffix(".git")
-                .unwrap_or_else(|| trimmed.rsplit(['/', ':']).next().unwrap_or(""));
+            let stripped = trimmed.strip_suffix("/.git").unwrap_or(trimmed);
+            let tail = stripped.rsplit(['/', ':']).next().unwrap_or("");
+            let leaf = tail.strip_suffix(".git").unwrap_or(tail);
             if leaf.is_empty() || leaf == "." || leaf == ".." {
                 return Vec::new();
             }

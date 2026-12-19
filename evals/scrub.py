@@ -38,7 +38,7 @@ GH_URL_RE = re.compile(
 )
 GH_REPO_FLAG_RE = re.compile(
     r"((?:(?<!\S)(?:-R|--repo)(?:=|\s+)|(?<!\S)repos/|gh\s+repo\s+create\s+)"
-    r"(?:[A-Za-z0-9.-]+\.[A-Za-z]{2,}/)?)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)"
+    r"""['"`]?(?:[A-Za-z0-9.-]+\.[A-Za-z]{2,}/)?)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)"""
 )
 SRC_REPO_RE = re.compile(
     r"(\{\{HOME\}\}/(?:src|c|code|projects|repos)/)([A-Za-z0-9._-]+)"
@@ -171,8 +171,27 @@ class Scrubber:
         if isinstance(v, list):
             return [self.scrub_value(x) for x in v]
         if isinstance(v, dict):
-            return {self.scrub_str(str(k)): self.scrub_value(val) for k, val in v.items()}
+            out = {}
+            for k, val in v.items():
+                sk = self.scrub_str(str(k))
+                if sk in out:
+                    raise KeyCollisionError("scrubbed dictionary keys collided; refusing lossy write")
+                out[sk] = self.scrub_value(val)
+            return out
         return v
+
+
+class KeyCollisionError(ValueError):
+    """Raised when distinct original keys collide after scrubbing (never logs raw keys)."""
+
+
+def _no_duplicate_input_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            raise KeyCollisionError("input JSON contains duplicate object keys")
+        out[k] = v
+    return out
 
 
 def main() -> int:
@@ -202,8 +221,15 @@ def main() -> int:
         extra_forbidden.append(cur_user)
 
     scrubber = Scrubber(org_map=org_map, repo_map=repo_map, literal_map=literal_map)
-    data = json.loads(Path(args.inp).read_text(encoding="utf-8"))
-    cleaned = scrubber.scrub_value(data)
+    try:
+        data = json.loads(
+            Path(args.inp).read_text(encoding="utf-8"),
+            object_pairs_hook=_no_duplicate_input_keys,
+        )
+        cleaned = scrubber.scrub_value(data)
+    except KeyCollisionError as exc:
+        print(f"SCRUB GATE REFUSED WRITE: {exc}", file=sys.stderr)
+        return 1
 
     errs = check_value(args.out, cleaned, extra_forbidden)
     if errs:

@@ -84,10 +84,10 @@ synthetic allow-listed identities (`dev`, `dev@example.invalid`, `acme/*`,
 ## Running the Evals
 
 ```sh
-# 1. Rust Hygiene + RuleRegistry Gate + Layer A + Layer B (115 sims across 5 harnesses):
+# 1. Rust Hygiene + RuleRegistry Gate + Layer A + Layer B (Unix only; `tests/integration/main.rs` gates `hook_evals` behind `#[cfg(unix)]`; 115 sims across 5 harnesses):
 cargo test --test integration --locked -- hook_evals --nocapture
 
-# 2. Standalone Python hygiene check + synthetic privacy regression tests:
+# 2. Standalone cross-platform Python hygiene check + synthetic privacy regression tests:
 python3 evals/test_hygiene.py
 python3 evals/hygiene_check.py evals/
 

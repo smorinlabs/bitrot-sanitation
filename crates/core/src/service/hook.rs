@@ -316,6 +316,12 @@ impl HookHandler<'_> {
     /// The candidates a tool use names, canonicalized and filtered through
     /// the ports (design §10.3 + central rule registry).
     fn tool_facts(&self, event: &HookEvent, tool: &ToolUse) -> HookFacts {
+        if matches!(tool, ToolUse::Shell { failed: true, .. }) {
+            return HookFacts::Tool {
+                accepted: Vec::new(),
+                contradicted: 0,
+            };
+        }
         let rec_cfg = match (self.recognize)(event.cwd.as_deref()) {
             Ok(c) => c,
             Err(e) => {

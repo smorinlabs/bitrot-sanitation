@@ -466,7 +466,16 @@ where
     if let Command::Rule(r) = &command {
         let home =
             (!rt.clean.env.home.as_os_str().is_empty()).then_some(rt.clean.env.home.as_path());
-        let rendered = rule::run(r, &config, rt.env.cwd.as_deref(), home).map_err(fail)?;
+        let clean_env = home.map(|_| rt.clean.env);
+        let rendered = rule::run(
+            r,
+            &config,
+            rt.env.cwd.as_deref(),
+            home,
+            clean_env,
+            Some(rt.fs),
+        )
+        .map_err(fail)?;
         return finish(&rendered, format, out);
     }
     if let Command::Doctor(a) = &command {

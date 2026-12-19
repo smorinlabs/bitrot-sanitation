@@ -629,7 +629,7 @@ pub const RULES: &[RuleSpec] = &[
                 "Any path inside a git work tree, `/tmp/claude-*` scratchpad, harness directory, or `recognize.file-exclude-prefixes`",
                 "Unresolvable shell variables (`$TMP`, `$(mktemp)`) or globs",
             ],
-            verification: "Confirms target exists on disk as file or directory and passes FR-OBJ-9a exclusions.",
+            verification: "Verifies the target path exists on disk as a file or directory outside a Git repo and passes FR-OBJ-9a exclusions (does not prove this invocation created it).",
         },
         examples_match: &[
             "printf 'a,b\\n' > /tmp/export.csv",

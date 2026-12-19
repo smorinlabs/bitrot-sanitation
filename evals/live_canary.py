@@ -239,14 +239,26 @@ def run_live_capture_canary(harness: str, brot_bin: str, execute_live: bool) -> 
         (root / "home").mkdir()
         db.parent.mkdir(parents=True)
 
-        # Install a repo-local Claude Code capture + forward hook shim.
+        cfg_file = root / "xdg-cfg" / "brot" / "brot_config.toml"
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg_file.write_text("[recognize]\nenabled = true\n", encoding="utf-8")
+
+        # Install a repo-local Claude Code capture + forward hook shim with an
+        # isolated brot config environment so caller BROT_CONFIG cannot suppress capture.
         shim = root / "capture_shim.py"
         shim.write_text(
-            "import pathlib, subprocess, sys\n"
+            "import os, pathlib, subprocess, sys\n"
             "data = sys.stdin.buffer.read()\n"
             f"out = pathlib.Path({str(capture_dir)!r}) / f'{{sys.argv[1]}}.json'\n"
             "out.write_bytes(data)\n"
-            f"p = subprocess.run([{brot_bin!r}, 'hook', 'claude-code', sys.argv[1]], input=data)\n"
+            "brot_env = dict(os.environ)\n"
+            f"brot_env['BROT_DB'] = {str(db)!r}\n"
+            f"brot_env['BROT_CONFIG'] = {str(cfg_file)!r}\n"
+            "brot_env.pop('XDG_CONFIG_DIRS', None)\n"
+            f"brot_env['XDG_CONFIG_HOME'] = {str(root / 'xdg-cfg')!r}\n"
+            f"brot_env['XDG_STATE_HOME'] = {str(root / 'xdg-state')!r}\n"
+            f"brot_env['XDG_DATA_HOME'] = {str(root / 'xdg-data')!r}\n"
+            f"p = subprocess.run([{brot_bin!r}, 'hook', 'claude-code', sys.argv[1]], input=data, env=brot_env)\n"
             "sys.exit(p.returncode)\n",
             encoding="utf-8",
         )
@@ -270,6 +282,8 @@ def run_live_capture_canary(harness: str, brot_bin: str, execute_live: bool) -> 
         )
         env = dict(os.environ)
         env["BROT_DB"] = str(db)
+        env["BROT_CONFIG"] = str(cfg_file)
+        env.pop("XDG_CONFIG_DIRS", None)
         env["XDG_CONFIG_HOME"] = str(root / "xdg-cfg")
         env["XDG_STATE_HOME"] = str(root / "xdg-state")
         env["XDG_DATA_HOME"] = str(root / "xdg-data")

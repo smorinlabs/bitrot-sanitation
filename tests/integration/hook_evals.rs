@@ -30,12 +30,14 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bitrot_sanitation_core::config::{CloudRecognizer, ParseConfig, RecognizeConfig};
+use bitrot_sanitation_core::config::{
+    Layer, LayerTable, RecognizeConfig, resolve as resolve_config,
+};
 use bitrot_sanitation_core::recognize::{
     CommandCall, DeleteCall, DeleteRule, DeleteTarget, recognize_command_with_config,
     recognize_deletes,
 };
-use bitrot_sanitation_core::rules::{self, CaptureRuleAction};
+use bitrot_sanitation_core::rules;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -98,9 +100,124 @@ fn corpus_files() -> Vec<PathBuf> {
     out
 }
 
+/// Zero-dependency RFC 8259 JSON structural scanner that rejects duplicate keys
+/// in any object before `serde_json::from_str` collapses them.
+fn check_unique_json_keys(raw: &str) -> Result<(), String> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+
+    fn skip_ws(b: &[u8], i: &mut usize) {
+        while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        }
+    }
+
+    fn parse_string(b: &[u8], i: &mut usize) -> Result<String, String> {
+        let start = *i;
+        if b.get(*i) != Some(&b'"') {
+            return Err("expected string".to_owned());
+        }
+        *i += 1;
+        while *i < b.len() {
+            match b[*i] {
+                b'\\' => *i += 2,
+                b'"' => {
+                    *i += 1;
+                    let slice = std::str::from_utf8(&b[start..*i])
+                        .map_err(|_| "invalid utf-8 in json string".to_owned())?;
+                    return serde_json::from_str::<String>(slice)
+                        .map_err(|e| format!("invalid json string: {e}"));
+                }
+                _ => *i += 1,
+            }
+        }
+        Err("unterminated json string".to_owned())
+    }
+
+    fn parse_val(b: &[u8], i: &mut usize) -> Result<(), String> {
+        skip_ws(b, i);
+        match b.get(*i).copied() {
+            Some(b'{') => {
+                *i += 1;
+                skip_ws(b, i);
+                if b.get(*i) == Some(&b'}') {
+                    *i += 1;
+                    return Ok(());
+                }
+                let mut seen = BTreeSet::new();
+                loop {
+                    skip_ws(b, i);
+                    let key = parse_string(b, i)?;
+                    if !seen.insert(key) {
+                        return Err("duplicate JSON object key rejected".to_owned());
+                    }
+                    skip_ws(b, i);
+                    if b.get(*i) != Some(&b':') {
+                        return Err("expected ':' after object key".to_owned());
+                    }
+                    *i += 1;
+                    parse_val(b, i)?;
+                    skip_ws(b, i);
+                    match b.get(*i) {
+                        Some(&b',') => *i += 1,
+                        Some(&b'}') => {
+                            *i += 1;
+                            return Ok(());
+                        }
+                        _ => return Err("expected ',' or '}' in object".to_owned()),
+                    }
+                }
+            }
+            Some(b'[') => {
+                *i += 1;
+                skip_ws(b, i);
+                if b.get(*i) == Some(&b']') {
+                    *i += 1;
+                    return Ok(());
+                }
+                loop {
+                    parse_val(b, i)?;
+                    skip_ws(b, i);
+                    match b.get(*i) {
+                        Some(&b',') => *i += 1,
+                        Some(&b']') => {
+                            *i += 1;
+                            return Ok(());
+                        }
+                        _ => return Err("expected ',' or ']' in array".to_owned()),
+                    }
+                }
+            }
+            Some(b'"') => {
+                let _ = parse_string(b, i)?;
+                Ok(())
+            }
+            Some(_) => {
+                while *i < b.len()
+                    && !matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']')
+                {
+                    *i += 1;
+                }
+                Ok(())
+            }
+            None => Err("unexpected EOF in JSON".to_owned()),
+        }
+    }
+
+    parse_val(bytes, &mut i)?;
+    skip_ws(bytes, &mut i);
+    Ok(())
+}
+
 fn load_json(path: &Path) -> Value {
     let raw = fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    check_unique_json_keys(&raw).unwrap_or_else(|e| {
+        panic!(
+            "JSON key uniqueness check failed in {}: {e}",
+            path.display()
+        )
+    });
     serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", path.display()))
 }
 
@@ -703,51 +820,37 @@ fn substitute_synthetic(s: &str) -> String {
 }
 
 fn recognize_config_from_json(cfg: &Value) -> RecognizeConfig {
-    let mut rec = RecognizeConfig {
-        enabled: cfg
-            .get("recognize_enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
-        parse: ParseConfig::default(),
-        ..RecognizeConfig::default()
-    };
-    if let Some(rules_map) = cfg.get("recognize_rules").and_then(Value::as_object) {
-        for (k, v) in rules_map {
-            if let Some(act) = v.as_str().and_then(CaptureRuleAction::parse) {
-                rec.rules.insert(k.clone(), act);
-            }
-        }
+    let mut recognize = serde_json::Map::new();
+    if let Some(b) = cfg.get("recognize_enabled").and_then(Value::as_bool) {
+        recognize.insert("enabled".to_owned(), Value::Bool(b));
     }
-    if let Some(parse_map) = cfg.get("recognize_parse").and_then(Value::as_object) {
-        if let Some(b) = parse_map.get("abs-bin-path").and_then(Value::as_bool) {
-            rec.parse.abs_bin_path = b;
-        }
-        if let Some(b) = parse_map.get("shell-wrapper").and_then(Value::as_bool) {
-            rec.parse.shell_wrapper = b;
-        }
-        if let Some(b) = parse_map.get("pr-trailing-hint").and_then(Value::as_bool) {
-            rec.parse.pr_trailing_hint = b;
-        }
-        if let Some(b) = parse_map
-            .get("multiline-errexit-cd")
-            .and_then(Value::as_bool)
-        {
-            rec.parse.multiline_errexit_cd = b;
-        }
+    if let Some(rules_map) = cfg.get("recognize_rules").and_then(Value::as_object)
+        && !rules_map.is_empty()
+    {
+        recognize.insert("rules".to_owned(), Value::Object(rules_map.clone()));
     }
-    if let Some(clouds) = cfg.get("recognize_cloud").and_then(Value::as_array) {
-        for c in clouds {
-            let pattern: Vec<String> = c["pattern"]
-                .as_array()
-                .expect("cloud pattern")
-                .iter()
-                .map(|s| s.as_str().expect("str").to_owned())
-                .collect();
-            let type_ = c["type"].as_str().expect("cloud type").to_owned();
-            rec.cloud.push(CloudRecognizer { pattern, type_ });
-        }
+    if let Some(parse_map) = cfg.get("recognize_parse").and_then(Value::as_object)
+        && !parse_map.is_empty()
+    {
+        recognize.insert("parse".to_owned(), Value::Object(parse_map.clone()));
     }
-    rec
+    if let Some(clouds) = cfg.get("recognize_cloud").and_then(Value::as_array)
+        && !clouds.is_empty()
+    {
+        recognize.insert("cloud".to_owned(), Value::Array(clouds.clone()));
+    }
+    if recognize.is_empty() {
+        return RecognizeConfig::default();
+    }
+    let mut root = serde_json::Map::new();
+    root.insert("recognize".to_owned(), Value::Object(recognize));
+    resolve_config(&[LayerTable {
+        layer: Layer::User,
+        origin: "eval".to_owned(),
+        table: Value::Object(root),
+    }])
+    .expect("eval recognize config must resolve cleanly")
+    .recognize
 }
 
 fn delete_target_summary(t: &DeleteTarget) -> (DeleteRule, String, Option<bool>) {

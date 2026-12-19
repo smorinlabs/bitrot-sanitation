@@ -7,8 +7,11 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use bitrot_sanitation_core::clean::CleanEnv;
+use bitrot_sanitation_core::clean::deny::DenyList;
 use bitrot_sanitation_core::config::{Config, ParseConfig, RecognizeConfig};
 use bitrot_sanitation_core::model::Harness;
+use bitrot_sanitation_core::ports::FsPort;
 use bitrot_sanitation_core::recognize::{
     CommandCall, DeleteCall, DeleteTarget, recognize_command_with_config, recognize_deletes,
 };
@@ -203,6 +206,8 @@ pub(crate) fn run(
     config: &Config,
     cwd: Option<&Path>,
     home: Option<&Path>,
+    clean_env: Option<&CleanEnv>,
+    fs: Option<&dyn FsPort>,
 ) -> Result<Rendered, BrotError> {
     match cmd {
         RuleCmd::List {
@@ -229,12 +234,29 @@ pub(crate) fn run(
             cwd: flag_cwd,
             phase,
         } => {
-            let effective_cwd: Option<PathBuf> =
-                flag_cwd.clone().or_else(|| cwd.map(Path::to_path_buf));
+            let effective_cwd: Option<PathBuf> = match flag_cwd {
+                Some(p) if p.is_absolute() => Some(p.clone()),
+                Some(rel) => {
+                    let base = cwd.ok_or_else(|| {
+                        BrotError::new(
+                            ErrorCode::Usage,
+                            format!(
+                                "cannot resolve relative --cwd '{}' without a working directory",
+                                rel.display()
+                            ),
+                        )
+                        .with_hint("pass an absolute path to --cwd")
+                    })?;
+                    Some(base.join(rel))
+                }
+                None => cwd.map(Path::to_path_buf),
+            };
             Ok(Rendered::RuleExplain(Box::new(build_explain(
                 command,
                 effective_cwd.as_deref(),
                 home,
+                clean_env,
+                fs,
                 *phase,
                 config,
             ))))
@@ -368,8 +390,12 @@ fn build_list(
 fn build_detail(spec: &RuleSpec, config: &Config) -> RuleDetailView {
     let (effective, suppressed, origin) = effective_state(spec, config);
     let config_snippet = match spec.family {
+        RuleFamily::Capture if spec.config_key == "cloud-cli" => format!(
+            "[recognize.rules]\n{} = \"hint\"   # hint | off (hint-only; 'on' is rejected; or use fixed code: {} = \"hint\")\n\n# Disable all auto-capture rules:\n# [recognize]\n# enabled = false",
+            spec.config_key, spec.code
+        ),
         RuleFamily::Capture => format!(
-            "[recognize.rules]\n{} = \"on\"   # on | hint | off (or use fixed code: {} = \"on\")\n\n# Disable all auto-capture rules:\n# [recognize]\n# enabled = false",
+            "[recognize.rules]\n{} = \"on\"   # on | hint | off (supported actions vary by rule; or use fixed code: {} = \"on\")\n\n# Disable all auto-capture rules:\n# [recognize]\n# enabled = false",
             spec.config_key, spec.code
         ),
         RuleFamily::Guard => format!(
@@ -408,6 +434,8 @@ fn build_explain(
     command: &str,
     cwd: Option<&Path>,
     home: Option<&Path>,
+    clean_env: Option<&CleanEnv>,
+    fs: Option<&dyn FsPort>,
     phase: RulePhaseArg,
     config: &Config,
 ) -> RuleExplainView {
@@ -426,9 +454,14 @@ fn build_explain(
             parse: config.recognize.parse,
         };
         for spec in rules::rules_in_family(RuleFamily::Capture) {
+            let probe_act = if spec.config_key == "cloud-cli" {
+                CaptureRuleAction::Hint
+            } else {
+                CaptureRuleAction::On
+            };
             probe_cfg
                 .rules
-                .insert(spec.config_key.to_owned(), CaptureRuleAction::On);
+                .insert(spec.config_key.to_owned(), probe_act);
         }
         let call = CommandCall {
             command,
@@ -442,7 +475,7 @@ fn build_explain(
         for c in recognized.candidates {
             let key = c.rule.as_str();
             let eff = config.recognize.effective_rule(key);
-            let active = eff == CaptureRuleAction::On;
+            let active = config.recognize.enabled && eff == CaptureRuleAction::On;
             let suppressed_reason = if !config.recognize.enabled {
                 Some("recognize.enabled = false".to_owned())
             } else if !active {
@@ -463,6 +496,28 @@ fn build_explain(
                 cwd: c.raw.repo.or(c.raw.cwd).map(|p| p.display().to_string()),
             });
         }
+        for cm in recognized.cloud {
+            let eff = config.recognize.effective_rule("cloud-cli");
+            let active = config.recognize.enabled && eff == CaptureRuleAction::Hint;
+            let suppressed_reason = if !config.recognize.enabled {
+                Some("recognize.enabled = false".to_owned())
+            } else if !active {
+                Some(format!("capture.cloud-cli is '{}'", eff.as_str()))
+            } else {
+                None
+            };
+            capture_hits.push(ExplainCaptureHit {
+                rule_code: "C401",
+                rule_id: "capture.cloud-cli",
+                effective: eff.as_str(),
+                active,
+                suppressed_reason,
+                object_type: "cloud",
+                target: format!("{} ({})", cm.resource_type, cm.argv.join(" ")),
+                remote: None,
+                cwd: cwd.map(|p| p.display().to_string()),
+            });
+        }
     }
 
     if matches!(phase, RulePhaseArg::Guard | RulePhaseArg::Both) {
@@ -472,6 +527,8 @@ fn build_explain(
             home,
             git_env: false,
         });
+        let deny_list = clean_env.and_then(|env| DenyList::build(env, config).ok());
+        let deny_eff = config.guard.effective_rule("deny-list");
         for t in targets {
             let rule = t.rule();
             let eff = config.guard.effective_rule(rule.as_str());
@@ -498,6 +555,44 @@ fn build_explain(
                 target_kind,
                 target: target_desc,
             });
+
+            // Independent deny-list (`G304`) check mirroring `guard::prepare`:
+            // fires even if the path's own delete rule (e.g. `G301`) is `ignore`.
+            if let (Some(dl), Some(fs_port)) = (&deny_list, fs) {
+                let check_path = match &t {
+                    DeleteTarget::Path {
+                        path, recursive, ..
+                    } if path.is_absolute() => Some((path.as_path(), *recursive)),
+                    DeleteTarget::Worktree { path, .. } if path.is_absolute() => {
+                        Some((path.as_path(), false))
+                    }
+                    _ => None,
+                };
+                if let Some((path, recursive)) = check_path
+                    && let Ok(Some(denial)) = dl.matches_target(path, recursive, fs_port)
+                {
+                    let deny_active = deny_eff != GuardRuleAction::Ignore;
+                    let deny_suppressed = if !config.guard.enabled {
+                        Some("guard.enabled = false (master kill switch)".to_owned())
+                    } else if !deny_active {
+                        Some(format!(
+                            "guard.deny-list is 'ignore' (guard.mode = '{}')",
+                            config.guard.mode.as_str()
+                        ))
+                    } else {
+                        None
+                    };
+                    guard_hits.push(ExplainGuardHit {
+                        rule_code: "G304",
+                        rule_id: "guard.deny-list",
+                        effective: deny_eff.as_str(),
+                        active: deny_active,
+                        suppressed_reason: deny_suppressed,
+                        target_kind: "protected",
+                        target: format!("{} ({})", path.display(), denial.why),
+                    });
+                }
+            }
         }
     }
 
@@ -1004,6 +1099,80 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("guard.enabled = false")
+        );
+        assert_eq!(h.opens.get(), 0, "rule explain must never open the store");
+    }
+
+    #[test]
+    fn rule_explain_resolves_relative_cwd_cloud_hints_and_independent_deny_list() {
+        let mut h = Harness::new();
+        h.config = resolve(&[LayerTable {
+            layer: Layer::User,
+            origin: "/Users/dev/.config/brot/brot_config.toml".to_owned(),
+            table: json!({
+                "guard": {
+                    "mode": "off",
+                    "rules": { "deny-list": "block" }
+                },
+                "recognize": {
+                    "cloud": [
+                        { "pattern": ["gcloud", "run", "deploy"], "type": "cloud-run" }
+                    ]
+                }
+            }),
+        }])
+        .unwrap();
+
+        // 1. Relative `--cwd .` resolves against runtime cwd `/r/demo`.
+        let rel_out: serde_json::Value = serde_json::from_str(&h.ok(&[
+            "brot",
+            "rule",
+            "explain",
+            "git worktree add ../wt",
+            "--cwd",
+            ".",
+            "-o",
+            "json",
+        ]))
+        .unwrap();
+        assert_eq!(rel_out["explain"]["capture"].as_array().unwrap().len(), 1);
+        assert_eq!(rel_out["explain"]["capture"][0]["rule_code"], "C101");
+
+        // 2. Cloud hint C401 appears in capture hits with hint-only state.
+        let cloud_out: serde_json::Value = serde_json::from_str(&h.ok(&[
+            "brot",
+            "rule",
+            "explain",
+            "gcloud run deploy demo",
+            "--phase",
+            "capture",
+            "-o",
+            "json",
+        ]))
+        .unwrap();
+        let cap = cloud_out["explain"]["capture"].as_array().unwrap();
+        assert_eq!(cap.len(), 1);
+        assert_eq!(cap[0]["rule_code"], "C401");
+        assert_eq!(cap[0]["effective"], "hint");
+        assert_eq!(cap[0]["active"], true);
+
+        // 3. Independent deny-list G304 appears alongside ignored G301 for `rm -rf /`.
+        let deny_out: serde_json::Value = serde_json::from_str(&h.ok(&[
+            "brot", "rule", "explain", "rm -rf /", "--phase", "guard", "-o", "json",
+        ]))
+        .unwrap();
+        let guards = deny_out["explain"]["guard"].as_array().unwrap();
+        assert!(
+            guards
+                .iter()
+                .any(|g| g["rule_code"] == "G301" && g["active"] == false),
+            "expected ignored G301 in {guards:?}"
+        );
+        assert!(
+            guards
+                .iter()
+                .any(|g| g["rule_code"] == "G304" && g["active"] == true),
+            "expected active G304 in {guards:?}"
         );
         assert_eq!(h.opens.get(), 0, "rule explain must never open the store");
     }

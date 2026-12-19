@@ -51,6 +51,8 @@ pub struct PreparedPath {
 pub struct PreparedWorktree {
     /// Normalized written, `realpath`, and (if needed) `toplevel` forms.
     pub forms: Vec<PathBuf>,
+    /// Canonical repository common directory when scoped to one repo (e.g. `git worktree prune`).
+    pub repo_dir: Option<PathBuf>,
     /// Effective guard severity for this target's rule.
     pub action: GuardRuleAction,
     /// Central registry rule ID (e.g. `"guard.git-worktree-remove"`).
@@ -64,8 +66,8 @@ pub struct PreparedKey {
     pub key: String,
     /// Effective guard severity for this target's rule.
     pub action: GuardRuleAction,
-    /// Central registry rule ID.
-    pub rule_id: &'static str,
+    /// All central registry rule IDs that targeted this key.
+    pub rule_ids: Vec<&'static str>,
 }
 
 /// A resolved deny-list hit paired with `guard.deny-list`'s effective severity.
@@ -252,6 +254,7 @@ pub fn prepare(
                     }
                     out.worktrees.push(PreparedWorktree {
                         forms,
+                        repo_dir: None,
                         action,
                         rule_id,
                     });
@@ -264,9 +267,11 @@ pub fn prepare(
                 let Some(dir) = repo_dir.as_deref() else {
                     continue;
                 };
+                let common = common_for(dir);
                 for forms in missing_linked_worktrees(dir, ports) {
                     out.worktrees.push(PreparedWorktree {
                         forms,
+                        repo_dir: common.clone(),
                         action,
                         rule_id,
                     });
@@ -332,6 +337,7 @@ pub fn prepare(
                 }
             }
             DeleteTarget::ApiRemoteRef {
+                hostname,
                 owner_repo,
                 ref_name,
                 cwd,
@@ -342,9 +348,11 @@ pub fn prepare(
                 let Some(dir) = cwd.as_deref() else {
                     continue;
                 };
+                let target_host = hostname.as_deref().unwrap_or("github.com");
                 if let Some(common) = common_for(dir)
                     && let Ok(remote_url) = ports.git.remote_url(&common, "origin")
-                    && let Some((_, owner, repo)) = parse_remote_repo_url(&remote_url)
+                    && let Some((origin_host, owner, repo)) = parse_remote_repo_url(&remote_url)
+                    && origin_host.eq_ignore_ascii_case(target_host)
                     && format!("{owner}/{repo}").eq_ignore_ascii_case(owner_repo)
                     && let Some(common_str) = common.to_str()
                 {
@@ -368,13 +376,15 @@ fn push_prepared_key(
     if let Some(existing) = list.iter_mut().find(|k| k.key == key) {
         if action > existing.action {
             existing.action = action;
-            existing.rule_id = rule_id;
+        }
+        if !existing.rule_ids.contains(&rule_id) {
+            existing.rule_ids.push(rule_id);
         }
     } else {
         list.push(PreparedKey {
             key,
             action,
-            rule_id,
+            rule_ids: vec![rule_id],
         });
     }
 }
@@ -441,8 +451,14 @@ pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<G
                 }
             }
             if obj.type_key == "worktree" {
+                let stored_repo = stored_worktree_repo(&obj).map(Path::new);
                 for w in &prepared.worktrees {
-                    if w.forms.iter().any(|f| f == obj_path) {
+                    let repo_ok = match (&w.repo_dir, stored_repo) {
+                        (Some(expected), Some(actual)) => actual == expected.as_path(),
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    };
+                    if repo_ok && w.forms.iter().any(|f| f == obj_path) {
                         record_hit(w.action, w.rule_id);
                         matched = true;
                     }
@@ -458,7 +474,9 @@ pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<G
         if let Some(obj) = r.object_by_locator("branch", &entry.key)?
             && obj.status.is_outstanding()
         {
-            record_hit(entry.action, entry.rule_id);
+            for &rid in &entry.rule_ids {
+                record_hit(entry.action, rid);
+            }
             objects.push(obj);
         }
     }
@@ -467,7 +485,9 @@ pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<G
         if let Some(obj) = r.object_by_locator("pr", &entry.key)?
             && obj.status.is_outstanding()
         {
-            record_hit(entry.action, entry.rule_id);
+            for &rid in &entry.rule_ids {
+                record_hit(entry.action, rid);
+            }
             objects.push(obj);
         }
     }
@@ -593,8 +613,23 @@ pub fn render_message(mode: GuardMode, found: &GuardMatch) -> Option<String> {
             .collect();
         format!(" [rules: {}]", labeled.join(", "))
     };
-    let raw = format!("brot pre-tool guard ({tag}): {}{suffix}", clauses.join(" "));
-    Some(cap_bytes(&clean_text(&raw), MAX_MESSAGE_BYTES))
+    let body = clean_text(&format!(
+        "brot pre-tool guard ({tag}): {}",
+        clauses.join(" ")
+    ));
+    let suffix = clean_text(&suffix);
+    if suffix.is_empty() || body.len() + suffix.len() <= MAX_MESSAGE_BYTES {
+        Some(cap_bytes(&format!("{body}{suffix}"), MAX_MESSAGE_BYTES))
+    } else if suffix.len() < MAX_MESSAGE_BYTES {
+        let budget = MAX_MESSAGE_BYTES - suffix.len();
+        let trimmed_body = cap_bytes(&body, budget);
+        Some(cap_bytes(
+            &format!("{trimmed_body}{suffix}"),
+            MAX_MESSAGE_BYTES,
+        ))
+    } else {
+        Some(cap_bytes(&format!("{body}{suffix}"), MAX_MESSAGE_BYTES))
+    }
 }
 
 fn path_forms(
@@ -630,6 +665,12 @@ fn stored_object_path(obj: &ObjectRow) -> Option<&str> {
             .and_then(|rest| rest.split_once("?repo=").map(|(p, _)| p)),
         _ => None,
     }
+}
+
+fn stored_worktree_repo(obj: &ObjectRow) -> Option<&str> {
+    obj.locator_key
+        .strip_prefix("worktree:")
+        .and_then(|rest| rest.split_once("?repo=").map(|(_, r)| r))
 }
 
 fn resolve_pr_number(
@@ -791,5 +832,63 @@ mod tests {
             ))
         );
         assert_eq!(parse_remote_repo_url("/local/path/repo"), None);
+    }
+
+    #[test]
+    fn push_prepared_key_retains_all_rule_ids_and_max_action() {
+        let mut keys = Vec::new();
+        push_prepared_key(
+            &mut keys,
+            "pr:https://github.com/acme/demo/pull/1".to_owned(),
+            GuardRuleAction::Warn,
+            "guard.gh-pr-merge-delete-branch",
+        );
+        push_prepared_key(
+            &mut keys,
+            "pr:https://github.com/acme/demo/pull/1".to_owned(),
+            GuardRuleAction::Block,
+            "guard.gh-pr-close",
+        );
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].action, GuardRuleAction::Block);
+        assert_eq!(
+            keys[0].rule_ids,
+            vec!["guard.gh-pr-merge-delete-branch", "guard.gh-pr-close"]
+        );
+    }
+
+    #[test]
+    fn render_message_preserves_rule_suffix_within_byte_budget() {
+        let long_path = format!("/tmp/{}", "é".repeat(400));
+        let found = GuardMatch {
+            objects: Vec::new(),
+            protected: vec![
+                (PathBuf::from(&long_path), "protected reason".to_owned()),
+                (
+                    PathBuf::from(format!("{long_path}/a")),
+                    "protected reason".to_owned(),
+                ),
+                (
+                    PathBuf::from(format!("{long_path}/b")),
+                    "protected reason".to_owned(),
+                ),
+                (
+                    PathBuf::from(format!("{long_path}/c")),
+                    "protected reason".to_owned(),
+                ),
+                (
+                    PathBuf::from(format!("{long_path}/d")),
+                    "protected reason".to_owned(),
+                ),
+            ],
+            rules: vec!["guard.deny-list"],
+            effective_action: GuardRuleAction::Block,
+        };
+        let msg = render_message(GuardMode::Block, &found).unwrap();
+        assert!(msg.len() <= MAX_MESSAGE_BYTES, "len={}", msg.len());
+        assert!(
+            msg.contains("[rules: G304 (guard.deny-list)]"),
+            "suffix lost in truncated message: {msg}"
+        );
     }
 }

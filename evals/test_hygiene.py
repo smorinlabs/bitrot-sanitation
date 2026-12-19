@@ -29,6 +29,8 @@ class HygieneAndScrubRegressionTests(unittest.TestCase):
             ("github-repo", {"url": "https://github.com/acme/secret-proj"}),
             ("repo-flag-org", {"cmd": "gh pr close 1 -R team-demo/green-project"}),
             ("repo-flag-org", {"cmd": "gh pr close 1 --repo=team-demo/green-project"}),
+            ("repo-flag-org", {"cmd": 'gh pr close 1 --repo "team-demo/green-project"'}),
+            ("repo-flag-org", {"cmd": "gh pr close 1 --repo='team-demo/green-project'"}),
             ("repo-flag-org", {"cmd": "gh api -X DELETE repos/team-demo/green-project/git/refs/heads/x"}),
             ("src-repo-path", {"cmd": "cd {{HOME}}/src/green-project"}),
             ("email", {"author": "alice@corp-domain.org"}),
@@ -61,6 +63,9 @@ class HygieneAndScrubRegressionTests(unittest.TestCase):
                 "https": "https://token@github.com/realorg/secret-repo.git",
                 "flag1": "gh pr close 1 -R team-demo/green-project",
                 "flag2": "gh pr close 2 --repo=team-demo/green-project",
+                "flag3": 'gh pr close 3 --repo "team-demo/green-project"',
+                "flag4": "gh pr close 4 --repo='team-demo/green-project'",
+                "flag5": 'gh pr close 5 --repo "acme/web-app"',
                 "api": "gh api -X DELETE repos/team-demo/green-project/git/refs/heads/feat/x",
                 "path": "/Users/alice/src/green-project/file.txt",
                 "slug": "-Users-alice-code-secret-repo",
@@ -81,6 +86,24 @@ class HygieneAndScrubRegressionTests(unittest.TestCase):
         # Gate must pass with zero violations!
         errs = hygiene_check.check_value("cleaned.json", cleaned, ["alice", "realorg", "green-project"])
         self.assertEqual(errs, [], f"scrubbed output failed gate: {errs}")
+
+    def test_duplicate_json_keys_and_scrub_key_collisions_rejected(self) -> None:
+        dup_json = '{"note": "/Users/alice/secret", "note": "clean"}\n'
+        errs = hygiene_check.check_text(Path("dup.json"), dup_json, [])
+        self.assertTrue(any("category=duplicate-json-key" in e for e in errs), errs)
+        self.assertNotIn("alice", "\n".join(errs))
+
+        # Approved quoted repo flag must pass gate.
+        self.assertEqual(
+            hygiene_check.check_value("ok.json", {"cmd": 'gh pr close 1 --repo "acme/web-app"'}, []),
+            [],
+        )
+
+        # Distinct emails colliding into the same scrubbed key must fail cleanly without logging raw keys.
+        with self.assertRaises(scrub.KeyCollisionError) as ctx:
+            scrub.Scrubber().scrub_value({"alice@corp-a.org": 1, "bob@corp-b.org": 2})
+        self.assertNotIn("alice", str(ctx.exception))
+        self.assertNotIn("bob", str(ctx.exception))
 
 
 if __name__ == "__main__":
