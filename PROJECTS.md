@@ -1781,7 +1781,7 @@ brot doctor    # reports deepseek-harness Cordis plugin declaration, trust, even
 
 ---
 
-## [~] Project P33: Built-in `brot skill` command and plugin-aware setup (target v0.11.0)
+## [x] Project P33: Built-in `brot skill` command and plugin-aware setup (v0.11.0)
 **Goal/Requirement**: Ship the canonical agent workflow guide with progressive disclosure directly inside the `brot` binary (`brot skill view`, `brot skill list`), provide Rex-style plugin-aware harness setup (`brot skill status`, `brot skill install`, `brot skill uninstall`), and cut `smorinlabs/bitrot-sanitation-skill` over to a thin `SKILL.md` wrapper so CLI upgrades keep agent guidance automatically up to date without plugin re-trust churn.
 - **Plan:** `docs/plans/2026-12-18-p32-skill-command.md`
 - **CLI Standard:** CLI Design Standard v1.4.15 (`standard` tier, Standard noun-verb profile; zero R2.1 waivers).
