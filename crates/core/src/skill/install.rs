@@ -50,10 +50,14 @@ pub const OPENCODE_MANAGED_PREFIX: &str = "// brot-managed: v";
 /// update or removal (`H4`, `NEW2-M1`). Any hand-edited copy fails exact match
 /// and is preserved as foreign.
 const HISTORICAL_CLI_STUB_SHA256: &[&str] = &[
+    // P32 commit a694b3a
+    "499ba4268dc5f1f5a816d97f26bb62ee9f21b45bfde4b0efaec8148b34b97c0a",
     // P32 commit 7cf8201
     "3b8642041ce7100f7fb009ef5613a4beb32549303bdcbd4c7dd83585c76b8176",
     // P32 commit 63152a9
     "258a4df280ec977144a521aed10ab2d18ea363d9553c339262906b2578843e1a",
+    // P32 commit 0c87d29
+    "73444818865e389038c5ea142ee3afc67ae951d1b019fd0f5de1e8f509d0c4b7",
 ];
 
 /// Exact plugin-owned `SKILL.md` templates (external; never overwritten or
@@ -62,10 +66,14 @@ const KNOWN_PLUGIN_STUBS: &[&str] = &[THIN_STUB_PLUGIN_MD];
 
 /// Exact historical CLI-owned OpenCode `brot.js` SHA-256 digests (`H4`, `NEW2-M1`).
 const HISTORICAL_CLI_OPENCODE_JS_SHA256: &[&str] = &[
+    // P32 commit a694b3a
+    "334214edf246d130763a94472c216414db2a8416801d47dce4d3038b7ffcc566",
     // P32 commit 7cf8201
     "f631116365132fc1d1d7952e0c26b6d7e616484cdc1f2c2e6b6b0016ea0791cf",
     // P32 commit 63152a9
     "0e58b01d7cd6ee7a5046d239d65728cc2db82daf403854a44812e8a1ef0b7dd7",
+    // P32 commit 0c87d29
+    "422aae11ff5cc16c0c105551760b4c2e56118ce018d72c7bbaea7a678e53e84c",
 ];
 
 /// Outcome of reading a single path through [`SkillInstallPort`].
@@ -1034,8 +1042,16 @@ fn inspect_harness(
                 next_steps.push("Borg One: trust this repository (borg1 trust allow)".to_owned());
             }
             (Harness::Pi, Trust::NotTrusted | Trust::PartlyTrusted) => {
-                notes.push("Pi project extensions require project trust".to_owned());
-                next_steps.push("Pi: trust this project folder in Pi".to_owned());
+                let disabled_in_cfg = hook_cfg.sources.iter().any(|s| {
+                    s.trust == Trust::NotTrusted && s.trust_reason.starts_with("disabled in ")
+                });
+                if disabled_in_cfg {
+                    notes.push("Pi extension is disabled in settings.json".to_owned());
+                    next_steps.push("Pi: re-enable the brot extension in settings.json".to_owned());
+                } else {
+                    notes.push("Pi project extensions require project trust".to_owned());
+                    next_steps.push("Pi: trust this project folder in Pi".to_owned());
+                }
             }
             _ => {}
         }
@@ -1463,14 +1479,16 @@ pub fn plan_install(
     }
 
     for (path, consumers) in skill_consumers {
-        let all_hooks_failed =
-            !consumers.is_empty() && consumers.iter().all(|h| harness_hook_failed.contains(h));
-        if all_hooks_failed {
+        // H13 symmetric preflight on install: if ANY consumer of this skill
+        // destination failed its hooks preflight, suppress mutating the skill
+        // (symmetric with uninstall).
+        let any_hook_failed = consumers.iter().any(|h| harness_hook_failed.contains(h));
+        if any_hook_failed {
             planned_skills.push(skipped_target(
                 consumers,
                 "skill",
                 Some(&path),
-                "skipped because hooks target has a conflict or error".to_owned(),
+                "skipped because a hooks target has a conflict or error".to_owned(),
             ));
         } else {
             let st = plan_skill_file_install(install_port, consumers, &path, opts.force);
@@ -1672,18 +1690,21 @@ pub fn plan_uninstall(
                     continue;
                 }
                 let is_shared_stub = shared_path.as_deref() == Some(path.as_path());
-                let selected_owns_brot_hooks = selected.iter().any(|h| {
+                // H7: Restrict ownership evidence strictly to consumers of THIS
+                // physical destination (never let Claude Code's separate hook
+                // installation authorize deleting the shared `~/.agents` stub).
+                let consumer_owns_brot_hooks = consumers.iter().any(|slug| {
                     all_inspections
                         .iter()
-                        .find(|(ih, _)| ih == h)
+                        .find(|(ih, _)| ih.as_str() == *slug)
                         .is_some_and(|(_, insp)| harness_has_direct_brot_ownership(insp))
                 });
-                if is_shared_stub && !selected_owns_brot_hooks {
+                if is_shared_stub && !consumer_owns_brot_hooks {
                     planned_skills.push(skipped_target(
                         consumers,
                         "skill",
                         Some(&path),
-                        "kept because shared skill ownership is ambiguous (selected harness(es) have no brot hook installation; omit --harness to remove the shared stub)".to_owned(),
+                        "kept because shared skill ownership is ambiguous (selected sharing harness(es) have no brot hook installation; omit --harness to remove the shared stub)".to_owned(),
                     ));
                     continue;
                 }

@@ -410,21 +410,30 @@ fn scan_number(b: &[u8], pos: &mut usize) -> Result<(), &'static str> {
             );
         }
     } else {
-        // M6 + NEW2-H2: verify exact decimal value preservation across the actual
-        // serde_json parse + serialize round-trip using checked i128 math (no
-        // overflow panic on extreme exponents like `0e-2147483648`, and rejects
-        // any decimal like `1e-23`, `1e-30`, `9007199254740993.0`, or `1e-999`
-        // whose serialized decimal value differs from the input).
-        let val: Value = serde_json::from_str(raw)
+        // M6 + NEW2-H2: verify exact decimal value preservation across TWO
+        // serde_json parse + serialize passes using checked i128 math (no
+        // overflow panic on extreme exponents like `0e-2147483648`; rejects
+        // single-pass drift like `1e-23`, `1e-30`, `9007199254740993.0`,
+        // `1e-999`, AND second-pass drift like `1.0e-23` -> `1e-23` ->
+        // `1.0000000000000001e-23` or `10e-31` that would otherwise write a
+        // file rejected on subsequent uninstall/re-install).
+        let val1: Value = serde_json::from_str(raw)
             .map_err(|_| "settings JSON contains an out-of-range float; refusing lossy rewrite")?;
-        let rendered = serde_json::to_string(&val).map_err(
+        let rendered1 = serde_json::to_string(&val1).map_err(
             |_| "settings JSON contains an unserializable float; refusing lossy rewrite",
         )?;
+        let val2: Value = serde_json::from_str(&rendered1)
+            .map_err(|_| "settings JSON float fails second-pass parse; refusing lossy rewrite")?;
+        let rendered2 = serde_json::to_string(&val2)
+            .map_err(|_| "settings JSON float fails second-pass encode; refusing lossy rewrite")?;
         let orig = canonical_decimal(raw)
             .ok_or("settings JSON contains an extreme exponent; refusing lossy rewrite")?;
-        let rt = canonical_decimal(&rendered)
+        let rt1 = canonical_decimal(&rendered1)
             .ok_or("settings JSON float changed value on round-trip; refusing lossy rewrite")?;
-        if orig != rt {
+        let rt2 = canonical_decimal(&rendered2).ok_or(
+            "settings JSON float changed value on second round-trip; refusing lossy rewrite",
+        )?;
+        if orig != rt1 || orig != rt2 {
             return Err(
                 "settings JSON contains a float that changes decimal value on round-trip; refusing lossy rewrite",
             );
@@ -560,6 +569,9 @@ fn encode_bounded_json(root: &Map<String, Value>) -> Result<String, &'static str
     if out.len() > MAX_SETTINGS_BYTES {
         return Err("merged settings JSON would exceed brot's 1 MiB read limit; refusing to write");
     }
+    // M6: verify the emitted document also passes our strict reader integrity
+    // checks so install can never write a file rejected by subsequent runs.
+    check_json_integrity(&out)?;
     Ok(out)
 }
 
@@ -1229,9 +1241,13 @@ mod tests {
         let deep = format!("{}{}", "[".repeat(80), "]".repeat(80));
         assert!(parse_lossless_json_object(&deep).is_err());
 
-        // M6: fractional/exponent precision loss & underflow rejected, normal floats accepted.
+        // M6: fractional/exponent precision loss, second-pass drift, & underflow rejected;
+        // normal floats and zero with extreme exponent (`NEW2-H2`) accepted.
         assert!(parse_lossless_json_object(r#"{"x":9007199254740993.0}"#).is_err());
         assert!(parse_lossless_json_object(r#"{"x":1e-999}"#).is_err());
+        assert!(parse_lossless_json_object(r#"{"x":1.0e-23}"#).is_err());
+        assert!(parse_lossless_json_object(r#"{"x":10e-31}"#).is_err());
+        assert!(parse_lossless_json_object(r#"{"x":0e-2147483648}"#).is_ok());
         assert!(parse_lossless_json_object(r#"{"x":0.5,"y":1.25,"z":0.0}"#).is_ok());
 
         // H2: custom matcher on canonical command is treated as unowned (conflict on install,

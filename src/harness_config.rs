@@ -551,6 +551,26 @@ fn claude_code(dir: &Path, workspace: Option<&Path>) -> HookConfig {
             );
         }
         for (name, install) in installs.into_iter().take(MAX_PLUGINS) {
+            let scope = install
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("user");
+            // H10: Check project/local `projectPath` BEFORE reading plugin files
+            // so a broken/malformed plugin in repo A never affects repo B.
+            if scope != "user"
+                && let Some(pp) = install.get("projectPath").and_then(Value::as_str)
+            {
+                let matches_ws = workspace.is_some_and(|ws| {
+                    let ws_canon = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
+                    let pp_path = Path::new(pp);
+                    let pp_canon =
+                        std::fs::canonicalize(pp_path).unwrap_or_else(|_| pp_path.to_path_buf());
+                    ws_canon == pp_canon
+                });
+                if !matches_ws {
+                    continue;
+                }
+            }
             let Some(root) = install
                 .get("installPath")
                 .and_then(Value::as_str)
@@ -593,27 +613,6 @@ fn claude_code(dir: &Path, workspace: Option<&Path>) -> HookConfig {
                     c.events
                 }
             };
-            let scope = install
-                .get("scope")
-                .and_then(Value::as_str)
-                .unwrap_or("user");
-            // H10: Project/local Claude plugin installs carry `projectPath`;
-            // ignore installs targeting a different workspace so a plugin in
-            // repo A never suppresses setup in repo B.
-            if scope != "user"
-                && let Some(pp) = install.get("projectPath").and_then(Value::as_str)
-            {
-                let matches_ws = workspace.is_some_and(|ws| {
-                    let ws_canon = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
-                    let pp_path = Path::new(pp);
-                    let pp_canon =
-                        std::fs::canonicalize(pp_path).unwrap_or_else(|_| pp_path.to_path_buf());
-                    ws_canon == pp_canon
-                });
-                if !matches_ws {
-                    continue;
-                }
-            }
             let (trust, why) = if scope == "user" {
                 enabled(name)
             } else {

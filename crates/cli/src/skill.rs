@@ -477,7 +477,16 @@ fn summarize_harness_hooks(
                     format!("declared (not approved — run 'muse plugins approve {pid}')")
                 }
                 Harness::Borg1 => "declared (untrusted repo — run 'borg1 trust allow')".to_owned(),
-                Harness::Pi => "declared (project untrusted — trust project in Pi)".to_owned(),
+                Harness::Pi => {
+                    let disabled_in_cfg = hc.sources.iter().any(|s| {
+                        s.trust == Trust::NotTrusted && s.trust_reason.starts_with("disabled in ")
+                    });
+                    if disabled_in_cfg {
+                        "declared (disabled in settings.json — re-enable brot extension)".to_owned()
+                    } else {
+                        "declared (project untrusted — trust project in Pi)".to_owned()
+                    }
+                }
                 _ => "declared (not trusted — run 'brot doctor')".to_owned(),
             },
             Some(Trust::Mixed) => "declared (mixed trust — run 'brot doctor')".to_owned(),

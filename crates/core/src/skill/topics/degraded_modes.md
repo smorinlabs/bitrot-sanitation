@@ -31,10 +31,12 @@ is missing.
 
 1. **Start check:** Run `brot session view <ses> -o json` (e.g.
    `claude-code:$CLAUDE_CODE_SESSION_ID`, `borg1:$BORG1_SESSION_ID`,
-   `pi:$PI_SESSION_ID`) and inspect `session.start_source`. A missing session or
-   `start_source: "unknown"` (created only via an explicit command rather than a
-   start hook) means the start hook did not fire; if session identity cannot be
-   resolved, treat hook activity as unverified.
+   `pi:$PI_SESSION_ID`) and inspect `session.start_source`. A missing session,
+   absent `start_source`, or `start_source: "unknown"` (which can occur either
+   when created via an explicit command or when a start hook carried an
+   unrecognized source) cannot establish that the start hook fired — treat
+   start-hook activity as **unverified** and inspect `brot doctor` before
+   concluding hooks are inactive.
 2. **Tool capture check:** After a capturable command (such as
    `git worktree add`), inspect `brot object view <obj> -o json` and confirm
    `object.registration_list[]` includes an entry with `source: "hook"` whose

@@ -18,14 +18,14 @@ calls as `needs_validation`:
 Explicit `brot` calls attribute automatically to the current session via harness
 environment variables (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`,
 `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`,
-`BORG1_SESSION_ID`). Unattributed callers can target a live session with
-`--session <id>` from `brot session list`.
+`BORG1_SESSION_ID`, `PI_SESSION_ID`). Unattributed callers can target a live
+session with `--session <id>` from `brot session list`.
 
 ## Validating hook captures (`needs_validation`)
 
 Hook-captured objects carry `needs_validation` until confirmed with
-`brot object validate <obj>` (or pinned with `brot object validate <obj> --keep`).
-In `brot blocker list` (JSON `needs_validation[]`), identify them by
+`brot object validate <obj>` (accepts multiple IDs atomically; add `--keep` to
+pin). In `brot blocker list` (JSON `needs_validation[]`), identify them by
 `kind: "needs-validation"` rather than display wording:
 
 | Label | Origin |

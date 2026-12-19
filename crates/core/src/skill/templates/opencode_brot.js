@@ -92,8 +92,9 @@ function evictSessionState(sessionID) {
 
 // A new root session after /clear replaces the old one in the same workspace.
 // OpenCode does not say which, so name it only when exactly one other root
-// is live in the same directory: multiple windows sharing a repo or unrelated
-// repos sharing one `opencode serve` daemon send nothing.
+// owned by THIS plugin instance is live in the same directory: multiple
+// windows, independent instances sharing a server, or unrelated repos send
+// nothing (`NEW-M2`, `L2`).
 function clearedFrom(sessionID, directory, instanceId) {
   const clean = absDir(directory);
   const roots = liveRootsFor(clean);
@@ -103,6 +104,8 @@ function clearedFrom(sessionID, directory, instanceId) {
   sessionOwners.set(sessionID, { instanceId, dir: clean });
   if (others.length !== 1) return undefined;
   const old = others[0];
+  const owner = sessionOwners.get(old);
+  if (!owner || owner.instanceId !== instanceId) return undefined;
   // Evict replaced predecessor's cached state and ownership so pending context
   // never leaks and disposal never shuts it down twice (`L2`, `NEW-M2`).
   evictSessionState(old);
@@ -267,6 +270,9 @@ export default {
     const controller = new AbortController();
     const instanceId = nextInstanceId++;
     let disposed = false;
+    // Track in-flight fork reservations so disposal mid-`resolveForkInfo`
+    // releases `startedRoots` cleanly (`NEW-M2`, `L2`).
+    const pendingForks = new Set();
 
     function trackInstanceRoot(sessionID, directory) {
       if (!sessionID || disposed) return;
@@ -436,13 +442,23 @@ export default {
     ctx.session.hook("fork", async (e) => {
       if (!e || !e.sessionID || disposed || startedRoots.has(e.sessionID)) return;
       startedRoots.add(e.sessionID);
-      const { forkedFrom, directory } = await resolveForkInfo(ctx, e);
-      if (disposed || closedSessions.has(e.sessionID)) return;
-      trackInstanceRoot(e.sessionID, directory);
-      const payload = { sessionID: e.sessionID };
-      if (forkedFrom) payload.forkedFrom = forkedFrom;
-      if (directory) payload.directory = directory;
-      keepContextIfAlive(e.sessionID, await brot("session-forked", payload, true));
+      pendingForks.add(e.sessionID);
+      try {
+        const { forkedFrom, directory } = await resolveForkInfo(ctx, e);
+        if (disposed || closedSessions.has(e.sessionID)) {
+          if (pendingForks.delete(e.sessionID) && !sessionOwners.has(e.sessionID)) {
+            startedRoots.delete(e.sessionID);
+          }
+          return;
+        }
+        trackInstanceRoot(e.sessionID, directory);
+        const payload = { sessionID: e.sessionID };
+        if (forkedFrom) payload.forkedFrom = forkedFrom;
+        if (directory) payload.directory = directory;
+        keepContextIfAlive(e.sessionID, await brot("session-forked", payload, true));
+      } finally {
+        pendingForks.delete(e.sessionID);
+      }
     });
 
     ctx.session.hook("context", (e) => {
@@ -456,6 +472,10 @@ export default {
     return () => {
       disposed = true;
       controller.abort();
+      for (const sid of pendingForks) {
+        startedRoots.delete(sid);
+      }
+      pendingForks.clear();
       // Only flush sessions currently owned by THIS plugin instance so disposing
       // one instance never terminates another instance's sessions or sends
       // duplicate shutdowns (`NEW-M2`, `L2`).

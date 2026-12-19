@@ -2370,3 +2370,294 @@ fn codex_final_regressions_cover_panic_precision_ownership_r63_r75_and_pi() {
         "expected Pi extension guidance: {pi_inst}"
     );
 }
+
+#[test]
+fn skill_p32_v3_final_polish_regressions() {
+    let tmp = crate::support::temp_dir("skill-v3-polish");
+
+    // 1. H7: Shared-skill uninstall ownership is scoped strictly to consumers of
+    // `~/.agents/skills/brot/SKILL.md`. Claude Code's own `~/.claude/settings.json`
+    // hooks must NEVER authorize deleting the shared stub when `--harness muse
+    // --harness claude-code` is passed and Codex still owns/uses the shared stub.
+    let h7_home = tmp.join("h7-home");
+    fs::create_dir_all(h7_home.join(".claude")).unwrap();
+    fs::create_dir_all(h7_home.join(".codex")).unwrap();
+    fs::create_dir_all(h7_home.join(".config/muse")).unwrap();
+    brot_in(&h7_home, &h7_home)
+        .args(["skill", "install", "--harness", "claude-code", "-o", "json"])
+        .assert()
+        .success();
+    brot_in(&h7_home, &h7_home)
+        .args([
+            "skill",
+            "install",
+            "--harness",
+            "codex",
+            "--skill-only",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .success();
+    assert!(h7_home.join(".agents/skills/brot/SKILL.md").exists());
+    brot_in(&h7_home, &h7_home)
+        .args([
+            "skill",
+            "uninstall",
+            "--harness",
+            "muse",
+            "--harness",
+            "claude-code",
+            "--yes",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .success();
+    assert!(
+        !h7_home.join(".claude/skills/brot/SKILL.md").exists(),
+        "Claude Code's own skill stub should be removed"
+    );
+    assert!(
+        h7_home.join(".agents/skills/brot/SKILL.md").exists(),
+        "H7: shared stub must survive uninstall --harness muse --harness claude-code when Codex still uses it"
+    );
+
+    // 2. H13: Symmetric preflight on shared-skill install: malformed Codex hooks
+    // must suppress replacing a foreign shared `~/.agents/skills/brot/SKILL.md`
+    // even when Muse is also selected and `--force --yes` is passed.
+    let h13_home = tmp.join("h13-home");
+    fs::create_dir_all(h13_home.join(".codex")).unwrap();
+    fs::create_dir_all(h13_home.join(".config/muse")).unwrap();
+    fs::create_dir_all(h13_home.join(".agents/skills/brot")).unwrap();
+    fs::write(h13_home.join(".codex/hooks.json"), "{ invalid json").unwrap();
+    fs::write(
+        h13_home.join(".agents/skills/brot/SKILL.md"),
+        "# foreign shared skill\n",
+    )
+    .unwrap();
+    brot_in(&h13_home, &h13_home)
+        .args([
+            "skill",
+            "install",
+            "--harness",
+            "codex",
+            "--harness",
+            "muse",
+            "--force",
+            "--yes",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .code(5);
+    assert_eq!(
+        fs::read_to_string(h13_home.join(".agents/skills/brot/SKILL.md")).unwrap(),
+        "# foreign shared skill\n",
+        "H13: malformed Codex hooks must suppress replacing shared SKILL.md"
+    );
+
+    // 3. M6: Second-pass decimal drift (`1.0e-23`, `10e-31`) must be rejected
+    // cleanly with BROT503 before writing an un-uninstallable settings.json.
+    for literal in ["1.0e-23", "10e-31"] {
+        let m6_home = tmp.join(format!("m6-{literal}"));
+        fs::create_dir_all(m6_home.join(".claude")).unwrap();
+        let raw = format!("{{\"x\": {literal}}}\n");
+        fs::write(m6_home.join(".claude/settings.json"), &raw).unwrap();
+        let err_out = brot_in(&m6_home, &m6_home)
+            .args(["skill", "install", "--harness", "claude-code", "-o", "json"])
+            .assert()
+            .code(5)
+            .get_output()
+            .stderr
+            .clone();
+        let err_s = String::from_utf8(err_out).unwrap();
+        assert!(
+            err_s.contains("BROT503"),
+            "expected BROT503 for {literal}, got: {err_s}"
+        );
+        assert_eq!(
+            fs::read_to_string(m6_home.join(".claude/settings.json")).unwrap(),
+            raw,
+            "settings.json with {literal} must remain untouched"
+        );
+    }
+
+    // 4. H10: A malformed Claude Code plugin hooks.json scoped to `repo_a` must
+    // NOT block `brot skill install --harness claude-code --project` in `repo_b`.
+    let h10_home = tmp.join("h10-home");
+    let repo_a = tmp.join("h10-repo-a");
+    let repo_b = tmp.join("h10-repo-b");
+    let plugin_a = h10_home.join(".claude/plugins/cache/mkt/brot/0.1.0");
+    fs::create_dir_all(plugin_a.join("hooks")).unwrap();
+    fs::create_dir_all(h10_home.join(".claude/plugins")).unwrap();
+    fs::create_dir_all(repo_a.join(".git")).unwrap();
+    fs::create_dir_all(repo_a.join(".claude")).unwrap();
+    fs::create_dir_all(repo_b.join(".git")).unwrap();
+    fs::create_dir_all(repo_b.join(".claude")).unwrap();
+    fs::write(plugin_a.join("hooks/hooks.json"), "{ malformed json").unwrap();
+    let repo_a_canon = fs::canonicalize(&repo_a).unwrap();
+    fs::write(
+        h10_home.join(".claude/plugins/installed_plugins.json"),
+        serde_json::json!({
+            "version": 2,
+            "plugins": {
+                "brot@mkt": [{
+                    "scope": "project",
+                    "projectPath": repo_a_canon.to_string_lossy(),
+                    "installPath": plugin_a.to_string_lossy(),
+                    "version": "0.1.0"
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    brot_in(&h10_home, &repo_b)
+        .args([
+            "skill",
+            "install",
+            "--harness",
+            "claude-code",
+            "--project",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .success();
+    assert!(repo_b.join(".claude/settings.json").exists());
+    assert!(repo_b.join(".claude/skills/brot/SKILL.md").exists());
+
+    // 5. NEW2-M1: Historical `a694b3a` CLI stub upgrades cleanly without `--force`
+    // and uninstalls cleanly.
+    let hist_home = tmp.join("hist-home");
+    fs::create_dir_all(hist_home.join(".claude/skills/brot")).unwrap();
+    let historical_a694b3a_stub = concat!(
+        "---\n",
+        "name: brot\n",
+        "description: \"Track what this session creates (worktrees, branches, PRs, files, cloud resources) in the brot registry and clean it up safely through brot's checks. Use when registering an object, recording what blocks its cleanup, checking status or cleanup policy, cleaning up, restoring soft-deleted objects, writing the end-of-session report of outstanding objects, adopting orphaned objects, or linking sessions. Not for general session loose ends such as unpushed commits or zombie jobs (session-loose-ends).\"\n",
+        "metadata:\n",
+        "  brot-stub: \"1\"\n",
+        "---\n",
+        "<!-- Installed by \"brot skill install\". Remove with \"brot skill uninstall\". -->\n",
+        "\n",
+        "> **NEVER DELETE A TRACKED OBJECT EXCEPT THROUGH `brot object clean`.** No raw\n",
+        "> `rm`, `git worktree remove`, `git branch -D`, `gh pr close`, or cloud delete\n",
+        "> for anything `brot` tracks; register untracked items first, then clean through\n",
+        "> `brot`.\n",
+        "\n",
+        "Run `brot skill view` and follow the guide and topic routing table it prints.\n",
+        "The guide ships inside the installed `brot` binary, so it always matches that\n",
+        "version's commands, cleanup policies, and refusals.\n",
+        "\n",
+        "If `brot` is missing, tell the user to install it and stop registering (do not\n",
+        "keep a substitute registry in notes or files). If `brot skill view` fails, the\n",
+        "installed `brot` predates the built-in guide: start with `brot --version -o json`,\n",
+        "`brot config view --show-origin -o json`, and `brot --help`.\n",
+    );
+    fs::write(
+        hist_home.join(".claude/skills/brot/SKILL.md"),
+        historical_a694b3a_stub,
+    )
+    .unwrap();
+    brot_in(&hist_home, &hist_home)
+        .args([
+            "skill",
+            "install",
+            "--harness",
+            "claude-code",
+            "--skill-only",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .success();
+    let upgraded = fs::read_to_string(hist_home.join(".claude/skills/brot/SKILL.md")).unwrap();
+    assert!(
+        upgraded.contains("brot-managed-by: \"cli\""),
+        "expected a694b3a stub to upgrade to current CLI stub: {upgraded}"
+    );
+    brot_in(&hist_home, &hist_home)
+        .args([
+            "skill",
+            "uninstall",
+            "--harness",
+            "claude-code",
+            "--yes",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .success();
+    assert!(!hist_home.join(".claude/skills/brot/SKILL.md").exists());
+
+    // 6. Pi disabled global extension guidance: when a global Pi extension is
+    // disabled in `~/.pi/agent/settings.json`, status and view report
+    // `disabled in settings.json` instead of `trust this project folder in Pi`.
+    let pi_dis_home = tmp.join("pi-disabled-home");
+    fs::create_dir_all(pi_dis_home.join(".pi/agent/extensions")).unwrap();
+    fs::write(
+        pi_dis_home.join(".pi/agent/extensions/brot.ts"),
+        "export default function(pi) { pi.exec('brot', ['hook', 'pi', 'session-start']); }\n",
+    )
+    .unwrap();
+    fs::write(
+        pi_dis_home.join(".pi/agent/settings.json"),
+        "{\"extensions\": [\"!extensions/brot.ts\"]}\n",
+    )
+    .unwrap();
+    let pi_status: Value = serde_json::from_slice(
+        &brot_in(&pi_dis_home, &pi_dis_home)
+            .args(["skill", "status", "--harness", "pi", "-o", "json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    let pi_row = &pi_status["harnesses"][0];
+    let pi_steps: Vec<&str> = pi_row["next_steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let pi_notes: Vec<&str> = pi_row["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        pi_steps
+            .iter()
+            .any(|s| s.contains("re-enable the brot extension in settings.json"))
+            && pi_notes
+                .iter()
+                .any(|n| n.contains("disabled in settings.json")),
+        "expected Pi disabled guidance in status next_steps/notes, got: {pi_row}"
+    );
+    assert!(
+        !pi_steps
+            .iter()
+            .chain(pi_notes.iter())
+            .any(|s| s.contains("trust this project folder")),
+        "disabled global Pi extension must not tell user to trust project folder: {pi_row}"
+    );
+    let pi_view = String::from_utf8(
+        brot_in(&pi_dis_home, &pi_dis_home)
+            .env("PI_SESSION_ID", "pi-test-session")
+            .env("PI_CODING_AGENT_DIR", pi_dis_home.join(".pi/agent"))
+            .args(["skill", "view", "-o", "table"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        pi_view.contains("disabled in settings.json") && !pi_view.contains("trust project in Pi"),
+        "expected Pi disabled guidance in live view header:\n{pi_view}"
+    );
+}

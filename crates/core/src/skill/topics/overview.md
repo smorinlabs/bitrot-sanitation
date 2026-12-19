@@ -16,11 +16,11 @@ reversible clean/restore, and the end-of-session report.
 ## Core rules
 
 - **Verify hooks on first use:** Check `brot session view <ses> -o json`
-  (confirming `session.start_source` is not `"unknown"`) and, after a
-  capturable command, inspect `brot object view <obj> -o json` for a matching
-  current-session `source: "hook"` entry in `object.registration_list[]`. If
-  activity cannot be verified or hooks are silent, report it as unverified once
-  per cause per session and load `brot skill view degraded-modes -o table`.
+  (treating missing sessions or `session.start_source: "unknown"` as unverified)
+  and, after a capturable command, inspect `brot object view <obj> -o json` for
+  a matching current-session `source: "hook"` entry in `object.registration_list[]`.
+  If activity cannot be verified or hooks are silent, report it as unverified
+  once per cause per session and load `brot skill view degraded-modes -o table`.
 - **Dry run first:** Always run `brot object clean <obj> --dry-run -o json`
   (`-o json` selects format only, never replaces `--dry-run`). Read
   `effective_policy`, `risk_class`, `mode`, `restore_command`, and `refusals[]`.

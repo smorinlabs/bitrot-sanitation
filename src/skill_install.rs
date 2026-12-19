@@ -793,6 +793,15 @@ impl SkillInstallPort for SystemSkillInstall {
                     format!("syncing {}: {}", path.display(), e.kind()),
                 )
             })?;
+            let tmp_id = {
+                use std::os::unix::fs::MetadataExt;
+                file.metadata().map(|m| (m.dev(), m.ino())).map_err(|e| {
+                    BrotError::new(
+                        ErrorCode::Io,
+                        format!("statting temp file for {}: {}", path.display(), e.kind()),
+                    )
+                })?
+            };
             drop(file);
 
             // H5: Final FD-relative revalidation of exact bytes AND (dev, ino)
@@ -836,18 +845,20 @@ impl SkillInstallPort for SystemSkillInstall {
                         )
                     }
                 })?;
+                guard.disarm();
+                let _ = rustix::fs::fsync(&parent_fd);
+                Ok(())
             } else {
-                rustix::fs::renameat(&parent_fd, tmp_name.as_os_str(), &parent_fd, target_name)
-                    .map_err(|e| {
-                        BrotError::new(
-                            ErrorCode::Io,
-                            format!("renaming into {}: {e}", path.display()),
-                        )
-                    })?;
+                commit_exchange_existing(
+                    &parent_fd,
+                    tmp_name.as_os_str(),
+                    tmp_id,
+                    target_name,
+                    path,
+                    expected,
+                    &mut guard,
+                )
             }
-            guard.disarm();
-            let _ = rustix::fs::fsync(&parent_fd);
-            Ok(())
         }
         #[cfg(not(unix))]
         {
@@ -939,7 +950,7 @@ impl SkillInstallPort for SystemSkillInstall {
             revalidate_prior(path, expected, &current)?;
 
             // H14: Final signal check runs AFTER final content/inode
-            // revalidation and IMMEDIATELY BEFORE `unlinkat`.
+            // revalidation and IMMEDIATELY BEFORE atomic removal staging.
             if let Some(sig) = signals.pending() {
                 return Err(BrotError::new(
                     sig,
@@ -947,19 +958,7 @@ impl SkillInstallPort for SystemSkillInstall {
                 ));
             }
 
-            rustix::fs::unlinkat(&parent_fd, target_name, rustix::fs::AtFlags::empty()).map_err(
-                |e| {
-                    if e == rustix::io::Errno::NOENT {
-                        BrotError::new(
-                            ErrorCode::TargetChanged,
-                            format!("{} was already removed since planning", path.display()),
-                        )
-                    } else {
-                        BrotError::new(ErrorCode::Io, format!("removing {}: {e}", path.display()))
-                    }
-                },
-            )?;
-            let _ = rustix::fs::fsync(&parent_fd);
+            stage_verify_and_remove(&parent_fd, target_name, path, expected)?;
             drop(parent_fd);
             if path.file_name().and_then(|n| n.to_str()) == Some("SKILL.md")
                 && parent.file_name().and_then(|n| n.to_str()) == Some("brot")
@@ -999,6 +998,167 @@ impl SkillInstallPort for SystemSkillInstall {
             Ok(())
         }
     }
+}
+
+/// Atomically swap `tmp_name` and `target_name` via `RENAME_EXCHANGE` (`RENAME_SWAP`
+/// on macOS, `RENAME_EXCHANGE` on Linux), verify the displaced prior file still matches
+/// `expected` (content + `(dev, ino)`), and atomically roll back with zero data loss if
+/// a concurrent writer raced the final window (`H5`).
+#[cfg(unix)]
+fn commit_exchange_existing(
+    parent_fd: &OwnedFd,
+    tmp_name: &OsStr,
+    tmp_id: (u64, u64),
+    target_name: &OsStr,
+    path: &Path,
+    expected: &ExpectedPrior,
+    guard: &mut DirTempFileGuard<'_>,
+) -> Result<(), BrotError> {
+    rustix::fs::renameat_with(
+        parent_fd,
+        tmp_name,
+        parent_fd,
+        target_name,
+        rustix::fs::RenameFlags::EXCHANGE,
+    )
+    .map_err(|e| {
+        if e == rustix::io::Errno::NOENT {
+            BrotError::new(
+                ErrorCode::TargetChanged,
+                format!(
+                    "{} vanished while installing; re-run command",
+                    path.display()
+                ),
+            )
+        } else {
+            BrotError::new(
+                ErrorCode::Io,
+                format!("atomically exchanging {}: {e}", path.display()),
+            )
+        }
+    })?;
+
+    let swapped_prior = read_file_at(parent_fd, tmp_name, path);
+    if let Err(drift_err) = revalidate_prior(path, expected, &swapped_prior) {
+        let target_still_ours = matches!(
+            read_file_at(parent_fd, target_name, path),
+            FileState::File { file_id: Some(id), .. } if id == tmp_id
+        );
+        if !target_still_ours {
+            // Never delete a concurrent writer's file left at `tmp_name`.
+            guard.disarm();
+            let _ = rustix::fs::fsync(parent_fd);
+            return Err(drift_err);
+        }
+        if rustix::fs::renameat_with(
+            parent_fd,
+            tmp_name,
+            parent_fd,
+            target_name,
+            rustix::fs::RenameFlags::EXCHANGE,
+        )
+        .is_err()
+        {
+            guard.disarm();
+            let _ = rustix::fs::fsync(parent_fd);
+            return Err(drift_err);
+        }
+        let tmp_is_ours = matches!(
+            read_file_at(parent_fd, tmp_name, path),
+            FileState::File { file_id: Some(id), .. } if id == tmp_id
+        );
+        if !tmp_is_ours {
+            // Another writer raced rollback; restore their newer file and preserve `tmp_name`.
+            let _ = rustix::fs::renameat_with(
+                parent_fd,
+                tmp_name,
+                parent_fd,
+                target_name,
+                rustix::fs::RenameFlags::EXCHANGE,
+            );
+            guard.disarm();
+        }
+        let _ = rustix::fs::fsync(parent_fd);
+        return Err(drift_err);
+    }
+    // `tmp_name` now holds the verified superseded prior file; `guard` unlinks it.
+    let _ = rustix::fs::fsync(parent_fd);
+    Ok(())
+}
+
+/// Atomically move `target_name` to a private staging name via `renameat_with(NOREPLACE)`,
+/// verify exact bytes and `(dev, ino)` privately, and either unlink the verified file or
+/// restore it with `NOREPLACE` if a concurrent writer modified/replaced it (`H5`).
+#[cfg(unix)]
+fn stage_verify_and_remove(
+    parent_fd: &OwnedFd,
+    target_name: &OsStr,
+    path: &Path,
+    expected: &ExpectedPrior,
+) -> Result<(), BrotError> {
+    let base_name = target_name.to_str().unwrap_or("brot");
+    let mut staged_name = None;
+    for _ in 0..64 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate =
+            OsString::from(format!(".{base_name}.brot-rm-{}-{seq}", std::process::id()));
+        match rustix::fs::renameat_with(
+            parent_fd,
+            target_name,
+            parent_fd,
+            candidate.as_os_str(),
+            rustix::fs::RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => {
+                staged_name = Some(candidate);
+                break;
+            }
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(rustix::io::Errno::NOENT) => {
+                return Err(BrotError::new(
+                    ErrorCode::TargetChanged,
+                    format!("{} was already removed since planning", path.display()),
+                ));
+            }
+            Err(e) => {
+                return Err(BrotError::new(
+                    ErrorCode::Io,
+                    format!("staging {} for removal: {e}", path.display()),
+                ));
+            }
+        }
+    }
+    let Some(stage_name) = staged_name else {
+        return Err(BrotError::new(
+            ErrorCode::Io,
+            format!(
+                "could not allocate removal staging name for {}",
+                path.display()
+            ),
+        ));
+    };
+
+    let staged = read_file_at(parent_fd, stage_name.as_os_str(), path);
+    if let Err(drift_err) = revalidate_prior(path, expected, &staged) {
+        let _ = rustix::fs::renameat_with(
+            parent_fd,
+            stage_name.as_os_str(),
+            parent_fd,
+            target_name,
+            rustix::fs::RenameFlags::NOREPLACE,
+        );
+        let _ = rustix::fs::fsync(parent_fd);
+        return Err(drift_err);
+    }
+
+    rustix::fs::unlinkat(
+        parent_fd,
+        stage_name.as_os_str(),
+        rustix::fs::AtFlags::empty(),
+    )
+    .map_err(|e| BrotError::new(ErrorCode::Io, format!("removing {}: {e}", path.display())))?;
+    let _ = rustix::fs::fsync(parent_fd);
+    Ok(())
 }
 
 /// FD-relative non-blocking bounded UTF-8 read + `(dev, ino)` capture (`H1`, `H5`).
@@ -1401,6 +1561,80 @@ mod tests {
             assert_eq!(sig_err.code, ErrorCode::Terminated);
             assert_eq!(fs::read_to_string(&target).unwrap(), "{\"v\":1}\n");
             drop(held);
+        }
+
+        // H5: Direct atomic RENAME_EXCHANGE rollback & stage-verify-remove rollback
+        // prove zero data loss when an external writer modifies `target` AFTER
+        // the pre-commit check and BEFORE the commit syscall.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let race_target = base.join("race-settings.json");
+            fs::write(&race_target, "{\"concurrent\":\"user-edit\"}\n").unwrap();
+            let parent_fd = open_verified_dir(&base, &port).unwrap();
+            let target_name = OsStr::new("race-settings.json");
+            let (mut tmp_file, tmp_name) =
+                create_private_temp_at(&parent_fd, target_name, &race_target).unwrap();
+            tmp_file.write_all(b"{\"brot\":\"stale-write\"}\n").unwrap();
+            tmp_file.sync_all().unwrap();
+            let tmp_meta = tmp_file.metadata().unwrap();
+            let tmp_id = (tmp_meta.dev(), tmp_meta.ino());
+            drop(tmp_file);
+            let mut guard = DirTempFileGuard::new(&parent_fd, tmp_name.clone());
+            let stale_expected = ExpectedPrior::ExactContent {
+                content: "{\"original\":1}\n".to_owned(),
+                file_id: None,
+            };
+            let ex_err = commit_exchange_existing(
+                &parent_fd,
+                tmp_name.as_os_str(),
+                tmp_id,
+                target_name,
+                &race_target,
+                &stale_expected,
+                &mut guard,
+            )
+            .unwrap_err();
+            drop(guard);
+            assert_eq!(ex_err.code, ErrorCode::TargetChanged);
+            assert_eq!(
+                fs::read_to_string(&race_target).unwrap(),
+                "{\"concurrent\":\"user-edit\"}\n",
+                "RENAME_EXCHANGE rollback must restore concurrent writer's edit intact"
+            );
+            assert!(
+                !base.join(&tmp_name).exists(),
+                "discarded temp file must be cleaned up after rollback"
+            );
+
+            // Stage-verify-remove rollback restores concurrent edit intact on uninstall.
+            let rm_err =
+                stage_verify_and_remove(&parent_fd, target_name, &race_target, &stale_expected)
+                    .unwrap_err();
+            assert_eq!(rm_err.code, ErrorCode::TargetChanged);
+            assert_eq!(
+                fs::read_to_string(&race_target).unwrap(),
+                "{\"concurrent\":\"user-edit\"}\n",
+                "stage_verify_and_remove rollback must restore concurrent writer's edit intact"
+            );
+
+            // Clean exchange succeeds when prior matches and cleans up the superseded file.
+            let FileState::File { content, file_id } = port.read_file(&race_target) else {
+                panic!("expected regular file");
+            };
+            let clean_sig = bitrot_sanitation_core::fakes::FakeSignals::new();
+            port.commit_write(
+                &race_target,
+                &ExpectedPrior::ExactContent { content, file_id },
+                "{\"brot\":\"updated\"}\n",
+                true,
+                &clean_sig,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read_to_string(&race_target).unwrap(),
+                "{\"brot\":\"updated\"}\n"
+            );
         }
 
         let _ = fs::remove_dir_all(&base);

@@ -184,7 +184,7 @@ brot skill install --harness opencode
 brot skill install --skill-only
 ```
 
-**Option B — Marketplace plugin bundle (Hooks + Skill):** Install the plugin from [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill) (`brot skill install` skips detected plugins and Mode C symlinks, and refuses conflicts `BROT503` on foreign files or customized hooks unless explicitly forced; preview with `--dry-run` before switching modes):
+**Option B — Marketplace plugin bundle (Hooks + Skill):** Install the plugin from [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill) (`brot skill install` skips detected plugins and Mode C symlinks, refuses conflicts `BROT503` on foreign files/groups unless `--force` is passed, and always preserves customized Claude Code / Codex hooks even with `--force`; preview with `--dry-run` before switching modes):
 
 ```sh
 # Claude Code
