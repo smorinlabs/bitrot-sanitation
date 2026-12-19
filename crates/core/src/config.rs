@@ -698,10 +698,16 @@ pub struct ParseConfig {
     pub abs_bin_path: bool,
     /// Unwrap `sh -c '...'` / `bash -lc '...'` wrappers (depth <= 4).
     pub shell_wrapper: bool,
-    /// Allow trailing `hint:` lines after `gh pr create` stdout PR URL.
+    /// Allow trailing `hint:` blocks, `gh` upgrade notices, and filter pipes after `gh pr create`.
     pub pr_trailing_hint: bool,
-    /// Carry `cd <dir>` across newlines when `set -e` / `set -euo pipefail` is active.
+    /// Carry `cd <dir>` across newlines when `set -e` / `set -o errexit` is active.
     pub multiline_errexit_cd: bool,
+    /// Propagate same-command literal `NAME=value` assignments into `$NAME` / `${NAME}`.
+    pub static_var_assign: bool,
+    /// Carry `cd <dir>` across `;` and newlines without requiring `set -e`.
+    pub seq_cd: bool,
+    /// Strip transparent wrappers (`env`, `command`, `timeout`, `sudo`) and recover after subshells.
+    pub cmd_wrappers: bool,
 }
 
 impl Default for ParseConfig {
@@ -711,6 +717,9 @@ impl Default for ParseConfig {
             shell_wrapper: true,
             pr_trailing_hint: true,
             multiline_errexit_cd: true,
+            static_var_assign: true,
+            seq_cd: true,
+            cmd_wrappers: true,
         }
     }
 }
@@ -724,6 +733,9 @@ impl ParseConfig {
             shell_wrapper: false,
             pr_trailing_hint: false,
             multiline_errexit_cd: false,
+            static_var_assign: false,
+            seq_cd: false,
+            cmd_wrappers: false,
         }
     }
 
@@ -737,6 +749,9 @@ impl ParseConfig {
             "shell-wrapper" => Some(self.shell_wrapper),
             "pr-trailing-hint" => Some(self.pr_trailing_hint),
             "multiline-errexit-cd" => Some(self.multiline_errexit_cd),
+            "static-var-assign" => Some(self.static_var_assign),
+            "seq-cd" => Some(self.seq_cd),
+            "cmd-wrappers" => Some(self.cmd_wrappers),
             _ => None,
         }
     }
@@ -1410,6 +1425,9 @@ fn apply_recognize(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), B
                         "multiline-errexit-cd" => {
                             config.recognize.parse.multiline_errexit_cd = flag;
                         }
+                        "static-var-assign" => config.recognize.parse.static_var_assign = flag,
+                        "seq-cd" => config.recognize.parse.seq_cd = flag,
+                        "cmd-wrappers" => config.recognize.parse.cmd_wrappers = flag,
                         _ => {}
                     }
                     let canonical_full = format!("{key}.{}", spec.config_key);

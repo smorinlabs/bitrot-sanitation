@@ -35,7 +35,7 @@ use bitrot_sanitation_core::config::{
 };
 use bitrot_sanitation_core::recognize::{
     CommandCall, DeleteCall, DeleteRule, DeleteTarget, recognize_command_with_config,
-    recognize_deletes,
+    recognize_deletes_with_vars,
 };
 use bitrot_sanitation_core::rules;
 use rusqlite::Connection;
@@ -861,11 +861,7 @@ fn delete_target_summary(t: &DeleteTarget) -> (DeleteRule, String, Option<bool>)
             rule,
             ..
         } => (*rule, path.display().to_string(), Some(*recursive)),
-        DeleteTarget::Worktree { path, .. } => (
-            DeleteRule::GitWorktreeRemove,
-            path.display().to_string(),
-            None,
-        ),
+        DeleteTarget::Worktree { path, rule, .. } => (*rule, path.display().to_string(), None),
         DeleteTarget::WorktreePrune { repo_dir } => (
             DeleteRule::GitWorktreePrune,
             repo_dir
@@ -873,9 +869,7 @@ fn delete_target_summary(t: &DeleteTarget) -> (DeleteRule, String, Option<bool>)
                 .map_or_else(String::new, |p| p.display().to_string()),
             None,
         ),
-        DeleteTarget::Branch { ref_name, .. } => {
-            (DeleteRule::GitBranchDelete, ref_name.clone(), None)
-        }
+        DeleteTarget::Branch { ref_name, rule, .. } => (*rule, ref_name.clone(), None),
         DeleteTarget::RemoteBranch {
             remote, ref_name, ..
         } => (
@@ -1000,12 +994,15 @@ fn eval_layer_a_pure_recognizer_and_guard_replay() {
                     .get("cwd")
                     .and_then(Value::as_str)
                     .map(substitute_synthetic);
-                let targets = recognize_deletes(&DeleteCall {
-                    command: &cmd,
-                    cwd: cwd.as_deref().map(Path::new),
-                    home: Some(home),
-                    git_env: false,
-                });
+                let targets = recognize_deletes_with_vars(
+                    &DeleteCall {
+                        command: &cmd,
+                        cwd: cwd.as_deref().map(Path::new),
+                        home: Some(home),
+                        git_env: false,
+                    },
+                    rec_cfg.parse.static_var_assign,
+                );
                 let got: Vec<&str> = targets.iter().map(|t| t.rule().as_str()).collect();
                 let want: Vec<&str> = want_del.iter().filter_map(Value::as_str).collect();
                 assert_eq!(
@@ -1880,9 +1877,12 @@ impl EvalWorld {
         stdout: &str,
         failed: bool,
         codex_synthetic_exit_code: Option<i64>,
+        codex_plain_response: Option<&str>,
         subagent_id: Option<&str>,
         child_session_id: Option<&str>,
         muse_relative_workdir: Option<&str>,
+        muse_tool_name: Option<&str>,
+        muse_bg_running: bool,
         antigravity_omit_cwd: bool,
     ) -> (&'static str, Value, Vec<(String, String)>) {
         let parent_sid = self.current_session_id().to_owned();
@@ -1917,7 +1917,9 @@ impl EvalWorld {
                 (ev, v, env)
             }
             "codex" => {
-                let (rel, resp) = if let Some(code) = codex_synthetic_exit_code {
+                let (rel, resp) = if let Some(plain) = codex_plain_response {
+                    ("codex/PostToolUse.bash-worktree.json", json!(plain))
+                } else if let Some(code) = codex_synthetic_exit_code {
                     (
                         "codex/PostToolUse.bash-worktree.json",
                         json!({"stdout": stdout, "stderr": "failed", "exit_code": code}),
@@ -1948,10 +1950,22 @@ impl EvalWorld {
                 let effective_sid = child_session_id.or(subagent_id).unwrap_or(&parent_sid);
                 v["session_id"] = json!(effective_sid);
                 v["cwd"] = json!(cwd);
+                if let Some(tn) = muse_tool_name {
+                    v["tool_name"] = json!(tn);
+                }
                 v["tool_input"]["command"] = json!(command);
                 v["tool_input"]["workdir"] = json!(muse_relative_workdir.unwrap_or(cwd));
                 if failed {
                     v["error"] = json!("exit 1");
+                } else if muse_bg_running {
+                    let encoded = serde_json::to_string(&json!({
+                        "command": command,
+                        "execution_state": "background_running",
+                        "output": stdout,
+                        "truncated": false
+                    }))
+                    .expect("encode muse bg tool_response");
+                    v["tool_response"] = json!(encoded);
                 } else {
                     // Authentic captured Muse `tool_response` is a JSON-encoded string!
                     let encoded = serde_json::to_string(&json!({
@@ -2056,9 +2070,19 @@ impl EvalWorld {
                 let mut v = fixture_json("codex/documented/PostToolUse.apply-patch.json");
                 v["session_id"] = json!(sid);
                 v["cwd"] = json!(cwd);
-                v["tool_input"]["command"] = json!(format!(
-                    "*** Begin Patch\n*** Add File: {path}\n+hi\n*** End Patch\n"
-                ));
+                if change == "created" {
+                    v["tool_input"]["command"] = json!(format!(
+                        "*** Begin Patch\n*** Add File: {path}\n+hi\n*** End Patch\n"
+                    ));
+                    v["tool_response"] =
+                        json!(format!("Success. Updated the following files:\nA {path}\n"));
+                } else {
+                    v["tool_input"]["command"] = json!(format!(
+                        "*** Begin Patch\n*** Update File: {path}\n@@\n-old\n+hi\n*** End Patch\n"
+                    ));
+                    v["tool_response"] =
+                        json!(format!("Success. Updated the following files:\nM {path}\n"));
+                }
                 ("post-tool-use", v)
             }
             "muse" => {
@@ -2073,7 +2097,9 @@ impl EvalWorld {
             "opencode" => {
                 let mut v = fixture_json("opencode/tool.execute.after.write-create.json");
                 v["sessionID"] = json!(sid);
-                v["input"]["path"] = json!(rel_name);
+                v["directory"] = json!(cwd);
+                v["input"]["path"] = json!(path);
+                v["existedBefore"] = json!(change != "created");
                 ("tool-after", v)
             }
             "antigravity" => {
@@ -2598,9 +2624,15 @@ fn run_scenario_on_harness(doc: &Value, harness: &'static str, score: &mut Harne
                 let codex_synth = step
                     .get("codex_synthetic_exit_code")
                     .and_then(Value::as_i64);
+                let codex_plain = step.get("codex_plain_response").and_then(Value::as_str);
                 let sub_id = step.get("subagent_id").and_then(Value::as_str);
                 let child_id = step.get("child_session_id").and_then(Value::as_str);
                 let muse_rel_wd = step.get("muse_relative_workdir").and_then(Value::as_str);
+                let muse_tool = step.get("muse_tool_name").and_then(Value::as_str);
+                let muse_bg = step
+                    .get("muse_bg_running")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
 
                 let before_objs = w.objects();
                 let (ev, payload, env_owned) = w.build_shell_post_tool(
@@ -2609,9 +2641,12 @@ fn run_scenario_on_harness(doc: &Value, harness: &'static str, score: &mut Harne
                     &stdout_str,
                     failed,
                     codex_synth,
+                    codex_plain,
                     sub_id,
                     child_id,
                     muse_rel_wd,
+                    muse_tool,
+                    muse_bg,
                     agy_omit_cwd,
                 );
                 let bytes = if let Some(exact) = step.get("oversized_bytes").and_then(Value::as_u64)
@@ -2672,6 +2707,250 @@ fn run_scenario_on_harness(doc: &Value, harness: &'static str, score: &mut Harne
                 let after_objs = w.objects();
                 let added: Vec<_> = after_objs[before_objs.len()..].to_vec();
                 verify_added_objects(&ctx, &expect, harness, &added, None, step, score);
+            }
+            "enter-worktree" => {
+                assert_eq!(harness, "claude-code", "enter-worktree is Claude-specific");
+                if let Some(ops) = step.get("fixture_ops").and_then(Value::as_array) {
+                    w.apply_fixture_ops(ops);
+                }
+                let wt_path = w.substitute(step["worktree_path"].as_str().expect("worktree_path"));
+                let wt_branch = step.get("worktree_branch").and_then(Value::as_str);
+                let cwd = step
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(|c| w.substitute(c))
+                    .unwrap_or_else(|| w.repo.to_string_lossy().into_owned());
+                let sid_val = w.current_session_id().to_owned();
+                let payload = json!({
+                    "session_id": sid_val,
+                    "hook_event_name": "PostToolUse",
+                    "cwd": cwd,
+                    "tool_name": "EnterWorktree",
+                    "tool_input": {},
+                    "tool_response": {
+                        "worktreePath": wt_path,
+                        "worktreeBranch": wt_branch,
+                    }
+                });
+                let before_objs = w.objects();
+                let bytes = serde_json::to_vec(&payload).expect("json");
+                let want_out = expected_outcome_for(&expect, harness, "ok");
+                let _ = w.run_hook_verified("post-tool-use", &bytes, &[], &want_out, &ctx);
+                let after_objs = w.objects();
+                let added: Vec<_> = after_objs[before_objs.len()..].to_vec();
+                verify_added_objects(&ctx, &expect, harness, &added, None, step, score);
+            }
+            "exit-worktree" => {
+                assert_eq!(harness, "claude-code", "exit-worktree is Claude-specific");
+                let action = step["action"].as_str().expect("action");
+                let wt_path = w.substitute(step["worktree_path"].as_str().expect("worktree_path"));
+                let cwd = step
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(|c| w.substitute(c))
+                    .unwrap_or_else(|| wt_path.clone());
+                let sid_val = w.current_session_id().to_owned();
+                let payload = json!({
+                    "session_id": sid_val,
+                    "hook_event_name": "PreToolUse",
+                    "cwd": cwd,
+                    "tool_name": "ExitWorktree",
+                    "tool_input": {
+                        "action": action,
+                        "worktreePath": wt_path,
+                    }
+                });
+                let bytes = serde_json::to_vec(&payload).expect("json");
+                let want_out = expected_outcome_for(&expect, harness, "ok");
+                let stdout = w.run_hook_verified("pre-tool", &bytes, &[], &want_out, &ctx);
+                let (decision, msg) = parse_pre_tool_decision(harness, &stdout);
+                if let Some(want_dec) = expect.get("pre_tool_decision").and_then(Value::as_str) {
+                    assert_eq!(
+                        decision, want_dec,
+                        "{ctx}: exit-worktree decision mismatch; stdout={stdout}"
+                    );
+                }
+                if let Some(rule_ids) = expect.get("pre_tool_rule_ids").and_then(Value::as_array) {
+                    for rid in rule_ids {
+                        let r = rid.as_str().expect("rule_id");
+                        assert!(
+                            msg.contains(r),
+                            "{ctx}: guard message missing '{r}'; msg={msg}"
+                        );
+                        if let Some(spec) = rules::find_rule(r) {
+                            assert!(
+                                msg.contains(spec.code),
+                                "{ctx}: guard message missing code '{}'; msg={msg}",
+                                spec.code
+                            );
+                        }
+                    }
+                }
+                if decision == "block" {
+                    score.guards_blocked += 1;
+                    score.record_verifies(step, "blocked");
+                }
+            }
+            "mcp-pr-create" => {
+                assert_eq!(harness, "codex", "mcp-pr-create is Codex-specific");
+                let owner = step["owner"].as_str().expect("owner");
+                let repo_slug = step["repo"].as_str().expect("repo");
+                let number = step["number"].as_u64().expect("number");
+                let url = step["url"].as_str().expect("url");
+                let cwd = step
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(|c| w.substitute(c))
+                    .unwrap_or_else(|| w.repo.to_string_lossy().into_owned());
+                let sid_val = w.current_session_id().to_owned();
+                let payload = json!({
+                    "session_id": sid_val,
+                    "hook_event_name": "PostToolUse",
+                    "cwd": cwd,
+                    "tool_name": "mcp__codex_apps__github_create_pull_request",
+                    "tool_input": { "owner": owner, "repo": repo_slug, "title": "feat: mcp" },
+                    "tool_response": { "number": number, "html_url": url }
+                });
+                let before_objs = w.objects();
+                let bytes = serde_json::to_vec(&payload).expect("json");
+                let want_out = expected_outcome_for(&expect, harness, "ok");
+                let _ = w.run_hook_verified("post-tool-use", &bytes, &[], &want_out, &ctx);
+                let after_objs = w.objects();
+                let added: Vec<_> = after_objs[before_objs.len()..].to_vec();
+                verify_added_objects(&ctx, &expect, harness, &added, None, step, score);
+            }
+            "mcp-pr-close" => {
+                assert_eq!(harness, "codex", "mcp-pr-close is Codex-specific");
+                let owner = step["owner"].as_str().expect("owner");
+                let repo_slug = step["repo"].as_str().expect("repo");
+                let number = step["number"].as_u64().expect("number");
+                let state = step
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("closed");
+                let cwd = step
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(|c| w.substitute(c))
+                    .unwrap_or_else(|| w.repo.to_string_lossy().into_owned());
+                let sid_val = w.current_session_id().to_owned();
+                let payload = json!({
+                    "session_id": sid_val,
+                    "hook_event_name": "PreToolUse",
+                    "cwd": cwd,
+                    "tool_name": "mcp__codex_apps__github_update_pull_request",
+                    "tool_input": {
+                        "owner": owner,
+                        "repo": repo_slug,
+                        "pull_number": number,
+                        "state": state
+                    }
+                });
+                let bytes = serde_json::to_vec(&payload).expect("json");
+                let want_out = expected_outcome_for(&expect, harness, "ok");
+                let stdout = w.run_hook_verified("pre-tool", &bytes, &[], &want_out, &ctx);
+                let (decision, msg) = parse_pre_tool_decision(harness, &stdout);
+                if let Some(want_dec) = expect.get("pre_tool_decision").and_then(Value::as_str) {
+                    assert_eq!(
+                        decision, want_dec,
+                        "{ctx}: mcp-pr-close decision mismatch; stdout={stdout}"
+                    );
+                }
+                if let Some(rule_ids) = expect.get("pre_tool_rule_ids").and_then(Value::as_array) {
+                    for rid in rule_ids {
+                        let r = rid.as_str().expect("rule_id");
+                        assert!(
+                            msg.contains(r),
+                            "{ctx}: guard message missing '{r}'; msg={msg}"
+                        );
+                        if let Some(spec) = rules::find_rule(r) {
+                            assert!(
+                                msg.contains(spec.code),
+                                "{ctx}: guard message missing code '{}'; msg={msg}",
+                                spec.code
+                            );
+                        }
+                    }
+                }
+                if decision == "block" {
+                    score.guards_blocked += 1;
+                    score.record_verifies(step, "blocked");
+                }
+            }
+            "patch-delete" => {
+                assert_eq!(harness, "codex", "patch-delete is Codex-specific");
+                let path = w.substitute(step["path"].as_str().expect("path"));
+                let cwd = step
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(|c| w.substitute(c))
+                    .unwrap_or_else(|| w.repo.to_string_lossy().into_owned());
+                let sid_val = w.current_session_id().to_owned();
+                let payload = json!({
+                    "session_id": sid_val,
+                    "hook_event_name": "PreToolUse",
+                    "cwd": cwd,
+                    "tool_name": "apply_patch",
+                    "tool_input": {
+                        "command": format!("*** Begin Patch\n*** Delete File: {path}\n*** End Patch\n")
+                    }
+                });
+                let bytes = serde_json::to_vec(&payload).expect("json");
+                let want_out = expected_outcome_for(&expect, harness, "ok");
+                let stdout = w.run_hook_verified("pre-tool", &bytes, &[], &want_out, &ctx);
+                let (decision, msg) = parse_pre_tool_decision(harness, &stdout);
+                if let Some(want_dec) = expect.get("pre_tool_decision").and_then(Value::as_str) {
+                    assert_eq!(
+                        decision, want_dec,
+                        "{ctx}: patch-delete decision mismatch; stdout={stdout}"
+                    );
+                }
+                if let Some(rule_ids) = expect.get("pre_tool_rule_ids").and_then(Value::as_array) {
+                    for rid in rule_ids {
+                        let r = rid.as_str().expect("rule_id");
+                        assert!(
+                            msg.contains(r),
+                            "{ctx}: guard message missing '{r}'; msg={msg}"
+                        );
+                        if let Some(spec) = rules::find_rule(r) {
+                            assert!(
+                                msg.contains(spec.code),
+                                "{ctx}: guard message missing code '{}'; msg={msg}",
+                                spec.code
+                            );
+                        }
+                    }
+                }
+                if decision == "block" {
+                    score.guards_blocked += 1;
+                    score.record_verifies(step, "blocked");
+                }
+            }
+            "location-shutdown" => {
+                assert_eq!(
+                    harness, "opencode",
+                    "location-shutdown is OpenCode-specific"
+                );
+                let sid_val = w.current_session_id().to_owned();
+                let payload = json!({
+                    "sessionID": sid_val,
+                    "directory": w.repo.to_string_lossy(),
+                });
+                let bytes = serde_json::to_vec(&payload).expect("json");
+                let want_out = expected_outcome_for(&expect, harness, "ok");
+                let _ = w.run_hook_verified("location-shutdown", &bytes, &[], &want_out, &ctx);
+                if let Some(want_live) = expect
+                    .get("session_liveness_by_harness")
+                    .and_then(|m| m.get(harness))
+                    .and_then(Value::as_str)
+                {
+                    assert_eq!(
+                        w.session_liveness(&sid_val).as_deref(),
+                        Some(want_live),
+                        "{ctx}: session liveness mismatch"
+                    );
+                }
+                score.record_verifies(step, "verified");
             }
             "brot-cli" => {
                 if let Some(ops) = step.get("fixture_ops").and_then(Value::as_array) {
@@ -2817,7 +3096,7 @@ fn run_scenario_on_harness(doc: &Value, harness: &'static str, score: &mut Harne
                 }
                 if step.get("verifies").is_some() {
                     score.cleanup_proofs_verified += 1;
-                    let verdict = if matches!(harness, "codex" | "muse" | "opencode")
+                    let verdict = if harness == "muse"
                         && sid == "reg-06-file-write-quarantine-blocker-and-exclusions"
                     {
                         "cli-cleanup-only"
@@ -2946,6 +3225,7 @@ fn verify_added_objects(
             score.record_verifies(step, "suppressed");
         } else if step.get("oversized_bytes").is_some()
             || step.get("muse_relative_workdir").is_some()
+            || step.get("codex_plain_response").is_some()
         {
             score.record_verifies(step, "verified");
         } else {
@@ -2983,7 +3263,14 @@ fn run_layer_b_for_harness(harness: &'static str) {
         if want == "unsupported-by-harness"
             && matches!(
                 cap.id.as_str(),
-                "CAP-LIFE-SUBAGENT" | "CAP-LIFE-POST-COMPACT" | "CAP-BOUNDARY-FILE-EXCLUSIONS"
+                "CAP-LIFE-SUBAGENT"
+                    | "CAP-LIFE-POST-COMPACT"
+                    | "CAP-BOUNDARY-FILE-EXCLUSIONS"
+                    | "CAP-CAPTURE-HARNESS-WORKTREE"
+                    | "CAP-CAPTURE-MCP-PR"
+                    | "CAP-GUARD-HARNESS-WORKTREE-REMOVE"
+                    | "CAP-GUARD-MCP-PR-CLOSE"
+                    | "CAP-GUARD-PATCH-DELETE"
             )
         {
             continue;
@@ -3004,12 +3291,12 @@ fn run_layer_b_for_harness(harness: &'static str) {
     );
 
     assert_eq!(
-        score.regression_sims, 18,
-        "expected 18 regression sims on {harness}"
+        score.regression_sims, 20,
+        "expected 20 regression sims on {harness}"
     );
     assert_eq!(
-        score.holdout_sims, 5,
-        "expected 5 holdout sims on {harness}"
+        score.holdout_sims, 6,
+        "expected 6 holdout sims on {harness}"
     );
     assert!(score.captures_verified >= 18, "captures={score:?}");
     assert!(score.guards_blocked >= 10, "guards_blocked={score:?}");

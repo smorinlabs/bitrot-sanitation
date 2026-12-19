@@ -325,7 +325,7 @@ fn git_checkout_and_switch_forms_that_create_nothing() {
         "git checkout -- file",
         "git checkout -b feat -- file",
         "git checkout -b feat a b",
-        "git checkout -qb feat",
+        "git checkout -qB feat",
         "git checkout -b a -b b",
         "git switch main",
         "git switch -C feat",
@@ -2041,6 +2041,7 @@ fn p24_ts01_pure_shell_raw_delete_detector() {
         vec![DeleteTarget::Worktree {
             path: PathBuf::from("/r/wt-fix"),
             cwd: Some(PathBuf::from("/r/demo")),
+            rule: crate::recognize::DeleteRule::GitWorktreeRemove,
         }]
     );
     assert_eq!(
@@ -2048,6 +2049,7 @@ fn p24_ts01_pure_shell_raw_delete_detector() {
         vec![DeleteTarget::Worktree {
             path: PathBuf::from("/r/other/wt/x-fix"),
             cwd: Some(PathBuf::from("/r/other")),
+            rule: crate::recognize::DeleteRule::GitWorktreeRemove,
         }]
     );
 
@@ -2058,6 +2060,7 @@ fn p24_ts01_pure_shell_raw_delete_detector() {
             ref_name: "refs/heads/feat/one".to_owned(),
             short_name: "feat/one".to_owned(),
             repo_dir: Some(PathBuf::from("/r/demo")),
+            rule: crate::recognize::DeleteRule::GitBranchDelete,
         }]
     );
     assert_eq!(
@@ -2067,11 +2070,13 @@ fn p24_ts01_pure_shell_raw_delete_detector() {
                 ref_name: "refs/heads/b1".to_owned(),
                 short_name: "b1".to_owned(),
                 repo_dir: Some(PathBuf::from("/r/other")),
+                rule: crate::recognize::DeleteRule::GitBranchDelete,
             },
             DeleteTarget::Branch {
                 ref_name: "refs/heads/b2".to_owned(),
                 short_name: "b2".to_owned(),
                 repo_dir: Some(PathBuf::from("/r/other")),
+                rule: crate::recognize::DeleteRule::GitBranchDelete,
             },
         ]
     );
@@ -2081,6 +2086,7 @@ fn p24_ts01_pure_shell_raw_delete_detector() {
             ref_name: "refs/heads/old-branch".to_owned(),
             short_name: "old-branch".to_owned(),
             repo_dir: Some(PathBuf::from("/r/demo")),
+            rule: crate::recognize::DeleteRule::GitBranchDelete,
         }]
     );
 
@@ -2503,4 +2509,298 @@ fn parse_rules_and_opt_in_capture_rules_respect_config() {
         "redirected bash -c wrapper must not receive outer stdout: {:?}",
         redir_wrapper.candidates
     );
+}
+
+#[test]
+fn pr2_parsers_pr_collapse_wrappers_and_script_delete_guards() {
+    use super::delete::{DeleteCall, DeleteRule, recognize_deletes_with_vars};
+    use crate::config::{ParseConfig, RecognizeConfig};
+    use crate::rules::CaptureRuleAction;
+
+    let def = RecognizeConfig::default();
+
+    // 1. P103: full multiline indented gh 2.105+ hint block + 3-line gh upgrade notice + filter pipe.
+    let pr_stdout = "\
+https://github.com/acme/web-app/pull/64
+hint: if you need to wait for checks to finish, run:
+    gh event listen --resource https://github.com/acme/web-app/pull/64
+  - press Ctrl+C to stop listening
+A new release of gh is available: 2.107.0 → 2.108.0
+To upgrade, run: brew upgrade gh
+https://github.com/cli/cli/releases/tag/v2.108.0
+";
+    let pr_pipe = recognize_command_with_config(
+        &CommandCall {
+            command: "gh pr create --fill 2>&1 | tail -n 1",
+            cwd: Some(Path::new("/r/demo")),
+            stdout: Some(pr_stdout),
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &def,
+    );
+    assert_eq!(pr_pipe.candidates.len(), 1);
+    assert_eq!(pr_pipe.candidates[0].rule, Rule::GhPrCreate);
+    assert_eq!(
+        pr_pipe.candidates[0].raw.input,
+        "https://github.com/acme/web-app/pull/64"
+    );
+
+    // Non-read-only pipe or trailing non-hint text must still be rejected.
+    let pr_bad_pipe = recognize_command_with_config(
+        &CommandCall {
+            command: "gh pr create --fill | xargs echo",
+            cwd: Some(Path::new("/r/demo")),
+            stdout: Some("https://github.com/acme/web-app/pull/64\n"),
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &def,
+    );
+    assert!(pr_bad_pipe.candidates.is_empty());
+
+    // 2. C202: gh api POST repos/<o>/<r>/pulls (JSON and --jq plain text) vs GET/PATCH.
+    let api_post = recognize_command_with_config(
+        &CommandCall {
+            command: "gh api repos/acme/web-app/pulls -f title=hi -f head=feat/a -f base=main",
+            cwd: Some(Path::new("/r/demo")),
+            stdout: Some(r#"{"number":12,"html_url":"https://github.com/acme/web-app/pull/12"}"#),
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &def,
+    );
+    assert_eq!(api_post.candidates.len(), 1);
+    assert_eq!(api_post.candidates[0].rule, Rule::GhApiPrCreate);
+    let api_get = recognize_command_with_config(
+        &CommandCall {
+            command: "gh api repos/acme/web-app/pulls",
+            cwd: Some(Path::new("/r/demo")),
+            stdout: Some(r#"{"html_url":"https://github.com/acme/web-app/pull/12"}"#),
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &def,
+    );
+    assert!(api_get.candidates.is_empty());
+
+    // 3. P104 set -o errexit / set +o errexit with seq_cd = false.
+    let mut errexit_only = RecognizeConfig::default();
+    errexit_only.parse.seq_cd = false;
+    let on_res = recognize_command_with_config(
+        &CommandCall {
+            command: "set -o errexit\ncd /r/demo\ngit branch feat/eo",
+            cwd: Some(Path::new("/Users/dev")),
+            stdout: None,
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &errexit_only,
+    );
+    assert_eq!(on_res.candidates.len(), 1);
+    let cleared_res = recognize_command_with_config(
+        &CommandCall {
+            command: "set -o errexit\nset +o errexit\ncd /r/demo\ngit branch feat/eo-off",
+            cwd: Some(Path::new("/Users/dev")),
+            stdout: None,
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &errexit_only,
+    );
+    assert!(cleared_res.candidates.is_empty());
+
+    // 4. P105 dynamic reassignment invalidates prior static literal.
+    let inv = recognize_command_with_config(
+        &CommandCall {
+            command: "WT=/tmp/ok\nWT=$(mktemp -d)\ngit -C /r/demo worktree add \"$WT\" main",
+            cwd: Some(Path::new("/Users/dev")),
+            stdout: None,
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &def,
+    );
+    assert!(inv.candidates.is_empty());
+
+    // 5. P107 env -C and GIT_DIR exclusion + clustered flags (`-qb`) + dynamic start-point.
+    let wrapped = recognize_command_with_config(
+        &CommandCall {
+            command: "( true ) && env -C /r/demo git worktree add --detach /tmp/wt-1 \"$BASE\"",
+            cwd: Some(Path::new("/Users/dev")),
+            stdout: None,
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &def,
+    );
+    assert_eq!(wrapped.candidates.len(), 1);
+    assert_eq!(wrapped.candidates[0].rule, Rule::GitWorktreeAdd);
+    let git_dir_env = recognize_command_with_config(
+        &CommandCall {
+            command: "env GIT_DIR=/other/.git git branch feat/nope",
+            cwd: Some(Path::new("/r/demo")),
+            stdout: None,
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &def,
+    );
+    assert!(git_dir_env.candidates.is_empty());
+
+    // 6. C107 gh repo clone + C302 mktemp -d when opted in.
+    let mut opt = RecognizeConfig {
+        parse: ParseConfig::default(),
+        ..RecognizeConfig::default()
+    };
+    opt.rules
+        .insert("git-clone".to_owned(), CaptureRuleAction::On);
+    opt.rules
+        .insert("shell-file-create".to_owned(), CaptureRuleAction::On);
+    let gh_clone = recognize_command_with_config(
+        &CommandCall {
+            command: "gh repo clone acme/cli-kit /tmp/ck -- --depth 1",
+            cwd: Some(Path::new("/Users/dev")),
+            stdout: None,
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &opt,
+    );
+    assert_eq!(gh_clone.candidates.len(), 1);
+    assert_eq!(gh_clone.candidates[0].rule, Rule::GitClone);
+    let mkd = recognize_command_with_config(
+        &CommandCall {
+            command: "mktemp -d /tmp/stage.XXXXXX",
+            cwd: Some(Path::new("/Users/dev")),
+            stdout: Some("/tmp/stage.a1b2c3\n"),
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &opt,
+    );
+    assert_eq!(mkd.candidates.len(), 1);
+    assert_eq!(mkd.candidates[0].type_key, "directory");
+    assert_eq!(mkd.candidates[0].rule, Rule::ShellFileCreate);
+
+    // 7. G305 script-delete: deduped shutil.rmtree, Path var binding, Node fs.rmSync, and string-literal false positives.
+    let py_var = recognize_deletes_with_vars(
+        &DeleteCall {
+            command: "python3 -c 'from pathlib import Path; p = Path(\"/tmp/a.txt\"); p.unlink()'",
+            cwd: Some(Path::new("/Users/dev")),
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        true,
+    );
+    assert_eq!(py_var.len(), 1);
+    assert_eq!(py_var[0].rule(), DeleteRule::ScriptDelete);
+
+    let py_heredoc = recognize_deletes_with_vars(
+        &DeleteCall {
+            command: "python3 - <<'PY'\nimport shutil\nshutil.rmtree('/tmp/wt')\nPY",
+            cwd: Some(Path::new("/Users/dev")),
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        true,
+    );
+    assert_eq!(
+        py_heredoc.len(),
+        1,
+        "must not duplicate shutil.rmtree vs rmtree"
+    );
+    assert_eq!(py_heredoc[0].rule(), DeleteRule::ScriptDelete);
+
+    // Quoted deletion syntax inside print(...) must NOT trigger false positives!
+    for benign in [
+        "python3 -c 'print(\"shutil.rmtree(\\\"/tmp/a\\\")\")'",
+        "python3 -c \"print('os.remove(\\\"/tmp/a\\\")')\"",
+        "node -e 'console.log(\"fs.rmSync(\\\"/tmp/a\\\")\")'",
+    ] {
+        let hits = recognize_deletes_with_vars(
+            &DeleteCall {
+                command: benign,
+                cwd: Some(Path::new("/Users/dev")),
+                home: Some(Path::new("/Users/dev")),
+                git_env: false,
+            },
+            true,
+        );
+        assert!(hits.is_empty(), "false positive on {benign}: {hits:?}");
+    }
+}
+
+#[test]
+fn pr2_filter_excludes_scratchpad_clone_repos_but_keeps_real_repo_worktrees_in_scratchpads() {
+    use super::filter::{Exclusions, filter_candidates};
+
+    let fs = FakeFs::new();
+    let git = FakeGit::new();
+
+    // 1. Disposable clone repo inside OpenCode's `$TMPDIR/opencode` scratchpad.
+    let oc_repo = PathBuf::from("/private/var/folders/aa/bb/T/opencode/clone");
+    let oc_git = oc_repo.join(".git");
+    fs.dir(&oc_repo).dir(&oc_git);
+    git.repo(FakeRepo {
+        common_dir: oc_git,
+        worktrees: vec![oc_repo.clone()],
+        remotes: Default::default(),
+        refs: ["refs/heads/feat/temp".to_owned()].into(),
+    });
+
+    // 2. Real-repo linked worktree whose checkout directory happens to live under `/tmp/claude-501/...`
+    //    while its `common_dir` is the real `/Users/dev/src/app/.git`!
+    let real_repo = PathBuf::from("/Users/dev/src/app");
+    let real_git = real_repo.join(".git");
+    let wt_in_scratch = PathBuf::from("/tmp/claude-501/task/wt-real");
+    let wt_admin = real_git.join("worktrees/wt-real");
+    fs.dir(&real_repo)
+        .dir(&real_git)
+        .dir(&wt_in_scratch)
+        .file(wt_in_scratch.join(".git"))
+        .dir(&wt_admin);
+    git.repo(FakeRepo {
+        common_dir: real_git,
+        worktrees: vec![real_repo.clone(), wt_in_scratch.clone()],
+        remotes: Default::default(),
+        refs: ["refs/heads/main".to_owned()].into(),
+    });
+
+    let ports = Ports { fs: &fs, git: &git };
+    let excl = Exclusions::new(Some(Path::new("/Users/dev")), &[]);
+    let out = filter_candidates(
+        vec![
+            Candidate {
+                type_key: "branch",
+                raw: RawLocator::with_cwd("refs/heads/feat/temp", Some(oc_repo)),
+                rule: Rule::GitBranch,
+            },
+            Candidate {
+                type_key: "worktree",
+                raw: RawLocator::with_cwd(
+                    wt_in_scratch.to_string_lossy().into_owned(),
+                    Some(real_repo),
+                ),
+                rule: Rule::GitWorktreeAdd,
+            },
+        ],
+        &builtin_registry(),
+        &ports,
+        &excl,
+    );
+    assert_eq!(out.accepted.len(), 1);
+    assert_eq!(out.accepted[0].candidate.type_key, "worktree");
+    assert_eq!(out.rejected.len(), 1);
 }

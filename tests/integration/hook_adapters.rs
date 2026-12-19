@@ -531,8 +531,10 @@ fn codex_fixtures() {
         );
     }
     assert!(matches!(
-        ignored(&c, "documented/PostToolUse.apply-patch.json"),
-        IgnoreReason::UntrackedTool(t) if t == "apply_patch"
+        &event(&c, "documented/PostToolUse.apply-patch.json").kind,
+        EventKind::ToolUsed {
+            tool: ToolUse::FileWrites { writes }
+        } if writes.len() == 1
     ));
     // P17 interactive capture: /clear starts a new ID with source clear and
     // sends no SessionEnd for the old session; the new one ends on quit.

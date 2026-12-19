@@ -46,6 +46,7 @@ fn the_opencode_fork_parent_is_read_from_session_v2_only() {
     drop(conn);
     let records = HarnessRecords {
         opencode_db: Some(db.clone()),
+        ..HarnessRecords::default()
     };
     let fork = |h, id| records.forked_from(h, id).unwrap();
     assert_eq!(
@@ -63,6 +64,7 @@ fn the_opencode_fork_parent_is_read_from_session_v2_only() {
 
     let missing = HarnessRecords {
         opencode_db: Some(dir.join("absent.db")),
+        ..HarnessRecords::default()
     };
     assert_eq!(
         missing.forked_from(Harness::OpenCode, "ses_FORK").unwrap(),
@@ -76,6 +78,7 @@ fn the_opencode_fork_parent_is_read_from_session_v2_only() {
         .unwrap();
     let wrong = HarnessRecords {
         opencode_db: Some(other),
+        ..HarnessRecords::default()
     };
     assert!(wrong.forked_from(Harness::OpenCode, "ses_FORK").is_err());
 }

@@ -27,18 +27,20 @@ use super::event::{EventKind, FileChange, HookEvent, IgnoreReason, Ignored, Pars
 use super::json::{self, path_at, required, str_at};
 use super::{HookEnv, MAX_NAME, bounded};
 use crate::error::BrotError;
-use crate::model::Harness;
+use crate::model::{Harness, StartSource};
 
 /// Parse one Muse payload.
 ///
 /// # Errors
 /// `BROT201` for invalid JSON or a missing required field.
 pub fn parse(event: &str, payload: &[u8], env: &HookEnv) -> Result<Parsed, BrotError> {
-    if !EVENTS.contains(&event) {
+    if !EVENTS.contains(&event) && event != "session-fork" {
         return Ok(Ignored::parsed(IgnoreReason::UnknownEvent));
     }
     let v = json::object(payload)?;
-    json::check_event_name(&v, event)?;
+    if event != "session-fork" {
+        json::check_event_name(&v, event)?;
+    }
     let own = json::required_id(&v, "/session_id")?;
     // The environment is not the payload: an unusable value is absent.
     let root = env
@@ -52,7 +54,19 @@ pub fn parse(event: &str, payload: &[u8], env: &HookEnv) -> Result<Parsed, BrotE
             None,
             EventKind::SessionStart {
                 source: json::start_source(str_at(&v, "/source")),
-                forked_from: None,
+                forked_from: json::opt_id(&v, "/fork_source_session_id")?
+                    .or(json::opt_id(&v, "/parent_session_id")?),
+                cleared_from: None,
+            },
+        ),
+        "session-fork" => (
+            own,
+            None,
+            EventKind::SessionStart {
+                source: StartSource::Fork,
+                forked_from: json::opt_id(&v, "/source_session_id")?
+                    .or(json::opt_id(&v, "/parent_session_id")?)
+                    .or(json::opt_id(&v, "/fork_source_session_id")?),
                 cleared_from: None,
             },
         ),
@@ -80,9 +94,13 @@ pub fn parse(event: &str, payload: &[u8], env: &HookEnv) -> Result<Parsed, BrotE
         }
         "subagent-start" | "subagent-stop" => {
             let id = str_at(&v, "/subagent_id").unwrap_or_default();
-            if id.ends_with("-reminder") {
+            let is_reminder = id.ends_with("-reminder")
+                || str_at(&v, "/subagent_type").is_some_and(|t| t.eq_ignore_ascii_case("reminder"))
+                || v.pointer("/is_reminder") == Some(&Value::Bool(true));
+            if is_reminder {
                 return Ok(Ignored::parsed(IgnoreReason::ReminderObserver(bounded(
-                    id, MAX_NAME,
+                    if id.is_empty() { "reminder" } else { id },
+                    MAX_NAME,
                 ))));
             }
             let child = json::opt_id(&v, "/child_session_id")?.unwrap_or(own);
@@ -126,7 +144,7 @@ fn pre_tool(
     cwd: Option<&Path>,
 ) -> Result<(String, Option<std::path::PathBuf>), IgnoreReason> {
     let name = json::tool_name(v, "/tool_name")?;
-    if name != "bash" {
+    if !matches!(name.as_str(), "bash" | "shell") {
         return Err(IgnoreReason::UntrackedTool(name));
     }
     let command = json::command(v, "/tool_input/command")?;
@@ -147,7 +165,7 @@ fn tool(
         Err(reason) => return Ok(Err(reason)),
     };
     Ok(match name.as_str() {
-        "bash" => {
+        "bash" | "shell" => {
             let command = match json::command(v, "/tool_input/command") {
                 Ok(c) => c,
                 Err(reason) => return Ok(Err(reason)),
@@ -157,6 +175,13 @@ fn tool(
                 .as_ref()
                 .and_then(|r| r.get("exit_code"))
                 .and_then(Value::as_i64);
+            // Muse managed-bash yields `execution_state: "background_running"`
+            // without an `exit_code` yet; treat as non-failed so disk verification
+            // in `filter_candidates` decides cleanly.
+            let bg_running = !failed
+                && exit.is_none()
+                && result.as_ref().and_then(|r| str_at(r, "/execution_state"))
+                    == Some("background_running");
             Ok(ToolUse::Shell {
                 command,
                 // A relative `workdir` is unknown (design §10.3), never the
@@ -165,7 +190,7 @@ fn tool(
                     Some(_) => path_at(v, "/tool_input/workdir"),
                     None => cwd.map(Path::to_path_buf),
                 },
-                failed: failed || exit != Some(0),
+                failed: failed || (!bg_running && exit != Some(0)),
                 output: result
                     .as_ref()
                     .and_then(|r| str_at(r, "/output"))

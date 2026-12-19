@@ -14,9 +14,10 @@
 //! comments, heredoc bodies, `command -v rm`, etc.) produce no targets so the
 //! pre-tool hook takes the zero-spawn fast path.
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-use super::lex::{self, Op, SimpleCommand, Word};
+use super::lex::{self, MAX_STATIC_VARS, Op, SimpleCommand, Word};
 use super::{MAX_COMMAND_BYTES, MAX_SIMPLE_COMMANDS};
 use crate::types::canonical_pr_url;
 
@@ -85,14 +86,26 @@ pub enum DeleteRule {
     GitWorktreePrune,
     /// `git branch -d` / `-D` / `--delete`.
     GitBranchDelete,
+    /// `git update-ref -d refs/heads/<branch>`.
+    GitUpdateRefDelete,
     /// `git push <remote> --delete <branch>` or `:<branch>`.
     GitPushDelete,
+    /// Claude Code built-in `ExitWorktree` (`action: "remove"`).
+    HarnessWorktreeRemove,
     /// `gh pr close`.
     GhPrClose,
     /// `gh pr merge ... --delete-branch`.
     GhPrMergeDeleteBranch,
     /// `gh api -X DELETE repos/<o>/<r>/git/refs/heads/<branch>`.
     GhApiDeleteRef,
+    /// `gh api -X PATCH repos/<o>/<r>/pulls/<n> -f state=closed`.
+    GhApiPrClose,
+    /// Codex `mcp__codex_apps__github_update_pull_request` (`state: "closed"`).
+    McpPrClose,
+    /// Inline Python/Node script deleting literal paths (`shutil.rmtree`, `Path.unlink`, `fs.rmSync`).
+    ScriptDelete,
+    /// Codex `apply_patch` deleting files (`*** Delete File:`).
+    PatchDelete,
 }
 
 impl DeleteRule {
@@ -106,10 +119,16 @@ impl DeleteRule {
             DeleteRule::GitWorktreeRemove => "git-worktree-remove",
             DeleteRule::GitWorktreePrune => "git-worktree-prune",
             DeleteRule::GitBranchDelete => "git-branch-delete",
+            DeleteRule::GitUpdateRefDelete => "git-update-ref-delete",
             DeleteRule::GitPushDelete => "git-push-delete",
+            DeleteRule::HarnessWorktreeRemove => "harness-worktree-remove",
             DeleteRule::GhPrClose => "gh-pr-close",
             DeleteRule::GhPrMergeDeleteBranch => "gh-pr-merge-delete-branch",
             DeleteRule::GhApiDeleteRef => "gh-api-delete-ref",
+            DeleteRule::GhApiPrClose => "gh-api-pr-close",
+            DeleteRule::McpPrClose => "mcp-pr-close",
+            DeleteRule::ScriptDelete => "script-delete",
+            DeleteRule::PatchDelete => "patch-delete",
         }
     }
 
@@ -123,42 +142,50 @@ impl DeleteRule {
             DeleteRule::GitWorktreeRemove => "guard.git-worktree-remove",
             DeleteRule::GitWorktreePrune => "guard.git-worktree-prune",
             DeleteRule::GitBranchDelete => "guard.git-branch-delete",
+            DeleteRule::GitUpdateRefDelete => "guard.git-update-ref-delete",
             DeleteRule::GitPushDelete => "guard.git-push-delete",
+            DeleteRule::HarnessWorktreeRemove => "guard.harness-worktree-remove",
             DeleteRule::GhPrClose => "guard.gh-pr-close",
             DeleteRule::GhPrMergeDeleteBranch => "guard.gh-pr-merge-delete-branch",
             DeleteRule::GhApiDeleteRef => "guard.gh-api-delete-ref",
+            DeleteRule::GhApiPrClose => "guard.gh-api-pr-close",
+            DeleteRule::McpPrClose => "guard.mcp-pr-close",
+            DeleteRule::ScriptDelete => "guard.script-delete",
+            DeleteRule::PatchDelete => "guard.patch-delete",
         }
     }
 }
 
-/// One destructive target parsed purely from a shell command line.
+/// One destructive target parsed purely from a shell command line or tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeleteTarget {
-    /// A filesystem path targeted by `rm`, `rmdir`, `unlink`, `trash`, `mv ... ~/.Trash`, or `find ... -delete`.
+    /// A filesystem path targeted by `rm`, `rmdir`, `unlink`, `trash`, `mv ... ~/.Trash`, `find ... -delete/-exec rm`, inline scripts, or `apply_patch`.
     Path {
         /// Lexically normalized path (absolute when `cwd` was known or the
         /// operand was absolute).
         path: PathBuf,
         /// Effective working directory when the command runs.
         cwd: Option<PathBuf>,
-        /// Whether recursive deletion applies (`-r`/`-R`/`--recursive`, `trash`, `find -delete`).
+        /// Whether recursive deletion applies (`-r`/`-R`/`--recursive`, `trash`, `find -delete`, `shutil.rmtree`).
         recursive: bool,
-        /// Which rule matched (`Rm`, `Trash`, or `FindDelete`).
+        /// Which rule matched (`Rm`, `Trash`, `FindDelete`, `ScriptDelete`, or `PatchDelete`).
         rule: DeleteRule,
     },
-    /// A linked worktree targeted by `git worktree remove <path>`.
+    /// A linked worktree targeted by `git worktree remove <path>` or `ExitWorktree(remove)`.
     Worktree {
         /// Lexically normalized path (absolute when resolvable).
         path: PathBuf,
         /// Effective git working directory (after any `git -C`).
         cwd: Option<PathBuf>,
+        /// Which worktree rule matched (`GitWorktreeRemove` or `HarnessWorktreeRemove`).
+        rule: DeleteRule,
     },
     /// A `git worktree prune` targeting stale worktree metadata in a repo.
     WorktreePrune {
         /// Effective git repository directory (after any `git -C`).
         repo_dir: Option<PathBuf>,
     },
-    /// A local branch targeted by `git branch -d/-D/--delete <name>`.
+    /// A local branch targeted by `git branch -d/-D/--delete` or `git update-ref -d`.
     Branch {
         /// Full ref (`refs/heads/<name>`).
         ref_name: String,
@@ -166,6 +193,8 @@ pub enum DeleteTarget {
         short_name: String,
         /// Effective repository directory (after any `git -C`).
         repo_dir: Option<PathBuf>,
+        /// Which branch rule matched (`GitBranchDelete` or `GitUpdateRefDelete`).
+        rule: DeleteRule,
     },
     /// A remote branch targeted by `git push <remote> --delete <name>` or `:<name>`.
     RemoteBranch {
@@ -178,7 +207,7 @@ pub enum DeleteTarget {
         /// Effective repository directory (after any `git -C`).
         repo_dir: Option<PathBuf>,
     },
-    /// A pull request targeted by `gh pr close` or `gh pr merge --delete-branch`.
+    /// A pull request targeted by `gh pr close`, `gh pr merge --delete-branch`, `gh api PATCH`, or MCP close.
     Pr {
         /// Canonical PR URL when a full URL was given.
         url: Option<String>,
@@ -188,7 +217,7 @@ pub enum DeleteTarget {
         repo: Option<String>,
         /// Effective working directory when `gh` runs.
         cwd: Option<PathBuf>,
-        /// Which PR rule matched (`GhPrClose` or `GhPrMergeDeleteBranch`).
+        /// Which PR rule matched (`GhPrClose`, `GhPrMergeDeleteBranch`, `GhApiPrClose`, or `McpPrClose`).
         rule: DeleteRule,
     },
     /// A remote branch ref targeted by `gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<branch>`.
@@ -209,10 +238,11 @@ impl DeleteTarget {
     #[must_use]
     pub const fn rule(&self) -> DeleteRule {
         match self {
-            DeleteTarget::Path { rule, .. } | DeleteTarget::Pr { rule, .. } => *rule,
-            DeleteTarget::Worktree { .. } => DeleteRule::GitWorktreeRemove,
+            DeleteTarget::Path { rule, .. }
+            | DeleteTarget::Worktree { rule, .. }
+            | DeleteTarget::Branch { rule, .. }
+            | DeleteTarget::Pr { rule, .. } => *rule,
             DeleteTarget::WorktreePrune { .. } => DeleteRule::GitWorktreePrune,
-            DeleteTarget::Branch { .. } => DeleteRule::GitBranchDelete,
             DeleteTarget::RemoteBranch { .. } => DeleteRule::GitPushDelete,
             DeleteTarget::ApiRemoteRef { .. } => DeleteRule::GhApiDeleteRef,
         }
@@ -232,15 +262,27 @@ pub struct DeleteCall<'a> {
     pub git_env: bool,
 }
 
+/// Maximum literal items unrolled in a static `for var in ...; do ...; done` loop.
+const MAX_FOR_LOOP_ITEMS: usize = 32;
+
 /// Recognize raw destructive targets in a shell command line (P24). Pure:
 /// does no filesystem, git, or network I/O.
 #[must_use]
 pub fn recognize_deletes(call: &DeleteCall<'_>) -> Vec<DeleteTarget> {
+    recognize_deletes_with_vars(call, true)
+}
+
+/// Recognize raw destructive targets with explicit control over `P105`
+/// (`parse.static-var-assign`) literal variable & static `for`-loop propagation.
+#[must_use]
+pub fn recognize_deletes_with_vars(call: &DeleteCall<'_>, enable_vars: bool) -> Vec<DeleteTarget> {
     let mut out = Vec::new();
     let mut st = DeleteState {
         cwd: call.cwd.filter(|p| p.is_absolute()).map(Path::to_path_buf),
         home: call.home.filter(|p| p.is_absolute()),
         git_env: call.git_env,
+        vars: BTreeMap::new(),
+        enable_vars,
         budget: MAX_SIMPLE_COMMANDS,
     };
     st.scan_script(call.command, 0, &mut out);
@@ -251,6 +293,8 @@ struct DeleteState<'a> {
     cwd: Option<PathBuf>,
     home: Option<&'a Path>,
     git_env: bool,
+    vars: BTreeMap<String, String>,
+    enable_vars: bool,
     budget: usize,
 }
 
@@ -265,12 +309,123 @@ impl DeleteState<'_> {
         if script.commands.len() > MAX_SIMPLE_COMMANDS {
             return;
         }
-        for (cmd, op) in &script.commands {
+        self.scan_commands(&script.commands, depth, out);
+    }
+
+    fn scan_commands(
+        &mut self,
+        commands: &[(SimpleCommand, Option<Op>)],
+        depth: usize,
+        out: &mut Vec<DeleteTarget>,
+    ) {
+        let mut i = 0;
+        while i < commands.len() {
             if self.budget == 0 {
                 break;
             }
+            // Bounded static `for <var> in <lit1> <lit2> ...; do <body>; done` unrolling.
+            if self.enable_vars
+                && depth < MAX_DEPTH
+                && let Some((var_name, items, body_end)) = self.match_static_for_loop(commands, i)
+            {
+                let saved = self.vars.get(&var_name).cloned();
+                for item in items {
+                    if self.budget == 0 {
+                        break;
+                    }
+                    if self.vars.len() < MAX_STATIC_VARS || self.vars.contains_key(&var_name) {
+                        self.vars.insert(var_name.clone(), item);
+                    }
+                    self.scan_commands(&commands[i + 1..body_end], depth + 1, out);
+                }
+                match saved {
+                    Some(v) => {
+                        self.vars.insert(var_name, v);
+                    }
+                    None => {
+                        self.vars.remove(&var_name);
+                    }
+                }
+                i = body_end + 1;
+                continue;
+            }
             self.budget -= 1;
+            let (cmd, op) = &commands[i];
             self.scan_command(cmd, *op, depth, out);
+            i += 1;
+        }
+    }
+
+    fn match_static_for_loop(
+        &self,
+        commands: &[(SimpleCommand, Option<Op>)],
+        start: usize,
+    ) -> Option<(String, Vec<String>, usize)> {
+        let (hdr, _) = commands.get(start)?;
+        if hdr.opaque || hdr.words.len() < 4 {
+            return None;
+        }
+        let w0 = &hdr.words[0];
+        if w0.quoted || w0.text != "for" {
+            return None;
+        }
+        let var_word = &hdr.words[1];
+        if var_word.quoted
+            || var_word.unresolvable
+            || !is_ident(&var_word.text)
+            || hdr.words[2].quoted
+            || hdr.words[2].text != "in"
+        {
+            return None;
+        }
+        let mut items = Vec::new();
+        for w in &hdr.words[3..] {
+            if items.len() >= MAX_FOR_LOOP_ITEMS {
+                return None;
+            }
+            items.push(self.resolve(w, &self.vars)?);
+        }
+        if items.is_empty() {
+            return None;
+        }
+        // Find matching `done`.
+        let mut nesting = 1usize;
+        let mut j = start + 1;
+        while j < commands.len() {
+            let (c, _) = &commands[j];
+            if !c.opaque
+                && let Some(first) = c.words.first()
+                && !first.quoted
+            {
+                match first.text.as_str() {
+                    "for" | "while" | "until" => nesting += 1,
+                    "done" => {
+                        nesting -= 1;
+                        if nesting == 0 {
+                            return Some((var_word.text.clone(), items, j));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            j += 1;
+        }
+        None
+    }
+
+    fn record_var(&mut self, w: &Word) {
+        let Some(name) = w.assigns.as_deref() else {
+            return;
+        };
+        if !self.enable_vars {
+            return;
+        }
+        if let Some(val) = w.resolve_assignment_value(&self.vars, self.home, true) {
+            if self.vars.len() < MAX_STATIC_VARS || self.vars.contains_key(name) {
+                self.vars.insert(name.to_owned(), val);
+            }
+        } else {
+            self.vars.remove(name);
         }
     }
 
@@ -287,6 +442,8 @@ impl DeleteState<'_> {
                     cwd: self.cwd.clone(),
                     home: self.home,
                     git_env: self.git_env,
+                    vars: self.vars.clone(),
+                    enable_vars: self.enable_vars,
                     budget: self.budget,
                 };
                 child.scan_script(sub, depth + 1, out);
@@ -296,7 +453,7 @@ impl DeleteState<'_> {
         }
         let mut idx = 0;
         let words = &cmd.words;
-        // Strip leading unquoted compound keywords (`if`, `then`, `{`, `!`, `time`, …).
+        // Strip leading unquoted compound keywords (`if`, `then`, `{`, `!`, `time`, `do`, …).
         while let Some(w) = words.get(idx) {
             if !w.quoted && PREFIX_KEYWORDS.contains(&w.text.as_str()) {
                 let is_time = w.text == "time";
@@ -316,16 +473,32 @@ impl DeleteState<'_> {
         }
         // Strip leading `NAME=value` assignments.
         let mut assigned_git_env = false;
+        let mut cmd_vars = self.vars.clone();
+        let assign_start = idx;
         while let Some(w) = words.get(idx) {
             let Some(name) = w.assigns.as_deref() else {
                 break;
             };
             assigned_git_env |= GIT_ENV.contains(&name);
+            if self.enable_vars {
+                if let Some(val) = w.resolve_assignment_value(&cmd_vars, self.home, true) {
+                    if cmd_vars.len() < MAX_STATIC_VARS || cmd_vars.contains_key(name) {
+                        cmd_vars.insert(name.to_owned(), val);
+                    }
+                } else {
+                    cmd_vars.remove(name);
+                }
+            }
             idx += 1;
         }
         if idx >= words.len() {
             // Assignments only: persist across subsequent commands.
             self.git_env |= assigned_git_env;
+            if self.enable_vars {
+                for w in &words[assign_start..] {
+                    self.record_var(w);
+                }
+            }
             return;
         }
         let mut local_cwd = self.cwd.clone();
@@ -335,14 +508,14 @@ impl DeleteState<'_> {
             let Some(w) = words.get(idx) else {
                 return;
             };
-            let Some(raw_name) = self.resolve(w) else {
+            let Some(raw_name) = self.resolve(w, &cmd_vars) else {
                 return;
             };
             let base = basename(&raw_name);
             match base {
                 "command" => {
                     idx += 1;
-                    while let Some(a) = words.get(idx).and_then(|w| self.resolve(w)) {
+                    while let Some(a) = words.get(idx).and_then(|w| self.resolve(w, &cmd_vars)) {
                         match a.as_str() {
                             "-v" | "-V" => return, // query only, does not execute
                             "-p" => idx += 1,
@@ -357,13 +530,18 @@ impl DeleteState<'_> {
                 }
                 "builtin" | "nohup" => {
                     idx += 1;
-                    if words.get(idx).and_then(|w| self.resolve(w)).as_deref() == Some("--") {
+                    if words
+                        .get(idx)
+                        .and_then(|w| self.resolve(w, &cmd_vars))
+                        .as_deref()
+                        == Some("--")
+                    {
                         idx += 1;
                     }
                 }
                 "exec" => {
                     idx += 1;
-                    while let Some(a) = words.get(idx).and_then(|w| self.resolve(w)) {
+                    while let Some(a) = words.get(idx).and_then(|w| self.resolve(w, &cmd_vars)) {
                         match a.as_str() {
                             "-c" | "-l" | "-cl" | "-lc" => idx += 1,
                             "-a" => idx += 2,
@@ -383,7 +561,7 @@ impl DeleteState<'_> {
                             idx += 1;
                             continue;
                         }
-                        let Some(a) = self.resolve(w) else {
+                        let Some(a) = self.resolve(w, &cmd_vars) else {
                             return;
                         };
                         match a.as_str() {
@@ -396,7 +574,8 @@ impl DeleteState<'_> {
                             | "--debug" => idx += 1,
                             "-u" | "--unset" => idx += 2,
                             "-C" | "--chdir" => {
-                                let target = words.get(idx + 1).and_then(|w| self.resolve(w));
+                                let target =
+                                    words.get(idx + 1).and_then(|w| self.resolve(w, &cmd_vars));
                                 local_cwd = target
                                     .as_deref()
                                     .and_then(|p| resolve_path(local_cwd.as_deref(), p));
@@ -420,7 +599,7 @@ impl DeleteState<'_> {
                 }
                 "nice" => {
                     idx += 1;
-                    while let Some(a) = words.get(idx).and_then(|w| self.resolve(w)) {
+                    while let Some(a) = words.get(idx).and_then(|w| self.resolve(w, &cmd_vars)) {
                         match a.as_str() {
                             "-n" | "--adjustment" => idx += 2,
                             "--" => {
@@ -446,7 +625,7 @@ impl DeleteState<'_> {
                             idx += 1;
                             continue;
                         }
-                        let Some(a) = self.resolve(w) else {
+                        let Some(a) = self.resolve(w, &cmd_vars) else {
                             return;
                         };
                         match a.as_str() {
@@ -464,7 +643,7 @@ impl DeleteState<'_> {
                 }
                 "timeout" => {
                     idx += 1;
-                    while let Some(a) = words.get(idx).and_then(|w| self.resolve(w)) {
+                    while let Some(a) = words.get(idx).and_then(|w| self.resolve(w, &cmd_vars)) {
                         match a.as_str() {
                             "-k" | "--kill-after" | "-s" | "--signal" => idx += 2,
                             "--" => {
@@ -485,10 +664,13 @@ impl DeleteState<'_> {
         let Some(cmd_word) = words.get(idx) else {
             return;
         };
-        let Some(cmd_name) = self.resolve(cmd_word) else {
+        let Some(cmd_name) = self.resolve(cmd_word, &cmd_vars) else {
             return;
         };
-        let args: Vec<Option<String>> = words[idx + 1..].iter().map(|w| self.resolve(w)).collect();
+        let args: Vec<Option<String>> = words[idx + 1..]
+            .iter()
+            .map(|w| self.resolve(w, &cmd_vars))
+            .collect();
         let name = basename(&cmd_name);
         match name {
             "cd" | "pushd" => {
@@ -504,6 +686,11 @@ impl DeleteState<'_> {
                     .iter()
                     .filter_map(|w| w.assigns.as_deref())
                     .any(|n| GIT_ENV.contains(&n));
+                if self.enable_vars {
+                    for w in &words[idx + 1..] {
+                        self.record_var(w);
+                    }
+                }
             }
             n if MOVES_CWD.contains(&n) => {
                 self.cwd = None;
@@ -514,6 +701,8 @@ impl DeleteState<'_> {
                         cwd: local_cwd,
                         home: self.home,
                         git_env: local_git_env,
+                        vars: cmd_vars,
+                        enable_vars: self.enable_vars,
                         budget: self.budget,
                     };
                     child.scan_script(script_arg, depth + 1, out);
@@ -527,19 +716,18 @@ impl DeleteState<'_> {
             "find" => parse_find_delete(&args, local_cwd.as_deref(), out),
             "git" => parse_git(&args, local_cwd.as_deref(), local_git_env, out),
             "gh" => parse_gh(&args, local_cwd.as_deref(), out),
+            n if is_python_bin(n) => {
+                parse_python_delete(&args, &cmd.heredoc_bodies, local_cwd.as_deref(), out);
+            }
+            "node" | "nodejs" => {
+                parse_node_delete(&args, &cmd.heredoc_bodies, local_cwd.as_deref(), out);
+            }
             _ => {}
         }
     }
 
-    fn resolve(&self, w: &Word) -> Option<String> {
-        if w.unresolvable {
-            return None;
-        }
-        if w.tilde {
-            let home = self.home?.to_str()?;
-            return Some(format!("{home}{}", &w.text[1..]));
-        }
-        Some(w.text.clone())
+    fn resolve(&self, w: &Word, vars: &BTreeMap<String, String>) -> Option<String> {
+        w.resolve_with(vars, self.home, self.enable_vars)
     }
 
     fn apply_cd(
@@ -782,6 +970,14 @@ fn parse_find_delete(args: &[Option<String>], cwd: Option<&Path>, out: &mut Vec<
             has_delete = true;
             i += 1;
         } else if matches!(a, "-exec" | "-execdir" | "-ok" | "-okdir") {
+            if matches!(a, "-exec" | "-execdir")
+                && args
+                    .get(i + 1)
+                    .and_then(Option::as_deref)
+                    .is_some_and(|cmd| matches!(basename(cmd), "rm" | "rmdir" | "unlink"))
+            {
+                has_delete = true;
+            }
             i += 1;
             while let Some(w) = args.get(i) {
                 i += 1;
@@ -871,11 +1067,14 @@ fn parse_git(
             return;
         };
         if a == "-C" {
-            let Some(p) = args.get(i + 1).and_then(Option::as_deref) else {
-                return;
-            };
-            if !p.is_empty() {
-                dir = resolve_path(dir.as_deref(), p);
+            if let Some(p) = args.get(i + 1).and_then(Option::as_deref) {
+                if !p.is_empty() {
+                    dir = resolve_path(dir.as_deref(), p);
+                }
+            } else {
+                // Unresolvable `-C $P`: keep scanning so an absolute worktree
+                // target (`git -C $P worktree remove /abs/wt`) is still guarded.
+                dir = None;
             }
             i += 2;
         } else if matches!(a, "--git-dir" | "--work-tree" | "--namespace") {
@@ -913,6 +1112,7 @@ fn parse_git(
             _ => {}
         },
         Some("branch") if !git_env => parse_git_branch_delete(rest, dir.as_deref(), out),
+        Some("update-ref") if !git_env => parse_git_update_ref_delete(rest, dir.as_deref(), out),
         Some("push") if !git_env => parse_git_push_delete(rest, dir.as_deref(), out),
         _ => {}
     }
@@ -1016,6 +1216,7 @@ fn parse_git_worktree_remove(
         out.push(DeleteTarget::Worktree {
             path,
             cwd: dir.map(Path::to_path_buf),
+            rule: DeleteRule::GitWorktreeRemove,
         });
     }
 }
@@ -1071,8 +1272,62 @@ fn parse_git_branch_delete(
             ref_name,
             short_name: name.to_owned(),
             repo_dir: dir.map(Path::to_path_buf),
+            rule: DeleteRule::GitBranchDelete,
         });
     }
+}
+
+fn parse_git_update_ref_delete(
+    args: &[Option<String>],
+    dir: Option<&Path>,
+    out: &mut Vec<DeleteTarget>,
+) {
+    let mut delete = false;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut options = true;
+    let mut i = 0;
+    while let Some(word) = args.get(i) {
+        let Some(a) = word.as_deref() else {
+            i += 1;
+            continue;
+        };
+        if options && a == "--" {
+            options = false;
+            i += 1;
+            continue;
+        }
+        if options && a.starts_with('-') && a != "-" {
+            match a {
+                "-d" => {
+                    delete = true;
+                    i += 1;
+                }
+                "-m" => i += 2,
+                _ => i += 1,
+            }
+            continue;
+        }
+        positional.push(a);
+        i += 1;
+    }
+    if !delete {
+        return;
+    }
+    let Some(target) = positional.first().copied() else {
+        return;
+    };
+    let Some(short) = target.strip_prefix("refs/heads/") else {
+        return;
+    };
+    if short.is_empty() {
+        return;
+    }
+    out.push(DeleteTarget::Branch {
+        ref_name: target.to_owned(),
+        short_name: short.to_owned(),
+        repo_dir: dir.map(Path::to_path_buf),
+        rule: DeleteRule::GitUpdateRefDelete,
+    });
 }
 
 fn parse_gh(args: &[Option<String>], cwd: Option<&Path>, out: &mut Vec<DeleteTarget>) {
@@ -1192,7 +1447,8 @@ fn parse_gh_api_delete_ref(
     cwd: Option<&Path>,
     out: &mut Vec<DeleteTarget>,
 ) {
-    let mut is_delete = false;
+    let mut method: Option<&str> = None;
+    let mut state_closed = false;
     let mut hostname: Option<String> = None;
     let mut positional: Vec<&str> = Vec::new();
     let mut options = true;
@@ -1210,12 +1466,16 @@ fn parse_gh_api_delete_ref(
         if options && a.starts_with('-') && a != "-" {
             match a {
                 "-X" | "--method" => {
+                    method = rest.get(i + 1).and_then(Option::as_deref);
+                    i += 2;
+                }
+                "-f" | "--raw-field" | "-F" | "--field" => {
                     if rest
                         .get(i + 1)
                         .and_then(Option::as_deref)
-                        .is_some_and(|m| m.eq_ignore_ascii_case("DELETE"))
+                        .is_some_and(|v| v.eq_ignore_ascii_case("state=closed"))
                     {
-                        is_delete = true;
+                        state_closed = true;
                     }
                     i += 2;
                 }
@@ -1227,14 +1487,21 @@ fn parse_gh_api_delete_ref(
                         .map(str::to_ascii_lowercase);
                     i += 2;
                 }
-                "-H" | "--header" | "-f" | "--raw-field" | "-F" | "--field" | "-q" | "--jq"
-                | "-t" | "--template" | "--input" => {
+                "-H" | "--header" | "-q" | "--jq" | "-t" | "--template" | "--input" => {
                     i += 2;
                 }
                 _ if a.starts_with("--method=") => {
-                    if a["--method=".len()..].eq_ignore_ascii_case("DELETE") {
-                        is_delete = true;
-                    }
+                    method = Some(&a["--method=".len()..]);
+                    i += 1;
+                }
+                _ if a
+                    .strip_prefix("--field=")
+                    .or_else(|| a.strip_prefix("--raw-field="))
+                    .or_else(|| a.strip_prefix("-f"))
+                    .or_else(|| a.strip_prefix("-F"))
+                    .is_some_and(|v| v.eq_ignore_ascii_case("state=closed")) =>
+                {
+                    state_closed = true;
                     i += 1;
                 }
                 _ if a.starts_with("--hostname=") => {
@@ -1251,26 +1518,376 @@ fn parse_gh_api_delete_ref(
         positional.push(a);
         i += 1;
     }
-    if !is_delete {
-        return;
-    }
     let Some(endpoint) = positional.first().copied() else {
         return;
     };
-    let trimmed = endpoint.trim_start_matches('/');
+    let trimmed = endpoint.trim_start_matches('/').trim_end_matches('/');
     let Some(after_repos) = trimmed.strip_prefix("repos/") else {
         return;
     };
-    let Some((owner_repo, branch)) = after_repos.split_once("/git/refs/heads/") else {
-        return;
-    };
-    if owner_repo.matches('/').count() != 1 || branch.is_empty() {
+    if method.is_some_and(|m| m.eq_ignore_ascii_case("DELETE"))
+        && let Some((owner_repo, branch)) = after_repos.split_once("/git/refs/heads/")
+        && owner_repo.matches('/').count() == 1
+        && !branch.is_empty()
+    {
+        out.push(DeleteTarget::ApiRemoteRef {
+            hostname,
+            owner_repo: owner_repo.to_ascii_lowercase(),
+            ref_name: format!("refs/heads/{branch}"),
+            cwd: cwd.map(Path::to_path_buf),
+        });
         return;
     }
-    out.push(DeleteTarget::ApiRemoteRef {
-        hostname,
-        owner_repo: owner_repo.to_ascii_lowercase(),
-        ref_name: format!("refs/heads/{branch}"),
+    // `G204` (`guard.gh-api-pr-close`): `gh api -X PATCH repos/<o>/<r>/pulls/<n> -f state=closed`.
+    if method.is_some_and(|m| m.eq_ignore_ascii_case("PATCH"))
+        && state_closed
+        && let Some((owner_repo, num_str)) = after_repos.split_once("/pulls/")
+        && owner_repo.matches('/').count() == 1
+        && !owner_repo.starts_with('/')
+        && !owner_repo.ends_with('/')
+        && let Ok(number) = num_str.parse::<u64>()
+        && number > 0
+    {
+        let repo_lc = owner_repo.to_ascii_lowercase();
+        let host = hostname.as_deref().unwrap_or("github.com");
+        out.push(DeleteTarget::Pr {
+            url: Some(format!("https://{host}/{repo_lc}/pull/{number}")),
+            number: Some(number),
+            repo: Some(repo_lc),
+            cwd: cwd.map(Path::to_path_buf),
+            rule: DeleteRule::GhApiPrClose,
+        });
+    }
+}
+
+fn is_ident(s: &str) -> bool {
+    let mut c = s.chars();
+    c.next()
+        .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+        && c.all(|x| x.is_ascii_alphanumeric() || x == '_')
+}
+
+fn is_python_bin(name: &str) -> bool {
+    name == "python"
+        || name == "python3"
+        || name
+            .strip_prefix("python3.")
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn parse_python_delete(
+    args: &[Option<String>],
+    heredocs: &[String],
+    cwd: Option<&Path>,
+    out: &mut Vec<DeleteTarget>,
+) {
+    let mut snippets: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while let Some(word) = args.get(i) {
+        let Some(a) = word.as_deref() else {
+            i += 1;
+            continue;
+        };
+        if a == "-c" {
+            if let Some(code) = args.get(i + 1).and_then(Option::as_deref) {
+                snippets.push(code);
+            }
+            break;
+        }
+        if let Some(code) = a.strip_prefix("-c")
+            && !code.is_empty()
+        {
+            snippets.push(code);
+            break;
+        }
+        if a == "-" || !a.starts_with('-') {
+            break;
+        }
+        i += 1;
+    }
+    for body in heredocs {
+        snippets.push(body.as_str());
+    }
+    for code in snippets {
+        extract_script_deletes(code, true, cwd, out);
+    }
+}
+
+fn parse_node_delete(
+    args: &[Option<String>],
+    heredocs: &[String],
+    cwd: Option<&Path>,
+    out: &mut Vec<DeleteTarget>,
+) {
+    let mut snippets: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while let Some(word) = args.get(i) {
+        let Some(a) = word.as_deref() else {
+            i += 1;
+            continue;
+        };
+        if matches!(a, "-e" | "--eval") {
+            if let Some(code) = args.get(i + 1).and_then(Option::as_deref) {
+                snippets.push(code);
+            }
+            break;
+        }
+        if let Some(code) = a.strip_prefix("--eval=") {
+            snippets.push(code);
+            break;
+        }
+        if !a.starts_with('-') {
+            break;
+        }
+        i += 1;
+    }
+    for body in heredocs {
+        snippets.push(body.as_str());
+    }
+    for code in snippets {
+        extract_script_deletes(code, false, cwd, out);
+    }
+}
+
+/// Extract concrete literal path arguments from inline Python/Node deletion calls
+/// (`G305` `guard.script-delete`). Supports simple same-snippet literal string
+/// and `Path("...")` variable assignments.
+fn extract_script_deletes(
+    code: &str,
+    is_python: bool,
+    cwd: Option<&Path>,
+    out: &mut Vec<DeleteTarget>,
+) {
+    // 1. Collect simple local literal assignments (max 16) in the snippet.
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
+    for line in code.split(['\n', ';']) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("const ")
+            .or_else(|| trimmed.strip_prefix("let "))
+            .or_else(|| trimmed.strip_prefix("var "))
+            .unwrap_or(trimmed);
+        if let Some((lhs, rhs)) = body.split_once('=') {
+            let lhs = lhs.trim();
+            let rhs = rhs.trim().trim_end_matches(';').trim();
+            if is_ident(lhs) && !rhs.starts_with('=') {
+                let val = extract_leading_string_literal(rhs).or_else(|| {
+                    let inner = rhs
+                        .strip_prefix("Path(")
+                        .or_else(|| rhs.strip_prefix("pathlib.Path("))?;
+                    extract_leading_string_literal(inner.trim())
+                });
+                if let Some(v) = val {
+                    if vars.len() < 16 || vars.contains_key(lhs) {
+                        vars.insert(lhs.to_owned(), v);
+                    }
+                } else {
+                    vars.remove(lhs);
+                }
+            }
+        }
+    }
+
+    // 2. Scan explicit destructive calls (deduping overlapping suffixes such as
+    // `shutil.rmtree(` vs `rmtree(` and ignoring call text inside string literals).
+    let mut seen_arg_starts = std::collections::BTreeSet::new();
+    let patterns: &[(&str, bool)] = if is_python {
+        &[
+            ("shutil.rmtree(", true),
+            ("rmtree(", true),
+            ("os.remove(", false),
+            ("os.unlink(", false),
+            ("os.rmdir(", false),
+        ]
+    } else {
+        &[
+            ("fs.rmSync(", true),
+            ("rmSync(", true),
+            ("fs.unlinkSync(", false),
+            ("unlinkSync(", false),
+            ("fs.rmdirSync(", false),
+            ("rmdirSync(", false),
+        ]
+    };
+
+    for &(pat, recursive) in patterns {
+        let mut pos = 0;
+        while let Some(found) = code[pos..].find(pat) {
+            let abs = pos + found;
+            // Ensure pattern is not preceded by an identifier char (avoid `my_rmtree(`).
+            let prev_ok = abs == 0
+                || (!code.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                    && code.as_bytes()[abs - 1] != b'_');
+            let arg_start = abs + pat.len();
+            if prev_ok
+                && !inside_string_literal(code, abs)
+                && seen_arg_starts.insert(arg_start)
+                && let Some(target) = resolve_script_arg(&code[arg_start..], &vars)
+            {
+                push_script_target(target, recursive, cwd, out);
+            }
+            pos = arg_start;
+        }
+    }
+
+    if is_python {
+        // `Path("/abs/path").unlink(...)` / `Path("/abs/path").rmdir(...)`
+        for pat in ["Path(", "pathlib.Path("] {
+            let mut pos = 0;
+            while let Some(found) = code[pos..].find(pat) {
+                let abs = pos + found;
+                let prev_ok = abs == 0
+                    || (!code.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                        && code.as_bytes()[abs - 1] != b'_');
+                let arg_start = abs + pat.len();
+                let rest = &code[arg_start..];
+                if prev_ok
+                    && !inside_string_literal(code, abs)
+                    && seen_arg_starts.insert(arg_start)
+                    && let Some((lit, after_lit)) =
+                        extract_leading_string_literal_rest(rest.trim_start())
+                {
+                    let after_paren = after_lit
+                        .trim_start()
+                        .strip_prefix(')')
+                        .map(str::trim_start);
+                    if let Some(chain) = after_paren
+                        && (chain.starts_with(".unlink(") || chain.starts_with(".rmdir("))
+                    {
+                        push_script_target(lit, false, cwd, out);
+                    }
+                }
+                pos = arg_start;
+            }
+        }
+        // `<var>.unlink(...)` / `<var>.rmdir(...)` where `<var>` was assigned a literal/Path.
+        for (name, val) in &vars {
+            for method in [".unlink(", ".rmdir("] {
+                let needle = format!("{name}{method}");
+                let mut pos = 0;
+                while let Some(found) = code[pos..].find(&needle) {
+                    let abs = pos + found;
+                    let prev_ok = abs == 0
+                        || (!code.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                            && code.as_bytes()[abs - 1] != b'_'
+                            && code.as_bytes()[abs - 1] != b'.');
+                    let arg_start = abs + needle.len();
+                    if prev_ok
+                        && !inside_string_literal(code, abs)
+                        && seen_arg_starts.insert(arg_start)
+                    {
+                        push_script_target(val.clone(), false, cwd, out);
+                    }
+                    pos = arg_start;
+                }
+            }
+        }
+    }
+}
+
+/// Whether byte offset `target_idx` in `code` sits inside a single- or
+/// double-quoted string literal (ignoring comments after `#` / `//`).
+fn inside_string_literal(code: &str, target_idx: usize) -> bool {
+    let bytes = code.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < target_idx && i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if b == b'\'' || b == b'"' {
+                    quote = Some(b);
+                }
+            }
+        }
+        i += 1;
+    }
+    quote.is_some()
+}
+
+fn push_script_target(
+    raw: String,
+    recursive: bool,
+    cwd: Option<&Path>,
+    out: &mut Vec<DeleteTarget>,
+) {
+    if raw.is_empty() {
+        return;
+    }
+    let path = resolve_path(cwd, &raw).unwrap_or_else(|| PathBuf::from(&raw));
+    out.push(DeleteTarget::Path {
+        path,
         cwd: cwd.map(Path::to_path_buf),
+        recursive,
+        rule: DeleteRule::ScriptDelete,
     });
+}
+
+fn resolve_script_arg(after_paren: &str, vars: &BTreeMap<String, String>) -> Option<String> {
+    let trimmed = after_paren.trim_start();
+    if let Some(lit) = extract_leading_string_literal(trimmed) {
+        return Some(lit);
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("Path(")
+        .or_else(|| trimmed.strip_prefix("pathlib.Path("))
+        .or_else(|| trimmed.strip_prefix("str("))
+    {
+        return resolve_script_arg(inner, vars);
+    }
+    let end = trimmed
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(trimmed.len());
+    let ident = &trimmed[..end];
+    if is_ident(ident) {
+        let rest = trimmed[end..].trim_start();
+        if rest.starts_with(')') || rest.starts_with(',') {
+            return vars.get(ident).cloned();
+        }
+    }
+    None
+}
+
+fn extract_leading_string_literal(s: &str) -> Option<String> {
+    extract_leading_string_literal_rest(s).map(|(lit, _)| lit)
+}
+
+fn extract_leading_string_literal_rest(s: &str) -> Option<(String, &str)> {
+    let s = s
+        .strip_prefix('r')
+        .or_else(|| s.strip_prefix('R'))
+        .unwrap_or(s);
+    let quote = s.chars().next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    // Reject triple-quoted or f-strings cleanly.
+    if s[1..].starts_with(quote) && s[2..].starts_with(quote) {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = s[1..].char_indices();
+    while let Some((idx, c)) = chars.next() {
+        if c == '\\' {
+            let (_, next) = chars.next()?;
+            out.push(next);
+        } else if c == quote {
+            return Some((out, &s[1 + idx + 1..]));
+        } else {
+            out.push(c);
+        }
+    }
+    None
 }

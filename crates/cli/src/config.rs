@@ -213,6 +213,9 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
         "recognize.parse.shell-wrapper",
         "recognize.parse.pr-trailing-hint",
         "recognize.parse.multiline-errexit-cd",
+        "recognize.parse.static-var-assign",
+        "recognize.parse.seq-cd",
+        "recognize.parse.cmd-wrappers",
         "liveness.stale-after",
     ] {
         origins.insert(key.to_owned(), OriginInfo::for_key(config, key));
@@ -443,6 +446,24 @@ pub(crate) fn view_table(v: &ConfigView, out: &mut dyn Write) -> io::Result<()> 
         "recognize.parse.multiline-errexit-cd = {}  {}",
         v.recognize.parse.multiline_errexit_cd,
         origin_tag(v, "recognize.parse.multiline-errexit-cd")
+    )?;
+    row!(
+        out,
+        "recognize.parse.static-var-assign = {}  {}",
+        v.recognize.parse.static_var_assign,
+        origin_tag(v, "recognize.parse.static-var-assign")
+    )?;
+    row!(
+        out,
+        "recognize.parse.seq-cd = {}  {}",
+        v.recognize.parse.seq_cd,
+        origin_tag(v, "recognize.parse.seq-cd")
+    )?;
+    row!(
+        out,
+        "recognize.parse.cmd-wrappers = {}  {}",
+        v.recognize.parse.cmd_wrappers,
+        origin_tag(v, "recognize.parse.cmd-wrappers")
     )?;
     row!(
         out,

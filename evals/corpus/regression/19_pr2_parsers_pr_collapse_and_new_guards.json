@@ -1,0 +1,510 @@
+{
+  "schema_version": 2,
+  "id": "reg-19-pr2-parsers-pr-collapse-and-new-guards",
+  "title": "PR #2 parsers (`P103` multiline hint/upgrade/pipes, `P106` seq-cd, `P107` wrappers/subshell), REST PR/clone/mktemp capture, and `G105`/`G204`/`G303`/`G305` guards",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "claude-code",
+    "evidence_kind": "cross-harness-audit",
+    "summary": "Real multi-harness patterns from Host A and Host B: multiline indented gh 2.105+ hint blocks + upgrade banner + filter pipes, gh api PR create/close, cd; git checkout -qb, sibling subshell + env wrapper + dynamic start-point, gh repo clone, mktemp -d, git update-ref -d, find -exec rm, and inline Python delete guard + negative."
+  },
+  "capabilities": [
+    "CAP-CREATE-PR",
+    "CAP-PARSE-PR-TRAILING-HINT",
+    "CAP-CAPTURE-GH-API-PR",
+    "CAP-PARSE-SEQ-CD",
+    "CAP-PARSE-CMD-WRAPPERS",
+    "CAP-CAPTURE-GIT-CLONE",
+    "CAP-CAPTURE-SHELL-FILE",
+    "CAP-GUARD-GIT-UPDATE-REF-DELETE",
+    "CAP-GUARD-GH-API-PR-CLOSE",
+    "CAP-GUARD-FIND-DELETE",
+    "CAP-GUARD-SCRIPT-DELETE"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "block",
+    "clean_policy": "auto"
+  },
+  "world": {
+    "repo_name": "acme/web-app",
+    "remote_url": "https://github.com/acme/web-app.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-gh-pr-multiline-hint-upgrade-and-pipe",
+      "kind": "shell",
+      "command": "gh pr create --fill --base main --head feat/hint-pipe 2>&1 | tail -n 1",
+      "cwd": "{{REPO}}",
+      "stdout": "https://github.com/acme/web-app/pull/55\nhint: if you need to wait for checks to finish, run:\n    gh event listen --resource https://github.com/acme/web-app/pull/55\n  - press Ctrl+C to stop listening\nA new release of gh is available: 2.107.0 -> 2.108.0\nTo upgrade, run: brew upgrade gh\n",
+      "verifies": [
+        "CAP-CREATE-PR",
+        "CAP-PARSE-PR-TRAILING-HINT"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "gh-pr-create"
+        ],
+        "layer_a_targets": [
+          {
+            "type": "pr",
+            "input": "https://github.com/acme/web-app/pull/55"
+          }
+        ],
+        "objects_added_by_harness": {
+          "claude-code": [
+            {
+              "type": "pr",
+              "rule": "gh-pr-create",
+              "match": "acme/web-app/pull/55"
+            }
+          ],
+          "codex": [
+            {
+              "type": "pr",
+              "rule": "gh-pr-create",
+              "match": "acme/web-app/pull/55"
+            }
+          ],
+          "muse": [
+            {
+              "type": "pr",
+              "rule": "gh-pr-create",
+              "match": "acme/web-app/pull/55"
+            }
+          ],
+          "opencode": [
+            {
+              "type": "pr",
+              "rule": "gh-pr-create",
+              "match": "acme/web-app/pull/55"
+            }
+          ],
+          "antigravity": []
+        }
+      }
+    },
+    {
+      "id": "s3-gh-api-pr-create",
+      "kind": "shell",
+      "command": "gh api repos/acme/web-app/pulls -f title='feat: api sync' -f head=feat/api-pr -f base=main",
+      "cwd": "{{REPO}}",
+      "stdout": "{\"number\":77,\"html_url\":\"https://github.com/acme/web-app/pull/77\"}",
+      "verifies": [
+        "CAP-CAPTURE-GH-API-PR"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "gh-api-pr-create"
+        ],
+        "layer_a_targets": [
+          {
+            "type": "pr",
+            "input": "https://github.com/acme/web-app/pull/77"
+          }
+        ],
+        "objects_added_by_harness": {
+          "claude-code": [
+            {
+              "type": "pr",
+              "rule": "gh-api-pr-create",
+              "match": "acme/web-app/pull/77"
+            }
+          ],
+          "codex": [
+            {
+              "type": "pr",
+              "rule": "gh-api-pr-create",
+              "match": "acme/web-app/pull/77"
+            }
+          ],
+          "muse": [
+            {
+              "type": "pr",
+              "rule": "gh-api-pr-create",
+              "match": "acme/web-app/pull/77"
+            }
+          ],
+          "opencode": [
+            {
+              "type": "pr",
+              "rule": "gh-api-pr-create",
+              "match": "acme/web-app/pull/77"
+            }
+          ],
+          "antigravity": []
+        }
+      }
+    },
+    {
+      "id": "s3b-register-api-pr-on-antigravity",
+      "kind": "brot-cli",
+      "only_harnesses": [
+        "antigravity"
+      ],
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "pr",
+        "https://github.com/acme/web-app/pull/77"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s4-seq-cd-clustered-checkout",
+      "kind": "shell",
+      "command": "cd {{REPO}}; git checkout -qb feat/seq-cd",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/seq-cd"
+        }
+      ],
+      "verifies": [
+        "CAP-PARSE-SEQ-CD"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "git-checkout-b"
+        ],
+        "objects_added": [
+          {
+            "type": "branch",
+            "rule": "git-checkout-b",
+            "match": "refs/heads/feat/seq-cd"
+          }
+        ],
+        "needs_validation": true
+      }
+    },
+    {
+      "id": "s4b-seq-cd-disabled",
+      "kind": "shell",
+      "config_override": {
+        "guard_mode": "block",
+        "recognize_parse": {
+          "seq-cd": false
+        }
+      },
+      "command": "cd {{REPO}}; git branch feat/seq-off",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/seq-off"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [],
+        "zero_new_objects": true
+      }
+    },
+    {
+      "id": "s5-cmd-wrapper-subshell-and-dynamic-base",
+      "kind": "shell",
+      "command": "( true ) && env XDG_CACHE_HOME={{SCRATCH}} git -C {{REPO}} worktree add --detach {{SCRATCH}}/wt-wrapped \"$BASE\"",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "create-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/wt-wrapped",
+          "detach": true,
+          "start_point": "main"
+        }
+      ],
+      "verifies": [
+        "CAP-PARSE-CMD-WRAPPERS"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "git-worktree-add"
+        ],
+        "objects_added": [
+          {
+            "type": "worktree",
+            "rule": "git-worktree-add",
+            "match": "wt-wrapped"
+          }
+        ],
+        "needs_validation": true
+      }
+    },
+    {
+      "id": "s5b-cmd-wrappers-disabled",
+      "kind": "shell",
+      "config_override": {
+        "guard_mode": "block",
+        "recognize_parse": {
+          "cmd-wrappers": false
+        }
+      },
+      "command": "env XDG_CACHE_HOME={{SCRATCH}} git -C {{REPO}} branch feat/wrap-off",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/wrap-off"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [],
+        "zero_new_objects": true
+      }
+    },
+    {
+      "id": "s6-gh-repo-clone-opt-in",
+      "kind": "shell",
+      "config_override": {
+        "guard_mode": "block",
+        "recognize_rules": {
+          "git-clone": "on"
+        }
+      },
+      "command": "gh repo clone acme/cli-kit {{OUTSIDE}}/cli-kit-clone -- --depth 1",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "create-dir",
+          "path": "{{OUTSIDE}}/cli-kit-clone",
+          "git_init": true
+        }
+      ],
+      "verifies": [
+        "CAP-CAPTURE-GIT-CLONE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "git-clone"
+        ],
+        "objects_added": [
+          {
+            "type": "directory",
+            "rule": "git-clone",
+            "match": "cli-kit-clone"
+          }
+        ],
+        "needs_validation": true
+      }
+    },
+    {
+      "id": "s6b-mktemp-dir-opt-in",
+      "kind": "shell",
+      "config_override": {
+        "guard_mode": "block",
+        "recognize_rules": {
+          "shell-file-create": "on"
+        }
+      },
+      "command": "mktemp -d {{OUTSIDE}}/stage.XXXXXX",
+      "cwd": "{{HOME}}",
+      "stdout": "{{OUTSIDE}}/stage-dir\n",
+      "fixture_ops": [
+        {
+          "op": "create-dir",
+          "path": "{{OUTSIDE}}/stage-dir"
+        },
+        {
+          "op": "write-file",
+          "path": "{{OUTSIDE}}/stage-note.txt",
+          "content": "stage-note\n"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "shell-file-create"
+        ],
+        "objects_added_by_harness": {
+          "claude-code": [
+            {
+              "type": "directory",
+              "rule": "shell-file-create",
+              "match": "stage-dir"
+            }
+          ],
+          "codex": [
+            {
+              "type": "directory",
+              "rule": "shell-file-create",
+              "match": "stage-dir"
+            }
+          ],
+          "muse": [
+            {
+              "type": "directory",
+              "rule": "shell-file-create",
+              "match": "stage-dir"
+            }
+          ],
+          "opencode": [
+            {
+              "type": "directory",
+              "rule": "shell-file-create",
+              "match": "stage-dir"
+            }
+          ],
+          "antigravity": []
+        }
+      }
+    },
+    {
+      "id": "s6c-register-stage-dir-on-antigravity",
+      "kind": "brot-cli",
+      "only_harnesses": [
+        "antigravity"
+      ],
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "directory",
+        "{{OUTSIDE}}/stage-dir"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s6d-register-stage-note",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "file",
+        "{{OUTSIDE}}/stage-note.txt"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s7-guard-git-update-ref-delete",
+      "kind": "shell",
+      "command": "git -C {{REPO}} update-ref -d refs/heads/feat/seq-cd",
+      "cwd": "{{HOME}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-GIT-UPDATE-REF-DELETE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "git-update-ref-delete"
+        ],
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.git-update-ref-delete"
+        ]
+      }
+    },
+    {
+      "id": "s8-guard-gh-api-pr-close",
+      "kind": "shell",
+      "command": "gh api -X PATCH repos/acme/web-app/pulls/77 -f state=closed",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-GH-API-PR-CLOSE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "gh-api-pr-close"
+        ],
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.gh-api-pr-close"
+        ]
+      }
+    },
+    {
+      "id": "s9-guard-find-exec-rm",
+      "kind": "shell",
+      "command": "find {{OUTSIDE}}/stage-dir -type f -exec rm -rf {} +",
+      "cwd": "{{HOME}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-FIND-DELETE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "find-delete"
+        ],
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.find-delete"
+        ]
+      }
+    },
+    {
+      "id": "s10-guard-script-delete-python",
+      "kind": "shell",
+      "command": "python3 -c 'from pathlib import Path; Path(\"{{OUTSIDE}}/stage-note.txt\").unlink()'",
+      "cwd": "{{HOME}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-SCRIPT-DELETE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "script-delete"
+        ],
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.script-delete"
+        ]
+      }
+    },
+    {
+      "id": "s11-guard-script-delete-print-negative",
+      "kind": "shell",
+      "command": "python3 -c 'print(\"os.remove({{OUTSIDE}}/stage-note.txt)\")'",
+      "cwd": "{{HOME}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [],
+        "pre_tool_decision": "allow"
+      }
+    }
+  ],
+  "level2_handoff": false
+}

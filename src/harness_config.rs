@@ -946,7 +946,7 @@ fn opencode(dir: &Path) -> HookConfig {
     scan.read.push(plugins.display().to_string());
     let none = format!(
         "no plugin file in {} declares a brot hook (a plugin listed by package name in \
-         opencode.json is not checked)",
+         opencode.json / opencode.jsonc is not checked)",
         plugins.display()
     );
     let entries = match std::fs::read_dir(&plugins) {
@@ -994,7 +994,7 @@ fn opencode(dir: &Path) -> HookConfig {
                     None,
                     Vec::new(),
                     Trust::NotApplicable,
-                    "OpenCode loads plugin files without a consent step".to_owned(),
+                    "OpenCode loads plugin files without a consent step (requires OpenCode >= 2.3.0 V2 plugin API)".to_owned(),
                 ));
             }
         }

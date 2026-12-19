@@ -1,15 +1,16 @@
 {
   "schema_version": 2,
   "id": "reg-10-skill-handoff-shell-files-and-dynamic-vars",
-  "title": "Default-off shell redirects (`capture.shell-file-create = off`) and `$VAR` expansion boundary",
+  "title": "Default-off shell redirects, static `NAME=val` var propagation (`P105`), and dynamic `$(...)` boundary",
   "split": "regression",
   "provenance": {
     "machine": "host-a",
     "origin_harness": "claude-code",
     "evidence_kind": "expected-skill-handoff",
-    "summary": "Real shell redirect file creation (opt-in off by default) and variable-expanded `$WT` worktree creation."
+    "summary": "Real shell redirect file creation (opt-in off by default), static literal `$WT` propagation (now captured via P105), and dynamic command-substitution `$(...)` boundary."
   },
   "capabilities": [
+    "CAP-PARSE-STATIC-VAR-ASSIGN",
     "CAP-BOUNDARY-DYNAMIC-VARS-AND-LOOPS"
   ],
   "harnesses": [
@@ -68,6 +69,44 @@
         }
       ],
       "verifies": [
+        "CAP-PARSE-STATIC-VAR-ASSIGN"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "git-worktree-add",
+          "git-worktree-add-branch"
+        ],
+        "objects_added": [
+          {
+            "type": "worktree",
+            "rule": "git-worktree-add",
+            "match": "fleet-wt"
+          },
+          {
+            "type": "branch",
+            "rule": "git-worktree-add-branch",
+            "match": "refs/heads/feat/fleet-sync"
+          }
+        ],
+        "needs_validation": true
+      }
+    },
+    {
+      "id": "s3b-dynamic-cmdsub-worktree-boundary",
+      "kind": "shell",
+      "command": "set -euo pipefail\nWT=$(printf '%s' '{{SCRATCH}}/dyn-wt')\ngit -C '{{REPO}}' worktree add \"$WT\" -b feat/dyn-sync main",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "create-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/dyn-wt",
+          "branch": "feat/dyn-sync",
+          "start_point": "main"
+        }
+      ],
+      "verifies": [
         "CAP-BOUNDARY-DYNAMIC-VARS-AND-LOOPS"
       ],
       "expect": {
@@ -78,5 +117,5 @@
     }
   ],
   "level2_handoff": true,
-  "level2_note": "Dynamic shell variable expansions (`$REPO`, `$WT`) remain outside static capture and fall through to the skill."
+  "level2_note": "Same-command literal assignments (`P105`) are now captured deterministically; dynamic command substitutions (`$(...)`) remain outside static capture and fall through to the skill."
 }

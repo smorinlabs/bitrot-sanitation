@@ -91,6 +91,12 @@ pub enum EventKind {
         /// The working directory the command will run in, when known and absolute.
         cwd: Option<PathBuf>,
     },
+    /// A structured non-shell destructive tool is about to run (`ExitWorktree`,
+    /// `apply_patch` deletes, `mcp__codex_apps__github_update_pull_request`).
+    PreToolTargets {
+        /// Structured targets evaluated by the pre-tool guard.
+        targets: Vec<PreToolTarget>,
+    },
     /// A subagent started; [`HookEvent::session`] is its parent.
     SubagentStart {
         /// The child's harness ID.
@@ -141,6 +147,67 @@ pub enum ToolUse {
         path: WritePath,
         /// What is known about whether the write created the file.
         change: FileChange,
+    },
+    /// Multiple file creations from one structured patch tool (Codex `apply_patch`).
+    FileWrites {
+        /// Every created file path in patch order.
+        writes: Vec<WritePath>,
+    },
+    /// Built-in harness worktree creation (Claude Code `EnterWorktree`).
+    WorktreeCreated {
+        /// Absolute worktree path reported by the harness.
+        path: PathBuf,
+        /// Optional new branch name reported by the harness.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        /// Session working directory, if known.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cwd: Option<PathBuf>,
+    },
+    /// Structured pull request creation (Codex MCP `github_create_pull_request`).
+    PrCreated {
+        /// Pull request URL.
+        url: String,
+        /// Session working directory, if known.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cwd: Option<PathBuf>,
+    },
+}
+
+/// One structured non-shell pre-tool guard target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum PreToolTarget {
+    /// Claude Code `ExitWorktree` with `action == "remove"`.
+    HarnessWorktreeRemove {
+        /// Target worktree path (explicit `worktreePath` or session `cwd`).
+        path: PathBuf,
+        /// Session working directory, if known.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cwd: Option<PathBuf>,
+    },
+    /// Codex MCP `github_update_pull_request` with `state == "closed"`.
+    McpPrClose {
+        /// Canonical PR URL if constructed from `url` or `owner`/`repo`/`pull_number`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        /// PR number if known.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        number: Option<u64>,
+        /// `owner/repo` if known.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        /// Session working directory, if known.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cwd: Option<PathBuf>,
+    },
+    /// Codex `apply_patch` deleting a file (`*** Delete File: <path>`).
+    PatchDelete {
+        /// Resolved path to the deleted file.
+        path: PathBuf,
+        /// Session working directory, if known.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cwd: Option<PathBuf>,
     },
 }
 

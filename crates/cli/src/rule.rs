@@ -13,7 +13,8 @@ use bitrot_sanitation_core::config::{Config, ParseConfig, RecognizeConfig};
 use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::ports::FsPort;
 use bitrot_sanitation_core::recognize::{
-    CommandCall, DeleteCall, DeleteTarget, recognize_command_with_config, recognize_deletes,
+    CommandCall, DeleteCall, DeleteTarget, recognize_command_with_config,
+    recognize_deletes_with_vars,
 };
 use bitrot_sanitation_core::rules::{
     self, CaptureRuleAction, GuardRuleAction, HarnessSupportStatus, MatchingCriteria,
@@ -521,12 +522,15 @@ fn build_explain(
     }
 
     if matches!(phase, RulePhaseArg::Guard | RulePhaseArg::Both) {
-        let targets = recognize_deletes(&DeleteCall {
-            command,
-            cwd,
-            home,
-            git_env: false,
-        });
+        let targets = recognize_deletes_with_vars(
+            &DeleteCall {
+                command,
+                cwd,
+                home,
+                git_env: false,
+            },
+            config.recognize.parse.static_var_assign,
+        );
         let deny_list = clean_env.and_then(|env| DenyList::build(env, config).ok());
         let deny_eff = config.guard.effective_rule("deny-list");
         for t in targets {
@@ -963,10 +967,14 @@ mod tests {
             );
         }
 
-        // Harness filter excludes Codex on `capture.file-write`.
+        // Harness filter excludes Muse on `capture.file-write`, while Codex now supports it.
+        let muse_names = h.ok(&["brot", "rule", "list", "--harness", "muse", "-o", "name"]);
+        assert!(!muse_names.lines().any(|l| l == "capture.file-write"));
+        assert!(muse_names.lines().any(|l| l == "guard.rm"));
         let codex_names = h.ok(&["brot", "rule", "list", "--harness", "codex", "-o", "name"]);
-        assert!(!codex_names.lines().any(|l| l == "capture.file-write"));
-        assert!(codex_names.lines().any(|l| l == "guard.rm"));
+        assert!(codex_names.lines().any(|l| l == "capture.file-write"));
+        assert!(codex_names.lines().any(|l| l == "capture.mcp-pr-create"));
+        assert!(!codex_names.lines().any(|l| l == "capture.harness-worktree"));
 
         // Master kill switch `guard.enabled = false` forces every guard rule to `ignore`
         // and emits a table note without opening the database.

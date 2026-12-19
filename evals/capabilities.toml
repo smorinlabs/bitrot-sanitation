@@ -5,7 +5,7 @@
 # expectations across all five supported harnesses.
 #
 # Invariants enforced by `tests/integration/hook_evals.rs`:
-#   1. Every rule in `bitrot_sanitation_core::rules::all_rules()` (all 26 rules)
+#   1. Every rule in `bitrot_sanitation_core::rules::all_rules()` (all 38 rules)
 #      MUST appear here with `rule_id = "<spec.id>"` and matching `rule_code = "<spec.code>"`.
 #   2. Every `source` file cited here MUST exist on disk.
 #   3. Every capability cell `(id, harness)` MUST be proven by at least one
@@ -29,7 +29,7 @@
 schema_version = 2
 
 # =============================================================================
-# 1. Auto-Capture Rules (`RuleFamily::Capture` — all 11 rules in RuleRegistry)
+# 1. Auto-Capture Rules (`RuleFamily::Capture` — all 14 rules in RuleRegistry)
 # =============================================================================
 
 [[capability]]
@@ -98,6 +98,19 @@ opencode = "captured"
 antigravity = "captured"
 
 [[capability]]
+id = "CAP-CAPTURE-HARNESS-WORKTREE"
+rule_code = "C108"
+rule_id = "capture.harness-worktree"
+category = "capture"
+description = "Auto-register linked worktree and branch created by Claude Code built-in `EnterWorktree`"
+source = "crates/core/src/hook/claude_code.rs"
+claude_code = "captured"
+codex = "unsupported-by-harness"
+muse = "unsupported-by-harness"
+opencode = "unsupported-by-harness"
+antigravity = "unsupported-by-harness"
+
+[[capability]]
 id = "CAP-CREATE-PR"
 rule_code = "C201"
 rule_id = "capture.gh-pr-create"
@@ -111,16 +124,42 @@ opencode = "captured"
 antigravity = "unsupported-by-harness"
 
 [[capability]]
+id = "CAP-CAPTURE-GH-API-PR"
+rule_code = "C202"
+rule_id = "capture.gh-api-pr-create"
+category = "capture"
+description = "Auto-register PR created via REST `gh api repos/<o>/<r>/pulls`"
+source = "crates/core/src/recognize/mod.rs"
+claude_code = "captured"
+codex = "captured"
+muse = "captured"
+opencode = "captured"
+antigravity = "unsupported-by-harness"
+
+[[capability]]
+id = "CAP-CAPTURE-MCP-PR"
+rule_code = "C203"
+rule_id = "capture.mcp-pr-create"
+category = "capture"
+description = "Auto-register PR created via Codex `mcp__codex_apps__github_create_pull_request`"
+source = "crates/core/src/hook/codex.rs"
+claude_code = "unsupported-by-harness"
+codex = "captured"
+muse = "unsupported-by-harness"
+opencode = "unsupported-by-harness"
+antigravity = "unsupported-by-harness"
+
+[[capability]]
 id = "CAP-CREATE-FILE-WRITE"
 rule_code = "C301"
 rule_id = "capture.file-write"
 category = "capture"
-description = "Auto-register newly created out-of-repo file via harness Write tool (`write_file` / `write_to_file`)"
+description = "Auto-register newly created out-of-repo file via harness Write/patch tool (`Write`, `apply_patch`, `write`, `write_file`/`write_to_file`)"
 source = "crates/core/src/recognize/filter.rs"
 claude_code = "captured"
-codex = "unsupported-by-harness"
+codex = "captured"
 muse = "unsupported-by-harness"
-opencode = "unsupported-by-harness"
+opencode = "captured"
 antigravity = "captured"
 
 [[capability]]
@@ -141,7 +180,7 @@ id = "CAP-CAPTURE-GIT-CLONE"
 rule_code = "C107"
 rule_id = "capture.git-clone"
 category = "capture"
-description = "Opt-in capture of out-of-repo directory created via `git clone`"
+description = "Opt-in capture of out-of-repo directory created via `git clone` or `gh repo clone`"
 source = "crates/core/src/recognize/git.rs"
 claude_code = "captured"
 codex = "captured"
@@ -154,7 +193,7 @@ id = "CAP-CAPTURE-SHELL-FILE"
 rule_code = "C302"
 rule_id = "capture.shell-file-create"
 category = "capture"
-description = "Opt-in capture of out-of-repo file created via shell redirect (`>`, `touch`, `tee`, `mkdir`)"
+description = "Opt-in capture of out-of-repo file/dir created via shell redirect (`>`, `touch`, `tee`, `mkdir`, `mktemp`)"
 source = "crates/core/src/recognize/mod.rs"
 claude_code = "captured"
 codex = "captured"
@@ -176,7 +215,7 @@ opencode = "hint"
 antigravity = "hint"
 
 # =============================================================================
-# 2. Pre-Tool Auto-Guard Rules (`RuleFamily::Guard` — all 11 rules in RuleRegistry)
+# 2. Pre-Tool Auto-Guard Rules (`RuleFamily::Guard` — all 17 rules in RuleRegistry)
 # =============================================================================
 
 [[capability]]
@@ -210,13 +249,39 @@ id = "CAP-GUARD-FIND-DELETE"
 rule_code = "G303"
 rule_id = "guard.find-delete"
 category = "guard"
-description = "Guard `find <path> ... -delete` targeting a tracked path or ancestor"
+description = "Guard `find <path> ... -delete` or `-exec rm` targeting a tracked path or ancestor"
 source = "crates/core/src/recognize/delete.rs"
 claude_code = "blocked"
 codex = "blocked"
 muse = "blocked"
 opencode = "blocked"
 antigravity = "blocked"
+
+[[capability]]
+id = "CAP-GUARD-SCRIPT-DELETE"
+rule_code = "G305"
+rule_id = "guard.script-delete"
+category = "guard"
+description = "Guard inline Python/Node scripts deleting tracked or denied literal paths (`shutil.rmtree`, `Path.unlink`, `fs.rmSync`)"
+source = "crates/core/src/recognize/delete.rs"
+claude_code = "blocked"
+codex = "blocked"
+muse = "blocked"
+opencode = "blocked"
+antigravity = "blocked"
+
+[[capability]]
+id = "CAP-GUARD-PATCH-DELETE"
+rule_code = "G306"
+rule_id = "guard.patch-delete"
+category = "guard"
+description = "Guard Codex `apply_patch` `*** Delete File:` operations targeting a tracked or denied path"
+source = "crates/core/src/hook/codex.rs"
+claude_code = "unsupported-by-harness"
+codex = "blocked"
+muse = "unsupported-by-harness"
+opencode = "unsupported-by-harness"
+antigravity = "unsupported-by-harness"
 
 [[capability]]
 id = "CAP-GUARD-WORKTREE-REMOVE"
@@ -310,6 +375,58 @@ opencode = "warned"
 antigravity = "warned"
 
 [[capability]]
+id = "CAP-GUARD-GIT-UPDATE-REF-DELETE"
+rule_code = "G105"
+rule_id = "guard.git-update-ref-delete"
+category = "guard"
+description = "Guard raw `git update-ref -d refs/heads/<branch>` targeting a tracked local branch"
+source = "crates/core/src/recognize/delete.rs"
+claude_code = "blocked"
+codex = "blocked"
+muse = "blocked"
+opencode = "blocked"
+antigravity = "blocked"
+
+[[capability]]
+id = "CAP-GUARD-HARNESS-WORKTREE-REMOVE"
+rule_code = "G106"
+rule_id = "guard.harness-worktree-remove"
+category = "guard"
+description = "Guard Claude Code built-in `ExitWorktree` (`action: \"remove\"`) targeting a tracked worktree"
+source = "crates/core/src/hook/claude_code.rs"
+claude_code = "blocked"
+codex = "unsupported-by-harness"
+muse = "unsupported-by-harness"
+opencode = "unsupported-by-harness"
+antigravity = "unsupported-by-harness"
+
+[[capability]]
+id = "CAP-GUARD-GH-API-PR-CLOSE"
+rule_code = "G204"
+rule_id = "guard.gh-api-pr-close"
+category = "guard"
+description = "Guard REST `gh api -X PATCH repos/<o>/<r>/pulls/<n> -f state=closed` targeting a tracked PR"
+source = "crates/core/src/recognize/delete.rs"
+claude_code = "blocked"
+codex = "blocked"
+muse = "blocked"
+opencode = "blocked"
+antigravity = "blocked"
+
+[[capability]]
+id = "CAP-GUARD-MCP-PR-CLOSE"
+rule_code = "G205"
+rule_id = "guard.mcp-pr-close"
+category = "guard"
+description = "Guard Codex `mcp__codex_apps__github_update_pull_request` closing a tracked PR"
+source = "crates/core/src/hook/codex.rs"
+claude_code = "unsupported-by-harness"
+codex = "blocked"
+muse = "unsupported-by-harness"
+opencode = "unsupported-by-harness"
+antigravity = "unsupported-by-harness"
+
+[[capability]]
 id = "CAP-GUARD-DENY-LIST"
 rule_code = "G304"
 rule_id = "guard.deny-list"
@@ -323,7 +440,7 @@ opencode = "blocked"
 antigravity = "blocked"
 
 # =============================================================================
-# 3. Parse Normalizer Rules (`RuleFamily::Parse` — all 4 rules in RuleRegistry)
+# 3. Parse Normalizer Rules (`RuleFamily::Parse` — all 7 rules in RuleRegistry)
 # =============================================================================
 
 [[capability]]
@@ -370,7 +487,46 @@ id = "CAP-PARSE-MULTILINE-ERREXIT-CD"
 rule_code = "P104"
 rule_id = "parse.multiline-errexit-cd"
 category = "parse"
-description = "Carry `cd <dir>` across newlines under `set -e` when `parse.multiline-errexit-cd = true` (and skip when `false`)"
+description = "Carry `cd <dir>` across newlines under `set -e` / `set -o errexit` when `parse.multiline-errexit-cd = true`"
+source = "crates/core/src/recognize/mod.rs"
+claude_code = "captured"
+codex = "captured"
+muse = "captured"
+opencode = "captured"
+antigravity = "captured"
+
+[[capability]]
+id = "CAP-PARSE-STATIC-VAR-ASSIGN"
+rule_code = "P105"
+rule_id = "parse.static-var-assign"
+category = "parse"
+description = "Propagate same-command literal `NAME=value` assignments and static literal `for` loops when `parse.static-var-assign = true`"
+source = "crates/core/src/recognize/lex.rs"
+claude_code = "captured"
+codex = "captured"
+muse = "captured"
+opencode = "captured"
+antigravity = "captured"
+
+[[capability]]
+id = "CAP-PARSE-SEQ-CD"
+rule_code = "P106"
+rule_id = "parse.seq-cd"
+category = "parse"
+description = "Carry `cd <dir>` across `;` and newlines during capture without requiring `set -e`"
+source = "crates/core/src/recognize/mod.rs"
+claude_code = "captured"
+codex = "captured"
+muse = "captured"
+opencode = "captured"
+antigravity = "captured"
+
+[[capability]]
+id = "CAP-PARSE-CMD-WRAPPERS"
+rule_code = "P107"
+rule_id = "parse.cmd-wrappers"
+category = "parse"
+description = "Strip transparent wrappers (`env`/`command`/`nohup`/`nice`/`time`/`sudo`/`timeout`) and continue past sibling subshells during capture"
 source = "crates/core/src/recognize/mod.rs"
 claude_code = "captured"
 codex = "captured"
@@ -506,9 +662,9 @@ category = "cleanup"
 description = "Blocker refusal (`BROT503` exit 5) -> blocker resolve -> file quarantine (original removed, bytes preserved) -> restore (bytes match)"
 source = "crates/core/src/clean/effects/quarantine.rs"
 claude_code = "verified"
-codex = "cli-cleanup-only"
+codex = "verified"
 muse = "cli-cleanup-only"
-opencode = "cli-cleanup-only"
+opencode = "verified"
 antigravity = "verified"
 
 [[capability]]
@@ -543,9 +699,9 @@ category = "boundary"
 description = "Intentional negatives: in-repo writes, overwrites, and configured `[recognize] file-exclude-prefixes` on materialized files are excluded"
 source = "crates/core/src/recognize/filter.rs"
 claude_code = "rejected"
-codex = "unsupported-by-harness"
+codex = "rejected"
 muse = "unsupported-by-harness"
-opencode = "unsupported-by-harness"
+opencode = "rejected"
 antigravity = "rejected"
 
 [[capability]]
@@ -562,7 +718,7 @@ antigravity = "rejected"
 [[capability]]
 id = "CAP-BOUNDARY-DYNAMIC-VARS-AND-LOOPS"
 category = "boundary"
-description = "Shell `$VAR` expansion, `for` loops, and opaque wrapper scripts intentionally excluded from deterministic capture (Level 2 skill handoff)"
+description = "Dynamic command substitutions (`$(...)`), unknown env `$VAR` expansions, dynamic `for` loops, and opaque wrapper scripts intentionally excluded from deterministic capture (Level 2 skill handoff)"
 source = "crates/core/src/recognize/lex.rs"
 claude_code = "rejected"
 codex = "rejected"

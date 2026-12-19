@@ -20,7 +20,10 @@
     "antigravity"
   ],
   "config": {
-    "guard_mode": "off"
+    "guard_mode": "off",
+    "recognize_parse": {
+      "seq-cd": false
+    }
   },
   "world": {
     "repo_name": "acme/agent-plugins",
@@ -70,7 +73,8 @@
       "config_override": {
         "guard_mode": "off",
         "recognize_parse": {
-          "multiline-errexit-cd": false
+          "multiline-errexit-cd": false,
+          "seq-cd": false
         }
       },
       "command": "set -euo pipefail\ncd {{REPO}}\ngit checkout -b feat/multiline-off",

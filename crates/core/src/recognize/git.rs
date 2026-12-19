@@ -33,17 +33,19 @@ const GLOBAL_FLAGS: &[&str] = &[
 
 /// Candidates from `git <args>`, run in `cwd`.
 pub(super) fn recognize(
-    args: &[String],
+    args: &[Option<String>],
     cwd: Option<&Path>,
     enable_push_remote: bool,
     enable_clone: bool,
 ) -> Vec<Candidate> {
     let mut dir = cwd.map(Path::to_path_buf);
     let mut i = 0;
-    while let Some(a) = args.get(i) {
-        let a = a.as_str();
+    while let Some(word) = args.get(i) {
+        let Some(a) = word.as_deref() else {
+            return Vec::new();
+        };
         if a == "-C" {
-            let Some(p) = args.get(i + 1) else {
+            let Some(p) = args.get(i + 1).and_then(Option::as_deref) else {
                 return Vec::new();
             };
             // `git -C ''` is a no-op.
@@ -52,7 +54,7 @@ pub(super) fn recognize(
             }
             i += 2;
         } else if GLOBAL_WITH_VALUE.contains(&a) {
-            if args.get(i + 1).is_none() {
+            if args.get(i + 1).and_then(Option::as_deref).is_none() {
                 return Vec::new();
             }
             i += 2;
@@ -70,16 +72,24 @@ pub(super) fn recognize(
         }
     }
     let rest = args.get(i + 1..).unwrap_or_default();
-    match args.get(i).map(String::as_str) {
-        Some("worktree") if rest.first().map(String::as_str) == Some("add") => {
+    match args.get(i).and_then(Option::as_deref) {
+        Some("worktree") if rest.first().and_then(Option::as_deref) == Some("add") => {
             worktree_add(&rest[1..], dir.as_deref())
         }
-        Some("branch") => branch(rest, dir.as_deref()),
-        Some("checkout") => checkout(rest, dir.as_deref()),
-        Some("switch") => switch(rest, dir.as_deref()),
-        Some("push") if enable_push_remote => push_remote(rest, dir.as_deref()),
-        Some("clone") if enable_clone => clone_dir(rest, dir.as_deref()),
-        _ => Vec::new(),
+        Some(sub) => {
+            let Some(static_rest): Option<Vec<String>> = rest.iter().cloned().collect() else {
+                return Vec::new();
+            };
+            match sub {
+                "branch" => branch(&static_rest, dir.as_deref()),
+                "checkout" => checkout(&static_rest, dir.as_deref()),
+                "switch" => switch(&static_rest, dir.as_deref()),
+                "push" if enable_push_remote => push_remote(&static_rest, dir.as_deref()),
+                "clone" if enable_clone => clone_dir(&static_rest, dir.as_deref()),
+                _ => Vec::new(),
+            }
+        }
+        None => Vec::new(),
     }
 }
 
@@ -124,7 +134,55 @@ fn short_value<'a>(args: &'a [String], i: usize, flag: &str) -> Option<(&'a str,
     }
 }
 
-fn worktree_add(args: &[String], dir: Option<&Path>) -> Vec<Candidate> {
+/// Parse a clustered short flag word like `-qb`, `-fb`, `-dq`, `-bname` where
+/// every character before `value_flag` (or `ignore_value_flag`) must be in
+/// `allowed_bool_flags`.
+enum ShortCluster<'a> {
+    BoolOnly,
+    Value(&'a str, usize),
+    IgnoredValue(usize),
+}
+
+fn parse_short_cluster<'a>(
+    args: &'a [Option<String>],
+    i: usize,
+    allowed_bool_flags: &[char],
+    value_flag: Option<char>,
+    ignore_value_flag: Option<char>,
+) -> Option<ShortCluster<'a>> {
+    let a = args.get(i)?.as_deref()?;
+    if !a.starts_with('-') || a.starts_with("--") || a.len() < 2 {
+        return None;
+    }
+    let rest = &a[1..];
+    for (byte_idx, ch) in rest.char_indices() {
+        if Some(ch) == value_flag {
+            let tail = &rest[byte_idx + ch.len_utf8()..];
+            return if tail.is_empty() {
+                args.get(i + 1)
+                    .and_then(Option::as_deref)
+                    .map(|v| ShortCluster::Value(v, 2))
+            } else {
+                Some(ShortCluster::Value(tail, 1))
+            };
+        }
+        if Some(ch) == ignore_value_flag {
+            let tail = &rest[byte_idx + ch.len_utf8()..];
+            return if tail.is_empty() {
+                // Consume the next argument even if unresolvable, as long as it exists.
+                args.get(i + 1).map(|_| ShortCluster::IgnoredValue(2))
+            } else {
+                Some(ShortCluster::IgnoredValue(1))
+            };
+        }
+        if !allowed_bool_flags.contains(&ch) {
+            return None;
+        }
+    }
+    Some(ShortCluster::BoolOnly)
+}
+
+fn worktree_add(args: &[Option<String>], dir: Option<&Path>) -> Vec<Candidate> {
     const FLAGS: &[&str] = &[
         "-f",
         "--force",
@@ -143,13 +201,29 @@ fn worktree_add(args: &[String], dir: Option<&Path>) -> Vec<Candidate> {
         "--no-relative-paths",
     ];
     let mut new_branch: Option<&str> = None;
-    let mut positional: Vec<&str> = Vec::new();
+    // Track positional count and only require the first positional (`<path>`)
+    // to be statically known; an unresolvable trailing `<commit-ish>` (such as
+    // `git worktree add --detach /tmp/wt "$BASE"`) does not affect `<path>`.
+    let mut pos_count = 0usize;
+    let mut path_arg: Option<&str> = None;
     let mut i = 0;
     let mut options = true;
-    while let Some(a) = args.get(i) {
-        let a = a.as_str();
+    while let Some(word) = args.get(i) {
+        let Some(a) = word.as_deref() else {
+            if options && pos_count == 0 {
+                // Could be a dynamic flag or dynamic path: do not guess.
+                return Vec::new();
+            }
+            // Trailing `<commit-ish>` after a literal `<path>` is unused.
+            pos_count += 1;
+            i += 1;
+            continue;
+        };
         if !options || a == "-" || !a.starts_with('-') {
-            positional.push(a);
+            if pos_count == 0 {
+                path_arg = Some(a);
+            }
+            pos_count += 1;
             i += 1;
         } else if a == "--" {
             options = false;
@@ -161,27 +235,29 @@ fn worktree_add(args: &[String], dir: Option<&Path>) -> Vec<Candidate> {
             i += 2;
         } else if FLAGS.contains(&a) || a.starts_with("--reason=") {
             i += 1;
-        } else if a.starts_with("-b") {
-            let Some((v, used)) = short_value(args, i, "-b") else {
-                return Vec::new();
-            };
-            new_branch = Some(v);
-            i += used;
-        } else if a.starts_with("-B") {
-            // May reset an existing branch: not provably new.
-            let Some((_, used)) = short_value(args, i, "-B") else {
-                return Vec::new();
-            };
-            i += used;
+        } else if let Some(cluster) =
+            parse_short_cluster(args, i, &['f', 'd', 'q'], Some('b'), Some('B'))
+        {
+            match cluster {
+                ShortCluster::BoolOnly => i += 1,
+                ShortCluster::Value(v, used) => {
+                    new_branch = Some(v);
+                    i += used;
+                }
+                ShortCluster::IgnoredValue(used) => {
+                    // `-B` may reset an existing branch: not provably new.
+                    i += used;
+                }
+            }
         } else {
             // --orphan and anything unknown.
             return Vec::new();
         }
     }
-    let [path, ..] = positional.as_slice() else {
+    let Some(path) = path_arg else {
         return Vec::new();
     };
-    if positional.len() > 2 || path.is_empty() {
+    if pos_count > 2 || path.is_empty() {
         return Vec::new();
     }
     let Some(abs) = under(dir, path) else {
@@ -189,7 +265,7 @@ fn worktree_add(args: &[String], dir: Option<&Path>) -> Vec<Candidate> {
     };
     let mut out = vec![Candidate {
         type_key: "worktree",
-        raw: RawLocator::with_cwd(*path, dir.map(Path::to_path_buf)),
+        raw: RawLocator::with_cwd(path, dir.map(Path::to_path_buf)),
         rule: Rule::GitWorktreeAdd,
     }];
     if let Some(name) = new_branch.filter(|n| !n.is_empty()) {
@@ -242,6 +318,19 @@ fn create_and_switch<'a>(
     long: Option<&str>,
     flags: &[&str],
 ) -> Option<&'a str> {
+    let short_char = short.strip_prefix('-')?.chars().next()?;
+    let short_bools: Vec<char> = flags
+        .iter()
+        .filter_map(|f| {
+            let r = f.strip_prefix('-')?;
+            if r.starts_with('-') || r.chars().count() != 1 {
+                None
+            } else {
+                r.chars().next()
+            }
+        })
+        .chain(std::iter::once('t'))
+        .collect();
     let mut name = None;
     let mut positional = 0;
     let mut i = 0;
@@ -263,6 +352,39 @@ fn create_and_switch<'a>(
         } else if flags.contains(&a) || is_track(a) || a.starts_with("--conflict=") {
             i += 1;
             continue;
+        } else if !a.starts_with("--") && a.len() > 2 {
+            // Clustered short flags like `-qb <branch>`, `-fb <branch>`, `-qc <branch>`.
+            let rest = &a[1..];
+            let mut found: Option<(&'a str, usize)> = None;
+            let mut ok = true;
+            for (byte_idx, ch) in rest.char_indices() {
+                if ch == short_char {
+                    let tail = &rest[byte_idx + ch.len_utf8()..];
+                    found = if tail.is_empty() {
+                        args.get(i + 1).map(|v| (v.as_str(), 2))
+                    } else {
+                        Some((tail, 1))
+                    };
+                    if found.is_none() {
+                        ok = false;
+                    }
+                    break;
+                }
+                if !short_bools.contains(&ch) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                return None;
+            }
+            match found {
+                Some(pair) => Some(pair),
+                None => {
+                    i += 1;
+                    continue;
+                }
+            }
         } else {
             // -B, -C, --orphan, --detach, `--` (paths), anything unknown.
             return None;
@@ -481,6 +603,70 @@ fn clone_dir(args: &[String], dir: Option<&Path>) -> Vec<Candidate> {
             let stripped = trimmed.strip_suffix("/.git").unwrap_or(trimmed);
             let tail = stripped.rsplit(['/', ':']).next().unwrap_or("");
             let leaf = tail.strip_suffix(".git").unwrap_or(tail);
+            if leaf.is_empty() || leaf == "." || leaf == ".." {
+                return Vec::new();
+            }
+            leaf.to_owned()
+        }
+        _ => return Vec::new(),
+    };
+    if under(dir, &target).is_none() {
+        return Vec::new();
+    }
+    vec![Candidate {
+        type_key: "directory",
+        raw: RawLocator::with_cwd(target, dir.map(Path::to_path_buf)),
+        rule: Rule::GitClone,
+    }]
+}
+
+/// Opt-in `capture.git-clone` (`C107`) extension: `gh repo clone <repo> [<directory>] [-- <gitflags>]`.
+pub(super) fn gh_repo_clone(args: &[Option<String>], dir: Option<&Path>) -> Vec<Candidate> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while let Some(word) = args.get(i) {
+        let Some(a) = word.as_deref() else {
+            return Vec::new();
+        };
+        if a == "--" {
+            // Trailing arguments after `--` are passed straight to `git clone`
+            // (e.g. `-- --depth 5`); ignore bare/mirror clones.
+            if args[i + 1..]
+                .iter()
+                .flatten()
+                .any(|f| matches!(f.as_str(), "--bare" | "--mirror"))
+            {
+                return Vec::new();
+            }
+            break;
+        }
+        if a.starts_with('-') {
+            match a {
+                "-u" | "--upstream-remote-name" => {
+                    if args.get(i + 1).and_then(Option::as_deref).is_none() {
+                        return Vec::new();
+                    }
+                    i += 2;
+                }
+                "--no-upstream" => i += 1,
+                _ if a.starts_with("--upstream-remote-name=") => i += 1,
+                _ => return Vec::new(),
+            }
+            continue;
+        }
+        positional.push(a);
+        i += 1;
+    }
+    let target = match positional.as_slice() {
+        [_, dest] if !dest.is_empty() => (*dest).to_owned(),
+        [repo] => {
+            let trimmed = repo.trim_end_matches('/');
+            let leaf = trimmed
+                .rsplit(['/', ':'])
+                .next()
+                .unwrap_or("")
+                .strip_suffix(".git")
+                .unwrap_or_else(|| trimmed.rsplit(['/', ':']).next().unwrap_or(""));
             if leaf.is_empty() || leaf == "." || leaf == ".." {
                 return Vec::new();
             }

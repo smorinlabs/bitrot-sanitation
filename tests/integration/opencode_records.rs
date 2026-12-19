@@ -51,6 +51,7 @@ fn opencode_db(dir: &Path) -> (PathBuf, Connection) {
 fn read_fork(db: &Path) -> Option<String> {
     HarnessRecords {
         opencode_db: Some(db.to_path_buf()),
+        ..HarnessRecords::default()
     }
     .forked_from(Harness::OpenCode, FORK)
     .unwrap()

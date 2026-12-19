@@ -1283,6 +1283,13 @@ fn d3_an_ended_session_that_acts_is_active_again() {
     assert_eq!((s.end_reason, s.ended_at), (None, None));
     assert_eq!(w.objects().len(), 2);
 
+    // Start a real subagent before ending the parent so SubagentStop acts on
+    // a known child rather than being ignored as an unstarted micro-agent.
+    w.fixture(
+        Harness::ClaudeCode,
+        "subagent-start",
+        "claude-code/SubagentStart.delegated.json",
+    );
     // An end for the session itself keeps it ended (and keeps the first end).
     w.fixture(
         Harness::ClaudeCode,
@@ -1315,6 +1322,21 @@ fn d3_an_ended_session_that_acts_is_active_again() {
     assert_eq!(
         w.session(Harness::ClaudeCode, CC_ID).liveness,
         Liveness::Ended
+    );
+
+    // An unstarted SubagentStop (Claude Code internal micro-agents) is ignored
+    // as UnstartedSession and never inserts a phantom child session.
+    let phantom = w.hook(
+        Harness::ClaudeCode,
+        "subagent-stop",
+        br#"{"session_id":"00000000-0000-4000-8000-000000000001","agent_id":"a9999999999999999","hook_event_name":"SubagentStop"}"#,
+        &HookEnv::default(),
+    );
+    assert_eq!(phantom.outcome, HookOutcome::Ignored);
+    assert!(
+        w.sessions()
+            .iter()
+            .all(|s| s.harness_session_id != "a9999999999999999")
     );
 
     // Compaction from an ended session reopens it too.
@@ -2137,4 +2159,68 @@ fn p24_guard_message_sanitizes_control_and_bidi_chars_and_bounds_length() {
     assert!(!msg.contains('\u{202e}'), "{msg:?}");
     assert!(msg.contains("and 7 more"), "{msg}");
     assert!(msg.contains("brot object clean obj_1 obj_2"), "{msg}");
+}
+
+#[test]
+fn pr2_claude_session_start_compact_emits_post_compact_fyi_and_muse_fork_links() {
+    let w = World::new().with_repo();
+    w.fixture(
+        Harness::ClaudeCode,
+        "session-start",
+        "claude-code/SessionStart.json",
+    );
+    w.fixture(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        "claude-code/PostToolUse.bash-worktree.json",
+    );
+    assert_eq!(w.objects().len(), 2);
+
+    // Claude Code SessionStart(source: "compact") re-injects post-compaction FYI.
+    let compact_start = serde_json::json!({
+        "session_id": CC_ID,
+        "hook_event_name": "SessionStart",
+        "source": "compact",
+        "cwd": DEMO,
+    });
+    let res = w.hook(
+        Harness::ClaudeCode,
+        "session-start",
+        compact_start.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(res.outcome, HookOutcome::Ok);
+    match res.output {
+        HookOutput::SessionContext(text) => {
+            assert!(text.contains("obj_1"), "expected obj_1 in {text:?}");
+        }
+        other => panic!("expected SessionContext on Claude SessionStart(compact), got {other:?}"),
+    }
+
+    // Muse session-fork creates a `forked_from` link cleanly.
+    let w_muse = World::new();
+    start(&w_muse, Harness::Muse, "m-root", "startup");
+    let fork_res = w_muse.hook(
+        Harness::Muse,
+        "session-fork",
+        br#"{"session_id":"m-child","source_session_id":"m-root"}"#,
+        &HookEnv::default(),
+    );
+    assert_eq!(fork_res.outcome, HookOutcome::Ok);
+    let links: Vec<_> = w_muse
+        .links()
+        .iter()
+        .filter(|l| l.kind == "forked_from")
+        .map(|l| link_tuple(&w_muse, l))
+        .collect();
+    assert_eq!(
+        links,
+        [tuple(
+            "m-child",
+            "forked_from",
+            "m-root",
+            "hook",
+            "payload.forkedFrom"
+        )]
+    );
 }

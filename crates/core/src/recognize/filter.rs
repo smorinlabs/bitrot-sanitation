@@ -147,9 +147,16 @@ fn judge(
         // The chain's exit status is not each command's: `git branch x;
         // true` exits 0 even when the branch was not made.
         "branch" => {
+            let repo_path = Path::new(field("repo"));
+            if is_scratchpad(repo_path) {
+                return Err(format!(
+                    "excluded: repository {} is inside a session scratchpad",
+                    repo_path.display()
+                ));
+            }
             if c.rule == Rule::GitPushRemoteBranch && !c.raw.input.starts_with("refs/heads/") {
                 let local_ref = field("ref");
-                match ports.git.ref_exists(Path::new(field("repo")), local_ref) {
+                match ports.git.ref_exists(repo_path, local_ref) {
                     Ok(true) => {}
                     Ok(false) => {
                         return Err(format!(
@@ -248,6 +255,12 @@ fn linked_root(c: &Candidate, root: &Path, ports: &Ports<'_>) -> Result<(), Stri
     if git_dir == common || !git_dir.starts_with(common.join("worktrees")) {
         return Err(format!("{} is not a linked worktree", root.display()));
     }
+    if is_scratchpad(&common) {
+        return Err(format!(
+            "excluded: repository {} is inside a session scratchpad",
+            common.display()
+        ));
+    }
     Ok(())
 }
 
@@ -290,7 +303,9 @@ fn file_rules(
     Ok(())
 }
 
-/// Under `/tmp/claude-*` or `/private/tmp/claude-*`.
+/// Under `/tmp/claude-*`, `/private/tmp/claude-*`, `/tmp/opencode`,
+/// `/private/tmp/opencode`, or macOS `$TMPDIR/opencode`
+/// (`[/private]/var/folders/<x>/<y>/T/opencode`).
 fn is_scratchpad(p: &Path) -> bool {
     let mut c = p.components();
     if c.next() != Some(Component::RootDir) {
@@ -300,7 +315,21 @@ fn is_scratchpad(p: &Path) -> bool {
     if next == Some(Component::Normal("private".as_ref())) {
         next = c.next();
     }
-    next == Some(Component::Normal("tmp".as_ref()))
-        && c.next()
-            .is_some_and(|n| n.as_os_str().to_string_lossy().starts_with("claude-"))
+    if next == Some(Component::Normal("tmp".as_ref())) {
+        return c.next().is_some_and(|n| {
+            let s = n.as_os_str().to_string_lossy();
+            s.starts_with("claude-") || s == "opencode"
+        });
+    }
+    // macOS per-user temp root: `[/private]/var/folders/<a..>/<b..>/T/opencode[/...]`
+    if next == Some(Component::Normal("var".as_ref()))
+        && c.next() == Some(Component::Normal("folders".as_ref()))
+        && c.next().is_some()
+        && c.next().is_some()
+        && c.next() == Some(Component::Normal("T".as_ref()))
+        && c.next() == Some(Component::Normal("opencode".as_ref()))
+    {
+        return true;
+    }
+    false
 }

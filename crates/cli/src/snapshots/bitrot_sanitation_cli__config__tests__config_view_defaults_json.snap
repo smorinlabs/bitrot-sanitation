@@ -108,6 +108,10 @@ expression: value
         "layer": "default",
         "path": null
       },
+      "recognize.parse.cmd-wrappers": {
+        "layer": "default",
+        "path": null
+      },
       "recognize.parse.multiline-errexit-cd": {
         "layer": "default",
         "path": null
@@ -116,7 +120,15 @@ expression: value
         "layer": "default",
         "path": null
       },
+      "recognize.parse.seq-cd": {
+        "layer": "default",
+        "path": null
+      },
       "recognize.parse.shell-wrapper": {
+        "layer": "default",
+        "path": null
+      },
+      "recognize.parse.static-var-assign": {
         "layer": "default",
         "path": null
       }
@@ -127,9 +139,12 @@ expression: value
       "file_exclude_prefixes": [],
       "parse": {
         "abs_bin_path": true,
+        "cmd_wrappers": true,
         "multiline_errexit_cd": true,
         "pr_trailing_hint": true,
-        "shell_wrapper": true
+        "seq_cd": true,
+        "shell_wrapper": true,
+        "static_var_assign": true
       },
       "rules": {}
     }

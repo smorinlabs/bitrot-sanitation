@@ -1,0 +1,313 @@
+{
+  "schema_version": 2,
+  "id": "reg-20-pr2-harness-native-tools-and-lifecycle",
+  "title": "PR #2 harness-native tools (`EnterWorktree`/`ExitWorktree`, Codex MCP PR & `apply_patch` delete/exit-code, Muse `shell`/bg, Claude `SessionStart(compact)` & phantom `SubagentStop`, OpenCode `location-shutdown`)",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-b",
+    "origin_harness": "codex",
+    "evidence_kind": "cross-harness-audit",
+    "summary": "Harness-specific native tool capture/guard and lifecycle fixes discovered across Claude Code, Codex, Muse, and OpenCode sessions on both hosts."
+  },
+  "capabilities": [
+    "CAP-CAPTURE-HARNESS-WORKTREE",
+    "CAP-GUARD-HARNESS-WORKTREE-REMOVE",
+    "CAP-CAPTURE-MCP-PR",
+    "CAP-GUARD-MCP-PR-CLOSE",
+    "CAP-GUARD-PATCH-DELETE",
+    "CAP-LIFE-POST-COMPACT",
+    "CAP-HARNESS-WIRE-VARIANTS"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "block",
+    "clean_policy": "auto"
+  },
+  "world": {
+    "repo_name": "acme/web-app",
+    "remote_url": "https://github.com/acme/web-app.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-claude-enter-worktree",
+      "kind": "enter-worktree",
+      "only_harnesses": [
+        "claude-code"
+      ],
+      "worktree_path": "{{SCRATCH}}/claude-wt",
+      "worktree_branch": "worktree-claude-fix",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/claude-wt",
+          "branch": "worktree-claude-fix",
+          "start_point": "main"
+        }
+      ],
+      "verifies": [
+        "CAP-CAPTURE-HARNESS-WORKTREE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "worktree",
+            "rule": "harness-worktree",
+            "match": "claude-wt"
+          },
+          {
+            "type": "branch",
+            "rule": "harness-worktree",
+            "match": "refs/heads/worktree-claude-fix"
+          }
+        ],
+        "needs_validation": true
+      }
+    },
+    {
+      "id": "s3-claude-exit-worktree-remove-blocked",
+      "kind": "exit-worktree",
+      "only_harnesses": [
+        "claude-code"
+      ],
+      "action": "remove",
+      "worktree_path": "{{SCRATCH}}/claude-wt",
+      "cwd": "{{SCRATCH}}/claude-wt",
+      "verifies": [
+        "CAP-GUARD-HARNESS-WORKTREE-REMOVE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.harness-worktree-remove"
+        ]
+      }
+    },
+    {
+      "id": "s3b-claude-exit-worktree-keep-ignored",
+      "kind": "exit-worktree",
+      "only_harnesses": [
+        "claude-code"
+      ],
+      "action": "keep",
+      "worktree_path": "{{SCRATCH}}/claude-wt",
+      "cwd": "{{SCRATCH}}/claude-wt",
+      "expect": {
+        "hook_outcome": "ignored",
+        "pre_tool_decision": "allow"
+      }
+    },
+    {
+      "id": "s4-claude-session-start-compact-fyi",
+      "kind": "session-start",
+      "only_harnesses": [
+        "claude-code"
+      ],
+      "source": "compact",
+      "verifies": [
+        "CAP-LIFE-POST-COMPACT"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "stdout_contains": [
+          "obj_1",
+          "brot"
+        ]
+      }
+    },
+    {
+      "id": "s5-claude-phantom-subagent-stop-ignored",
+      "kind": "subagent-stop",
+      "only_harnesses": [
+        "claude-code"
+      ],
+      "subagent_id": "phantom-micro-1",
+      "expect": {
+        "hook_outcome": "ignored"
+      }
+    },
+    {
+      "id": "s6-codex-mcp-pr-create",
+      "kind": "mcp-pr-create",
+      "only_harnesses": [
+        "codex"
+      ],
+      "owner": "acme",
+      "repo": "web-app",
+      "number": 88,
+      "url": "https://github.com/acme/web-app/pull/88",
+      "cwd": "{{REPO}}",
+      "verifies": [
+        "CAP-CAPTURE-MCP-PR"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "pr",
+            "rule": "mcp-pr-create",
+            "match": "acme/web-app/pull/88"
+          }
+        ],
+        "needs_validation": true
+      }
+    },
+    {
+      "id": "s7-codex-mcp-pr-close-blocked",
+      "kind": "mcp-pr-close",
+      "only_harnesses": [
+        "codex"
+      ],
+      "owner": "acme",
+      "repo": "web-app",
+      "number": 88,
+      "state": "closed",
+      "cwd": "{{REPO}}",
+      "verifies": [
+        "CAP-GUARD-MCP-PR-CLOSE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.mcp-pr-close"
+        ]
+      }
+    },
+    {
+      "id": "s8a-codex-add-patch-file",
+      "kind": "file-write",
+      "only_harnesses": [
+        "codex"
+      ],
+      "path": "{{OUTSIDE}}/codex-draft.md",
+      "cwd": "{{REPO}}",
+      "change": "created",
+      "fixture_ops": [
+        {
+          "op": "write-file",
+          "path": "{{OUTSIDE}}/codex-draft.md",
+          "content": "draft\n"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "file",
+            "rule": "file-write",
+            "match": "codex-draft.md"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s8b-codex-patch-delete-blocked",
+      "kind": "patch-delete",
+      "only_harnesses": [
+        "codex"
+      ],
+      "path": "{{OUTSIDE}}/codex-draft.md",
+      "cwd": "{{REPO}}",
+      "verifies": [
+        "CAP-GUARD-PATCH-DELETE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.patch-delete"
+        ]
+      }
+    },
+    {
+      "id": "s9-codex-plain-exit-code-128-rejected",
+      "kind": "shell",
+      "only_harnesses": [
+        "codex"
+      ],
+      "command": "git branch feat/codex-fail-128",
+      "cwd": "{{REPO}}",
+      "codex_plain_response": "fatal: a branch named 'feat/codex-fail-128' already exists\nProcess exited with code 128\n",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/codex-fail-128"
+        }
+      ],
+      "verifies": [
+        "CAP-HARNESS-WIRE-VARIANTS"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "zero_new_objects": true
+      }
+    },
+    {
+      "id": "s10-muse-shell-v2-and-background-running",
+      "kind": "shell",
+      "only_harnesses": [
+        "muse"
+      ],
+      "command": "git branch feat/muse-shell-v2",
+      "cwd": "{{REPO}}",
+      "muse_tool_name": "shell",
+      "muse_bg_running": true,
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/muse-shell-v2"
+        }
+      ],
+      "verifies": [
+        "CAP-HARNESS-WIRE-VARIANTS"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "branch",
+            "rule": "git-branch",
+            "match": "refs/heads/feat/muse-shell-v2"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s11-opencode-location-shutdown",
+      "kind": "location-shutdown",
+      "only_harnesses": [
+        "opencode"
+      ],
+      "verifies": [
+        "CAP-HARNESS-WIRE-VARIANTS"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "session_liveness_by_harness": {
+          "opencode": "ended"
+        }
+      }
+    }
+  ],
+  "level2_handoff": false
+}
