@@ -44,7 +44,7 @@ fn bad_session(value: &str) -> BrotError {
         ErrorCode::Usage,
         format!("invalid session '{value}': expected ses_<n> or <harness>:<id>"),
     )
-    .with_hint("harnesses: claude-code, codex, opencode, muse, antigravity, other")
+    .with_hint("harnesses: claude-code, codex, opencode, muse, antigravity, borg1, other")
 }
 
 /// Who is calling, as resolved once per invocation.
@@ -74,6 +74,8 @@ pub struct ContextInputs {
     pub opencode_session_id: Option<String>,
     /// `ANTIGRAVITY_CONVERSATION_ID`, which Antigravity sets in the agent shell.
     pub antigravity_conversation_id: Option<String>,
+    /// `BORG1_SESSION_ID`, which Borg One sets in the agent shell.
+    pub borg1_session_id: Option<String>,
     /// Whether stdin is a terminal.
     pub stdin_tty: bool,
     /// `--as-human`.
@@ -90,7 +92,7 @@ fn set(v: Option<&String>) -> Option<&str> {
 ///
 /// Session order: `--session` → `BROT_SESSION` → `CLAUDE_CODE_SESSION_ID` →
 /// `CODEX_THREAD_ID` → `MUSE_SESSION_ID` → `OPENCODE_SESSION_ID` →
-/// `ANTIGRAVITY_CONVERSATION_ID`. Trust: `--as-human` (TTY only)
+/// `ANTIGRAVITY_CONVERSATION_ID` → `BORG1_SESSION_ID`. Trust: `--as-human` (TTY only)
 /// gives `human` with no session; a session gives `agent`, or
 /// `agent-requested` with `--on-behalf-of user`; no session gives `human`
 /// with a TTY on stdin and `unattributed` without one.
@@ -111,6 +113,7 @@ pub fn resolve(inputs: &ContextInputs) -> Result<Caller, BrotError> {
             (Harness::Muse, &inputs.muse_session_id),
             (Harness::OpenCode, &inputs.opencode_session_id),
             (Harness::Antigravity, &inputs.antigravity_conversation_id),
+            (Harness::Borg1, &inputs.borg1_session_id),
         ]
         .into_iter()
         .find_map(|(h, v)| set(v.as_ref()).map(|id| SessionRef::Harness(h, id.to_owned())))
@@ -242,12 +245,22 @@ mod tests {
                 Source::Agent,
             ),
             (
-                "Antigravity variable last",
+                "Antigravity variable next",
                 ContextInputs {
                     antigravity_conversation_id: s("ec33ebf9-0cba-4100-8142-c61503f6c587"),
+                    borg1_session_id: s("b1-1"),
                     ..ContextInputs::default()
                 },
                 h(Harness::Antigravity, "ec33ebf9-0cba-4100-8142-c61503f6c587"),
+                Source::Agent,
+            ),
+            (
+                "Borg One variable last",
+                ContextInputs {
+                    borg1_session_id: s("20261217-160000-abcdef12"),
+                    ..ContextInputs::default()
+                },
+                h(Harness::Borg1, "20261217-160000-abcdef12"),
                 Source::Agent,
             ),
             (

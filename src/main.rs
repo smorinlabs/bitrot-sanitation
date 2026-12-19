@@ -243,6 +243,7 @@ fn runtime_parts(
         muse_session_id: var("MUSE_SESSION_ID"),
         opencode_session_id: var("OPENCODE_SESSION_ID"),
         antigravity_conversation_id: var("ANTIGRAVITY_CONVERSATION_ID"),
+        borg1_session_id: var("BORG1_SESSION_ID"),
         stdin_tty: io::stdin().is_terminal(),
         stderr_tty: io::stderr().is_terminal(),
         cwd: std::env::current_dir().ok(),

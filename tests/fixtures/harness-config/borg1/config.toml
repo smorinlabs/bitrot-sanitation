@@ -1,0 +1,27 @@
+provider = "anthropic"
+model = "claude-sonnet-4-6"
+
+[providers.anthropic]
+api_key = "fixture-secret-do-not-print"
+
+[hooks]
+monitor_inherits_bash_hooks = false
+
+[[hooks.SessionStart]]
+format = "claude"
+command = "if command -v brot >/dev/null 2>&1; then brot hook borg1 session-start; fi"
+
+[[hooks.SessionEnd]]
+matcher = "*"
+format = "claude"
+command = "if command -v brot >/dev/null 2>&1; then brot hook borg1 session-end; fi"
+
+[[hooks.PreToolUse]]
+matcher = "Bash|Monitor"
+format = "claude"
+command = "if command -v brot >/dev/null 2>&1; then brot hook borg1 pre-tool; fi"
+
+[[hooks.PostToolUse]]
+matcher = "Bash|Write"
+format = "claude"
+command = "if command -v brot >/dev/null 2>&1; then brot hook borg1 post-tool-use; fi"

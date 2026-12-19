@@ -1,0 +1,12 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "transcript_path": "/Users/USER/.borg1/sessions/00000000-0000-4000-8000-000000000001.jsonl",
+  "cwd": "/Users/USER/src/demo",
+  "permission_mode": "default",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Monitor",
+  "tool_use_id": "toolu_borg1_02",
+  "tool_input": {
+    "command": "rm -rf /Users/USER/src/demo/scratch.txt"
+  }
+}

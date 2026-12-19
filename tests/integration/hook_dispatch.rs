@@ -2660,3 +2660,272 @@ fn pr2_claude_session_start_compact_emits_post_compact_fyi_and_muse_fork_links()
         )]
     );
 }
+
+// ---- Borg One (`borg1`) ----------------------------------------------------
+
+#[test]
+fn borg1_session_start_records_pid_fork_clear_and_subagent() {
+    // 1. Startup records `borg1` PID + start time, cwd, transcript.
+    let w = World::new().under(880, "/usr/local/bin/borg1");
+    w.fixture(Harness::Borg1, "session-start", "borg1/SessionStart.json");
+    let s = w.session(Harness::Borg1, CC_ID);
+    assert_eq!(s.start_source, Some(StartSource::Startup));
+    assert_eq!(s.start_cwd.as_deref(), Some(DEMO));
+    assert_eq!(
+        s.transcript_path.as_deref(),
+        Some("/Users/USER/.borg1/sessions/00000000-0000-4000-8000-000000000001.jsonl")
+    );
+    assert_eq!(
+        (s.harness_pid, s.harness_pid_started.as_deref()),
+        (Some(880), Some(STARTED))
+    );
+    assert_eq!(s.liveness, Liveness::Active);
+
+    // 2. Fork links `forked_from` with `rule = payload.forked_from`.
+    w.fixture(
+        Harness::Borg1,
+        "session-start",
+        "borg1/SessionStart.fork.json",
+    );
+    let links: Vec<_> = w.links().iter().map(|l| link_tuple(&w, l)).collect();
+    assert!(
+        links.contains(&tuple(
+            "00000000-0000-4000-8000-000000000002",
+            "forked_from",
+            CC_ID,
+            "hook",
+            "payload.forked_from",
+        )),
+        "{links:?}"
+    );
+
+    // 3. Explicit `cleared_from` links `continues` with `rule = payload.cleared_from`
+    //    (takes precedence over same-process-clear).
+    w.fixture(
+        Harness::Borg1,
+        "session-start",
+        "borg1/SessionStart.clear.json",
+    );
+    let links: Vec<_> = w.links().iter().map(|l| link_tuple(&w, l)).collect();
+    assert!(
+        links.contains(&tuple(
+            "00000000-0000-4000-8000-000000000003",
+            "continues",
+            CC_ID,
+            "hook",
+            "payload.cleared_from",
+        )),
+        "{links:?}"
+    );
+
+    // 4. Subagent start links `parent spawned child` with `rule = payload.parent_session_id`
+    //    and emits nothing; subagent end ends only the child with `subagent_complete`.
+    let sub_start = w.fixture(
+        Harness::Borg1,
+        "session-start",
+        "borg1/SessionStart.subagent.json",
+    );
+    assert_eq!(sub_start.outcome, HookOutcome::Ok);
+    assert_eq!(sub_start.output, HookOutput::Nothing);
+    let sub_id = "00000000-0000-4000-8000-000000000010";
+    assert_eq!(
+        w.session(Harness::Borg1, sub_id).start_source,
+        Some(StartSource::Subagent)
+    );
+    let links: Vec<_> = w.links().iter().map(|l| link_tuple(&w, l)).collect();
+    assert!(
+        links.contains(&tuple(
+            CC_ID,
+            "spawned",
+            sub_id,
+            "hook",
+            "payload.parent_session_id",
+        )),
+        "{links:?}"
+    );
+    let sub_end = w.fixture(
+        Harness::Borg1,
+        "session-end",
+        "borg1/SessionEnd.subagent.json",
+    );
+    assert_eq!(sub_end.outcome, HookOutcome::Ok);
+    let child = w.session(Harness::Borg1, sub_id);
+    assert_eq!(child.liveness, Liveness::Ended);
+    assert_eq!(child.end_reason.as_deref(), Some("subagent_complete"));
+    assert_eq!(
+        w.session(Harness::Borg1, CC_ID).liveness,
+        Liveness::Active,
+        "ending a subagent must leave its parent active"
+    );
+
+    // 5. Unstarted SessionEnd (root or subagent) is ignored (P20).
+    let unstarted_root = w.hook(
+        Harness::Borg1,
+        "session-end",
+        br#"{"session_id":"never-started","reason":"exit","hook_event_name":"SessionEnd"}"#,
+        &HookEnv::default(),
+    );
+    assert_eq!(unstarted_root.outcome, HookOutcome::Ignored);
+    assert_eq!(unstarted_root.ignored, Some(IgnoreReason::UnstartedSession));
+    let unstarted_sub = w.hook(
+        Harness::Borg1,
+        "session-end",
+        br#"{"session_id":"never-started-sub","parent_session_id":"00000000-0000-4000-8000-000000000001","is_subagent":true,"reason":"subagent_complete","hook_event_name":"SessionEnd"}"#,
+        &HookEnv::default(),
+    );
+    assert_eq!(unstarted_sub.outcome, HookOutcome::Ignored);
+    assert_eq!(unstarted_sub.ignored, Some(IgnoreReason::UnstartedSession));
+
+    // 6. Same-process `/clear` fallback when `cleared_from` is absent: works for
+    //    both `reason = "clear"` and `reason = "new_session"`.
+    for reason in ["clear", "new_session"] {
+        let w2 = World::new().under(881, "borg1");
+        start(&w2, Harness::Borg1, "B1", "startup");
+        end(&w2, Harness::Borg1, "B1", reason);
+        start(&w2, Harness::Borg1, "B2", "clear");
+        assert_eq!(
+            continues(&w2),
+            [tuple(
+                "B2",
+                "continues",
+                "B1",
+                "inferred",
+                "same-process-clear"
+            )],
+            "reason={reason}"
+        );
+    }
+    // `reason = "exit"` does not trigger same-process-clear.
+    let w3 = World::new().under(882, "borg1");
+    start(&w3, Harness::Borg1, "B1", "startup");
+    end(&w3, Harness::Borg1, "B1", "exit");
+    start(&w3, Harness::Borg1, "B2", "clear");
+    assert!(continues(&w3).is_empty());
+}
+
+#[test]
+fn borg1_post_tool_use_registers_worktree_branch_pr_and_created_files_only() {
+    let w = World::new().with_repo();
+    // Failed commands (structured `tool_ok: false` and legacy `[exit code 128]`) register nothing.
+    for rel in [
+        "borg1/PostToolUse.bash-failed.json",
+        "borg1/PostToolUse.bash-legacy-failed.json",
+    ] {
+        let r = w.fixture(Harness::Borg1, "post-tool-use", rel);
+        assert_eq!(r.outcome, HookOutcome::Ok, "{rel}");
+        assert!(w.objects().is_empty(), "{rel}");
+    }
+
+    // Successful worktree add + gh pr create register worktree, branch, and PR URL.
+    w.fixture(
+        Harness::Borg1,
+        "post-tool-use",
+        "borg1/PostToolUse.bash-worktree.json",
+    );
+    w.fixture(
+        Harness::Borg1,
+        "post-tool-use",
+        "borg1/PostToolUse.bash-pr-create.json",
+    );
+    let keys: Vec<String> = w.objects().into_iter().map(|o| o.locator_key).collect();
+    assert_eq!(
+        keys,
+        [
+            "worktree:/Users/USER/src/demo/wt/x-fix?repo=/Users/USER/src/demo/.git",
+            "branch:/Users/USER/src/demo/.git#refs/heads/x-fix",
+            "pr:https://github.com/acme/demo/pull/42",
+        ]
+    );
+
+    // File writes outside a git repo: overwrite and legacy (no `file_created`) register nothing;
+    // `file_created: true` registers the file.
+    let w2 = World::new();
+    w2.fs.file(format!("{DEMO}/notes.txt"));
+    w2.fixture(
+        Harness::Borg1,
+        "post-tool-use",
+        "borg1/PostToolUse.write-overwrite.json",
+    );
+    w2.fixture(
+        Harness::Borg1,
+        "post-tool-use",
+        "borg1/PostToolUse.write-legacy.json",
+    );
+    assert!(w2.objects().is_empty(), "overwrite/legacy register nothing");
+
+    w2.fixture(
+        Harness::Borg1,
+        "post-tool-use",
+        "borg1/PostToolUse.write-create.json",
+    );
+    assert_eq!(w2.objects().len(), 1);
+    assert_eq!(w2.objects()[0].type_key, "file");
+    assert!(w2.objects()[0].needs_validation);
+
+    // Internal files under `~/.borg1` are excluded from automatic registration.
+    let w3 = World::new();
+    let internal = format!("{HOME}/.borg1/sessions/s1.context.json");
+    w3.fs.file(&internal);
+    let payload = serde_json::json!({
+        "session_id": CC_ID,
+        "cwd": DEMO,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Write",
+        "tool_input": { "file_path": internal },
+        "tool_ok": true,
+        "file_created": true
+    });
+    w3.hook(
+        Harness::Borg1,
+        "post-tool-use",
+        payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert!(w3.objects().is_empty(), "~/.borg1 files are excluded");
+
+    // A tool use inside a Borg One subagent links `parent spawned child`,
+    // attributes the registration to the child session, and backfills the
+    // subagent's own transcript_path onto the child (never the parent).
+    let w4 = World::new();
+    w4.fs.file(format!("{DEMO}/sub-out.txt"));
+    let sub_tool = serde_json::json!({
+        "session_id": "b1-child",
+        "parent_session_id": "b1-root",
+        "is_subagent": true,
+        "transcript_path": "/Users/USER/.borg1/sessions/b1-child.jsonl",
+        "cwd": DEMO,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Write",
+        "tool_input": { "file_path": format!("{DEMO}/sub-out.txt") },
+        "tool_ok": true,
+        "file_created": true
+    });
+    w4.hook(
+        Harness::Borg1,
+        "post-tool-use",
+        sub_tool.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(w4.objects().len(), 1);
+    let obj_id = w4.objects()[0].id;
+    let parent = w4.session(Harness::Borg1, "b1-root");
+    let child = w4.session(Harness::Borg1, "b1-child");
+    assert_eq!(parent.transcript_path, None);
+    assert_eq!(
+        child.transcript_path.as_deref(),
+        Some("/Users/USER/.borg1/sessions/b1-child.jsonl")
+    );
+    let regs = bitrot_sanitation_core::store::read(&w4.store, |r| r.registrations(obj_id)).unwrap();
+    assert_eq!(regs[0].session_id, Some(child.id));
+    let links: Vec<_> = w4.links().iter().map(|l| link_tuple(&w4, l)).collect();
+    assert_eq!(
+        links,
+        [tuple(
+            "b1-root",
+            "spawned",
+            "b1-child",
+            "hook",
+            "payload.parent_session_id",
+        )]
+    );
+}

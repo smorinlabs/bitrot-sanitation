@@ -1913,7 +1913,7 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
 
     let make_payload = |harness: &str, command: &str, cwd: &Path| -> serde_json::Value {
         match harness {
-            "claude-code" | "codex" => serde_json::json!({
+            "claude-code" | "codex" | "borg1" => serde_json::json!({
                 "session_id": "s-guard",
                 "cwd": cwd,
                 "hook_event_name": "PreToolUse",
@@ -1946,8 +1946,15 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
     };
 
     let rm_tracked = format!("rm -f {}", tracked.display());
-    // 1. Default (`off`): pass-through across all 5 harnesses.
-    for harness in ["claude-code", "codex", "muse", "opencode", "antigravity"] {
+    // 1. Default (`off`): pass-through across all 6 harnesses.
+    for harness in [
+        "claude-code",
+        "codex",
+        "muse",
+        "opencode",
+        "antigravity",
+        "borg1",
+    ] {
         let out = run_pre(harness, make_payload(harness, &rm_tracked, &work), None);
         if harness == "antigravity" {
             assert_eq!(
@@ -1964,9 +1971,16 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
         }
     }
 
-    // 2. `warn` mode across all 5 harnesses.
+    // 2. `warn` mode across all 6 harnesses.
     std::fs::write(&cfg_path, "[guard]\nmode = \"warn\"\n").unwrap();
-    for harness in ["claude-code", "codex", "muse", "opencode", "antigravity"] {
+    for harness in [
+        "claude-code",
+        "codex",
+        "muse",
+        "opencode",
+        "antigravity",
+        "borg1",
+    ] {
         let out = run_pre(
             harness,
             make_payload(harness, &rm_tracked, &work),
@@ -1975,7 +1989,7 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
         let doc: serde_json::Value = serde_json::from_slice(&out.stdout)
             .unwrap_or_else(|e| panic!("{harness} warn JSON ({e}): {:?}", out.stdout));
         let msg = match harness {
-            "claude-code" | "codex" | "muse" => {
+            "claude-code" | "codex" | "muse" | "borg1" => {
                 assert_eq!(doc["hookSpecificOutput"]["hookEventName"], "PreToolUse");
                 assert!(
                     doc["hookSpecificOutput"]["permissionDecision"].is_null(),
@@ -2015,9 +2029,16 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
         }
     }
 
-    // 3. `block` mode across all 5 harnesses, plus worktree/branch/PR/deny-list targets.
+    // 3. `block` mode across all 6 harnesses, plus worktree/branch/PR/deny-list targets.
     std::fs::write(&cfg_path, "[guard]\nmode = \"block\"\n").unwrap();
-    for harness in ["claude-code", "codex", "muse", "opencode", "antigravity"] {
+    for harness in [
+        "claude-code",
+        "codex",
+        "muse",
+        "opencode",
+        "antigravity",
+        "borg1",
+    ] {
         let out = run_pre(
             harness,
             make_payload(harness, &rm_tracked, &work),
@@ -2026,7 +2047,7 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
         let doc: serde_json::Value = serde_json::from_slice(&out.stdout)
             .unwrap_or_else(|e| panic!("{harness} block JSON ({e}): {:?}", out.stdout));
         let msg = match harness {
-            "claude-code" | "codex" | "muse" => {
+            "claude-code" | "codex" | "muse" | "borg1" => {
                 assert_eq!(doc["hookSpecificOutput"]["hookEventName"], "PreToolUse");
                 assert_eq!(doc["hookSpecificOutput"]["permissionDecision"], "deny");
                 doc["hookSpecificOutput"]["permissionDecisionReason"]
@@ -2186,4 +2207,114 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
     assert_eq!(agy_missing.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&agy_missing.stdout), "{}\n");
     assert!(agy_missing.stderr.is_empty());
+}
+
+#[test]
+fn borg1_hook_e2e_context_compact_monitor_guard_and_shell_attribution() {
+    let env = Env::new("hook-borg1").with_db();
+    let run_b1 = |event: &str, stdin: &[u8], extra: &[(&str, &str)]| -> Output {
+        let mut cmd = env.cmd();
+        cmd.args(["hook", "borg1", event])
+            .write_stdin(stdin.to_vec());
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "hook must exit 0: {out:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    // 1. Empty session-start emits empty stdout.
+    let out = run_b1("session-start", &fixture("borg1/SessionStart.json"), &[]);
+    assert!(out.stdout.is_empty(), "empty scope prints nothing");
+
+    // 2. Shell attribution via `BORG1_SESSION_ID`: register a file and add a blocker.
+    let note_file = env.dir.join("scratch.txt");
+    std::fs::write(&note_file, "hi").unwrap();
+    let b1_id = "00000000-0000-4000-8000-000000000001";
+    env.cmd()
+        .env("BORG1_SESSION_ID", b1_id)
+        .args([
+            "object",
+            "register",
+            note_file.to_str().unwrap(),
+            "--type",
+            "file",
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .env("BORG1_SESSION_ID", b1_id)
+        .args([
+            "blocker",
+            "add",
+            "obj_1",
+            "--text",
+            "confirm before cleanup",
+        ])
+        .assert()
+        .success();
+
+    // 3. Post-compaction `SessionStart` (`source: "compact"`) emits `post_compact_fyi`
+    //    (tracked objects + open blockers) in the `SessionStart` Claude envelope.
+    let out = run_b1(
+        "session-start",
+        &fixture("borg1/SessionStart.compact.json"),
+        &[],
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    let ctx = doc["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx.contains("Tracked objects (1):"), "{doc}");
+    assert!(ctx.contains("confirm before cleanup"), "{doc}");
+
+    // 4. `PreToolUse` on `Monitor` blocks raw delete when `[guard] mode = "block"`.
+    let cfg_path = env.dir.join("guard.toml");
+    std::fs::write(&cfg_path, "[guard]\nmode = \"block\"\n").unwrap();
+    let monitor_payload = serde_json::json!({
+        "session_id": b1_id,
+        "cwd": env.dir,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Monitor",
+        "tool_input": { "command": format!("rm -f {}", note_file.display()) }
+    });
+    let out = run_b1(
+        "pre-tool",
+        monitor_payload.to_string().as_bytes(),
+        &[("BROT_CONFIG", cfg_path.to_str().unwrap())],
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert_eq!(doc["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(
+        doc["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("obj_1"),
+        "{doc}"
+    );
+
+    // 5. `SessionEnd` marks the session ended and prints nothing.
+    let out = run_b1("session-end", &fixture("borg1/SessionEnd.json"), &[]);
+    assert!(out.stdout.is_empty());
+    let conn = Connection::open(&env.db).unwrap();
+    let (harness, liveness, end_reason): (String, String, Option<String>) = conn
+        .query_row(
+            "SELECT harness, liveness, end_reason FROM sessions WHERE harness_session_id = ?1",
+            [b1_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (harness.as_str(), liveness.as_str(), end_reason.as_deref()),
+        ("borg1", "ended", Some("exit"))
+    );
+    assert!(env.log().is_empty(), "{:?}", env.log());
 }

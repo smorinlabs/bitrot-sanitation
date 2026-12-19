@@ -43,6 +43,7 @@ const SESSION_VARS: &[&str] = &[
     "MUSE_SESSION_ID",
     "OPENCODE_SESSION_ID",
     "ANTIGRAVITY_CONVERSATION_ID",
+    "BORG1_SESSION_ID",
 ];
 
 /// Whether this process is a detached background reconcile child.

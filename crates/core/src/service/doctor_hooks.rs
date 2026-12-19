@@ -33,12 +33,13 @@ const fn is_zero(n: &usize) -> bool {
 }
 
 /// The harnesses brot has hooks for, in report order.
-const HARNESSES: [Harness; 5] = [
+const HARNESSES: [Harness; 6] = [
     Harness::ClaudeCode,
     Harness::Codex,
     Harness::Muse,
     Harness::OpenCode,
     Harness::Antigravity,
+    Harness::Borg1,
 ];
 
 /// Printed, in both sections, when a scope flag was given.
@@ -179,7 +180,7 @@ pub const UNATTRIBUTED_NOTE: &str =
     "an unattributed registration names no session, so it cannot be assigned to a harness";
 
 /// The possible causes of unattributed registrations, machine-wide.
-pub const UNATTRIBUTED_CAUSES: &str = "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)";
+pub const UNATTRIBUTED_CAUSES: &str = "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID, BORG1_SESSION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)";
 
 /// What the facade reads for the sections: the harness configuration.
 /// Gathered before any transaction.
@@ -211,6 +212,7 @@ const fn display(h: Harness) -> &'static str {
         Harness::Muse => "Muse",
         Harness::OpenCode => "OpenCode",
         Harness::Antigravity => "Antigravity",
+        Harness::Borg1 => "Borg One",
         Harness::Other => "the harness",
     }
 }
@@ -241,6 +243,20 @@ fn consent_advice(h: Harness, sources: &[HookSource]) -> String {
                 "enable the plugin in OpenCode: remove its disabled \"-…\" entry from opencode.json / opencode.jsonc; see {CONTRACT}"
             ),
         },
+        Harness::Borg1 => {
+            if sources
+                .iter()
+                .any(|s| s.trust_reason.contains("format = \"claude\""))
+            {
+                format!(
+                    "set format = \"claude\" on each brot hook in Borg One's config.toml; see {CONTRACT} §2"
+                )
+            } else {
+                format!(
+                    "trust the repository in Borg One (~/.borg1/trust.toml) or declare hooks in ~/.borg1/config.toml; see {CONTRACT} §2"
+                )
+            }
+        }
         Harness::Other => format!("see {CONTRACT}"),
     }
 }
@@ -324,6 +340,7 @@ fn suspect_meaning(h: Harness) -> String {
         Harness::Antigravity => {
             format!("{base}: ANTIGRAVITY_CONVERSATION_ID may not reach the shell")
         }
+        Harness::Borg1 => format!("{base}: BORG1_SESSION_ID may not reach the shell"),
         Harness::Other => base.to_owned(),
     }
 }
@@ -707,6 +724,11 @@ mod tests {
                 "Antigravity",
                 "enable the plugin in Antigravity: agy plugin enable brot",
             ),
+            (
+                Harness::Borg1,
+                "Borg One",
+                "trust the repository in Borg One (~/.borg1/trust.toml) or declare hooks in ~/.borg1/config.toml; see docs/hook-contract.md §2",
+            ),
         ];
         for (h, name, enable) in consent {
             let silent = format!(
@@ -885,6 +907,7 @@ mod tests {
                 // rows cannot be tied to OpenCode (review G5).
                 (Harness::OpenCode, 1, 0, Attribution::Unclear),
                 (Harness::Antigravity, 0, 0, Attribution::NoHookEvents),
+                (Harness::Borg1, 0, 0, Attribution::NoHookEvents),
             ]
         );
         assert_eq!(a.harnesses[3].meaning, None);
@@ -892,6 +915,7 @@ mod tests {
         assert!(
             causes.contains("OPENCODE_SESSION_ID")
                 && causes.contains("ANTIGRAVITY_CONVERSATION_ID")
+                && causes.contains("BORG1_SESSION_ID")
                 && causes.contains("BROT_SESSION=opencode:<id>")
         );
         assert_eq!(a.harnesses[0].meaning, None);
