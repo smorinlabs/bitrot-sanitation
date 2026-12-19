@@ -1659,3 +1659,17 @@ brot object restore obj_4           # pushes backup ref back to origin if needed
 
 ### Manual Verification
 - End-to-end clean + restore against a disposable remote branch on a test repo (both merged-PR and closed-unmerged-PR cases)
+
+---
+
+## [x] OpenCode v2.5.1 harness parity upgrade (version not assigned)
+**Goal/Requirement**: Audit and upgrade `brot`'s existing OpenCode harness support against live `opencode v2.5.1`, closing every verified gap across hook fixtures, `session-forked`, `post-compact`, `pre-tool`, read-only SQLite liveness, `package.json` plugin-version discovery, home exclusions, `brot doctor` detection (`opencode.json`/`opencode.jsonc`, package directories, `$XDG_CACHE_HOME/opencode/npm/`, `"-<pattern>"` disables, `~/.opencode/plugins/`, workspace `.opencode/`), and companion plugin packaging in `bitrot-sanitation-skill`.
+- **Depends on:** none (zero schema migrations; `opencode` is already in `sessions.harness`).
+- **Companion work:** `smorinlabs/bitrot-sanitation-skill` branch `feat/opencode-hooks-support` (`plugins/brot/opencode/package.json`, `brot.js` `ctx.session.get` `forkedFrom` + `PLUGIN_ROOT` + per-session `directory` + `session.deleted` cleanup + tests/docs).
+
+### Tests & Tasks
+- [x] Capture sanitized live `opencode v2.5.1` fixtures in `tests/fixtures/hooks/opencode/` (`session.created.root-v251.json`, `session.deleted.json`, `session.execution.interrupted.user.json`, `session.compaction.{started,ended}.json`, `tool.execute.before.shell-v251.json`, `tool.execute.after.shell-env-v251.json`, `session.tool.failed.guard-deny-v251.json`) and refresh `docs/research/opencode.md`, `docs/research/p04-hook-payloads.md`, and `tests/fixtures/hooks/opencode/README.md`
+- [x] Accept raw `session.forked` event envelopes (`data.parentID`) alongside `{sessionID, forkedFrom}` in `crates/core/src/hook/opencode.rs`; add `package.json` to `plugin_version()` manifest discovery in `src/hook.rs`; add `.local/state/opencode` and `.opencode` to `HOME_EXCLUSIONS`
+- [x] Implement strict immutable read-only OpenCode `LivenessPort::natively_listed` against `session_v2.time_archived` (skipping with `WouldBlock` whenever `-wal`/`-shm`/`-journal` exist, verified byte-identical in `tests/integration/opencode_records.rs`)
+- [x] Upgrade `brot doctor` OpenCode detection (`crates/core/src/harness_config.rs`, `src/harness_config.rs`, `crates/core/src/service/doctor_hooks.rs`) with zero-dependency JSONC parsing, package subdirectories, `$XDG_CACHE_HOME/opencode/npm/` cached package resolution, `"-<pattern>"` disables (`Trust::NotTrusted` + consent advice), `~/.opencode/plugins/`, and workspace `.opencode/` / `opencode.json[c]`
+- [x] Update documentation (`docs/hook-contract.md`, `docs/design.md`, `docs/requirements.md`, `docs/setup.md`, `README.md`, `PROJECTS.md`) and tests/snapshots (`hook_adapters`, `harness_config`, `opencode_records`, `liveness_adapter`, `cli_hook`)

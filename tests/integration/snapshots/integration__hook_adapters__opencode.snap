@@ -27,6 +27,29 @@ expression: snapshot(&c)
       "result": "ignored"
     }
   },
+  "session.compaction.ended.json": {
+    "event": "post-compact",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "opencode",
+      "kind": {
+        "type": "compacted"
+      },
+      "result": "event",
+      "session": "ses_FAKE7000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "session.compaction.started.json": {
+    "event": "session.compaction.started",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
   "session.created.clear-root.json": {
     "event": "session-created",
     "parsed": {
@@ -54,6 +77,51 @@ expression: snapshot(&c)
       },
       "result": "event",
       "session": "ses_FAKE1000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "session.created.root-v251.json": {
+    "event": "session-created",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "opencode",
+      "kind": {
+        "source": "startup",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "ses_FAKE8000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "session.deleted.json": {
+    "event": "session-deleted",
+    "parsed": {
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "reason": "deleted",
+        "type": "session-end"
+      },
+      "result": "event",
+      "session": "ses_FAKE8000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "session.execution.interrupted.user.json": {
+    "event": "execution-ended",
+    "parsed": {
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "reason": "user",
+        "type": "execution-ended"
+      },
+      "result": "event",
+      "session": "ses_FAKE6000000000000000000000",
       "subagent": null,
       "transcript": null
     }
@@ -181,6 +249,15 @@ expression: snapshot(&c)
       "result": "ignored"
     }
   },
+  "session.tool.failed.guard-deny-v251.json": {
+    "event": "session.tool.failed",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  },
   "session.tool.input.ended.json": {
     "event": "session.tool.input.ended",
     "parsed": {
@@ -233,6 +310,27 @@ expression: snapshot(&c)
         "reason": "unknown-event"
       },
       "result": "ignored"
+    }
+  },
+  "tool.execute.after.shell-env-v251.json": {
+    "event": "tool-after",
+    "parsed": {
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "tool": {
+          "command": "env | grep -E '^(OPENCODE|BROT)_' | sort",
+          "cwd": null,
+          "failed": false,
+          "output": "OPENCODE_SESSION_ID=ses_FAKE6000000000000000000000\nOPENCODE_TERMINAL=1\n",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "ses_FAKE6000000000000000000000",
+      "subagent": null,
+      "transcript": null
     }
   },
   "tool.execute.after.shell-env.json": {
@@ -417,6 +515,22 @@ expression: snapshot(&c)
       },
       "result": "event",
       "session": "ses_FAKE2000000000000000000000",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "tool.execute.before.shell-v251.json": {
+    "event": "pre-tool",
+    "parsed": {
+      "cwd": null,
+      "harness": "opencode",
+      "kind": {
+        "command": "env | grep -E '^(OPENCODE|BROT)_' | sort",
+        "cwd": null,
+        "type": "pre-tool-use"
+      },
+      "result": "event",
+      "session": "ses_FAKE6000000000000000000000",
       "subagent": null,
       "transcript": null
     }
