@@ -23,5 +23,8 @@ expression: rendered
   },
   "opencode": {
     "context": "1 tracked object"
+  },
+  "pi": {
+    "context": "1 tracked object"
   }
 }

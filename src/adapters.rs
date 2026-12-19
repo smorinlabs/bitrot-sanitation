@@ -1098,6 +1098,7 @@ impl LivenessPort for SystemLiveness {
             | Harness::Codex
             | Harness::Antigravity
             | Harness::Borg1
+            | Harness::Pi
             | Harness::Other => Ok(None),
         }
     }

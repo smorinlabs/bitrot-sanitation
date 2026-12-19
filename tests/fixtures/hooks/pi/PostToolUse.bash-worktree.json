@@ -1,0 +1,17 @@
+{
+  "type": "tool_result",
+  "sessionId": "00000000-0000-4000-8000-000000000001",
+  "cwd": "/Users/USER/src/demo",
+  "sessionFile": "/Users/USER/.pi/agent/sessions/--Users-USER-src-demo--/2026-12-17T00-00-00-000Z_00000000-0000-4000-8000-000000000001.jsonl",
+  "toolCallId": "call_1",
+  "toolName": "bash",
+  "input": {
+    "command": "git worktree add wt/x-fix -b x-fix"
+  },
+  "isError": false,
+  "structuredContent": {
+    "output": "Preparing worktree (new branch 'x-fix')\nHEAD is now at 0123456 init\n",
+    "truncated": false,
+    "exit_code": 0
+  }
+}

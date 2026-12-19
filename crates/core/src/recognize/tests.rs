@@ -1333,6 +1333,7 @@ fn the_default_exclusion_list() {
         "/home/u/.local/share/opencode",
         "/home/u/.local/state/opencode",
         "/home/u/.opencode",
+        "/home/u/.pi",
         "/home/u/.cache",
         "/home/u/Library/Caches",
     ] {

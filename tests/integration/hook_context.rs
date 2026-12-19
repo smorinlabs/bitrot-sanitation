@@ -715,6 +715,7 @@ fn per_harness_output_snapshots() {
         (Harness::OpenCode, "session-created"),
         (Harness::Antigravity, "session-start"),
         (Harness::Borg1, "session-start"),
+        (Harness::Pi, "session-start"),
     ] {
         let out = render(h, event, &HookOutput::SessionContext(text.clone())).unwrap();
         rendered.insert(h.as_str().to_owned(), serde_json::from_str(&out).unwrap());
@@ -744,6 +745,7 @@ fn every_harness_prints_nothing_for_an_empty_scope() {
             "antigravity/SessionStart.json",
         ),
         (Harness::Borg1, "session-start", "borg1/SessionStart.json"),
+        (Harness::Pi, "session-start", "pi/SessionStart.json"),
     ] {
         let w = World::new();
         let payload = std::fs::read_to_string(root.join(rel)).unwrap();

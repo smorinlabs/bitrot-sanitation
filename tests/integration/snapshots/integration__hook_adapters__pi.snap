@@ -1,0 +1,249 @@
+---
+source: tests/integration/hook_adapters.rs
+expression: snapshot(&c)
+---
+{
+  "PostCompact.json": {
+    "event": "post-compact",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "pi",
+      "kind": {
+        "type": "compacted"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.pi/agent/sessions/--Users-USER-src-demo--/2026-12-17T00-00-00-000Z_00000000-0000-4000-8000-000000000001.jsonl"
+    }
+  },
+  "PostToolUse.bash-failed.json": {
+    "event": "post-tool-use",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "pi",
+      "kind": {
+        "tool": {
+          "command": "git worktree add wt/x-fix -b x-fix",
+          "cwd": "/Users/USER/src/demo",
+          "failed": true,
+          "output": "fatal: a branch named 'x-fix' already exists\n",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "PostToolUse.bash-pr.json": {
+    "event": "post-tool-use",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "pi",
+      "kind": {
+        "tool": {
+          "command": "gh pr create --fill",
+          "cwd": "/Users/USER/src/demo",
+          "failed": false,
+          "output": "https://github.com/acme/demo/pull/42\n",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "PostToolUse.bash-worktree.json": {
+    "event": "post-tool-use",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "pi",
+      "kind": {
+        "tool": {
+          "command": "git worktree add wt/x-fix -b x-fix",
+          "cwd": "/Users/USER/src/demo",
+          "failed": false,
+          "output": "Preparing worktree (new branch 'x-fix')\nHEAD is now at 0123456 init\n",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.pi/agent/sessions/--Users-USER-src-demo--/2026-12-17T00-00-00-000Z_00000000-0000-4000-8000-000000000001.jsonl"
+    }
+  },
+  "PostToolUse.powershell.json": {
+    "event": "post-tool-use",
+    "parsed": {
+      "reason": {
+        "detail": "powershell",
+        "reason": "untracked-tool"
+      },
+      "result": "ignored"
+    }
+  },
+  "PostToolUse.write.json": {
+    "event": "post-tool-use",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "pi",
+      "kind": {
+        "tool": {
+          "change": "unknown",
+          "path": {
+            "kind": "absolute",
+            "path": "/Users/USER/src/demo/notes.txt"
+          },
+          "tool": "file-write"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "PreToolUse.bash.json": {
+    "event": "pre-tool",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "pi",
+      "kind": {
+        "command": "git worktree add wt/x-fix -b x-fix",
+        "cwd": "/Users/USER/src/demo",
+        "type": "pre-tool-use"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.pi/agent/sessions/--Users-USER-src-demo--/2026-12-17T00-00-00-000Z_00000000-0000-4000-8000-000000000001.jsonl"
+    }
+  },
+  "PreToolUse.read.json": {
+    "event": "pre-tool",
+    "parsed": {
+      "reason": {
+        "detail": "read",
+        "reason": "untracked-tool"
+      },
+      "result": "ignored"
+    }
+  },
+  "SessionEnd.quit.json": {
+    "event": "session-end",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "pi",
+      "kind": {
+        "reason": "quit",
+        "type": "session-end"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.pi/agent/sessions/--Users-USER-src-demo--/2026-12-17T00-00-00-000Z_00000000-0000-4000-8000-000000000001.jsonl"
+    }
+  },
+  "SessionEnd.reload.json": {
+    "event": "session-end",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "pi",
+      "kind": {
+        "reason": "reload",
+        "type": "execution-ended"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.pi/agent/sessions/--Users-USER-src-demo--/2026-12-17T00-00-00-000Z_00000000-0000-4000-8000-000000000001.jsonl"
+    }
+  },
+  "SessionStart.cli-fork.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "pi",
+      "kind": {
+        "forked_from": "00000000-0000-4000-8000-000000000001",
+        "source": "fork",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000004",
+      "subagent": null,
+      "transcript": "/Users/USER/.pi/agent/sessions/--Users-USER-src-demo--/2026-12-17T00-15-00-000Z_00000000-0000-4000-8000-000000000004.jsonl"
+    }
+  },
+  "SessionStart.fork.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "pi",
+      "kind": {
+        "forked_from": "00000000-0000-4000-8000-000000000001",
+        "source": "fork",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000003",
+      "subagent": null,
+      "transcript": "/Users/USER/.pi/agent/sessions/--Users-USER-src-demo--/2026-12-17T00-10-00-000Z_00000000-0000-4000-8000-000000000003.jsonl"
+    }
+  },
+  "SessionStart.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "pi",
+      "kind": {
+        "source": "startup",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.pi/agent/sessions/--Users-USER-src-demo--/2026-12-17T00-00-00-000Z_00000000-0000-4000-8000-000000000001.jsonl"
+    }
+  },
+  "SessionStart.new.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "pi",
+      "kind": {
+        "cleared_from": "00000000-0000-4000-8000-000000000001",
+        "source": "clear",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000002",
+      "subagent": null,
+      "transcript": "/Users/USER/.pi/agent/sessions/--Users-USER-src-demo--/2026-12-17T00-05-00-000Z_00000000-0000-4000-8000-000000000002.jsonl"
+    }
+  },
+  "SessionStart.resume.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "pi",
+      "kind": {
+        "source": "resume",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.pi/agent/sessions/--Users-USER-src-demo--/2026-12-17T00-00-00-000Z_00000000-0000-4000-8000-000000000001.jsonl"
+    }
+  }
+}

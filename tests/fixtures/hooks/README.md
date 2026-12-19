@@ -12,8 +12,8 @@ Each harness directory has its own README with the harness version, the isolated
   - `pid`, `ppid`, `cwd`, `stdin_is_tty`;
   - `parent_chain`: up to four ancestor processes as `{pid, ppid, comm}`. Levels above the harness process are the capture environment, not part of the harness;
   - `env_names`: names of all environment variables, minus any name containing KEY, TOKEN, SECRET, PASSWORD, AUTH, COOKIE or CREDENTIAL;
-  - `env_values`: values only for variables whose names contain SESSION, THREAD, HOOK, PLUGIN, CLAUDE_PROJECT, CODEX, OPENCODE or MUSE, minus the same credential-like names.
-- OpenCode has no stdin hooks. Its files are the in-process plugin inputs; see `opencode/README.md`.
+  - `env_values`: values only for variables whose names contain SESSION, THREAD, HOOK, PLUGIN, CLAUDE_PROJECT, CODEX, OPENCODE, MUSE, ANTIGRAVITY or PI, minus the same credential-like names.
+- OpenCode and Pi have no stdin command hooks. Their files are the in-process plugin/extension payloads; see `opencode/README.md` and `pi/README.md`. Antigravity camelCase command-hook payloads live under `antigravity/`; see `antigravity/README.md`.
 
 ## Redaction (all harnesses)
 

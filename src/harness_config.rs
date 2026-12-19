@@ -3,7 +3,7 @@
 //!
 //! It reads only the files design §10.5 names for the installed versions
 //! (Claude Code 2.1.325, Codex 0.169.0, Muse 1.4.20, OpenCode 2.5.1,
-//! Antigravity 1.5.16, Borg One), and in
+//! Antigravity 1.5.16, Borg One, Pi 1.10.0), and in
 //! them looks only for a brot hook declaration, by the rule in
 //! [`bitrot_sanitation_core::harness_config`]. It runs no harness, opens
 //! every file read-only with a size bound, and writes, creates, and repairs
@@ -11,13 +11,14 @@
 //! line it failed on, and these files hold credentials, so only fixed text
 //! and paths are reported.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use bitrot_sanitation_core::harness_config::{
     CommandMatch, Declaration, HookConfig, HookSource, SourceMatch, Trust, argv_match,
-    command_match, opencode_plugin_id, opencode_plugin_match,
+    command_match, opencode_plugin_id, opencode_plugin_match, pi_extension_match,
 };
 use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::ports::HarnessConfigPort;
@@ -58,10 +59,15 @@ pub struct HarnessConfigFiles {
     pub antigravity: Option<PathBuf>,
     /// `~/.borg1` (Borg One global `config.toml` and `trust.toml`).
     pub borg1: Option<PathBuf>,
+    /// `PI_CODING_AGENT_DIR`, else `~/.pi/agent` (Pi global `extensions/`,
+    /// `settings.json`, `trust.json`, and installed `packages`).
+    pub pi: Option<PathBuf>,
     /// Optional workspace root whose workspace-level hook/plugin files are
     /// also scanned (Antigravity `.agents/`, OpenCode `opencode.json[c]` and
-    /// `.opencode/`, and Borg One `.borg1/config.toml`).
+    /// `.opencode/`, Borg One `.borg1/config.toml`, and Pi `.pi/`).
     pub workspace: Option<PathBuf>,
+    /// `HOME`, for expanding `~/` paths inside Pi's `settings.json`.
+    home: Option<PathBuf>,
 }
 
 impl HarnessConfigFiles {
@@ -75,6 +81,10 @@ impl HarnessConfigFiles {
         let data_home = get("XDG_DATA_HOME").or_else(|| under_home(".local/share"));
         let cache_home = get("XDG_CACHE_HOME").or_else(|| under_home(".cache"));
         let opencode_override = get("OPENCODE_CONFIG_DIR");
+        let pi = match var("PI_CODING_AGENT_DIR").filter(|v| !v.is_empty()) {
+            Some(raw) => expand_tilde_env(raw, home.as_deref()),
+            None => under_home(".pi/agent"),
+        };
         Self {
             claude_code: get("CLAUDE_CONFIG_DIR").or_else(|| under_home(".claude")),
             codex: get("CODEX_HOME").or_else(|| under_home(".codex")),
@@ -90,13 +100,15 @@ impl HarnessConfigFiles {
                 .flatten(),
             antigravity: under_home(".gemini/config"),
             borg1: under_home(".borg1"),
+            pi,
             workspace: None,
+            home,
         }
     }
 
     /// Also scan workspace-level hooks and plugins (Antigravity `<cwd>/.agents`,
-    /// OpenCode `<cwd>/opencode.json[c]` and `<cwd>/.opencode`, and Borg One
-    /// `<repo>/.borg1`).
+    /// OpenCode `<cwd>/opencode.json[c]` and `<cwd>/.opencode`, Borg One
+    /// `<repo>/.borg1`, and Pi `<cwd>/.pi`).
     #[must_use]
     pub fn with_workspace(mut self, cwd: Option<PathBuf>) -> Self {
         self.workspace = cwd;
@@ -143,6 +155,10 @@ impl HarnessConfigPort for HarnessConfigFiles {
             Harness::Borg1 => self.borg1.as_deref().map_or_else(
                 || HookConfig::unknown("no configuration directory: HOME is not set", Vec::new()),
                 |dir| borg1(dir, self.workspace.as_deref()),
+            ),
+            Harness::Pi => self.pi.as_deref().map_or_else(
+                || no_dir("PI_CODING_AGENT_DIR"),
+                |dir| pi(dir, self.home.as_deref(), self.workspace.as_deref()),
             ),
             Harness::Other => {
                 HookConfig::not_declared("brot has no hook for this harness", Vec::new())
@@ -2379,6 +2395,1159 @@ fn borg1(dir: &Path, workspace: Option<&Path>) -> HookConfig {
     scan.finish(none)
 }
 
+/// Expand a leading `~` or `~/` in a path-valued environment variable using
+/// `home`. Returns `None` when `~` is used but `HOME` is unset, avoiding a
+/// silent fallback to a relative `./~` directory.
+fn expand_tilde_env(raw: OsString, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(s) = raw.to_str() {
+        if s == "~" {
+            return home.map(Path::to_path_buf);
+        }
+        if let Some(rest) = s.strip_prefix("~/") {
+            return home.map(|h| h.join(rest));
+        }
+    }
+    Some(PathBuf::from(raw))
+}
+
+/// One candidate Pi extension file found during discovery.
+struct PiCandidate {
+    path: PathBuf,
+    plugin: Option<String>,
+    version: Option<String>,
+    disabled_by: Option<String>,
+}
+
+/// Shared manifest/package inspection budget across Pi global and project
+/// scopes so discovery stays bounded by [`MAX_PLUGINS`] before candidate
+/// inspection runs.
+struct PiBudget {
+    manifests_remaining: usize,
+    exhausted: bool,
+}
+
+impl PiBudget {
+    const fn new() -> Self {
+        Self {
+            manifests_remaining: MAX_PLUGINS,
+            exhausted: false,
+        }
+    }
+
+    fn take_manifest(&mut self, scan: &mut Scan, scope_label: &str) -> bool {
+        if self.manifests_remaining == 0 {
+            if !self.exhausted {
+                self.exhausted = true;
+                scan.failures.push(format!(
+                    "{scope_label} references more than {MAX_PLUGINS} Pi packages; not every one was read"
+                ));
+            }
+            return false;
+        }
+        self.manifests_remaining -= 1;
+        true
+    }
+}
+
+/// Recursion cap for nested Pi manifest/extension directories so cyclic
+/// symlinks inside a package cannot loop indefinitely.
+const MAX_PI_DIR_DEPTH: usize = 4;
+
+/// Context threaded through Pi extension directory walks.
+#[derive(Clone, Copy)]
+struct PiDirScope<'a> {
+    plugin: Option<&'a str>,
+    version: Option<&'a str>,
+    disabled_by: Option<&'a str>,
+    contain_root: Option<&'a Path>,
+    depth: usize,
+}
+
+/// Whether `path` escapes `contain_root` after resolving symlinks (or cannot
+/// be canonicalized while containment is active).
+fn pi_escapes_root(contain_root: Option<&Path>, path: &Path) -> bool {
+    let Some(bound) = contain_root else {
+        return false;
+    };
+    !std::fs::canonicalize(path).is_ok_and(|c| c.starts_with(bound))
+}
+
+/// A safe relative path inside a package manifest: no absolute root and no
+/// `..` traversal.
+fn is_safe_relative(rel: &Path) -> bool {
+    !rel.is_absolute()
+        && rel
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+fn is_pi_ext_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|x| PLUGIN_EXTENSIONS.contains(&x))
+}
+
+fn expand_pi_path(raw: &str, base: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    if raw == "~" {
+        return home.map(Path::to_path_buf);
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home.map(|h| h.join(rest));
+    }
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        Some(p.to_path_buf())
+    } else {
+        Some(base.join(p))
+    }
+}
+
+/// Pick a safe plugin name token (falling back to the unscoped suffix of a
+/// scoped npm package name like `@scope/brot-pi` or the file/directory stem).
+fn pi_plugin_name(primary: Option<&str>, fallback: Option<&str>) -> Option<String> {
+    if let Some(name) = primary {
+        if let Some(t) = token(name) {
+            return Some(t);
+        }
+        if let Some(unscoped) = name.rsplit('/').next().and_then(token) {
+            return Some(unscoped);
+        }
+    }
+    fallback.and_then(token)
+}
+
+/// Resolve one Pi package source (`npm:`, `git:`, URL, or local path) to a
+/// local path without network access.
+fn pi_package_root(scope_dir: &Path, home: Option<&Path>, src: &str) -> Option<PathBuf> {
+    if let Some(spec) = src.strip_prefix("npm:") {
+        let pkg = if let Some(rest) = spec.strip_prefix('@') {
+            let (scope, after) = rest.split_once('/')?;
+            let name = after.split('@').next().unwrap_or(after);
+            if scope.is_empty() || name.is_empty() {
+                return None;
+            }
+            format!("@{scope}/{name}")
+        } else {
+            let name = spec.split('@').next().unwrap_or(spec);
+            if name.is_empty() {
+                return None;
+            }
+            name.to_owned()
+        };
+        let rel = Path::new(&pkg);
+        return is_safe_relative(rel).then(|| scope_dir.join("npm/node_modules").join(rel));
+    }
+    let git_spec = src.strip_prefix("git:");
+    let is_git_url = git_spec.is_some()
+        || src.starts_with("https://")
+        || src.starts_with("http://")
+        || src.starts_with("ssh://")
+        || src.starts_with("git@");
+    if is_git_url {
+        let raw = git_spec.unwrap_or(src);
+        let (host, rest) = if let Some(after) = raw
+            .strip_prefix("https://")
+            .or_else(|| raw.strip_prefix("http://"))
+            .or_else(|| raw.strip_prefix("ssh://"))
+        {
+            let (authority, path) = after.split_once('/')?;
+            let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            let host = if let Some(after_lbracket) = host_port.strip_prefix('[') {
+                let (h, tail) = after_lbracket.split_once(']')?;
+                if !tail.is_empty() && !tail.starts_with(':') {
+                    return None;
+                }
+                h
+            } else {
+                host_port.split_once(':').map_or(host_port, |(h, _)| h)
+            };
+            (host, path)
+        } else if let Some(after) = raw.strip_prefix("git@") {
+            after.split_once(':')?
+        } else {
+            raw.split_once('/')?
+        };
+        let without_ref = rest.split('@').next().unwrap_or(rest);
+        let trimmed = without_ref.trim_end_matches('/');
+        let repo = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+        if host.is_empty() || repo.is_empty() {
+            return None;
+        }
+        let host_path = Path::new(host);
+        let repo_path = Path::new(repo);
+        if !is_safe_relative(host_path) || !is_safe_relative(repo_path) {
+            return None;
+        }
+        return Some(scope_dir.join("git").join(host_path).join(repo_path));
+    }
+    expand_pi_path(src, scope_dir, home)
+}
+
+fn is_globstar(seg: &str) -> bool {
+    seg.len() >= 2 && seg.bytes().all(|b| b == b'*')
+}
+
+/// Match a single path segment (no `/`) against a glob segment with `*` and `?`.
+fn seg_match(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_p: Option<usize> = None;
+    let mut star_t = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_p {
+            star_t += 1;
+            ti = star_t;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Iterative, segment-aware path glob matching supporting `**` (zero or more
+/// full path segments), `*` (single segment), and `?` (single non-`/` char).
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+    let text = text.strip_prefix("./").unwrap_or(text);
+    let pat_segs: Vec<&str> = pattern.split('/').collect();
+    let txt_segs: Vec<&str> = text.split('/').collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_p: Option<usize> = None;
+    let mut star_t = 0usize;
+    while ti < txt_segs.len() {
+        if pi < pat_segs.len() && is_globstar(pat_segs[pi]) {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if pi < pat_segs.len() && seg_match(pat_segs[pi], txt_segs[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_p {
+            star_t += 1;
+            ti = star_t;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat_segs.len() && is_globstar(pat_segs[pi]) {
+        pi += 1;
+    }
+    pi == pat_segs.len()
+}
+
+fn pi_matches_exact_path(
+    raw: &str,
+    path: &Path,
+    base: &Path,
+    home: Option<&Path>,
+    canon_path: Option<&Path>,
+    rel: Option<&str>,
+    file_name: &str,
+) -> bool {
+    if let Some(target) = expand_pi_path(raw, base, home) {
+        if target == path {
+            return true;
+        }
+        if let (Some(cp), Ok(ct)) = (canon_path, std::fs::canonicalize(&target))
+            && cp == ct
+        {
+            return true;
+        }
+    }
+    let clean = raw.strip_prefix("./").unwrap_or(raw);
+    rel == Some(clean) || file_name == clean
+}
+
+/// Precedence outcome for a candidate path against Pi `+path` / `-path` /
+/// `!glob` filter entries: `-path` wins last, `+path` overrides `!glob`, and
+/// `!glob` excludes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PiFilterMatch {
+    ForceExcluded,
+    ForceIncluded,
+    GlobExcluded,
+    Neutral,
+}
+
+fn pi_filter_match(
+    path: &Path,
+    base: &Path,
+    home: Option<&Path>,
+    patterns: &[String],
+) -> PiFilterMatch {
+    let canon_path = std::fs::canonicalize(path).ok();
+    let rel = path
+        .strip_prefix(base)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"));
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+
+    let mut force_included = false;
+    let mut glob_excluded = false;
+
+    for pat in patterns {
+        if let Some(raw) = pat.strip_prefix('-') {
+            if pi_matches_exact_path(
+                raw,
+                path,
+                base,
+                home,
+                canon_path.as_deref(),
+                rel.as_deref(),
+                file_name,
+            ) {
+                return PiFilterMatch::ForceExcluded;
+            }
+        } else if let Some(raw) = pat.strip_prefix('+') {
+            if pi_matches_exact_path(
+                raw,
+                path,
+                base,
+                home,
+                canon_path.as_deref(),
+                rel.as_deref(),
+                file_name,
+            ) {
+                force_included = true;
+            }
+        } else if let Some(glob) = pat.strip_prefix('!')
+            && (rel.as_deref().is_some_and(|r| glob_match(glob, r)) || glob_match(glob, file_name))
+        {
+            glob_excluded = true;
+        }
+    }
+
+    if force_included {
+        PiFilterMatch::ForceIncluded
+    } else if glob_excluded {
+        PiFilterMatch::GlobExcluded
+    } else {
+        PiFilterMatch::Neutral
+    }
+}
+
+/// Whether `path` is excluded by Pi `-path`, `+path`, and `!glob` patterns
+/// relative to `base`.
+fn pi_is_excluded(path: &Path, base: &Path, home: Option<&Path>, patterns: &[String]) -> bool {
+    matches!(
+        pi_filter_match(path, base, home, patterns),
+        PiFilterMatch::ForceExcluded | PiFilterMatch::GlobExcluded
+    )
+}
+
+/// Collect Pi extension files from a `package.json` `pi.extensions` list inside
+/// `root`, enforcing symlink containment within `root`.
+fn pi_collect_manifest_entries(
+    scan: &mut Scan,
+    root: &Path,
+    entries: &[Value],
+    dir_label: &str,
+    scope: PiDirScope<'_>,
+    budget: &mut PiBudget,
+    out: &mut Vec<PiCandidate>,
+) {
+    if scope.depth > MAX_PI_DIR_DEPTH {
+        return;
+    }
+    let Ok(root_canon) = std::fs::canonicalize(root) else {
+        return;
+    };
+    if entries.len() > MAX_PLUGINS {
+        scan.failures.push(format!(
+            "{dir_label} lists more than {MAX_PLUGINS} manifest entries; not every one was read"
+        ));
+    }
+    for entry in entries.iter().take(MAX_PLUGINS) {
+        let Some(raw) = entry.as_str() else {
+            continue;
+        };
+        if raw.starts_with('-') || raw.starts_with('!') {
+            continue;
+        }
+        let clean = raw.strip_prefix('+').unwrap_or(raw);
+        let clean = clean.strip_prefix("./").unwrap_or(clean);
+        let rel = Path::new(clean);
+        if !is_safe_relative(rel) {
+            continue;
+        }
+        let target = root.join(rel);
+        if pi_escapes_root(Some(&root_canon), &target) {
+            continue;
+        }
+        match std::fs::metadata(&target) {
+            Ok(m) if m.is_file() && is_pi_ext_file(&target) => {
+                out.push(PiCandidate {
+                    plugin: pi_plugin_name(
+                        scope.plugin,
+                        target.file_stem().and_then(|s| s.to_str()),
+                    ),
+                    version: scope.version.map(str::to_owned),
+                    path: target,
+                    disabled_by: scope.disabled_by.map(str::to_owned),
+                });
+            }
+            Ok(m) if m.is_dir() => {
+                pi_collect_extensions_dir(
+                    scan,
+                    &target,
+                    false,
+                    Some(dir_label),
+                    PiDirScope {
+                        contain_root: Some(&root_canon),
+                        depth: scope.depth + 1,
+                        ..scope
+                    },
+                    budget,
+                    out,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Collect extension files under an `extensions/` directory (direct `*.{ts,js}`,
+/// `*/index.{ts,js}`, or `*/package.json` `pi.extensions`).
+fn pi_collect_extensions_dir(
+    scan: &mut Scan,
+    dir: &Path,
+    record_fixed: bool,
+    dir_label: Option<&str>,
+    scope: PiDirScope<'_>,
+    budget: &mut PiBudget,
+    out: &mut Vec<PiCandidate>,
+) {
+    if scope.depth > MAX_PI_DIR_DEPTH {
+        return;
+    }
+    if record_fixed {
+        scan.read.push(dir.display().to_string());
+    }
+    let failure_name = || dir_label.map_or_else(|| dir.display().to_string(), str::to_owned);
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            scan.failures.push(format!(
+                "{} could not be read ({})",
+                failure_name(),
+                e.kind()
+            ));
+            return;
+        }
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(e) => paths.push(e.path()),
+            Err(e) => {
+                scan.failures.push(format!(
+                    "{} could not be read ({})",
+                    failure_name(),
+                    e.kind()
+                ));
+                return;
+            }
+        }
+    }
+    paths.sort();
+    if paths.len() > MAX_PLUGINS {
+        scan.failures.push(format!(
+            "{} holds more than {MAX_PLUGINS} entries; not every one was read",
+            failure_name()
+        ));
+    }
+    for path in paths.into_iter().take(MAX_PLUGINS) {
+        if pi_escapes_root(scope.contain_root, &path) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_file() && is_pi_ext_file(&path) {
+            let stem = path.file_stem().and_then(|s| s.to_str());
+            out.push(PiCandidate {
+                path: path.clone(),
+                plugin: pi_plugin_name(scope.plugin, stem),
+                version: scope.version.map(str::to_owned),
+                disabled_by: scope.disabled_by.map(str::to_owned),
+            });
+        } else if meta.is_dir() {
+            let dir_name = path.file_name().and_then(|s| s.to_str());
+            let pkg_path = path.join("package.json");
+            let manifest_label = format!("a Pi package manifest under {}", failure_name());
+            match std::fs::symlink_metadata(&pkg_path) {
+                Ok(_) => {
+                    if !pi_escapes_root(scope.contain_root, &pkg_path) {
+                        if !budget.take_manifest(scan, &failure_name()) {
+                            break;
+                        }
+                        if let Ok(Some(pkg)) = scan.object(&plugin_file(&pkg_path, manifest_label))
+                            && let Some(ext_list) = pkg
+                                .get("pi")
+                                .and_then(|p| p.get("extensions"))
+                                .and_then(Value::as_array)
+                        {
+                            let name = pkg
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .or(scope.plugin)
+                                .or(dir_name);
+                            let version =
+                                pkg.get("version").and_then(Value::as_str).or(scope.version);
+                            let nested_label =
+                                format!("a Pi extension directory under {}", failure_name());
+                            pi_collect_manifest_entries(
+                                scan,
+                                &path,
+                                ext_list,
+                                &nested_label,
+                                PiDirScope {
+                                    plugin: name,
+                                    version,
+                                    depth: scope.depth + 1,
+                                    ..scope
+                                },
+                                budget,
+                                out,
+                            );
+                            continue;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    scan.failures
+                        .push(format!("{manifest_label} could not be read ({})", e.kind()));
+                    continue;
+                }
+            }
+            for idx in ["index.ts", "index.js", "index.mts", "index.mjs"] {
+                let idx_path = path.join(idx);
+                if !pi_escapes_root(scope.contain_root, &idx_path)
+                    && std::fs::metadata(&idx_path).is_ok_and(|m| m.is_file())
+                {
+                    out.push(PiCandidate {
+                        path: idx_path,
+                        plugin: pi_plugin_name(scope.plugin, dir_name),
+                        version: scope.version.map(str::to_owned),
+                        disabled_by: scope.disabled_by.map(str::to_owned),
+                    });
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Collect extension files from a Pi package root (single-file local extension,
+/// `package.json` `pi.extensions`, or conventional `<root>/extensions/`).
+fn pi_collect_package_root(
+    scan: &mut Scan,
+    root: &Path,
+    settings_name: &str,
+    filter: Option<&[Value]>,
+    budget: &mut PiBudget,
+    out: &mut Vec<PiCandidate>,
+) {
+    let meta = match std::fs::metadata(root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            scan.failures.push(format!(
+                "a Pi package listed in {settings_name} could not be read ({})",
+                e.kind()
+            ));
+            return;
+        }
+    };
+
+    let disabled_all = filter.is_some_and(<[Value]>::is_empty);
+    let disabled_reason = format!("disabled in {settings_name} packages");
+    let disabled_by = disabled_all.then_some(disabled_reason.as_str());
+
+    let mut found = Vec::new();
+    let filter_base: &Path = if meta.is_file() {
+        if !is_pi_ext_file(root) {
+            return;
+        }
+        let stem = root.file_stem().and_then(|s| s.to_str());
+        found.push(PiCandidate {
+            path: root.to_path_buf(),
+            plugin: pi_plugin_name(None, stem),
+            version: None,
+            disabled_by: disabled_by.map(str::to_owned),
+        });
+        root.parent().unwrap_or(root)
+    } else if meta.is_dir() {
+        if !budget.take_manifest(scan, settings_name) {
+            return;
+        }
+        let Ok(root_canon) = std::fs::canonicalize(root) else {
+            return;
+        };
+        let dir_name = root.file_name().and_then(|s| s.to_str());
+        let pkg_path = root.join("package.json");
+        let manifest_label = format!("a Pi package manifest listed in {settings_name}");
+        let manifest = match std::fs::symlink_metadata(&pkg_path) {
+            Ok(_) if !pi_escapes_root(Some(&root_canon), &pkg_path) => scan
+                .object(&plugin_file(&pkg_path, manifest_label))
+                .ok()
+                .flatten(),
+            Ok(_) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                scan.failures
+                    .push(format!("{manifest_label} could not be read ({})", e.kind()));
+                None
+            }
+        };
+        let pkg_name = manifest
+            .as_ref()
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_str)
+            .or(dir_name);
+        let version = manifest
+            .as_ref()
+            .and_then(|m| m.get("version"))
+            .and_then(Value::as_str);
+
+        if let Some(ext_list) = manifest
+            .as_ref()
+            .and_then(|m| m.get("pi"))
+            .and_then(|p| p.get("extensions"))
+            .and_then(Value::as_array)
+        {
+            let dir_label = format!("a Pi package directory listed in {settings_name}");
+            pi_collect_manifest_entries(
+                scan,
+                root,
+                ext_list,
+                &dir_label,
+                PiDirScope {
+                    plugin: pkg_name,
+                    version,
+                    disabled_by,
+                    contain_root: Some(&root_canon),
+                    depth: 1,
+                },
+                budget,
+                &mut found,
+            );
+        } else {
+            let conv = root.join("extensions");
+            if !pi_escapes_root(Some(&root_canon), &conv) {
+                let dir_label =
+                    format!("a Pi package extensions directory listed in {settings_name}");
+                pi_collect_extensions_dir(
+                    scan,
+                    &conv,
+                    false,
+                    Some(&dir_label),
+                    PiDirScope {
+                        plugin: pkg_name,
+                        version,
+                        disabled_by,
+                        contain_root: Some(&root_canon),
+                        depth: 1,
+                    },
+                    budget,
+                    &mut found,
+                );
+            }
+        }
+        root
+    } else {
+        return;
+    };
+
+    if let Some(filters) = filter
+        && !filters.is_empty()
+    {
+        let patterns: Vec<String> = filters
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let positive: Vec<&str> = patterns
+            .iter()
+            .filter(|p| !p.starts_with('-') && !p.starts_with('!') && !p.starts_with('+'))
+            .map(String::as_str)
+            .collect();
+        for c in &mut found {
+            let disabled = match pi_filter_match(&c.path, filter_base, None, &patterns) {
+                PiFilterMatch::ForceExcluded | PiFilterMatch::GlobExcluded => true,
+                PiFilterMatch::ForceIncluded => false,
+                PiFilterMatch::Neutral => {
+                    !positive.is_empty() && {
+                        let rel = c
+                            .path
+                            .strip_prefix(filter_base)
+                            .ok()
+                            .map(|p| p.to_string_lossy().replace('\\', "/"));
+                        let fname = c
+                            .path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default();
+                        !positive.iter().any(|p| {
+                            let clean = p.strip_prefix("./").unwrap_or(p);
+                            rel.as_deref()
+                                .is_some_and(|r| r == clean || glob_match(clean, r))
+                                || glob_match(clean, fname)
+                        })
+                    }
+                }
+            };
+            if disabled {
+                c.disabled_by = Some(disabled_reason.clone());
+            }
+        }
+    }
+    out.extend(found);
+}
+
+/// Collect candidate extension files in one Pi scope (global `~/.pi/agent` or
+/// project `<cwd>/.pi`), returning `(candidates, scope_filters)`.
+fn pi_collect_scope(
+    scan: &mut Scan,
+    scope_dir: &Path,
+    home: Option<&Path>,
+    settings: Option<&Map<String, Value>>,
+    settings_path: &Path,
+    budget: &mut PiBudget,
+) -> (Vec<PiCandidate>, Vec<String>) {
+    let mut candidates = Vec::new();
+    let mut scope_filters = Vec::new();
+    let settings_name = settings_path.display().to_string();
+
+    // 1. Auto-discovered extensions under `<scope_dir>/extensions/`.
+    pi_collect_extensions_dir(
+        scan,
+        &scope_dir.join("extensions"),
+        true,
+        None,
+        PiDirScope {
+            plugin: None,
+            version: None,
+            disabled_by: None,
+            contain_root: None,
+            depth: 0,
+        },
+        budget,
+        &mut candidates,
+    );
+
+    let Some(settings) = settings else {
+        return (candidates, scope_filters);
+    };
+
+    // 2. Explicit `extensions` array in `settings.json`.
+    if let Some(list) = settings.get("extensions") {
+        if let Some(arr) = list.as_array() {
+            if arr.len() > MAX_PLUGINS {
+                scan.fail(
+                    &fixed(settings_path),
+                    format!("lists more than {MAX_PLUGINS} extensions; not every one was read"),
+                );
+            }
+            for item in arr.iter().take(MAX_PLUGINS) {
+                let Some(raw) = item.as_str() else {
+                    continue;
+                };
+                if raw.starts_with('-') || raw.starts_with('!') {
+                    scope_filters.push(raw.to_owned());
+                    continue;
+                }
+                if raw.starts_with('+') {
+                    scope_filters.push(raw.to_owned());
+                }
+                let clean = raw.strip_prefix('+').unwrap_or(raw);
+                let Some(path) = expand_pi_path(clean, scope_dir, home) else {
+                    continue;
+                };
+                match std::fs::metadata(&path) {
+                    Ok(m) if m.is_file() && is_pi_ext_file(&path) => {
+                        let stem = path.file_stem().and_then(|s| s.to_str());
+                        candidates.push(PiCandidate {
+                            path: path.clone(),
+                            plugin: pi_plugin_name(None, stem),
+                            version: None,
+                            disabled_by: None,
+                        });
+                    }
+                    Ok(m) if m.is_dir() => {
+                        let dir_name = path.file_name().and_then(|s| s.to_str());
+                        let pkg_path = path.join("package.json");
+                        let manifest_label =
+                            format!("a Pi package manifest listed in {settings_name}");
+                        let dir_label =
+                            format!("a Pi extension directory listed in {settings_name}");
+                        let manifest = match std::fs::symlink_metadata(&pkg_path) {
+                            Ok(_) => {
+                                if !budget.take_manifest(scan, &settings_name) {
+                                    break;
+                                }
+                                scan.object(&plugin_file(&pkg_path, manifest_label))
+                                    .ok()
+                                    .flatten()
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                            Err(e) => {
+                                scan.failures.push(format!(
+                                    "{manifest_label} could not be read ({})",
+                                    e.kind()
+                                ));
+                                continue;
+                            }
+                        };
+                        if let Some(pkg) = manifest
+                            && let Some(ext_list) = pkg
+                                .get("pi")
+                                .and_then(|p| p.get("extensions"))
+                                .and_then(Value::as_array)
+                        {
+                            let name = pkg.get("name").and_then(Value::as_str).or(dir_name);
+                            let version = pkg.get("version").and_then(Value::as_str);
+                            pi_collect_manifest_entries(
+                                scan,
+                                &path,
+                                ext_list,
+                                &dir_label,
+                                PiDirScope {
+                                    plugin: name,
+                                    version,
+                                    disabled_by: None,
+                                    contain_root: None,
+                                    depth: 1,
+                                },
+                                budget,
+                                &mut candidates,
+                            );
+                        } else {
+                            pi_collect_extensions_dir(
+                                scan,
+                                &path,
+                                false,
+                                Some(&dir_label),
+                                PiDirScope {
+                                    plugin: None,
+                                    version: None,
+                                    disabled_by: None,
+                                    contain_root: None,
+                                    depth: 1,
+                                },
+                                budget,
+                                &mut candidates,
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        scan.failures.push(format!(
+                            "a Pi extension entry listed in {settings_name} could not be read ({})",
+                            e.kind()
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            scan.shape(&fixed(settings_path), "extensions is not a list");
+        }
+    }
+
+    // 3. Installed `packages` in `settings.json` (local paths, `npm:`, `git:`).
+    if let Some(list) = settings.get("packages") {
+        if let Some(arr) = list.as_array() {
+            if arr.len() > MAX_PLUGINS {
+                scan.fail(
+                    &fixed(settings_path),
+                    format!("lists more than {MAX_PLUGINS} packages; not every one was read"),
+                );
+            }
+            for item in arr.iter().take(MAX_PLUGINS) {
+                let (src, filter) = match item {
+                    Value::String(s) => (s.as_str(), None),
+                    Value::Object(obj) => {
+                        let Some(s) = obj.get("source").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let filter = obj
+                            .get("extensions")
+                            .and_then(Value::as_array)
+                            .map(Vec::as_slice);
+                        (s, filter)
+                    }
+                    _ => continue,
+                };
+                if let Some(root) = pi_package_root(scope_dir, home, src) {
+                    pi_collect_package_root(
+                        scan,
+                        &root,
+                        &settings_name,
+                        filter,
+                        budget,
+                        &mut candidates,
+                    );
+                    if budget.exhausted {
+                        break;
+                    }
+                }
+            }
+        } else {
+            scan.shape(&fixed(settings_path), "packages is not a list");
+        }
+    }
+
+    (candidates, scope_filters)
+}
+
+/// Evaluate Pi project trust for `workspace` from `<agent_dir>/trust.json`
+/// (nearest ancestor match) and global `settings.json` `defaultProjectTrust`.
+fn pi_project_trust(
+    scan: &mut Scan,
+    agent_dir: &Path,
+    global_settings: &Found<Map<String, Value>>,
+    global_settings_path: &Path,
+    workspace: &Path,
+) -> (Trust, String) {
+    let trust_path = agent_dir.join("trust.json");
+    let trust_name = trust_path.display().to_string();
+    let map = match scan.object(&fixed(&trust_path)) {
+        Err(()) => return (Trust::Unknown, format!("{trust_name} could not be read")),
+        Ok(m) => m,
+    };
+    if let Some(map) = map {
+        let mut entries: Vec<(PathBuf, bool)> = Vec::new();
+        for (k, v) in &map {
+            match v {
+                Value::Bool(b) => {
+                    let p = PathBuf::from(k);
+                    let canon = std::fs::canonicalize(&p).unwrap_or(p);
+                    entries.push((canon, *b));
+                }
+                Value::Null => {}
+                _ => {
+                    scan.shape(&fixed(&trust_path), "a trust entry is not a boolean");
+                    return (
+                        Trust::Unknown,
+                        format!("{trust_name} has a non-boolean trust value"),
+                    );
+                }
+            }
+        }
+        let target = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        for ancestor in target.ancestors() {
+            if let Some((_, decision)) = entries.iter().find(|(k, _)| k == ancestor) {
+                return if *decision {
+                    (Trust::Trusted, format!("project trusted in {trust_name}"))
+                } else {
+                    (
+                        Trust::NotTrusted,
+                        format!("project marked untrusted in {trust_name}"),
+                    )
+                };
+            }
+        }
+    }
+    let settings_name = global_settings_path.display().to_string();
+    match global_settings {
+        Err(()) => (Trust::Unknown, format!("{settings_name} could not be read")),
+        Ok(Some(s)) => match s.get("defaultProjectTrust") {
+            None => (
+                Trust::NotTrusted,
+                format!("no project trust recorded in {trust_name}; trust the project in Pi"),
+            ),
+            Some(Value::String(v)) if v == "always" => (
+                Trust::Trusted,
+                format!("defaultProjectTrust is \"always\" in {settings_name}"),
+            ),
+            Some(Value::String(v)) if v == "never" => (
+                Trust::NotTrusted,
+                format!("defaultProjectTrust is \"never\" in {settings_name}"),
+            ),
+            Some(Value::String(v)) if v == "ask" => (
+                Trust::NotTrusted,
+                format!("no project trust recorded in {trust_name}; trust the project in Pi"),
+            ),
+            Some(_) => (
+                Trust::Unknown,
+                format!("{settings_name} has an unexpected defaultProjectTrust value"),
+            ),
+        },
+        Ok(None) => (
+            Trust::NotTrusted,
+            format!("no project trust recorded in {trust_name}; trust the project in Pi"),
+        ),
+    }
+}
+
+/// Inspect collected Pi candidates with `pi_extension_match`, deduplicating by
+/// canonical path within one scope and enforcing `MAX_PLUGINS`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threading scan state and trust resolver"
+)]
+fn pi_inspect_candidates<F>(
+    scan: &mut Scan,
+    candidates: Vec<PiCandidate>,
+    exclusions: &[String],
+    scope_dir: &Path,
+    home: Option<&Path>,
+    settings_path: &Path,
+    seen: &mut HashSet<PathBuf>,
+    remaining: &mut usize,
+    mut trust_for: F,
+) where
+    F: FnMut(&mut Scan, Option<&str>) -> (Trust, String),
+{
+    let settings_name = settings_path.display().to_string();
+    let label_dir = scope_dir.display().to_string();
+    for c in candidates {
+        let key = std::fs::canonicalize(&c.path).unwrap_or_else(|_| c.path.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        if *remaining == 0 {
+            scan.failures.push(format!(
+                "{label_dir} holds more than {MAX_PLUGINS} extension files; not every one was read"
+            ));
+            break;
+        }
+        *remaining -= 1;
+        let file = plugin_file(&c.path, format!("a Pi extension file under {label_dir}"));
+        let Ok(Some(bytes)) = scan.bytes(&file) else {
+            continue;
+        };
+        match pi_extension_match(&String::from_utf8_lossy(&bytes)) {
+            SourceMatch::DoesNot => {}
+            SourceMatch::Uncertain => scan.fail(&file, "could not be parsed with certainty"),
+            SourceMatch::Unclear => scan.unclear(&file),
+            SourceMatch::Declares => {
+                let disabled = c.disabled_by.clone().or_else(|| {
+                    pi_is_excluded(&c.path, scope_dir, home, exclusions)
+                        .then(|| format!("disabled in {settings_name}"))
+                });
+                let (trust, why) = trust_for(scan, disabled.as_deref());
+                scan.sources.push(source(
+                    &c.path,
+                    c.plugin.as_deref(),
+                    c.version.as_deref(),
+                    Vec::new(),
+                    trust,
+                    why,
+                ));
+            }
+        }
+    }
+}
+
+/// Pi: global `$PI_CODING_AGENT_DIR` (default `~/.pi/agent`) `extensions/`,
+/// `settings.json` (`extensions`, `packages`), and optional project-local
+/// `<cwd>/.pi/` gated by `<agent_dir>/trust.json` and global
+/// `defaultProjectTrust`.
+fn pi(dir: &Path, home: Option<&Path>, workspace: Option<&Path>) -> HookConfig {
+    let mut scan = Scan::default();
+    let mut budget = PiBudget::new();
+    let mut remaining = MAX_PLUGINS;
+
+    let settings_path = dir.join("settings.json");
+    let global_settings = scan.object(&fixed(&settings_path));
+    let (global_candidates, global_exclusions) = pi_collect_scope(
+        &mut scan,
+        dir,
+        home,
+        global_settings.as_ref().ok().and_then(Option::as_ref),
+        &settings_path,
+        &mut budget,
+    );
+    let mut global_seen = HashSet::new();
+    pi_inspect_candidates(
+        &mut scan,
+        global_candidates,
+        &global_exclusions,
+        dir,
+        home,
+        &settings_path,
+        &mut global_seen,
+        &mut remaining,
+        |_, disabled| match disabled {
+            Some(why) => (Trust::NotTrusted, why.to_owned()),
+            None => (
+                Trust::NotApplicable,
+                "Pi loads global extensions without a consent step".to_owned(),
+            ),
+        },
+    );
+
+    if let Some(ws) = workspace {
+        let project_dir = ws.join(".pi");
+        let project_settings_path = project_dir.join("settings.json");
+        let project_settings = scan.object(&fixed(&project_settings_path));
+        let (project_candidates, project_exclusions) = pi_collect_scope(
+            &mut scan,
+            &project_dir,
+            home,
+            project_settings.as_ref().ok().and_then(Option::as_ref),
+            &project_settings_path,
+            &mut budget,
+        );
+        let mut project_seen = HashSet::new();
+        let mut cached_trust: Option<(Trust, String)> = None;
+        pi_inspect_candidates(
+            &mut scan,
+            project_candidates,
+            &project_exclusions,
+            &project_dir,
+            home,
+            &project_settings_path,
+            &mut project_seen,
+            &mut remaining,
+            |scan, disabled| {
+                if let Some(why) = disabled {
+                    return (Trust::NotTrusted, why.to_owned());
+                }
+                cached_trust
+                    .get_or_insert_with(|| {
+                        pi_project_trust(scan, dir, &global_settings, &settings_path, ws)
+                    })
+                    .clone()
+            },
+        );
+    }
+
+    let none = match workspace {
+        Some(ws) => format!(
+            "no Pi extension in {}, in {} (extensions/packages), or under {} declares a brot hook",
+            dir.join("extensions").display(),
+            settings_path.display(),
+            ws.join(".pi").display(),
+        ),
+        None => format!(
+            "no Pi extension in {} or in {} (extensions/packages) declares a brot hook",
+            dir.join("extensions").display(),
+            settings_path.display(),
+        ),
+    };
+    scan.finish(none)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2469,5 +3638,85 @@ mod tests {
         for no in ["brotli", "notbrot", "lint-plugin@1.0.0"] {
             assert!(!opencode_spec_names_brot(no), "{no}");
         }
+    }
+
+    #[test]
+    fn pi_helpers_handle_tilde_git_urls_and_segment_globs() {
+        // 1. PI_CODING_AGENT_DIR tilde expansion (and unset HOME fail-safe).
+        let with_home = HarnessConfigFiles::from_env(|k| match k {
+            "HOME" => Some(OsString::from("/Users/alice")),
+            "PI_CODING_AGENT_DIR" => Some(OsString::from("~/custom/pi")),
+            _ => None,
+        });
+        assert_eq!(
+            with_home.pi.as_deref(),
+            Some(Path::new("/Users/alice/custom/pi"))
+        );
+
+        let exact_tilde = HarnessConfigFiles::from_env(|k| match k {
+            "HOME" => Some(OsString::from("/Users/alice")),
+            "PI_CODING_AGENT_DIR" => Some(OsString::from("~")),
+            _ => None,
+        });
+        assert_eq!(exact_tilde.pi.as_deref(), Some(Path::new("/Users/alice")));
+
+        let tilde_without_home = HarnessConfigFiles::from_env(|k| match k {
+            "PI_CODING_AGENT_DIR" => Some(OsString::from("~/custom/pi")),
+            _ => None,
+        });
+        assert_eq!(tilde_without_home.pi, None);
+
+        // 2. Git URL package roots with @ref, userinfo, and ports.
+        let scope = Path::new("/pi/agent");
+        assert_eq!(
+            pi_package_root(scope, None, "https://github.com/example/pi-tools@v1"),
+            Some(PathBuf::from("/pi/agent/git/github.com/example/pi-tools"))
+        );
+        assert_eq!(
+            pi_package_root(
+                scope,
+                None,
+                "https://user:token@github.com:443/example/pi-tools.git@v1.2.3"
+            ),
+            Some(PathBuf::from("/pi/agent/git/github.com/example/pi-tools"))
+        );
+        assert_eq!(
+            pi_package_root(
+                scope,
+                None,
+                "ssh://git@github.com:22/smorinlabs/brot-pi@main"
+            ),
+            Some(PathBuf::from("/pi/agent/git/github.com/smorinlabs/brot-pi"))
+        );
+        assert_eq!(
+            pi_package_root(scope, None, "git:github.com/smorinlabs/brot-pi@v0.10.1"),
+            Some(PathBuf::from("/pi/agent/git/github.com/smorinlabs/brot-pi"))
+        );
+        assert_eq!(
+            pi_package_root(scope, None, "git@github.com:smorinlabs/brot-pi.git@v1"),
+            Some(PathBuf::from("/pi/agent/git/github.com/smorinlabs/brot-pi"))
+        );
+
+        // 3. Segment-aware glob matching without 64-char depth cutoff.
+        let long_name = format!("{}_brot.ts", "a".repeat(80));
+        assert!(glob_match("*.ts", &long_name));
+        assert!(glob_match(
+            "**/a*_brot.ts",
+            &format!("extensions/{long_name}")
+        ));
+
+        assert!(glob_match("**/brot.ts", "brot.ts"));
+        assert!(glob_match("**/brot.ts", "extensions/brot.ts"));
+        assert!(glob_match("**/brot.ts", "a/b/c/brot.ts"));
+        assert!(!glob_match("**/brot.ts", "notbrot.ts"));
+        assert!(!glob_match("**/brot.ts", "extensions/notbrot.ts"));
+        assert!(glob_match("extensions/**", "extensions/a/b/brot.ts"));
+        assert!(glob_match("extensions/**", "extensions"));
+        assert!(glob_match("a/**/b/**/c.ts", "a/x/b/y/z/c.ts"));
+        assert!(!glob_match(
+            "extensions/*/brot.ts",
+            "extensions/a/b/brot.ts"
+        ));
+        assert!(glob_match("extensions/*/brot.ts", "extensions/a/brot.ts"));
     }
 }

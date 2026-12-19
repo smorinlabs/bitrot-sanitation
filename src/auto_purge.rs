@@ -43,6 +43,7 @@ const SESSION_VARS: &[&str] = &[
     "OPENCODE_SESSION_ID",
     "ANTIGRAVITY_CONVERSATION_ID",
     "BORG1_SESSION_ID",
+    "PI_SESSION_ID",
 ];
 
 /// Whether this process is a detached background auto-purge child.
