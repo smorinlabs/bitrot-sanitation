@@ -13,9 +13,11 @@ expression: value
     "custom-rules",
     "auto-close-capture",
     "reconcile",
-    "ignored-nested-repositories"
+    "ignored-nested-repositories",
+    "cli-skill-guide",
+    "skill-setup"
   ],
   "commit": "abc1234",
-  "schema_version": 10,
+  "schema_version": 13,
   "version": "0.1.0"
 }

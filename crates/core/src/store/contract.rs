@@ -1905,9 +1905,8 @@ fn v13_counters_fail_cleanly_on_i64_max_overflow(store: &dyn Store) {
 /// F09 + M3: `objects.lifetime` / `registrations.lifetime` captures every real
 /// lifetime boundary (`Cleaning -> Gone`, `Active -> Quarantined -> Active`)
 /// while NEVER inventing false boundaries (`Active -> Cleaning -> Active`
-/// failed clean release, or `mark-cleaned` when `Exists`). Also verifies
-/// `QuarantineState::Held` prevents coalescing and both `Cleaned`/`Gone` PRs
-/// (including imported registrations) obey non-revival & provenance rules.
+/// failed clean release, or `mark-cleaned` when `Exists`). Also isolates the
+/// `QuarantineState::Held` coalescing guard within the SAME lifetime generation (n1).
 fn v13_lifetime_boundaries_and_false_boundaries(store: &dyn Store) {
     let w = World::new();
     w.fs.file("/w/life.txt");
@@ -2090,8 +2089,19 @@ fn v13_lifetime_boundaries_and_false_boundaries(store: &dyn Store) {
         2
     );
     let r6 = svc.register(&hook_c, &req).expect("reg while held");
-    assert!(!r6.deduplicated, "Held quarantine must disable coalescing");
+    assert!(!r6.deduplicated, "Quarantined boundary starts lifetime 2");
     assert_ne!(r6.registration, r4.registration);
+    // n1: repeat in the SAME lifetime generation (2 == 2) while `Held` is
+    // still present isolates the `live_quarantine_item` coalescing guard.
+    w.clock.advance(jiff::SignedDuration::from_secs(5));
+    let r7 = svc
+        .register(&hook_c, &req)
+        .expect("same-lifetime repeat while held");
+    assert!(
+        !r7.deduplicated,
+        "Held quarantine must disable coalescing even within the same lifetime"
+    );
+    assert_ne!(r7.registration, r6.registration);
 }
 
 /// F14: `Source::Hook` on a `Cleaned` or `Gone` PR NEVER revives it or clears
@@ -2196,14 +2206,15 @@ fn v13_hook_with_note_or_blocker_never_revives_terminal_pr(store: &dyn Store) {
     }
 }
 
-/// Opp #5 + P1: reconcile tracks `superseded` across Pass 1 (verify/reopen) and
-/// Pass 2 (reconcile/alive) CAS races, and does NOT advance background cadence
-/// stamps when every eligible decision in a pass was superseded.
+/// Opp #5 + MI05 + P1: reconcile tracks `superseded` across Pass 1
+/// (verify + reopen), Pass 2 (alive + deferred-local re-check), discards stale
+/// `BackoffOp::Fail` entries on superseded revisions, and does NOT advance
+/// background cadence stamps when every eligible decision in a pass was superseded.
 fn v13_reconcile_superseded_counts_and_cadence_guard(store: &dyn Store) {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use crate::ports::{ForgePort, PrState};
-    use crate::service::{META_LAST_NETWORK_AT, ReconcileRequest};
+    use crate::ports::{ForgePort, LockGuard, LockMode, LockName, LockPort, PrState};
+    use crate::service::{META_LAST_LOCAL_AT, META_LAST_NETWORK_AT, ReconcileRequest};
 
     let w = World::new();
     let svc = w.services(store);
@@ -2235,28 +2246,70 @@ fn v13_reconcile_superseded_counts_and_cadence_guard(store: &dyn Store) {
             },
         )
         .expect("create verify pr");
-    write(store, |tx| {
-        tx.set_status(
-            pr_verify.object.id,
-            &StatusUpdate {
-                status: Status::Cleaned,
-                reason: "auto-closed".to_owned(),
-                needs_validation: false,
-                checked_at: "2026-11-12T09:00:00.000Z".to_owned(),
-                now: "2026-11-12T09:00:00.000Z".to_owned(),
-            },
-        )?;
-        tx.set_close_metadata(
-            pr_verify.object.id,
-            &crate::model::CloseMetadata {
-                verified: Some(crate::model::CloseVerification::Unverified),
-                rule: Some("X201".to_owned()),
-                prior_status: Some(Status::Active),
-                bypass: false,
+    // 3. Unverified closed PR for Pass 1 `Reopen` CAS race.
+    let pr_reopen = svc
+        .register(
+            &hook_c,
+            &RegisterRequest {
+                type_key: "pr".to_owned(),
+                raw: RawLocator::new("https://github.com/acme/sup/pull/3", PathBuf::from("/w")),
+                origin: "post-tool-use:shell.gh-pr-create".to_owned(),
+                note: None,
+                blockers: Vec::new(),
             },
         )
-    })
-    .expect("seed unverified close");
+        .expect("create reopen pr");
+    // 4. Open PR for stale `BackoffOp::Fail` discard on superseded revision (MI05).
+    let pr_backoff = svc
+        .register(
+            &hook_c,
+            &RegisterRequest {
+                type_key: "pr".to_owned(),
+                raw: RawLocator::new("https://github.com/acme/sup/pull/4", PathBuf::from("/w")),
+                origin: "post-tool-use:shell.gh-pr-create".to_owned(),
+                note: None,
+                blockers: Vec::new(),
+            },
+        )
+        .expect("create backoff pr");
+    // 5. Missing local file for deferred-local `Alive` re-probe race (MI05).
+    let local_file = svc
+        .register(
+            &hook_c,
+            &RegisterRequest {
+                type_key: "file".to_owned(),
+                raw: RawLocator::new("/w/deferred-race.txt", PathBuf::from("/w")),
+                origin: "post-tool-use:file.write".to_owned(),
+                note: None,
+                blockers: Vec::new(),
+            },
+        )
+        .expect("create local file");
+
+    for oid in [pr_verify.object.id, pr_reopen.object.id] {
+        write(store, |tx| {
+            tx.set_status(
+                oid,
+                &StatusUpdate {
+                    status: Status::Cleaned,
+                    reason: "auto-closed".to_owned(),
+                    needs_validation: false,
+                    checked_at: "2026-11-12T09:00:00.000Z".to_owned(),
+                    now: "2026-11-12T09:00:00.000Z".to_owned(),
+                },
+            )?;
+            tx.set_close_metadata(
+                oid,
+                &crate::model::CloseMetadata {
+                    verified: Some(crate::model::CloseVerification::Unverified),
+                    rule: Some("X201".to_owned()),
+                    prior_status: Some(Status::Active),
+                    bypass: false,
+                },
+            )
+        })
+        .expect("seed unverified close");
+    }
 
     // Advance past network interval & verify_after.
     w.clock.advance(jiff::SignedDuration::from_hours(4));
@@ -2267,8 +2320,14 @@ fn v13_reconcile_superseded_counts_and_cadence_guard(store: &dyn Store) {
         open_reg: crate::model::RegistrationId,
         verify_id: ObjectId,
         verify_reg: crate::model::RegistrationId,
+        reopen_id: ObjectId,
+        reopen_reg: crate::model::RegistrationId,
+        backoff_id: ObjectId,
+        backoff_reg: crate::model::RegistrationId,
         fired_open: AtomicBool,
         fired_verify: AtomicBool,
+        fired_reopen: AtomicBool,
+        fired_backoff: AtomicBool,
     }
     impl ForgePort for RacingAll<'_> {
         fn pr_state(&self, url: &str) -> std::io::Result<PrState> {
@@ -2290,7 +2349,52 @@ fn v13_reconcile_superseded_counts_and_cadence_guard(store: &dyn Store) {
                 .expect("concurrent bump verify");
                 return Ok(PrState::Closed);
             }
+            if url.ends_with("/pull/3") && !self.fired_reopen.swap(true, Ordering::SeqCst) {
+                write(self.store, |tx| {
+                    tx.bump_registration(
+                        self.reopen_id,
+                        self.reopen_reg,
+                        "2026-11-12T13:00:00.000Z",
+                    )
+                })
+                .expect("concurrent bump reopen");
+                return Ok(PrState::Open);
+            }
+            if url.ends_with("/pull/4") && !self.fired_backoff.swap(true, Ordering::SeqCst) {
+                write(self.store, |tx| {
+                    tx.bump_registration(
+                        self.backoff_id,
+                        self.backoff_reg,
+                        "2026-11-12T13:00:00.000Z",
+                    )
+                })
+                .expect("concurrent bump backoff");
+                return Err(std::io::Error::other("transient network failure"));
+            }
             Ok(PrState::Open)
+        }
+    }
+
+    // Lock fake that recreates `/w/deferred-race.txt` right as the deferred
+    // local re-probe acquires the object lock (MI05).
+    struct RecreatingLocks<'a> {
+        fs: &'a FakeFs,
+    }
+    struct DummyGuard;
+    impl LockGuard for DummyGuard {}
+    impl LockPort for RecreatingLocks<'_> {
+        fn held_elsewhere(&self, _name: LockName) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn try_lock(
+            &self,
+            name: LockName,
+            _mode: LockMode,
+        ) -> std::io::Result<Option<Box<dyn LockGuard>>> {
+            if matches!(name, LockName::Object(_)) {
+                self.fs.file("/w/deferred-race.txt");
+            }
+            Ok(Some(Box::new(DummyGuard)))
         }
     }
 
@@ -2300,12 +2404,20 @@ fn v13_reconcile_superseded_counts_and_cadence_guard(store: &dyn Store) {
         open_reg: pr_open.registration,
         verify_id: pr_verify.object.id,
         verify_reg: pr_verify.registration,
+        reopen_id: pr_reopen.object.id,
+        reopen_reg: pr_reopen.registration,
+        backoff_id: pr_backoff.object.id,
+        backoff_reg: pr_backoff.registration,
         fired_open: AtomicBool::new(false),
         fired_verify: AtomicBool::new(false),
+        fired_reopen: AtomicBool::new(false),
+        fired_backoff: AtomicBool::new(false),
     };
+    let locks = RecreatingLocks { fs: &w.fs };
     let cfg = crate::config::ReconcileConfig {
         network: true,
         network_interval: crate::config::DurationValue::from_flag("1h").expect("1h"),
+        local_interval: crate::config::DurationValue::from_flag("1h").expect("1h"),
         ..crate::config::ReconcileConfig::default()
     };
 
@@ -2324,17 +2436,41 @@ fn v13_reconcile_superseded_counts_and_cadence_guard(store: &dyn Store) {
                 config: &cfg,
                 forge: &forge,
                 git_run: None,
-                locks: None,
+                locks: Some(&locks),
             },
         )
         .expect("reconcile");
-    assert_eq!(report.superseded, 2, "both Pass 1 and Pass 2 superseded");
+    // 4 superseded: Pass 1 Confirm + Pass 1 Reopen + Pass 2 Alive + Deferred Local Alive.
+    assert_eq!(report.superseded, 4, "{report:?}");
     assert!(report.verified_closes.is_empty());
+    assert!(report.reopened_closes.is_empty());
+    assert!(report.reconciled_open.is_empty());
     assert_eq!(report.open_confirmed_alive, 0);
+    assert_eq!(
+        read(store, |r| r.object(local_file.object.id))
+            .expect("read")
+            .expect("obj")
+            .status,
+        Status::Active,
+        "recreated local file must stay Active"
+    );
     assert_eq!(
         read(store, |r| r.meta_get(META_LAST_NETWORK_AT)).expect("meta"),
         None,
         "background network cadence must NOT advance when every network decision was superseded"
+    );
+    assert_eq!(
+        read(store, |r| r.meta_get(META_LAST_LOCAL_AT)).expect("meta"),
+        None,
+        "background local cadence must NOT advance when deferred local re-check was superseded"
+    );
+    // MI05: stale BackoffOp::Fail on superseded `pr_backoff` must be discarded!
+    let backoff_meta = read(store, |r| r.meta_get("reconcile.probe_backoff")).expect("meta");
+    assert!(
+        backoff_meta
+            .as_deref()
+            .is_none_or(|raw| !raw.contains(&format!("\"{}\"", pr_backoff.object.id.0))),
+        "stale failed probe on superseded object must not poison backoff: {backoff_meta:?}"
     );
 }
 

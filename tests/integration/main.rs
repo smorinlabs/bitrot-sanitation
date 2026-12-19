@@ -17,6 +17,7 @@ mod cli_hook;
 #[cfg(unix)]
 mod cli_hook_refresh;
 mod cli_p05;
+mod cli_skill;
 #[cfg(unix)]
 mod command_adapter;
 mod config;

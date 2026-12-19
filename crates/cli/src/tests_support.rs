@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bitrot_sanitation_core::fakes::{
     FakeCheckpoints, FakeForge, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun, FakeHarnessConfig,
-    FakeLiveness, FakeLocks, FakeSignals, FakeTrash, FixedClock, FixedTokens,
+    FakeLiveness, FakeLocks, FakeSignals, FakeSkillInstall, FakeTrash, FixedClock, FixedTokens,
 };
 use bitrot_sanitation_core::service::HostFacts;
 use bitrot_sanitation_core::store::{InMemoryStore, Store};
@@ -35,6 +35,8 @@ pub struct Harness {
     pub opens: std::cell::Cell<usize>,
     /// The harnesses' configuration, for `doctor`.
     pub harness_config: FakeHarnessConfig,
+    /// Harness skill/hook filesystem fake for `brot skill`.
+    pub skill_install: FakeSkillInstall,
     /// Check commands (design §11).
     pub command: bitrot_sanitation_core::fakes::FakeCommand,
     /// P05: argument-level git.
@@ -92,6 +94,7 @@ impl Harness {
             filesystem: Some("apfs".to_owned()),
             opens: std::cell::Cell::new(0),
             harness_config: FakeHarnessConfig::new(),
+            skill_install: FakeSkillInstall::default(),
             command: bitrot_sanitation_core::fakes::FakeCommand::new(),
             git_run: FakeGitRun::new(),
             forge_effects: FakeForgeEffects::new(),
@@ -198,6 +201,7 @@ impl Harness {
             open_unmigrated: &open_unmigrated,
             database_facts: &database_facts,
             harness_config: &self.harness_config,
+            skill_install: &self.skill_install,
             clean: &clean,
             prompt: &prompt,
             open_read_only: &open_read_only,
@@ -230,7 +234,7 @@ pub const INFO: BuildInfo = BuildInfo {
     version: "0.2.0",
     commit: "abc1234",
     built: "2026-11-13T00:00:00Z",
-    schema_version: 10,
+    schema_version: 13,
     capabilities: crate::CAPABILITIES,
 };
 
@@ -1342,8 +1346,8 @@ fn doctor_reports_in_every_format() {
         .lines()
         .map(|l| json(l)["kind"].as_str().unwrap().to_owned())
         .collect();
-    let hooks = ["hooks"; 7];
-    let attribution = ["attribution"; 7];
+    let hooks = ["hooks"; 8];
+    let attribution = ["attribution"; 8];
     let want: Vec<&str> = ["object", "object", "object", "session"]
         .into_iter()
         .chain(hooks)
@@ -1374,6 +1378,8 @@ fn hook_states(h: &Harness) {
         reason: None,
         sources: vec![HookSource {
             path: path.to_owned(),
+            raw_path: std::path::PathBuf::from(path),
+            scope: bitrot_sanitation_core::harness_config::SourceScope::User,
             plugin: plugin.map(str::to_owned),
             version: plugin.map(|_| "0.4.0".to_owned()),
             events: vec!["post-tool-use".to_owned(), "session-start".to_owned()],
@@ -1529,6 +1535,8 @@ fn doctor_without_database_shows_no_event_measurements() {
             reason: None,
             sources: vec![HookSource {
                 path: "/c/plugin/hooks.json".to_owned(),
+                raw_path: std::path::PathBuf::from("/c/plugin/hooks.json"),
+                scope: bitrot_sanitation_core::harness_config::SourceScope::User,
                 plugin: Some("brot@t4".to_owned()),
                 version: Some("0.3.0".to_owned()),
                 events: Vec::new(),
@@ -1579,6 +1587,8 @@ fn doctor_table_prints_no_control_characters() {
             reason: None,
             sources: vec![HookSource {
                 path: "/c/\u{1b}[2Jplugin/hooks.json".to_owned(),
+                raw_path: std::path::PathBuf::from("/c/\u{1b}[2Jplugin/hooks.json"),
+                scope: bitrot_sanitation_core::harness_config::SourceScope::User,
                 plugin: Some("brot@t4".to_owned()),
                 version: None,
                 events: Vec::new(),
@@ -2042,6 +2052,10 @@ fn doctor_table_newlines_in_values_forge_no_row() {
             reason: None,
             sources: vec![HookSource {
                 path: "/o/plugins/a\nFORGED  claude-code  declared, trusted.js".to_owned(),
+                raw_path: std::path::PathBuf::from(
+                    "/o/plugins/a\nFORGED  claude-code  declared, trusted.js",
+                ),
+                scope: bitrot_sanitation_core::harness_config::SourceScope::User,
                 plugin: None,
                 version: None,
                 events: Vec::new(),

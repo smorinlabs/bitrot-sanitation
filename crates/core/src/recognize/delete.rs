@@ -714,17 +714,57 @@ impl DeleteState<'_> {
             }
             let certain =
                 self.parent_certain && command_certain_on_zero_exit(commands, i, cond_depth > 0);
-            let skipped = self.include_plain_pr_merge
+            let statically_skipped = cond_depth == 0 && command_statically_skipped(commands, i);
+            if statically_skipped {
+                if self.include_plain_pr_merge {
+                    // Command is statically unreachable (`true ||`, `false &&`,
+                    // or after an unconditional `exit`/`return`): skip BEFORE
+                    // `scan_command` so its `export`/`cd`/assignments never leak
+                    // into subsequent commands (MA04).
+                    i += 1;
+                    continue;
+                }
+                // In guard mode (`PreToolUse`), scan into an isolated child
+                // state so destructive targets inside the skipped branch can
+                // still be inspected without leaking `export`/`cd`/assignments
+                // into subsequent commands (MA04).
+                let mut child = DeleteState {
+                    cwd: self.cwd.clone(),
+                    home: self.home,
+                    git_env: self.git_env,
+                    gh_env: self.gh_env.clone(),
+                    vars: self.vars.clone(),
+                    enable_vars: self.enable_vars,
+                    custom_rules: self.custom_rules,
+                    custom_close_rules: self.custom_close_rules,
+                    include_plain_pr_merge: self.include_plain_pr_merge,
+                    parent_certain: false,
+                    budget: self.budget,
+                };
+                child.scan_command(cmd, *op, false, depth, out);
+                self.budget = child.budget;
+                i += 1;
+                continue;
+            }
+            let state_certain = self.parent_certain
                 && cond_depth == 0
-                && command_statically_skipped(commands, i);
+                && !matches!(op, Some(Op::Pipe | Op::Background))
+                && !cmd
+                    .words
+                    .iter()
+                    .take_while(|w| !w.quoted && PREFIX_KEYWORDS.contains(&w.text.as_str()))
+                    .any(|w| {
+                        matches!(
+                            w.text.as_str(),
+                            "if" | "elif" | "then" | "else" | "while" | "until" | "case"
+                        )
+                    })
+                && (i == 0
+                    || commands[i - 1].1 == Some(Op::Seq)
+                    || (commands[i - 1].1 == Some(Op::And) && matches!(op, Some(Op::And))));
             let before = out.len();
-            self.scan_command(cmd, *op, depth, out);
-            if skipped {
-                // Command is statically unreachable (`true ||`, `false &&`, or
-                // after an unconditional `exit`/`return`); never attribute an
-                // already-missing local path or remote close to it.
-                out.truncate(before);
-            } else if self.include_plain_pr_merge && !certain {
+            self.scan_command(cmd, *op, state_certain, depth, out);
+            if self.include_plain_pr_merge && !certain {
                 // Keep only local targets (Phase 1 verifies them absent on disk/git);
                 // drop unverified remote/custom targets whose execution wasn't guaranteed.
                 let mut keep = out.split_off(before);
@@ -812,6 +852,7 @@ impl DeleteState<'_> {
         &mut self,
         cmd: &SimpleCommand,
         op: Option<Op>,
+        state_certain: bool,
         depth: usize,
         out: &mut Vec<DeleteTarget>,
     ) {
@@ -879,11 +920,25 @@ impl DeleteState<'_> {
         }
         if idx >= words.len() {
             // Assignments only: persist across subsequent commands.
-            self.git_env |= assigned_git_env;
-            self.gh_env = local_gh_env;
-            if self.enable_vars {
+            // A bare `GH_REPO=x;` (without `export`) only exports if `GH_REPO`
+            // was already exported in the parent shell (unknown statically), so
+            // mark it `Some(None)` (unresolvable) rather than assuming either
+            // `x` or `origin` (MA04, m1).
+            if !matches!(op, Some(Op::Pipe | Op::Background)) {
+                self.git_env |= assigned_git_env;
                 for w in &words[assign_start..] {
-                    self.record_var(w);
+                    match w.assigns.as_deref() {
+                        Some("GH_REPO") => self.gh_env.repo = Some(None),
+                        Some("GH_HOST") => self.gh_env.host = Some(None),
+                        _ => {}
+                    }
+                    if self.enable_vars {
+                        if state_certain {
+                            self.record_var(w);
+                        } else if let Some(name) = w.assigns.as_deref() {
+                            self.vars.remove(name);
+                        }
+                    }
                 }
             }
             return;
@@ -1097,26 +1152,97 @@ impl DeleteState<'_> {
                 }
             }
             "export" => {
-                self.git_env |= words[idx + 1..]
-                    .iter()
-                    .filter_map(|w| w.assigns.as_deref())
-                    .any(|n| GIT_ENV.contains(&n));
-                for w in &words[idx + 1..] {
-                    self.gh_env
-                        .apply_assignment(w, &self.vars, self.home, self.enable_vars);
-                    if self.enable_vars {
-                        self.record_var(w);
+                if !matches!(op, Some(Op::Pipe | Op::Background)) {
+                    self.git_env |= words[idx + 1..]
+                        .iter()
+                        .filter_map(|w| w.assigns.as_deref())
+                        .any(|n| GIT_ENV.contains(&n));
+                    for w in &words[idx + 1..] {
+                        if let Some(name) = w.assigns.as_deref() {
+                            if state_certain {
+                                self.gh_env.apply_assignment(
+                                    w,
+                                    &self.vars,
+                                    self.home,
+                                    self.enable_vars,
+                                );
+                                if self.enable_vars {
+                                    self.record_var(w);
+                                }
+                            } else {
+                                match name {
+                                    "GH_REPO" => self.gh_env.repo = Some(None),
+                                    "GH_HOST" => self.gh_env.host = Some(None),
+                                    _ => {}
+                                }
+                                if self.enable_vars {
+                                    self.vars.remove(name);
+                                }
+                            }
+                        } else {
+                            match self.resolve(w, &cmd_vars).as_deref() {
+                                Some("GH_REPO") => {
+                                    if state_certain && let Some(val) = self.vars.get("GH_REPO") {
+                                        self.gh_env.repo = if val.is_empty() {
+                                            None
+                                        } else {
+                                            Some(Some(val.clone()))
+                                        };
+                                    } else {
+                                        self.gh_env.repo = Some(None);
+                                    }
+                                }
+                                Some("GH_HOST") => {
+                                    if state_certain && let Some(val) = self.vars.get("GH_HOST") {
+                                        self.gh_env.host = if val.is_empty() {
+                                            None
+                                        } else {
+                                            Some(Some(val.to_ascii_lowercase()))
+                                        };
+                                    } else {
+                                        self.gh_env.host = Some(None);
+                                    }
+                                }
+                                Some(_) => {}
+                                None => {
+                                    self.gh_env.repo = Some(None);
+                                    self.gh_env.host = Some(None);
+                                }
+                            }
+                        }
                     }
                 }
             }
             "unset" => {
-                for name in args.iter().flatten() {
-                    match name.as_str() {
-                        "GH_REPO" => self.gh_env.repo = None,
-                        "GH_HOST" => self.gh_env.host = None,
-                        other => {
-                            self.vars.remove(other);
+                if !matches!(op, Some(Op::Pipe | Op::Background)) {
+                    let mut has_dynamic = false;
+                    for arg in &args {
+                        match arg.as_deref() {
+                            Some("GH_REPO") => {
+                                self.gh_env.repo = if state_certain { None } else { Some(None) };
+                                self.vars.remove("GH_REPO");
+                            }
+                            Some("GH_HOST") => {
+                                self.gh_env.host = if state_certain { None } else { Some(None) };
+                                self.vars.remove("GH_HOST");
+                            }
+                            Some(other) if !other.starts_with('-') => {
+                                self.vars.remove(other);
+                            }
+                            Some(_) => {}
+                            None => {
+                                has_dynamic = true;
+                            }
                         }
+                    }
+                    if has_dynamic {
+                        if self.gh_env.repo.is_some() {
+                            self.gh_env.repo = Some(None);
+                        }
+                        if self.gh_env.host.is_some() {
+                            self.gh_env.host = Some(None);
+                        }
+                        self.vars.clear();
                     }
                 }
             }
@@ -1972,7 +2098,8 @@ fn parse_gh_pr_target(
 ) {
     let mut repo: Option<String> = None;
     let mut cli_repo_set = false;
-    let mut repo_unresolvable = false;
+    let mut cli_repo_unresolvable = false;
+    let mut unrelated_dynamic_word = false;
     let mut delete_branch = !require_delete_branch;
     let mut auto_queue_only = false;
     let mut positional: Vec<&str> = Vec::new();
@@ -1981,16 +2108,16 @@ fn parse_gh_pr_target(
     while let Some(word) = rest.get(i) {
         let Some(a) = word.as_deref() else {
             // Unresolvable word (e.g. `--repo="$X"`, `-R"$X"`, `--$FLAG`, `$ARGS`).
-            // Unless it is a known non-repo `--flag=$VAL` option, mark repo context
-            // unresolvable so bare PR numbers never silently fall back to `origin` (F07, M4).
+            // Keep unrelated dynamic words separate from explicit CLI `-R`/`--repo`
+            // so a later literal `-R` cannot clear an earlier unrelated dynamic token (n6).
             if options {
                 let raw_text = raw_words.get(i).map_or("", |w| w.text.as_str());
                 if raw_text.starts_with("--repo=") || raw_text.starts_with("-R") {
                     repo = None;
                     cli_repo_set = true;
-                    repo_unresolvable = true;
+                    cli_repo_unresolvable = true;
                 } else if !is_known_safe_gh_pr_unresolvable_flag(raw_text) {
-                    repo_unresolvable = true;
+                    unrelated_dynamic_word = true;
                 }
             }
             i += 1;
@@ -2008,11 +2135,11 @@ fn parse_gh_pr_target(
                     match rest.get(i + 1).and_then(Option::as_deref) {
                         Some(val) if !val.is_empty() => {
                             repo = Some(val.to_owned());
-                            repo_unresolvable = false;
+                            cli_repo_unresolvable = false;
                         }
                         _ => {
                             repo = None;
-                            repo_unresolvable = true;
+                            cli_repo_unresolvable = true;
                         }
                     }
                     i += 2;
@@ -2050,17 +2177,17 @@ fn parse_gh_pr_target(
                     let val = &a["--repo=".len()..];
                     if val.is_empty() {
                         repo = None;
-                        repo_unresolvable = true;
+                        cli_repo_unresolvable = true;
                     } else {
                         repo = Some(val.to_owned());
-                        repo_unresolvable = false;
+                        cli_repo_unresolvable = false;
                     }
                     i += 1;
                 }
                 _ if a.starts_with("-R") && a.len() > 2 => {
                     cli_repo_set = true;
                     repo = Some(a[2..].to_owned());
-                    repo_unresolvable = false;
+                    cli_repo_unresolvable = false;
                     i += 1;
                 }
                 _ => i += 1,
@@ -2070,6 +2197,7 @@ fn parse_gh_pr_target(
         positional.push(a);
         i += 1;
     }
+    let mut repo_unresolvable = cli_repo_unresolvable || unrelated_dynamic_word;
     if !cli_repo_set && !repo_unresolvable {
         match &gh_env.repo {
             Some(Some(val)) => repo = Some(val.clone()),
@@ -2082,6 +2210,11 @@ fn parse_gh_pr_target(
             Some(combined) => repo = Some(combined),
             None => repo_unresolvable = true,
         }
+    } else if gh_env.host.is_some() {
+        // Standalone `GH_HOST` (literal or dynamic) filters which git remote
+        // `gh` selects; without an explicit `-R`/`GH_REPO` we must never
+        // assume `origin` (MA04, MJ2).
+        repo_unresolvable = true;
     }
     if (require_delete_branch && !delete_branch) || (skip_auto_queue && auto_queue_only) {
         return;
@@ -2771,6 +2904,12 @@ mod close_certainty_tests {
             r#"GH_REPO="$X" gh pr close 42"#,
             r#"env GH_REPO="$X" gh pr close 42"#,
             r#"GH_HOST="$H" GH_REPO=acme/demo gh pr close 42"#,
+            r#"GH_HOST="$H" gh pr close 42"#,
+            r#"GH_HOST=ghe.corp gh pr close 42"#,
+            r#"GH_REPO=other/repo; gh pr close 42"#,
+            r#"maybe && export GH_REPO=other/repo; gh pr close 42"#,
+            r#"export GH_REPO=other/repo; unset "$V"; gh pr close 42"#,
+            r#"gh pr close "$EXTRA" -R acme/demo 42"#,
             r#"gh api -X PATCH repos/acme/demo/pulls/42 -f state=closed --hostname="$H""#,
             r#"gh api -X PATCH repos/acme/demo/pulls/42 -f state=closed --hostname "$H""#,
             r#"GH_HOST="$H" gh api -X PATCH repos/acme/demo/pulls/42 -f state=closed"#,
@@ -2783,6 +2922,56 @@ mod close_certainty_tests {
                 run(unsafe_cmd)
             );
         }
+
+        // MA04: Statically unreachable `export` (`true || export ...; gh pr close 42`)
+        // MUST NOT leak into the following command in either close OR guard mode.
+        let unreachable_export = "true || export GH_REPO=other/repo; gh pr close 42";
+        assert_eq!(
+            run(unreachable_export),
+            vec![DeleteTarget::Pr {
+                url: None,
+                number: Some(42),
+                repo: None,
+                cwd: Some(PathBuf::from("/Users/dev/repo")),
+                rule: DeleteRule::GhPrClose,
+            }],
+            "close mode must ignore unreachable export"
+        );
+        let guard_targets = recognize_deletes(&DeleteCall {
+            command: unreachable_export,
+            cwd: Some(Path::new("/Users/dev/repo")),
+            home: None,
+            git_env: false,
+        });
+        assert_eq!(
+            guard_targets,
+            vec![DeleteTarget::Pr {
+                url: None,
+                number: Some(42),
+                repo: None,
+                cwd: Some(PathBuf::from("/Users/dev/repo")),
+                rule: DeleteRule::GhPrClose,
+            }],
+            "guard mode must ignore unreachable export"
+        );
+
+        // MA04: `unset GH_REPO` clears both `gh_env` and static `vars`.
+        assert_eq!(
+            run("export GH_REPO=other/repo; unset GH_REPO; gh pr close 42"),
+            vec![DeleteTarget::Pr {
+                url: None,
+                number: Some(42),
+                repo: None,
+                cwd: Some(PathBuf::from("/Users/dev/repo")),
+                rule: DeleteRule::GhPrClose,
+            }]
+        );
+        // After `unset GH_REPO`, `$GH_REPO` is no longer resolved from stale `vars`.
+        assert!(
+            run(r#"export GH_REPO=other/repo; unset GH_REPO; gh pr close -R "$GH_REPO" 42"#)
+                .is_empty(),
+            "unset GH_REPO must also clear static vars"
+        );
 
         // Literal full PR URL still resolves even alongside dynamic --repo="$X".
         assert_eq!(

@@ -20,6 +20,7 @@ pub mod mounts;
 pub mod paths;
 pub mod reconcile;
 pub mod refresh;
+pub mod skill_install;
 pub mod sqlite;
 pub mod trash;
 

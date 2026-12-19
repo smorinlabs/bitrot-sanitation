@@ -136,6 +136,8 @@ fn config() -> &'static FakeHarnessConfig {
                 reason: None,
                 sources: vec![HookSource {
                     path: "/c/plugins/brot/hooks/hooks.json".to_owned(),
+                    raw_path: std::path::PathBuf::from("/c/plugins/brot/hooks/hooks.json"),
+                    scope: crate::harness_config::SourceScope::User,
                     plugin: Some("brot@t4".to_owned()),
                     version: Some("0.4.0".to_owned()),
                     events: vec!["session-start".to_owned()],

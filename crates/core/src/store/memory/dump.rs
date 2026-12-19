@@ -668,7 +668,13 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
             unique(s.hook_events.iter().any(|x| x.id == Some(id)), table)?;
             let session_id = c.opt_int("session_id")?.map(SessionId);
             s.require_session(session_id)?;
+            let outcome: crate::model::HookOutcome = c.parsed("outcome")?;
             let delivery_key = c.opt_str("delivery_key")?;
+            if delivery_key.is_some() && outcome != crate::model::HookOutcome::Ok {
+                return Err(constraint(
+                    "CHECK constraint failed: hook_events.delivery_key requires outcome = 'ok'",
+                ));
+            }
             if let Some(ref key) = delivery_key
                 && s.hook_events
                     .iter()
@@ -683,7 +689,7 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 session_id,
                 harness: c.parsed("harness")?,
                 event: c.str("event")?,
-                outcome: c.parsed("outcome")?,
+                outcome,
                 plugin_version: c.opt_str("plugin_version")?,
                 received_at: c.str("received_at")?,
                 delivery_key,
@@ -826,7 +832,7 @@ pub(super) fn import_tables(s: &mut State, tables: &Tables) -> StoreResult<()> {
 }
 
 fn import_all(s: &mut State, tables: &Tables) -> StoreResult<()> {
-    crate::dbio::check_command_columns(tables)?;
+    crate::dbio::validate_import_tables(tables)?;
     if let Some(name) = tables.keys().find(|n| !TABLES.contains(&n.as_str())) {
         return Err(constraint(format!("no such table: {name}")));
     }

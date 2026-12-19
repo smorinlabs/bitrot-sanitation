@@ -243,20 +243,37 @@ proptest! {
         }
     }
 
-    /// P02-TS02 (contract C1) for `pr`.
+    /// P02-TS02 (contract C1) for `pr`, including ports, IPv6, and frozen
+    /// migration v14 parity (n8).
     #[test]
     fn prs_are_idempotent(
         scheme in "(h|H)(t|T)(t|T)(p|P)(s|S)?://",
-        host in "[A-Za-z][A-Za-z0-9.-]{0,10}",
+        host in prop_oneof![
+            Just("www.github.com".to_owned()),
+            Just("WWW.GitHub.COM".to_owned()),
+            Just("[::1]".to_owned()),
+            Just("[2001:DB8::1]".to_owned()),
+            "[A-Za-z][A-Za-z0-9.-]{0,10}",
+        ],
+        port in prop_oneof![
+            Just(String::new()),
+            Just(":80".to_owned()),
+            Just(":443".to_owned()),
+            Just(":00443".to_owned()),
+            (1_u16..=65535_u16).prop_map(|p| format!(":{p}")),
+        ],
         owner in "[A-Za-z0-9_-]{1,8}",
         repo in "[A-Za-z0-9_.-]{1,8}",
         n in "0{0,2}[1-9][0-9]{0,4}",
         tail in "(/files|/commits/[a-f0-9]{4})?/?(\\?[a-z=&]{0,6})?(#[a-z-]{0,6})?",
     ) {
-        let input = format!("{scheme}{host}/{owner}/{repo}/pull/{n}{tail}");
+        let input = format!("{scheme}{host}{port}/{owner}/{repo}/pull/{n}{tail}");
         let loc = canon("pr", &RawLocator::new(input.clone(), "/")).expect("valid PR URL");
         prop_assert!(!loc.key.contains(['?', '#']));
-        assert_idempotent("pr", &RawLocator::new(input, "/"))?;
+        assert_idempotent("pr", &RawLocator::new(input.clone(), "/"))?;
+        let live = crate::types::canonical_pr_url(&input).ok();
+        let frozen = crate::dbio::canonical_pr_url_v14(&input);
+        prop_assert_eq!(live, frozen);
     }
 
     /// P02-TS02 (contract C1) for `cloud`.

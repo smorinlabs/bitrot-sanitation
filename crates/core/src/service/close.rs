@@ -13,13 +13,14 @@
 //!    `prior_status`, `bypass`), releases stale claims or tampered quarantine
 //!    rows, and appends `Action::CleanHook` with structured eval detail.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
 use super::guard::{
-    matching_pr_objects, parse_remote_repo_url, path_forms, push_unique, resolve_pr_number,
-    stored_object_path, stored_worktree_repo,
+    matching_pr_objects, normalize_authority_host, parse_remote_repo_url, path_forms, push_unique,
+    resolve_pr_number, stored_object_path, stored_worktree_repo,
 };
 use super::{Actor, Services};
 use crate::clean::deny;
@@ -31,7 +32,7 @@ use crate::model::{
 use crate::ports::Ports;
 use crate::recognize::{DeleteRule, DeleteTarget};
 use crate::rules::CloseRuleAction;
-use crate::store::{StoreResult, StoreTx};
+use crate::store::{Store, StoreResult, StoreTx};
 use crate::types::{
     RawLocator, TypeRegistry, canonical_pr_url, local_branch_locator_key, pr_locator_key,
     remote_branch_locator_key,
@@ -97,6 +98,10 @@ pub struct PreparedCloseKey {
     /// and confirmed via `lstat` in `apply_closes` for local paths), `Unverified`
     /// for zero-network remote/PR closes.
     pub verified: CloseVerification,
+    /// Pre-probe `(object_id, revision)` snapshot for locally verified keyed
+    /// closes (`branch`): `apply_closes` refuses to mark the object `Cleaned`
+    /// unless the same object ID is still at this exact revision (MA06).
+    pub expected_object: Option<(ObjectId, i64)>,
 }
 
 /// All close candidates prepared outside the SQLite transaction during `gather`.
@@ -110,6 +115,10 @@ pub struct PreparedClose {
     pub worktree_prunes: Vec<PreparedWorktreePrune>,
     /// Canonical keyed closes (`branch`, remote `branch`, `pr`, custom locator).
     pub keys: Vec<PreparedCloseKey>,
+    /// Pre-probe `(object_id -> revision)` snapshot of tracked worktrees taken
+    /// before `linked_worktrees` probes so stale git-verified worktree closes
+    /// cannot overwrite concurrently re-registered rows (MA06).
+    pub observed_worktrees: Option<BTreeMap<ObjectId, i64>>,
 }
 
 impl PreparedClose {
@@ -283,9 +292,58 @@ pub fn prepare(
     types: &TypeRegistry,
     ports: &Ports<'_>,
 ) -> PreparedClose {
+    prepare_with_store(
+        targets, config, exit_known, pending, output, types, ports, None,
+    )
+}
+
+/// Like [`prepare`], capturing pre-probe `(ObjectId, revision)` snapshots from
+/// `store` BEFORE running external git probes (`ref_exists`, `linked_worktrees`)
+/// so [`apply_closes`] can reject stale verified closes via CAS (MA06).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure gather helper with optional store snapshot"
+)]
+#[expect(clippy::too_many_lines, reason = "one arm per DeleteTarget variant")]
+#[must_use]
+pub fn prepare_with_store(
+    targets: &[DeleteTarget],
+    config: &Config,
+    exit_known: bool,
+    pending: bool,
+    output: Option<&str>,
+    types: &TypeRegistry,
+    ports: &Ports<'_>,
+    store: Option<&dyn Store>,
+) -> PreparedClose {
     let mut out = PreparedClose::default();
     if !config.close.is_active() || targets.is_empty() {
         return out;
+    }
+
+    // Snapshot tracked worktree revisions BEFORE any `linked_worktrees` probe
+    // (only when this event actually targets a worktree or worktree prune).
+    let needs_worktree_snapshot = targets.iter().any(|t| {
+        matches!(
+            t,
+            DeleteTarget::Worktree { .. } | DeleteTarget::WorktreePrune { .. }
+        ) || matches!(
+            t,
+            DeleteTarget::CustomClose { object_type, .. } if object_type == "worktree"
+        )
+    });
+    if let (true, Some(st)) = (needs_worktree_snapshot, store) {
+        if let Ok(map) = crate::store::read(st, |r| {
+            Ok(r.objects(None)?
+                .into_iter()
+                .filter(|o| o.type_key == "worktree")
+                .map(|o| (o.id, o.revision))
+                .collect::<BTreeMap<_, _>>())
+        }) {
+            out.observed_worktrees = Some(map);
+        } else {
+            out.observed_worktrees = Some(BTreeMap::new());
+        }
     }
 
     // Pending background runs (Muse `background_running`) have not exited yet:
@@ -413,22 +471,43 @@ pub fn prepare(
                 let Some(common) = common_for(dir) else {
                     continue;
                 };
+                let Some(common_str) = common.to_str() else {
+                    continue;
+                };
+                let key = local_branch_locator_key(common_str, ref_name);
+                // Capture observed `(id, revision)` BEFORE running `git.ref_exists`
+                // so a branch concurrently created or re-registered before
+                // `apply_closes` is never falsely marked `Cleaned (Verified)` (MA06).
+                let expected_object = if let Some(st) = store {
+                    match crate::store::read(st, |r| r.object_by_locator("branch", &key)) {
+                        Ok(Some(o))
+                            if !matches!(
+                                o.status,
+                                Status::Cleaned | Status::Gone | Status::Quarantined
+                            ) =>
+                        {
+                            Some((o.id, o.revision))
+                        }
+                        _ => continue,
+                    }
+                } else {
+                    None
+                };
                 // Local verification: only close if the local ref is confirmed absent.
                 if !matches!(ports.git.ref_exists(&common, ref_name), Ok(false)) {
                     continue;
                 }
-                if let Some(common_str) = common.to_str() {
-                    push_close_key(
-                        &mut out.keys,
-                        PreparedCloseKey {
-                            type_key: "branch".to_owned(),
-                            key: local_branch_locator_key(common_str, ref_name),
-                            rule_code: rule.close_code().to_owned(),
-                            rule_id: rule.close_rule_id().to_owned(),
-                            verified: CloseVerification::Verified,
-                        },
-                    );
-                }
+                push_close_key(
+                    &mut out.keys,
+                    PreparedCloseKey {
+                        type_key: "branch".to_owned(),
+                        key,
+                        rule_code: rule.close_code().to_owned(),
+                        rule_id: rule.close_rule_id().to_owned(),
+                        verified: CloseVerification::Verified,
+                        expected_object,
+                    },
+                );
             }
             DeleteTarget::RemoteBranch {
                 remote,
@@ -462,6 +541,7 @@ pub fn prepare(
                             rule_code: rule.close_code().to_owned(),
                             rule_id: rule.close_rule_id().to_owned(),
                             verified: CloseVerification::Unverified,
+                            expected_object: None,
                         },
                     );
                 }
@@ -499,6 +579,7 @@ pub fn prepare(
                             rule_code: rule.close_code().to_owned(),
                             rule_id: rule.close_rule_id().to_owned(),
                             verified: CloseVerification::Unverified,
+                            expected_object: None,
                         },
                     );
                 }
@@ -518,11 +599,16 @@ pub fn prepare(
                 let Some(dir) = cwd.as_deref() else {
                     continue;
                 };
-                let target_host = hostname.as_deref().unwrap_or("github.com");
+                let Some(target_host) = (match hostname.as_deref() {
+                    Some(h) => normalize_authority_host("https", h),
+                    None => Some("github.com".to_owned()),
+                }) else {
+                    continue;
+                };
                 if let Some(common) = common_for(dir)
                     && let Ok(remote_url) = ports.git.remote_url(&common, "origin")
                     && let Some((origin_host, owner, repo)) = parse_remote_repo_url(&remote_url)
-                    && origin_host.eq_ignore_ascii_case(target_host)
+                    && origin_host.eq_ignore_ascii_case(&target_host)
                     && format!("{owner}/{repo}").eq_ignore_ascii_case(owner_repo)
                     && let Some(common_str) = common.to_str()
                 {
@@ -539,6 +625,7 @@ pub fn prepare(
                             rule_code: rule.close_code().to_owned(),
                             rule_id: rule.close_rule_id().to_owned(),
                             verified: CloseVerification::Unverified,
+                            expected_object: None,
                         },
                     );
                 }
@@ -606,21 +693,39 @@ pub fn prepare(
                         } else {
                             format!("refs/heads/{locator}")
                         };
+                        let Some(common_str) = common.to_str() else {
+                            continue;
+                        };
+                        let key = local_branch_locator_key(common_str, &ref_name);
+                        let expected_object = if let Some(st) = store {
+                            match crate::store::read(st, |r| r.object_by_locator("branch", &key)) {
+                                Ok(Some(o))
+                                    if !matches!(
+                                        o.status,
+                                        Status::Cleaned | Status::Gone | Status::Quarantined
+                                    ) =>
+                                {
+                                    Some((o.id, o.revision))
+                                }
+                                _ => continue,
+                            }
+                        } else {
+                            None
+                        };
                         if !matches!(ports.git.ref_exists(&common, &ref_name), Ok(false)) {
                             continue;
                         }
-                        if let Some(common_str) = common.to_str() {
-                            push_close_key(
-                                &mut out.keys,
-                                PreparedCloseKey {
-                                    type_key: "branch".to_owned(),
-                                    key: local_branch_locator_key(common_str, &ref_name),
-                                    rule_code: rule_code.clone(),
-                                    rule_id: rule_id.clone(),
-                                    verified: CloseVerification::Verified,
-                                },
-                            );
-                        }
+                        push_close_key(
+                            &mut out.keys,
+                            PreparedCloseKey {
+                                type_key: "branch".to_owned(),
+                                key,
+                                rule_code: rule_code.clone(),
+                                rule_id: rule_id.clone(),
+                                verified: CloseVerification::Verified,
+                                expected_object,
+                            },
+                        );
                     }
                     other => {
                         if remote_output_failed {
@@ -639,6 +744,7 @@ pub fn prepare(
                                     rule_code: rule_code.clone(),
                                     rule_id: rule_id.clone(),
                                     verified: CloseVerification::Unverified,
+                                    expected_object: None,
                                 },
                             );
                         }
@@ -764,17 +870,22 @@ pub(super) fn apply_closes(
             }
 
             if obj.type_key == "worktree" {
+                let wt_revision_ok = prepared
+                    .observed_worktrees
+                    .as_ref()
+                    .is_none_or(|obs| obs.get(&obj.id) == Some(&obj.revision));
                 if let Some(w) = prepared
                     .worktrees
                     .iter()
                     .find(|w| w.forms.iter().any(|f| f == obj_path))
                     && matches!(svc.ports.fs.lstat(obj_path), Ok(None))
                 {
-                    let git_ok = w.git_verified
-                        || stored_worktree_repo(&obj).is_some_and(|repo| {
-                            worktree_absent_in_git(Path::new(repo), &w.forms, &svc.ports)
-                                == Some(true)
-                        });
+                    let git_ok = (w.git_verified && wt_revision_ok)
+                        || (!w.git_verified
+                            && stored_worktree_repo(&obj).is_some_and(|repo| {
+                                worktree_absent_in_git(Path::new(repo), &w.forms, &svc.ports)
+                                    == Some(true)
+                            }));
                     if git_ok {
                         matched.push(MatchSpec {
                             obj,
@@ -787,10 +898,12 @@ pub(super) fn apply_closes(
                     }
                 }
                 let stored_repo = stored_worktree_repo(&obj).map(Path::new);
-                if let Some(prune) = prepared.worktree_prunes.iter().find(|pr| {
-                    stored_repo.is_some_and(|r| r == pr.repo_dir.as_path())
-                        && !pr.still_linked.iter().any(|live| live == obj_path)
-                }) && matches!(svc.ports.fs.lstat(obj_path), Ok(None))
+                if wt_revision_ok
+                    && let Some(prune) = prepared.worktree_prunes.iter().find(|pr| {
+                        stored_repo.is_some_and(|r| r == pr.repo_dir.as_path())
+                            && !pr.still_linked.iter().any(|live| live == obj_path)
+                    })
+                    && matches!(svc.ports.fs.lstat(obj_path), Ok(None))
                 {
                     matched.push(MatchSpec {
                         obj,
@@ -807,13 +920,23 @@ pub(super) fn apply_closes(
     // 2. Direct keyed matches (`branch`, remote `branch`, `pr`, custom).
     for entry in &prepared.keys {
         let obj = if entry.type_key == "pr" {
-            let matches = matching_pr_objects(tx, &entry.key)?;
-            // If a protected PR collision from v13 still has multiple rows,
+            // Filter out terminal/quarantined aliases BEFORE checking ambiguity
+            // so marking a duplicate alias `cleaned` unblocks auto-close (MJ1).
+            let live_matches: Vec<ObjectRow> = matching_pr_objects(tx, &entry.key)?
+                .into_iter()
+                .filter(|o| {
+                    !matches!(
+                        o.status,
+                        Status::Cleaned | Status::Gone | Status::Quarantined
+                    )
+                })
+                .collect();
+            // If a protected PR collision from v14 still has multiple live rows,
             // defer auto-close rather than closing one alias inconsistently (F04).
-            if matches.len() > 1 {
+            if live_matches.len() > 1 {
                 continue;
             }
-            matches.into_iter().next()
+            live_matches.into_iter().next()
         } else {
             tx.object_by_locator(&entry.type_key, &entry.key)?
         };
@@ -822,6 +945,14 @@ pub(super) fn apply_closes(
                 obj.status,
                 Status::Cleaned | Status::Gone | Status::Quarantined
             ) {
+                continue;
+            }
+            // CAS guard for locally verified keyed closes (local branches):
+            // if the object changed revision or was newly registered after the
+            // external git probe ran, skip the stale close (MA06).
+            if entry.verified == CloseVerification::Verified
+                && entry.expected_object != Some((obj.id, obj.revision))
+            {
                 continue;
             }
             if matched.iter().any(|m| m.obj.id == obj.id) {
@@ -1533,5 +1664,177 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// MA06: Hook-driven local branch close captures `(id, revision)` BEFORE
+    /// `git.ref_exists` and refuses to apply a stale `Verified` close when the
+    /// branch is concurrently recreated/re-registered or newly registered
+    /// between `prepare_with_store` and `apply_closes`.
+    #[test]
+    fn local_branch_close_rejects_stale_verified_probe_on_concurrent_mutation() {
+        use crate::fakes::{FakeFs, FakeGit, FakeRepo, FixedClock};
+        use crate::model::{Harness, NewObject, Source, StartSource, StatusUpdate};
+        use crate::service::HostFacts;
+        use crate::store::{self, InMemoryStore};
+        use crate::types::builtin_registry;
+
+        let store = InMemoryStore::new();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        git.repo(FakeRepo {
+            common_dir: PathBuf::from("/repo/.git"),
+            worktrees: vec![PathBuf::from("/repo")],
+            remotes: [(
+                "origin".to_owned(),
+                "https://ghe.corp/Acme/Demo.git".to_owned(),
+            )]
+            .into(),
+            ..FakeRepo::default()
+        });
+        let now = "2026-12-19T00:00:00Z";
+        let clock = FixedClock::new(now.parse().unwrap());
+        let host = HostFacts {
+            hostname: "host-a".to_owned(),
+            os_user: "dev".to_owned(),
+            brot_version: "0.12.0".to_owned(),
+        };
+        let types = builtin_registry();
+        let ports = Ports { fs: &fs, git: &git };
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports,
+            clock: &clock,
+            host: &host,
+        };
+        let cfg = Config::default();
+
+        let (sid, branch_a, branch_b) = store::write(&store, |tx| {
+            let sid = tx.insert_session(Harness::ClaudeCode, "s-br", StartSource::Startup, now)?;
+            let a = tx.insert_object(&NewObject {
+                type_key: "branch".to_owned(),
+                subtype: None,
+                locator_key: local_branch_locator_key("/repo/.git", "refs/heads/topic-a"),
+                locator_json: json!({ "repo": "/repo/.git", "ref": "refs/heads/topic-a" })
+                    .to_string(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "test".to_owned(),
+                now: now.to_owned(),
+            })?;
+            let b = tx.insert_object(&NewObject {
+                type_key: "branch".to_owned(),
+                subtype: None,
+                locator_key: local_branch_locator_key("/repo/.git", "refs/heads/topic-b"),
+                locator_json: json!({ "repo": "/repo/.git", "ref": "refs/heads/topic-b" })
+                    .to_string(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "test".to_owned(),
+                now: now.to_owned(),
+            })?;
+            Ok((sid, a, b))
+        })
+        .unwrap();
+
+        let actor = Actor {
+            session: Some((sid, Harness::ClaudeCode)),
+            source: Source::Hook,
+        };
+
+        // Gather probes while topic-a, topic-b, and untracked topic-c are absent in git.
+        let prep = prepare_with_store(
+            &[
+                DeleteTarget::Branch {
+                    ref_name: "refs/heads/topic-a".to_owned(),
+                    short_name: "topic-a".to_owned(),
+                    repo_dir: Some(PathBuf::from("/repo")),
+                    rule: DeleteRule::GitBranchDelete,
+                },
+                DeleteTarget::Branch {
+                    ref_name: "refs/heads/topic-b".to_owned(),
+                    short_name: "topic-b".to_owned(),
+                    repo_dir: Some(PathBuf::from("/repo")),
+                    rule: DeleteRule::GitBranchDelete,
+                },
+                DeleteTarget::Branch {
+                    ref_name: "refs/heads/topic-c".to_owned(),
+                    short_name: "topic-c".to_owned(),
+                    repo_dir: Some(PathBuf::from("/repo")),
+                    rule: DeleteRule::GitBranchDelete,
+                },
+                // MI06: `--hostname ghe.corp:443` normalizes to match `origin_host = ghe.corp`.
+                DeleteTarget::ApiRemoteRef {
+                    hostname: Some("ghe.corp:443".to_owned()),
+                    owner_repo: "acme/demo".to_owned(),
+                    ref_name: "refs/heads/remote-feat".to_owned(),
+                    cwd: Some(PathBuf::from("/repo")),
+                },
+            ],
+            &cfg,
+            true,
+            false,
+            None,
+            &types,
+            &ports,
+            Some(&store),
+        );
+        // topic-c was absent from registry at gather time -> skipped completely.
+        assert_eq!(prep.keys.len(), 3, "{:?}", prep.keys);
+
+        // Interleave BEFORE `apply_closes`:
+        // 1) topic-a is concurrently re-registered (revision increments);
+        // 2) topic-c is concurrently registered for the first time.
+        let branch_c = store::write(&store, |tx| {
+            tx.set_status(
+                branch_a,
+                &StatusUpdate {
+                    status: Status::Active,
+                    reason: "recreated".to_owned(),
+                    needs_validation: false,
+                    checked_at: now.to_owned(),
+                    now: now.to_owned(),
+                },
+            )?;
+            let c = tx.insert_object(&NewObject {
+                type_key: "branch".to_owned(),
+                subtype: None,
+                locator_key: local_branch_locator_key("/repo/.git", "refs/heads/topic-c"),
+                locator_json: json!({ "repo": "/repo/.git", "ref": "refs/heads/topic-c" })
+                    .to_string(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "brand-new".to_owned(),
+                now: now.to_owned(),
+            })?;
+            Ok(c)
+        })
+        .unwrap();
+
+        let closed = store::write(&store, |tx| {
+            apply_closes(&svc, tx, actor, &prep, "post-tool-use", now)
+        })
+        .unwrap();
+        // Only unchanged `branch_b` closes; concurrently mutated `branch_a` and
+        // newly registered `branch_c` stay Active!
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].id, branch_b);
+        assert_eq!(closed[0].verified, CloseVerification::Verified);
+
+        let (ra, rb, rc) = store::read(&store, |r| {
+            Ok((
+                r.object(branch_a)?.unwrap(),
+                r.object(branch_b)?.unwrap(),
+                r.object(branch_c)?.unwrap(),
+            ))
+        })
+        .unwrap();
+        assert_eq!(ra.status, Status::Active, "mutated branch must not close");
+        assert_eq!(rb.status, Status::Cleaned, "unchanged branch closes");
+        assert_eq!(
+            rc.status,
+            Status::Active,
+            "newly registered branch must not close"
+        );
     }
 }

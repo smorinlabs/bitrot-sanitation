@@ -1,0 +1,12 @@
+{
+  "sessionId": "00000000-0000-4000-8000-000000000001",
+  "callId": "call_013",
+  "tool": "read",
+  "cwd": "/Users/USER/src/demo",
+  "input": {
+    "file_path": "/Users/USER/src/demo/existing.txt"
+  },
+  "result": {
+    "isError": false
+  }
+}

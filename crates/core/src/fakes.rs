@@ -11,6 +11,7 @@ use crate::ports::{Clock, ForgePort, GitPort, PrState};
 mod clean;
 mod fs;
 mod git_run;
+mod skill;
 
 pub use clean::{
     FakeCheckpoints, FakeForgeEffects, FakeLocks, FakeSignals, FakeTrash, FixedTokens, HostCall,
@@ -18,6 +19,7 @@ pub use clean::{
 };
 pub use fs::{FakeFs, FsCall, FsOp};
 pub use git_run::{FakeGitRun, RecordedCall};
+pub use skill::FakeSkillInstall;
 
 fn not_found(path: &Path) -> io::Error {
     io::Error::new(

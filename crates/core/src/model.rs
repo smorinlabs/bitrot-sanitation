@@ -233,6 +233,8 @@ text_enum!(
         Borg1 => "borg1",
         /// Pi (`@earendil-works/pi`).
         Pi => "pi",
+        /// DeepSeek Harness (`dsh`).
+        DeepSeekHarness => "deepseek-harness",
         /// Any other harness.
         Other => "other",
     }
@@ -438,10 +440,10 @@ pub struct ObjectRow {
     /// Auto-close provenance and bypass eval metadata (schema v10).
     pub close: CloseMetadata,
     /// Monotonic mutation counter bumped on every object mutation and every
-    /// coalesced hook registration (schema v13), used by `reconcile` CAS guards.
+    /// coalesced hook registration (schema v14), used by `reconcile` CAS guards.
     pub revision: i64,
     /// Resource lifetime generation incremented whenever the object transitions
-    /// from a live status into `cleaned`, `gone`, or `quarantined` (schema v13),
+    /// from a live status into `cleaned`, `gone`, or `quarantined` (schema v14),
     /// used to scope hook registration coalescing to the current lifetime.
     pub lifetime: i64,
 }
@@ -523,12 +525,12 @@ pub struct RegistrationRow {
     /// Time of first registration (preserved on coalesced hook repeats).
     pub created_at: String,
     /// Number of times this registration was observed (`1` initially; incremented
-    /// on coalesced hook repeats, schema v13).
+    /// on coalesced hook repeats, schema v14).
     pub seen_count: i64,
     /// Timestamp of the most recent coalesced observation, if seen more than once
-    /// (schema v13).
+    /// (schema v14).
     pub last_seen_at: Option<String>,
-    /// Object `lifetime` generation when this registration was recorded (schema v13).
+    /// Object `lifetime` generation when this registration was recorded (schema v14).
     pub lifetime: i64,
 }
 
@@ -736,7 +738,7 @@ pub struct HookEventRow {
     pub received_at: String,
     /// Exact-once delivery deduplication key for committed `ToolUsed` events
     /// (JSON 5-tuple `[harness, acting_session, event, call_id, tool_fingerprint]`),
-    /// `None` otherwise (schema v13).
+    /// `None` otherwise (schema v14).
     pub delivery_key: Option<String>,
 }
 

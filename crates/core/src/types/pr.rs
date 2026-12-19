@@ -18,20 +18,21 @@ fn normalize_pr_host(raw: &str, is_http: bool) -> Option<String> {
         return None;
     }
     let lower = raw.to_ascii_lowercase();
-    let (host_part, port): (&str, Option<u16>) = if lower.starts_with('[') {
-        // Bracketed IPv6 literal, optionally followed by `:port`.
+    let (host_part, port): (String, Option<u16>) = if lower.starts_with('[') {
+        // Bracketed IPv6 literal, validated via `Ipv6Addr` (MI06), optionally
+        // followed by `:port`.
         let close = lower.find(']')?;
-        let host_part = &lower[..=close];
+        let ip: std::net::Ipv6Addr = lower[1..close].parse().ok()?;
         let after = &lower[close + 1..];
         if after.is_empty() {
-            (host_part, None)
+            (format!("[{ip}]"), None)
         } else {
             let port_str = after.strip_prefix(':')?;
             if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             let p: u16 = port_str.parse().ok().filter(|&p| p > 0)?;
-            (host_part, Some(p))
+            (format!("[{ip}]"), Some(p))
         }
     } else if let Some((h, port_str)) = lower.rsplit_once(':') {
         if h.is_empty()
@@ -42,9 +43,9 @@ fn normalize_pr_host(raw: &str, is_http: bool) -> Option<String> {
             return None;
         }
         let p: u16 = port_str.parse().ok().filter(|&p| p > 0)?;
-        (h, Some(p))
+        (h.to_owned(), Some(p))
     } else {
-        (lower.as_str(), None)
+        (lower, None)
     };
     if host_part.is_empty() {
         return None;
@@ -52,7 +53,7 @@ fn normalize_pr_host(raw: &str, is_http: bool) -> Option<String> {
     let collapsed = if host_part == "www.github.com" {
         "github.com"
     } else {
-        host_part
+        host_part.as_str()
     };
     let kept_port = port.filter(|&p| p != 443 && !(is_http && p == 80));
     Some(match kept_port {
@@ -222,7 +223,7 @@ impl ObjectType for PrType {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dbio::canonical_pr_url_v13;
+    use crate::dbio::canonical_pr_url_v14;
 
     #[test]
     fn canonical_pr_url_idempotency_and_v13_parity_across_ports_schemes_and_ipv6() {
@@ -290,14 +291,14 @@ mod tests {
             assert_eq!(first, expected, "raw={raw}");
             let second = canonical_pr_url(&first).expect("second pass must succeed");
             assert_eq!(second, first, "C1 idempotency violated for {raw}");
-            let frozen = canonical_pr_url_v13(raw);
+            let frozen = canonical_pr_url_v14(raw);
             assert_eq!(
                 frozen.as_deref(),
                 Some(first.as_str()),
-                "v13 frozen parity violated for {raw}"
+                "v14 frozen parity violated for {raw}"
             );
             assert_eq!(
-                canonical_pr_url_v13(&first).as_deref(),
+                canonical_pr_url_v14(&first).as_deref(),
                 Some(first.as_str()),
                 "frozen C1 idempotency violated for {raw}"
             );
@@ -313,6 +314,8 @@ mod tests {
             "https://[::1]:0/acme/repo/pull/7",
             "https://[::1]:70000/acme/repo/pull/7",
             "https://::1:443/acme/repo/pull/7",
+            "https://[]/acme/repo/pull/7",
+            "https://[not-ipv6]/acme/repo/pull/7",
             "https://user:pass@github.com/acme/repo/pull/7",
             "ftp://github.com/acme/repo/pull/7",
         ];
@@ -323,9 +326,9 @@ mod tests {
                 "expected canonical_pr_url to reject {bad}"
             );
             assert_eq!(
-                canonical_pr_url_v13(bad),
+                canonical_pr_url_v14(bad),
                 None,
-                "expected canonical_pr_url_v13 to reject {bad}"
+                "expected canonical_pr_url_v14 to reject {bad}"
             );
         }
 
@@ -339,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_pr_url_exhaustive_combination_matrix_is_idempotent_and_matches_v13() {
+    fn canonical_pr_url_exhaustive_combination_matrix_is_idempotent_and_matches_v14() {
         let schemes = ["http://", "https://", "HTTP://", "HTTPS://"];
         let hosts = [
             "github.com",
@@ -361,7 +364,7 @@ mod tests {
                         for tail in tails {
                             let url = format!("{scheme}{host}{port}/Org/Repo/pull/{num}{tail}");
                             let live = canonical_pr_url(&url).ok();
-                            let frozen = canonical_pr_url_v13(&url);
+                            let frozen = canonical_pr_url_v14(&url);
                             assert_eq!(live, frozen, "parity mismatch for {url}");
                             if let Some(canon) = live {
                                 assert_eq!(

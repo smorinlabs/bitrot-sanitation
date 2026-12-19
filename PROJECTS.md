@@ -1742,3 +1742,109 @@ brot object restore obj_4           # pushes backup ref back to origin if needed
 ### Automated Verification
 - `make check`, `just all`, `just test-ci`, `just check-no-sqlite`, and `just msrv` pass in `bitrot-sanitation`
 - `just all` and live isolated `pi -e plugins/brot/pi/brot.ts` smoke tests pass in `bitrot-sanitation-skill`
+
+---
+
+## [~] Project P32: DeepSeek Harness (`dsh`) support (schema v13; version not assigned)
+**Goal/Requirement**: add first-class support for DeepSeek Harness (`deepseek-harness` / `@deepseek-ai/dsh`, built on `@deepseek-ai/cordis`) as an 8th harness across research, core model, SQLite migration, hook ingestion, pre-tool raw-delete guard, post-compaction context injection, `DSH_SESSION_ID` shell attribution, `.dsh` home-dir exclusion, transcript mtime liveness, and read-only `brot doctor` detection (`docs/research/deepseek-harness.md`).
+- **Architecture decision (native Cordis plugin vs experimental command-hook bridges):** ship a native zero-dependency ESM Cordis plugin (`plugins/brot/deepseek-harness/brot.mjs` + `dsh.bundle` manifest in `bitrot-sanitation-skill`) rather than relying on `packages/experimental/hooks-{claude-code,codex}`, because the experimental bridges run inside `dsh`'s workspace shell sandbox (blocking `$XDG_DATA_HOME/brot/brot.db` and stripping `DSH_*`), omit `PostCompact`/`SessionEnd`/`PostToolUseFailure`, drop `parentSessionId`, and flatten structured `write` creation vs update metadata.
+- **Events:** `session-start` (`agent/created`, including `origin: "subagent"` and `origin: "side"|"rewind"` / `isSeeded` forks), `session-end` (`agent/disposed`), `pre-tool` (`tools/pre-execute` for local `bash`/`pwsh`), `tool-after` (`tools/result` for local `bash`/`pwsh` one-shot & persistent PTY, structured `write` `create`/`update`, and `str_replace_editor` `create`; remote `host` calls ignored as `remote-host`), `subagent-start` (`subagent/start`), `subagent-stop` (`subagent/end`), `post-compact` (`session/event` `compaction/end`).
+- **Output envelopes:** matches OpenCode's in-process plugin JSON contract (`{"context": …}` on `session-start` and `post-compact`; `{"decision":"warn","reason":…,"context":…}` / `{"decision":"deny","reason":…}` on `pre-tool`; empty stdout otherwise).
+- **Attribution, exclusions, liveness & `doctor`:** `DSH_SESSION_ID` shell attribution, `~/.dsh` home-dir exclusion, `transcriptPath` mtime liveness (`harness_pid = NULL`), `package.json` fallback in `PLUGIN_ROOT` version discovery, `HarnessMatrix` / `RuleHarnessArg` / detached-runner env scrubbing, and read-only `brot doctor` scanning of `$DSH_HOME/cordis.patch.yml`, `$DSH_HOME/profiles/*/cordis.patch.yml`, and non-builtin bundle patches (`dsh.profile.bundles` → `dsh.bundle.patch`) with `disabled: true` / `!!js` tracking.
+
+**Out of Scope**
+- Live `dsh` capture (all payloads are source-verified against `deepseek-ai/deepseek-harness@9e7a0955` / `@deepseek-ai/dsh@0.3.0-rc.4` and flagged in `docs/hook-contract.md` §6).
+- Mutating `$DSH_HOME` / `~/.dsh` (`FR-HOOK-17`).
+
+### Tests & Tasks
+- [x] [P32-T00] Inspect upstream `deepseek-ai/deepseek-harness@9e7a0955` and author `docs/research/deepseek-harness.md` (C1–C13 gap table, Cordis vs experimental bridge decision, canonical slug `deepseek-harness`)
+- [x] [P32-TS01] Add documented fixtures (`tests/fixtures/hooks/deepseek-harness/`, `tests/fixtures/harness-config/deepseek-harness/`), migration v12→v13 test, adapter/dispatcher/context/CLI/doctor integration tests, and updated `insta` snapshots
+- [x] [P32-T01] Add `Harness::DeepSeekHarness`, `src/migrations/013_deepseek_harness.sql` (`latest_version() -> 13`), `crates/core/src/hook/deepseek_harness.rs`, output envelopes, `HarnessMatrix` / `RuleHarnessArg`, `DSH_SESSION_ID` attribution & detached-runner scrubbing, `.dsh` exclusion, `transcript_path` liveness, `package.json` plugin-version fallback, and read-only `src/harness_config.rs` Cordis patch scanner
+- [x] [P32-T02] Update `docs/hook-contract.md`, `docs/setup.md`, `docs/design.md`, `README.md`, and `PROJECTS.md`
+- [x] [P32-T03] Ship companion Cordis plugin + `dsh.bundle` package, Node test suite, and docs in `bitrot-sanitation-skill` (`feat/deepseek-harness-hooks-support`)
+- [x] Regression Test Status
+      2026-12-19, macOS arm64 (rebased onto `origin/main` `896e089`): `make check`, `just fmt-check`, `just lint` (`-D warnings`), `just typecheck`, `just deny`, `just no-tokio`, `just msrv` (Rust 1.96), full `cargo nextest` suite, `hook_bench::slow::hook_latency_is_within_budget`, and `bitrot-sanitation-skill` `just ci-local` with `BROT_FIXTURES` real-`brot` replay all pass.
+- [ ] Support non-JSON YAML flow collections (e.g. `[{insert: [{name: './brot.mjs'}]}]`) in the DeepSeek Harness `cordis.patch.yml` scanner (PR #79 review thread `4989705364`)
+- [ ] Avoid suffix `String` allocation when scanning `/* ... */` block-comment terminators in `crates/core/src/harness_config.rs` (`js_tokens`, PR #79 outside-diff note)
+
+### Deliverable
+```sh
+brot hook deepseek-harness session-start < tests/fixtures/hooks/deepseek-harness/SessionStart.json
+brot doctor    # reports deepseek-harness Cordis plugin declaration, trust, events, and DSH_SESSION_ID attribution
+```
+
+### Automated Verification
+- `make check`, `just all`, targeted `just test-slow`, and `bitrot-sanitation-skill` tests pass
+
+### Manual Verification
+- Live isolated `DSH_HOME` capture against `@deepseek-ai/dsh` (verify `agent.inject`, `compaction/end`, `DSH_SESSION_ID` in PTY, and `session.v4.jsonl.zstd` mtime)
+
+---
+
+## [x] Project P33: Built-in `brot skill` command and plugin-aware setup (v0.11.0)
+**Goal/Requirement**: Ship the canonical agent workflow guide with progressive disclosure directly inside the `brot` binary (`brot skill view`, `brot skill list`), provide Rex-style plugin-aware harness setup (`brot skill status`, `brot skill install`, `brot skill uninstall`), and cut `smorinlabs/bitrot-sanitation-skill` over to a thin `SKILL.md` wrapper so CLI upgrades keep agent guidance automatically up to date without plugin re-trust churn.
+- **Plan:** `docs/plans/2026-12-18-p32-skill-command.md`
+- **CLI Standard:** CLI Design Standard v1.4.15 (`standard` tier, Standard noun-verb profile; zero R2.1 waivers).
+- **Owner decisions (2026-12-18):**
+  - **Command verbs:** `brot skill view [<topic>] [--all] [--static]`, `brot skill list` (`ls`), `brot skill status`, `brot skill install`, `brot skill uninstall`.
+  - **Guide mode:** Compact live environment header (version, capabilities, `[clean] policy`, soft-delete defaults, `[guard] mode`, DB readiness, current harness hook health; read-only, fail-open, zero network) by default on `brot skill view`, purely static on Layer 2 topic pages (`brot skill view <topic>`), and `--static` to suppress live state.
+  - **Setup mode (amending `D-16` / `FR-HOOK-17`):** `doctor` and `hook` remain strictly read-only; explicit user-invoked `brot skill install` / `uninstall` writes thin skill stubs and clean direct hooks (OpenCode standalone `brot.js`, Antigravity `"brot"` group, Claude Code `settings.json` merge, Codex `hooks.json` merge) only when no `brot` plugin is installed for that harness, never edits Muse's Orca-owned `managed_hooks_path` or Borg One/Pi/DeepSeek Harness native hook configs (hands off to native plugin/config instructions), and always supports `--dry-run`, `--skill-only`, `--project`, `--harness`, `-f/--force`, and `-y/--yes`.
+  - **Plugin cutover:** `bitrot-sanitation-skill` drops duplicated `references/*.md`, ships the Layer 0 thin `SKILL.md` stub, bumps `compat.toml` floor to `>=0.11.0, <0.12.0`, and retains safe fallback instructions for older binaries.
+  - **Deferred:** JIT `brot skill view <topic>` pointers in `SessionStart` / `PostCompact` / `[guard]` output (keeps existing hook/clean snapshots untouched in P33).
+
+**Out of Scope**
+- Auto-invoking external marketplace CLIs (`claude plugin install`, `muse plugins install`) as subprocesses.
+- Modifying `SessionStart` / `PostCompact` / `[guard]` hook output text.
+
+### Tests & Tasks
+- [x] [P33-T00] Save plan (`docs/plans/2026-12-18-p32-skill-command.md`), register in `PROJECTS.md`, and spin up worktree `../bitrot-sanitation-p32`
+- [x] [P33-T01] Build core skill catalog, embedded Layer 0 stub, Layer 1 overview (≤100 lines), and 7 Layer 2 topic modules in `crates/core/src/skill/`
+- [x] [P33-T02] Implement `brot skill view` (live header + `--static` + `--all` + fail-open) and `brot skill list` (`ls`) with `-o table|json|jsonl|name`, `CAPABILITIES` `"cli-skill-guide"`, clap command-drift test, size-budget test, and snapshots
+- [x] [P33-T03] Build `SkillInstallPort`, `FakeSkillInstallPort`, pure plugin-aware reconciliation & JSON hook patching in `crates/core/src/skill/install.rs`, and atomic OS adapter `src/skill_install.rs`
+- [x] [P33-T04] Wire `brot skill status`, `brot skill install`, and `brot skill uninstall` across all 8 harnesses (`claude-code`, `codex`, `muse`, `opencode`, `antigravity`, `borg1`, `pi`, `deepseek-harness`) with `"skill-setup"` capability, plugin-wins precedence, duplicate detection, native handoffs, `--dry-run`/`--force`/`--yes`/`--no-input`, and integration tests
+- [x] [P33-T05] Amend `D-16`/`FR-HOOK-17` in `docs/requirements.md`, update `docs/design.md`, `CONFORMANCE.md`, `docs/setup.md`, `README.md`, and verify `just all`
+- [x] [P33-T06] Cut over `smorinlabs/bitrot-sanitation-skill` (worktree `../bitrot-sanitation-skill-p32`) to thin `SKILL.md` wrapper, remove `references/*.md`, bump `compat.toml` to `>=0.11.0, <0.12.0`, add template parity tests, and update plugin docs
+- [x] Regression Test Status
+      2026-12-19, macOS arm64: updated after merging `origin/main` (`3def456`, DeepSeek Harness + schema v13) and Codex Astra 6.3 approvals.
+
+### Deliverable
+```sh
+brot skill view                     # compact live-context overview + topic routing table
+brot skill view cleanup             # focused static topic module
+brot skill list                     # list progressive-disclosure topics
+brot skill status                   # plugin-aware audit across supported harnesses
+brot skill install --dry-run        # preview thin stub + clean direct hook install
+```
+
+### Automated Verification
+- `make check`, `just all` (including clap command-drift test, size-budget test, `workspace_edges`, `cargo deny`, `no-tokio`) in `bitrot-sanitation`
+- `just` / `uv` hook, OpenCode, Pi, DeepSeek Harness, and template-parity tests in `bitrot-sanitation-skill`
+
+---
+
+## [x] Project P34: Canonical PR resolution, hook coalescing, and exact-once delivery deduplication (schema v14; v0.12.0)
+**Goal/Requirement**: Ensure repeated or differently spelled hook observations of the same real-world resource (pull requests, files, branches, worktrees) resolve to one canonical identity and are idempotent—never failing, never creating duplicate objects or noisy `register` rows, preserving original timestamps (`created_at`), incrementing a repeat counter (`seen_count` / `last_seen_at`), and preventing concurrent or retried hook deliveries from double-applying side effects.
+- **Plans:** `docs/plans/2026-12-19-hook-resolution-and-idempotency.md` (Wave 1), `docs/plans/2026-12-19-hook-resolution-wave2.md` (Wave 2 + final dual-review hardening).
+- **Schema v14 (`src/migrations/014_registration_idempotency.sql` + `rekey_v14_sqlite`, preserving DeepSeek Harness migration 13):**
+  - Adds `objects.revision`, `objects.lifetime` (all pre-v14 objects initialized to `1`), `registrations.seen_count`, `registrations.last_seen_at`, `registrations.lifetime` (`0` for pre-v14 rows), `hook_events.delivery_key`, and partial unique index `hook_events_delivery_key`; `ROWS_FIT_FROM` remains `1`.
+  - Shared frozen v14 PR canonicalizer and safe duplicate-PR merger (`crates/core/src/dbio.rs` + `src/dbio.rs`), preceded by strict full-schema import pre-validation (`validate_import_tables`) across both SQLite and `InMemoryStore`.
+- **Canonical resolution & three-way key agreement:**
+  - Single canonical PR URL parser (`https://`, lowercased host/owner/repo, RFC 5952 IPv6 validation, `:443` stripped unconditionally, `:80` stripped on `http://`, `www.github.com` → `github.com`, no trailing paths/query/fragment/leading zeros/`+` signs) shared across `register`, `guard`, `close`, and `blocker`.
+  - Transport-port stripping (`ssh`, `git`, `git+ssh`, SCP including `git@[::1]:o/r.git`, `ssh.github.com` → `github.com`), `gh api --hostname` normalization, and three-state shell `GH_REPO`/`GH_HOST` tracking (with unreachable-command isolation, assignment-only conservatism, and `unset` hygiene).
+- **Exact-once delivery deduplication & narrow hook coalescing (amending `FR-OBJ-10` / `FR-OBJ-11`):**
+  - Tool-call `call_id` extraction across all 8 harnesses (Claude Code, Codex, Muse, OpenCode, Antigravity, Borg One, Pi, DeepSeek Harness) with a versioned pre-normalization FNV-1a invocation fingerprint (zero raw payload persisted, `H1`) and transactional `delivery_key` check (`DuplicateDelivery`, suppressing `after_commit`, omitting `pending` background events).
+  - Narrow hook-only coalescing on `(session_id, source = Hook, origin, lifetime)` for live unquarantined objects without notes/blockers (`seen_count += 1`, monotonic `last_seen_at >= created_at`, `objects.revision += 1`, rendered as `(×N, last seen <ts>)`), plus terminal PR non-revival for `Source::Hook`.
+- **Protected collision safety & CAS concurrency guards:**
+  - Canonical-PR alias fallback when `meta['rekey.v14'].skipped_collisions > 0`: refuses ambiguous live `register` and direct `object clean` (`BROT508`), protects all aliases in `guard`, defers auto-close, unblocks cleanly once the duplicate alias is marked cleaned (including direct cleanup of a surviving non-canonical alias), and auto-clears in `doctor --fix` once zero non-canonical PR rows remain.
+  - Pre-probe `(object_id, revision)` CAS on locally verified hook closes (`branch`, git-verified `worktree`) and on all four `reconcile` write paths plus `BackoffOp` scheduling, reporting `ReconcileReport.superseded` and guarding background cadence stamps.
+
+**Out of Scope / Deferred**
+- Narrowing protected collision checks to live-only quarantine/backup rows, rewriting embedded IDs inside `action_log.detail` JSON, bounded `hook_events` retention GC, and indexed local-registration provenance lookup (documented in Wave 2 plan).
+
+### Tests & Tasks
+- [x] [P34-T01] Wave 1 plan, dual adversarial plan review (Claude + Codex), canonical PR/branch/worktree key unification, migration v14 schema + rekey/merge, exact-once `delivery_key`, narrow hook coalescing, CLI rendering `(×N, last seen <ts>)`, and doctor non-canonical PR reporting
+- [x] [P34-T02] Wave 2 dual-review hardening: `objects.lifetime` / `registrations.lifetime`, strict validation-evidence merge rules, blocker floor retirement + stale satisfied blocker reopening, three-state `GH_REPO`/`GH_HOST`, two-stage raw/canonical in-event dedup, reconcile `superseded` + cadence guard, 4,500-case PR matrix, `hook_evals` & `store/contract` regressions
+- [x] [P34-T03] Final dual-review (Claude + Codex) resolution & `origin/main` integration: preserve DeepSeek migration 13 and promote idempotency to migration 14 (`callId` on DeepSeek), tighten B02 validation predicate, MA01 unverified `CleanHook` coherence, MA02/MI01–MI04 full pre-validation & oldest-first `object_links` parity, MA03/MJ1/m4 direct-clean refusal & full recovery path, MA04/MJ2/m1/n6 standalone `GH_HOST` & unreachable-command shell fixes, MA05 legacy `lifetime = 1` boundary, MA06 hook-close revision CAS, MA07 pre-normalization invocation fingerprint, MI05 `BackoffOp` revision CAS & deferred-local classification, MI06 IPv6/MCP/hostname normalization, `proptest!`, full 3-way parity, and docs (`requirements.md`, `design.md`, `hook-contract.md`, `PROJECTS.md`)
+
+### Automated Verification
+- `cargo fmt --all --check`, `just all`, `just check-no-sqlite`, and `just test-slow` pass across the full workspace

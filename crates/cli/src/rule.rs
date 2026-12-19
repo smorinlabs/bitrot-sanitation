@@ -46,7 +46,7 @@ pub struct RuleCriteriaView {
 /// One harness's support status for a rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HarnessSupportView {
-    /// Harness identifier (`claude-code`, `codex`, `muse`, `opencode`, `antigravity`, `borg1`, `pi`).
+    /// Harness identifier (`claude-code`, `codex`, `muse`, `opencode`, `antigravity`, `borg1`, `pi`, `deepseek-harness`).
     pub harness: &'static str,
     /// `supported` or `unsupported-by-harness`.
     pub status: &'static str,
@@ -1847,6 +1847,20 @@ mod tests {
         assert!(pi_names.lines().any(|l| l == "guard.rm"));
         assert!(!pi_names.lines().any(|l| l == "capture.harness-worktree"));
         assert!(!pi_names.lines().any(|l| l == "capture.mcp-pr-create"));
+        let dsh_names = h.ok(&[
+            "brot",
+            "rule",
+            "list",
+            "--harness",
+            "deepseek-harness",
+            "-o",
+            "name",
+        ]);
+        assert!(dsh_names.lines().any(|l| l == "capture.file-write"));
+        assert!(dsh_names.lines().any(|l| l == "capture.gh-pr-create"));
+        assert!(dsh_names.lines().any(|l| l == "guard.rm"));
+        assert!(!dsh_names.lines().any(|l| l == "capture.harness-worktree"));
+        assert!(!dsh_names.lines().any(|l| l == "capture.mcp-pr-create"));
 
         // Master kill switch `guard.enabled = false` forces every guard rule to `ignore`
         // and emits a table note without opening the database.

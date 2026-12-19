@@ -919,31 +919,44 @@ impl Services<'_> {
     ) -> Result<Registered, BrotError> {
         let (loc, now) = (&req.loc, now.to_owned());
         let explicit = actor.source.is_explicit();
-        let existing = if loc.type_key == "pr" && guard::has_skipped_v13_pr_collisions(tx)? {
+        let existing = if loc.type_key == "pr" && guard::has_skipped_v14_pr_collisions(tx)? {
             let aliases = guard::matching_pr_objects(tx, &loc.key)?;
             if let Some(cleaning) = aliases.iter().find(|o| o.status == Status::Cleaning) {
                 refuse_cleaning(cleaning.status, "register", cleaning.id)?;
             }
-            if aliases.len() > 1 {
-                let ids = aliases
+            // Count only non-terminal aliases so marking a duplicate alias
+            // `cleaned` unblocks registration immediately (MJ1, MA03).
+            let live: Vec<&ObjectRow> = aliases
+                .iter()
+                .filter(|o| !matches!(o.status, Status::Cleaned | Status::Gone))
+                .collect();
+            match live.as_slice() {
+                [] => aliases
                     .iter()
-                    .map(|o| o.id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(BrotError::new(
-                    ErrorCode::CleanClaimRefused,
-                    format!(
-                        "{} has colliding legacy entries ({ids}) from a skipped migration v13 \
-                         merge; resolve them before registering it again",
-                        loc.display()
-                    ),
-                )
-                .with_hint(
-                    "finish or recover cleaning/quarantine with 'brot doctor --fix', then clean \
-                     or mark-cleaned the duplicate alias",
-                ));
+                    .find(|o| o.locator_key == loc.key)
+                    .or_else(|| aliases.first())
+                    .cloned(),
+                [one] => Some((*one).clone()),
+                _ => {
+                    let ids = live
+                        .iter()
+                        .map(|o| o.id.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(BrotError::new(
+                        ErrorCode::CleanClaimRefused,
+                        format!(
+                            "{} has colliding live legacy entries ({ids}) from a skipped \
+                             migration v14 merge; resolve them before registering it again",
+                            loc.display()
+                        ),
+                    )
+                    .with_hint(
+                        "finish or recover cleaning/quarantine with 'brot doctor --fix', then \
+                         mark the duplicate alias cleaned with 'brot object mark-cleaned <id>'",
+                    ));
+                }
             }
-            aliases.into_iter().next()
         } else {
             tx.object_by_locator(loc.type_key, &loc.key)?
         };
@@ -969,7 +982,7 @@ impl Services<'_> {
                 ));
             }
         }
-        // Hook-only coalescing (narrow FR-OBJ-10 / FR-OBJ-11 amendment, schema v13):
+        // Hook-only coalescing (narrow FR-OBJ-10 / FR-OBJ-11 amendment, schema v14):
         // coalesce repeated unenriched hook observations for the same session,
         // origin, and lifetime generation (or any local hook observation on a
         // terminal PR) without creating duplicate registration rows or reviving.

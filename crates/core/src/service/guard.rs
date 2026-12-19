@@ -378,11 +378,16 @@ pub fn prepare(
                 let Some(dir) = cwd.as_deref() else {
                     continue;
                 };
-                let target_host = hostname.as_deref().unwrap_or("github.com");
+                let Some(target_host) = (match hostname.as_deref() {
+                    Some(h) => normalize_authority_host("https", h),
+                    None => Some("github.com".to_owned()),
+                }) else {
+                    continue;
+                };
                 if let Some(common) = common_for(dir)
                     && let Ok(remote_url) = ports.git.remote_url(&common, "origin")
                     && let Some((origin_host, owner, repo)) = parse_remote_repo_url(&remote_url)
-                    && origin_host.eq_ignore_ascii_case(target_host)
+                    && origin_host.eq_ignore_ascii_case(&target_host)
                     && format!("{owner}/{repo}").eq_ignore_ascii_case(owner_repo)
                     && let Some(common_str) = common.to_str()
                 {
@@ -818,11 +823,11 @@ pub(super) fn resolve_pr_number(
     canonical_pr_url(&format!("https://{host}/{owner}/{repo}/pull/{number}")).ok()
 }
 
-/// True when `meta['rekey.v13']` records at least one skipped PR collision,
+/// True when `meta['rekey.v14']` records at least one skipped PR collision,
 /// meaning non-canonical duplicate `pr` rows may still exist in `objects`.
 /// Returns `false` immediately on clean databases with zero table scans.
-pub(super) fn has_skipped_v13_pr_collisions(r: &dyn StoreRead) -> StoreResult<bool> {
-    let Some(raw) = r.meta_get(crate::dbio::REKEY_V13_META_KEY)? else {
+pub(super) fn has_skipped_v14_pr_collisions(r: &dyn StoreRead) -> StoreResult<bool> {
+    let Some(raw) = r.meta_get(crate::dbio::REKEY_V14_META_KEY)? else {
         return Ok(false);
     };
     let count = serde_json::from_str::<serde_json::Value>(&raw)
@@ -832,17 +837,17 @@ pub(super) fn has_skipped_v13_pr_collisions(r: &dyn StoreRead) -> StoreResult<bo
     Ok(count > 0)
 }
 
-/// Return all `pr` rows whose canonical v13 key equals `canonical_key`.
+/// Return all `pr` rows whose canonical v14 key equals `canonical_key`.
 ///
 /// On clean databases (`skipped_collisions == 0`), performs a single O(1)
-/// `object_by_locator` lookup. When v13 skipped a protected PR collision,
-/// scans `pr` rows so `guard`, `close`, and `register` still see every
-/// non-canonical alias safely (F04).
+/// `object_by_locator` lookup. When v14 skipped a protected PR collision,
+/// scans `pr` rows so `guard`, `close`, `clean`, and `register` still see every
+/// non-canonical alias safely (F04, MA03).
 pub(super) fn matching_pr_objects(
     r: &dyn StoreRead,
     canonical_key: &str,
 ) -> StoreResult<Vec<ObjectRow>> {
-    if !has_skipped_v13_pr_collisions(r)? {
+    if !has_skipped_v14_pr_collisions(r)? {
         return Ok(r
             .object_by_locator("pr", canonical_key)?
             .into_iter()
@@ -854,7 +859,7 @@ pub(super) fn matching_pr_objects(
         .filter(|o| {
             o.type_key == "pr"
                 && (o.locator_key == canonical_key
-                    || crate::dbio::pr_url_from_row_v13(&o.locator_key, &o.locator_json)
+                    || crate::dbio::pr_url_from_row_v14(&o.locator_key, &o.locator_json)
                         .is_some_and(|u| pr_locator_key(&u) == canonical_key))
         })
         .collect();
@@ -925,32 +930,32 @@ fn parse_repo_flag(spec: &str) -> Option<(String, String, String)> {
     }
 }
 
-/// Extract web forge host (preserving non-default HTTP/HTTPS ports and IPv6
-/// brackets) from an authority component for `scheme`.
+/// Extract web forge host (preserving non-default HTTP/HTTPS ports and
+/// validated RFC 5952 IPv6 brackets) from an authority component for `scheme`.
 ///
 /// Transport ports on non-HTTP(S) schemes (`ssh`, `git`, `git+ssh`, ...) are
 /// ALWAYS stripped because an SSH port (for example `:2222` or `ssh.github.com:443`)
 /// is never a web HTTPS PR port (M1). Known GitHub host aliases (`www.github.com`,
 /// `ssh.github.com`) collapse to `github.com`.
-fn normalize_authority_host(scheme: &str, authority: &str) -> Option<String> {
+pub(super) fn normalize_authority_host(scheme: &str, authority: &str) -> Option<String> {
     let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     if hostport.is_empty() || hostport.chars().any(char::is_whitespace) {
         return None;
     }
     let lower = hostport.to_ascii_lowercase();
-    let (host_part, port): (&str, Option<u16>) = if lower.starts_with('[') {
+    let (host_part, port): (String, Option<u16>) = if lower.starts_with('[') {
         let close = lower.find(']')?;
-        let host_part = &lower[..=close];
+        let ip: std::net::Ipv6Addr = lower[1..close].parse().ok()?;
         let after = &lower[close + 1..];
         if after.is_empty() {
-            (host_part, None)
+            (format!("[{ip}]"), None)
         } else {
             let port_str = after.strip_prefix(':')?;
             if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             let p: u16 = port_str.parse().ok().filter(|&p| p > 0)?;
-            (host_part, Some(p))
+            (format!("[{ip}]"), Some(p))
         }
     } else if let Some((h, port_str)) = lower.rsplit_once(':') {
         if h.is_empty()
@@ -961,14 +966,14 @@ fn normalize_authority_host(scheme: &str, authority: &str) -> Option<String> {
             return None;
         }
         let p: u16 = port_str.parse().ok().filter(|&p| p > 0)?;
-        (h, Some(p))
+        (h.to_owned(), Some(p))
     } else {
-        (lower.as_str(), None)
+        (lower, None)
     };
     if host_part.is_empty() {
         return None;
     }
-    let collapsed = collapse_forge_host(host_part);
+    let collapsed = collapse_forge_host(&host_part);
     let kept_port = match scheme {
         "https" => port.filter(|&p| p != 443),
         "http" => port.filter(|&p| p != 443 && p != 80),
@@ -997,12 +1002,28 @@ pub(super) fn parse_remote_repo_url(url: &str) -> Option<(String, String, String
         }
         return Some((host, (*owner).to_owned(), repo.to_owned()));
     }
-    // SCP-like syntax: `[user@]host:owner/repo[.git]`.
-    let (left, path) = s.split_once(':')?;
-    if left.contains('/') {
+    // SCP-like syntax: `[user@]host:owner/repo[.git]`, including bracketed IPv6
+    // literals such as `git@[::1]:owner/repo.git` (MI06).
+    let (user_part, after_at) = match s.rsplit_once('@') {
+        Some((u, rest)) => (Some(u), rest),
+        None => (None, s),
+    };
+    if user_part.is_some_and(|u| u.contains('/') || u.contains(':')) {
         return None;
     }
-    let host = left.rsplit_once('@').map_or(left, |(_, h)| h);
+    let (host_raw, path) = if after_at.starts_with('[') {
+        let close = after_at.find(']')?;
+        let host = &after_at[..=close];
+        let path = after_at[close + 1..].strip_prefix(':')?;
+        (host, path)
+    } else {
+        let (host, path) = after_at.split_once(':')?;
+        if host.contains('/') {
+            return None;
+        }
+        (host, path)
+    };
+    let host = normalize_authority_host("ssh", host_raw)?;
     let segs: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     let [owner, repo] = segs.as_slice() else {
         return None;
@@ -1011,12 +1032,7 @@ pub(super) fn parse_remote_repo_url(url: &str) -> Option<(String, String, String
     if host.is_empty() || owner.is_empty() || repo.is_empty() {
         return None;
     }
-    let host_lc = host.to_ascii_lowercase();
-    Some((
-        collapse_forge_host(&host_lc).to_owned(),
-        (*owner).to_owned(),
-        repo.to_owned(),
-    ))
+    Some((host, (*owner).to_owned(), repo.to_owned()))
 }
 
 fn unsafe_char(c: char) -> bool {
@@ -1191,6 +1207,18 @@ mod tests {
                 "Demo".to_owned()
             ))
         );
+        // MI06: bracketed IPv6 validation and SCP IPv6 remote URLs.
+        assert_eq!(
+            parse_remote_repo_url("git@[::1]:Acme/Demo.git"),
+            Some(("[::1]".to_owned(), "Acme".to_owned(), "Demo".to_owned()))
+        );
+        assert_eq!(parse_remote_repo_url("https://[]/Acme/Demo.git"), None);
+        assert_eq!(parse_remote_repo_url("git@[]:Acme/Demo.git"), None);
+        assert_eq!(
+            normalize_authority_host("https", "ghe.corp:443").as_deref(),
+            Some("ghe.corp")
+        );
+        assert_eq!(normalize_authority_host("https", "[]"), None);
     }
 
     #[test]

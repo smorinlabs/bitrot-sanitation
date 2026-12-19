@@ -321,6 +321,15 @@ pub trait StoreRead {
         max_size_bytes: Option<u64>,
     ) -> StoreResult<QuarantineSummary>;
 
+    /// Verify every canonical schema table exists via a bounded O(1) metadata
+    /// check without scanning table contents (`H8`).
+    ///
+    /// # Errors
+    /// Storage failure when any required table is absent or unreadable.
+    fn verify_schema_tables(&self) -> StoreResult<()> {
+        Ok(())
+    }
+
     /// Read one key from the `meta` key-value table, if present.
     ///
     /// # Errors

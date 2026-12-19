@@ -449,10 +449,23 @@ fn load_backoff(r: &dyn StoreRead) -> BTreeMap<i64, String> {
 
 #[derive(Debug, Clone)]
 enum BackoffOp {
-    /// Failed network probe recorded at `ts` (never overwrites a newer failure).
-    Fail(String),
-    /// Completed probe at `ts` (clears only an older failure `<= ts`).
-    Clear(String),
+    /// Failed network probe recorded at `ts` for an object observed at `observed_revision`.
+    Fail { ts: String, observed_revision: i64 },
+    /// Completed probe at `ts` for an object observed at `observed_revision`.
+    Clear { ts: String, observed_revision: i64 },
+}
+
+impl BackoffOp {
+    const fn observed_revision(&self) -> i64 {
+        match self {
+            Self::Fail {
+                observed_revision, ..
+            }
+            | Self::Clear {
+                observed_revision, ..
+            } => *observed_revision,
+        }
+    }
 }
 
 fn merge_and_save_backoff(
@@ -463,7 +476,7 @@ fn merge_and_save_backoff(
     let mut current = load_backoff(tx);
     for (&id, op) in ops {
         match op {
-            BackoffOp::Fail(ts) => {
+            BackoffOp::Fail { ts, .. } => {
                 if current
                     .get(&id)
                     .is_none_or(|cur| cur.as_str() < ts.as_str())
@@ -471,7 +484,7 @@ fn merge_and_save_backoff(
                     current.insert(id, ts.clone());
                 }
             }
-            BackoffOp::Clear(ts) => {
+            BackoffOp::Clear { ts, .. } => {
                 if current
                     .get(&id)
                     .is_some_and(|cur| cur.as_str() <= ts.as_str())
@@ -865,7 +878,13 @@ impl Services<'_> {
                 if req.forge.expired() {
                     if needs_net && matches!(probe, ProbeOutcome::Unknown) {
                         let fail_ts = format_ts(self.clock.now());
-                        backoff_ops.insert(row.id.0, BackoffOp::Fail(fail_ts));
+                        backoff_ops.insert(
+                            row.id.0,
+                            BackoffOp::Fail {
+                                ts: fail_ts,
+                                observed_revision: row.revision,
+                            },
+                        );
                     }
                     deadline_expired = true;
                     verify_skipped += 1;
@@ -876,8 +895,13 @@ impl Services<'_> {
                 match probe {
                     ProbeOutcome::Absent(reason) => {
                         if backoff.contains_key(&row.id.0) || needs_net {
-                            backoff_ops
-                                .insert(row.id.0, BackoffOp::Clear(format_ts(self.clock.now())));
+                            backoff_ops.insert(
+                                row.id.0,
+                                BackoffOp::Clear {
+                                    ts: format_ts(self.clock.now()),
+                                    observed_revision: row.revision,
+                                },
+                            );
                         }
                         verify_decisions.push(VerifyDecision::Confirm {
                             row: Box::new(row.clone()),
@@ -887,8 +911,13 @@ impl Services<'_> {
                     }
                     ProbeOutcome::Alive => {
                         if backoff.contains_key(&row.id.0) || needs_net {
-                            backoff_ops
-                                .insert(row.id.0, BackoffOp::Clear(format_ts(self.clock.now())));
+                            backoff_ops.insert(
+                                row.id.0,
+                                BackoffOp::Clear {
+                                    ts: format_ts(self.clock.now()),
+                                    observed_revision: row.revision,
+                                },
+                            );
                         }
                         let reason = if row.type_key == "pr" {
                             "PR is still open on forge".to_owned()
@@ -906,8 +935,13 @@ impl Services<'_> {
                     }
                     ProbeOutcome::Unknown => {
                         if needs_net {
-                            backoff_ops
-                                .insert(row.id.0, BackoffOp::Fail(format_ts(self.clock.now())));
+                            backoff_ops.insert(
+                                row.id.0,
+                                BackoffOp::Fail {
+                                    ts: format_ts(self.clock.now()),
+                                    observed_revision: row.revision,
+                                },
+                            );
                         }
                         verify_skipped += 1;
                         verify_decisions.push(VerifyDecision::Skipped);
@@ -1009,7 +1043,13 @@ impl Services<'_> {
                 }
                 if req.forge.expired() {
                     if needs_net && matches!(probe, ProbeOutcome::Unknown) {
-                        backoff_ops.insert(row.id.0, BackoffOp::Fail(format_ts(self.clock.now())));
+                        backoff_ops.insert(
+                            row.id.0,
+                            BackoffOp::Fail {
+                                ts: format_ts(self.clock.now()),
+                                observed_revision: row.revision,
+                            },
+                        );
                     }
                     deadline_expired = true;
                     open_skipped += 1;
@@ -1018,8 +1058,13 @@ impl Services<'_> {
                 match probe {
                     ProbeOutcome::Absent(reason) => {
                         if backoff.contains_key(&row.id.0) || needs_net {
-                            backoff_ops
-                                .insert(row.id.0, BackoffOp::Clear(format_ts(self.clock.now())));
+                            backoff_ops.insert(
+                                row.id.0,
+                                BackoffOp::Clear {
+                                    ts: format_ts(self.clock.now()),
+                                    observed_revision: row.revision,
+                                },
+                            );
                         }
                         let new_status = if row.type_key == "pr" {
                             Status::Cleaned
@@ -1035,8 +1080,13 @@ impl Services<'_> {
                     }
                     ProbeOutcome::Alive => {
                         if backoff.contains_key(&row.id.0) || needs_net {
-                            backoff_ops
-                                .insert(row.id.0, BackoffOp::Clear(format_ts(self.clock.now())));
+                            backoff_ops.insert(
+                                row.id.0,
+                                BackoffOp::Clear {
+                                    ts: format_ts(self.clock.now()),
+                                    observed_revision: row.revision,
+                                },
+                            );
                         }
                         open_decisions.push(OpenDecision::Alive {
                             id: row.id,
@@ -1049,8 +1099,13 @@ impl Services<'_> {
                     }
                     ProbeOutcome::Unknown => {
                         if needs_net {
-                            backoff_ops
-                                .insert(row.id.0, BackoffOp::Fail(format_ts(self.clock.now())));
+                            backoff_ops.insert(
+                                row.id.0,
+                                BackoffOp::Fail {
+                                    ts: format_ts(self.clock.now()),
+                                    observed_revision: row.revision,
+                                },
+                            );
                         }
                         open_skipped += 1;
                         open_decisions.push(OpenDecision::Skipped);
@@ -1154,6 +1209,18 @@ impl Services<'_> {
         } else {
             store::write(self.store, |tx| {
                 let actor = super::doctor::observed_actor(tx, caller)?;
+                // Filter backoff updates against live revisions BEFORE applying
+                // Pass 1 / Pass 2 writes so a superseded failed probe never
+                // delays a concurrently mutated or re-registered object (MI05).
+                let mut valid_backoff_ops: BTreeMap<i64, BackoffOp> = BTreeMap::new();
+                for (&id, op) in &backoff_ops {
+                    if tx
+                        .object(ObjectId(id))?
+                        .is_some_and(|cur| cur.revision == op.observed_revision())
+                    {
+                        valid_backoff_ops.insert(id, op.clone());
+                    }
+                }
 
                 for dec in &verify_decisions {
                     match dec {
@@ -1368,8 +1435,8 @@ impl Services<'_> {
                     }
                 }
 
-                if !backoff_ops.is_empty() {
-                    merge_and_save_backoff(tx, &backoff_ops, self.clock.now())?;
+                if !valid_backoff_ops.is_empty() {
+                    merge_and_save_backoff(tx, &valid_backoff_ops, self.clock.now())?;
                 }
 
                 // Update background cadence throttle stamps when the pass finished cleanly.
@@ -1448,8 +1515,18 @@ impl Services<'_> {
                         open_skipped += 1;
                         continue;
                     }
-                    if !matches!(probe, ProbeOutcome::Absent(_)) {
-                        continue;
+                    match probe {
+                        ProbeOutcome::Absent(_) => {}
+                        ProbeOutcome::Alive => {
+                            superseded += 1;
+                            local_superseded += 1;
+                            continue;
+                        }
+                        ProbeOutcome::Unknown => {
+                            deferred_incomplete = true;
+                            open_skipped += 1;
+                            continue;
+                        }
                     }
                     if let Some(rec) = store::write(self.store, |tx| {
                         let actor = super::doctor::observed_actor(tx, caller)?;

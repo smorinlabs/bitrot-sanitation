@@ -887,6 +887,21 @@ impl Services<'_> {
                             &now,
                         )?);
             }
+            if super::guard::has_skipped_v14_pr_collisions(tx)? {
+                let any_non_canonical = tx.objects(None)?.into_iter().any(|o| {
+                    o.type_key == "pr"
+                        && crate::dbio::pr_url_from_row_v14(&o.locator_key, &o.locator_json)
+                            .is_some_and(|u| crate::types::pr_locator_key(&u) != o.locator_key)
+                });
+                if !any_non_canonical
+                    && let Some(raw) = tx.meta_get(crate::dbio::REKEY_V14_META_KEY)?
+                    && let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && let Some(obj) = v.as_object_mut()
+                {
+                    obj.insert("skipped_collisions".to_owned(), json!(0));
+                    tx.meta_set(crate::dbio::REKEY_V14_META_KEY, &v.to_string())?;
+                }
+            }
             self.log(tx, actor, Action::Doctor, None, &detail(&report), &now)?;
             Ok((flagged, written))
         })?;
@@ -1344,9 +1359,10 @@ fn object_check(
                 if o.locator_key != expected {
                     notes.push(format!(
                         "non-canonical PR locator key (expected {expected}); likely a skipped \
-                         protected collision during migration v13 — finish or recover active \
-                         cleaning/quarantine (`brot doctor --fix`), then clean or mark-cleaned \
-                         the duplicate alias"
+                         protected collision during migration v14 — finish or recover active \
+                         cleaning/quarantine (`brot doctor --fix`), then mark the duplicate alias \
+                         cleaned (`brot object mark-cleaned <id>`) or run `brot db export && brot \
+                         db import` to merge remaining legacy keys"
                     ));
                 }
             }

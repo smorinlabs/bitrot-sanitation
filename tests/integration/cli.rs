@@ -24,7 +24,7 @@ fn without_session_env(cmd: &mut Command) {
     }
 }
 
-const SESSION_ENV: [&str; 8] = [
+const SESSION_ENV: [&str; 9] = [
     "BROT_SESSION",
     "CLAUDE_CODE_SESSION_ID",
     "CODEX_THREAD_ID",
@@ -33,6 +33,7 @@ const SESSION_ENV: [&str; 8] = [
     "ANTIGRAVITY_CONVERSATION_ID",
     "BORG1_SESSION_ID",
     "PI_SESSION_ID",
+    "DSH_SESSION_ID",
 ];
 
 #[test]

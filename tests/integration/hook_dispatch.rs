@@ -2252,6 +2252,238 @@ fn pi_session_end_reload_stays_active_and_quit_ends_session() {
     assert_eq!(after_quit.end_reason.as_deref(), Some("quit"));
 }
 
+// ---- DeepSeek Harness ----------------------------------------------------
+
+#[test]
+fn deepseek_harness_session_start_records_transcript_and_skips_pid() {
+    let w = World::new().under_claude();
+    let r = w.fixture(
+        Harness::DeepSeekHarness,
+        "session-start",
+        "deepseek-harness/SessionStart.json",
+    );
+    assert_eq!(r.outcome, HookOutcome::Ok);
+    let s = w.session(Harness::DeepSeekHarness, CC_ID);
+    assert_eq!(s.start_source, Some(StartSource::Startup));
+    assert_eq!(s.start_cwd.as_deref(), Some(DEMO));
+    assert_eq!(
+        s.transcript_path.as_deref(),
+        Some(
+            "/Users/USER/.dsh/sessions/--Users-USER-src-demo--/00000000-0000-4000-8000-000000000001/session.v4.jsonl.zstd"
+        )
+    );
+    assert_eq!(
+        s.harness_pid, None,
+        "dsh runs in-process without a harness PID"
+    );
+    assert_eq!(s.harness_pid_started, None);
+    assert_eq!(s.liveness, Liveness::Active);
+
+    // Rewind/fork creates a forked_from link from parentSession.
+    let fork = w.fixture(
+        Harness::DeepSeekHarness,
+        "session-start",
+        "deepseek-harness/SessionStart.fork-rewind.json",
+    );
+    assert_eq!(fork.outcome, HookOutcome::Ok);
+    assert_eq!(
+        w.links()
+            .iter()
+            .map(|l| link_tuple(&w, l))
+            .collect::<Vec<_>>(),
+        [tuple(
+            "00000000-0000-4000-8000-000000000002",
+            "forked_from",
+            CC_ID,
+            "hook",
+            "payload.forkedFrom",
+        )]
+    );
+
+    // SessionEnd marks the started session ended with reason "disposed".
+    let ended = w.fixture(
+        Harness::DeepSeekHarness,
+        "session-end",
+        "deepseek-harness/SessionEnd.json",
+    );
+    assert_eq!(ended.outcome, HookOutcome::Ok);
+    let after = w.session(Harness::DeepSeekHarness, CC_ID);
+    assert_eq!(after.liveness, Liveness::Ended);
+    assert_eq!(after.end_reason.as_deref(), Some("disposed"));
+}
+
+#[test]
+fn deepseek_harness_tools_register_worktree_pr_and_files_and_exclude_dsh_home() {
+    let w = World::new().with_repo();
+    w.fixture(
+        Harness::DeepSeekHarness,
+        "tool-after",
+        "deepseek-harness/ToolAfter.bash-worktree.json",
+    );
+    let objs = w.objects();
+    let types: Vec<&str> = objs.iter().map(|o| o.type_key.as_str()).collect();
+    assert_eq!(types, ["worktree", "branch"]);
+    assert!(objs.iter().all(|o| o.needs_validation));
+
+    // Failed bash, background bash, persistent PTY failure, and remote host register nothing.
+    for rel in [
+        "deepseek-harness/ToolAfter.bash-failed.json",
+        "deepseek-harness/ToolAfter.bash-background.json",
+        "deepseek-harness/ToolAfter.bash-pty-failed.json",
+        "deepseek-harness/ToolAfter.bash-remote.json",
+    ] {
+        let before = w.objects().len();
+        w.fixture(Harness::DeepSeekHarness, "tool-after", rel);
+        assert_eq!(w.objects().len(), before, "{rel} must register nothing");
+    }
+
+    // `gh pr create` stdout registers the PR object.
+    w.fixture(
+        Harness::DeepSeekHarness,
+        "tool-after",
+        "deepseek-harness/ToolAfter.bash-pr-create.json",
+    );
+    assert!(
+        w.objects()
+            .iter()
+            .any(|o| o.type_key == "pr" && o.locator_key.contains("acme/demo/pull/42"))
+    );
+
+    // File writes outside a git work tree: `write` create registers, `update` does not.
+    let w2 = World::new();
+    w2.fs.file(format!("{DEMO}/notes.txt"));
+    w2.fs.file(format!("{DEMO}/existing.txt"));
+    w2.fs.file(format!("{DEMO}/created.txt"));
+    w2.fixture(
+        Harness::DeepSeekHarness,
+        "tool-after",
+        "deepseek-harness/ToolAfter.write-create.json",
+    );
+    assert_eq!(w2.objects().len(), 1);
+    w2.fixture(
+        Harness::DeepSeekHarness,
+        "tool-after",
+        "deepseek-harness/ToolAfter.write-update.json",
+    );
+    assert_eq!(w2.objects().len(), 1, "write update must not register");
+    w2.fixture(
+        Harness::DeepSeekHarness,
+        "tool-after",
+        "deepseek-harness/ToolAfter.str-replace-create.json",
+    );
+    assert_eq!(w2.objects().len(), 2, "str_replace_editor create registers");
+
+    // Internal files under ~/.dsh are excluded from automatic registration.
+    let w3 = World::new();
+    let internal = format!("{HOME}/.dsh/sessions/--Users-USER--/s1/session.v4.jsonl");
+    w3.fs.file(&internal);
+    let payload = serde_json::json!({
+        "sessionId": CC_ID,
+        "cwd": DEMO,
+        "tool": "write",
+        "input": { "file_path": internal },
+        "result": {
+            "isError": false,
+            "value": { "path": internal, "operation": "create" }
+        }
+    });
+    w3.hook(
+        Harness::DeepSeekHarness,
+        "tool-after",
+        payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert!(w3.objects().is_empty(), "~/.dsh internals are excluded");
+}
+
+#[test]
+fn deepseek_harness_subagent_lifecycle_links_parent_and_ends_child() {
+    let w = World::new();
+    let child_id = "00000000-0000-4000-8000-000000000003";
+    w.fixture(
+        Harness::DeepSeekHarness,
+        "session-start",
+        "deepseek-harness/SessionStart.json",
+    );
+    w.fixture(
+        Harness::DeepSeekHarness,
+        "subagent-start",
+        "deepseek-harness/SubagentStart.json",
+    );
+    assert_eq!(
+        w.links()
+            .iter()
+            .map(|l| link_tuple(&w, l))
+            .collect::<Vec<_>>(),
+        [tuple(
+            CC_ID,
+            "spawned",
+            child_id,
+            "hook",
+            "payload.parentSessionId",
+        )]
+    );
+    assert_eq!(
+        w.session(Harness::DeepSeekHarness, child_id).liveness,
+        Liveness::Active
+    );
+    w.fixture(
+        Harness::DeepSeekHarness,
+        "subagent-stop",
+        "deepseek-harness/SubagentStop.json",
+    );
+    assert_eq!(
+        w.session(Harness::DeepSeekHarness, child_id).liveness,
+        Liveness::Ended
+    );
+
+    // Subagent-origin `agent/created` (`session-start` with `origin: "subagent"`,
+    // `parentSession`, and `transcriptPath`) links parent -> child and stores
+    // the child's own transcript/cwd on the child (never on the parent) while
+    // emitting no stdout context.
+    let w2 = World::new();
+    let child_transcript = "/home/u/.dsh/sessions/--Users-u-demo--/child-1/session.v4.jsonl.zstd";
+    let payload = serde_json::json!({
+        "sessionId": "child-1",
+        "source": "startup",
+        "origin": "subagent",
+        "parentSession": "parent-1",
+        "cwd": "/Users/u/demo/sub",
+        "transcriptPath": child_transcript
+    });
+    let report = w2.hook(
+        Harness::DeepSeekHarness,
+        "session-start",
+        payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(
+        report.output,
+        HookOutput::Nothing,
+        "subagent-origin start must emit empty stdout"
+    );
+    let parent = w2.session(Harness::DeepSeekHarness, "parent-1");
+    let child = w2.session(Harness::DeepSeekHarness, "child-1");
+    assert_eq!(parent.transcript_path, None);
+    assert_eq!(parent.start_cwd, None);
+    assert_eq!(child.transcript_path.as_deref(), Some(child_transcript));
+    assert_eq!(child.start_cwd.as_deref(), Some("/Users/u/demo/sub"));
+    assert_eq!(child.start_source, Some(StartSource::Subagent));
+    assert_eq!(
+        w2.links()
+            .iter()
+            .map(|l| link_tuple(&w2, l))
+            .collect::<Vec<_>>(),
+        [tuple(
+            "parent-1",
+            "spawned",
+            "child-1",
+            "hook",
+            "payload.parentSessionId",
+        )]
+    );
+}
+
 // ---- P18: /clear continuation links beyond Claude Code ---------------------
 
 impl World {
@@ -2427,6 +2659,11 @@ fn p20_ts01_unstarted_session_end_is_ignored_without_creating_a_session() {
             Harness::OpenCode,
             "session-deleted",
             br#"{"data":{"sessionID":"never-started-oc"}}"#.as_slice(),
+        ),
+        (
+            Harness::DeepSeekHarness,
+            "session-end",
+            br#"{"sessionId":"never-started-dsh","reason":"disposed"}"#.as_slice(),
         ),
     ] {
         let r = w.hook(harness, event, payload, &HookEnv::default());
@@ -3168,6 +3405,11 @@ fn v13_exact_once_delivery_dedup_across_all_seven_harnesses_and_in_event_dedup()
             "post-tool-use",
             "pi/PostToolUse.bash-worktree.json",
         ),
+        (
+            Harness::DeepSeekHarness,
+            "tool-after",
+            "deepseek-harness/ToolAfter.bash-worktree.json",
+        ),
     ];
 
     for &(harness, event, rel) in cases {
@@ -3708,6 +3950,61 @@ fn v13_stage1_and_stage2_dedup_preserve_remotes_and_collapse_true_duplicates() {
     let a_regs = read(&w.store, |r| r.registrations(a_obj.id)).unwrap();
     assert_eq!(a_regs.len(), 1);
     assert_eq!(a_regs[0].seen_count, 1);
+
+    // 4. Distinct rule origins for the SAME canonical object within one event
+    // (built-in `shell.file-create` + custom capture rule on `touch`) MUST BOTH
+    // survive Stage 1 and Stage 2 in-event dedup, yielding 2 distinct
+    // registration rows (Codex §7).
+    let custom_file = format!("{scratch}/multi-origin.txt");
+    w.fs.file(&custom_file);
+    let custom_cfg =
+        bitrot_sanitation_core::config::resolve(&[bitrot_sanitation_core::config::LayerTable {
+            layer: bitrot_sanitation_core::config::Layer::User,
+            origin: "/u/brot_config.toml".to_owned(),
+            table: serde_json::json!({
+                "recognize": {
+                    "rules": { "shell-file-create": "on" },
+                    "custom-rules": [{
+                        "name": "my-create",
+                        "code": "UC101",
+                        "argv-prefix": ["my-create-tool"],
+                        "object-type": "file",
+                        "action": "on",
+                        "locator-from": "last-arg"
+                    }]
+                }
+            }),
+        }])
+        .unwrap();
+    w.config.recognize = custom_cfg.recognize;
+    let multi_origin = serde_json::json!({
+        "session_id": "s-stage",
+        "tool_use_id": "toolu_multi_origin",
+        "cwd": scratch,
+        "tool_name": "Bash",
+        "tool_input": { "command": format!("touch {custom_file} && my-create-tool {custom_file}") },
+        "tool_response": { "stdout": "" }
+    })
+    .to_string();
+    let r4 = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        multi_origin.as_bytes(),
+        &env,
+    );
+    assert_eq!(r4.outcome, HookOutcome::Ok);
+    let mo_obj = read(&w.store, |r| {
+        r.object_by_locator("file", &format!("file:{custom_file}"))
+    })
+    .unwrap()
+    .expect("multi-origin file registered");
+    let mo_regs = read(&w.store, |r| r.registrations(mo_obj.id)).unwrap();
+    assert_eq!(
+        mo_regs.len(),
+        2,
+        "distinct rule origins in one event must both be recorded: {mo_regs:?}"
+    );
+    assert_ne!(mo_regs[0].origin, mo_regs[1].origin);
 }
 
 /// F11 + M5 + Opp #4:
@@ -3841,6 +4138,83 @@ fn v13_delivery_key_muse_stability_pending_exclusion_and_call_id_reuse() {
             .object_by_locator("file", &format!("file:{scratch}/p2.txt")))
         .unwrap()
         .is_some()
+    );
+
+    // 4. MA07: Two Claude `Write` calls to the SAME path with a reused
+    // `tool_use_id` (`toolu_reused`) and DIFFERENT `content` (e.g. cleaned and
+    // recreated) normalize to identical `ToolUse::FileWrite`, yet MUST NOT be
+    // falsely deduplicated because the pre-normalization invocation fingerprint
+    // hashes canonicalized `tool_input`! Meanwhile an exact retry with
+    // reordered JSON keys / extra whitespace MUST still deduplicate!
+    let write_path = format!("{scratch}/reused-write.txt");
+    w.fs.file(&write_path);
+    let write_v1 = format!(
+        r#"{{"session_id":"s-ma07","tool_use_id":"toolu_reused","cwd":"{scratch}","tool_name":"Write","tool_input":{{"file_path":"{write_path}","content":"alpha"}},"tool_response":{{"type":"create","filePath":"{write_path}"}}}}"#
+    );
+    let write_v1_reordered = format!(
+        r#"{{  "tool_response": {{ "filePath": "{write_path}", "type": "create" }}, "tool_input": {{ "content": "alpha", "file_path": "{write_path}" }}, "tool_name": "Write", "cwd": "{scratch}", "tool_use_id": "toolu_reused", "session_id": "s-ma07", "retry_attempt": 2 }}"#
+    );
+    let write_v2 = format!(
+        r#"{{"session_id":"s-ma07","tool_use_id":"toolu_reused","cwd":"{scratch}","tool_name":"Write","tool_input":{{"file_path":"{write_path}","content":"beta"}},"tool_response":{{"type":"create","filePath":"{write_path}"}}}}"#
+    );
+    let rw1 = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        write_v1.as_bytes(),
+        &env,
+    );
+    assert_eq!(rw1.outcome, HookOutcome::Ok);
+    // Exact retry with reordered keys, whitespace, and outer retry metadata deduplicates!
+    let rw1_dup = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        write_v1_reordered.as_bytes(),
+        &env,
+    );
+    assert_eq!(
+        rw1_dup.ignored,
+        Some(bitrot_sanitation_core::hook::IgnoreReason::DuplicateDelivery),
+        "reordered JSON keys / outer retry metadata must still deduplicate"
+    );
+    // Clean the object so lifetime advances, then fire write_v2 with same path & reused tool_use_id.
+    let w_obj = read(&w.store, |r| {
+        r.object_by_locator("file", &format!("file:{write_path}"))
+    })
+    .unwrap()
+    .expect("write file registered");
+    write(&w.store, |tx| {
+        tx.set_status(
+            w_obj.id,
+            &bitrot_sanitation_core::model::StatusUpdate {
+                status: Status::Cleaned,
+                reason: "cleaned".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-11-14T10:00:00.000Z".to_owned(),
+                now: "2026-11-14T10:00:00.000Z".to_owned(),
+            },
+        )
+    })
+    .unwrap();
+    let rw2 = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        write_v2.as_bytes(),
+        &env,
+    );
+    assert_eq!(
+        rw2.outcome,
+        HookOutcome::Ok,
+        "distinct Write content with reused call_id must NOT be falsely deduplicated (MA07)"
+    );
+    let w_after = read(&w.store, |r| r.object(w_obj.id)).unwrap().unwrap();
+    assert_eq!(
+        w_after.status,
+        Status::Active,
+        "recreated file with distinct content revives cleanly"
+    );
+    assert_eq!(
+        read(&w.store, |r| r.registrations(w_obj.id)).unwrap().len(),
+        2
     );
 }
 
@@ -4099,4 +4473,129 @@ fn v13_register_guard_close_three_way_key_agreement() {
             "auto-close MUST close the registered PR for case {idx} (`{close_cmd}`)"
         );
     }
+
+    // MA04 + MJ2 + m1 end-to-end guard & close verification:
+    // Unsafe/ambiguous shell env overrides MUST NOT falsely guard or auto-close
+    // `origin`'s PR #42, whereas `true || export GH_REPO=other/repo; gh pr close 42`
+    // MUST ignore the unreachable export and both guard & close `origin`'s PR #42!
+    let mut w = World::new();
+    w.config.guard.mode = GuardMode::Block;
+    w.fs.dir(DEMO).dir(format!("{DEMO}/.git"));
+    w.git.repo(FakeRepo {
+        common_dir: format!("{DEMO}/.git").into(),
+        worktrees: vec![DEMO.into()],
+        remotes: [(
+            "origin".to_owned(),
+            "https://github.com/acme/origin-repo.git".to_owned(),
+        )]
+        .into(),
+        refs: ["refs/heads/main".to_owned()].into(),
+    });
+    let env = HookEnv::default();
+    let reg_payload = serde_json::json!({
+        "session_id": "s-ma04",
+        "tool_use_id": "toolu_ma04_reg",
+        "cwd": DEMO,
+        "tool_name": "Bash",
+        "tool_input": { "command": "gh pr create --fill" },
+        "tool_response": { "stdout": "https://github.com/acme/origin-repo/pull/42\n" }
+    })
+    .to_string();
+    assert_eq!(
+        w.hook(
+            Harness::ClaudeCode,
+            "post-tool-use",
+            reg_payload.as_bytes(),
+            &env
+        )
+        .outcome,
+        HookOutcome::Ok
+    );
+    let pr_id = read(&w.store, |r| r.objects(None)).unwrap()[0].id;
+
+    for (idx, unsafe_cmd) in [
+        r#"GH_HOST="$H" gh pr close 42"#,
+        r#"GH_HOST=ghe.corp gh pr close 42"#,
+        r#"GH_REPO=other/repo; gh pr close 42"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let pre = serde_json::json!({
+            "session_id": "s-ma04",
+            "tool_use_id": format!("toolu_ma04_pre_{idx}"),
+            "cwd": DEMO,
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": unsafe_cmd }
+        })
+        .to_string();
+        let pre_r = w.hook(Harness::ClaudeCode, "pre-tool", pre.as_bytes(), &env);
+        assert!(
+            matches!(pre_r.output, HookOutput::Nothing),
+            "guard must not guess origin for `{unsafe_cmd}`: {:?}",
+            pre_r.output
+        );
+        let post = serde_json::json!({
+            "session_id": "s-ma04",
+            "tool_use_id": format!("toolu_ma04_post_{idx}"),
+            "cwd": DEMO,
+            "tool_name": "Bash",
+            "tool_input": { "command": unsafe_cmd },
+            "tool_response": { "stdout": "Closed\n", "stderr": "", "interrupted": false }
+        })
+        .to_string();
+        assert_eq!(
+            w.hook(Harness::ClaudeCode, "post-tool-use", post.as_bytes(), &env)
+                .outcome,
+            HookOutcome::Ok
+        );
+        assert_eq!(
+            read(&w.store, |r| r.object(pr_id)).unwrap().unwrap().status,
+            Status::Active,
+            "auto-close must not close origin PR for `{unsafe_cmd}`"
+        );
+    }
+
+    // Statically unreachable `true || export GH_REPO=other/repo; gh pr close 42`
+    // does NOT leak `other/repo`, so both guard and auto-close target `origin`'s PR #42!
+    let unreachable_cmd = "true || export GH_REPO=other/repo; gh pr close 42";
+    let pre_ok = serde_json::json!({
+        "session_id": "s-ma04",
+        "tool_use_id": "toolu_ma04_unreach",
+        "cwd": DEMO,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": unreachable_cmd }
+    })
+    .to_string();
+    let pre_ok_r = w.hook(Harness::ClaudeCode, "pre-tool", pre_ok.as_bytes(), &env);
+    assert!(
+        !matches!(pre_ok_r.output, HookOutput::Nothing),
+        "guard must still protect origin PR after unreachable export"
+    );
+    let post_ok = serde_json::json!({
+        "session_id": "s-ma04",
+        "tool_use_id": "toolu_ma04_unreach",
+        "cwd": DEMO,
+        "tool_name": "Bash",
+        "tool_input": { "command": unreachable_cmd },
+        "tool_response": { "stdout": "Closed\n", "stderr": "", "interrupted": false }
+    })
+    .to_string();
+    assert_eq!(
+        w.hook(
+            Harness::ClaudeCode,
+            "post-tool-use",
+            post_ok.as_bytes(),
+            &env
+        )
+        .outcome,
+        HookOutcome::Ok
+    );
+    assert_eq!(
+        read(&w.store, |r| r.object(pr_id)).unwrap().unwrap().status,
+        Status::Cleaned,
+        "auto-close must close origin PR after unreachable export"
+    );
 }

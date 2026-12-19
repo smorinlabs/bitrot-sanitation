@@ -132,8 +132,8 @@ impl Services<'_> {
             meta.retain(|r| crate::dbio::id_floor(r).is_some());
         }
         // Rekey and merge legacy PR locators BEFORE computing dropped check
-        // commands so merged loser IDs are excluded and malformed PKs fail early.
-        let rekey = crate::dbio::rekey_v13_tables(&mut tables)?;
+        // commands so merged loser IDs are excluded and malformed rows fail early.
+        let rekey = crate::dbio::rekey_v14_tables(&mut tables)?;
         let dropped = drop_check_commands(&mut tables);
         let dropped_ids: Vec<ObjectId> = dropped.iter().map(|(id, _)| *id).collect();
         let rows: BTreeMap<String, usize> = tables
@@ -163,7 +163,7 @@ impl Services<'_> {
             if !rekey.is_empty()
                 && let Ok(summary) = serde_json::to_string(&rekey)
             {
-                tx.meta_set(crate::dbio::REKEY_V13_META_KEY, &summary)?;
+                tx.meta_set(crate::dbio::REKEY_V14_META_KEY, &summary)?;
             }
             let now = self.now();
             let actor = self.actor(tx, caller, &now)?;
@@ -180,7 +180,7 @@ impl Services<'_> {
             if !rekey.is_empty()
                 && let Some(obj) = detail.as_object_mut()
             {
-                obj.insert("rekey_v13".to_owned(), json!(rekey));
+                obj.insert("rekey_v14".to_owned(), json!(rekey));
             }
             let action = self.log(tx, actor, Action::Import, None, &detail, &now)?;
             Ok(ImportReport {

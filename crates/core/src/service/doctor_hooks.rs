@@ -7,6 +7,8 @@
 //! reads; they write nothing, and `--fix` changes nothing in them, because
 //! brot never writes harness configuration (FR-HOOK-17).
 
+use std::path::Path;
+
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 
@@ -33,7 +35,7 @@ const fn is_zero(n: &usize) -> bool {
 }
 
 /// The harnesses brot has hooks for, in report order.
-const HARNESSES: [Harness; 7] = [
+const HARNESSES: [Harness; 8] = [
     Harness::ClaudeCode,
     Harness::Codex,
     Harness::Muse,
@@ -41,6 +43,7 @@ const HARNESSES: [Harness; 7] = [
     Harness::Antigravity,
     Harness::Borg1,
     Harness::Pi,
+    Harness::DeepSeekHarness,
 ];
 
 /// Printed, in both sections, when a scope flag was given.
@@ -181,7 +184,7 @@ pub const UNATTRIBUTED_NOTE: &str =
     "an unattributed registration names no session, so it cannot be assigned to a harness";
 
 /// The possible causes of unattributed registrations, machine-wide.
-pub const UNATTRIBUTED_CAUSES: &str = "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID, BORG1_SESSION_ID, PI_SESSION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)";
+pub const UNATTRIBUTED_CAUSES: &str = "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID, BORG1_SESSION_ID, PI_SESSION_ID, DSH_SESSION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)";
 
 /// What the facade reads for the sections: the harness configuration.
 /// Gathered before any transaction.
@@ -215,6 +218,7 @@ const fn display(h: Harness) -> &'static str {
         Harness::Antigravity => "Antigravity",
         Harness::Borg1 => "Borg One",
         Harness::Pi => "Pi",
+        Harness::DeepSeekHarness => "DeepSeek Harness",
         Harness::Other => "the harness",
     }
 }
@@ -290,6 +294,33 @@ fn consent_advice(h: Harness, sources: &[HookSource]) -> Vec<String> {
                 lines.push(
                     "trust the project in Pi (run pi in the project directory and choose Trust, or install the trusted brot companion extension globally under ~/.pi/agent/extensions/)".to_owned(),
                 );
+            }
+            lines
+        }
+        Harness::DeepSeekHarness => {
+            let mut custom_paths: Vec<&str> = Vec::new();
+            let mut has_default = false;
+            for s in sources {
+                if let Some(path) = s.trust_reason.strip_prefix("disabled in ") {
+                    if Path::new(path).file_name().and_then(|n| n.to_str())
+                        == Some("cordis.patch.yml")
+                    {
+                        has_default = true;
+                    } else if !custom_paths.contains(&path) {
+                        custom_paths.push(path);
+                    }
+                }
+            }
+            let mut lines = Vec::new();
+            for path in custom_paths {
+                lines.push(format!(
+                    "enable the brot plugin in {path} (remove disabled: true); see {CONTRACT}"
+                ));
+            }
+            if has_default || lines.is_empty() {
+                lines.push(format!(
+                    "enable the brot plugin in DeepSeek Harness's cordis.patch.yml (remove disabled: true); see {CONTRACT}"
+                ));
             }
             lines
         }
@@ -380,6 +411,9 @@ fn suspect_meaning(h: Harness) -> String {
         }
         Harness::Borg1 => format!("{base}: BORG1_SESSION_ID may not reach the shell"),
         Harness::Pi => format!("{base}: PI_SESSION_ID may not reach the shell"),
+        Harness::DeepSeekHarness => {
+            format!("{base}: DSH_SESSION_ID may not reach the shell")
+        }
         Harness::Other => base.to_owned(),
     }
 }
@@ -527,8 +561,11 @@ mod tests {
     }
 
     fn source(plugin: &str, trust: Trust) -> HookSource {
+        let path = format!("/cfg/{plugin}/hooks.json");
         HookSource {
-            path: format!("/cfg/{plugin}/hooks.json"),
+            raw_path: std::path::PathBuf::from(&path),
+            scope: crate::harness_config::SourceScope::User,
+            path,
             plugin: Some(plugin.to_owned()),
             version: Some("0.4.0".to_owned()),
             events: vec!["session-start".to_owned(), "post-tool-use".to_owned()],
@@ -774,6 +811,11 @@ mod tests {
                 "Pi",
                 "trust the project in Pi (run pi in the project directory and choose Trust, or install the trusted brot companion extension globally under ~/.pi/agent/extensions/)",
             ),
+            (
+                Harness::DeepSeekHarness,
+                "DeepSeek Harness",
+                "enable the brot plugin in DeepSeek Harness's cordis.patch.yml (remove disabled: true); see docs/hook-contract.md",
+            ),
         ];
         for (h, name, enable) in consent {
             let silent = format!(
@@ -954,6 +996,7 @@ mod tests {
                 (Harness::Antigravity, 0, 0, Attribution::NoHookEvents),
                 (Harness::Borg1, 0, 0, Attribution::NoHookEvents),
                 (Harness::Pi, 0, 0, Attribution::NoHookEvents),
+                (Harness::DeepSeekHarness, 0, 0, Attribution::NoHookEvents),
             ]
         );
         assert_eq!(a.harnesses[3].meaning, None);
@@ -963,6 +1006,7 @@ mod tests {
                 && causes.contains("ANTIGRAVITY_CONVERSATION_ID")
                 && causes.contains("BORG1_SESSION_ID")
                 && causes.contains("PI_SESSION_ID")
+                && causes.contains("DSH_SESSION_ID")
                 && causes.contains("BROT_SESSION=opencode:<id>")
         );
         assert_eq!(a.harnesses[0].meaning, None);
@@ -1149,6 +1193,40 @@ mod tests {
             e.advice
                 .iter()
                 .any(|a| a.contains("run pi in the project directory and choose Trust")),
+            "{:?}",
+            e.advice
+        );
+    }
+
+    #[test]
+    fn deepseek_harness_disabled_advice_names_custom_bundle_patch_path() {
+        let mut custom = declared(Trust::NotTrusted);
+        custom.sources[0].trust_reason =
+            "disabled in /home/u/.dsh/profiles/work/node_modules/my-bundle/hooks.yml".to_owned();
+        let port = FakeHarnessConfig::new();
+        port.set(Harness::DeepSeekHarness, custom);
+        let (hooks, _) = run(&InMemoryStore::new(), &port, false);
+        let e = entry(&hooks, Harness::DeepSeekHarness);
+        assert_eq!(
+            e.advice.first().map(String::as_str),
+            Some(
+                "enable the brot plugin in /home/u/.dsh/profiles/work/node_modules/my-bundle/hooks.yml (remove disabled: true); see docs/hook-contract.md"
+            ),
+            "{:?}",
+            e.advice
+        );
+
+        let mut standard = declared(Trust::NotTrusted);
+        standard.sources[0].trust_reason = "disabled in /home/u/.dsh/cordis.patch.yml".to_owned();
+        let port = FakeHarnessConfig::new();
+        port.set(Harness::DeepSeekHarness, standard);
+        let (hooks, _) = run(&InMemoryStore::new(), &port, false);
+        let e = entry(&hooks, Harness::DeepSeekHarness);
+        assert_eq!(
+            e.advice.first().map(String::as_str),
+            Some(
+                "enable the brot plugin in DeepSeek Harness's cordis.patch.yml (remove disabled: true); see docs/hook-contract.md"
+            ),
             "{:?}",
             e.advice
         );

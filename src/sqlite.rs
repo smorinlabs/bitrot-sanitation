@@ -65,9 +65,10 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!("migrations/010_auto_close_and_reconcile.sql")).foreign_key_check(),
         M::up(include_str!("migrations/011_borg1_harness.sql")).foreign_key_check(),
         M::up(include_str!("migrations/012_pi_harness.sql")).foreign_key_check(),
+        M::up(include_str!("migrations/013_deepseek_harness.sql")).foreign_key_check(),
         M::up_with_hook(
-            include_str!("migrations/013_registration_idempotency.sql"),
-            crate::dbio::rekey_v13_sqlite,
+            include_str!("migrations/014_registration_idempotency.sql"),
+            crate::dbio::rekey_v14_sqlite,
         )
         .foreign_key_check(),
     ])
@@ -76,7 +77,7 @@ pub fn migrations() -> Migrations<'static> {
 /// The schema version this binary migrates to.
 #[must_use]
 pub const fn latest_version() -> usize {
-    13
+    14
 }
 
 /// The oldest schema version whose rows fit the latest unchanged:
@@ -87,11 +88,13 @@ pub const fn latest_version() -> usize {
 /// `backup_refs` table, migration 9 adds a nullable `size_bytes` column
 /// and index on `quarantine_items`, migration 10 adds nullable/defaulted
 /// auto-close columns on `objects` and widens `action_log.action`,
-/// migration 11 widens `sessions.harness` to accept `borg1`, migration 12
-/// widens `sessions.harness` to accept `pi`, and migration 13 adds only
-/// nullable or defaulted columns (`objects.revision`, `registrations.seen_count`,
-/// `registrations.last_seen_at`, `hook_events.delivery_key`), so an export
-/// from v1 to v12 imports as it is (with PR keys rekeyed on import).
+/// migration 11 widens `sessions.harness` to accept `borg1`,
+/// migration 12 widens `sessions.harness` to accept `pi`,
+/// migration 13 widens `sessions.harness` to accept `deepseek-harness`, and
+/// migration 14 adds only nullable or defaulted columns (`objects.revision`,
+/// `objects.lifetime`, `registrations.seen_count`, `registrations.last_seen_at`,
+/// `registrations.lifetime`, `hook_events.delivery_key`), so an export from
+/// v1 to v13 imports as it is (with PR keys rekeyed on import).
 pub const ROWS_FIT_FROM: i64 = 1;
 
 fn db_error(e: &rusqlite::Error) -> BrotError {
@@ -1364,6 +1367,41 @@ impl StoreRead for Db<'_> {
             expired_backup_refs: u64::try_from(expired_backup_refs).unwrap_or(0),
             oldest_expired_backup_ref_at,
         })
+    }
+
+    fn verify_schema_tables(&self) -> StoreResult<()> {
+        const REQUIRED_TABLES: &[&str] = &[
+            "action_log",
+            "backup_refs",
+            "blockers",
+            "clean_claims",
+            "hook_events",
+            "meta",
+            "notes",
+            "object_links",
+            "objects",
+            "quarantine_items",
+            "registrations",
+            "session_links",
+            "sessions",
+        ];
+        let existing: std::collections::HashSet<String> = self
+            .all(
+                "SELECT name FROM sqlite_master WHERE type = 'table'",
+                [],
+                |r| r.get::<_, String>(0),
+            )?
+            .into_iter()
+            .collect();
+        for table in REQUIRED_TABLES {
+            if !existing.contains(*table) {
+                return Err(BrotError::new(
+                    ErrorCode::Io,
+                    format!("database schema is missing required table '{table}'"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn meta_get(&self, key: &str) -> StoreResult<Option<String>> {

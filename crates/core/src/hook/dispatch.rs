@@ -158,33 +158,126 @@ impl HookReport {
     }
 }
 
-/// Stable 64-bit FNV-1a fingerprint of the normalized `ToolUse` payload
-/// (zero raw paths or arguments persisted in `hook_events.delivery_key`, H1).
+/// Feed canonical JSON bytes (sorted object keys, no insignificant whitespace)
+/// into an FNV-1a 64-bit accumulator so retries with reordered JSON keys or
+/// formatting differences hash identically while distinct inputs (e.g. two
+/// `Write` calls to the same path with different `content`) hash differently.
+fn fnv1a_json(hash: &mut u64, v: &serde_json::Value) {
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    match v {
+        serde_json::Value::Null => feed(hash, b"n"),
+        serde_json::Value::Bool(b) => feed(hash, if *b { b"t" } else { b"f" }),
+        serde_json::Value::Number(n) => {
+            feed(hash, b"#");
+            feed(hash, n.to_string().as_bytes());
+            feed(hash, b";");
+        }
+        serde_json::Value::String(s) => {
+            feed(hash, b"\"");
+            feed(hash, &(s.len() as u64).to_le_bytes());
+            feed(hash, s.as_bytes());
+            feed(hash, b"\"");
+        }
+        serde_json::Value::Array(items) => {
+            feed(hash, b"[");
+            for item in items {
+                fnv1a_json(hash, item);
+                feed(hash, b",");
+            }
+            feed(hash, b"]");
+        }
+        serde_json::Value::Object(map) => {
+            feed(hash, b"{");
+            let mut entries: Vec<(&str, &serde_json::Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_unstable_by_key(|(k, _)| *k);
+            for (k, val) in entries {
+                feed(hash, &(k.len() as u64).to_le_bytes());
+                feed(hash, k.as_bytes());
+                feed(hash, b":");
+                fnv1a_json(hash, val);
+                feed(hash, b",");
+            }
+            feed(hash, b"}");
+        }
+    }
+}
+
+/// Stable versioned 64-bit FNV-1a invocation fingerprint combining the
+/// normalized `ToolUse` with canonicalized pre-normalization tool input and
+/// response subtrees from the raw JSON payload (zero raw paths, contents, or
+/// arguments persisted in `hook_events.delivery_key`, H1).
 ///
 /// Guards against harnesses or model providers that reuse sequential tool-call
-/// IDs (`call_1`, `toolu_1`) across different invocations while remaining
-/// deterministic for identical retries (M5).
-fn tool_fingerprint(tool: &super::event::ToolUse) -> Option<String> {
+/// IDs (`call_1`, `toolu_1`) across distinct invocations—even when lossy
+/// normalization maps both calls to the same `ToolUse` (for example two
+/// `Write` calls to the same path with different file contents, MA07)—while
+/// remaining invariant to outer retry metadata, JSON whitespace/key order, and
+/// `MUSE_SESSION_ID` env toggles (M5, F11).
+fn tool_fingerprint(tool: &super::event::ToolUse, raw_payload: &[u8]) -> Option<String> {
+    const INVOCATION_KEYS: &[&str] = &[
+        "args",
+        "arguments",
+        "content",
+        "error",
+        "input",
+        "isError",
+        "is_error",
+        "output",
+        "response",
+        "result",
+        "tool",
+        "toolInput",
+        "toolName",
+        "toolResponse",
+        "tool_info",
+        "tool_input",
+        "tool_name",
+        "tool_response",
+    ];
     let bytes = serde_json::to_vec(tool).ok()?;
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    let feed = |h: &mut u64, data: &[u8]| {
+        for &b in data {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    feed(&mut hash, b"brot-delivery-fp-v2\0");
+    feed(&mut hash, &bytes);
+    feed(&mut hash, b"\0");
+    if let Ok(serde_json::Value::Object(root)) =
+        serde_json::from_slice::<serde_json::Value>(raw_payload)
+    {
+        for &key in INVOCATION_KEYS {
+            if let Some(val) = root.get(key) {
+                feed(&mut hash, key.as_bytes());
+                feed(&mut hash, b"=");
+                fnv1a_json(&mut hash, val);
+                feed(&mut hash, b"\0");
+            }
+        }
     }
     Some(format!("{hash:016x}"))
 }
 
 /// Construct an injective exact-once delivery key for committed `ToolUsed`
-/// events that carry a tool-call identifier (schema v13).
+/// events that carry a tool-call identifier (schema v14).
 ///
 /// - Keyed on `[harness, acting_session, bounded_event, call_id, tool_fingerprint]`
 ///   where `acting_session = subagent.unwrap_or(session)`. Using the acting
 ///   session keeps Muse deliveries stable even when `MUSE_SESSION_ID` toggles
 ///   between retries while isolating sibling subagents (F11).
 /// - Omitted for pre-tool events (guards must always evaluate live state) and
-///   for `ToolUse::Shell { pending: true, .. }` (Muse `background_running`) so
-///   a later completion delivery with the same `call_id` is not suppressed.
-fn delivery_key(event: &HookEvent, bounded_event: &str) -> Option<String> {
+///   for `ToolUse::Shell { pending: true, .. }` (Muse `background_running` /
+///   DeepSeek `background`/`promoted`) so a later completion delivery with the
+///   same `call_id` is not suppressed.
+fn delivery_key(event: &HookEvent, bounded_event: &str, raw_payload: &[u8]) -> Option<String> {
     let super::event::EventKind::ToolUsed { ref tool } = event.kind else {
         return None;
     };
@@ -193,7 +286,7 @@ fn delivery_key(event: &HookEvent, bounded_event: &str) -> Option<String> {
     }
     let call_id = event.call_id.as_deref()?;
     let acting_session = event.subagent.as_deref().unwrap_or(&event.session);
-    let fingerprint = tool_fingerprint(tool)?;
+    let fingerprint = tool_fingerprint(tool, raw_payload)?;
     serde_json::to_string(&[
         event.harness.as_str(),
         acting_session,
@@ -260,7 +353,7 @@ pub fn handle<D: HookDispatcher>(
 
     // Fast read-only duplicate delivery pre-check: skips `gather` (git/FS I/O)
     // completely when this exact tool-call delivery was already committed.
-    let key = delivery_key(&event, &bounded_event);
+    let key = delivery_key(&event, &bounded_event, req.payload);
     let actor_session_key = event.subagent.as_deref().unwrap_or(&event.session);
     if let Some(ref k) = key
         && crate::store::read(store, |r| r.has_delivery_key(k)).unwrap_or(false)

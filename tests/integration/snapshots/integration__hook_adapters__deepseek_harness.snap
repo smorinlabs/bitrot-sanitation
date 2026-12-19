@@ -1,0 +1,400 @@
+---
+source: tests/integration/hook_adapters.rs
+expression: snapshot(&c)
+---
+{
+  "PostCompact.json": {
+    "event": "post-compact",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "type": "compacted"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "PreToolUse.bash.json": {
+    "event": "pre-tool",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "command": "git worktree add wt/x-fix -b x-fix",
+        "cwd": "/Users/USER/src/demo",
+        "type": "pre-tool-use"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "PreToolUse.pwsh.json": {
+    "event": "pre-tool",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "command": "rm -rf /Users/USER/src/demo/scratch.txt",
+        "cwd": "/Users/USER/src/demo",
+        "type": "pre-tool-use"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "SessionEnd.json": {
+    "event": "session-end",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "reason": "disposed",
+        "type": "session-end"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "SessionStart.fork-rewind.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "forked_from": "00000000-0000-4000-8000-000000000001",
+        "source": "fork",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000002",
+      "subagent": null,
+      "transcript": "/Users/USER/.dsh/sessions/--Users-USER-src-demo--/00000000-0000-4000-8000-000000000002/session.v4.jsonl.zstd"
+    }
+  },
+  "SessionStart.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "source": "startup",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.dsh/sessions/--Users-USER-src-demo--/00000000-0000-4000-8000-000000000001/session.v4.jsonl.zstd"
+    }
+  },
+  "SessionStart.resume.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "source": "resume",
+        "type": "session-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": "/Users/USER/.dsh/sessions/--Users-USER-src-demo--/00000000-0000-4000-8000-000000000001/session.v4.jsonl.zstd"
+    }
+  },
+  "SessionStart.subagent-origin.json": {
+    "event": "session-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "agent_type": "subagent",
+        "child": "00000000-0000-4000-8000-000000000003",
+        "type": "subagent-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "SubagentStart.json": {
+    "event": "subagent-start",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "agent_type": "dsh-subagent",
+        "child": "00000000-0000-4000-8000-000000000003",
+        "type": "subagent-start"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "SubagentStop.json": {
+    "event": "subagent-stop",
+    "parsed": {
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "child": "00000000-0000-4000-8000-000000000003",
+        "type": "subagent-stop"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "ToolAfter.bash-background.json": {
+    "event": "tool-after",
+    "parsed": {
+      "call_id": "call_005",
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "tool": {
+          "command": "git branch feat/bg",
+          "cwd": "/Users/USER/src/demo",
+          "exit_known": false,
+          "failed": true,
+          "output": null,
+          "pending": true,
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "ToolAfter.bash-failed.json": {
+    "event": "tool-after",
+    "parsed": {
+      "call_id": "call_004",
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "tool": {
+          "command": "false",
+          "cwd": "/Users/USER/src/demo",
+          "failed": true,
+          "output": null,
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "ToolAfter.bash-pr-create.json": {
+    "event": "tool-after",
+    "parsed": {
+      "call_id": "call_003",
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "tool": {
+          "command": "gh pr create --fill",
+          "cwd": "/Users/USER/src/demo",
+          "failed": false,
+          "output": "https://github.com/acme/demo/pull/42\n",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "ToolAfter.bash-pty-failed.json": {
+    "event": "tool-after",
+    "parsed": {
+      "call_id": "call_006",
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "tool": {
+          "command": "git branch feat/fail",
+          "cwd": "/Users/USER/src/demo",
+          "failed": true,
+          "output": "fatal: a branch named 'feat/fail' already exists\n[Command finished with exit code 128]",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "ToolAfter.bash-remote.json": {
+    "event": "tool-after",
+    "parsed": {
+      "reason": {
+        "reason": "remote-host"
+      },
+      "result": "ignored"
+    }
+  },
+  "ToolAfter.bash-worktree.json": {
+    "event": "tool-after",
+    "parsed": {
+      "call_id": "call_001",
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "tool": {
+          "command": "git worktree add wt/x-fix -b x-fix",
+          "cwd": "/Users/USER/src/demo",
+          "failed": false,
+          "output": "Preparing worktree (new branch 'x-fix')\nHEAD is now at 1234567 seed\n",
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "ToolAfter.pwsh-branch.json": {
+    "event": "tool-after",
+    "parsed": {
+      "call_id": "call_008",
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "tool": {
+          "command": "git branch feat/pwsh",
+          "cwd": "/Users/USER/src/demo",
+          "failed": false,
+          "output": null,
+          "tool": "shell"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "ToolAfter.read.json": {
+    "event": "tool-after",
+    "parsed": {
+      "reason": {
+        "detail": "read",
+        "reason": "untracked-tool"
+      },
+      "result": "ignored"
+    }
+  },
+  "ToolAfter.str-replace-create.json": {
+    "event": "tool-after",
+    "parsed": {
+      "call_id": "call_012",
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "tool": {
+          "change": "created",
+          "path": {
+            "kind": "absolute",
+            "path": "/Users/USER/src/demo/created.txt"
+          },
+          "tool": "file-write"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "ToolAfter.write-create.json": {
+    "event": "tool-after",
+    "parsed": {
+      "call_id": "call_009",
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "tool": {
+          "change": "created",
+          "path": {
+            "kind": "absolute",
+            "path": "/Users/USER/src/demo/notes.txt"
+          },
+          "tool": "file-write"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "ToolAfter.write-failed.json": {
+    "event": "tool-after",
+    "parsed": {
+      "reason": {
+        "reason": "failed-file-write"
+      },
+      "result": "ignored"
+    }
+  },
+  "ToolAfter.write-update.json": {
+    "event": "tool-after",
+    "parsed": {
+      "call_id": "call_010",
+      "cwd": "/Users/USER/src/demo",
+      "harness": "deepseek-harness",
+      "kind": {
+        "tool": {
+          "change": "modified",
+          "path": {
+            "kind": "absolute",
+            "path": "/Users/USER/src/demo/existing.txt"
+          },
+          "tool": "file-write"
+        },
+        "type": "tool-used"
+      },
+      "result": "event",
+      "session": "00000000-0000-4000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
+    }
+  },
+  "TurnEnd.json": {
+    "event": "turn-end",
+    "parsed": {
+      "reason": {
+        "reason": "unknown-event"
+      },
+      "result": "ignored"
+    }
+  }
+}

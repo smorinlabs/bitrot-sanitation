@@ -583,25 +583,25 @@ pub fn delete_plan(
     }
 }
 
-/// The `meta` key recording the summary of the v13 PR locator rekey migration,
-/// written only when migration 13 actually rekeyed, merged, or skipped rows.
-pub const REKEY_V13_META_KEY: &str = "rekey.v13";
+/// The `meta` key recording the summary of the v14 PR locator rekey migration,
+/// written only when migration 14 actually rekeyed, merged, or skipped rows.
+pub const REKEY_V14_META_KEY: &str = "rekey.v14";
 
-/// Summary of v13 PR locator rekeying and safe duplicate merging.
+/// Summary of v14 PR locator rekeying and safe duplicate merging.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct RekeyV13Report {
-    /// Non-colliding `pr` objects rewritten to canonical v13 keys.
+pub struct RekeyV14Report {
+    /// Non-colliding `pr` objects rewritten to canonical v14 keys.
     pub rekeyed: usize,
     /// Duplicate `pr` loser rows merged into the lowest-ID winner.
     pub merged: usize,
     /// Colliding `pr` groups skipped because a member was claimed, quarantined,
     /// or held backup refs (reported by `brot doctor`).
     pub skipped_collisions: usize,
-    /// `pr-merged-or-closed` blocker references rewritten to canonical v13 URLs.
+    /// `pr-merged-or-closed` blocker references rewritten to canonical v14 URLs.
     pub blockers_updated: usize,
 }
 
-impl RekeyV13Report {
+impl RekeyV14Report {
     /// Whether no rows were rewritten, merged, or skipped.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
@@ -612,13 +612,13 @@ impl RekeyV13Report {
     }
 }
 
-/// Frozen v13 PR URL canonicalizer used by schema migration 13 and `db import`.
+/// Frozen v14 PR URL canonicalizer used by schema migration 14 and `db import`.
 ///
 /// Kept self-contained from [`crate::types::canonical_pr_url`] so later
-/// canonicalizer changes never retroactively alter historical migration 13
+/// canonicalizer changes never retroactively alter historical migration 14
 /// behavior.
 #[must_use]
-pub fn canonical_pr_url_v13(input: &str) -> Option<String> {
+pub fn canonical_pr_url_v14(input: &str) -> Option<String> {
     let s = input.trim();
     let lower = s.to_ascii_lowercase();
     let (rest, is_http) = if lower.starts_with("https://") {
@@ -634,19 +634,19 @@ pub fn canonical_pr_url_v13(input: &str) -> Option<String> {
         return None;
     }
     let host_lower = raw_host.to_ascii_lowercase();
-    let (host_part, port): (&str, Option<u16>) = if host_lower.starts_with('[') {
+    let (host_part, port): (String, Option<u16>) = if host_lower.starts_with('[') {
         let close = host_lower.find(']')?;
-        let host_part = &host_lower[..=close];
+        let ip: std::net::Ipv6Addr = host_lower[1..close].parse().ok()?;
         let after = &host_lower[close + 1..];
         if after.is_empty() {
-            (host_part, None)
+            (format!("[{ip}]"), None)
         } else {
             let port_str = after.strip_prefix(':')?;
             if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             let p: u16 = port_str.parse().ok().filter(|&p| p > 0)?;
-            (host_part, Some(p))
+            (format!("[{ip}]"), Some(p))
         }
     } else if let Some((h, port_str)) = host_lower.rsplit_once(':') {
         if h.is_empty()
@@ -657,9 +657,9 @@ pub fn canonical_pr_url_v13(input: &str) -> Option<String> {
             return None;
         }
         let p: u16 = port_str.parse().ok().filter(|&p| p > 0)?;
-        (h, Some(p))
+        (h.to_owned(), Some(p))
     } else {
-        (host_lower.as_str(), None)
+        (host_lower, None)
     };
     if host_part.is_empty() {
         return None;
@@ -667,7 +667,7 @@ pub fn canonical_pr_url_v13(input: &str) -> Option<String> {
     let collapsed = if host_part == "www.github.com" {
         "github.com"
     } else {
-        host_part
+        host_part.as_str()
     };
     // Canonical output scheme is always `https://`: strip `:443`
     // unconditionally (ensuring idempotency for `http://host:443/...`), and
@@ -696,29 +696,29 @@ pub fn canonical_pr_url_v13(input: &str) -> Option<String> {
     }
 }
 
-/// Extract the canonical v13 PR URL for a stored `pr` object row from its
+/// Extract the canonical v14 PR URL for a stored `pr` object row from its
 /// `locator_key` (falling back to `locator_json["url"]`).
 #[must_use]
-pub fn pr_url_from_row_v13(locator_key: &str, locator_json: &str) -> Option<String> {
+pub fn pr_url_from_row_v14(locator_key: &str, locator_json: &str) -> Option<String> {
     if let Some(raw) = locator_key.strip_prefix("pr:")
-        && let Some(canon) = canonical_pr_url_v13(raw)
+        && let Some(canon) = canonical_pr_url_v14(raw)
     {
         return Some(canon);
     }
     let parsed: Value = serde_json::from_str(locator_json).ok()?;
     let url = parsed.get("url")?.as_str()?;
-    canonical_pr_url_v13(url)
+    canonical_pr_url_v14(url)
 }
 
-/// Canonical v13 `objects.locator_key` and `objects.locator_json` for a PR URL.
+/// Canonical v14 `objects.locator_key` and `objects.locator_json` for a PR URL.
 #[must_use]
-pub fn pr_locator_pair_v13(canonical_url: &str) -> (String, String) {
+pub fn pr_locator_pair_v14(canonical_url: &str) -> (String, String) {
     let key = format!("pr:{canonical_url}");
     let json = serde_json::json!({ "url": canonical_url }).to_string();
     (key, json)
 }
 
-/// One `pr` object row participating in a v13 collision merge.
+/// One `pr` object row participating in a v14 collision merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrMergeMember {
     /// Object ID.
@@ -752,6 +752,10 @@ pub struct PrMergeMember {
     /// Whether this member has affirmative validation evidence: an explicit
     /// registration (`human`/`agent`/`agent-requested`) or a `validate` action.
     pub has_validation_evidence: bool,
+    /// Highest `action_log.id` for `action = 'clean-hook'` on this member
+    /// before remapping histories (keeps unverified terminal merges coherent
+    /// with `reconcile::latest_clean_hook`, MA01).
+    pub latest_clean_hook_id: Option<i64>,
 }
 
 /// Winning `objects` fields computed from merging a colliding PR group.
@@ -781,7 +785,9 @@ pub struct MergedPrState {
     pub close_bypass: bool,
     /// Monotonic `revision` strictly greater than every merged member.
     pub revision: i64,
-    /// Monotonic `lifetime` generation at least as large as every merged member.
+    /// Monotonic `lifetime` generation (for live/keep winners, max across
+    /// live/keep members only so a terminal loser does not break coalescing on
+    /// the surviving live member; for terminal winners, max across all members).
     pub lifetime: i64,
 }
 
@@ -795,19 +801,22 @@ pub fn winner_satisfies_object_cleaned(merged: &MergedPrState) -> bool {
 
 /// Compute the winning `objects` state for a safe PR collision merge:
 /// `keep` > live (`blocked` when open blockers remain, else `ready` if all live
-/// members were `ready`, else `active`) > best terminal (`gone` or verified
-/// `cleaned` preferred over `unverified`, preserving the chosen terminal
-/// member's status/close/checked evidence atomically).
+/// members were `ready`, else `active`) > best terminal (verified/manual
+/// `cleaned` > `gone` > unverified `cleaned`, preserving the chosen terminal
+/// member's status/close/checked evidence atomically; unverified ties pick the
+/// member owning the highest `CleanHook` action ID so `reconcile` consumes the
+/// same close record, MA01).
 ///
-/// Validation safety (`FR-OBJ-5b`): for live/keep winners, `needs_validation`
-/// is cleared only when no live/keep member requires validation or affirmative
-/// validation evidence (an explicit registration or `validate` action) exists
-/// on an already-validated member. An auto-closed hook-only alias can never
-/// strip `needs_validation` from a live hook-only alias.
+/// Validation safety (`FR-OBJ-5b`, B02): for live/keep winners, `needs_validation`
+/// is cleared ONLY when a live/keep member (`active`/`blocked`/`ready`/`keep`)
+/// is already validated (`!needs_validation`) AND has affirmative validation
+/// evidence (an explicit registration or `validate` action). A terminal alias's
+/// historical evidence can never strip `needs_validation` from a live hook-only
+/// alias.
 ///
 /// # Errors
 /// `BROT101` if `revision` would overflow `i64::MAX`.
-pub fn merge_pr_members_v13(
+pub fn merge_pr_members_v14(
     members: &[PrMergeMember],
     has_open_blockers: bool,
 ) -> Result<MergedPrState, BrotError> {
@@ -832,7 +841,7 @@ pub fn merge_pr_members_v13(
         .unwrap_or(0)
         .checked_add(1)
         .ok_or_else(|| BrotError::new(ErrorCode::Io, "revision overflow"))?;
-    let lifetime = members.iter().map(|m| m.lifetime).max().unwrap_or(0);
+    let all_max_lifetime = members.iter().map(|m| m.lifetime).max().unwrap_or(0);
 
     fn newest<'a>(iter: &[&'a PrMergeMember]) -> Option<&'a PrMergeMember> {
         iter.iter()
@@ -840,17 +849,20 @@ pub fn merge_pr_members_v13(
             .max_by(|a, b| a.updated_at.cmp(&b.updated_at).then(a.id.cmp(&b.id)))
     }
 
-    fn live_needs_validation(
-        all_members: &[PrMergeMember],
-        active_members: &[&PrMergeMember],
-    ) -> bool {
-        if active_members.iter().all(|m| !m.needs_validation) {
-            return false;
-        }
-        !all_members
-            .iter()
-            .any(|m| m.has_validation_evidence && !m.needs_validation)
-    }
+    // Strict B02 predicate: require affirmative validation evidence on an
+    // already-validated live or kept member.
+    let live_needs_validation = !members.iter().any(|m| {
+        matches!(m.status.as_str(), "active" | "blocked" | "ready" | "keep")
+            && !m.needs_validation
+            && m.has_validation_evidence
+    });
+
+    let live_or_keep_lifetime = members
+        .iter()
+        .filter(|m| matches!(m.status.as_str(), "active" | "blocked" | "ready" | "keep"))
+        .map(|m| m.lifetime)
+        .max()
+        .unwrap_or(all_max_lifetime);
 
     let keeps: Vec<&PrMergeMember> = members.iter().filter(|m| m.status == "keep").collect();
     if let Some(chosen) = newest(&keeps) {
@@ -863,7 +875,7 @@ pub fn merge_pr_members_v13(
         return Ok(MergedPrState {
             status: "keep".to_owned(),
             orphaned,
-            needs_validation: live_needs_validation(members, &keeps),
+            needs_validation: live_needs_validation,
             status_checked_at,
             status_reason: chosen.status_reason.clone(),
             created_at,
@@ -873,7 +885,7 @@ pub fn merge_pr_members_v13(
             close_prior_status: None,
             close_bypass: false,
             revision,
-            lifetime,
+            lifetime: live_or_keep_lifetime,
         });
     }
 
@@ -888,7 +900,6 @@ pub fn merge_pr_members_v13(
             .max()
             .unwrap_or("")
             .to_owned();
-        let needs_validation = live_needs_validation(members, &live);
         let (status, status_reason) = if has_open_blockers {
             let blocked: Vec<&PrMergeMember> = live
                 .iter()
@@ -910,7 +921,7 @@ pub fn merge_pr_members_v13(
         return Ok(MergedPrState {
             status,
             orphaned,
-            needs_validation,
+            needs_validation: live_needs_validation,
             status_checked_at,
             status_reason,
             created_at,
@@ -920,22 +931,39 @@ pub fn merge_pr_members_v13(
             close_prior_status: None,
             close_bypass: false,
             revision,
-            lifetime,
+            lifetime: live_or_keep_lifetime,
         });
     }
 
-    // All members are terminal (`cleaned` / `gone`): prefer verified terminal
-    // evidence (`gone`, or `cleaned` without `close_verified = 'unverified'`)
-    // over `unverified`, tie-breaking by `(status_checked_at, updated_at, id)`,
-    // and preserve the chosen member's status, check time, validation flag,
-    // and auto-close metadata atomically as one unit.
-    let is_verified = |m: &PrMergeMember| {
-        m.status == "gone"
-            || (m.status == "cleaned" && m.close_verified.as_deref() != Some("unverified"))
+    // All members are terminal (`cleaned` / `gone`):
+    // Rank 2: verified/manual `cleaned` (`close_verified != 'unverified'`).
+    // Rank 1: `gone` (still verified terminal, ranked below verified `cleaned`
+    //   so dependents with `object-cleaned` blockers are not reopened needlessly, n4).
+    // Rank 0: unverified `cleaned` (`close_verified == 'unverified'`).
+    // For rank 0 ties, compare `latest_clean_hook_id` FIRST so the chosen
+    // member's `close_rule` / `close_prior_status` / `status_checked_at` always
+    // belong to the same `CleanHook` action that `reconcile::latest_clean_hook`
+    // will select after remapping action histories (MA01).
+    let terminal_rank = |m: &PrMergeMember| -> u8 {
+        if m.status == "cleaned" && m.close_verified.as_deref() != Some("unverified") {
+            2
+        } else if m.status == "gone" {
+            1
+        } else {
+            0
+        }
     };
     let chosen = members.iter().max_by(|a, b| {
-        is_verified(a)
-            .cmp(&is_verified(b))
+        let ra = terminal_rank(a);
+        let rb = terminal_rank(b);
+        ra.cmp(&rb)
+            .then_with(|| {
+                if ra == 0 {
+                    a.latest_clean_hook_id.cmp(&b.latest_clean_hook_id)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
             .then_with(|| a.status_checked_at.cmp(&b.status_checked_at))
             .then_with(|| a.updated_at.cmp(&b.updated_at))
             .then_with(|| a.id.cmp(&b.id))
@@ -953,17 +981,17 @@ pub fn merge_pr_members_v13(
         close_prior_status: chosen.and_then(|m| m.close_prior_status.clone()),
         close_bypass: chosen.is_some_and(|m| m.close_bypass),
         revision,
-        lifetime,
+        lifetime: all_max_lifetime,
     })
 }
 
-fn member_from_row(row: &Row, validated_objects: &HashSet<i64>) -> Option<PrMergeMember> {
+fn member_from_row(
+    row: &Row,
+    validated_objects: &HashSet<i64>,
+    latest_clean_hooks: &HashMap<i64, i64>,
+) -> Option<PrMergeMember> {
     let id = int(row, "id")?;
     let status = text(row, "status")?.to_owned();
-    let default_lifetime = i64::from(matches!(
-        status.as_str(),
-        "cleaned" | "gone" | "quarantined"
-    ));
     Some(PrMergeMember {
         id,
         status,
@@ -978,9 +1006,684 @@ fn member_from_row(row: &Row, validated_objects: &HashSet<i64>) -> Option<PrMerg
         close_prior_status: text(row, "close_prior_status").map(str::to_owned),
         close_bypass: int(row, "close_bypass").unwrap_or(0) != 0,
         revision: int(row, "revision").unwrap_or(0),
-        lifetime: int(row, "lifetime").unwrap_or(default_lifetime),
+        lifetime: int(row, "lifetime").unwrap_or(1),
         has_validation_evidence: validated_objects.contains(&id),
+        latest_clean_hook_id: latest_clean_hooks.get(&id).copied(),
     })
+}
+
+/// Shared strict pre-validation of an import's rows across both SQLite and
+/// `InMemoryStore` BEFORE [`rekey_v14_tables`] transforms or merges any rows
+/// (MA02, MI01, MI03, MI04).
+///
+/// Rejects unknown tables/columns, wrong JSON types (such as `"2"` for an
+/// integer column), invalid enum strings, negative counters, duplicate primary
+/// keys (including composite `object_links` / `session_links` keys), original
+/// self-links, explicit `null` on `NOT NULL` columns, and `hook_events` rows
+/// carrying a `delivery_key` when `outcome != 'ok'`.
+///
+/// # Errors
+/// `BROT201` describing the first failing table/column/constraint.
+#[expect(clippy::too_many_lines, reason = "validates all 13 schema tables")]
+pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
+    let bad = |what: String| {
+        BrotError::new(
+            ErrorCode::Usage,
+            format!("the import file's rows do not fit the schema: {what}"),
+        )
+    };
+    let check_cols = |table: &str, row: &Row, known: &[&str]| -> Result<(), BrotError> {
+        if let Some(col) = row.keys().find(|k| !known.contains(&k.as_str())) {
+            return Err(bad(format!("table {table} has no column named {col}")));
+        }
+        Ok(())
+    };
+    fn req_str<'r>(table: &str, row: &'r Row, col: &str) -> Result<&'r str, BrotError> {
+        row.get(col).and_then(Value::as_str).ok_or_else(|| {
+            BrotError::new(
+                ErrorCode::Usage,
+                format!("the import file's rows do not fit the schema: {table}.{col}: expected non-null text"),
+            )
+        })
+    }
+    fn opt_str<'r>(table: &str, row: &'r Row, col: &str) -> Result<Option<&'r str>, BrotError> {
+        match row.get(col) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.as_str())),
+            Some(_) => Err(BrotError::new(
+                ErrorCode::Usage,
+                format!(
+                    "the import file's rows do not fit the schema: {table}.{col}: expected text or null"
+                ),
+            )),
+        }
+    }
+    let str_or = |table: &str, row: &Row, col: &str, def: &str| -> Result<String, BrotError> {
+        match row.get(col) {
+            None => Ok(def.to_owned()),
+            Some(Value::String(s)) => Ok(s.clone()),
+            Some(_) => Err(bad(format!("{table}.{col}: expected non-null text"))),
+        }
+    };
+    let req_int = |table: &str, row: &Row, col: &str| -> Result<i64, BrotError> {
+        row.get(col)
+            .and_then(Value::as_i64)
+            .ok_or_else(|| bad(format!("{table}.{col}: expected integer")))
+    };
+    let opt_int = |table: &str, row: &Row, col: &str| -> Result<Option<i64>, BrotError> {
+        match row.get(col) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_i64()
+                .map(Some)
+                .ok_or_else(|| bad(format!("{table}.{col}: expected integer or null"))),
+        }
+    };
+    let int_or = |table: &str, row: &Row, col: &str, def: i64| -> Result<i64, BrotError> {
+        match row.get(col) {
+            None => Ok(def),
+            Some(v) => v
+                .as_i64()
+                .ok_or_else(|| bad(format!("{table}.{col}: expected integer"))),
+        }
+    };
+    let bool_or_zero = |table: &str, row: &Row, col: &str| -> Result<(), BrotError> {
+        let v = int_or(table, row, col, 0)?;
+        if matches!(v, 0 | 1) {
+            Ok(())
+        } else {
+            Err(bad(format!("{table}.{col}: expected 0 or 1")))
+        }
+    };
+    let check_enum =
+        |table: &str, col: &str, val: &str, allowed: &[&str]| -> Result<(), BrotError> {
+            if allowed.contains(&val) {
+                Ok(())
+            } else {
+                Err(bad(format!("{table}.{col}: invalid value '{val}'")))
+            }
+        };
+
+    const STATUSES: &[&str] = &[
+        "active",
+        "blocked",
+        "ready",
+        "cleaning",
+        "quarantined",
+        "cleaned",
+        "gone",
+        "keep",
+    ];
+    const HARNESSES: &[&str] = &[
+        "claude-code",
+        "codex",
+        "opencode",
+        "muse",
+        "antigravity",
+        "borg1",
+        "pi",
+        "deepseek-harness",
+        "other",
+    ];
+    const START_SOURCES: &[&str] = &[
+        "startup", "resume", "clear", "compact", "fork", "subagent", "unknown",
+    ];
+    const LIVENESSES: &[&str] = &["active", "ended", "presumed-dead"];
+    const SOURCES: &[&str] = &["human", "agent-requested", "agent", "hook", "unattributed"];
+    const ACTIONS: &[&str] = &[
+        "register",
+        "update",
+        "link",
+        "note",
+        "blocker-add",
+        "blocker-resolve",
+        "blocker-evaluate",
+        "validate",
+        "clean",
+        "clean-manual",
+        "clean-hook",
+        "restore",
+        "purge",
+        "adopt",
+        "override",
+        "check-run",
+        "doctor",
+        "doctor-fix",
+        "reconcile",
+        "reconcile-verify",
+        "reconcile-reopen",
+        "import",
+        "prune",
+    ];
+
+    if let Some(name) = tables.keys().find(|n| !TABLES.contains(&n.as_str())) {
+        return Err(bad(format!("no such table: {name}")));
+    }
+    check_command_columns(tables)?;
+
+    // sessions
+    let mut session_ids: HashSet<i64> = HashSet::new();
+    let mut session_keys: HashSet<(&str, &str)> = HashSet::new();
+    for row in rows_of(tables, "sessions") {
+        check_cols(
+            "sessions",
+            row,
+            &[
+                "id",
+                "harness",
+                "harness_session_id",
+                "start_cwd",
+                "start_source",
+                "transcript_path",
+                "harness_pid",
+                "harness_pid_started",
+                "liveness",
+                "liveness_checked_at",
+                "end_reason",
+                "started_at",
+                "ended_at",
+                "last_event_at",
+                "last_fyi_at",
+            ],
+        )?;
+        let id = req_int("sessions", row, "id")?;
+        if !session_ids.insert(id) {
+            return Err(bad(format!("duplicate sessions.id {id}")));
+        }
+        let harness = req_str("sessions", row, "harness")?;
+        check_enum("sessions", "harness", harness, HARNESSES)?;
+        let hsid = req_str("sessions", row, "harness_session_id")?;
+        if !session_keys.insert((harness, hsid)) {
+            return Err(bad(format!(
+                "duplicate sessions (harness, harness_session_id): ({harness}, {hsid})"
+            )));
+        }
+        opt_str("sessions", row, "start_cwd")?;
+        if let Some(ss) = opt_str("sessions", row, "start_source")? {
+            check_enum("sessions", "start_source", ss, START_SOURCES)?;
+        }
+        opt_str("sessions", row, "transcript_path")?;
+        opt_int("sessions", row, "harness_pid")?;
+        opt_str("sessions", row, "harness_pid_started")?;
+        let liveness = str_or("sessions", row, "liveness", "active")?;
+        check_enum("sessions", "liveness", &liveness, LIVENESSES)?;
+        opt_str("sessions", row, "liveness_checked_at")?;
+        opt_str("sessions", row, "end_reason")?;
+        req_str("sessions", row, "started_at")?;
+        opt_str("sessions", row, "ended_at")?;
+        opt_str("sessions", row, "last_event_at")?;
+        opt_str("sessions", row, "last_fyi_at")?;
+    }
+
+    // session_links
+    let mut session_link_pks: HashSet<(i64, i64, &str)> = HashSet::new();
+    for row in rows_of(tables, "session_links") {
+        check_cols(
+            "session_links",
+            row,
+            &["src", "dst", "kind", "link_source", "rule", "created_at"],
+        )?;
+        let src = req_int("session_links", row, "src")?;
+        let dst = req_int("session_links", row, "dst")?;
+        if src == dst {
+            return Err(bad(format!("session_links self-link src == dst ({src})")));
+        }
+        let kind = req_str("session_links", row, "kind")?;
+        check_enum(
+            "session_links",
+            "kind",
+            kind,
+            &["continues", "forked_from", "spawned"],
+        )?;
+        let ls = req_str("session_links", row, "link_source")?;
+        check_enum(
+            "session_links",
+            "link_source",
+            ls,
+            &["hook", "inferred", "human"],
+        )?;
+        req_str("session_links", row, "rule")?;
+        req_str("session_links", row, "created_at")?;
+        if !session_link_pks.insert((src, dst, kind)) {
+            return Err(bad(format!(
+                "duplicate session_links primary key ({src}, {dst}, {kind})"
+            )));
+        }
+    }
+
+    // objects
+    let mut object_ids: HashSet<i64> = HashSet::new();
+    let mut object_locators: HashSet<(&str, &str)> = HashSet::new();
+    for row in rows_of(tables, "objects") {
+        check_cols(
+            "objects",
+            row,
+            &[
+                "id",
+                "type",
+                "subtype",
+                "locator_key",
+                "locator_json",
+                "status",
+                "orphaned",
+                "needs_validation",
+                "status_checked_at",
+                "status_reason",
+                "delete_command",
+                "check_command",
+                "check_timeout_ms",
+                "created_at",
+                "updated_at",
+                "close_verified",
+                "close_rule",
+                "close_prior_status",
+                "close_bypass",
+                "revision",
+                "lifetime",
+            ],
+        )?;
+        let id = req_int("objects", row, "id")?;
+        if !object_ids.insert(id) {
+            return Err(bad(format!("duplicate objects.id {id}")));
+        }
+        let ty = req_str("objects", row, "type")?;
+        opt_str("objects", row, "subtype")?;
+        let key = req_str("objects", row, "locator_key")?;
+        req_str("objects", row, "locator_json")?;
+        if !object_locators.insert((ty, key)) {
+            return Err(bad(format!(
+                "duplicate objects (type, locator_key): ({ty}, {key})"
+            )));
+        }
+        let status = req_str("objects", row, "status")?;
+        check_enum("objects", "status", status, STATUSES)?;
+        bool_or_zero("objects", row, "orphaned")?;
+        bool_or_zero("objects", row, "needs_validation")?;
+        req_str("objects", row, "status_checked_at")?;
+        req_str("objects", row, "status_reason")?;
+        req_str("objects", row, "created_at")?;
+        req_str("objects", row, "updated_at")?;
+        if let Some(cv) = opt_str("objects", row, "close_verified")? {
+            check_enum("objects", "close_verified", cv, &["verified", "unverified"])?;
+        }
+        opt_str("objects", row, "close_rule")?;
+        if let Some(cps) = opt_str("objects", row, "close_prior_status")? {
+            check_enum("objects", "close_prior_status", cps, STATUSES)?;
+        }
+        bool_or_zero("objects", row, "close_bypass")?;
+        if int_or("objects", row, "revision", 0)? < 0 {
+            return Err(bad("objects.revision must be >= 0".to_owned()));
+        }
+        if int_or("objects", row, "lifetime", 0)? < 0 {
+            return Err(bad("objects.lifetime must be >= 0".to_owned()));
+        }
+    }
+
+    // registrations
+    let mut reg_ids: HashSet<i64> = HashSet::new();
+    for row in rows_of(tables, "registrations") {
+        check_cols(
+            "registrations",
+            row,
+            &[
+                "id",
+                "object_id",
+                "session_id",
+                "source",
+                "origin",
+                "created_at",
+                "seen_count",
+                "last_seen_at",
+                "lifetime",
+            ],
+        )?;
+        let id = req_int("registrations", row, "id")?;
+        if !reg_ids.insert(id) {
+            return Err(bad(format!("duplicate registrations.id {id}")));
+        }
+        req_int("registrations", row, "object_id")?;
+        opt_int("registrations", row, "session_id")?;
+        let source = req_str("registrations", row, "source")?;
+        check_enum("registrations", "source", source, SOURCES)?;
+        req_str("registrations", row, "origin")?;
+        req_str("registrations", row, "created_at")?;
+        if int_or("registrations", row, "seen_count", 1)? < 1 {
+            return Err(bad("registrations.seen_count must be >= 1".to_owned()));
+        }
+        opt_str("registrations", row, "last_seen_at")?;
+        if int_or("registrations", row, "lifetime", 0)? < 0 {
+            return Err(bad("registrations.lifetime must be >= 0".to_owned()));
+        }
+    }
+
+    // notes
+    let mut note_ids: HashSet<i64> = HashSet::new();
+    for row in rows_of(tables, "notes") {
+        check_cols(
+            "notes",
+            row,
+            &["id", "object_id", "session_id", "body", "created_at"],
+        )?;
+        if let Some(id) = opt_int("notes", row, "id")?
+            && !note_ids.insert(id)
+        {
+            return Err(bad(format!("duplicate notes.id {id}")));
+        }
+        req_int("notes", row, "object_id")?;
+        opt_int("notes", row, "session_id")?;
+        req_str("notes", row, "body")?;
+        req_str("notes", row, "created_at")?;
+    }
+
+    // object_links
+    let mut link_pks: HashSet<(i64, i64, &str)> = HashSet::new();
+    for row in rows_of(tables, "object_links") {
+        check_cols("object_links", row, &["src", "dst", "kind", "created_at"])?;
+        let src = req_int("object_links", row, "src")?;
+        let dst = req_int("object_links", row, "dst")?;
+        if src == dst {
+            return Err(bad(format!("object_links self-link src == dst ({src})")));
+        }
+        let kind = req_str("object_links", row, "kind")?;
+        check_enum("object_links", "kind", kind, &["depends_on"])?;
+        req_str("object_links", row, "created_at")?;
+        if !link_pks.insert((src, dst, kind)) {
+            return Err(bad(format!(
+                "duplicate object_links primary key ({src}, {dst}, {kind})"
+            )));
+        }
+    }
+
+    // blockers
+    let mut blocker_ids: HashSet<i64> = HashSet::new();
+    for row in rows_of(tables, "blockers") {
+        check_cols(
+            "blockers",
+            row,
+            &[
+                "id",
+                "object_id",
+                "kind",
+                "condition",
+                "reference",
+                "text",
+                "state",
+                "last_result",
+                "last_evaluated_at",
+                "created_by_session",
+                "resolved_by_session",
+                "resolved_note",
+                "created_at",
+                "resolved_at",
+            ],
+        )?;
+        let id = req_int("blockers", row, "id")?;
+        if !blocker_ids.insert(id) {
+            return Err(bad(format!("duplicate blockers.id {id}")));
+        }
+        req_int("blockers", row, "object_id")?;
+        let kind = req_str("blockers", row, "kind")?;
+        check_enum("blockers", "kind", kind, &["checked", "agent"])?;
+        let cond = opt_str("blockers", row, "condition")?;
+        let reference = opt_str("blockers", row, "reference")?;
+        if kind == "checked" && (cond.is_none() || reference.is_none()) {
+            return Err(bad(format!(
+                "blockers {id}: checked blocker requires condition and reference"
+            )));
+        }
+        opt_str("blockers", row, "text")?;
+        let state = str_or("blockers", row, "state", "open")?;
+        check_enum(
+            "blockers",
+            "state",
+            &state,
+            &["open", "satisfied", "resolved"],
+        )?;
+        if let Some(lr) = opt_str("blockers", row, "last_result")? {
+            check_enum("blockers", "last_result", lr, &["true", "false", "unknown"])?;
+        }
+        opt_str("blockers", row, "last_evaluated_at")?;
+        opt_int("blockers", row, "created_by_session")?;
+        opt_int("blockers", row, "resolved_by_session")?;
+        opt_str("blockers", row, "resolved_note")?;
+        req_str("blockers", row, "created_at")?;
+        opt_str("blockers", row, "resolved_at")?;
+    }
+
+    // quarantine_items
+    let mut q_ids: HashSet<i64> = HashSet::new();
+    for row in rows_of(tables, "quarantine_items") {
+        check_cols(
+            "quarantine_items",
+            row,
+            &[
+                "id",
+                "object_id",
+                "original_path",
+                "quarantine_path",
+                "method",
+                "state",
+                "created_at",
+                "moved_at",
+                "closed_at",
+                "attempt_token",
+                "area_id",
+                "capture_started_at",
+                "verified_at",
+                "destroy_started_at",
+                "restore_started_at",
+                "size_bytes",
+            ],
+        )?;
+        let id = req_int("quarantine_items", row, "id")?;
+        if !q_ids.insert(id) {
+            return Err(bad(format!("duplicate quarantine_items.id {id}")));
+        }
+        req_int("quarantine_items", row, "object_id")?;
+        req_str("quarantine_items", row, "original_path")?;
+        req_str("quarantine_items", row, "quarantine_path")?;
+        let method = req_str("quarantine_items", row, "method")?;
+        check_enum(
+            "quarantine_items",
+            "method",
+            method,
+            &["rename", "copy-verify-delete"],
+        )?;
+        let state = req_str("quarantine_items", row, "state")?;
+        check_enum(
+            "quarantine_items",
+            "state",
+            state,
+            &["pending", "held", "abandoned", "restored", "purged"],
+        )?;
+        req_str("quarantine_items", row, "created_at")?;
+        opt_str("quarantine_items", row, "moved_at")?;
+        opt_str("quarantine_items", row, "closed_at")?;
+        opt_str("quarantine_items", row, "attempt_token")?;
+        opt_str("quarantine_items", row, "area_id")?;
+        opt_str("quarantine_items", row, "capture_started_at")?;
+        opt_str("quarantine_items", row, "verified_at")?;
+        opt_str("quarantine_items", row, "destroy_started_at")?;
+        opt_str("quarantine_items", row, "restore_started_at")?;
+        opt_int("quarantine_items", row, "size_bytes")?;
+    }
+
+    // backup_refs
+    let mut b_ids: HashSet<i64> = HashSet::new();
+    for row in rows_of(tables, "backup_refs") {
+        check_cols(
+            "backup_refs",
+            row,
+            &[
+                "id",
+                "object_id",
+                "quarantine_item_id",
+                "repo_common_dir",
+                "ref_name",
+                "sha",
+                "created_at",
+                "state",
+                "closed_at",
+            ],
+        )?;
+        let id = req_int("backup_refs", row, "id")?;
+        if !b_ids.insert(id) {
+            return Err(bad(format!("duplicate backup_refs.id {id}")));
+        }
+        req_int("backup_refs", row, "object_id")?;
+        opt_int("backup_refs", row, "quarantine_item_id")?;
+        req_str("backup_refs", row, "repo_common_dir")?;
+        req_str("backup_refs", row, "ref_name")?;
+        req_str("backup_refs", row, "sha")?;
+        req_str("backup_refs", row, "created_at")?;
+        let state = str_or("backup_refs", row, "state", "held")?;
+        check_enum(
+            "backup_refs",
+            "state",
+            &state,
+            &["held", "restored", "purged"],
+        )?;
+        opt_str("backup_refs", row, "closed_at")?;
+    }
+
+    // clean_claims
+    let mut claim_ids: HashSet<i64> = HashSet::new();
+    for row in rows_of(tables, "clean_claims") {
+        check_cols(
+            "clean_claims",
+            row,
+            &[
+                "object_id",
+                "leader_id",
+                "prior_status",
+                "prior_reason",
+                "session_id",
+                "mode",
+                "backup_ref",
+                "effect_started_at",
+                "created_at",
+            ],
+        )?;
+        let oid = req_int("clean_claims", row, "object_id")?;
+        if !claim_ids.insert(oid) {
+            return Err(bad(format!("duplicate clean_claims.object_id {oid}")));
+        }
+        req_int("clean_claims", row, "leader_id")?;
+        let ps = req_str("clean_claims", row, "prior_status")?;
+        check_enum(
+            "clean_claims",
+            "prior_status",
+            ps,
+            &["active", "ready", "gone"],
+        )?;
+        req_str("clean_claims", row, "prior_reason")?;
+        opt_int("clean_claims", row, "session_id")?;
+        if let Some(mode) = opt_str("clean_claims", row, "mode")? {
+            check_enum(
+                "clean_claims",
+                "mode",
+                mode,
+                &[
+                    "quarantine",
+                    "trash",
+                    "hard",
+                    "archive",
+                    "backup-ref",
+                    "close",
+                ],
+            )?;
+        }
+        opt_str("clean_claims", row, "backup_ref")?;
+        opt_str("clean_claims", row, "effect_started_at")?;
+        req_str("clean_claims", row, "created_at")?;
+    }
+
+    // hook_events
+    let mut he_ids: HashSet<i64> = HashSet::new();
+    let mut delivery_keys: HashSet<&str> = HashSet::new();
+    for row in rows_of(tables, "hook_events") {
+        check_cols(
+            "hook_events",
+            row,
+            &[
+                "id",
+                "session_id",
+                "harness",
+                "event",
+                "outcome",
+                "plugin_version",
+                "received_at",
+                "delivery_key",
+            ],
+        )?;
+        let id = req_int("hook_events", row, "id")?;
+        if !he_ids.insert(id) {
+            return Err(bad(format!("duplicate hook_events.id {id}")));
+        }
+        opt_int("hook_events", row, "session_id")?;
+        req_str("hook_events", row, "harness")?;
+        req_str("hook_events", row, "event")?;
+        let outcome = req_str("hook_events", row, "outcome")?;
+        check_enum(
+            "hook_events",
+            "outcome",
+            outcome,
+            &["ok", "ignored", "error"],
+        )?;
+        opt_str("hook_events", row, "plugin_version")?;
+        req_str("hook_events", row, "received_at")?;
+        if let Some(dk) = opt_str("hook_events", row, "delivery_key")? {
+            if outcome != "ok" {
+                return Err(bad(
+                    "hook_events.delivery_key requires outcome = 'ok'".to_owned()
+                ));
+            }
+            if !delivery_keys.insert(dk) {
+                return Err(bad("duplicate hook_events.delivery_key".to_owned()));
+            }
+        }
+    }
+
+    // action_log
+    let mut act_ids: HashSet<i64> = HashSet::new();
+    for row in rows_of(tables, "action_log") {
+        check_cols(
+            "action_log",
+            row,
+            &[
+                "id",
+                "ts",
+                "action",
+                "object_id",
+                "session_id",
+                "harness",
+                "trust",
+                "hostname",
+                "machine_id",
+                "os_user",
+                "brot_version",
+                "detail",
+            ],
+        )?;
+        let id = req_int("action_log", row, "id")?;
+        if !act_ids.insert(id) {
+            return Err(bad(format!("duplicate action_log.id {id}")));
+        }
+        req_str("action_log", row, "ts")?;
+        let action = req_str("action_log", row, "action")?;
+        check_enum("action_log", "action", action, ACTIONS)?;
+        opt_int("action_log", row, "object_id")?;
+        opt_int("action_log", row, "session_id")?;
+        opt_str("action_log", row, "harness")?;
+        req_str("action_log", row, "trust")?;
+        req_str("action_log", row, "hostname")?;
+        req_str("action_log", row, "machine_id")?;
+        req_str("action_log", row, "os_user")?;
+        req_str("action_log", row, "brot_version")?;
+        str_or("action_log", row, "detail", "{}")?;
+    }
+
+    Ok(())
 }
 
 fn raise_table_floor(tables: &mut Tables, table: &str, floor: i64) {
@@ -1005,70 +1708,31 @@ fn raise_table_floor(tables: &mut Tables, table: &str, floor: i64) {
     }
 }
 
-/// Apply the v13 PR locator canonicalization and safe duplicate merge in place
+/// Apply the v14 PR locator canonicalization and safe duplicate merge in place
 /// on an exported [`Tables`] map (used by `db import` before `import_tables`).
-/// Validates structural primary-key and link-column integrity before mutating.
-/// Idempotent: already-canonical tables are returned unchanged.
+/// Validates full schema row integrity before mutating. Idempotent:
+/// already-canonical tables with explicit `lifetime` are returned unchanged.
 ///
 /// # Errors
-/// `BROT201` for malformed or duplicate primary keys / link columns; `BROT101`
-/// on `revision` overflow.
-#[expect(clippy::too_many_lines, reason = "full v13 rekey and merge parity")]
-pub fn rekey_v13_tables(tables: &mut Tables) -> Result<RekeyV13Report, BrotError> {
-    let bad = |what: String| {
-        BrotError::new(
-            ErrorCode::Usage,
-            format!("the import file's rows do not fit the schema: {what}"),
-        )
-    };
+/// `BROT201` for malformed rows, wrong JSON types, duplicate primary keys,
+/// self-links, or invalid `hook_events.delivery_key`; `BROT101` on `revision`
+/// overflow.
+#[expect(clippy::too_many_lines, reason = "full v14 rekey and merge parity")]
+pub fn rekey_v14_tables(tables: &mut Tables) -> Result<RekeyV14Report, BrotError> {
+    validate_import_tables(tables)?;
 
-    // Pre-validate structural PKs and link columns before any mutation so
-    // malformed exports fail cleanly instead of silently losing rows (F05).
-    let mut seen_object_ids: HashSet<i64> = HashSet::new();
-    for row in rows_of(tables, "objects") {
-        let id = int(row, "id")
-            .ok_or_else(|| bad("objects.id is missing or not an integer".to_owned()))?;
-        if !seen_object_ids.insert(id) {
-            return Err(bad(format!("duplicate objects.id {id}")));
-        }
-    }
-    let mut seen_blocker_ids: HashSet<i64> = HashSet::new();
-    for row in rows_of(tables, "blockers") {
-        let id = int(row, "id")
-            .ok_or_else(|| bad("blockers.id is missing or not an integer".to_owned()))?;
-        if !seen_blocker_ids.insert(id) {
-            return Err(bad(format!("duplicate blockers.id {id}")));
-        }
-        if int(row, "object_id").is_none() {
-            return Err(bad(format!(
-                "blockers.object_id on blocker {id} is missing or not an integer"
-            )));
-        }
-    }
-    for row in rows_of(tables, "object_links") {
-        if int(row, "src").is_none() || int(row, "dst").is_none() {
-            return Err(bad(
-                "object_links.src or object_links.dst is missing or not an integer".to_owned(),
-            ));
-        }
-    }
-
-    // Backfill legacy (pre-v13) terminal/quarantined object rows lacking
-    // `lifetime`, matching migration 13 SQL (`UPDATE objects SET lifetime = 1`).
+    // Backfill legacy (pre-v14) object rows lacking `lifetime` to 1, matching
+    // migration 14 SQL (`UPDATE objects SET lifetime = 1;`) so pre-upgrade
+    // revived objects never coalesce into pre-clean historical registrations (MA05).
     if let Some(objects) = tables.get_mut("objects") {
         for row in objects {
-            if !row.contains_key("lifetime")
-                && matches!(
-                    text(row, "status"),
-                    Some("cleaned" | "gone" | "quarantined")
-                )
-            {
+            if !row.contains_key("lifetime") {
                 row.insert("lifetime".to_owned(), Value::from(1_i64));
             }
         }
     }
 
-    let mut report = RekeyV13Report::default();
+    let mut report = RekeyV14Report::default();
 
     // Collect object IDs unsafe to merge automatically.
     let mut protected: HashSet<i64> = HashSet::new();
@@ -1098,7 +1762,7 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> Result<RekeyV13Report, BrotError
         }
     }
 
-    // Group `pr` objects by their canonical v13 key.
+    // Group `pr` objects by their canonical v14 key.
     let mut groups: BTreeMap<String, (String, Vec<usize>)> = BTreeMap::new();
     for (idx, row) in rows_of(tables, "objects").iter().enumerate() {
         if text(row, "type") != Some("pr") {
@@ -1111,10 +1775,10 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> Result<RekeyV13Report, BrotError
         ) else {
             continue;
         };
-        let Some(canon_url) = pr_url_from_row_v13(key, json) else {
+        let Some(canon_url) = pr_url_from_row_v14(key, json) else {
             continue;
         };
-        let (canon_key, _) = pr_locator_pair_v13(&canon_url);
+        let (canon_key, _) = pr_locator_pair_v14(&canon_url);
         groups
             .entry(canon_key)
             .or_insert_with(|| (canon_url, Vec::new()))
@@ -1124,6 +1788,7 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> Result<RekeyV13Report, BrotError
 
     let has_collisions = groups.values().any(|(_, idxs)| idxs.len() > 1);
     let mut validated_objects: HashSet<i64> = HashSet::new();
+    let mut latest_clean_hooks: HashMap<i64, i64> = HashMap::new();
     if has_collisions {
         for r in rows_of(tables, "registrations") {
             if matches!(
@@ -1140,6 +1805,14 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> Result<RekeyV13Report, BrotError
             {
                 validated_objects.insert(oid);
             }
+            if text(a, "action") == Some("clean-hook")
+                && let (Some(oid), Some(aid)) = (int(a, "object_id"), int(a, "id"))
+            {
+                latest_clean_hooks
+                    .entry(oid)
+                    .and_modify(|cur| *cur = (*cur).max(aid))
+                    .or_insert(aid);
+            }
         }
     }
 
@@ -1149,7 +1822,7 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> Result<RekeyV13Report, BrotError
 
     if let Some(objects) = tables.get("objects") {
         for (canon_key, (canon_url, mut indices)) in groups {
-            let (_, canon_json) = pr_locator_pair_v13(&canon_url);
+            let (_, canon_json) = pr_locator_pair_v14(&canon_url);
             if indices.len() == 1 {
                 let idx = indices[0];
                 let row = &objects[idx];
@@ -1172,7 +1845,7 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> Result<RekeyV13Report, BrotError
             }
             let members: Option<Vec<PrMergeMember>> = indices
                 .iter()
-                .map(|&i| member_from_row(&objects[i], &validated_objects))
+                .map(|&i| member_from_row(&objects[i], &validated_objects, &latest_clean_hooks))
                 .collect();
             let Some(members) = members else {
                 report.skipped_collisions += 1;
@@ -1252,8 +1925,11 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> Result<RekeyV13Report, BrotError
             });
         }
 
+        // Order-preserving remapping & deduplication matching `rekey_v14_sqlite`
+        // (MI02): keeps earliest occurrence slot and minimum `created_at`.
         if let Some(links) = tables.get_mut("object_links") {
-            let mut dedup: BTreeMap<(i64, i64, String), Row> = BTreeMap::new();
+            let mut out: Vec<Row> = Vec::with_capacity(links.len());
+            let mut pos_by_key: HashMap<(i64, i64, String), usize> = HashMap::new();
             for mut row in std::mem::take(links) {
                 let (Some(src), Some(dst)) = (int(&row, "src"), int(&row, "dst")) else {
                     continue;
@@ -1267,22 +1943,25 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> Result<RekeyV13Report, BrotError
                 row.insert("dst".to_owned(), Value::from(new_dst));
                 let kind = text(&row, "kind").unwrap_or("depends_on").to_owned();
                 let key = (new_src, new_dst, kind);
-                match dedup.get(&key) {
-                    Some(existing)
-                        if text(existing, "created_at").unwrap_or("")
-                            <= text(&row, "created_at").unwrap_or("") => {}
-                    _ => {
-                        dedup.insert(key, row);
+                if let Some(&idx) = pos_by_key.get(&key) {
+                    let cur_ts = text(&out[idx], "created_at").unwrap_or("");
+                    let new_ts = text(&row, "created_at").unwrap_or("");
+                    if new_ts < cur_ts {
+                        out[idx].insert("created_at".to_owned(), Value::String(new_ts.to_owned()));
                     }
+                } else {
+                    pos_by_key.insert(key, out.len());
+                    out.push(row);
                 }
             }
-            *links = dedup.into_values().collect();
+            *links = out;
         }
 
-        // Compute which winners still have open blockers after repointing & self-drop.
+        // Compute which winners still have open blockers after repointing &
+        // self-drop; treat omitted `blockers.state` as `"open"` (schema DEFAULT, MI01).
         let winners_with_open_blockers: HashSet<i64> = rows_of(tables, "blockers")
             .iter()
-            .filter(|b| text(b, "state") == Some("open"))
+            .filter(|b| text(b, "state").unwrap_or("open") == "open")
             .filter_map(|b| int(b, "object_id"))
             .collect();
 
@@ -1291,7 +1970,7 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> Result<RekeyV13Report, BrotError
         let mut unsatisfied_winners: HashSet<i64> = HashSet::new();
         for (winner_id, (canon_key, canon_json, members)) in winner_merges {
             let merged =
-                merge_pr_members_v13(&members, winners_with_open_blockers.contains(&winner_id))?;
+                merge_pr_members_v14(&members, winners_with_open_blockers.contains(&winner_id))?;
             if !winner_satisfies_object_cleaned(&merged) {
                 unsatisfied_winners.insert(winner_id);
             }
@@ -1365,6 +2044,9 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> Result<RekeyV13Report, BrotError
         // Reopen any previously `satisfied` `object-cleaned` blocker targeting
         // a merged winner whose final state no longer cleanly satisfies it, and
         // flip `active`/`ready` dependents back to `blocked` (F03).
+        // Conservative vs runtime `evaluate`: if a merged winner is `cleaned`
+        // with `close_verified = 'unverified'`, reopening ensures dependents are
+        // not cleaned until background verification confirms the close (n5).
         if !unsatisfied_winners.is_empty() {
             let mut reopened_owners: HashSet<i64> = HashSet::new();
             if let Some(blockers) = tables.get_mut("blockers") {
@@ -1414,12 +2096,12 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> Result<RekeyV13Report, BrotError
         }
     }
 
-    // Rewrite `pr-merged-or-closed` blocker references to canonical v13 URLs.
+    // Rewrite `pr-merged-or-closed` blocker references to canonical v14 URLs.
     if let Some(blockers) = tables.get_mut("blockers") {
         for row in blockers {
             if text(row, "condition") == Some("pr-merged-or-closed")
                 && let Some(ref_str) = text(row, "reference")
-                && let Some(canon) = canonical_pr_url_v13(ref_str)
+                && let Some(canon) = canonical_pr_url_v14(ref_str)
                 && canon != ref_str
             {
                 row.insert("reference".to_owned(), Value::String(canon));
@@ -1773,5 +2455,126 @@ mod tests {
             p.kept,
             [(crate::model::ObjectId(2), KeepReason::ChangedDuringPrune)]
         );
+    }
+
+    fn member(id: i64, status: &str) -> PrMergeMember {
+        PrMergeMember {
+            id,
+            status: status.to_owned(),
+            orphaned: false,
+            needs_validation: true,
+            status_checked_at: "2026-11-01T00:00:00.000Z".to_owned(),
+            status_reason: format!("reason-{id}"),
+            created_at: "2026-11-01T00:00:00.000Z".to_owned(),
+            updated_at: "2026-11-01T00:00:00.000Z".to_owned(),
+            close_verified: None,
+            close_rule: None,
+            close_prior_status: None,
+            close_bypass: false,
+            revision: 0,
+            lifetime: 1,
+            has_validation_evidence: false,
+            latest_clean_hook_id: None,
+        }
+    }
+
+    #[test]
+    fn merge_pr_members_v14_strict_b02_validation_and_live_lifetime() {
+        // B02: Terminal alias with affirmative human validation evidence MUST NOT
+        // clear `needs_validation` on a live hook-only alias, in either ID order.
+        let live_hook = member(1, "active");
+        let mut term_human = member(2, "cleaned");
+        term_human.needs_validation = false;
+        term_human.has_validation_evidence = true;
+        term_human.lifetime = 5;
+
+        for pair in [
+            vec![live_hook.clone(), term_human.clone()],
+            vec![term_human.clone(), live_hook.clone()],
+        ] {
+            let merged = merge_pr_members_v14(&pair, false).unwrap();
+            assert_eq!(merged.status, "active");
+            assert!(
+                merged.needs_validation,
+                "terminal validation evidence must not clear live needs_validation"
+            );
+            // n3: live winner takes max lifetime of live/keep members only (1, not 5).
+            assert_eq!(merged.lifetime, 1);
+            assert_eq!(merged.revision, 1);
+        }
+
+        // B02: Live member with `needs_validation = false` but NO affirmative
+        // validation evidence also stays `needs_validation = true`.
+        let mut live_no_evidence = member(3, "active");
+        live_no_evidence.needs_validation = false;
+        live_no_evidence.has_validation_evidence = false;
+        let merged_no_ev =
+            merge_pr_members_v14(&[live_no_evidence, live_hook.clone()], false).unwrap();
+        assert!(merged_no_ev.needs_validation);
+
+        // Live/keep member WITH affirmative validation evidence and
+        // `needs_validation = false` DOES clear `needs_validation`.
+        let mut keep_validated = member(4, "keep");
+        keep_validated.needs_validation = false;
+        keep_validated.has_validation_evidence = true;
+        keep_validated.lifetime = 2;
+        let merged_keep =
+            merge_pr_members_v14(&[live_hook, keep_validated, term_human], true).unwrap();
+        assert_eq!(merged_keep.status, "keep");
+        assert!(!merged_keep.needs_validation);
+        assert_eq!(merged_keep.lifetime, 2, "max over live/keep members only");
+    }
+
+    #[test]
+    fn merge_pr_members_v14_terminal_ranking_and_unverified_clean_hook_coherence() {
+        // n4: verified `cleaned` > `gone` > unverified `cleaned`.
+        let mut unverified = member(1, "cleaned");
+        unverified.close_verified = Some("unverified".to_owned());
+        unverified.close_rule = Some("X201".to_owned());
+        unverified.status_checked_at = "2026-11-05T00:00:00.000Z".to_owned();
+        unverified.latest_clean_hook_id = Some(99);
+
+        let mut gone = member(2, "gone");
+        gone.status_checked_at = "2026-11-04T00:00:00.000Z".to_owned();
+
+        let mut verified = member(3, "cleaned");
+        verified.close_verified = Some("verified".to_owned());
+        verified.close_rule = Some("X202".to_owned());
+        verified.status_checked_at = "2026-11-01T00:00:00.000Z".to_owned();
+
+        let m_all =
+            merge_pr_members_v14(&[unverified.clone(), gone.clone(), verified], false).unwrap();
+        assert_eq!(m_all.status, "cleaned");
+        assert_eq!(m_all.close_verified.as_deref(), Some("verified"));
+        assert!(winner_satisfies_object_cleaned(&m_all));
+
+        let m_gone_vs_unv = merge_pr_members_v14(&[unverified.clone(), gone], false).unwrap();
+        assert_eq!(m_gone_vs_unv.status, "gone");
+        assert!(!winner_satisfies_object_cleaned(&m_gone_vs_unv));
+
+        // MA01: Between two unverified closes, the member with the HIGHEST
+        // `latest_clean_hook_id` wins EVEN IF the other member has a newer
+        // `status_checked_at`/`updated_at`, so `reconcile::latest_clean_hook`
+        // consumes the exact same close record's metadata.
+        let mut unv_a = member(10, "cleaned");
+        unv_a.close_verified = Some("unverified".to_owned());
+        unv_a.close_rule = Some("X201".to_owned());
+        unv_a.close_prior_status = Some("active".to_owned());
+        unv_a.status_checked_at = "2026-11-09T00:00:00.000Z".to_owned();
+        unv_a.updated_at = "2026-11-09T00:00:00.000Z".to_owned();
+        unv_a.latest_clean_hook_id = Some(5);
+
+        let mut unv_b = member(11, "cleaned");
+        unv_b.close_verified = Some("unverified".to_owned());
+        unv_b.close_rule = Some("X202".to_owned());
+        unv_b.close_prior_status = Some("blocked".to_owned());
+        unv_b.status_checked_at = "2026-11-02T00:00:00.000Z".to_owned();
+        unv_b.updated_at = "2026-11-02T00:00:00.000Z".to_owned();
+        unv_b.latest_clean_hook_id = Some(8);
+
+        let m_unv = merge_pr_members_v14(&[unv_a, unv_b], false).unwrap();
+        assert_eq!(m_unv.close_rule.as_deref(), Some("X202"));
+        assert_eq!(m_unv.close_prior_status.as_deref(), Some("blocked"));
+        assert_eq!(m_unv.status_checked_at, "2026-11-02T00:00:00.000Z");
     }
 }

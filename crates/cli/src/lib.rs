@@ -14,6 +14,7 @@ mod quarantine;
 mod reconcile;
 pub mod render;
 mod rule;
+mod skill;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -46,6 +47,8 @@ pub const CAPABILITIES: &[&str] = &[
     "auto-close-capture",
     "reconcile",
     "ignored-nested-repositories",
+    "cli-skill-guide",
+    "skill-setup",
 ];
 
 /// Build facts compiled into the binary by the facade's `build.rs`.
@@ -139,6 +142,8 @@ pub struct CallEnv {
     pub borg1_session_id: Option<String>,
     /// `PI_SESSION_ID`.
     pub pi_session_id: Option<String>,
+    /// `DSH_SESSION_ID`.
+    pub dsh_session_id: Option<String>,
     /// Whether stdin is a terminal.
     pub stdin_tty: bool,
     /// Whether stderr is a terminal (used by `delete.auto-purge = "notify"`, P29).
@@ -241,6 +246,8 @@ pub struct Runtime<'a> {
     pub database_facts: &'a dyn Fn() -> DatabaseFacts,
     /// The harnesses' own configuration, read-only (`doctor`, design §10.5).
     pub harness_config: &'a dyn bitrot_sanitation_core::ports::HarnessConfigPort,
+    /// Harness skill/hook installation port (`brot skill status|install|uninstall`).
+    pub skill_install: &'a dyn bitrot_sanitation_core::skill::install::SkillInstallPort,
     /// The clean pipeline's ports (design §9).
     pub clean: &'a bitrot_sanitation_core::ports::CleanPorts<'a>,
     /// Shows a question on stderr and reads a yes or no from the terminal
@@ -379,6 +386,9 @@ pub enum CliError {
         /// The exit status, when it is not `error`'s own (1 when some of
         /// several items failed).
         exit: Option<u8>,
+        /// Emit the failure summary on stderr when stdout omits failed items
+        /// (e.g. partial-failure `brot skill` batches under `-o name`, R6.3).
+        emit_stderr: bool,
     },
 }
 
@@ -471,12 +481,17 @@ where
         antigravity_conversation_id: rt.env.antigravity_conversation_id.clone(),
         borg1_session_id: rt.env.borg1_session_id.clone(),
         pi_session_id: rt.env.pi_session_id.clone(),
+        dsh_session_id: rt.env.dsh_session_id.clone(),
         stdin_tty: rt.env.stdin_tty,
         as_human: g.as_human,
         on_behalf_of: g.on_behalf_of.clone(),
     })
     .map_err(fail)?;
     let explicit = g.config.as_deref().or(rt.env.brot_config.as_deref());
+    if let Command::Skill(s) = &command {
+        let rendered = skill::run(s, rt, &caller, explicit, g.no_input).map_err(fail)?;
+        return finish(&rendered, format, out);
+    }
     let config = (rt.load_config)(explicit, rt.env.cwd.as_deref()).map_err(fail)?;
     if let Command::Config(c) = &command {
         let rendered = config::run(c, &config);
@@ -689,6 +704,7 @@ fn auto_purge_eligibility(command: &Command) -> (bool, bool) {
         | Command::Reconcile(_)
         | Command::Config(_)
         | Command::Rule(_)
+        | Command::Skill(_)
         | Command::Hook(_)
         | Command::Db(commands::DbCmd::Export { .. } | commands::DbCmd::Import { .. })
         | Command::Object(commands::ObjectCmd::Restore { .. }) => (false, false),
@@ -778,6 +794,8 @@ fn finish(
             error,
             format,
             exit: status,
+            emit_stderr: format == OutputFormat::Name
+                && matches!(result, render::Rendered::SkillMutation(_)),
         }),
         None => Ok(()),
     }
@@ -1078,7 +1096,7 @@ mod tests {
         version: "0.1.0",
         commit: "abc1234",
         built: "2026-11-13T00:00:00Z",
-        schema_version: 10,
+        schema_version: 13,
         capabilities: CAPABILITIES,
     };
 
@@ -1106,7 +1124,7 @@ mod tests {
         let (_, json) = run_str(&["brot", "--version", "-o", "json"]);
         assert_eq!(
             json,
-            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":10,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\",\"rule-registry\",\"custom-rules\",\"auto-close-capture\",\"reconcile\",\"ignored-nested-repositories\"]}\n"
+            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":13,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\",\"rule-registry\",\"custom-rules\",\"auto-close-capture\",\"reconcile\",\"ignored-nested-repositories\",\"cli-skill-guide\",\"skill-setup\"]}\n"
         );
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         insta::assert_json_snapshot!("version_json", value);

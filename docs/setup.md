@@ -2,7 +2,26 @@
 
 `brot` is modular: you always install the **`brot` CLI**, and then choose how deeply to connect it to your coding agents—**hooks + skill**, **hooks only**, **skill only**, or **CLI only**.
 
-`brot` never edits harness configuration files. All plugin manifests, hook declarations, and the `brot` skill live in the companion repository [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill).
+The agent workflow guide ships directly inside the `brot` binary (`brot skill view` and `brot skill list`), so upgrading `brot` automatically keeps agent instructions in sync. You can connect your harnesses either via **one-command CLI setup** (`brot skill install` — writes thin `SKILL.md` stubs and direct JSON/JS hooks where no plugin or discovered non-plugin hook already covers that harness, leaving Muse hooks to Muse's native plugin manager, Borg One hooks to `~/.borg1/config.toml`, Pi extensions to `pi install` / `~/.pi/agent/extensions/`, and DeepSeek Harness Cordis plugins to `dsh plugin` / `~/.dsh/cordis.patch.yml`) or via the **companion plugin marketplace** ([`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill)). `brot doctor` and `brot hook` remain strictly read-only on harness config files; `brot skill install` skips detected user/project plugins and symlinked Mode C stubs, refuses conflicts (`BROT503`) on foreign `SKILL.md` files, foreign OpenCode `brot.js`, or foreign Antigravity `"brot"` groups unless `--force` is passed, and always preserves customized Claude Code / Codex hooks even with `--force`; `brot skill uninstall` removes CLI-owned stubs and exact canonical hook handlers (preview with `--dry-run` before switching modes).
+
+### Quick CLI setup (`brot skill install`)
+
+```sh
+brot skill status                        # inspect plugin vs. direct skill and hook status
+brot skill install --dry-run             # preview changes without writing anything
+brot skill install                       # install thin skill stubs + direct hooks (skips plugin-managed harnesses)
+brot skill install --harness opencode    # target a single harness
+brot skill install --skill-only          # install thin skill stubs only (no hooks)
+brot skill uninstall                     # remove CLI-owned stubs and exact CLI-owned hooks (leaves plugins/symlinks untouched)
+```
+
+Agents with only the CLI installed can read the same progressive-disclosure guide directly:
+
+```sh
+brot skill view                      # Layer 1 overview + live policy/DB/hook snapshot
+brot skill list                      # list Layer 2 topic slugs
+brot skill view cleanup              # drill into one static topic module
+```
 
 ---
 
@@ -124,13 +143,33 @@ ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.pi/agent/skills
 ```
 
 (Or install the Pi package directly with `pi install "$PWD/bitrot-sanitation-skill/plugins/brot"`.)
+
+### DeepSeek Harness (`dsh`)
+
+Install the Cordis plugin globally across all profiles (via `${DSH_HOME:-~/.dsh}/cordis.patch.yml`, or into one profile with `dsh plugin --profile <name> add ./bitrot-sanitation-skill/plugins/brot/deepseek-harness`) and symlink the skill into `${DSH_HOME:-~/.dsh}/skills/brot` (or `~/.agents/skills/brot`):
+
+```sh
+git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
+DSH_HOME_DIR="${DSH_HOME:-$HOME/.dsh}"
+mkdir -p "$DSH_HOME_DIR/skills"
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" "$DSH_HOME_DIR/skills/brot"
+```
+
+Then add this entry to `"$DSH_HOME_DIR/cordis.patch.yml"` (default `~/.dsh/cordis.patch.yml`, creating it if absent; if it already contains a list, append the `- insert:` block):
+
+```yaml
+- insert:
+    - id: brot
+      name: /absolute/path/to/bitrot-sanitation-skill/plugins/brot/deepseek-harness/brot.mjs
+```
+
 See [`bitrot-sanitation-skill`'s README](https://github.com/smorinlabs/bitrot-sanitation-skill#readme) for harness-specific upgrade and uninstall commands.
 
 ---
 
 ## Mode B: Hooks Only (No Skill)
 
-Use this mode if you want automatic object tracking, session-start reminders, optional `[guard]` raw-delete interception—and, on Claude Code, Codex, Muse, OpenCode, Borg One, and Pi, post-compaction reminders (plus subagent lineage on harnesses with built-in subagents; Antigravity does not expose `PostCompact` or dedicated subagent hook events)—without loading the `brot` skill into your agent's instructions.
+Use this mode if you want automatic object tracking, session-start reminders, optional `[guard]` raw-delete interception—and, on Claude Code, Codex, Muse, OpenCode, Borg One, Pi, and DeepSeek Harness, post-compaction reminders (plus subagent lineage on harnesses with built-in subagents; Antigravity does not expose `PostCompact` or dedicated subagent hook events)—without loading the `brot` skill into your agent's instructions.
 
 Every hook command below uses the exact form recognized by `brot doctor` and fails open (exits `0`) if `brot` is missing from `PATH`. See [`hook-contract.md`](hook-contract.md) for the complete event and payload contract.
 
@@ -163,7 +202,7 @@ Merge this `hooks` block into `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|ExitWorktree",
         "hooks": [
           {
             "type": "command",
@@ -174,7 +213,7 @@ Merge this `hooks` block into `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/
     ],
     "PostToolUse": [
       {
-        "matcher": "Bash|Write",
+        "matcher": "Bash|Write|EnterWorktree|ExitWorktree",
         "hooks": [
           {
             "type": "command",
@@ -185,7 +224,7 @@ Merge this `hooks` block into `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/
     ],
     "PostToolUseFailure": [
       {
-        "matcher": "Bash|Write",
+        "matcher": "Bash|Write|EnterWorktree|ExitWorktree",
         "hooks": [
           {
             "type": "command",
@@ -257,7 +296,7 @@ Merge this `hooks` block into `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|apply_patch|mcp__codex_apps__github_update_pull_request",
         "hooks": [
           {
             "type": "command",
@@ -268,6 +307,7 @@ Merge this `hooks` block into `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`
     ],
     "PostToolUse": [
       {
+        "matcher": "Bash|apply_patch|mcp__codex_apps__github_create_pull_request|mcp__codex_apps__github_update_pull_request",
         "hooks": [
           {
             "type": "command",
@@ -415,6 +455,16 @@ format = "claude"
 command = "if command -v brot >/dev/null 2>&1; then brot hook borg1 post-tool-use; fi"
 ```
 
+### DeepSeek Harness (`dsh`)
+
+DeepSeek Harness separates Cordis plugins from skills naturally. Add only the plugin entry in `${DSH_HOME:-~/.dsh}/cordis.patch.yml` (or run `dsh plugin --profile <name> add ./bitrot-sanitation-skill/plugins/brot/deepseek-harness`) and skip the `${DSH_HOME:-~/.dsh}/skills/brot` symlink:
+
+```yaml
+- insert:
+    - id: brot
+      name: /absolute/path/to/bitrot-sanitation-skill/plugins/brot/deepseek-harness/brot.mjs
+```
+
 > **Tip:** In hooks-only mode, hook-registered objects start with `needs_validation` because hooks carry lower trust than explicit calls. Run `brot object validate <id>` before cleaning them, or `brot object validate <id> --keep` to pin an object you want to retain (pinned objects are refused by `brot object clean`).
 
 ---
@@ -428,9 +478,14 @@ Clone [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitro
 ```sh
 git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
 
-# Shared agent skills directory (Antigravity, Codex, OpenCode v2.5.1+, Pi, and tools reading ~/.agents/skills)
+# Shared agent skills directory (Antigravity, Codex, OpenCode v2.5.1+, Pi, DeepSeek Harness, and tools reading ~/.agents/skills)
 mkdir -p ~/.agents/skills
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.agents/skills/brot
+
+# DeepSeek Harness (dsh-specific skills directory)
+DSH_HOME_DIR="${DSH_HOME:-$HOME/.dsh}"
+mkdir -p "$DSH_HOME_DIR/skills"
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" "$DSH_HOME_DIR/skills/brot"
 
 # Claude Code
 mkdir -p ~/.claude/skills
@@ -489,7 +544,7 @@ brot session list
 
 Under `registrations:`, find the `agent` row and its `brot` session ID, such as `ses_7`. Find the same ID in `brot session list`. The next two columns must match the harness and session ID of the conversation that ran the command. For example, in Codex, expect `codex` and the current thread ID. The `[not verifiable]` message is expected for a custom object.
 
-If the registration has no session ID or points to another session, check which variable reaches the agent's shell. `BROT_SESSION` takes precedence over `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `BORG1_SESSION_ID`, and `PI_SESSION_ID`.
+If the registration has no session ID or points to another session, check which variable reaches the agent's shell. `BROT_SESSION` takes precedence over `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `BORG1_SESSION_ID`, `PI_SESSION_ID`, and `DSH_SESSION_ID`.
 
 ### Check configuration
 
