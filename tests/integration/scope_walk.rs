@@ -142,7 +142,7 @@ proptest! {
     #[test]
     fn both_stores_return_the_same_scope(g in graph()) {
         let memory = InMemoryStore::new();
-        let sqlite = SqliteStore::open(&support::fresh_db("scope-prop")).unwrap();
+        let sqlite = SqliteStore::open(&support::fresh_migrated_db("scope-prop")).unwrap();
         seed(&memory, &g);
         seed(&sqlite, &g);
         for i in 0..g.sessions {

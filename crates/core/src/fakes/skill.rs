@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use crate::error::{BrotError, ErrorCode};
 use crate::harness_config::HookConfig;
 use crate::model::Harness;
-use crate::ports::HarnessConfigPort;
+use crate::ports::{HarnessConfigPort, SignalPort};
 use crate::skill::install::{ExpectedPrior, FileState, HarnessTargetPaths, SkillInstallPort};
 
 /// In-memory fake harness filesystem for testing `brot skill` status, install,
@@ -123,6 +123,11 @@ impl SkillInstallPort for FakeSkillInstall {
                     Some(PathBuf::from("/repo/.agents/hooks.json")),
                     None,
                 ),
+                Harness::Borg1 => (
+                    Some(PathBuf::from("/repo/.agents/skills/brot/SKILL.md")),
+                    None,
+                    Some("Borg One hooks live in config.toml".to_owned()),
+                ),
                 Harness::Other => (None, None, Some("unsupported harness".to_owned())),
             };
             return HarnessTargetPaths {
@@ -158,6 +163,11 @@ impl SkillInstallPort for FakeSkillInstall {
                 Some(PathBuf::from("/home/.agents/skills/brot/SKILL.md")),
                 Some(PathBuf::from("/home/.gemini/config/hooks.json")),
                 None,
+            ),
+            Harness::Borg1 => (
+                Some(PathBuf::from("/home/.agents/skills/brot/SKILL.md")),
+                None,
+                Some("Borg One hooks live in config.toml".to_owned()),
             ),
             Harness::Other => (None, None, Some("unsupported harness".to_owned())),
         };
@@ -204,7 +214,11 @@ impl SkillInstallPort for FakeSkillInstall {
         expected: &ExpectedPrior,
         content: &str,
         _is_settings_json: bool,
+        signals: &dyn SignalPort,
     ) -> Result<(), BrotError> {
+        if let Some(sig) = signals.pending() {
+            return Err(BrotError::new(sig, "interrupted by signal"));
+        }
         if self
             .fail_writes
             .lock()
@@ -238,7 +252,15 @@ impl SkillInstallPort for FakeSkillInstall {
         Ok(())
     }
 
-    fn commit_remove(&self, path: &Path, expected: &ExpectedPrior) -> Result<(), BrotError> {
+    fn commit_remove(
+        &self,
+        path: &Path,
+        expected: &ExpectedPrior,
+        signals: &dyn SignalPort,
+    ) -> Result<(), BrotError> {
+        if let Some(sig) = signals.pending() {
+            return Err(BrotError::new(sig, "interrupted by signal"));
+        }
         let mut files = self.files.lock().expect("fake skill lock");
         let current = files.get(path).cloned().unwrap_or(FileState::Missing);
         match (expected, current) {

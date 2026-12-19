@@ -15,10 +15,10 @@ use serde_json::Value;
 
 use crate::error::{BrotError, ErrorCode};
 use crate::rules::{
-    self, CaptureRuleAction, CustomCaptureRule, CustomGuardAction, CustomGuardRule,
-    CustomGuardTarget, CustomLocatorSource, GuardRuleAction, MAX_CUSTOM_FLAGS,
-    MAX_CUSTOM_PREFIX_TOKENS, MAX_CUSTOM_RULES, MAX_CUSTOM_TEXT_BYTES, MAX_CUSTOM_TOKEN_BYTES,
-    RuleDefault, RuleFamily,
+    self, CaptureRuleAction, CloseRuleAction, CustomCaptureRule, CustomCloseRule,
+    CustomGuardAction, CustomGuardRule, CustomGuardTarget, CustomLocatorSource, GuardRuleAction,
+    MAX_CUSTOM_FLAGS, MAX_CUSTOM_PREFIX_TOKENS, MAX_CUSTOM_RULES, MAX_CUSTOM_TEXT_BYTES,
+    MAX_CUSTOM_TOKEN_BYTES, RuleDefault, RuleFamily,
 };
 
 /// Where a configuration table came from, lowest precedence first.
@@ -632,12 +632,14 @@ impl GuardConfig {
     /// (`guard.custom.<name>`), config key (`custom.<name>`), or short `<name>`.
     #[must_use]
     pub fn find_custom_rule(&self, key_or_code: &str) -> Option<&CustomGuardRule> {
-        self.custom_rules.iter().find(|r| {
-            r.code.eq_ignore_ascii_case(key_or_code)
-                || r.id == key_or_code
-                || r.config_key == key_or_code
-                || r.name == key_or_code
-        })
+        self.custom_rules
+            .iter()
+            .find(|r| r.code.eq_ignore_ascii_case(key_or_code))
+            .or_else(|| {
+                self.custom_rules.iter().find(|r| {
+                    r.id == key_or_code || r.config_key == key_or_code || r.name == key_or_code
+                })
+            })
     }
 
     /// Effective action for a user-defined guard rule identified by code, ID,
@@ -843,12 +845,14 @@ impl RecognizeConfig {
     /// (`capture.custom.<name>`), config key (`custom.<name>`), or short `<name>`.
     #[must_use]
     pub fn find_custom_rule(&self, key_or_code: &str) -> Option<&CustomCaptureRule> {
-        self.custom_rules.iter().find(|r| {
-            r.code.eq_ignore_ascii_case(key_or_code)
-                || r.id == key_or_code
-                || r.config_key == key_or_code
-                || r.name == key_or_code
-        })
+        self.custom_rules
+            .iter()
+            .find(|r| r.code.eq_ignore_ascii_case(key_or_code))
+            .or_else(|| {
+                self.custom_rules.iter().find(|r| {
+                    r.id == key_or_code || r.config_key == key_or_code || r.name == key_or_code
+                })
+            })
     }
 
     /// Effective action for a user-defined capture rule.
@@ -890,6 +894,275 @@ impl RecognizeConfig {
     }
 }
 
+/// `[close]` (post-tool non-blocking auto-close capture).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseConfig {
+    /// Master switch (`close.enabled`; default `true`). When `false`, all
+    /// auto-close capture rules are turned off.
+    pub enabled: bool,
+    /// Per-rule auto-close overrides (`[close.rules]`).
+    pub rules: BTreeMap<String, CloseRuleAction>,
+    /// User-defined post-tool auto-close rules (`[[close.custom-rules]]`).
+    pub custom_rules: Vec<CustomCloseRule>,
+}
+
+impl Default for CloseConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            rules: BTreeMap::new(),
+            custom_rules: Vec::new(),
+        }
+    }
+}
+
+impl CloseConfig {
+    /// Whether any auto-close rule can fire under this configuration.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        rules::rules_in_family(RuleFamily::Close)
+            .any(|r| self.effective_rule(r.config_key) == CloseRuleAction::On)
+            || self
+                .custom_rules
+                .iter()
+                .any(|r| self.effective_custom_rule(&r.config_key) == CloseRuleAction::On)
+    }
+
+    /// Find a user-defined close rule by code (`UX101`), full ID
+    /// (`close.custom.<name>`), config key (`custom.<name>`), or short `<name>`.
+    #[must_use]
+    pub fn find_custom_rule(&self, key_or_code: &str) -> Option<&CustomCloseRule> {
+        self.custom_rules
+            .iter()
+            .find(|r| r.code.eq_ignore_ascii_case(key_or_code))
+            .or_else(|| {
+                self.custom_rules.iter().find(|r| {
+                    r.id == key_or_code || r.config_key == key_or_code || r.name == key_or_code
+                })
+            })
+    }
+
+    /// Effective action for a user-defined close rule.
+    #[must_use]
+    pub fn effective_custom_rule(&self, key_or_code: &str) -> CloseRuleAction {
+        if !self.enabled {
+            return CloseRuleAction::Off;
+        }
+        let Some(rule) = self.find_custom_rule(key_or_code) else {
+            return CloseRuleAction::Off;
+        };
+        if let Some(&overridden) = self.rules.get(&rule.config_key) {
+            return overridden;
+        }
+        rule.default_action
+    }
+
+    /// Effective action for a built-in close rule identified by its short
+    /// `config_key`, fixed code (`"X202"` / `"x202"`), or full ID (`"close.gh-pr-merge"`).
+    #[must_use]
+    pub fn effective_rule(&self, key_or_code: &str) -> CloseRuleAction {
+        if !self.enabled {
+            return CloseRuleAction::Off;
+        }
+        let spec = rules::find_by_family_key(RuleFamily::Close, key_or_code);
+        let canonical = spec.map_or(key_or_code, |r| r.config_key);
+        if let Some(&overridden) = self.rules.get(canonical) {
+            return overridden;
+        }
+        match spec.map(|r| r.default_state) {
+            Some(RuleDefault::Close(action)) => action,
+            _ => CloseRuleAction::Off,
+        }
+    }
+}
+
+/// `reconcile.mode` modes (opportunistic background reconcile vs stderr notice vs off).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReconcileMode {
+    /// Opportunistically spawn a detached background reconcile after eligible CLI commands.
+    #[default]
+    Background,
+    /// Print one concise notice line to `stderr` when unverified closes or past-SLA items need attention.
+    Notify,
+    /// Never auto-reconcile or emit notices; only explicit `brot reconcile` acts.
+    Off,
+}
+
+impl ReconcileMode {
+    /// Parse a `reconcile.mode` spelling.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "background" => Some(Self::Background),
+            "notify" => Some(Self::Notify),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    /// Canonical kebab-case spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Notify => "notify",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl std::str::FromStr for ReconcileMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+            .ok_or_else(|| format!("'{s}' is not a reconcile mode (background, notify, off)"))
+    }
+}
+
+impl std::fmt::Display for ReconcileMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// An open-item SLA threshold (`reconcile.sla` or `[reconcile.sla-by-type]`):
+/// either a positive duration (`14d`, `72h`) or disabled (`"0"` / `"off"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlaDuration {
+    /// As written (for example `14d`, `7d`, `0`, or `off`).
+    pub text: String,
+    /// Positive duration threshold, or `None` when disabled.
+    pub duration: Option<jiff::SignedDuration>,
+}
+
+impl SlaDuration {
+    /// Parse an SLA threshold (`14d`, `48h`, `0`, or `off`).
+    ///
+    /// # Errors
+    /// Returns an explanation on invalid or negative inputs.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        if text.eq_ignore_ascii_case("off") || text == "0" {
+            return Ok(Self {
+                text: text.to_owned(),
+                duration: None,
+            });
+        }
+        let d = DurationValue::parse(text)?;
+        Ok(Self {
+            text: text.to_owned(),
+            duration: (!d.duration.is_zero()).then_some(d.duration),
+        })
+    }
+
+    fn default_of(text: &str) -> Self {
+        Self::parse(text).unwrap_or(Self {
+            text: text.to_owned(),
+            duration: None,
+        })
+    }
+
+    /// Whether `candidate` is strictly tighter than or equal to `baseline`
+    /// (`Some(shorter) <= Some(longer)`, and `Some(_)` is tighter than `None`).
+    #[must_use]
+    pub fn is_tighter_or_equal(&self, baseline: &Self) -> bool {
+        match (self.duration, baseline.duration) {
+            (Some(c), Some(b)) => c <= b,
+            (Some(_), None) | (None, None) => true,
+            (None, Some(_)) => false,
+        }
+    }
+}
+
+/// Valid type keys accepted under `[reconcile.sla-by-type]`.
+pub const SLA_TYPE_KEYS: &[&str] = &[
+    "file",
+    "directory",
+    "worktree",
+    "branch",
+    "remote-branch",
+    "pr",
+    "cloud",
+    "custom",
+];
+
+/// `[reconcile]` (one-shot unverified-close verification, stale-open reconciliation,
+/// detached background runner, and configurable open-item SLAs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileConfig {
+    /// Background runner mode (`background` | `notify` | `off`; default `background`).
+    pub mode: ReconcileMode,
+    /// Whether `notify` mode emits its single `stderr` line when stderr is not a TTY.
+    pub notify_when_non_tty: bool,
+    /// Minimum cadence between background local open-item scans (`6h`).
+    pub local_interval: DurationValue,
+    /// Whether automatic/default reconcile may perform network checks (`gh`/remote git; default `true`, user/system-only).
+    pub network: bool,
+    /// Minimum cadence between background network open-item scans (`24h`).
+    pub network_interval: DurationValue,
+    /// Brief settle delay before verifying an `unverified` hook close (`1m`).
+    pub verify_after: DurationValue,
+    /// How long an `unverified` hook close stays eligible for automatic one-shot verification (`24h`).
+    pub verify_window: DurationValue,
+    /// Maximum network calls (`gh`/remote git) per reconcile run (`50`, valid `1..=500`).
+    pub max_network_checks: u32,
+    /// Global open-item SLA threshold (`14d`; `"0"` or `"off"` disables SLA alerts).
+    pub sla: SlaDuration,
+    /// Per-type SLA overrides (`[reconcile.sla-by-type]`).
+    pub sla_by_type: BTreeMap<String, SlaDuration>,
+}
+
+impl Default for ReconcileConfig {
+    fn default() -> Self {
+        Self {
+            mode: ReconcileMode::Background,
+            notify_when_non_tty: false,
+            local_interval: DurationValue::default_of("6h"),
+            network: true,
+            network_interval: DurationValue::default_of("24h"),
+            verify_after: DurationValue::default_of("1m"),
+            verify_window: DurationValue::default_of("24h"),
+            max_network_checks: 50,
+            sla: SlaDuration::default_of("14d"),
+            sla_by_type: BTreeMap::new(),
+        }
+    }
+}
+
+impl ReconcileConfig {
+    /// Effective SLA for an object type (distinguishing remote branches from local branches).
+    /// Returns `None` when the effective SLA is disabled (`"0"` / `"off"`).
+    #[must_use]
+    pub fn effective_sla(&self, type_key: &str, is_remote_branch: bool) -> Option<&SlaDuration> {
+        let key = if type_key == "branch" && is_remote_branch {
+            "remote-branch"
+        } else {
+            type_key
+        };
+        let entry = self.effective_sla_raw_for_key(key);
+        entry.duration.is_some().then_some(entry)
+    }
+
+    /// Raw effective SLA (including disabled `"off"` / `"0"`) for a config
+    /// `[reconcile.sla-by-type]` key, using `remote-branch -> branch -> sla`
+    /// fallback consistently with [`Self::effective_sla`].
+    #[must_use]
+    pub fn effective_sla_raw_for_key(&self, key: &str) -> &SlaDuration {
+        if key == "remote-branch" {
+            self.sla_by_type
+                .get("remote-branch")
+                .or_else(|| self.sla_by_type.get("branch"))
+                .unwrap_or(&self.sla)
+        } else {
+            self.sla_by_type.get(key).unwrap_or(&self.sla)
+        }
+    }
+}
+
 /// `[liveness]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LivenessConfig {
@@ -906,6 +1179,10 @@ pub struct Config {
     pub evaluate: EvaluateConfig,
     /// `[guard]`.
     pub guard: GuardConfig,
+    /// `[close]`.
+    pub close: CloseConfig,
+    /// `[reconcile]`.
+    pub reconcile: ReconcileConfig,
     /// `[delete]`.
     pub delete: DeleteConfig,
     /// `[deny]`.
@@ -964,6 +1241,8 @@ impl Default for Config {
                 triggers: vec![Trigger::OnDemand, Trigger::SessionStart],
             },
             guard: GuardConfig::default(),
+            close: CloseConfig::default(),
+            reconcile: ReconcileConfig::default(),
             delete: DeleteConfig {
                 mode: DeleteMode::Quarantine,
                 quarantine_retention: DurationValue::default_of("14d"),
@@ -1030,6 +1309,15 @@ pub fn resolve(layers: &[LayerTable]) -> Result<Config, BrotError> {
     let mut config = Config::default();
     for l in ordered {
         apply_layer(&mut config, l)?;
+    }
+    if config.reconcile.verify_after.duration > config.reconcile.verify_window.duration {
+        return Err(BrotError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "reconcile.verify-after ({}) must not exceed reconcile.verify-window ({})",
+                config.reconcile.verify_after.text, config.reconcile.verify_window.text
+            ),
+        ));
     }
     Ok(config)
 }
@@ -1167,6 +1455,8 @@ fn apply_layer(config: &mut Config, l: &LayerTable) -> Result<(), BrotError> {
             "clean" => apply_clean(config, &cx, table)?,
             "evaluate" => apply_evaluate(config, &cx, table)?,
             "guard" => apply_guard(config, &cx, table)?,
+            "close" => apply_close(config, &cx, table)?,
+            "reconcile" => apply_reconcile(config, &cx, table)?,
             "delete" => apply_delete(config, &cx, table)?,
             "deny" => apply_deny(config, &cx, table)?,
             "recognize" => apply_recognize(config, &cx, table)?,
@@ -1381,6 +1671,20 @@ fn apply_recognize(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), B
             "a cloned repository may not define custom capture rules",
         )?;
         config.recognize.custom_rules = parse_recognize_custom_rules(cx, key, v)?;
+        // Prune lower-layer `[recognize.rules]` overrides belonging to replaced custom rules.
+        let stale: Vec<String> = config
+            .recognize
+            .rules
+            .keys()
+            .filter(|k| rules::find_by_family_key(RuleFamily::Capture, k).is_none())
+            .cloned()
+            .collect();
+        for k in stale {
+            let full = format!("recognize.rules.{k}");
+            config.recognize.rules.remove(&k);
+            config.origins.remove(&full);
+            config.origin_layers.remove(&full);
+        }
         set_origin(config, cx, key);
     }
     for (k, v) in t {
@@ -1547,6 +1851,154 @@ fn apply_recognize(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), B
     Ok(())
 }
 
+fn apply_reconcile(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotError> {
+    // Snapshot effective system/user settings before mutating in the project layer
+    // so all project SLA keys validate against the immutable baseline (e.g., setting
+    // both `sla = "2d"` and `sla-by-type.pr = "7d"` against user `14d` is valid, while
+    // `sla-by-type.remote-branch = "7d"` against user `branch = "1d"` is refused).
+    let baseline_reconcile = config.reconcile.clone();
+    if let Some(v) = t.get("sla") {
+        let key = "reconcile.sla";
+        let raw = cx.string(key, v)?;
+        let parsed = SlaDuration::parse(raw).map_err(|why| cx.invalid(key, why))?;
+        if cx.layer == Layer::Project && !parsed.is_tighter_or_equal(&baseline_reconcile.sla) {
+            return Err(BrotError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "{key} in {}: project config may not loosen reconcile.sla from '{}' to '{}'",
+                    cx.origin, baseline_reconcile.sla.text, parsed.text
+                ),
+            )
+            .with_hint(
+                "choose a shorter SLA in the project config, or set it in the user config",
+            ));
+        }
+        config.reconcile.sla = parsed;
+        set_origin(config, cx, key);
+    }
+    for (k, v) in t {
+        if k == "sla" {
+            continue;
+        }
+        let key = format!("reconcile.{k}");
+        match k.as_str() {
+            "mode" => {
+                cx.not_in_project(
+                    &key,
+                    "a cloned repository may not alter background reconcile",
+                )?;
+                let raw = cx.string(&key, v)?;
+                let mode = ReconcileMode::parse(raw).ok_or_else(|| {
+                    cx.invalid(
+                        &key,
+                        format!("'{raw}' is not a reconcile mode (background, notify, off)"),
+                    )
+                })?;
+                config.reconcile.mode = mode;
+            }
+            "notify-when-non-tty" => {
+                cx.not_in_project(&key, "a cloned repository may not alter reconcile notices")?;
+                config.reconcile.notify_when_non_tty = cx.boolean(&key, v)?;
+            }
+            "local-interval" => {
+                cx.not_in_project(&key, "a cloned repository may not alter reconcile cadence")?;
+                let d = cx.duration(&key, v)?;
+                if d.duration.is_zero() {
+                    return Err(cx.invalid(&key, "must be a positive duration (for example 6h)"));
+                }
+                config.reconcile.local_interval = d;
+            }
+            "network" => {
+                cx.not_in_project(
+                    &key,
+                    "a cloned repository may not toggle reconcile network checks",
+                )?;
+                config.reconcile.network = cx.boolean(&key, v)?;
+            }
+            "network-interval" => {
+                cx.not_in_project(&key, "a cloned repository may not alter reconcile cadence")?;
+                let d = cx.duration(&key, v)?;
+                if d.duration.is_zero() {
+                    return Err(cx.invalid(&key, "must be a positive duration (for example 24h)"));
+                }
+                config.reconcile.network_interval = d;
+            }
+            "verify-after" => {
+                cx.not_in_project(
+                    &key,
+                    "a cloned repository may not alter close verification timing",
+                )?;
+                config.reconcile.verify_after = cx.duration(&key, v)?;
+            }
+            "verify-window" => {
+                cx.not_in_project(
+                    &key,
+                    "a cloned repository may not alter close verification timing",
+                )?;
+                let d = cx.duration(&key, v)?;
+                if d.duration.is_zero() {
+                    return Err(cx.invalid(&key, "must be a positive duration (for example 24h)"));
+                }
+                config.reconcile.verify_window = d;
+            }
+            "max-network-checks" => {
+                cx.not_in_project(
+                    &key,
+                    "a cloned repository may not alter reconcile network limits",
+                )?;
+                let n = v
+                    .as_u64()
+                    .ok_or_else(|| cx.invalid(&key, "expected a positive integer (1..=500)"))?;
+                if !(1..=500).contains(&n) {
+                    return Err(cx.invalid(&key, "must be between 1 and 500"));
+                }
+                config.reconcile.max_network_checks = u32::try_from(n).unwrap_or(50);
+            }
+            "sla-by-type" => {
+                let table = cx.table(&key, v)?;
+                for (type_key, tv) in table {
+                    let tkey = format!("{key}.{type_key}");
+                    if !SLA_TYPE_KEYS.contains(&type_key.as_str()) {
+                        return Err(cx.invalid(
+                            &tkey,
+                            format!(
+                                "unknown object type '{type_key}' (expected one of: {})",
+                                SLA_TYPE_KEYS.join(", ")
+                            ),
+                        ));
+                    }
+                    let raw = cx.string(&tkey, tv)?;
+                    let parsed = SlaDuration::parse(raw).map_err(|why| cx.invalid(&tkey, why))?;
+                    if cx.layer == Layer::Project {
+                        let baseline = baseline_reconcile.effective_sla_raw_for_key(type_key);
+                        if !parsed.is_tighter_or_equal(baseline) {
+                            return Err(BrotError::new(
+                                ErrorCode::ConfigInvalid,
+                                format!(
+                                    "{tkey} in {}: project config may not loosen SLA from '{}' to '{}'",
+                                    cx.origin, baseline.text, parsed.text
+                                ),
+                            )
+                            .with_hint(
+                                "choose a shorter SLA in the project config, or set it in the user config",
+                            ));
+                        }
+                    }
+                    config
+                        .reconcile
+                        .sla_by_type
+                        .insert(type_key.clone(), parsed);
+                    set_origin(config, cx, &tkey);
+                }
+                continue;
+            }
+            _ => return Err(cx.invalid(&key, "unknown key")),
+        }
+        set_origin(config, cx, &key);
+    }
+    Ok(())
+}
+
 fn apply_liveness(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotError> {
     for (k, v) in t {
         let key = format!("liveness.{k}");
@@ -1573,6 +2025,20 @@ fn apply_guard(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotE
             "a cloned repository may not define custom pre-tool guard rules",
         )?;
         config.guard.custom_rules = parse_guard_custom_rules(cx, key, v)?;
+        // Prune lower-layer `[guard.rules]` overrides belonging to replaced custom rules.
+        let stale: Vec<String> = config
+            .guard
+            .rules
+            .keys()
+            .filter(|k| rules::find_by_family_key(RuleFamily::Guard, k).is_none())
+            .cloned()
+            .collect();
+        for k in stale {
+            let full = format!("guard.rules.{k}");
+            config.guard.rules.remove(&k);
+            config.origins.remove(&full);
+            config.origin_layers.remove(&full);
+        }
         set_origin(config, cx, key);
     }
     for (k, v) in t {
@@ -1807,7 +2273,7 @@ fn parse_guard_custom_rules(
                             format!("'{s}' must be kebab-case ASCII (1..=64 chars, [a-z0-9-])"),
                         ));
                     }
-                    if rules::find_rule(s).is_some() {
+                    if rules::collides_with_builtin_in_family(RuleFamily::Guard, s) {
                         return Err(cx.invalid(
                             &fkey,
                             format!("custom rule name '{s}' collides with a built-in rule"),
@@ -2009,7 +2475,7 @@ fn parse_recognize_custom_rules(
                             format!("'{s}' must be kebab-case ASCII (1..=64 chars, [a-z0-9-])"),
                         ));
                     }
-                    if rules::find_rule(s).is_some() {
+                    if rules::collides_with_builtin_in_family(RuleFamily::Capture, s) {
                         return Err(cx.invalid(
                             &fkey,
                             format!("custom rule name '{s}' collides with a built-in rule"),
@@ -2190,6 +2656,344 @@ fn parse_recognize_custom_rules(
             object_type: item.object_type,
             subtype: item.subtype,
             locator_from: item.locator_from,
+        });
+    }
+    Ok(out)
+}
+
+fn apply_close(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotError> {
+    // Parse `custom-rules` before `rules` so `[close.rules]` can reference
+    // custom rules declared in the same file regardless of TOML key order.
+    if let Some(v) = t.get("custom-rules") {
+        let key = "close.custom-rules";
+        cx.not_in_project(
+            key,
+            "a cloned repository may not define custom auto-close rules",
+        )?;
+        config.close.custom_rules = parse_close_custom_rules(cx, key, v)?;
+        // Prune lower-layer `[close.rules]` overrides belonging to replaced custom rules.
+        let stale: Vec<String> = config
+            .close
+            .rules
+            .keys()
+            .filter(|k| rules::find_by_family_key(RuleFamily::Close, k).is_none())
+            .cloned()
+            .collect();
+        for k in stale {
+            let full = format!("close.rules.{k}");
+            config.close.rules.remove(&k);
+            config.origins.remove(&full);
+            config.origin_layers.remove(&full);
+        }
+        set_origin(config, cx, key);
+    }
+    for (k, v) in t {
+        if k == "custom-rules" {
+            continue;
+        }
+        let key = format!("close.{k}");
+        match k.as_str() {
+            "enabled" => {
+                cx.not_in_project(
+                    &key,
+                    "a cloned repository may not override the global auto-close master switch",
+                )?;
+                config.close.enabled = cx.boolean(&key, v)?;
+            }
+            "rules" => {
+                cx.not_in_project(&key, "a cloned repository may not alter auto-close rules")?;
+                let table = cx.table(&key, v)?;
+                let mut seen = std::collections::BTreeSet::new();
+                for (rule_key, rv) in table {
+                    let raw_full_key = format!("{key}.{rule_key}");
+                    let (canonical_key, code_label, id_label) = if let Some(spec) =
+                        rules::find_by_family_key(RuleFamily::Close, rule_key)
+                    {
+                        (
+                            spec.config_key.to_owned(),
+                            spec.code.to_owned(),
+                            spec.id.to_owned(),
+                        )
+                    } else if let Some(custom) = config.close.find_custom_rule(rule_key) {
+                        (
+                            custom.config_key.clone(),
+                            custom.code.clone(),
+                            custom.id.clone(),
+                        )
+                    } else {
+                        return Err(cx
+                            .invalid(&raw_full_key, format!("unknown close rule '{rule_key}'"))
+                            .with_hint(
+                                "run 'brot rule list --family close' to see valid close rule codes and names",
+                            ));
+                    };
+                    if !seen.insert(canonical_key.clone()) {
+                        return Err(cx.invalid(
+                            &raw_full_key,
+                            format!(
+                                "duplicate configuration for close rule {code_label} ({id_label}) in the same table"
+                            ),
+                        ));
+                    }
+                    let raw = cx.string(&raw_full_key, rv)?;
+                    let action = CloseRuleAction::parse(raw).ok_or_else(|| {
+                        cx.invalid(
+                            &raw_full_key,
+                            format!("'{raw}' is not a close rule state (on, off)"),
+                        )
+                    })?;
+                    let canonical_full = format!("{key}.{canonical_key}");
+                    config.close.rules.insert(canonical_key, action);
+                    set_origin(config, cx, &canonical_full);
+                }
+                continue;
+            }
+            _ => return Err(cx.invalid(&key, "unknown key")),
+        }
+        set_origin(config, cx, &key);
+    }
+    Ok(())
+}
+
+fn parse_close_custom_rules(
+    cx: &Ctx<'_>,
+    key: &str,
+    v: &Value,
+) -> Result<Vec<CustomCloseRule>, BrotError> {
+    let entries = v
+        .as_array()
+        .ok_or_else(|| cx.invalid(key, "expected an array of tables"))?;
+    if entries.len() > MAX_CUSTOM_RULES {
+        return Err(cx.invalid(
+            key,
+            format!("at most {MAX_CUSTOM_RULES} custom close rules are allowed"),
+        ));
+    }
+
+    struct RawClose {
+        name: String,
+        explicit_code: Option<String>,
+        summary: Option<String>,
+        argv_prefix: Vec<String>,
+        require_any_flag: Vec<String>,
+        exclude_any_flag: Vec<String>,
+        default_action: CloseRuleAction,
+        object_type: String,
+        subtype: Option<String>,
+        locator_from: CustomLocatorSource,
+        recursive: bool,
+    }
+
+    let mut raw_list = Vec::with_capacity(entries.len());
+    let mut seen_names = std::collections::BTreeSet::new();
+    let mut used_codes = std::collections::BTreeSet::new();
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let ekey = format!("{key}[{idx}]");
+        let tbl = cx.table(&ekey, entry)?;
+        let mut name: Option<String> = None;
+        let mut explicit_code: Option<String> = None;
+        let mut summary: Option<String> = None;
+        let mut argv_prefix: Option<Vec<String>> = None;
+        let mut require_any_flag = Vec::new();
+        let mut exclude_any_flag = Vec::new();
+        let mut default_action = CloseRuleAction::On;
+        let mut object_type: Option<String> = None;
+        let mut subtype: Option<String> = None;
+        let mut locator_from: Option<CustomLocatorSource> = None;
+        let mut recursive = false;
+
+        for (field, fv) in tbl {
+            let fkey = format!("{ekey}.{field}");
+            match field.as_str() {
+                "name" => {
+                    let s = cx.string(&fkey, fv)?;
+                    if !rules::is_valid_custom_name(s) {
+                        return Err(cx.invalid(
+                            &fkey,
+                            format!("'{s}' must be kebab-case ASCII (1..=64 chars, [a-z0-9-])"),
+                        ));
+                    }
+                    if rules::collides_with_builtin_in_family(RuleFamily::Close, s) {
+                        return Err(cx.invalid(
+                            &fkey,
+                            format!("custom rule name '{s}' collides with a built-in rule"),
+                        ));
+                    }
+                    if !seen_names.insert(s.to_owned()) {
+                        return Err(
+                            cx.invalid(&fkey, format!("duplicate custom close rule name '{s}'"))
+                        );
+                    }
+                    name = Some(s.to_owned());
+                }
+                "code" => {
+                    let s = cx.string(&fkey, fv)?.to_ascii_uppercase();
+                    if !rules::is_valid_custom_code(RuleFamily::Close, &s) {
+                        return Err(cx.invalid(&fkey, format!("'{s}' must match UX001..UX999")));
+                    }
+                    if !used_codes.insert(s.clone()) {
+                        return Err(
+                            cx.invalid(&fkey, format!("duplicate custom close rule code '{s}'"))
+                        );
+                    }
+                    explicit_code = Some(s);
+                }
+                "summary" => {
+                    summary = Some(validate_custom_text(cx, &fkey, cx.string(&fkey, fv)?)?)
+                }
+                "argv-prefix" => {
+                    let toks = cx.strings(&fkey, fv)?;
+                    validate_custom_tokens(
+                        cx,
+                        &fkey,
+                        &toks,
+                        1,
+                        MAX_CUSTOM_PREFIX_TOKENS,
+                        "argv-prefix",
+                    )?;
+                    argv_prefix = Some(toks);
+                }
+                "require-any-flag" => {
+                    let flags = cx.strings(&fkey, fv)?;
+                    validate_custom_tokens(
+                        cx,
+                        &fkey,
+                        &flags,
+                        0,
+                        MAX_CUSTOM_FLAGS,
+                        "require-any-flag",
+                    )?;
+                    if flags.iter().any(|f| !f.starts_with('-') || f == "-") {
+                        return Err(cx.invalid(&fkey, "every flag entry must start with '-'"));
+                    }
+                    require_any_flag = flags;
+                }
+                "exclude-any-flag" => {
+                    let flags = cx.strings(&fkey, fv)?;
+                    validate_custom_tokens(
+                        cx,
+                        &fkey,
+                        &flags,
+                        0,
+                        MAX_CUSTOM_FLAGS,
+                        "exclude-any-flag",
+                    )?;
+                    if flags.iter().any(|f| !f.starts_with('-') || f == "-") {
+                        return Err(cx.invalid(&fkey, "every flag entry must start with '-'"));
+                    }
+                    exclude_any_flag = flags;
+                }
+                "action" => {
+                    let raw = cx.string(&fkey, fv)?;
+                    default_action = CloseRuleAction::parse(raw).ok_or_else(|| {
+                        cx.invalid(
+                            &fkey,
+                            format!("'{raw}' is not a close rule state (on, off)"),
+                        )
+                    })?;
+                }
+                "object-type" => {
+                    let raw = cx.string(&fkey, fv)?;
+                    let Some(ty) = rules::static_object_type(raw) else {
+                        return Err(cx.invalid(
+                            &fkey,
+                            format!(
+                                "'{raw}' is not a valid object-type (file, directory, worktree, branch, pr, cloud, custom)"
+                            ),
+                        ));
+                    };
+                    object_type = Some(ty.to_owned());
+                }
+                "subtype" => {
+                    let raw = cx.string(&fkey, fv)?;
+                    if !rules::is_valid_custom_name(raw) {
+                        return Err(cx.invalid(
+                            &fkey,
+                            format!("'{raw}' must be kebab-case ASCII (1..=64 chars, [a-z0-9-])"),
+                        ));
+                    }
+                    subtype = Some(raw.to_owned());
+                }
+                "locator-from" => {
+                    let raw = cx.string(&fkey, fv)?;
+                    let parsed = CustomLocatorSource::parse(raw).ok_or_else(|| {
+                        cx.invalid(
+                            &fkey,
+                            format!(
+                                "'{raw}' is not a valid locator-from (last-arg, arg:<n>, flag:<opt>)"
+                            ),
+                        )
+                    })?;
+                    if parsed == CustomLocatorSource::StdoutLine {
+                        return Err(cx.invalid(
+                            &fkey,
+                            "custom close rules do not support locator-from = 'stdout-line' (use last-arg, arg:<n>, or flag:<opt>)",
+                        ));
+                    }
+                    locator_from = Some(parsed);
+                }
+                "recursive" => recursive = cx.boolean(&fkey, fv)?,
+                _ => return Err(cx.invalid(&fkey, "unknown key")),
+            }
+        }
+
+        let name = name.ok_or_else(|| cx.invalid(&ekey, "missing required field 'name'"))?;
+        let argv_prefix =
+            argv_prefix.ok_or_else(|| cx.invalid(&ekey, "missing required field 'argv-prefix'"))?;
+        let object_type = object_type.unwrap_or_else(|| "file".to_owned());
+        let locator_from = locator_from.unwrap_or(CustomLocatorSource::LastArg);
+        if object_type == "custom" && subtype.is_none() {
+            return Err(cx.invalid(
+                &ekey,
+                "custom close rules with object-type = 'custom' require 'subtype'",
+            ));
+        }
+        raw_list.push(RawClose {
+            name,
+            explicit_code,
+            summary,
+            argv_prefix,
+            require_any_flag,
+            exclude_any_flag,
+            default_action,
+            object_type,
+            subtype,
+            locator_from,
+            recursive,
+        });
+    }
+
+    let mut out = Vec::with_capacity(raw_list.len());
+    for item in raw_list {
+        let code = match item.explicit_code {
+            Some(c) => c,
+            None => allocate_custom_code("UX", &mut used_codes)
+                .ok_or_else(|| cx.invalid(key, "exhausted custom close rule codes"))?,
+        };
+        let joined = item.argv_prefix.join(" ");
+        let summary = item.summary.unwrap_or_else(|| {
+            format!(
+                "Auto-close tracked {} objects matched by `{joined}` (user-defined rule).",
+                item.object_type
+            )
+        });
+        let id = format!("close.custom.{}", item.name);
+        let config_key = format!("custom.{}", item.name);
+        out.push(CustomCloseRule {
+            code,
+            name: item.name,
+            id,
+            config_key,
+            summary,
+            argv_prefix: item.argv_prefix,
+            require_any_flag: item.require_any_flag,
+            exclude_any_flag: item.exclude_any_flag,
+            default_action: item.default_action,
+            object_type: item.object_type,
+            subtype: item.subtype,
+            locator_from: item.locator_from,
+            recursive: item.recursive,
         });
     }
     Ok(out)
@@ -3485,5 +4289,372 @@ mod tests {
             .map(|i| json!({ "name": format!("rule-{i}"), "argv-prefix": ["tool", format!("sub-{i}")] }))
             .collect();
         invalid(&[user(json!({ "guard": { "custom-rules": too_many } }))]);
+    }
+
+    #[test]
+    fn close_config_defaults_overrides_custom_rules_and_project_refusal() {
+        // 1. Defaults: `[close].enabled = true` and every built-in `X###` rule is `on`.
+        let def = resolve(&[]).unwrap();
+        assert!(def.close.enabled);
+        assert!(def.close.is_active());
+        for spec in crate::rules::rules_in_family(RuleFamily::Close) {
+            assert_eq!(
+                def.close.effective_rule(spec.config_key),
+                CloseRuleAction::On,
+                "expected {} ({}) to default to on",
+                spec.code,
+                spec.id
+            );
+        }
+
+        // 2. Per-rule overrides by fixed code, short key, full ID, plus custom UX rules.
+        let c = resolve(&[user(json!({
+            "close": {
+                "enabled": true,
+                "custom-rules": [
+                    {
+                        "name": "limactl-delete",
+                        "code": "UX101",
+                        "argv-prefix": ["limactl", "delete"],
+                        "exclude-any-flag": ["--dry-run"],
+                        "object-type": "custom",
+                        "subtype": "lima-vm",
+                        "locator-from": "last-arg"
+                    },
+                    {
+                        "name": "rimraf",
+                        "argv-prefix": ["rimraf"],
+                        "object-type": "directory",
+                        "locator-from": "last-arg",
+                        "recursive": true
+                    }
+                ],
+                "rules": {
+                    "X202": "off",
+                    "close.rm": "off",
+                    "trash": "off",
+                    "UX101": "off"
+                }
+            }
+        }))])
+        .unwrap();
+        assert_eq!(c.close.effective_rule("gh-pr-merge"), CloseRuleAction::Off);
+        assert_eq!(c.close.effective_rule("rm"), CloseRuleAction::Off);
+        assert_eq!(c.close.effective_rule("trash"), CloseRuleAction::Off);
+        assert_eq!(c.close.effective_rule("gh-pr-close"), CloseRuleAction::On);
+        assert_eq!(c.close.custom_rules.len(), 2);
+        assert_eq!(c.close.custom_rules[0].code, "UX101");
+        assert_eq!(c.close.custom_rules[1].code, "UX001");
+        assert_eq!(c.close.effective_custom_rule("UX101"), CloseRuleAction::Off);
+        assert_eq!(c.close.effective_custom_rule("rimraf"), CloseRuleAction::On);
+
+        // 3. Master kill switch `[close].enabled = false` suppresses all built-in and custom close rules.
+        let off = resolve(&[user(json!({
+            "close": {
+                "enabled": false,
+                "custom-rules": [{
+                    "name": "rimraf",
+                    "argv-prefix": ["rimraf"],
+                    "object-type": "directory",
+                    "locator-from": "last-arg"
+                }]
+            }
+        }))])
+        .unwrap();
+        assert!(!off.close.is_active());
+        assert_eq!(off.close.effective_rule("rm"), CloseRuleAction::Off);
+        assert_eq!(
+            off.close.effective_custom_rule("rimraf"),
+            CloseRuleAction::Off
+        );
+
+        // 4. `Layer::Project` MUST refuse all `[close]` keys (`BROT203`).
+        for tbl in [
+            json!({ "close": { "enabled": false } }),
+            json!({ "close": { "rules": { "X301": "off" } } }),
+            json!({ "close": { "custom-rules": [{
+                "name": "rimraf",
+                "argv-prefix": ["rimraf"],
+                "object-type": "directory",
+                "locator-from": "last-arg"
+            }] } }),
+        ] {
+            let err = resolve(&[project(tbl)]).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ConfigInvalid);
+        }
+
+        // 5. Rejects built-in collisions (including shared short keys like `rm`),
+        //    wrong code prefix, duplicate rules in same table, and missing subtype.
+        invalid(&[user(json!({
+            "close": { "custom-rules": [{
+                "name": "rm",
+                "argv-prefix": ["rm"],
+                "object-type": "file",
+                "locator-from": "last-arg"
+            }] }
+        }))]);
+        invalid(&[user(json!({
+            "close": { "custom-rules": [{
+                "name": "bad-code",
+                "code": "UG101",
+                "argv-prefix": ["foo"],
+                "object-type": "file",
+                "locator-from": "last-arg"
+            }] }
+        }))]);
+        invalid(&[user(json!({
+            "close": { "rules": { "X301": "off", "rm": "on" } }
+        }))]);
+        invalid(&[user(json!({
+            "close": { "custom-rules": [{
+                "name": "missing-sub",
+                "argv-prefix": ["limactl", "delete"],
+                "object-type": "custom",
+                "locator-from": "last-arg"
+            }] }
+        }))]);
+        // `UX000` is outside the documented `UX001`..`UX999` range.
+        invalid(&[user(json!({
+            "close": { "custom-rules": [{
+                "name": "zero-code",
+                "code": "UX000",
+                "argv-prefix": ["foo"],
+                "object-type": "file",
+                "locator-from": "last-arg"
+            }] }
+        }))]);
+
+        // 6. Replacing `[[close.custom-rules]]` in a higher layer clears lower-layer custom `[close.rules]` overrides.
+        let replaced = resolve(&[
+            system(json!({
+                "close": {
+                    "custom-rules": [{
+                        "name": "my-tool",
+                        "code": "UX101",
+                        "argv-prefix": ["my-tool", "rm"],
+                        "object-type": "file",
+                        "locator-from": "last-arg"
+                    }],
+                    "rules": { "UX101": "off" }
+                }
+            })),
+            user(json!({
+                "close": {
+                    "custom-rules": [{
+                        "name": "my-tool",
+                        "code": "UX101",
+                        "argv-prefix": ["my-tool", "delete"],
+                        "object-type": "file",
+                        "locator-from": "last-arg"
+                    }]
+                }
+            })),
+        ])
+        .unwrap();
+        assert_eq!(
+            replaced.close.effective_custom_rule("UX101"),
+            CloseRuleAction::On
+        );
+        assert!(
+            !replaced.origins.contains_key("close.rules.custom.my-tool")
+                && !replaced
+                    .origin_layers
+                    .contains_key("close.rules.custom.my-tool"),
+            "pruned override must be cleared from both origins and origin_layers"
+        );
+
+        // 7. Fixed codes take precedence over short names in `find_custom_rule`,
+        //    and cross-family built-in short names (like `gh-pr-merge`) remain valid
+        //    for custom guard/capture rules.
+        let precedence = resolve(&[user(json!({
+            "guard": {
+                "custom-rules": [{
+                    "name": "gh-pr-merge",
+                    "code": "UG101",
+                    "argv-prefix": ["gh", "pr", "merge"],
+                    "action": "warn"
+                }]
+            },
+            "close": {
+                "custom-rules": [
+                    {
+                        "name": "ux002",
+                        "code": "UX001",
+                        "argv-prefix": ["tool-a"],
+                        "object-type": "file",
+                        "locator-from": "last-arg"
+                    },
+                    {
+                        "name": "tool-b",
+                        "code": "UX002",
+                        "argv-prefix": ["tool-b"],
+                        "object-type": "file",
+                        "locator-from": "last-arg"
+                    }
+                ],
+                "rules": { "ux002": "off" }
+            }
+        }))])
+        .unwrap();
+        assert_eq!(
+            precedence.close.effective_custom_rule("UX001"),
+            CloseRuleAction::On
+        );
+        assert_eq!(
+            precedence.close.effective_custom_rule("UX002"),
+            CloseRuleAction::Off
+        );
+        assert_eq!(
+            precedence.guard.effective_custom_rule("UG101"),
+            GuardRuleAction::Warn
+        );
+    }
+
+    #[test]
+    fn reconcile_config_defaults_layers_sla_tightening_and_project_refusals() {
+        // 1. Defaults match locked-in plan (`network = true`, `mode = background`, `sla = 14d`).
+        let def = resolve(&[]).unwrap();
+        assert_eq!(def.reconcile.mode, ReconcileMode::Background);
+        assert!(!def.reconcile.notify_when_non_tty);
+        assert_eq!(def.reconcile.local_interval.text, "6h");
+        assert!(def.reconcile.network);
+        assert_eq!(def.reconcile.network_interval.text, "24h");
+        assert_eq!(def.reconcile.verify_after.text, "1m");
+        assert_eq!(def.reconcile.verify_window.text, "24h");
+        assert_eq!(def.reconcile.max_network_checks, 50);
+        assert_eq!(def.reconcile.sla.text, "14d");
+        assert_eq!(
+            def.reconcile
+                .effective_sla("pr", false)
+                .map(|s| s.text.as_str()),
+            Some("14d")
+        );
+
+        // 2. User overrides + per-type SLAs + project tightening shorter only.
+        let layered = resolve(&[
+            user(json!({
+                "reconcile": {
+                    "mode": "notify",
+                    "notify-when-non-tty": true,
+                    "local-interval": "2h",
+                    "network": false,
+                    "network-interval": "12h",
+                    "verify-after": "30s",
+                    "verify-window": "6h",
+                    "max-network-checks": 25,
+                    "sla": "14d",
+                    "sla-by-type": {
+                        "pr": "7d",
+                        "remote-branch": "10d",
+                        "cloud": "off"
+                    }
+                }
+            })),
+            project(json!({
+                "reconcile": {
+                    "sla": "10d",
+                    "sla-by-type": {
+                        "pr": "3d",
+                        "worktree": "5d",
+                        "cloud": "30d"
+                    }
+                }
+            })),
+        ])
+        .unwrap();
+        assert_eq!(layered.reconcile.mode, ReconcileMode::Notify);
+        assert!(layered.reconcile.notify_when_non_tty);
+        assert!(!layered.reconcile.network);
+        assert_eq!(layered.reconcile.max_network_checks, 25);
+        assert_eq!(layered.reconcile.sla.text, "10d");
+        assert_eq!(
+            layered
+                .reconcile
+                .effective_sla("pr", false)
+                .map(|s| s.text.as_str()),
+            Some("3d")
+        );
+        assert_eq!(
+            layered
+                .reconcile
+                .effective_sla("worktree", false)
+                .map(|s| s.text.as_str()),
+            Some("5d")
+        );
+        assert_eq!(
+            layered
+                .reconcile
+                .effective_sla("branch", true)
+                .map(|s| s.text.as_str()),
+            Some("10d")
+        );
+        assert_eq!(
+            layered
+                .reconcile
+                .effective_sla("cloud", false)
+                .map(|s| s.text.as_str()),
+            Some("30d")
+        );
+
+        // 3. Project loosening SLA or disabling SLA is refused (`BROT203`).
+        for looser in [
+            json!({ "reconcile": { "sla": "30d" } }),
+            json!({ "reconcile": { "sla": "off" } }),
+            json!({ "reconcile": { "sla": "0" } }),
+            json!({ "reconcile": { "sla-by-type": { "pr": "20d" } } }),
+            json!({ "reconcile": { "sla-by-type": { "pr": "off" } } }),
+        ] {
+            let err = resolve(&[project(looser)]).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ConfigInvalid);
+        }
+
+        // 4. All runner/network/interval knobs are strictly user/system-only (`BROT203`).
+        for forbidden in [
+            json!({ "reconcile": { "mode": "off" } }),
+            json!({ "reconcile": { "notify-when-non-tty": true } }),
+            json!({ "reconcile": { "local-interval": "1h" } }),
+            json!({ "reconcile": { "network": false } }),
+            json!({ "reconcile": { "network-interval": "1h" } }),
+            json!({ "reconcile": { "verify-after": "10s" } }),
+            json!({ "reconcile": { "verify-window": "1h" } }),
+            json!({ "reconcile": { "max-network-checks": 10 } }),
+        ] {
+            let err = resolve(&[project(forbidden)]).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ConfigInvalid);
+        }
+
+        // 5. Invalid ranges & verify-after > verify-window rejected.
+        invalid(&[user(json!({ "reconcile": { "max-network-checks": 0 } }))]);
+        invalid(&[user(json!({ "reconcile": { "max-network-checks": 501 } }))]);
+        invalid(&[user(json!({ "reconcile": { "local-interval": "0s" } }))]);
+        invalid(&[user(json!({
+            "reconcile": { "verify-after": "2h", "verify-window": "1h" }
+        }))]);
+        invalid(&[user(json!({
+            "reconcile": { "sla-by-type": { "bogus": "7d" } }
+        }))]);
+
+        // 6. Project `remote-branch` cannot loosen user `branch` SLA fallback (`BROT203`).
+        let err = resolve(&[
+            user(json!({ "reconcile": { "sla-by-type": { "branch": "1d" } } })),
+            project(json!({ "reconcile": { "sla-by-type": { "remote-branch": "7d" } } })),
+        ])
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ConfigInvalid);
+
+        // 7. Project may tighten both global `sla = "2d"` and `pr = "7d"` against user `14d`.
+        let both_tighter = resolve(&[
+            user(json!({ "reconcile": { "sla": "14d" } })),
+            project(json!({ "reconcile": { "sla": "2d", "sla-by-type": { "pr": "7d" } } })),
+        ])
+        .unwrap();
+        assert_eq!(both_tighter.reconcile.sla.text, "2d");
+        assert_eq!(
+            both_tighter
+                .reconcile
+                .effective_sla("pr", false)
+                .map(|s| s.text.as_str()),
+            Some("7d")
+        );
     }
 }

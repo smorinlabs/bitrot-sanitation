@@ -2,7 +2,7 @@
 
 `brot` is modular: you always install the **`brot` CLI**, and then choose how deeply to connect it to your coding agents—**hooks + skill**, **hooks only**, **skill only**, or **CLI only**.
 
-The agent workflow guide ships directly inside the `brot` binary (`brot skill view` and `brot skill list`), so upgrading `brot` automatically keeps agent instructions in sync. You can connect your harnesses either via **one-command CLI setup** (`brot skill install` — writes thin `SKILL.md` stubs and clean direct hooks where no plugin or non-plugin hook already covers that harness, leaving Muse hooks to Muse's native plugin manager) or via the **companion plugin marketplace** ([`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill)). `brot doctor` and `brot hook` remain strictly read-only on harness config files; `brot skill install` detects existing user or project plugins (as well as symlinked Mode C stubs and custom hooks) and leaves them untouched so hooks and skills are never double-installed or overwritten.
+The agent workflow guide ships directly inside the `brot` binary (`brot skill view` and `brot skill list`), so upgrading `brot` automatically keeps agent instructions in sync. You can connect your harnesses either via **one-command CLI setup** (`brot skill install` — writes thin `SKILL.md` stubs and direct JSON/JS hooks where no plugin or discovered non-plugin hook already covers that harness, leaving Muse hooks to Muse's native plugin manager and Borg One hooks to `~/.borg1/config.toml`) or via the **companion plugin marketplace** ([`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill)). `brot doctor` and `brot hook` remain strictly read-only on harness config files; `brot skill install` skips detected user/project plugins, symlinked Mode C stubs, and custom hook entries, while `brot skill uninstall` removes CLI-owned stubs and exact canonical hook handlers (preview with `--dry-run` before switching modes).
 
 ### Quick CLI setup (`brot skill install`)
 
@@ -98,10 +98,21 @@ muse plugins approve brot
 
 ### OpenCode
 
+Install the packaged `brot-opencode` plugin directly with `opencode plugin add` (OpenCode v2.5.1+), and link the `brot` skill (OpenCode v2.5.1 discovers both `~/.agents/skills/brot` and `~/.config/opencode/skills/brot`):
+
 ```sh
+opencode plugin add 'github:smorinlabs/bitrot-sanitation-skill#main::path:plugins/brot/opencode'
+
 git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
+mkdir -p ~/.config/opencode/skills
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.config/opencode/skills/brot
+```
+
+Or, for a local checkout of `bitrot-sanitation-skill`, link the plugin package directory instead of using `opencode plugin add`:
+
+```sh
 mkdir -p ~/.config/opencode/plugins ~/.config/opencode/skills
-ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/opencode/brot.js" ~/.config/opencode/plugins/brot.js
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/opencode" ~/.config/opencode/plugins/brot
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.config/opencode/skills/brot
 ```
 
@@ -112,13 +123,23 @@ git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
 agy plugin install ./bitrot-sanitation-skill/plugins/brot
 ```
 
+### Borg One (`borg1`)
+
+Link the `brot` skill into `~/.borg1/skills` (or `~/.agents/skills`) and add the `[[hooks.*]]` block from [Mode B → Borg One](#borg-one-borg1-1) to `~/.borg1/config.toml`:
+
+```sh
+git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
+mkdir -p ~/.borg1/skills
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.borg1/skills/brot
+```
+
 See [`bitrot-sanitation-skill`'s README](https://github.com/smorinlabs/bitrot-sanitation-skill#readme) for harness-specific upgrade and uninstall commands.
 
 ---
 
 ## Mode B: Hooks Only (No Skill)
 
-Use this mode if you want automatic object tracking, session-start reminders, optional `[guard]` raw-delete interception—and, on Claude Code, Codex, Muse, and OpenCode, subagent lineage and post-compaction reminders (Antigravity does not expose `PostCompact` or subagent hook events)—without loading the `brot` skill into your agent's instructions.
+Use this mode if you want automatic object tracking, session-start reminders, optional `[guard]` raw-delete interception—and, on Claude Code, Codex, Muse, OpenCode, and Borg One, subagent lineage and post-compaction reminders (Antigravity does not expose `PostCompact` or subagent hook events)—without loading the `brot` skill into your agent's instructions.
 
 Every hook command below uses the exact form recognized by `brot doctor` and fails open (exits `0`) if `brot` is missing from `PATH`. See [`hook-contract.md`](hook-contract.md) for the complete event and payload contract.
 
@@ -300,12 +321,18 @@ Merge this `hooks` block into `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`
 
 ### OpenCode
 
-OpenCode separates plugin modules from skills naturally. Link only `brot.js` (skip the `skills/brot` symlink):
+OpenCode separates plugin modules from skills naturally. Install only the plugin (skip linking `skills/brot`):
+
+```sh
+opencode plugin add 'github:smorinlabs/bitrot-sanitation-skill#main::path:plugins/brot/opencode'
+```
+
+Or link the plugin package directory from a local checkout:
 
 ```sh
 git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
 mkdir -p ~/.config/opencode/plugins
-ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/opencode/brot.js" ~/.config/opencode/plugins/brot.js
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/opencode" ~/.config/opencode/plugins/brot
 ```
 
 ### Antigravity
@@ -362,6 +389,31 @@ muse plugins install ./path/to/brot-hooks-only
 muse plugins approve brot
 ```
 
+### Borg One (`borg1`)
+
+Add these hook entries to `~/.borg1/config.toml` (global, always loaded) or `<repo>/.borg1/config.toml` (project-scoped; run `borg1 trust allow` in the repository so it is trusted in `~/.borg1/trust.toml`). Every hook must set `format = "claude"` because Borg One defaults to `"simple"`, and `SessionEnd` uses `matcher = "*"` so child subagent completions (`subagent_complete`) also fire:
+
+```toml
+[[hooks.SessionStart]]
+format = "claude"
+command = "if command -v brot >/dev/null 2>&1; then brot hook borg1 session-start; fi"
+
+[[hooks.SessionEnd]]
+matcher = "*"
+format = "claude"
+command = "if command -v brot >/dev/null 2>&1; then brot hook borg1 session-end; fi"
+
+[[hooks.PreToolUse]]
+matcher = "Bash|Monitor"
+format = "claude"
+command = "if command -v brot >/dev/null 2>&1; then brot hook borg1 pre-tool; fi"
+
+[[hooks.PostToolUse]]
+matcher = "Bash|Write"
+format = "claude"
+command = "if command -v brot >/dev/null 2>&1; then brot hook borg1 post-tool-use; fi"
+```
+
 > **Tip:** In hooks-only mode, hook-registered objects start with `needs_validation` because hooks carry lower trust than explicit calls. Run `brot object validate <id>` before cleaning them, or `brot object validate <id> --keep` to pin an object you want to retain (pinned objects are refused by `brot object clean`).
 
 ---
@@ -375,7 +427,7 @@ Clone [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitro
 ```sh
 git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
 
-# Shared agent skills directory (Antigravity, Codex, and tools reading ~/.agents/skills)
+# Shared agent skills directory (Antigravity, Codex, OpenCode v2.5.1+, and tools reading ~/.agents/skills)
 mkdir -p ~/.agents/skills
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.agents/skills/brot
 
@@ -383,9 +435,13 @@ ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.agents/skills/b
 mkdir -p ~/.claude/skills
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.claude/skills/brot
 
-# OpenCode
+# OpenCode (alternative OpenCode-specific skills directory)
 mkdir -p ~/.config/opencode/skills
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.config/opencode/skills/brot
+
+# Borg One
+mkdir -p ~/.borg1/skills
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.borg1/skills/brot
 ```
 
 What changes without hooks:
@@ -432,7 +488,7 @@ brot session list
 
 Under `registrations:`, find the `agent` row and its `brot` session ID, such as `ses_7`. Find the same ID in `brot session list`. The next two columns must match the harness and session ID of the conversation that ran the command. For example, in Codex, expect `codex` and the current thread ID. The `[not verifiable]` message is expected for a custom object.
 
-If the registration has no session ID or points to another session, check which variable reaches the agent's shell. `BROT_SESSION` takes precedence over `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID`, and `ANTIGRAVITY_CONVERSATION_ID`.
+If the registration has no session ID or points to another session, check which variable reaches the agent's shell. `BROT_SESSION` takes precedence over `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, and `BORG1_SESSION_ID`.
 
 ### Check configuration
 

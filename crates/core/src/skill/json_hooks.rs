@@ -132,6 +132,47 @@ fn canonical_event_command(harness: Harness, event: &str) -> Option<&'static str
     }
 }
 
+/// Maximum allowed JSON nesting depth (`NEW-M2`).
+const MAX_JSON_DEPTH: usize = 64;
+
+/// Known canonical `matcher` values shipped by `brot` for each harness event
+/// (`H2`, `H3`). Any other matcher (e.g. a user-edited `"Custom"`) is treated
+/// as user-owned so neither install nor uninstall modifies or deletes it.
+fn known_canonical_matchers(harness: Harness, event: &str) -> Option<&'static [&'static str]> {
+    match (harness, event) {
+        (Harness::ClaudeCode, "PreToolUse") => Some(&["Bash|ExitWorktree", "Bash"]),
+        (Harness::ClaudeCode, "PostToolUse" | "PostToolUseFailure") => Some(&[
+            "Bash|Write|EnterWorktree|ExitWorktree",
+            "Bash|Write|EnterWorktree",
+            "Bash|Write",
+        ]),
+        (Harness::Codex, "PreToolUse") => Some(&[
+            "Bash|apply_patch|mcp__codex_apps__github_update_pull_request",
+            "Bash",
+        ]),
+        (Harness::Codex, "PostToolUse") => Some(&[
+            "Bash|apply_patch|mcp__codex_apps__github_create_pull_request|mcp__codex_apps__github_update_pull_request",
+            "Bash|apply_patch|mcp__codex_apps__github_create_pull_request",
+        ]),
+        (Harness::Antigravity, "PreToolUse") => Some(&["run_command"]),
+        (Harness::Antigravity, "PostToolUse") => Some(&["run_command|write_file|write_to_file"]),
+        _ => None,
+    }
+}
+
+/// Whether a hook wrapper group's `matcher` matches a known canonical brot
+/// matcher (or has no `matcher` when the canonical event has none — `H2`, `H3`).
+fn group_has_owned_matcher(group: &Map<String, Value>, harness: Harness, event: &str) -> bool {
+    match (
+        known_canonical_matchers(harness, event),
+        group.get("matcher"),
+    ) {
+        (Some(allowed), Some(Value::String(m))) => allowed.contains(&m.as_str()),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Exact ownership check for one handler object (`H2`): must contain ONLY
 /// `"type": "command"` and `"command": <exact canonical cmd>` for that event.
 fn is_exact_owned_handler(handler: &Value, harness: Harness, event: &str) -> bool {
@@ -179,13 +220,14 @@ pub fn parse_lossless_json_object(text: &str) -> Result<Map<String, Value>, &'st
         .ok_or("file root must be a JSON object")
 }
 
-/// Lightweight RFC 8259 scanner verifying no duplicate keys in any object and
-/// no integer literal outside exact `i64`/`u64` representation (`M6`).
+/// Lightweight RFC 8259 scanner verifying bounded nesting (`NEW-M2`), no
+/// duplicate keys in any object, and no integer/float literal that loses
+/// precision through `serde_json::Value` (`M6`).
 fn check_json_integrity(text: &str) -> Result<(), &'static str> {
     let bytes = text.as_bytes();
     let mut pos = 0usize;
     skip_ws(bytes, &mut pos);
-    scan_value(bytes, &mut pos)?;
+    scan_value(bytes, &mut pos, 0)?;
     skip_ws(bytes, &mut pos);
     if pos != bytes.len() {
         return Err("file is not valid JSON");
@@ -199,12 +241,15 @@ fn skip_ws(b: &[u8], pos: &mut usize) {
     }
 }
 
-fn scan_value(b: &[u8], pos: &mut usize) -> Result<(), &'static str> {
+fn scan_value(b: &[u8], pos: &mut usize, depth: usize) -> Result<(), &'static str> {
+    if depth > MAX_JSON_DEPTH {
+        return Err("settings JSON exceeds maximum nesting depth; refusing to rewrite");
+    }
     skip_ws(b, pos);
     let &ch = b.get(*pos).ok_or("file is not valid JSON")?;
     match ch {
-        b'{' => scan_object(b, pos),
-        b'[' => scan_array(b, pos),
+        b'{' => scan_object(b, pos, depth + 1),
+        b'[' => scan_array(b, pos, depth + 1),
         b'"' => {
             let _ = scan_string(b, pos)?;
             Ok(())
@@ -217,7 +262,10 @@ fn scan_value(b: &[u8], pos: &mut usize) -> Result<(), &'static str> {
     }
 }
 
-fn scan_object(b: &[u8], pos: &mut usize) -> Result<(), &'static str> {
+fn scan_object(b: &[u8], pos: &mut usize, depth: usize) -> Result<(), &'static str> {
+    if depth > MAX_JSON_DEPTH {
+        return Err("settings JSON exceeds maximum nesting depth; refusing to rewrite");
+    }
     *pos += 1; // '{'
     skip_ws(b, pos);
     if b.get(*pos) == Some(&b'}') {
@@ -239,7 +287,7 @@ fn scan_object(b: &[u8], pos: &mut usize) -> Result<(), &'static str> {
             return Err("file is not valid JSON");
         }
         *pos += 1;
-        scan_value(b, pos)?;
+        scan_value(b, pos, depth)?;
         skip_ws(b, pos);
         match b.get(*pos) {
             Some(&b',') => *pos += 1,
@@ -252,7 +300,10 @@ fn scan_object(b: &[u8], pos: &mut usize) -> Result<(), &'static str> {
     }
 }
 
-fn scan_array(b: &[u8], pos: &mut usize) -> Result<(), &'static str> {
+fn scan_array(b: &[u8], pos: &mut usize, depth: usize) -> Result<(), &'static str> {
+    if depth > MAX_JSON_DEPTH {
+        return Err("settings JSON exceeds maximum nesting depth; refusing to rewrite");
+    }
     *pos += 1; // '['
     skip_ws(b, pos);
     if b.get(*pos) == Some(&b']') {
@@ -260,7 +311,7 @@ fn scan_array(b: &[u8], pos: &mut usize) -> Result<(), &'static str> {
         return Ok(());
     }
     loop {
-        scan_value(b, pos)?;
+        scan_value(b, pos, depth)?;
         skip_ws(b, pos);
         match b.get(*pos) {
             Some(&b',') => *pos += 1,
@@ -346,8 +397,8 @@ fn scan_number(b: &[u8], pos: &mut usize) -> Result<(), &'static str> {
             return Err("file is not valid JSON");
         }
     }
+    let raw = std::str::from_utf8(&b[start..*pos]).map_err(|_| "file is not valid JSON")?;
     if !is_float {
-        let raw = std::str::from_utf8(&b[start..*pos]).map_err(|_| "file is not valid JSON")?;
         let fits = if negative {
             raw.parse::<i64>().is_ok()
         } else {
@@ -357,6 +408,33 @@ fn scan_number(b: &[u8], pos: &mut usize) -> Result<(), &'static str> {
             return Err(
                 "settings JSON contains an integer outside 64-bit precision; refusing lossy rewrite",
             );
+        }
+    } else {
+        // M6: reject fractional/exponent numbers that lose precision, overflow,
+        // or underflow to 0.0 when round-tripped through f64.
+        let parsed: f64 = raw.parse().map_err(|_| "file is not valid JSON")?;
+        if !parsed.is_finite() {
+            return Err("settings JSON contains an out-of-range float; refusing lossy rewrite");
+        }
+        let unsigned = raw.strip_prefix('-').unwrap_or(raw);
+        let (mantissa, exp_part) = unsigned
+            .split_once(['e', 'E'])
+            .map_or((unsigned, None), |(m, e)| (m, Some(e)));
+        let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+        let sig = digits.trim_start_matches('0').trim_end_matches('0');
+        if parsed == 0.0 && !sig.is_empty() {
+            return Err("settings JSON contains an underflowing float; refusing lossy rewrite");
+        }
+        if sig.len() > 15 {
+            return Err(
+                "settings JSON contains a high-precision float (>15 significant digits); refusing lossy rewrite",
+            );
+        }
+        if let Some(exp_str) = exp_part {
+            let exp_val: i32 = exp_str.parse().unwrap_or(i32::MAX);
+            if exp_val.abs() > 300 {
+                return Err("settings JSON contains an extreme exponent; refusing lossy rewrite");
+            }
         }
     }
     Ok(())
@@ -388,23 +466,57 @@ fn validate_settings_hooks_shape(hooks_obj: &Map<String, Value>) -> Result<(), &
 }
 
 fn validate_antigravity_root_shape(root: &Map<String, Value>) -> Result<(), &'static str> {
-    for group_val in root.values() {
+    const GROUPED: [&str; 2] = ["PreToolUse", "PostToolUse"];
+    const FLAT: [&str; 4] = ["SessionStart", "PreInvocation", "PostInvocation", "Stop"];
+    for (name, group_val) in root {
+        // NEW-M1: preserve top-level `"$schema": "..."` metadata matching `src/harness_config.rs`.
+        if name == "$schema" {
+            if !group_val.is_string() {
+                return Err("Antigravity '$schema' field is not a string");
+            }
+            continue;
+        }
         let Some(group) = group_val.as_object() else {
             return Err("existing Antigravity hook group is not a JSON object");
         };
-        for (event, val) in group {
-            if event == "enabled" {
-                if !val.is_boolean() {
-                    return Err("Antigravity group 'enabled' field is not a boolean");
-                }
+        if let Some(enabled) = group.get("enabled")
+            && !enabled.is_boolean()
+        {
+            return Err("Antigravity group 'enabled' field is not a boolean");
+        }
+        for event in FLAT {
+            let Some(val) = group.get(event) else {
                 continue;
-            }
+            };
             let arr = val
                 .as_array()
                 .ok_or("existing Antigravity event entry is not a JSON array")?;
             for entry in arr {
                 if !entry.is_object() {
                     return Err("existing Antigravity hook entry is not a JSON object");
+                }
+            }
+        }
+        for event in GROUPED {
+            let Some(val) = group.get(event) else {
+                continue;
+            };
+            let arr = val
+                .as_array()
+                .ok_or("existing Antigravity event entry is not a JSON array")?;
+            // NEW-M1: match `src/harness_config.rs` nested group schema validation.
+            for entry in arr {
+                let Some(obj) = entry.as_object() else {
+                    return Err("existing Antigravity hook entry is not a JSON object");
+                };
+                let handlers = obj
+                    .get("hooks")
+                    .and_then(Value::as_array)
+                    .ok_or("existing Antigravity hook group is missing a 'hooks' array")?;
+                for h in handlers {
+                    if !h.is_object() {
+                        return Err("existing Antigravity hook handler is not a JSON object");
+                    }
                 }
             }
         }
@@ -462,20 +574,23 @@ pub fn classify_settings_hooks(harness: Harness, text: &str) -> JsonHookState {
         };
         let mut owned_groups = Vec::new();
         for group in arr {
-            let Some(handlers) = group.get("hooks").and_then(Value::as_array) else {
+            let Some(group_obj) = group.as_object() else {
                 continue;
             };
+            let Some(handlers) = group_obj.get("hooks").and_then(Value::as_array) else {
+                continue;
+            };
+            let matcher_owned = group_has_owned_matcher(group_obj, harness, event);
+            let mut group_has_owned = false;
             for h in handlers {
-                if is_exact_owned_handler(h, harness, event) {
+                if matcher_owned && is_exact_owned_handler(h, harness, event) {
                     any_owned = true;
+                    group_has_owned = true;
                 } else if is_broad_brot_handler(h, harness) {
                     any_unowned = true;
                 }
             }
-            if handlers
-                .iter()
-                .any(|h| is_exact_owned_handler(h, harness, event))
-            {
+            if group_has_owned {
                 owned_groups.push(group);
             }
         }
@@ -508,8 +623,14 @@ pub fn classify_settings_hooks(harness: Harness, text: &str) -> JsonHookState {
             .map(|arr| {
                 arr.iter()
                     .filter(|g| {
-                        g.get("hooks").and_then(Value::as_array).is_some_and(|hs| {
-                            hs.iter().any(|h| is_exact_owned_handler(h, harness, event))
+                        g.as_object().is_some_and(|obj| {
+                            group_has_owned_matcher(obj, harness, event)
+                                && obj
+                                    .get("hooks")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|hs| {
+                                        hs.iter().any(|h| is_exact_owned_handler(h, harness, event))
+                                    })
                         })
                     })
                     .collect()
@@ -643,6 +764,7 @@ fn strip_exact_owned_settings_hooks(hooks_obj: &mut Map<String, Value>, harness:
         let mut kept_groups = Vec::with_capacity(arr.len());
         for mut group in arr.drain(..) {
             if let Some(obj) = group.as_object_mut()
+                && group_has_owned_matcher(obj, harness, event)
                 && let Some(Value::Array(handlers)) = obj.get_mut("hooks")
             {
                 let before = handlers.len();
@@ -704,11 +826,15 @@ fn scan_antigravity_group(group: &Map<String, Value>) -> (bool, bool) {
             }
         } else {
             for entry in arr {
-                let Some(handlers) = entry.get("hooks").and_then(Value::as_array) else {
+                let Some(entry_obj) = entry.as_object() else {
                     continue;
                 };
+                let Some(handlers) = entry_obj.get("hooks").and_then(Value::as_array) else {
+                    continue;
+                };
+                let matcher_owned = group_has_owned_matcher(entry_obj, Harness::Antigravity, event);
                 for h in handlers {
-                    if is_exact_owned_handler(h, Harness::Antigravity, event) {
+                    if matcher_owned && is_exact_owned_handler(h, Harness::Antigravity, event) {
                         any_owned = true;
                     } else if is_broad_brot_handler(h, Harness::Antigravity) {
                         any_unowned = true;
@@ -734,7 +860,7 @@ pub fn classify_antigravity_hooks(text: &str) -> JsonHookState {
 
     // Check sibling groups for any existing brot declarations (`H3`).
     for (name, val) in &root {
-        if name == "brot" {
+        if name == "brot" || name == "$schema" {
             continue;
         }
         if let Some(obj) = val.as_object() {
@@ -760,6 +886,12 @@ pub fn classify_antigravity_hooks(text: &str) -> JsonHookState {
         );
     }
     if !any_owned {
+        // A bare `{"enabled": false}` (left behind after uninstalling a
+        // disabled brot group) is an explicit disable preference, not a foreign
+        // group (`H3`): allow reinstalling brot hooks while preserving it.
+        if group.len() == 1 && group.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return JsonHookState::Missing;
+        }
         // Group named "brot" exists with zero brot commands: foreign group!
         return JsonHookState::Conflict(
             "existing 'brot' Antigravity hook group was not installed by brot",
@@ -792,9 +924,16 @@ pub fn classify_antigravity_hooks(text: &str) -> JsonHookState {
                 let owned: Vec<&Value> = arr
                     .iter()
                     .filter(|g| {
-                        g.get("hooks").and_then(Value::as_array).is_some_and(|hs| {
-                            hs.iter()
-                                .any(|h| is_exact_owned_handler(h, Harness::Antigravity, event))
+                        g.as_object().is_some_and(|obj| {
+                            group_has_owned_matcher(obj, Harness::Antigravity, event)
+                                && obj
+                                    .get("hooks")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|hs| {
+                                        hs.iter().any(|h| {
+                                            is_exact_owned_handler(h, Harness::Antigravity, event)
+                                        })
+                                    })
                         })
                     })
                     .collect();
@@ -907,9 +1046,13 @@ pub fn plan_antigravity_hook_remove(existing: &str) -> JsonPatchResult {
         return JsonPatchResult::Unchanged;
     }
 
-    // Remove the `"brot"` key only if every remaining key is absent (or only `"enabled"`).
+    // H3: preserve `"brot"` when `"enabled": false` is set so uninstalling
+    // never drops the user's disable preference (a later reinstall would
+    // silently re-enable hooks otherwise). Drop `"brot"` only if completely
+    // empty or if its sole key is default `"enabled": true`.
+    let keep_disabled = group.get("enabled").and_then(Value::as_bool) == Some(false);
     let only_enabled_or_empty = group.keys().all(|k| k == "enabled");
-    if only_enabled_or_empty {
+    if only_enabled_or_empty && !keep_disabled {
         root.remove("brot");
     }
     if root.is_empty() {
@@ -943,6 +1086,7 @@ fn strip_exact_owned_antigravity_hooks(group: &mut Map<String, Value>) -> bool {
             let mut kept = Vec::with_capacity(arr.len());
             for mut entry in arr.drain(..) {
                 if let Some(obj) = entry.as_object_mut()
+                    && group_has_owned_matcher(obj, Harness::Antigravity, event)
                     && let Some(Value::Array(handlers)) = obj.get_mut("hooks")
                 {
                     let before = handlers.len();
@@ -1048,5 +1192,76 @@ mod tests {
             v2["brot"]["SessionStart"][0]["command"],
             "echo custom-start"
         );
+    }
+
+    #[test]
+    fn enforces_depth_bound_float_precision_schema_key_matcher_ownership_and_disabled_stub() {
+        // NEW-M2: deep nesting rejected safely without stack overflow.
+        let deep = format!("{}{}", "[".repeat(80), "]".repeat(80));
+        assert!(parse_lossless_json_object(&deep).is_err());
+
+        // M6: fractional/exponent precision loss & underflow rejected, normal floats accepted.
+        assert!(parse_lossless_json_object(r#"{"x":9007199254740993.0}"#).is_err());
+        assert!(parse_lossless_json_object(r#"{"x":1e-999}"#).is_err());
+        assert!(parse_lossless_json_object(r#"{"x":0.5,"y":1.25,"z":0.0}"#).is_ok());
+
+        // H2: custom matcher on canonical command is treated as unowned (conflict on install,
+        // preserved on uninstall).
+        let custom_matcher = r#"{
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "Custom",
+                    "hooks": [{"type": "command", "command": "if command -v brot >/dev/null 2>&1; then brot hook claude-code pre-tool; fi"}]
+                }]
+            }
+        }"#;
+        assert!(matches!(
+            classify_settings_hooks(Harness::ClaudeCode, custom_matcher),
+            JsonHookState::Conflict(_)
+        ));
+        assert_eq!(
+            plan_settings_hook_remove(custom_matcher, Harness::ClaudeCode),
+            JsonPatchResult::Unchanged
+        );
+
+        // NEW-M1 + H3: Antigravity `$schema` accepted & preserved; uninstalling a disabled
+        // canonical group preserves `{"brot": {"enabled": false}}` across reinstall.
+        let schema_disabled = r#"{
+            "$schema": "https://antigravity.google/schemas/v1/hooks.json",
+            "brot": {
+                "enabled": false,
+                "SessionStart": [
+                    {"type": "command", "command": "if command -v brot >/dev/null 2>&1; then brot hook antigravity session-start; else printf '{}\\n'; fi"}
+                ]
+            }
+        }"#;
+        let JsonPatchResult::Write(after_un) = plan_antigravity_hook_remove(schema_disabled) else {
+            panic!("expected Write preserving $schema and enabled:false");
+        };
+        let v_un: Value = serde_json::from_str(&after_un).unwrap();
+        assert_eq!(
+            v_un["$schema"],
+            "https://antigravity.google/schemas/v1/hooks.json"
+        );
+        assert_eq!(v_un["brot"], serde_json::json!({"enabled": false}));
+
+        // Re-installing into the preserved disabled stub keeps `enabled: false` and `$schema`.
+        let JsonPatchResult::Write(after_re) = plan_antigravity_hook_merge(Some(&after_un), false)
+        else {
+            panic!("expected Write merging into disabled brot stub");
+        };
+        let v_re: Value = serde_json::from_str(&after_re).unwrap();
+        assert_eq!(v_re["brot"]["enabled"], false);
+        assert_eq!(
+            v_re["$schema"],
+            "https://antigravity.google/schemas/v1/hooks.json"
+        );
+
+        // NEW-M1: malformed nested Antigravity group (missing `hooks` array) rejected.
+        let bad_agy = r#"{"other":{"PreToolUse":[{}]}}"#;
+        assert!(matches!(
+            classify_antigravity_hooks(bad_agy),
+            JsonHookState::Invalid(_)
+        ));
     }
 }

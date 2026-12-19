@@ -9,10 +9,11 @@ use std::io::{self, Write};
 
 use bitrot_sanitation_core::config::{
     AutoPurgeMode, CheckPrMerge, CleanPolicy, CloudRecognizer, Config, DeleteMode, GuardMode,
-    Layer, ParseConfig, Trigger,
+    Layer, ParseConfig, ReconcileMode, Trigger,
 };
 use bitrot_sanitation_core::rules::{
-    CaptureRuleAction, CustomCaptureRule, CustomGuardRule, GuardRuleAction,
+    CaptureRuleAction, CloseRuleAction, CustomCaptureRule, CustomCloseRule, CustomGuardRule,
+    GuardRuleAction,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -104,6 +105,18 @@ pub struct EvaluateSection {
     pub triggers: Vec<Trigger>,
 }
 
+/// `[close]` section in `config view`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CloseSection {
+    /// Effective `close.enabled` master kill switch.
+    pub enabled: bool,
+    /// Explicit per-rule overrides under `[close.rules]`.
+    pub rules: BTreeMap<String, CloseRuleAction>,
+    /// User-defined post-tool auto-close rules (`[[close.custom-rules]]`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_rules: Vec<CustomCloseRule>,
+}
+
 /// `[guard]` section in `config view`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuardSection {
@@ -136,6 +149,31 @@ pub struct RecognizeSection {
     pub parse: ParseConfig,
 }
 
+/// `[reconcile]` section in `config view`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReconcileSection {
+    /// Effective `reconcile.mode`.
+    pub mode: ReconcileMode,
+    /// Effective `reconcile.notify-when-non-tty`.
+    pub notify_when_non_tty: bool,
+    /// Effective `reconcile.local-interval`.
+    pub local_interval: String,
+    /// Effective `reconcile.network`.
+    pub network: bool,
+    /// Effective `reconcile.network-interval`.
+    pub network_interval: String,
+    /// Effective `reconcile.verify-after`.
+    pub verify_after: String,
+    /// Effective `reconcile.verify-window`.
+    pub verify_window: String,
+    /// Effective `reconcile.max-network-checks`.
+    pub max_network_checks: u32,
+    /// Effective `reconcile.sla`.
+    pub sla: String,
+    /// Effective `[reconcile.sla-by-type]`.
+    pub sla_by_type: BTreeMap<String, String>,
+}
+
 /// `[liveness]` section in `config view`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LivenessSection {
@@ -156,6 +194,10 @@ pub struct ConfigView {
     pub evaluate: EvaluateSection,
     /// `[guard]`.
     pub guard: GuardSection,
+    /// `[close]`.
+    pub close: CloseSection,
+    /// `[reconcile]`.
+    pub reconcile: ReconcileSection,
     /// `[recognize]`.
     pub recognize: RecognizeSection,
     /// `[liveness]`.
@@ -214,6 +256,16 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
         "evaluate.triggers",
         "guard.enabled",
         "guard.mode",
+        "close.enabled",
+        "reconcile.mode",
+        "reconcile.notify-when-non-tty",
+        "reconcile.local-interval",
+        "reconcile.network",
+        "reconcile.network-interval",
+        "reconcile.verify-after",
+        "reconcile.verify-window",
+        "reconcile.max-network-checks",
+        "reconcile.sla",
         "recognize.enabled",
         "recognize.file-exclude-prefixes",
         "recognize.cloud",
@@ -236,6 +288,14 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
         let key = format!("guard.rules.{rule_key}");
         origins.insert(key.clone(), OriginInfo::for_key(config, &key));
     }
+    for rule_key in config.close.rules.keys() {
+        let key = format!("close.rules.{rule_key}");
+        origins.insert(key.clone(), OriginInfo::for_key(config, &key));
+    }
+    for type_key in config.reconcile.sla_by_type.keys() {
+        let key = format!("reconcile.sla-by-type.{type_key}");
+        origins.insert(key.clone(), OriginInfo::for_key(config, &key));
+    }
     for rule_key in config.recognize.rules.keys() {
         let key = format!("recognize.rules.{rule_key}");
         origins.insert(key.clone(), OriginInfo::for_key(config, &key));
@@ -244,6 +304,12 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
         origins.insert(
             "guard.custom-rules".to_owned(),
             OriginInfo::for_key(config, "guard.custom-rules"),
+        );
+    }
+    if !config.close.custom_rules.is_empty() {
+        origins.insert(
+            "close.custom-rules".to_owned(),
+            OriginInfo::for_key(config, "close.custom-rules"),
         );
     }
     if !config.recognize.custom_rules.is_empty() {
@@ -278,6 +344,28 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
             mode: config.guard.mode,
             rules: config.guard.rules.clone(),
             custom_rules: config.guard.custom_rules.clone(),
+        },
+        close: CloseSection {
+            enabled: config.close.enabled,
+            rules: config.close.rules.clone(),
+            custom_rules: config.close.custom_rules.clone(),
+        },
+        reconcile: ReconcileSection {
+            mode: config.reconcile.mode,
+            notify_when_non_tty: config.reconcile.notify_when_non_tty,
+            local_interval: config.reconcile.local_interval.text.clone(),
+            network: config.reconcile.network,
+            network_interval: config.reconcile.network_interval.text.clone(),
+            verify_after: config.reconcile.verify_after.text.clone(),
+            verify_window: config.reconcile.verify_window.text.clone(),
+            max_network_checks: config.reconcile.max_network_checks,
+            sla: config.reconcile.sla.text.clone(),
+            sla_by_type: config
+                .reconcile
+                .sla_by_type
+                .iter()
+                .map(|(k, v)| (k.clone(), v.text.clone()))
+                .collect(),
         },
         recognize: RecognizeSection {
             enabled: config.recognize.enabled,
@@ -430,6 +518,82 @@ pub(crate) fn view_table(v: &ConfigView, out: &mut dyn Write) -> io::Result<()> 
             v.guard.custom_rules.len(),
             origin_tag(v, "guard.custom-rules")
         )?;
+    }
+    row!(
+        out,
+        "close.enabled = {}  {}",
+        v.close.enabled,
+        origin_tag(v, "close.enabled")
+    )?;
+    for (rule_key, action) in &v.close.rules {
+        let key = format!("close.rules.{rule_key}");
+        row!(out, "{key} = {}  {}", action.as_str(), origin_tag(v, &key))?;
+    }
+    if !v.close.custom_rules.is_empty() {
+        row!(
+            out,
+            "close.custom-rules = {} rule(s)  {}",
+            v.close.custom_rules.len(),
+            origin_tag(v, "close.custom-rules")
+        )?;
+    }
+    row!(
+        out,
+        "reconcile.mode = {}  {}",
+        v.reconcile.mode,
+        origin_tag(v, "reconcile.mode")
+    )?;
+    row!(
+        out,
+        "reconcile.notify-when-non-tty = {}  {}",
+        v.reconcile.notify_when_non_tty,
+        origin_tag(v, "reconcile.notify-when-non-tty")
+    )?;
+    row!(
+        out,
+        "reconcile.local-interval = {}  {}",
+        v.reconcile.local_interval,
+        origin_tag(v, "reconcile.local-interval")
+    )?;
+    row!(
+        out,
+        "reconcile.network = {}  {}",
+        v.reconcile.network,
+        origin_tag(v, "reconcile.network")
+    )?;
+    row!(
+        out,
+        "reconcile.network-interval = {}  {}",
+        v.reconcile.network_interval,
+        origin_tag(v, "reconcile.network-interval")
+    )?;
+    row!(
+        out,
+        "reconcile.verify-after = {}  {}",
+        v.reconcile.verify_after,
+        origin_tag(v, "reconcile.verify-after")
+    )?;
+    row!(
+        out,
+        "reconcile.verify-window = {}  {}",
+        v.reconcile.verify_window,
+        origin_tag(v, "reconcile.verify-window")
+    )?;
+    row!(
+        out,
+        "reconcile.max-network-checks = {}  {}",
+        v.reconcile.max_network_checks,
+        origin_tag(v, "reconcile.max-network-checks")
+    )?;
+    row!(
+        out,
+        "reconcile.sla = {}  {}",
+        v.reconcile.sla,
+        origin_tag(v, "reconcile.sla")
+    )?;
+    for (type_key, sla) in &v.reconcile.sla_by_type {
+        let key = format!("reconcile.sla-by-type.{type_key}");
+        row!(out, "{key} = {sla}  {}", origin_tag(v, &key))?;
     }
     row!(
         out,

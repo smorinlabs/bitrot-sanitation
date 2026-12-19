@@ -1,0 +1,16 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "transcript_path": "/Users/USER/.borg1/sessions/00000000-0000-4000-8000-000000000001.jsonl",
+  "cwd": "/Users/USER/src/demo",
+  "permission_mode": "default",
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Write",
+  "tool_use_id": "toolu_borg1_08",
+  "tool_input": {
+    "file_path": "/Users/USER/src/demo/notes.txt",
+    "content": "updated\n"
+  },
+  "tool_response": "Wrote 8 bytes to /Users/USER/src/demo/notes.txt",
+  "tool_ok": true,
+  "file_created": false
+}

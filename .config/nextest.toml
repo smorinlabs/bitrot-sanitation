@@ -13,14 +13,40 @@ failure-output = "immediate-final"
 [test-groups.timing-sensitive]
 max-threads = 1
 
-# Start the 10 s Linux slow timeout test first so it never tails the run.
+# Limit concurrency for multi-harness hook simulation tests (each spawns ~250
+# debug hook processes subject to the 1000 ms hook watchdog deadline).
+[test-groups.hook-evals]
+max-threads = 2
+
+[[profile.default.overrides]]
+filter = 'test(hook_evals::eval_layer_b_)'
+test-group = "hook-evals"
+threads-required = 4
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+# Start the longest tests first in every shard so they never tail a run.
 [[profile.ci.overrides]]
-filter = 'test(ts23_time_limit_kills_the_whole_group_and_reaps)'
+filter = 'test(ts23_time_limit_kills_the_whole_group_and_reaps) | test(hook_evals::eval_layer_b_) | test(p31_remote_branch_cleanup::) | test(backup_refs::) | test(p30_branch_pr_merge::) | test(clean_soft_delete_modes::) | test(clean_paste::) | test(clean_sanity::)'
 priority = 100
 
+# Only tests with tight wall-clock assertions need max-threads = 1; give them
+# high priority too so the short serial chain starts at t=0.
 [[profile.ci.overrides]]
-filter = 'test(sigterm_interrupts_the_busy_wait) | test(cli_evaluate::) | test(cli_hook::) | test(cli_hook_refresh::) | test(command_adapter::)'
+filter = '''
+test(sigterm_interrupts_the_busy_wait)
+| test(sigterm_stops_blocker_evaluate_promptly)
+| test(a_locked_database_waits_only_the_hook_budget)
+| test(an_unclosed_stdin_ends_at_the_hook_deadline)
+| test(the_deadline_fires_while_stdout_is_blocked)
+| test(the_hook_returns_before_a_slow_refresh_finishes)
+| test(the_deadline_records_what_was_checked_and_stops_the_rest)
+| test(the_timeout_kills_the_command_and_its_process_group)
+| test(a_signal_kills_the_command_and_a_pending_one_starts_none)
+| test(a_failed_group_kill_is_unknown_and_bounded)
+| test(a_signal_during_a_check_run_records_it_once_and_changes_nothing)
+'''
 test-group = "timing-sensitive"
+priority = 80
 
 # A test in a `slow` module gets a longer cap.
 [[profile.default.overrides]]

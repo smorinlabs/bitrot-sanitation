@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::model::{CleanPlan, Effect, Refusal, RefusalKey, RiskClass, WalkManifest};
+use super::model::{CleanPlan, Effect, NestedRepo, Refusal, RefusalKey, RiskClass, WalkManifest};
 use super::overrides::Gate;
 use super::policy;
 use crate::config::CleanPolicy;
@@ -75,6 +75,9 @@ pub struct PlanView {
     /// Submodule commits on no remote-tracking branch.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub submodule_commits: Vec<String>,
+    /// Eligible nested repositories found in step 6d (P25).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub nested_repositories: Vec<NestedRepo>,
     /// How to undo it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restore_command: Option<String>,
@@ -350,6 +353,7 @@ pub fn build(v: &ViewInput<'_>) -> PlanView {
         dirty: lists.dirty.clone(),
         staged: lists.staged.clone(),
         submodule_commits: lists.submodule_commits.clone(),
+        nested_repositories: Vec::new(),
         restore_command: lists.restore_command.clone(),
         preserved_branch: lists.preserved_branch.clone(),
         refusals: v
@@ -475,6 +479,9 @@ pub fn lines(p: &PlanView) -> Vec<String> {
     list(&mut out, "modified or untracked, deleted", &p.dirty);
     list(&mut out, "staged", &p.staged);
     list(&mut out, "submodule commit, deleted", &p.submodule_commits);
+    for r in &p.nested_repositories {
+        out.push(format!("  nested repository: {}", r.summary()));
+    }
     if let Some(r) = &p.restore_command {
         out.push(format!("  undo: {r}"));
     }
@@ -730,6 +737,8 @@ pub fn first_difference(before: &CleanPlan, now: &CleanPlan) -> Option<String> {
         "git footprint"
     } else if before.mode != now.mode {
         "mode"
+    } else if before.ignored_exact != now.ignored_exact {
+        "gitignored paths"
     } else {
         "order of its lists"
     };

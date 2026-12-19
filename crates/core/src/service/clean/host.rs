@@ -138,6 +138,7 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
                 r.path.display()
             )));
         }
+        let mut fresh_manifests = Vec::with_capacity(manifests.len());
         for (root, before) in manifests {
             let gone =
                 |why: String| changed(format!("{}: {why}; the claim was released", root.display()));
@@ -145,7 +146,10 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
                 // A root the plan requires to be absent (the stale entry):
                 // the same proof as step 6a, so the two cannot disagree.
                 match crate::clean::sanity::prove_absent(at, root) {
-                    Ok(()) => continue,
+                    Ok(()) => {
+                        fresh_manifests.push((root.clone(), None));
+                        continue;
+                    }
                     Err(e) => return Err(gone(e.message)),
                 }
             };
@@ -165,8 +169,53 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
                     d.len()
                 )));
             }
+            fresh_manifests.push((root.clone(), Some(now)));
         }
         self.same_plan(c, verify_git, repeat)?;
+        // P25: revalidate nested-repository inventory, hazards, and live
+        // sibling `objects/info/alternates` borrowers (never assuming batch
+        // predecessors removed). Any drift releases the claim with `BROT509`.
+        let has_nested = !c.plan.sanity.nested_repos.is_empty()
+            || cleared.contains(&RefusalKey::IgnoredRepository)
+            || cleared.contains(&RefusalKey::NestedRepository);
+        if has_nested {
+            let deny =
+                crate::clean::deny::DenyList::build(self.run.ports.env, self.run.req.config)?;
+            let ctx = crate::clean::sanity::SanityContext {
+                registered_peers: self.run.registered_peers()?,
+                dry_run_assumed_removed: Vec::new(),
+            };
+            let now_sanity = crate::clean::sanity::reverify_with_manifests(
+                &c.plan.approved.plan,
+                &fresh_manifests,
+                &cports,
+                &deny,
+                &ctx,
+            )
+            .map_err(|e| {
+                changed(format!(
+                    "{} changed since step 6: {}; the claim was released",
+                    c.view.id, e.message
+                ))
+            })?;
+            if now_sanity.nested_repos != c.plan.sanity.nested_repos {
+                return Err(changed(format!(
+                    "{} changed since step 6: nested repository inventory changed; the claim was \
+                     released",
+                    c.view.id
+                )));
+            }
+            if let Some(r) = now_sanity
+                .refusals
+                .iter()
+                .find(|r| !cleared.contains(&r.key))
+            {
+                return Err(changed(format!(
+                    "{} changed since step 6: uncleared refusal {}; the claim was released",
+                    c.view.id, r.key
+                )));
+            }
+        }
         Ok(check)
     }
 

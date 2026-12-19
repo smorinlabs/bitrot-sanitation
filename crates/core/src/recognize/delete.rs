@@ -21,7 +21,7 @@ use super::custom;
 use super::lex::{self, MAX_STATIC_VARS, Op, SimpleCommand, Word};
 use super::{MAX_COMMAND_BYTES, MAX_SIMPLE_COMMANDS};
 use crate::config::Config;
-use crate::rules::{CustomGuardRule, CustomGuardTarget};
+use crate::rules::{CustomCloseRule, CustomGuardRule, CustomGuardTarget};
 use crate::types::canonical_pr_url;
 
 /// Maximum nesting depth when descending into subshells `( … )` or `sh -c '…'`.
@@ -97,8 +97,10 @@ pub enum DeleteRule {
     HarnessWorktreeRemove,
     /// `gh pr close`.
     GhPrClose,
-    /// `gh pr merge ... --delete-branch`.
+    /// `gh pr merge ... --delete-branch` (pre-tool guard).
     GhPrMergeDeleteBranch,
+    /// `gh pr merge` (with or without `--delete-branch`, post-tool auto-close).
+    GhPrMerge,
     /// `gh api -X DELETE repos/<o>/<r>/git/refs/heads/<branch>`.
     GhApiDeleteRef,
     /// `gh api -X PATCH repos/<o>/<r>/pulls/<n> -f state=closed`.
@@ -129,6 +131,7 @@ impl DeleteRule {
             DeleteRule::HarnessWorktreeRemove => "harness-worktree-remove",
             DeleteRule::GhPrClose => "gh-pr-close",
             DeleteRule::GhPrMergeDeleteBranch => "gh-pr-merge-delete-branch",
+            DeleteRule::GhPrMerge => "gh-pr-merge",
             DeleteRule::GhApiDeleteRef => "gh-api-delete-ref",
             DeleteRule::GhApiPrClose => "gh-api-pr-close",
             DeleteRule::McpPrClose => "mcp-pr-close",
@@ -153,12 +156,70 @@ impl DeleteRule {
             DeleteRule::HarnessWorktreeRemove => "guard.harness-worktree-remove",
             DeleteRule::GhPrClose => "guard.gh-pr-close",
             DeleteRule::GhPrMergeDeleteBranch => "guard.gh-pr-merge-delete-branch",
+            DeleteRule::GhPrMerge => "close.gh-pr-merge",
             DeleteRule::GhApiDeleteRef => "guard.gh-api-delete-ref",
             DeleteRule::GhApiPrClose => "guard.gh-api-pr-close",
             DeleteRule::McpPrClose => "guard.mcp-pr-close",
             DeleteRule::ScriptDelete => "guard.script-delete",
             DeleteRule::PatchDelete => "guard.patch-delete",
             DeleteRule::Custom => "guard.custom",
+        }
+    }
+
+    /// Stable rule config key inside `[close.rules]`.
+    #[must_use]
+    pub const fn close_config_key(self) -> &'static str {
+        match self {
+            DeleteRule::GhPrMergeDeleteBranch | DeleteRule::GhPrMerge => "gh-pr-merge",
+            other => other.as_str(),
+        }
+    }
+
+    /// Full central registry ID inside the `close` family (`close.<config-key>`).
+    #[must_use]
+    pub const fn close_rule_id(self) -> &'static str {
+        match self {
+            DeleteRule::Rm => "close.rm",
+            DeleteRule::Trash => "close.trash",
+            DeleteRule::FindDelete => "close.find-delete",
+            DeleteRule::GitWorktreeRemove => "close.git-worktree-remove",
+            DeleteRule::GitWorktreePrune => "close.git-worktree-prune",
+            DeleteRule::GitBranchDelete => "close.git-branch-delete",
+            DeleteRule::GitUpdateRefDelete => "close.git-update-ref-delete",
+            DeleteRule::GitPushDelete => "close.git-push-delete",
+            DeleteRule::HarnessWorktreeRemove => "close.harness-worktree-remove",
+            DeleteRule::GhPrClose => "close.gh-pr-close",
+            DeleteRule::GhPrMergeDeleteBranch | DeleteRule::GhPrMerge => "close.gh-pr-merge",
+            DeleteRule::GhApiDeleteRef => "close.gh-api-delete-ref",
+            DeleteRule::GhApiPrClose => "close.gh-api-pr-close",
+            DeleteRule::McpPrClose => "close.mcp-pr-close",
+            DeleteRule::ScriptDelete => "close.script-delete",
+            DeleteRule::PatchDelete => "close.patch-delete",
+            DeleteRule::Custom => "close.custom",
+        }
+    }
+
+    /// Permanent fixed Ruff-style code inside the `close` family (`X101`..`X305`).
+    #[must_use]
+    pub const fn close_code(self) -> &'static str {
+        match self {
+            DeleteRule::GitWorktreeRemove => "X101",
+            DeleteRule::GitBranchDelete => "X102",
+            DeleteRule::GitWorktreePrune => "X103",
+            DeleteRule::GitPushDelete => "X104",
+            DeleteRule::GitUpdateRefDelete => "X105",
+            DeleteRule::HarnessWorktreeRemove => "X106",
+            DeleteRule::GhPrClose => "X201",
+            DeleteRule::GhPrMergeDeleteBranch | DeleteRule::GhPrMerge => "X202",
+            DeleteRule::GhApiDeleteRef => "X203",
+            DeleteRule::GhApiPrClose => "X204",
+            DeleteRule::McpPrClose => "X205",
+            DeleteRule::Rm => "X301",
+            DeleteRule::Trash => "X302",
+            DeleteRule::FindDelete => "X303",
+            DeleteRule::ScriptDelete => "X304",
+            DeleteRule::PatchDelete => "X305",
+            DeleteRule::Custom => "UX000",
         }
     }
 }
@@ -266,10 +327,29 @@ pub enum DeleteTarget {
         /// Matched static command tokens.
         argv: Vec<String>,
     },
+    /// A tracked object target matched by `[[close.custom-rules]]`.
+    CustomClose {
+        /// Target `brot` object type (`file`, `directory`, `worktree`, `branch`, `pr`, `cloud`, `custom`).
+        object_type: String,
+        /// Optional subtype (for `custom`).
+        subtype: Option<String>,
+        /// Extracted raw locator string.
+        locator: String,
+        /// Effective working directory when the command ran.
+        cwd: Option<PathBuf>,
+        /// Whether recursive descendant matching applies (for `file`/`directory`).
+        recursive: bool,
+        /// User rule fixed code (`UX001`..`UX999`).
+        rule_code: String,
+        /// Full custom rule ID (`close.custom.<name>`).
+        rule_id: String,
+        /// Config key inside `[close.rules]` (`custom.<name>`).
+        config_key: String,
+    },
 }
 
 impl DeleteTarget {
-    /// The guard rule that produced this target.
+    /// The guard or close rule that produced this target.
     #[must_use]
     pub const fn rule(&self) -> DeleteRule {
         match self {
@@ -280,9 +360,9 @@ impl DeleteTarget {
             DeleteTarget::WorktreePrune { .. } => DeleteRule::GitWorktreePrune,
             DeleteTarget::RemoteBranch { .. } => DeleteRule::GitPushDelete,
             DeleteTarget::ApiRemoteRef { .. } => DeleteRule::GhApiDeleteRef,
-            DeleteTarget::CustomPath { .. } | DeleteTarget::CustomCommand { .. } => {
-                DeleteRule::Custom
-            }
+            DeleteTarget::CustomPath { .. }
+            | DeleteTarget::CustomCommand { .. }
+            | DeleteTarget::CustomClose { .. } => DeleteRule::Custom,
         }
     }
 }
@@ -314,7 +394,7 @@ pub fn recognize_deletes(call: &DeleteCall<'_>) -> Vec<DeleteTarget> {
 /// (`parse.static-var-assign`) literal variable & static `for`-loop propagation.
 #[must_use]
 pub fn recognize_deletes_with_vars(call: &DeleteCall<'_>, enable_vars: bool) -> Vec<DeleteTarget> {
-    recognize_deletes_internal(call, enable_vars, &[])
+    recognize_deletes_internal(call, enable_vars, &[], &[], false)
 }
 
 /// Recognize raw destructive targets honoring `[recognize.parse].static-var-assign`
@@ -325,6 +405,22 @@ pub fn recognize_deletes_with_config(call: &DeleteCall<'_>, config: &Config) -> 
         call,
         config.recognize.parse.static_var_assign,
         &config.guard.custom_rules,
+        &[],
+        false,
+    )
+}
+
+/// Recognize post-tool close/delete/merge targets honoring `[recognize.parse].static-var-assign`
+/// and user-defined `[[close.custom-rules]]` (including plain `gh pr merge` without
+/// `--delete-branch`). Pure: zero I/O or network calls.
+#[must_use]
+pub fn recognize_closes_with_config(call: &DeleteCall<'_>, config: &Config) -> Vec<DeleteTarget> {
+    recognize_deletes_internal(
+        call,
+        config.recognize.parse.static_var_assign,
+        &[],
+        &config.close.custom_rules,
+        true,
     )
 }
 
@@ -332,6 +428,8 @@ fn recognize_deletes_internal(
     call: &DeleteCall<'_>,
     enable_vars: bool,
     custom_rules: &[CustomGuardRule],
+    custom_close_rules: &[CustomCloseRule],
+    include_plain_pr_merge: bool,
 ) -> Vec<DeleteTarget> {
     let mut out = Vec::new();
     let mut st = DeleteState {
@@ -341,6 +439,9 @@ fn recognize_deletes_internal(
         vars: BTreeMap::new(),
         enable_vars,
         custom_rules,
+        custom_close_rules,
+        include_plain_pr_merge,
+        parent_certain: true,
         budget: MAX_SIMPLE_COMMANDS,
     };
     st.scan_script(call.command, 0, &mut out);
@@ -354,7 +455,154 @@ struct DeleteState<'a> {
     vars: BTreeMap<String, String>,
     enable_vars: bool,
     custom_rules: &'a [CustomGuardRule],
+    custom_close_rules: &'a [CustomCloseRule],
+    include_plain_pr_merge: bool,
+    /// False inside subshells, loops, conditionals, or masked shell control flow
+    /// where overall exit 0 does not prove an unverified remote/custom close ran.
+    parent_certain: bool,
     budget: usize,
+}
+
+/// Whether `target` requires shell-exit certainty because Phase 1 cannot verify
+/// its removal locally on disk/git without network calls.
+fn target_is_unverified_remote(target: &DeleteTarget) -> bool {
+    match target {
+        DeleteTarget::RemoteBranch { .. }
+        | DeleteTarget::Pr { .. }
+        | DeleteTarget::ApiRemoteRef { .. } => true,
+        DeleteTarget::CustomClose { object_type, .. } => !matches!(
+            object_type.as_str(),
+            "file" | "directory" | "worktree" | "branch"
+        ),
+        DeleteTarget::Path { .. }
+        | DeleteTarget::Worktree { .. }
+        | DeleteTarget::WorktreePrune { .. }
+        | DeleteTarget::Branch { .. }
+        | DeleteTarget::CustomPath { .. }
+        | DeleteTarget::CustomCommand { .. } => false,
+    }
+}
+
+/// True when `commands[idx]` is statically guaranteed NOT to have executed:
+/// immediately preceded by `true ||` or `false &&`, or preceded anywhere earlier
+/// in the script by an unconditional `exit`/`return` command.
+fn command_statically_skipped(commands: &[(SimpleCommand, Option<Op>)], idx: usize) -> bool {
+    if idx > 0 {
+        let (prev, prev_op) = &commands[idx - 1];
+        if let Some(first) = prev.words.first()
+            && !first.quoted
+        {
+            if *prev_op == Some(Op::Or) && first.text == "true" {
+                return true;
+            }
+            if *prev_op == Some(Op::And)
+                && matches!(first.text.as_str(), "false" | "exit" | "return")
+            {
+                return true;
+            }
+        }
+    }
+    // An earlier `&&` chain element of `false`/`exit`/`return` also skips the rest of the chain.
+    let mut k = idx;
+    while k > 0 && commands[k - 1].1 == Some(Op::And) {
+        let prev = &commands[k - 1].0;
+        if let Some(first) = prev.words.first()
+            && !first.quoted
+            && matches!(first.text.as_str(), "false" | "exit" | "return")
+        {
+            return true;
+        }
+        k -= 1;
+    }
+    // An earlier top-level `exit` or `return` terminates the shell before `idx` runs
+    // unless that `exit`/`return` was itself guarded by `||`/`&&`/conditional syntax.
+    for p in 0..idx {
+        let (prev, prev_op) = &commands[p];
+        if prev.opaque {
+            continue;
+        }
+        let guarded = p > 0 && matches!(commands[p - 1].1, Some(Op::And | Op::Or | Op::Pipe));
+        if guarded || matches!(prev_op, Some(Op::Pipe | Op::Background)) {
+            continue;
+        }
+        if let Some(first) = prev.words.first()
+            && !first.quoted
+            && matches!(first.text.as_str(), "exit" | "return")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when overall shell exit code 0 guarantees `commands[idx]` executed and
+/// exited 0 (neither skipped by `||`/conditionals/`false &&`/`exit` nor masked by
+/// trailing `||`, non-final `;`, `|`, `&`, or leading `!`).
+fn command_certain_on_zero_exit(
+    commands: &[(SimpleCommand, Option<Op>)],
+    idx: usize,
+    in_conditional: bool,
+) -> bool {
+    if in_conditional {
+        return false;
+    }
+    let (cmd, _) = &commands[idx];
+    if cmd.opaque {
+        return false;
+    }
+    // Leading `!` negates exit code; conditional prefixes mean execution isn't unconditional.
+    for w in &cmd.words {
+        if w.quoted {
+            break;
+        }
+        if matches!(
+            w.text.as_str(),
+            "!" | "if" | "elif" | "then" | "else" | "while" | "until" | "case"
+        ) {
+            return false;
+        }
+        if !PREFIX_KEYWORDS.contains(&w.text.as_str()) {
+            break;
+        }
+    }
+    // Preceded by `||` means this segment was skipped if the LHS succeeded.
+    if idx > 0 && commands[idx - 1].1 == Some(Op::Or) {
+        return false;
+    }
+    // Any earlier `exit` or `return` command is a reachability boundary.
+    for (prev, _) in &commands[..idx] {
+        if let Some(first) = prev.words.first()
+            && !first.quoted
+            && matches!(first.text.as_str(), "exit" | "return")
+        {
+            return false;
+        }
+    }
+    // Preceded by `false &&` in the same `&&` chain means it never ran.
+    let mut k = idx;
+    while k > 0 && commands[k - 1].1 == Some(Op::And) {
+        let prev = &commands[k - 1].0;
+        if let Some(first) = prev.words.first()
+            && !first.quoted
+            && matches!(first.text.as_str(), "false" | "exit" | "return")
+        {
+            return false;
+        }
+        k -= 1;
+    }
+    // Any trailing `||`, `|`, `&`, or non-final `;` at or after `idx` means
+    // overall exit 0 does not prove `commands[idx]` ran and exited 0. A terminal
+    // `;` or newline on the final command (`pos + 1 == commands.len()`) has no
+    // subsequent command to mask its exit status.
+    for (offset, (_, trailing)) in commands[idx..].iter().enumerate() {
+        let pos = idx + offset;
+        match trailing {
+            Some(Op::Or | Op::Pipe | Op::Background) => return false,
+            Some(Op::Seq) if pos + 1 < commands.len() => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 impl DeleteState<'_> {
@@ -378,6 +626,7 @@ impl DeleteState<'_> {
         out: &mut Vec<DeleteTarget>,
     ) {
         let mut i = 0;
+        let mut cond_depth = 0usize;
         while i < commands.len() {
             if self.budget == 0 {
                 break;
@@ -388,6 +637,8 @@ impl DeleteState<'_> {
                 && let Some((var_name, items, body_end)) = self.match_static_for_loop(commands, i)
             {
                 let saved = self.vars.get(&var_name).cloned();
+                let saved_certain = self.parent_certain;
+                self.parent_certain = false;
                 for item in items {
                     if self.budget == 0 {
                         break;
@@ -397,6 +648,7 @@ impl DeleteState<'_> {
                     }
                     self.scan_commands(&commands[i + 1..body_end], depth + 1, out);
                 }
+                self.parent_certain = saved_certain;
                 match saved {
                     Some(v) => {
                         self.vars.insert(var_name, v);
@@ -410,7 +662,35 @@ impl DeleteState<'_> {
             }
             self.budget -= 1;
             let (cmd, op) = &commands[i];
+            if !cmd.opaque
+                && let Some(first) = cmd.words.first()
+                && !first.quoted
+            {
+                match first.text.as_str() {
+                    "if" | "while" | "until" | "case" => cond_depth += 1,
+                    "fi" | "done" | "esac" => cond_depth = cond_depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            let certain =
+                self.parent_certain && command_certain_on_zero_exit(commands, i, cond_depth > 0);
+            let skipped = self.include_plain_pr_merge
+                && cond_depth == 0
+                && command_statically_skipped(commands, i);
+            let before = out.len();
             self.scan_command(cmd, *op, depth, out);
+            if skipped {
+                // Command is statically unreachable (`true ||`, `false &&`, or
+                // after an unconditional `exit`/`return`); never attribute an
+                // already-missing local path or remote close to it.
+                out.truncate(before);
+            } else if self.include_plain_pr_merge && !certain {
+                // Keep only local targets (Phase 1 verifies them absent on disk/git);
+                // drop unverified remote/custom targets whose execution wasn't guaranteed.
+                let mut keep = out.split_off(before);
+                keep.retain(|t| !target_is_unverified_remote(t));
+                out.extend(keep);
+            }
             i += 1;
         }
     }
@@ -504,6 +784,9 @@ impl DeleteState<'_> {
                     vars: self.vars.clone(),
                     enable_vars: self.enable_vars,
                     custom_rules: self.custom_rules,
+                    custom_close_rules: self.custom_close_rules,
+                    include_plain_pr_merge: self.include_plain_pr_merge,
+                    parent_certain: false,
                     budget: self.budget,
                 };
                 child.scan_script(sub, depth + 1, out);
@@ -764,6 +1047,9 @@ impl DeleteState<'_> {
                         vars: cmd_vars,
                         enable_vars: self.enable_vars,
                         custom_rules: self.custom_rules,
+                        custom_close_rules: self.custom_close_rules,
+                        include_plain_pr_merge: self.include_plain_pr_merge,
+                        parent_certain: self.parent_certain,
                         budget: self.budget,
                     };
                     child.scan_script(script_arg, depth + 1, out);
@@ -776,7 +1062,12 @@ impl DeleteState<'_> {
             "mv" => parse_mv_to_trash(&args, local_cwd.as_deref(), self.home, out),
             "find" => parse_find_delete(&args, local_cwd.as_deref(), out),
             "git" => parse_git(&args, local_cwd.as_deref(), local_git_env, out),
-            "gh" => parse_gh(&args, local_cwd.as_deref(), out),
+            "gh" => parse_gh(
+                &args,
+                local_cwd.as_deref(),
+                self.include_plain_pr_merge,
+                out,
+            ),
             n if is_python_bin(n) => {
                 parse_python_delete(&args, &cmd.heredoc_bodies, local_cwd.as_deref(), out);
             }
@@ -786,9 +1077,9 @@ impl DeleteState<'_> {
             _ => {}
         }
 
-        // Evaluate user-defined `[[guard.custom-rules]]` after stripping wrappers
-        // and expanding `P105` static variables.
-        if !self.custom_rules.is_empty() {
+        // Evaluate user-defined `[[guard.custom-rules]]` or `[[close.custom-rules]]`
+        // after stripping wrappers and expanding `P105` static variables.
+        if !self.custom_rules.is_empty() || !self.custom_close_rules.is_empty() {
             let mut full_argv: Vec<Option<String>> = Vec::with_capacity(args.len() + 1);
             full_argv.push(Some(cmd_name));
             full_argv.extend(args);
@@ -828,6 +1119,32 @@ impl DeleteState<'_> {
                             }
                         }
                     }
+                }
+            }
+            for rule in self.custom_close_rules {
+                if !custom::matches_argv(
+                    &full_argv,
+                    &rule.argv_prefix,
+                    &rule.require_any_flag,
+                    &rule.exclude_any_flag,
+                    true,
+                ) {
+                    continue;
+                }
+                let rest = &full_argv[rule.argv_prefix.len()..];
+                if let Some(locator) =
+                    custom::extract_locator(&rule.locator_from, rest, None, false, false)
+                {
+                    out.push(DeleteTarget::CustomClose {
+                        object_type: rule.object_type.clone(),
+                        subtype: rule.subtype.clone(),
+                        locator,
+                        cwd: local_cwd.clone(),
+                        recursive: rule.recursive,
+                        rule_code: rule.code.clone(),
+                        rule_id: rule.id.clone(),
+                        config_key: rule.config_key.clone(),
+                    });
                 }
             }
         }
@@ -896,9 +1213,11 @@ fn resolve_path(cwd: Option<&Path>, operand: &str) -> Option<PathBuf> {
 }
 
 /// Extract the `<script>` argument from `sh -c <script>` / `bash -lc <script>`.
+/// Returns `None` for syntax-check-only invocations (`-n`, `-nc`, `-o noexec`).
 pub(super) fn shell_c_script(args: &[Option<String>]) -> Option<&str> {
     let mut i = 0;
     let mut saw_c = false;
+    let mut saw_noexec = false;
     while let Some(a) = args.get(i) {
         let a = a.as_deref()?;
         if a == "--" {
@@ -906,6 +1225,9 @@ pub(super) fn shell_c_script(args: &[Option<String>]) -> Option<&str> {
             break;
         }
         if a == "-o" || a == "+o" {
+            if a == "-o" && args.get(i + 1).and_then(Option::as_deref) == Some("noexec") {
+                saw_noexec = true;
+            }
             i += 2;
             continue;
         }
@@ -913,12 +1235,15 @@ pub(super) fn shell_c_script(args: &[Option<String>]) -> Option<&str> {
             if a[1..].contains('c') {
                 saw_c = true;
             }
+            if a[1..].contains('n') {
+                saw_noexec = true;
+            }
             i += 1;
             continue;
         }
         break;
     }
-    if saw_c {
+    if saw_c && !saw_noexec {
         args.get(i).and_then(Option::as_deref)
     } else {
         None
@@ -1266,6 +1591,15 @@ fn parse_git_push_delete(args: &[Option<String>], dir: Option<&Path>, out: &mut 
                 i += 1;
             } else if matches!(a, "-o" | "--push-option" | "--repo") {
                 i += 2;
+            } else if !a.starts_with("--") && !a.starts_with("-o") {
+                let flags = &a[1..];
+                if flags.contains('n') {
+                    return;
+                }
+                if flags.contains('d') {
+                    delete_flag = true;
+                }
+                i += 1;
             } else {
                 i += 1;
             }
@@ -1437,22 +1771,32 @@ fn parse_git_update_ref_delete(
     });
 }
 
-fn parse_gh(args: &[Option<String>], cwd: Option<&Path>, out: &mut Vec<DeleteTarget>) {
+fn parse_gh(
+    args: &[Option<String>],
+    cwd: Option<&Path>,
+    include_plain_pr_merge: bool,
+    out: &mut Vec<DeleteTarget>,
+) {
     match (
         args.first().and_then(Option::as_deref),
         args.get(1).and_then(Option::as_deref),
     ) {
         (Some("pr"), Some("close")) => {
-            parse_gh_pr_target(&args[2..], cwd, DeleteRule::GhPrClose, false, out);
+            parse_gh_pr_target(&args[2..], cwd, DeleteRule::GhPrClose, false, false, out);
         }
         (Some("pr"), Some("merge")) => {
-            parse_gh_pr_target(
-                &args[2..],
-                cwd,
-                DeleteRule::GhPrMergeDeleteBranch,
-                true,
-                out,
-            );
+            if include_plain_pr_merge {
+                parse_gh_pr_target(&args[2..], cwd, DeleteRule::GhPrMerge, false, true, out);
+            } else {
+                parse_gh_pr_target(
+                    &args[2..],
+                    cwd,
+                    DeleteRule::GhPrMergeDeleteBranch,
+                    true,
+                    false,
+                    out,
+                );
+            }
         }
         (Some("api"), _) => parse_gh_api_delete_ref(&args[1..], cwd, out),
         _ => {}
@@ -1464,10 +1808,12 @@ fn parse_gh_pr_target(
     cwd: Option<&Path>,
     rule: DeleteRule,
     require_delete_branch: bool,
+    skip_auto_queue: bool,
     out: &mut Vec<DeleteTarget>,
 ) {
     let mut repo: Option<String> = None;
     let mut delete_branch = !require_delete_branch;
+    let mut auto_queue_only = false;
     let mut positional: Vec<&str> = Vec::new();
     let mut options = true;
     let mut i = 0;
@@ -1510,6 +1856,14 @@ fn parse_gh_pr_target(
                     delete_branch = false;
                     i += 1;
                 }
+                "--auto"
+                | "--auto=true"
+                | "--disable-auto"
+                | "--disable-auto=true"
+                | "--merge-queue" => {
+                    auto_queue_only = true;
+                    i += 1;
+                }
                 _ if a.starts_with("--repo=") => {
                     repo = Some(a["--repo=".len()..].to_owned());
                     i += 1;
@@ -1521,7 +1875,7 @@ fn parse_gh_pr_target(
         positional.push(a);
         i += 1;
     }
-    if !delete_branch {
+    if (require_delete_branch && !delete_branch) || (skip_auto_queue && auto_queue_only) {
         return;
     }
     let Some(target) = positional.first().copied() else {
@@ -1997,4 +2351,120 @@ fn extract_leading_string_literal_rest(s: &str) -> Option<(String, &str)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod close_certainty_tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[test]
+    fn remote_closes_reject_skipped_or_masked_control_flow_and_auto_queue_flags() {
+        let cfg = Config::default();
+        let run = |command: &str| {
+            recognize_closes_with_config(
+                &DeleteCall {
+                    command,
+                    cwd: Some(Path::new("/Users/dev/repo")),
+                    home: Some(Path::new("/Users/dev")),
+                    git_env: false,
+                },
+                &cfg,
+            )
+        };
+
+        // Unconditional / proven-on-exit-0 remote closes still match (including
+        // terminal `;`/newline and `gh pr merge --delete-branch=false`).
+        assert_eq!(run("gh pr close 71 -R acme/app").len(), 1);
+        assert_eq!(run("gh pr close 71 -R acme/app;\n").len(), 1);
+        assert_eq!(
+            run("cd /Users/dev/repo && gh pr merge 72 --squash -R acme/app").len(),
+            1
+        );
+        assert_eq!(
+            run("gh pr merge 72 --squash --delete-branch=false -R acme/app").len(),
+            1
+        );
+        assert_eq!(run("git status; gh pr close 71 -R acme/app").len(), 1);
+        assert_eq!(run("gh pr merge 72 -R acme/app && echo done").len(), 1);
+        assert_eq!(run("git push -q origin :feat/a").len(), 1);
+        assert_eq!(run("git push -dq origin feat/a").len(), 1);
+
+        // Skipped, conditional, negated, syntax-only, dry-run, or failure-masked
+        // remote closes must NOT fire.
+        for skipped in [
+            "true || gh pr close 71 -R acme/app",
+            "gh pr close 71 -R acme/app || true",
+            "false && gh pr close 71 -R acme/app",
+            "false && gh pr close 71 -R acme/app; true",
+            "exit 0; gh pr close 71 -R acme/app",
+            "gh pr close 71 -R acme/app; echo done",
+            "if false; then gh pr close 71 -R acme/app; fi",
+            "! gh pr close 71 -R acme/app",
+            "gh pr close 71 -R acme/app | cat",
+            "gh pr merge 72 --auto -R acme/app",
+            "gh pr merge 72 --auto=true -R acme/app",
+            "gh pr merge 72 --disable-auto=true -R acme/app",
+            "gh pr merge 72 --merge-queue -R acme/app",
+            "bash -lc 'true || gh pr close 71 -R acme/app'",
+            "bash -nc 'gh pr close 71 -R acme/app'",
+            "bash -o noexec -c 'gh pr close 71 -R acme/app'",
+            "git push -nq origin :feat/a",
+            "git push -dn origin feat/a",
+        ] {
+            assert!(
+                run(skipped).is_empty(),
+                "must not emit unverified remote close for `{skipped}`"
+            );
+        }
+
+        // Statically skipped local commands must NOT emit candidates (even if
+        // the path was already missing), while executed local commands still do.
+        for skipped_local in [
+            "true || rm /Users/dev/tmp/x.txt",
+            "false && rm /Users/dev/tmp/x.txt",
+            "exit 0; rm /Users/dev/tmp/x.txt",
+        ] {
+            assert!(
+                run(skipped_local).is_empty(),
+                "statically skipped local command must not emit candidate: `{skipped_local}`"
+            );
+        }
+        assert_eq!(run("rm /Users/dev/tmp/x.txt; echo done").len(), 1);
+
+        // Custom `arg:0` must not shift a later literal past an unresolved `$VAR`.
+        let custom_cfg = crate::config::resolve(&[crate::config::LayerTable {
+            layer: crate::config::Layer::User,
+            origin: "/u/brot_config.toml".to_owned(),
+            table: serde_json::json!({
+                "close": {
+                    "custom-rules": [{
+                        "name": "sandbox-del",
+                        "code": "UX101",
+                        "argv-prefix": ["sandboxctl", "delete"],
+                        "object-type": "custom",
+                        "subtype": "vm",
+                        "locator-from": "arg:0"
+                    }]
+                }
+            }),
+        }])
+        .unwrap();
+        let run_custom = |cmd: &str| {
+            recognize_closes_with_config(
+                &DeleteCall {
+                    command: cmd,
+                    cwd: Some(Path::new("/Users/dev/repo")),
+                    home: Some(Path::new("/Users/dev")),
+                    git_env: false,
+                },
+                &custom_cfg,
+            )
+        };
+        assert!(
+            run_custom(r#"sandboxctl delete "$VM" dev"#).is_empty(),
+            "unresolved arg:0 must not shift `dev` into index 0"
+        );
+        assert_eq!(run_custom("sandboxctl delete vm-01 dev").len(), 1);
+    }
 }

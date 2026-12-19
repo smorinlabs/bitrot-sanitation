@@ -13,13 +13,13 @@ use bitrot_sanitation_core::config::{Config, ParseConfig, RecognizeConfig};
 use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::ports::FsPort;
 use bitrot_sanitation_core::recognize::{
-    CommandCall, DeleteCall, DeleteTarget, recognize_command_with_config,
-    recognize_deletes_with_config,
+    CommandCall, DeleteCall, DeleteTarget, recognize_closes_with_config,
+    recognize_command_with_config, recognize_deletes_with_config,
 };
 use bitrot_sanitation_core::rules::{
-    self, CaptureRuleAction, CustomCaptureRule, CustomGuardRule, CustomGuardTarget,
-    CustomLocatorSource, GuardRuleAction, HarnessMatrix, HarnessSupportStatus, ProjectPolicy,
-    RuleFamily, RuleSource, RuleSpec,
+    self, CaptureRuleAction, CloseRuleAction, CustomCaptureRule, CustomCloseRule, CustomGuardRule,
+    CustomGuardTarget, CustomLocatorSource, GuardRuleAction, HarnessMatrix, HarnessSupportStatus,
+    ProjectPolicy, RuleFamily, RuleSource, RuleSpec,
 };
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 use serde::Serialize;
@@ -46,7 +46,7 @@ pub struct RuleCriteriaView {
 /// One harness's support status for a rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HarnessSupportView {
-    /// Harness identifier (`claude-code`, `codex`, `muse`, `opencode`, `antigravity`).
+    /// Harness identifier (`claude-code`, `codex`, `muse`, `opencode`, `antigravity`, `borg1`).
     pub harness: &'static str,
     /// `supported` or `unsupported-by-harness`.
     pub status: &'static str,
@@ -92,6 +92,8 @@ pub struct RuleListView {
     pub guard_enabled: bool,
     /// Effective `guard.mode`.
     pub guard_mode: &'static str,
+    /// Effective `close.enabled` master kill switch.
+    pub close_enabled: bool,
     /// Effective `recognize.enabled` master kill switch.
     pub recognize_enabled: bool,
     /// Matching rules in canonical registry order.
@@ -196,6 +198,28 @@ pub struct ExplainGuardHit {
     pub target: String,
 }
 
+/// One auto-close match produced by `brot rule explain`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExplainCloseHit {
+    /// Fixed Ruff-style rule code (`X101`..`X305`, `UX001`..`UX999`).
+    pub rule_code: String,
+    /// Full rule ID (`close.<key>` or `close.custom.<name>`).
+    pub rule_id: String,
+    /// Rule source (`builtin` or `custom`).
+    pub source: RuleSource,
+    /// Effective state under active config (`on`, `off`).
+    pub effective: &'static str,
+    /// Whether this close rule is enabled (`on`) under active config.
+    pub active: bool,
+    /// Why it is suppressed when `active == false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppressed_reason: Option<String>,
+    /// Target kind (`path`, `worktree`, `worktree-prune`, `branch`, `remote-branch`, `pr`, `api-remote-ref`, `custom-close`).
+    pub target_kind: &'static str,
+    /// Human-readable parsed target.
+    pub target: String,
+}
+
 /// Payload for `brot rule explain "<command>"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuleExplainView {
@@ -206,17 +230,21 @@ pub struct RuleExplainView {
     pub cwd: Option<String>,
     /// Effective `recognize.enabled`.
     pub recognize_enabled: bool,
+    /// Effective `close.enabled`.
+    pub close_enabled: bool,
     /// Effective `guard.enabled`.
     pub guard_enabled: bool,
     /// Effective `guard.mode`.
     pub guard_mode: &'static str,
     /// Effective `[recognize.parse]` normalizer flags.
     pub parse: ParseConfig,
-    /// Capture hits (populated when phase is `capture` or `both`).
+    /// Capture hits (populated when phase is `capture`, `both`, or `all`).
     pub capture: Vec<ExplainCaptureHit>,
-    /// Guard hits (populated when phase is `guard` or `both`).
+    /// Auto-close hits (populated when phase is `close` or `all`).
+    pub close: Vec<ExplainCloseHit>,
+    /// Guard hits (populated when phase is `guard`, `both`, or `all`).
     pub guard: Vec<ExplainGuardHit>,
-    /// Requested phase (`capture`, `guard`, or `both`).
+    /// Requested phase (`capture`, `close`, `guard`, `both`, or `all`).
     pub phase: &'static str,
 }
 
@@ -249,18 +277,102 @@ pub(crate) fn run(
             *show_origin,
         )?))),
         RuleCmd::View { id } => {
-            if let Some(spec) = rules::find_rule(id) {
+            let id = id.as_str();
+            // Exact fixed code or full ID always uniquely identifies one rule.
+            if let Some(spec) = rules::RULES
+                .iter()
+                .find(|r| r.code.eq_ignore_ascii_case(id) || r.id == id)
+            {
                 return Ok(Rendered::RuleDetail(Box::new(build_detail(spec, config))));
             }
-            if let Some(cg) = config.guard.find_custom_rule(id) {
+            if let Some(cg) = config
+                .guard
+                .custom_rules
+                .iter()
+                .find(|r| r.code.eq_ignore_ascii_case(id) || r.id == id)
+            {
                 return Ok(Rendered::RuleDetail(Box::new(build_custom_guard_detail(
                     cg, config,
                 ))));
             }
-            if let Some(cc) = config.recognize.find_custom_rule(id) {
+            if let Some(cx) = config
+                .close
+                .custom_rules
+                .iter()
+                .find(|r| r.code.eq_ignore_ascii_case(id) || r.id == id)
+            {
+                return Ok(Rendered::RuleDetail(Box::new(build_custom_close_detail(
+                    cx, config,
+                ))));
+            }
+            if let Some(cc) = config
+                .recognize
+                .custom_rules
+                .iter()
+                .find(|r| r.code.eq_ignore_ascii_case(id) || r.id == id)
+            {
                 return Ok(Rendered::RuleDetail(Box::new(build_custom_capture_detail(
                     cc, config,
                 ))));
+            }
+
+            // Unqualified short key / custom name: detect cross-family ambiguity
+            // across built-in and custom rules before resolving.
+            enum ViewMatch<'a> {
+                Builtin(&'static RuleSpec),
+                CustomGuard(&'a CustomGuardRule),
+                CustomClose(&'a CustomCloseRule),
+                CustomCapture(&'a CustomCaptureRule),
+            }
+            let mut matches: Vec<(String, String, ViewMatch<'_>)> = Vec::new();
+            for r in rules::find_rules_by_key(id) {
+                matches.push((r.code.to_owned(), r.id.to_owned(), ViewMatch::Builtin(r)));
+            }
+            if let Some(cg) = config
+                .guard
+                .custom_rules
+                .iter()
+                .find(|r| r.config_key == id || r.name == id)
+            {
+                matches.push((cg.code.clone(), cg.id.clone(), ViewMatch::CustomGuard(cg)));
+            }
+            if let Some(cx) = config
+                .close
+                .custom_rules
+                .iter()
+                .find(|r| r.config_key == id || r.name == id)
+            {
+                matches.push((cx.code.clone(), cx.id.clone(), ViewMatch::CustomClose(cx)));
+            }
+            if let Some(cc) = config
+                .recognize
+                .custom_rules
+                .iter()
+                .find(|r| r.config_key == id || r.name == id)
+            {
+                matches.push((cc.code.clone(), cc.id.clone(), ViewMatch::CustomCapture(cc)));
+            }
+            if matches.len() > 1 {
+                let choices: Vec<String> = matches
+                    .iter()
+                    .map(|(code, rid, _)| format!("{code} ({rid})"))
+                    .collect();
+                return Err(BrotError::new(
+                    ErrorCode::Usage,
+                    format!(
+                        "ambiguous rule key '{id}': matches {}",
+                        choices.join(", ")
+                    ),
+                )
+                .with_hint("specify a fixed code (e.g. G104 / X104 / UG101) or full rule ID (e.g. guard.rm / close.rm)"));
+            }
+            if let Some((_, _, single)) = matches.into_iter().next() {
+                return Ok(Rendered::RuleDetail(Box::new(match single {
+                    ViewMatch::Builtin(spec) => build_detail(spec, config),
+                    ViewMatch::CustomGuard(cg) => build_custom_guard_detail(cg, config),
+                    ViewMatch::CustomClose(cx) => build_custom_close_detail(cx, config),
+                    ViewMatch::CustomCapture(cc) => build_custom_capture_detail(cc, config),
+                })));
             }
             Err(
                 BrotError::new(ErrorCode::NotFound, format!("unknown rule '{id}'")).with_hint(
@@ -372,6 +484,26 @@ fn custom_capture_effective(
     (state, suppressed, origin)
 }
 
+fn custom_close_effective(
+    rule: &CustomCloseRule,
+    config: &Config,
+) -> (&'static str, bool, OriginInfo) {
+    let state = config
+        .close
+        .effective_custom_rule(&rule.config_key)
+        .as_str();
+    let suppressed = !config.close.enabled;
+    let override_key = format!("close.rules.{}", rule.config_key);
+    let origin = if suppressed {
+        OriginInfo::for_key(config, "close.enabled")
+    } else if config.origin_layers.contains_key(&override_key) {
+        OriginInfo::for_key(config, &override_key)
+    } else {
+        OriginInfo::for_key(config, "close.custom-rules")
+    };
+    (state, suppressed, origin)
+}
+
 fn effective_state(spec: &RuleSpec, config: &Config) -> (&'static str, bool, OriginInfo) {
     match spec.family {
         RuleFamily::Capture => {
@@ -380,6 +512,19 @@ fn effective_state(spec: &RuleSpec, config: &Config) -> (&'static str, bool, Ori
             let key = format!("recognize.rules.{}", spec.config_key);
             let origin = if suppressed {
                 OriginInfo::for_key(config, "recognize.enabled")
+            } else if config.origin_layers.contains_key(&key) {
+                OriginInfo::for_key(config, &key)
+            } else {
+                OriginInfo::default_origin()
+            };
+            (state, suppressed, origin)
+        }
+        RuleFamily::Close => {
+            let state = config.close.effective_rule(spec.config_key).as_str();
+            let suppressed = !config.close.enabled;
+            let key = format!("close.rules.{}", spec.config_key);
+            let origin = if suppressed {
+                OriginInfo::for_key(config, "close.enabled")
             } else if config.origin_layers.contains_key(&key) {
                 OriginInfo::for_key(config, &key)
             } else {
@@ -508,6 +653,30 @@ fn build_list(
                 });
             }
         }
+        if family.is_none() || family == Some(RuleFamily::Close) {
+            for r in &config.close.custom_rules {
+                let (effective, suppressed, origin) = custom_close_effective(r, config);
+                if let Some(want) = state_filter
+                    && effective != want
+                {
+                    continue;
+                }
+                rows.push(RuleSummaryView {
+                    code: r.code.clone(),
+                    id: r.id.clone(),
+                    config_key: r.config_key.clone(),
+                    family: RuleFamily::Close,
+                    source: RuleSource::Custom,
+                    default: r.default_action.as_str().to_owned(),
+                    effective,
+                    suppressed_by_master: suppressed,
+                    origin,
+                    summary: r.summary.clone(),
+                    object_types: vec![r.object_type.clone()],
+                    harnesses: harness_views_matrix(HarnessMatrix::ALL),
+                });
+            }
+        }
         if family.is_none() || family == Some(RuleFamily::Guard) {
             for r in &config.guard.custom_rules {
                 let (effective, suppressed, origin) = custom_guard_effective(r, config);
@@ -547,6 +716,7 @@ fn build_list(
     Ok(RuleListView {
         guard_enabled: config.guard.enabled,
         guard_mode: config.guard.mode.as_str(),
+        close_enabled: config.close.enabled,
         recognize_enabled: config.recognize.enabled,
         rules: rows,
         show_origin,
@@ -562,6 +732,10 @@ fn build_detail(spec: &RuleSpec, config: &Config) -> RuleDetailView {
         ),
         RuleFamily::Capture => format!(
             "[recognize.rules]\n{} = \"on\"   # on | hint | off (supported actions vary by rule; or use fixed code: {} = \"on\")\n\n# Disable all auto-capture rules:\n# [recognize]\n# enabled = false",
+            spec.config_key, spec.code
+        ),
+        RuleFamily::Close => format!(
+            "[close.rules]\n{} = \"on\"   # on | off (or use fixed code: {} = \"on\")\n\n# Disable ALL auto-close rules in one line:\n# [close]\n# enabled = false",
             spec.config_key, spec.code
         ),
         RuleFamily::Guard => format!(
@@ -707,6 +881,105 @@ fn build_custom_guard_detail(rule: &CustomGuardRule, config: &Config) -> RuleDet
     }
 }
 
+fn build_custom_close_detail(rule: &CustomCloseRule, config: &Config) -> RuleDetailView {
+    let (effective, suppressed, origin) = custom_close_effective(rule, config);
+    let prefix = rule.argv_prefix.join(" ");
+    let mut patterns = vec![format!("{prefix} ...")];
+    if !rule.require_any_flag.is_empty() {
+        patterns.push(format!(
+            "requires at least one flag: {}",
+            rule.require_any_flag.join(", ")
+        ));
+    }
+    patterns.push(format!(
+        "locator extracted via: {}",
+        rule.locator_from.as_toml_string()
+    ));
+    let mut exclusions = vec![
+        "Failed commands".to_owned(),
+        "Untracked objects".to_owned(),
+        "Local targets still present on disk or in git".to_owned(),
+    ];
+    if !rule.exclude_any_flag.is_empty() {
+        exclusions.push(format!(
+            "Excluded when any of these flags is present: {}",
+            rule.exclude_any_flag.join(", ")
+        ));
+    }
+    let verification = match rule.object_type.as_str() {
+        "file" | "directory" | "worktree" | "branch" => format!(
+            "Locally verifies the '{}' target is absent on disk/git before recording `cleaned` (`close_verified = verified`).",
+            rule.object_type
+        ),
+        _ => format!(
+            "Zero network in hooks (`NFR-2`): marks matching tracked '{}' objects `cleaned` with `close_verified = unverified` for reconcile verification.",
+            rule.object_type
+        ),
+    };
+    let locator_args = match &rule.locator_from {
+        CustomLocatorSource::Flag(flag) => format!("{flag} /tmp/target"),
+        CustomLocatorSource::Arg(0) | CustomLocatorSource::LastArg => "/tmp/target".to_owned(),
+        CustomLocatorSource::Arg(n) => {
+            let mut parts: Vec<String> = (0..*n).map(|i| format!("arg{i}")).collect();
+            parts.push("/tmp/target".to_owned());
+            parts.join(" ")
+        }
+        CustomLocatorSource::StdoutLine => "/tmp/target".to_owned(),
+    };
+    let ex_match = if let Some(req) = rule.require_any_flag.first() {
+        format!("{prefix} {req} {locator_args}")
+    } else {
+        format!("{prefix} {locator_args}")
+    };
+    let ex_ignore = if let Some(excl) = rule.exclude_any_flag.first() {
+        format!("{prefix} {excl} {locator_args}")
+    } else {
+        format!("echo \"{prefix} {locator_args}\"")
+    };
+    let subtype_line = rule
+        .subtype
+        .as_deref()
+        .map(|st| format!("\nsubtype = {st:?}"))
+        .unwrap_or_default();
+    let config_snippet = format!(
+        "[[close.custom-rules]]\nname = {:?}\ncode = {:?}\nargv-prefix = {:?}\nobject-type = {:?}{subtype_line}\nlocator-from = {:?}\naction = {:?}\n\n# Override per rule:\n# [close.rules]\n# {} = \"off\"",
+        rule.name,
+        rule.code,
+        rule.argv_prefix,
+        rule.object_type,
+        rule.locator_from.as_toml_string(),
+        rule.default_action.as_str(),
+        rule.code
+    );
+    RuleDetailView {
+        code: rule.code.clone(),
+        id: rule.id.clone(),
+        config_key: rule.config_key.clone(),
+        config_table: "close.rules",
+        family: RuleFamily::Close,
+        source: RuleSource::Custom,
+        since: "user-config".to_owned(),
+        summary: rule.summary.clone(),
+        default: rule.default_action.as_str().to_owned(),
+        effective,
+        suppressed_by_master: suppressed,
+        origin,
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        project_policy_text: ProjectPolicy::UserOrSystemOnly.describe(),
+        object_types: vec![rule.object_type.clone()],
+        criteria: RuleCriteriaView {
+            patterns,
+            resolution: "Strips transparent wrappers (`env`, `sudo`, `command`, `nohup`, `nice`, `timeout`), unwraps `sh -c` and subshells, and honors `P105` static variables.".to_owned(),
+            exclusions,
+            verification,
+        },
+        examples_match: vec![ex_match],
+        examples_ignore: vec![ex_ignore],
+        harnesses: harness_views_matrix(HarnessMatrix::ALL),
+        config_snippet,
+    }
+}
+
 fn build_custom_capture_detail(rule: &CustomCaptureRule, config: &Config) -> RuleDetailView {
     let (effective, suppressed, origin) = custom_capture_effective(rule, config);
     let prefix = rule.argv_prefix.join(" ");
@@ -798,9 +1071,13 @@ fn build_explain(
     config: &Config,
 ) -> RuleExplainView {
     let mut capture_hits = Vec::new();
+    let mut close_hits = Vec::new();
     let mut guard_hits = Vec::new();
 
-    if matches!(phase, RulePhaseArg::Capture | RulePhaseArg::Both) {
+    if matches!(
+        phase,
+        RulePhaseArg::Capture | RulePhaseArg::Both | RulePhaseArg::All
+    ) {
         // Probe with every capture rule turned on while honoring active `[recognize.parse]`
         // so `brot rule explain` can report BOTH active captures and matches that are
         // currently disabled by `recognize.enabled = false` or `[recognize.rules]`.
@@ -937,7 +1214,75 @@ fn build_explain(
         }
     }
 
-    if matches!(phase, RulePhaseArg::Guard | RulePhaseArg::Both) {
+    if matches!(phase, RulePhaseArg::Close | RulePhaseArg::All) {
+        let targets = recognize_closes_with_config(
+            &DeleteCall {
+                command,
+                cwd,
+                home,
+                git_env: false,
+            },
+            config,
+        );
+        for t in targets {
+            let (target_kind, target_desc) = describe_delete_target(&t);
+            match &t {
+                DeleteTarget::CustomClose {
+                    rule_code,
+                    rule_id,
+                    config_key,
+                    ..
+                } => {
+                    let eff = config.close.effective_custom_rule(config_key);
+                    let active = config.close.enabled && eff == CloseRuleAction::On;
+                    let suppressed_reason = if !config.close.enabled {
+                        Some("close.enabled = false (master kill switch)".to_owned())
+                    } else if !active {
+                        Some(format!("{rule_id} is 'off'"))
+                    } else {
+                        None
+                    };
+                    close_hits.push(ExplainCloseHit {
+                        rule_code: rule_code.clone(),
+                        rule_id: rule_id.clone(),
+                        source: RuleSource::Custom,
+                        effective: eff.as_str(),
+                        active,
+                        suppressed_reason,
+                        target_kind,
+                        target: target_desc,
+                    });
+                }
+                _ => {
+                    let rule = t.rule();
+                    let eff = config.close.effective_rule(rule.close_config_key());
+                    let active = config.close.enabled && eff == CloseRuleAction::On;
+                    let suppressed_reason = if !config.close.enabled {
+                        Some("close.enabled = false (master kill switch)".to_owned())
+                    } else if !active {
+                        Some(format!("{} is 'off'", rule.close_rule_id()))
+                    } else {
+                        None
+                    };
+                    close_hits.push(ExplainCloseHit {
+                        rule_code: rule.close_code().to_owned(),
+                        rule_id: rule.close_rule_id().to_owned(),
+                        source: RuleSource::Builtin,
+                        effective: eff.as_str(),
+                        active,
+                        suppressed_reason,
+                        target_kind,
+                        target: target_desc,
+                    });
+                }
+            }
+        }
+    }
+
+    if matches!(
+        phase,
+        RulePhaseArg::Guard | RulePhaseArg::Both | RulePhaseArg::All
+    ) {
         let targets = recognize_deletes_with_config(
             &DeleteCall {
                 command,
@@ -1065,10 +1410,12 @@ fn build_explain(
         command: command.to_owned(),
         cwd: cwd.map(|p| p.display().to_string()),
         recognize_enabled: config.recognize.enabled,
+        close_enabled: config.close.enabled,
         guard_enabled: config.guard.enabled,
         guard_mode: config.guard.mode.as_str(),
         parse: config.recognize.parse,
         capture: capture_hits,
+        close: close_hits,
         guard: guard_hits,
         phase: phase.as_str(),
     }
@@ -1136,6 +1483,15 @@ fn describe_delete_target(target: &DeleteTarget) -> (&'static str, String) {
             ("custom-path", format!("{}{suffix}", path.display()))
         }
         DeleteTarget::CustomCommand { argv, .. } => ("custom-command", argv.join(" ")),
+        DeleteTarget::CustomClose {
+            object_type,
+            locator,
+            recursive,
+            ..
+        } => {
+            let suffix = if *recursive { " (recursive)" } else { "" };
+            ("custom-close", format!("{object_type}: {locator}{suffix}"))
+        }
     }
 }
 
@@ -1149,6 +1505,12 @@ pub(crate) fn list_table(v: &RuleListView, out: &mut dyn Write) -> io::Result<()
         row!(
             out,
             "note: guard.enabled = false (all guard rules are turned off)"
+        )?;
+    }
+    if !v.close_enabled {
+        row!(
+            out,
+            "note: close.enabled = false (all auto-close rules are turned off)"
         )?;
     }
     if !v.recognize_enabled {
@@ -1265,10 +1627,10 @@ pub(crate) fn detail_table(v: &RuleDetailView, out: &mut dyn Write) -> io::Resul
     row!(out, "since: {}", v.since)?;
     row!(out, "summary: {}", v.summary)?;
     let eff_suffix = if v.suppressed_by_master {
-        let switch = if v.family == RuleFamily::Guard {
-            "guard.enabled = false"
-        } else {
-            "recognize.enabled = false"
+        let switch = match v.family {
+            RuleFamily::Guard => "guard.enabled = false",
+            RuleFamily::Close => "close.enabled = false",
+            RuleFamily::Capture | RuleFamily::Parse => "recognize.enabled = false",
         };
         format!(" (suppressed by {switch})")
     } else {
@@ -1327,12 +1689,13 @@ pub(crate) fn explain_table(v: &RuleExplainView, out: &mut dyn Write) -> io::Res
     }
     row!(
         out,
-        "switches: recognize.enabled={}, guard.enabled={}, guard.mode={}",
+        "switches: recognize.enabled={}, close.enabled={}, guard.enabled={}, guard.mode={}",
         v.recognize_enabled,
+        v.close_enabled,
         v.guard_enabled,
         v.guard_mode
     )?;
-    if v.phase == "capture" || v.phase == "both" {
+    if matches!(v.phase, "capture" | "both" | "all") {
         row!(out, "")?;
         row!(out, "capture (PostToolUse):")?;
         if v.capture.is_empty() {
@@ -1361,7 +1724,30 @@ pub(crate) fn explain_table(v: &RuleExplainView, out: &mut dyn Write) -> io::Res
             }
         }
     }
-    if v.phase == "guard" || v.phase == "both" {
+    if matches!(v.phase, "close" | "all") {
+        row!(out, "")?;
+        row!(out, "close (PostToolUse):")?;
+        if v.close.is_empty() {
+            row!(out, "  (no close rules matched)")?;
+        } else {
+            for h in &v.close {
+                let status = match &h.suppressed_reason {
+                    Some(why) => format!("{} [suppressed: {why}]", h.effective),
+                    None => h.effective.to_owned(),
+                };
+                row!(
+                    out,
+                    "  {}  {}  [{}]  {}: {}",
+                    h.rule_code,
+                    h.rule_id,
+                    status,
+                    h.target_kind,
+                    h.target
+                )?;
+            }
+        }
+    }
+    if matches!(v.phase, "guard" | "both" | "all") {
         row!(out, "")?;
         row!(out, "guard (PreToolUse):")?;
         if v.guard.is_empty() {
@@ -1393,6 +1779,11 @@ pub(crate) fn explain_names(v: &RuleExplainView) -> Vec<String> {
     for c in &v.capture {
         if !ids.iter().any(|x| x == &c.rule_id) {
             ids.push(c.rule_id.clone());
+        }
+    }
+    for x in &v.close {
+        if !ids.iter().any(|id| id == &x.rule_id) {
+            ids.push(x.rule_id.clone());
         }
     }
     for g in &v.guard {
@@ -1444,6 +1835,12 @@ mod tests {
         assert!(codex_names.lines().any(|l| l == "capture.file-write"));
         assert!(codex_names.lines().any(|l| l == "capture.mcp-pr-create"));
         assert!(!codex_names.lines().any(|l| l == "capture.harness-worktree"));
+        let borg1_names = h.ok(&["brot", "rule", "list", "--harness", "borg1", "-o", "name"]);
+        assert!(borg1_names.lines().any(|l| l == "capture.file-write"));
+        assert!(borg1_names.lines().any(|l| l == "capture.gh-pr-create"));
+        assert!(borg1_names.lines().any(|l| l == "guard.rm"));
+        assert!(!borg1_names.lines().any(|l| l == "capture.harness-worktree"));
+        assert!(!borg1_names.lines().any(|l| l == "capture.mcp-pr-create"));
 
         // Master kill switch `guard.enabled = false` forces every guard rule to `ignore`
         // and emits a table note without opening the database.
@@ -1482,8 +1879,8 @@ mod tests {
         assert!(table.contains("examples (matches):"), "{table}");
         assert!(table.contains("enabled = false"), "{table}");
 
-        // Short unique config key and fixed code (case-insensitive) all resolve identically.
-        for alias in ["git-push-delete", "G104", "g104"] {
+        // Fixed codes (case-insensitive) resolve unambiguously even when guard/close share a short key.
+        for alias in ["G104", "g104"] {
             let json_out: serde_json::Value =
                 serde_json::from_str(&h.ok(&["brot", "rule", "view", alias, "-o", "json"]))
                     .unwrap();
@@ -1499,6 +1896,17 @@ mod tests {
                     .is_empty()
             );
         }
+        // Ambiguous short key shared by guard.git-push-delete and close.git-push-delete returns BROT201.
+        assert_eq!(
+            h.err(&["brot", "rule", "view", "git-push-delete"]),
+            "BROT201"
+        );
+        // Unique short key resolves directly (e.g. `gh-pr-merge` -> `X202`).
+        let merge_json: serde_json::Value =
+            serde_json::from_str(&h.ok(&["brot", "rule", "view", "gh-pr-merge", "-o", "json"]))
+                .unwrap();
+        assert_eq!(merge_json["rule"]["code"], "X202");
+        assert_eq!(merge_json["rule"]["id"], "close.gh-pr-merge");
 
         let err = h.err(&["brot", "rule", "view", "does-not-exist"]);
         assert_eq!(err, "BROT301");
@@ -1766,5 +2174,154 @@ mod tests {
         assert_eq!(guards[1]["rule_code"], "UG102");
         assert_eq!(guards[1]["target_kind"], "custom-path");
         assert_eq!(h.opens.get(), 0, "custom rule commands never open SQLite");
+    }
+
+    #[test]
+    fn close_rules_list_view_ambiguity_and_explain() {
+        let mut h = Harness::new();
+        h.config = resolve(&[LayerTable {
+            layer: Layer::User,
+            origin: "/Users/dev/.config/brot/brot_config.toml".to_owned(),
+            table: json!({
+                "close": {
+                    "enabled": true,
+                    "custom-rules": [{
+                        "name": "limactl-delete",
+                        "code": "UX101",
+                        "argv-prefix": ["limactl", "delete"],
+                        "object-type": "custom",
+                        "subtype": "lima-vm",
+                        "locator-from": "last-arg"
+                    }]
+                }
+            }),
+        }])
+        .unwrap();
+
+        // `--family close` returns all 16 built-ins plus our custom close rule.
+        let names = h.ok(&["brot", "rule", "list", "--family", "close", "-o", "name"]);
+        let lines: Vec<&str> = names.lines().collect();
+        assert_eq!(lines.len(), 17, "{lines:?}");
+        assert!(lines.contains(&"close.gh-pr-merge"));
+        assert!(lines.contains(&"close.custom.limactl-delete"));
+
+        // Shared short key `rm` refuses with `BROT201` listing both `G301` and `X301`.
+        let err = h
+            .run_with(&["brot", "rule", "view", "rm"], &crate::tests_support::INFO)
+            .0
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("BROT201"), "{err}");
+        assert!(err.contains("G301"), "{err}");
+        assert!(err.contains("X301"), "{err}");
+
+        // Explicit code / full ID / unique short key all resolve.
+        for alias in ["X301", "x301", "close.rm"] {
+            let v: serde_json::Value =
+                serde_json::from_str(&h.ok(&["brot", "rule", "view", alias, "-o", "json"]))
+                    .unwrap();
+            assert_eq!(v["rule"]["code"], "X301");
+            assert_eq!(v["rule"]["family"], "close");
+            assert_eq!(v["rule"]["effective"], "on");
+        }
+        let ux: serde_json::Value =
+            serde_json::from_str(&h.ok(&["brot", "rule", "view", "UX101", "-o", "json"])).unwrap();
+        assert_eq!(ux["rule"]["code"], "UX101");
+        assert_eq!(ux["rule"]["source"], "custom");
+        assert!(
+            ux["rule"]["config_snippet"]
+                .as_str()
+                .unwrap()
+                .contains("subtype = \"lima-vm\""),
+            "custom object-type snippet must include subtype: {}",
+            ux["rule"]["config_snippet"]
+        );
+
+        // Flag and positional-arg custom close rules emit matching examples, and
+        // family-scoped custom guard names (e.g. `gh-pr-merge`) stay loadable while
+        // unqualified `rule view` reports cross-family ambiguity.
+        let mut h2 = Harness::new();
+        h2.config = resolve(&[LayerTable {
+            layer: Layer::User,
+            origin: "/Users/dev/.config/brot/brot_config.toml".to_owned(),
+            table: json!({
+                "guard": {
+                    "custom-rules": [{
+                        "name": "gh-pr-merge",
+                        "code": "UG101",
+                        "argv-prefix": ["gh", "pr", "merge"],
+                        "action": "warn"
+                    }]
+                },
+                "close": {
+                    "custom-rules": [
+                        {
+                            "name": "unlink-flag",
+                            "code": "UX102",
+                            "argv-prefix": ["unlink-by-name"],
+                            "object-type": "file",
+                            "locator-from": "flag:--path"
+                        },
+                        {
+                            "name": "unlink-pos",
+                            "code": "UX103",
+                            "argv-prefix": ["unlink-pos"],
+                            "object-type": "file",
+                            "locator-from": "arg:2"
+                        }
+                    ]
+                }
+            }),
+        }])
+        .unwrap();
+        let flag_v: serde_json::Value =
+            serde_json::from_str(&h2.ok(&["brot", "rule", "view", "UX102", "-o", "json"])).unwrap();
+        assert_eq!(
+            flag_v["rule"]["examples_match"][0],
+            "unlink-by-name --path /tmp/target"
+        );
+        let pos_v: serde_json::Value =
+            serde_json::from_str(&h2.ok(&["brot", "rule", "view", "UX103", "-o", "json"])).unwrap();
+        assert_eq!(
+            pos_v["rule"]["examples_match"][0],
+            "unlink-pos arg0 arg1 /tmp/target"
+        );
+        let amb = h2
+            .run_with(
+                &["brot", "rule", "view", "gh-pr-merge"],
+                &crate::tests_support::INFO,
+            )
+            .0
+            .unwrap_err()
+            .to_string();
+        assert!(
+            amb.contains("BROT201") && amb.contains("X202") && amb.contains("UG101"),
+            "{amb}"
+        );
+        let by_code: serde_json::Value =
+            serde_json::from_str(&h2.ok(&["brot", "rule", "view", "UG101", "-o", "json"])).unwrap();
+        assert_eq!(by_code["rule"]["id"], "guard.custom.gh-pr-merge");
+
+        // `rule explain --phase close` reports both `X202` and `UX101`.
+        let exp: serde_json::Value = serde_json::from_str(&h.ok(&[
+            "brot",
+            "rule",
+            "explain",
+            "--phase",
+            "close",
+            "gh pr merge 42 --squash && limactl delete sandbox-01",
+            "--cwd",
+            "/r",
+            "-o",
+            "json",
+        ]))
+        .unwrap();
+        let closes = exp["explain"]["close"].as_array().unwrap();
+        assert_eq!(closes.len(), 2, "{closes:?}");
+        assert_eq!(closes[0]["rule_code"], "X202");
+        assert_eq!(closes[0]["active"], true);
+        assert_eq!(closes[1]["rule_code"], "UX101");
+        assert_eq!(closes[1]["source"], "custom");
+        assert_eq!(h.opens.get(), 0, "close rule commands never open SQLite");
     }
 }

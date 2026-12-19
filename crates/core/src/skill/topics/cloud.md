@@ -41,6 +41,6 @@ brot object register --type cloud \
 
 ## See also
 
-- `brot skill view blockers` — `cloud-gone` checked blockers
-- `brot skill view cleanup` — general cleanup and refusal rules
+- `brot skill view blockers -o table` — `cloud-gone` checked blockers
+- `brot skill view cleanup -o table` — general cleanup and refusal rules
 - `brot object register --help` — full cloud registration flags

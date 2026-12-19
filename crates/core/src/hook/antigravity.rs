@@ -1,17 +1,29 @@
-//! Antigravity (`agy`) adapter (from Antigravity CLI 1.5.16 and official
-//! lifecycle hook documentation).
+//! Antigravity (`agy`) adapter (from Antigravity CLI 1.5.22+ / App 2.38.0+ and
+//! official lifecycle hook documentation; backward-compatible with 1.5.16).
 //!
 //! Event names: `session-start`, `pre-tool`, `post-tool-use`, `stop`. Any
 //! other name is ignored unread.
 //!
 //! - All payload keys use camelCase (protojson encoding): `conversationId`,
-//!   `cwd`, `workspacePaths`, `transcriptPath`, `hookEventName`, `toolCall`.
+//!   `rootConversationId`, `cwd`, `workspacePaths`, `transcriptPath`,
+//!   `hookEventName`, `toolCall`, `result`, `error`.
+//! - When `rootConversationId` is present and differs from `conversationId`,
+//!   the event came from inside a subagent: `HookEvent::session` is
+//!   `rootConversationId` (the parent) and `HookEvent::subagent` is
+//!   `Some(conversationId)` (the child). When absent or equal, `subagent` is
+//!   `None`.
 //! - `cwd` is preferred when present; if absent, the first absolute path in
 //!   `workspacePaths` is used. A relative `cwd` counts as unknown and does not
 //!   fall back to `workspacePaths`.
-//! - `SessionStart` maps to [`EventKind::SessionStart`] (`startup`).
+//! - `SessionStart` maps to [`EventKind::SessionStart`] (`subagent` when
+//!   `rootConversationId != conversationId`, else `startup` or payload
+//!   `source`).
 //! - `PostToolUse` reports runtime failure via a non-empty top-level `error`
-//!   string (there is no `PostToolUseFailure` event and no tool stdout/output).
+//!   string (there is no `PostToolUseFailure` event); for `run_command`, a
+//!   non-zero exit code in `result` (`"Command exited with code <N>."`) also
+//!   marks the command failed, and the command output (after
+//!   `"Command output:\n"` when present, or raw `result` otherwise) is
+//!   extracted so `gh pr create` PR URLs are auto-detected.
 //!   - `run_command`: `toolCall.args.CommandLine` and optional
 //!     `toolCall.args.Cwd` (a relative `Cwd` is unknown; an absent one falls
 //!     back to the session directory).
@@ -52,12 +64,20 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
     }
     let v = json::object(payload)?;
     json::check_camel_event_name(&v, event)?;
-    let session = json::required_id(&v, "/conversationId")?;
+    let own = json::required_id(&v, "/conversationId")?;
+    let root = json::opt_id(&v, "/rootConversationId")?;
+    let (session, subagent) = match root.filter(|r| *r != own) {
+        Some(parent) => (parent, Some(own)),
+        None => (own, None),
+    };
     let cwd = session_cwd(&v);
     let kind = match event {
         "session-start" => EventKind::SessionStart {
-            source: str_at(&v, "/source")
-                .map_or(StartSource::Startup, |s| json::start_source(Some(s))),
+            source: if subagent.is_some() {
+                StartSource::Subagent
+            } else {
+                str_at(&v, "/source").map_or(StartSource::Startup, |s| json::start_source(Some(s)))
+            },
             forked_from: None,
             cleared_from: None,
         },
@@ -79,7 +99,7 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
     Ok(Parsed::Event(HookEvent {
         harness: Harness::Antigravity,
         session,
-        subagent: None,
+        subagent,
         cwd,
         transcript: path_at(&v, "/transcriptPath"),
         kind,
@@ -133,6 +153,53 @@ fn pre_tool(v: &Value, cwd: Option<&Path>) -> Result<(String, Option<PathBuf>), 
     Ok((command, tool_cwd))
 }
 
+/// Parse `PostToolUse.result` for `run_command` (Antigravity CLI v1.5.22+ /
+/// App v2.38.0+): returns `(non_zero_exit, output)`.
+fn run_command_result(v: &Value) -> (bool, Option<String>) {
+    let Some(result) = str_at(v, "/result") else {
+        return (false, None);
+    };
+    let exit_code = result_exit_code(result);
+    let exit_failed = exit_code.is_some_and(|code| code != 0);
+    let output = extract_command_output(result, exit_code.is_some());
+    (exit_failed, output)
+}
+
+/// Exit status from Antigravity's `"Command exited with code <N>."` header.
+fn result_exit_code(result: &str) -> Option<i64> {
+    let first = result.lines().next()?.trim();
+    let rest = first.strip_prefix("Command exited with code ")?;
+    let code = rest.strip_suffix('.').unwrap_or(rest);
+    code.parse::<i64>().ok()
+}
+
+/// Extract clean command output after a `"Command output:"` header line when
+/// present, or raw `result` otherwise (returning `None` for wrapper-only
+/// status lines or empty output).
+fn extract_command_output(result: &str, has_exit_header: bool) -> Option<String> {
+    let body = if let Some(after) = split_command_output(result) {
+        after
+    } else if has_exit_header && result.lines().filter(|l| !l.trim().is_empty()).count() == 1 {
+        return None;
+    } else {
+        result
+    };
+    (!body.is_empty()).then(|| body.to_owned())
+}
+
+fn split_command_output(result: &str) -> Option<&str> {
+    const HEADER: &str = "Command output:";
+    let mut pos = 0;
+    for line in result.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        pos += line.len();
+        if trimmed == HEADER {
+            return Some(&result[pos..]);
+        }
+    }
+    None
+}
+
 fn tool(v: &Value, cwd: Option<&Path>) -> Result<Result<ToolUse, IgnoreReason>, BrotError> {
     let name = match json::tool_name(v, "/toolCall/name") {
         Ok(n) => n,
@@ -141,6 +208,7 @@ fn tool(v: &Value, cwd: Option<&Path>) -> Result<Result<ToolUse, IgnoreReason>, 
     let failed = is_failed(v);
     Ok(match name.as_str() {
         "run_command" => {
+            let (result_failed, output) = run_command_result(v);
             json::command(v, "/toolCall/args/CommandLine").map(|command| ToolUse::Shell {
                 command,
                 // A relative `Cwd` is unknown (design §10.3), never the session
@@ -149,9 +217,10 @@ fn tool(v: &Value, cwd: Option<&Path>) -> Result<Result<ToolUse, IgnoreReason>, 
                     Some(_) => path_at(v, "/toolCall/args/Cwd"),
                     None => cwd.map(Path::to_path_buf),
                 },
-                failed,
-                // Antigravity PostToolUse does not carry tool output.
-                output: None,
+                failed: failed || result_failed,
+                exit_known: true,
+                pending: false,
+                output,
             })
         }
         "write_file" if failed => Err(IgnoreReason::FailedFileWrite),
@@ -285,6 +354,8 @@ mod tests {
                         command: "git branch feat".to_owned(),
                         cwd: Some(PathBuf::from("/w/sub")),
                         failed: false,
+                        exit_known: true,
+                        pending: false,
                         output: None,
                     },
                 },
@@ -306,6 +377,8 @@ mod tests {
                     command: "git branch feat".to_owned(),
                     cwd: Some(PathBuf::from("/w/ws")),
                     failed: true,
+                    exit_known: true,
+                    pending: false,
                     output: None,
                 },
             }
@@ -423,5 +496,152 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn post_tool_use_parses_result_output_and_exit_code() {
+        let parse_shell = |payload: &[u8]| -> (bool, Option<String>) {
+            let Parsed::Event(ev) = parse("post-tool-use", payload).expect("parse") else {
+                panic!("expected event");
+            };
+            match ev.kind {
+                EventKind::ToolUsed {
+                    tool: ToolUse::Shell { failed, output, .. },
+                } => (failed, output),
+                other => panic!("unexpected kind: {other:?}"),
+            }
+        };
+
+        // Wrapped exit 0 with output extracts clean output after "Command output:\n".
+        assert_eq!(
+            parse_shell(
+                br#"{"conversationId":"c-1","cwd":"/w","error":"","result":"Command exited with code 0.\n\nCommand output:\nhttps://github.com/acme/demo/pull/42\n","toolCall":{"name":"run_command","args":{"CommandLine":"gh pr create"}}}"#
+            ),
+            (false, Some("https://github.com/acme/demo/pull/42\n".to_owned()))
+        );
+
+        // CRLF wrapper is handled cleanly.
+        assert_eq!(
+            parse_shell(
+                br#"{"conversationId":"c-1","cwd":"/w","error":"","result":"Command exited with code 0.\r\n\r\nCommand output:\r\nhttps://github.com/acme/demo/pull/42\r\n","toolCall":{"name":"run_command","args":{"CommandLine":"gh pr create"}}}"#
+            ),
+            (false, Some("https://github.com/acme/demo/pull/42\r\n".to_owned()))
+        );
+
+        // Non-zero exit code in `result` marks failed even when `error` is empty.
+        assert_eq!(
+            parse_shell(
+                br#"{"conversationId":"c-1","cwd":"/w","error":"","result":"Command exited with code 1.\n\nCommand output:\nfatal: bad ref\n","toolCall":{"name":"run_command","args":{"CommandLine":"git branch x"}}}"#
+            ),
+            (true, Some("fatal: bad ref\n".to_owned()))
+        );
+
+        // Wrapper-only status line with no output section.
+        assert_eq!(
+            parse_shell(
+                br#"{"conversationId":"c-1","cwd":"/w","error":"","result":"Command exited with code 1.","toolCall":{"name":"run_command","args":{"CommandLine":"false"}}}"#
+            ),
+            (true, None)
+        );
+        assert_eq!(
+            parse_shell(
+                br#"{"conversationId":"c-1","cwd":"/w","error":"","result":"Command exited with code 0.","toolCall":{"name":"run_command","args":{"CommandLine":"true"}}}"#
+            ),
+            (false, None)
+        );
+        assert_eq!(
+            parse_shell(
+                br#"{"conversationId":"c-1","cwd":"/w","error":"","result":"Command exited with code 0.\n\nCommand output:\n","toolCall":{"name":"run_command","args":{"CommandLine":"true"}}}"#
+            ),
+            (false, None)
+        );
+
+        // Raw `result` without wrapper is passed through as output.
+        assert_eq!(
+            parse_shell(
+                br#"{"conversationId":"c-1","cwd":"/w","error":"","result":"https://github.com/acme/demo/pull/42\n","toolCall":{"name":"run_command","args":{"CommandLine":"gh pr create"}}}"#
+            ),
+            (false, Some("https://github.com/acme/demo/pull/42\n".to_owned()))
+        );
+
+        // Non-empty `error` still forces `failed: true` even if result says exit 0.
+        assert_eq!(
+            parse_shell(
+                br#"{"conversationId":"c-1","cwd":"/w","error":"timeout","result":"Command exited with code 0.\n\nCommand output:\nok\n","toolCall":{"name":"run_command","args":{"CommandLine":"gh pr create"}}}"#
+            ),
+            (true, Some("ok\n".to_owned()))
+        );
+    }
+
+    #[test]
+    fn root_conversation_id_links_subagent_and_ignores_self() {
+        // Subagent events put parent in `session` and child in `subagent`.
+        for (ev, payload) in [
+            (
+                "session-start",
+                br#"{"conversationId":"child-1","rootConversationId":"root-1","cwd":"/w","transcriptPath":"/t/child.jsonl","hookEventName":"SessionStart"}"#.as_slice(),
+            ),
+            (
+                "pre-tool",
+                br#"{"conversationId":"child-1","rootConversationId":"root-1","cwd":"/w","hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"ls"}}}"#,
+            ),
+            (
+                "post-tool-use",
+                br#"{"conversationId":"child-1","rootConversationId":"root-1","cwd":"/w","hookEventName":"PostToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"ls"}}}"#,
+            ),
+            (
+                "stop",
+                br#"{"conversationId":"child-1","rootConversationId":"root-1","cwd":"/w","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL"}"#,
+            ),
+        ] {
+            let Parsed::Event(parsed) = parse(ev, payload).expect(ev) else {
+                panic!("expected event for {ev}");
+            };
+            assert_eq!(parsed.session, "root-1", "{ev}");
+            assert_eq!(parsed.subagent.as_deref(), Some("child-1"), "{ev}");
+            if ev == "session-start" {
+                assert_eq!(
+                    parsed.kind,
+                    EventKind::SessionStart {
+                        source: StartSource::Subagent,
+                        forked_from: None,
+                        cleared_from: None,
+                    }
+                );
+            }
+        }
+
+        // Top-level conversation (`rootConversationId == conversationId`) has no subagent.
+        for (ev, payload) in [
+            (
+                "session-start",
+                br#"{"conversationId":"root-1","rootConversationId":"root-1","cwd":"/w","hookEventName":"SessionStart"}"#.as_slice(),
+            ),
+            (
+                "post-tool-use",
+                br#"{"conversationId":"root-1","rootConversationId":"root-1","cwd":"/w","hookEventName":"PostToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"ls"}}}"#,
+            ),
+            (
+                "stop",
+                br#"{"conversationId":"root-1","rootConversationId":"root-1","cwd":"/w","hookEventName":"Stop"}"#,
+            ),
+        ] {
+            let Parsed::Event(parsed) = parse(ev, payload).expect(ev) else {
+                panic!("expected event for {ev}");
+            };
+            assert_eq!(parsed.session, "root-1", "{ev}");
+            assert_eq!(parsed.subagent, None, "{ev}");
+        }
+
+        // Invalid `rootConversationId` (control char or over 256 bytes) is an error.
+        let long = "r".repeat(257);
+        for bad in [long.as_str(), "root\n1", "root\0id"] {
+            let payload = serde_json::json!({
+                "conversationId": "child-1",
+                "rootConversationId": bad,
+                "hookEventName": "SessionStart",
+            });
+            assert!(parse("session-start", payload.to_string().as_bytes()).is_err());
+        }
     }
 }

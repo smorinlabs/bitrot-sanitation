@@ -184,6 +184,8 @@ pub enum Command {
     Quarantine(QuarantineCmd),
     /// Recompute statuses from the facts and report what is stale (`--fix` writes)
     Doctor(DoctorArgs),
+    /// Verify unverified auto-closes, reconcile stale open objects, and report SLA status
+    Reconcile(ReconcileArgs),
     /// Inspect and validate the effective configuration
     #[command(subcommand)]
     Config(ConfigCmd),
@@ -216,6 +218,9 @@ pub enum SkillHarnessArg {
     /// Antigravity (`agy`).
     #[value(name = "antigravity")]
     Antigravity,
+    /// Borg One (`borg1`).
+    #[value(name = "borg1")]
+    Borg1,
 }
 
 impl SkillHarnessArg {
@@ -228,6 +233,7 @@ impl SkillHarnessArg {
             Self::Muse => Harness::Muse,
             Self::OpenCode => Harness::OpenCode,
             Self::Antigravity => Harness::Antigravity,
+            Self::Borg1 => Harness::Borg1,
         }
     }
 }
@@ -319,6 +325,8 @@ pub enum ConfigCmd {
 pub enum RuleFamilyArg {
     /// Post-tool auto-capture rules (`[recognize.rules]`).
     Capture,
+    /// Post-tool non-blocking auto-close capture rules (`[close.rules]`).
+    Close,
     /// Pre-tool raw-delete guard rules (`[guard.rules]`).
     Guard,
     /// Shell-command normalization options (`[recognize.parse]`).
@@ -331,6 +339,7 @@ impl RuleFamilyArg {
     pub const fn into_family(self) -> RuleFamily {
         match self {
             RuleFamilyArg::Capture => RuleFamily::Capture,
+            RuleFamilyArg::Close => RuleFamily::Close,
             RuleFamilyArg::Guard => RuleFamily::Guard,
             RuleFamilyArg::Parse => RuleFamily::Parse,
         }
@@ -370,6 +379,8 @@ pub enum RuleHarnessArg {
     OpenCode,
     /// Antigravity (`agy`).
     Antigravity,
+    /// Borg One (`borg1`).
+    Borg1,
 }
 
 impl RuleHarnessArg {
@@ -382,6 +393,7 @@ impl RuleHarnessArg {
             RuleHarnessArg::Muse => Harness::Muse,
             RuleHarnessArg::OpenCode => Harness::OpenCode,
             RuleHarnessArg::Antigravity => Harness::Antigravity,
+            RuleHarnessArg::Borg1 => Harness::Borg1,
         }
     }
 }
@@ -391,11 +403,15 @@ impl RuleHarnessArg {
 pub enum RulePhaseArg {
     /// Auto-capture (`PostToolUse`) rules only.
     Capture,
+    /// Auto-close capture (`PostToolUse`) rules only.
+    Close,
     /// Pre-tool guard (`PreToolUse`) rules only.
     Guard,
-    /// Both capture and guard rules.
-    #[default]
+    /// Capture and guard rules (legacy alias; prefer `all` to include close).
     Both,
+    /// All phases: capture, close, and guard rules.
+    #[default]
+    All,
 }
 
 impl RulePhaseArg {
@@ -404,8 +420,10 @@ impl RulePhaseArg {
     pub const fn as_str(self) -> &'static str {
         match self {
             RulePhaseArg::Capture => "capture",
+            RulePhaseArg::Close => "close",
             RulePhaseArg::Guard => "guard",
             RulePhaseArg::Both => "both",
+            RulePhaseArg::All => "all",
         }
     }
 }
@@ -413,9 +431,9 @@ impl RulePhaseArg {
 /// `brot rule …`: inspect built-in hook rules and explain how a shell command matches.
 #[derive(Debug, Subcommand)]
 pub enum RuleCmd {
-    /// List every built-in and user-defined capture, guard, and parse rule with its effective state
+    /// List every built-in and user-defined capture, close, guard, and parse rule with its effective state
     List {
-        /// Restrict to one rule family (`capture`, `guard`, or `parse`)
+        /// Restrict to one rule family (`capture`, `close`, `guard`, or `parse`)
         #[arg(long, value_enum)]
         family: Option<RuleFamilyArg>,
         /// Restrict to built-in or user-defined custom rules (`builtin` or `custom`)
@@ -433,18 +451,18 @@ pub enum RuleCmd {
     },
     /// Show full description, matching criteria, examples, and harness support for one rule
     View {
-        /// Fixed code (e.g. `G104`, `UG101`), full ID (`guard.git-push-delete`), or unique short key (`git-push-delete`)
+        /// Fixed code (e.g. `G104`, `X202`, `UG101`), full ID (`close.gh-pr-merge`), or unique short key (`gh-pr-merge`)
         id: String,
     },
-    /// Show which capture and guard rules match a shell command under the active configuration
+    /// Show which capture, close, and guard rules match a shell command under the active configuration
     Explain {
         /// Shell command string to evaluate
         command: String,
         /// Working directory for resolving relative paths (defaults to current directory)
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// Limit evaluation to `capture`, `guard`, or `both`
-        #[arg(long, value_enum, default_value_t = RulePhaseArg::Both)]
+        /// Limit evaluation to `capture`, `close`, `guard`, `both`, or `all`
+        #[arg(long, value_enum, default_value_t = RulePhaseArg::All)]
         phase: RulePhaseArg,
     },
 }
@@ -462,13 +480,14 @@ user-prompt-submit, are accepted and ignored.
 Events: claude-code, codex, muse: session-start, session-end, pre-tool, post-tool-use, \
 post-tool-use-failure, subagent-start, subagent-stop, post-compact. opencode: \
 session-created, session-forked, execution-ended, session-deleted, pre-tool, tool-after, \
-post-compact. antigravity: session-start, pre-tool, post-tool-use, stop.";
+post-compact. antigravity: session-start, pre-tool, post-tool-use, stop. borg1: \
+session-start, session-end, pre-tool, post-tool-use, post-tool-use-failure.";
 
 /// `brot hook` arguments. Free strings: an unknown harness or event is
 /// handled fail-open by the facade, never rejected by the parser.
 #[derive(Debug, Args)]
 pub struct HookArgs {
-    /// claude-code, codex, muse, opencode, or antigravity
+    /// claude-code, codex, muse, opencode, antigravity, or borg1
     pub harness: String,
     /// The harness event, for example session-start
     pub event: String,
@@ -498,6 +517,38 @@ pub struct DoctorArgs {
     /// Why the item is lost (required with --assume-lost)
     #[arg(long, value_name = "TEXT", requires = "assume_lost")]
     pub reason: Option<String>,
+}
+
+/// `brot reconcile` arguments.
+#[derive(Debug, Args)]
+pub struct ReconcileArgs {
+    /// Compute and print the reconcile report without writing changes
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Check local filesystem and git state only (skip forge/remote network probes)
+    #[arg(long, conflicts_with = "network")]
+    pub local_only: bool,
+    /// Enable forge and remote-branch network probes regardless of `[reconcile] network`
+    #[arg(long, conflicts_with = "local_only")]
+    pub network: bool,
+    /// Run Pass 1 only (verify unverified hook auto-closes)
+    #[arg(long, conflicts_with = "open_only")]
+    pub verify_only: bool,
+    /// Run Pass 2 only (reconcile stale open objects)
+    #[arg(long, conflicts_with = "verify_only")]
+    pub open_only: bool,
+    /// Reconcile every object on the machine, not just the calling session's
+    #[arg(long)]
+    pub all: bool,
+    /// Restrict open-object reconciliation and SLA listing to objects at least this old (e.g. `14d`, `30d`)
+    #[arg(long, value_name = "DURATION")]
+    pub older_than: Option<String>,
+    /// List only outstanding objects that exceed their effective SLA
+    #[arg(long)]
+    pub past_sla: bool,
+    /// Internal: detached background child mode (applies cadence intervals and throttle stamps)
+    #[arg(long, hide = true)]
+    pub background: bool,
 }
 
 impl TypeArg {
@@ -827,6 +878,18 @@ pub struct ListArgs {
     /// Every object on the machine, not just the calling session's
     #[arg(long)]
     pub all: bool,
+    /// Only objects whose out-of-band close bypassed `keep`, open blockers, `cleaning`, or `quarantined`
+    #[arg(long)]
+    pub bypassed: bool,
+    /// Only auto-closed objects awaiting one-shot close verification
+    #[arg(long)]
+    pub unverified_close: bool,
+    /// Only objects at least this old (e.g. `14d`, `30d`)
+    #[arg(long, value_name = "DURATION")]
+    pub older_than: Option<String>,
+    /// Only outstanding objects past their effective `[reconcile]` SLA
+    #[arg(long)]
+    pub past_sla: bool,
     /// Order
     #[arg(long, value_enum, default_value_t)]
     pub sort_by: SortArg,
@@ -1054,12 +1117,24 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
         }
         Command::Object(ObjectCmd::List(a)) => {
             let scope = if a.all { Scope::All } else { Scope::Caller };
+            let older_than = a
+                .older_than
+                .as_deref()
+                .map(|d| {
+                    bitrot_sanitation_core::config::DurationValue::from_flag(d).map(|v| v.duration)
+                })
+                .transpose()?;
             let objects = svc.object_list(
                 caller,
                 &ListQuery {
                     scope,
                     statuses: a.status.into_iter().map(Into::into).collect(),
                     types: a.type_.iter().map(|t| t.key().to_owned()).collect(),
+                    bypassed_only: a.bypassed,
+                    unverified_close_only: a.unverified_close,
+                    older_than,
+                    past_sla_only: a.past_sla,
+                    reconcile_config: a.past_sla.then(|| call.config.reconcile.clone()),
                     sort: match a.sort_by {
                         SortArg::Id => SortBy::Id,
                         SortArg::Status => SortBy::Status,
@@ -1173,6 +1248,12 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
         }
         Command::Db(cmd) => crate::db::execute(cmd, svc, call)?,
         Command::Quarantine(cmd) => crate::quarantine::execute(cmd, svc, call)?,
+        Command::Reconcile(_) => {
+            return Err(BrotError::new(
+                bitrot_sanitation_core::ErrorCode::Unexpected,
+                "reconcile is dispatched before the store is opened",
+            ));
+        }
         Command::Object(ObjectCmd::Restore { id }) => crate::quarantine::restore(id, svc, call)?,
         Command::Object(ObjectCmd::Clean(_)) => {
             return Err(BrotError::new(

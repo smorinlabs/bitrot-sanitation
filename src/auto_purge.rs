@@ -42,6 +42,7 @@ const SESSION_VARS: &[&str] = &[
     "MUSE_SESSION_ID",
     "OPENCODE_SESSION_ID",
     "ANTIGRAVITY_CONVERSATION_ID",
+    "BORG1_SESSION_ID",
 ];
 
 /// Whether this process is a detached background auto-purge child.
@@ -150,7 +151,7 @@ fn io(what: &str, e: &std::io::Error) -> BrotError {
 /// # Errors
 /// I/O error opening/locking the lock file or spawning `current_exe`.
 pub fn spawn(db_path: &Path, explicit_config: Option<&Path>) -> Result<bool, BrotError> {
-    if is_child() || crate::refresh::started_by_hook() {
+    if is_child() || crate::reconcile::is_child() || crate::refresh::started_by_hook() {
         return Ok(false);
     }
     let path = lock_path(db_path);

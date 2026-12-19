@@ -41,14 +41,20 @@ pub fn is_session_start(harness: Harness, event: &str) -> bool {
     }
 }
 
-/// Whether `event` is a post-compaction event for `harness` with a context
-/// output slot (P21, T4 `SL-04`).
+/// Whether `event` carries the post-compaction context output slot for
+/// `harness` (P21, T4 `SL-04`).
+///
+/// Claude Code and Borg One deliver post-compaction context on `SessionStart`
+/// (`source = "compact"`), so their post-compaction output slot is
+/// `session-start` (Claude Code discards `PostCompact` stdout; Borg One has no
+/// `PostCompact` event). Codex, Muse, and OpenCode emit on `post-compact`.
 #[must_use]
 pub fn is_post_compact(harness: Harness, event: &str) -> bool {
-    matches!(
-        harness,
-        Harness::ClaudeCode | Harness::Codex | Harness::Muse | Harness::OpenCode
-    ) && event == "post-compact"
+    match harness {
+        Harness::ClaudeCode | Harness::Borg1 => event == "session-start",
+        Harness::Codex | Harness::Muse | Harness::OpenCode => event == "post-compact",
+        Harness::Antigravity | Harness::Other => false,
+    }
 }
 
 /// Whether `event` is a pre-tool guard event for `harness` (P24).
@@ -61,12 +67,23 @@ pub fn is_pre_tool(harness: Harness, event: &str) -> bool {
             | Harness::Muse
             | Harness::OpenCode
             | Harness::Antigravity
+            | Harness::Borg1
     ) && event == "pre-tool"
 }
 
 /// The exact stdout for `output`, or `None` to print nothing.
 ///
-/// - Claude Code, Codex, Muse:
+/// - Claude Code, Borg One:
+///   - `session-start` (`SessionContext` or `PostCompactContext` on
+///     `source = "compact"`): `{"hookSpecificOutput":{"hookEventName":
+///     "SessionStart","additionalContext":…}}`
+///   - `post-compact`: always `None` (Claude Code discards `PostCompact`
+///     stdout; Borg One has no `PostCompact` event)
+///   - `pre-tool` (`PreToolWarn`): `{"hookSpecificOutput":{"hookEventName":
+///     "PreToolUse","additionalContext":…}}`
+///   - `pre-tool` (`PreToolBlock`): `{"hookSpecificOutput":{"hookEventName":
+///     "PreToolUse","permissionDecision":"deny","permissionDecisionReason":…}}`
+/// - Codex, Muse:
 ///   - `session-start`: `{"hookSpecificOutput":{"hookEventName":
 ///     "SessionStart","additionalContext":…}}`
 ///   - `post-compact`: `{"hookSpecificOutput":{"hookEventName":
@@ -122,7 +139,12 @@ pub fn render(harness: Harness, event: &str, output: &HookOutput) -> Option<Stri
             Some(context_envelope(harness, "SessionStart", text))
         }
         HookOutput::PostCompactContext(text) if is_post_compact(harness, event) => {
-            Some(context_envelope(harness, "PostCompact", text))
+            let hook_event_name = if matches!(harness, Harness::ClaudeCode | Harness::Borg1) {
+                "SessionStart"
+            } else {
+                "PostCompact"
+            };
+            Some(context_envelope(harness, hook_event_name, text))
         }
         HookOutput::PreToolWarn(text) if is_pre_tool(harness, event) => {
             let v = match harness {

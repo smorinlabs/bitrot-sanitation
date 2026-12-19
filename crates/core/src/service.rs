@@ -13,9 +13,10 @@ use serde_json::{Value, json};
 use crate::context::{Caller, SessionRef};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState, ConditionKind,
-    Harness, Liveness, NewBlocker, NewObject, NoteRow, ObjectId, ObjectRow, RegistrationId,
-    SessionId, SessionRow, Source, StartSource, Status, StatusUpdate, format_ts, trust_of,
+    Action, ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState, CloseMetadata,
+    CloseVerification, ConditionKind, Harness, Liveness, NewBlocker, NewObject, NoteRow, ObjectId,
+    ObjectRow, RegistrationId, SessionId, SessionRow, Source, StartSource, Status, StatusUpdate,
+    format_ts, trust_of,
 };
 use crate::ports::{Clock, Ports};
 use crate::status::{StatusFacts, derive_status};
@@ -27,6 +28,7 @@ use crate::types::{
 mod clean;
 mod clean_fresh;
 mod clean_tx;
+pub mod close;
 mod cloud;
 mod doctor;
 mod doctor_hooks;
@@ -36,6 +38,7 @@ pub mod guard;
 pub mod hook;
 mod liveness;
 mod quarantine;
+pub mod reconcile;
 mod recover;
 mod scope;
 
@@ -59,6 +62,11 @@ pub use liveness::{Adopted, DEFAULT_STALE_AFTER, LinkKind, LivenessReport, Sessi
 pub use quarantine::{
     AutoPurgeAction, AutoPurgeEvalOptions, HeldBackupRef, HeldItem, PurgeReport, PurgeRequest,
     PurgedBackupRef, QuarantineList, evaluate_auto_purge, format_notify_line,
+};
+pub use reconcile::{
+    AutoReconcileAction, AutoReconcileEvalOptions, META_LAST_LOCAL_AT, META_LAST_NETWORK_AT,
+    ReconcileReport, ReconcileRequest, ReconcileSummary, ReconciledOpen, ReopenedClose, SlaItem,
+    VerifiedClose, evaluate_auto_reconcile, format_reconcile_notify_line,
 };
 pub use recover::Recovered;
 pub use scope::{
@@ -162,10 +170,21 @@ pub enum SortBy {
 pub struct ListQuery {
     /// Scope.
     pub scope: Scope,
-    /// Only these statuses; empty means outstanding ones (not cleaned or gone).
+    /// Only these statuses; empty means outstanding ones (not cleaned or gone),
+    /// except when `bypassed_only` or `unverified_close_only` is set (which include closed items).
     pub statuses: Vec<Status>,
     /// Only these types; empty means all.
     pub types: Vec<String>,
+    /// Only objects whose out-of-band close bypassed `keep`, open blockers, `cleaning`, or `quarantined`.
+    pub bypassed_only: bool,
+    /// Only auto-closed objects awaiting one-shot close verification (`close_verified = unverified`).
+    pub unverified_close_only: bool,
+    /// Only objects whose age (`now - created_at`) is at least this duration (`--older-than`).
+    pub older_than: Option<jiff::SignedDuration>,
+    /// Only outstanding objects past their effective SLA (`--past-sla`).
+    pub past_sla_only: bool,
+    /// Effective `[reconcile]` config used to compute per-type SLAs when `past_sla_only` is set.
+    pub reconcile_config: Option<crate::config::ReconcileConfig>,
     /// Order.
     pub sort: SortBy,
 }
@@ -218,6 +237,10 @@ pub struct ObjectSummary {
     /// design §9.2); absent from JSON when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub overridden: bool,
+    /// Auto-close provenance and out-of-band bypass eval metadata (schema v10);
+    /// absent from JSON when empty.
+    #[serde(skip_serializing_if = "CloseMetadata::is_empty")]
+    pub close: CloseMetadata,
 }
 
 /// One registration.
@@ -524,6 +547,7 @@ fn summary_with(
         updated_at: o.updated_at.clone(),
         via_inferred_link: None,
         overridden: r.has_override(o.id)?,
+        close: o.close.clone(),
     })
 }
 
@@ -734,6 +758,9 @@ impl Services<'_> {
                 now: now.to_owned(),
             },
         )?;
+        if !matches!(status, Status::Cleaned | Status::Gone) && !o.close.is_empty() {
+            tx.set_close_metadata(id, &CloseMetadata::NONE)?;
+        }
         summary(tx, &require_object(tx, id)?)
     }
 
@@ -945,6 +972,9 @@ impl Services<'_> {
         for b in &req.blockers {
             self.insert_blocker(tx, actor, id, b, &now)?;
         }
+        if revive {
+            tx.set_close_metadata(id, &CloseMetadata::NONE)?;
+        }
         let requested = revive.then_some((Status::Active, "registered again"));
         let object = Self::refresh(tx, id, requested, Some(nv), false, &now)?;
         Ok(Registered {
@@ -993,6 +1023,9 @@ impl Services<'_> {
         caller: &Caller,
         q: &ListQuery,
     ) -> Result<Vec<ObjectSummary>, BrotError> {
+        let now_ts = (q.older_than.is_some() || q.past_sla_only).then(|| self.clock.now());
+        let default_rec_cfg = crate::config::ReconcileConfig::default();
+        let rec_cfg = q.reconcile_config.as_ref().unwrap_or(&default_rec_cfg);
         let mut rows = store::read(self.store, |r| {
             let import = r.newest_action(Action::Import)?;
             let marks = match Self::scope_session(r, caller, q.scope)? {
@@ -1003,12 +1036,33 @@ impl Services<'_> {
                 .iter()
                 .filter(|o| {
                     if q.statuses.is_empty() {
-                        o.status.is_outstanding()
+                        if q.bypassed_only || q.unverified_close_only {
+                            true
+                        } else {
+                            o.status.is_outstanding()
+                        }
                     } else {
                         q.statuses.contains(&o.status)
                     }
                 })
                 .filter(|o| q.types.is_empty() || q.types.contains(&o.type_key))
+                .filter(|o| !q.bypassed_only || o.close.bypass)
+                .filter(|o| {
+                    !q.unverified_close_only
+                        || (o.status == Status::Cleaned
+                            && o.close.verified == Some(CloseVerification::Unverified))
+                })
+                .filter(|o| {
+                    q.older_than.is_none_or(|min_age| {
+                        now_ts
+                            .and_then(|now| reconcile::age_since(&o.created_at, now))
+                            .is_some_and(|a| a >= min_age)
+                    })
+                })
+                .filter(|o| {
+                    !q.past_sla_only
+                        || now_ts.is_some_and(|now| reconcile::is_past_sla(o, rec_cfg, now))
+                })
                 .map(|o| {
                     let mut s = summary_with(r, o, import.as_ref())?;
                     s.via_inferred_link = marks.get(&o.id).cloned();
@@ -1347,6 +1401,13 @@ impl Services<'_> {
                     Verified::Exists => !matches!(current, Status::Cleaned | Status::Gone),
                     Verified::Unverifiable => false,
                 };
+            // Preserve an existing `unverified` close guard when `mark-cleaned`
+            // runs on an already-`cleaned` object and gets `Unverifiable`.
+            let preserve_unverified =
+                current == Status::Cleaned && verified == Verified::Unverifiable;
+            if revived || (verified != Verified::Exists && !preserve_unverified) {
+                tx.set_close_metadata(id, &CloseMetadata::NONE)?;
+            }
             // A revival by an unattributed caller needs validation, as any
             // write by such a caller does (design §5; P09 review m4).
             let flag = (revived && caller.source == Source::Unattributed).then_some(true);

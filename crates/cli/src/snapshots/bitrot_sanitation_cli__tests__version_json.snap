@@ -11,10 +11,13 @@ expression: value
     "pre-tool-guard",
     "rule-registry",
     "custom-rules",
+    "auto-close-capture",
+    "reconcile",
+    "ignored-nested-repositories",
     "cli-skill-guide",
     "skill-setup"
   ],
   "commit": "abc1234",
-  "schema_version": 9,
+  "schema_version": 10,
   "version": "0.1.0"
 }

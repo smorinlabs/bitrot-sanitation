@@ -2,7 +2,7 @@
 
 **A per-machine cleanup registry and safe-delete CLI for coding-agent sessions.**
 
-Single Rust binary · Bundled SQLite · Zero `unsafe` · Works with **Claude Code**, **Codex**, **Muse**, **OpenCode**, and **Antigravity**
+Single Rust binary · Bundled SQLite · Zero `unsafe` · Works with **Claude Code**, **Codex**, **Muse**, **OpenCode**, **Antigravity**, and **Borg One**
 
 [Why](#why-brot) · [Hooks vs. Skill](#how-hooks-and-the-skill-work-together) · [See It Work](#see-it-work) · [Features](#what-brot-tracks-and-cleans) · [Setup Modes](#choose-your-setup) · [Install](#installation) · [Usage](#common-usage) · [Safety](#why-you-can-trust-it) · [Config](#configuration) · [Docs](#documentation)
 
@@ -38,8 +38,9 @@ Coding Agents (Hooks · Skill · Manual CLI)
 Hooks (`brot hook <harness> <event>` across Claude Code, Codex, Muse, OpenCode, and Antigravity) are thin, deterministic, zero-token callbacks wired into your harness. Their purpose is to handle the mechanical tracking, continuity, and guardrails that agents forget under context pressure:
 
 1. **Auto-capture (`capture.*` / `C101`–`C401`):** Watch completed tool calls (`PostToolUse` / `tool.execute.after`) and automatically register newly created git worktrees (including Claude Code `EnterWorktree` `C108`), local branches, pull requests (`gh pr create` `C201`, REST `gh api` `C202`, Codex MCP `C203`), and out-of-repo files (`C301` on Claude Code, Codex `apply_patch`, OpenCode pre-stat, and Antigravity; plus opt-in remote branches `C106`, `git`/`gh repo` clones `C107`, and shell-created files/dirs `C302`) in SQLite as `needs_validation`—normalized by `[recognize.parse]` (`P101`–`P107`).
-2. **Pre-tool auto-guard (`guard.*` / `G101`–`G306`, opt-in):** Inspect destructive shell and native tool calls *before* they execute (`PreToolUse` / `tool.execute.before`) and warn or block when a raw delete (`rm`, `trash`, `find -delete`/`-exec rm`, inline Python/Node deletes `G305`, Codex `apply_patch` deletes `G306`, `git worktree remove/prune`, Claude `ExitWorktree` `G106`, `git branch -d/-D`, `git update-ref -d` `G105`, `git push --delete`, `gh pr close`, `gh pr merge --delete-branch`, `gh api` ref-delete/PR-close `G203`/`G204`, Codex MCP PR close `G205`, or any path under `[deny]` `G304`) targets a tracked object or protected path. Every rule is individually configurable like a linter (`block`, `warn`, or `ignore`), and `[guard] enabled = false` turns off **all** guards in one line.
-3. **Session & compaction continuity:** Maintain session lifecycle, `/clear` continuations, workspace shutdown (`location-shutdown`), and subagent ownership; remind agents on `SessionStart` (including Claude Code `SessionStart(compact)`) and `PostCompact` so owned artifacts survive crashes and context resets.
+2. **Post-tool auto-close (`close.*` / `X101`–`X305`, enabled by default):** When an agent deletes, prunes, closes, or merges an already-tracked object directly (independent of `[guard]`, so you can run non-blocking `[guard] mode = "off"` while still keeping the registry accurate), `brot` records the item as `cleaned` with explicit provenance (`clean-hook`, matched `X###`/`UX###` code, `close_verified = verified|unverified`) and bypass eval telemetry (`close_prior_status`, `close_bypass = true` when `keep`, open blockers, `cleaning`, or tampered `quarantined` artifacts were bypassed). Local targets are verified absent on disk/git (`verified`); remote/PR closes stay zero-network (`unverified`, with a Codex error-output guard).
+3. **Pre-tool auto-guard (`guard.*` / `G101`–`G306`, opt-in):** Inspect destructive shell and native tool calls *before* they execute (`PreToolUse` / `tool.execute.before`) and warn or block when a raw delete (`rm`, `trash`, `find -delete`/`-exec rm`, inline Python/Node deletes `G305`, Codex `apply_patch` deletes `G306`, `git worktree remove/prune`, Claude `ExitWorktree` `G106`, `git branch -d/-D`, `git update-ref -d` `G105`, `git push --delete`, `gh pr close`, `gh pr merge --delete-branch`, `gh api` ref-delete/PR-close `G203`/`G204`, Codex MCP PR close `G205`, or any path under `[deny]` `G304`) targets a tracked object or protected path. Every rule is individually configurable like a linter (`block`, `warn`, or `ignore`), and `[guard] enabled = false` turns off **all** guards in one line.
+4. **Session & compaction continuity:** Maintain session lifecycle, `/clear` continuations, workspace shutdown (`location-shutdown`), and subagent ownership; remind agents on `SessionStart` (including Claude Code `SessionStart(compact)`) and `PostCompact` so owned artifacts survive crashes and context resets.
 
 **What hooks intentionally do *not* do:** Hooks never delete anything, never call the network on tool paths, always fail open (`exit 0`, empty stderr, `<100 ms` budget), and never guess at dynamic command substitutions (`$(...)`), unknown env `$VAR` expansions, dynamic loops, custom wrapper scripts, cloud-resource lifecycles, or fields a given harness does not emit.
 
@@ -140,7 +141,7 @@ You always install the **`brot` CLI**, then pick how you want to connect your co
 
 | Setup | What you get | Best when… |
 |---|---|---|
-| **CLI + Hooks + Skill *(Recommended)*** | Auto-tracking, session-start & post-compaction reminders, optional `[guard]` raw-delete interception, *plus* agent discipline for blockers, `[clean] policy`, restore, and end-of-session reports. | You use Claude Code, Codex, Muse, OpenCode, or Antigravity and want the full workflow. |
+| **CLI + Hooks + Skill *(Recommended)*** | Auto-tracking, session-start & post-compaction reminders, optional `[guard]` raw-delete interception, *plus* agent discipline for blockers, `[clean] policy`, restore, and end-of-session reports. | You use Claude Code, Codex, Muse, OpenCode, Antigravity, or Borg One and want the full workflow. |
 | **CLI + Hooks only** | Silent auto-tracking, session/subagent lineage, reminders, and optional `[guard]` enforcement without adding a skill to your agent's prompt context. | You manage cleanup yourself via CLI or want minimal-prompt guardrails. |
 | **CLI + Skill only** | Agents explicitly register objects, manage blockers, follow `[clean] policy`, and clean/restore only through `brot`—with zero hook setup or harness approval prompts. | Hooks are disabled/restricted, or you use an agent without a hook adapter. |
 | **CLI only** | Local registry, blockers, safe-delete checks, quarantine, and restore from your terminal or scripts. | You want `brot` for manual or scripted workflows. |
@@ -172,18 +173,18 @@ brot doctor --fix
 
 The canonical agent workflow guide ships inside the `brot` binary with built-in progressive disclosure (`brot skill view`, `brot skill list`, `brot skill view <topic>`), and the companion `brot` skill is a thin wrapper pointing at it—so upgrading `brot` keeps agent guidance automatically up to date without plugin re-trust churn.
 
-**Option A — One-command CLI setup (direct stubs + hooks where no plugin or existing hook covers that harness):**
+**Option A — One-command CLI setup (direct stubs + hooks where no detected plugin or existing hook covers that harness):**
 
 ```sh
 brot skill status                        # inspect per-harness plugin vs. direct status
 brot skill install --dry-run             # preview planned changes
-brot skill install                       # install thin SKILL.md stubs + clean direct hooks (hands off Muse hooks to native plugin)
+brot skill install                       # install thin SKILL.md stubs + direct hooks (hands off Muse & Borg One hooks)
 # Or target one harness / install skill stubs only:
 brot skill install --harness opencode
 brot skill install --skill-only
 ```
 
-**Option B — Marketplace plugin bundle (Hooks + Skill):** Install the plugin from [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill) (`brot skill install` detects installed plugins, Mode C symlinks, and custom hooks and skips them automatically):
+**Option B — Marketplace plugin bundle (Hooks + Skill):** Install the plugin from [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill) (`brot skill install` skips detected plugins, Mode C symlinks, and customized hooks; preview with `--dry-run` before switching modes):
 
 ```sh
 # Claude Code
@@ -199,20 +200,25 @@ muse plugins marketplace add bitrot-sanitation-skill https://github.com/smorinla
 muse plugins install brot@bitrot-sanitation-skill
 muse plugins approve brot
 
-# OpenCode
+# OpenCode (v2.5.1+: installs packaged plugin; link skills/brot to ~/.agents/skills or ~/.config/opencode/skills)
+opencode plugin add 'github:smorinlabs/bitrot-sanitation-skill#main::path:plugins/brot/opencode'
 git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
-mkdir -p ~/.config/opencode/plugins ~/.config/opencode/skills
-ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/opencode/brot.js" ~/.config/opencode/plugins/brot.js
+mkdir -p ~/.config/opencode/skills
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.config/opencode/skills/brot
 
 # Antigravity
 git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
 agy plugin install ./bitrot-sanitation-skill/plugins/brot
+
+# Borg One (link skill, then add the [[hooks.*]] block from docs/setup.md to ~/.borg1/config.toml)
+git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
+mkdir -p ~/.borg1/skills
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.borg1/skills/brot
 ```
 
 **Skill only** (no hooks): clone `bitrot-sanitation-skill` and symlink only `plugins/brot/skills/brot` into your skills directory (e.g., `~/.agents/skills/brot` or `~/.claude/skills/brot`).
 
-**Hooks only** (no skill): copy the minimal per-harness hook config from **[`docs/setup.md`](docs/setup.md#mode-b-hooks-only-no-skill)** (or symlink only `plugins/brot/opencode/brot.js` on OpenCode).
+**Hooks only** (no skill): copy the minimal per-harness hook config from **[`docs/setup.md`](docs/setup.md#mode-b-hooks-only-no-skill)** (or run `opencode plugin add 'github:smorinlabs/bitrot-sanitation-skill#main::path:plugins/brot/opencode'` on OpenCode).
 
 See **[`docs/setup.md`](docs/setup.md)** for full copy-paste recipes across all four modes, and [`bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill#readme) for harness upgrade and re-trust steps.
 
@@ -299,15 +305,21 @@ brot object mark-cleaned "$cloud_id"
 
 ### Inspect & Explain Hook Rules (`brot rule`)
 
-Every deterministic hook rule lives in a central registry (`38` built-in rules plus user-defined `[[recognize.custom-rules]]` `UC001`–`UC999` and `[[guard.custom-rules]]` `UG001`–`UG999`) with both a **Ruff-style fixed code** (`C101`–`C401` capture, `G101`–`G306` guard, `P101`–`P107` parse, `UC001`–`UC999` custom capture, `UG001`–`UG999` custom guard) and a descriptive name (`guard.git-push-delete` / `git-push-delete`, or `guard.custom.<name>` / `custom.<name>`). You can reference any rule interchangeably by fixed code or name in both CLI commands and `brot_config.toml`—and `brot rule` never opens or creates SQLite:
+Every deterministic hook rule lives in a central registry (`54` built-in rules plus user-defined `[[recognize.custom-rules]]` `UC001`–`UC999`, `[[close.custom-rules]]` `UX001`–`UX999`, and `[[guard.custom-rules]]` `UG001`–`UG999`) with both a **Ruff-style fixed code** (`C101`–`C401` capture, `X101`–`X305` auto-close, `G101`–`G306` guard, `P101`–`P107` parse, `UC`/`UX`/`UG` custom) and a descriptive name (`guard.git-push-delete`, `close.gh-pr-merge`, or `close.custom.<name>`). You can reference any rule interchangeably by fixed code or full ID in both CLI commands and `brot_config.toml`—and `brot rule` never opens or creates SQLite:
 
 ```sh
 brot rule list                                  # every built-in & custom rule with code, family, default, state
-brot rule list --family guard --show-origin     # filter by family, harness, or state
-brot rule list --source custom                  # list only user-defined custom rules (UG/UC)
-brot rule view G104                             # full description, matching criteria, examples & config
-brot rule view guard.git-push-delete            # same rule by full ID (or short key: git-push-delete)
-brot rule explain "git push origin --delete x"  # preview capture & guard matches under active config
+brot rule list --family close --show-origin     # filter by family (capture|close|guard|parse), harness, or state
+brot rule list --source custom                  # list only user-defined custom rules (UC/UX/UG)
+brot rule view X202                             # full description, matching criteria, examples & config
+brot rule view close.gh-pr-merge                # same rule by full ID (unique short keys also work)
+brot rule explain "gh pr merge 42 --squash"     # preview capture, close & guard matches under active config
+brot object list --all --bypassed               # audit out-of-band closes that bypassed keep/blockers/cleaning/quarantine
+brot object list --all --unverified-close       # list remote/PR auto-closes awaiting verification
+brot object list --all --older-than 14d         # list outstanding objects at least 14 days old
+brot object list --all --past-sla               # list outstanding objects past their effective SLA
+brot reconcile --all --dry-run                  # preview unverified-close checks, stale-open sync, and SLA status
+brot reconcile --all                            # verify unverified closes once, sync drifted open objects, report SLA
 ```
 
 ### Health, Discovery, Orphans & Database Maintenance
@@ -340,7 +352,7 @@ brot db prune --cleaned-before 2026-01-01 --dry-run
 
 `brot` merges configuration in order: system (`$XDG_CONFIG_DIRS/brot/brot_config.toml`) → user (`$XDG_CONFIG_HOME/brot/brot_config.toml`, default `~/.config/brot/brot_config.toml`, or `--config` / `BROT_CONFIG`) → project (nearest `.brot/brot_config.toml` up to the repo root).
 
-Use this example in your **user configuration** (default `~/.config/brot/brot_config.toml`). Project files cannot set `delete.quarantine-retention`, `delete.quarantine-max-size`, `delete.auto-purge`, or `delete.notify-when-non-tty`, even to their defaults. An invalid project configuration fails validation with `BROT203` and can leave the pre-tool guard inactive.
+Use this example in your **user configuration** (default `~/.config/brot/brot_config.toml`). Project files cannot set `delete.quarantine-retention`, `delete.quarantine-max-size`, `delete.auto-purge`, `delete.notify-when-non-tty`, `[close]`, or `[reconcile]` runner/network/interval keys, even to their defaults (project files may only tighten `[reconcile] sla` / `[reconcile.sla-by-type]` shorter than the effective user/system SLA). An invalid project configuration fails validation with `BROT203` and can leave the pre-tool guard inactive.
 
 ```toml
 [clean]
@@ -370,6 +382,29 @@ git-push-delete = "warn"          # same as G104 = "warn"
 G202 = "warn"                     # opt-in guard for `gh pr merge --delete-branch`
 G302 = "ignore"                   # silence `trash` / `mv ... ~/.Trash` guard
 
+[close]
+enabled = true                    # post-tool auto-close capture (user/system config only)
+
+[close.rules]
+# Disable individual auto-close rules by short name or fixed code (on | off):
+X202 = "on"                       # record `gh pr merge` (with or without `--delete-branch`)
+
+[reconcile]
+mode = "background"               # background (default) | notify | off (user/system only)
+notify-when-non-tty = false       # emit notify stderr line when non-TTY (still obeys -q)
+local-interval = "6h"             # cadence between background local open-item scans
+network = true                    # enable background gh/remote checks (user/system only)
+network-interval = "24h"          # cadence between background network open-item scans
+verify-after = "1m"               # settle delay before verifying an unverified hook close
+verify-window = "24h"             # window during which unverified closes auto-verify once
+max-network-checks = 50           # per-run cap on gh/remote calls
+sla = "14d"                       # global open-item SLA ("0" or "off" disables; projects may only tighten)
+
+[reconcile.sla-by-type]
+# Optional per-type SLA overrides (file, directory, worktree, branch, remote-branch, pr, cloud, custom):
+worktree = "7d"
+pr = "7d"
+
 [recognize]
 enabled = true                    # set false to turn off all auto-capture rules
 
@@ -383,7 +418,7 @@ git-clone = "on"                  # same as C107 = "on"
 P102 = true                       # unwrap `bash -lc '...'` / `sh -c '...'`
 
 # User-defined custom rules (user/system config ONLY; refused in project `.brot/brot_config.toml` with BROT203):
-# Codes auto-assign UG001..UG999 / UC001..UC999 if omitted and work in `[guard.rules]` / `[recognize.rules]` and `brot rule`.
+# Codes auto-assign UG001..UG999 / UX001..UX999 / UC001..UC999 if omitted and work in `[*.rules]` and `brot rule`.
 [[guard.custom-rules]]
 name = "limactl-delete"
 code = "UG101"
@@ -392,6 +427,16 @@ exclude-any-flag = ["--dry-run"]
 target = "command"                # "command" | "tracked-path"
 action = "block"                  # "inherit" | "ignore" | "warn" | "block"
 reason = "Clean Lima VMs through brot instead of raw limactl delete"
+
+[[close.custom-rules]]
+name = "limactl-delete"
+code = "UX101"
+argv-prefix = ["limactl", "delete"]
+exclude-any-flag = ["--dry-run"]
+action = "on"                     # "on" | "off"
+object-type = "custom"
+subtype = "lima-vm"
+locator-from = "last-arg"
 
 [[recognize.custom-rules]]
 name = "cp-clone-dir"

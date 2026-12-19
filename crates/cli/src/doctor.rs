@@ -13,8 +13,8 @@ use bitrot_sanitation_core::harness_config::{Declaration, Trust};
 use bitrot_sanitation_core::ports::Ports;
 use bitrot_sanitation_core::service::{
     Attribution, AttributionSection, Checks, DatabaseCheck, DoctorReport, DoctorRequest,
-    HarnessHooks, HooksSection, ObjectCheck, REPORT_ONLY_SKIPS_CHECKS, SchemaCheck, SchemaState,
-    Scope, Services, hooks_without_store,
+    HarnessHooks, HooksSection, ObjectCheck, REPORT_ONLY_SKIPS_CHECKS, ReconcileSummary,
+    SchemaCheck, SchemaState, Scope, Services, hooks_without_store,
 };
 use bitrot_sanitation_core::store::Store;
 use serde_json::{Value, json};
@@ -118,6 +118,7 @@ pub(crate) fn run(
             scoped: session_flag || a.all || a.object.is_some() || !a.type_.is_empty(),
             clean: rt.clean_error.is_none().then_some(rt.clean),
             assume_lost: a.assume_lost.zip(a.reason.as_deref()),
+            reconcile: Some(&config.reconcile),
         },
     )?;
     Ok((Rendered::Doctor(Box::new(report)), Some(store)))
@@ -285,6 +286,9 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
     if let Some(a) = &d.attribution {
         attribution_table(a, out)?;
     }
+    if let Some(r) = &d.reconcile {
+        reconcile_table(r, out)?;
+    }
     // Creating or migrating the database is itself a change `--fix` made.
     let applied =
         usize::from(d.database.created || d.database.schema.state == SchemaState::Migrated);
@@ -424,6 +428,29 @@ fn attribution_table(a: &AttributionSection, out: &mut dyn Write) -> io::Result<
         if let Some(m) = &e.meaning {
             crate::render::row!(out, "    {m}")?;
         }
+    }
+    Ok(())
+}
+
+fn reconcile_table(r: &ReconcileSummary, out: &mut dyn Write) -> io::Result<()> {
+    let last_local = r.last_local_reconcile_at.as_deref().unwrap_or("never");
+    let last_network = r.last_network_reconcile_at.as_deref().unwrap_or("never");
+    let bypasses = if r.bypasses == 1 {
+        "1 out-of-band bypass".to_owned()
+    } else {
+        format!("{} out-of-band bypasses", r.bypasses)
+    };
+    crate::render::row!(
+        out,
+        "reconcile (machine-wide): {} past SLA, {}, {bypasses}  (last local: {last_local}, last network: {last_network})",
+        r.past_sla,
+        plural(r.unverified_closes, "unverified close"),
+    )?;
+    if r.past_sla > 0 || r.unverified_closes > 0 {
+        crate::render::row!(
+            out,
+            "  to do: run 'brot reconcile --all' to verify closes and inspect past-SLA objects"
+        )?;
     }
     Ok(())
 }

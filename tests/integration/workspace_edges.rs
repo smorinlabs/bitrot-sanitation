@@ -99,6 +99,7 @@ fn every_consolidated_test_file_is_declared_in_its_main_rs() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     for rel in [
         "tests/integration",
+        "tests/hook_evals",
         "tests/p05",
         "crates/core/tests/integration",
     ] {
@@ -154,6 +155,7 @@ fn macos_ci_shards_cover_all_workspace_integration_binaries() {
     }
     let expected: BTreeSet<String> = [
         format!("{FACADE}::integration"),
+        format!("{FACADE}::hook_evals"),
         format!("{FACADE}::p05"),
         format!("{CORE}::integration"),
     ]
@@ -161,6 +163,6 @@ fn macos_ci_shards_cover_all_workspace_integration_binaries() {
     .collect();
     assert_eq!(
         binaries, expected,
-        "integration test binaries changed; update consolidated main.rs or .github/workflows/ci.yml test-macos shard flags"
+        "integration test binaries changed; update consolidated main.rs or .github/workflows/ci.yml test-linux / test-macos shard flags"
     );
 }

@@ -152,6 +152,8 @@ fn tool(v: &Value, failed: bool) -> Result<Result<ToolUse, IgnoreReason>, BrotEr
             failed: failed
                 || !responded
                 || v.pointer("/tool_response/interrupted") == Some(&Value::Bool(true)),
+            exit_known: true,
+            pending: false,
             output: str_at(v, "/tool_response/stdout").map(str::to_owned),
         }),
         "Write" if failed => Err(IgnoreReason::FailedFileWrite),
@@ -175,6 +177,23 @@ fn tool(v: &Value, failed: bool) -> Result<Result<ToolUse, IgnoreReason>, BrotEr
                 })
             } else {
                 Err(IgnoreReason::UntrackedTool(name))
+            }
+        }
+        "ExitWorktree" if !failed && responded => {
+            if str_at(v, "/tool_input/action") != Some("remove") {
+                return Ok(Err(IgnoreReason::UntrackedTool(name)));
+            }
+            let cwd = path_at(v, "/cwd");
+            let path = path_at(v, "/tool_response/worktreePath")
+                .or_else(|| path_at(v, "/tool_input/worktreePath"))
+                .or_else(|| path_at(v, "/tool_input/path"))
+                .or_else(|| cwd.clone());
+            match path {
+                Some(path) => Ok(ToolUse::CloseTargets {
+                    targets: vec![PreToolTarget::HarnessWorktreeRemove { path, cwd }],
+                    output: None,
+                }),
+                None => Err(IgnoreReason::UntrackedTool(name)),
             }
         }
         _ => Err(IgnoreReason::UntrackedTool(name)),

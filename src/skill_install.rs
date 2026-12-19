@@ -20,8 +20,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use bitrot_sanitation_core::model::Harness;
+use bitrot_sanitation_core::ports::SignalPort;
 use bitrot_sanitation_core::skill::install::{
     ExpectedPrior, FileState, HarnessTargetPaths, SkillInstallPort,
 };
@@ -43,6 +45,7 @@ pub struct SystemSkillInstall {
     muse_data: Option<PathBuf>,
     opencode: Option<PathBuf>,
     antigravity: Option<PathBuf>,
+    borg1: Option<PathBuf>,
     workspace: Option<PathBuf>,
     lock_dir: Option<PathBuf>,
 }
@@ -67,6 +70,7 @@ impl SystemSkillInstall {
             opencode: get("OPENCODE_CONFIG_DIR")
                 .or_else(|| config_home.map(|d| d.join("opencode"))),
             antigravity: under_home(".gemini/config"),
+            borg1: under_home(".borg1"),
             lock_dir: state_home.map(|d| d.join("brot/locks")),
             home,
             workspace,
@@ -89,6 +93,7 @@ impl SystemSkillInstall {
             }
             Harness::OpenCode => self.opencode.as_deref().is_some_and(Path::is_dir),
             Harness::Antigravity => self.antigravity.as_deref().is_some_and(Path::is_dir),
+            Harness::Borg1 => self.borg1.as_deref().is_some_and(Path::is_dir),
             Harness::Other => false,
         }
     }
@@ -96,13 +101,14 @@ impl SystemSkillInstall {
     /// The verified base root above `path` from which every descendant path
     /// component must be checked for symlinks (`C1`, `H1`).
     fn managed_root_for(&self, path: &Path) -> Option<&Path> {
-        let candidates: [Option<&Path>; 7] = [
+        let candidates: [Option<&Path>; 8] = [
             self.workspace.as_deref(),
             self.claude_code.as_deref(),
             self.codex.as_deref(),
             self.opencode.as_deref(),
             self.antigravity.as_deref(),
             self.muse_config.as_deref(),
+            self.borg1.as_deref(),
             self.home.as_deref(),
         ];
         // Pick the deepest matching root so we check every managed child
@@ -114,8 +120,8 @@ impl SystemSkillInstall {
             .max_by_key(|root| root.components().count())
     }
 
-    /// Check whether `path` or any managed parent component beneath its root is
-    /// a symlink (`C1`, `H1`).
+    /// Check whether `path`, its selected harness root (`H1`), or any managed
+    /// parent component beneath its root is a symlink (`C1`, `H1`).
     fn detect_symlink(&self, path: &Path) -> Result<Option<bool>, String> {
         let Some(root) = self.managed_root_for(path) else {
             return match fs::symlink_metadata(path) {
@@ -126,9 +132,28 @@ impl SystemSkillInstall {
             };
         };
 
-        // Check the root itself ONLY when it is a harness-owned dotdir (e.g.
-        // `~/.claude` or `~/.gemini/config` symlinked somewhere else? Actually
-        // check every component strictly under `home` or `workspace`!).
+        // H1: check the selected harness config root ITSELF (e.g. an externally
+        // configured `CLAUDE_CONFIG_DIR` or `CODEX_HOME` pointing to a symlink).
+        let is_harness_root = [
+            self.claude_code.as_deref(),
+            self.codex.as_deref(),
+            self.opencode.as_deref(),
+            self.antigravity.as_deref(),
+            self.muse_config.as_deref(),
+            self.borg1.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|hr| hr == root);
+        if is_harness_root {
+            match fs::symlink_metadata(root) {
+                Ok(m) if m.file_type().is_symlink() => return Ok(Some(true)),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot stat {} ({})", root.display(), e.kind())),
+            }
+        }
+
         let base = if self
             .workspace
             .as_deref()
@@ -171,8 +196,18 @@ impl SystemSkillInstall {
     }
 
     /// Acquire an exclusive advisory lock serializing concurrent `brot skill`
-    /// read-modify-write operations (`H5`).
-    fn acquire_skill_lock(&self) -> Result<Option<SkillLockGuard>, BrotError> {
+    /// read-modify-write operations while polling `signals` so `SIGINT`,
+    /// `SIGTERM`, and `SIGHUP` interrupt immediately during contention (`H5`, `H14`).
+    fn acquire_skill_lock(
+        &self,
+        signals: &dyn SignalPort,
+    ) -> Result<Option<SkillLockGuard>, BrotError> {
+        if let Some(sig) = signals.pending() {
+            return Err(BrotError::new(
+                sig,
+                "interrupted by signal before locking skill state",
+            ));
+        }
         #[cfg(unix)]
         {
             let Some(dir) = &self.lock_dir else {
@@ -199,12 +234,33 @@ impl SystemSkillInstall {
                         format!("opening lock {}: {}", lock_path.display(), e.kind()),
                     )
                 })?;
-            rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).map_err(|e| {
-                BrotError::new(
-                    ErrorCode::Io,
-                    format!("locking {}: {e}", lock_path.display()),
-                )
-            })?;
+            loop {
+                if let Some(sig) = signals.pending() {
+                    return Err(BrotError::new(
+                        sig,
+                        "interrupted by signal while waiting for skill lock",
+                    ));
+                }
+                match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+                {
+                    Ok(()) => break,
+                    Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR) => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => {
+                        return Err(BrotError::new(
+                            ErrorCode::Io,
+                            format!("locking {}: {e}", lock_path.display()),
+                        ));
+                    }
+                }
+            }
+            if let Some(sig) = signals.pending() {
+                return Err(BrotError::new(
+                    sig,
+                    "interrupted by signal after acquiring skill lock",
+                ));
+            }
             Ok(Some(SkillLockGuard { _file: file }))
         }
         #[cfg(not(unix))]
@@ -218,9 +274,10 @@ struct SkillLockGuard {
     _file: File,
 }
 
-/// Resolve repository root by walking upward for `.git` (`M4`), falling back to
-/// `cwd` when outside any Git repository.
-fn resolve_workspace_root(cwd: &Path) -> PathBuf {
+/// Resolve repository root by walking upward for `.git` (`M4`, `NEW-H3`),
+/// falling back to `cwd` when outside any Git repository.
+#[must_use]
+pub fn resolve_workspace_root(cwd: &Path) -> PathBuf {
     let mut cur = cwd;
     loop {
         if cur.join(".git").exists() {
@@ -279,6 +336,7 @@ impl SkillInstallPort for SystemSkillInstall {
                         ws.join(".agents/hooks.json").exists()
                             || ws.join(".agents/plugins").is_dir()
                     }
+                    Harness::Borg1 => ws.join(".borg1").is_dir(),
                     _ => false,
                 };
             let (skill_path, hook_path, reason) = match harness {
@@ -306,6 +364,11 @@ impl SkillInstallPort for SystemSkillInstall {
                     Some(ws.join(".agents/skills/brot/SKILL.md")),
                     Some(ws.join(".agents/hooks.json")),
                     None,
+                ),
+                Harness::Borg1 => (
+                    Some(ws.join(".agents/skills/brot/SKILL.md")),
+                    None,
+                    Some("Borg One hooks live in config.toml".to_owned()),
                 ),
                 Harness::Other => (None, None, Some("unsupported harness".to_owned())),
             };
@@ -346,6 +409,11 @@ impl SkillInstallPort for SystemSkillInstall {
                 shared_skill,
                 self.antigravity.as_ref().map(|d| d.join("hooks.json")),
                 None,
+            ),
+            Harness::Borg1 => (
+                shared_skill,
+                None,
+                Some("Borg One hooks live in config.toml".to_owned()),
             ),
             Harness::Other => (None, None, Some("unsupported harness".to_owned())),
         };
@@ -422,6 +490,7 @@ impl SkillInstallPort for SystemSkillInstall {
         expected: &ExpectedPrior,
         content: &str,
         is_settings_json: bool,
+        signals: &dyn SignalPort,
     ) -> Result<(), BrotError> {
         if (content.len() as u64) > MAX_FILE_BYTES {
             return Err(BrotError::new(
@@ -433,11 +502,12 @@ impl SkillInstallPort for SystemSkillInstall {
                 ),
             ));
         }
-        let _lock = self.acquire_skill_lock()?;
+        let _lock = self.acquire_skill_lock(signals)?;
 
-        // Revalidate prior state under lock before touching disk (`H1`, `H5`).
+        // Initial prior-state & file-identity snapshot under lock (`H1`, `H5`).
         let current = self.read_file(path);
         revalidate_prior(path, expected, &current)?;
+        let prior_id = file_identity(path)?;
 
         let Some(parent) = path.parent() else {
             return Err(BrotError::new(
@@ -513,16 +583,62 @@ impl SkillInstallPort for SystemSkillInstall {
         })?;
         drop(file);
 
-        // Final symlink & drift check before rename (for Missing, prefer
-        // exclusive link+unlink or verify non-existence right before rename).
-        if matches!(expected, ExpectedPrior::Missing) && path.exists() {
+        // H14 + H5: Check signals AND revalidate symlink, content, and file
+        // identity RIGHT BEFORE committing so concurrent edits during temp-file
+        // creation are never clobbered.
+        if let Some(sig) = signals.pending() {
+            return Err(BrotError::new(
+                sig,
+                "interrupted by signal before committing skill write",
+            ));
+        }
+        let rechecked = self.read_file(path);
+        revalidate_prior(path, expected, &rechecked)?;
+        let current_id = file_identity(path)?;
+        if current_id != prior_id {
             return Err(BrotError::new(
                 ErrorCode::TargetChanged,
                 format!(
-                    "{} appeared while installing; re-run command",
+                    "{} was replaced while installing; re-run command",
                     path.display()
                 ),
             ));
+        }
+
+        if matches!(expected, ExpectedPrior::Missing) {
+            // H5: Exclusive atomic link for absent destinations eliminates the
+            // creation race between existence check and rename.
+            match fs::hard_link(&tmp_path, path) {
+                Ok(()) => {
+                    guard.disarm();
+                    let _ = fs::remove_file(&tmp_path);
+                    sync_parent_dir(parent);
+                    return Ok(());
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(BrotError::new(
+                        ErrorCode::TargetChanged,
+                        format!(
+                            "{} appeared while installing; re-run command",
+                            path.display()
+                        ),
+                    ));
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    // Fallback on filesystems without hard links (revalidated above).
+                }
+                Err(e) => {
+                    return Err(BrotError::new(
+                        ErrorCode::Io,
+                        format!("linking into {}: {}", path.display(), e.kind()),
+                    ));
+                }
+            }
         }
 
         fs::rename(&tmp_path, path).map_err(|e| {
@@ -536,10 +652,21 @@ impl SkillInstallPort for SystemSkillInstall {
         Ok(())
     }
 
-    fn commit_remove(&self, path: &Path, expected: &ExpectedPrior) -> Result<(), BrotError> {
-        let _lock = self.acquire_skill_lock()?;
+    fn commit_remove(
+        &self,
+        path: &Path,
+        expected: &ExpectedPrior,
+        signals: &dyn SignalPort,
+    ) -> Result<(), BrotError> {
+        let _lock = self.acquire_skill_lock(signals)?;
         let current = self.read_file(path);
         revalidate_prior(path, expected, &current)?;
+        if let Some(sig) = signals.pending() {
+            return Err(BrotError::new(
+                sig,
+                "interrupted by signal before removing skill file",
+            ));
+        }
 
         match fs::remove_file(path) {
             Ok(()) => {}
@@ -565,6 +692,28 @@ impl SkillInstallPort for SystemSkillInstall {
             }
         }
         Ok(())
+    }
+}
+
+/// Platform file identity (`(dev, ino)` on Unix) to detect atomic file
+/// replacement between initial check and commit (`H5`).
+fn file_identity(path: &Path) -> Result<Option<(u64, u64)>, BrotError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match fs::symlink_metadata(path) {
+            Ok(m) => Ok(Some((m.dev(), m.ino()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(BrotError::new(
+                ErrorCode::Io,
+                format!("cannot stat {}: {}", path.display(), e.kind()),
+            )),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(None)
     }
 }
 
@@ -727,16 +876,66 @@ mod tests {
         );
 
         // Expecting `{"v":0}\n` when disk has `{"v":1}\n` must fail with BROT509 (TargetChanged).
+        let sig = bitrot_sanitation_core::fakes::FakeSignals::new();
         let err = port
             .commit_write(
                 &target,
                 &ExpectedPrior::ExactContent("{\"v\":0}\n".to_owned()),
                 "{\"v\":2}\n",
                 true,
+                &sig,
             )
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::TargetChanged);
         assert_eq!(fs::read_to_string(&target).unwrap(), "{\"v\":1}\n");
+
+        // H14: signal raised while waiting on an active advisory lock aborts immediately.
+        #[cfg(unix)]
+        {
+            let lock_file = base.join("brot/locks/skill.lock");
+            let held = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_file)
+                .unwrap();
+            rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+            sig.raise(ErrorCode::Terminated);
+            let sig_err = port
+                .commit_write(
+                    &target,
+                    &ExpectedPrior::ExactContent("{\"v\":1}\n".to_owned()),
+                    "{\"v\":2}\n",
+                    true,
+                    &sig,
+                )
+                .unwrap_err();
+            assert_eq!(sig_err.code, ErrorCode::Terminated);
+            assert_eq!(fs::read_to_string(&target).unwrap(), "{\"v\":1}\n");
+            drop(held);
+        }
+
+        // H1: external symlinked CLAUDE_CONFIG_DIR is classified as a symlink and refused.
+        #[cfg(unix)]
+        {
+            let real_dir = base.join("real-claude");
+            let link_dir = base.join("link-claude");
+            fs::create_dir_all(&real_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            let port_sym = SystemSkillInstall::from_env(
+                |k| (k == "CLAUDE_CONFIG_DIR").then(|| link_dir.clone().into_os_string()),
+                None,
+            );
+            let skill_p = link_dir.join("skills/brot/SKILL.md");
+            assert!(matches!(
+                port_sym.read_file(&skill_p),
+                FileState::Symlink {
+                    via_parent: true,
+                    ..
+                }
+            ));
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

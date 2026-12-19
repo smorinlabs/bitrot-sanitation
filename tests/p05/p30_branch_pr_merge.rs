@@ -17,6 +17,34 @@ struct Logs {
     gh: PathBuf,
 }
 
+fn run_with_gh_stub(
+    lab: &Lab,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    cwd: Option<&Path>,
+) -> (Out, PathBuf) {
+    let dir = support::temp_dir("p30-gh-log");
+    let gh_log = dir.join("gh.log");
+    let path = p05::path_with(&p05::gh_stub_bin());
+    let mut envs: Vec<(&str, &str)> = vec![
+        ("PATH", path.to_str().unwrap()),
+        ("STUB_GH_LOG", gh_log.to_str().unwrap()),
+    ];
+    envs.extend_from_slice(extra_env);
+    let mut cmd = lab.cmd(args, &envs);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let output = cmd.output().unwrap();
+    let out = Out {
+        code: output.status.code(),
+        signal: std::os::unix::process::ExitStatusExt::signal(&output.status),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    };
+    (out, gh_log)
+}
+
 fn run_with_stubs(
     lab: &Lab,
     args: &[&str],
@@ -73,12 +101,32 @@ fn assert_no_network_git(calls: &[StubCall]) {
 }
 
 fn repo_with_github_origin(label: &str, url: &str) -> (Repo, String) {
-    let repo = Repo::init(label);
-    repo.git(&["remote", "add", "origin", url]);
-    repo.git(&["switch", "-q", "-c", "feat/squash"]);
-    let tip = repo.commit("feature.txt", "work\n", "feature work");
-    repo.git(&["switch", "-q", "main"]);
-    (repo, tip)
+    const PLACEHOLDER: &str = "__BROT_P30_ORIGIN__";
+    let template = support::ensure_template_dir("p30-gh-origin-v1", |staging| {
+        let repo_dir = staging.join("repo");
+        std::fs::create_dir(&repo_dir).unwrap();
+        support::repo::git(&repo_dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo_dir.join("README"), "init\n").unwrap();
+        support::repo::git(&repo_dir, &["add", "--", "README"]);
+        support::repo::git(&repo_dir, &["commit", "-q", "-m", "init"]);
+        support::repo::git(&repo_dir, &["remote", "add", "origin", PLACEHOLDER]);
+        support::repo::git(&repo_dir, &["switch", "-q", "-c", "feat/squash"]);
+        std::fs::write(repo_dir.join("feature.txt"), "work\n").unwrap();
+        support::repo::git(&repo_dir, &["add", "--", "feature.txt"]);
+        support::repo::git(&repo_dir, &["commit", "-q", "-m", "feature work"]);
+        let tip = support::repo::git(&repo_dir, &["rev-parse", "HEAD"]);
+        support::repo::git(&repo_dir, &["switch", "-q", "main"]);
+        std::fs::write(staging.join("tip.txt"), tip).unwrap();
+    });
+    let root = support::temp_dir(label);
+    let path = root.join("repo");
+    support::copy_dir_all(&template.join("repo"), &path);
+    support::retarget_git_config_placeholder(&path.join(".git/config"), PLACEHOLDER, url);
+    let tip = std::fs::read_to_string(template.join("tip.txt"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    (Repo::at(&root, &path), tip)
 }
 
 #[test]
@@ -137,7 +185,7 @@ fn p30_ts04_squash_merged_exact_sha_passes_dry_run_and_cleans_with_note() {
         ]
     );
 
-    let (json_out, _) = run_with_stubs(
+    let (json_out, _) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id, "--dry-run", "-o", "json"],
         &[("STUB_GH_PR_LIST", &pr_json)],
@@ -206,7 +254,7 @@ fn p30_ts04_local_ancestor_of_merged_pr_head_passes() {
     }])
     .to_string();
 
-    let (out, _) = run_with_stubs(
+    let (out, _) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id, "--dry-run"],
         &[("STUB_GH_PR_LIST", &pr_json)],
@@ -246,7 +294,7 @@ fn p30_ts04_post_merge_extra_commit_refuses_naming_both_shas_and_pr_url() {
     }])
     .to_string();
 
-    let (out, _) = run_with_stubs(
+    let (out, _) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id, "--dry-run"],
         &[("STUB_GH_PR_LIST", &pr_json)],
@@ -291,7 +339,7 @@ fn p30_ts04_open_and_closed_unmerged_prs_still_refuse() {
             "mergedAt": null
         }])
         .to_string();
-        let (out, _) = run_with_stubs(
+        let (out, _) = run_with_gh_stub(
             &lab,
             &["object", "clean", &id, "--dry-run"],
             &[("STUB_GH_PR_LIST", &pr_json)],
@@ -312,7 +360,7 @@ fn p30_ts04_offline_and_unauthenticated_gh_fail_safe_and_allow_override() {
     );
 
     // Offline network error -> fails SAFE with BROT504:unmerged + clear hint (not exit 1 crash).
-    let (offline, _) = run_with_stubs(
+    let (offline, _) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id, "--dry-run"],
         &[
@@ -331,7 +379,7 @@ fn p30_ts04_offline_and_unauthenticated_gh_fail_safe_and_allow_override() {
     );
 
     // Unauthenticated gh -> fails SAFE with BROT504:unmerged + auth hint.
-    let (unauth, _) = run_with_stubs(
+    let (unauth, _) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id, "--dry-run"],
         &[
@@ -351,7 +399,7 @@ fn p30_ts04_offline_and_unauthenticated_gh_fail_safe_and_allow_override() {
     );
 
     // Explicit override still succeeds even while offline.
-    let (overridden, _) = run_with_stubs(
+    let (overridden, _) = run_with_gh_stub(
         &lab,
         &[
             "object",
@@ -421,7 +469,7 @@ fn p30_ts04_check_pr_merge_never_and_local_merged_make_zero_gh_calls() {
     .to_string();
 
     // 1. Locally merged branch under default `auto`: passes with ZERO gh calls.
-    let (out, logs) = run_with_stubs(
+    let (out, gh_log) = run_with_gh_stub(
         &lab,
         &["object", "clean", &merged_id, "--dry-run"],
         &[("STUB_GH_PR_LIST", &pr_json)],
@@ -429,9 +477,9 @@ fn p30_ts04_check_pr_merge_never_and_local_merged_make_zero_gh_calls() {
     );
     assert_eq!(out.code, Some(0), "{}", out.text());
     assert!(
-        p05::stub_calls(&logs.gh).is_empty(),
+        p05::stub_calls(&gh_log).is_empty(),
         "locally merged branch must make zero gh calls: {:?}",
-        p05::stub_calls(&logs.gh)
+        p05::stub_calls(&gh_log)
     );
 
     // 2. Unmerged branch with `[clean] check-pr-merge = "never"`: refuses with ZERO gh calls.
@@ -439,7 +487,7 @@ fn p30_ts04_check_pr_merge_never_and_local_merged_make_zero_gh_calls() {
     std::fs::create_dir_all(user_cfg.parent().unwrap()).unwrap();
     std::fs::write(&user_cfg, "[clean]\ncheck-pr-merge = \"never\"\n").unwrap();
 
-    let (never_out, never_logs) = run_with_stubs(
+    let (never_out, never_gh_log) = run_with_gh_stub(
         &lab,
         &["object", "clean", &unmerged_id, "--dry-run"],
         &[("STUB_GH_PR_LIST", &pr_json)],
@@ -447,9 +495,9 @@ fn p30_ts04_check_pr_merge_never_and_local_merged_make_zero_gh_calls() {
     );
     never_out.assert_code(5, "BROT504:unmerged");
     assert!(
-        p05::stub_calls(&never_logs.gh).is_empty(),
+        p05::stub_calls(&never_gh_log).is_empty(),
         "check-pr-merge = never must make zero gh calls: {:?}",
-        p05::stub_calls(&never_logs.gh)
+        p05::stub_calls(&never_gh_log)
     );
 }
 
@@ -462,7 +510,7 @@ fn p30_ts04_hook_paths_make_zero_gh_calls() {
 
     let dir = support::temp_dir("p30-hook-logs");
     let gh_log = dir.join("gh.log");
-    let path = p05::path_with(&p05::stub_bin());
+    let path = p05::path_with(&p05::gh_stub_bin());
     let payload = json!({
         "session_id": "ses-hook-p30",
         "cwd": repo.path.to_str().unwrap(),

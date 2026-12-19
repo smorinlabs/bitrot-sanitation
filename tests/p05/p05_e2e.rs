@@ -1127,9 +1127,11 @@ mod slow {
         assert!(o.stdout.contains(&format!("{id} planned")), "{}", o.text());
     }
 
-    /// Case 6, the neighbours the fix must not open: a `--separate-git-dir`
-    /// work tree inside a directory object, and a bare repository inside
-    /// one, each still refuse with `BROT505`, override or not.
+    /// Case 6, updated for P25 D-F: a `--separate-git-dir` work tree inside a
+    /// directory object stays hard `BROT505` in every mode; a nested bare
+    /// repository stays hard `BROT505` under `--mode hard` and raises
+    /// `BROT506:nested-repository` under reversible `quarantine` (refusing
+    /// without an explicit `BROT506:nested-repository` override).
     #[test]
     #[ignore = "slow: real git"]
     fn r3m1_separate_git_dir_and_bare_repositories_stay_protected() {
@@ -1147,29 +1149,451 @@ mod slow {
             ],
         );
         std::fs::write(sep.join("work/x"), "x").unwrap();
-        let bare = lab.dir("bare");
-        git(&bare, &["init", "-q", "--bare", "b.git"]);
-        for (d, inner) in [(&sep, "sep/work"), (&bare, "bare/b.git")] {
-            let id = lab.register_path(d, "directory");
-            let before = lab.snapshot();
-            let o = lab.run(&["object", "clean", &id]);
-            o.assert_code(5, "BROT505");
-            assert!(
-                o.stderr.contains(inner),
-                "refused for {inner}\n{}",
-                o.text()
-            );
-            let mut args = vec!["object", "clean", id.as_str()];
-            args.extend([
+        let sep_id = lab.register_path(&sep, "directory");
+        let before_sep = lab.snapshot();
+        for extra in [
+            vec![],
+            vec![
                 "--force-agent",
                 "--override",
-                "BROT506:escaping-symlink",
+                "BROT506:nested-repository",
                 "--reason",
                 "r",
-            ]);
-            lab.run(&args).assert_code(5, "BROT505");
-            lab.snapshot()
-                .assert_same(&before, "a protected repository");
+            ],
+        ] {
+            let mut args = vec!["object", "clean", sep_id.as_str()];
+            args.extend(extra);
+            let o = lab.run(&args);
+            o.assert_code(5, "BROT505");
+            assert!(o.stderr.contains("sep/work"), "{}", o.text());
         }
+        lab.snapshot()
+            .assert_same(&before_sep, "a separate-git-dir stays hard BROT505");
+
+        let bare = lab.dir("bare");
+        git(&bare, &["init", "-q", "--bare", "b.git"]);
+        let bare_id = lab.register_path(&bare, "directory");
+        let before_bare = lab.snapshot();
+        // Hard mode stays hard BROT505, override or not.
+        let o = lab.run(&[
+            "object",
+            "clean",
+            &bare_id,
+            "--mode",
+            "hard",
+            "--force-agent",
+            "--override",
+            "BROT506:nested-repository",
+            "--reason",
+            "r",
+        ]);
+        o.assert_code(5, "BROT505");
+        assert!(o.stderr.contains("bare/b.git"), "{}", o.text());
+        // Default reversible quarantine raises BROT506:nested-repository and
+        // ignores unrelated overrides.
+        let o = lab.run(&["object", "clean", &bare_id]);
+        o.assert_code(5, "BROT506:nested-repository");
+        lab.run(&[
+            "object",
+            "clean",
+            &bare_id,
+            "--force-agent",
+            "--override",
+            "BROT506:escaping-symlink",
+            "--reason",
+            "r",
+        ])
+        .assert_code(5, "BROT506:nested-repository");
+        lab.snapshot()
+            .assert_same(&before_bare, "untouched without matching override");
+    }
+
+    /// P25-TS07: SwiftPM-shaped multi-worktree fixture with `git clone --mirror`,
+    /// `git clone --shared` (creating real `objects/info/alternates` across 3
+    /// worktrees), and an initialized nested submodule (`GRDB/SQLiteCustom/src`):
+    /// - cleaning the provider worktree alone refuses with hard `BROT505` naming
+    ///   both surviving borrowing worktrees (with structured JSON `details`);
+    /// - batch `--dry-run` reorders borrowers before provider and exits 0 with
+    ///   `--override BROT506:ignored-repository`;
+    /// - real batch clean reorders borrowers first, cleans all 3 worktrees
+    ///   without Git `--force`, and unblocks cleaning all 3 companion branches.
+    #[test]
+    #[ignore = "slow: real git"]
+    fn p25_ts07_swiftpm_worktrees_shared_alternates_batch_reorder_and_branches() {
+        let lab = Lab::new("e2e-p25-swiftpm");
+        let root = support::temp_dir("e2e-p25-swiftpm-repos");
+
+        // 1. Create an upstream package repo with a real nested submodule.
+        let sub_upstream = root.join("sqlite-src");
+        std::fs::create_dir_all(&sub_upstream).unwrap();
+        git(&sub_upstream, &["init", "-q", "-b", "main"]);
+        std::fs::write(sub_upstream.join("sqlite.c"), "/* c */\n").unwrap();
+        git(&sub_upstream, &["add", "-A"]);
+        git(&sub_upstream, &["commit", "-q", "-m", "sqlite init"]);
+
+        let pkg_upstream = root.join("grdb-upstream");
+        std::fs::create_dir_all(&pkg_upstream).unwrap();
+        git(&pkg_upstream, &["init", "-q", "-b", "main"]);
+        std::fs::write(pkg_upstream.join("Package.swift"), "// swift\n").unwrap();
+        git(&pkg_upstream, &["add", "-A"]);
+        git(&pkg_upstream, &["commit", "-q", "-m", "pkg init"]);
+        git(
+            &pkg_upstream,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub_upstream.to_str().unwrap(),
+                "SQLiteCustom/src",
+            ],
+        );
+        git(
+            &pkg_upstream,
+            &["commit", "-q", "-m", "add sqlite submodule"],
+        );
+
+        // 2. Create outer app repo + bare origin + 3 pushed linked worktrees.
+        git(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+        git(&root, &["clone", "-q", "origin.git", "app"]);
+        let app = root.join("app");
+        std::fs::write(app.join(".gitignore"), ".build/\n").unwrap();
+        std::fs::write(app.join("README.md"), "app\n").unwrap();
+        git(&app, &["add", "-A"]);
+        git(&app, &["commit", "-q", "-m", "init"]);
+        git(&app, &["push", "-q", "origin", "HEAD:main"]);
+
+        let mut wts = Vec::new();
+        for i in 1..=3 {
+            let wt = root.join(format!("app-wt{i}"));
+            let br = format!("feat-{i}");
+            git(
+                &app,
+                &["worktree", "add", "-q", "-b", &br, wt.to_str().unwrap()],
+            );
+            std::fs::write(wt.join(format!("f{i}.txt")), "ok\n").unwrap();
+            git(&wt, &["add", "-A"]);
+            git(&wt, &["commit", "-q", "-m", &format!("work {i}")]);
+            git(&wt, &["push", "-q", "-u", "origin", &br]);
+            wts.push((wt, br));
+        }
+
+        // 3. Populate SwiftPM `.build/SourcePackages/`:
+        //    wt1 holds the bare mirror AND a shared checkout + nested submodule;
+        //    wt2 and wt3 hold shared checkouts whose `objects/info/alternates`
+        //    borrow from wt1's bare mirror!
+        let mirror = wts[0]
+            .0
+            .join(".build/SourcePackages/repositories/GRDB-abc123");
+        std::fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+        git(
+            &root,
+            &[
+                "clone",
+                "-q",
+                "--mirror",
+                pkg_upstream.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+        for (idx, (wt, _)) in wts.iter().enumerate() {
+            let checkout = wt.join(".build/SourcePackages/checkouts/GRDB");
+            std::fs::create_dir_all(checkout.parent().unwrap()).unwrap();
+            git(
+                &root,
+                &[
+                    "clone",
+                    "-q",
+                    "--shared",
+                    mirror.to_str().unwrap(),
+                    checkout.to_str().unwrap(),
+                ],
+            );
+            if idx == 0 {
+                git(
+                    &checkout,
+                    &[
+                        "-c",
+                        "protocol.file.allow=always",
+                        "submodule",
+                        "update",
+                        "--init",
+                        "--recursive",
+                        "-q",
+                    ],
+                );
+            }
+        }
+        assert!(
+            wts[1]
+                .0
+                .join(".build/SourcePackages/checkouts/GRDB/.git/objects/info/alternates")
+                .is_file()
+        );
+
+        // 4. Register all 3 worktrees (provider first!) and their 3 branches.
+        let mut wt_ids = Vec::new();
+        let mut br_ids = Vec::new();
+        for (wt, br) in &wts {
+            let o = lab.run(&[
+                "object",
+                "register",
+                wt.to_str().unwrap(),
+                "--type",
+                "worktree",
+                "-o",
+                "json",
+            ]);
+            assert_eq!(o.code, Some(0), "{}", o.text());
+            let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+            wt_ids.push(v["object"]["id"].as_str().unwrap().to_owned());
+
+            let o = lab.run(&[
+                "object",
+                "register",
+                &format!("refs/heads/{br}"),
+                "--type",
+                "branch",
+                "--repo",
+                app.join(".git").to_str().unwrap(),
+                "-o",
+                "json",
+            ]);
+            assert_eq!(o.code, Some(0), "{}", o.text());
+            let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+            br_ids.push(v["object"]["id"].as_str().unwrap().to_owned());
+        }
+
+        // 5. Cleaning provider wt1 alone refuses with hard BROT505 naming wt2 & wt3,
+        //    even with `--override BROT506:ignored-repository`, and carries JSON `details`.
+        let o = lab.run(&[
+            "object",
+            "clean",
+            &wt_ids[0],
+            "--force-agent",
+            "--override",
+            "BROT506:ignored-repository",
+            "--reason",
+            "try provider first",
+            "--yes",
+            "-o",
+            "json",
+        ]);
+        assert_eq!(o.code, Some(5), "{}", o.text());
+        let env: serde_json::Value = serde_json::from_str(&o.stderr).unwrap();
+        assert_eq!(env["error"]["code"], "BROT505", "{env}");
+        let msg = env["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("app-wt2"), "{msg}");
+        assert!(msg.contains("app-wt3"), "{msg}");
+        let reasons = env["error"]["details"]["reasons"].as_array().unwrap();
+        assert!(reasons.iter().any(|r| r == "alternates-borrower"), "{env}");
+        assert!(wts[0].0.is_dir(), "provider untouched");
+
+        // 6. Dry-run of wt2 alone reports BROT506:ignored-repository (no BROT505).
+        let o = lab.run(&["object", "clean", &wt_ids[1], "--dry-run"]);
+        o.assert_code(5, "BROT506:ignored-repository");
+
+        // 7. Batch `--dry-run` with provider first reorders borrowers first (`wt2, wt3, wt1`).
+        let o = lab.run(&[
+            "object",
+            "clean",
+            &wt_ids[0],
+            &wt_ids[1],
+            &wt_ids[2],
+            "--dry-run",
+            "--force-agent",
+            "--override",
+            "BROT506:ignored-repository",
+            "--reason",
+            "batch preview",
+            "-o",
+            "json",
+        ]);
+        assert_eq!(o.code, Some(0), "{}", o.text());
+        let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+        assert_eq!(
+            v["clean"]["reordered"],
+            serde_json::json!([wt_ids[1], wt_ids[2], wt_ids[0]]),
+            "{v}"
+        );
+        // Provider's nested_repositories includes mirror AND checkout with nested submodule!
+        let p_repos = v["clean"]["objects"][2]["plan"]["nested_repositories"]
+            .as_array()
+            .unwrap();
+        assert_eq!(p_repos.len(), 2, "{p_repos:?}");
+        assert_eq!(
+            p_repos[0]["submodules"],
+            serde_json::json!(["SQLiteCustom/src"])
+        );
+        assert!(wts[0].0.is_dir() && wts[1].0.is_dir() && wts[2].0.is_dir());
+
+        // 8. Real batch clean reorders borrowers first and cleans all 3 worktrees
+        //    cleanly (without `--force`)!
+        let o = lab.run(&[
+            "object",
+            "clean",
+            &wt_ids[0],
+            &wt_ids[1],
+            &wt_ids[2],
+            "--force-agent",
+            "--override",
+            "BROT506:ignored-repository",
+            "--reason",
+            "swiftpm cleanup",
+            "--yes",
+            "-o",
+            "json",
+        ]);
+        o.assert_code(0, "");
+        for (wt, _) in &wts {
+            assert!(!wt.exists(), "{} removed", wt.display());
+        }
+        // Verify the override action on the provider recorded no `--force` and
+        // persisted the exact approved `nested_repositories` inventory.
+        let db = lab.db();
+        let detail_json: String = db
+            .query_row(
+                "SELECT detail FROM action_log WHERE object_id = ?1 AND action = 'override' \
+                 ORDER BY id DESC LIMIT 1",
+                [p05::num(&wt_ids[0])],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let detail: serde_json::Value = serde_json::from_str(&detail_json).unwrap();
+        assert_eq!(
+            detail["variant"],
+            serde_json::json!(["GitBackupRefs", "GitWorktreeArchive", "GitWorktreeRemove"]),
+            "plain git worktree remove (no --force) with default archive mode: {detail}"
+        );
+        assert_eq!(
+            detail["nested_repositories"].as_array().unwrap().len(),
+            2,
+            "{detail}"
+        );
+
+        // 9. All 3 companion branches now clean cleanly (no longer BROT504:checked-out).
+        let o = lab.run(&[
+            "object", "clean", &br_ids[0], &br_ids[1], &br_ids[2], "--yes",
+        ]);
+        assert_eq!(o.code, Some(0), "{}", o.text());
+    }
+
+    /// P25-TS07: real-git `reftable` nested repository inside a gitignored
+    /// directory: clean reftable -> `BROT506:ignored-repository`; paused
+    /// cherry-pick (stored only in reftable, no flat `CHERRY_PICK_HEAD` file)
+    /// -> hard `BROT505` (`repository-hazard`) even with override.
+    #[test]
+    #[ignore = "slow: real git"]
+    fn p25_ts07_real_reftable_clean_vs_paused_nested_repository() {
+        let lab = Lab::new("e2e-p25-reftable");
+        let root = support::temp_dir("e2e-p25-reftable-repos");
+        git(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+        git(&root, &["clone", "-q", "origin.git", "app"]);
+        let app = root.join("app");
+        std::fs::write(app.join(".gitignore"), ".build/\n").unwrap();
+        std::fs::write(app.join("a.txt"), "a\n").unwrap();
+        git(&app, &["add", "-A"]);
+        git(&app, &["commit", "-q", "-m", "init"]);
+        git(&app, &["push", "-q", "origin", "HEAD:main"]);
+
+        let wt = root.join("app-rt");
+        git(
+            &app,
+            &["worktree", "add", "-q", "-b", "rt", wt.to_str().unwrap()],
+        );
+        std::fs::write(wt.join("r.txt"), "r\n").unwrap();
+        git(&wt, &["add", "-A"]);
+        git(&wt, &["commit", "-q", "-m", "rt"]);
+        git(&wt, &["push", "-q", "-u", "origin", "rt"]);
+
+        // Create a real reftable nested repository inside `.build/rt-pkg`.
+        let nested = wt.join(".build/rt-pkg");
+        std::fs::create_dir_all(&nested).unwrap();
+        git(
+            &nested,
+            &["init", "-q", "--ref-format=reftable", "-b", "main"],
+        );
+        assert!(nested.join(".git/reftable").is_dir());
+        std::fs::write(nested.join("f.txt"), "base\n").unwrap();
+        git(&nested, &["add", "-A"]);
+        git(&nested, &["commit", "-q", "-m", "base"]);
+        git(&nested, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(nested.join("f.txt"), "side\n").unwrap();
+        git(&nested, &["commit", "-q", "-am", "side"]);
+        let side_sha = git(&nested, &["rev-parse", "HEAD"]);
+        git(&nested, &["checkout", "-q", "main"]);
+        std::fs::write(nested.join("f.txt"), "main\n").unwrap();
+        git(&nested, &["commit", "-q", "-am", "main"]);
+
+        let o = lab.run(&[
+            "object",
+            "register",
+            wt.to_str().unwrap(),
+            "--type",
+            "worktree",
+            "-o",
+            "json",
+        ]);
+        assert_eq!(o.code, Some(0), "{}", o.text());
+        let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+        let wt_id = v["object"]["id"].as_str().unwrap().to_owned();
+
+        // 1. Clean reftable nested repo -> BROT506:ignored-repository (NOT BROT505).
+        let o = lab.run(&["object", "clean", &wt_id, "--dry-run"]);
+        o.assert_code(5, "BROT506:ignored-repository");
+
+        // 2. Start a conflicting cherry-pick so `CHERRY_PICK_HEAD` lives ONLY in
+        //    the reftable store (not as a flat file).
+        let cp_out = support::repo::git_cmd(&nested)
+            .args(["cherry-pick", &side_sha])
+            .output()
+            .unwrap();
+        assert!(!cp_out.status.success(), "cherry-pick must conflict");
+        assert!(
+            !nested.join(".git/CHERRY_PICK_HEAD").exists(),
+            "reftable stores CHERRY_PICK_HEAD in ref store, not flat file"
+        );
+
+        let o = lab.run(&[
+            "object",
+            "clean",
+            &wt_id,
+            "--force-agent",
+            "--override",
+            "BROT506:ignored-repository",
+            "--reason",
+            "must still block",
+            "--yes",
+            "-o",
+            "json",
+        ]);
+        assert_eq!(o.code, Some(5), "{}", o.text());
+        let env: serde_json::Value = serde_json::from_str(&o.stderr).unwrap();
+        assert_eq!(env["error"]["code"], "BROT505", "{env}");
+        assert!(
+            env["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("CHERRY_PICK_HEAD"),
+            "{env}"
+        );
+        assert!(wt.is_dir(), "worktree untouched while reftable paused");
+
+        // 3. Abort the cherry-pick -> now cleanable with `--override BROT506:ignored-repository`!
+        git(&nested, &["cherry-pick", "--abort"]);
+        let o = lab.run(&[
+            "object",
+            "clean",
+            &wt_id,
+            "--force-agent",
+            "--override",
+            "BROT506:ignored-repository",
+            "--reason",
+            "reftable clean now",
+            "--yes",
+        ]);
+        assert_eq!(o.code, Some(0), "{}", o.text());
+        assert!(!wt.exists(), "worktree cleaned cleanly");
     }
 }

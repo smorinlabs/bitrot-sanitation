@@ -9,12 +9,15 @@ use crate::types::{Locator, TypeRegistry};
 /// The built-in exclusions under the home directory (FR-OBJ-9a): harness
 /// paths and cache directories.
 const HOME_EXCLUSIONS: &[&str] = &[
+    ".borg1",
     ".claude",
     ".codex",
     ".config/opencode",
     ".gemini",
     ".local/share/muse",
     ".local/share/opencode",
+    ".local/state/opencode",
+    ".opencode",
     ".cache",
     "Library/Caches",
 ];

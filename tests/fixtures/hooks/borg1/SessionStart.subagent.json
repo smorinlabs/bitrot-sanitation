@@ -1,0 +1,10 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000010",
+  "parent_session_id": "00000000-0000-4000-8000-000000000001",
+  "is_subagent": true,
+  "transcript_path": "/Users/USER/.borg1/sessions/00000000-0000-4000-8000-000000000010.jsonl",
+  "cwd": "/Users/USER/src/demo",
+  "permission_mode": "default",
+  "hook_event_name": "SessionStart",
+  "source": "startup"
+}

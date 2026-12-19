@@ -939,6 +939,73 @@ fn compaction_and_ignored_events() {
 }
 
 #[test]
+fn claude_code_compaction_keeps_session_and_defers_fyi_to_session_start_compact() {
+    // Existing session: PostCompact stamps last_event_at without advancing
+    // last_fyi_at; SessionStart(source="compact") keeps the original start_source,
+    // advances last_fyi_at, and creates no links.
+    let w = World::new();
+    w.fixture(
+        Harness::ClaudeCode,
+        "session-start",
+        "claude-code/SessionStart.json",
+    );
+    let after_start = w.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(after_start.start_source, Some(StartSource::Startup));
+    assert!(after_start.last_fyi_at.is_some());
+
+    let pc = w.fixture(
+        Harness::ClaudeCode,
+        "post-compact",
+        "claude-code/PostCompact.manual.json",
+    );
+    assert_eq!(pc.outcome, HookOutcome::Ok);
+    assert_eq!(pc.output, HookOutput::Nothing);
+    let after_pc = w.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(after_pc.last_fyi_at, after_start.last_fyi_at);
+    assert!(after_pc.last_event_at.is_some());
+    assert!(w.links().is_empty());
+
+    let ss = w.fixture(
+        Harness::ClaudeCode,
+        "session-start",
+        "claude-code/SessionStart.compact.json",
+    );
+    assert_eq!(ss.outcome, HookOutcome::Ok);
+    let after_ss = w.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(after_ss.start_source, Some(StartSource::Startup));
+    assert!(after_ss.last_fyi_at.is_some());
+    assert_eq!(w.sessions().len(), 1);
+    assert!(w.links().is_empty());
+
+    // Unseen session: PostCompact creates with StartSource::Unknown and leaves
+    // last_fyi_at NULL; SessionStart(source="compact") upgrades start_source to
+    // Compact and stamps last_fyi_at.
+    let w2 = World::new();
+    let pc2 = w2.fixture(
+        Harness::ClaudeCode,
+        "post-compact",
+        "claude-code/PostCompact.manual.json",
+    );
+    assert_eq!(pc2.outcome, HookOutcome::Ok);
+    assert_eq!(pc2.output, HookOutput::Nothing);
+    let s2 = w2.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(s2.start_source, Some(StartSource::Unknown));
+    assert_eq!(s2.last_fyi_at, None);
+
+    let ss2 = w2.fixture(
+        Harness::ClaudeCode,
+        "session-start",
+        "claude-code/SessionStart.compact.json",
+    );
+    assert_eq!(ss2.outcome, HookOutcome::Ok);
+    let s2_after = w2.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(s2_after.start_source, Some(StartSource::Compact));
+    assert!(s2_after.last_fyi_at.is_some());
+    assert_eq!(w2.sessions().len(), 1);
+    assert!(w2.links().is_empty());
+}
+
+#[test]
 fn a_presumed_dead_session_that_acts_again_is_active() {
     let w = World::new();
     w.fixture(
@@ -1626,6 +1693,370 @@ fn antigravity_stop_stamps_last_event_without_ending_the_session() {
     assert_ne!(after.last_event_at, before.last_event_at);
 }
 
+#[test]
+fn antigravity_post_tool_use_result_registers_pr_and_rejects_nonzero_exit() {
+    let w = World::new().with_repo();
+    // Non-zero exit code in `result` with empty `error` marks failed and registers nothing.
+    let r = w.fixture(
+        Harness::Antigravity,
+        "post-tool-use",
+        "antigravity/PostToolUse.run-command-exit-nonzero.json",
+    );
+    assert_eq!(r.outcome, HookOutcome::Ok);
+    assert!(
+        w.objects().is_empty(),
+        "non-zero exit in result registers nothing"
+    );
+    assert!(
+        w.links().is_empty(),
+        "rootConversationId == conversationId creates no self-link"
+    );
+
+    // Exit 0 `gh pr create` with wrapped `result` registers the PR object.
+    let r = w.fixture(
+        Harness::Antigravity,
+        "post-tool-use",
+        "antigravity/PostToolUse.run-command-pr.json",
+    );
+    assert_eq!(r.outcome, HookOutcome::Ok);
+    let objects = w.objects();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].type_key, "pr");
+    assert_eq!(
+        objects[0].locator_key,
+        "pr:https://github.com/acme/demo/pull/42"
+    );
+    assert!(objects[0].needs_validation);
+    let regs = w.registrations(&objects[0]);
+    assert_eq!(regs[0].source, Source::Hook);
+    assert_eq!(regs[0].origin, "post-tool-use:gh-pr-create");
+    assert!(w.links().is_empty(), "still no self-link");
+}
+
+#[test]
+fn antigravity_root_conversation_id_links_subagent_across_events() {
+    const AGY_CHILD: &str = "00000000-0000-4000-8000-000000000010";
+    const PARENT_TRANSCRIPT: &str = "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl";
+    const CHILD_TRANSCRIPT: &str = "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000010/.system_generated/logs/transcript.jsonl";
+
+    let mut w = World::new().with_repo();
+    w.config.guard.mode = GuardMode::Warn;
+
+    // 1. Parent starts, then subagent starts -> `parent spawned child` link created right on SessionStart.
+    w.fixture(
+        Harness::Antigravity,
+        "session-start",
+        "antigravity/SessionStart.json",
+    );
+    let sub_start = w.fixture(
+        Harness::Antigravity,
+        "session-start",
+        "antigravity/SessionStart.subagent.json",
+    );
+    assert_eq!(sub_start.outcome, HookOutcome::Ok);
+    assert_eq!(sub_start.output, HookOutput::Nothing);
+
+    let parent = w.session(Harness::Antigravity, CC_ID);
+    let child = w.session(Harness::Antigravity, AGY_CHILD);
+    assert_eq!(parent.start_source, Some(StartSource::Startup));
+    assert_eq!(parent.transcript_path.as_deref(), Some(PARENT_TRANSCRIPT));
+    assert_eq!(child.start_source, Some(StartSource::Subagent));
+    assert_eq!(child.start_cwd.as_deref(), Some(DEMO));
+    assert_eq!(child.transcript_path.as_deref(), Some(CHILD_TRANSCRIPT));
+
+    let links: Vec<_> = w.links().iter().map(|l| link_tuple(&w, l)).collect();
+    assert_eq!(
+        links,
+        [tuple(
+            CC_ID,
+            "spawned",
+            AGY_CHILD,
+            "hook",
+            "payload.rootConversationId"
+        )]
+    );
+    let events = read(&w.store, |r| r.hook_events()).unwrap();
+    assert_eq!(events[1].session_id, Some(child.id));
+
+    // 2. Subagent PreToolUse and PostToolUse attribute work to child, visible in parent's scope.
+    w.fixture(
+        Harness::Antigravity,
+        "pre-tool",
+        "antigravity/PreToolUse.subagent-run-command.json",
+    );
+    w.fixture(
+        Harness::Antigravity,
+        "post-tool-use",
+        "antigravity/PostToolUse.subagent-worktree.json",
+    );
+    assert_eq!(w.objects().len(), 2);
+    for o in w.objects() {
+        assert_eq!(
+            w.registrations(&o)[0].session_id,
+            Some(child.id),
+            "{}",
+            o.locator_key
+        );
+    }
+    let parent_scope = read(&w.store, |r| r.related_objects(parent.id)).unwrap();
+    assert_eq!(
+        parent_scope.len(),
+        2,
+        "child's objects are visible in parent's D-21 scope"
+    );
+
+    // 3. Subagent Stop stamps child and keeps it active without duplicating the link.
+    let before_stop = w.session(Harness::Antigravity, AGY_CHILD).last_event_at;
+    w.fixture(
+        Harness::Antigravity,
+        "stop",
+        "antigravity/Stop.subagent.json",
+    );
+    let after_stop = w.session(Harness::Antigravity, AGY_CHILD);
+    assert_eq!(after_stop.liveness, Liveness::Active);
+    assert_ne!(after_stop.last_event_at, before_stop);
+    assert_eq!(w.links().len(), 1, "spawned link stays idempotent");
+
+    // 4. Cold subagent Stop (missed SessionStart for both parent and child):
+    //    creates link, backfills child's transcript/cwd, and does NOT put child's transcript on parent.
+    let cold = World::new();
+    cold.fixture(
+        Harness::Antigravity,
+        "stop",
+        "antigravity/Stop.subagent.json",
+    );
+    let cold_parent = cold.session(Harness::Antigravity, CC_ID);
+    let cold_child = cold.session(Harness::Antigravity, AGY_CHILD);
+    assert_eq!(cold_parent.start_source, Some(StartSource::Unknown));
+    assert_eq!(
+        cold_parent.transcript_path, None,
+        "child transcript must not leak onto parent"
+    );
+    assert_eq!(cold_child.start_source, Some(StartSource::Subagent));
+    assert_eq!(cold_child.start_cwd.as_deref(), Some(DEMO));
+    assert_eq!(
+        cold_child.transcript_path.as_deref(),
+        Some(CHILD_TRANSCRIPT)
+    );
+    let cold_links: Vec<_> = cold.links().iter().map(|l| link_tuple(&cold, l)).collect();
+    assert_eq!(
+        cold_links,
+        [tuple(
+            CC_ID,
+            "spawned",
+            AGY_CHILD,
+            "hook",
+            "payload.rootConversationId"
+        )]
+    );
+}
+
+#[test]
+fn missed_session_start_backfills_transcript_and_start_cwd_without_overwriting() {
+    const AGY_TRANSCRIPT: &str = "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl";
+
+    // 1. Cold PostToolUse (no prior SessionStart) backfills start_cwd and transcript_path,
+    //    allowing transcript-mtime liveness to mark the session presumed-dead once stale.
+    let w = World::new().with_repo();
+    w.fixture(
+        Harness::Antigravity,
+        "post-tool-use",
+        "antigravity/PostToolUse.run-command-worktree.json",
+    );
+    let s = w.session(Harness::Antigravity, CC_ID);
+    assert_eq!(s.start_source, Some(StartSource::Unknown));
+    assert_eq!(s.start_cwd.as_deref(), Some(DEMO));
+    assert_eq!(s.transcript_path.as_deref(), Some(AGY_TRANSCRIPT));
+    assert_eq!(
+        (s.harness_pid, s.harness_pid_started.as_deref()),
+        (None, None)
+    );
+
+    // Verify liveness can now detect staleness on this missed-SessionStart session.
+    let stale_time = jiff::Timestamp::from_second(1_794_474_000)
+        .unwrap()
+        .checked_sub(jiff::SignedDuration::from_hours(7))
+        .unwrap();
+    w.live.modified_at(AGY_TRANSCRIPT, stale_time);
+    let svc = Services {
+        store: &w.store,
+        types: &w.types,
+        ports: Ports {
+            fs: &w.fs,
+            git: &w.git,
+        },
+        clock: &w.clock,
+        host: &w.host,
+    };
+    svc.liveness_apply(
+        &w.live,
+        bitrot_sanitation_core::service::DEFAULT_STALE_AFTER,
+    )
+    .unwrap();
+    assert_eq!(
+        w.session(Harness::Antigravity, CC_ID).liveness,
+        Liveness::PresumedDead
+    );
+
+    // 2. Cold Stop (no prior SessionStart) backfills start_cwd and transcript_path.
+    let w_stop = World::new();
+    w_stop.fixture(Harness::Antigravity, "stop", "antigravity/Stop.json");
+    let s_stop = w_stop.session(Harness::Antigravity, CC_ID);
+    assert_eq!(s_stop.start_source, Some(StartSource::Unknown));
+    assert_eq!(s_stop.start_cwd.as_deref(), Some(DEMO));
+    assert_eq!(s_stop.transcript_path.as_deref(), Some(AGY_TRANSCRIPT));
+
+    // 3. Pre-existing DB session row with NULL start_cwd and NULL transcript_path gets backfilled.
+    let w_pre = World::new();
+    write(&w_pre.store, |tx| {
+        tx.insert_session(
+            Harness::Antigravity,
+            CC_ID,
+            StartSource::Unknown,
+            "2026-11-14T08:00:00.000Z",
+        )
+    })
+    .unwrap();
+    let before = w_pre.session(Harness::Antigravity, CC_ID);
+    assert_eq!((before.start_cwd, before.transcript_path), (None, None));
+    w_pre.fixture(Harness::Antigravity, "stop", "antigravity/Stop.json");
+    let after = w_pre.session(Harness::Antigravity, CC_ID);
+    assert_eq!(after.start_source, Some(StartSource::Unknown));
+    assert_eq!(after.start_cwd.as_deref(), Some(DEMO));
+    assert_eq!(after.transcript_path.as_deref(), Some(AGY_TRANSCRIPT));
+
+    // 4. Existing non-null start_cwd, transcript_path, start_source, and harness_pid are NEVER overwritten.
+    let w_keep = World::new().under_claude();
+    let start_payload = serde_json::json!({
+        "session_id": CC_ID,
+        "source": "startup",
+        "cwd": "/w/original",
+        "transcript_path": "/t/original.jsonl",
+        "hook_event_name": "SessionStart",
+    });
+    w_keep.hook(
+        Harness::ClaudeCode,
+        "session-start",
+        start_payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    let tool_payload = serde_json::json!({
+        "session_id": CC_ID,
+        "cwd": "/w/later",
+        "transcript_path": "/t/later.jsonl",
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "true"},
+        "tool_response": {"stdout": ""},
+    });
+    w_keep.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        tool_payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    let kept = w_keep.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(kept.start_source, Some(StartSource::Startup));
+    assert_eq!(kept.start_cwd.as_deref(), Some("/w/original"));
+    assert_eq!(kept.transcript_path.as_deref(), Some("/t/original.jsonl"));
+    assert_eq!(kept.harness_pid, Some(21008));
+    assert_eq!(kept.harness_pid_started.as_deref(), Some(STARTED));
+
+    // 5. Backfilling transcript_path on a session with an existing harness_pid preserves harness_pid.
+    let w_pid = World::new().under_claude();
+    let start_no_transcript = serde_json::json!({
+        "session_id": CC_ID,
+        "source": "startup",
+        "cwd": "/w/original",
+        "hook_event_name": "SessionStart",
+    });
+    w_pid.hook(
+        Harness::ClaudeCode,
+        "session-start",
+        start_no_transcript.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(
+        w_pid.session(Harness::ClaudeCode, CC_ID).transcript_path,
+        None
+    );
+    w_pid.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        tool_payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    let with_pid = w_pid.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(with_pid.start_cwd.as_deref(), Some("/w/original"));
+    assert_eq!(with_pid.transcript_path.as_deref(), Some("/t/later.jsonl"));
+    assert_eq!(with_pid.harness_pid, Some(21008));
+    assert_eq!(with_pid.harness_pid_started.as_deref(), Some(STARTED));
+
+    // 6. Claude Code subagent PostToolUse carries the parent's transcript_path, never the child's.
+    let w_cc_sub = World::new();
+    w_cc_sub.fixture(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        "claude-code/PostToolUse.bash-ls.json",
+    );
+    let cc_parent = w_cc_sub.session(Harness::ClaudeCode, CC_ID);
+    let cc_child = w_cc_sub.session(Harness::ClaudeCode, CC_AGENT);
+    assert_eq!(
+        cc_parent.transcript_path.as_deref(),
+        Some(
+            "/Users/USER/.claude/projects/-Users-USER-src-demo/00000000-0000-4000-8000-000000000001.jsonl"
+        )
+    );
+    assert_eq!(
+        cc_child.transcript_path, None,
+        "Claude Code parent transcript must not be backfilled onto child"
+    );
+}
+
+#[test]
+fn antigravity_promoted_subagent_keeps_subagent_source_when_backfilling_cwd() {
+    let w = World::new();
+    // 1. Child first seen via Stop without rootConversationId and without cwd:
+    //    stored with StartSource::Unknown and start_cwd = None.
+    let cold_child = serde_json::json!({
+        "conversationId": "00000000-0000-4000-8000-000000000099",
+        "hookEventName": "Stop",
+    });
+    let r1 = w.hook(
+        Harness::Antigravity,
+        "stop",
+        cold_child.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(r1.outcome, HookOutcome::Ok);
+    let before = w.session(Harness::Antigravity, "00000000-0000-4000-8000-000000000099");
+    assert_eq!(before.start_source, Some(StartSource::Unknown));
+    assert_eq!(before.start_cwd, None);
+
+    // 2. Later Stop supplies rootConversationId and cwd: spawned() promotes
+    //    Unknown -> Subagent and backfill_session_meta must keep Subagent.
+    let promoted = serde_json::json!({
+        "conversationId": "00000000-0000-4000-8000-000000000099",
+        "rootConversationId": "00000000-0000-4000-8000-000000000001",
+        "hookEventName": "Stop",
+        "cwd": DEMO,
+    });
+    let r2 = w.hook(
+        Harness::Antigravity,
+        "stop",
+        promoted.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(r2.outcome, HookOutcome::Ok);
+    let after = w.session(Harness::Antigravity, "00000000-0000-4000-8000-000000000099");
+    assert_eq!(
+        after.start_source,
+        Some(StartSource::Subagent),
+        "backfilling start_cwd must not revert promoted Subagent back to Unknown"
+    );
+    assert_eq!(after.start_cwd.as_deref(), Some(DEMO));
+}
+
 // ---- P18: /clear continuation links beyond Claude Code ---------------------
 
 impl World {
@@ -2141,6 +2572,7 @@ fn p24_guard_message_sanitizes_control_and_bidi_chars_and_bounds_length() {
             created_at: "t".to_owned(),
             updated_at: "t".to_owned(),
             commands: ObjectCommands::default(),
+            close: bitrot_sanitation_core::model::CloseMetadata::NONE,
         });
     }
     let found = GuardMatch {
@@ -2193,10 +2625,12 @@ fn pr2_claude_session_start_compact_emits_post_compact_fyi_and_muse_fork_links()
     );
     assert_eq!(res.outcome, HookOutcome::Ok);
     match res.output {
-        HookOutput::SessionContext(text) => {
+        HookOutput::PostCompactContext(text) => {
             assert!(text.contains("obj_1"), "expected obj_1 in {text:?}");
         }
-        other => panic!("expected SessionContext on Claude SessionStart(compact), got {other:?}"),
+        other => {
+            panic!("expected PostCompactContext on Claude SessionStart(compact), got {other:?}")
+        }
     }
 
     // Muse session-fork creates a `forked_from` link cleanly.
@@ -2223,6 +2657,275 @@ fn pr2_claude_session_start_compact_emits_post_compact_fyi_and_muse_fork_links()
             "m-root",
             "hook",
             "payload.forkedFrom"
+        )]
+    );
+}
+
+// ---- Borg One (`borg1`) ----------------------------------------------------
+
+#[test]
+fn borg1_session_start_records_pid_fork_clear_and_subagent() {
+    // 1. Startup records `borg1` PID + start time, cwd, transcript.
+    let w = World::new().under(880, "/usr/local/bin/borg1");
+    w.fixture(Harness::Borg1, "session-start", "borg1/SessionStart.json");
+    let s = w.session(Harness::Borg1, CC_ID);
+    assert_eq!(s.start_source, Some(StartSource::Startup));
+    assert_eq!(s.start_cwd.as_deref(), Some(DEMO));
+    assert_eq!(
+        s.transcript_path.as_deref(),
+        Some("/Users/USER/.borg1/sessions/00000000-0000-4000-8000-000000000001.jsonl")
+    );
+    assert_eq!(
+        (s.harness_pid, s.harness_pid_started.as_deref()),
+        (Some(880), Some(STARTED))
+    );
+    assert_eq!(s.liveness, Liveness::Active);
+
+    // 2. Fork links `forked_from` with `rule = payload.forked_from`.
+    w.fixture(
+        Harness::Borg1,
+        "session-start",
+        "borg1/SessionStart.fork.json",
+    );
+    let links: Vec<_> = w.links().iter().map(|l| link_tuple(&w, l)).collect();
+    assert!(
+        links.contains(&tuple(
+            "00000000-0000-4000-8000-000000000002",
+            "forked_from",
+            CC_ID,
+            "hook",
+            "payload.forked_from",
+        )),
+        "{links:?}"
+    );
+
+    // 3. Explicit `cleared_from` links `continues` with `rule = payload.cleared_from`
+    //    (takes precedence over same-process-clear).
+    w.fixture(
+        Harness::Borg1,
+        "session-start",
+        "borg1/SessionStart.clear.json",
+    );
+    let links: Vec<_> = w.links().iter().map(|l| link_tuple(&w, l)).collect();
+    assert!(
+        links.contains(&tuple(
+            "00000000-0000-4000-8000-000000000003",
+            "continues",
+            CC_ID,
+            "hook",
+            "payload.cleared_from",
+        )),
+        "{links:?}"
+    );
+
+    // 4. Subagent start links `parent spawned child` with `rule = payload.parent_session_id`
+    //    and emits nothing; subagent end ends only the child with `subagent_complete`.
+    let sub_start = w.fixture(
+        Harness::Borg1,
+        "session-start",
+        "borg1/SessionStart.subagent.json",
+    );
+    assert_eq!(sub_start.outcome, HookOutcome::Ok);
+    assert_eq!(sub_start.output, HookOutput::Nothing);
+    let sub_id = "00000000-0000-4000-8000-000000000010";
+    assert_eq!(
+        w.session(Harness::Borg1, sub_id).start_source,
+        Some(StartSource::Subagent)
+    );
+    let links: Vec<_> = w.links().iter().map(|l| link_tuple(&w, l)).collect();
+    assert!(
+        links.contains(&tuple(
+            CC_ID,
+            "spawned",
+            sub_id,
+            "hook",
+            "payload.parent_session_id",
+        )),
+        "{links:?}"
+    );
+    let sub_end = w.fixture(
+        Harness::Borg1,
+        "session-end",
+        "borg1/SessionEnd.subagent.json",
+    );
+    assert_eq!(sub_end.outcome, HookOutcome::Ok);
+    let child = w.session(Harness::Borg1, sub_id);
+    assert_eq!(child.liveness, Liveness::Ended);
+    assert_eq!(child.end_reason.as_deref(), Some("subagent_complete"));
+    assert_eq!(
+        w.session(Harness::Borg1, CC_ID).liveness,
+        Liveness::Active,
+        "ending a subagent must leave its parent active"
+    );
+
+    // 5. Unstarted SessionEnd (root or subagent) is ignored (P20).
+    let unstarted_root = w.hook(
+        Harness::Borg1,
+        "session-end",
+        br#"{"session_id":"never-started","reason":"exit","hook_event_name":"SessionEnd"}"#,
+        &HookEnv::default(),
+    );
+    assert_eq!(unstarted_root.outcome, HookOutcome::Ignored);
+    assert_eq!(unstarted_root.ignored, Some(IgnoreReason::UnstartedSession));
+    let unstarted_sub = w.hook(
+        Harness::Borg1,
+        "session-end",
+        br#"{"session_id":"never-started-sub","parent_session_id":"00000000-0000-4000-8000-000000000001","is_subagent":true,"reason":"subagent_complete","hook_event_name":"SessionEnd"}"#,
+        &HookEnv::default(),
+    );
+    assert_eq!(unstarted_sub.outcome, HookOutcome::Ignored);
+    assert_eq!(unstarted_sub.ignored, Some(IgnoreReason::UnstartedSession));
+
+    // 6. Same-process `/clear` fallback when `cleared_from` is absent: works for
+    //    both `reason = "clear"` and `reason = "new_session"`.
+    for reason in ["clear", "new_session"] {
+        let w2 = World::new().under(881, "borg1");
+        start(&w2, Harness::Borg1, "B1", "startup");
+        end(&w2, Harness::Borg1, "B1", reason);
+        start(&w2, Harness::Borg1, "B2", "clear");
+        assert_eq!(
+            continues(&w2),
+            [tuple(
+                "B2",
+                "continues",
+                "B1",
+                "inferred",
+                "same-process-clear"
+            )],
+            "reason={reason}"
+        );
+    }
+    // `reason = "exit"` does not trigger same-process-clear.
+    let w3 = World::new().under(882, "borg1");
+    start(&w3, Harness::Borg1, "B1", "startup");
+    end(&w3, Harness::Borg1, "B1", "exit");
+    start(&w3, Harness::Borg1, "B2", "clear");
+    assert!(continues(&w3).is_empty());
+}
+
+#[test]
+fn borg1_post_tool_use_registers_worktree_branch_pr_and_created_files_only() {
+    let w = World::new().with_repo();
+    // Failed commands (structured `tool_ok: false` and legacy `[exit code 128]`) register nothing.
+    for rel in [
+        "borg1/PostToolUse.bash-failed.json",
+        "borg1/PostToolUse.bash-legacy-failed.json",
+    ] {
+        let r = w.fixture(Harness::Borg1, "post-tool-use", rel);
+        assert_eq!(r.outcome, HookOutcome::Ok, "{rel}");
+        assert!(w.objects().is_empty(), "{rel}");
+    }
+
+    // Successful worktree add + gh pr create register worktree, branch, and PR URL.
+    w.fixture(
+        Harness::Borg1,
+        "post-tool-use",
+        "borg1/PostToolUse.bash-worktree.json",
+    );
+    w.fixture(
+        Harness::Borg1,
+        "post-tool-use",
+        "borg1/PostToolUse.bash-pr-create.json",
+    );
+    let keys: Vec<String> = w.objects().into_iter().map(|o| o.locator_key).collect();
+    assert_eq!(
+        keys,
+        [
+            "worktree:/Users/USER/src/demo/wt/x-fix?repo=/Users/USER/src/demo/.git",
+            "branch:/Users/USER/src/demo/.git#refs/heads/x-fix",
+            "pr:https://github.com/acme/demo/pull/42",
+        ]
+    );
+
+    // File writes outside a git repo: overwrite and legacy (no `file_created`) register nothing;
+    // `file_created: true` registers the file.
+    let w2 = World::new();
+    w2.fs.file(format!("{DEMO}/notes.txt"));
+    w2.fixture(
+        Harness::Borg1,
+        "post-tool-use",
+        "borg1/PostToolUse.write-overwrite.json",
+    );
+    w2.fixture(
+        Harness::Borg1,
+        "post-tool-use",
+        "borg1/PostToolUse.write-legacy.json",
+    );
+    assert!(w2.objects().is_empty(), "overwrite/legacy register nothing");
+
+    w2.fixture(
+        Harness::Borg1,
+        "post-tool-use",
+        "borg1/PostToolUse.write-create.json",
+    );
+    assert_eq!(w2.objects().len(), 1);
+    assert_eq!(w2.objects()[0].type_key, "file");
+    assert!(w2.objects()[0].needs_validation);
+
+    // Internal files under `~/.borg1` are excluded from automatic registration.
+    let w3 = World::new();
+    let internal = format!("{HOME}/.borg1/sessions/s1.context.json");
+    w3.fs.file(&internal);
+    let payload = serde_json::json!({
+        "session_id": CC_ID,
+        "cwd": DEMO,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Write",
+        "tool_input": { "file_path": internal },
+        "tool_ok": true,
+        "file_created": true
+    });
+    w3.hook(
+        Harness::Borg1,
+        "post-tool-use",
+        payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert!(w3.objects().is_empty(), "~/.borg1 files are excluded");
+
+    // A tool use inside a Borg One subagent links `parent spawned child`,
+    // attributes the registration to the child session, and backfills the
+    // subagent's own transcript_path onto the child (never the parent).
+    let w4 = World::new();
+    w4.fs.file(format!("{DEMO}/sub-out.txt"));
+    let sub_tool = serde_json::json!({
+        "session_id": "b1-child",
+        "parent_session_id": "b1-root",
+        "is_subagent": true,
+        "transcript_path": "/Users/USER/.borg1/sessions/b1-child.jsonl",
+        "cwd": DEMO,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Write",
+        "tool_input": { "file_path": format!("{DEMO}/sub-out.txt") },
+        "tool_ok": true,
+        "file_created": true
+    });
+    w4.hook(
+        Harness::Borg1,
+        "post-tool-use",
+        sub_tool.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(w4.objects().len(), 1);
+    let obj_id = w4.objects()[0].id;
+    let parent = w4.session(Harness::Borg1, "b1-root");
+    let child = w4.session(Harness::Borg1, "b1-child");
+    assert_eq!(parent.transcript_path, None);
+    assert_eq!(
+        child.transcript_path.as_deref(),
+        Some("/Users/USER/.borg1/sessions/b1-child.jsonl")
+    );
+    let regs = bitrot_sanitation_core::store::read(&w4.store, |r| r.registrations(obj_id)).unwrap();
+    assert_eq!(regs[0].session_id, Some(child.id));
+    let links: Vec<_> = w4.links().iter().map(|l| link_tuple(&w4, l)).collect();
+    assert_eq!(
+        links,
+        [tuple(
+            "b1-root",
+            "spawned",
+            "b1-child",
+            "hook",
+            "payload.parent_session_id",
         )]
     );
 }

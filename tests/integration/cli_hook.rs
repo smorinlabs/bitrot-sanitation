@@ -321,6 +321,21 @@ fn the_plugin_version_is_read_from_the_manifest() {
             c.env("CLAUDE_PLUGIN_ROOT", &root);
         },
     );
+    // OpenCode plugins package their version in `package.json` via `PLUGIN_ROOT`.
+    let oc_root = env.dir.join("opencode-plugin");
+    std::fs::create_dir_all(&oc_root).unwrap();
+    std::fs::write(
+        oc_root.join("package.json"),
+        r#"{"name":"brot-opencode","version":"0.3.0","type":"module"}"#,
+    )
+    .unwrap();
+    env.hook_with(
+        &["opencode", "session-created"],
+        &fixture("opencode/session.created.root-v251.json"),
+        |c| {
+            c.env("PLUGIN_ROOT", &oc_root);
+        },
+    );
     // Without a plugin root: no version.
     env.hook(&["claude-code", "user-prompt-submit"], b"{}");
     let conn = Connection::open(&env.db).unwrap();
@@ -332,7 +347,10 @@ fn the_plugin_version_is_read_from_the_manifest() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(got, [Some("0.4.0".to_owned()), None]);
+    assert_eq!(
+        got,
+        [Some("0.4.0".to_owned()), Some("0.3.0".to_owned()), None]
+    );
 }
 
 #[test]
@@ -1359,6 +1377,74 @@ fn antigravity_hook_emits_json_and_reads_plugin_version_and_shell_attribution() 
 }
 
 #[test]
+fn antigravity_v1_5_22_pr_result_subagent_link_and_backfill_persist_in_sqlite() {
+    let env = Env::new("hook-antigravity-v1522").with_db();
+    let run_agy = |event: &str, stdin: &[u8]| {
+        let mut cmd = env.cmd();
+        let out = cmd
+            .args(["hook", "antigravity", event])
+            .write_stdin(stdin.to_vec())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "hook must exit 0: {out:?}");
+        assert!(out.stderr.is_empty());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "{}\n");
+    };
+
+    // 1. Cold PostToolUse with `result` registers the PR and backfills `start_cwd` + `transcript_path`.
+    run_agy(
+        "post-tool-use",
+        &fixture("antigravity/PostToolUse.run-command-pr.json"),
+    );
+
+    // 2. Subagent SessionStart creates `root spawned child` with rule `payload.rootConversationId`.
+    run_agy(
+        "session-start",
+        &fixture("antigravity/SessionStart.subagent.json"),
+    );
+
+    let conn = Connection::open(&env.db).unwrap();
+    let pr_key: String = conn
+        .query_row(
+            "SELECT locator_key FROM objects WHERE type = 'pr'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pr_key, "pr:https://github.com/acme/demo/pull/42");
+
+    let (start_source, start_cwd, transcript_path): (String, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT start_source, start_cwd, transcript_path FROM sessions \
+             WHERE harness = 'antigravity' AND harness_session_id = '00000000-0000-4000-8000-000000000001'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(start_source, "unknown");
+    assert_eq!(start_cwd.as_deref(), Some("/Users/USER/src/demo"));
+    assert_eq!(
+        transcript_path.as_deref(),
+        Some(
+            "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl"
+        )
+    );
+
+    let (kind, link_source, rule): (String, String, String) = conn
+        .query_row(
+            "SELECT kind, link_source, rule FROM session_links",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (kind.as_str(), link_source.as_str(), rule.as_str()),
+        ("spawned", "hook", "payload.rootConversationId")
+    );
+    assert!(env.log().is_empty(), "{:?}", env.log());
+}
+
+#[test]
 fn p20_unstarted_session_end_fixture_is_ignored_without_creating_a_session() {
     let env = Env::new("hook-p20-unstarted").with_db();
     env.hook(
@@ -1400,8 +1486,9 @@ fn p21_ts01_ts02_post_compact_emits_envelopes_when_populated_and_empty_when_clea
         out
     };
 
-    // P21-TS02: with no related objects, post-compact emits empty stdout and
-    // still stamps last_event_at.
+    // P21-TS02: with no related objects, Claude Code post-compact emits empty
+    // stdout and stamps last_event_at without advancing last_fyi_at; then
+    // session-start(source="compact") emits empty stdout and stamps last_fyi_at.
     let empty_cc = run_hook(
         "claude-code",
         "post-compact",
@@ -1413,47 +1500,96 @@ fn p21_ts01_ts02_post_compact_emits_envelopes_when_populated_and_empty_when_clea
         String::from_utf8_lossy(&empty_cc.stdout)
     );
     let conn = Connection::open(&env.db).unwrap();
-    let last_event: Option<String> = conn
+    let (last_event, last_fyi): (Option<String>, Option<String>) = conn
         .query_row(
-            "SELECT last_event_at FROM sessions WHERE harness = 'claude-code' \
+            "SELECT last_event_at, last_fyi_at FROM sessions WHERE harness = 'claude-code' \
+             AND harness_session_id = '00000000-0000-4000-8000-000000000001'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(last_event.is_some(), "last_event_at must be stamped");
+    assert_eq!(
+        last_fyi, None,
+        "Claude Code post-compact must not stamp last_fyi_at"
+    );
+
+    let empty_cc_start = run_hook(
+        "claude-code",
+        "session-start",
+        &fixture("claude-code/SessionStart.compact.json"),
+    );
+    assert!(
+        empty_cc_start.stdout.is_empty(),
+        "empty scope must print nothing on SessionStart(compact): {}",
+        String::from_utf8_lossy(&empty_cc_start.stdout)
+    );
+    let last_fyi_after_empty_start: Option<String> = conn
+        .query_row(
+            "SELECT last_fyi_at FROM sessions WHERE harness = 'claude-code' \
              AND harness_session_id = '00000000-0000-4000-8000-000000000001'",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert!(last_event.is_some(), "last_event_at must be stamped");
+    assert!(
+        last_fyi_after_empty_start.is_some(),
+        "SessionStart(compact) must stamp last_fyi_at"
+    );
 
     // P21-TS01: register a file + open blocker per harness and verify the
-    // harness-native PostCompact / OpenCode context envelope on stdout.
+    // harness-native post-compaction context envelope on stdout:
+    // - Claude Code: PostCompact prints empty stdout (leaving last_fyi_at
+    //   unchanged), then SessionStart(source="compact") prints SessionStart envelope.
+    // - Codex, Muse: PostCompact prints PostCompact envelope.
+    // - OpenCode: post-compact prints {"context": ...}.
     let file = env.dir.join("scratch-p21.txt");
     std::fs::write(&file, "hi").unwrap();
-    let cases: [(&str, &str, Vec<u8>, bool); 4] = [
-        (
-            "claude-code",
-            "00000000-0000-4000-8000-000000000001",
-            fixture("claude-code/PostCompact.manual.json"),
-            false,
-        ),
-        (
-            "codex",
-            "00000000-0000-4000-8000-000000000001",
-            fixture("codex/PostCompact.json"),
-            false,
-        ),
-        (
-            "muse",
-            "00000000-0000-7000-8000-000000000031",
-            fixture("muse/PostCompact.manual.json"),
-            false,
-        ),
-        (
-            "opencode",
-            "ses_OC_COMPACT_1",
-            br#"{"data":{"sessionID":"ses_OC_COMPACT_1"}}"#.to_vec(),
-            true,
-        ),
+    struct CompactCase<'a> {
+        harness: &'a str,
+        sid: &'a str,
+        pc_payload: Vec<u8>,
+        cc_start_payload: Option<Vec<u8>>,
+        is_opencode: bool,
+    }
+    let cases = [
+        CompactCase {
+            harness: "claude-code",
+            sid: "00000000-0000-4000-8000-000000000001",
+            pc_payload: fixture("claude-code/PostCompact.manual.json"),
+            cc_start_payload: Some(fixture("claude-code/SessionStart.compact.json")),
+            is_opencode: false,
+        },
+        CompactCase {
+            harness: "codex",
+            sid: "00000000-0000-4000-8000-000000000001",
+            pc_payload: fixture("codex/PostCompact.json"),
+            cc_start_payload: None,
+            is_opencode: false,
+        },
+        CompactCase {
+            harness: "muse",
+            sid: "00000000-0000-7000-8000-000000000031",
+            pc_payload: fixture("muse/PostCompact.manual.json"),
+            cc_start_payload: None,
+            is_opencode: false,
+        },
+        CompactCase {
+            harness: "opencode",
+            sid: "ses_OC_COMPACT_1",
+            pc_payload: br#"{"data":{"sessionID":"ses_OC_COMPACT_1"}}"#.to_vec(),
+            cc_start_payload: None,
+            is_opencode: true,
+        },
     ];
-    for (harness, sid, payload, is_opencode) in cases {
+    for CompactCase {
+        harness,
+        sid,
+        pc_payload,
+        cc_start_payload,
+        is_opencode,
+    } in cases
+    {
         let session_flag = format!("{harness}:{sid}");
         env.cmd()
             .args([
@@ -1480,19 +1616,50 @@ fn p21_ts01_ts02_post_compact_emits_envelopes_when_populated_and_empty_when_clea
             .assert()
             .success();
 
-        let out = run_hook(harness, "post-compact", &payload);
+        let (out, want_event_name) = if let Some(start_payload) = cc_start_payload {
+            let fyi_before: Option<String> = conn
+                .query_row(
+                    "SELECT last_fyi_at FROM sessions WHERE harness = ?1 AND harness_session_id = ?2",
+                    [harness, sid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let pc_out = run_hook(harness, "post-compact", &pc_payload);
+            assert!(
+                pc_out.stdout.is_empty(),
+                "claude-code post-compact must emit empty stdout: {}",
+                String::from_utf8_lossy(&pc_out.stdout)
+            );
+            let fyi_after_pc: Option<String> = conn
+                .query_row(
+                    "SELECT last_fyi_at FROM sessions WHERE harness = ?1 AND harness_session_id = ?2",
+                    [harness, sid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                fyi_after_pc, fyi_before,
+                "claude-code post-compact must not advance last_fyi_at"
+            );
+            (
+                run_hook(harness, "session-start", &start_payload),
+                "SessionStart",
+            )
+        } else {
+            (
+                run_hook(harness, "post-compact", &pc_payload),
+                "PostCompact",
+            )
+        };
         let stdout = String::from_utf8(out.stdout).unwrap();
-        assert!(
-            !stdout.is_empty(),
-            "{harness} post-compact must emit context"
-        );
+        assert!(!stdout.is_empty(), "{harness} compaction must emit context");
         let doc: serde_json::Value = serde_json::from_str(&stdout)
             .unwrap_or_else(|e| panic!("{harness}: invalid JSON ({e}): {stdout:?}"));
         let text = if is_opencode {
             doc["context"].as_str().expect("opencode context string")
         } else {
             assert_eq!(
-                doc["hookSpecificOutput"]["hookEventName"], "PostCompact",
+                doc["hookSpecificOutput"]["hookEventName"], want_event_name,
                 "{harness}: {doc}"
             );
             doc["hookSpecificOutput"]["additionalContext"]
@@ -1541,10 +1708,25 @@ fn p21_ts03_post_compact_render_failure_skips_context_and_commits_last_event() {
     )
     .unwrap();
 
-    // `env.hook` already asserts exit 0, empty stderr, and empty stdout.
+    // First Claude Code fires PostCompact: does not render context, commits
+    // last_event_at, leaves last_fyi_at NULL, and writes no log line.
     env.hook(
         &["claude-code", "post-compact"],
         &fixture("claude-code/PostCompact.manual.json"),
+    );
+    assert!(env.log().is_empty(), "{:?}", env.log());
+    conn.execute(
+        "UPDATE sessions SET last_event_at = '2020-01-01T00:00:00.000Z' \
+         WHERE harness_session_id = '00000000-0000-4000-8000-000000000001'",
+        [],
+    )
+    .unwrap();
+
+    // Then Claude Code fires SessionStart(source="compact"): post-compact render
+    // fails open, skipping context and last_fyi_at while committing last_event_at.
+    env.hook(
+        &["claude-code", "session-start"],
+        &fixture("claude-code/SessionStart.compact.json"),
     );
 
     assert_eq!(
@@ -1552,6 +1734,7 @@ fn p21_ts03_post_compact_render_failure_skips_context_and_commits_last_event() {
         [
             row("claude-code", "session-start", "ok"),
             row("claude-code", "post-compact", "ok"),
+            row("claude-code", "session-start", "ok"),
         ]
     );
     let (last_event_at, last_fyi_at, event_session): (Option<String>, Option<String>, Option<i64>) =
@@ -1586,6 +1769,51 @@ fn p21_ts03_post_compact_render_failure_skips_context_and_commits_last_event() {
         "code only, no error message: {log:?}"
     );
     assert_clean(&log);
+
+    // Non-Claude-Code harnesses (e.g. Muse) still render on `post-compact` and
+    // keep the exact same fail-open behavior there.
+    let muse_env = Env::new("hook-p21-fail-open-muse").with_db();
+    muse_env.hook(
+        &["muse", "post-compact"],
+        &fixture("muse/PostCompact.manual.json"),
+    );
+    let mconn = Connection::open(&muse_env.db).unwrap();
+    mconn
+        .execute_batch(
+            "UPDATE sessions SET last_event_at = '2020-01-01T00:00:00.000Z', last_fyi_at = NULL \
+               WHERE harness = 'muse';
+             INSERT INTO objects (id, type, locator_key, locator_json, status, status_checked_at, \
+               status_reason, created_at, updated_at) VALUES (1, 'file', 'file:/x', '{}', 'blocked', \
+               't', 'r', 't', 't');
+             INSERT INTO action_log (ts, action, object_id, session_id, trust, hostname, machine_id, \
+               os_user, brot_version) SELECT 't', 'register', 1, id, 'hook', 'h', 'm', 'u', 'v' \
+               FROM sessions WHERE harness = 'muse';
+             INSERT INTO blockers (object_id, kind, condition, reference, state, created_at) \
+               VALUES (1, 'checked', 'from-a-future-version', 'x', 'open', 't');",
+        )
+        .unwrap();
+    muse_env.hook(
+        &["muse", "post-compact"],
+        &fixture("muse/PostCompact.manual.json"),
+    );
+    let (m_last_event, m_last_fyi): (Option<String>, Option<String>) = mconn
+        .query_row(
+            "SELECT last_event_at, last_fyi_at FROM sessions WHERE harness = 'muse'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_ne!(m_last_event.as_deref(), Some("2020-01-01T00:00:00.000Z"));
+    assert_eq!(m_last_fyi, None);
+    let mlog = muse_env.log();
+    assert_eq!(mlog.len(), 1, "{mlog:?}");
+    assert!(
+        mlog[0].contains("post-compact context was skipped"),
+        "{mlog:?}"
+    );
+    assert!(mlog[0].contains("outcome=\"ok\""), "{mlog:?}");
+    assert!(!mlog[0].contains("from-a-future-version"), "{mlog:?}");
+    assert_clean(&mlog);
 }
 
 #[test]
@@ -1685,7 +1913,7 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
 
     let make_payload = |harness: &str, command: &str, cwd: &Path| -> serde_json::Value {
         match harness {
-            "claude-code" | "codex" => serde_json::json!({
+            "claude-code" | "codex" | "borg1" => serde_json::json!({
                 "session_id": "s-guard",
                 "cwd": cwd,
                 "hook_event_name": "PreToolUse",
@@ -1718,8 +1946,15 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
     };
 
     let rm_tracked = format!("rm -f {}", tracked.display());
-    // 1. Default (`off`): pass-through across all 5 harnesses.
-    for harness in ["claude-code", "codex", "muse", "opencode", "antigravity"] {
+    // 1. Default (`off`): pass-through across all 6 harnesses.
+    for harness in [
+        "claude-code",
+        "codex",
+        "muse",
+        "opencode",
+        "antigravity",
+        "borg1",
+    ] {
         let out = run_pre(harness, make_payload(harness, &rm_tracked, &work), None);
         if harness == "antigravity" {
             assert_eq!(
@@ -1736,9 +1971,16 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
         }
     }
 
-    // 2. `warn` mode across all 5 harnesses.
+    // 2. `warn` mode across all 6 harnesses.
     std::fs::write(&cfg_path, "[guard]\nmode = \"warn\"\n").unwrap();
-    for harness in ["claude-code", "codex", "muse", "opencode", "antigravity"] {
+    for harness in [
+        "claude-code",
+        "codex",
+        "muse",
+        "opencode",
+        "antigravity",
+        "borg1",
+    ] {
         let out = run_pre(
             harness,
             make_payload(harness, &rm_tracked, &work),
@@ -1747,7 +1989,7 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
         let doc: serde_json::Value = serde_json::from_slice(&out.stdout)
             .unwrap_or_else(|e| panic!("{harness} warn JSON ({e}): {:?}", out.stdout));
         let msg = match harness {
-            "claude-code" | "codex" | "muse" => {
+            "claude-code" | "codex" | "muse" | "borg1" => {
                 assert_eq!(doc["hookSpecificOutput"]["hookEventName"], "PreToolUse");
                 assert!(
                     doc["hookSpecificOutput"]["permissionDecision"].is_null(),
@@ -1787,9 +2029,16 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
         }
     }
 
-    // 3. `block` mode across all 5 harnesses, plus worktree/branch/PR/deny-list targets.
+    // 3. `block` mode across all 6 harnesses, plus worktree/branch/PR/deny-list targets.
     std::fs::write(&cfg_path, "[guard]\nmode = \"block\"\n").unwrap();
-    for harness in ["claude-code", "codex", "muse", "opencode", "antigravity"] {
+    for harness in [
+        "claude-code",
+        "codex",
+        "muse",
+        "opencode",
+        "antigravity",
+        "borg1",
+    ] {
         let out = run_pre(
             harness,
             make_payload(harness, &rm_tracked, &work),
@@ -1798,7 +2047,7 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
         let doc: serde_json::Value = serde_json::from_slice(&out.stdout)
             .unwrap_or_else(|e| panic!("{harness} block JSON ({e}): {:?}", out.stdout));
         let msg = match harness {
-            "claude-code" | "codex" | "muse" => {
+            "claude-code" | "codex" | "muse" | "borg1" => {
                 assert_eq!(doc["hookSpecificOutput"]["hookEventName"], "PreToolUse");
                 assert_eq!(doc["hookSpecificOutput"]["permissionDecision"], "deny");
                 doc["hookSpecificOutput"]["permissionDecisionReason"]
@@ -1958,4 +2207,114 @@ fn p24_ts03_pre_tool_guard_end_to_end_across_harnesses_and_modes() {
     assert_eq!(agy_missing.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&agy_missing.stdout), "{}\n");
     assert!(agy_missing.stderr.is_empty());
+}
+
+#[test]
+fn borg1_hook_e2e_context_compact_monitor_guard_and_shell_attribution() {
+    let env = Env::new("hook-borg1").with_db();
+    let run_b1 = |event: &str, stdin: &[u8], extra: &[(&str, &str)]| -> Output {
+        let mut cmd = env.cmd();
+        cmd.args(["hook", "borg1", event])
+            .write_stdin(stdin.to_vec());
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "hook must exit 0: {out:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    // 1. Empty session-start emits empty stdout.
+    let out = run_b1("session-start", &fixture("borg1/SessionStart.json"), &[]);
+    assert!(out.stdout.is_empty(), "empty scope prints nothing");
+
+    // 2. Shell attribution via `BORG1_SESSION_ID`: register a file and add a blocker.
+    let note_file = env.dir.join("scratch.txt");
+    std::fs::write(&note_file, "hi").unwrap();
+    let b1_id = "00000000-0000-4000-8000-000000000001";
+    env.cmd()
+        .env("BORG1_SESSION_ID", b1_id)
+        .args([
+            "object",
+            "register",
+            note_file.to_str().unwrap(),
+            "--type",
+            "file",
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .env("BORG1_SESSION_ID", b1_id)
+        .args([
+            "blocker",
+            "add",
+            "obj_1",
+            "--text",
+            "confirm before cleanup",
+        ])
+        .assert()
+        .success();
+
+    // 3. Post-compaction `SessionStart` (`source: "compact"`) emits `post_compact_fyi`
+    //    (tracked objects + open blockers) in the `SessionStart` Claude envelope.
+    let out = run_b1(
+        "session-start",
+        &fixture("borg1/SessionStart.compact.json"),
+        &[],
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    let ctx = doc["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx.contains("Tracked objects (1):"), "{doc}");
+    assert!(ctx.contains("confirm before cleanup"), "{doc}");
+
+    // 4. `PreToolUse` on `Monitor` blocks raw delete when `[guard] mode = "block"`.
+    let cfg_path = env.dir.join("guard.toml");
+    std::fs::write(&cfg_path, "[guard]\nmode = \"block\"\n").unwrap();
+    let monitor_payload = serde_json::json!({
+        "session_id": b1_id,
+        "cwd": env.dir,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Monitor",
+        "tool_input": { "command": format!("rm -f {}", note_file.display()) }
+    });
+    let out = run_b1(
+        "pre-tool",
+        monitor_payload.to_string().as_bytes(),
+        &[("BROT_CONFIG", cfg_path.to_str().unwrap())],
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert_eq!(doc["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(
+        doc["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("obj_1"),
+        "{doc}"
+    );
+
+    // 5. `SessionEnd` marks the session ended and prints nothing.
+    let out = run_b1("session-end", &fixture("borg1/SessionEnd.json"), &[]);
+    assert!(out.stdout.is_empty());
+    let conn = Connection::open(&env.db).unwrap();
+    let (harness, liveness, end_reason): (String, String, Option<String>) = conn
+        .query_row(
+            "SELECT harness, liveness, end_reason FROM sessions WHERE harness_session_id = ?1",
+            [b1_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (harness.as_str(), liveness.as_str(), end_reason.as_deref()),
+        ("borg1", "ended", Some("exit"))
+    );
+    assert!(env.log().is_empty(), "{:?}", env.log());
 }

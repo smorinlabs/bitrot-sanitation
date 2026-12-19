@@ -194,6 +194,7 @@ impl Harness {
             warn: &|w| self.warnings.borrow_mut().push(w.to_owned()),
             notice: None,
             spawn_auto_purge: None,
+            spawn_auto_reconcile: None,
             load_config: &load_config,
             dump_files: &self.files,
             liveness: &self.live,
@@ -233,7 +234,7 @@ pub const INFO: BuildInfo = BuildInfo {
     version: "0.2.0",
     commit: "abc1234",
     built: "2026-11-13T00:00:00Z",
-    schema_version: 9,
+    schema_version: 10,
     capabilities: crate::CAPABILITIES,
 };
 
@@ -1345,8 +1346,8 @@ fn doctor_reports_in_every_format() {
         .lines()
         .map(|l| json(l)["kind"].as_str().unwrap().to_owned())
         .collect();
-    let hooks = ["hooks"; 5];
-    let attribution = ["attribution"; 5];
+    let hooks = ["hooks"; 6];
+    let attribution = ["attribution"; 6];
     let want: Vec<&str> = ["object", "object", "object", "session"]
         .into_iter()
         .chain(hooks)
@@ -1377,6 +1378,8 @@ fn hook_states(h: &Harness) {
         reason: None,
         sources: vec![HookSource {
             path: path.to_owned(),
+            raw_path: std::path::PathBuf::from(path),
+            scope: bitrot_sanitation_core::harness_config::SourceScope::User,
             plugin: plugin.map(str::to_owned),
             version: plugin.map(|_| "0.4.0".to_owned()),
             events: vec!["post-tool-use".to_owned(), "session-start".to_owned()],
@@ -1531,6 +1534,8 @@ fn doctor_without_database_shows_no_event_measurements() {
             reason: None,
             sources: vec![HookSource {
                 path: "/c/plugin/hooks.json".to_owned(),
+                raw_path: std::path::PathBuf::from("/c/plugin/hooks.json"),
+                scope: bitrot_sanitation_core::harness_config::SourceScope::User,
                 plugin: Some("brot@t4".to_owned()),
                 version: Some("0.3.0".to_owned()),
                 events: Vec::new(),
@@ -1581,6 +1586,8 @@ fn doctor_table_prints_no_control_characters() {
             reason: None,
             sources: vec![HookSource {
                 path: "/c/\u{1b}[2Jplugin/hooks.json".to_owned(),
+                raw_path: std::path::PathBuf::from("/c/\u{1b}[2Jplugin/hooks.json"),
+                scope: bitrot_sanitation_core::harness_config::SourceScope::User,
                 plugin: Some("brot@t4".to_owned()),
                 version: None,
                 events: Vec::new(),
@@ -2043,6 +2050,10 @@ fn doctor_table_newlines_in_values_forge_no_row() {
             reason: None,
             sources: vec![HookSource {
                 path: "/o/plugins/a\nFORGED  claude-code  declared, trusted.js".to_owned(),
+                raw_path: std::path::PathBuf::from(
+                    "/o/plugins/a\nFORGED  claude-code  declared, trusted.js",
+                ),
+                scope: bitrot_sanitation_core::harness_config::SourceScope::User,
                 plugin: None,
                 version: None,
                 events: Vec::new(),

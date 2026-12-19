@@ -18,6 +18,7 @@
 //! primary repository root also the paths inside its git directory; it
 //! never lifts `/`, `$HOME` or the database files.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -43,11 +44,97 @@ pub struct DenyList {
     /// The `.brot/` directory of the project file this run loaded, also
     /// one of `prefixes`: a match on it says so (P14 loose end 1).
     pub project_config: Option<PathBuf>,
+    /// How many leading entries of `exact` are built-in fixed paths
+    /// (`/`, `$HOME`, DB files) rather than configured `deny.paths`.
+    fixed_exact_count: usize,
+}
+
+/// The structured reason a path is protected in Stage 6d (design §9.1, P25).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DenialKind {
+    /// Built-in exact path (`/`, `$HOME`, database + `-wal`/`-shm`).
+    FixedPath(PathBuf),
+    /// Configured exact `deny.paths` entry.
+    ConfiguredPath(PathBuf),
+    /// Built-in or configured prefix (`deny.prefixes`, `/usr`, `~/.ssh`, brot dirs).
+    ProtectedPrefix(PathBuf),
+    /// The `.brot/` directory of this run's loaded project config.
+    ProjectConfig(PathBuf),
+    /// A `.brot-quarantine-<uid>` beside-item quarantine area.
+    QuarantineArea,
+    /// A primary repository root (directory holding a `.git` directory).
+    PrimaryRepository(PathBuf),
+    /// A path inside a primary repository's `.git` directory.
+    RepositoryMetadata(PathBuf),
+    /// A bare repository (`HEAD`, `objects/`, `refs/`, not inside `.git`).
+    BareRepository(PathBuf),
+    /// A work tree made with `--separate-git-dir`.
+    SeparateGitDirectory {
+        /// The work tree root.
+        root: PathBuf,
+        /// The separate git directory it names.
+        git_dir: PathBuf,
+    },
+    /// A linked worktree root (at the root of a non-worktree plan, or nested below any root).
+    LinkedWorktree {
+        /// Whether this linked worktree is the plan root itself.
+        is_root: bool,
+        /// The linked worktree root directory.
+        worktree: PathBuf,
+    },
+    /// A `.git` file or symlink whose target could not be confirmed.
+    UnconfirmedGitFile {
+        /// Whether this directory is the plan root itself.
+        is_root: bool,
+        /// The directory holding the unconfirmed `.git` entry.
+        dir: PathBuf,
+    },
+    /// A nested repository (or its nested submodule) has a hard safety hazard.
+    RepositoryHazard {
+        /// The repository root path.
+        repo: PathBuf,
+        /// What hazard was found.
+        hazard: String,
+    },
+    /// A surviving sibling borrows objects (`objects/info/alternates`) from a
+    /// repository inside this deletion root.
+    AlternatesBorrower {
+        /// The provider repository root inside this deletion root.
+        provider: PathBuf,
+        /// The surviving borrower path.
+        borrower: PathBuf,
+        /// The `objects/info/alternates` path (or failure reason).
+        detail: String,
+    },
+}
+
+impl DenialKind {
+    /// Machine-readable reason tag for JSON error envelopes (`ErrorDetails.reasons`).
+    #[must_use]
+    pub const fn reason_tag(&self) -> &'static str {
+        match self {
+            Self::FixedPath(_) => "fixed-path",
+            Self::ConfiguredPath(_) => "configured-path",
+            Self::ProtectedPrefix(_) => "protected-prefix",
+            Self::ProjectConfig(_) => "project-config",
+            Self::QuarantineArea => "quarantine-area",
+            Self::PrimaryRepository(_) => "primary-repository",
+            Self::RepositoryMetadata(_) => "repository-metadata",
+            Self::BareRepository(_) => "bare-repository",
+            Self::SeparateGitDirectory { .. } => "separate-git-dir",
+            Self::LinkedWorktree { .. } => "linked-worktree",
+            Self::UnconfirmedGitFile { .. } => "unconfirmed-git-file",
+            Self::RepositoryHazard { .. } => "repository-hazard",
+            Self::AlternatesBorrower { .. } => "alternates-borrower",
+        }
+    }
 }
 
 /// Why a path is protected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Denial {
+    /// Structured reason that matched.
+    pub kind: DenialKind,
     /// The entry or rule that matched, for a person.
     pub why: String,
     /// Whether it matched the `.brot/` directory of this run's project
@@ -56,10 +143,12 @@ pub struct Denial {
 }
 
 impl Denial {
-    fn new(why: String) -> Self {
+    pub(crate) fn new(kind: DenialKind, why: String) -> Self {
+        let project_config = matches!(kind, DenialKind::ProjectConfig(_));
         Self {
+            kind,
             why,
-            project_config: false,
+            project_config,
         }
     }
 }
@@ -182,7 +271,7 @@ fn exact_forms(path: &Path, fs: &dyn FsPort) -> Result<Vec<PathBuf>, BrotError> 
 /// Whether `dir` is a git directory by structure: it holds a `HEAD` file
 /// and `objects` and `refs` directories (a bare repository, whatever its
 /// name).
-fn is_git_dir(fs: &dyn FsPort, dir: &Path) -> Result<bool, BrotError> {
+pub(crate) fn is_git_dir(fs: &dyn FsPort, dir: &Path) -> Result<bool, BrotError> {
     Ok(kind(fs, &dir.join("HEAD"))? == Some(FileKind::File)
         && kind(fs, &dir.join("objects"))? == Some(FileKind::Dir)
         && kind(fs, &dir.join("refs"))? == Some(FileKind::Dir))
@@ -228,8 +317,8 @@ pub enum GitFile {
     NotAGitFile,
     /// (a) A linked worktree.
     LinkedWorktree,
-    /// (b) A submodule checkout.
-    Submodule,
+    /// (b) A submodule checkout, with its git directory.
+    Submodule(PathBuf),
     /// (c) The work tree of a repository of its own, with its git
     /// directory.
     OwnRepository(PathBuf),
@@ -270,7 +359,7 @@ pub fn classify_git_file(ports: &Ports<'_>, dir: &Path) -> Result<GitFile, BrotE
             && let Some(parent) = a.parent()
             && owns_modules(ports.fs, parent)?
         {
-            return Ok(GitFile::Submodule);
+            return Ok(GitFile::Submodule(target));
         }
     }
     if is_git_dir(ports.fs, &target)? {
@@ -359,7 +448,7 @@ pub fn check_registration_type(
 /// sources in one run.
 #[derive(Debug, Clone)]
 pub(crate) struct Resolved {
-    exact: Vec<(PathBuf, Vec<Key>)>,
+    exact: Vec<(PathBuf, bool, Vec<Key>)>,
     prefixes: Vec<(PathBuf, Vec<Key>)>,
     unprotected: Vec<PathBuf>,
     project_config: Option<PathBuf>,
@@ -406,7 +495,9 @@ impl DenyList {
             .collect::<Result<_, _>>()?;
         exact.retain(|p| !lifted.contains(p));
         // Never lifted by `deny.unprotect`.
-        exact.splice(0..0, Self::fixed_exact(env));
+        let fixed = Self::fixed_exact(env);
+        let fixed_exact_count = fixed.len();
+        exact.splice(0..0, fixed);
 
         let mut prefixes: Vec<PathBuf> = SYSTEM_PREFIXES.iter().map(PathBuf::from).collect();
         prefixes.extend(HOME_PREFIXES.iter().map(|p| home.join(p)));
@@ -428,6 +519,7 @@ impl DenyList {
             prefixes,
             unprotected,
             project_config,
+            fixed_exact_count,
         })
     }
 
@@ -444,18 +536,22 @@ impl DenyList {
 
     /// Resolve every entry's forms once.
     pub(crate) fn resolve(&self, fs: &dyn FsPort) -> Result<Resolved, BrotError> {
-        let both = |list: &[PathBuf]| -> Result<Vec<(PathBuf, Vec<Key>)>, BrotError> {
-            list.iter()
-                .map(|p| Ok((p.clone(), forms(p, fs)?)))
-                .collect()
-        };
+        let mut exact = Vec::with_capacity(self.exact.len());
+        for (i, p) in self.exact.iter().enumerate() {
+            exact.push((p.clone(), i < self.fixed_exact_count, forms(p, fs)?));
+        }
+        let prefixes = self
+            .prefixes
+            .iter()
+            .map(|p| Ok((p.clone(), forms(p, fs)?)))
+            .collect::<Result<Vec<_>, BrotError>>()?;
         let mut unprotected = Vec::new();
         for p in &self.unprotected {
             unprotected.extend(exact_forms(p, fs)?);
         }
         Ok(Resolved {
-            exact: both(&self.exact)?,
-            prefixes: both(&self.prefixes)?,
+            exact,
+            prefixes,
             unprotected,
             project_config: self.project_config.clone(),
         })
@@ -497,31 +593,66 @@ impl Resolved {
         forms.iter().any(|f| self.unprotected.contains(f))
     }
 
-    /// [`DenyList::matches`] against the resolved entries.
-    pub(crate) fn matches(
-        &self,
+    /// Resolve the written form of `path` and (when its parent exists) its
+    /// parent-resolved form, caching parent `realpath` calls across a walk.
+    pub(crate) fn source_forms(
         path: &Path,
         fs: &dyn FsPort,
-    ) -> Result<Option<Denial>, BrotError> {
+        parent_cache: &mut HashMap<PathBuf, Option<PathBuf>>,
+    ) -> Result<Vec<PathBuf>, BrotError> {
         let path = normalize(path);
         let mut sources = vec![path.clone()];
         // The source's own realpath: its directory components resolved,
         // the entry itself not followed (coordinator's reading of 6d; a
         // walked symlink that points elsewhere is step 6b's case).
         if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-            match fs.realpath(parent) {
-                Ok(real) => {
-                    let real = real.join(name);
-                    if real != path {
-                        sources.push(real);
-                    }
+            let resolved_parent = if let Some(cached) = parent_cache.get(parent) {
+                cached.clone()
+            } else {
+                let res = match fs.realpath(parent) {
+                    Ok(real) => Some(real),
+                    Err(e) if is_absent(&e) => None,
+                    Err(e) => return Err(io_error(parent, &e)),
+                };
+                parent_cache.insert(parent.to_path_buf(), res.clone());
+                res
+            };
+            if let Some(real) = resolved_parent {
+                let real = real.join(name);
+                if real != path {
+                    sources.push(real);
                 }
-                Err(e) if is_absent(&e) => {}
-                Err(e) => return Err(io_error(parent, &e)),
             }
         }
-        for source in &sources {
-            if let Some(why) = self.matches_one(source, fs)? {
+        Ok(sources)
+    }
+
+    /// Non-repository deny rules only: `FixedPath`, `ConfiguredPath`,
+    /// `ProtectedPrefix`, `ProjectConfig`, and `QuarantineArea`.
+    pub(crate) fn matches_non_repo(
+        &self,
+        path: &Path,
+        fs: &dyn FsPort,
+        parent_cache: &mut HashMap<PathBuf, Option<PathBuf>>,
+    ) -> Result<Option<Denial>, BrotError> {
+        for source in Self::source_forms(path, fs, parent_cache)? {
+            let k = key(&source);
+            if let Some(d) = self.matches_non_repo_one(&k) {
+                return Ok(Some(d));
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`DenyList::matches`] against the resolved entries (non-repo and repo rules).
+    pub(crate) fn matches(
+        &self,
+        path: &Path,
+        fs: &dyn FsPort,
+    ) -> Result<Option<Denial>, BrotError> {
+        let mut cache = HashMap::new();
+        for source in Self::source_forms(path, fs, &mut cache)? {
+            if let Some(why) = self.matches_one(&source, fs)? {
                 return Ok(Some(why));
             }
         }
@@ -560,58 +691,93 @@ impl Resolved {
             if k.is_empty() {
                 continue;
             }
-            for (entry, forms) in self.exact.iter().chain(&self.prefixes) {
+            for (entry, is_fixed, forms) in &self.exact {
                 if forms.iter().any(|f| f.starts_with(&k)) {
-                    return Ok(Some(Denial::new(format!(
-                        "contains the protected path {}",
-                        entry.display()
-                    ))));
+                    let kind = if *is_fixed {
+                        DenialKind::FixedPath(entry.clone())
+                    } else {
+                        DenialKind::ConfiguredPath(entry.clone())
+                    };
+                    return Ok(Some(Denial::new(
+                        kind,
+                        format!("contains the protected path {}", entry.display()),
+                    )));
+                }
+            }
+            for (entry, forms) in &self.prefixes {
+                if forms.iter().any(|f| f.starts_with(&k)) {
+                    let kind = if self.project_config.as_ref() == Some(entry) {
+                        DenialKind::ProjectConfig(entry.clone())
+                    } else {
+                        DenialKind::ProtectedPrefix(entry.clone())
+                    };
+                    return Ok(Some(Denial::new(
+                        kind,
+                        format!("contains the protected path {}", entry.display()),
+                    )));
                 }
             }
         }
         Ok(None)
     }
 
-    fn matches_one(&self, source: &Path, fs: &dyn FsPort) -> Result<Option<Denial>, BrotError> {
-        let k = key(source);
-        for (entry, forms) in &self.exact {
-            if forms.contains(&k) {
-                return Ok(Some(Denial::new(format!(
-                    "the deny entry {}",
-                    entry.display()
-                ))));
+    fn matches_non_repo_one(&self, k: &Key) -> Option<Denial> {
+        for (entry, is_fixed, forms) in &self.exact {
+            if forms.contains(k) {
+                let kind = if *is_fixed {
+                    DenialKind::FixedPath(entry.clone())
+                } else {
+                    DenialKind::ConfiguredPath(entry.clone())
+                };
+                return Some(Denial::new(
+                    kind,
+                    format!("the deny entry {}", entry.display()),
+                ));
             }
         }
         for (entry, forms) in &self.prefixes {
             if forms.iter().any(|f| k.starts_with(f)) {
                 if self.project_config.as_ref() == Some(entry) {
-                    return Ok(Some(Denial {
-                        why: format!(
+                    return Some(Denial::new(
+                        DenialKind::ProjectConfig(entry.clone()),
+                        format!(
                             "{} is the .brot/ directory of this run's project config",
                             entry.display()
                         ),
-                        project_config: true,
-                    }));
+                    ));
                 }
-                return Ok(Some(Denial::new(format!(
-                    "the deny prefix {} and everything under it",
-                    entry.display()
-                ))));
+                return Some(Denial::new(
+                    DenialKind::ProtectedPrefix(entry.clone()),
+                    format!(
+                        "the deny prefix {} and everything under it",
+                        entry.display()
+                    ),
+                ));
             }
         }
-        Ok(self.matches_rule(source, &k, fs)?.map(Denial::new))
+        if k.iter().any(|c| is_beside_area(c)) {
+            return Some(Denial::new(
+                DenialKind::QuarantineArea,
+                "a .brot-quarantine-<uid> area".to_owned(),
+            ));
+        }
+        None
     }
 
-    /// The rules checked on the path itself.
-    fn matches_rule(
+    fn matches_one(&self, source: &Path, fs: &dyn FsPort) -> Result<Option<Denial>, BrotError> {
+        let k = key(source);
+        if let Some(d) = self.matches_non_repo_one(&k) {
+            return Ok(Some(d));
+        }
+        self.matches_repo_rule(source, fs)
+    }
+
+    /// Repository-root and `.git`-directory rules checked on `source`.
+    fn matches_repo_rule(
         &self,
         source: &Path,
-        k: &Key,
         fs: &dyn FsPort,
-    ) -> Result<Option<String>, BrotError> {
-        if k.iter().any(|c| is_beside_area(c)) {
-            return Ok(Some("a .brot-quarantine-<uid> area".to_owned()));
-        }
+    ) -> Result<Option<Denial>, BrotError> {
         for ancestor in source.ancestors() {
             let named_git = ancestor
                 .file_name()
@@ -621,9 +787,9 @@ impl Resolved {
             }
             let repo = ancestor.parent().unwrap_or(ancestor);
             if !self.is_unprotected(&exact_forms(repo, fs)?) {
-                return Ok(Some(format!(
-                    "the git directory of the repository {}",
-                    repo.display()
+                return Ok(Some(Denial::new(
+                    DenialKind::RepositoryMetadata(repo.to_path_buf()),
+                    format!("the git directory of the repository {}", repo.display()),
                 )));
             }
         }
@@ -636,7 +802,10 @@ impl Resolved {
         if kind(fs, &source.join(".git"))? == Some(FileKind::Dir)
             && !self.is_unprotected(&exact_forms(source, fs)?)
         {
-            return Ok(Some("a primary repository root".to_owned()));
+            return Ok(Some(Denial::new(
+                DenialKind::PrimaryRepository(source.to_path_buf()),
+                "a primary repository root".to_owned(),
+            )));
         }
         // A bare repository (coordinator's decision): a git directory by
         // structure is a repository root too. Inside or at a `.git`
@@ -654,7 +823,10 @@ impl Resolved {
         }
         if !in_dot_git && is_git_dir(fs, source)? && !self.is_unprotected(&exact_forms(source, fs)?)
         {
-            return Ok(Some("a bare repository".to_owned()));
+            return Ok(Some(Denial::new(
+                DenialKind::BareRepository(source.to_path_buf()),
+                "a bare repository".to_owned(),
+            )));
         }
         Ok(None)
     }
@@ -935,11 +1107,6 @@ pub(crate) mod tests {
         }
         fs.dir("/plain");
         let git = FakeGit::new();
-        git.repo(FakeRepo {
-            common_dir: PathBuf::from("/r/.git/modules/sub"),
-            worktrees: vec![PathBuf::from("/r/sub"), PathBuf::from("/swt")],
-            ..FakeRepo::default()
-        });
         // The innermost first: FakeGit answers from the first repository
         // whose work tree holds the path.
         for (common, wt) in [
@@ -949,7 +1116,6 @@ pub(crate) mod tests {
             ),
             ("/r/.git/worktrees/wt/modules/lib", "/wt/lib"),
             ("/r/.git/modules/sub/modules/inner", "/r/sub/inner"),
-            ("/r/.git/modules/sub", "/r/sub"),
             ("/data/sep", "/sep"),
             ("/odd/target", "/odd"),
         ] {
@@ -960,6 +1126,11 @@ pub(crate) mod tests {
             });
         }
         git.repo(FakeRepo {
+            common_dir: PathBuf::from("/r/.git/modules/sub"),
+            worktrees: vec![PathBuf::from("/r/sub"), PathBuf::from("/swt")],
+            ..FakeRepo::default()
+        });
+        git.repo(FakeRepo {
             common_dir: PathBuf::from("/r/.git"),
             worktrees: vec![PathBuf::from("/r"), PathBuf::from("/wt")],
             ..FakeRepo::default()
@@ -968,8 +1139,16 @@ pub(crate) mod tests {
         let class = |d: &str| classify_git_file(&ports, Path::new(d)).unwrap();
         assert_eq!(class("/wt"), GitFile::LinkedWorktree);
         assert_eq!(class("/swt"), GitFile::LinkedWorktree);
-        for d in ["/r/sub", "/r/sub/inner", "/wt/lib", "/wt/lib/deep"] {
-            assert_eq!(class(d), GitFile::Submodule, "{d}");
+        for (d, target) in [
+            ("/r/sub", "/r/.git/modules/sub"),
+            ("/r/sub/inner", "/r/.git/modules/sub/modules/inner"),
+            ("/wt/lib", "/r/.git/worktrees/wt/modules/lib"),
+            (
+                "/wt/lib/deep",
+                "/r/.git/worktrees/wt/modules/lib/modules/deep",
+            ),
+        ] {
+            assert_eq!(class(d), GitFile::Submodule(PathBuf::from(target)), "{d}");
         }
         assert_eq!(
             class("/sep"),

@@ -95,6 +95,12 @@ impl Dirs {
     pub fn auto_purge_log(&self) -> PathBuf {
         self.state.join("auto-purge.log")
     }
+
+    /// The background reconcile log.
+    #[must_use]
+    pub fn reconcile_log(&self) -> PathBuf {
+        self.state.join("reconcile.log")
+    }
 }
 
 /// `<db-dir>` (design §9 "Identifiers"): the directory that holds the

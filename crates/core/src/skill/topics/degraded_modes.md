@@ -14,7 +14,8 @@ cargo install --git https://github.com/smorinlabs/bitrot-sanitation.git --locked
 
 Hooks (including the pre-tool raw-delete guard) never create or migrate
 `brot.db`. If `brot skill view` or `brot doctor` reports no database yet (or an
-outdated schema after an upgrade), tell the user to run:
+outdated schema after an upgrade), tell the user to run report-only `brot doctor`
+first and then:
 
 ```sh
 brot doctor --fix
@@ -23,27 +24,41 @@ brot doctor --fix
 ## Checking whether hooks and skill integration are active
 
 Hooks fail silently when a plugin is disabled, Codex hooks are untrusted, Muse
-hooks are unapproved, Antigravity hooks are disabled, or `brot.db` is missing.
+hooks are unapproved, Antigravity hooks are disabled, OpenCode disables the
+plugin (`-brot`/`-brot-opencode` in `opencode.json[c]`), Borg One hooks are
+missing from `~/.borg1/config.toml` or project repo lacks trust, or `brot.db`
+is missing.
 
-1. **Check installation and hooks:**
+1. **Start check:** Run `brot session view <ses>` (e.g.
+   `claude-code:$CLAUDE_CODE_SESSION_ID`, `borg1:$BORG1_SESSION_ID`). A session
+   first seen only via an explicit command (not a start hook) means the start
+   hook did not fire; if session identity cannot be resolved, treat hook
+   activity as unverified.
+2. **Tool capture check:** After a capturable command (such as
+   `git worktree add`), inspect `brot object view <obj> -o json` and confirm
+   `registrations[]` includes a `source: "hook"` entry for the current session
+   (not merely an older or manual registration).
+3. **Diagnose installation, hooks, and attribution:**
    ```sh
    brot skill status
    brot doctor
+   brot config validate -o json
    ```
-   `brot skill status` reports per-harness skill and hook state (`plugin`,
-   `current`, `outdated`, `missing`, `foreign`, `duplicate`,
-   `manual-plugin-required`). `brot doctor` reports hook declarations, trust or
-   approval state, last event seen, recent hook errors, and session attribution.
-2. **Check config errors:** If `BROT203` or config warnings appear, run
-   `brot config validate -o json` to find invalid project overrides (loosening
-   `[clean] policy`, weakening `[guard] mode`, or setting `hard` delete mode).
-3. **Check session and tool capture:** Run `brot session view <ses>` and, after
-   creating a tracked artifact, verify `brot object list -o json` shows it.
-4. **Report once per cause per session** in priority order: `brot` missing → DB
-   missing/outdated → plugin/hooks not installed or disabled → Codex `/hooks`
-   untrusted → Muse `muse plugins approve brot` needed.
-5. **Keep working:** Register missed objects manually (`brot skill view registration`)
-   so the registry stays complete.
+   `brot doctor` reports per-harness declarations, consent/enablement, last
+   event seen, recent errors, and a read-only `reconcile` summary. Note that
+   `brot doctor`'s `attribution` section is **machine-wide over the last 7 days**,
+   so confirm live shell attribution with a disposable `custom` probe
+   (`brot object register -o name --type custom --subtype setup-check <name>`
+   followed by `brot object view <obj>` and `brot object mark-cleaned <obj>`)
+   before relying on session-scoped `brot object list`.
+4. **Report once per cause per session** in priority order: `brot` missing →
+   version/capabilities out of range → DB missing/outdated → plugin/hooks not
+   installed or disabled (Antigravity `agy plugin enable brot`; OpenCode remove
+   `"-brot"`/`"-brot-opencode"` from `opencode.json[c]`; Borg One merge
+   `hooks/borg1-hooks.toml` into `~/.borg1/config.toml` or `borg1 trust allow`)
+   → Codex `/hooks` untrusted → Muse `muse plugins approve brot` needed.
+5. **Keep working:** Register missed objects manually
+   (`brot skill view registration -o table`) so the registry stays complete.
 
 ## A `brot` command fails while registering
 
@@ -52,6 +67,6 @@ and error clearly.
 
 ## See also
 
-- `brot skill view registration` — manual registration workflow
-- `brot skill view rules` — inspecting why a hook rule did or did not fire
+- `brot skill view registration -o table` — manual registration workflow
+- `brot skill view rules -o table` — inspecting why a hook rule did or did not fire
 - `brot doctor --help` — full doctor options

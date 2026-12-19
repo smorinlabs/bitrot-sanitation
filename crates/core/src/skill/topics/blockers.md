@@ -43,12 +43,13 @@ brot blocker list --all -o json
 ```
 
 `brot blocker list` shows unresolved blockers in scope (agent blockers first)
-plus objects whose `needs_validation` flag is set. After compaction on Claude
-Code, Codex, Muse, and OpenCode, hooks re-inject bounded tracked objects and
-open blockers from stored rows without starting a background refresh.
+plus objects whose `needs_validation` flag is set. After compaction
+(`post-compact` on Claude Code, Codex, Muse, OpenCode, and Pi; `SessionStart`
+with `source: "compact"` on Borg One), hooks re-inject bounded tracked objects
+and open blockers from stored rows without starting a background refresh.
 
 ## See also
 
-- `brot skill view registration` — attaching blockers during `brot object register`
-- `brot skill view cleanup` — resolving `BROT503` clean refusals
+- `brot skill view registration -o table` — attaching blockers during `brot object register`
+- `brot skill view cleanup -o table` — resolving `BROT503` clean refusals
 - `brot blocker --help` — full flag reference

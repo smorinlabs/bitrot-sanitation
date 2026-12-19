@@ -13,8 +13,8 @@ pub const MAX_STUB_LINES: usize = 25;
 pub const MAX_OVERVIEW_LINES: usize = 100;
 
 /// Maximum allowed line count for the Layer 1 overview including the compact
-/// live environment snapshot (`L1`).
-pub const MAX_LIVE_OVERVIEW_LINES: usize = 115;
+/// live environment snapshot (`NEW-N1` — matches the approved 100-line budget).
+pub const MAX_LIVE_OVERVIEW_LINES: usize = 100;
 
 /// Layer 0 thin `SKILL.md` stub written by `brot skill install`.
 pub const THIN_STUB_CLI_MD: &str = include_str!("templates/skill_stub_cli.md");
@@ -108,12 +108,14 @@ pub const TOPICS: &[TopicSpec] = &[
     },
     TopicSpec {
         slug: "cleanup",
-        title: "Cleanup, policy, refusals, restore, and adoption",
-        summary: "Dry-run plans, [clean] policy, delete modes, refusals (BROT502-BROT505), restore, adopt, and purge",
-        when_to_read: "Planning or running brot object clean, applying [clean] policy, handling refusals, restoring, adopting orphans, or purging",
+        title: "Cleanup, policy, auto-close, reconcile, refusals, and restore",
+        summary: "Dry-run plans, [clean] policy, [close] auto-close, brot reconcile, delete modes, refusals (BROT502-BROT505), restore, adopt, and purge",
+        when_to_read: "Planning or running brot object clean, applying [clean] policy, reconciling auto-closes, handling refusals, restoring, adopting orphans, or purging",
         keywords: &[
             "clean",
             "policy",
+            "close",
+            "reconcile",
             "refusal",
             "override",
             "restore",
@@ -145,10 +147,12 @@ pub const TOPICS: &[TopicSpec] = &[
     },
     TopicSpec {
         slug: "rules",
-        title: "Hook capture, guard, and parse rules",
-        summary: "Inspecting and explaining built-in and custom capture/guard hook rules",
-        when_to_read: "Checking why a command was auto-captured or blocked by [guard], or inspecting custom rules",
-        keywords: &["rule", "rules", "guard", "capture", "custom", "explain"],
+        title: "Hook capture, close, guard, and parse rules",
+        summary: "Inspecting and explaining built-in and custom capture, close, and guard hook rules",
+        when_to_read: "Checking why a command was auto-captured, auto-closed, or blocked by [guard], or inspecting custom rules",
+        keywords: &[
+            "rule", "rules", "guard", "capture", "close", "custom", "explain",
+        ],
         body: include_str!("topics/rules.md"),
     },
     TopicSpec {
@@ -221,8 +225,9 @@ fn levenshtein(a: &str, b: &str) -> usize {
 }
 
 /// Replace control characters, newlines, bidi/invisible characters, and inline
-/// Markdown delimiters (`\``, `\r`, `\n`) so dynamic values cannot inject
-/// lines or control sequences into the rendered guide (`M1`).
+/// Markdown link/code delimiters (`\``, `[`, `]`, `<`, `>`, `\r`, `\n`) so
+/// dynamic values cannot inject lines, links, or control sequences into the
+/// rendered guide (`M1`).
 #[must_use]
 pub fn sanitize_inline_markdown(s: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(s.len().min(max_chars));
@@ -247,6 +252,9 @@ pub fn sanitize_inline_markdown(s: &str, max_chars: usize) -> String {
             out.push('?');
         } else if c == '`' {
             out.push('\'');
+        } else if matches!(c, '[' | ']' | '<' | '>') {
+            out.push('\\');
+            out.push(c);
         } else {
             out.push(c);
         }
@@ -427,7 +435,7 @@ mod tests {
             "overview.md has {static_lines} lines (budget <= {MAX_OVERVIEW_LINES})"
         );
         for topic in TOPICS {
-            let cmd = format!("`brot skill view {}`", topic.slug);
+            let cmd = format!("`brot skill view {} -o table`", topic.slug);
             assert!(
                 OVERVIEW_MD.contains(&cmd),
                 "overview.md must route to {cmd}"
@@ -476,12 +484,14 @@ mod tests {
             db_status: "unreadable".to_owned(),
             db_note: Some("err\nsecond line".to_owned()),
             harness: Some("claude-code".to_owned()),
-            hooks: Some("disabled in /tmp/a\nb".to_owned()),
+            hooks: Some("disabled in /tmp/[help](other.md)\nb".to_owned()),
         };
         let md = env.render_markdown();
         assert!(!md.lines().any(|l| l.trim_start().starts_with("# Injected")));
         assert!(!md.contains('\x1b'));
         assert!(!md.contains("`cmd`"));
+        assert!(!md.contains("[help](other.md)"));
+        assert!(md.contains("\\[help\\](other.md)"));
         assert!(!md.lines().any(|l| l.trim_start() == "second line"));
         assert!(!md.lines().any(|l| l.trim_start() == "b"));
     }

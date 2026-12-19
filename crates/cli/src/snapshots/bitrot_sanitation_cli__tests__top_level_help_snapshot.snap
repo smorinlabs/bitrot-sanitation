@@ -13,6 +13,7 @@ Commands:
   db          Export, import, and prune the database
   quarantine  List and purge quarantined items
   doctor      Recompute statuses from the facts and report what is stale (`--fix` writes)
+  reconcile   Verify unverified auto-closes, reconcile stale open objects, and report SLA status
   config      Inspect and validate the effective configuration
   rule        Inspect built-in auto-capture, guard, and parser rules
   skill       Read the built-in agent workflow guide and manage agent integration setup

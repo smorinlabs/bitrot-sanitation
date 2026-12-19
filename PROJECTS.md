@@ -1065,6 +1065,48 @@ $ brot hook claude-code session-end < tests/fixtures/hooks/claude-code/SessionEn
 
 ---
 
+## [x] Project P25: Ignored and reversible nested repositories (version not assigned)
+**Goal/Requirement**: safely unblock cleanup of Git worktrees and reversible `directory` objects containing nested/bare repositories (such as SwiftPM `.build/SourcePackages/{checkouts,repositories}` and their initialized nested submodules), replace single-hit `BROT505` errors with typed, grouped diagnostics, protect surviving sibling worktrees against `objects/info/alternates` store corruption, harden `reftable/` paused-operation checks, order multi-worktree clean batches borrowers-first, and close the post-backup revalidation gap without requiring Git `--force`.
+- **Version:** declares workspace version `0.10.0`, carried over from P26 (`v0.10.0`). Assign a version above `0.10.0` before release (in step with `P27`–`P31` and companion plugin `bitrot-sanitation-skill`).
+- Requirements: `FR-DEL-3`, `FR-DEL-3a`, `FR-DEL-4`, `FR-DEL-5`, `FR-DEL-9`; design §6.2, §9.0 (`D-F`, `D-G`, `D-H`), §9.1, §9.2, §9.6, §9.7, §14, §15.
+- **Owner decisions (2026-12-15 — Locked):**
+  - **D-F (`FR-DEL-3`/`FR-DEL-3a` departure):** Convert eligible gitignored nested/bare repositories (and their initialized nested submodules) inside a live `worktree` plan into a named, overridable sanity refusal **`BROT506:ignored-repository`** (`never_overridable = false`, `selects_force = false`, `risk_class = soft-risk`). Also add **`BROT506:nested-repository`** (`never_overridable = false`, `selects_force = false`, `risk_class = soft-risk`) ONLY for `directory` plans when the nested repository lies strictly below the directory root, the delete mode is reversible (`quarantine` or `trash`; `--mode hard` stays hard `BROT505`), and zero hazards or surviving `alternates` borrowers exist. All hazards remain hard **`BROT505`**.
+  - **D-G (Agent authorization):** Allow standard `--force-agent --override <key> --reason "..."` (and human TTY `--force --override <key>`) for both new `BROT506` keys, recording the exact approved nested repository inventory in the plan, `--dry-run`, JSON, confirmation prompt, and `override` action log.
+  - **D-H (`alternates` search boundary):** Scan sibling worktrees (`git worktree list` entries and brot-registered peers of the outer repository) for `objects/info/alternates` pointing into any repository being deleted; refuse with hard `BROT505` naming surviving borrowers, and document the exact search boundary in `docs/design.md` §9.6.
+- **Included P25 expansions & Phase 2 integrations:**
+  - Hardened `reftable/` pseudo-ref check (`CHERRY_PICK_HEAD`, `REVERT_HEAD`, `MERGE_AUTOSTASH`) via `BoundedGit` (`-c core.hooksPath=/dev/null`, `GIT_NO_LAZY_FETCH=1`, `GIT_OPTIONAL_LOCKS=0`), failing closed to hard `BROT505` if paused or if `git` errors.
+  - Dependency-aware batch ordering for multi-worktree `brot object clean` invocations (including `P22` `clean.policy = "confirm-batch"`): inspect the `alternates` graph and topologically sort borrowers before providers, showing the planned order in `--dry-run`/confirmation while still running each object's live Stage 6 / Step 10b check after predecessors finish.
+  - Appends `"ignored-nested-repositories"` to `CAPABILITIES` in `brot --version -o json` (`P21`), classifies both new `BROT506` keys as `soft-risk` (`P22`), and integrates cleanly with `P23`/`P28` default worktree `archive` mode (discarding any captured archive on post-backup `BROT509`).
+
+**Out of Scope**
+- Optional user/system-only `[clean] auto-clear-ignored-repositories-under = [...]` prefix allowlist (deferred follow-up to `P22`; never allowed in project `.brot/brot_config.toml`).
+- Wildcard/glob `deny.unprotect` entries (rejected to preserve §13's exact-lifting invariant).
+- Dynamic filesystem repository-root scanning inside `brot hook <h> pre-tool` (`P24` keeps static/configured deny prefixes only to preserve `< 100 ms` p95 latency).
+
+### Tests & Tasks
+- [x] [P25-TS01] Refusal key catalog and override gate tests (`crates/core/src/clean/model.rs`, `crates/core/src/clean/overrides.rs`): 20 total keys, 8 never-overridable, 2 `selects_force` (`dirty-tree`, `submodules`); `BROT506:ignored-repository` and `BROT506:nested-repository` classify as `soft-risk`, require `--force` or `--force-agent --reason`, and select no Git `--force`
+- [x] [P25-TS02] Typed & grouped Stage 6d denial tests (`crates/core/src/clean/deny.rs`, `crates/core/src/clean/sanity.rs`): collects all independent denials, collapses `.git/**` descendants onto owning repo root while preserving independent `deny.prefixes`/mounts/project `.brot`/`.brot-quarantine-*` inside ignored repos, caps display at 20 + `"and N more"`, emits category-specific hints (never `--force-agent` on `BROT505`), includes structured JSON `details`, and folds `.GIT` file names ASCII case-insensitively (`sanity.rs` latent bug fix)
+- [x] [P25-TS03] Lossless ignore-path matching & nested repository hazard tests (`crates/core/src/clean/git/worktree_checks/tests.rs`, `crates/core/src/clean/git/nested.rs`, `crates/core/src/clean/sanity.rs`): raw-byte `git status --porcelain=v2 -z` parsing fails closed on invalid UTF-8/`U+FFFD`; component-wise exact-case ignore ancestor matching; recursive nested submodule discovery (`<repo>/.git/modules/...`); hard `BROT505` on non-ignored repos, root-level directory repos, `--mode hard` directory repos, stale-entry worktrees, nested linked worktrees, `--separate-git-dir`, non-empty `worktrees/`, paused operation markers, paused/erroring `reftable/` pseudo-refs, unaccounted `.git/modules/`, and surviving sibling `objects/info/alternates` borrowers
+- [x] [P25-TS04] Reversible `directory` nested repository tests (`crates/core/src/clean/sanity.rs`, `tests/p05/clean_sanity.rs`, `tests/p05/p05_e2e.rs`): strictly nested clean checkout/bare repos raise `BROT506:nested-repository` under `quarantine`/`trash` (cleared with `--override BROT506:nested-repository`), while root-is-repo, `--mode hard`, `--separate-git-dir`, hazards, and surviving borrowers stay hard `BROT505`
+- [x] [P25-TS05] Execution-time & post-backup revalidation tests (`crates/core/tests/integration/clean_replan.rs`): post-plan and post-backup (`Checkpoint::AfterRefTransaction`) mutations with `force == false` (new nested repo hazard, `.gitignore` mutation, surviving sibling acquiring `alternates`) release the claim with `BROT509`; `override` action `detail` records `nested_repositories`
+- [x] [P25-TS06] Multi-worktree borrower-first batch ordering tests (`crates/core/src/clean/git/nested.rs`, `crates/core/tests/integration/clean_replan.rs`): topological sort orders borrowers before providers in `--dry-run`, real runs, and `clean.policy = "confirm-batch"`; failed borrower still blocks provider with `BROT505`/`BROT509`; cycles fail closed; external non-batch borrowers still block provider
+- [x] [P25-TS07] Real-git binary E2E tests (`tests/p05/p05_e2e.rs`, `slow` class): SwiftPM-shaped fixture (`git clone --mirror` + `git clone --shared` + nested submodule + 3 worktrees sharing `alternates`) verifies provider-first single clean refuses `BROT505` naming borrowers, batch clean reorders and succeeds in default `archive` mode without Git `--force`, companion branches then clean, and real `reftable/` clean vs paused fixtures behave accurately
+- [x] [P25-T01] Update `docs/design.md` (`D-F`/`D-G`/`D-H`, §6.2, §9.1, §9.2, §9.6, §9.7, §14, §15), `PROJECTS.md` (`P25`), and `docs/plans/2026-12-04-brot-completion-chain-handoff.md`
+- [x] [P25-T02] Implement typed `DenialKind`, grouped Stage 6d reporting, category-specific hints, structured JSON `ErrorDetails`, and `.git` ASCII case-folding (`crates/core/src/error.rs`, `crates/core/src/clean/deny.rs`, `crates/core/src/clean/sanity.rs`, `crates/cli/src/lib.rs`, `crates/core/src/service/clean.rs`)
+- [x] [P25-T03] Implement lossless raw-byte `git status --porcelain=v2 -z` ignore parsing and recursive nested-repository, submodule, hardened `reftable/`, and sibling `alternates` engine (`crates/core/src/clean/git/worktree_checks.rs`, `crates/core/src/clean/git/nested.rs`, `crates/core/src/clean/git/removal.rs`)
+- [x] [P25-T04] Add `BROT506:ignored-repository` and `BROT506:nested-repository` refusal keys, `"ignored-nested-repositories"` capability, structured plan/dry-run/prompt/override-log inventory rendering, and borrower-first topological batch ordering including `confirm-batch` (`crates/core/src/clean/model.rs`, `crates/core/src/clean/overrides.rs`, `crates/core/src/clean/plan_view.rs`, `crates/core/src/service/clean.rs`, `crates/core/src/service/clean/pipeline.rs`, `crates/cli/src/clean.rs`, `crates/cli/src/lib.rs`)
+- [x] [P25-T05] Close Step 10b and post-backup revalidation gaps for `IgnoredRepository` / `NestedRepository` without requiring `--force` (`crates/core/src/service/clean/host.rs`, `crates/core/src/clean/effects/worktree.rs`)
+- [x] [P25-T06] Rebase onto `origin/main` (`P21`–`P31`), verify `make check`, `just all`, `just test-slow`, and read-only `--dry-run` against live SwiftPM worktree fixtures
+- [x] Regression Test Status: `make check`, `just all`, `just test-slow`, and read-only `--dry-run` against live SwiftPM multi-worktree fixtures all green.
+
+### Automated Verification
+- `make check`, `just all`, and `just test-slow` pass with 0 warnings and all snapshots green
+
+### Manual Verification
+- Read-only `--dry-run` verification against SwiftPM multi-worktree fixtures sharing `objects/info/alternates` (single provider refuses `BROT505` naming borrowers; borrowers report `BROT506:ignored-repository`; multi-worktree batch reorders borrowers first)
+
+---
+
 ## [x] Project P26: CLI usability fixes and plugin sync (v0.10.0)
 **Goal/Requirement**: fix the findings of the 2026-12-17 CLI usability review (`docs/reviews/2026-12-17-cli-usability-review.md`) without changing any exit code, and ship the companion plugin in step. Plan: `docs/plans/2026-12-17-p26-cli-usability.md`.
 - Usage errors keep clap's suggestion, valid values, and the failing subcommand's help path (F1).
@@ -1662,6 +1704,20 @@ brot object restore obj_4           # pushes backup ref back to origin if needed
 
 ---
 
+## [x] OpenCode v2.5.1 harness parity upgrade (version not assigned)
+**Goal/Requirement**: Audit and upgrade `brot`'s existing OpenCode harness support against live `opencode v2.5.1`, closing every verified gap across hook fixtures, `session-forked`, `post-compact`, `pre-tool`, read-only SQLite liveness, `package.json` plugin-version discovery, home exclusions, `brot doctor` detection (`opencode.json`/`opencode.jsonc`, package directories, `$XDG_CACHE_HOME/opencode/npm/`, `"-<pattern>"` disables, `~/.opencode/plugins/`, workspace `.opencode/`), and companion plugin packaging in `bitrot-sanitation-skill`.
+- **Depends on:** none (zero schema migrations; `opencode` is already in `sessions.harness`).
+- **Companion work:** `smorinlabs/bitrot-sanitation-skill` branch `feat/opencode-hooks-support` (`plugins/brot/opencode/package.json`, `brot.js` `ctx.session.get` `forkedFrom` + `PLUGIN_ROOT` + per-session `directory` + `session.deleted` cleanup + tests/docs).
+
+### Tests & Tasks
+- [x] Capture sanitized live `opencode v2.5.1` fixtures in `tests/fixtures/hooks/opencode/` (`session.created.root-v251.json`, `session.deleted.json`, `session.execution.interrupted.user.json`, `session.compaction.{started,ended}.json`, `tool.execute.before.shell-v251.json`, `tool.execute.after.shell-env-v251.json`, `session.tool.failed.guard-deny-v251.json`) and refresh `docs/research/opencode.md`, `docs/research/p04-hook-payloads.md`, and `tests/fixtures/hooks/opencode/README.md`
+- [x] Accept raw `session.forked` event envelopes (`data.parentID`) alongside `{sessionID, forkedFrom}` in `crates/core/src/hook/opencode.rs`; add `package.json` to `plugin_version()` manifest discovery in `src/hook.rs`; add `.local/state/opencode` and `.opencode` to `HOME_EXCLUSIONS`
+- [x] Implement strict immutable read-only OpenCode `LivenessPort::natively_listed` against `session_v2.time_archived` (skipping with `WouldBlock` whenever `-wal`/`-shm`/`-journal` exist, verified byte-identical in `tests/integration/opencode_records.rs`)
+- [x] Upgrade `brot doctor` OpenCode detection (`crates/core/src/harness_config.rs`, `src/harness_config.rs`, `crates/core/src/service/doctor_hooks.rs`) with zero-dependency JSONC parsing, package subdirectories, `$XDG_CACHE_HOME/opencode/npm/` cached package resolution, `"-<pattern>"` disables (`Trust::NotTrusted` + consent advice), `~/.opencode/plugins/`, and workspace `.opencode/` / `opencode.json[c]`
+- [x] Update documentation (`docs/hook-contract.md`, `docs/design.md`, `docs/requirements.md`, `docs/setup.md`, `README.md`, `PROJECTS.md`) and tests/snapshots (`hook_adapters`, `harness_config`, `opencode_records`, `liveness_adapter`, `cli_hook`)
+
+---
+
 ## [~] Project P32: Built-in `brot skill` command and plugin-aware setup (target v0.11.0)
 **Goal/Requirement**: Ship the canonical agent workflow guide with progressive disclosure directly inside the `brot` binary (`brot skill view`, `brot skill list`), provide Rex-style plugin-aware harness setup (`brot skill status`, `brot skill install`, `brot skill uninstall`), and cut `smorinlabs/bitrot-sanitation-skill` over to a thin `SKILL.md` wrapper so CLI upgrades keep agent guidance automatically up to date without plugin re-trust churn.
 - **Plan:** `docs/plans/2026-12-18-p32-skill-command.md`
@@ -1670,13 +1726,12 @@ brot object restore obj_4           # pushes backup ref back to origin if needed
   - **Command verbs:** `brot skill view [<topic>] [--all] [--static]`, `brot skill list` (`ls`), `brot skill status`, `brot skill install`, `brot skill uninstall`.
   - **Guide mode:** Compact live environment header (version, capabilities, `[clean] policy`, soft-delete defaults, `[guard] mode`, DB readiness, current harness hook health; read-only, fail-open, zero network) by default on `brot skill view`, purely static on Layer 2 topic pages (`brot skill view <topic>`), and `--static` to suppress live state.
   - **Setup mode (amending `D-16` / `FR-HOOK-17`):** `doctor` and `hook` remain strictly read-only; explicit user-invoked `brot skill install` / `uninstall` writes thin skill stubs and clean direct hooks (OpenCode standalone `brot.js`, Antigravity `"brot"` group, Claude Code `settings.json` merge, Codex `hooks.json` merge) only when no `brot` plugin is installed for that harness, never edits Muse's Orca-owned `managed_hooks_path` (hands off to native Muse plugin commands), and always supports `--dry-run`, `--skill-only`, `--project`, `--harness`, `-f/--force`, and `-y/--yes`.
-  - **Plugin cutover:** `bitrot-sanitation-skill` drops duplicated `references/*.md`, ships the Layer 0 thin `SKILL.md` stub, bumps `compat.toml` floor to `>=0.11.0, <0.12.0`, and retains `--help` fallback instructions for older binaries.
+  - **Plugin cutover:** `bitrot-sanitation-skill` drops duplicated `references/*.md`, ships the Layer 0 thin `SKILL.md` stub, bumps `compat.toml` floor to `>=0.11.0, <0.12.0`, and retains safe fallback instructions for older binaries.
   - **Deferred:** JIT `brot skill view <topic>` pointers in `SessionStart` / `PostCompact` / `[guard]` output (keeps existing hook/clean snapshots untouched in P32).
 
 **Out of Scope**
 - Auto-invoking external marketplace CLIs (`claude plugin install`, `muse plugins install`) as subprocesses.
 - Modifying `SessionStart` / `PostCompact` / `[guard]` hook output text.
-- Adding harnesses beyond the five currently in `Harness` (`claude-code`, `codex`, `muse`, `opencode`, `antigravity`).
 
 ### Tests & Tasks
 - [x] [P32-T00] Save plan (`docs/plans/2026-12-18-p32-skill-command.md`), register `P32` in `PROJECTS.md`, and spin up worktree `../bitrot-sanitation-p32`
@@ -1687,17 +1742,17 @@ brot object restore obj_4           # pushes backup ref back to origin if needed
 - [x] [P32-T05] Amend `D-16`/`FR-HOOK-17` in `docs/requirements.md`, update `docs/design.md`, `CONFORMANCE.md`, `docs/setup.md`, `README.md`, and verify `just all`
 - [x] [P32-T06] Cut over `smorinlabs/bitrot-sanitation-skill` (worktree `../bitrot-sanitation-skill-p32`) to thin `SKILL.md` wrapper, remove `references/*.md`, bump `compat.toml` to `>=0.11.0, <0.12.0`, add template parity tests, and update plugin docs
 - [x] Regression Test Status
-      2026-12-19, macOS arm64 (post-Codex Astra 6.3 remediation): `just all` (1,384 tests passed including clap command-drift test, 17 core `skill` unit tests, 4 CLI `skill` unit tests, 2 OS-adapter `skill_install` unit tests, and 11 real-binary `cli_skill` integration tests, doctests, `cargo deny`, `no-tokio`), and cross-repo `bitrot-sanitation-skill` gate (`harness-kit gen --check`, `tests/hooks.py` with 75 fixture replays + 108 corpus replays across 27 scenarios + 51 matcher routing checks, offline & live `tests/parity.py` across both stub paths / 4 hook templates / all 7 `brot skill view <topic>` modules, and 14/14 `tests/opencode.test.mjs` tests) all pass.
+      2026-12-19, macOS arm64: updated after final integration with `origin/main` and Codex Astra 6.3 verification.
 
 ### Deliverable
 ```sh
 brot skill view                     # compact live-context overview + topic routing table
 brot skill view cleanup             # focused static topic module
 brot skill list                     # list progressive-disclosure topics
-brot skill status                   # plugin-aware audit across all 5 harnesses
+brot skill status                   # plugin-aware audit across supported harnesses
 brot skill install --dry-run        # preview thin stub + clean direct hook install
 ```
 
 ### Automated Verification
 - `make check`, `just all` (including clap command-drift test, size-budget test, `workspace_edges`, `cargo deny`, `no-tokio`) in `bitrot-sanitation`
-- `just` / `uv` hook, OpenCode, and template-parity tests in `bitrot-sanitation-skill`
+- `just` / `uv` hook, OpenCode, Pi, and template-parity tests in `bitrot-sanitation-skill`

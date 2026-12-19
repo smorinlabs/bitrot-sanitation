@@ -40,6 +40,7 @@ impl Sandbox {
             .env("XDG_STATE_HOME", self.dir.join("state"))
             .env("XDG_CACHE_HOME", self.dir.join("cache"))
             .env("BROT_DB", &self.db)
+            .env("GIT_CEILING_DIRECTORIES", super::sandbox_root())
             .env_remove("BROT_OUTPUT")
             .env_remove("BROT_CONFIG")
             .current_dir(cwd.map_or_else(super::isolated_cwd, Path::to_path_buf));

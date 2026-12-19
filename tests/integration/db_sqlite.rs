@@ -17,8 +17,8 @@ const SEED: &str = r#"
 INSERT INTO sessions VALUES (1,'claude-code','s-1','/w','startup','/t.jsonl',4242,'2026-11-01T00:00:00.000Z','active','2026-11-01T00:00:01.000Z',NULL,'2026-11-01T00:00:00.000Z',NULL,'2026-11-01T00:00:02.000Z','2026-11-01T00:00:03.000Z');
 INSERT INTO sessions VALUES (2,'codex','t-2',NULL,'fork',NULL,NULL,NULL,'presumed-dead',NULL,'gone','2026-11-01T00:00:00.000Z','2026-11-02T00:00:00.000Z',NULL,NULL);
 INSERT INTO session_links VALUES (2,1,'forked_from','hook','codex.session_meta.forked_from_id','2026-11-01T00:00:00.000Z');
-INSERT INTO objects VALUES (1,'file',NULL,'/w/a','{"path":"/w/a"}','cleaned',0,0,'2026-11-01T00:00:00.000Z','marked cleaned',NULL,NULL,NULL,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z');
-INSERT INTO objects VALUES (2,'cloud','run.service','gcp/p/r/s','{}','active',1,1,'2026-11-01T00:00:00.000Z','registered','["gcloud","run","services","delete","s"]','["gcloud","run","services","describe","s"]',30000,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z');
+INSERT INTO objects VALUES (1,'file',NULL,'/w/a','{"path":"/w/a"}','cleaned',0,0,'2026-11-01T00:00:00.000Z','marked cleaned',NULL,NULL,NULL,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z','verified','X301','keep',1);
+INSERT INTO objects VALUES (2,'cloud','run.service','gcp/p/r/s','{}','active',1,1,'2026-11-01T00:00:00.000Z','registered','["gcloud","run","services","delete","s"]','["gcloud","run","services","describe","s"]',30000,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z',NULL,NULL,NULL,0);
 INSERT INTO registrations VALUES (1,1,1,'agent','argv:brot object register a','2026-11-01T00:00:00.000Z');
 INSERT INTO notes VALUES (7,1,1,'a note','2026-11-01T00:00:00.000Z');
 INSERT INTO object_links VALUES (2,1,'depends_on','2026-11-01T00:00:00.000Z');
@@ -80,7 +80,7 @@ fn snapshot_covers_exactly_the_schema_tables() {
         .unwrap();
     let snap = store::read(&store, |r| r.snapshot()).unwrap();
     assert_eq!(snap.tables.keys().cloned().collect::<Vec<_>>(), schema);
-    assert_eq!(snap.schema_version, 9);
+    assert_eq!(snap.schema_version, 11);
     let s = &snap.tables["sessions"][0];
     assert_eq!(s["harness_pid"], 4242);
     assert_eq!(snap.tables["objects"][1]["check_timeout_ms"], 30000);

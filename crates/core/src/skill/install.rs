@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::error::{BrotError, ErrorCode};
-use crate::harness_config::{Declaration, HookConfig, SourceMatch, Trust, opencode_plugin_match};
+use crate::harness_config::{
+    Declaration, HookConfig, SourceMatch, SourceScope, Trust, opencode_plugin_match,
+};
 use crate::model::Harness;
 use crate::ports::{HarnessConfigPort, SignalPort};
 use crate::skill::catalog::{
@@ -37,6 +39,7 @@ pub const MANAGED_HARNESSES: &[Harness] = &[
     Harness::Muse,
     Harness::OpenCode,
     Harness::Antigravity,
+    Harness::Borg1,
 ];
 
 /// Ownership prefix stamped on line 1 of CLI-managed OpenCode `brot.js`.
@@ -119,18 +122,25 @@ pub trait SkillInstallPort {
     fn read_file(&self, path: &Path) -> FileState;
     /// Atomically write UTF-8 `content` to `path` under lock after revalidating
     /// that `path` is not a symlink (nor under a symlinked managed dir) and
-    /// still matches `expected` (`H1`, `H5`, `H6`).
+    /// still matches `expected`, polling `signals` before lock and before commit
+    /// (`H1`, `H5`, `H6`, `H14`).
     fn commit_write(
         &self,
         path: &Path,
         expected: &ExpectedPrior,
         content: &str,
         is_settings_json: bool,
+        signals: &dyn SignalPort,
     ) -> Result<(), BrotError>;
     /// Remove `path` under lock after revalidating that `path` is not a symlink
-    /// (nor under a symlinked managed dir) and still matches `expected` (`C1`,
-    /// `H5`).
-    fn commit_remove(&self, path: &Path, expected: &ExpectedPrior) -> Result<(), BrotError>;
+    /// (nor under a symlinked managed dir) and still matches `expected`,
+    /// polling `signals` before lock and before commit (`C1`, `H5`, `H14`).
+    fn commit_remove(
+        &self,
+        path: &Path,
+        expected: &ExpectedPrior,
+        signals: &dyn SignalPort,
+    ) -> Result<(), BrotError>;
 }
 
 /// State of a single item (skill stub or hooks) for one harness.
@@ -491,19 +501,24 @@ impl SkillMutationReport {
                 return ExitDecision::SingleFailure(self.errors[0].clone());
             }
             let first_code = self.errors[0].code;
-            if self.errors.iter().all(|e| e.code == first_code) {
-                let msg = self
-                    .errors
-                    .iter()
-                    .map(|e| e.message.as_str())
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                let mut err = BrotError::new(first_code, msg);
-                if let Some(hint) = self.errors.iter().find_map(|e| e.hint.clone()) {
-                    err = err.with_hint(hint);
-                }
-                return ExitDecision::SingleFailure(err);
+            let code = if self.errors.iter().all(|e| e.code == first_code) {
+                first_code
+            } else {
+                // H12: mixed-code zero-success batches still route through the
+                // standard stderr error envelope (empty stdout) with exit 1.
+                ErrorCode::Io
+            };
+            let msg = self
+                .errors
+                .iter()
+                .map(|e| format!("[{}] {}", e.code.as_str(), e.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let mut err = BrotError::new(code, msg);
+            if let Some(hint) = self.errors.iter().find_map(|e| e.hint.clone()) {
+                err = err.with_hint(hint);
             }
+            return ExitDecision::SingleFailure(err);
         }
         ExitDecision::BatchFailure {
             error: self.errors[0].clone(),
@@ -532,6 +547,7 @@ pub const fn harness_display_name(harness: Harness) -> &'static str {
         Harness::Muse => "Muse",
         Harness::OpenCode => "OpenCode",
         Harness::Antigravity => "Antigravity",
+        Harness::Borg1 => "Borg One",
         Harness::Other => "Other",
     }
 }
@@ -621,17 +637,45 @@ pub fn classify_opencode_plugin_file(state: &FileState) -> ItemStatus {
 // Inspection (`brot skill status`)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone)]
+struct PluginCoverage {
+    /// Raw plugin identifier reported by the harness registry (for native
+    /// uninstall hints — `M8`).
+    id: Option<String>,
+    /// Human-readable description for status/skip details.
+    display: String,
+}
+
+#[derive(Debug, Clone)]
+enum ExternalHookBlocker {
+    /// Confirmed brot hook declaration in another active config file (skip
+    /// duplicate install cleanly — `NEW-L1`, `H10`, `H11`).
+    Confirmed(String),
+    /// Scanner could not verify existing hook files (refuse with `BROT503` — `NEW-L1`).
+    Uncertain(String),
+}
+
+impl ExternalHookBlocker {
+    fn message(&self) -> &str {
+        match self {
+            Self::Confirmed(m) | Self::Uncertain(m) => m,
+        }
+    }
+}
+
 struct HarnessInspection {
     status: HarnessSkillStatus,
     paths: HarnessTargetPaths,
-    plugin_source: Option<String>,
-    /// Existing non-plugin hook declaration at another file (e.g., Codex
-    /// inline `config.toml`, user `hooks.json` under `--project`), or `Unknown`
-    /// scan failure (`H10`, `H11`, `M2`).
-    external_hook_blocker: Option<String>,
-    /// Legacy OpenCode skill file (`~/.config/opencode/skills/brot/SKILL.md`),
-    /// if installed (`M2`).
-    opencode_legacy_skill: Option<PathBuf>,
+    /// Plugin covering hooks for this harness (for OpenCode, ANY external
+    /// OpenCode plugin covers hooks even though it does not cover the skill — `NEW-H1`).
+    plugin_covers_hooks: Option<PluginCoverage>,
+    /// Plugin covering the skill stub for this harness (`None` for OpenCode — `NEW-H1`).
+    plugin_covers_skill: Option<PluginCoverage>,
+    /// Typed external non-plugin hook blocker or uncertain scan (`NEW-L1`).
+    external_hook_blocker: Option<ExternalHookBlocker>,
+    /// Legacy OpenCode skill file (`~/.config/opencode/skills/brot/SKILL.md`)
+    /// and its classified status (`NEW-M3`).
+    opencode_legacy_skill: Option<(PathBuf, ItemStatus)>,
 }
 
 /// Inspect skill and hook installation status across harnesses.
@@ -661,22 +705,15 @@ fn inspect_harness(
 ) -> HarnessInspection {
     let paths = install_port.harness_paths(harness, project);
     let hook_cfg = hook_port.hook_config(harness);
-    let ws_root = install_port.workspace_root();
 
     let mut notes = Vec::new();
     let mut next_steps = Vec::new();
 
-    let plugin_source = detect_effective_plugin(
-        harness,
-        &paths,
-        &hook_cfg,
-        install_port,
-        ws_root.as_deref(),
-        project,
-    );
+    let (plugin_covers_hooks, plugin_covers_skill) =
+        detect_effective_plugin(harness, &paths, &hook_cfg, install_port, project);
 
     // Inspect OpenCode legacy skill location (`~/.config/opencode/skills/brot/SKILL.md`)
-    // independently from `brot.js` (`M2`).
+    // independently from `brot.js`, preserving unreadable/foreign states (`M2`, `NEW-M3`).
     let mut opencode_legacy_skill = None;
     let raw_skill_state = paths
         .skill_path
@@ -696,28 +733,22 @@ fn inspect_harness(
         if legacy_status != ItemStatus::Missing {
             raw_skill = legacy_status;
             reported_skill_path = Some(legacy_path.display().to_string());
-            opencode_legacy_skill = Some(legacy_path);
+            opencode_legacy_skill = Some((legacy_path, legacy_status));
         }
     }
 
-    // Check for non-plugin hooks elsewhere or uncertain scanner state (`H11`, `M2`).
+    // Check for non-plugin hooks elsewhere or uncertain scanner state (`H10`, `H11`, `M2`).
     let external_hook_blocker = detect_external_hook_blocker(
         harness,
         &paths,
         &hook_cfg,
-        plugin_source.is_some(),
-        ws_root.as_deref(),
+        plugin_covers_hooks.is_some(),
         project,
     );
 
-    let raw_hook = inspect_direct_hooks(harness, &paths, install_port, project);
+    let raw_hook = inspect_direct_hooks(harness, &paths, &hook_cfg, install_port, project);
 
-    // Note: For OpenCode, a hook plugin file (`brot.js`) NEVER implies the skill
-    // is installed (`M2`). For marketplace plugins (Claude/Codex/Muse/Antigravity),
-    // the plugin bundle ships both hooks and skill.
-    let plugin_ships_skill = plugin_source.is_some() && harness != Harness::OpenCode;
-
-    let skill_status = match (plugin_ships_skill, raw_skill) {
+    let skill_status = match (plugin_covers_skill.is_some(), raw_skill) {
         (true, ItemStatus::Current | ItemStatus::Outdated) => {
             if harness == Harness::ClaudeCode {
                 notes.push(
@@ -735,7 +766,7 @@ fn inspect_harness(
         (_, other) => other,
     };
 
-    let hook_status = match (&plugin_source, raw_hook) {
+    let hook_status = match (&plugin_covers_hooks, raw_hook) {
         (Some(_), ItemStatus::Current | ItemStatus::Outdated) => {
             notes.push(format!(
                 "direct hooks exist alongside the installed plugin; run 'brot skill uninstall --harness {}' to remove the duplicate",
@@ -749,7 +780,7 @@ fn inspect_harness(
     };
 
     if let Some(blocker) = &external_hook_blocker {
-        notes.push(blocker.clone());
+        notes.push(blocker.message().to_owned());
     }
     if let Some(disabled_path) = &hook_cfg.hooks_disabled {
         notes.push(format!("all hooks disabled in {disabled_path}"));
@@ -758,7 +789,11 @@ fn inspect_harness(
         match (harness, trust) {
             (Harness::ClaudeCode, Trust::NotTrusted | Trust::PartlyTrusted) => {
                 notes.push("Claude Code plugin is installed but disabled".to_owned());
-                next_steps.push("Claude Code: enable brot@bitrot-sanitation-skill".to_owned());
+                let pid = plugin_covers_hooks
+                    .as_ref()
+                    .and_then(|p| p.id.as_deref())
+                    .unwrap_or("brot@bitrot-sanitation-skill");
+                next_steps.push(format!("Claude Code: enable {pid}"));
             }
             (Harness::Codex, Trust::NotTrusted | Trust::PartlyTrusted) => {
                 notes.push("Codex hooks are not fully trusted".to_owned());
@@ -766,24 +801,49 @@ fn inspect_harness(
             }
             (Harness::Muse, Trust::NotTrusted | Trust::PartlyTrusted) => {
                 notes.push("Muse plugin hooks are not approved".to_owned());
-                next_steps.push("muse plugins approve brot".to_owned());
+                let pid = bare_plugin_id(
+                    plugin_covers_hooks
+                        .as_ref()
+                        .and_then(|p| p.id.as_deref())
+                        .unwrap_or("brot"),
+                );
+                next_steps.push(format!("muse plugins approve {pid}"));
+            }
+            (Harness::OpenCode, Trust::NotTrusted | Trust::PartlyTrusted) => {
+                notes.push(
+                    "OpenCode plugin is disabled in opencode.json / opencode.jsonc".to_owned(),
+                );
             }
             (Harness::Antigravity, Trust::NotTrusted | Trust::PartlyTrusted) => {
                 notes.push("Antigravity brot hooks are disabled".to_owned());
+            }
+            (Harness::Borg1, Trust::NotTrusted | Trust::PartlyTrusted) => {
+                notes.push("Borg One project hooks require repository trust".to_owned());
+                next_steps.push("Borg One: trust this repository (borg1 trust allow)".to_owned());
             }
             _ => {}
         }
     }
     if hook_status == ItemStatus::ManualPluginRequired {
-        notes.push(
-            "Muse hooks require a native verified plugin (managed_hooks_path is not edited)"
-                .to_owned(),
-        );
-        next_steps.extend(muse_plugin_install_steps());
+        if harness == Harness::Muse {
+            notes.push(
+                "Muse hooks require a native verified plugin (managed_hooks_path is not edited)"
+                    .to_owned(),
+            );
+            next_steps.extend(muse_plugin_install_steps());
+        } else if harness == Harness::Borg1 {
+            notes.push(
+                "Borg One hooks live in ~/.borg1/config.toml (TOML config is not edited automatically)"
+                    .to_owned(),
+            );
+            next_steps.extend(borg1_manual_hook_steps());
+        }
     }
 
     let channel = match (
-        plugin_source.is_some() || skill_status == ItemStatus::Plugin,
+        plugin_covers_hooks.is_some()
+            || plugin_covers_skill.is_some()
+            || skill_status == ItemStatus::Plugin,
         matches!(skill_status, ItemStatus::Current | ItemStatus::Outdated)
             || matches!(hook_status, ItemStatus::Current | ItemStatus::Outdated),
         skill_status == ItemStatus::Duplicate || hook_status == ItemStatus::Duplicate,
@@ -794,16 +854,21 @@ fn inspect_harness(
         (false, false, false) => InstallChannel::None,
     };
 
+    let plugin_source_display = plugin_covers_hooks
+        .as_ref()
+        .or(plugin_covers_skill.as_ref())
+        .map(|p| p.display.clone());
+
     let status = HarnessSkillStatus {
         harness: harness.as_str(),
         display_name: harness_display_name(harness),
-        detected: paths.detected || plugin_source.is_some(),
+        detected: paths.detected || plugin_covers_hooks.is_some() || plugin_covers_skill.is_some(),
         channel,
         skill_status,
         skill_path: reported_skill_path,
         hook_status,
         hook_path: paths.hook_path.as_ref().map(|p| p.display().to_string()),
-        plugin_source: plugin_source.clone(),
+        plugin_source: plugin_source_display,
         notes,
         next_steps,
     };
@@ -811,76 +876,94 @@ fn inspect_harness(
     HarnessInspection {
         status,
         paths,
-        plugin_source,
+        plugin_covers_hooks,
+        plugin_covers_skill,
         external_hook_blocker,
         opencode_legacy_skill,
     }
 }
 
-fn is_under_workspace(src_path: &str, ws_root: Option<&Path>) -> bool {
-    ws_root.is_some_and(|ws| Path::new(src_path).starts_with(ws))
-}
-
+/// Resolve effective plugin coverage separately for hooks and skill (`NEW-H1`,
+/// `NEW-H2`, `H10`, `M7`, `M8`). Uses explicit [`SourceScope`] and raw OS paths
+/// (`effective_path()`), never string path-prefix heuristics.
 fn detect_effective_plugin(
     harness: Harness,
     paths: &HarnessTargetPaths,
     hook_cfg: &HookConfig,
     install_port: &dyn SkillInstallPort,
-    ws_root: Option<&Path>,
     project: bool,
-) -> Option<String> {
+) -> (Option<PluginCoverage>, Option<PluginCoverage>) {
     match harness {
         Harness::OpenCode => {
             if project {
-                return None;
+                return (None, None);
             }
             for src in &hook_cfg.sources {
-                let src_path = Path::new(&src.path);
-                let is_direct_target = paths.hook_path.as_deref() == Some(src_path);
-                if !is_direct_target {
-                    return Some(src.path.clone());
+                if src.scope != SourceScope::User {
+                    continue;
                 }
-                if classify_opencode_plugin_file(&install_port.read_file(src_path))
-                    == ItemStatus::Plugin
+                let src_path = src.effective_path();
+                let is_direct_target = paths.hook_path.as_deref() == Some(src_path);
+                if !is_direct_target
+                    || classify_opencode_plugin_file(&install_port.read_file(src_path))
+                        == ItemStatus::Plugin
                 {
-                    return Some(src.path.clone());
+                    let display = match (&src.plugin, &src.version) {
+                        (Some(name), Some(ver)) => format!("{name}@{ver} ({})", src.path),
+                        (Some(name), None) => format!("{name} ({})", src.path),
+                        (None, _) => src.path.clone(),
+                    };
+                    // OpenCode JS plugins cover hooks ONLY, never the skill (`NEW-H1`, `M2`).
+                    return (
+                        Some(PluginCoverage {
+                            id: src.plugin.clone(),
+                            display,
+                        }),
+                        None,
+                    );
                 }
             }
-            None
+            (None, None)
         }
         Harness::ClaudeCode | Harness::Codex | Harness::Muse | Harness::Antigravity => {
-            // In user scope: ignore workspace-scoped Antigravity plugins so a
-            // single repo plugin never suppresses user-wide setup (`H10`).
-            // In project scope: BOTH user plugins AND workspace plugins cover
-            // the project (`H10`).
-            hook_cfg
+            // Explicit SourceScope (`NEW-H2`, `H10`):
+            // - User scope: only SourceScope::User plugins cover user-wide setup
+            //   (running from `$HOME` never hides user plugins, and a workspace
+            //   Antigravity plugin never suppresses user-wide setup).
+            // - Project scope: BOTH SourceScope::User and SourceScope::Workspace
+            //   plugins cover the project.
+            let found = hook_cfg
                 .sources
                 .iter()
-                .find(|src| {
-                    src.plugin.is_some() && (project || !is_under_workspace(&src.path, ws_root))
-                })
-                .map(|src| match (&src.plugin, &src.version) {
-                    (Some(name), Some(ver)) => format!("{name}@{ver} ({})", src.path),
-                    (Some(name), None) => format!("{name} ({})", src.path),
-                    (None, _) => src.path.clone(),
-                })
+                .find(|src| src.plugin.is_some() && (project || src.scope == SourceScope::User))
+                .map(|src| {
+                    let display = match (&src.plugin, &src.version) {
+                        (Some(name), Some(ver)) => format!("{name}@{ver} ({})", src.path),
+                        (Some(name), None) => format!("{name} ({})", src.path),
+                        (None, _) => src.path.clone(),
+                    };
+                    PluginCoverage {
+                        id: src.plugin.clone(),
+                        display,
+                    }
+                });
+            (found.clone(), found)
         }
-        Harness::Other => None,
+        Harness::Borg1 | Harness::Other => (None, None),
     }
 }
 
 /// Detect existing non-plugin declarations outside the target hook path (such
-/// as Codex inline `config.toml` hooks or user `hooks.json` under `--project`)
-/// or an ambiguous/incomplete scanner state (`H10`, `H11`, `M2`).
+/// as Codex inline `config.toml` hooks or cross-scope `hooks.json`) or an
+/// ambiguous/incomplete scanner state (`H10`, `H11`, `M2`, `M7`, `NEW-L1`).
 fn detect_external_hook_blocker(
     harness: Harness,
     paths: &HarnessTargetPaths,
     hook_cfg: &HookConfig,
-    has_plugin: bool,
-    ws_root: Option<&Path>,
+    has_hook_plugin: bool,
     project: bool,
-) -> Option<String> {
-    if has_plugin || harness == Harness::Muse {
+) -> Option<ExternalHookBlocker> {
+    if has_hook_plugin || matches!(harness, Harness::Muse | Harness::Borg1) {
         return None;
     }
     if hook_cfg.declaration == Declaration::Unknown {
@@ -888,20 +971,26 @@ fn detect_external_hook_blocker(
             .reason
             .as_deref()
             .unwrap_or("existing hook configuration could not be verified");
-        return Some(format!(
-            "existing hook configuration is uncertain ({why}); refusing to risk duplicates"
-        ));
+        return Some(ExternalHookBlocker::Uncertain(format!(
+            "existing hook configuration could not be verified ({why}); refusing to risk duplicates"
+        )));
     }
     if hook_cfg.declaration == Declaration::Declared {
         for src in &hook_cfg.sources {
-            if !project && is_under_workspace(&src.path, ws_root) {
+            // In user scope, a workspace-scoped Antigravity plugin does not
+            // suppress user-wide setup (`H10`).
+            if !project
+                && harness == Harness::Antigravity
+                && src.plugin.is_some()
+                && src.scope == SourceScope::Workspace
+            {
                 continue;
             }
-            if paths.hook_path.as_deref() != Some(Path::new(&src.path)) {
-                return Some(format!(
+            if paths.hook_path.as_deref() != Some(src.effective_path()) {
+                return Some(ExternalHookBlocker::Confirmed(format!(
                     "brot hooks are already declared in {}; skipping duplicate install",
                     src.path
-                ));
+                )));
             }
         }
     }
@@ -911,11 +1000,17 @@ fn detect_external_hook_blocker(
 fn inspect_direct_hooks(
     harness: Harness,
     paths: &HarnessTargetPaths,
+    hook_cfg: &HookConfig,
     install_port: &dyn SkillInstallPort,
     project: bool,
 ) -> ItemStatus {
     match harness {
         Harness::Muse => ItemStatus::ManualPluginRequired,
+        Harness::Borg1 => match hook_cfg.declaration {
+            Declaration::Declared => ItemStatus::Current,
+            Declaration::Unknown => ItemStatus::Unreadable,
+            Declaration::NotDeclared => ItemStatus::ManualPluginRequired,
+        },
         Harness::OpenCode if project => ItemStatus::Unsupported,
         Harness::OpenCode => match paths.hook_path.as_deref() {
             Some(p) => classify_opencode_plugin_file(&install_port.read_file(p)),
@@ -998,34 +1093,31 @@ pub fn plan_install(
         .map(|h| (h, inspect_harness(install_port, hook_port, h, opts.project)))
         .collect();
 
-    // Step 2: Plan hooks per harness first so we know which harnesses have
-    // blocking hook conflicts/errors before committing exclusive skills (`H13`).
+    // Step 2: Plan hooks per harness first, separating hook plugin coverage
+    // from skill plugin coverage (`NEW-H1`, `H13`).
     let mut hook_targets: Vec<PlannedTarget> = Vec::new();
     let mut harness_hook_failed: BTreeSet<&'static str> = BTreeSet::new();
-    let mut skipped_by_plugin: BTreeSet<&'static str> = BTreeSet::new();
     // Deduplicate physical skill destinations across harnesses (`H7`, `H13`).
     let mut skill_consumers: BTreeMap<PathBuf, Vec<&'static str>> = BTreeMap::new();
     let mut extra_skill_targets: Vec<PlannedTarget> = Vec::new();
 
     for (harness, insp) in &inspections {
         let slug = harness.as_str();
-        let plugin_covers_whole_harness =
-            insp.plugin_source.is_some() && *harness != Harness::OpenCode;
-        if plugin_covers_whole_harness {
-            skipped_by_plugin.insert(slug);
-            let plugin = insp.plugin_source.as_deref().unwrap_or("plugin");
+        // Marketplace plugin covers BOTH skill and hooks (Claude/Codex/Muse/Antigravity).
+        if let Some(plugin) = &insp.plugin_covers_skill {
             extra_skill_targets.push(skipped_target(
                 vec![slug],
                 "skill",
                 insp.paths.skill_path.as_deref(),
-                format!("already managed by plugin ({plugin})"),
+                format!("already managed by plugin ({})", plugin.display),
             ));
             if !opts.skill_only {
+                let hook_plugin = insp.plugin_covers_hooks.as_ref().unwrap_or(plugin);
                 hook_targets.push(skipped_target(
                     vec![slug],
                     "hooks",
                     insp.paths.hook_path.as_deref(),
-                    format!("already managed by plugin ({plugin})"),
+                    format!("already managed by plugin ({})", hook_plugin.display),
                 ));
             }
             for step in &insp.status.next_steps {
@@ -1034,7 +1126,8 @@ pub fn plan_install(
             continue;
         }
 
-        // Plan hooks for this harness.
+        // Plan hooks for this harness (`NEW-H1`: external OpenCode plugin skips
+        // hook write while still allowing independent skill planning).
         if opts.skill_only {
             hook_targets.push(skipped_target(
                 vec![slug],
@@ -1042,6 +1135,19 @@ pub fn plan_install(
                 insp.paths.hook_path.as_deref(),
                 "skipped (--skill-only)".to_owned(),
             ));
+        } else if let Some(hook_plugin) = &insp.plugin_covers_hooks {
+            hook_targets.push(skipped_target(
+                vec![slug],
+                "hooks",
+                insp.paths.hook_path.as_deref(),
+                format!(
+                    "already managed by external plugin ({})",
+                    hook_plugin.display
+                ),
+            ));
+            for step in &insp.status.next_steps {
+                push_unique(&mut next_steps, step.clone());
+            }
         } else {
             let ht = plan_harness_hook_install(install_port, *harness, insp, opts, &mut next_steps);
             if matches!(
@@ -1053,17 +1159,42 @@ pub fn plan_install(
             hook_targets.push(ht);
         }
 
-        // Queue skill target (OpenCode also checks legacy skill path).
+        // Queue skill target (`NEW-M3`: OpenCode legacy skill suppresses shared
+        // install ONLY when verified readable/current/plugin, never when broken!).
         if *harness == Harness::OpenCode
-            && let Some(legacy) = &insp.opencode_legacy_skill
+            && let Some((legacy, legacy_status)) = &insp.opencode_legacy_skill
         {
-            extra_skill_targets.push(skipped_target(
-                vec![slug],
-                "skill",
-                Some(legacy.as_path()),
-                "already installed in OpenCode legacy skill directory".to_owned(),
-            ));
-            continue;
+            match legacy_status {
+                ItemStatus::Current | ItemStatus::Plugin => {
+                    extra_skill_targets.push(skipped_target(
+                        vec![slug],
+                        "skill",
+                        Some(legacy.as_path()),
+                        "already installed in OpenCode legacy skill directory".to_owned(),
+                    ));
+                    continue;
+                }
+                ItemStatus::Unreadable => {
+                    extra_skill_targets.push(error_target(
+                        vec![slug],
+                        "skill",
+                        Some(legacy.as_path()),
+                        ErrorCode::Io,
+                        "OpenCode legacy skill path is unreadable or a broken symlink".to_owned(),
+                        Some("remove or repair ~/.config/opencode/skills/brot/SKILL.md".to_owned()),
+                    ));
+                    continue;
+                }
+                _ => {
+                    extra_skill_targets.push(plan_skill_file_install(
+                        install_port,
+                        vec![slug],
+                        legacy,
+                        opts.force,
+                    ));
+                    continue;
+                }
+            }
         }
 
         if let Some(skill_path) = &insp.paths.skill_path {
@@ -1083,31 +1214,67 @@ pub fn plan_install(
         }
     }
 
-    // Step 3: Build deduplicated skill targets; if every consumer of a skill
-    // path failed its hooks preflight, skip writing that skill so a malformed
-    // settings file never leaves half-installed state (`H13`).
-    let mut planned: Vec<PlannedTarget> = Vec::new();
+    // Step 3: Build deduplicated skill targets & track any harness whose skill
+    // target failed/conflicted so preflight is symmetric (`H13`).
+    let mut planned_skills: Vec<PlannedTarget> = Vec::new();
+    let mut harness_skill_failed: BTreeSet<&'static str> = BTreeSet::new();
+
+    for t in &extra_skill_targets {
+        if matches!(
+            t.action.outcome,
+            ActionOutcome::Conflict | ActionOutcome::Failed
+        ) {
+            for h in &t.action.harnesses {
+                harness_skill_failed.insert(*h);
+            }
+        }
+    }
+
     for (path, consumers) in skill_consumers {
         let all_hooks_failed =
             !consumers.is_empty() && consumers.iter().all(|h| harness_hook_failed.contains(h));
         if all_hooks_failed {
-            planned.push(skipped_target(
+            planned_skills.push(skipped_target(
                 consumers,
                 "skill",
                 Some(&path),
                 "skipped because hooks target has a conflict or error".to_owned(),
             ));
         } else {
-            planned.push(plan_skill_file_install(
-                install_port,
-                consumers,
-                &path,
-                opts.force,
-            ));
+            let st = plan_skill_file_install(install_port, consumers, &path, opts.force);
+            if matches!(
+                st.action.outcome,
+                ActionOutcome::Conflict | ActionOutcome::Failed
+            ) {
+                for h in &st.action.harnesses {
+                    harness_skill_failed.insert(*h);
+                }
+            }
+            planned_skills.push(st);
         }
     }
+
+    // H13 symmetric preflight: if a harness's skill target failed/conflicted,
+    // suppress mutating its hooks target so it is never left half-installed.
+    let final_hooks: Vec<PlannedTarget> = hook_targets
+        .into_iter()
+        .map(|ht| {
+            if ht.execution.is_some() && harness_skill_failed.contains(ht.action.harness) {
+                skipped_target(
+                    ht.action.harnesses,
+                    ht.action.target,
+                    ht.action.path.as_deref().map(Path::new),
+                    "skipped because skill target has a conflict or error".to_owned(),
+                )
+            } else {
+                ht
+            }
+        })
+        .collect();
+
+    let mut planned = planned_skills;
     planned.extend(extra_skill_targets);
-    planned.extend(hook_targets);
+    planned.extend(final_hooks);
 
     SkillPlan {
         operation: "install",
@@ -1117,7 +1284,7 @@ pub fn plan_install(
     }
 }
 
-/// Build one immutable per-destination plan for `brot skill uninstall` (`H4`, `H5`, `H7`).
+/// Build one immutable per-destination plan for `brot skill uninstall` (`H4`, `H5`, `H7`, `H13`).
 #[must_use]
 pub fn plan_uninstall(
     install_port: &dyn SkillInstallPort,
@@ -1129,8 +1296,8 @@ pub fn plan_uninstall(
     let scope = if opts.project { "project" } else { "user" };
     let mut next_steps = Vec::new();
 
-    // Inspect ALL 5 harnesses so filtered uninstall knows whether unselected
-    // harnesses still rely on a shared skill stub (`H7`).
+    // Inspect ALL managed harnesses so filtered uninstall knows whether
+    // unselected harnesses share a skill stub (`H7`).
     let all_inspections: Vec<(Harness, HarnessInspection)> = MANAGED_HARNESSES
         .iter()
         .copied()
@@ -1140,6 +1307,7 @@ pub fn plan_uninstall(
     let mut skill_consumers: BTreeMap<PathBuf, Vec<&'static str>> = BTreeMap::new();
     let mut extra_skill_targets: Vec<PlannedTarget> = Vec::new();
     let mut hook_targets: Vec<PlannedTarget> = Vec::new();
+    let mut harness_hook_failed: BTreeSet<&'static str> = BTreeSet::new();
 
     for harness in &selected {
         let Some((_, insp)) = all_inspections.iter().find(|(h, _)| h == harness) else {
@@ -1147,10 +1315,14 @@ pub fn plan_uninstall(
         };
         let slug = harness.as_str();
 
-        if let Some(plugin) = &insp.plugin_source {
+        if let Some(plugin) = insp
+            .plugin_covers_hooks
+            .as_ref()
+            .or(insp.plugin_covers_skill.as_ref())
+        {
             push_unique(
                 &mut next_steps,
-                native_plugin_uninstall_hint(*harness, plugin),
+                native_plugin_uninstall_hint(*harness, plugin.id.as_deref(), &plugin.display),
             );
         }
 
@@ -1180,46 +1352,133 @@ pub fn plan_uninstall(
                 "skipped (--skill-only)".to_owned(),
             ));
         } else {
-            hook_targets.push(plan_harness_hook_uninstall(
-                install_port,
-                *harness,
-                insp,
-                opts.project,
-            ));
+            let ht = plan_harness_hook_uninstall(install_port, *harness, insp, opts.project);
+            if matches!(
+                ht.action.outcome,
+                ActionOutcome::Conflict | ActionOutcome::Failed
+            ) {
+                harness_hook_failed.insert(slug);
+            }
+            hook_targets.push(ht);
         }
     }
 
-    let mut planned: Vec<PlannedTarget> = Vec::new();
+    let mut planned_skills: Vec<PlannedTarget> = Vec::new();
+    let mut harness_skill_failed: BTreeSet<&'static str> = BTreeSet::new();
+
+    for t in &extra_skill_targets {
+        if matches!(
+            t.action.outcome,
+            ActionOutcome::Conflict | ActionOutcome::Failed
+        ) {
+            for h in &t.action.harnesses {
+                harness_skill_failed.insert(*h);
+            }
+        }
+    }
+
+    let shared_path = install_port.shared_skill_path(opts.project);
+
     for (path, consumers) in skill_consumers {
-        // H7: On a filtered uninstall, keep shared skill stubs if any
-        // unselected harness still relies on them.
-        if filtered {
-            let remaining: Vec<&'static str> = all_inspections
+        // H13 symmetric preflight on uninstall: if every consumer of this skill
+        // path failed its hooks preflight, do not delete the skill either.
+        let all_hooks_failed =
+            !consumers.is_empty() && consumers.iter().all(|h| harness_hook_failed.contains(h));
+        if all_hooks_failed {
+            planned_skills.push(skipped_target(
+                consumers,
+                "skill",
+                Some(&path),
+                "skipped because hooks target has a conflict or error".to_owned(),
+            ));
+            continue;
+        }
+
+        // H7: On a filtered uninstall of an existing CLI-managed shared stub,
+        // keep it whenever any unselected sharing harness relies on it OR when
+        // ownership is ambiguous (none of the selected harnesses have detected
+        // dirs/hooks while other unselected harnesses share this path).
+        let existing_stub_managed = matches!(
+            classify_skill_stub(&install_port.read_file(&path)),
+            ItemStatus::Current | ItemStatus::Outdated
+        );
+        if filtered && existing_stub_managed {
+            let unselected_sharing: Vec<&(Harness, HarnessInspection)> = all_inspections
                 .iter()
                 .filter(|(h, insp)| {
                     !selected.contains(h)
                         && insp.paths.skill_path.as_deref() == Some(path.as_path())
-                        && harness_relies_on_shared_skill(*h, insp)
                 })
-                .map(|(h, _)| h.as_str())
                 .collect();
-            if !remaining.is_empty() {
-                planned.push(skipped_target(
-                    consumers,
-                    "skill",
-                    Some(&path),
-                    format!(
-                        "kept because shared skill is still used by: {} (omit --harness to uninstall all)",
-                        remaining.join(", ")
-                    ),
-                ));
-                continue;
+            if !unselected_sharing.is_empty() {
+                let remaining: Vec<&'static str> = unselected_sharing
+                    .iter()
+                    .filter(|(h, insp)| harness_relies_on_shared_skill(*h, insp))
+                    .map(|(h, _)| h.as_str())
+                    .collect();
+                if !remaining.is_empty() {
+                    planned_skills.push(skipped_target(
+                        consumers,
+                        "skill",
+                        Some(&path),
+                        format!(
+                            "kept because shared skill is still used by: {} (omit --harness to uninstall all)",
+                            remaining.join(", ")
+                        ),
+                    ));
+                    continue;
+                }
+                let is_shared_stub = shared_path.as_deref() == Some(path.as_path());
+                let selected_has_evidence = selected.iter().any(|h| {
+                    all_inspections
+                        .iter()
+                        .find(|(ih, _)| ih == h)
+                        .is_some_and(|(_, insp)| harness_relies_on_shared_skill(*h, insp))
+                });
+                if is_shared_stub && !selected_has_evidence {
+                    planned_skills.push(skipped_target(
+                        consumers,
+                        "skill",
+                        Some(&path),
+                        "kept because shared skill ownership is ambiguous (none of the selected harness(es) are detected; omit --harness to remove the shared stub)".to_owned(),
+                    ));
+                    continue;
+                }
             }
         }
-        planned.push(plan_skill_file_uninstall(install_port, consumers, &path));
+        let st = plan_skill_file_uninstall(install_port, consumers, &path);
+        if matches!(
+            st.action.outcome,
+            ActionOutcome::Conflict | ActionOutcome::Failed
+        ) {
+            for h in &st.action.harnesses {
+                harness_skill_failed.insert(*h);
+            }
+        }
+        planned_skills.push(st);
     }
+
+    // H13 symmetric preflight on uninstall: suppress hook mutations when the
+    // harness's skill target failed/conflicted.
+    let final_hooks: Vec<PlannedTarget> = hook_targets
+        .into_iter()
+        .map(|ht| {
+            if ht.execution.is_some() && harness_skill_failed.contains(ht.action.harness) {
+                skipped_target(
+                    ht.action.harnesses,
+                    ht.action.target,
+                    ht.action.path.as_deref().map(Path::new),
+                    "skipped because skill target has a conflict or error".to_owned(),
+                )
+            } else {
+                ht
+            }
+        })
+        .collect();
+
+    let mut planned = planned_skills;
     planned.extend(extra_skill_targets);
-    planned.extend(hook_targets);
+    planned.extend(final_hooks);
 
     SkillPlan {
         operation: "uninstall",
@@ -1229,14 +1488,13 @@ pub fn plan_uninstall(
     }
 }
 
-/// Whether an unselected harness still depends on the shared `SKILL.md` (`H7`).
+/// Whether a harness has concrete evidence (detected directory or hooks) of
+/// relying on the shared `SKILL.md` (`H7`).
 fn harness_relies_on_shared_skill(harness: Harness, insp: &HarnessInspection) -> bool {
-    // If a marketplace plugin covers this harness, it carries its own skill
-    // (except OpenCode, whose JS hook file ships no skill).
-    let plugin_ships_skill = insp.plugin_source.is_some() && harness != Harness::OpenCode;
-    if plugin_ships_skill {
+    if insp.plugin_covers_skill.is_some() {
         return false;
     }
+    let _ = harness;
     insp.status.detected
         || matches!(
             insp.status.hook_status,
@@ -1468,21 +1726,21 @@ fn plan_harness_hook_install(
         return error_target(vec![slug], "hooks", Some(path), ErrorCode::Io, msg, None);
     }
     if let Some(blocker) = &insp.external_hook_blocker {
-        if blocker.contains("uncertain") {
-            return conflict_target(
+        return match blocker {
+            ExternalHookBlocker::Uncertain(msg) => conflict_target(
                 vec![slug],
                 "hooks",
                 insp.paths.hook_path.as_deref(),
-                blocker.clone(),
+                msg.clone(),
                 Some("run 'brot doctor' to inspect existing hook files".to_owned()),
-            );
-        }
-        return skipped_target(
-            vec![slug],
-            "hooks",
-            insp.paths.hook_path.as_deref(),
-            blocker.clone(),
-        );
+            ),
+            ExternalHookBlocker::Confirmed(msg) => skipped_target(
+                vec![slug],
+                "hooks",
+                insp.paths.hook_path.as_deref(),
+                msg.clone(),
+            ),
+        };
     }
 
     match harness {
@@ -1498,6 +1756,34 @@ fn plan_harness_hook_install(
                     path: None,
                     outcome: ActionOutcome::ManualRequired,
                     detail: "Muse requires a native verified plugin for hooks (managed_hooks_path is not edited)".to_owned(),
+                    error_code: None,
+                    requires_consent: false,
+                },
+                error_code: None,
+                error_hint: None,
+                execution: None,
+            }
+        }
+        Harness::Borg1 => {
+            if insp.status.hook_status == ItemStatus::Current {
+                return unchanged_target(
+                    vec![slug],
+                    "hooks",
+                    None,
+                    "Borg One hooks are already declared in config.toml".to_owned(),
+                );
+            }
+            for step in borg1_manual_hook_steps() {
+                push_unique(next_steps, step);
+            }
+            PlannedTarget {
+                action: SkillAction {
+                    harness: slug,
+                    harnesses: vec![slug],
+                    target: "hooks",
+                    path: None,
+                    outcome: ActionOutcome::ManualRequired,
+                    detail: "Borg One hooks live in config.toml (TOML config is not edited automatically)".to_owned(),
                     error_code: None,
                     requires_consent: false,
                 },
@@ -1793,22 +2079,55 @@ fn plan_harness_hook_uninstall(
 ) -> PlannedTarget {
     let slug = harness.as_str();
     match harness {
-        Harness::Muse => PlannedTarget {
+        Harness::Muse => {
+            let has_plugin = insp.plugin_covers_hooks.is_some();
+            let pid = bare_plugin_id(
+                insp.plugin_covers_hooks
+                    .as_ref()
+                    .and_then(|p| p.id.as_deref())
+                    .unwrap_or("brot"),
+            );
+            PlannedTarget {
+                action: SkillAction {
+                    harness: slug,
+                    harnesses: vec![slug],
+                    target: "hooks",
+                    path: None,
+                    outcome: if has_plugin {
+                        ActionOutcome::ManualRequired
+                    } else {
+                        ActionOutcome::Unchanged
+                    },
+                    detail: if has_plugin {
+                        format!(
+                            "Muse hooks are plugin-managed; run 'muse plugins remove {pid}' if desired"
+                        )
+                    } else {
+                        "no direct Muse hooks installed".to_owned()
+                    },
+                    error_code: None,
+                    requires_consent: false,
+                },
+                error_code: None,
+                error_hint: None,
+                execution: None,
+            }
+        }
+        Harness::Borg1 => PlannedTarget {
             action: SkillAction {
                 harness: slug,
                 harnesses: vec![slug],
                 target: "hooks",
                 path: None,
-                outcome: if insp.plugin_source.is_some() {
+                outcome: if insp.status.hook_status == ItemStatus::Current {
                     ActionOutcome::ManualRequired
                 } else {
                     ActionOutcome::Unchanged
                 },
-                detail: if insp.plugin_source.is_some() {
-                    "Muse hooks are plugin-managed; run 'muse plugins remove brot' if desired"
-                        .to_owned()
+                detail: if insp.status.hook_status == ItemStatus::Current {
+                    "Borg One hooks live in config.toml; remove brot [[hooks.*]] entries manually if desired".to_owned()
                 } else {
-                    "no direct Muse hooks installed".to_owned()
+                    "no Borg One hooks managed by CLI".to_owned()
                 },
                 error_code: None,
                 requires_consent: false,
@@ -2053,12 +2372,26 @@ pub fn execute_plan(
                 expected,
                 content,
                 is_settings_json,
-            } => install_port.commit_write(path, expected, content, *is_settings_json),
-            ExecutionSpec::Remove { path, expected } => install_port.commit_remove(path, expected),
+            } => install_port.commit_write(path, expected, content, *is_settings_json, signals),
+            ExecutionSpec::Remove { path, expected } => {
+                install_port.commit_remove(path, expected, signals)
+            }
         };
 
         match res {
             Ok(()) => actions.push(target.action),
+            Err(err)
+                if matches!(
+                    err.code,
+                    ErrorCode::Interrupted | ErrorCode::Terminated | ErrorCode::HangUp
+                ) =>
+            {
+                interrupted = Some(err.code);
+                let mut skipped = target.action;
+                skipped.outcome = ActionOutcome::Skipped;
+                skipped.detail = "skipped (interrupted by signal)".to_owned();
+                actions.push(skipped);
+            }
             Err(err) => {
                 let mut failed = target.action;
                 failed.outcome = if matches!(
@@ -2075,6 +2408,11 @@ pub fn execute_plan(
                 actions.push(failed);
             }
         }
+    }
+
+    // H14: preserve signal precedence if a signal arrived during the final commit.
+    if interrupted.is_none() {
+        interrupted = signals.pending();
     }
 
     SkillMutationReport {
@@ -2222,27 +2560,48 @@ fn muse_plugin_install_steps() -> Vec<String> {
     ]
 }
 
-/// Native plugin removal hints using verified harness CLI verbs (`M8`).
-fn native_plugin_uninstall_hint(harness: Harness, plugin: &str) -> String {
+fn borg1_manual_hook_steps() -> Vec<String> {
+    vec![
+        "Borg One: merge plugins/brot/hooks/borg1-hooks.toml from smorinlabs/bitrot-sanitation-skill into ~/.borg1/config.toml (or <repo>/.borg1/config.toml + 'borg1 trust allow')".to_owned(),
+    ]
+}
+
+fn bare_plugin_id(plugin_id: &str) -> &str {
+    plugin_id.split('@').next().unwrap_or(plugin_id)
+}
+
+/// Native plugin removal hints using verified harness CLI verbs and the actual
+/// discovered plugin ID (`M8`).
+fn native_plugin_uninstall_hint(
+    harness: Harness,
+    plugin_id: Option<&str>,
+    display: &str,
+) -> String {
+    let full_id = plugin_id.unwrap_or("brot@bitrot-sanitation-skill");
+    let bare = bare_plugin_id(plugin_id.unwrap_or("brot"));
     match harness {
         Harness::ClaudeCode => format!(
-            "Claude Code plugin ({plugin}) is optional to remove separately: run 'claude plugin uninstall brot@bitrot-sanitation-skill'"
+            "Claude Code plugin ({display}) is optional to remove separately: run 'claude plugin uninstall {full_id}'"
         ),
         Harness::Codex => format!(
-            "Codex plugin ({plugin}) is optional to remove separately: run 'codex plugin remove brot@bitrot-sanitation-skill'"
+            "Codex plugin ({display}) is optional to remove separately: run 'codex plugin remove {full_id}'"
         ),
         Harness::Muse => format!(
-            "Muse plugin ({plugin}) is optional to remove separately: run 'muse plugins remove brot'"
+            "Muse plugin ({display}) is optional to remove separately: run 'muse plugins remove {bare}'"
         ),
         Harness::Antigravity => format!(
-            "Antigravity plugin ({plugin}) is optional to remove separately: run 'agy plugin uninstall brot'"
+            "Antigravity plugin ({display}) is optional to remove separately: run 'agy plugin uninstall {bare}'"
         ),
         Harness::OpenCode => {
             format!(
-                "OpenCode external plugin ({plugin}): remove the symlink/file manually if desired"
+                "OpenCode external plugin ({display}): remove the symlink/file or opencode.json entry manually if desired"
             )
         }
-        Harness::Other => format!("plugin ({plugin}): uninstall via harness"),
+        Harness::Borg1 => {
+            "Borg One hooks live in ~/.borg1/config.toml; remove brot [[hooks.*]] entries manually if desired"
+                .to_owned()
+        }
+        Harness::Other => format!("plugin ({display}): uninstall via harness"),
     }
 }
 
@@ -2394,6 +2753,8 @@ mod tests {
                 reason: None,
                 sources: vec![HookSource {
                     path: "/home/.claude/plugins/cache/brot/hooks/hooks.json".to_owned(),
+                    raw_path: PathBuf::from("/home/.claude/plugins/cache/brot/hooks/hooks.json"),
+                    scope: SourceScope::User,
                     plugin: Some("brot".to_owned()),
                     version: Some("0.4.0".to_owned()),
                     events: vec!["session-start".to_owned()],
@@ -2413,6 +2774,8 @@ mod tests {
                 reason: None,
                 sources: vec![HookSource {
                     path: "/home/.codex/config.toml".to_owned(),
+                    raw_path: PathBuf::from("/home/.codex/config.toml"),
+                    scope: SourceScope::User,
                     plugin: None,
                     version: None,
                     events: vec!["session-start".to_owned()],
@@ -2542,14 +2905,14 @@ mod tests {
                 .is_some()
         );
 
-        // Verify native uninstall hints use valid Muse/Antigravity verbs (M8).
+        // Verify native uninstall hints use valid Muse/Antigravity verbs and actual plugin IDs (M8).
         assert!(
-            native_plugin_uninstall_hint(Harness::Muse, "brot")
-                .contains("muse plugins remove brot")
+            native_plugin_uninstall_hint(Harness::Muse, Some("brother"), "brother")
+                .contains("muse plugins remove brother")
         );
         assert!(
-            native_plugin_uninstall_hint(Harness::Antigravity, "brot")
-                .contains("agy plugin uninstall brot")
+            native_plugin_uninstall_hint(Harness::Antigravity, Some("special"), "special")
+                .contains("agy plugin uninstall special")
         );
         // Verify malformed hooks block exclusive skill install for that harness (H13).
         let fake2 = FakeSkillInstall::with_detected(&[Harness::ClaudeCode]);
@@ -2562,6 +2925,164 @@ mod tests {
                 .file_text("/home/.claude/skills/brot/SKILL.md")
                 .is_none()
         );
+        // Verify symmetric preflight: foreign Claude skill blocks hooks install (H13).
+        let fake3 = FakeSkillInstall::with_detected(&[Harness::ClaudeCode]);
+        fake3.seed_file("/home/.claude/skills/brot/SKILL.md", "# foreign\n");
+        let r3 = execute_plan(
+            plan_install(&fake3, &fake3, &InstallOptions::default()),
+            &fake3,
+            &sig,
+        );
+        assert!(matches!(r3.exit_decision(), ExitDecision::SingleFailure(_)));
+        assert!(fake3.file_text("/home/.claude/settings.json").is_none());
+
+        // Verify NEW-H1: renamed external OpenCode plugin skips duplicate brot.js while installing skill.
+        let fake4 = FakeSkillInstall::with_detected(&[Harness::OpenCode]);
+        fake4.seed_hook_config(
+            Harness::OpenCode,
+            HookConfig {
+                declaration: Declaration::Declared,
+                reason: None,
+                sources: vec![HookSource {
+                    path: "/home/.config/opencode/plugins/renamed.js".to_owned(),
+                    raw_path: PathBuf::from("/home/.config/opencode/plugins/renamed.js"),
+                    scope: SourceScope::User,
+                    plugin: Some("renamed".to_owned()),
+                    version: None,
+                    events: Vec::new(),
+                    trust: Trust::NotApplicable,
+                    trust_reason: "OpenCode loads plugins".to_owned(),
+                }],
+                read: Vec::new(),
+                plugin_files_read: 1,
+                hooks_disabled: None,
+            },
+        );
+        let r4 = execute_plan(
+            plan_install(
+                &fake4,
+                &fake4,
+                &InstallOptions {
+                    harnesses: vec![Harness::OpenCode],
+                    ..Default::default()
+                },
+            ),
+            &fake4,
+            &sig,
+        );
+        assert_eq!(r4.exit_decision(), ExitDecision::Success);
+        assert!(
+            fake4
+                .file_text("/home/.agents/skills/brot/SKILL.md")
+                .is_some(),
+            "missing skill must still be installed"
+        );
+        assert!(
+            fake4
+                .file_text("/home/.config/opencode/plugins/brot.js")
+                .is_none(),
+            "renamed external OpenCode plugin must prevent duplicate brot.js (NEW-H1)"
+        );
+
+        // Verify NEW-M3: unreadable legacy OpenCode skill returns failure instead of silent skip.
+        let fake5 = FakeSkillInstall::with_detected(&[Harness::OpenCode]);
+        fake5.seed_unreadable(
+            "/home/.config/opencode/skills/brot/SKILL.md",
+            "dangling symlink",
+        );
+        let r5 = execute_plan(
+            plan_install(
+                &fake5,
+                &fake5,
+                &InstallOptions {
+                    harnesses: vec![Harness::OpenCode],
+                    skill_only: true,
+                    ..Default::default()
+                },
+            ),
+            &fake5,
+            &sig,
+        );
+        assert!(matches!(r5.exit_decision(), ExitDecision::SingleFailure(_)));
+
+        // Verify H7: empty home + filtered Muse uninstall preserves shared stub installed for Codex.
+        let fake6 = FakeSkillInstall::with_detected(&[]);
+        fake6.seed_file("/home/.agents/skills/brot/SKILL.md", THIN_STUB_CLI_MD);
+        let r6 = execute_plan(
+            plan_uninstall(
+                &fake6,
+                &fake6,
+                &UninstallOptions {
+                    harnesses: vec![Harness::Muse],
+                    ..Default::default()
+                },
+            ),
+            &fake6,
+            &sig,
+        );
+        assert_eq!(r6.exit_decision(), ExitDecision::Success);
+        assert!(
+            fake6
+                .file_text("/home/.agents/skills/brot/SKILL.md")
+                .is_some(),
+            "ambiguous filtered uninstall in empty home must keep shared stub (H7)"
+        );
+
+        // Verify H12: mixed-code zero-success failure routes to SingleFailure (stderr envelope).
+        let fake7 = FakeSkillInstall::with_detected(&[Harness::ClaudeCode, Harness::Codex]);
+        fake7.seed_file("/home/.claude/skills/brot/SKILL.md", "# foreign\n");
+        fake7.seed_unreadable("/home/.agents/skills/brot/SKILL.md", "is a directory");
+        let r7 = execute_plan(
+            plan_install(
+                &fake7,
+                &fake7,
+                &InstallOptions {
+                    skill_only: true,
+                    ..Default::default()
+                },
+            ),
+            &fake7,
+            &sig,
+        );
+        assert!(matches!(r7.exit_decision(), ExitDecision::SingleFailure(_)));
+
+        // Verify NEW-L1: directory named `uncertain` does not misclassify confirmed external hook as conflict.
+        let fake8 = FakeSkillInstall::with_detected(&[Harness::Codex]);
+        fake8.seed_hook_config(
+            Harness::Codex,
+            HookConfig {
+                declaration: Declaration::Declared,
+                reason: None,
+                sources: vec![HookSource {
+                    path: "/tmp/uncertain/.codex/config.toml".to_owned(),
+                    raw_path: PathBuf::from("/tmp/uncertain/.codex/config.toml"),
+                    scope: SourceScope::User,
+                    plugin: None,
+                    version: None,
+                    events: vec!["session-start".to_owned()],
+                    trust: Trust::NotTrusted,
+                    trust_reason: "untrusted".to_owned(),
+                }],
+                read: Vec::new(),
+                plugin_files_read: 0,
+                hooks_disabled: None,
+            },
+        );
+        let r8 = execute_plan(
+            plan_install(
+                &fake8,
+                &fake8,
+                &InstallOptions {
+                    harnesses: vec![Harness::Codex],
+                    ..Default::default()
+                },
+            ),
+            &fake8,
+            &sig,
+        );
+        assert_eq!(r8.exit_decision(), ExitDecision::Success);
+        assert!(fake8.file_text("/home/.codex/hooks.json").is_none());
+
         let _ = CLAUDE_HOOKS_JSON;
     }
 }

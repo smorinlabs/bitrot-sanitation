@@ -318,6 +318,8 @@ struct Index<'t> {
     quarantined: HashSet<i64>,
     /// Objects with a `held` Git backup ref.
     held_backup_refs: HashSet<i64>,
+    /// Objects with `close_verified = 'unverified'` (never pruned before verification).
+    unverified_closes: HashSet<i64>,
     /// Objects with a `clean_claims` row, as the claimed object or leader.
     claimed: HashSet<i64>,
     /// `dst -> srcs` of `depends_on` links.
@@ -341,6 +343,7 @@ impl<'t> Index<'t> {
             last: HashMap::new(),
             quarantined: HashSet::new(),
             held_backup_refs: HashSet::new(),
+            unverified_closes: HashSet::new(),
             claimed: HashSet::new(),
             depended_on_by: HashMap::new(),
             depends_on: HashMap::new(),
@@ -351,6 +354,9 @@ impl<'t> Index<'t> {
             *visits += 1;
             if let Some(id) = int(o, "id") {
                 ix.objects.push((id, text(o, "status")));
+                if text(o, "close_verified") == Some("unverified") {
+                    ix.unverified_closes.insert(id);
+                }
             }
         }
         for a in rows_of(tables, "action_log") {
@@ -476,6 +482,9 @@ pub fn prune_plan_counted(tables: &Tables, cutoff: &str, visits: &mut usize) -> 
         if !matches!(status, Some("cleaned" | "gone")) {
             continue;
         }
+        if ix.unverified_closes.contains(&id) {
+            continue;
+        }
         if ix.last.get(&id).is_none_or(|ts| *ts >= cutoff) {
             continue;
         }
@@ -558,7 +567,8 @@ pub fn delete_plan(
         let same = before.get(&id.0) == after.get(&id.0);
         // Unchanged rows mean unchanged status, actions, and quarantine;
         // the cutoff check is repeated only as a guard.
-        let qualifies = ix.last.get(&id.0).is_some_and(|ts| *ts < cutoff);
+        let qualifies = ix.last.get(&id.0).is_some_and(|ts| *ts < cutoff)
+            && !ix.unverified_closes.contains(&id.0);
         if same && qualifies && after.contains_key(&id.0) {
             set.insert(id.0);
         } else {

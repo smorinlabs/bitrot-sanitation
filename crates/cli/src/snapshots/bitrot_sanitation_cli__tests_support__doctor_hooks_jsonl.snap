@@ -134,6 +134,20 @@ expression: lines
     "sources": []
   },
   {
+    "advice": [
+      "install the brot plugin for Borg One, which declares the hooks (docs/hook-contract.md §2); brot never writes Borg One's configuration"
+    ],
+    "declaration": "not-declared",
+    "declaration_reason": "no configuration",
+    "errors": 0,
+    "events": 0,
+    "firing": false,
+    "harness": "borg1",
+    "kind": "hooks",
+    "read": [],
+    "sources": []
+  },
+  {
     "harness": "claude-code",
     "hook_events": 2,
     "kind": "attribution",
@@ -169,11 +183,18 @@ expression: lines
     "verdict": "no-hook-events"
   },
   {
+    "harness": "borg1",
+    "hook_events": 0,
+    "kind": "attribution",
+    "resolved": 0,
+    "verdict": "no-hook-events"
+  },
+  {
     "attribution": {
       "note": "an unattributed registration names no session, so it cannot be assigned to a harness",
       "since": "2026-11-05T09:00:00.019Z",
       "unattributed": 1,
-      "unattributed_causes": "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)",
+      "unattributed_causes": "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID, BORG1_SESSION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)",
       "window": "7d"
     },
     "changes": 2,
@@ -201,6 +222,13 @@ expression: lines
       "since": "2026-11-11T09:00:00.019Z",
       "window": "24h"
     },
-    "kind": "summary"
+    "kind": "summary",
+    "reconcile": {
+      "bypasses": 0,
+      "due_unverified_closes": 0,
+      "open_objects": 5,
+      "past_sla": 0,
+      "unverified_closes": 0
+    }
   }
 ]

@@ -14,11 +14,11 @@ use super::{
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     Action, ActionId, ActionRow, BackupRefId, BackupRefRow, BackupRefState, BlockerId, BlockerKind,
-    BlockerRow, BlockerState, CLAIM_PRIOR_STATUSES, ClaimRow, Harness, HookEventRow, Liveness,
-    NewBackupRef, NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands, ObjectId,
-    ObjectLinkRow, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState,
-    QuarantineSummary, RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow,
-    SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
+    BlockerRow, BlockerState, CLAIM_PRIOR_STATUSES, ClaimRow, CloseMetadata, Harness, HookEventRow,
+    Liveness, NewBackupRef, NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands,
+    ObjectId, ObjectLinkRow, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow,
+    QuarantineState, QuarantineSummary, RegistrationId, RegistrationRow, SessionEnd, SessionId,
+    SessionLinkRow, SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -44,6 +44,8 @@ struct State {
     link_times: std::collections::BTreeMap<(SessionId, SessionId, String), String>,
     /// `id_floor.<table>` (see [`crate::dbio::ID_FLOOR_PREFIX`]).
     floors: std::collections::BTreeMap<String, i64>,
+    /// Arbitrary `meta` key-value pairs (for example reconcile throttle timestamps).
+    meta: std::collections::BTreeMap<String, String>,
     /// How many times the whole action log was read (`actions(None)`),
     /// shared by every copy of this state (P09-T06).
     whole_log_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -535,6 +537,18 @@ impl StoreRead for State {
 
         Ok(summary)
     }
+
+    fn meta_get(&self, key: &str) -> StoreResult<Option<String>> {
+        if key == "machine_id" {
+            return Ok(Some(self.machine_id.clone()));
+        }
+        if let Some(table) = key.strip_prefix(crate::dbio::ID_FLOOR_PREFIX)
+            && crate::dbio::ID_TABLES.contains(&table)
+        {
+            return Ok(self.floors.get(table).map(i64::to_string));
+        }
+        Ok(self.meta.get(key).cloned())
+    }
 }
 
 impl StoreTx for State {
@@ -567,6 +581,7 @@ impl StoreTx for State {
             created_at: o.now.clone(),
             updated_at: o.now.clone(),
             commands: ObjectCommands::default(),
+            close: CloseMetadata::NONE,
         });
         Ok(id)
     }
@@ -582,6 +597,36 @@ impl StoreTx for State {
         o.needs_validation = u.needs_validation;
         o.status_checked_at.clone_from(&u.checked_at);
         o.updated_at.clone_from(&u.now);
+        Ok(())
+    }
+
+    fn set_close_metadata(&mut self, id: ObjectId, close: &CloseMetadata) -> StoreResult<()> {
+        let o = self
+            .objects
+            .iter_mut()
+            .find(|o| o.id == id)
+            .ok_or_else(|| constraint(format!("no object {id}")))?;
+        o.close = close.clone();
+        Ok(())
+    }
+
+    fn meta_set(&mut self, key: &str, value: &str) -> StoreResult<()> {
+        if key == "machine_id" {
+            self.machine_id = value.to_owned();
+            return Ok(());
+        }
+        if let Some(table) = key.strip_prefix(crate::dbio::ID_FLOOR_PREFIX)
+            && crate::dbio::ID_TABLES.contains(&table)
+        {
+            let floor = value
+                .parse::<i64>()
+                .ok()
+                .filter(|&v| v >= 0)
+                .ok_or_else(|| constraint(format!("invalid id floor value '{value}' for {key}")))?;
+            self.floors.insert(table.to_owned(), floor);
+            return Ok(());
+        }
+        self.meta.insert(key.to_owned(), value.to_owned());
         Ok(())
     }
 

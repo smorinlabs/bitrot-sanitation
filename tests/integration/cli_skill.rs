@@ -171,8 +171,8 @@ fn skill_view_is_strictly_read_only_on_wal_db_and_rejects_version_only_db() {
     let db_path = tmp.join("db/brot.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
 
-    // Initialize a real DB via `brot doctor --fix`, then open a writer with WAL
-    // frames held uncheckpointed by an active reader transaction.
+    // Initialize a real DB via `brot doctor --fix`, then keep a writer open with
+    // uncheckpointed WAL frames (`NEW-L2`: writer stays open so WAL is guaranteed non-empty).
     brot_in(&tmp, &tmp)
         .args(["doctor", "--fix"])
         .assert()
@@ -189,11 +189,14 @@ fn skill_view_is_strictly_read_only_on_wal_db_and_rejects_version_only_db() {
             [],
         )
         .unwrap();
-    drop(writer);
 
     let wal_path = tmp.join("db/brot.db-wal");
     let db_bytes_before = fs::read(&db_path).unwrap();
-    let wal_len_before = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    let wal_bytes_before = fs::read(&wal_path).expect("expected non-empty -wal file");
+    assert!(
+        !wal_bytes_before.is_empty(),
+        "WAL file must hold pending frames before brot skill view"
+    );
 
     let doc: Value = serde_json::from_slice(
         &brot_in(&tmp, &tmp)
@@ -206,17 +209,37 @@ fn skill_view_is_strictly_read_only_on_wal_db_and_rejects_version_only_db() {
     .unwrap();
     assert_eq!(doc["environment"]["db_status"], "ready");
 
-    // Main DB bytes and pending WAL frames must NOT have been checkpointed/modified.
+    // Main DB bytes and pending WAL frames must remain byte-for-byte identical.
     assert_eq!(
         fs::read(&db_path).unwrap(),
         db_bytes_before,
         "brot skill view must not checkpoint or mutate brot.db"
     );
-    let wal_len_after = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
     assert_eq!(
-        wal_len_after, wal_len_before,
+        fs::read(&wal_path).unwrap(),
+        wal_bytes_before,
         "brot skill view must not truncate/checkpoint -wal"
     );
+    drop(writer);
+
+    // H8: A database missing a core table (e.g. `blockers` dropped) must NOT report ready.
+    let missing_table_db = tmp.join("db/missing_blockers.db");
+    fs::copy(&db_path, &missing_table_db).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&missing_table_db).unwrap();
+        conn.execute("DROP TABLE blockers", []).unwrap();
+    }
+    let missing_doc: Value = serde_json::from_slice(
+        &brot_in(&tmp, &tmp)
+            .env("BROT_DB", &missing_table_db)
+            .args(["skill", "view", "-o", "json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(missing_doc["environment"]["db_status"], "unreadable");
 
     // Version-only SQLite DB (user_version == latest, zero tables) must NOT report ready (H8).
     let hollow_db = tmp.join("db/hollow.db");
@@ -1033,8 +1056,33 @@ fn plugin_scope_precedence_inline_codex_hooks_and_error_envelopes() {
     assert!(!repo.join(".claude/settings.json").exists());
     assert!(!repo.join(".claude/skills/brot/SKILL.md").exists());
 
-    // H11: Inline Codex config.toml [hooks] prevents duplicate hooks.json write.
+    // H11: Valid inline Codex config.toml [[hooks.SessionStart]] cleanly skips
+    // duplicate hooks.json creation (exit 0, outcome=skipped).
     fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::write(
+        home.join(".codex/config.toml"),
+        "[[hooks.SessionStart]]\nhooks = [{ type = \"command\", command = \"brot hook codex session-start\" }]\n",
+    )
+    .unwrap();
+    let inline_codex: Value = serde_json::from_slice(
+        &brot_in(&home, &home)
+            .args(["skill", "install", "--harness", "codex", "-o", "json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    let hook_act = inline_codex["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["target"] == "hooks")
+        .unwrap();
+    assert_eq!(hook_act["outcome"], "skipped", "{hook_act}");
+    assert!(!home.join(".codex/hooks.json").exists());
+
+    // H11: Malformed inline Codex config.toml [hooks] fails safely with BROT503 (exit 5).
     fs::write(
         home.join(".codex/config.toml"),
         "[hooks.session_start]\ncommand = \"brot hook codex session-start\"\n",
@@ -1377,4 +1425,576 @@ fn project_scope_and_version_capabilities_and_guide_runtime_workflow() {
         .assert()
         .success();
     assert!(scratch.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_confirm_h1_h2_h3_h7_h10_h11_h12_h13_new_findings_end_to_end() {
+    let tmp = crate::support::temp_dir("skill-codex-confirm-e2e");
+    let home = tmp.join("home");
+    let repo = tmp.join("repo");
+    let sub = repo.join("nested/sub");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(&sub).unwrap();
+
+    // H1: External CLAUDE_CONFIG_DIR pointing to a symlink refuses even with --force --yes.
+    let real_claude = tmp.join("real-claude");
+    let link_claude = tmp.join("link-claude");
+    fs::create_dir_all(&real_claude).unwrap();
+    symlink(&real_claude, &link_claude).unwrap();
+    brot_in(&home, &repo)
+        .env("CLAUDE_CONFIG_DIR", &link_claude)
+        .args([
+            "skill",
+            "install",
+            "--harness",
+            "claude-code",
+            "--force",
+            "--yes",
+        ])
+        .assert()
+        .code(5)
+        .stdout("");
+    assert!(!real_claude.join("settings.json").exists());
+    assert!(!real_claude.join("skills/brot/SKILL.md").exists());
+
+    // H2: Custom matcher on a canonical Claude brot hook is NOT owned (refused on install, preserved on uninstall).
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    let custom_matcher_settings = r#"{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Custom",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v brot >/dev/null 2>&1; then brot hook claude-code pre-tool-use; else printf '{}\\n'; fi"
+          }
+        ]
+      }
+    ]
+  }
+}"#;
+    fs::write(home.join(".claude/settings.json"), custom_matcher_settings).unwrap();
+    brot_in(&home, &repo)
+        .args(["skill", "install", "--harness", "claude-code"])
+        .assert()
+        .code(5)
+        .stdout("");
+    assert_eq!(
+        fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+        custom_matcher_settings
+    );
+    brot_in(&home, &repo)
+        .args([
+            "skill",
+            "uninstall",
+            "--harness",
+            "claude-code",
+            "--yes",
+            "--no-input",
+        ])
+        .assert()
+        .success();
+    let still_custom: Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(still_custom["hooks"]["PreToolUse"][0]["matcher"], "Custom");
+    fs::remove_file(home.join(".claude/settings.json")).unwrap();
+
+    // H3 + NEW-M1: Antigravity `$schema` + disabled-only `{"brot":{"enabled":false}}`
+    // survives install -> uninstall -> reinstall, while malformed nested groups fail BROT503.
+    fs::create_dir_all(home.join(".gemini/config")).unwrap();
+    fs::write(
+        home.join(".gemini/config/hooks.json"),
+        r#"{
+  "$schema": "https://example.invalid/hooks.schema.json",
+  "brot": {
+    "enabled": false
+  }
+}"#,
+    )
+    .unwrap();
+    brot_in(&home, &repo)
+        .args(["skill", "install", "--harness", "antigravity"])
+        .assert()
+        .success();
+    let agy_inst: Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        agy_inst["$schema"],
+        "https://example.invalid/hooks.schema.json"
+    );
+    assert_eq!(agy_inst["brot"]["enabled"], false);
+    assert!(agy_inst["brot"]["SessionStart"].is_array());
+
+    brot_in(&home, &repo)
+        .args([
+            "skill",
+            "uninstall",
+            "--harness",
+            "antigravity",
+            "--yes",
+            "--no-input",
+        ])
+        .assert()
+        .success();
+    let agy_uninst: Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        agy_uninst["$schema"],
+        "https://example.invalid/hooks.schema.json"
+    );
+    assert_eq!(agy_uninst["brot"]["enabled"], false);
+    assert!(agy_uninst["brot"].get("SessionStart").is_none());
+
+    // Reinstall preserves disabled state again.
+    brot_in(&home, &repo)
+        .args(["skill", "install", "--harness", "antigravity"])
+        .assert()
+        .success();
+    let agy_reinst: Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap())
+            .unwrap();
+    assert_eq!(agy_reinst["brot"]["enabled"], false);
+
+    // NEW-M1: Malformed nested Antigravity group (missing `"hooks"`) rejected with BROT503.
+    fs::write(
+        home.join(".gemini/config/hooks.json"),
+        r#"{"other":{"PreToolUse":[{"matcher":"Bash"}]}}"#,
+    )
+    .unwrap();
+    brot_in(&home, &repo)
+        .args(["skill", "install", "--harness", "antigravity"])
+        .assert()
+        .code(5)
+        .stdout("");
+    fs::remove_file(home.join(".gemini/config/hooks.json")).unwrap();
+
+    // H7: Empty home — `install --harness codex --skill-only` followed by `uninstall --harness muse --yes`
+    // must keep the shared stub because Muse is not detected; unfiltered uninstall removes it.
+    let empty_home = tmp.join("empty-home");
+    fs::create_dir_all(&empty_home).unwrap();
+    brot_in(&empty_home, &empty_home)
+        .args(["skill", "install", "--harness", "codex", "--skill-only"])
+        .assert()
+        .success();
+    assert!(empty_home.join(".agents/skills/brot/SKILL.md").exists());
+    brot_in(&empty_home, &empty_home)
+        .args([
+            "skill",
+            "uninstall",
+            "--harness",
+            "muse",
+            "--yes",
+            "--no-input",
+        ])
+        .assert()
+        .success();
+    assert!(
+        empty_home.join(".agents/skills/brot/SKILL.md").exists(),
+        "filtered uninstall for undetected Muse must not delete shared Codex stub"
+    );
+    brot_in(&empty_home, &empty_home)
+        .args(["skill", "uninstall", "--yes", "--no-input"])
+        .assert()
+        .success();
+    assert!(!empty_home.join(".agents/skills/brot/SKILL.md").exists());
+
+    // H10 + H11: Project-first Codex install updates live `skill view` AND prevents
+    // duplicate user-scope ~/.codex/hooks.json; project .codex/config.toml also prevents duplicate.
+    let proj_home = tmp.join("proj-home");
+    let proj_repo = tmp.join("proj-repo");
+    fs::create_dir_all(&proj_home).unwrap();
+    fs::create_dir_all(proj_repo.join(".git")).unwrap();
+    brot_in(&proj_home, &proj_repo)
+        .args(["skill", "install", "--project", "--harness", "codex"])
+        .assert()
+        .success();
+    assert!(proj_repo.join(".codex/hooks.json").exists());
+    let live_codex: Value = serde_json::from_slice(
+        &brot_in(&proj_home, &proj_repo)
+            .env("CODEX_THREAD_ID", "thread-1")
+            .args(["skill", "view", "-o", "json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert!(
+        live_codex["environment"]["hooks"]
+            .as_str()
+            .unwrap()
+            .starts_with("declared"),
+        "expected declared hooks for project Codex install, got {}",
+        live_codex["environment"]["hooks"]
+    );
+    brot_in(&proj_home, &proj_repo)
+        .args(["skill", "install", "--harness", "codex"])
+        .assert()
+        .success();
+    assert!(
+        !proj_home.join(".codex/hooks.json").exists(),
+        "user install must not create duplicate ~/.codex/hooks.json when project .codex/hooks.json exists"
+    );
+
+    // H11: Project .codex/config.toml inline hooks block duplicate project .codex/hooks.json.
+    fs::remove_file(proj_repo.join(".codex/hooks.json")).unwrap();
+    fs::write(
+        proj_repo.join(".codex/config.toml"),
+        "[[hooks.SessionStart]]\nhooks = [{ type = \"command\", command = \"brot hook codex session-start\" }]\n",
+    )
+    .unwrap();
+    brot_in(&proj_home, &proj_repo)
+        .args(["skill", "install", "--project", "--harness", "codex"])
+        .assert()
+        .success();
+    assert!(!proj_repo.join(".codex/hooks.json").exists());
+
+    // NEW-H2 + M8: Running FROM `$HOME` with enabled user Claude plugin (`special@my-mkt`)
+    // skips direct targets AND uninstall hint names `special@my-mkt`.
+    let home_plug = tmp.join("home-plug");
+    let plug_root = home_plug.join("plugins/special");
+    fs::create_dir_all(home_plug.join(".claude/plugins")).unwrap();
+    fs::create_dir_all(plug_root.join("hooks")).unwrap();
+    fs::write(
+        plug_root.join("hooks/hooks.json"),
+        bitrot_sanitation_core::skill::catalog::CLAUDE_HOOKS_JSON,
+    )
+    .unwrap();
+    fs::write(
+        home_plug.join(".claude/plugins/installed_plugins.json"),
+        serde_json::json!({
+            "version": 2,
+            "plugins": {
+                "special@my-mkt": [{
+                    "scope": "user",
+                    "installPath": plug_root.to_string_lossy(),
+                    "version": "1.0.0"
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        home_plug.join(".claude/settings.json"),
+        r#"{"enabledPlugins":{"special@my-mkt":true}}"#,
+    )
+    .unwrap();
+    brot_in(&home_plug, &home_plug)
+        .args(["skill", "install", "--harness", "claude-code"])
+        .assert()
+        .success();
+    assert!(!home_plug.join(".claude/skills/brot/SKILL.md").exists());
+    let uninst_hint: Value = serde_json::from_slice(
+        &brot_in(&home_plug, &home_plug)
+            .args([
+                "skill",
+                "uninstall",
+                "--harness",
+                "claude-code",
+                "--yes",
+                "--no-input",
+                "-o",
+                "json",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert!(
+        uninst_hint["next_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s.as_str().unwrap().contains("special@my-mkt")),
+        "expected actual plugin ID in uninstall next_steps: {uninst_hint}"
+    );
+
+    // NEW-H3: Running `--project` from nested `<repo>/nested/sub` discovers workspace
+    // Antigravity plugin at `<repo>/.agents/plugins/alt/hooks.json` and skips duplicate hooks.
+    fs::create_dir_all(repo.join(".agents/plugins/alt")).unwrap();
+    fs::write(
+        repo.join(".agents/plugins/alt/hooks.json"),
+        bitrot_sanitation_core::skill::catalog::ANTIGRAVITY_HOOKS_JSON,
+    )
+    .unwrap();
+    brot_in(&home, &sub)
+        .args(["skill", "install", "--project", "--harness", "antigravity"])
+        .assert()
+        .success();
+    assert!(
+        !repo.join(".agents/hooks.json").exists(),
+        "nested --project must discover workspace plugin at repo root"
+    );
+
+    // NEW-H1: Renamed OpenCode plugin `plugins/renamed.js` suppresses duplicate `brot.js`
+    // while STILL installing the shared skill.
+    let oc_home = tmp.join("oc-home");
+    fs::create_dir_all(oc_home.join(".config/opencode/plugins")).unwrap();
+    fs::write(
+        oc_home.join(".config/opencode/plugins/renamed.js"),
+        OPENCODE_BROT_JS_PLUGIN,
+    )
+    .unwrap();
+    brot_in(&oc_home, &oc_home)
+        .args(["skill", "install", "--harness", "opencode"])
+        .assert()
+        .success();
+    assert!(!oc_home.join(".config/opencode/plugins/brot.js").exists());
+    assert!(oc_home.join(".agents/skills/brot/SKILL.md").exists());
+
+    // NEW-M3: Dangling symlink at `~/.config/opencode/skills/brot/SKILL.md` fails (not exit 0).
+    let oc_broken = tmp.join("oc-broken");
+    fs::create_dir_all(oc_broken.join(".config/opencode/skills/brot")).unwrap();
+    symlink(
+        oc_broken.join("nonexistent-target.md"),
+        oc_broken.join(".config/opencode/skills/brot/SKILL.md"),
+    )
+    .unwrap();
+    brot_in(&oc_broken, &oc_broken)
+        .args(["skill", "install", "--harness", "opencode", "--skill-only"])
+        .assert()
+        .code(1)
+        .stdout("");
+
+    // NEW-L1: Valid Codex inline TOML under a directory literally named `uncertain` skips cleanly (exit 0).
+    let unc_dir = tmp.join("uncertain");
+    fs::create_dir_all(&unc_dir).unwrap();
+    fs::write(
+        unc_dir.join("config.toml"),
+        "[[hooks.SessionStart]]\nhooks = [{ type = \"command\", command = \"brot hook codex session-start\" }]\n",
+    )
+    .unwrap();
+    brot_in(&empty_home, &empty_home)
+        .env("CODEX_HOME", &unc_dir)
+        .args(["skill", "install", "--harness", "codex"])
+        .assert()
+        .success();
+    assert!(!unc_dir.join("hooks.json").exists());
+
+    // H12: Mixed-code zero-success batch (foreign Claude skill BROT503 + dir at Codex skill BROT101)
+    // emits EMPTY stdout and structured stderr across all 4 formats.
+    let mix_home = tmp.join("mix-home");
+    fs::create_dir_all(mix_home.join(".claude/skills/brot")).unwrap();
+    fs::write(
+        mix_home.join(".claude/skills/brot/SKILL.md"),
+        "# custom foreign skill\n",
+    )
+    .unwrap();
+    fs::create_dir_all(mix_home.join(".agents/skills/brot/SKILL.md")).unwrap();
+    for fmt in ["json", "jsonl", "name", "table"] {
+        let out = brot_in(&mix_home, &mix_home)
+            .args([
+                "skill",
+                "install",
+                "--harness",
+                "claude-code",
+                "--harness",
+                "codex",
+                "--skill-only",
+                "-o",
+                fmt,
+            ])
+            .assert()
+            .failure()
+            .stdout("")
+            .get_output()
+            .stderr
+            .clone();
+        let stderr = String::from_utf8(out).unwrap();
+        assert!(
+            !stderr.trim().is_empty(),
+            "fmt={fmt}: expected stderr error"
+        );
+    }
+
+    // H13: Symmetric preflight on BOTH install (foreign skill suppresses hooks)
+    // AND uninstall (malformed settings suppresses skill deletion).
+    let sym_home = tmp.join("sym-home");
+    fs::create_dir_all(sym_home.join(".claude/skills/brot")).unwrap();
+    fs::write(
+        sym_home.join(".claude/skills/brot/SKILL.md"),
+        "# foreign skill\n",
+    )
+    .unwrap();
+    brot_in(&sym_home, &sym_home)
+        .args(["skill", "install", "--harness", "claude-code"])
+        .assert()
+        .code(5)
+        .stdout("");
+    assert!(
+        !sym_home.join(".claude/settings.json").exists(),
+        "foreign skill must suppress installing Claude hooks"
+    );
+    fs::write(
+        sym_home.join(".claude/skills/brot/SKILL.md"),
+        THIN_STUB_CLI_MD,
+    )
+    .unwrap();
+    fs::write(sym_home.join(".claude/settings.json"), "{invalid json").unwrap();
+    brot_in(&sym_home, &sym_home)
+        .args([
+            "skill",
+            "uninstall",
+            "--harness",
+            "claude-code",
+            "--yes",
+            "--no-input",
+        ])
+        .assert()
+        .code(5)
+        .stdout("");
+    assert!(
+        sym_home.join(".claude/skills/brot/SKILL.md").exists(),
+        "malformed settings.json must suppress deleting Claude skill"
+    );
+
+    // M6 + NEW-M2: Lossy floats and deeply nested JSON (>64) are rejected with BROT503.
+    let json_home = tmp.join("json-home");
+    fs::create_dir_all(json_home.join(".claude")).unwrap();
+    for bad in [
+        r#"{"n": 9007199254740993.0}"#.to_owned(),
+        r#"{"n": 1e-999}"#.to_owned(),
+        format!(r#"{{"deep": {}{}}}"#, "[".repeat(80), "]".repeat(80)),
+    ] {
+        fs::write(json_home.join(".claude/settings.json"), &bad).unwrap();
+        brot_in(&json_home, &json_home)
+            .args(["skill", "install", "--harness", "claude-code"])
+            .assert()
+            .code(5)
+            .stdout("");
+        assert_eq!(
+            fs::read_to_string(json_home.join(".claude/settings.json")).unwrap(),
+            bad
+        );
+    }
+
+    // M1: Markdown link delimiters inside disabled-hook path are escaped in live overview.
+    let md_home = tmp.join("md-home");
+    let tricky_claude = md_home.join("[help](other.md)");
+    fs::create_dir_all(&tricky_claude).unwrap();
+    fs::write(
+        tricky_claude.join("settings.json"),
+        r#"{"disableAllHooks": true}"#,
+    )
+    .unwrap();
+    let live_md = String::from_utf8(
+        brot_in(&md_home, &md_home)
+            .env("CLAUDE_CONFIG_DIR", &tricky_claude)
+            .env("CLAUDE_CODE_SESSION_ID", "ses-md")
+            .args(["skill", "view", "-o", "table"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        !live_md.contains("[help](other.md)"),
+        "raw Markdown link must be escaped in live overview:\n{live_md}"
+    );
+
+    // Borg1: status + install creates shared skill and reports manual-plugin-required for hooks.
+    let borg_home = tmp.join("borg-home");
+    fs::create_dir_all(borg_home.join(".borg1")).unwrap();
+    let borg_inst: Value = serde_json::from_slice(
+        &brot_in(&borg_home, &borg_home)
+            .args(["skill", "install", "--harness", "borg1", "-o", "json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert!(borg_home.join(".agents/skills/brot/SKILL.md").exists());
+    assert!(
+        borg_inst["next_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s.as_str().unwrap().contains("config.toml")),
+        "expected Borg One config.toml guidance: {borg_inst}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn skill_install_signals_during_lock_wait_exit_cleanly_without_writing() {
+    let tmp = crate::support::temp_dir("skill-signals-lock");
+    let home = tmp.join("home");
+    let state = tmp.join("state");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(state.join("brot/locks")).unwrap();
+
+    // Warm binary launch so startup is fast and deterministic.
+    brot_in(&home, &home).args(["--version"]).assert().success();
+
+    // Hold skill.lock exclusively in parent process so child blocks in acquire_skill_lock.
+    let lock_path = state.join("brot/locks/skill.lock");
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+
+    let bin = assert_cmd::cargo::cargo_bin!("brot");
+    for (sig, expected_code) in [
+        (rustix::process::Signal::INT, 130),
+        (rustix::process::Signal::TERM, 143),
+        (rustix::process::Signal::HUP, 129),
+    ] {
+        let child = std::process::Command::new(bin)
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_STATE_HOME", &state)
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("BROT_DB", home.join("db/brot.db"))
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("OPENCODE_CONFIG_DIR")
+            .args(["skill", "install", "--harness", "claude-code"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        // Ample startup window (matching tests/integration/cli.rs) so signal
+        // handlers are installed and child is polling on skill.lock.
+        std::thread::sleep(Duration::from_millis(700));
+
+        let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+        rustix::process::kill_process(pid, sig).unwrap();
+        let out = child.wait_with_output().unwrap();
+
+        assert_eq!(
+            out.status.code(),
+            Some(expected_code),
+            "expected exit {expected_code} on {sig:?} during lock wait, got {:?}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !home.join(".claude/skills/brot/SKILL.md").exists(),
+            "{sig:?} during lock wait must not write SKILL.md"
+        );
+        assert!(
+            !home.join(".claude/settings.json").exists(),
+            "{sig:?} during lock wait must not write settings.json"
+        );
+    }
+    drop(lock_file);
 }

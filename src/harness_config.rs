@@ -2,8 +2,8 @@
 //! FR-HOOK-9, 17; V6).
 //!
 //! It reads only the files design §10.5 names for the installed versions
-//! (Claude Code 2.1.325, Codex 0.169.0, Muse 1.4.20, OpenCode 2.3.0,
-//! Antigravity 1.5.16), and in
+//! (Claude Code 2.1.325, Codex 0.169.0, Muse 1.4.20, OpenCode 2.5.1,
+//! Antigravity 1.5.16, Borg One), and in
 //! them looks only for a brot hook declaration, by the rule in
 //! [`bitrot_sanitation_core::harness_config`]. It runs no harness, opens
 //! every file read-only with a size bound, and writes, creates, and repairs
@@ -16,8 +16,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use bitrot_sanitation_core::harness_config::{
-    CommandMatch, Declaration, HookConfig, HookSource, SourceMatch, Trust, argv_match,
-    command_match, opencode_plugin_match,
+    CommandMatch, Declaration, HookConfig, HookSource, SourceMatch, SourceScope, Trust, argv_match,
+    command_match, opencode_plugin_id, opencode_plugin_match,
 };
 use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::ports::HarnessConfigPort;
@@ -47,11 +47,20 @@ pub struct HarnessConfigFiles {
     /// `OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else
     /// `~/.config/opencode`.
     pub opencode: Option<PathBuf>,
+    /// `$XDG_CACHE_HOME/opencode`, else `~/.cache/opencode` (OpenCode's
+    /// cached npm/git plugin packages).
+    pub opencode_cache: Option<PathBuf>,
+    /// `~/.opencode`, scanned when `OPENCODE_CONFIG_DIR` is not set
+    /// (OpenCode also auto-discovers `~/.opencode/plugins/`).
+    pub opencode_home: Option<PathBuf>,
     /// `~/.gemini/config` (Antigravity global `hooks.json`, `config.json`,
     /// and `plugins/`).
     pub antigravity: Option<PathBuf>,
-    /// Optional workspace root whose `.agents/hooks.json` and
-    /// `.agents/plugins/*/hooks.json` are also scanned for Antigravity.
+    /// `~/.borg1` (Borg One global `config.toml` and `trust.toml`).
+    pub borg1: Option<PathBuf>,
+    /// Optional workspace root whose workspace-level hook/plugin files are
+    /// also scanned (Antigravity `.agents/`, OpenCode `opencode.json[c]` and
+    /// `.opencode/`, and Borg One `.borg1/config.toml`).
     pub workspace: Option<PathBuf>,
 }
 
@@ -64,19 +73,30 @@ impl HarnessConfigFiles {
         let under_home = |rel: &str| home.as_ref().map(|h| h.join(rel));
         let config_home = get("XDG_CONFIG_HOME").or_else(|| under_home(".config"));
         let data_home = get("XDG_DATA_HOME").or_else(|| under_home(".local/share"));
+        let cache_home = get("XDG_CACHE_HOME").or_else(|| under_home(".cache"));
+        let opencode_override = get("OPENCODE_CONFIG_DIR");
         Self {
             claude_code: get("CLAUDE_CONFIG_DIR").or_else(|| under_home(".claude")),
             codex: get("CODEX_HOME").or_else(|| under_home(".codex")),
             muse_config: config_home.as_ref().map(|d| d.join("muse")),
             muse_data: data_home.map(|d| d.join("muse")),
-            opencode: get("OPENCODE_CONFIG_DIR")
+            opencode: opencode_override
+                .clone()
                 .or_else(|| config_home.map(|d| d.join("opencode"))),
+            opencode_cache: cache_home.map(|d| d.join("opencode")),
+            opencode_home: opencode_override
+                .is_none()
+                .then(|| under_home(".opencode"))
+                .flatten(),
             antigravity: under_home(".gemini/config"),
+            borg1: under_home(".borg1"),
             workspace: None,
         }
     }
 
-    /// Also scan workspace-level Antigravity hooks under `<cwd>/.agents`.
+    /// Also scan workspace-level hooks and plugins (Antigravity `<cwd>/.agents`,
+    /// OpenCode `<cwd>/opencode.json[c]` and `<cwd>/.opencode`, and Borg One
+    /// `<repo>/.borg1`).
     #[must_use]
     pub fn with_workspace(mut self, cwd: Option<PathBuf>) -> Self {
         self.workspace = cwd;
@@ -93,25 +113,36 @@ impl HarnessConfigPort for HarnessConfigFiles {
             )
         };
         match harness {
-            Harness::ClaudeCode => self
-                .claude_code
-                .as_deref()
-                .map_or_else(|| no_dir("CLAUDE_CONFIG_DIR"), claude_code),
-            Harness::Codex => self
-                .codex
-                .as_deref()
-                .map_or_else(|| no_dir("CODEX_HOME"), codex),
+            Harness::ClaudeCode => self.claude_code.as_deref().map_or_else(
+                || no_dir("CLAUDE_CONFIG_DIR"),
+                |dir| claude_code(dir, self.workspace.as_deref()),
+            ),
+            Harness::Codex => self.codex.as_deref().map_or_else(
+                || no_dir("CODEX_HOME"),
+                |dir| codex(dir, self.workspace.as_deref()),
+            ),
             Harness::Muse => match (&self.muse_config, &self.muse_data) {
                 (Some(c), Some(d)) => muse(c, d),
                 _ => no_dir("XDG_CONFIG_HOME/XDG_DATA_HOME"),
             },
-            Harness::OpenCode => self
-                .opencode
-                .as_deref()
-                .map_or_else(|| no_dir("OPENCODE_CONFIG_DIR"), opencode),
+            Harness::OpenCode => self.opencode.as_deref().map_or_else(
+                || no_dir("OPENCODE_CONFIG_DIR"),
+                |dir| {
+                    opencode(
+                        dir,
+                        self.opencode_cache.as_deref(),
+                        self.opencode_home.as_deref(),
+                        self.workspace.as_deref(),
+                    )
+                },
+            ),
             Harness::Antigravity => self.antigravity.as_deref().map_or_else(
                 || HookConfig::unknown("no configuration directory: HOME is not set", Vec::new()),
                 |dir| antigravity(dir, self.workspace.as_deref()),
+            ),
+            Harness::Borg1 => self.borg1.as_deref().map_or_else(
+                || HookConfig::unknown("no configuration directory: HOME is not set", Vec::new()),
+                |dir| borg1(dir, self.workspace.as_deref()),
             ),
             Harness::Other => {
                 HookConfig::not_declared("brot has no hook for this harness", Vec::new())
@@ -196,6 +227,31 @@ impl Scan {
             Some(_) => {
                 self.shape(f, "not an object");
                 Err(())
+            }
+        }
+    }
+
+    /// Read and parse the file as a JSONC object (comments and trailing commas
+    /// allowed; parse errors are never quoted).
+    fn jsonc_object(&mut self, f: &Named<'_>) -> Found<Map<String, Value>> {
+        match self.bytes(f)? {
+            None => Ok(None),
+            Some(b) => {
+                let Ok(clean) = strip_jsonc(&b) else {
+                    self.fail(f, "is not valid JSONC");
+                    return Err(());
+                };
+                match serde_json::from_slice::<Value>(&clean) {
+                    Ok(Value::Object(o)) => Ok(Some(o)),
+                    Ok(_) => {
+                        self.shape(f, "not an object");
+                        Err(())
+                    }
+                    Err(_) => {
+                        self.fail(f, "is not valid JSONC");
+                        Err(())
+                    }
+                }
             }
         }
     }
@@ -351,6 +407,18 @@ fn source(
     path: &Path,
     plugin: Option<&str>,
     version: Option<&str>,
+    events: Vec<String>,
+    trust: Trust,
+    why: String,
+) -> HookSource {
+    source_scoped(path, SourceScope::User, plugin, version, events, trust, why)
+}
+
+fn source_scoped(
+    path: &Path,
+    scope: SourceScope,
+    plugin: Option<&str>,
+    version: Option<&str>,
     mut events: Vec<String>,
     trust: Trust,
     why: String,
@@ -358,6 +426,8 @@ fn source(
     events.sort();
     HookSource {
         path: path.display().to_string(),
+        raw_path: path.to_path_buf(),
+        scope,
         plugin: plugin.and_then(token),
         version: version.and_then(token),
         events,
@@ -368,6 +438,16 @@ fn source(
 
 /// A settings file's own `hooks` (no consent step for settings hooks).
 fn settings_source(scan: &mut Scan, path: &Path, settings: &Map<String, Value>, harness: Harness) {
+    settings_source_scoped(scan, path, SourceScope::User, settings, harness);
+}
+
+fn settings_source_scoped(
+    scan: &mut Scan,
+    path: &Path,
+    scope: SourceScope,
+    settings: &Map<String, Value>,
+    harness: Harness,
+) {
     let Some(h) = settings.get("hooks") else {
         return;
     };
@@ -378,8 +458,9 @@ fn settings_source(scan: &mut Scan, path: &Path, settings: &Map<String, Value>, 
                 scan.unclear(&fixed(path));
             }
             if c.found {
-                scan.sources.push(source(
+                scan.sources.push(source_scoped(
                     path,
+                    scope,
                     None,
                     None,
                     c.events,
@@ -394,8 +475,9 @@ fn settings_source(scan: &mut Scan, path: &Path, settings: &Map<String, Value>, 
 /// Claude Code: `settings.json` (`hooks`, `enabledPlugins`), the plugin
 /// registry `plugins/installed_plugins.json` (`plugins.<name>[] = {scope,
 /// installPath, version, …}`), and each installed plugin's
-/// `hooks/hooks.json`. A plugin runs when `enabledPlugins.<name>` is true.
-fn claude_code(dir: &Path) -> HookConfig {
+/// `hooks/hooks.json`, plus optional workspace `<ws>/.claude/settings.json`.
+/// A plugin runs when `enabledPlugins.<name>` is true.
+fn claude_code(dir: &Path, workspace: Option<&Path>) -> HookConfig {
     let mut scan = Scan::default();
     let settings_path = dir.join("settings.json");
     let registry_path = dir.join("plugins").join("installed_plugins.json");
@@ -515,8 +597,35 @@ fn claude_code(dir: &Path) -> HookConfig {
                 )
             };
             let version = install.get("version").and_then(Value::as_str);
-            scan.sources
-                .push(source(&hooks_path, Some(name), version, events, trust, why));
+            let source_scope = if scope == "user" {
+                SourceScope::User
+            } else {
+                SourceScope::Workspace
+            };
+            scan.sources.push(source_scoped(
+                &hooks_path,
+                source_scope,
+                Some(name),
+                version,
+                events,
+                trust,
+                why,
+            ));
+        }
+    }
+    if let Some(ws) = workspace {
+        let ws_claude = ws.join(".claude");
+        if ws_claude != dir {
+            let ws_settings = ws_claude.join("settings.json");
+            if let Ok(Some(s)) = scan.object(&fixed(&ws_settings)) {
+                settings_source_scoped(
+                    &mut scan,
+                    &ws_settings,
+                    SourceScope::Workspace,
+                    &s,
+                    Harness::ClaudeCode,
+                );
+            }
         }
     }
     let none = format!(
@@ -567,11 +676,11 @@ fn codex_toml(hooks: &toml::Table) -> Result<(Commands, bool), &'static str> {
 /// runs a non-managed hook only once its definition's hash is trusted;
 /// brot does not compute that hash, so trust is "not trusted" only when no
 /// trust is recorded at all, and otherwise unknown.
-fn codex(dir: &Path) -> HookConfig {
+fn codex(dir: &Path, workspace: Option<&Path>) -> HookConfig {
     let mut scan = Scan::default();
     let hooks_path = dir.join("hooks.json");
     let config_path = dir.join("config.toml");
-    let mut found: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    let mut found: Vec<(PathBuf, SourceScope, Vec<String>)> = Vec::new();
     if let Ok(Some(v)) = scan.object(&fixed(&hooks_path)) {
         match v.get("hooks").map(|h| settings_hooks(h, Harness::Codex)) {
             None => scan.shape(&fixed(&hooks_path), "no hooks object"),
@@ -581,7 +690,7 @@ fn codex(dir: &Path) -> HookConfig {
                     scan.unclear(&fixed(&hooks_path));
                 }
                 if c.found {
-                    found.push((hooks_path.clone(), c.events));
+                    found.push((hooks_path.clone(), SourceScope::User, c.events));
                 }
             }
         }
@@ -612,7 +721,7 @@ fn codex(dir: &Path) -> HookConfig {
                             scan.unclear(&fixed(&config_path));
                         }
                         if c.found {
-                            found.push((config_path.clone(), c.events));
+                            found.push((config_path.clone(), SourceScope::User, c.events));
                         }
                         Some(trusted)
                     }
@@ -624,6 +733,50 @@ fn codex(dir: &Path) -> HookConfig {
             },
         },
     };
+    if let Some(ws) = workspace {
+        let ws_codex = ws.join(".codex");
+        if ws_codex != dir {
+            let ws_hooks = ws_codex.join("hooks.json");
+            if let Ok(Some(v)) = scan.object(&fixed(&ws_hooks)) {
+                match v.get("hooks").map(|h| settings_hooks(h, Harness::Codex)) {
+                    None => scan.shape(&fixed(&ws_hooks), "no hooks object"),
+                    Some(Err(what)) => scan.shape(&fixed(&ws_hooks), what),
+                    Some(Ok(c)) => {
+                        if c.unclear {
+                            scan.unclear(&fixed(&ws_hooks));
+                        }
+                        if c.found {
+                            found.push((ws_hooks, SourceScope::Workspace, c.events));
+                        }
+                    }
+                }
+            }
+            let ws_config = ws_codex.join("config.toml");
+            if let Ok(Some(b)) = scan.bytes(&fixed(&ws_config)) {
+                match std::str::from_utf8(&b)
+                    .ok()
+                    .and_then(|t| t.parse::<toml::Table>().ok())
+                {
+                    None => scan.fail(&fixed(&ws_config), "is not valid TOML"),
+                    Some(table) => match table.get("hooks") {
+                        None => {}
+                        Some(toml::Value::Table(hooks)) => match codex_toml(hooks) {
+                            Err(what) => scan.shape(&fixed(&ws_config), what),
+                            Ok((c, _)) => {
+                                if c.unclear {
+                                    scan.unclear(&fixed(&ws_config));
+                                }
+                                if c.found {
+                                    found.push((ws_config, SourceScope::Workspace, c.events));
+                                }
+                            }
+                        },
+                        Some(_) => scan.shape(&fixed(&ws_config), "hooks is not a table"),
+                    },
+                }
+            }
+        }
+    }
     let config_name = config_path.display();
     let (trust, why) = match trusted {
         None => (
@@ -642,9 +795,16 @@ fn codex(dir: &Path) -> HookConfig {
             ),
         ),
     };
-    for (path, events) in found {
-        scan.sources
-            .push(source(&path, None, None, events, trust, why.clone()));
+    for (path, scope, events) in found {
+        scan.sources.push(source_scoped(
+            &path,
+            scope,
+            None,
+            None,
+            events,
+            trust,
+            why.clone(),
+        ));
     }
     if let Some(table) = &config {
         codex_plugins(&mut scan, dir, table, &config_name.to_string());
@@ -936,70 +1096,814 @@ fn muse(config: &Path, data: &Path) -> HookConfig {
     scan.finish(none)
 }
 
-/// OpenCode: the plugin files directly in `<config>/plugins/`. OpenCode has
-/// no command hooks: the plugin runs `brot` itself, so a file declares the
-/// hook when its text matches [`opencode_plugin_match`]. A plugin listed
-/// by package name in `opencode.json` is not read.
-fn opencode(dir: &Path) -> HookConfig {
-    let mut scan = Scan::default();
-    let plugins = dir.join("plugins");
-    scan.read.push(plugins.display().to_string());
-    let none = format!(
-        "no plugin file in {} declares a brot hook (a plugin listed by package name in \
-         opencode.json / opencode.jsonc is not checked)",
-        plugins.display()
-    );
-    let entries = match std::fs::read_dir(&plugins) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return scan.finish(none),
-        Err(e) => {
-            scan.failures.push(format!(
-                "{} could not be read ({})",
-                plugins.display(),
-                e.kind()
-            ));
-            return scan.finish(none);
+/// Strip UTF-8 BOM, `//` and `/* ... */` comments, and trailing commas before
+/// `}` or `]` outside double-quoted strings. Returns `Err(())` on an unclosed
+/// string or block comment (never quoting file content).
+fn strip_jsonc(raw: &[u8]) -> Result<Vec<u8>, ()> {
+    let b = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    let mut no_comments = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                no_comments.push(b'"');
+                i += 1;
+                loop {
+                    let ch = *b.get(i).ok_or(())?;
+                    no_comments.push(ch);
+                    i += 1;
+                    if ch == b'\\' {
+                        let esc = *b.get(i).ok_or(())?;
+                        no_comments.push(esc);
+                        i += 1;
+                    } else if ch == b'"' {
+                        break;
+                    }
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                let mut closed = false;
+                while i + 1 < b.len() {
+                    if b[i] == b'*' && b[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return Err(());
+                }
+                no_comments.push(b' ');
+            }
+            other => {
+                no_comments.push(other);
+                i += 1;
+            }
         }
-    };
-    let mut files: Vec<PathBuf> = entries
+    }
+    let mut out = Vec::with_capacity(no_comments.len());
+    let mut i = 0;
+    while i < no_comments.len() {
+        match no_comments[i] {
+            b'"' => {
+                out.push(b'"');
+                i += 1;
+                loop {
+                    let ch = *no_comments.get(i).ok_or(())?;
+                    out.push(ch);
+                    i += 1;
+                    if ch == b'\\' {
+                        let esc = *no_comments.get(i).ok_or(())?;
+                        out.push(esc);
+                        i += 1;
+                    } else if ch == b'"' {
+                        break;
+                    }
+                }
+            }
+            b',' => {
+                let mut j = i + 1;
+                while matches!(no_comments.get(j), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                    j += 1;
+                }
+                if !matches!(no_comments.get(j), Some(b'}' | b']')) {
+                    out.push(b',');
+                }
+                i += 1;
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Simple `*` wildcard matching (used for OpenCode's `-<pattern>` plugin
+/// disables such as `-*`, `-brot`, `-brot-*`).
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// A relative path strictly inside a package root (no leading `/`, no `\`, no
+/// `..` or prefix components).
+fn safe_rel_path(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains('\\') || raw.starts_with('/') {
+        return None;
+    }
+    let mut s = raw;
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    if s.is_empty() {
+        return None;
+    }
+    let p = Path::new(s);
+    if !p
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(p.to_path_buf())
+}
+
+/// Validate an npm package name (`pkg` or `@scope/pkg`) so joining it onto
+/// `node_modules/` cannot escape.
+fn safe_npm_pkg_name(name: &str) -> Option<&str> {
+    let valid_part = |s: &str| !s.is_empty() && !s.contains(['/', '\\']) && s != "." && s != "..";
+    if let Some(rest) = name.strip_prefix('@') {
+        let (scope, pkg) = rest.split_once('/')?;
+        (valid_part(scope) && valid_part(pkg)).then_some(name)
+    } else {
+        valid_part(name).then_some(name)
+    }
+}
+
+/// Bounded display token for an OpenCode plugin package name: accepts `token()`
+/// directly, or the unscoped part of `@scope/name`, or `fallback`.
+fn opencode_pkg_token(name: Option<&str>, fallback: Option<&str>) -> Option<String> {
+    if let Some(n) = name {
+        if let Some(t) = token(n) {
+            return Some(t);
+        }
+        if let Some((_, unscoped)) = n.strip_prefix('@').and_then(|r| r.split_once('/'))
+            && let Some(t) = token(unscoped)
+        {
+            return Some(t);
+        }
+    }
+    fallback.and_then(token)
+}
+
+/// Resolve a safe relative entry path from a `package.json` `exports` value.
+fn opencode_export_entry(val: &Value) -> Option<PathBuf> {
+    match val {
+        Value::String(s) => safe_rel_path(s),
+        Value::Object(map) => {
+            if map.contains_key("./server") || map.contains_key(".") {
+                for key in ["./server", "."] {
+                    if let Some(sub) = map.get(key)
+                        && let Some(p) = opencode_export_entry(sub)
+                    {
+                        return Some(p);
+                    }
+                }
+                return None;
+            }
+            for cond in ["bun", "import", "default", "node"] {
+                if let Some(sub) = map.get(cond)
+                    && let Some(p) = opencode_export_entry(sub)
+                {
+                    return Some(p);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Resolve a package directory's entry file strictly inside `root`.
+/// When `package.json` explicitly specifies `exports` or `main` and it is
+/// invalid or escapes `root`, returns `None` rather than falling back.
+fn opencode_pkg_entry(root: &Path, pkg: Option<&Map<String, Value>>) -> Option<PathBuf> {
+    if let Some(p) = pkg {
+        if let Some(exp) = p.get("exports") {
+            return opencode_export_entry(exp).map(|rel| root.join(rel));
+        }
+        if let Some(main) = p.get("main") {
+            return main
+                .as_str()
+                .and_then(safe_rel_path)
+                .map(|rel| root.join(rel));
+        }
+    }
+    for name in [
+        "index.js",
+        "index.mjs",
+        "index.cjs",
+        "index.ts",
+        "index.mts",
+        "index.cts",
+    ] {
+        let p = root.join(name);
+        if std::fs::metadata(&p).is_ok_and(|m| m.is_file()) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode a `file://` URI to an absolute local path.
+fn parse_file_uri(spec: &str) -> Option<PathBuf> {
+    let rest = spec.strip_prefix("file://")?;
+    let path_str = rest
+        .strip_prefix("localhost")
+        .filter(|s| s.starts_with('/'))
+        .unwrap_or(rest);
+    if !path_str.starts_with('/') {
+        return None;
+    }
+    let bytes = path_str.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let (Some(&h), Some(&l)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(hv), Some(lv)) = (hex_val(h), hex_val(l))
+        {
+            out.push((hv << 4) | lv);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok().map(PathBuf::from)
+}
+
+/// Resolve a local plugin specifier (`./...`, `../...`, `/...`, `file://...`)
+/// relative to `base_dir`, or return `None` when `spec` is a package specifier.
+fn resolve_local_spec(spec: &str, base_dir: &Path) -> Option<PathBuf> {
+    if spec.starts_with("file://") {
+        parse_file_uri(spec)
+    } else if spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".." {
+        Some(base_dir.join(spec))
+    } else if spec.starts_with('/') {
+        Some(PathBuf::from(spec))
+    } else {
+        None
+    }
+}
+
+/// Whether an OpenCode plugin specifier (package name, git URL, or local path)
+/// contains `brot` as an alphanumeric segment (`brot-opencode`,
+/// `@smorinlabs/brot-opencode`, `github:…::path:plugins/brot/opencode`; not
+/// `brotli` or `notbrot`).
+fn opencode_spec_names_brot(spec: &str) -> bool {
+    spec.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w.eq_ignore_ascii_case("brot"))
+}
+
+/// Split an npm package specifier into `(name, version)` (e.g.
+/// `@scope/pkg@1.2.3` -> `("@scope/pkg", Some("1.2.3"))`).
+fn split_npm_spec(spec: &str) -> (&str, Option<&str>) {
+    let search_from = usize::from(spec.starts_with('@'));
+    match spec[search_from..].rfind('@') {
+        Some(rel) => {
+            let idx = search_from + rel;
+            let (name, ver) = spec.split_at(idx);
+            let ver = &ver[1..];
+            (name, (!ver.is_empty()).then_some(ver))
+        }
+        None => (spec, None),
+    }
+}
+
+/// Locate a cached OpenCode package under `<cache_root>/npm/<slug>/<ver>/`
+/// matching `spec`. Reads wrapper manifests silently so unrelated broken cache
+/// entries never taint `doctor` or reveal unrelated package names.
+fn find_cached_opencode_pkg(cache_root: &Path, spec: &str) -> Option<(PathBuf, String)> {
+    let npm_dir = cache_root.join("npm");
+    let slugs = std::fs::read_dir(&npm_dir).ok()?;
+    let mut slug_dirs: Vec<PathBuf> = slugs
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .filter(|p| {
-            p.extension()
-                .and_then(|x| x.to_str())
-                .is_some_and(|x| PLUGIN_EXTENSIONS.contains(&x))
-        })
+        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir()))
         .collect();
-    files.sort();
-    if files.len() > MAX_PLUGINS {
-        scan.failures.push(format!(
-            "{} holds more than {MAX_PLUGINS} plugin files; not every one was read",
-            plugins.display()
-        ));
-    }
-    for path in files.into_iter().take(MAX_PLUGINS) {
-        let file = plugin_file(&path, format!("a plugin file in {}", plugins.display()));
-        let Ok(Some(b)) = scan.bytes(&file) else {
+    slug_dirs.sort();
+    let (req_name, req_ver) = split_npm_spec(spec);
+    for slug in slug_dirs.into_iter().take(MAX_PLUGINS) {
+        let Ok(vers) = std::fs::read_dir(&slug) else {
             continue;
         };
-        match opencode_plugin_match(&String::from_utf8_lossy(&b)) {
+        let mut ver_dirs: Vec<PathBuf> = vers
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir()))
+            .collect();
+        // Prefer the newest timestamp / highest version directory first.
+        ver_dirs.sort_by(|a, b| {
+            let key = |p: &Path| {
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let num = name.parse::<u64>().ok();
+                (num, name)
+            };
+            key(b).cmp(&key(a))
+        });
+        for ver_dir in ver_dirs.into_iter().take(MAX_PLUGINS) {
+            let Ok(Some(bytes)) = read_bounded(&ver_dir.join("package.json")) else {
+                continue;
+            };
+            let Ok(Value::Object(wrapper)) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let Some(deps) = wrapper.get("dependencies").and_then(Value::as_object) else {
+                continue;
+            };
+            let ver_name = ver_dir.file_name().and_then(|s| s.to_str());
+            for (dep_name, dep_val) in deps {
+                let Some(dep_val) = dep_val.as_str() else {
+                    continue;
+                };
+                let Some(safe_name) = safe_npm_pkg_name(dep_name) else {
+                    continue;
+                };
+                let pkg_dir = ver_dir.join("node_modules").join(safe_name);
+                if !std::fs::metadata(&pkg_dir).is_ok_and(|m| m.is_dir()) {
+                    continue;
+                }
+                let exact = dep_val == spec;
+                let by_name = dep_name == req_name
+                    && (req_ver.is_none()
+                        || req_ver == Some("latest")
+                        || req_ver == Some(dep_val)
+                        || req_ver == ver_name
+                        || read_bounded(&pkg_dir.join("package.json"))
+                            .ok()
+                            .flatten()
+                            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                            .and_then(|v| {
+                                v.get("version")
+                                    .and_then(Value::as_str)
+                                    .map(|s| Some(s) == req_ver)
+                            })
+                            .unwrap_or(false));
+                if exact || by_name {
+                    return Some((pkg_dir, safe_name.to_owned()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// One discovered OpenCode plugin declaring `brot`, kept before disablement
+/// rules from `opencode.json[c]` are applied.
+struct OpenCodeCandidate {
+    key: PathBuf,
+    path: PathBuf,
+    scope: SourceScope,
+    plugin: Option<String>,
+    version: Option<String>,
+    ids: Vec<String>,
+    seq: usize,
+}
+
+/// Metadata attached to one scanned OpenCode plugin file.
+struct OpenCodeFileMeta<'a> {
+    plugin: Option<String>,
+    version: Option<String>,
+    extra_ids: &'a [String],
+    seq: usize,
+}
+
+#[derive(Default)]
+struct OpenCodeScan {
+    candidates: Vec<OpenCodeCandidate>,
+    disables: Vec<(String, String, usize)>,
+    unreadable_configs: Vec<(String, usize)>,
+    seen_dirs: Vec<PathBuf>,
+    seen_configs: Vec<PathBuf>,
+    current_scope: SourceScope,
+    seq: usize,
+}
+
+impl OpenCodeScan {
+    fn next_seq(&mut self) -> usize {
+        self.seq += 1;
+        self.seq
+    }
+
+    fn canonical_key(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    fn push_candidate(&mut self, incoming: OpenCodeCandidate) {
+        if let Some(existing) = self.candidates.iter_mut().find(|c| c.key == incoming.key) {
+            existing.seq = existing.seq.max(incoming.seq);
+            if existing.plugin.is_none() {
+                existing.plugin = incoming.plugin;
+            }
+            if existing.version.is_none() {
+                existing.version = incoming.version;
+            }
+            for id in incoming.ids {
+                if !existing.ids.contains(&id) {
+                    existing.ids.push(id);
+                }
+            }
+        } else {
+            self.candidates.push(incoming);
+        }
+    }
+
+    fn scan_plugin_file(
+        &mut self,
+        scan: &mut Scan,
+        path: &Path,
+        label: String,
+        meta: OpenCodeFileMeta<'_>,
+    ) {
+        let file = plugin_file(path, label);
+        let Ok(Some(b)) = scan.bytes(&file) else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&b);
+        match opencode_plugin_match(&text) {
             SourceMatch::DoesNot => {}
             SourceMatch::Uncertain => scan.fail(&file, "could not be parsed with certainty"),
             SourceMatch::Unclear => scan.unclear(&file),
             SourceMatch::Declares => {
                 let stem = path.file_stem().and_then(|s| s.to_str());
-                scan.sources.push(source(
-                    &path,
-                    stem,
-                    None,
-                    Vec::new(),
-                    Trust::NotApplicable,
-                    "OpenCode loads plugin files without a consent step (requires OpenCode >= 2.3.0 V2 plugin API)".to_owned(),
-                ));
+                let plugin = meta.plugin.or_else(|| stem.and_then(token));
+                let mut ids = Vec::new();
+                for id in meta.extra_ids {
+                    if !id.is_empty() && !ids.contains(id) {
+                        ids.push(id.clone());
+                    }
+                }
+                if let Some(p) = &plugin
+                    && !ids.contains(p)
+                {
+                    ids.push(p.clone());
+                }
+                if let Some(s) = stem {
+                    let s = s.to_owned();
+                    if !ids.contains(&s) {
+                        ids.push(s);
+                    }
+                }
+                if let Some(js_id) = opencode_plugin_id(&text)
+                    && !ids.contains(&js_id)
+                {
+                    ids.push(js_id);
+                }
+                self.push_candidate(OpenCodeCandidate {
+                    key: Self::canonical_key(path),
+                    path: path.to_path_buf(),
+                    scope: self.current_scope,
+                    plugin,
+                    version: meta.version.and_then(|v| token(&v)),
+                    ids,
+                    seq: meta.seq,
+                });
             }
         }
     }
-    scan.finish(none)
+
+    fn scan_pkg_dir(
+        &mut self,
+        scan: &mut Scan,
+        root: &Path,
+        label_origin: &str,
+        extra_ids: &[String],
+        seq: usize,
+    ) {
+        let pkg_path = root.join("package.json");
+        let pkg_file = plugin_file(&pkg_path, format!("a plugin package.json {label_origin}"));
+        let pkg = match scan.object(&pkg_file) {
+            Ok(p) => p,
+            Err(()) => return,
+        };
+        let Some(entry) = opencode_pkg_entry(root, pkg.as_ref()) else {
+            return;
+        };
+        let pkg_name = pkg
+            .as_ref()
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_str);
+        let version = pkg
+            .as_ref()
+            .and_then(|m| m.get("version"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let dir_name = root.file_name().and_then(|s| s.to_str());
+        let plugin_hint = opencode_pkg_token(pkg_name, dir_name);
+        let mut ids: Vec<String> = extra_ids.to_vec();
+        if let Some(n) = pkg_name {
+            ids.push(n.to_owned());
+        }
+        if let Some(d) = dir_name {
+            ids.push(d.to_owned());
+        }
+        self.scan_plugin_file(
+            scan,
+            &entry,
+            format!("a plugin file {label_origin}"),
+            OpenCodeFileMeta {
+                plugin: plugin_hint,
+                version,
+                extra_ids: &ids,
+                seq,
+            },
+        );
+    }
+
+    fn scan_plugins_dir(&mut self, scan: &mut Scan, plugins_dir: &Path) {
+        let key = Self::canonical_key(plugins_dir);
+        if self.seen_dirs.contains(&key) {
+            return;
+        }
+        self.seen_dirs.push(key);
+        scan.read.push(plugins_dir.display().to_string());
+        let entries = match std::fs::read_dir(plugins_dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                scan.failures.push(format!(
+                    "{} could not be read ({})",
+                    plugins_dir.display(),
+                    e.kind()
+                ));
+                return;
+            }
+        };
+        let mut items: Vec<(PathBuf, bool)> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter_map(|p| {
+                let is_dir = std::fs::metadata(&p).is_ok_and(|m| m.is_dir());
+                if is_dir {
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+                    (!name.starts_with('.')
+                        && name != "node_modules"
+                        && std::fs::symlink_metadata(p.join("package.json")).is_ok())
+                    .then_some((p, true))
+                } else {
+                    p.extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| PLUGIN_EXTENSIONS.contains(&x))
+                        .then_some((p, false))
+                }
+            })
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        if items.len() > MAX_PLUGINS {
+            scan.failures.push(format!(
+                "{} holds more than {MAX_PLUGINS} plugin files; not every one was read",
+                plugins_dir.display()
+            ));
+        }
+        let origin = format!("in {}", plugins_dir.display());
+        for (path, is_dir) in items.into_iter().take(MAX_PLUGINS) {
+            if is_dir {
+                self.scan_pkg_dir(scan, &path, &origin, &[], 0);
+            } else {
+                self.scan_plugin_file(
+                    scan,
+                    &path,
+                    format!("a plugin file {origin}"),
+                    OpenCodeFileMeta {
+                        plugin: None,
+                        version: None,
+                        extra_ids: &[],
+                        seq: 0,
+                    },
+                );
+            }
+        }
+    }
+
+    fn scan_config_file(&mut self, scan: &mut Scan, path: &Path, cache: Option<&Path>) {
+        let key = Self::canonical_key(path);
+        if self.seen_configs.contains(&key) {
+            return;
+        }
+        self.seen_configs.push(key);
+        let file = fixed(path);
+        let cfg = match scan.jsonc_object(&file) {
+            Ok(Some(o)) => o,
+            Ok(None) => return,
+            Err(()) => {
+                let seq = self.next_seq();
+                self.unreadable_configs
+                    .push((path.display().to_string(), seq));
+                return;
+            }
+        };
+        let Some(raw_plugins) = cfg.get("plugins") else {
+            return;
+        };
+        let Some(list) = raw_plugins.as_array() else {
+            let seq = self.next_seq();
+            self.unreadable_configs
+                .push((path.display().to_string(), seq));
+            scan.shape(&file, "plugins is not a list");
+            return;
+        };
+        if list.len() > MAX_PLUGINS {
+            scan.fail(
+                &file,
+                format!("lists more than {MAX_PLUGINS} plugins; not every one was read"),
+            );
+        }
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let config_display = path.display().to_string();
+        let origin = format!("listed in {config_display}");
+        for entry in list.iter().take(MAX_PLUGINS) {
+            let spec = match entry {
+                Value::String(s) => s.as_str(),
+                Value::Array(a) => match a.first().and_then(Value::as_str) {
+                    Some(s) => s,
+                    None => {
+                        scan.shape(&file, "a plugins entry is not a string or [spec, options]");
+                        continue;
+                    }
+                },
+                Value::Object(o) => match o.get("package").and_then(Value::as_str) {
+                    Some(s) => s,
+                    None => {
+                        scan.shape(&file, "a plugins object has no package string");
+                        continue;
+                    }
+                },
+                _ => {
+                    scan.shape(&file, "a plugins entry is not a string, tuple, or object");
+                    continue;
+                }
+            };
+            let seq = self.next_seq();
+            if spec == "*" {
+                continue;
+            }
+            if let Some(pattern) = spec.strip_prefix('-') {
+                if !pattern.is_empty() {
+                    self.disables
+                        .push((pattern.to_owned(), config_display.clone(), seq));
+                }
+                continue;
+            }
+            if let Some(local) = resolve_local_spec(spec, base_dir) {
+                match std::fs::metadata(&local) {
+                    Ok(m) if m.is_dir() => {
+                        self.scan_pkg_dir(scan, &local, &origin, &[spec.to_owned()], seq);
+                    }
+                    Ok(_) => {
+                        let extra = [spec.to_owned()];
+                        self.scan_plugin_file(
+                            scan,
+                            &local,
+                            format!("a local plugin {origin}"),
+                            OpenCodeFileMeta {
+                                plugin: None,
+                                version: None,
+                                extra_ids: &extra,
+                                seq,
+                            },
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if opencode_spec_names_brot(spec) {
+                            scan.fail(&file, "lists a missing local plugin naming brot");
+                        }
+                    }
+                    Err(_) => {
+                        if opencode_spec_names_brot(spec) {
+                            scan.fail(&file, "lists an unreadable local plugin naming brot");
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some((pkg_dir, pkg_name)) = cache.and_then(|c| find_cached_opencode_pkg(c, spec))
+            {
+                self.scan_pkg_dir(scan, &pkg_dir, &origin, &[spec.to_owned(), pkg_name], seq);
+            } else if opencode_spec_names_brot(spec) {
+                scan.fail(
+                    &file,
+                    "lists an uncached package plugin naming brot; start OpenCode so it caches the package",
+                );
+            }
+        }
+    }
+
+    fn finish(self, mut scan: Scan, none: String) -> HookConfig {
+        for c in self.candidates {
+            let disabled = self.disables.iter().rev().find(|(pat, _, d_seq)| {
+                *d_seq > c.seq
+                    && (c.ids.iter().any(|id| wildcard_match(pat, id))
+                        || (c.ids.is_empty() && pat == "*"))
+            });
+            let (trust, why) = if let Some((_, cfg, _)) = disabled {
+                (Trust::NotTrusted, format!("disabled in {cfg} plugins"))
+            } else if let Some((cfg, _)) = self
+                .unreadable_configs
+                .iter()
+                .rev()
+                .find(|(_, u_seq)| *u_seq > c.seq)
+            {
+                (Trust::Unknown, format!("{cfg} could not be read"))
+            } else {
+                (
+                    Trust::NotApplicable,
+                    "OpenCode loads plugins without a consent step".to_owned(),
+                )
+            };
+            scan.sources.push(source_scoped(
+                &c.path,
+                c.scope,
+                c.plugin.as_deref(),
+                c.version.as_deref(),
+                Vec::new(),
+                trust,
+                why,
+            ));
+        }
+        scan.finish(none)
+    }
+}
+
+/// OpenCode: plugin files and package directories in `<config>/plugins/` (plus
+/// `~/.opencode/plugins/` when `OPENCODE_CONFIG_DIR` is unset), `"plugins"`
+/// entries in `opencode.json` / `opencode.jsonc` (local paths, cached npm/git
+/// packages under `$XDG_CACHE_HOME/opencode/npm/`, and `"-<pattern>"`
+/// disables), and optional workspace `opencode.json[c]` / `.opencode/`.
+fn opencode(
+    dir: &Path,
+    cache: Option<&Path>,
+    opencode_home: Option<&Path>,
+    workspace: Option<&Path>,
+) -> HookConfig {
+    let mut scan = Scan::default();
+    let mut state = OpenCodeScan {
+        current_scope: SourceScope::User,
+        ..Default::default()
+    };
+    let plugins = dir.join("plugins");
+    state.scan_plugins_dir(&mut scan, &plugins);
+    if let Some(home_dir) = opencode_home {
+        state.scan_plugins_dir(&mut scan, &home_dir.join("plugins"));
+    }
+    state.scan_config_file(&mut scan, &dir.join("opencode.json"), cache);
+    state.scan_config_file(&mut scan, &dir.join("opencode.jsonc"), cache);
+    if let Some(ws) = workspace {
+        state.current_scope = SourceScope::Workspace;
+        state.scan_plugins_dir(&mut scan, &ws.join(".opencode").join("plugins"));
+        state.scan_config_file(&mut scan, &ws.join("opencode.json"), cache);
+        state.scan_config_file(&mut scan, &ws.join("opencode.jsonc"), cache);
+        state.scan_config_file(
+            &mut scan,
+            &ws.join(".opencode").join("opencode.json"),
+            cache,
+        );
+        state.scan_config_file(
+            &mut scan,
+            &ws.join(".opencode").join("opencode.jsonc"),
+            cache,
+        );
+    }
+    let none = format!(
+        "no OpenCode plugin declaring a brot hook found in {} or in opencode.json[c]",
+        plugins.display()
+    );
+    state.finish(scan, none)
 }
 
 /// What one Antigravity `hooks.json` declares, tracking whether each matched
@@ -1121,7 +2025,7 @@ impl AntigravityPluginConfig {
 
 /// Read one standalone Antigravity `hooks.json` (global `~/.gemini/config/hooks.json`
 /// or workspace `<cwd>/.agents/hooks.json`).
-fn antigravity_hooks_file(scan: &mut Scan, path: &Path) {
+fn antigravity_hooks_file(scan: &mut Scan, path: &Path, scope: SourceScope) {
     let file = fixed(path);
     let Ok(Some(map)) = scan.object(&file) else {
         return;
@@ -1136,8 +2040,15 @@ fn antigravity_hooks_file(scan: &mut Scan, path: &Path) {
                 let (trust, why) = c.hook_group_trust(
                     "Antigravity runs enabled hooks.json declarations without a consent step",
                 );
-                scan.sources
-                    .push(source(path, None, None, c.commands.events, trust, why));
+                scan.sources.push(source_scoped(
+                    path,
+                    scope,
+                    None,
+                    None,
+                    c.commands.events,
+                    trust,
+                    why,
+                ));
             }
         }
     }
@@ -1171,6 +2082,7 @@ fn antigravity_manifest(
 fn antigravity_plugins(
     scan: &mut Scan,
     plugins_dir: &Path,
+    scope: SourceScope,
     cfg: &AntigravityPluginConfig,
     config_name: &str,
 ) {
@@ -1267,8 +2179,9 @@ fn antigravity_plugins(
                 }
             }
         };
-        scan.sources.push(source(
+        scan.sources.push(source_scoped(
             &hooks_path,
+            scope,
             Some(plugin_name),
             version,
             parsed.commands.events,
@@ -1288,7 +2201,7 @@ fn antigravity(dir: &Path, workspace: Option<&Path>) -> HookConfig {
     let hooks_path = dir.join("hooks.json");
     let config_path = dir.join("config.json");
     let plugins_dir = dir.join("plugins");
-    antigravity_hooks_file(&mut scan, &hooks_path);
+    antigravity_hooks_file(&mut scan, &hooks_path, SourceScope::User);
     let cfg = match scan.object(&fixed(&config_path)) {
         Err(()) => AntigravityPluginConfig::Unreadable,
         Ok(None) => AntigravityPluginConfig::Loaded(Map::new()),
@@ -1302,11 +2215,27 @@ fn antigravity(dir: &Path, workspace: Option<&Path>) -> HookConfig {
         },
     };
     let config_name = config_path.display().to_string();
-    antigravity_plugins(&mut scan, &plugins_dir, &cfg, &config_name);
+    antigravity_plugins(
+        &mut scan,
+        &plugins_dir,
+        SourceScope::User,
+        &cfg,
+        &config_name,
+    );
     if let Some(ws) = workspace {
         let agents = ws.join(".agents");
-        antigravity_hooks_file(&mut scan, &agents.join("hooks.json"));
-        antigravity_plugins(&mut scan, &agents.join("plugins"), &cfg, &config_name);
+        antigravity_hooks_file(
+            &mut scan,
+            &agents.join("hooks.json"),
+            SourceScope::Workspace,
+        );
+        antigravity_plugins(
+            &mut scan,
+            &agents.join("plugins"),
+            SourceScope::Workspace,
+            &cfg,
+            &config_name,
+        );
     }
     let none = match workspace {
         Some(ws) => format!(
@@ -1324,4 +2253,359 @@ fn antigravity(dir: &Path, workspace: Option<&Path>) -> HookConfig {
         ),
     };
     scan.finish(none)
+}
+
+/// What one Borg One `config.toml` `[hooks]` table declares, tracking whether
+/// each matched brot hook sets `format = "claude"` (Borg One defaults to
+/// `"simple"`, which does not send Claude-format JSON payloads).
+#[derive(Default)]
+struct Borg1Commands {
+    commands: Commands,
+    claude_format: usize,
+    total: usize,
+}
+
+impl Borg1Commands {
+    fn format_issue(&self) -> Option<String> {
+        let missing = self.total.saturating_sub(self.claude_format);
+        if missing == 0 {
+            None
+        } else if self.claude_format == 0 {
+            Some(
+                "brot hooks in config.toml require format = \"claude\" (Borg One defaults to \"simple\")"
+                    .to_owned(),
+            )
+        } else {
+            Some(format!(
+                "{missing} of {} brot hooks in config.toml omit format = \"claude\" (Borg One defaults to \"simple\")",
+                self.total
+            ))
+        }
+    }
+}
+
+/// Parse Borg One's `[hooks]` table: optional `monitor_inherits_bash_hooks`
+/// boolean plus `[[hooks.<Event>]]` arrays of tables (`command`, optional
+/// `format`).
+fn borg1_toml(hooks: &toml::Table) -> Result<Borg1Commands, &'static str> {
+    let mut out = Borg1Commands::default();
+    for (key, value) in hooks {
+        if key == "monitor_inherits_bash_hooks" {
+            if !value.is_bool() {
+                return Err("hooks.monitor_inherits_bash_hooks is not a boolean");
+            }
+            continue;
+        }
+        let list = value.as_array().ok_or("a [hooks] event is not a list")?;
+        for item in list {
+            let table = item.as_table().ok_or("a [hooks] entry is not a table")?;
+            let hit = match table.get("command") {
+                Some(toml::Value::String(c)) => command_match(c, Harness::Borg1),
+                Some(toml::Value::Array(a)) => {
+                    let argv: Vec<&str> = a.iter().filter_map(toml::Value::as_str).collect();
+                    argv_match(&argv, Harness::Borg1)
+                }
+                _ => CommandMatch::NoHook,
+            };
+            if matches!(hit, CommandMatch::Hook(_)) {
+                out.total += 1;
+                if table.get("format").and_then(toml::Value::as_str) == Some("claude") {
+                    out.claude_format += 1;
+                }
+            }
+            out.commands.push(hit);
+        }
+    }
+    Ok(out)
+}
+
+/// Read one Borg One `config.toml` and extract its brot hook commands.
+fn borg1_config_file(scan: &mut Scan, path: &Path) -> Option<Borg1Commands> {
+    let file = fixed(path);
+    let Ok(Some(bytes)) = scan.bytes(&file) else {
+        return None;
+    };
+    let Some(table) = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|t| t.parse::<toml::Table>().ok())
+    else {
+        // Never quote TOML parse errors: config.toml can hold provider credentials.
+        scan.fail(&file, "is not valid TOML");
+        return None;
+    };
+    match table.get("hooks") {
+        None => None,
+        Some(toml::Value::Table(hooks)) => match borg1_toml(hooks) {
+            Err(what) => {
+                scan.shape(&file, what);
+                None
+            }
+            Ok(parsed) => {
+                if parsed.commands.unclear {
+                    scan.unclear(&file);
+                }
+                parsed.commands.found.then_some(parsed)
+            }
+        },
+        Some(_) => {
+            scan.shape(&file, "hooks is not a table");
+            None
+        }
+    }
+}
+
+/// Parsed `[projects]` map from `~/.borg1/trust.toml`.
+enum Borg1TrustStore {
+    Loaded(std::collections::BTreeMap<String, bool>),
+    Unreadable,
+}
+
+fn borg1_trust_store(scan: &mut Scan, trust_path: &Path) -> Borg1TrustStore {
+    let file = fixed(trust_path);
+    let bytes = match scan.bytes(&file) {
+        Err(()) => return Borg1TrustStore::Unreadable,
+        Ok(None) => return Borg1TrustStore::Loaded(std::collections::BTreeMap::new()),
+        Ok(Some(b)) => b,
+    };
+    let Some(table) = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|t| t.parse::<toml::Table>().ok())
+    else {
+        scan.fail(&file, "is not valid TOML");
+        return Borg1TrustStore::Unreadable;
+    };
+    match table.get("projects") {
+        None => Borg1TrustStore::Loaded(std::collections::BTreeMap::new()),
+        Some(toml::Value::Table(projects)) => {
+            let mut out = std::collections::BTreeMap::new();
+            for (k, v) in projects {
+                let Some(b) = v.as_bool() else {
+                    scan.shape(&file, "a [projects] trust value is not a boolean");
+                    return Borg1TrustStore::Unreadable;
+                };
+                out.insert(k.clone(), b);
+            }
+            Borg1TrustStore::Loaded(out)
+        }
+        Some(_) => {
+            scan.shape(&file, "projects is not a table");
+            Borg1TrustStore::Unreadable
+        }
+    }
+}
+
+/// Resolve the repository root Borg One uses for project hooks and `trust.toml`:
+/// `workspace` directly when `<workspace>/.borg1/config.toml` is present, else
+/// the nearest ancestor holding `.git`, else `workspace`.
+fn borg1_project_root(workspace: &Path) -> PathBuf {
+    let direct = workspace.join(".borg1/config.toml");
+    if !matches!(
+        std::fs::metadata(&direct),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return workspace.to_path_buf();
+    }
+    for dir in workspace.ancestors() {
+        if std::fs::symlink_metadata(dir.join(".git")).is_ok() {
+            return dir.to_path_buf();
+        }
+    }
+    workspace.to_path_buf()
+}
+
+/// Borg One: global `~/.borg1/config.toml` (always loaded, no consent step) and
+/// optional project `<repo>/.borg1/config.toml` gated on `~/.borg1/trust.toml`
+/// `[projects]` keyed by canonical repository root.
+fn borg1(dir: &Path, workspace: Option<&Path>) -> HookConfig {
+    let mut scan = Scan::default();
+    let user_config = dir.join("config.toml");
+    let trust_path = dir.join("trust.toml");
+    if let Some(parsed) = borg1_config_file(&mut scan, &user_config) {
+        let (trust, why) = match parsed.format_issue() {
+            None => (
+                Trust::NotApplicable,
+                "Borg One runs user hooks in config.toml without a consent step".to_owned(),
+            ),
+            Some(issue) => (Trust::Unknown, issue),
+        };
+        scan.sources.push(source(
+            &user_config,
+            None,
+            None,
+            parsed.commands.events,
+            trust,
+            why,
+        ));
+    }
+    let project_config = workspace.map(|ws| {
+        let root = borg1_project_root(ws);
+        (root.clone(), root.join(".borg1/config.toml"))
+    });
+    if let Some((ref repo_root, ref proj_cfg)) = project_config
+        && let Some(parsed) = borg1_config_file(&mut scan, proj_cfg)
+    {
+        let trust_name = trust_path.display().to_string();
+        let store = borg1_trust_store(&mut scan, &trust_path);
+        let fmt_issue = parsed.format_issue();
+        let (trust, why) = match std::fs::canonicalize(repo_root)
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned))
+        {
+            None => (
+                Trust::Unknown,
+                format!(
+                    "cannot canonicalize {} to check {trust_name}",
+                    repo_root.display()
+                ),
+            ),
+            Some(key) => match store {
+                Borg1TrustStore::Unreadable => {
+                    (Trust::Unknown, format!("{trust_name} could not be read"))
+                }
+                Borg1TrustStore::Loaded(map) => match map.get(&key) {
+                    Some(true) => match fmt_issue {
+                        None => (
+                            Trust::Trusted,
+                            format!("trusted in {trust_name} [projects]"),
+                        ),
+                        Some(issue) => (
+                            Trust::Unknown,
+                            format!("trusted in {trust_name} [projects], but {issue}"),
+                        ),
+                    },
+                    Some(false) => {
+                        let mut msg = format!("explicitly untrusted in {trust_name} [projects]");
+                        if let Some(issue) = fmt_issue {
+                            msg.push_str("; ");
+                            msg.push_str(&issue);
+                        }
+                        (Trust::NotTrusted, msg)
+                    }
+                    None => {
+                        let mut msg =
+                            format!("repository is not trusted in {trust_name} [projects]");
+                        if let Some(issue) = fmt_issue {
+                            msg.push_str("; ");
+                            msg.push_str(&issue);
+                        }
+                        (Trust::NotTrusted, msg)
+                    }
+                },
+            },
+        };
+        scan.sources.push(source_scoped(
+            proj_cfg,
+            SourceScope::Workspace,
+            None,
+            None,
+            parsed.commands.events,
+            trust,
+            why,
+        ));
+    }
+    let none = match project_config {
+        Some((_, ref proj_cfg)) => format!(
+            "no brot hook command (brot hook borg1 …) in {} or {}",
+            user_config.display(),
+            proj_cfg.display(),
+        ),
+        None => format!(
+            "no brot hook command (brot hook borg1 …) in {}",
+            user_config.display(),
+        ),
+    };
+    scan.finish(none)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_jsonc_handles_comments_trailing_commas_and_errors() {
+        let raw = concat!(
+            "\u{FEFF}// header comment\n",
+            "{\n",
+            "  /* block comment */\n",
+            "  \"plugins\": [\n",
+            "    \"https://example.com//not-a-comment\", // inline\n",
+            "    \"/* also inside string */\",\n",
+            "  ], /* trailing */\n",
+            "}\n"
+        );
+        let stripped = strip_jsonc(raw.as_bytes()).expect("valid jsonc");
+        let parsed: Value = serde_json::from_slice(&stripped).expect("valid json");
+        assert_eq!(
+            parsed["plugins"],
+            serde_json::json!([
+                "https://example.com//not-a-comment",
+                "/* also inside string */"
+            ])
+        );
+        assert!(strip_jsonc(b"{\"a\": \"unclosed").is_err());
+        assert!(strip_jsonc(b"{\"a\": 1 /* unclosed").is_err());
+        // Double trailing comma remains invalid JSON after stripping only the final one.
+        let dbl = strip_jsonc(b"[1,,]").expect("strip ok");
+        assert!(serde_json::from_slice::<Value>(&dbl).is_err());
+    }
+
+    #[test]
+    fn opencode_helpers_enforce_bounds_and_safety() {
+        assert!(wildcard_match("*", "anything"));
+        assert!(wildcard_match("brot", "brot"));
+        assert!(wildcard_match("brot-*", "brot-opencode"));
+        assert!(!wildcard_match("brot", "brot-opencode"));
+
+        assert_eq!(
+            safe_rel_path("./brot.js").as_deref(),
+            Some(Path::new("brot.js"))
+        );
+        assert_eq!(
+            safe_rel_path("dist/index.mjs").as_deref(),
+            Some(Path::new("dist/index.mjs"))
+        );
+        for bad in ["", "/abs.js", "../escape.js", "./a/../b.js", "a\\b.js"] {
+            assert_eq!(safe_rel_path(bad), None, "{bad}");
+        }
+
+        assert_eq!(safe_npm_pkg_name("brot-opencode"), Some("brot-opencode"));
+        assert_eq!(
+            safe_npm_pkg_name("@smorinlabs/brot-opencode"),
+            Some("@smorinlabs/brot-opencode")
+        );
+        for bad in ["", ".", "..", "@scope", "@scope/..", "a/b", "@a/b/c"] {
+            assert_eq!(safe_npm_pkg_name(bad), None, "{bad}");
+        }
+
+        assert_eq!(
+            parse_file_uri("file:///Users/u/my%20plugin/brot.js").as_deref(),
+            Some(Path::new("/Users/u/my plugin/brot.js"))
+        );
+        assert_eq!(
+            parse_file_uri("file://localhost/tmp/brot.js").as_deref(),
+            Some(Path::new("/tmp/brot.js"))
+        );
+        assert_eq!(parse_file_uri("file://relative"), None);
+
+        assert_eq!(split_npm_spec("brot-opencode"), ("brot-opencode", None));
+        assert_eq!(
+            split_npm_spec("brot-opencode@0.3.0"),
+            ("brot-opencode", Some("0.3.0"))
+        );
+        assert_eq!(
+            split_npm_spec("@smorinlabs/brot-opencode@1.2.3"),
+            ("@smorinlabs/brot-opencode", Some("1.2.3"))
+        );
+
+        for yes in [
+            "brot-opencode",
+            "@smorinlabs/brot-opencode@0.3.0",
+            "github:smorinlabs/bitrot-sanitation-skill#main::path:plugins/brot/opencode",
+        ] {
+            assert!(opencode_spec_names_brot(yes), "{yes}");
+        }
+        for no in ["brotli", "notbrot", "lint-plugin@1.0.0"] {
+            assert!(!opencode_spec_names_brot(no), "{no}");
+        }
+    }
 }

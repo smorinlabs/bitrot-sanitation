@@ -10,7 +10,9 @@ use std::io::{self, Write};
 use bitrot_sanitation_core::config::Config;
 use bitrot_sanitation_core::context::{Caller, SessionRef};
 use bitrot_sanitation_core::harness_config::{Declaration, Trust};
-use bitrot_sanitation_core::model::{Action, Harness};
+use bitrot_sanitation_core::model::{
+    Action, BlockerId, Harness, ObjectId, QuarantineItemId, SessionId,
+};
 use bitrot_sanitation_core::skill::catalog::{
     LiveEnvironmentSummary, OVERVIEW_MD, STUB_VERSION, TOPICS, TopicSummary, find_topic,
     render_all_static, render_overview_with_live_header, suggest_topic,
@@ -324,14 +326,24 @@ fn probe_environment(
         };
 
     // H8: strictly read-only probe (`open_read_only`), never checkpoints WAL or
-    // writes to SQLite, and verifies the registry tables exist.
+    // writes to SQLite, and verifies every core registry table exists via
+    // bounded point lookups.
     let facts = (rt.database_facts)();
     let (db_status, db_note) = match (rt.open_read_only)() {
         Ok(UnmigratedStore::Current(store)) => {
             match bitrot_sanitation_core::store::read(&*store, |tx| {
                 tx.machine_id()?;
                 tx.object_by_locator("branch", "")?;
+                tx.registrations(ObjectId(0))?;
+                tx.notes(ObjectId(0))?;
+                tx.object_links(ObjectId(0))?;
+                tx.blocker(BlockerId(0))?;
                 tx.newest_action(Action::Register)?;
+                tx.session(SessionId(0))?;
+                tx.session_links(SessionId(0))?;
+                tx.claim(ObjectId(0))?;
+                tx.quarantine_item(QuarantineItemId(0))?;
+                tx.hook_event_stats("9999-01-01T00:00:00Z")?;
                 Ok(())
             }) {
                 Ok(()) => ("ready".to_owned(), None),
@@ -442,6 +454,8 @@ fn detect_current_harness(rt: &Runtime<'_>, caller: &Caller) -> Option<Harness> 
         Some(Harness::OpenCode)
     } else if rt.env.antigravity_conversation_id.is_some() {
         Some(Harness::Antigravity)
+    } else if rt.env.borg1_session_id.is_some() {
+        Some(Harness::Borg1)
     } else {
         None
     }
@@ -456,19 +470,28 @@ fn summarize_harness_hooks(
     }
     match hc.declaration {
         Declaration::Declared => match hc.trust() {
-            Some(Trust::Trusted | Trust::NotApplicable) => "declared (active)".to_owned(),
+            // M5: config/trust state alone cannot prove live hook events fired.
+            Some(Trust::Trusted | Trust::NotApplicable) => {
+                "declared (configured; verify live events via 'brot doctor')".to_owned()
+            }
             Some(Trust::NotTrusted | Trust::PartlyTrusted) => match harness {
                 Harness::Codex => "declared (not trusted — open /hooks in Codex)".to_owned(),
                 Harness::Muse => {
                     "declared (not approved — run 'muse plugins approve brot')".to_owned()
                 }
+                Harness::Borg1 => "declared (untrusted repo — run 'borg1 trust allow')".to_owned(),
                 _ => "declared (not trusted — run 'brot doctor')".to_owned(),
             },
             Some(Trust::Mixed) => "declared (mixed trust — run 'brot doctor')".to_owned(),
-            Some(Trust::Unknown) | None => "declared".to_owned(),
+            Some(Trust::Unknown) | None => {
+                "declared (trust/activity unverified — run 'brot doctor')".to_owned()
+            }
         },
         Declaration::NotDeclared => match harness {
             Harness::Muse => "not declared (install brot Muse plugin)".to_owned(),
+            Harness::Borg1 => {
+                "not declared (merge hooks/borg1-hooks.toml into ~/.borg1/config.toml)".to_owned()
+            }
             _ => format!(
                 "not declared (run 'brot skill install --harness {}')",
                 harness.as_str()
@@ -722,7 +745,7 @@ mod tests {
             docs.push((t.slug, t.body));
         }
 
-        let mut total_checked = 0usize;
+        let mut unique_checked = std::collections::BTreeSet::new();
         for (source, text) in docs {
             let cmds = extract_brot_commands(text);
             assert!(
@@ -738,12 +761,13 @@ mod tests {
                         "embedded skill doc '{source}' has invalid CLI snippet:\n  snippet: {cmd}\n  argv: {argv:?}\n  clap error: {e}"
                     ),
                 }
-                total_checked += 1;
+                unique_checked.insert(cmd);
             }
         }
         assert!(
-            total_checked >= 40,
-            "expected to validate at least 40 embedded brot commands, checked {total_checked}"
+            unique_checked.len() >= 40,
+            "expected to validate at least 40 unique embedded brot commands, checked {}",
+            unique_checked.len()
         );
     }
 
@@ -803,19 +827,26 @@ mod tests {
         if !s.starts_with("brot ") {
             return;
         }
-        // Fenced shell snippets must ALL be directly runnable without ellipsis.
+        // Bare subcommand citations in prose (e.g. `brot object clean`) have
+        // required positional arguments; validate their exact command path in
+        // clap via `--help` rather than skipping them (`M11`).
         if !fenced
-            && (s.contains('…')
-                || s.contains("...")
-                || s.starts_with("brot <")
-                || s == "brot object clean"
-                || s == "brot object register"
-                || s == "brot object mark-cleaned"
-                || s == "brot object restore"
-                || s == "brot quarantine purge")
+            && matches!(
+                s,
+                "brot object clean"
+                    | "brot object register"
+                    | "brot object mark-cleaned"
+                    | "brot object restore"
+                    | "brot quarantine purge"
+            )
         {
+            out.push(format!("{s} --help"));
             return;
         }
+        assert!(
+            !s.contains('…') && !s.contains("...") && !s.starts_with("brot <"),
+            "embedded doc contains non-runnable brot snippet: {s}"
+        );
         out.push(s.to_owned());
     }
 
@@ -836,6 +867,8 @@ mod tests {
                 "<path>" => "./tmp/file".to_owned(),
                 "<url>" => "https://github.com/owner/repo/pull/1".to_owned(),
                 "<key>" => "BROT504:dirty-tree".to_owned(),
+                "<dur>" => "14d".to_owned(),
+                "<name>" => "setup-probe-1".to_owned(),
                 other => other.to_owned(),
             })
             .collect()

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::config::DeleteMode;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{ObjectId, QuarantineItemId};
-use crate::ports::EntryStat;
+use crate::ports::{EntryStat, FileId};
 
 /// Risk classification of a clean plan, refusal, or clean outcome
 /// (design §9; P22, T4 `DEP-15`).
@@ -56,7 +56,7 @@ impl std::fmt::Display for RiskClass {
 
 macro_rules! refusal_keys {
     ($($(#[$doc:meta])* $variant:ident => ($code:ident, $text:literal, $never:literal, $force:literal)),+ $(,)?) => {
-        /// The sixteen refusal keys of design §9.2.
+        /// The twenty refusal keys of design §9.2.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub enum RefusalKey {
             $($(#[$doc])* $variant),+
@@ -138,6 +138,10 @@ refusal_keys! {
     PrClosedUnmerged => (TypeCheckRefused, "BROT504:pr-closed-unmerged", false, false),
     /// A symlink in a recursive delete points outside the root (step 6b).
     EscapingSymlink => (SanityRefused, "BROT506:escaping-symlink", false, false),
+    /// Eligible gitignored nested repositories inside a live worktree (step 6d, P25).
+    IgnoredRepository => (SanityRefused, "BROT506:ignored-repository", false, false),
+    /// Eligible strictly-nested repositories inside a reversible directory plan (step 6d, P25).
+    NestedRepository => (SanityRefused, "BROT506:nested-repository", false, false),
     /// A claiming plan's `satisfied` blocker that step 2c did not evaluate
     /// (a `cloud-gone` one), with no fresh stored answer (P06 review M1).
     UnevaluatedBlocker => (NotCleanable, "BROT503:unevaluated-blocker", false, false),
@@ -491,6 +495,66 @@ impl Effect {
     }
 }
 
+/// Kind of an eligible nested repository discovered during Stage 6d (P25).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NestedRepoKind {
+    /// A checkout whose `.git` is a directory.
+    Checkout,
+    /// A bare repository (`HEAD`, `objects/`, `refs/`).
+    Bare,
+}
+
+impl NestedRepoKind {
+    /// Human-readable label (`checkout` or `bare`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Checkout => "checkout",
+            Self::Bare => "bare",
+        }
+    }
+}
+
+/// One eligible nested repository discovered in Stage 6d (P25).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NestedRepo {
+    /// Path relative to the plan root.
+    pub rel_path: String,
+    /// Absolute path to the repository root.
+    pub path: String,
+    /// `checkout` or `bare`.
+    pub kind: NestedRepoKind,
+    /// Enclosing gitignored directory (live worktree plans only), e.g. `.build/`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignored_dir: Option<String>,
+    /// Initialized nested submodules whose git directories live under this
+    /// repository's `modules/` directory.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub submodules: Vec<String>,
+    /// Filesystem identity of the repository root directory (Step 10b drift guard).
+    #[serde(skip)]
+    pub id: Option<FileId>,
+    /// Filesystem identity of the repository's git directory (`<repo>/.git` or `<repo>`).
+    #[serde(skip)]
+    pub git_dir_id: Option<FileId>,
+}
+
+impl NestedRepo {
+    /// One concise summary line for evidence lists, `--dry-run`, and prompts.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let mut meta = vec![self.kind.as_str().to_owned()];
+        if let Some(ig) = &self.ignored_dir {
+            meta.push(format!("ignored via {ig}"));
+        }
+        if !self.submodules.is_empty() {
+            meta.push(format!("submodules: {}", self.submodules.join(", ")));
+        }
+        format!("{} ({})", self.rel_path, meta.join(", "))
+    }
+}
+
 /// What `plan_clean` produces (design §9.1 stage 5).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CleanPlan {
@@ -509,6 +573,9 @@ pub struct CleanPlan {
     /// The delete mode; `None` for types without one (`mode: not
     /// applicable`).
     pub mode: Option<DeleteMode>,
+    /// Lossless raw UTF-8 ignored path entries from `git status --porcelain=v2 -z
+    /// --ignored=matching` for a live worktree plan (`None` for other plans, P25).
+    pub ignored_exact: Option<Vec<Vec<u8>>>,
 }
 
 impl CleanPlan {
@@ -678,7 +745,7 @@ mod tests {
 
     #[test]
     fn the_catalog_matches_design_9_2() {
-        assert_eq!(RefusalKey::ALL.len(), 18);
+        assert_eq!(RefusalKey::ALL.len(), 20);
         assert_eq!(RefusalKey::PrOpen.as_str(), "BROT504:pr-open");
         assert_eq!(RefusalKey::PrOpen.code(), ErrorCode::TypeCheckRefused);
         assert!(!RefusalKey::PrOpen.never_overridable());
@@ -709,6 +776,34 @@ mod tests {
             RefusalKey::DefaultBranch.risk_class(false),
             RiskClass::HardStop
         );
+        assert_eq!(
+            RefusalKey::IgnoredRepository.as_str(),
+            "BROT506:ignored-repository"
+        );
+        assert_eq!(
+            RefusalKey::IgnoredRepository.code(),
+            ErrorCode::SanityRefused
+        );
+        assert!(!RefusalKey::IgnoredRepository.never_overridable());
+        assert!(!RefusalKey::IgnoredRepository.selects_force());
+        assert_eq!(
+            RefusalKey::IgnoredRepository.risk_class(false),
+            RiskClass::SoftRisk
+        );
+        assert_eq!(
+            RefusalKey::NestedRepository.as_str(),
+            "BROT506:nested-repository"
+        );
+        assert_eq!(
+            RefusalKey::NestedRepository.code(),
+            ErrorCode::SanityRefused
+        );
+        assert!(!RefusalKey::NestedRepository.never_overridable());
+        assert!(!RefusalKey::NestedRepository.selects_force());
+        assert_eq!(
+            RefusalKey::NestedRepository.risk_class(false),
+            RiskClass::SoftRisk
+        );
         let never: Vec<_> = RefusalKey::ALL
             .iter()
             .filter(|k| k.never_overridable())
@@ -738,6 +833,18 @@ mod tests {
             assert!(k.as_str().starts_with(k.code().as_str()), "{k}");
         }
         assert_eq!(RefusalKey::EscapingSymlink.code(), ErrorCode::SanityRefused);
+        assert_eq!(
+            RefusalKey::IgnoredRepository.code(),
+            ErrorCode::SanityRefused
+        );
+        assert_eq!(
+            RefusalKey::NestedRepository.code(),
+            ErrorCode::SanityRefused
+        );
+        assert!(!RefusalKey::IgnoredRepository.never_overridable());
+        assert!(!RefusalKey::NestedRepository.never_overridable());
+        assert!(!RefusalKey::IgnoredRepository.selects_force());
+        assert!(!RefusalKey::NestedRepository.selects_force());
         assert!("BROT504:remote-url".parse::<RefusalKey>().is_err());
         assert!("dirty-tree".parse::<RefusalKey>().is_err());
     }
@@ -769,6 +876,8 @@ mod tests {
         assert!(!forced(&worktree_plan(false).approve(&[
             RefusalKey::UnpushedCommits,
             RefusalKey::EscapingSymlink,
+            RefusalKey::IgnoredRepository,
+            RefusalKey::NestedRepository,
             RefusalKey::SubmoduleUnpushedCommits,
         ])));
         assert!(!forced(

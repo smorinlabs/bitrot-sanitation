@@ -35,6 +35,12 @@ expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\", \"json\"]))"
           "hook_events": 0,
           "resolved": 0,
           "verdict": "no-hook-events"
+        },
+        {
+          "harness": "borg1",
+          "hook_events": 0,
+          "resolved": 0,
+          "verdict": "no-hook-events"
         }
       ],
       "note": "an unattributed registration names no session, so it cannot be assigned to a harness",
@@ -129,6 +135,19 @@ expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\", \"json\"]))"
           "harness": "antigravity",
           "read": [],
           "sources": []
+        },
+        {
+          "advice": [
+            "install the brot plugin for Borg One, which declares the hooks (docs/hook-contract.md §2); brot never writes Borg One's configuration"
+          ],
+          "declaration": "not-declared",
+          "declaration_reason": "no configuration",
+          "errors": 0,
+          "events": 0,
+          "firing": false,
+          "harness": "borg1",
+          "read": [],
+          "sources": []
         }
       ],
       "since": "2026-11-11T09:00:00.013Z",
@@ -199,6 +218,13 @@ expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\", \"json\"]))"
         "type": "file"
       }
     ],
+    "reconcile": {
+      "bypasses": 0,
+      "due_unverified_closes": 0,
+      "open_objects": 3,
+      "past_sla": 0,
+      "unverified_closes": 0
+    },
     "sessions": [
       {
         "computed": "active",

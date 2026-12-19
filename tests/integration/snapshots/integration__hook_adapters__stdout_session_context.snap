@@ -12,6 +12,12 @@ expression: rendered
       }
     ]
   },
+  "borg1": {
+    "hookSpecificOutput": {
+      "additionalContext": "2 objects outstanding",
+      "hookEventName": "SessionStart"
+    }
+  },
   "claude-code": {
     "hookSpecificOutput": {
       "additionalContext": "2 objects outstanding",

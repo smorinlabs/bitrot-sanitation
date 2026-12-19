@@ -6,9 +6,22 @@
 //! reads files and nothing else; this module holds only what it reports and
 //! the matcher, so every harness uses one rule.
 
+use std::path::{Path, PathBuf};
+
 use serde::Serialize;
 
 use crate::model::Harness;
+
+/// Whether a discovered hook source lives at user scope or workspace scope
+/// (`NEW-H2`, `H10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SourceScope {
+    /// User-level configuration or user-installed plugin.
+    #[default]
+    User,
+    /// Workspace/project-level configuration or project-scoped plugin.
+    Workspace,
+}
 
 /// Whether a brot hook is declared in the configuration brot reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -80,6 +93,13 @@ impl Trust {
 pub struct HookSource {
     /// The file holding the declaration.
     pub path: String,
+    /// Exact OS path of the declaration when known (preserves non-UTF-8 bytes;
+    /// falls back to `Path::new(&self.path)` when empty in unit-test fakes).
+    #[serde(skip)]
+    pub raw_path: PathBuf,
+    /// User vs. workspace scope of this declaration (`H10`, `NEW-H2`).
+    #[serde(skip)]
+    pub scope: SourceScope,
     /// The plugin that ships it, when it comes from a plugin.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin: Option<String>,
@@ -94,6 +114,18 @@ pub struct HookSource {
     /// Where that consent was read from, or why it is not known: fixed
     /// text, never file content.
     pub trust_reason: String,
+}
+
+impl HookSource {
+    /// Exact OS path for identity comparison (`M7`).
+    #[must_use]
+    pub fn effective_path(&self) -> &Path {
+        if self.raw_path.as_os_str().is_empty() {
+            Path::new(&self.path)
+        } else {
+            &self.raw_path
+        }
+    }
 }
 
 /// What the adapter found for one harness.
@@ -677,6 +709,74 @@ pub fn opencode_plugin_declares(text: &str) -> SourceMatch {
     }
 }
 
+/// The literal string `id` property of an OpenCode plugin object (e.g.
+/// `export default { id: "brot", … }` or `Plugin.define({ id: "brot", … })`),
+/// comments removed. `None` when the file cannot be tokenized or declares no
+/// literal string `id`.
+#[must_use]
+pub fn opencode_plugin_id(text: &str) -> Option<String> {
+    let tokens = js_tokens(text)?;
+    let is_id_key =
+        |t: &Js| matches!(t, Js::Word(w) if w == "id") || matches!(t, Js::Str(s) if s == "id");
+    for i in 0..tokens.len() {
+        if matches!(&tokens[i], Js::Word(w) if w == "export")
+            && matches!(tokens.get(i + 1), Some(Js::Word(w)) if w == "default")
+        {
+            let obj_start = match tokens.get(i + 2) {
+                Some(Js::Punct('{')) => Some(i + 2),
+                Some(Js::Word(_))
+                    if tokens.get(i + 3) == Some(&Js::Punct('('))
+                        && tokens.get(i + 4) == Some(&Js::Punct('{')) =>
+                {
+                    Some(i + 4)
+                }
+                _ => None,
+            };
+            if let Some(start) = obj_start {
+                let mut depth = 0usize;
+                for k in start..tokens.len() {
+                    match &tokens[k] {
+                        Js::Punct('{') => depth += 1,
+                        Js::Punct('}') => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ if depth == 1
+                            && matches!(
+                                tokens.get(k.saturating_sub(1)),
+                                Some(Js::Punct('{' | ','))
+                            )
+                            && is_id_key(&tokens[k])
+                            && tokens.get(k + 1) == Some(&Js::Punct(':')) =>
+                        {
+                            if let Some(Js::Str(s)) = tokens.get(k + 2)
+                                && !s.is_empty()
+                            {
+                                return Some(s.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return None;
+            }
+        }
+    }
+    for k in 1..tokens.len() {
+        if matches!(tokens[k - 1], Js::Punct('{' | ','))
+            && is_id_key(&tokens[k])
+            && tokens.get(k + 1) == Some(&Js::Punct(':'))
+            && let Some(Js::Str(s)) = tokens.get(k + 2)
+            && !s.is_empty()
+        {
+            return Some(s.clone());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,6 +868,8 @@ mod tests {
     fn source(trust: Trust) -> HookSource {
         HookSource {
             path: "/p".to_owned(),
+            raw_path: PathBuf::from("/p"),
+            scope: SourceScope::User,
             plugin: None,
             version: None,
             events: Vec::new(),
@@ -1009,5 +1111,33 @@ mod tests {
         for t in still {
             assert_eq!(opencode_plugin_match(t), SourceMatch::Declares, "{t}");
         }
+    }
+
+    #[test]
+    fn opencode_plugin_id_reads_literal_id() {
+        assert_eq!(
+            opencode_plugin_id("export default { id: 'brot', async setup() {} }").as_deref(),
+            Some("brot")
+        );
+        assert_eq!(
+            opencode_plugin_id(
+                "// id: 'comment'\nexport default Plugin.define({ async setup() { const o = { id: 'inner' }; }, \"id\": \"brot-opencode\" });"
+            )
+            .as_deref(),
+            Some("brot-opencode")
+        );
+        assert_eq!(
+            opencode_plugin_id(
+                "const plugin = { id: 'brot', async setup() {} }; export default plugin;"
+            )
+            .as_deref(),
+            Some("brot")
+        );
+        assert_eq!(
+            opencode_plugin_id("export default { async setup() { const o = { id: 'inner' }; } }"),
+            None
+        );
+        assert_eq!(opencode_plugin_id("export default { id: SOME_VAR }"), None);
+        assert_eq!(opencode_plugin_id("const s = 'unclosed"), None);
     }
 }

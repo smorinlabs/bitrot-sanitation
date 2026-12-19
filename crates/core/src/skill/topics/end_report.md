@@ -45,5 +45,5 @@ running background processes, unkept promises) belong to `session-loose-ends`.
 
 ## See also
 
-- `brot skill view cleanup` — executing approved cleanups before closing out
-- `brot skill view blockers` — resolving remaining blockers
+- `brot skill view cleanup -o table` — executing approved cleanups before closing out
+- `brot skill view blockers -o table` — resolving remaining blockers

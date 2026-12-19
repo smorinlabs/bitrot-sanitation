@@ -1,4 +1,4 @@
-# Cleanup, policy, refusals, restore, and adoption
+# Cleanup, policy, auto-close, reconcile, refusals, and restore
 
 ## Inspect policy and guard config
 
@@ -24,6 +24,26 @@ Project config (`.brot/brot_config.toml`) may tighten policy but never loosen it
 
 Never pass `--on-behalf-of user` without explicit user approval in this session.
 
+### Non-blocking auto-close capture (`[close]`) and `brot reconcile`
+
+- **`[close]` (`auto-close-capture` capability):** Enabled by default
+  (user/system-only) on `PostToolUse` independent of `[guard]`. When a
+  recognized external delete/close/merge succeeds (`X101`–`X305`, `UX001`–`UX999`),
+  `brot` marks matching tracked objects `cleaned` (`action = clean-hook`,
+  `close.verified = "verified" | "unverified"`, `close.bypass = true` if `keep`
+  or open blockers were bypassed). Audit with `brot object list --bypassed` and
+  `brot object list --unverified-close`.
+- **`brot reconcile` (`reconcile` capability):** Synchronizes registry state to
+  reality across three passes: (1) `--verify-only` confirms `unverified` hook
+  closes or reopens false closes (`reconcile-reopen`), (2) `--open-only` marks
+  vanished open items `gone` / merged PRs `cleaned` without running cloud
+  `--check-command`, and (3) SLA reporting (`--older-than <dur>`, `--past-sla`;
+  project config may tighten SLAs shorter only). Always preview with
+  `brot reconcile --dry-run` first; override network checks with `--local-only`
+  or `--network`. For an `unverified` hook close, run
+  `brot reconcile --verify-only` rather than `brot object mark-cleaned` so
+  verification and bypass metadata stay intact.
+
 ## Cleanup sequence
 
 1. **Plan:** Run `brot object clean <obj> --dry-run -o json` (never omit
@@ -46,11 +66,11 @@ Never pass `--on-behalf-of user` without explicit user approval in this session.
 | Type | Soft modes (`low` risk when checks pass) | Hard mode (`soft-risk`) | Notes / restore |
 |---|---|---|---|
 | `file`, `directory` | `quarantine` (default), `trash` (macOS) | `hard` | `quarantine`: `brot object restore <obj>`; `trash`: restore manually from macOS Trash (no `brot object restore`); `hard`: irreversible |
-| `worktree` | `archive` (default for live worktrees; HEAD backup ref + patches + non-ignored untracked files), `backup-ref` (HEAD ref only; fallback for stale entries) | `hard` | Git-ignored files (e.g. `.env`) are deleted and not archived; report every `ignored, deleted` line from `--dry-run`. Restore with `brot object restore <obj>` |
+| `worktree` | `archive` (default for live worktrees; HEAD backup ref + patches + non-ignored untracked files), `backup-ref` (HEAD ref only; fallback for stale entries) | `hard` | Git-ignored files (e.g. `.env`) are deleted and not archived; report every `ignored, deleted` line from `--dry-run`. Ignored nested repos are handled safely under `ignored-nested-repositories`. Restore with `brot object restore <obj>` |
 | local `branch` | `backup-ref` (default; pins `refs/brot/backup/<id>/<n>`) | `hard` | Auto-checks GitHub PR merges when `[clean] check-pr-merge = "auto"`. Restore with `brot object restore <obj>` |
 | remote `branch` | `backup-ref` (default for GitHub remotes: verifies default-branch guard and merged PR at exact remote SHA, fetches backup ref, deletes with `--force-with-lease`; already-absent remotes mark cleaned without creating a backup), `print` (default for non-GitHub remotes: local-only, prints leased push without checking default branch or running it) | `hard` (verifies default-branch guard, leased push without local backup ref) | Executing modes (`backup-ref`/`hard`) hard-stop on default branch (`BROT504:default-branch`); in `print` mode verify the branch is not default before acting. Restore `backup-ref` with `brot object restore <obj>` |
 | `pr` | `close` (sole valid mode; runs `gh pr close` without deleting head branch) | — | Open PRs refuse `BROT504:pr-open` until overridden; records `preserved_branch` |
-| `cloud` | print-only (never executed by `brot`) | — | See `brot skill view cloud`; mark done with `brot object mark-cleaned <obj>` |
+| `cloud` | print-only (never executed by `brot`) | — | See `brot skill view cloud -o table`; mark done with `brot object mark-cleaned <obj>` |
 
 Project config may select soft modes in `[delete.mode-by-type]` and cannot set
 `hard` or loosen `print` to `backup-ref` (`BROT203`).
@@ -99,14 +119,19 @@ brot object clean <obj> --force-agent --override BROT504:dirty-tree --reason "us
 
 - **Orphaned objects:** Ask the user before adopting (`brot object adopt <obj>`
   or `brot session adopt <ses>`). Never clean an unadopted orphan.
-- **Cleaned outside `brot`:** Record with `brot object mark-cleaned <obj> --note "removed manually"`.
+- **Cleaned outside `brot`:** Inspect `brot object view <obj>` first — if a
+  post-tool hook already recorded `status = cleaned` with `close` metadata, do
+  **not** run `brot object mark-cleaned` (it clears hook close/bypass metadata);
+  use `brot reconcile --verify-only` instead. Only when still outstanding after
+  manual removal, run `brot object mark-cleaned <obj> --note "removed manually"`.
 - **Purging:** Never run `brot quarantine purge` unless the user asks. Inspect
-  held items and backup refs with `brot quarantine list`. Note that default
-  `[delete] auto-purge = "background"` can evict expired or over-cap items on
-  subsequent commands, so report recoverability as of the check.
+  held items and backup refs with `brot quarantine list`. By default
+  `[delete] auto-purge = "background"` evicts expired (`14d`) or over-cap
+  (`10GiB`) items on eligible CLI commands, so report recoverability as of the
+  check (set `"notify"` or `"off"` in user config to disable automatic purging).
 
 ## See also
 
-- `brot skill view cloud` — cloud object delete/check workflow
-- `brot skill view end-report` — end-of-session checklist
+- `brot skill view cloud -o table` — cloud object delete/check workflow
+- `brot skill view end-report -o table` — end-of-session checklist
 - `brot object clean --help` — full flag reference

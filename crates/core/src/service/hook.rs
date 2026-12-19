@@ -24,10 +24,14 @@
 //! - **Session-start context** (FR-STAT-7): a session start renders the
 //!   context from stored rows ([`super::fyi`]) and stamps `last_fyi_at` in
 //!   the same transaction.
-//! - **Post-compaction context** (P21, T4 `SL-04`): `EventKind::Compacted`
-//!   renders tracked objects and blockers from stored rows ([`super::fyi`]),
-//!   stamps `last_fyi_at` on success, skips context fail-open on read failure,
-//!   and never starts a background refresh (`NFR-2`).
+//! - **Post-compaction context** (P21, T4 `SL-04`): renders tracked objects
+//!   and blockers from stored rows ([`super::fyi`]), stamps `last_fyi_at` on
+//!   success, skips context fail-open on read failure, and never starts a
+//!   background refresh (`NFR-2`). Claude Code discards `PostCompact` stdout
+//!   and immediately fires `SessionStart` (`source = "compact"`), so Claude
+//!   Code renders on `SessionStart` (`StartSource::Compact`) while
+//!   `PostCompact` stamps `last_event_at` only; Codex, Muse, and OpenCode
+//!   render on `EventKind::Compacted`.
 //! - **Background refresh** (FR-STAT-6): when `session-start` is in
 //!   `evaluate.triggers` and the scope has a checked blocker to evaluate,
 //!   `after_commit` asks the [`RefreshPort`] to start the detached refresh.
@@ -52,13 +56,14 @@ use crate::model::{
 use crate::ports::{HarnessRecordsPort, LivenessPort, ProcessPort, RefreshPort};
 use crate::recognize::{
     Accepted, Candidate, Change, CommandCall, DeleteCall, DeleteRule, DeleteTarget, Exclusions,
-    Rule, filter_candidates, recognize_command_with_config, recognize_deletes_with_config,
-    recognize_file_write,
+    Rule, filter_candidates, recognize_closes_with_config, recognize_command_with_config,
+    recognize_deletes_with_config, recognize_file_write,
 };
 use crate::rules::{CaptureRuleAction, GuardRuleAction};
 use crate::store::{StoreResult, StoreTx};
 use crate::types::RawLocator;
 
+use super::close::PreparedClose;
 use super::guard::PreparedGuard;
 use super::{Actor, Prepared, Services};
 
@@ -143,14 +148,16 @@ pub enum HookFacts {
         /// Whether `session-start` is in `evaluate.triggers`.
         refresh_enabled: bool,
     },
-    /// A tool use: the candidates to register.
+    /// A tool use: the creation candidates to register and/or close targets to record.
     Tool {
-        /// The accepted candidates, in command order.
+        /// The accepted creation candidates, in command order.
         accepted: Vec<Accepted>,
         /// How many candidates the registration type check dropped (a
         /// directory written as a file, design §9.4): only those are lost;
         /// the others are recorded.
         contradicted: usize,
+        /// Prepared post-tool auto-close targets (already locally verified where local).
+        closes: PreparedClose,
     },
     /// A `pre-tool` event while `[guard] mode = "off"` (default pass-through).
     PreToolOff,
@@ -180,15 +187,16 @@ fn binary_name(command: &str) -> &str {
 
 /// Whether `command` is the harness's own binary (design §10.4, V8): as
 /// captured, `claude` for Claude Code, `muse-bin-<version>` for Muse (D11),
-/// and the native `codex` binary for Codex (P18). OpenCode runs no hook
-/// process of its own (the plugin lives in its server), so it never
-/// matches: its harness PID stays NULL rather than being guessed.
+/// the native `codex` binary for Codex (P18), and `borg1` for Borg One.
+/// OpenCode runs no hook process of its own (the plugin lives in its server),
+/// so it never matches: its harness PID stays NULL rather than being guessed.
 fn is_harness_binary(harness: Harness, command: &str) -> bool {
     let name = binary_name(command);
     match harness {
         Harness::ClaudeCode => name == "claude",
         Harness::Muse => name.starts_with("muse-bin-"),
         Harness::Codex => name == "codex",
+        Harness::Borg1 => name == "borg1",
         Harness::OpenCode | Harness::Antigravity | Harness::Other => false,
     }
 }
@@ -219,9 +227,25 @@ const fn spawn_rule(harness: Harness) -> &'static str {
     match harness {
         Harness::Muse => "env.MUSE_SESSION_ID",
         Harness::OpenCode => "payload.data.parentID",
-        Harness::ClaudeCode | Harness::Codex | Harness::Antigravity | Harness::Other => {
-            "payload.agent_id"
-        }
+        Harness::Antigravity => "payload.rootConversationId",
+        Harness::Borg1 => "payload.parent_session_id",
+        Harness::ClaudeCode | Harness::Codex | Harness::Other => "payload.agent_id",
+    }
+}
+
+/// The rule recorded on a `continues` link named in the hook payload.
+const fn clear_payload_rule(harness: Harness) -> &'static str {
+    match harness {
+        Harness::Borg1 => "payload.cleared_from",
+        _ => "payload.clearedFrom",
+    }
+}
+
+/// The rule recorded on a `forked_from` link named in the hook payload.
+const fn fork_payload_rule(harness: Harness) -> &'static str {
+    match harness {
+        Harness::Borg1 => "payload.forked_from",
+        _ => "payload.forkedFrom",
     }
 }
 
@@ -231,9 +255,11 @@ const fn fork_rule(harness: Harness) -> &'static str {
     match harness {
         Harness::OpenCode => "opencode.session_v2.fork_session_id",
         Harness::Muse => "muse.sessions.msp_fork_source_session_id",
-        Harness::ClaudeCode | Harness::Codex | Harness::Antigravity | Harness::Other => {
-            "harness-records"
-        }
+        Harness::ClaudeCode
+        | Harness::Codex
+        | Harness::Antigravity
+        | Harness::Borg1
+        | Harness::Other => "harness-records",
     }
 }
 
@@ -261,6 +287,39 @@ fn type_checked(
         }
     }
     Ok((accepted, contradicted))
+}
+
+/// Convert structured [`PreToolTarget`]s into [`DeleteTarget`]s (shared by
+/// `PreToolTargets` guards and `PostToolUse` structured auto-close).
+fn pre_targets_to_delete_targets(items: &[PreToolTarget]) -> Vec<DeleteTarget> {
+    items
+        .iter()
+        .map(|t| match t {
+            PreToolTarget::HarnessWorktreeRemove { path, cwd } => DeleteTarget::Worktree {
+                path: path.clone(),
+                cwd: cwd.clone(),
+                rule: DeleteRule::HarnessWorktreeRemove,
+            },
+            PreToolTarget::McpPrClose {
+                url,
+                number,
+                repo,
+                cwd,
+            } => DeleteTarget::Pr {
+                url: url.clone(),
+                number: *number,
+                repo: repo.clone(),
+                cwd: cwd.clone(),
+                rule: DeleteRule::McpPrClose,
+            },
+            PreToolTarget::PatchDelete { path, cwd } => DeleteTarget::Path {
+                path: path.clone(),
+                cwd: cwd.clone(),
+                recursive: false,
+                rule: DeleteRule::PatchDelete,
+            },
+        })
+        .collect()
 }
 
 /// The end reason a subagent stop writes on the child.
@@ -372,6 +431,78 @@ impl HookHandler<'_> {
         HookFacts::PreTool { prepared }
     }
 
+    /// Gather post-tool auto-close targets for shell commands and structured
+    /// close/delete tools (orthogonal to `[guard]`; zero network calls).
+    fn prepare_post_tool_closes(&self, event: &HookEvent, tool: &ToolUse) -> PreparedClose {
+        if !matches!(
+            tool,
+            ToolUse::Shell { failed: false, .. }
+                | ToolUse::Patch { .. }
+                | ToolUse::CloseTargets { .. }
+        ) {
+            return PreparedClose::default();
+        }
+        let config_dir = match tool {
+            ToolUse::Shell { cwd, .. } => event.cwd.as_deref().or(cwd.as_deref()),
+            _ => event.cwd.as_deref(),
+        };
+        let Ok(config) = (self.guard_config)(config_dir) else {
+            return PreparedClose::default();
+        };
+        if !config.close.is_active() {
+            return PreparedClose::default();
+        }
+        let (targets, exit_known, pending, output): (Vec<DeleteTarget>, bool, bool, Option<&str>) =
+            match tool {
+                ToolUse::Shell {
+                    command,
+                    cwd,
+                    failed,
+                    exit_known,
+                    pending,
+                    output,
+                } => {
+                    if *failed {
+                        return PreparedClose::default();
+                    }
+                    let t = recognize_closes_with_config(
+                        &DeleteCall {
+                            command,
+                            // Preserve the adapter's deliberate `cwd = None` for relative tool workdirs.
+                            cwd: cwd.as_deref(),
+                            home: self.home,
+                            git_env: self.git_env,
+                        },
+                        &config,
+                    );
+                    (t, *exit_known, *pending, output.as_deref())
+                }
+                ToolUse::Patch { deletes, .. } => {
+                    (pre_targets_to_delete_targets(deletes), true, false, None)
+                }
+                ToolUse::CloseTargets { targets, output } => (
+                    pre_targets_to_delete_targets(targets),
+                    // Codex MCP responses carry error text rather than a shell exit code.
+                    event.harness != Harness::Codex,
+                    false,
+                    output.as_deref(),
+                ),
+                _ => return PreparedClose::default(),
+            };
+        if targets.is_empty() {
+            return PreparedClose::default();
+        }
+        super::close::prepare(
+            &targets,
+            &config,
+            exit_known,
+            pending,
+            output,
+            self.svc.types,
+            &self.svc.ports,
+        )
+    }
+
     /// The candidates a tool use names, canonicalized and filtered through
     /// the ports (design §10.3 + central rule registry).
     fn tool_facts(&self, event: &HookEvent, tool: &ToolUse) -> HookFacts {
@@ -379,8 +510,10 @@ impl HookHandler<'_> {
             return HookFacts::Tool {
                 accepted: Vec::new(),
                 contradicted: 0,
+                closes: PreparedClose::default(),
             };
         }
+        let closes = self.prepare_post_tool_closes(event, tool);
         let rec_cfg = match (self.recognize)(event.cwd.as_deref()) {
             Ok(c) => c,
             Err(e) => {
@@ -397,6 +530,7 @@ impl HookHandler<'_> {
             return HookFacts::Tool {
                 accepted: Vec::new(),
                 contradicted: 0,
+                closes,
             };
         }
         let candidates = match tool {
@@ -405,6 +539,7 @@ impl HookHandler<'_> {
                 cwd,
                 failed,
                 output,
+                ..
             } => {
                 let call = CommandCall {
                     command,
@@ -433,7 +568,7 @@ impl HookHandler<'_> {
                         .collect()
                 }
             }
-            ToolUse::FileWrites { writes } => {
+            ToolUse::FileWrites { writes } | ToolUse::Patch { writes, .. } => {
                 if rec_cfg.effective_rule("file-write") != CaptureRuleAction::On {
                     Vec::new()
                 } else {
@@ -491,11 +626,13 @@ impl HookHandler<'_> {
                     }]
                 }
             }
+            ToolUse::CloseTargets { .. } => Vec::new(),
         };
         if candidates.is_empty() {
             return HookFacts::Tool {
                 accepted: Vec::new(),
                 contradicted: 0,
+                closes,
             };
         }
         let exclusions = Exclusions::new(self.home, &rec_cfg.file_exclude_prefixes);
@@ -504,6 +641,7 @@ impl HookHandler<'_> {
             Ok((accepted, contradicted)) => HookFacts::Tool {
                 accepted,
                 contradicted,
+                closes,
             },
             Err(e) => HookFacts::Failed(e),
         }
@@ -562,6 +700,78 @@ impl HookHandler<'_> {
         Ok(())
     }
 
+    /// Backfill missing `start_cwd` and `transcript_path` on `row` from a
+    /// non-start event without overwriting existing non-null values or
+    /// changing `start_source`, `harness_pid`, or `harness_pid_started`.
+    fn backfill_session_meta(
+        tx: &mut dyn StoreTx,
+        row: &SessionRow,
+        cwd: Option<&Path>,
+        transcript: Option<&Path>,
+    ) -> StoreResult<()> {
+        if row.start_cwd.is_none()
+            && let Some(cwd) = cwd
+        {
+            let source = row.start_source.unwrap_or(StartSource::Unknown);
+            let cwd_str = cwd.to_string_lossy();
+            tx.set_session_start(row.id, source, Some(cwd_str.as_ref()))?;
+        }
+        if row.transcript_path.is_none()
+            && let Some(transcript) = transcript
+        {
+            tx.set_session_process(
+                row.id,
+                &SessionProcess {
+                    transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                    harness_pid: row.harness_pid,
+                    harness_pid_started: row.harness_pid_started.clone(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Touch the acting session for a non-start event, linking `parent spawned
+    /// child` when the event came from a subagent, and backfill missing
+    /// `start_cwd` / `transcript_path` on the session that owns them without
+    /// overwriting existing values or changing `harness_pid`.
+    fn touch_actor(
+        &self,
+        tx: &mut dyn StoreTx,
+        event: &HookEvent,
+        now: &str,
+    ) -> StoreResult<SessionId> {
+        let h = event.harness;
+        let cwd = event.cwd.as_deref();
+        let transcript = event.transcript.as_deref();
+        match event.subagent.as_ref().filter(|c| **c != event.session) {
+            Some(child) => {
+                let (parent, child_row) = self.spawned(tx, h, &event.session, child, false, now)?;
+                match h {
+                    // In Antigravity, Borg One, and Muse (whose transcript is
+                    // null), the payload's transcript path and cwd belong to
+                    // the subagent conversation itself.
+                    Harness::Antigravity | Harness::Borg1 | Harness::Muse => {
+                        Self::backfill_session_meta(tx, &child_row, cwd, transcript)?;
+                    }
+                    // In Claude Code and Codex, `transcript_path` on a
+                    // subagent tool event is the parent session's transcript,
+                    // not the subagent's.
+                    _ => {
+                        Self::backfill_session_meta(tx, &parent, cwd, transcript)?;
+                        Self::backfill_session_meta(tx, &child_row, cwd, None)?;
+                    }
+                }
+                Ok(child_row.id)
+            }
+            None => {
+                let row = self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?;
+                Self::backfill_session_meta(tx, &row, cwd, transcript)?;
+                Ok(row.id)
+            }
+        }
+    }
+
     /// Ensure `parent spawned child` (design §10.3); idempotent.
     fn spawned(
         &self,
@@ -590,9 +800,15 @@ impl HookHandler<'_> {
             child_stopping,
             now,
         )?;
-        if c.start_source == Some(StartSource::Unknown) {
+        let c = if c.start_source == Some(StartSource::Unknown) {
             tx.set_session_start(c.id, StartSource::Subagent, c.start_cwd.as_deref())?;
-        }
+            SessionRow {
+                start_source: Some(StartSource::Subagent),
+                ..c
+            }
+        } else {
+            c
+        };
         tx.insert_session_link(
             &SessionLinkRow {
                 src: p.id,
@@ -613,7 +829,9 @@ impl HookHandler<'_> {
     /// - Claude Code: ended with reason `clear`;
     /// - Muse: ended, for any reason (Muse ends it with `other`);
     /// - Codex: is still open and not a subagent (Codex sends no end); it is
-    ///   then ended with reason `clear`.
+    ///   then ended with reason `clear`;
+    /// - Borg One: ended with reason `clear` or `new_session` (fallback when
+    ///   `cleared_from` was not provided in the payload).
     ///
     /// With no such session, or more than one, no link is made.
     fn continued(
@@ -629,6 +847,9 @@ impl HookHandler<'_> {
                 Harness::ClaudeCode => ended && s.end_reason.as_deref() == Some("clear"),
                 Harness::Muse => ended,
                 Harness::Codex => !ended && s.start_source != Some(StartSource::Subagent),
+                Harness::Borg1 => {
+                    ended && matches!(s.end_reason.as_deref(), Some("clear" | "new_session"))
+                }
                 _ => false,
             };
             let same = s.harness == row.harness
@@ -697,8 +918,19 @@ impl HookHandler<'_> {
             _ => (None, None),
         };
         let h = event.harness;
-        let row = self.touch(tx, h, &event.session, source, false, now)?;
-        Self::started(tx, &row, source, event.cwd.as_deref())?;
+        let subagent = event.subagent.as_deref().filter(|c| *c != event.session);
+        let (row, effective_source) = match subagent {
+            Some(child) => {
+                let (_parent, child_row) =
+                    self.spawned(tx, h, &event.session, child, false, now)?;
+                (child_row, StartSource::Subagent)
+            }
+            None => (
+                self.touch(tx, h, &event.session, source, false, now)?,
+                source,
+            ),
+        };
+        Self::started(tx, &row, effective_source, event.cwd.as_deref())?;
         // Recorded at every start: a resume may run in a new process, and
         // an unknown process is NULL rather than the previous one.
         tx.set_session_process(
@@ -714,22 +946,17 @@ impl HookHandler<'_> {
                 harness_pid_started: process.map(|p| p.started.clone()),
             },
         )?;
-        if let (
-            Some(process),
-            Harness::ClaudeCode | Harness::Muse | Harness::Codex,
-            StartSource::Clear,
-        ) = (process, h, source)
-        {
-            Self::continued(tx, &row, process, now)?;
-        }
-        // OpenCode has no hook process: the plugin names the session that
-        // /clear replaced (`clearedFrom`, P18).
-        if let EventKind::SessionStart {
-            cleared_from: Some(old),
-            ..
-        } = &event.kind
-            && *old != event.session
-        {
+        // When the payload explicitly names the cleared session (`clearedFrom`
+        // on OpenCode, `cleared_from` on Borg One), record the authoritative
+        // `hook` link; otherwise fall back to the same-process `/clear` rule.
+        let payload_cleared = match &event.kind {
+            EventKind::SessionStart {
+                cleared_from: Some(old),
+                ..
+            } if *old != row.harness_session_id => Some(old.as_str()),
+            _ => None,
+        };
+        if let Some(old) = payload_cleared {
             let dst = match tx.session_by_harness(h, old)? {
                 Some(s) => s.id,
                 None => tx.insert_session(h, old, StartSource::Unknown, now)?,
@@ -740,10 +967,17 @@ impl HookHandler<'_> {
                     dst,
                     kind: "continues".to_owned(),
                     link_source: "hook".to_owned(),
-                    rule: "payload.clearedFrom".to_owned(),
+                    rule: clear_payload_rule(h).to_owned(),
                 },
                 now,
             )?;
+        } else if let (
+            Some(process),
+            Harness::ClaudeCode | Harness::Muse | Harness::Codex | Harness::Borg1,
+            StartSource::Clear,
+        ) = (process, h, effective_source)
+        {
+            Self::continued(tx, &row, process, now)?;
         }
         // The payload's parent (`hook`) wins; the records' (`inferred`)
         // are read only without one (see `gather`).
@@ -751,10 +985,12 @@ impl HookHandler<'_> {
             EventKind::SessionStart {
                 forked_from: Some(p),
                 ..
-            } => Some((p.as_str(), "hook", "payload.forkedFrom")),
+            } => Some((p.as_str(), "hook", fork_payload_rule(h))),
             _ => forked_from.map(|p| (p, "inferred", fork_rule(h))),
         };
-        if let Some((parent, link_source, rule)) = named.filter(|(p, ..)| *p != event.session) {
+        if let Some((parent, link_source, rule)) =
+            named.filter(|(p, ..)| *p != row.harness_session_id)
+        {
             let dst = match tx.session_by_harness(h, parent)? {
                 Some(s) => s.id,
                 None => tx.insert_session(h, parent, StartSource::Unknown, now)?,
@@ -783,19 +1019,17 @@ impl HookHandler<'_> {
         now: &str,
     ) -> StoreResult<(SessionId, Option<String>)> {
         let h = event.harness;
-        let actor = match event.subagent.as_ref().filter(|c| **c != event.session) {
-            Some(child) => self.spawned(tx, h, &event.session, child, false, now)?.1,
-            None => self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?,
-        };
+        let actor_id = self.touch_actor(tx, event, now)?;
         let HookFacts::Tool {
             accepted,
             contradicted,
+            closes,
         } = facts
         else {
-            return Ok((actor.id, None));
+            return Ok((actor_id, None));
         };
         let who = Actor {
-            session: Some((actor.id, h)),
+            session: Some((actor_id, h)),
             source: Source::Hook,
         };
         let mut busy = 0;
@@ -818,6 +1052,9 @@ impl HookHandler<'_> {
                 Err(e) => return Err(e),
             }
         }
+        if !closes.is_empty() {
+            super::close::apply_closes(&self.svc, tx, who, closes, self.event_name, now)?;
+        }
         // An error code and fixed text, never payload-derived (`hook.log`).
         let note = [
             (ErrorCode::Usage, *contradicted),
@@ -827,7 +1064,35 @@ impl HookHandler<'_> {
         .filter(|(_, n)| *n > 0)
         .map(|(code, n)| format!("{code}: {n} candidate(s) of the event were not registered"))
         .collect::<Vec<_>>();
-        Ok((actor.id, (!note.is_empty()).then(|| note.join("; "))))
+        Ok((actor_id, (!note.is_empty()).then(|| note.join("; "))))
+    }
+
+    /// Render and stamp post-compaction context (P21, T4 `SL-04`), skipping
+    /// context and `last_fyi_at` fail-open on read failure while keeping
+    /// earlier writes in the transaction.
+    fn apply_post_compact_fyi(
+        tx: &mut dyn StoreTx,
+        sid: SessionId,
+        now: &str,
+    ) -> StoreResult<(HookOutput, Option<String>)> {
+        match super::fyi::post_compact_fyi(tx, sid) {
+            Err(e) => Ok((
+                HookOutput::Nothing,
+                Some(format!("{}: the post-compact context was skipped", e.code)),
+            )),
+            Ok(fyi) => {
+                let newest = fyi
+                    .cleared
+                    .iter()
+                    .filter_map(|i| i.cleared_at.as_deref())
+                    .max();
+                tx.set_last_fyi(sid, newest.filter(|t| *t > now).unwrap_or(now))?;
+                let output = fyi
+                    .render()
+                    .map_or(HookOutput::Nothing, HookOutput::PostCompactContext);
+                Ok((output, None))
+            }
+        }
     }
 }
 
@@ -844,7 +1109,7 @@ impl HookDispatcher for HookHandler<'_> {
                 process: harness_process(event.harness, &self.ports),
                 // A parent the payload names is used as is (`hook`); the
                 // harness's records are read only without one.
-                forked_from: if forked_from.is_some() {
+                forked_from: if forked_from.is_some() || event.subagent.is_some() {
                     None
                 } else if *source == StartSource::Fork {
                     self.ports
@@ -855,7 +1120,10 @@ impl HookDispatcher for HookHandler<'_> {
                 } else {
                     None
                 },
-                refresh_enabled: (self.session_start_trigger)(event.cwd.as_deref()),
+                // Compaction re-injects stored state only and never reads
+                // `evaluate.triggers` or starts a background refresh (NFR-2).
+                refresh_enabled: *source != StartSource::Compact
+                    && (self.session_start_trigger)(event.cwd.as_deref()),
             },
             EventKind::ToolUsed { tool } => self.tool_facts(event, tool),
             EventKind::PreToolUse { command, cwd } => {
@@ -883,30 +1151,16 @@ impl HookDispatcher for HookHandler<'_> {
         let session = match &event.kind {
             EventKind::SessionStart { source, .. } => {
                 let sid = self.session_start(tx, event, *source, facts, now)?;
-                if h == Harness::ClaudeCode && *source == StartSource::Compact {
-                    // Claude Code drops `hook_additional_context` on `PostCompact`
-                    // and injects context on `SessionStart(source="compact")`
-                    // instead. Render full post-compaction object + blocker context
-                    // here without triggering a network refresh (`NFR-2`).
-                    match super::fyi::post_compact_fyi(tx, sid) {
-                        Err(e) => {
-                            skipped = Some(format!(
-                                "{}: the post-compact session-start context was skipped",
-                                e.code
-                            ));
-                        }
-                        Ok(fyi) => {
-                            let newest = fyi
-                                .cleared
-                                .iter()
-                                .filter_map(|i| i.cleared_at.as_deref())
-                                .max();
-                            tx.set_last_fyi(sid, newest.filter(|t| *t > now).unwrap_or(now))?;
-                            if let Some(text) = fyi.render() {
-                                output = HookOutput::SessionContext(text);
-                            }
-                        }
-                    }
+                if matches!(h, Harness::ClaudeCode | Harness::Borg1)
+                    && *source == StartSource::Compact
+                {
+                    // Claude Code discards `PostCompact` stdout and delivers
+                    // post-compaction context on the immediately following
+                    // `SessionStart` with `source = "compact"` (P21, T4 SL-04);
+                    // Borg One signals post-compaction directly through
+                    // `SessionStart` with `source = "compact"`. Neither starts
+                    // a background refresh (NFR-2).
+                    (output, skipped) = Self::apply_post_compact_fyi(tx, sid, now)?;
                 } else {
                     // The context is rendered after the links, so a `/clear`
                     // continuation already sees its inherited scope (§7).
@@ -949,24 +1203,45 @@ impl HookDispatcher for HookHandler<'_> {
                 // example Claude Code's spurious SessionEnd on `--resume` or
                 // `--fork-session`, P20): leave `sessions` untouched and record
                 // the audit row as `ignored`.
-                let Some(existing) = tx.session_by_harness(h, &event.session)? else {
-                    return Ok(Applied {
-                        ignored: Some(IgnoreReason::UnstartedSession),
-                        ..Applied::default()
-                    });
-                };
-                super::liveness::revive(tx, existing.id, now)?;
-                tx.set_last_event(existing.id, now)?;
-                if existing.liveness != Liveness::Ended {
-                    tx.set_session_end(
-                        existing.id,
-                        Some(&SessionEnd {
-                            reason: reason.clone(),
-                            at: now.to_owned(),
-                        }),
-                    )?;
+                if let Some(child) = event.subagent.as_ref().filter(|c| **c != event.session) {
+                    let Some(existing) = tx.session_by_harness(h, child)? else {
+                        return Ok(Applied {
+                            ignored: Some(IgnoreReason::UnstartedSession),
+                            ..Applied::default()
+                        });
+                    };
+                    let (_parent, child_row) =
+                        self.spawned(tx, h, &event.session, child, true, now)?;
+                    if child_row.liveness != Liveness::Ended {
+                        tx.set_session_end(
+                            child_row.id,
+                            Some(&SessionEnd {
+                                reason: reason.clone(),
+                                at: now.to_owned(),
+                            }),
+                        )?;
+                    }
+                    existing.id
+                } else {
+                    let Some(existing) = tx.session_by_harness(h, &event.session)? else {
+                        return Ok(Applied {
+                            ignored: Some(IgnoreReason::UnstartedSession),
+                            ..Applied::default()
+                        });
+                    };
+                    super::liveness::revive(tx, existing.id, now)?;
+                    tx.set_last_event(existing.id, now)?;
+                    if existing.liveness != Liveness::Ended {
+                        tx.set_session_end(
+                            existing.id,
+                            Some(&SessionEnd {
+                                reason: reason.clone(),
+                                at: now.to_owned(),
+                            }),
+                        )?;
+                    }
+                    existing.id
                 }
-                existing.id
             }
             EventKind::ToolUsed { .. } => {
                 let (session, note) = self.tool_used(tx, event, facts, now)?;
@@ -980,22 +1255,9 @@ impl HookDispatcher for HookHandler<'_> {
                         ..Applied::default()
                     });
                 }
-                HookFacts::PreToolBenign => {
-                    let actor = match event.subagent.as_ref().filter(|c| **c != event.session) {
-                        Some(child) => self.spawned(tx, h, &event.session, child, false, now)?.1,
-                        None => {
-                            self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?
-                        }
-                    };
-                    actor.id
-                }
+                HookFacts::PreToolBenign => self.touch_actor(tx, event, now)?,
                 HookFacts::PreTool { prepared } => {
-                    let actor = match event.subagent.as_ref().filter(|c| **c != event.session) {
-                        Some(child) => self.spawned(tx, h, &event.session, child, false, now)?.1,
-                        None => {
-                            self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?
-                        }
-                    };
+                    let actor_id = self.touch_actor(tx, event, now)?;
                     let found = super::guard::match_store(tx, prepared)?;
                     if let Some((action, msg)) = super::guard::render_match(&found) {
                         output = match action {
@@ -1005,12 +1267,9 @@ impl HookDispatcher for HookHandler<'_> {
                         };
                     }
                     skipped.clone_from(&prepared.skipped);
-                    actor.id
+                    actor_id
                 }
-                _ => {
-                    self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?
-                        .id
-                }
+                _ => self.touch_actor(tx, event, now)?,
             },
             EventKind::SubagentStart { child, .. } if *child != event.session => {
                 self.spawned(tx, h, &event.session, child, false, now)?.0.id
@@ -1038,36 +1297,26 @@ impl HookDispatcher for HookHandler<'_> {
                 parent.id
             }
             EventKind::Compacted => {
-                // Compaction keeps the session ID (no link), re-injects
-                // bounded tracked-object and blocker context from stored rows
-                // (P21, T4 SL-04), and never starts a background refresh
-                // (NFR-2). A render failure skips context and `last_fyi_at`
-                // while committing `last_event_at`, matching session-start
-                // fail-open semantics.
-                let sid = self
-                    .touch(tx, h, &event.session, StartSource::Unknown, false, now)?
-                    .id;
-                match super::fyi::post_compact_fyi(tx, sid) {
-                    Err(e) => {
-                        skipped = Some(format!("{}: the post-compact context was skipped", e.code));
-                    }
-                    Ok(fyi) => {
-                        let newest = fyi
-                            .cleared
-                            .iter()
-                            .filter_map(|i| i.cleared_at.as_deref())
-                            .max();
-                        tx.set_last_fyi(sid, newest.filter(|t| *t > now).unwrap_or(now))?;
-                        if let Some(text) = fyi.render() {
-                            output = HookOutput::PostCompactContext(text);
-                        }
-                    }
+                // Compaction keeps the session ID (no link) and never starts
+                // a background refresh (NFR-2).
+                let sid = self.touch_actor(tx, event, now)?;
+                if h != Harness::ClaudeCode {
+                    // Claude Code discards `PostCompact` stdout and fires
+                    // `SessionStart` (`source = "compact"`) immediately after,
+                    // so Claude Code leaves `last_fyi_at` untouched here and
+                    // emits `post_compact_fyi` on that `SessionStart` instead.
+                    // Codex, Muse, and OpenCode emit bounded post-compaction
+                    // context here (P21, T4 SL-04), skipping context fail-open
+                    // on read failure while committing `last_event_at`.
+                    (output, skipped) = Self::apply_post_compact_fyi(tx, sid, now)?;
                 }
                 sid
             }
-            // An OpenCode execution that ended leaves the session active
-            // (FR-HOOK-12); a subagent event naming one session as both ends
-            // links nothing.
+            // An OpenCode execution that ended or an Antigravity turn-end Stop
+            // leaves the session active (FR-HOOK-12) while still linking a
+            // subagent and backfilling missing session metadata.
+            EventKind::ExecutionEnded { .. } => self.touch_actor(tx, event, now)?,
+            // A subagent event naming one session as both ends links nothing.
             _ => {
                 self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?
                     .id
@@ -1161,6 +1410,116 @@ mod tests {
         ] {
             let e = type_checked(order.iter().map(|p| file(p)).collect(), &ports).unwrap_err();
             assert_eq!(e.code, ErrorCode::Io, "{order:?}: {e:?}");
+        }
+    }
+
+    /// Regression (PR #70 T23): an explicit relative tool workdir produces
+    /// `ToolUse::Shell { cwd: None }` across OpenCode, Antigravity, and Muse;
+    /// post-tool auto-close must NOT fall back to `event.cwd` and close an
+    /// unrelated PR in the outer repo.
+    #[test]
+    fn post_tool_close_preserves_unknown_relative_workdir_across_adapters() {
+        use crate::fakes::{
+            FakeHarnessRecords, FakeLiveness, FakeProcesses, FakeRefresh, FakeRepo,
+        };
+        use crate::hook::{self, EventKind, HookEnv};
+        use crate::model::Harness;
+        use crate::service::HostFacts;
+        use crate::store::InMemoryStore;
+        use crate::types::builtin_registry;
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let payloads: [(Harness, &str, &[u8]); 3] = [
+            (
+                Harness::OpenCode,
+                "tool-after",
+                br#"{"sessionID":"s-oc","directory":"/w/outer","tool":"shell","status":"completed","input":{"command":"gh pr close 7","workdir":"proj"},"result":{"output":{"exitCode":0,"output":""}}}"#,
+            ),
+            (
+                Harness::Antigravity,
+                "post-tool-use",
+                br#"{"conversationId":"s-ag","cwd":"/w/outer","toolCall":{"name":"run_command","args":{"CommandLine":"gh pr close 7","Cwd":"proj"}}}"#,
+            ),
+            (
+                Harness::Muse,
+                "post-tool-use",
+                br#"{"session_id":"s-mu","cwd":"/w/outer","tool_name":"bash","tool_input":{"command":"gh pr close 7","workdir":"proj"},"tool_response":{"exit_code":0,"output":""}}"#,
+            ),
+        ];
+
+        for (harness, event_name, raw) in payloads {
+            let store = InMemoryStore::new();
+            let fs = FakeFs::new();
+            let git = FakeGit::new();
+            let mut remotes = BTreeMap::new();
+            remotes.insert(
+                "origin".to_owned(),
+                "https://github.com/acme/outer.git".to_owned(),
+            );
+            git.repo(FakeRepo {
+                common_dir: PathBuf::from("/w/outer/.git"),
+                worktrees: vec![PathBuf::from("/w/outer")],
+                remotes,
+                ..FakeRepo::default()
+            });
+            let now = "2026-12-19T00:00:00Z";
+            let clock = crate::fakes::FixedClock::new(now.parse().unwrap());
+            let host = HostFacts {
+                hostname: "host-a".to_owned(),
+                os_user: "dev".to_owned(),
+                brot_version: "0.11.0".to_owned(),
+            };
+            let types = builtin_registry();
+            let ports = crate::ports::Ports { fs: &fs, git: &git };
+            let svc = crate::service::Services {
+                store: &store,
+                types: &types,
+                ports,
+                clock: &clock,
+                host: &host,
+            };
+            let procs = FakeProcesses::default();
+            let live = FakeLiveness::default();
+            let recs = FakeHarnessRecords::default();
+            let no_ref = FakeRefresh::default();
+            let rec_loader = |_: Option<&Path>| Ok(crate::config::RecognizeConfig::default());
+            let guard_loader = |_: Option<&Path>| Ok(crate::config::Config::default());
+            let clean_env_loader = || None;
+            let trigger_loader = |_: Option<&Path>| false;
+            let handler = super::HookHandler {
+                svc,
+                ports: super::HookPorts {
+                    processes: &procs,
+                    liveness: &live,
+                    records: &recs,
+                },
+                event_name,
+                home: Some(Path::new("/Users/dev")),
+                git_env: false,
+                recognize: &rec_loader,
+                guard_config: &guard_loader,
+                clean_env: &clean_env_loader,
+                session_start_trigger: &trigger_loader,
+                refresh: &no_ref,
+            };
+
+            let parsed = hook::parse(harness, event_name, raw, &HookEnv::default()).unwrap();
+            let hook::Parsed::Event(ev) = parsed else {
+                panic!("expected event for {harness:?}");
+            };
+            let EventKind::ToolUsed { ref tool } = ev.kind else {
+                panic!("expected ToolUsed for {harness:?}");
+            };
+            assert!(
+                matches!(tool, crate::hook::ToolUse::Shell { cwd: None, .. }),
+                "{harness:?} must leave relative workdir as None"
+            );
+            let prepared = handler.prepare_post_tool_closes(&ev, tool);
+            assert!(
+                prepared.is_empty(),
+                "{harness:?} must not resolve outer-repo PR when tool workdir was relative: {prepared:?}"
+            );
         }
     }
 }

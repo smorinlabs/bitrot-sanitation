@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use bitrot_sanitation_core::hook::output::{HookOutput, render};
+use bitrot_sanitation_core::hook::output::{HookOutput, is_post_compact, render};
 use bitrot_sanitation_core::hook::{
     EventKind, FileChange, HookEnv, IgnoreReason, Parsed, ToolUse, WritePath, parse,
 };
@@ -77,6 +77,7 @@ fn opencode_event(rel: &str, payload: &Value) -> String {
         match payload["type"].as_str().unwrap() {
             "session.created" => "session-created".to_owned(),
             "session.deleted" => "session-deleted".to_owned(),
+            "session.compaction.ended" => "post-compact".to_owned(),
             t if t.starts_with("session.execution.") && t != "session.execution.started" => {
                 "execution-ended".to_owned()
             }
@@ -306,6 +307,7 @@ fn muse_fixtures() {
             failed,
             output,
             cwd,
+            ..
         } => {
             assert_eq!(command, "git worktree add wt/x-fix -b x-fix");
             assert!(!failed);
@@ -424,29 +426,90 @@ fn opencode_fixtures() {
             cleared_from: None,
         }
     );
-    // The plugin may add the parent it asked OpenCode for (P04 contract).
-    let with_parent = bitrot_sanitation_core::hook::opencode::parse(
-        "session-forked",
-        br#"{"sessionID":"ses_FORK","forkedFrom":"ses_ORIG"}"#,
-    )
-    .unwrap();
-    assert!(matches!(
-        with_parent,
-        Parsed::Event(bitrot_sanitation_core::hook::HookEvent {
-            kind: EventKind::SessionStart {
-                source: StartSource::Fork,
-                forked_from: Some(ref p),
+    // The plugin may add the parent it asked OpenCode for (P04 contract), or
+    // forward a raw `session.forked` event envelope.
+    for raw in [
+        br#"{"sessionID":"ses_FORK","forkedFrom":"ses_ORIG","directory":"/Users/USER/src/demo"}"#.as_slice(),
+        br#"{"type":"session.forked","location":{"directory":"/Users/USER/src/demo"},"data":{"sessionID":"ses_FORK","parentID":"ses_ORIG"}}"#.as_slice(),
+    ] {
+        let with_parent =
+            bitrot_sanitation_core::hook::opencode::parse("session-forked", raw).unwrap();
+        assert!(matches!(
+            with_parent,
+            Parsed::Event(bitrot_sanitation_core::hook::HookEvent {
+                ref session,
+                cwd: Some(ref cwd),
+                kind: EventKind::SessionStart {
+                    source: StartSource::Fork,
+                    forked_from: Some(ref p),
+                    ..
+                },
                 ..
-            },
-            ..
-        }) if p == "ses_ORIG"
-    ));
+            }) if session == "ses_FORK" && p == "ses_ORIG" && cwd == Path::new("/Users/USER/src/demo")
+        ));
+    }
     assert_eq!(
         event(&c, "session.execution.succeeded.json").kind,
         EventKind::ExecutionEnded {
             reason: "succeeded".to_owned()
         }
     );
+    // Live v2.5.1 captures: root session.created, session.deleted,
+    // session.execution.interrupted (reason: "user"), session.compaction.ended
+    // -> post-compact, tool.execute.before -> pre-tool (without input.workdir),
+    // and tool.execute.after with OPENCODE_SESSION_ID.
+    let v251_root = event(&c, "session.created.root-v251.json");
+    assert_eq!(v251_root.session, "ses_FAKE8000000000000000000000");
+    assert_eq!(
+        v251_root.cwd.as_deref(),
+        Some(Path::new("/Users/USER/src/demo"))
+    );
+    assert_eq!(
+        v251_root.kind,
+        EventKind::SessionStart {
+            source: StartSource::Startup,
+            forked_from: None,
+            cleared_from: None,
+        }
+    );
+    assert_eq!(
+        event(&c, "session.deleted.json").kind,
+        EventKind::SessionEnd {
+            reason: "deleted".to_owned()
+        }
+    );
+    assert_eq!(
+        event(&c, "session.execution.interrupted.user.json").kind,
+        EventKind::ExecutionEnded {
+            reason: "user".to_owned()
+        }
+    );
+    assert_eq!(
+        event(&c, "session.compaction.ended.json").kind,
+        EventKind::Compacted
+    );
+    assert_eq!(
+        ignored(&c, "session.compaction.started.json"),
+        IgnoreReason::UnknownEvent
+    );
+    assert_eq!(
+        ignored(&c, "session.tool.failed.guard-deny-v251.json"),
+        IgnoreReason::UnknownEvent
+    );
+    assert!(matches!(
+        &event(&c, "tool.execute.before.shell-v251.json").kind,
+        EventKind::PreToolUse { command, cwd }
+            if command.contains("OPENCODE|BROT") && cwd.is_none()
+    ));
+    assert!(matches!(
+        tool(&c, "tool.execute.after.shell-env-v251.json"),
+        ToolUse::Shell {
+            failed: false,
+            output: Some(ref out),
+            cwd: None,
+            ..
+        } if out.contains("OPENCODE_SESSION_ID=ses_FAKE6000000000000000000000")
+    ));
     // Not forwarded by the plugin: ignored, never an error.
     assert_eq!(
         ignored(&c, "location.shutdown.json"),
@@ -476,6 +539,7 @@ fn codex_fixtures() {
             failed,
             output,
             cwd,
+            ..
         } => {
             assert_eq!(command, "git worktree add wt/x-fix -b x-fix");
             assert!(!failed);
@@ -578,6 +642,7 @@ fn antigravity_fixtures() {
             failed,
             output,
             cwd,
+            ..
         } => {
             assert_eq!(command, "git worktree add wt/x-fix -b x-fix");
             assert!(!failed);
@@ -641,7 +706,184 @@ fn antigravity_fixtures() {
             if command == "git worktree add wt/x-fix -b x-fix"
                 && cwd.as_deref() == Some(Path::new("/Users/USER/src/demo"))
     ));
+    // Antigravity v1.5.22+: PostToolUse.result output & non-zero exit code,
+    // and rootConversationId subagent attribution.
+    let pr = event(&c, "PostToolUse.run-command-pr.json");
+    assert_eq!(
+        (pr.session.as_str(), pr.subagent.as_deref()),
+        ("00000000-0000-4000-8000-000000000001", None)
+    );
+    match tool(&c, "PostToolUse.run-command-pr.json") {
+        ToolUse::Shell { failed, output, .. } => {
+            assert!(!failed);
+            assert_eq!(
+                output.as_deref(),
+                Some("https://github.com/acme/demo/pull/42\n")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        tool(&c, "PostToolUse.run-command-exit-nonzero.json"),
+        ToolUse::Shell { failed: true, .. }
+    ));
+    for file in [
+        "SessionStart.subagent.json",
+        "PreToolUse.subagent-run-command.json",
+        "PostToolUse.subagent-worktree.json",
+        "Stop.subagent.json",
+    ] {
+        let ev = event(&c, file);
+        assert_eq!(
+            (ev.session.as_str(), ev.subagent.as_deref()),
+            (
+                "00000000-0000-4000-8000-000000000001",
+                Some("00000000-0000-4000-8000-000000000010")
+            ),
+            "{file}"
+        );
+    }
+    assert_eq!(
+        event(&c, "SessionStart.subagent.json").kind,
+        EventKind::SessionStart {
+            source: StartSource::Subagent,
+            forked_from: None,
+            cleared_from: None,
+        }
+    );
     insta::assert_json_snapshot!("antigravity", snapshot(&c));
+}
+
+#[test]
+fn borg1_fixtures() {
+    let c = cases(Harness::Borg1);
+    let start = event(&c, "SessionStart.json");
+    assert_eq!(start.session, "00000000-0000-4000-8000-000000000001");
+    assert_eq!(
+        start.cwd.as_deref(),
+        Some(Path::new("/Users/USER/src/demo"))
+    );
+    assert!(start.transcript.is_some());
+    assert_eq!(
+        start.kind,
+        EventKind::SessionStart {
+            source: StartSource::Startup,
+            forked_from: None,
+            cleared_from: None,
+        }
+    );
+    assert_eq!(
+        event(&c, "SessionStart.compact.json").kind,
+        EventKind::SessionStart {
+            source: StartSource::Compact,
+            forked_from: None,
+            cleared_from: None,
+        }
+    );
+    assert_eq!(
+        event(&c, "SessionStart.fork.json").kind,
+        EventKind::SessionStart {
+            source: StartSource::Fork,
+            forked_from: Some("00000000-0000-4000-8000-000000000001".to_owned()),
+            cleared_from: None,
+        }
+    );
+    assert_eq!(
+        event(&c, "SessionStart.clear.json").kind,
+        EventKind::SessionStart {
+            source: StartSource::Clear,
+            forked_from: None,
+            cleared_from: Some("00000000-0000-4000-8000-000000000001".to_owned()),
+        }
+    );
+    let sub_start = event(&c, "SessionStart.subagent.json");
+    assert_eq!(sub_start.session, "00000000-0000-4000-8000-000000000001");
+    assert_eq!(
+        sub_start.kind,
+        EventKind::SubagentStart {
+            child: "00000000-0000-4000-8000-000000000010".to_owned(),
+            agent_type: None,
+        }
+    );
+    let sub_end = event(&c, "SessionEnd.subagent.json");
+    assert_eq!(sub_end.session, "00000000-0000-4000-8000-000000000001");
+    assert_eq!(
+        sub_end.subagent.as_deref(),
+        Some("00000000-0000-4000-8000-000000000010")
+    );
+    assert_eq!(
+        sub_end.kind,
+        EventKind::SessionEnd {
+            reason: "subagent_complete".to_owned(),
+        }
+    );
+    assert!(matches!(
+        &event(&c, "PreToolUse.bash.json").kind,
+        EventKind::PreToolUse { command, cwd }
+            if command == "git worktree add wt/x-fix -b x-fix"
+                && cwd.as_deref() == Some(Path::new("/Users/USER/src/demo"))
+    ));
+    assert!(matches!(
+        &event(&c, "PreToolUse.monitor.json").kind,
+        EventKind::PreToolUse { command, cwd }
+            if command == "rm -rf /Users/USER/src/demo/scratch.txt"
+                && cwd.as_deref() == Some(Path::new("/Users/USER/src/demo"))
+    ));
+    match tool(&c, "PostToolUse.bash-pr-create.json") {
+        ToolUse::Shell {
+            command,
+            failed,
+            exit_known,
+            pending,
+            output,
+            cwd,
+        } => {
+            assert_eq!(command, "gh pr create --fill");
+            assert!(!failed);
+            assert!(exit_known);
+            assert!(!pending);
+            assert_eq!(
+                output.as_deref(),
+                Some("https://github.com/acme/demo/pull/42\n")
+            );
+            assert_eq!(cwd.as_deref(), Some(Path::new("/Users/USER/src/demo")));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        tool(&c, "PostToolUse.bash-failed.json"),
+        ToolUse::Shell { failed: true, .. }
+    ));
+    assert!(matches!(
+        tool(&c, "PostToolUse.bash-legacy-failed.json"),
+        ToolUse::Shell { failed: true, .. }
+    ));
+    assert_eq!(
+        tool(&c, "PostToolUse.write-create.json"),
+        ToolUse::FileWrite {
+            path: WritePath::Absolute("/Users/USER/src/demo/notes.txt".into()),
+            change: FileChange::Created,
+        }
+    );
+    assert_eq!(
+        tool(&c, "PostToolUse.write-overwrite.json"),
+        ToolUse::FileWrite {
+            path: WritePath::Absolute("/Users/USER/src/demo/notes.txt".into()),
+            change: FileChange::Modified,
+        }
+    );
+    assert_eq!(
+        tool(&c, "PostToolUse.write-legacy.json"),
+        ToolUse::FileWrite {
+            path: WritePath::Absolute("/Users/USER/src/demo/notes.txt".into()),
+            change: FileChange::Unknown,
+        }
+    );
+    assert_eq!(
+        ignored(&c, "PostToolUse.read.json"),
+        IgnoreReason::UntrackedTool("Read".to_owned())
+    );
+    insta::assert_json_snapshot!("borg1", snapshot(&c));
 }
 
 /// A Codex response that does carry a non-zero `exit_code` still counts as
@@ -679,6 +921,7 @@ fn stdout_is_harness_correct() {
         Harness::Muse,
         Harness::OpenCode,
         Harness::Antigravity,
+        Harness::Borg1,
     ] {
         let start = match h {
             Harness::OpenCode => "session-created",
@@ -756,6 +999,17 @@ fn payload_ids_are_bounded_and_directories_must_be_absolute() {
                 Harness::Antigravity,
                 "session-start",
                 json!({"conversationId": bad}),
+            ),
+            (
+                Harness::Antigravity,
+                "session-start",
+                json!({"conversationId": "c", "rootConversationId": bad}),
+            ),
+            (Harness::Borg1, "session-start", json!({"session_id": bad})),
+            (
+                Harness::Borg1,
+                "session-start",
+                json!({"session_id": "c", "parent_session_id": bad, "is_subagent": true}),
             ),
         ] {
             assert!(
@@ -940,7 +1194,12 @@ fn claude_code_needs_a_tool_response_and_a_matching_event_name() {
 #[test]
 fn a_missing_tool_name_or_an_array_command_is_ignored() {
     let env = HookEnv::default();
-    for h in [Harness::ClaudeCode, Harness::Codex, Harness::Muse] {
+    for h in [
+        Harness::ClaudeCode,
+        Harness::Codex,
+        Harness::Muse,
+        Harness::Borg1,
+    ] {
         let no_tool = json!({"session_id": "s"});
         assert!(
             matches!(
@@ -1016,16 +1275,37 @@ fn p21_post_compact_adapter_and_stdout_envelopes() {
     let compact = HookOutput::PostCompactContext("1 tracked object".to_owned());
     let start_ctx = HookOutput::SessionContext("1 cleared blocker".to_owned());
     let mut rendered = BTreeMap::new();
-    for h in [
-        Harness::ClaudeCode,
-        Harness::Codex,
-        Harness::Muse,
-        Harness::OpenCode,
-    ] {
+
+    // Claude Code discards PostCompact stdout and re-injects post-compaction
+    // context on the following SessionStart(source="compact").
+    assert!(!is_post_compact(Harness::ClaudeCode, "post-compact"));
+    assert!(is_post_compact(Harness::ClaudeCode, "session-start"));
+    assert_eq!(
+        render(Harness::ClaudeCode, "post-compact", &HookOutput::Nothing),
+        None
+    );
+    assert_eq!(
+        render(Harness::ClaudeCode, "post-compact", &start_ctx),
+        None,
+        "claude-code: SessionContext must not render on post-compact"
+    );
+    assert_eq!(
+        render(Harness::ClaudeCode, "post-compact", &compact),
+        None,
+        "claude-code: PostCompactContext must not render on post-compact"
+    );
+    let cc_text = render(Harness::ClaudeCode, "session-start", &compact).unwrap();
+    let cc_v: Value = serde_json::from_str(&cc_text).unwrap();
+    assert_eq!(cc_v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    rendered.insert(Harness::ClaudeCode.as_str().to_owned(), cc_v);
+
+    for h in [Harness::Codex, Harness::Muse, Harness::OpenCode] {
         let start_event = match h {
             Harness::OpenCode => "session-created",
             _ => "session-start",
         };
+        assert!(is_post_compact(h, "post-compact"));
+        assert!(!is_post_compact(h, start_event));
         assert_eq!(render(h, "post-compact", &HookOutput::Nothing), None);
         assert_eq!(
             render(h, "post-compact", &start_ctx),
@@ -1041,10 +1321,17 @@ fn p21_post_compact_adapter_and_stdout_envelopes() {
         let v: Value = serde_json::from_str(&text).unwrap();
         rendered.insert(h.as_str().to_owned(), v);
     }
+    assert!(!is_post_compact(Harness::Antigravity, "post-compact"));
+    assert!(!is_post_compact(Harness::Other, "post-compact"));
     assert_eq!(
         render(Harness::Antigravity, "post-compact", &compact),
         None,
         "Antigravity does not handle post-compact"
+    );
+    assert_eq!(
+        render(Harness::Borg1, "post-compact", &compact),
+        None,
+        "Borg One uses session-start with source=compact rather than post-compact"
     );
     assert_eq!(render(Harness::Other, "post-compact", &compact), None);
     insta::assert_json_snapshot!("stdout_post_compact_context", rendered);
@@ -1123,6 +1410,7 @@ fn p24_ts03_pre_tool_adapter_and_stdout_envelopes() {
         Harness::Muse,
         Harness::OpenCode,
         Harness::Antigravity,
+        Harness::Borg1,
     ] {
         // Off / nothing.
         if h == Harness::Antigravity {

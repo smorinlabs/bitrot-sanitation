@@ -625,6 +625,7 @@ fn doctor_request<'a>(
         scoped: false,
         clean: None,
         assume_lost: None,
+        reconcile: None,
     }
 }
 
@@ -1010,9 +1011,7 @@ fn an_imported_object_reads_imported_by_its_importer() {
             &agent(),
             &crate::service::ListQuery {
                 scope: Scope::All,
-                statuses: Vec::new(),
-                types: Vec::new(),
-                sort: crate::service::SortBy::default(),
+                ..crate::service::ListQuery::default()
             },
         )
         .unwrap();
