@@ -62,7 +62,7 @@ jobs:
         shard: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.filter != '' && '["diagnostic"]') || '["integration", "p05"]') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
       - id: changes
@@ -116,7 +116,7 @@ jobs:
         shard: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.filter != '' && '["diagnostic"]') || '["integration", "p05", "unit"]') }}
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
       - id: changes
@@ -167,7 +167,7 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
       - id: changes
@@ -202,7 +202,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
       - id: changes
@@ -237,7 +237,7 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
