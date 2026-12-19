@@ -29,6 +29,8 @@ use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use bitrot_sanitation_core::config::{Config, Layer, LayerTable, resolve as resolve_config};
 use bitrot_sanitation_core::recognize::{
@@ -74,11 +76,21 @@ fn evals_dir() -> PathBuf {
 }
 
 fn fixture_json(rel: &str) -> Value {
+    static CACHE: OnceLock<Mutex<BTreeMap<String, Value>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Some(v) = cache.lock().expect("fixture cache lock").get(rel) {
+        return v.clone();
+    }
     let path = repo_root().join("tests/fixtures/hooks").join(rel);
     let raw = fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", path.display()));
-    serde_json::from_str(&raw)
-        .unwrap_or_else(|e| panic!("invalid fixture json {}: {e}", path.display()))
+    let parsed: Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("invalid fixture json {}: {e}", path.display()));
+    cache
+        .lock()
+        .expect("fixture cache lock")
+        .insert(rel.to_owned(), parsed.clone());
+    parsed
 }
 
 fn corpus_files() -> Vec<PathBuf> {
@@ -1160,6 +1172,7 @@ struct EvalWorld {
     excluded: PathBuf,
     deny_dir: PathBuf,
     db: PathBuf,
+    conn: Option<Connection>,
     config_home: PathBuf,
     state_home: PathBuf,
     data_home: PathBuf,
@@ -1175,12 +1188,14 @@ type EvalObjectRow = (i64, String, String, String, i64, String, Option<String>);
 
 impl Drop for EvalWorld {
     fn drop(&mut self) {
+        self.conn.take();
         let _ = fs::remove_dir_all(&self.root);
     }
 }
 
 impl EvalWorld {
     fn new(harness: &'static str, world_cfg: &Value, cfg: &Value) -> Self {
+        const BARE_PLACEHOLDER: &str = "__BROT_HOOK_EVAL_BARE__";
         let root = create_exclusive_temp_root();
         let home = root.join("home");
         let repo_short = world_cfg
@@ -1199,7 +1214,6 @@ impl EvalWorld {
         let db = data_home.join("brot/brot.db");
 
         for d in [
-            &repo,
             &scratch,
             &outside,
             &excluded,
@@ -1210,8 +1224,8 @@ impl EvalWorld {
         ] {
             fs::create_dir_all(d).expect("mkdir world dir");
         }
+        fs::create_dir_all(repo.parent().expect("repo parent")).expect("mkdir src dir");
 
-        // Isolated git repo via `support::repo::git_cmd`.
         let git_in = |dir: &Path, args: &[&str]| {
             let out = git_cmd(dir).args(args).output().expect("git run");
             assert!(
@@ -1222,29 +1236,57 @@ impl EvalWorld {
                 String::from_utf8_lossy(&out.stderr)
             );
         };
-        git_in(&repo, &["init", "-q", "-b", "main"]);
-        fs::write(repo.join("README.md"), "# synthetic\n").expect("write readme");
-        git_in(&repo, &["add", "README.md"]);
-        git_in(&repo, &["commit", "-q", "-m", "initial"]);
 
         let bare_remote = if world_cfg
             .get("with_bare_remote")
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
+            let template = support::ensure_template_dir("hook-eval-repo-bare-v1", |staging| {
+                let t_repo = staging.join("repo");
+                let t_bare = staging.join("origin.git");
+                fs::create_dir_all(&t_repo).expect("mkdir template repo");
+                fs::create_dir_all(&t_bare).expect("mkdir template bare");
+                git_in(&t_repo, &["init", "-q", "-b", "main"]);
+                fs::write(t_repo.join("README.md"), "# synthetic\n").expect("write readme");
+                git_in(&t_repo, &["add", "README.md"]);
+                git_in(&t_repo, &["commit", "-q", "-m", "initial"]);
+                git_in(&t_bare, &["init", "-q", "--bare", "-b", "main"]);
+                let bare_s = t_bare.to_string_lossy().into_owned();
+                git_in(&t_repo, &["remote", "add", "origin", &bare_s]);
+                git_in(&t_repo, &["push", "-q", "-u", "origin", "main"]);
+                git_in(&t_repo, &["remote", "set-url", "origin", BARE_PLACEHOLDER]);
+            });
             let bare = root.join("origin.git");
-            fs::create_dir_all(&bare).expect("mkdir bare");
-            git_in(&bare, &["init", "-q", "--bare", "-b", "main"]);
-            let bare_s = bare.to_string_lossy().into_owned();
-            git_in(&repo, &["remote", "add", "origin", &bare_s]);
-            git_in(&repo, &["push", "-q", "-u", "origin", "main"]);
+            support::copy_dir_all(&template.join("origin.git"), &bare);
+            support::copy_dir_all(&template.join("repo"), &repo);
+            support::retarget_git_config_placeholder(
+                &repo.join(".git/config"),
+                BARE_PLACEHOLDER,
+                &bare.to_string_lossy(),
+            );
             Some(bare)
         } else {
+            let template = support::ensure_template_dir("hook-eval-repo-v1", |staging| {
+                let t_repo = staging.join("repo");
+                fs::create_dir_all(&t_repo).expect("mkdir template repo");
+                git_in(&t_repo, &["init", "-q", "-b", "main"]);
+                fs::write(t_repo.join("README.md"), "# synthetic\n").expect("write readme");
+                git_in(&t_repo, &["add", "README.md"]);
+                git_in(&t_repo, &["commit", "-q", "-m", "initial"]);
+            });
+            support::copy_dir_all(&template.join("repo"), &repo);
             let url = world_cfg
                 .get("remote_url")
                 .and_then(Value::as_str)
                 .unwrap_or("https://github.com/acme/web-app.git");
-            git_in(&repo, &["remote", "add", "origin", url]);
+            let cfg_path = repo.join(".git/config");
+            let mut git_cfg = fs::read_to_string(&cfg_path).expect("read eval git config");
+            let encoded_url = support::encode_git_config_value(url);
+            git_cfg.push_str(&format!(
+                "[remote \"origin\"]\n\turl = {encoded_url}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
+            ));
+            fs::write(&cfg_path, git_cfg).expect("write eval git config");
             None
         };
 
@@ -1257,6 +1299,13 @@ impl EvalWorld {
         session_ids.insert("cleared".to_owned(), make_sid("0002"));
         session_ids.insert("forked".to_owned(), make_sid("0003"));
 
+        // Seed an initialized, current-schema empty DB from the immutable template
+        // (hooks never create the DB; avoids spawning `brot session list` 135 times).
+        support::copy_migrated_db_to(&db);
+        let conn = Connection::open(&db).expect("open eval sqlite");
+        conn.busy_timeout(Duration::from_secs(10))
+            .expect("eval sqlite busy_timeout");
+
         let w = Self {
             root,
             home,
@@ -1266,6 +1315,7 @@ impl EvalWorld {
             excluded,
             deny_dir,
             db,
+            conn: Some(conn),
             config_home,
             state_home,
             data_home,
@@ -1287,14 +1337,6 @@ impl EvalWorld {
                 fs::write(&p, f["content"].as_str().unwrap_or("seed\n")).expect("write extra");
             }
         }
-
-        // Initialize DB cleanly via `brot session list` (hooks never create DB).
-        let init = w.run_brot(&["session", "list", "-o", "json"]);
-        assert!(
-            init.status.success(),
-            "brot db init failed: {}",
-            String::from_utf8_lossy(&init.stderr)
-        );
         w
     }
 
@@ -1691,8 +1733,8 @@ impl EvalWorld {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    fn conn(&self) -> Connection {
-        Connection::open(&self.db).expect("open eval sqlite")
+    fn conn(&self) -> &Connection {
+        self.conn.as_ref().expect("eval sqlite connection open")
     }
 
     fn max_hook_event_id(&self) -> i64 {

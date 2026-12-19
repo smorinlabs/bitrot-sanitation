@@ -38,27 +38,41 @@ struct GitFixture {
 }
 
 fn init_repo(label: &str) -> GitFixture {
+    const PLACEHOLDER: &str = "__BROT_P23_ORIGIN__";
+    let template = support::ensure_template_dir("p23-soft-delete-repo-v1", |staging| {
+        git(
+            staging,
+            &["init", "-q", "--bare", "-b", "main", "origin.git"],
+        );
+        git(staging, &["clone", "-q", "origin.git", "repo"]);
+        let repo = staging.join("repo");
+        std::fs::write(repo.join("base.txt"), "base line\n").unwrap();
+        std::fs::write(repo.join("staged.txt"), "initial staged\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "base"]);
+        git(&repo, &["push", "-q", "origin", "HEAD:main"]);
+        git(&repo, &["remote", "set-url", "origin", PLACEHOLDER]);
+    });
     let root = support::temp_dir(label);
-    git(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
-    git(&root, &["clone", "-q", "origin.git", "repo"]);
+    let origin = root.join("origin.git");
     let repo = root.join("repo");
-    std::fs::write(repo.join("base.txt"), "base line\n").unwrap();
-    std::fs::write(repo.join("staged.txt"), "initial staged\n").unwrap();
-    git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "-q", "-m", "base"]);
-    git(&repo, &["push", "-q", "origin", "HEAD:main"]);
+    support::copy_dir_all(&template.join("origin.git"), &origin);
+    support::copy_dir_all(&template.join("repo"), &repo);
+    support::retarget_git_config_placeholder(
+        &repo.join(".git/config"),
+        PLACEHOLDER,
+        origin.to_str().unwrap(),
+    );
     GitFixture { _root: root, repo }
 }
 
 fn run_with_stub_gh(lab: &Lab, args: &[&str], state: &str, head_ref: &str, log: &Path) -> Out {
-    let path = p05::path_with(&p05::stub_bin());
+    let path = p05::path_with(&p05::gh_stub_bin());
     let path_s = path.to_str().unwrap().to_owned();
-    let real_git = p05::real_git();
     lab.run_env(
         args,
         &[
             ("PATH", &path_s),
-            ("STUB_GIT_REAL", &real_git),
             ("STUB_GH_STATE", state),
             ("STUB_GH_HEAD_REF", head_ref),
             ("STUB_GH_LOG", log.to_str().unwrap()),

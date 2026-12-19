@@ -57,7 +57,7 @@ msrv:
         rustup run "$tc" cargo check --workspace --all-targets --locked
     fi
 
-# Run the OS-appropriate CI nextest + doctest suite (optional shard: integration|p05 on macOS)
+# Run the OS-appropriate CI nextest + doctest suite (optional shard: integration|p05 on Linux; integration|p05|unit on macOS)
 test-ci shard="":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -65,22 +65,36 @@ test-ci shard="":
     shard="{{shard}}"
     case "$(uname -s)" in
         Linux)
-            cargo nextest run --workspace --locked --profile ci --run-ignored all --no-tests=fail \
-                -E 'not test(/(^|::)(slow|live)::/) | (test(/(^|::)slow::/) & binary(=p05))'
-            cargo test --workspace --doc --locked
+            if [ "$shard" = "p05" ]; then
+                cargo nextest run --workspace --locked --profile ci --run-ignored all --no-tests=fail --test p05 \
+                    -E 'not test(/(^|::)live::/)'
+            elif [ "$shard" = "integration" ]; then
+                cargo nextest run --workspace --locked --profile ci --no-tests=fail --lib --bins --test integration
+                cargo test --workspace --doc --locked
+            elif [ -z "$shard" ]; then
+                cargo nextest run --workspace --locked --profile ci --run-ignored all --no-tests=fail \
+                    -E 'not test(/(^|::)(slow|live)::/) | (test(/(^|::)slow::/) & binary(=p05))'
+                cargo test --workspace --doc --locked
+            else
+                echo "Unknown Linux test shard: $shard (expected integration or p05)" >&2
+                exit 2
+            fi
             ;;
         Darwin)
             if [ "$shard" = "integration" ]; then
-                cargo nextest run --workspace --locked --profile ci --test-threads 6 --no-tests=fail --test integration
+                cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --test integration
                 cargo test --workspace --doc --locked
             elif [ "$shard" = "p05" ]; then
-                cargo nextest run --workspace --locked --profile ci --test-threads 6 --no-tests=fail --lib --bins --test p05
+                cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --test p05
+            elif [ "$shard" = "unit" ]; then
+                cargo nextest run --workspace --locked --profile ci --test-threads 6 --no-tests=fail --lib --bins
             elif [ -z "$shard" ]; then
-                cargo nextest run --workspace --locked --profile ci --test-threads 6 --no-tests=fail --test integration
+                cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --test integration
                 cargo test --workspace --doc --locked
-                cargo nextest run --workspace --locked --profile ci --test-threads 6 --no-tests=fail --lib --bins --test p05
+                cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --test p05
+                cargo nextest run --workspace --locked --profile ci --test-threads 6 --no-tests=fail --lib --bins
             else
-                echo "Unknown macOS test shard: $shard (expected integration or p05)" >&2
+                echo "Unknown macOS test shard: $shard (expected integration, p05, or unit)" >&2
                 exit 2
             fi
             ;;

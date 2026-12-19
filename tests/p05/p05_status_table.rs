@@ -49,18 +49,25 @@ impl Seeded {
     }
 }
 
-/// Seed the eight statuses. `gone` comes first, because the `doctor --fix`
-/// that makes it would also recover the `cleaning` seed.
+/// Seed the eight statuses. Uses in-process `Services` for registration,
+/// validation, blocker, and pin mutations (identical rows to CLI, avoiding 18
+/// `brot` spawns per test) and runs the real binary for `doctor --fix`,
+/// quarantine/hard clean, and the `after-claim` crash seed.
 fn seed(label: &str) -> Seeded {
+    use bitrot_sanitation::adapters::{GitCli, SystemClock, SystemFs, host_facts};
+    use bitrot_sanitation::sqlite::SqliteStore;
+    use bitrot_sanitation_core::context::{Caller, SessionRef};
+    use bitrot_sanitation_core::model::{Harness, Source, Status};
+    use bitrot_sanitation_core::ports::Ports;
+    use bitrot_sanitation_core::service::{BlockerSpec, RegisterRequest, Services};
+    use bitrot_sanitation_core::types::{RawLocator, builtin_registry};
+
     let lab = Lab::new(label);
     let mut obj = BTreeMap::new();
     // Neutral file names: a message that prints the locator must not
     // satisfy a needle such as "keep" or "gone".
     let gone = lab.file("seed0", "g");
-    let id = lab.register_path(&gone, "file");
-    std::fs::remove_file(&gone).unwrap();
-    lab.ok(&["doctor", "--fix"]);
-    obj.insert("gone", (id, gone));
+    let mut files: Vec<(&'static str, PathBuf)> = vec![("gone", gone.clone())];
     for st in [
         "active",
         "blocked",
@@ -69,30 +76,86 @@ fn seed(label: &str) -> Seeded {
         "quarantined",
         "cleaned",
     ] {
-        let p = lab.file(st, st);
-        let id = lab.register_path(&p, "file");
-        match st {
-            "blocked" => {
-                lab.ok(&["blocker", "add", &id, "--text", "wait for the review"]);
+        files.push((st, lab.file(st, st)));
+    }
+    let cleaning_path = lab.file("seed7", "c");
+    files.push(("cleaning", cleaning_path));
+
+    // Seed pre-clean DB rows in-process through the same `Services` methods
+    // that the CLI invokes.
+    support::copy_migrated_db_to(&lab.sb.db);
+    let mut ids: BTreeMap<&'static str, String> = BTreeMap::new();
+    {
+        let store = SqliteStore::open(&lab.sb.db).unwrap();
+        let types = builtin_registry();
+        let clock = SystemClock;
+        let host = host_facts("test");
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports {
+                fs: &SystemFs,
+                git: &GitCli,
+            },
+            clock: &clock,
+            host: &host,
+        };
+        let who = Caller {
+            session: Some(SessionRef::Harness(Harness::Codex, p05::AGENT.to_owned())),
+            source: Source::Agent,
+        };
+        let cwd = support::isolated_cwd();
+        for (st, p) in &files {
+            let reg = svc
+                .register(
+                    &who,
+                    &RegisterRequest {
+                        type_key: "file".to_owned(),
+                        raw: RawLocator::new(p.to_str().unwrap(), &cwd),
+                        origin: "argv:seed".to_owned(),
+                        note: None,
+                        blockers: Vec::new(),
+                    },
+                )
+                .unwrap();
+            let oid = reg.object.id;
+            svc.object_validate(&who, oid, false).unwrap();
+            match *st {
+                "blocked" => {
+                    svc.blocker_add(
+                        &who,
+                        oid,
+                        &BlockerSpec::Agent {
+                            text: "wait for the review".to_owned(),
+                            reference: None,
+                        },
+                        None,
+                    )
+                    .unwrap();
+                }
+                "keep" => {
+                    svc.object_update(&who, oid, Status::Keep).unwrap();
+                }
+                _ => {}
             }
-            "ready" => lab.set_status(&id, "ready"),
-            "keep" => {
-                lab.ok(&["object", "update", &id, "--status", "keep"]);
-            }
-            "quarantined" => {
-                lab.ok(&["object", "clean", &id]);
-            }
-            "cleaned" => {
-                lab.ok(&["object", "clean", &id, "--mode", "hard"]);
-            }
-            _ => {}
+            ids.insert(st, oid.to_string());
         }
+    }
+
+    for (st, p) in files {
+        let id = ids.remove(st).unwrap();
         obj.insert(st, (id, p));
     }
-    let p = lab.file("seed7", "c");
-    let id = lab.register_path(&p, "file");
-    lab.crash(&["object", "clean", &id], "after-claim");
-    obj.insert("cleaning", (id, p));
+
+    // `gone` comes before `cleaning`, because `doctor --fix` would recover a
+    // `cleaning` seed.
+    std::fs::remove_file(&gone).unwrap();
+    lab.ok(&["doctor", "--fix"]);
+    lab.set_status(&obj["ready"].0, "ready");
+    lab.ok(&["object", "clean", &obj["quarantined"].0]);
+    lab.ok(&["object", "clean", &obj["cleaned"].0, "--mode", "hard"]);
+    lab.crash(&["object", "clean", &obj["cleaning"].0], "after-claim");
+
     let s = Seeded { lab, obj };
     for st in STATUSES {
         assert_eq!(s.lab.status(s.id(st)), st, "the seed for {st}");
@@ -130,9 +193,8 @@ fn ts16_object_clean() {
         assert_eq!(lab.status(s.id(st)), "quarantined", "{st}");
         assert!(!s.path(st).exists(), "{st}");
     }
-    refuses(lab, &["object", "clean", s.id("blocked")], 5, "BROT503");
-    let o = refuses(lab, &["object", "clean", s.id("blocked")], 5, "blocker");
-    assert!(o.stderr.contains("BROT503"), "{}", o.text());
+    let o = refuses(lab, &["object", "clean", s.id("blocked")], 5, "BROT503");
+    assert!(o.stderr.contains("blocker"), "{}", o.text());
     for (st, needle) in [
         ("keep", "keep"),
         ("quarantined", "restore"),
@@ -320,8 +382,12 @@ fn ts16_object_restore() {
     let s = seed("st-restore");
     let lab = &s.lab;
     for st in ["active", "blocked", "ready", "keep", "cleaned", "gone"] {
-        refuses(lab, &["object", "restore", s.id(st)], 3, "nothing held");
         let o = refuses(lab, &["object", "restore", s.id(st)], 3, "BROT301");
+        assert!(
+            o.stdout.contains("nothing held") || o.stderr.contains("nothing held"),
+            "{st}: {}",
+            o.text()
+        );
         assert!(!o.stderr.contains("not registered"), "{st}: {}", o.text());
     }
     let o = allowed(lab, &["object", "restore", s.id("quarantined")]);

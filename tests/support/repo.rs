@@ -105,18 +105,24 @@ pub struct Repo {
 
 impl Repo {
     /// A new repository `<root>/repo` on `main`, with `README` committed.
+    /// Copied from an immutable on-disk template to avoid 3 git spawns per test.
     pub fn init(label: &str) -> Self {
+        let template = super::ensure_template_dir("repo-init-v1", |staging| {
+            let repo = staging.join("repo");
+            std::fs::create_dir(&repo).expect("create template repo dir");
+            git(&repo, &["init", "-q", "-b", "main"]);
+            std::fs::write(repo.join("README"), "init\n").expect("write template README");
+            git(&repo, &["add", "--", "README"]);
+            git(&repo, &["commit", "-q", "-m", "init"]);
+        });
         let root = super::temp_dir(label);
         let path = root.join("repo");
-        std::fs::create_dir(&path).expect("create repo dir");
-        git(&path, &["init", "-q", "-b", "main"]);
-        let repo = Self {
+        super::copy_dir_all(&template.join("repo"), &path);
+        Self {
             root,
             path,
             _version: VersionOnFailure,
-        };
-        repo.commit("README", "init\n", "init");
-        repo
+        }
     }
 
     /// A repository the test made by other means at `path` (inside

@@ -323,16 +323,21 @@ impl Lab {
     }
 
     /// The whole state a refusal must leave alone: every table of the
-    /// database (`brot db export`, run with no session, minus its
-    /// `exported_at`) and every path under the sandbox with its kind and
-    /// size, except the database files themselves and the lock files.
+    /// database (matching `brot db export`, minus `exported_at`, read
+    /// in-process to avoid spawning `brot db export` twice per refusal) and
+    /// every path under the sandbox with its kind and size, except the
+    /// database files themselves and the lock files.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
-        let o = self.run_plain(&["db", "export"]);
-        assert_eq!(o.code, Some(0), "db export\n{}", o.text());
-        let v = o.json();
+        let tables = if self.sb.db.exists() {
+            snapshot_tables(&self.db())
+        } else {
+            let o = self.run_plain(&["db", "export"]);
+            assert_eq!(o.code, Some(0), "db export\n{}", o.text());
+            o.json()["tables"].clone()
+        };
         Snapshot {
-            tables: v["tables"].clone(),
+            tables,
             tree: tree(&self.sb.dir, &self.sb.db),
         }
     }
@@ -380,6 +385,60 @@ impl Lab {
             also: Vec::new(),
         }
     }
+}
+
+/// Read every table of the database in-process with the exact same JSON shape
+/// as `brot db export`'s `tables` object (see `src/dbio.rs::snapshot`).
+fn snapshot_tables(conn: &rusqlite::Connection) -> Value {
+    use bitrot_sanitation_core::dbio::{PRUNE_IN_PROGRESS, TABLES};
+    use rusqlite::types::ValueRef;
+
+    let mut schema_stmt = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .unwrap();
+    let schema_tables: Vec<String> = schema_stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for extra in &schema_tables {
+        assert!(
+            TABLES.contains(&extra.as_str()),
+            "table {extra} is not covered by snapshot_tables"
+        );
+    }
+
+    let mut tables = serde_json::Map::new();
+    for table in TABLES {
+        let mut stmt = conn
+            .prepare(&format!("SELECT * FROM \"{table}\" ORDER BY rowid"))
+            .unwrap();
+        let names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
+        let mut rows = stmt.query([]).unwrap();
+        let mut out = Vec::new();
+        while let Some(r) = rows.next().unwrap() {
+            let mut row = serde_json::Map::new();
+            for (i, name) in names.iter().enumerate() {
+                let v = match r.get_ref(i).unwrap() {
+                    ValueRef::Null => Value::Null,
+                    ValueRef::Integer(i) => Value::from(i),
+                    ValueRef::Real(f) => {
+                        serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)
+                    }
+                    ValueRef::Text(t) => Value::String(std::str::from_utf8(t).unwrap().to_owned()),
+                    ValueRef::Blob(_) => panic!("unexpected blob in {table}.{name}"),
+                };
+                row.insert(name.clone(), v);
+            }
+            if table == "meta" && row.get("key").and_then(Value::as_str) == Some(PRUNE_IN_PROGRESS)
+            {
+                continue;
+            }
+            out.push(Value::Object(row));
+        }
+        tables.insert((*table).to_owned(), Value::Array(out));
+    }
+    Value::Object(tables)
 }
 
 /// The number of `obj_<n>`.
@@ -577,16 +636,46 @@ pub fn stub_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bin")
 }
 
-/// The real `git` on `PATH` (for `STUB_GIT_REAL`).
+/// A directory containing ONLY the stub `gh` (no `git` wrapper), so tests
+/// that stub `gh` without asserting on `STUB_GIT_LOG` run real `git` directly.
+/// Keyed by a content fingerprint of `tests/fixtures/bin/gh` so edits to the
+/// fixture immediately invalidate any cached copy.
+#[must_use]
+pub fn gh_stub_bin() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let src = stub_bin().join("gh");
+        let bytes = std::fs::read(&src).expect("read stub gh for fingerprint");
+        let hash = crate::support::fnv1a_64(&bytes);
+        let key = format!("gh-stub-bin-{hash:016x}");
+        crate::support::ensure_template_dir(&key, |staging| {
+            let dst = staging.join("gh");
+            std::fs::write(&dst, &bytes).expect("write stub gh");
+            #[cfg(unix)]
+            {
+                let perms = std::fs::metadata(&src).expect("stat stub gh").permissions();
+                std::fs::set_permissions(&dst, perms).expect("chmod stub gh");
+            }
+        })
+    })
+    .clone()
+}
+
+/// The real `git` on `PATH` (for `STUB_GIT_REAL`), resolved once per process.
 #[must_use]
 pub fn real_git() -> String {
-    let out = Command::new("sh")
-        .args(["-c", "command -v git"])
-        .output()
-        .unwrap();
-    let real = String::from_utf8(out.stdout).unwrap().trim().to_owned();
-    assert!(!real.is_empty(), "no git on PATH");
-    real
+    static REAL_GIT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    REAL_GIT
+        .get_or_init(|| {
+            let out = Command::new("sh")
+                .args(["-c", "command -v git"])
+                .output()
+                .unwrap();
+            let real = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+            assert!(!real.is_empty(), "no git on PATH");
+            real
+        })
+        .clone()
 }
 
 /// `PATH` with `dir` first.

@@ -45,7 +45,7 @@ proptest! {
 
     #[test]
     fn claim_rows_track_cleaning_on_sqlite(ops in proptest::collection::vec(op(), 1..30)) {
-        let store = SqliteStore::open(&support::fresh_db("claims")).expect("open");
+        let store = SqliteStore::open(&support::fresh_migrated_db("claims")).expect("open");
         let fs = FakeFs::new();
         fs.dir("/w");
         let git = FakeGit::new();
