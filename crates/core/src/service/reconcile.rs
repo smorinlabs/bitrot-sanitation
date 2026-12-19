@@ -304,6 +304,14 @@ pub struct SlaItem {
     pub past_sla: bool,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if signature"
+)]
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// Complete report returned by [`Services::reconcile`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReconcileReport {
@@ -333,6 +341,10 @@ pub struct ReconcileReport {
     pub open_confirmed_alive: usize,
     /// Pass 2: open objects skipped (network disabled, cap, unreachable, cloud/custom).
     pub open_skipped: usize,
+    /// Decisions skipped at commit time because a concurrent mutation bumped
+    /// the object's state or `revision` while probes ran. Absent from JSON when 0.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub superseded: usize,
     /// Pass 3: count of outstanding objects within SLA (or with SLA disabled).
     pub within_sla: usize,
     /// Pass 3: count of outstanding objects past their effective SLA.
@@ -621,6 +633,7 @@ enum OpenDecision {
     },
     Alive {
         id: ObjectId,
+        needs_net: bool,
         observed_status: Status,
         observed_updated_at: String,
         observed_checked_at: String,
@@ -1027,6 +1040,7 @@ impl Services<'_> {
                         }
                         open_decisions.push(OpenDecision::Alive {
                             id: row.id,
+                            needs_net,
                             observed_status: row.status,
                             observed_updated_at: row.updated_at.clone(),
                             observed_checked_at: row.status_checked_at.clone(),
@@ -1052,6 +1066,11 @@ impl Services<'_> {
         let mut reopened_closes: Vec<ReopenedClose> = Vec::new();
         let mut reconciled_open: Vec<ReconciledOpen> = Vec::new();
         let mut open_confirmed_alive = 0usize;
+        let mut superseded = 0usize;
+        let mut local_applied = 0usize;
+        let mut local_superseded = 0usize;
+        let mut network_applied = 0usize;
+        let mut network_superseded = 0usize;
         let mut alive_ids: BTreeSet<ObjectId> = BTreeSet::new();
         // Deferred local vanished-item reconciliations executed one-by-one under
         // `LockName::Object(id)` when advisory locks are available (mirroring `doctor --fix`).
@@ -1144,6 +1163,7 @@ impl Services<'_> {
                             reason,
                         } => {
                             let Some(cur) = tx.object(row.id)? else {
+                                superseded += 1;
                                 continue;
                             };
                             // CAS guard: never apply verification to a superseded close.
@@ -1154,6 +1174,7 @@ impl Services<'_> {
                                 || latest_clean_hook(tx, &cur)?.action_id
                                     != *observed_clean_action_id
                             {
+                                superseded += 1;
                                 continue;
                             }
                             let mut next_close = cur.close.clone();
@@ -1196,6 +1217,7 @@ impl Services<'_> {
                             reason,
                         } => {
                             let Some(cur) = tx.object(row.id)? else {
+                                superseded += 1;
                                 continue;
                             };
                             // CAS guard: never reopen a superseded close.
@@ -1206,6 +1228,7 @@ impl Services<'_> {
                                 || latest_clean_hook(tx, &cur)?.action_id
                                     != *observed_clean_action_id
                             {
+                                superseded += 1;
                                 continue;
                             }
                             let open_blockers = tx
@@ -1285,10 +1308,23 @@ impl Services<'_> {
                                 &now,
                             )? {
                                 reconciled_open.push(rec);
+                                if *needs_net {
+                                    network_applied += 1;
+                                } else {
+                                    local_applied += 1;
+                                }
+                            } else {
+                                superseded += 1;
+                                if *needs_net {
+                                    network_superseded += 1;
+                                } else {
+                                    local_superseded += 1;
+                                }
                             }
                         }
                         OpenDecision::Alive {
                             id,
+                            needs_net,
                             observed_status,
                             observed_updated_at,
                             observed_checked_at,
@@ -1314,6 +1350,18 @@ impl Services<'_> {
                                 )?;
                                 open_confirmed_alive += 1;
                                 alive_ids.insert(cur.id);
+                                if *needs_net {
+                                    network_applied += 1;
+                                } else {
+                                    local_applied += 1;
+                                }
+                            } else {
+                                superseded += 1;
+                                if *needs_net {
+                                    network_superseded += 1;
+                                } else {
+                                    local_superseded += 1;
+                                }
                             }
                         }
                         OpenDecision::Skipped => {}
@@ -1327,19 +1375,25 @@ impl Services<'_> {
                 // Update background cadence throttle stamps when the pass finished cleanly.
                 // Defer `META_LAST_LOCAL_AT` until after any locked local corrections finish
                 // so a busy lock, expiry, or write error leaves the local scan eligible for retry.
+                // Never advance a cadence stamp when every eligible decision in that pass
+                // was superseded by concurrent mutations.
                 let stamp_window_eligible = !deadline_expired
                     && !req.verify_only
                     && req.older_than.is_none()
                     && req.scope == Scope::All;
                 if stamp_window_eligible {
+                    let local_all_superseded = local_superseded > 0 && local_applied == 0;
+                    let network_all_superseded = network_superseded > 0 && network_applied == 0;
                     if local_pass_due
                         && deferred_local.is_empty()
+                        && !local_all_superseded
                         && (!req.background || local_open_checked > 0)
                     {
                         tx.meta_set(META_LAST_LOCAL_AT, &now)?;
                     }
                     if network_pass_due
                         && !net_cap_reached
+                        && !network_all_superseded
                         && (!req.background || network_open_checked > 0)
                     {
                         tx.meta_set(META_LAST_NETWORK_AT, &now)?;
@@ -1402,10 +1456,16 @@ impl Services<'_> {
                         self.apply_open_reconcile_in_tx(tx, actor, &row, new_status, &reason, &now)
                     })? {
                         reconciled_open.push(rec);
+                        local_applied += 1;
+                    } else {
+                        superseded += 1;
+                        local_superseded += 1;
                     }
                 }
+                let local_all_superseded = local_superseded > 0 && local_applied == 0;
                 if !deferred_incomplete
                     && !deadline_expired
+                    && !local_all_superseded
                     && !req.verify_only
                     && req.older_than.is_none()
                     && req.scope == Scope::All
@@ -1529,6 +1589,7 @@ impl Services<'_> {
             reconciled_open,
             open_confirmed_alive,
             open_skipped,
+            superseded,
             within_sla,
             past_sla,
             sla_items,
@@ -2714,6 +2775,7 @@ mod tests {
             commands: ObjectCommands::default(),
             close: CloseMetadata::NONE,
             revision: 0,
+            lifetime: 0,
         };
         let noop_forge = crate::fakes::FakeForge::default();
         match probe_network(&rb_row, &noop_forge, Some(&git_run)) {

@@ -663,34 +663,6 @@ struct Prepared<'r> {
     missing_on_disk: bool,
 }
 
-/// The newest `action_log.id` that marks the end of a prior resource lifetime
-/// on an object (`clean`, `clean-manual`, `clean-hook`, `reconcile`, `purge`,
-/// or a `doctor-fix` that transitioned status to `cleaned`/`gone`/`quarantined`).
-/// Hook coalescing on live objects only merges into registrations whose
-/// `register` action came strictly after this boundary.
-fn last_lifetime_boundary(actions: &[ActionRow]) -> Option<ActionId> {
-    actions
-        .iter()
-        .filter(|a| match a.action {
-            Action::Clean
-            | Action::CleanManual
-            | Action::CleanHook
-            | Action::Reconcile
-            | Action::Purge => true,
-            Action::DoctorFix => serde_json::from_str::<Value>(&a.detail)
-                .ok()
-                .and_then(|d| {
-                    d.get("to")
-                        .and_then(Value::as_str)
-                        .map(|s| matches!(s, "cleaned" | "gone" | "quarantined"))
-                })
-                .unwrap_or(false),
-            _ => false,
-        })
-        .filter_map(|a| a.id)
-        .max()
-}
-
 /// The acting session, resolved inside a write transaction.
 #[derive(Debug, Clone, Copy)]
 struct Actor {
@@ -947,7 +919,34 @@ impl Services<'_> {
     ) -> Result<Registered, BrotError> {
         let (loc, now) = (&req.loc, now.to_owned());
         let explicit = actor.source.is_explicit();
-        let existing = tx.object_by_locator(loc.type_key, &loc.key)?;
+        let existing = if loc.type_key == "pr" && guard::has_skipped_v13_pr_collisions(tx)? {
+            let aliases = guard::matching_pr_objects(tx, &loc.key)?;
+            if let Some(cleaning) = aliases.iter().find(|o| o.status == Status::Cleaning) {
+                refuse_cleaning(cleaning.status, "register", cleaning.id)?;
+            }
+            if aliases.len() > 1 {
+                let ids = aliases
+                    .iter()
+                    .map(|o| o.id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(BrotError::new(
+                    ErrorCode::CleanClaimRefused,
+                    format!(
+                        "{} has colliding legacy entries ({ids}) from a skipped migration v13 \
+                         merge; resolve them before registering it again",
+                        loc.display()
+                    ),
+                )
+                .with_hint(
+                    "finish or recover cleaning/quarantine with 'brot doctor --fix', then clean \
+                     or mark-cleaned the duplicate alias",
+                ));
+            }
+            aliases.into_iter().next()
+        } else {
+            tx.object_by_locator(loc.type_key, &loc.key)?
+        };
         if let Some(o) = &existing {
             refuse_cleaning(o.status, "register", o.id)?;
         }
@@ -970,8 +969,10 @@ impl Services<'_> {
                 ));
             }
         }
-        // Hook-only coalescing (narrow FR-OBJ-10 amendment, schema v13) and
-        // non-revival of already-closed/gone PRs on repeated hook observations.
+        // Hook-only coalescing (narrow FR-OBJ-10 / FR-OBJ-11 amendment, schema v13):
+        // coalesce repeated unenriched hook observations for the same session,
+        // origin, and lifetime generation (or any local hook observation on a
+        // terminal PR) without creating duplicate registration rows or reviving.
         if actor.source == Source::Hook
             && req.note.is_none()
             && req.blockers.is_empty()
@@ -989,54 +990,17 @@ impl Services<'_> {
                 let import = tx.newest_action(Action::Import)?;
                 let (local_ids, _) =
                     cloud::local_registration_ids(tx, o.id, &regs, import.as_ref())?;
-                // For live objects, restrict coalescing to registrations made
-                // within the current resource lifetime (after the latest
-                // terminal/quarantine action). For terminal PRs, a PR number is
-                // immutable so any matching local hook registration coalesces.
-                let matched = if is_live_coalesceable {
-                    let actions = tx.actions(Some(o.id))?;
-                    let boundary = last_lifetime_boundary(&actions);
-                    let reg_action_id = |reg_id: RegistrationId| -> Option<ActionId> {
-                        let expected = reg_id.to_string();
-                        actions
-                            .iter()
-                            .filter(|a| a.action == Action::Register)
-                            .find(|a| {
-                                serde_json::from_str::<Value>(&a.detail)
-                                    .ok()
-                                    .and_then(|d| {
-                                        d.get("registration")
-                                            .and_then(Value::as_str)
-                                            .map(|s| s == expected)
-                                    })
-                                    .unwrap_or(false)
-                            })
-                            .and_then(|a| a.id)
-                    };
-                    regs.iter()
-                        .rev()
-                        .find(|r| {
-                            local_ids.contains(&r.id)
-                                && r.session_id == actor.session_id()
-                                && r.source == Source::Hook
-                                && r.origin == req.origin
-                                && match boundary {
-                                    None => true,
-                                    Some(b) => reg_action_id(r.id).is_some_and(|aid| aid > b),
-                                }
-                        })
-                        .map(|r| r.id)
-                } else {
-                    regs.iter()
-                        .rev()
-                        .find(|r| {
-                            local_ids.contains(&r.id)
-                                && r.session_id == actor.session_id()
-                                && r.source == Source::Hook
-                                && r.origin == req.origin
-                        })
-                        .map(|r| r.id)
-                };
+                let matched = regs
+                    .iter()
+                    .rev()
+                    .find(|r| {
+                        local_ids.contains(&r.id)
+                            && r.session_id == actor.session_id()
+                            && r.source == Source::Hook
+                            && r.origin == req.origin
+                            && (!is_live_coalesceable || r.lifetime == o.lifetime)
+                    })
+                    .map(|r| r.id);
 
                 if let Some(reg_id) = matched {
                     tx.bump_registration(o.id, reg_id, &now)?;
@@ -1049,41 +1013,53 @@ impl Services<'_> {
                         deduplicated: true,
                     });
                 }
-
-                if is_terminal_pr {
-                    // Different session or hook origin observing an already
-                    // closed/gone PR: preserve provenance & D-21 scope without
-                    // reviving the PR or clearing its `close` metadata.
-                    let reg = tx.insert_registration(
-                        o.id,
-                        actor.session_id(),
-                        actor.source,
-                        req.origin,
-                        &now,
-                    )?;
-                    self.log(
-                        tx,
-                        actor,
-                        Action::Register,
-                        Some(o.id),
-                        &json!({
-                            "registration": reg,
-                            "source": actor.source,
-                            "created": false,
-                            "revived": false,
-                        }),
-                        &now,
-                    )?;
-                    let object = summary(tx, &require_object(tx, o.id)?)?;
-                    return Ok(Registered {
-                        object,
-                        created: false,
-                        registration: reg,
-                        missing_on_disk: req.missing_on_disk,
-                        deduplicated: false,
-                    });
-                }
             }
+        }
+
+        // Terminal PR non-revival for any `Source::Hook` call (independent of
+        // notes/blockers, F14): a PR number is immutable, so repeated or new
+        // hook observations preserve provenance & D-21 scope without reviving
+        // the PR or clearing its `close` metadata.
+        if actor.source == Source::Hook
+            && let Some(o) = &existing
+            && o.type_key == "pr"
+            && matches!(o.status, Status::Cleaned | Status::Gone)
+        {
+            let reg =
+                tx.insert_registration(o.id, actor.session_id(), actor.source, req.origin, &now)?;
+            self.log(
+                tx,
+                actor,
+                Action::Register,
+                Some(o.id),
+                &json!({
+                    "registration": reg,
+                    "source": actor.source,
+                    "created": false,
+                    "revived": false,
+                }),
+                &now,
+            )?;
+            if let Some(body) = req.note {
+                tx.insert_note(&NoteRow {
+                    object_id: o.id,
+                    session_id: actor.session_id(),
+                    body: body.to_owned(),
+                    created_at: now.clone(),
+                })?;
+                self.log(tx, actor, Action::Note, Some(o.id), &json!({}), &now)?;
+            }
+            for b in &req.blockers {
+                self.insert_blocker(tx, actor, o.id, b, &now)?;
+            }
+            let object = summary(tx, &require_object(tx, o.id)?)?;
+            return Ok(Registered {
+                object,
+                created: false,
+                registration: reg,
+                missing_on_disk: req.missing_on_disk,
+                deduplicated: false,
+            });
         }
 
         let (id, created, nv, revive) = match existing {

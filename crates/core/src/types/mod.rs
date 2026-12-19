@@ -38,7 +38,7 @@ pub use path::{PathType, containing_directory_missing, is_location_missing};
 pub use pr::{PrType, canonical_pr_url, canonical_pr_url_or_api, pr_locator_key};
 
 /// Raw user or hook input for one locator.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RawLocator {
     /// The positional locator as given.
     pub input: String,

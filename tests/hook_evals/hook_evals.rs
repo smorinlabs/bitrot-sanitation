@@ -3843,3 +3843,126 @@ fn eval_layer_b_opencode() {
 fn eval_layer_b_antigravity() {
     run_layer_b_for_harness("antigravity");
 }
+
+#[test]
+fn eval_v13_idempotency_and_duplicate_delivery_across_harnesses() {
+    // Harnesses that include shell stdout: test PR URL variant coalescing + replay dedup.
+    for harness in ["claude-code", "codex", "muse", "opencode"] {
+        let mut ws = EvalWorld::new(harness, &json!({}), &json!({}));
+        let repo = ws.repo.to_string_lossy().into_owned();
+        let sid = ws.current_session_id().to_owned();
+        let (start_ev, start_payload) = ws.build_session_start("startup", &sid);
+        let start_bytes = serde_json::to_vec(&start_payload).unwrap();
+        ws.run_hook_verified(start_ev, &start_bytes, &[], "ok", "v13-session-start");
+
+        // 1. First PR creation with uppercase/trailing URL variant.
+        let (ev1, payload1, env1) = ws.build_shell_post_tool(
+            "gh pr create --fill",
+            &repo,
+            "https://WWW.GitHub.COM:443/acme/web-app/pull/0042/files\n",
+            false,
+            Some(0),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+        );
+        let env1_refs: Vec<(&str, &str)> =
+            env1.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let bytes1 = serde_json::to_vec(&payload1).unwrap();
+        ws.run_hook_verified(ev1, &bytes1, &env1_refs, "ok", "v13-first");
+
+        // 2. Exact duplicate delivery replay (same call_id & payload) -> ignored, zero mutations.
+        ws.run_hook_verified(ev1, &bytes1, &env1_refs, "ignored", "v13-dup-replay");
+
+        // 3. Second distinct tool call with another URL variant of the SAME PR -> coalesces!
+        let (ev2, payload2, env2) = ws.build_shell_post_tool(
+            "gh pr create --fill",
+            &repo,
+            "http://github.com:80/ACME/WEB-APP/pull/42#top\n",
+            false,
+            Some(0),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+        );
+        let env2_refs: Vec<(&str, &str)> =
+            env2.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let bytes2 = serde_json::to_vec(&payload2).unwrap();
+        ws.run_hook_verified(ev2, &bytes2, &env2_refs, "ok", "v13-coalesce");
+
+        // Verify via SQLite directly: exactly 1 canonical PR object, 1 registration with seen_count = 2.
+        let conn = rusqlite::Connection::open(&ws.db).unwrap();
+        let (obj_count, key): (i64, String) = conn
+            .query_row(
+                "SELECT count(*), min(locator_key) FROM objects WHERE type = 'pr'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(obj_count, 1, "{harness}: expected 1 PR object");
+        assert_eq!(
+            key, "pr:https://github.com/acme/web-app/pull/42",
+            "{harness}: expected canonical PR locator key"
+        );
+        let (reg_count, seen_count): (i64, i64) = conn
+            .query_row(
+                "SELECT count(*), sum(seen_count) FROM registrations",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(reg_count, 1, "{harness}: expected 1 coalesced registration");
+        assert_eq!(
+            seen_count, 2,
+            "{harness}: expected seen_count == 2 (replay ignored)"
+        );
+    }
+
+    // Antigravity omits shell stdout; test file-write coalescing + exact-once replay dedup.
+    let mut ws = EvalWorld::new("antigravity", &json!({}), &json!({}));
+    let repo = ws.repo.to_string_lossy().into_owned();
+    let scratch = ws.scratch.to_string_lossy().into_owned();
+    let target = ws.scratch.join("dup-eval.tmp");
+    fs::write(&target, "seed\n").unwrap();
+    let sid = ws.current_session_id().to_owned();
+    let (start_ev, start_payload) = ws.build_session_start("startup", &sid);
+    let start_bytes = serde_json::to_vec(&start_payload).unwrap();
+    ws.run_hook_verified(start_ev, &start_bytes, &[], "ok", "v13-agy-start");
+
+    let target_s = target.to_string_lossy().into_owned();
+    let (ev1, payload1) =
+        ws.build_file_write_post_tool(&target_s, &repo, "created", "write_to_file");
+    let bytes1 = serde_json::to_vec(&payload1).unwrap();
+    ws.run_hook_verified(ev1, &bytes1, &[], "ok", "v13-agy-first");
+    ws.run_hook_verified(ev1, &bytes1, &[], "ignored", "v13-agy-replay");
+
+    let dot_path = format!("{scratch}/./dup-eval.tmp");
+    let (ev2, payload2) =
+        ws.build_file_write_post_tool(&dot_path, &repo, "created", "write_to_file");
+    let bytes2 = serde_json::to_vec(&payload2).unwrap();
+    ws.run_hook_verified(ev2, &bytes2, &[], "ok", "v13-agy-coalesce");
+
+    let conn = rusqlite::Connection::open(&ws.db).unwrap();
+    let (obj_count, reg_count, seen_count): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM objects), (SELECT count(*) FROM registrations), \
+             (SELECT sum(seen_count) FROM registrations)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(obj_count, 1, "antigravity: expected 1 file object");
+    assert_eq!(
+        reg_count, 1,
+        "antigravity: expected 1 coalesced registration"
+    );
+    assert_eq!(seen_count, 2, "antigravity: expected seen_count == 2");
+}

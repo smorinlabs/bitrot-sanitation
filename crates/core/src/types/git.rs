@@ -166,10 +166,18 @@ impl ObjectType for WorktreeType {
 #[derive(Debug, Clone, Copy)]
 pub struct BranchType;
 
+fn local_branch_key_body(common_dir: &str, full_ref: &str) -> String {
+    format!("{common_dir}#{full_ref}")
+}
+
+fn remote_branch_key_body(common_dir: &str, full_ref: &str, remote: &str, url: &str) -> String {
+    format!("{common_dir}#{full_ref}@{remote}={url}")
+}
+
 /// Canonical `objects.locator_key` for a local branch (`branch:<common>#<ref>`).
 #[must_use]
 pub fn local_branch_locator_key(common_dir: &str, full_ref: &str) -> String {
-    format!("branch:{common_dir}#{full_ref}")
+    format!("branch:{}", local_branch_key_body(common_dir, full_ref))
 }
 
 /// Canonical `objects.locator_key` for a remote branch
@@ -182,7 +190,10 @@ pub fn remote_branch_locator_key(
     raw_url: &str,
 ) -> String {
     let url = strip_credentials(raw_url);
-    format!("branch:{common_dir}#{full_ref}@{remote}={url}")
+    format!(
+        "branch:{}",
+        remote_branch_key_body(common_dir, full_ref, remote, &url)
+    )
 }
 
 /// A remote URL with any credentials removed, so a token never reaches the
@@ -268,12 +279,11 @@ impl ObjectType for BranchType {
         let repo = utf8(&common_dir(&repo_real, ports)?)?;
         match raw.remote.as_deref().map(str::trim) {
             None => {
-                let key_body = local_branch_locator_key(&repo, &reference);
-                let body = key_body.strip_prefix("branch:").unwrap_or(&key_body);
+                let body = local_branch_key_body(&repo, &reference);
                 Ok(locator(
                     "branch",
                     None,
-                    body,
+                    &body,
                     [("repo", repo), ("ref", reference)],
                 ))
             }
@@ -289,12 +299,11 @@ impl ObjectType for BranchType {
                     .remote_url(Path::new(&repo), remote)
                     .map_err(|e| git_error("reading the remote URL", &e))?;
                 let url = strip_credentials(&raw_url);
-                let key_body = remote_branch_locator_key(&repo, &reference, remote, &raw_url);
-                let body = key_body.strip_prefix("branch:").unwrap_or(&key_body);
+                let body = remote_branch_key_body(&repo, &reference, remote, &url);
                 Ok(locator(
                     "branch",
                     None,
-                    body,
+                    &body,
                     [
                         ("repo", repo),
                         ("ref", reference),
@@ -387,12 +396,11 @@ impl ObjectType for BranchType {
                 out.push(
                     full_ref(&listed)
                         .map(|reference| {
-                            let key_body = local_branch_locator_key(&repo, &reference);
-                            let body = key_body.strip_prefix("branch:").unwrap_or(&key_body);
+                            let body = local_branch_key_body(&repo, &reference);
                             locator(
                                 "branch",
                                 None,
-                                body,
+                                &body,
                                 [("repo", repo.clone()), ("ref", reference)],
                             )
                         })

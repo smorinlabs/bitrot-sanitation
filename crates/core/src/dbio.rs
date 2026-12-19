@@ -621,10 +621,10 @@ impl RekeyV13Report {
 pub fn canonical_pr_url_v13(input: &str) -> Option<String> {
     let s = input.trim();
     let lower = s.to_ascii_lowercase();
-    let (rest, default_port) = if lower.starts_with("https://") {
-        (&s[8..], "443")
+    let (rest, is_http) = if lower.starts_with("https://") {
+        (&s[8..], false)
     } else if lower.starts_with("http://") {
-        (&s[7..], "80")
+        (&s[7..], true)
     } else {
         return None;
     };
@@ -634,44 +634,56 @@ pub fn canonical_pr_url_v13(input: &str) -> Option<String> {
         return None;
     }
     let host_lower = raw_host.to_ascii_lowercase();
-    let stripped = if host_lower.starts_with('[') {
+    let (host_part, port): (&str, Option<u16>) = if host_lower.starts_with('[') {
         let close = host_lower.find(']')?;
         let host_part = &host_lower[..=close];
         let after = &host_lower[close + 1..];
         if after.is_empty() {
-            host_part
+            (host_part, None)
         } else {
-            let port = after.strip_prefix(':')?;
-            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            let port_str = after.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            if port == default_port {
-                host_part
-            } else {
-                &host_lower
-            }
+            let p: u16 = port_str.parse().ok().filter(|&p| p > 0)?;
+            (host_part, Some(p))
         }
-    } else if let Some((h, port)) = host_lower.rsplit_once(':') {
-        if h.is_empty() || port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+    } else if let Some((h, port_str)) = host_lower.rsplit_once(':') {
+        if h.is_empty()
+            || h.contains(':')
+            || port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+        {
             return None;
         }
-        if port == default_port { h } else { &host_lower }
+        let p: u16 = port_str.parse().ok().filter(|&p| p > 0)?;
+        (h, Some(p))
     } else {
-        &host_lower
+        (host_lower.as_str(), None)
     };
-    if stripped.is_empty() {
+    if host_part.is_empty() {
         return None;
     }
-    let host = if stripped == "www.github.com" {
+    let collapsed = if host_part == "www.github.com" {
         "github.com"
     } else {
-        stripped
+        host_part
+    };
+    // Canonical output scheme is always `https://`: strip `:443`
+    // unconditionally (ensuring idempotency for `http://host:443/...`), and
+    // strip `:80` when the input scheme was `http://`.
+    let kept_port = port.filter(|&p| p != 443 && !(is_http && p == 80));
+    let host = match kept_port {
+        Some(p) => format!("{collapsed}:{p}"),
+        None => collapsed.to_owned(),
     };
     let segs: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     match segs.as_slice() {
         [owner, repo, "pull", n, ..]
             if !owner.chars().any(char::is_whitespace)
-                && !repo.chars().any(char::is_whitespace) =>
+                && !repo.chars().any(char::is_whitespace)
+                && !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit()) =>
         {
             let n: u64 = n.parse().ok().filter(|n| *n > 0)?;
             Some(format!(
@@ -735,6 +747,11 @@ pub struct PrMergeMember {
     pub close_bypass: bool,
     /// `revision`.
     pub revision: i64,
+    /// `lifetime`.
+    pub lifetime: i64,
+    /// Whether this member has affirmative validation evidence: an explicit
+    /// registration (`human`/`agent`/`agent-requested`) or a `validate` action.
+    pub has_validation_evidence: bool,
 }
 
 /// Winning `objects` fields computed from merging a colliding PR group.
@@ -764,15 +781,36 @@ pub struct MergedPrState {
     pub close_bypass: bool,
     /// Monotonic `revision` strictly greater than every merged member.
     pub revision: i64,
+    /// Monotonic `lifetime` generation at least as large as every merged member.
+    pub lifetime: i64,
+}
+
+/// Whether a merged PR winner cleanly satisfies an `object-cleaned` blocker
+/// (matches [`crate::service::evaluate::object_cleaned`]: `cleaned` and not
+/// `unverified`).
+#[must_use]
+pub fn winner_satisfies_object_cleaned(merged: &MergedPrState) -> bool {
+    merged.status == "cleaned" && merged.close_verified.as_deref() != Some("unverified")
 }
 
 /// Compute the winning `objects` state for a safe PR collision merge:
 /// `keep` > live (`blocked` when open blockers remain, else `ready` if all live
-/// members were `ready`, else `active`) > newest terminal (`cleaned`/`gone`,
-/// preserving its `close_*` metadata). Earliest `created_at` is kept;
-/// `needs_validation` clears if any member was already validated.
-#[must_use]
-pub fn merge_pr_members_v13(members: &[PrMergeMember], has_open_blockers: bool) -> MergedPrState {
+/// members were `ready`, else `active`) > best terminal (`gone` or verified
+/// `cleaned` preferred over `unverified`, preserving the chosen terminal
+/// member's status/close/checked evidence atomically).
+///
+/// Validation safety (`FR-OBJ-5b`): for live/keep winners, `needs_validation`
+/// is cleared only when no live/keep member requires validation or affirmative
+/// validation evidence (an explicit registration or `validate` action) exists
+/// on an already-validated member. An auto-closed hook-only alias can never
+/// strip `needs_validation` from a live hook-only alias.
+///
+/// # Errors
+/// `BROT101` if `revision` would overflow `i64::MAX`.
+pub fn merge_pr_members_v13(
+    members: &[PrMergeMember],
+    has_open_blockers: bool,
+) -> Result<MergedPrState, BrotError> {
     debug_assert!(!members.is_empty());
     let created_at = members
         .iter()
@@ -786,27 +824,46 @@ pub fn merge_pr_members_v13(members: &[PrMergeMember], has_open_blockers: bool) 
         .max()
         .unwrap_or("")
         .to_owned();
-    let status_checked_at = members
-        .iter()
-        .map(|m| m.status_checked_at.as_str())
-        .max()
-        .unwrap_or("")
-        .to_owned();
     let orphaned = members.iter().all(|m| m.orphaned);
-    let needs_validation = members.iter().all(|m| m.needs_validation);
-    let revision = members.iter().map(|m| m.revision).max().unwrap_or(0) + 1;
+    let revision = members
+        .iter()
+        .map(|m| m.revision)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| BrotError::new(ErrorCode::Io, "revision overflow"))?;
+    let lifetime = members.iter().map(|m| m.lifetime).max().unwrap_or(0);
 
-    fn newest(iter: Vec<&PrMergeMember>) -> Option<&PrMergeMember> {
-        iter.into_iter()
+    fn newest<'a>(iter: &[&'a PrMergeMember]) -> Option<&'a PrMergeMember> {
+        iter.iter()
+            .copied()
             .max_by(|a, b| a.updated_at.cmp(&b.updated_at).then(a.id.cmp(&b.id)))
     }
 
+    fn live_needs_validation(
+        all_members: &[PrMergeMember],
+        active_members: &[&PrMergeMember],
+    ) -> bool {
+        if active_members.iter().all(|m| !m.needs_validation) {
+            return false;
+        }
+        !all_members
+            .iter()
+            .any(|m| m.has_validation_evidence && !m.needs_validation)
+    }
+
     let keeps: Vec<&PrMergeMember> = members.iter().filter(|m| m.status == "keep").collect();
-    if let Some(chosen) = newest(keeps) {
-        return MergedPrState {
+    if let Some(chosen) = newest(&keeps) {
+        let status_checked_at = keeps
+            .iter()
+            .map(|m| m.status_checked_at.as_str())
+            .max()
+            .unwrap_or("")
+            .to_owned();
+        return Ok(MergedPrState {
             status: "keep".to_owned(),
             orphaned,
-            needs_validation,
+            needs_validation: live_needs_validation(members, &keeps),
             status_checked_at,
             status_reason: chosen.status_reason.clone(),
             created_at,
@@ -816,7 +873,8 @@ pub fn merge_pr_members_v13(members: &[PrMergeMember], has_open_blockers: bool) 
             close_prior_status: None,
             close_bypass: false,
             revision,
-        };
+            lifetime,
+        });
     }
 
     let live: Vec<&PrMergeMember> = members
@@ -824,25 +882,32 @@ pub fn merge_pr_members_v13(members: &[PrMergeMember], has_open_blockers: bool) 
         .filter(|m| matches!(m.status.as_str(), "active" | "blocked" | "ready"))
         .collect();
     if !live.is_empty() {
+        let status_checked_at = live
+            .iter()
+            .map(|m| m.status_checked_at.as_str())
+            .max()
+            .unwrap_or("")
+            .to_owned();
+        let needs_validation = live_needs_validation(members, &live);
         let (status, status_reason) = if has_open_blockers {
             let blocked: Vec<&PrMergeMember> = live
                 .iter()
                 .copied()
                 .filter(|m| m.status == "blocked")
                 .collect();
-            let reason = newest(blocked)
+            let reason = newest(&blocked)
                 .map_or_else(|| "open blocker".to_owned(), |m| m.status_reason.clone());
             ("blocked".to_owned(), reason)
         } else {
             let all_ready = live.iter().all(|m| m.status == "ready");
-            let chosen = newest(live);
+            let chosen = newest(&live);
             let reason = chosen.map_or_else(String::new, |m| m.status_reason.clone());
             (
                 if all_ready { "ready" } else { "active" }.to_owned(),
                 reason,
             )
         };
-        return MergedPrState {
+        return Ok(MergedPrState {
             status,
             orphaned,
             needs_validation,
@@ -855,17 +920,31 @@ pub fn merge_pr_members_v13(members: &[PrMergeMember], has_open_blockers: bool) 
             close_prior_status: None,
             close_bypass: false,
             revision,
-        };
+            lifetime,
+        });
     }
 
-    // All members are terminal (`cleaned` / `gone`); preserve the newest one's
-    // status, reason, and auto-close metadata verbatim.
-    let chosen = newest(members.iter().collect());
-    MergedPrState {
+    // All members are terminal (`cleaned` / `gone`): prefer verified terminal
+    // evidence (`gone`, or `cleaned` without `close_verified = 'unverified'`)
+    // over `unverified`, tie-breaking by `(status_checked_at, updated_at, id)`,
+    // and preserve the chosen member's status, check time, validation flag,
+    // and auto-close metadata atomically as one unit.
+    let is_verified = |m: &PrMergeMember| {
+        m.status == "gone"
+            || (m.status == "cleaned" && m.close_verified.as_deref() != Some("unverified"))
+    };
+    let chosen = members.iter().max_by(|a, b| {
+        is_verified(a)
+            .cmp(&is_verified(b))
+            .then_with(|| a.status_checked_at.cmp(&b.status_checked_at))
+            .then_with(|| a.updated_at.cmp(&b.updated_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(MergedPrState {
         status: chosen.map_or_else(|| "cleaned".to_owned(), |m| m.status.clone()),
         orphaned,
-        needs_validation,
-        status_checked_at,
+        needs_validation: chosen.is_some_and(|m| m.needs_validation),
+        status_checked_at: chosen.map_or_else(String::new, |m| m.status_checked_at.clone()),
         status_reason: chosen.map_or_else(String::new, |m| m.status_reason.clone()),
         created_at,
         updated_at,
@@ -874,13 +953,20 @@ pub fn merge_pr_members_v13(members: &[PrMergeMember], has_open_blockers: bool) 
         close_prior_status: chosen.and_then(|m| m.close_prior_status.clone()),
         close_bypass: chosen.is_some_and(|m| m.close_bypass),
         revision,
-    }
+        lifetime,
+    })
 }
 
-fn member_from_row(row: &Row) -> Option<PrMergeMember> {
+fn member_from_row(row: &Row, validated_objects: &HashSet<i64>) -> Option<PrMergeMember> {
+    let id = int(row, "id")?;
+    let status = text(row, "status")?.to_owned();
+    let default_lifetime = i64::from(matches!(
+        status.as_str(),
+        "cleaned" | "gone" | "quarantined"
+    ));
     Some(PrMergeMember {
-        id: int(row, "id")?,
-        status: text(row, "status")?.to_owned(),
+        id,
+        status,
         orphaned: int(row, "orphaned").unwrap_or(0) != 0,
         needs_validation: int(row, "needs_validation").unwrap_or(0) != 0,
         status_checked_at: text(row, "status_checked_at")?.to_owned(),
@@ -892,13 +978,96 @@ fn member_from_row(row: &Row) -> Option<PrMergeMember> {
         close_prior_status: text(row, "close_prior_status").map(str::to_owned),
         close_bypass: int(row, "close_bypass").unwrap_or(0) != 0,
         revision: int(row, "revision").unwrap_or(0),
+        lifetime: int(row, "lifetime").unwrap_or(default_lifetime),
+        has_validation_evidence: validated_objects.contains(&id),
     })
+}
+
+fn raise_table_floor(tables: &mut Tables, table: &str, floor: i64) {
+    let meta = tables.entry("meta".to_owned()).or_default();
+    let key_name = format!("{ID_FLOOR_PREFIX}{table}");
+    if let Some(existing) = meta
+        .iter_mut()
+        .find(|r| text(r, "key") == Some(key_name.as_str()))
+    {
+        let cur = text(existing, "value")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        existing.insert(
+            "value".to_owned(),
+            Value::String(cur.max(floor).to_string()),
+        );
+    } else {
+        let mut floor_row = Row::new();
+        floor_row.insert("key".to_owned(), Value::String(key_name));
+        floor_row.insert("value".to_owned(), Value::String(floor.to_string()));
+        meta.push(floor_row);
+    }
 }
 
 /// Apply the v13 PR locator canonicalization and safe duplicate merge in place
 /// on an exported [`Tables`] map (used by `db import` before `import_tables`).
+/// Validates structural primary-key and link-column integrity before mutating.
 /// Idempotent: already-canonical tables are returned unchanged.
-pub fn rekey_v13_tables(tables: &mut Tables) -> RekeyV13Report {
+///
+/// # Errors
+/// `BROT201` for malformed or duplicate primary keys / link columns; `BROT101`
+/// on `revision` overflow.
+#[expect(clippy::too_many_lines, reason = "full v13 rekey and merge parity")]
+pub fn rekey_v13_tables(tables: &mut Tables) -> Result<RekeyV13Report, BrotError> {
+    let bad = |what: String| {
+        BrotError::new(
+            ErrorCode::Usage,
+            format!("the import file's rows do not fit the schema: {what}"),
+        )
+    };
+
+    // Pre-validate structural PKs and link columns before any mutation so
+    // malformed exports fail cleanly instead of silently losing rows (F05).
+    let mut seen_object_ids: HashSet<i64> = HashSet::new();
+    for row in rows_of(tables, "objects") {
+        let id = int(row, "id")
+            .ok_or_else(|| bad("objects.id is missing or not an integer".to_owned()))?;
+        if !seen_object_ids.insert(id) {
+            return Err(bad(format!("duplicate objects.id {id}")));
+        }
+    }
+    let mut seen_blocker_ids: HashSet<i64> = HashSet::new();
+    for row in rows_of(tables, "blockers") {
+        let id = int(row, "id")
+            .ok_or_else(|| bad("blockers.id is missing or not an integer".to_owned()))?;
+        if !seen_blocker_ids.insert(id) {
+            return Err(bad(format!("duplicate blockers.id {id}")));
+        }
+        if int(row, "object_id").is_none() {
+            return Err(bad(format!(
+                "blockers.object_id on blocker {id} is missing or not an integer"
+            )));
+        }
+    }
+    for row in rows_of(tables, "object_links") {
+        if int(row, "src").is_none() || int(row, "dst").is_none() {
+            return Err(bad(
+                "object_links.src or object_links.dst is missing or not an integer".to_owned(),
+            ));
+        }
+    }
+
+    // Backfill legacy (pre-v13) terminal/quarantined object rows lacking
+    // `lifetime`, matching migration 13 SQL (`UPDATE objects SET lifetime = 1`).
+    if let Some(objects) = tables.get_mut("objects") {
+        for row in objects {
+            if !row.contains_key("lifetime")
+                && matches!(
+                    text(row, "status"),
+                    Some("cleaned" | "gone" | "quarantined")
+                )
+            {
+                row.insert("lifetime".to_owned(), Value::from(1_i64));
+            }
+        }
+    }
+
     let mut report = RekeyV13Report::default();
 
     // Collect object IDs unsafe to merge automatically.
@@ -953,6 +1122,27 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> RekeyV13Report {
             .push(idx);
     }
 
+    let has_collisions = groups.values().any(|(_, idxs)| idxs.len() > 1);
+    let mut validated_objects: HashSet<i64> = HashSet::new();
+    if has_collisions {
+        for r in rows_of(tables, "registrations") {
+            if matches!(
+                text(r, "source"),
+                Some("human" | "agent" | "agent-requested")
+            ) && let Some(oid) = int(r, "object_id")
+            {
+                validated_objects.insert(oid);
+            }
+        }
+        for a in rows_of(tables, "action_log") {
+            if text(a, "action") == Some("validate")
+                && let Some(oid) = int(a, "object_id")
+            {
+                validated_objects.insert(oid);
+            }
+        }
+    }
+
     let mut simple_rewrites: Vec<(usize, String, String)> = Vec::new();
     let mut loser_to_winner: HashMap<i64, i64> = HashMap::new();
     let mut winner_merges: BTreeMap<i64, (String, String, Vec<PrMergeMember>)> = BTreeMap::new();
@@ -982,7 +1172,7 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> RekeyV13Report {
             }
             let members: Option<Vec<PrMergeMember>> = indices
                 .iter()
-                .map(|&i| member_from_row(&objects[i]))
+                .map(|&i| member_from_row(&objects[i], &validated_objects))
                 .collect();
             let Some(members) = members else {
                 report.skipped_collisions += 1;
@@ -1007,6 +1197,7 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> RekeyV13Report {
     if !loser_to_winner.is_empty() {
         let remap = |id: i64| *loser_to_winner.get(&id).unwrap_or(&id);
         let max_loser = loser_to_winner.keys().copied().max().unwrap_or(0);
+        let mut max_deleted_blocker_id: Option<i64> = None;
 
         for table in ["registrations", "notes", "action_log"] {
             if let Some(rows) = tables.get_mut(table) {
@@ -1047,9 +1238,17 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> RekeyV13Report {
                 let Some(oid) = int(row, "object_id") else {
                     return true;
                 };
-                text(row, "reference")
+                let is_self = text(row, "reference")
                     .and_then(|r| r.parse::<ObjectId>().ok())
-                    .is_none_or(|target| target.0 != oid)
+                    .is_some_and(|target| target.0 == oid);
+                if is_self {
+                    if let Some(bid) = int(row, "id") {
+                        max_deleted_blocker_id =
+                            Some(max_deleted_blocker_id.map_or(bid, |cur| cur.max(bid)));
+                    }
+                    return false;
+                }
+                true
             });
         }
 
@@ -1087,6 +1286,18 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> RekeyV13Report {
             .filter_map(|b| int(b, "object_id"))
             .collect();
 
+        // Pre-compute merged states so we fail before partial updates on overflow.
+        let mut computed_merges: BTreeMap<i64, (String, String, MergedPrState)> = BTreeMap::new();
+        let mut unsatisfied_winners: HashSet<i64> = HashSet::new();
+        for (winner_id, (canon_key, canon_json, members)) in winner_merges {
+            let merged =
+                merge_pr_members_v13(&members, winners_with_open_blockers.contains(&winner_id))?;
+            if !winner_satisfies_object_cleaned(&merged) {
+                unsatisfied_winners.insert(winner_id);
+            }
+            computed_merges.insert(winner_id, (canon_key, canon_json, merged));
+        }
+
         if let Some(objects) = tables.get_mut("objects") {
             objects
                 .retain(|row| int(row, "id").is_none_or(|id| !loser_to_winner.contains_key(&id)));
@@ -1094,14 +1305,12 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> RekeyV13Report {
                 let Some(id) = int(row, "id") else {
                     continue;
                 };
-                let Some((canon_key, canon_json, members)) = winner_merges.get(&id) else {
+                let Some((canon_key, canon_json, merged)) = computed_merges.get(&id) else {
                     continue;
                 };
-                let merged =
-                    merge_pr_members_v13(members, winners_with_open_blockers.contains(&id));
                 row.insert("locator_key".to_owned(), Value::String(canon_key.clone()));
                 row.insert("locator_json".to_owned(), Value::String(canon_json.clone()));
-                row.insert("status".to_owned(), Value::String(merged.status));
+                row.insert("status".to_owned(), Value::String(merged.status.clone()));
                 row.insert(
                     "orphaned".to_owned(),
                     Value::from(i64::from(merged.orphaned)),
@@ -1112,53 +1321,96 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> RekeyV13Report {
                 );
                 row.insert(
                     "status_checked_at".to_owned(),
-                    Value::String(merged.status_checked_at),
+                    Value::String(merged.status_checked_at.clone()),
                 );
                 row.insert(
                     "status_reason".to_owned(),
-                    Value::String(merged.status_reason),
+                    Value::String(merged.status_reason.clone()),
                 );
-                row.insert("created_at".to_owned(), Value::String(merged.created_at));
-                row.insert("updated_at".to_owned(), Value::String(merged.updated_at));
+                row.insert(
+                    "created_at".to_owned(),
+                    Value::String(merged.created_at.clone()),
+                );
+                row.insert(
+                    "updated_at".to_owned(),
+                    Value::String(merged.updated_at.clone()),
+                );
                 row.insert(
                     "close_verified".to_owned(),
-                    merged.close_verified.map_or(Value::Null, Value::String),
+                    merged
+                        .close_verified
+                        .clone()
+                        .map_or(Value::Null, Value::String),
                 );
                 row.insert(
                     "close_rule".to_owned(),
-                    merged.close_rule.map_or(Value::Null, Value::String),
+                    merged.close_rule.clone().map_or(Value::Null, Value::String),
                 );
                 row.insert(
                     "close_prior_status".to_owned(),
-                    merged.close_prior_status.map_or(Value::Null, Value::String),
+                    merged
+                        .close_prior_status
+                        .clone()
+                        .map_or(Value::Null, Value::String),
                 );
                 row.insert(
                     "close_bypass".to_owned(),
                     Value::from(i64::from(merged.close_bypass)),
                 );
                 row.insert("revision".to_owned(), Value::from(merged.revision));
+                row.insert("lifetime".to_owned(), Value::from(merged.lifetime));
             }
         }
 
-        // Retire deleted loser object IDs via `id_floor.objects`.
-        let meta = tables.entry("meta".to_owned()).or_default();
-        let key_name = format!("{ID_FLOOR_PREFIX}objects");
-        if let Some(existing) = meta
-            .iter_mut()
-            .find(|r| text(r, "key") == Some(key_name.as_str()))
-        {
-            let cur = text(existing, "value")
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(0);
-            existing.insert(
-                "value".to_owned(),
-                Value::String(cur.max(max_loser).to_string()),
-            );
-        } else {
-            let mut floor_row = Row::new();
-            floor_row.insert("key".to_owned(), Value::String(key_name));
-            floor_row.insert("value".to_owned(), Value::String(max_loser.to_string()));
-            meta.push(floor_row);
+        // Reopen any previously `satisfied` `object-cleaned` blocker targeting
+        // a merged winner whose final state no longer cleanly satisfies it, and
+        // flip `active`/`ready` dependents back to `blocked` (F03).
+        if !unsatisfied_winners.is_empty() {
+            let mut reopened_owners: HashSet<i64> = HashSet::new();
+            if let Some(blockers) = tables.get_mut("blockers") {
+                for row in blockers.iter_mut() {
+                    if text(row, "condition") == Some("object-cleaned")
+                        && text(row, "state") == Some("satisfied")
+                        && text(row, "reference")
+                            .and_then(|r| r.parse::<ObjectId>().ok())
+                            .is_some_and(|target| unsatisfied_winners.contains(&target.0))
+                    {
+                        row.insert("state".to_owned(), Value::String("open".to_owned()));
+                        row.insert("last_result".to_owned(), Value::Null);
+                        row.insert("last_evaluated_at".to_owned(), Value::Null);
+                        if let Some(oid) = int(row, "object_id") {
+                            reopened_owners.insert(oid);
+                        }
+                    }
+                }
+            }
+            if !reopened_owners.is_empty()
+                && let Some(objects) = tables.get_mut("objects")
+            {
+                for row in objects.iter_mut() {
+                    if let Some(id) = int(row, "id")
+                        && reopened_owners.contains(&id)
+                        && matches!(text(row, "status"), Some("active" | "ready"))
+                    {
+                        let next_rev = int(row, "revision")
+                            .unwrap_or(0)
+                            .checked_add(1)
+                            .ok_or_else(|| BrotError::new(ErrorCode::Io, "revision overflow"))?;
+                        row.insert("status".to_owned(), Value::String("blocked".to_owned()));
+                        row.insert(
+                            "status_reason".to_owned(),
+                            Value::String("open blocker".to_owned()),
+                        );
+                        row.insert("revision".to_owned(), Value::from(next_rev));
+                    }
+                }
+            }
+        }
+
+        // Retire deleted loser object IDs and deleted self-blocker IDs (F02).
+        raise_table_floor(tables, "objects", max_loser);
+        if let Some(max_blk) = max_deleted_blocker_id {
+            raise_table_floor(tables, "blockers", max_blk);
         }
     }
 
@@ -1176,7 +1428,7 @@ pub fn rekey_v13_tables(tables: &mut Tables) -> RekeyV13Report {
         }
     }
 
-    report
+    Ok(report)
 }
 
 #[cfg(test)]

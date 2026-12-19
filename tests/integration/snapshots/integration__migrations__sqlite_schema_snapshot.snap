@@ -173,7 +173,8 @@ CREATE TABLE objects (
   CHECK (close_verified IN ('verified','unverified')), close_rule TEXT, close_prior_status TEXT
   CHECK (close_prior_status IN ('active','blocked','ready','cleaning','quarantined','cleaned','gone','keep')), close_bypass INTEGER NOT NULL DEFAULT 0
   CHECK (close_bypass IN (0,1)), revision INTEGER NOT NULL DEFAULT 0
-  CHECK (revision >= 0),
+  CHECK (typeof(revision) = 'integer' AND revision >= 0), lifetime INTEGER NOT NULL DEFAULT 0
+  CHECK (typeof(lifetime) = 'integer' AND lifetime >= 0),
   UNIQUE (type, locator_key)
 ) STRICT;
 
@@ -196,7 +197,8 @@ CREATE TABLE registrations (
   origin      TEXT NOT NULL,
   created_at  TEXT NOT NULL
 , seen_count INTEGER NOT NULL DEFAULT 1
-  CHECK (seen_count >= 1), last_seen_at TEXT) STRICT;
+  CHECK (typeof(seen_count) = 'integer' AND seen_count >= 1), last_seen_at TEXT, lifetime INTEGER NOT NULL DEFAULT 0
+  CHECK (typeof(lifetime) = 'integer' AND lifetime >= 0)) STRICT;
 
 -- table session_links
 CREATE TABLE session_links (

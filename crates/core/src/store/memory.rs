@@ -590,6 +590,7 @@ impl StoreTx for State {
             commands: ObjectCommands::default(),
             close: CloseMetadata::NONE,
             revision: 0,
+            lifetime: i64::from(o.status.ends_lifetime()),
         });
         Ok(id)
     }
@@ -600,12 +601,24 @@ impl StoreTx for State {
             .iter_mut()
             .find(|o| o.id == id)
             .ok_or_else(|| constraint(format!("no object {id}")))?;
+        let next_revision = o
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| constraint("revision overflow"))?;
+        let next_lifetime = if !o.status.ends_lifetime() && u.status.ends_lifetime() {
+            o.lifetime
+                .checked_add(1)
+                .ok_or_else(|| constraint("lifetime overflow"))?
+        } else {
+            o.lifetime
+        };
         o.status = u.status;
         o.status_reason.clone_from(&u.reason);
         o.needs_validation = u.needs_validation;
         o.status_checked_at.clone_from(&u.checked_at);
         o.updated_at.clone_from(&u.now);
-        o.revision += 1;
+        o.revision = next_revision;
+        o.lifetime = next_lifetime;
         Ok(())
     }
 
@@ -615,8 +628,12 @@ impl StoreTx for State {
             .iter_mut()
             .find(|o| o.id == id)
             .ok_or_else(|| constraint(format!("no object {id}")))?;
+        let next_revision = o
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| constraint("revision overflow"))?;
         o.close = close.clone();
-        o.revision += 1;
+        o.revision = next_revision;
         Ok(())
     }
 
@@ -648,8 +665,21 @@ impl StoreTx for State {
         origin: &str,
         now: &str,
     ) -> StoreResult<RegistrationId> {
-        self.require_object(object)?;
+        let lifetime = self
+            .objects
+            .iter()
+            .find(|o| o.id == object)
+            .ok_or_else(|| constraint(FOREIGN_KEY))?
+            .lifetime;
         self.require_session(session)?;
+        let next_revision = self
+            .objects
+            .iter()
+            .find(|o| o.id == object)
+            .ok_or_else(|| constraint(FOREIGN_KEY))?
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| constraint("revision overflow"))?;
         let id = RegistrationId(next_id(
             self.registrations
                 .iter()
@@ -665,9 +695,10 @@ impl StoreTx for State {
             created_at: now.to_owned(),
             seen_count: 1,
             last_seen_at: None,
+            lifetime,
         });
         if let Some(o) = self.objects.iter_mut().find(|o| o.id == object) {
-            o.revision += 1;
+            o.revision = next_revision;
         }
         Ok(id)
     }
@@ -678,21 +709,41 @@ impl StoreTx for State {
         id: RegistrationId,
         now: &str,
     ) -> StoreResult<()> {
+        let next_seen = self
+            .registrations
+            .iter()
+            .find(|r| r.id == id && r.object_id == object)
+            .ok_or_else(|| constraint(format!("no registration {id} for {object}")))?
+            .seen_count
+            .checked_add(1)
+            .ok_or_else(|| constraint("seen_count overflow"))?;
+        let next_revision = self
+            .objects
+            .iter()
+            .find(|o| o.id == object)
+            .ok_or_else(|| constraint(format!("no object {object}")))?
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| constraint("revision overflow"))?;
         let reg = self
             .registrations
             .iter_mut()
             .find(|r| r.id == id && r.object_id == object)
             .ok_or_else(|| constraint(format!("no registration {id} for {object}")))?;
-        reg.seen_count += 1;
-        if reg.last_seen_at.as_deref().is_none_or(|cur| now > cur) {
-            reg.last_seen_at = Some(now.to_owned());
-        }
+        reg.seen_count = next_seen;
+        let floor = reg
+            .last_seen_at
+            .as_deref()
+            .map_or(reg.created_at.as_str(), |cur| {
+                cur.max(reg.created_at.as_str())
+            });
+        reg.last_seen_at = Some(now.max(floor).to_owned());
         let o = self
             .objects
             .iter_mut()
             .find(|o| o.id == object)
             .ok_or_else(|| constraint(format!("no object {object}")))?;
-        o.revision += 1;
+        o.revision = next_revision;
         Ok(())
     }
 
@@ -963,9 +1014,13 @@ impl StoreTx for State {
             .iter_mut()
             .find(|o| o.id == id)
             .ok_or_else(|| constraint(format!("no object {id}")))?;
+        let next_revision = o
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| constraint("revision overflow"))?;
         o.commands = commands.clone();
         o.updated_at = now.to_owned();
-        o.revision += 1;
+        o.revision = next_revision;
         Ok(())
     }
 
@@ -975,9 +1030,13 @@ impl StoreTx for State {
             .iter_mut()
             .find(|o| o.id == id)
             .ok_or_else(|| constraint(format!("no object {id}")))?;
+        let next_revision = o
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| constraint("revision overflow"))?;
         o.orphaned = orphaned;
         o.updated_at = now.to_owned();
-        o.revision += 1;
+        o.revision = next_revision;
         Ok(())
     }
 

@@ -162,8 +162,10 @@ fn doctor_fix_words_creation() {
         .execute_batch(
             "DROP INDEX hook_events_delivery_key; \
              ALTER TABLE hook_events DROP COLUMN delivery_key; \
+             ALTER TABLE registrations DROP COLUMN lifetime; \
              ALTER TABLE registrations DROP COLUMN last_seen_at; \
              ALTER TABLE registrations DROP COLUMN seen_count; \
+             ALTER TABLE objects DROP COLUMN lifetime; \
              ALTER TABLE objects DROP COLUMN revision; \
              DROP INDEX objects_close_unverified; \
              DROP INDEX objects_close_bypass; \
@@ -243,8 +245,10 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
              PRAGMA foreign_keys = ON; \
              DROP INDEX hook_events_delivery_key; \
              ALTER TABLE hook_events DROP COLUMN delivery_key; \
+             ALTER TABLE registrations DROP COLUMN lifetime; \
              ALTER TABLE registrations DROP COLUMN last_seen_at; \
              ALTER TABLE registrations DROP COLUMN seen_count; \
+             ALTER TABLE objects DROP COLUMN lifetime; \
              ALTER TABLE objects DROP COLUMN revision; \
              DROP INDEX objects_close_unverified; \
              DROP INDEX objects_close_bypass; \

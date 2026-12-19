@@ -9,13 +9,16 @@ use bitrot_sanitation_core::ErrorCode;
 use rusqlite::Connection;
 
 /// What migration 13 adds, taken away again: turns a fresh v13 database into a
-/// v12 one (without `objects.revision`, `registrations.seen_count`,
-/// `registrations.last_seen_at`, `hook_events.delivery_key`, and
+/// v12 one (without `objects.revision`, `objects.lifetime`,
+/// `registrations.seen_count`, `registrations.last_seen_at`,
+/// `registrations.lifetime`, `hook_events.delivery_key`, and
 /// `hook_events_delivery_key`).
 const UNDO_V13: &str = "DROP INDEX hook_events_delivery_key; \
      ALTER TABLE hook_events DROP COLUMN delivery_key; \
+     ALTER TABLE registrations DROP COLUMN lifetime; \
      ALTER TABLE registrations DROP COLUMN last_seen_at; \
      ALTER TABLE registrations DROP COLUMN seen_count; \
+     ALTER TABLE objects DROP COLUMN lifetime; \
      ALTER TABLE objects DROP COLUMN revision;";
 
 /// What migration 12 changes, taken away again: turns a fresh database into a
@@ -2055,4 +2058,877 @@ fn importing_a_v12_export_rekeys_and_merges_legacy_prs() {
     );
     assert_eq!(local2.registration, local1.registration);
     assert_eq!(local2.object.registrations, 3);
+}
+
+/// Helper: seed a v12 database from fresh v13 schema minus `UNDO_V13`.
+fn fresh_v12_db(label: &str) -> std::path::PathBuf {
+    let db = support::fresh_db(label);
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V13).unwrap();
+    conn.execute_batch("PRAGMA user_version = 12;").unwrap();
+    db
+}
+
+/// F01 (Blocker): colliding PR merge MUST NOT clear `needs_validation` on a
+/// live hook-only alias simply because a terminal auto-closed hook-only alias
+/// had `needs_validation = 0`. Tested in BOTH winner-ID orderings across
+/// SQLite upgrade, SQLite `db_import`, and `InMemoryStore` `db_import`.
+#[test]
+fn v13_collision_merge_never_drops_mandatory_hook_validation() {
+    use bitrot_sanitation_core::context::Caller;
+    use bitrot_sanitation_core::dbio::Dump;
+    use bitrot_sanitation_core::fakes::{FakeFs, FakeGit, FixedClock};
+    use bitrot_sanitation_core::model::{ObjectId, Source, Status};
+    use bitrot_sanitation_core::ports::Ports;
+    use bitrot_sanitation_core::service::{HostFacts, Services};
+    use bitrot_sanitation_core::store::{InMemoryStore, read};
+
+    for (label, live_id, term_id) in [
+        ("live-wins-id", 1_i64, 2_i64),
+        ("term-wins-id", 2_i64, 1_i64),
+    ] {
+        // 1. SQLite v12 -> v13 migration upgrade path.
+        let db = fresh_v12_db(&format!("v13-f01-mig-{label}"));
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO sessions (id, harness, harness_session_id, liveness, started_at) \
+                 VALUES (1, 'claude-code', 's-1', 'active', '2026-11-01T00:00:00.000Z');
+                 INSERT INTO objects (id, type, locator_key, locator_json, status, orphaned, \
+                   needs_validation, status_checked_at, status_reason, created_at, updated_at) \
+                 VALUES ({live_id}, 'pr', 'pr:https://github.com/Acme/Repo/pull/7', \
+                   '{{\"url\":\"https://github.com/Acme/Repo/pull/7\"}}', 'active', 0, 1, \
+                   '2026-11-01T00:00:00.000Z', 'registered', \
+                   '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z');
+                 INSERT INTO objects (id, type, locator_key, locator_json, status, orphaned, \
+                   needs_validation, status_checked_at, status_reason, created_at, updated_at, \
+                   close_verified, close_rule, close_prior_status, close_bypass) \
+                 VALUES ({term_id}, 'pr', 'pr:https://github.com/acme/repo/pull/7', \
+                   '{{\"url\":\"https://github.com/acme/repo/pull/7\"}}', 'cleaned', 0, 0, \
+                   '2026-11-02T00:00:00.000Z', 'auto-closed by hook (X201)', \
+                   '2026-11-02T00:00:00.000Z', '2026-11-02T00:00:00.000Z', \
+                   'unverified', 'X201', 'active', 0);
+                 INSERT INTO registrations (id, object_id, session_id, source, origin, created_at) \
+                 VALUES (1, {live_id}, 1, 'hook', 'post-tool-use:gh-pr-create', '2026-11-01T00:00:00.000Z');
+                 INSERT INTO registrations (id, object_id, session_id, source, origin, created_at) \
+                 VALUES (2, {term_id}, 1, 'hook', 'post-tool-use:gh-pr-create', '2026-11-02T00:00:00.000Z');"
+            ))
+            .unwrap();
+        }
+        let store = SqliteStore::open(&db).unwrap();
+        let objs = read(&store, |r| r.objects(None)).unwrap();
+        assert_eq!(objs.len(), 1, "{label}");
+        assert_eq!(objs[0].id, ObjectId(1), "{label}");
+        assert_eq!(objs[0].status, Status::Active, "{label}");
+        assert!(
+            objs[0].needs_validation,
+            "{label}: terminal hook auto-close MUST NOT clear needs_validation on live hook-only PR"
+        );
+        assert!(objs[0].close.is_empty(), "{label}");
+
+        // 2. Equivalent v12 export imported into BOTH SqliteStore and InMemoryStore.
+        let dump = Dump::from_json(
+            serde_json::json!({
+                "format": "brot-export",
+                "format_version": 1,
+                "schema_version": 12,
+                "brot_version": "0.9.0",
+                "exported_at": "2026-11-03T00:00:00.000Z",
+                "machine_id": "src-m",
+                "tables": {
+                    "sessions": [{
+                        "id": 1, "harness": "claude-code", "harness_session_id": "s-1",
+                        "liveness": "active", "started_at": "2026-11-01T00:00:00.000Z"
+                    }],
+                    "objects": [
+                        {
+                            "id": live_id, "type": "pr", "subtype": null,
+                            "locator_key": "pr:https://github.com/Acme/Repo/pull/7",
+                            "locator_json": "{\"url\":\"https://github.com/Acme/Repo/pull/7\"}",
+                            "status": "active", "orphaned": 0, "needs_validation": 1,
+                            "status_checked_at": "2026-11-01T00:00:00.000Z",
+                            "status_reason": "registered",
+                            "created_at": "2026-11-01T00:00:00.000Z",
+                            "updated_at": "2026-11-01T00:00:00.000Z"
+                        },
+                        {
+                            "id": term_id, "type": "pr", "subtype": null,
+                            "locator_key": "pr:https://github.com/acme/repo/pull/7",
+                            "locator_json": "{\"url\":\"https://github.com/acme/repo/pull/7\"}",
+                            "status": "cleaned", "orphaned": 0, "needs_validation": 0,
+                            "status_checked_at": "2026-11-02T00:00:00.000Z",
+                            "status_reason": "auto-closed by hook (X201)",
+                            "created_at": "2026-11-02T00:00:00.000Z",
+                            "updated_at": "2026-11-02T00:00:00.000Z",
+                            "close_verified": "unverified", "close_rule": "X201",
+                            "close_prior_status": "active", "close_bypass": 0
+                        }
+                    ],
+                    "registrations": [
+                        {
+                            "id": 1, "object_id": live_id, "session_id": 1,
+                            "source": "hook", "origin": "post-tool-use:gh-pr-create",
+                            "created_at": "2026-11-01T00:00:00.000Z"
+                        },
+                        {
+                            "id": 2, "object_id": term_id, "session_id": 1,
+                            "source": "hook", "origin": "post-tool-use:gh-pr-create",
+                            "created_at": "2026-11-02T00:00:00.000Z"
+                        }
+                    ]
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let clock = FixedClock::default_start();
+        let types = bitrot_sanitation_core::types::builtin_registry();
+        let host = HostFacts {
+            hostname: "h".to_owned(),
+            os_user: "u".to_owned(),
+            brot_version: "0.10.0".to_owned(),
+        };
+        let human = Caller {
+            session: None,
+            source: Source::Human,
+        };
+
+        // Import into SQLiteStore.
+        let sql_imp_db = support::fresh_db(&format!("v13-f01-sqlimp-{label}"));
+        let sql_imp = SqliteStore::open(&sql_imp_db).unwrap();
+        let mut dump_sql = dump.clone();
+        dump_sql.schema_version = 12;
+        let svc_sql = Services {
+            store: &sql_imp,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+        svc_sql.db_import(&human, &dump_sql).unwrap();
+        let sql_objs = read(&sql_imp, |r| r.objects(None)).unwrap();
+        assert_eq!(sql_objs.len(), 1);
+        assert!(
+            sql_objs[0].needs_validation,
+            "SQLite import {label}: needs_validation must remain true"
+        );
+
+        // Import into InMemoryStore (schema_version 0).
+        let mem = InMemoryStore::new();
+        let mut dump_mem = dump;
+        dump_mem.schema_version = 0;
+        let svc_mem = Services {
+            store: &mem,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+        svc_mem.db_import(&human, &dump_mem).unwrap();
+        let mem_objs = read(&mem, |r| r.objects(None)).unwrap();
+        assert_eq!(mem_objs.len(), 1);
+        assert!(
+            mem_objs[0].needs_validation,
+            "InMemoryStore import {label}: needs_validation must remain true"
+        );
+        // Cleanup check: `object_validate` is required while `needs_validation` is true.
+        assert_eq!(mem_objs[0].status, Status::Active);
+    }
+}
+
+/// F02 + F03: self-blocking `object-cleaned` blocker with highest ID raises
+/// `id_floor.blockers`; bare numeric `"2"` reference is parsed via
+/// `ObjectId::from_str`; and a previously `satisfied` `object-cleaned` blocker
+/// pointing at a merged PR whose winner becomes `active` (or `cleaned unverified`)
+/// is reopened to `open` and flips its `active`/`ready` dependent to `blocked`.
+#[test]
+fn v13_collision_merge_retires_blocker_floor_and_reopens_stale_satisfied_blockers() {
+    use bitrot_sanitation_core::context::Caller;
+    use bitrot_sanitation_core::dbio::Dump;
+    use bitrot_sanitation_core::fakes::{FakeFs, FakeGit, FixedClock};
+    use bitrot_sanitation_core::model::{
+        BlockerId, BlockerKind, BlockerState, NewBlocker, ObjectId, Source, Status,
+    };
+    use bitrot_sanitation_core::ports::Ports;
+    use bitrot_sanitation_core::service::{HostFacts, Services};
+    use bitrot_sanitation_core::store::{InMemoryStore, read, write};
+
+    // Seed v12 DB:
+    // - obj_1: PR Acme/Repo/pull/7 (active)
+    // - obj_2: PR acme/repo/pull/7 (cleaned, verified)
+    // - obj_3: file /w/dep (active), blocked by blk_1 (`object-cleaned`, bare ref `"2"`, `satisfied`)
+    // - blk_5 (highest blocker ID!): obj_1 blocked by `object-cleaned` bare ref `"2"` (becomes self-blocker!)
+    let db = fresh_v12_db("v13-f02-f03-mig");
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "INSERT INTO objects (id, type, locator_key, locator_json, status, orphaned, \
+               needs_validation, status_checked_at, status_reason, created_at, updated_at) \
+             VALUES (1, 'pr', 'pr:https://github.com/Acme/Repo/pull/7', \
+               '{\"url\":\"https://github.com/Acme/Repo/pull/7\"}', 'active', 0, 0, \
+               '2026-11-01T00:00:00.000Z', 'registered', \
+               '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z');
+             INSERT INTO objects (id, type, locator_key, locator_json, status, orphaned, \
+               needs_validation, status_checked_at, status_reason, created_at, updated_at) \
+             VALUES (2, 'pr', 'pr:https://github.com/acme/repo/pull/7', \
+               '{\"url\":\"https://github.com/acme/repo/pull/7\"}', 'cleaned', 0, 0, \
+               '2026-11-02T00:00:00.000Z', 'marked cleaned', \
+               '2026-11-02T00:00:00.000Z', '2026-11-02T00:00:00.000Z');
+             INSERT INTO objects (id, type, locator_key, locator_json, status, orphaned, \
+               needs_validation, status_checked_at, status_reason, created_at, updated_at) \
+             VALUES (3, 'file', 'file:/w/dep', '{\"path\":\"/w/dep\"}', 'active', 0, 0, \
+               '2026-11-02T00:00:00.000Z', 'blocker satisfied', \
+               '2026-11-01T00:00:00.000Z', '2026-11-02T00:00:00.000Z');
+             INSERT INTO blockers (id, object_id, kind, condition, reference, state, \
+               last_result, last_evaluated_at, created_at) \
+             VALUES (1, 3, 'checked', 'object-cleaned', '2', 'satisfied', 'true', \
+               '2026-11-02T00:00:00.000Z', '2026-11-01T00:00:00.000Z');
+             INSERT INTO blockers (id, object_id, kind, condition, reference, state, created_at) \
+             VALUES (5, 1, 'checked', 'object-cleaned', '2', 'open', '2026-11-01T00:00:00.000Z');",
+        )
+        .unwrap();
+    }
+
+    let store = SqliteStore::open(&db).unwrap();
+    // F02: self-blocker blk_5 was deleted and id_floor.blockers >= 5.
+    assert_eq!(
+        read(&store, |r| r.meta_get("id_floor.blockers"))
+            .unwrap()
+            .as_deref(),
+        Some("5")
+    );
+    let next_blk = write(&store, |tx| {
+        tx.insert_blocker(
+            ObjectId(3),
+            &NewBlocker {
+                kind: BlockerKind::Agent,
+                condition: None,
+                reference: None,
+                text: Some("after merge".to_owned()),
+            },
+            None,
+            "2026-11-03T00:00:00.000Z",
+        )
+    })
+    .unwrap();
+    assert_eq!(next_blk, BlockerId(6), "deleted blk_5 must never be reused");
+
+    // F03: blk_1 remapped from bare `"2"` to `"obj_1"`, reopened to `open`,
+    // last_result cleared, and obj_3 flipped from `active` to `blocked`!
+    let blk1 = read(&store, |r| r.blocker(BlockerId(1))).unwrap().unwrap();
+    assert_eq!(blk1.reference.as_deref(), Some("obj_1"));
+    assert_eq!(blk1.state, BlockerState::Open);
+    assert_eq!(blk1.last_result, None);
+    assert_eq!(blk1.last_evaluated_at, None);
+    let obj3 = read(&store, |r| r.object(ObjectId(3))).unwrap().unwrap();
+    assert_eq!(obj3.status, Status::Blocked);
+    assert!(obj3.revision >= 1);
+
+    // Verify identical behavior through `db_import` into InMemoryStore (including
+    // `id_floor.blockers` survival on export -> import).
+    let dump = Dump::from_json(
+        serde_json::json!({
+            "format": "brot-export",
+            "format_version": 1,
+            "schema_version": 0,
+            "brot_version": "0.9.0",
+            "exported_at": "2026-11-03T00:00:00.000Z",
+            "machine_id": "src-m",
+            "tables": {
+                "objects": [
+                    {
+                        "id": 1, "type": "pr", "subtype": null,
+                        "locator_key": "pr:https://github.com/Acme/Repo/pull/7",
+                        "locator_json": "{\"url\":\"https://github.com/Acme/Repo/pull/7\"}",
+                        "status": "active", "orphaned": 0, "needs_validation": 0,
+                        "status_checked_at": "2026-11-01T00:00:00.000Z",
+                        "status_reason": "registered",
+                        "created_at": "2026-11-01T00:00:00.000Z",
+                        "updated_at": "2026-11-01T00:00:00.000Z"
+                    },
+                    {
+                        "id": 2, "type": "pr", "subtype": null,
+                        "locator_key": "pr:https://github.com/acme/repo/pull/7",
+                        "locator_json": "{\"url\":\"https://github.com/acme/repo/pull/7\"}",
+                        "status": "cleaned", "orphaned": 0, "needs_validation": 0,
+                        "status_checked_at": "2026-11-02T00:00:00.000Z",
+                        "status_reason": "marked cleaned",
+                        "created_at": "2026-11-02T00:00:00.000Z",
+                        "updated_at": "2026-11-02T00:00:00.000Z"
+                    },
+                    {
+                        "id": 3, "type": "file", "subtype": null,
+                        "locator_key": "file:/w/dep", "locator_json": "{\"path\":\"/w/dep\"}",
+                        "status": "ready", "orphaned": 0, "needs_validation": 0,
+                        "status_checked_at": "2026-11-02T00:00:00.000Z",
+                        "status_reason": "ready",
+                        "created_at": "2026-11-01T00:00:00.000Z",
+                        "updated_at": "2026-11-02T00:00:00.000Z"
+                    }
+                ],
+                "blockers": [
+                    {
+                        "id": 1, "object_id": 3, "kind": "checked",
+                        "condition": "object-cleaned", "reference": "2",
+                        "state": "satisfied", "last_result": "true",
+                        "last_evaluated_at": "2026-11-02T00:00:00.000Z",
+                        "created_at": "2026-11-01T00:00:00.000Z"
+                    },
+                    {
+                        "id": 5, "object_id": 1, "kind": "checked",
+                        "condition": "object-cleaned", "reference": "2",
+                        "state": "open", "created_at": "2026-11-01T00:00:00.000Z"
+                    }
+                ]
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let mem = InMemoryStore::new();
+    let fs = FakeFs::new();
+    let git = FakeGit::new();
+    let clock = FixedClock::default_start();
+    let types = bitrot_sanitation_core::types::builtin_registry();
+    let host = HostFacts {
+        hostname: "h".to_owned(),
+        os_user: "u".to_owned(),
+        brot_version: "0.10.0".to_owned(),
+    };
+    let svc = Services {
+        store: &mem,
+        types: &types,
+        ports: Ports { fs: &fs, git: &git },
+        clock: &clock,
+        host: &host,
+    };
+    svc.db_import(
+        &Caller {
+            session: None,
+            source: Source::Human,
+        },
+        &dump,
+    )
+    .unwrap();
+    let m_blk1 = read(&mem, |r| r.blocker(BlockerId(1))).unwrap().unwrap();
+    assert_eq!(m_blk1.reference.as_deref(), Some("obj_1"));
+    assert_eq!(m_blk1.state, BlockerState::Open);
+    assert_eq!(
+        read(&mem, |r| r.object(ObjectId(3)))
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::Blocked
+    );
+    let m_next = write(&mem, |tx| {
+        tx.insert_blocker(
+            ObjectId(3),
+            &NewBlocker {
+                kind: BlockerKind::Agent,
+                condition: None,
+                reference: None,
+                text: Some("after import".to_owned()),
+            },
+            None,
+            "2026-11-03T00:00:00.000Z",
+        )
+    })
+    .unwrap();
+    assert_eq!(m_next, BlockerId(6));
+}
+
+/// F04: when migration v13 skips a protected PR collision where NEITHER alias
+/// holds the canonical lowercase key, runtime `register` refuses creating a
+/// 3rd alias (`BROT508`), `guard::match_store` protects both aliases, and
+/// `doctor` reports actionable remediation.
+#[test]
+fn v13_protected_collision_without_canonical_sibling_stays_safe_at_runtime() {
+    use bitrot_sanitation_core::config::Config;
+    use bitrot_sanitation_core::context::Caller;
+    use bitrot_sanitation_core::fakes::{FakeForge, FakeFs, FakeGit, FixedClock};
+    use bitrot_sanitation_core::model::{ObjectId, Source};
+    use bitrot_sanitation_core::ports::Ports;
+    use bitrot_sanitation_core::recognize::{DeleteCall, recognize_deletes_with_config};
+    use bitrot_sanitation_core::service::{
+        DoctorRequest, HostFacts, RegisterRequest, Scope, Services,
+    };
+    use bitrot_sanitation_core::store::read;
+    use bitrot_sanitation_core::types::RawLocator;
+
+    let db = fresh_v12_db("v13-f04-protected");
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "INSERT INTO objects (id, type, locator_key, locator_json, status, orphaned, \
+               needs_validation, status_checked_at, status_reason, created_at, updated_at) \
+             VALUES (1, 'pr', 'pr:https://github.com/Acme/Repo/pull/7', \
+               '{\"url\":\"https://github.com/Acme/Repo/pull/7\"}', 'cleaning', 0, 0, \
+               '2026-11-01T00:00:00.000Z', 'claiming', \
+               '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z');
+             INSERT INTO objects (id, type, locator_key, locator_json, status, orphaned, \
+               needs_validation, status_checked_at, status_reason, created_at, updated_at) \
+             VALUES (2, 'pr', 'pr:https://github.com/ACME/REPO/pull/7', \
+               '{\"url\":\"https://github.com/ACME/REPO/pull/7\"}', 'active', 0, 0, \
+               '2026-11-02T00:00:00.000Z', 'registered', \
+               '2026-11-02T00:00:00.000Z', '2026-11-02T00:00:00.000Z');
+             INSERT INTO clean_claims (object_id, leader_id, prior_status, prior_reason, created_at) \
+             VALUES (1, 1, 'active', 'registered', '2026-11-01T00:00:00.000Z');",
+        )
+        .unwrap();
+    }
+
+    let store = SqliteStore::open(&db).unwrap();
+    let objs = read(&store, |r| r.objects(None)).unwrap();
+    assert_eq!(objs.len(), 2, "protected collision was skipped");
+
+    let fs = FakeFs::new();
+    let git = FakeGit::new();
+    let clock = FixedClock::default_start();
+    let types = bitrot_sanitation_core::types::builtin_registry();
+    let host = HostFacts {
+        hostname: "h".to_owned(),
+        os_user: "u".to_owned(),
+        brot_version: "0.10.0".to_owned(),
+    };
+    let svc = Services {
+        store: &store,
+        types: &types,
+        ports: Ports { fs: &fs, git: &git },
+        clock: &clock,
+        host: &host,
+    };
+
+    // 1. Registering the canonical URL MUST be refused (BROT508), never creating obj_3!
+    let err = svc
+        .register(
+            &Caller {
+                session: None,
+                source: Source::Human,
+            },
+            &RegisterRequest {
+                type_key: "pr".to_owned(),
+                raw: RawLocator::new(
+                    "https://github.com/acme/repo/pull/7",
+                    std::path::PathBuf::from("/"),
+                ),
+                origin: "argv:test".to_owned(),
+                note: None,
+                blockers: Vec::new(),
+            },
+        )
+        .expect_err("must refuse registering over skipped protected collision");
+    assert_eq!(err.code, ErrorCode::CleanClaimRefused);
+    assert_eq!(
+        read(&store, |r| r.objects(None)).unwrap().len(),
+        2,
+        "must NOT create a 3rd object"
+    );
+
+    // 2. Guard protects BOTH non-canonical aliases when closing the canonical PR!
+    let mut cfg = Config::default();
+    cfg.guard.mode = bitrot_sanitation_core::config::GuardMode::Block;
+    let targets = recognize_deletes_with_config(
+        &DeleteCall {
+            command: "gh pr close https://github.com/acme/repo/pull/7",
+            cwd: Some(std::path::Path::new("/")),
+            home: None,
+            git_env: false,
+        },
+        &cfg,
+    );
+    let prepared = bitrot_sanitation_core::service::guard::prepare(
+        &targets,
+        &cfg,
+        None,
+        &types,
+        &Ports { fs: &fs, git: &git },
+    );
+    let matched = read(&store, |r| {
+        bitrot_sanitation_core::service::guard::match_store(r, &prepared)
+    })
+    .unwrap();
+    let matched_ids: Vec<ObjectId> = matched.objects.iter().map(|o| o.id).collect();
+    assert_eq!(
+        matched_ids,
+        vec![ObjectId(1), ObjectId(2)],
+        "guard must protect every colliding non-canonical alias"
+    );
+
+    // 3. Doctor reports the non-canonical PR keys with concrete remediation guidance.
+    let forge = FakeForge::default();
+    let liveness = bitrot_sanitation_core::fakes::FakeLiveness::new();
+    let hc = bitrot_sanitation_core::fakes::FakeHarnessConfig::new();
+    let report = svc
+        .doctor(
+            &Caller {
+                session: None,
+                source: Source::Human,
+            },
+            &DoctorRequest {
+                checks: bitrot_sanitation_core::service::NO_CHECKS,
+                scope: Scope::All,
+                object: None,
+                types: Vec::new(),
+                fix: false,
+                evaluate: false,
+                discover: false,
+                stale_after: bitrot_sanitation_core::service::DEFAULT_STALE_AFTER,
+                assume_lost: None,
+                database: bitrot_sanitation_core::service::DatabaseCheck::new(
+                    db.display().to_string(),
+                    None,
+                    bitrot_sanitation_core::service::SchemaCheck {
+                        found: 13,
+                        latest: 13,
+                        state: bitrot_sanitation_core::service::SchemaState::Current,
+                    },
+                ),
+                forge: &forge,
+                liveness: &liveness,
+                clean: None,
+                harness_config: &hc,
+                reconcile: None,
+                scoped: false,
+                warn: &|_| {},
+            },
+        )
+        .unwrap();
+    assert!(
+        report.objects.iter().any(|o| {
+            o.notes.iter().any(|n| {
+                n.contains("non-canonical PR locator key") && n.contains("brot doctor --fix")
+            })
+        }),
+        "doctor notes must include remediation: {:?}",
+        report.objects
+    );
+}
+
+/// F05 + F12: `db_import` rejects duplicate PKs and malformed `object_links`
+/// with `BROT201` (leaving target DB empty), and terminal-only PR collisions
+/// prefer verified close evidence over unverified, preserving its metadata
+/// atomically.
+#[test]
+fn v13_import_rejects_malformed_exports_and_terminal_merge_prefers_verified() {
+    use bitrot_sanitation_core::context::Caller;
+    use bitrot_sanitation_core::dbio::Dump;
+    use bitrot_sanitation_core::fakes::{FakeFs, FakeGit, FixedClock};
+    use bitrot_sanitation_core::model::{CloseVerification, Source, Status};
+    use bitrot_sanitation_core::ports::Ports;
+    use bitrot_sanitation_core::service::{HostFacts, Services};
+    use bitrot_sanitation_core::store::{InMemoryStore, read};
+
+    let fs = FakeFs::new();
+    let git = FakeGit::new();
+    let clock = FixedClock::default_start();
+    let types = bitrot_sanitation_core::types::builtin_registry();
+    let host = HostFacts {
+        hostname: "h".to_owned(),
+        os_user: "u".to_owned(),
+        brot_version: "0.10.0".to_owned(),
+    };
+    let human = Caller {
+        session: None,
+        source: Source::Human,
+    };
+
+    // 1. F05: duplicate objects.id = 7 must fail BROT201 leaving target empty.
+    let dup_pk_dump = Dump::from_json(
+        serde_json::json!({
+            "format": "brot-export",
+            "format_version": 1,
+            "schema_version": 0,
+            "brot_version": "0.9.0",
+            "exported_at": "2026-11-03T00:00:00.000Z",
+            "machine_id": "src-m",
+            "tables": {
+                "objects": [
+                    {
+                        "id": 7, "type": "pr", "subtype": null,
+                        "locator_key": "pr:https://github.com/Acme/Repo/pull/7",
+                        "locator_json": "{\"url\":\"https://github.com/Acme/Repo/pull/7\"}",
+                        "status": "active", "orphaned": 0, "needs_validation": 0,
+                        "status_checked_at": "2026-11-01T00:00:00.000Z",
+                        "status_reason": "registered",
+                        "created_at": "2026-11-01T00:00:00.000Z",
+                        "updated_at": "2026-11-01T00:00:00.000Z"
+                    },
+                    {
+                        "id": 7, "type": "pr", "subtype": null,
+                        "locator_key": "pr:https://github.com/acme/repo/pull/7",
+                        "locator_json": "{\"url\":\"https://github.com/acme/repo/pull/7\"}",
+                        "status": "active", "orphaned": 0, "needs_validation": 0,
+                        "status_checked_at": "2026-11-02T00:00:00.000Z",
+                        "status_reason": "registered",
+                        "created_at": "2026-11-02T00:00:00.000Z",
+                        "updated_at": "2026-11-02T00:00:00.000Z"
+                    }
+                ]
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let mem = InMemoryStore::new();
+    let svc = Services {
+        store: &mem,
+        types: &types,
+        ports: Ports { fs: &fs, git: &git },
+        clock: &clock,
+        host: &host,
+    };
+    let err = svc.db_import(&human, &dup_pk_dump).expect_err("dup pk");
+    assert_eq!(err.code, ErrorCode::Usage);
+    assert!(read(&mem, |r| r.snapshot()).unwrap().is_empty());
+
+    // 2. F12: terminal-only collision prefers verified close over newer unverified close,
+    // keeping verified member's `status_checked_at` and `close_*` atomically.
+    let term_dump = Dump::from_json(
+        serde_json::json!({
+            "format": "brot-export",
+            "format_version": 1,
+            "schema_version": 0,
+            "brot_version": "0.9.0",
+            "exported_at": "2026-11-05T00:00:00.000Z",
+            "machine_id": "src-m",
+            "tables": {
+                "objects": [
+                    {
+                        "id": 1, "type": "pr", "subtype": null,
+                        "locator_key": "pr:https://github.com/Acme/Repo/pull/9",
+                        "locator_json": "{\"url\":\"https://github.com/Acme/Repo/pull/9\"}",
+                        "status": "cleaned", "orphaned": 0, "needs_validation": 0,
+                        "status_checked_at": "2026-11-01T10:00:00.000Z",
+                        "status_reason": "reconciled: PR merged",
+                        "created_at": "2026-11-01T00:00:00.000Z",
+                        "updated_at": "2026-11-01T10:00:00.000Z",
+                        "close_verified": "verified", "close_rule": "X202",
+                        "close_prior_status": "active", "close_bypass": 0
+                    },
+                    {
+                        "id": 2, "type": "pr", "subtype": null,
+                        "locator_key": "pr:https://github.com/acme/repo/pull/9",
+                        "locator_json": "{\"url\":\"https://github.com/acme/repo/pull/9\"}",
+                        "status": "cleaned", "orphaned": 0, "needs_validation": 0,
+                        "status_checked_at": "2026-11-04T10:00:00.000Z",
+                        "status_reason": "auto-closed by hook (X201)",
+                        "created_at": "2026-11-02T00:00:00.000Z",
+                        "updated_at": "2026-11-04T10:00:00.000Z",
+                        "close_verified": "unverified", "close_rule": "X201",
+                        "close_prior_status": "keep", "close_bypass": 1
+                    }
+                ]
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let mem2 = InMemoryStore::new();
+    let svc2 = Services {
+        store: &mem2,
+        types: &types,
+        ports: Ports { fs: &fs, git: &git },
+        clock: &clock,
+        host: &host,
+    };
+    svc2.db_import(&human, &term_dump).unwrap();
+    let merged = &read(&mem2, |r| r.objects(None)).unwrap()[0];
+    assert_eq!(merged.status, Status::Cleaned);
+    assert_eq!(merged.close.verified, Some(CloseVerification::Verified));
+    assert_eq!(merged.close.rule.as_deref(), Some("X202"));
+    assert!(!merged.close.bypass);
+    assert_eq!(
+        merged.status_checked_at, "2026-11-01T10:00:00.000Z",
+        "must keep chosen verified member's status_checked_at atomically"
+    );
+}
+
+/// P0 parity: identical rich v12 dataset produces identical normalized state
+/// across SQLite migration, SQLite `db_import`, and `InMemoryStore` `db_import`.
+#[test]
+fn v13_migration_and_import_produce_identical_normalized_state() {
+    use bitrot_sanitation_core::context::Caller;
+    use bitrot_sanitation_core::dbio::{Dump, REKEY_V13_META_KEY};
+    use bitrot_sanitation_core::fakes::{FakeFs, FakeGit, FixedClock};
+    use bitrot_sanitation_core::model::Source;
+    use bitrot_sanitation_core::ports::Ports;
+    use bitrot_sanitation_core::service::{HostFacts, Services};
+    use bitrot_sanitation_core::store::{InMemoryStore, read};
+
+    let seed_sql = "
+        INSERT INTO sessions (id, harness, harness_session_id, liveness, started_at)
+          VALUES (1, 'claude-code', 's-1', 'active', '2026-11-01T00:00:00.000Z');
+        INSERT INTO objects (id, type, locator_key, locator_json, status, orphaned,
+          needs_validation, status_checked_at, status_reason, created_at, updated_at)
+          VALUES (1, 'pr', 'pr:https://github.com/Acme/Parity/pull/0042/files',
+            '{\"url\":\"https://github.com/Acme/Parity/pull/0042/files\"}', 'active', 0, 1,
+            '2026-11-01T00:00:00.000Z', 'registered',
+            '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z');
+        INSERT INTO objects (id, type, locator_key, locator_json, status, orphaned,
+          needs_validation, status_checked_at, status_reason, created_at, updated_at)
+          VALUES (2, 'pr', 'pr:http://www.github.com:443/acme/parity/pull/42',
+            '{\"url\":\"http://www.github.com:443/acme/parity/pull/42\"}', 'cleaned', 0, 0,
+            '2026-11-02T00:00:00.000Z', 'auto-closed',
+            '2026-11-02T00:00:00.000Z', '2026-11-02T00:00:00.000Z');
+        INSERT INTO objects (id, type, locator_key, locator_json, status, orphaned,
+          needs_validation, status_checked_at, status_reason, created_at, updated_at)
+          VALUES (3, 'file', 'file:/w/other', '{\"path\":\"/w/other\"}', 'cleaned', 0, 0,
+            '2026-11-02T00:00:00.000Z', 'cleaned',
+            '2026-11-01T00:00:00.000Z', '2026-11-02T00:00:00.000Z');
+        INSERT INTO registrations (id, object_id, session_id, source, origin, created_at)
+          VALUES (1, 1, 1, 'hook', 'post-tool-use:gh-pr-create', '2026-11-01T00:00:00.000Z');
+        INSERT INTO registrations (id, object_id, session_id, source, origin, created_at)
+          VALUES (2, 2, 1, 'hook', 'post-tool-use:gh-pr-create', '2026-11-02T00:00:00.000Z');
+        INSERT INTO blockers (id, object_id, kind, condition, reference, state, created_at)
+          VALUES (4, 3, 'checked', 'pr-merged-or-closed',
+            'http://www.github.com:80/Acme/Parity/pull/0042/files', 'open', '2026-11-01T00:00:00.000Z');
+    ";
+
+    // Path A: SQLite v12 -> v13 migration.
+    let db_mig = fresh_v12_db("v13-parity-mig");
+    Connection::open(&db_mig)
+        .unwrap()
+        .execute_batch(seed_sql)
+        .unwrap();
+    let store_mig = SqliteStore::open(&db_mig).unwrap();
+
+    // Build equivalent v12 Dump for Path B (SQLite import) & Path C (InMemoryStore import).
+    let base_dump = Dump::from_json(
+        serde_json::json!({
+            "format": "brot-export",
+            "format_version": 1,
+            "schema_version": 12,
+            "brot_version": "0.9.0",
+            "exported_at": "2026-11-03T00:00:00.000Z",
+            "machine_id": "src-m",
+            "tables": {
+                "sessions": [{
+                    "id": 1, "harness": "claude-code", "harness_session_id": "s-1",
+                    "liveness": "active", "started_at": "2026-11-01T00:00:00.000Z"
+                }],
+                "objects": [
+                    {
+                        "id": 1, "type": "pr", "subtype": null,
+                        "locator_key": "pr:https://github.com/Acme/Parity/pull/0042/files",
+                        "locator_json": "{\"url\":\"https://github.com/Acme/Parity/pull/0042/files\"}",
+                        "status": "active", "orphaned": 0, "needs_validation": 1,
+                        "status_checked_at": "2026-11-01T00:00:00.000Z",
+                        "status_reason": "registered",
+                        "created_at": "2026-11-01T00:00:00.000Z",
+                        "updated_at": "2026-11-01T00:00:00.000Z"
+                    },
+                    {
+                        "id": 2, "type": "pr", "subtype": null,
+                        "locator_key": "pr:http://www.github.com:443/acme/parity/pull/42",
+                        "locator_json": "{\"url\":\"http://www.github.com:443/acme/parity/pull/42\"}",
+                        "status": "cleaned", "orphaned": 0, "needs_validation": 0,
+                        "status_checked_at": "2026-11-02T00:00:00.000Z",
+                        "status_reason": "auto-closed",
+                        "created_at": "2026-11-02T00:00:00.000Z",
+                        "updated_at": "2026-11-02T00:00:00.000Z"
+                    },
+                    {
+                        "id": 3, "type": "file", "subtype": null,
+                        "locator_key": "file:/w/other", "locator_json": "{\"path\":\"/w/other\"}",
+                        "status": "cleaned", "orphaned": 0, "needs_validation": 0,
+                        "status_checked_at": "2026-11-02T00:00:00.000Z",
+                        "status_reason": "cleaned",
+                        "created_at": "2026-11-01T00:00:00.000Z",
+                        "updated_at": "2026-11-02T00:00:00.000Z"
+                    }
+                ],
+                "registrations": [
+                    {
+                        "id": 1, "object_id": 1, "session_id": 1,
+                        "source": "hook", "origin": "post-tool-use:gh-pr-create",
+                        "created_at": "2026-11-01T00:00:00.000Z"
+                    },
+                    {
+                        "id": 2, "object_id": 2, "session_id": 1,
+                        "source": "hook", "origin": "post-tool-use:gh-pr-create",
+                        "created_at": "2026-11-02T00:00:00.000Z"
+                    }
+                ],
+                "blockers": [{
+                    "id": 4, "object_id": 3, "kind": "checked",
+                    "condition": "pr-merged-or-closed",
+                    "reference": "http://www.github.com:80/Acme/Parity/pull/0042/files",
+                    "state": "open", "created_at": "2026-11-01T00:00:00.000Z"
+                }]
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+
+    let fs = FakeFs::new();
+    let git = FakeGit::new();
+    let clock = FixedClock::default_start();
+    let types = bitrot_sanitation_core::types::builtin_registry();
+    let host = HostFacts {
+        hostname: "h".to_owned(),
+        os_user: "u".to_owned(),
+        brot_version: "0.10.0".to_owned(),
+    };
+    let human = Caller {
+        session: None,
+        source: Source::Human,
+    };
+
+    // Path B: SQLite db_import.
+    let db_imp = support::fresh_db("v13-parity-sqlimp");
+    let store_sqlimp = SqliteStore::open(&db_imp).unwrap();
+    Services {
+        store: &store_sqlimp,
+        types: &types,
+        ports: Ports { fs: &fs, git: &git },
+        clock: &clock,
+        host: &host,
+    }
+    .db_import(&human, &base_dump)
+    .unwrap();
+
+    // Path C: InMemoryStore db_import.
+    let mut mem_dump = base_dump;
+    mem_dump.schema_version = 0;
+    let store_mem = InMemoryStore::new();
+    Services {
+        store: &store_mem,
+        types: &types,
+        ports: Ports { fs: &fs, git: &git },
+        clock: &clock,
+        host: &host,
+    }
+    .db_import(&human, &mem_dump)
+    .unwrap();
+
+    let extract = |s: &dyn bitrot_sanitation_core::store::Store| {
+        read(s, |r| {
+            let objs = r.objects(None)?;
+            let regs: Vec<_> = objs
+                .iter()
+                .flat_map(|o| r.registrations(o.id).unwrap())
+                .collect();
+            let blks = r.blockers(None)?;
+            let floor = r.meta_get("id_floor.objects")?;
+            let rekey = r.meta_get(REKEY_V13_META_KEY)?;
+            Ok((objs, regs, blks, floor, rekey))
+        })
+        .unwrap()
+    };
+
+    let a = extract(&store_mig);
+    let b = extract(&store_sqlimp);
+    let c = extract(&store_mem);
+    assert_eq!(a, b, "SQLite migration vs SQLite import parity");
+    assert_eq!(a, c, "SQLite migration vs InMemoryStore import parity");
 }

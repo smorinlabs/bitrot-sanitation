@@ -207,6 +207,13 @@ impl Status {
     pub const fn is_outstanding(self) -> bool {
         !matches!(self, Status::Cleaned | Status::Gone)
     }
+
+    /// Whether entering this status from a non-terminal/non-quarantined status
+    /// ends the current resource lifetime for hook registration coalescing.
+    #[must_use]
+    pub const fn ends_lifetime(self) -> bool {
+        matches!(self, Status::Cleaned | Status::Gone | Status::Quarantined)
+    }
 }
 
 text_enum!(
@@ -433,6 +440,10 @@ pub struct ObjectRow {
     /// Monotonic mutation counter bumped on every object mutation and every
     /// coalesced hook registration (schema v13), used by `reconcile` CAS guards.
     pub revision: i64,
+    /// Resource lifetime generation incremented whenever the object transitions
+    /// from a live status into `cleaned`, `gone`, or `quarantined` (schema v13),
+    /// used to scope hook registration coalescing to the current lifetime.
+    pub lifetime: i64,
 }
 
 /// An object's stored commands (design §3.2 `objects.delete_command`,
@@ -517,6 +528,8 @@ pub struct RegistrationRow {
     /// Timestamp of the most recent coalesced observation, if seen more than once
     /// (schema v13).
     pub last_seen_at: Option<String>,
+    /// Object `lifetime` generation when this registration was recorded (schema v13).
+    pub lifetime: i64,
 }
 
 /// A stored session (design §3.2 `sessions`, the P02 subset).
@@ -722,7 +735,8 @@ pub struct HookEventRow {
     /// When the hook process received the event.
     pub received_at: String,
     /// Exact-once delivery deduplication key for committed `ToolUsed` events
-    /// (`{harness}:{session}:{event}:{call_id}`), `None` otherwise (schema v13).
+    /// (JSON 5-tuple `[harness, acting_session, event, call_id, tool_fingerprint]`),
+    /// `None` otherwise (schema v13).
     pub delivery_key: Option<String>,
 }
 

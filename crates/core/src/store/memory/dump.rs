@@ -95,6 +95,7 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
                     "close_prior_status": opt(x.close.prior_status.as_ref()),
                     "close_bypass": i64::from(x.close.bypass),
                     "revision": x.revision,
+                    "lifetime": x.lifetime,
                 }))
             })
             .collect(),
@@ -109,6 +110,7 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
                     "session_id": x.session_id.map(|i| i.0), "source": x.source.as_str(),
                     "origin": x.origin, "created_at": x.created_at,
                     "seen_count": x.seen_count, "last_seen_at": x.last_seen_at,
+                    "lifetime": x.lifetime,
                 }))
             })
             .collect(),
@@ -438,6 +440,7 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 "close_prior_status",
                 "close_bypass",
                 "revision",
+                "lifetime",
             ])?;
             let id = ObjectId(c.int("id")?);
             unique(s.objects.iter().any(|x| x.id == id), table)?;
@@ -451,6 +454,10 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
             let revision = c.int_or("revision", 0)?;
             if revision < 0 {
                 return Err(constraint("CHECK constraint failed: revision >= 0"));
+            }
+            let lifetime = c.int_or("lifetime", 0)?;
+            if lifetime < 0 {
+                return Err(constraint("CHECK constraint failed: lifetime >= 0"));
             }
             s.objects.push(ObjectRow {
                 id,
@@ -477,6 +484,7 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                     bypass: c.bool_or_false("close_bypass")?,
                 },
                 revision,
+                lifetime,
             });
             Ok(())
         }
@@ -490,6 +498,7 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 "created_at",
                 "seen_count",
                 "last_seen_at",
+                "lifetime",
             ])?;
             let id = RegistrationId(c.int("id")?);
             unique(s.registrations.iter().any(|x| x.id == id), table)?;
@@ -501,6 +510,10 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
             if seen_count < 1 {
                 return Err(constraint("CHECK constraint failed: seen_count >= 1"));
             }
+            let lifetime = c.int_or("lifetime", 0)?;
+            if lifetime < 0 {
+                return Err(constraint("CHECK constraint failed: lifetime >= 0"));
+            }
             s.registrations.push(RegistrationRow {
                 id,
                 object_id,
@@ -510,6 +523,7 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 created_at: c.str("created_at")?,
                 seen_count,
                 last_seen_at: c.opt_str("last_seen_at")?,
+                lifetime,
             });
             Ok(())
         }

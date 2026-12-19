@@ -1344,7 +1344,9 @@ fn object_check(
                 if o.locator_key != expected {
                     notes.push(format!(
                         "non-canonical PR locator key (expected {expected}); likely a skipped \
-                         claimed collision during migration v13 or a manual edit"
+                         protected collision during migration v13 — finish or recover active \
+                         cleaning/quarantine (`brot doctor --fix`), then clean or mark-cleaned \
+                         the duplicate alias"
                     ));
                 }
             }

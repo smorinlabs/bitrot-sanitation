@@ -436,6 +436,7 @@ fn recognize_deletes_internal(
         cwd: call.cwd.filter(|p| p.is_absolute()).map(Path::to_path_buf),
         home: call.home.filter(|p| p.is_absolute()),
         git_env: call.git_env,
+        gh_env: GhEnv::default(),
         vars: BTreeMap::new(),
         enable_vars,
         custom_rules,
@@ -448,10 +449,49 @@ fn recognize_deletes_internal(
     out
 }
 
+/// Static tracking of `GH_REPO` and `GH_HOST` environment overrides.
+///
+/// `None` = unset, `Some(Some(val))` = literal non-empty value,
+/// `Some(None)` = dynamic/unresolvable override (forbids guessing `origin` / `github.com`).
+#[derive(Debug, Clone, Default)]
+struct GhEnv {
+    repo: Option<Option<String>>,
+    host: Option<Option<String>>,
+}
+
+impl GhEnv {
+    fn apply_assignment(
+        &mut self,
+        w: &Word,
+        vars: &BTreeMap<String, String>,
+        home: Option<&Path>,
+        enable_vars: bool,
+    ) {
+        match w.assigns.as_deref() {
+            Some("GH_REPO") => {
+                self.repo = match w.resolve_assignment_value(vars, home, enable_vars) {
+                    Some(v) if v.is_empty() => None,
+                    Some(v) => Some(Some(v)),
+                    None => Some(None),
+                };
+            }
+            Some("GH_HOST") => {
+                self.host = match w.resolve_assignment_value(vars, home, enable_vars) {
+                    Some(v) if v.is_empty() => None,
+                    Some(v) => Some(Some(v.to_ascii_lowercase())),
+                    None => Some(None),
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
 struct DeleteState<'a> {
     cwd: Option<PathBuf>,
     home: Option<&'a Path>,
     git_env: bool,
+    gh_env: GhEnv,
     vars: BTreeMap<String, String>,
     enable_vars: bool,
     custom_rules: &'a [CustomGuardRule],
@@ -781,6 +821,7 @@ impl DeleteState<'_> {
                     cwd: self.cwd.clone(),
                     home: self.home,
                     git_env: self.git_env,
+                    gh_env: self.gh_env.clone(),
                     vars: self.vars.clone(),
                     enable_vars: self.enable_vars,
                     custom_rules: self.custom_rules,
@@ -816,6 +857,7 @@ impl DeleteState<'_> {
         }
         // Strip leading `NAME=value` assignments.
         let mut assigned_git_env = false;
+        let mut local_gh_env = self.gh_env.clone();
         let mut cmd_vars = self.vars.clone();
         let assign_start = idx;
         while let Some(w) = words.get(idx) {
@@ -823,6 +865,7 @@ impl DeleteState<'_> {
                 break;
             };
             assigned_git_env |= GIT_ENV.contains(&name);
+            local_gh_env.apply_assignment(w, &cmd_vars, self.home, self.enable_vars);
             if self.enable_vars {
                 if let Some(val) = w.resolve_assignment_value(&cmd_vars, self.home, true) {
                     if cmd_vars.len() < MAX_STATIC_VARS || cmd_vars.contains_key(name) {
@@ -837,6 +880,7 @@ impl DeleteState<'_> {
         if idx >= words.len() {
             // Assignments only: persist across subsequent commands.
             self.git_env |= assigned_git_env;
+            self.gh_env = local_gh_env;
             if self.enable_vars {
                 for w in &words[assign_start..] {
                     self.record_var(w);
@@ -901,6 +945,12 @@ impl DeleteState<'_> {
                     while let Some(w) = words.get(idx) {
                         if let Some(name) = w.assigns.as_deref() {
                             local_git_env |= GIT_ENV.contains(&name);
+                            local_gh_env.apply_assignment(
+                                w,
+                                &cmd_vars,
+                                self.home,
+                                self.enable_vars,
+                            );
                             idx += 1;
                             continue;
                         }
@@ -908,14 +958,23 @@ impl DeleteState<'_> {
                             return;
                         };
                         match a.as_str() {
-                            "-i"
-                            | "-"
-                            | "--ignore-environment"
-                            | "-0"
-                            | "--null"
-                            | "-v"
-                            | "--debug" => idx += 1,
-                            "-u" | "--unset" => idx += 2,
+                            "-i" | "-" | "--ignore-environment" => {
+                                local_gh_env = GhEnv::default();
+                                idx += 1;
+                            }
+                            "-0" | "--null" | "-v" | "--debug" => idx += 1,
+                            "-u" | "--unset" => {
+                                if let Some(var) =
+                                    words.get(idx + 1).and_then(|w| self.resolve(w, &cmd_vars))
+                                {
+                                    match var.as_str() {
+                                        "GH_REPO" => local_gh_env.repo = None,
+                                        "GH_HOST" => local_gh_env.host = None,
+                                        _ => {}
+                                    }
+                                }
+                                idx += 2;
+                            }
                             "-C" | "--chdir" => {
                                 let target =
                                     words.get(idx + 1).and_then(|w| self.resolve(w, &cmd_vars));
@@ -928,7 +987,14 @@ impl DeleteState<'_> {
                                 idx += 1;
                                 break;
                             }
-                            _ if a.starts_with("--unset=") => idx += 1,
+                            _ if a.starts_with("--unset=") => {
+                                match &a["--unset=".len()..] {
+                                    "GH_REPO" => local_gh_env.repo = None,
+                                    "GH_HOST" => local_gh_env.host = None,
+                                    _ => {}
+                                }
+                                idx += 1;
+                            }
                             _ if a.starts_with("--chdir=") => {
                                 let p = &a["--chdir=".len()..];
                                 local_cwd = resolve_path(local_cwd.as_deref(), p);
@@ -965,6 +1031,12 @@ impl DeleteState<'_> {
                     while let Some(w) = words.get(idx) {
                         if let Some(name) = w.assigns.as_deref() {
                             local_git_env |= GIT_ENV.contains(&name);
+                            local_gh_env.apply_assignment(
+                                w,
+                                &cmd_vars,
+                                self.home,
+                                self.enable_vars,
+                            );
                             idx += 1;
                             continue;
                         }
@@ -1029,9 +1101,22 @@ impl DeleteState<'_> {
                     .iter()
                     .filter_map(|w| w.assigns.as_deref())
                     .any(|n| GIT_ENV.contains(&n));
-                if self.enable_vars {
-                    for w in &words[idx + 1..] {
+                for w in &words[idx + 1..] {
+                    self.gh_env
+                        .apply_assignment(w, &self.vars, self.home, self.enable_vars);
+                    if self.enable_vars {
                         self.record_var(w);
+                    }
+                }
+            }
+            "unset" => {
+                for name in args.iter().flatten() {
+                    match name.as_str() {
+                        "GH_REPO" => self.gh_env.repo = None,
+                        "GH_HOST" => self.gh_env.host = None,
+                        other => {
+                            self.vars.remove(other);
+                        }
                     }
                 }
             }
@@ -1044,6 +1129,7 @@ impl DeleteState<'_> {
                         cwd: local_cwd.clone(),
                         home: self.home,
                         git_env: local_git_env,
+                        gh_env: local_gh_env.clone(),
                         vars: cmd_vars,
                         enable_vars: self.enable_vars,
                         custom_rules: self.custom_rules,
@@ -1064,6 +1150,8 @@ impl DeleteState<'_> {
             "git" => parse_git(&args, local_cwd.as_deref(), local_git_env, out),
             "gh" => parse_gh(
                 &args,
+                &words[idx + 1..],
+                &local_gh_env,
                 local_cwd.as_deref(),
                 self.include_plain_pr_merge,
                 out,
@@ -1773,6 +1861,8 @@ fn parse_git_update_ref_delete(
 
 fn parse_gh(
     args: &[Option<String>],
+    raw_words: &[Word],
+    gh_env: &GhEnv,
     cwd: Option<&Path>,
     include_plain_pr_merge: bool,
     out: &mut Vec<DeleteTarget>,
@@ -1782,14 +1872,34 @@ fn parse_gh(
         args.get(1).and_then(Option::as_deref),
     ) {
         (Some("pr"), Some("close")) => {
-            parse_gh_pr_target(&args[2..], cwd, DeleteRule::GhPrClose, false, false, out);
+            parse_gh_pr_target(
+                &args[2..],
+                raw_words.get(2..).unwrap_or_default(),
+                gh_env,
+                cwd,
+                DeleteRule::GhPrClose,
+                false,
+                false,
+                out,
+            );
         }
         (Some("pr"), Some("merge")) => {
             if include_plain_pr_merge {
-                parse_gh_pr_target(&args[2..], cwd, DeleteRule::GhPrMerge, false, true, out);
+                parse_gh_pr_target(
+                    &args[2..],
+                    raw_words.get(2..).unwrap_or_default(),
+                    gh_env,
+                    cwd,
+                    DeleteRule::GhPrMerge,
+                    false,
+                    true,
+                    out,
+                );
             } else {
                 parse_gh_pr_target(
                     &args[2..],
+                    raw_words.get(2..).unwrap_or_default(),
+                    gh_env,
                     cwd,
                     DeleteRule::GhPrMergeDeleteBranch,
                     true,
@@ -1798,13 +1908,62 @@ fn parse_gh(
                 );
             }
         }
-        (Some("api"), _) => parse_gh_api_delete_ref(&args[1..], cwd, out),
+        (Some("api"), _) => parse_gh_api_delete_ref(
+            &args[1..],
+            raw_words.get(1..).unwrap_or_default(),
+            gh_env,
+            cwd,
+            out,
+        ),
         _ => {}
     }
 }
 
+/// Known `gh pr close|merge` flags whose attached dynamic value cannot set `--repo`/`-R`.
+fn is_known_safe_gh_pr_unresolvable_flag(raw: &str) -> bool {
+    [
+        "--comment=",
+        "--subject=",
+        "--body=",
+        "--body-file=",
+        "--match-head-commit=",
+        "--author-email=",
+        "--delete-branch=",
+        "--auto=",
+        "--disable-auto=",
+    ]
+    .iter()
+    .any(|p| raw.starts_with(p))
+        || (raw.len() > 2
+            && (raw.starts_with("-c")
+                || raw.starts_with("-b")
+                || raw.starts_with("-t")
+                || raw.starts_with("-F")))
+}
+
+/// Combine an explicit hostless `owner/repo` spec with `GH_HOST` when set.
+/// Returns `None` when `GH_HOST` is dynamic/unresolvable for a hostless spec.
+fn apply_gh_host_to_repo(repo: String, gh_host: &Option<Option<String>>) -> Option<String> {
+    if repo.contains("://") || repo.contains(':') {
+        return Some(repo);
+    }
+    let slash_count = repo.trim_matches('/').matches('/').count();
+    if slash_count >= 2 {
+        // Already includes an explicit host segment (`host/owner/repo`).
+        return Some(repo);
+    }
+    match gh_host {
+        None => Some(repo),
+        Some(Some(h)) => Some(format!("{h}/{}", repo.trim_start_matches('/'))),
+        Some(None) => None,
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "gh pr close|merge parser state")]
 fn parse_gh_pr_target(
     rest: &[Option<String>],
+    raw_words: &[Word],
+    gh_env: &GhEnv,
     cwd: Option<&Path>,
     rule: DeleteRule,
     require_delete_branch: bool,
@@ -1812,6 +1971,7 @@ fn parse_gh_pr_target(
     out: &mut Vec<DeleteTarget>,
 ) {
     let mut repo: Option<String> = None;
+    let mut cli_repo_set = false;
     let mut repo_unresolvable = false;
     let mut delete_branch = !require_delete_branch;
     let mut auto_queue_only = false;
@@ -1820,6 +1980,19 @@ fn parse_gh_pr_target(
     let mut i = 0;
     while let Some(word) = rest.get(i) {
         let Some(a) = word.as_deref() else {
+            // Unresolvable word (e.g. `--repo="$X"`, `-R"$X"`, `--$FLAG`, `$ARGS`).
+            // Unless it is a known non-repo `--flag=$VAL` option, mark repo context
+            // unresolvable so bare PR numbers never silently fall back to `origin` (F07, M4).
+            if options {
+                let raw_text = raw_words.get(i).map_or("", |w| w.text.as_str());
+                if raw_text.starts_with("--repo=") || raw_text.starts_with("-R") {
+                    repo = None;
+                    cli_repo_set = true;
+                    repo_unresolvable = true;
+                } else if !is_known_safe_gh_pr_unresolvable_flag(raw_text) {
+                    repo_unresolvable = true;
+                }
+            }
             i += 1;
             continue;
         };
@@ -1831,6 +2004,7 @@ fn parse_gh_pr_target(
         if options && a.starts_with('-') && a != "-" {
             match a {
                 "-R" | "--repo" => {
+                    cli_repo_set = true;
                     match rest.get(i + 1).and_then(Option::as_deref) {
                         Some(val) if !val.is_empty() => {
                             repo = Some(val.to_owned());
@@ -1872,6 +2046,7 @@ fn parse_gh_pr_target(
                     i += 1;
                 }
                 _ if a.starts_with("--repo=") => {
+                    cli_repo_set = true;
                     let val = &a["--repo=".len()..];
                     if val.is_empty() {
                         repo = None;
@@ -1883,6 +2058,7 @@ fn parse_gh_pr_target(
                     i += 1;
                 }
                 _ if a.starts_with("-R") && a.len() > 2 => {
+                    cli_repo_set = true;
                     repo = Some(a[2..].to_owned());
                     repo_unresolvable = false;
                     i += 1;
@@ -1893,6 +2069,19 @@ fn parse_gh_pr_target(
         }
         positional.push(a);
         i += 1;
+    }
+    if !cli_repo_set && !repo_unresolvable {
+        match &gh_env.repo {
+            Some(Some(val)) => repo = Some(val.clone()),
+            Some(None) => repo_unresolvable = true,
+            None => {}
+        }
+    }
+    if let Some(r) = repo.take() {
+        match apply_gh_host_to_repo(r, &gh_env.host) {
+            Some(combined) => repo = Some(combined),
+            None => repo_unresolvable = true,
+        }
     }
     if (require_delete_branch && !delete_branch) || (skip_auto_queue && auto_queue_only) {
         return;
@@ -1909,33 +2098,73 @@ fn parse_gh_pr_target(
             cwd: cwd.map(Path::to_path_buf),
             rule,
         });
-    } else if !repo_unresolvable
-        && let Ok(number) = target.trim_start_matches('#').parse::<u64>()
-        && number > 0
-    {
-        out.push(DeleteTarget::Pr {
-            url: None,
-            number: Some(number),
-            repo,
-            cwd: cwd.map(Path::to_path_buf),
-            rule,
-        });
+    } else if !repo_unresolvable {
+        let digits = target.trim_start_matches('#');
+        if !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(number) = digits.parse::<u64>()
+            && number > 0
+        {
+            out.push(DeleteTarget::Pr {
+                url: None,
+                number: Some(number),
+                repo,
+                cwd: cwd.map(Path::to_path_buf),
+                rule,
+            });
+        }
     }
+}
+
+/// Known `gh api` flags whose attached dynamic value cannot set `--hostname`.
+fn is_known_safe_gh_api_unresolvable_flag(raw: &str) -> bool {
+    [
+        "--header=",
+        "--jq=",
+        "--template=",
+        "--input=",
+        "--field=",
+        "--raw-field=",
+        "--method=",
+    ]
+    .iter()
+    .any(|p| raw.starts_with(p))
+        || (raw.len() > 2
+            && (raw.starts_with("-H")
+                || raw.starts_with("-q")
+                || raw.starts_with("-t")
+                || raw.starts_with("-f")
+                || raw.starts_with("-F")
+                || raw.starts_with("-X")))
 }
 
 fn parse_gh_api_delete_ref(
     rest: &[Option<String>],
+    raw_words: &[Word],
+    gh_env: &GhEnv,
     cwd: Option<&Path>,
     out: &mut Vec<DeleteTarget>,
 ) {
     let mut method: Option<&str> = None;
     let mut state_closed = false;
     let mut hostname: Option<String> = None;
+    let mut cli_host_set = false;
+    let mut host_unresolvable = false;
     let mut positional: Vec<&str> = Vec::new();
     let mut options = true;
     let mut i = 0;
     while let Some(word) = rest.get(i) {
         let Some(a) = word.as_deref() else {
+            if options {
+                let raw_text = raw_words.get(i).map_or("", |w| w.text.as_str());
+                if raw_text.starts_with("--hostname=") {
+                    hostname = None;
+                    cli_host_set = true;
+                    host_unresolvable = true;
+                } else if !is_known_safe_gh_api_unresolvable_flag(raw_text) {
+                    host_unresolvable = true;
+                }
+            }
             i += 1;
             continue;
         };
@@ -1961,11 +2190,17 @@ fn parse_gh_api_delete_ref(
                     i += 2;
                 }
                 "--hostname" => {
-                    hostname = rest
-                        .get(i + 1)
-                        .and_then(Option::as_deref)
-                        .filter(|h| !h.is_empty())
-                        .map(str::to_ascii_lowercase);
+                    cli_host_set = true;
+                    match rest.get(i + 1).and_then(Option::as_deref) {
+                        Some(h) if !h.is_empty() => {
+                            hostname = Some(h.to_ascii_lowercase());
+                            host_unresolvable = false;
+                        }
+                        _ => {
+                            hostname = None;
+                            host_unresolvable = true;
+                        }
+                    }
                     i += 2;
                 }
                 "-H" | "--header" | "-q" | "--jq" | "-t" | "--template" | "--input" => {
@@ -1986,9 +2221,14 @@ fn parse_gh_api_delete_ref(
                     i += 1;
                 }
                 _ if a.starts_with("--hostname=") => {
+                    cli_host_set = true;
                     let h = &a["--hostname=".len()..];
-                    if !h.is_empty() {
+                    if h.is_empty() {
+                        hostname = None;
+                        host_unresolvable = true;
+                    } else {
                         hostname = Some(h.to_ascii_lowercase());
+                        host_unresolvable = false;
                     }
                     i += 1;
                 }
@@ -1998,6 +2238,16 @@ fn parse_gh_api_delete_ref(
         }
         positional.push(a);
         i += 1;
+    }
+    if !cli_host_set && !host_unresolvable {
+        match &gh_env.host {
+            Some(Some(h)) => hostname = Some(h.clone()),
+            Some(None) => host_unresolvable = true,
+            None => {}
+        }
+    }
+    if host_unresolvable {
+        return;
     }
     let Some(endpoint) = positional.first().copied() else {
         return;
@@ -2026,6 +2276,8 @@ fn parse_gh_api_delete_ref(
         && owner_repo.matches('/').count() == 1
         && !owner_repo.starts_with('/')
         && !owner_repo.ends_with('/')
+        && !num_str.is_empty()
+        && num_str.bytes().all(|b| b.is_ascii_digit())
         && let Ok(number) = num_str.parse::<u64>()
         && number > 0
     {
@@ -2488,5 +2740,121 @@ mod close_certainty_tests {
             "unresolved arg:0 must not shift `dev` into index 0"
         );
         assert_eq!(run_custom("sandboxctl delete vm-01 dev").len(), 1);
+    }
+
+    #[test]
+    fn gh_three_state_repo_and_host_context_never_guesses_on_dynamic_overrides() {
+        let cfg = crate::config::Config::default();
+        let run = |cmd: &str| {
+            recognize_closes_with_config(
+                &DeleteCall {
+                    command: cmd,
+                    cwd: Some(Path::new("/Users/dev/repo")),
+                    home: Some(Path::new("/Users/dev")),
+                    git_env: false,
+                },
+                &cfg,
+            )
+        };
+
+        // Dynamic --repo / -R / GH_REPO / GH_HOST / dynamic flags must emit NOTHING
+        // for bare numeric PRs instead of silently falling back to `origin` (F07, M4).
+        for unsafe_cmd in [
+            r#"gh pr close --repo="$X" 42"#,
+            r#"gh pr close -R"$X" 42"#,
+            r#"gh pr close --repo "$X" 42"#,
+            r#"gh pr close -R "$X" 42"#,
+            r#"gh pr close 42 --repo="$X""#,
+            r#"gh pr close --repo= 42"#,
+            r#"gh pr close --"$FLAG" 42"#,
+            r#"gh pr close "$ARGS" 42"#,
+            r#"GH_REPO="$X" gh pr close 42"#,
+            r#"env GH_REPO="$X" gh pr close 42"#,
+            r#"GH_HOST="$H" GH_REPO=acme/demo gh pr close 42"#,
+            r#"gh api -X PATCH repos/acme/demo/pulls/42 -f state=closed --hostname="$H""#,
+            r#"gh api -X PATCH repos/acme/demo/pulls/42 -f state=closed --hostname "$H""#,
+            r#"GH_HOST="$H" gh api -X PATCH repos/acme/demo/pulls/42 -f state=closed"#,
+            r#"gh pr close +42"#,
+            r#"gh api -X PATCH repos/acme/demo/pulls/+42 -f state=closed"#,
+        ] {
+            assert!(
+                run(unsafe_cmd).is_empty(),
+                "must emit no target for dynamic/invalid `{unsafe_cmd}`: {:?}",
+                run(unsafe_cmd)
+            );
+        }
+
+        // Literal full PR URL still resolves even alongside dynamic --repo="$X".
+        assert_eq!(
+            run(r#"gh pr close --repo="$X" https://github.com/Acme/Demo/pull/42"#),
+            vec![DeleteTarget::Pr {
+                url: Some("https://github.com/acme/demo/pull/42".to_owned()),
+                number: Some(42),
+                repo: None,
+                cwd: Some(PathBuf::from("/Users/dev/repo")),
+                rule: DeleteRule::GhPrClose,
+            }]
+        );
+
+        // Known non-repo flags with dynamic values (`--comment="$MSG"`, `-b "$B"`) stay resolvable.
+        for safe_cmd in [
+            r#"gh pr close --comment="$MSG" 42"#,
+            r#"gh pr close --comment "$MSG" 42"#,
+            r#"gh pr close -b "$BODY" 42"#,
+        ] {
+            assert_eq!(
+                run(safe_cmd),
+                vec![DeleteTarget::Pr {
+                    url: None,
+                    number: Some(42),
+                    repo: None,
+                    cwd: Some(PathBuf::from("/Users/dev/repo")),
+                    rule: DeleteRule::GhPrClose,
+                }],
+                "cmd={safe_cmd}"
+            );
+        }
+
+        // Literal `GH_REPO` / `GH_HOST` prefixes resolve cleanly, and CLI `-R` wins over `GH_REPO`.
+        assert_eq!(
+            run("GH_REPO=other/repo gh pr close 42"),
+            vec![DeleteTarget::Pr {
+                url: None,
+                number: Some(42),
+                repo: Some("other/repo".to_owned()),
+                cwd: Some(PathBuf::from("/Users/dev/repo")),
+                rule: DeleteRule::GhPrClose,
+            }]
+        );
+        assert_eq!(
+            run(r#"GH_REPO="$X" gh pr close -R acme/demo 42"#),
+            vec![DeleteTarget::Pr {
+                url: None,
+                number: Some(42),
+                repo: Some("acme/demo".to_owned()),
+                cwd: Some(PathBuf::from("/Users/dev/repo")),
+                rule: DeleteRule::GhPrClose,
+            }]
+        );
+        assert_eq!(
+            run("GH_HOST=ghe.corp GH_REPO=acme/demo gh pr close 42"),
+            vec![DeleteTarget::Pr {
+                url: None,
+                number: Some(42),
+                repo: Some("ghe.corp/acme/demo".to_owned()),
+                cwd: Some(PathBuf::from("/Users/dev/repo")),
+                rule: DeleteRule::GhPrClose,
+            }]
+        );
+        assert_eq!(
+            run("GH_HOST=ghe.corp gh api -X PATCH repos/Acme/Demo/pulls/42 -f state=closed"),
+            vec![DeleteTarget::Pr {
+                url: Some("https://ghe.corp/acme/demo/pull/42".to_owned()),
+                number: Some(42),
+                repo: Some("acme/demo".to_owned()),
+                cwd: Some(PathBuf::from("/Users/dev/repo")),
+                rule: DeleteRule::GhApiPrClose,
+            }]
+        );
     }
 }

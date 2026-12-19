@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use super::guard::{
-    parse_remote_repo_url, path_forms, push_unique, resolve_pr_number, stored_object_path,
-    stored_worktree_repo,
+    matching_pr_objects, parse_remote_repo_url, path_forms, push_unique, resolve_pr_number,
+    stored_object_path, stored_worktree_repo,
 };
 use super::{Actor, Services};
 use crate::clean::deny;
@@ -806,7 +806,18 @@ pub(super) fn apply_closes(
 
     // 2. Direct keyed matches (`branch`, remote `branch`, `pr`, custom).
     for entry in &prepared.keys {
-        if let Some(obj) = tx.object_by_locator(&entry.type_key, &entry.key)? {
+        let obj = if entry.type_key == "pr" {
+            let matches = matching_pr_objects(tx, &entry.key)?;
+            // If a protected PR collision from v13 still has multiple rows,
+            // defer auto-close rather than closing one alias inconsistently (F04).
+            if matches.len() > 1 {
+                continue;
+            }
+            matches.into_iter().next()
+        } else {
+            tx.object_by_locator(&entry.type_key, &entry.key)?
+        };
+        if let Some(obj) = obj {
             if matches!(
                 obj.status,
                 Status::Cleaned | Status::Gone | Status::Quarantined

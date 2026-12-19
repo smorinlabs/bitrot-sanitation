@@ -11,6 +11,7 @@ use bitrot_sanitation_core::dbio::{
     ID_FLOOR_PREFIX, ID_TABLES, MAX_ID, PRUNE_IN_PROGRESS, PrMergeMember, REKEY_V13_META_KEY,
     RekeyV13Report, Row, Snapshot, TABLES, Tables, canonical_pr_url_v13, id_floor,
     merge_pr_members_v13, pr_locator_pair_v13, pr_url_from_row_v13,
+    winner_satisfies_object_cleaned,
 };
 use bitrot_sanitation_core::model::ObjectId;
 use bitrot_sanitation_core::ports::DumpFiles;
@@ -282,8 +283,10 @@ pub(crate) fn prune_objects(conn: &Connection, ids: &[ObjectId]) -> StoreResult<
 
 /// Schema migration 13 hook: rekey legacy `pr` locators to the frozen v13
 /// canonical format, merge safe duplicate PRs into the lowest ID while
-/// preserving provenance and retiring deleted IDs, and canonicalize
-/// `pr-merged-or-closed` blocker references.
+/// preserving provenance and retiring deleted IDs, reopen stale `satisfied`
+/// `object-cleaned` blockers if a merged winner is no longer cleanly cleaned,
+/// and canonicalize `pr-merged-or-closed` blocker references.
+#[expect(clippy::too_many_lines, reason = "full v13 rekey and merge parity")]
 pub(crate) fn rekey_v13_sqlite(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration::HookResult {
     let mut report = RekeyV13Report::default();
 
@@ -293,11 +296,11 @@ pub(crate) fn rekey_v13_sqlite(tx: &rusqlite::Transaction<'_>) -> rusqlite_migra
         member: PrMergeMember,
     }
 
-    let pr_rows: Vec<PrRow> = {
+    let mut pr_rows: Vec<PrRow> = {
         let mut stmt = tx.prepare(
             "SELECT id, locator_key, locator_json, status, orphaned, needs_validation, \
              status_checked_at, status_reason, created_at, updated_at, \
-             close_verified, close_rule, close_prior_status, close_bypass, revision \
+             close_verified, close_rule, close_prior_status, close_bypass, revision, lifetime \
              FROM objects WHERE type = 'pr' ORDER BY id",
         )?;
         let iter = stmt.query_map([], |r| {
@@ -318,6 +321,8 @@ pub(crate) fn rekey_v13_sqlite(tx: &rusqlite::Transaction<'_>) -> rusqlite_migra
                     close_prior_status: r.get(12)?,
                     close_bypass: r.get::<_, i64>(13)? != 0,
                     revision: r.get(14)?,
+                    lifetime: r.get(15)?,
+                    has_validation_evidence: false,
                 },
             })
         })?;
@@ -348,9 +353,22 @@ pub(crate) fn rekey_v13_sqlite(tx: &rusqlite::Transaction<'_>) -> rusqlite_migra
         for id in stmt.query_map([], |r| r.get::<_, i64>(0))? {
             protected.insert(id?);
         }
-        for row in &pr_rows {
+        let mut validated: HashSet<i64> = HashSet::new();
+        let mut vstmt = tx.prepare(
+            "SELECT object_id FROM registrations \
+             WHERE source IN ('human', 'agent', 'agent-requested') \
+             UNION SELECT object_id FROM action_log \
+             WHERE action = 'validate' AND object_id IS NOT NULL",
+        )?;
+        for id in vstmt.query_map([], |r| r.get::<_, i64>(0))? {
+            validated.insert(id?);
+        }
+        for row in &mut pr_rows {
             if matches!(row.member.status.as_str(), "cleaning" | "quarantined") {
                 protected.insert(row.member.id);
+            }
+            if validated.contains(&row.member.id) {
+                row.member.has_validation_evidence = true;
             }
         }
     }
@@ -404,8 +422,6 @@ pub(crate) fn rekey_v13_sqlite(tx: &rusqlite::Transaction<'_>) -> rusqlite_migra
         // transaction so merged loser history stays attached to the winner.
         tx.execute_batch("DROP TRIGGER action_log_no_update;")?;
         for (&loser, &winner) in &loser_to_winner {
-            let winner_ref = ObjectId(winner).to_string();
-            let loser_ref = ObjectId(loser).to_string();
             tx.execute(
                 "UPDATE registrations SET object_id = ?1 WHERE object_id = ?2",
                 rusqlite::params![winner, loser],
@@ -419,11 +435,6 @@ pub(crate) fn rekey_v13_sqlite(tx: &rusqlite::Transaction<'_>) -> rusqlite_migra
                 rusqlite::params![winner, loser],
             )?;
             tx.execute(
-                "UPDATE blockers SET reference = ?1 \
-                 WHERE condition = 'object-cleaned' AND reference = ?2",
-                rusqlite::params![winner_ref, loser_ref],
-            )?;
-            tx.execute(
                 "UPDATE action_log SET object_id = ?1 WHERE object_id = ?2",
                 rusqlite::params![winner, loser],
             )?;
@@ -433,13 +444,46 @@ pub(crate) fn rekey_v13_sqlite(tx: &rusqlite::Transaction<'_>) -> rusqlite_migra
              BEGIN SELECT RAISE(ABORT, 'action_log is append-only'); END;",
         )?;
 
-        for &winner in winner_merges.keys() {
-            let winner_ref = ObjectId(winner).to_string();
-            tx.execute(
-                "DELETE FROM blockers \
-                 WHERE object_id = ?1 AND condition = 'object-cleaned' AND reference = ?2",
-                rusqlite::params![winner, winner_ref],
+        // Parse every `object-cleaned` blocker reference with `ObjectId::from_str`
+        // (handles both `obj_<n>` and bare `<n>`), repoint loser targets to
+        // their winner, drop self-blocking rows, and track the highest deleted
+        // blocker ID to raise `id_floor.blockers` (F02, F03).
+        let obj_blockers: Vec<(i64, i64, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, object_id, reference, state FROM blockers \
+                 WHERE condition = 'object-cleaned' AND reference IS NOT NULL",
             )?;
+            let iter = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            iter.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut max_deleted_blocker_id: Option<i64> = None;
+        let mut surviving_obj_blockers: Vec<(i64, i64, i64, String)> = Vec::new();
+        for (bid, owner_id, reference, state) in obj_blockers {
+            let Ok(ref_id) = reference.parse::<ObjectId>() else {
+                continue;
+            };
+            let target_id = remap(ref_id.0);
+            if owner_id == target_id {
+                tx.execute("DELETE FROM blockers WHERE id = ?1", [bid])?;
+                max_deleted_blocker_id =
+                    Some(max_deleted_blocker_id.map_or(bid, |cur| cur.max(bid)));
+                continue;
+            }
+            if target_id != ref_id.0 {
+                let winner_ref = ObjectId(target_id).to_string();
+                tx.execute(
+                    "UPDATE blockers SET reference = ?2 WHERE id = ?1",
+                    rusqlite::params![bid, winner_ref],
+                )?;
+            }
+            surviving_obj_blockers.push((bid, owner_id, target_id, state));
         }
 
         // Rebuild all `object_links` touching any merged winner/loser: drops
@@ -488,27 +532,40 @@ pub(crate) fn rekey_v13_sqlite(tx: &rusqlite::Transaction<'_>) -> rusqlite_migra
             tx.execute("DELETE FROM objects WHERE id = ?1", [loser])?;
         }
 
-        // Retire deleted loser object IDs so they are never assigned again.
+        // Retire deleted loser object IDs and deleted self-blocker IDs so they
+        // are never assigned again (F02).
         tx.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE \
              SET value = CAST(max(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT)",
             rusqlite::params![format!("{ID_FLOOR_PREFIX}objects"), max_loser.to_string()],
         )?;
+        if let Some(max_blk) = max_deleted_blocker_id {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE \
+                 SET value = CAST(max(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT)",
+                rusqlite::params![format!("{ID_FLOOR_PREFIX}blockers"), max_blk.to_string()],
+            )?;
+        }
 
+        let mut unsatisfied_winners: HashSet<i64> = HashSet::new();
         for (winner, (canon_key, canon_json, members)) in winner_merges {
             let has_open_blockers: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM blockers WHERE object_id = ?1 AND state = 'open')",
                 [winner],
                 |r| r.get::<_, i64>(0),
             )? != 0;
-            let merged = merge_pr_members_v13(&members, has_open_blockers);
+            let merged = merge_pr_members_v13(&members, has_open_blockers)
+                .map_err(|e| rusqlite_migration::HookError::Hook(e.message))?;
+            if !winner_satisfies_object_cleaned(&merged) {
+                unsatisfied_winners.insert(winner);
+            }
             tx.execute(
                 "UPDATE objects \
                  SET locator_key = ?2, locator_json = ?3, status = ?4, orphaned = ?5, \
                      needs_validation = ?6, status_checked_at = ?7, status_reason = ?8, \
                      created_at = ?9, updated_at = ?10, close_verified = ?11, \
                      close_rule = ?12, close_prior_status = ?13, close_bypass = ?14, \
-                     revision = ?15 \
+                     revision = ?15, lifetime = ?16 \
                  WHERE id = ?1",
                 rusqlite::params![
                     winner,
@@ -526,8 +583,36 @@ pub(crate) fn rekey_v13_sqlite(tx: &rusqlite::Transaction<'_>) -> rusqlite_migra
                     merged.close_prior_status,
                     i64::from(merged.close_bypass),
                     merged.revision,
+                    merged.lifetime,
                 ],
             )?;
+        }
+
+        // Reopen any previously `satisfied` `object-cleaned` blocker targeting
+        // a merged winner whose final state no longer cleanly satisfies it, and
+        // flip `active`/`ready` dependent objects back to `blocked` (F03).
+        if !unsatisfied_winners.is_empty() {
+            let mut reopened_owners: HashSet<i64> = HashSet::new();
+            for (bid, owner_id, target_id, state) in surviving_obj_blockers {
+                if state == "satisfied" && unsatisfied_winners.contains(&target_id) {
+                    tx.execute(
+                        "UPDATE blockers \
+                         SET state = 'open', last_result = NULL, last_evaluated_at = NULL \
+                         WHERE id = ?1",
+                        [bid],
+                    )?;
+                    reopened_owners.insert(owner_id);
+                }
+            }
+            for owner_id in reopened_owners {
+                tx.execute(
+                    "UPDATE objects \
+                     SET status = 'blocked', status_reason = 'open blocker', \
+                         revision = revision + 1 \
+                     WHERE id = ?1 AND status IN ('active', 'ready')",
+                    [owner_id],
+                )?;
+            }
         }
     }
 

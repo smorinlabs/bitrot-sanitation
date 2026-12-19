@@ -640,19 +640,12 @@ impl HookHandler<'_> {
             };
         }
         // Stage 1 in-event dedup: drop exact raw duplicates before git/FS
-        // canonicalization while preserving distinct origins.
+        // canonicalization while preserving all RawLocator fields (including
+        // `remote` and `subtype`) and distinct origins (F08, M2).
         let mut seen_raw = std::collections::HashSet::new();
         let candidates: Vec<Candidate> = candidates
             .into_iter()
-            .filter(|c| {
-                seen_raw.insert((
-                    c.type_key,
-                    c.raw.input.clone(),
-                    c.raw.cwd.clone(),
-                    c.raw.repo.clone(),
-                    c.origin(self.event_name),
-                ))
-            })
+            .filter(|c| seen_raw.insert((c.type_key, c.raw.clone(), c.origin(self.event_name))))
             .collect();
         let exclusions = Exclusions::new(self.home, &rec_cfg.file_exclude_prefixes);
         let filtered = filter_candidates(candidates, self.svc.types, &self.svc.ports, &exclusions);

@@ -131,9 +131,11 @@ impl Services<'_> {
         if let Some(meta) = tables.get_mut("meta") {
             meta.retain(|r| crate::dbio::id_floor(r).is_some());
         }
+        // Rekey and merge legacy PR locators BEFORE computing dropped check
+        // commands so merged loser IDs are excluded and malformed PKs fail early.
+        let rekey = crate::dbio::rekey_v13_tables(&mut tables)?;
         let dropped = drop_check_commands(&mut tables);
         let dropped_ids: Vec<ObjectId> = dropped.iter().map(|(id, _)| *id).collect();
-        let rekey = crate::dbio::rekey_v13_tables(&mut tables);
         let rows: BTreeMap<String, usize> = tables
             .iter()
             .filter(|(k, _)| k.as_str() != "meta")
@@ -158,6 +160,11 @@ impl Services<'_> {
                 .with_hint("point BROT_DB at a new file, import, then switch to it"));
             }
             tx.import_tables(&tables)?;
+            if !rekey.is_empty()
+                && let Ok(summary) = serde_json::to_string(&rekey)
+            {
+                tx.meta_set(crate::dbio::REKEY_V13_META_KEY, &summary)?;
+            }
             let now = self.now();
             let actor = self.actor(tx, caller, &now)?;
             let mut detail = json!({

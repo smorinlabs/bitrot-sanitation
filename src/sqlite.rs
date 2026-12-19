@@ -640,7 +640,7 @@ fn is_constraint(e: &rusqlite::Error, extended: std::ffi::c_int) -> bool {
 const OBJECT_COLS: &str = "id, type, subtype, locator_key, locator_json, status, orphaned, \
      needs_validation, status_checked_at, status_reason, created_at, updated_at, \
      delete_command, check_command, check_timeout_ms, \
-     close_verified, close_rule, close_prior_status, close_bypass, revision";
+     close_verified, close_rule, close_prior_status, close_bypass, revision, lifetime";
 
 fn object_row(r: &Row<'_>) -> rusqlite::Result<ObjectRow> {
     Ok(ObjectRow {
@@ -668,6 +668,7 @@ fn object_row(r: &Row<'_>) -> rusqlite::Result<ObjectRow> {
             bypass: r.get::<_, i64>(18)? != 0,
         },
         revision: r.get(19)?,
+        lifetime: r.get(20)?,
     })
 }
 
@@ -854,7 +855,7 @@ impl StoreRead for Db<'_> {
     fn registrations(&self, object: ObjectId) -> StoreResult<Vec<RegistrationRow>> {
         self.all(
             "SELECT id, object_id, session_id, source, origin, created_at, seen_count, \
-             last_seen_at FROM registrations WHERE object_id = ?1 ORDER BY id",
+             last_seen_at, lifetime FROM registrations WHERE object_id = ?1 ORDER BY id",
             [object.0],
             |r| {
                 Ok(RegistrationRow {
@@ -866,6 +867,7 @@ impl StoreRead for Db<'_> {
                     created_at: r.get(5)?,
                     seen_count: r.get(6)?,
                     last_seen_at: r.get(7)?,
+                    lifetime: r.get(8)?,
                 })
             },
         )
@@ -1372,10 +1374,12 @@ impl StoreRead for Db<'_> {
 impl StoreTx for Db<'_> {
     fn insert_object(&mut self, o: &NewObject) -> StoreResult<ObjectId> {
         let id = crate::dbio::next_id(self.conn, "objects")?;
+        let lifetime = i64::from(o.status.ends_lifetime());
         self.insert(
             "INSERT INTO objects (id, type, subtype, locator_key, locator_json, status, \
-             needs_validation, status_checked_at, status_reason, created_at, updated_at) \
-             VALUES (?9, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7, ?7)",
+             needs_validation, status_checked_at, status_reason, created_at, updated_at, \
+             lifetime) \
+             VALUES (?9, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7, ?7, ?10)",
             params![
                 o.type_key,
                 o.subtype,
@@ -1385,7 +1389,8 @@ impl StoreTx for Db<'_> {
                 o.needs_validation,
                 o.now,
                 o.status_reason,
-                id
+                id,
+                lifetime
             ],
         )
         .map(ObjectId)
@@ -1394,7 +1399,14 @@ impl StoreTx for Db<'_> {
     fn set_status(&mut self, id: ObjectId, u: &StatusUpdate) -> StoreResult<()> {
         let n = self.exec(
             "UPDATE objects SET status = ?2, status_reason = ?3, needs_validation = ?4, \
-             status_checked_at = ?6, updated_at = ?5, revision = revision + 1 WHERE id = ?1",
+             status_checked_at = ?6, updated_at = ?5, revision = revision + 1, \
+             lifetime = CASE \
+                 WHEN status NOT IN ('cleaned', 'gone', 'quarantined') \
+                  AND ?2 IN ('cleaned', 'gone', 'quarantined') \
+                 THEN lifetime + 1 \
+                 ELSE lifetime \
+             END \
+             WHERE id = ?1",
             params![
                 id.0,
                 u.status.as_str(),
@@ -1450,8 +1462,9 @@ impl StoreTx for Db<'_> {
         let id = crate::dbio::next_id(self.conn, "registrations")?;
         let rid = self
             .insert(
-                "INSERT INTO registrations (id, object_id, session_id, source, origin, created_at) \
-                 VALUES (?6, ?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO registrations (id, object_id, session_id, source, origin, created_at, \
+                 lifetime) \
+                 VALUES (?6, ?1, ?2, ?3, ?4, ?5, coalesce((SELECT lifetime FROM objects WHERE id = ?1), 0))",
                 params![
                     object.0,
                     session.map(|s| s.0),
@@ -1478,8 +1491,7 @@ impl StoreTx for Db<'_> {
         let n = self.exec(
             "UPDATE registrations \
              SET seen_count = seen_count + 1, \
-                 last_seen_at = CASE WHEN last_seen_at IS NULL OR ?3 > last_seen_at \
-                                     THEN ?3 ELSE last_seen_at END \
+                 last_seen_at = max(created_at, coalesce(last_seen_at, created_at), ?3) \
              WHERE id = ?1 AND object_id = ?2",
             params![id.0, object.0, now],
         )?;

@@ -581,13 +581,13 @@ pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<G
     }
 
     for entry in &prepared.prs {
-        if let Some(obj) = r.object_by_locator("pr", &entry.key)?
-            && obj.status.is_outstanding()
-        {
-            for &rid in &entry.rule_ids {
-                record_hit(entry.action, rid, None);
+        for obj in matching_pr_objects(r, &entry.key)? {
+            if obj.status.is_outstanding() {
+                for &rid in &entry.rule_ids {
+                    record_hit(entry.action, rid, None);
+                }
+                objects.push(obj);
             }
-            objects.push(obj);
         }
     }
 
@@ -818,9 +818,80 @@ pub(super) fn resolve_pr_number(
     canonical_pr_url(&format!("https://{host}/{owner}/{repo}/pull/{number}")).ok()
 }
 
+/// True when `meta['rekey.v13']` records at least one skipped PR collision,
+/// meaning non-canonical duplicate `pr` rows may still exist in `objects`.
+/// Returns `false` immediately on clean databases with zero table scans.
+pub(super) fn has_skipped_v13_pr_collisions(r: &dyn StoreRead) -> StoreResult<bool> {
+    let Some(raw) = r.meta_get(crate::dbio::REKEY_V13_META_KEY)? else {
+        return Ok(false);
+    };
+    let count = serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("skipped_collisions")?.as_u64())
+        .unwrap_or(0);
+    Ok(count > 0)
+}
+
+/// Return all `pr` rows whose canonical v13 key equals `canonical_key`.
+///
+/// On clean databases (`skipped_collisions == 0`), performs a single O(1)
+/// `object_by_locator` lookup. When v13 skipped a protected PR collision,
+/// scans `pr` rows so `guard`, `close`, and `register` still see every
+/// non-canonical alias safely (F04).
+pub(super) fn matching_pr_objects(
+    r: &dyn StoreRead,
+    canonical_key: &str,
+) -> StoreResult<Vec<ObjectRow>> {
+    if !has_skipped_v13_pr_collisions(r)? {
+        return Ok(r
+            .object_by_locator("pr", canonical_key)?
+            .into_iter()
+            .collect());
+    }
+    let mut matches: Vec<ObjectRow> = r
+        .objects(None)?
+        .into_iter()
+        .filter(|o| {
+            o.type_key == "pr"
+                && (o.locator_key == canonical_key
+                    || crate::dbio::pr_url_from_row_v13(&o.locator_key, &o.locator_json)
+                        .is_some_and(|u| pr_locator_key(&u) == canonical_key))
+        })
+        .collect();
+    matches.sort_by_key(|o| o.id);
+    Ok(matches)
+}
+
+fn collapse_forge_host(host: &str) -> &str {
+    match host {
+        "www.github.com" | "ssh.github.com" => "github.com",
+        other => other,
+    }
+}
+
 fn parse_repo_flag(spec: &str) -> Option<(String, String, String)> {
     let trimmed = spec.trim();
-    if trimmed.contains("://") || trimmed.contains(':') {
+    if trimmed.contains("://") {
+        return parse_remote_repo_url(trimmed);
+    }
+    // Check `host:port/owner/repo[.git]` BEFORE SCP syntax (`[user@]host:owner/repo`)
+    // so `-R ghe.corp:8443/Acme/Demo` and `-R [::1]:8443/Acme/Demo` resolve to the
+    // HTTPS host:port rather than being misparsed as SCP (m1).
+    if let Some((first_seg, rest)) = trimmed.split_once('/')
+        && !first_seg.contains('@')
+        && first_seg.contains(':')
+    {
+        let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if let [owner, repo] = segs.as_slice()
+            && let Some(host) = normalize_authority_host("https", first_seg)
+        {
+            let repo = repo.strip_suffix(".git").unwrap_or(repo);
+            if !owner.is_empty() && !repo.is_empty() {
+                return Some((host, (*owner).to_owned(), repo.to_owned()));
+            }
+        }
+    }
+    if trimmed.contains(':') {
         return parse_remote_repo_url(trimmed);
     }
     let parts: Vec<&str> = trimmed
@@ -841,9 +912,10 @@ fn parse_repo_flag(spec: &str) -> Option<(String, String, String)> {
         }
         [host, owner, repo] => {
             let repo = repo.strip_suffix(".git").unwrap_or(repo);
-            (!host.is_empty() && !owner.is_empty() && !repo.is_empty()).then(|| {
+            let host_lc = host.to_ascii_lowercase();
+            (!host_lc.is_empty() && !owner.is_empty() && !repo.is_empty()).then(|| {
                 (
-                    host.to_ascii_lowercase(),
+                    collapse_forge_host(&host_lc).to_owned(),
                     (*owner).to_owned(),
                     repo.to_owned(),
                 )
@@ -853,49 +925,59 @@ fn parse_repo_flag(spec: &str) -> Option<(String, String, String)> {
     }
 }
 
-/// Extract host (preserving non-default ports and IPv6 brackets) from an authority
-/// component for `scheme` (`https`, `http`, `ssh`, `git`).
+/// Extract web forge host (preserving non-default HTTP/HTTPS ports and IPv6
+/// brackets) from an authority component for `scheme`.
+///
+/// Transport ports on non-HTTP(S) schemes (`ssh`, `git`, `git+ssh`, ...) are
+/// ALWAYS stripped because an SSH port (for example `:2222` or `ssh.github.com:443`)
+/// is never a web HTTPS PR port (M1). Known GitHub host aliases (`www.github.com`,
+/// `ssh.github.com`) collapse to `github.com`.
 fn normalize_authority_host(scheme: &str, authority: &str) -> Option<String> {
     let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     if hostport.is_empty() || hostport.chars().any(char::is_whitespace) {
         return None;
     }
     let lower = hostport.to_ascii_lowercase();
-    let default_port = match scheme {
-        "https" => Some("443"),
-        "http" => Some("80"),
-        "ssh" => Some("22"),
-        "git" => Some("9418"),
-        _ => None,
-    };
-    if lower.starts_with('[') {
+    let (host_part, port): (&str, Option<u16>) = if lower.starts_with('[') {
         let close = lower.find(']')?;
         let host_part = &lower[..=close];
         let after = &lower[close + 1..];
         if after.is_empty() {
-            return Some(host_part.to_owned());
+            (host_part, None)
+        } else {
+            let port_str = after.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let p: u16 = port_str.parse().ok().filter(|&p| p > 0)?;
+            (host_part, Some(p))
         }
-        let port = after.strip_prefix(':')?;
-        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+    } else if let Some((h, port_str)) = lower.rsplit_once(':') {
+        if h.is_empty()
+            || h.contains(':')
+            || port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+        {
             return None;
         }
-        return Some(if default_port == Some(port) {
-            host_part.to_owned()
-        } else {
-            lower
-        });
+        let p: u16 = port_str.parse().ok().filter(|&p| p > 0)?;
+        (h, Some(p))
+    } else {
+        (lower.as_str(), None)
+    };
+    if host_part.is_empty() {
+        return None;
     }
-    if let Some((h, port)) = lower.rsplit_once(':') {
-        if h.is_empty() || port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        return Some(if default_port == Some(port) {
-            h.to_owned()
-        } else {
-            lower
-        });
-    }
-    Some(lower)
+    let collapsed = collapse_forge_host(host_part);
+    let kept_port = match scheme {
+        "https" => port.filter(|&p| p != 443),
+        "http" => port.filter(|&p| p != 443 && p != 80),
+        _ => None,
+    };
+    Some(match kept_port {
+        Some(p) => format!("{collapsed}:{p}"),
+        None => collapsed.to_owned(),
+    })
 }
 
 pub(super) fn parse_remote_repo_url(url: &str) -> Option<(String, String, String)> {
@@ -929,8 +1011,9 @@ pub(super) fn parse_remote_repo_url(url: &str) -> Option<(String, String, String
     if host.is_empty() || owner.is_empty() || repo.is_empty() {
         return None;
     }
+    let host_lc = host.to_ascii_lowercase();
     Some((
-        host.to_ascii_lowercase(),
+        collapse_forge_host(&host_lc).to_owned(),
         (*owner).to_owned(),
         repo.to_owned(),
     ))
@@ -1021,6 +1104,93 @@ mod tests {
             ))
         );
         assert_eq!(parse_remote_repo_url("/local/path/repo"), None);
+    }
+
+    #[test]
+    fn remote_repo_url_strips_ssh_ports_and_maps_ssh_github_and_repo_flag_ports() {
+        // SSH / git transport ports are never HTTPS web PR ports (M1).
+        assert_eq!(
+            parse_remote_repo_url("ssh://git@ghe.corp:2222/Org/Repo.git"),
+            Some(("ghe.corp".to_owned(), "Org".to_owned(), "Repo".to_owned()))
+        );
+        assert_eq!(
+            parse_remote_repo_url("git+ssh://git@ghe.corp:2222/Org/Repo.git"),
+            Some(("ghe.corp".to_owned(), "Org".to_owned(), "Repo".to_owned()))
+        );
+        assert_eq!(
+            parse_remote_repo_url("git://ghe.corp:9419/Org/Repo.git"),
+            Some(("ghe.corp".to_owned(), "Org".to_owned(), "Repo".to_owned()))
+        );
+        assert_eq!(
+            parse_remote_repo_url("ssh://git@ssh.github.com:443/Acme/Demo.git"),
+            Some((
+                "github.com".to_owned(),
+                "Acme".to_owned(),
+                "Demo".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_remote_repo_url("git@ssh.github.com:Acme/Demo.git"),
+            Some((
+                "github.com".to_owned(),
+                "Acme".to_owned(),
+                "Demo".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_remote_repo_url("ssh://git@[::1]:2222/Acme/Demo.git"),
+            Some(("[::1]".to_owned(), "Acme".to_owned(), "Demo".to_owned()))
+        );
+        // Non-default HTTP/HTTPS ports are preserved; :443 on http:// is stripped.
+        assert_eq!(
+            parse_remote_repo_url("https://ghe.corp:8443/Org/Repo.git"),
+            Some((
+                "ghe.corp:8443".to_owned(),
+                "Org".to_owned(),
+                "Repo".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_remote_repo_url("http://ghe.corp:443/Org/Repo.git"),
+            Some(("ghe.corp".to_owned(), "Org".to_owned(), "Repo".to_owned()))
+        );
+        assert_eq!(
+            parse_remote_repo_url("https://[::1]:8443/Org/Repo.git"),
+            Some(("[::1]:8443".to_owned(), "Org".to_owned(), "Repo".to_owned()))
+        );
+        // `parse_repo_flag` recognizes `host:port/owner/repo` before SCP routing (m1).
+        assert_eq!(
+            parse_repo_flag("ghe.corp:8443/Acme/Demo"),
+            Some((
+                "ghe.corp:8443".to_owned(),
+                "Acme".to_owned(),
+                "Demo".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_repo_flag("ghe.corp:443/Acme/Demo"),
+            Some(("ghe.corp".to_owned(), "Acme".to_owned(), "Demo".to_owned()))
+        );
+        assert_eq!(
+            parse_repo_flag("[::1]:8443/Acme/Demo"),
+            Some((
+                "[::1]:8443".to_owned(),
+                "Acme".to_owned(),
+                "Demo".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_repo_flag("git@ghe.corp:Acme/Demo.git"),
+            Some(("ghe.corp".to_owned(), "Acme".to_owned(), "Demo".to_owned()))
+        );
+        assert_eq!(
+            parse_repo_flag("www.github.com/Acme/Demo"),
+            Some((
+                "github.com".to_owned(),
+                "Acme".to_owned(),
+                "Demo".to_owned()
+            ))
+        );
     }
 
     #[test]

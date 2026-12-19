@@ -158,22 +158,48 @@ impl HookReport {
     }
 }
 
+/// Stable 64-bit FNV-1a fingerprint of the normalized `ToolUse` payload
+/// (zero raw paths or arguments persisted in `hook_events.delivery_key`, H1).
+///
+/// Guards against harnesses or model providers that reuse sequential tool-call
+/// IDs (`call_1`, `toolu_1`) across different invocations while remaining
+/// deterministic for identical retries (M5).
+fn tool_fingerprint(tool: &super::event::ToolUse) -> Option<String> {
+    let bytes = serde_json::to_vec(tool).ok()?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(format!("{hash:016x}"))
+}
+
 /// Construct an injective exact-once delivery key for committed `ToolUsed`
 /// events that carry a tool-call identifier (schema v13).
 ///
-/// Pre-tool events never get a delivery key (guards must always evaluate live
-/// state, and `PreToolUse`/`PostToolUse` share the same `tool_use_id`).
+/// - Keyed on `[harness, acting_session, bounded_event, call_id, tool_fingerprint]`
+///   where `acting_session = subagent.unwrap_or(session)`. Using the acting
+///   session keeps Muse deliveries stable even when `MUSE_SESSION_ID` toggles
+///   between retries while isolating sibling subagents (F11).
+/// - Omitted for pre-tool events (guards must always evaluate live state) and
+///   for `ToolUse::Shell { pending: true, .. }` (Muse `background_running`) so
+///   a later completion delivery with the same `call_id` is not suppressed.
 fn delivery_key(event: &HookEvent, bounded_event: &str) -> Option<String> {
-    if !matches!(event.kind, super::event::EventKind::ToolUsed { .. }) {
+    let super::event::EventKind::ToolUsed { ref tool } = event.kind else {
+        return None;
+    };
+    if matches!(tool, super::event::ToolUse::Shell { pending: true, .. }) {
         return None;
     }
     let call_id = event.call_id.as_deref()?;
+    let acting_session = event.subagent.as_deref().unwrap_or(&event.session);
+    let fingerprint = tool_fingerprint(tool)?;
     serde_json::to_string(&[
         event.harness.as_str(),
-        event.session.as_str(),
-        event.subagent.as_deref().unwrap_or(""),
+        acting_session,
         bounded_event,
         call_id,
+        fingerprint.as_str(),
     ])
     .ok()
 }
@@ -289,7 +315,9 @@ pub fn handle<D: HookDispatcher>(
                 report.outcome = HookOutcome::Ignored;
                 report.ignored = Some(reason);
             }
-            dispatcher.after_commit(&event, &applied);
+            if applied.ignored != Some(IgnoreReason::DuplicateDelivery) {
+                dispatcher.after_commit(&event, &applied);
+            }
             report.problem = applied.skipped;
             report.output = applied.output;
         }
