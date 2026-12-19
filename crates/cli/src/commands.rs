@@ -184,6 +184,8 @@ pub enum Command {
     Quarantine(QuarantineCmd),
     /// Recompute statuses from the facts and report what is stale (`--fix` writes)
     Doctor(DoctorArgs),
+    /// Verify unverified auto-closes, reconcile stale open objects, and report SLA status
+    Reconcile(ReconcileArgs),
     /// Inspect and validate the effective configuration
     #[command(subcommand)]
     Config(ConfigCmd),
@@ -401,6 +403,38 @@ pub struct DoctorArgs {
     /// Why the item is lost (required with --assume-lost)
     #[arg(long, value_name = "TEXT", requires = "assume_lost")]
     pub reason: Option<String>,
+}
+
+/// `brot reconcile` arguments.
+#[derive(Debug, Args)]
+pub struct ReconcileArgs {
+    /// Compute and print the reconcile report without writing changes
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Check local filesystem and git state only (skip forge/remote network probes)
+    #[arg(long, conflicts_with = "network")]
+    pub local_only: bool,
+    /// Enable forge and remote-branch network probes regardless of `[reconcile] network`
+    #[arg(long, conflicts_with = "local_only")]
+    pub network: bool,
+    /// Run Pass 1 only (verify unverified hook auto-closes)
+    #[arg(long, conflicts_with = "open_only")]
+    pub verify_only: bool,
+    /// Run Pass 2 only (reconcile stale open objects)
+    #[arg(long, conflicts_with = "verify_only")]
+    pub open_only: bool,
+    /// Reconcile every object on the machine, not just the calling session's
+    #[arg(long)]
+    pub all: bool,
+    /// Restrict open-object reconciliation and SLA listing to objects at least this old (e.g. `14d`, `30d`)
+    #[arg(long, value_name = "DURATION")]
+    pub older_than: Option<String>,
+    /// List only outstanding objects that exceed their effective SLA
+    #[arg(long)]
+    pub past_sla: bool,
+    /// Internal: detached background child mode (applies cadence intervals and throttle stamps)
+    #[arg(long, hide = true)]
+    pub background: bool,
 }
 
 impl TypeArg {
@@ -736,6 +770,12 @@ pub struct ListArgs {
     /// Only auto-closed objects awaiting one-shot close verification
     #[arg(long)]
     pub unverified_close: bool,
+    /// Only objects at least this old (e.g. `14d`, `30d`)
+    #[arg(long, value_name = "DURATION")]
+    pub older_than: Option<String>,
+    /// Only outstanding objects past their effective `[reconcile]` SLA
+    #[arg(long)]
+    pub past_sla: bool,
     /// Order
     #[arg(long, value_enum, default_value_t)]
     pub sort_by: SortArg,
@@ -963,6 +1003,13 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
         }
         Command::Object(ObjectCmd::List(a)) => {
             let scope = if a.all { Scope::All } else { Scope::Caller };
+            let older_than = a
+                .older_than
+                .as_deref()
+                .map(|d| {
+                    bitrot_sanitation_core::config::DurationValue::from_flag(d).map(|v| v.duration)
+                })
+                .transpose()?;
             let objects = svc.object_list(
                 caller,
                 &ListQuery {
@@ -971,6 +1018,9 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                     types: a.type_.iter().map(|t| t.key().to_owned()).collect(),
                     bypassed_only: a.bypassed,
                     unverified_close_only: a.unverified_close,
+                    older_than,
+                    past_sla_only: a.past_sla,
+                    reconcile_config: a.past_sla.then(|| call.config.reconcile.clone()),
                     sort: match a.sort_by {
                         SortArg::Id => SortBy::Id,
                         SortArg::Status => SortBy::Status,
@@ -1084,6 +1134,12 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
         }
         Command::Db(cmd) => crate::db::execute(cmd, svc, call)?,
         Command::Quarantine(cmd) => crate::quarantine::execute(cmd, svc, call)?,
+        Command::Reconcile(_) => {
+            return Err(BrotError::new(
+                bitrot_sanitation_core::ErrorCode::Unexpected,
+                "reconcile is dispatched before the store is opened",
+            ));
+        }
         Command::Object(ObjectCmd::Restore { id }) => crate::quarantine::restore(id, svc, call)?,
         Command::Object(ObjectCmd::Clean(_)) => {
             return Err(BrotError::new(

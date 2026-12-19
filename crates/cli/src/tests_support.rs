@@ -191,6 +191,7 @@ impl Harness {
             warn: &|w| self.warnings.borrow_mut().push(w.to_owned()),
             notice: None,
             spawn_auto_purge: None,
+            spawn_auto_reconcile: None,
             load_config: &load_config,
             dump_files: &self.files,
             liveness: &self.live,

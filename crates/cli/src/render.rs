@@ -54,6 +54,8 @@ pub enum Rendered {
     WithValidation(Box<Rendered>, Vec<ValidationItem>),
     /// `doctor`.
     Doctor(Box<bitrot_sanitation_core::service::DoctorReport>),
+    /// `reconcile` (rendered by `crate::reconcile`).
+    Reconcile(Box<bitrot_sanitation_core::service::ReconcileReport>),
     /// `object clean` (rendered by `crate::clean`).
     Clean(Box<bitrot_sanitation_core::service::CleanReport>),
     /// `object restore` (rendered by `crate::quarantine`).
@@ -419,6 +421,7 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         | Rendered::Imported(_)
         | Rendered::Pruned(_) => crate::db::table(r, out),
         Rendered::Doctor(d) => crate::doctor::table(d, out),
+        Rendered::Reconcile(r) => crate::reconcile::table(r, out),
         Rendered::Clean(c) => crate::clean::table(c, out),
         Rendered::Restored(r) => crate::quarantine::restored_table(r, out),
         Rendered::Held(h) => crate::quarantine::held_table(h, out),
@@ -460,6 +463,7 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Export(_) | Rendered::Exported(_) | Rendered::Imported(_) => Vec::new(),
         Rendered::Pruned(p) => p.objects.iter().map(|o| o.id.to_string()).collect(),
         Rendered::Doctor(d) => crate::doctor::names(d),
+        Rendered::Reconcile(r) => crate::reconcile::names(r),
         Rendered::Clean(c) => crate::clean::names(c),
         Rendered::Restored(r) => vec![r.id.to_string()],
         Rendered::Held(h) => {
@@ -531,6 +535,7 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::Imported(i) => json!({ "import": i }),
         Rendered::Pruned(p) => json!({ "prune": p }),
         Rendered::Doctor(d) => json!({ "doctor": d }),
+        Rendered::Reconcile(r) => crate::reconcile::json_doc(r),
         Rendered::Clean(c) => crate::clean::json(c),
         Rendered::Restored(r) => json!({ "restored": r }),
         Rendered::Held(h) => json!(h),
@@ -575,6 +580,7 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
             Rendered::Sessions(v) => v.iter().try_for_each(|s| json_line(out, s)),
             Rendered::Evaluations(v, _) => v.iter().try_for_each(|e| json_line(out, e)),
             Rendered::Doctor(d) => crate::doctor::jsonl(d, out),
+            Rendered::Reconcile(r) => crate::reconcile::jsonl(r, out),
             Rendered::Clean(c) => crate::clean::jsonl(c, out),
             Rendered::RuleList(v) => crate::rule::list_jsonl(v, out),
             Rendered::Held(h) => {

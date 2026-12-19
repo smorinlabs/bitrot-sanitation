@@ -32,4 +32,5 @@ attribution per harness (machine-wide; registrations since 2026-11-05T09:00:00.0
   muse  unclear  0 resolved, 1 hook event
   opencode  unclear  0 resolved, 1 hook event
   antigravity  no hook events
+reconcile (machine-wide): 0 past SLA, 0 unverified closes, 0 out-of-band bypasses  (last local: never, last network: never)
 2 changes; run 'brot doctor --fix' to apply

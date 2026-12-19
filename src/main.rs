@@ -31,8 +31,8 @@ use bitrot_sanitation::sqlite::{BUSY_TIMEOUT, SqliteStore, Unmigrated, latest_ve
 use bitrot_sanitation::trash::MacTrash;
 use bitrot_sanitation::{BUILD_INFO, config, crash, database_path, logging};
 use bitrot_sanitation_cli::{
-    AutoPurgeSpawner, CallEnv, CliError, DatabaseFacts, OutputFormat, Runtime, UnmigratedStore,
-    render_failure, write_notice, write_warning,
+    AutoPurgeSpawner, AutoReconcileSpawner, CallEnv, CliError, DatabaseFacts, OutputFormat,
+    Runtime, UnmigratedStore, render_failure, write_notice, write_warning,
 };
 use bitrot_sanitation_core::clean::CleanEnv;
 use bitrot_sanitation_core::ports::{CleanPorts, SignalDeferral, SignalPort};
@@ -194,6 +194,7 @@ struct Parts {
     command: Option<bitrot_sanitation::command::SystemProcess>,
     refresh_child: bool,
     auto_purge_child: bool,
+    reconcile_child: bool,
     types: TypeRegistry,
     host: HostFacts,
     open: Box<dyn Fn() -> Result<Arc<dyn Store>, BrotError>>,
@@ -217,6 +218,8 @@ struct Parts {
     prompt: Box<Prompt>,
     /// Opportunistic detached auto-purge spawner (P29).
     spawn_auto_purge: Box<AutoPurgeSpawner>,
+    /// Opportunistic detached background reconcile spawner.
+    spawn_auto_reconcile: Box<AutoReconcileSpawner>,
 }
 
 fn var(key: &str) -> Option<String> {
@@ -229,6 +232,7 @@ fn runtime_parts(
     expired: &Arc<AtomicBool>,
     refresh_child: bool,
     auto_purge_child: bool,
+    reconcile_child: bool,
 ) -> Parts {
     let mut types = TypeRegistry::new();
     register_builtin_types(&mut types);
@@ -272,8 +276,28 @@ fn runtime_parts(
     };
     let open = {
         let (guard, cancelled) = (guard.clone(), cancelled.clone());
+        let no_create = auto_purge_child || reconcile_child;
         Box::new(move || -> Result<Arc<dyn Store>, BrotError> {
-            let inner = SqliteStore::open_interruptible(&db_path()?, BUSY_TIMEOUT, cancelled())?;
+            let path = db_path()?;
+            if no_create {
+                // Background children never create or migrate a database, even if
+                // it disappears after `child_may_run()`.
+                return match SqliteStore::open_unmigrated(&path, BUSY_TIMEOUT, cancelled())? {
+                    Unmigrated::Current(inner) => Ok(guard(Arc::new(inner))),
+                    Unmigrated::Missing => Err(BrotError::new(
+                        ErrorCode::NotFound,
+                        "no database at target path",
+                    )),
+                    Unmigrated::Behind(v) => Err(BrotError::new(
+                        ErrorCode::SchemaTooNew,
+                        format!(
+                            "database schema is behind (v{v} -> v{}); run 'brot doctor --fix'",
+                            latest_version()
+                        ),
+                    )),
+                };
+            }
+            let inner = SqliteStore::open_interruptible(&path, BUSY_TIMEOUT, cancelled())?;
             Ok(guard(Arc::new(inner)))
         })
     };
@@ -340,7 +364,7 @@ fn runtime_parts(
             },
             expired: Arc::clone(expired),
         },
-        command: (!refresh_child).then(|| {
+        command: (!refresh_child && !reconcile_child).then(|| {
             let watch = signals.clone();
             bitrot_sanitation::command::SystemProcess::with_signal(Arc::new(move || {
                 watch.pending()
@@ -348,6 +372,7 @@ fn runtime_parts(
         }),
         refresh_child,
         auto_purge_child,
+        reconcile_child,
         types,
         host: host_facts(BUILD_INFO.version),
         open,
@@ -372,13 +397,23 @@ fn runtime_parts(
             let signals = signals.clone();
             Box::new(move |q: &str| prompt(q, &signals))
         },
-        spawn_auto_purge: if refresh_child || auto_purge_child {
+        spawn_auto_purge: if refresh_child || auto_purge_child || reconcile_child {
             Box::new(|_| {})
         } else {
             let db = db.clone();
             Box::new(move |explicit: Option<&std::path::Path>| {
                 if let Some(db_path) = db.as_deref() {
                     let _ = bitrot_sanitation::auto_purge::spawn(db_path, explicit);
+                }
+            })
+        },
+        spawn_auto_reconcile: if refresh_child || auto_purge_child || reconcile_child {
+            Box::new(|_| {})
+        } else {
+            let db = db.clone();
+            Box::new(move |explicit: Option<&std::path::Path>| {
+                if let Some(db_path) = db.as_deref() {
+                    let _ = bitrot_sanitation::reconcile::spawn(db_path, explicit);
                 }
             })
         },
@@ -530,17 +565,26 @@ impl Parts {
                     let _ = write_warning(&mut io::stderr().lock(), w);
                 }
             },
-            notice: if self.refresh_child || self.auto_purge_child {
+            notice: if self.refresh_child || self.auto_purge_child || self.reconcile_child {
                 None
             } else {
                 Some(&|line| {
                     let _ = write_notice(&mut io::stderr().lock(), line);
                 })
             },
-            spawn_auto_purge: if self.refresh_child || self.auto_purge_child {
+            spawn_auto_purge: if self.refresh_child || self.auto_purge_child || self.reconcile_child
+            {
                 None
             } else {
                 Some(self.spawn_auto_purge.as_ref())
+            },
+            spawn_auto_reconcile: if self.refresh_child
+                || self.auto_purge_child
+                || self.reconcile_child
+            {
+                None
+            } else {
+                Some(self.spawn_auto_reconcile.as_ref())
             },
             load_config: &load_config,
             dump_files: &self.files,
@@ -577,11 +621,15 @@ fn main() -> ExitCode {
     let committed = Arc::new(AtomicBool::new(false));
     let refresh_child = is_refresh_child(&args);
     let auto_purge_child = bitrot_sanitation::auto_purge::is_child();
+    let reconcile_child = bitrot_sanitation::reconcile::is_child();
     let expired = Arc::new(AtomicBool::new(false));
     if refresh_child && !bitrot_sanitation::refresh::child_may_run() {
         return ExitCode::SUCCESS;
     }
     if auto_purge_child && !bitrot_sanitation::auto_purge::child_may_run() {
+        return ExitCode::SUCCESS;
+    }
+    if reconcile_child && !bitrot_sanitation::reconcile::child_may_run() {
         return ExitCode::SUCCESS;
     }
     if refresh_child {
@@ -595,8 +643,8 @@ fn main() -> ExitCode {
         let deadline = bitrot_sanitation::refresh::deadline();
         std::thread::spawn(move || {
             std::thread::sleep(deadline);
-            bitrot_sanitation::refresh::log_line("background refresh reached its deadline");
             expired.store(true, Ordering::SeqCst);
+            bitrot_sanitation::refresh::log_line("background refresh reached its deadline");
             std::thread::sleep(bitrot_sanitation::refresh::REFRESH_GRACE);
             std::process::exit(i32::from(ErrorCode::Terminated.exit().code()));
         });
@@ -610,9 +658,23 @@ fn main() -> ExitCode {
         let deadline = bitrot_sanitation::auto_purge::deadline();
         std::thread::spawn(move || {
             std::thread::sleep(deadline);
-            bitrot_sanitation::auto_purge::log_line("background auto-purge reached its deadline");
             terminate.store(true, Ordering::SeqCst);
+            bitrot_sanitation::auto_purge::log_line("background auto-purge reached its deadline");
             std::thread::sleep(bitrot_sanitation::auto_purge::AUTO_PURGE_GRACE);
+            std::process::exit(i32::from(ErrorCode::Terminated.exit().code()));
+        });
+    }
+    if reconcile_child {
+        // The background reconcile child is bounded in time. At its deadline
+        // the watchdog sets `expired`, which stops further probes cleanly so
+        // gathered results still commit and exit 0; after grace it exits.
+        let expired = Arc::clone(&expired);
+        let deadline = bitrot_sanitation::reconcile::deadline();
+        std::thread::spawn(move || {
+            std::thread::sleep(deadline);
+            expired.store(true, Ordering::SeqCst);
+            bitrot_sanitation::reconcile::log_line("background reconcile reached its deadline");
+            std::thread::sleep(bitrot_sanitation::reconcile::RECONCILE_GRACE);
             std::process::exit(i32::from(ErrorCode::Terminated.exit().code()));
         });
     }
@@ -625,6 +687,7 @@ fn main() -> ExitCode {
             &expired,
             refresh_child,
             auto_purge_child,
+            reconcile_child,
         );
         let clean = parts.clean_ports();
         bitrot_sanitation_cli::run(args, &parts.runtime(&clean), &mut out)
@@ -654,12 +717,18 @@ fn main() -> ExitCode {
             if auto_purge_child {
                 bitrot_sanitation::auto_purge::log_failure(error.code);
             }
+            if reconcile_child {
+                bitrot_sanitation::reconcile::log_failure(error.code);
+            }
             fail(&error, format)
         }
         // The results were printed; only the status remains.
         Ok(Err(CliError::Reported { error, exit, .. })) => {
             if auto_purge_child {
                 bitrot_sanitation::auto_purge::log_failure(error.code);
+            }
+            if reconcile_child {
+                bitrot_sanitation::reconcile::log_failure(error.code);
             }
             exit.map_or_else(|| exit_for(error.code), ExitCode::from)
         }
@@ -971,6 +1040,7 @@ mod tests {
                 &s,
                 &Arc::new(AtomicBool::new(false)),
                 &Arc::new(AtomicBool::new(false)),
+                false,
                 false,
                 false,
             );

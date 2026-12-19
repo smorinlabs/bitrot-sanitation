@@ -1,0 +1,2497 @@
+//! Two-direction reconciliation engine, one-shot unverified-close verifier, and
+//! configurable open-item SLA reporting.
+//!
+//! Three cleanly separated passes gather all filesystem, git, and forge facts
+//! outside any SQLite transaction and write atomically:
+//!
+//! 1. **Pass 1 — One-shot close verifier:** Checks rows where
+//!    `status = 'cleaned' AND close_verified = 'unverified'`. Confirmed closes
+//!    are stamped `verified` forever (`Action::ReconcileVerify`); false closes
+//!    (still open/present) are reopened to `close_prior_status`
+//!    (`Action::ReconcileReopen`, `false_close = true`).
+//! 2. **Pass 2 — Stale-open reconciler:** Checks outstanding objects
+//!    (`active`, `ready`, `blocked`, `keep`) on split local vs network
+//!    cadences (bounded by `max_network_checks` and the `ForgePort` deadline).
+//!    Vanished local/remote items transition to `gone`, merged/closed PRs
+//!    transition to `cleaned` (`Action::Reconcile`), and live items stamp
+//!    `status_checked_at`.
+//! 3. **Pass 3 — SLA & drift summary:** Evaluates effective per-type SLAs
+//!    (`reconcile.sla` / `[reconcile.sla-by-type]`) and summarizes `past_sla`,
+//!    `unverified_closes`, `false_close_reopens`, and `bypasses`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use serde::Serialize;
+use serde_json::json;
+
+use super::{Scope, Services};
+use crate::clean::git::remote;
+use crate::config::ReconcileConfig;
+use crate::context::Caller;
+use crate::error::{BrotError, ErrorCode};
+use crate::model::{
+    Action, BlockerState, CloseMetadata, CloseVerification, ObjectId, ObjectRow, Source, Status,
+    StatusUpdate, format_ts,
+};
+use crate::ports::{ForgePort, GitRunPort, LockMode, LockName, LockPort, PrState};
+use crate::status::{StatusFacts, derive_status};
+use crate::store::{self, StoreRead};
+use crate::types::{Existence, Locator, display_locator};
+
+/// `meta` key recording the last completed local reconcile scan.
+pub const META_LAST_LOCAL_AT: &str = "last_reconcile_local_at";
+/// `meta` key recording the last completed network reconcile scan.
+pub const META_LAST_NETWORK_AT: &str = "last_reconcile_network_at";
+/// `meta` key recording per-object failed network probe timestamps for fair backoff.
+pub const META_PROBE_BACKOFF: &str = "reconcile_probe_backoff";
+/// Cooldown applied in background mode after an inconclusive (`Unknown`) network probe.
+const PROBE_BACKOFF_SECS: i64 = 15 * 60;
+/// Retention TTL for pruning stale probe-backoff entries.
+const PROBE_BACKOFF_TTL_SECS: i64 = 7 * 86_400;
+
+/// Fast read-only reconcile & SLA summary (zero filesystem, git, or network I/O).
+///
+/// Used by the opportunistic background runner pre-check, `notify` mode, and
+/// `brot doctor`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ReconcileSummary {
+    /// Total `cleaned` rows with `close_verified = 'unverified'`.
+    pub unverified_closes: usize,
+    /// `unverified` closes inside `verify-after..verify-window`, due for automatic verification.
+    pub due_unverified_closes: usize,
+    /// Total outstanding objects (`active`, `ready`, `blocked`, `keep`).
+    pub open_objects: usize,
+    /// Outstanding objects older than their effective SLA threshold.
+    pub past_sla: usize,
+    /// Total objects with `close_bypass = true` recorded.
+    pub bypasses: usize,
+    /// Timestamp of last completed local open-item scan (`meta.last_reconcile_local_at`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_local_reconcile_at: Option<String>,
+    /// Timestamp of last completed network open-item scan (`meta.last_reconcile_network_at`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_network_reconcile_at: Option<String>,
+    /// Whether a background local open-item scan is due per `reconcile.local-interval`.
+    #[serde(skip)]
+    pub local_due: bool,
+    /// Whether a background network open-item scan is due per `reconcile.network` & `network-interval`.
+    #[serde(skip)]
+    pub network_due: bool,
+}
+
+impl ReconcileSummary {
+    /// Whether the detached background reconcile child has work to perform.
+    #[must_use]
+    pub const fn has_background_work(&self) -> bool {
+        self.due_unverified_closes > 0 || self.local_due || self.network_due
+    }
+
+    /// Whether `notify` mode should emit a concise `stderr` reminder.
+    #[must_use]
+    pub const fn has_notify_work(&self) -> bool {
+        self.due_unverified_closes > 0 || self.past_sla > 0
+    }
+}
+
+/// Decision made by [`evaluate_auto_reconcile`] after an eligible CLI command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoReconcileAction {
+    /// No reconcile work due, or suppressed by mode/command/flags.
+    None,
+    /// Spawn the detached background `brot reconcile --background` child.
+    SpawnBackground,
+    /// Write one concise notice line to `stderr`.
+    Notify(String),
+}
+
+/// Gate flags controlling whether opportunistic background reconcile or `notify`
+/// may act after a CLI command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoReconcileEvalOptions {
+    /// Whether this command is allowed to spawn a detached background reconcile.
+    pub allow_background: bool,
+    /// Whether this command is allowed to emit a `notify` stderr line.
+    pub allow_notify: bool,
+    /// `--quiet` suppresses `notify` notices.
+    pub quiet: bool,
+    /// Whether `stderr` is attached to a terminal.
+    pub stderr_tty: bool,
+}
+
+/// Format one concise `stderr` notice line for `reconcile.mode = "notify"`.
+#[must_use]
+pub fn format_reconcile_notify_line(summary: &ReconcileSummary) -> Option<String> {
+    if !summary.has_notify_work() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if summary.due_unverified_closes > 0 {
+        let n = summary.due_unverified_closes;
+        let noun = if n == 1 { "close" } else { "closes" };
+        parts.push(format!("{n} unverified hook {noun}"));
+    }
+    if summary.past_sla > 0 {
+        let n = summary.past_sla;
+        let noun = if n == 1 { "object" } else { "objects" };
+        parts.push(format!("{n} open {noun} past SLA"));
+    }
+    Some(format!(
+        "note: reconcile has {}; run 'brot reconcile --all' (or 'brot reconcile --all --dry-run')",
+        parts.join(" and ")
+    ))
+}
+
+/// Evaluate whether an eligible CLI command should spawn background reconcile
+/// or emit a concise `stderr` notice, using one fast read-only SQLite scan
+/// with zero filesystem, git, or network I/O. Fails open to
+/// [`AutoReconcileAction::None`] on any read error.
+#[must_use]
+pub fn evaluate_auto_reconcile(
+    store: &dyn crate::store::Store,
+    clock: &dyn crate::ports::Clock,
+    config: &crate::config::Config,
+    opts: AutoReconcileEvalOptions,
+) -> AutoReconcileAction {
+    use crate::config::ReconcileMode;
+
+    match config.reconcile.mode {
+        ReconcileMode::Off => return AutoReconcileAction::None,
+        ReconcileMode::Background if !opts.allow_background => return AutoReconcileAction::None,
+        ReconcileMode::Notify
+            if !opts.allow_notify
+                || opts.quiet
+                || (!opts.stderr_tty && !config.reconcile.notify_when_non_tty) =>
+        {
+            return AutoReconcileAction::None;
+        }
+        ReconcileMode::Background | ReconcileMode::Notify => {}
+    }
+
+    let now = clock.now();
+    let Ok(summary) = store::read(store, |r| summary_in_tx(r, &config.reconcile, now)) else {
+        return AutoReconcileAction::None;
+    };
+
+    match config.reconcile.mode {
+        ReconcileMode::Off => AutoReconcileAction::None,
+        ReconcileMode::Background => {
+            if summary.has_background_work() {
+                AutoReconcileAction::SpawnBackground
+            } else {
+                AutoReconcileAction::None
+            }
+        }
+        ReconcileMode::Notify => format_reconcile_notify_line(&summary)
+            .map_or(AutoReconcileAction::None, AutoReconcileAction::Notify),
+    }
+}
+
+/// Parameters for [`Services::reconcile`].
+pub struct ReconcileRequest<'a> {
+    /// `--all` or calling session's scope.
+    pub scope: Scope,
+    /// Compute the report without writing any status, close metadata, or action rows.
+    pub dry_run: bool,
+    /// `Some(true)` forces network (`--network`), `Some(false)` forces local-only
+    /// (`--local-only`), `None` follows `config.network`.
+    pub network_override: Option<bool>,
+    /// Run Pass 1 only (one-shot unverified close verification).
+    pub verify_only: bool,
+    /// Run Pass 2 only (stale-open reconciliation).
+    pub open_only: bool,
+    /// Restrict Pass 2 & Pass 3 to objects at least this old (`--older-than`).
+    pub older_than: Option<jiff::SignedDuration>,
+    /// Include only past-SLA objects in the SLA report (`--past-sla`).
+    pub past_sla_only: bool,
+    /// True when invoked by the detached background child (`--background`):
+    /// applies `verify-after..verify-window` and `local-interval`/`network-interval`
+    /// cadences and updates `meta` throttle stamps.
+    pub background: bool,
+    /// Effective `[reconcile]` configuration.
+    pub config: &'a ReconcileConfig,
+    /// Network forge port for PR state queries (may carry a watchdog deadline).
+    pub forge: &'a dyn ForgePort,
+    /// Optional argument-level git runner for `remote-branch` `git ls-remote` probes.
+    pub git_run: Option<&'a dyn GitRunPort>,
+    /// Optional advisory object lock port so local vanished-item updates recheck
+    /// existence under `LockName::Object(id)` (mirroring `doctor --fix`).
+    pub locks: Option<&'a dyn LockPort>,
+}
+
+/// One unverified auto-close confirmed closed/absent by Pass 1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerifiedClose {
+    /// `obj_<n>`.
+    pub id: ObjectId,
+    /// Type key.
+    #[serde(rename = "type")]
+    pub type_key: String,
+    /// Locator without type prefix.
+    pub locator: String,
+    /// Rule code that originally closed it (`X201`, `X202`, ...).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// Confirmation reason.
+    pub reason: String,
+}
+
+/// One false auto-close reopened by Pass 1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReopenedClose {
+    /// `obj_<n>`.
+    pub id: ObjectId,
+    /// Type key.
+    #[serde(rename = "type")]
+    pub type_key: String,
+    /// Locator without type prefix.
+    pub locator: String,
+    /// Rule code that produced the false close.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// Status restored to the object (`active`, `blocked`, `ready`, or `keep`).
+    pub restored_status: Status,
+    /// Reason the target is still open/alive.
+    pub reason: String,
+}
+
+/// One stale-open object reconciled to reality by Pass 2.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReconciledOpen {
+    /// `obj_<n>`.
+    pub id: ObjectId,
+    /// Type key.
+    #[serde(rename = "type")]
+    pub type_key: String,
+    /// Locator without type prefix.
+    pub locator: String,
+    /// Status before reconciliation.
+    pub prior_status: Status,
+    /// New status (`gone` or `cleaned`).
+    pub new_status: Status,
+    /// Whether this bypassed `keep` or open blockers.
+    pub bypass: bool,
+    /// Whether hooks cover this type (eval signal for missed-hook detection).
+    pub missed_hook_candidate: bool,
+    /// Evidence reason.
+    pub reason: String,
+}
+
+/// One outstanding object evaluated against its effective SLA in Pass 3.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SlaItem {
+    /// `obj_<n>`.
+    pub id: ObjectId,
+    /// Type key.
+    #[serde(rename = "type")]
+    pub type_key: String,
+    /// Locator without type prefix.
+    pub locator: String,
+    /// Current status.
+    pub status: Status,
+    /// Whether the object is orphaned.
+    pub orphaned: bool,
+    /// Creation timestamp.
+    pub created_at: String,
+    /// Last status check timestamp.
+    pub status_checked_at: String,
+    /// Age in seconds since `created_at`.
+    pub age_seconds: i64,
+    /// Effective SLA label (`"14d"`, `"7d"`, ...), or `None` if SLA disabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sla: Option<String>,
+    /// True when `age_seconds` meets or exceeds the effective SLA.
+    pub past_sla: bool,
+}
+
+/// Complete report returned by [`Services::reconcile`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReconcileReport {
+    /// Whether `--dry-run` was set (no DB mutations written).
+    pub dry_run: bool,
+    /// Whether network checks were enabled for this run.
+    pub network_enabled: bool,
+    /// Number of network checks actually executed (`<= max_network_checks`).
+    pub network_checks_used: u32,
+    /// Whether the per-run `max_network_checks` cap was hit.
+    pub network_cap_reached: bool,
+    /// Whether the forge watchdog deadline expired mid-run.
+    pub deadline_expired: bool,
+    /// Pass 1: total unverified closes inspected.
+    pub verify_checked: usize,
+    /// Pass 1: unverified closes confirmed closed/absent (`verified` forever).
+    pub verified_closes: Vec<VerifiedClose>,
+    /// Pass 1: false closes reopened to their prior status.
+    pub reopened_closes: Vec<ReopenedClose>,
+    /// Pass 1: unverified closes skipped (network disabled, cap, unreachable, unverifiable).
+    pub verify_skipped: usize,
+    /// Pass 2: total open objects inspected.
+    pub open_checked: usize,
+    /// Pass 2: open objects reconciled to `gone` or `cleaned`.
+    pub reconciled_open: Vec<ReconciledOpen>,
+    /// Pass 2: open objects confirmed still alive (`status_checked_at` refreshed).
+    pub open_confirmed_alive: usize,
+    /// Pass 2: open objects skipped (network disabled, cap, unreachable, cloud/custom).
+    pub open_skipped: usize,
+    /// Pass 3: count of outstanding objects within SLA (or with SLA disabled).
+    pub within_sla: usize,
+    /// Pass 3: count of outstanding objects past their effective SLA.
+    pub past_sla: usize,
+    /// Pass 3: outstanding objects reported (past-SLA items, or all filtered items when `--older-than` is set without `--past-sla`).
+    pub sla_items: Vec<SlaItem>,
+    /// Remaining `unverified` auto-closes after this run.
+    pub unverified_closes_remaining: usize,
+    /// Total objects in scope with `close_bypass = true` after this run.
+    pub bypasses_total: usize,
+}
+
+/// Whether `row` is a tracked remote branch (`branch:<repo>#refs/heads/<name>@<remote>=<url>`).
+#[must_use]
+pub fn is_remote_branch_row(row: &ObjectRow) -> bool {
+    if row.type_key != "branch" {
+        return false;
+    }
+    match serde_json::from_str::<serde_json::Value>(&row.locator_json) {
+        Ok(v) => v
+            .get("remote")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|r| !r.is_empty()),
+        Err(_) => row.locator_key.contains('@'),
+    }
+}
+
+/// Whether probing `row` requires a network call (`pr` or `remote-branch`).
+#[must_use]
+pub fn object_needs_network(row: &ObjectRow) -> bool {
+    row.type_key == "pr" || is_remote_branch_row(row)
+}
+
+/// Whether `row` is an outstanding object eligible for SLA tracking and Pass 2 reconciliation.
+#[must_use]
+pub const fn is_reconcilable_open(status: Status) -> bool {
+    matches!(
+        status,
+        Status::Active | Status::Ready | Status::Blocked | Status::Keep
+    )
+}
+
+/// Whether `row` is past its effective SLA as of `now`.
+#[must_use]
+pub fn is_past_sla(row: &ObjectRow, config: &ReconcileConfig, now: jiff::Timestamp) -> bool {
+    if !is_reconcilable_open(row.status) {
+        return false;
+    }
+    let Some(sla) = config.effective_sla(&row.type_key, is_remote_branch_row(row)) else {
+        return false;
+    };
+    let Some(limit) = sla.duration else {
+        return false;
+    };
+    age_since(&row.created_at, now).is_some_and(|age| age >= limit)
+}
+
+/// Elapsed duration from RFC 3339 timestamp `ts` to `now` (`None` if unparseable).
+#[must_use]
+pub fn age_since(ts: &str, now: jiff::Timestamp) -> Option<jiff::SignedDuration> {
+    let parsed: jiff::Timestamp = ts.parse().ok()?;
+    Some(now.duration_since(parsed))
+}
+
+#[derive(Debug, Clone)]
+struct CleanHookSnapshot {
+    action_id: Option<i64>,
+    close_ts: String,
+    prior_needs_validation: Option<bool>,
+}
+
+fn latest_clean_hook(r: &dyn StoreRead, row: &ObjectRow) -> Result<CleanHookSnapshot, BrotError> {
+    let actions = r.actions(Some(row.id))?;
+    if let Some(a) = actions.iter().rev().find(|a| a.action == Action::CleanHook) {
+        let prior_needs_validation = serde_json::from_str::<serde_json::Value>(&a.detail)
+            .ok()
+            .and_then(|v| v.get("prior_needs_validation")?.as_bool());
+        return Ok(CleanHookSnapshot {
+            action_id: a.id.map(|i| i.0),
+            close_ts: a.ts.clone(),
+            prior_needs_validation,
+        });
+    }
+    Ok(CleanHookSnapshot {
+        action_id: None,
+        close_ts: row.updated_at.clone(),
+        prior_needs_validation: None,
+    })
+}
+
+fn load_backoff(r: &dyn StoreRead) -> BTreeMap<i64, String> {
+    let Ok(Some(raw)) = r.meta_get(META_PROBE_BACKOFF) else {
+        return BTreeMap::new();
+    };
+    let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&raw) else {
+        return BTreeMap::new();
+    };
+    map.into_iter()
+        .filter_map(|(k, v)| k.parse::<i64>().ok().map(|id| (id, v)))
+        .collect()
+}
+
+fn save_backoff(
+    tx: &mut dyn crate::store::StoreTx,
+    backoff: &BTreeMap<i64, String>,
+    now: jiff::Timestamp,
+) -> Result<(), BrotError> {
+    let pruned: BTreeMap<String, &String> = backoff
+        .iter()
+        .filter(|(_, ts)| {
+            age_since(ts, now).is_some_and(|age| age.as_secs() < PROBE_BACKOFF_TTL_SECS)
+        })
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    let encoded = serde_json::to_string(&pruned).unwrap_or_else(|_| "{}".to_owned());
+    tx.meta_set(META_PROBE_BACKOFF, &encoded)
+}
+
+fn is_in_backoff(backoff: &BTreeMap<i64, String>, id: ObjectId, now: jiff::Timestamp) -> bool {
+    backoff
+        .get(&id.0)
+        .and_then(|ts| age_since(ts, now))
+        .is_some_and(|age| age.as_secs() >= 0 && age.as_secs() < PROBE_BACKOFF_SECS)
+}
+
+fn restored_needs_validation(
+    r: &dyn StoreRead,
+    id: ObjectId,
+    prior_from_action: Option<bool>,
+) -> Result<bool, BrotError> {
+    if let Some(v) = prior_from_action {
+        return Ok(v);
+    }
+    let regs = r.registrations(id)?;
+    if regs.iter().any(|g| {
+        matches!(
+            g.source,
+            Source::Human | Source::Agent | Source::AgentRequested
+        )
+    }) {
+        return Ok(false);
+    }
+    let latest_reg_ts = regs.iter().map(|g| g.created_at.as_str()).max();
+    let validated = r.actions(Some(id))?.into_iter().any(|a| {
+        a.action == Action::Validate && latest_reg_ts.is_none_or(|reg| a.ts.as_str() >= reg)
+    });
+    Ok(!validated)
+}
+
+/// Compute [`ReconcileSummary`] inside an open read transaction (zero I/O).
+///
+/// # Errors
+/// Storage read failure.
+pub(crate) fn summary_in_tx(
+    r: &dyn StoreRead,
+    config: &ReconcileConfig,
+    now: jiff::Timestamp,
+) -> Result<ReconcileSummary, BrotError> {
+    let objects = r.objects(None)?;
+    let last_local = r.meta_get(META_LAST_LOCAL_AT)?;
+    let last_network = r.meta_get(META_LAST_NETWORK_AT)?;
+    let backoff = load_backoff(r);
+
+    let mut summary = ReconcileSummary {
+        last_local_reconcile_at: last_local.clone(),
+        last_network_reconcile_at: last_network.clone(),
+        ..ReconcileSummary::default()
+    };
+
+    let mut stale_local = 0usize;
+    let mut stale_network = 0usize;
+
+    for o in &objects {
+        if o.close.bypass {
+            summary.bypasses += 1;
+        }
+        if o.status == Status::Cleaned && o.close.verified == Some(CloseVerification::Unverified) {
+            summary.unverified_closes += 1;
+            let close_snap = latest_clean_hook(r, o)?;
+            if let Some(age) = age_since(&close_snap.close_ts, now)
+                && age >= config.verify_after.duration
+                && age <= config.verify_window.duration
+            {
+                let needs_net = object_needs_network(o);
+                let can_verify = !needs_net || config.network;
+                let backed_off = needs_net && is_in_backoff(&backoff, o.id, now);
+                if can_verify && !backed_off && !matches!(o.type_key.as_str(), "cloud" | "custom") {
+                    summary.due_unverified_closes += 1;
+                }
+            }
+        }
+        if is_reconcilable_open(o.status) {
+            summary.open_objects += 1;
+            if is_past_sla(o, config, now) {
+                summary.past_sla += 1;
+            }
+            if !matches!(o.type_key.as_str(), "cloud" | "custom") {
+                if object_needs_network(o) {
+                    if !is_in_backoff(&backoff, o.id, now)
+                        && age_since(&o.status_checked_at, now)
+                            .is_none_or(|age| age >= config.network_interval.duration)
+                    {
+                        stale_network += 1;
+                    }
+                } else if age_since(&o.status_checked_at, now)
+                    .is_none_or(|age| age >= config.local_interval.duration)
+                {
+                    stale_local += 1;
+                }
+            }
+        }
+    }
+
+    summary.local_due = stale_local > 0
+        && last_local
+            .as_deref()
+            .and_then(|ts| age_since(ts, now))
+            .is_none_or(|age| age >= config.local_interval.duration);
+    summary.network_due = config.network
+        && stale_network > 0
+        && last_network
+            .as_deref()
+            .and_then(|ts| age_since(ts, now))
+            .is_none_or(|age| age >= config.network_interval.duration);
+
+    Ok(summary)
+}
+
+enum ProbeOutcome {
+    Alive,
+    Absent(String),
+    Unknown,
+}
+
+enum VerifyDecision {
+    Confirm {
+        row: Box<ObjectRow>,
+        observed_clean_action_id: Option<i64>,
+        reason: String,
+    },
+    Reopen {
+        row: Box<ObjectRow>,
+        observed_clean_action_id: Option<i64>,
+        prior_needs_validation: Option<bool>,
+        reason: String,
+    },
+    Skipped,
+}
+
+enum OpenDecision {
+    Reconcile {
+        row: Box<ObjectRow>,
+        new_status: Status,
+        needs_net: bool,
+        reason: String,
+    },
+    Alive {
+        id: ObjectId,
+        observed_status: Status,
+        observed_updated_at: String,
+        observed_checked_at: String,
+    },
+    Skipped,
+}
+
+fn probe_local(svc: &Services<'_>, row: &ObjectRow) -> ProbeOutcome {
+    let Ok(t) = svc.types.get(&row.type_key) else {
+        return ProbeOutcome::Unknown;
+    };
+    let Ok(loc) = Locator::from_stored(
+        t.key(),
+        row.subtype.clone(),
+        &row.locator_key,
+        &row.locator_json,
+    ) else {
+        return ProbeOutcome::Unknown;
+    };
+    match t.locate(&loc, &svc.ports) {
+        Ok(Existence::Exists) => ProbeOutcome::Alive,
+        Ok(Existence::Gone) => ProbeOutcome::Absent(format!("{} not found locally", row.type_key)),
+        Ok(Existence::Unknown(_)) | Err(_) => ProbeOutcome::Unknown,
+    }
+}
+
+fn probe_network(
+    row: &ObjectRow,
+    forge: &dyn ForgePort,
+    git_run: Option<&dyn GitRunPort>,
+) -> ProbeOutcome {
+    if row.type_key == "pr" {
+        let url = serde_json::from_str::<serde_json::Value>(&row.locator_json)
+            .ok()
+            .and_then(|v| v.get("url").and_then(|u| u.as_str()).map(str::to_owned))
+            .unwrap_or_else(|| display_locator(&row.locator_key).to_owned());
+        return match forge.pr_state(&url) {
+            Ok(PrState::Open) => ProbeOutcome::Alive,
+            Ok(PrState::Merged) => ProbeOutcome::Absent("PR merged on forge".to_owned()),
+            Ok(PrState::Closed) => ProbeOutcome::Absent("PR closed on forge".to_owned()),
+            Err(_) => ProbeOutcome::Unknown,
+        };
+    }
+    if is_remote_branch_row(row) {
+        let Some(git) = git_run else {
+            return ProbeOutcome::Unknown;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&row.locator_json) else {
+            return ProbeOutcome::Unknown;
+        };
+        let Some(repo_s) = v.get("repo").and_then(|x| x.as_str()) else {
+            return ProbeOutcome::Unknown;
+        };
+        let Some(remote_name) = v.get("remote").and_then(|x| x.as_str()) else {
+            return ProbeOutcome::Unknown;
+        };
+        let Some(ref_name) = v.get("ref").and_then(|x| x.as_str()) else {
+            return ProbeOutcome::Unknown;
+        };
+        let expected_url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
+        let common_dir = PathBuf::from(repo_s);
+        if remote::verify_remote_url(&common_dir, remote_name, expected_url, git).is_err() {
+            return ProbeOutcome::Unknown;
+        }
+        if forge.cancelled() || forge.expired() {
+            return ProbeOutcome::Unknown;
+        }
+        return match remote::probe_remote_ref(&common_dir, remote_name, ref_name, git) {
+            Ok(Some(_sha)) => ProbeOutcome::Alive,
+            Ok(None) => {
+                ProbeOutcome::Absent(format!("remote branch {ref_name} absent on {remote_name}"))
+            }
+            Err(_) => ProbeOutcome::Unknown,
+        };
+    }
+    ProbeOutcome::Unknown
+}
+
+impl Services<'_> {
+    /// Fast read-only reconcile & SLA summary (zero filesystem, git, or network I/O).
+    ///
+    /// # Errors
+    /// Storage read failure.
+    pub fn reconcile_summary(
+        &self,
+        config: &ReconcileConfig,
+    ) -> Result<ReconcileSummary, BrotError> {
+        let now = self.clock.now();
+        store::read(self.store, |r| summary_in_tx(r, config, now))
+    }
+
+    /// Execute the three-pass reconcile & SLA reporting engine.
+    ///
+    /// # Errors
+    /// Interrupted signal (`BROT901`..`BROT903`) or storage failure.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "three-pass gather-outside-tx then atomic write-tx reconcile pipeline"
+    )]
+    pub fn reconcile(
+        &self,
+        caller: &Caller,
+        req: &ReconcileRequest<'_>,
+    ) -> Result<ReconcileReport, BrotError> {
+        let now_ts = self.clock.now();
+        let now = format_ts(now_ts);
+        let network_enabled = req.network_override.unwrap_or(req.config.network);
+        let max_net = req.config.max_network_checks;
+
+        // Snapshot objects in scope, throttle timestamps, close snapshots, and backoff map.
+        let (scoped_objects, last_local, last_network, mut backoff, close_snaps) =
+            store::read(self.store, |r| {
+                let objs = Self::scoped_objects(r, caller, req.scope)?;
+                let last_local = r.meta_get(META_LAST_LOCAL_AT)?;
+                let last_network = r.meta_get(META_LAST_NETWORK_AT)?;
+                let backoff = load_backoff(r);
+                let mut snaps: BTreeMap<ObjectId, CleanHookSnapshot> = BTreeMap::new();
+                for o in &objs {
+                    if o.status == Status::Cleaned
+                        && o.close.verified == Some(CloseVerification::Unverified)
+                    {
+                        snaps.insert(o.id, latest_clean_hook(r, o)?);
+                    }
+                }
+                Ok((objs, last_local, last_network, backoff, snaps))
+            })?;
+        let mut backoff_dirty = false;
+        let local_pass_due = !req.background
+            || last_local
+                .as_deref()
+                .and_then(|ts| age_since(ts, now_ts))
+                .is_none_or(|age| age >= req.config.local_interval.duration);
+        let network_pass_due = network_enabled
+            && (!req.background
+                || last_network
+                    .as_deref()
+                    .and_then(|ts| age_since(ts, now_ts))
+                    .is_none_or(|age| age >= req.config.network_interval.duration));
+
+        let mut net_used: u32 = 0;
+        let mut net_cap_reached = false;
+        let mut deadline_expired = false;
+
+        // ---------------------------------------------------------------------
+        // Pass 1: One-shot unverified close verifier (gather outside SQLite tx)
+        // ---------------------------------------------------------------------
+        let mut verify_decisions: Vec<VerifyDecision> = Vec::new();
+        let mut verify_checked = 0usize;
+        let mut verify_skipped = 0usize;
+
+        if !req.open_only {
+            // Order candidates fairly: oldest last-failed-probe / close timestamp first so
+            // an unreachable lowest-ID PR cannot starve subsequent PRs under max_network_checks.
+            let mut pass1_candidates: Vec<&ObjectRow> = scoped_objects
+                .iter()
+                .filter(|row| {
+                    row.status == Status::Cleaned
+                        && row.close.verified == Some(CloseVerification::Unverified)
+                })
+                .collect();
+            pass1_candidates.sort_by(|a, b| {
+                let ka = backoff.get(&a.id.0).map_or("", String::as_str);
+                let kb = backoff.get(&b.id.0).map_or("", String::as_str);
+                ka.cmp(kb).then(a.id.cmp(&b.id))
+            });
+
+            for row in pass1_candidates {
+                let snap = close_snaps.get(&row.id);
+                let close_ts = snap.map_or(row.updated_at.as_str(), |s| s.close_ts.as_str());
+                let needs_net = object_needs_network(row);
+                if req.background {
+                    let Some(age) = age_since(close_ts, now_ts) else {
+                        continue;
+                    };
+                    if age < req.config.verify_after.duration
+                        || age > req.config.verify_window.duration
+                    {
+                        continue;
+                    }
+                    if needs_net && is_in_backoff(&backoff, row.id, now_ts) {
+                        continue;
+                    }
+                }
+                if req.forge.cancelled() {
+                    return Err(BrotError::new(
+                        req.forge.signal().unwrap_or(ErrorCode::Interrupted),
+                        "reconcile interrupted",
+                    ));
+                }
+                if req.forge.expired() {
+                    deadline_expired = true;
+                    verify_skipped += 1;
+                    continue;
+                }
+                if matches!(row.type_key.as_str(), "cloud" | "custom") {
+                    verify_skipped += 1;
+                    continue;
+                }
+                if needs_net {
+                    if !network_enabled {
+                        verify_skipped += 1;
+                        continue;
+                    }
+                    if net_used >= max_net {
+                        net_cap_reached = true;
+                        verify_skipped += 1;
+                        continue;
+                    }
+                    net_used += 1;
+                }
+                verify_checked += 1;
+                let probe = if needs_net {
+                    probe_network(row, req.forge, req.git_run)
+                } else {
+                    probe_local(self, row)
+                };
+                if req.forge.cancelled() {
+                    return Err(BrotError::new(
+                        req.forge.signal().unwrap_or(ErrorCode::Interrupted),
+                        "reconcile interrupted",
+                    ));
+                }
+                if req.forge.expired() {
+                    deadline_expired = true;
+                    verify_skipped += 1;
+                    continue;
+                }
+                let observed_clean_action_id = snap.and_then(|s| s.action_id);
+                let prior_needs_validation = snap.and_then(|s| s.prior_needs_validation);
+                match probe {
+                    ProbeOutcome::Absent(reason) => {
+                        if backoff.remove(&row.id.0).is_some() {
+                            backoff_dirty = true;
+                        }
+                        verify_decisions.push(VerifyDecision::Confirm {
+                            row: Box::new(row.clone()),
+                            observed_clean_action_id,
+                            reason,
+                        });
+                    }
+                    ProbeOutcome::Alive => {
+                        if backoff.remove(&row.id.0).is_some() {
+                            backoff_dirty = true;
+                        }
+                        let reason = if row.type_key == "pr" {
+                            "PR is still open on forge".to_owned()
+                        } else if is_remote_branch_row(row) {
+                            "remote branch still exists on remote".to_owned()
+                        } else {
+                            format!("{} still exists locally", row.type_key)
+                        };
+                        verify_decisions.push(VerifyDecision::Reopen {
+                            row: Box::new(row.clone()),
+                            observed_clean_action_id,
+                            prior_needs_validation,
+                            reason,
+                        });
+                    }
+                    ProbeOutcome::Unknown => {
+                        if needs_net {
+                            backoff.insert(row.id.0, now.clone());
+                            backoff_dirty = true;
+                        }
+                        verify_skipped += 1;
+                        verify_decisions.push(VerifyDecision::Skipped);
+                    }
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // Pass 2: Stale-open reconciler (gather outside SQLite tx)
+        // ---------------------------------------------------------------------
+        let mut open_decisions: Vec<OpenDecision> = Vec::new();
+        let mut open_checked = 0usize;
+        let mut open_skipped = 0usize;
+        let mut local_open_checked = 0usize;
+        let mut network_open_checked = 0usize;
+
+        if !req.verify_only {
+            let mut pass2_candidates: Vec<&ObjectRow> = scoped_objects
+                .iter()
+                .filter(|row| is_reconcilable_open(row.status))
+                .collect();
+            pass2_candidates.sort_by(|a, b| {
+                let ka = backoff
+                    .get(&a.id.0)
+                    .map_or(a.status_checked_at.as_str(), String::as_str);
+                let kb = backoff
+                    .get(&b.id.0)
+                    .map_or(b.status_checked_at.as_str(), String::as_str);
+                ka.cmp(kb).then(a.id.cmp(&b.id))
+            });
+
+            for row in pass2_candidates {
+                if let Some(min_age) = req.older_than
+                    && age_since(&row.created_at, now_ts).is_none_or(|a| a < min_age)
+                {
+                    continue;
+                }
+                if matches!(row.type_key.as_str(), "cloud" | "custom") {
+                    open_skipped += 1;
+                    continue;
+                }
+                let needs_net = object_needs_network(row);
+                if req.background {
+                    if needs_net && (!network_pass_due || is_in_backoff(&backoff, row.id, now_ts)) {
+                        continue;
+                    }
+                    if !needs_net && !local_pass_due {
+                        continue;
+                    }
+                    let interval = if needs_net {
+                        req.config.network_interval.duration
+                    } else {
+                        req.config.local_interval.duration
+                    };
+                    if let Some(checked_age) = age_since(&row.status_checked_at, now_ts)
+                        && checked_age < interval
+                    {
+                        continue;
+                    }
+                }
+                if req.forge.cancelled() {
+                    return Err(BrotError::new(
+                        req.forge.signal().unwrap_or(ErrorCode::Interrupted),
+                        "reconcile interrupted",
+                    ));
+                }
+                if req.forge.expired() {
+                    deadline_expired = true;
+                    open_skipped += 1;
+                    continue;
+                }
+                if needs_net {
+                    if !network_enabled {
+                        open_skipped += 1;
+                        continue;
+                    }
+                    if net_used >= max_net {
+                        net_cap_reached = true;
+                        open_skipped += 1;
+                        continue;
+                    }
+                    net_used += 1;
+                    network_open_checked += 1;
+                } else {
+                    local_open_checked += 1;
+                }
+                open_checked += 1;
+                let probe = if needs_net {
+                    probe_network(row, req.forge, req.git_run)
+                } else {
+                    probe_local(self, row)
+                };
+                if req.forge.cancelled() {
+                    return Err(BrotError::new(
+                        req.forge.signal().unwrap_or(ErrorCode::Interrupted),
+                        "reconcile interrupted",
+                    ));
+                }
+                if req.forge.expired() {
+                    deadline_expired = true;
+                    open_skipped += 1;
+                    continue;
+                }
+                match probe {
+                    ProbeOutcome::Absent(reason) => {
+                        if backoff.remove(&row.id.0).is_some() {
+                            backoff_dirty = true;
+                        }
+                        let new_status = if row.type_key == "pr" {
+                            Status::Cleaned
+                        } else {
+                            Status::Gone
+                        };
+                        open_decisions.push(OpenDecision::Reconcile {
+                            row: Box::new(row.clone()),
+                            new_status,
+                            needs_net,
+                            reason,
+                        });
+                    }
+                    ProbeOutcome::Alive => {
+                        if backoff.remove(&row.id.0).is_some() {
+                            backoff_dirty = true;
+                        }
+                        open_decisions.push(OpenDecision::Alive {
+                            id: row.id,
+                            observed_status: row.status,
+                            observed_updated_at: row.updated_at.clone(),
+                            observed_checked_at: row.status_checked_at.clone(),
+                        });
+                    }
+                    ProbeOutcome::Unknown => {
+                        if needs_net {
+                            backoff.insert(row.id.0, now.clone());
+                            backoff_dirty = true;
+                        }
+                        open_skipped += 1;
+                        open_decisions.push(OpenDecision::Skipped);
+                    }
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // Atomic write transaction (or dry-run projection) + Pass 3 SLA report
+        // ---------------------------------------------------------------------
+        let mut verified_closes: Vec<VerifiedClose> = Vec::new();
+        let mut reopened_closes: Vec<ReopenedClose> = Vec::new();
+        let mut reconciled_open: Vec<ReconciledOpen> = Vec::new();
+        let mut open_confirmed_alive = 0usize;
+        let mut alive_ids: BTreeSet<ObjectId> = BTreeSet::new();
+        // Deferred local vanished-item reconciliations executed one-by-one under
+        // `LockName::Object(id)` when advisory locks are available (mirroring `doctor --fix`).
+        let mut deferred_local: Vec<(ObjectRow, Status, String)> = Vec::new();
+
+        if req.dry_run {
+            store::read(self.store, |r| {
+                for dec in &verify_decisions {
+                    match dec {
+                        VerifyDecision::Confirm { row, reason, .. } => {
+                            verified_closes.push(VerifiedClose {
+                                id: row.id,
+                                type_key: row.type_key.clone(),
+                                locator: display_locator(&row.locator_key).to_owned(),
+                                rule: row.close.rule.clone(),
+                                reason: reason.clone(),
+                            });
+                        }
+                        VerifyDecision::Reopen { row, reason, .. } => {
+                            let open_blockers = r
+                                .blockers(Some(row.id))?
+                                .into_iter()
+                                .filter(|b| b.state == BlockerState::Open)
+                                .count();
+                            let rule_label = row.close.rule.as_deref().unwrap_or("hook");
+                            let (restored_status, _) = restored_status_and_reason(
+                                row.close.prior_status,
+                                open_blockers,
+                                rule_label,
+                            );
+                            reopened_closes.push(ReopenedClose {
+                                id: row.id,
+                                type_key: row.type_key.clone(),
+                                locator: display_locator(&row.locator_key).to_owned(),
+                                rule: row.close.rule.clone(),
+                                restored_status,
+                                reason: reason.clone(),
+                            });
+                        }
+                        VerifyDecision::Skipped => {}
+                    }
+                }
+                for dec in &open_decisions {
+                    match dec {
+                        OpenDecision::Reconcile {
+                            row,
+                            new_status,
+                            reason,
+                            ..
+                        } => {
+                            let open_blockers = r
+                                .blockers(Some(row.id))?
+                                .into_iter()
+                                .filter(|b| b.state == BlockerState::Open)
+                                .count();
+                            let bypass = row.status == Status::Keep || open_blockers > 0;
+                            let missed_hook_candidate = matches!(
+                                row.type_key.as_str(),
+                                "file" | "directory" | "worktree" | "branch" | "pr"
+                            );
+                            reconciled_open.push(ReconciledOpen {
+                                id: row.id,
+                                type_key: row.type_key.clone(),
+                                locator: display_locator(&row.locator_key).to_owned(),
+                                prior_status: row.status,
+                                new_status: *new_status,
+                                bypass,
+                                missed_hook_candidate,
+                                reason: reason.clone(),
+                            });
+                        }
+                        OpenDecision::Alive { id, .. } => {
+                            open_confirmed_alive += 1;
+                            alive_ids.insert(*id);
+                        }
+                        OpenDecision::Skipped => {}
+                    }
+                }
+                Ok(())
+            })?;
+        } else {
+            store::write(self.store, |tx| {
+                let actor = super::doctor::observed_actor(tx, caller)?;
+
+                for dec in &verify_decisions {
+                    match dec {
+                        VerifyDecision::Confirm {
+                            row,
+                            observed_clean_action_id,
+                            reason,
+                        } => {
+                            let Some(cur) = tx.object(row.id)? else {
+                                continue;
+                            };
+                            // CAS guard: never apply verification to a superseded close.
+                            if cur.status != Status::Cleaned
+                                || cur.close != row.close
+                                || cur.updated_at != row.updated_at
+                                || latest_clean_hook(tx, &cur)?.action_id
+                                    != *observed_clean_action_id
+                            {
+                                continue;
+                            }
+                            let mut next_close = cur.close.clone();
+                            next_close.verified = Some(CloseVerification::Verified);
+                            tx.set_close_metadata(cur.id, &next_close)?;
+                            tx.set_status(
+                                cur.id,
+                                &StatusUpdate {
+                                    status: Status::Cleaned,
+                                    reason: cur.status_reason.clone(),
+                                    needs_validation: false,
+                                    checked_at: now.clone(),
+                                    now: now.clone(),
+                                },
+                            )?;
+                            self.log(
+                                tx,
+                                actor,
+                                Action::ReconcileVerify,
+                                Some(cur.id),
+                                &json!({
+                                    "rule_code": cur.close.rule,
+                                    "verified": "verified",
+                                    "reason": reason,
+                                }),
+                                &now,
+                            )?;
+                            verified_closes.push(VerifiedClose {
+                                id: cur.id,
+                                type_key: cur.type_key,
+                                locator: display_locator(&cur.locator_key).to_owned(),
+                                rule: cur.close.rule,
+                                reason: reason.clone(),
+                            });
+                        }
+                        VerifyDecision::Reopen {
+                            row,
+                            observed_clean_action_id,
+                            prior_needs_validation,
+                            reason,
+                        } => {
+                            let Some(cur) = tx.object(row.id)? else {
+                                continue;
+                            };
+                            // CAS guard: never reopen a superseded close.
+                            if cur.status != Status::Cleaned
+                                || cur.close != row.close
+                                || cur.updated_at != row.updated_at
+                                || latest_clean_hook(tx, &cur)?.action_id
+                                    != *observed_clean_action_id
+                            {
+                                continue;
+                            }
+                            let open_blockers = tx
+                                .blockers(Some(cur.id))?
+                                .into_iter()
+                                .filter(|b| b.state == BlockerState::Open)
+                                .count();
+                            let rule_label = cur.close.rule.as_deref().unwrap_or("hook");
+                            let (restored_status, restored_reason) = restored_status_and_reason(
+                                cur.close.prior_status,
+                                open_blockers,
+                                rule_label,
+                            );
+                            let needs_validation =
+                                restored_needs_validation(tx, cur.id, *prior_needs_validation)?;
+                            tx.set_status(
+                                cur.id,
+                                &StatusUpdate {
+                                    status: restored_status,
+                                    reason: restored_reason,
+                                    needs_validation,
+                                    checked_at: now.clone(),
+                                    now: now.clone(),
+                                },
+                            )?;
+                            tx.set_close_metadata(cur.id, &CloseMetadata::NONE)?;
+                            self.log(
+                                tx,
+                                actor,
+                                Action::ReconcileReopen,
+                                Some(cur.id),
+                                &json!({
+                                    "false_close": true,
+                                    "rule_code": cur.close.rule,
+                                    "prior_status": cur.close.prior_status.map(Status::as_str),
+                                    "restored_status": restored_status.as_str(),
+                                    "restored_needs_validation": needs_validation,
+                                    "reason": reason,
+                                }),
+                                &now,
+                            )?;
+                            reopened_closes.push(ReopenedClose {
+                                id: cur.id,
+                                type_key: cur.type_key,
+                                locator: display_locator(&cur.locator_key).to_owned(),
+                                rule: cur.close.rule,
+                                restored_status,
+                                reason: reason.clone(),
+                            });
+                        }
+                        VerifyDecision::Skipped => {}
+                    }
+                }
+
+                for dec in &open_decisions {
+                    match dec {
+                        OpenDecision::Reconcile {
+                            row,
+                            new_status,
+                            needs_net,
+                            reason,
+                        } => {
+                            if !needs_net && req.locks.is_some() {
+                                deferred_local.push((
+                                    row.as_ref().clone(),
+                                    *new_status,
+                                    reason.clone(),
+                                ));
+                                continue;
+                            }
+                            if let Some(rec) = self.apply_open_reconcile_in_tx(
+                                tx,
+                                actor,
+                                row,
+                                *new_status,
+                                reason,
+                                &now,
+                            )? {
+                                reconciled_open.push(rec);
+                            }
+                        }
+                        OpenDecision::Alive {
+                            id,
+                            observed_status,
+                            observed_updated_at,
+                            observed_checked_at,
+                        } => {
+                            // CAS guard: never overwrite newer status/timestamps.
+                            if let Some(cur) = tx.object(*id)?
+                                && cur.status == *observed_status
+                                && cur.updated_at == *observed_updated_at
+                                && cur.status_checked_at == *observed_checked_at
+                                && is_reconcilable_open(cur.status)
+                            {
+                                tx.set_status(
+                                    cur.id,
+                                    &StatusUpdate {
+                                        status: cur.status,
+                                        reason: cur.status_reason,
+                                        needs_validation: cur.needs_validation,
+                                        checked_at: now.clone(),
+                                        now: cur.updated_at,
+                                    },
+                                )?;
+                                open_confirmed_alive += 1;
+                                alive_ids.insert(cur.id);
+                            }
+                        }
+                        OpenDecision::Skipped => {}
+                    }
+                }
+
+                if backoff_dirty {
+                    save_backoff(tx, &backoff, now_ts)?;
+                }
+
+                // Update background cadence throttle stamps when the pass finished cleanly.
+                if !deadline_expired
+                    && !req.verify_only
+                    && req.older_than.is_none()
+                    && req.scope == Scope::All
+                {
+                    if local_pass_due && (!req.background || local_open_checked > 0) {
+                        tx.meta_set(META_LAST_LOCAL_AT, &now)?;
+                    }
+                    if network_pass_due
+                        && !net_cap_reached
+                        && (!req.background || network_open_checked > 0)
+                    {
+                        tx.meta_set(META_LAST_NETWORK_AT, &now)?;
+                    }
+                }
+                Ok(())
+            })?;
+
+            // Apply deferred local vanished-item updates one object lock at a time,
+            // re-verifying local absence under the lock so concurrent cleans or
+            // re-registrations are never overwritten.
+            if let Some(locks) = req.locks {
+                for (row, new_status, reason) in deferred_local {
+                    let Ok(Some(_guard)) =
+                        locks.try_lock(LockName::Object(row.id), LockMode::Exclusive)
+                    else {
+                        open_skipped += 1;
+                        continue;
+                    };
+                    if !matches!(probe_local(self, &row), ProbeOutcome::Absent(_)) {
+                        continue;
+                    }
+                    if let Some(rec) = store::write(self.store, |tx| {
+                        let actor = super::doctor::observed_actor(tx, caller)?;
+                        self.apply_open_reconcile_in_tx(tx, actor, &row, new_status, &reason, &now)
+                    })? {
+                        reconciled_open.push(rec);
+                    }
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // Pass 3: SLA & Drift Summary (read post-update state or dry-run projection)
+        // ---------------------------------------------------------------------
+        let mut within_sla = 0usize;
+        let mut past_sla = 0usize;
+        let mut sla_items: Vec<SlaItem> = Vec::new();
+        let mut unverified_closes_remaining = 0usize;
+        let mut bypasses_total = 0usize;
+
+        let post_objects: Vec<ObjectRow> = if req.dry_run {
+            // Project dry-run changes (including `status_checked_at`) so Pass 3
+            // matches applied JSON accurately.
+            let closed_ids: BTreeSet<ObjectId> = reconciled_open.iter().map(|x| x.id).collect();
+            let verified_ids: BTreeSet<ObjectId> = verified_closes.iter().map(|x| x.id).collect();
+            let reopened_map: BTreeMap<ObjectId, Status> = reopened_closes
+                .iter()
+                .map(|x| (x.id, x.restored_status))
+                .collect();
+            scoped_objects
+                .into_iter()
+                .map(|mut o| {
+                    if let Some(&st) = reopened_map.get(&o.id) {
+                        o.status = st;
+                        o.close = CloseMetadata::NONE;
+                        o.status_checked_at.clone_from(&now);
+                    } else if verified_ids.contains(&o.id) {
+                        o.close.verified = Some(CloseVerification::Verified);
+                        o.status_checked_at.clone_from(&now);
+                    } else if closed_ids.contains(&o.id)
+                        && let Some(rec) = reconciled_open.iter().find(|r| r.id == o.id)
+                    {
+                        o.status = rec.new_status;
+                        o.close.bypass = rec.bypass;
+                        o.status_checked_at.clone_from(&now);
+                    } else if alive_ids.contains(&o.id) {
+                        o.status_checked_at.clone_from(&now);
+                    }
+                    o
+                })
+                .collect()
+        } else {
+            store::read(self.store, |r| Self::scoped_objects(r, caller, req.scope))?
+        };
+
+        for o in &post_objects {
+            if o.close.bypass {
+                bypasses_total += 1;
+            }
+            if o.status == Status::Cleaned
+                && o.close.verified == Some(CloseVerification::Unverified)
+            {
+                unverified_closes_remaining += 1;
+            }
+            if !is_reconcilable_open(o.status) {
+                continue;
+            }
+            let age = age_since(&o.created_at, now_ts).unwrap_or(jiff::SignedDuration::ZERO);
+            if let Some(min_age) = req.older_than
+                && age < min_age
+            {
+                continue;
+            }
+            let eff_sla = req
+                .config
+                .effective_sla(&o.type_key, is_remote_branch_row(o));
+            let is_past = eff_sla
+                .and_then(|s| s.duration)
+                .is_some_and(|limit| age >= limit);
+            if is_past {
+                past_sla += 1;
+            } else {
+                within_sla += 1;
+            }
+            let include_item = if req.past_sla_only {
+                is_past
+            } else if req.older_than.is_some() {
+                true
+            } else {
+                is_past
+            };
+            if include_item {
+                sla_items.push(SlaItem {
+                    id: o.id,
+                    type_key: o.type_key.clone(),
+                    locator: display_locator(&o.locator_key).to_owned(),
+                    status: o.status,
+                    orphaned: o.orphaned,
+                    created_at: o.created_at.clone(),
+                    status_checked_at: o.status_checked_at.clone(),
+                    age_seconds: age.as_secs().max(0),
+                    sla: eff_sla.map(|s| s.text.clone()),
+                    past_sla: is_past,
+                });
+            }
+        }
+        // Sort oldest first so the worst SLA offenders appear at the top.
+        sla_items.sort_by(|a, b| b.age_seconds.cmp(&a.age_seconds).then(a.id.cmp(&b.id)));
+
+        Ok(ReconcileReport {
+            dry_run: req.dry_run,
+            network_enabled,
+            network_checks_used: net_used,
+            network_cap_reached: net_cap_reached,
+            deadline_expired,
+            verify_checked,
+            verified_closes,
+            reopened_closes,
+            verify_skipped,
+            open_checked,
+            reconciled_open,
+            open_confirmed_alive,
+            open_skipped,
+            within_sla,
+            past_sla,
+            sla_items,
+            unverified_closes_remaining,
+            bypasses_total,
+        })
+    }
+
+    fn apply_open_reconcile_in_tx(
+        &self,
+        tx: &mut dyn crate::store::StoreTx,
+        actor: super::Actor,
+        observed: &ObjectRow,
+        new_status: Status,
+        reason: &str,
+        now: &str,
+    ) -> Result<Option<ReconciledOpen>, BrotError> {
+        let Some(cur) = tx.object(observed.id)? else {
+            return Ok(None);
+        };
+        // CAS guard: skip if the object was updated/re-registered while probes ran.
+        if cur.status != observed.status
+            || cur.updated_at != observed.updated_at
+            || cur.status_checked_at != observed.status_checked_at
+            || !is_reconcilable_open(cur.status)
+        {
+            return Ok(None);
+        }
+        let prior = cur.status;
+        let open_blockers = tx
+            .blockers(Some(cur.id))?
+            .into_iter()
+            .filter(|b| b.state == BlockerState::Open)
+            .count();
+        let bypass = prior == Status::Keep || open_blockers > 0;
+        let missed_hook_candidate = matches!(
+            cur.type_key.as_str(),
+            "file" | "directory" | "worktree" | "branch" | "pr"
+        );
+        let status_reason = if bypass {
+            format!("reconciled: {reason}; bypassed {}", prior.as_str())
+        } else {
+            format!("reconciled: {reason}")
+        };
+        tx.set_status(
+            cur.id,
+            &StatusUpdate {
+                status: new_status,
+                reason: status_reason,
+                needs_validation: false,
+                checked_at: now.to_owned(),
+                now: now.to_owned(),
+            },
+        )?;
+        tx.set_close_metadata(
+            cur.id,
+            &CloseMetadata {
+                verified: Some(CloseVerification::Verified),
+                rule: None,
+                prior_status: Some(prior),
+                bypass,
+            },
+        )?;
+        self.log(
+            tx,
+            actor,
+            Action::Reconcile,
+            Some(cur.id),
+            &json!({
+                "direction": "open-to-closed",
+                "prior_status": prior.as_str(),
+                "new_status": new_status.as_str(),
+                "bypass": bypass,
+                "open_blockers": open_blockers,
+                "missed_hook_candidate": missed_hook_candidate,
+                "reason": reason,
+            }),
+            now,
+        )?;
+        Ok(Some(ReconciledOpen {
+            id: cur.id,
+            type_key: cur.type_key,
+            locator: display_locator(&cur.locator_key).to_owned(),
+            prior_status: prior,
+            new_status,
+            bypass,
+            missed_hook_candidate,
+            reason: reason.to_owned(),
+        }))
+    }
+}
+
+fn restored_status_and_reason(
+    prior: Option<Status>,
+    open_blockers: usize,
+    rule_label: &str,
+) -> (Status, String) {
+    let reopen_reason = format!("reopened: auto-close ({rule_label}) did not hold");
+    if prior == Some(Status::Keep) {
+        return (Status::Keep, reopen_reason);
+    }
+    let requested = match prior {
+        Some(Status::Ready) => Status::Ready,
+        _ => Status::Active,
+    };
+    derive_status(&StatusFacts {
+        current: Status::Active,
+        current_reason: &reopen_reason,
+        requested: Some(requested),
+        requested_reason: &reopen_reason,
+        open_blockers,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fakes::{FakeForge, FakeFs, FakeGit, FakeGitRun, FixedClock};
+    use crate::model::{BlockerKind, Harness, NewBlocker, NewObject, Source, StartSource};
+    use crate::ports::{GitEnd, GitOutput, Ports};
+    use crate::service::HostFacts;
+    use crate::store::InMemoryStore;
+    use crate::types::builtin_registry;
+
+    fn test_host() -> HostFacts {
+        HostFacts {
+            hostname: "host-a".to_owned(),
+            os_user: "dev".to_owned(),
+            brot_version: "0.11.0".to_owned(),
+        }
+    }
+
+    fn caller() -> Caller {
+        Caller {
+            session: None,
+            source: Source::Human,
+        }
+    }
+
+    #[test]
+    fn pass1_verifies_confirmed_pr_once_and_reopens_false_close_preserving_keep_or_blockers() {
+        let store = InMemoryStore::new();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let forge = FakeForge::new();
+        let now_str = "2026-12-19T12:00:00Z";
+        let closed_at = "2026-12-19T11:50:00Z"; // 10m ago (inside 1m..24h window)
+        let too_fresh = "2026-12-19T11:59:45Z"; // 15s ago (inside verify-after settle delay)
+        let clock = FixedClock::new(now_str.parse().unwrap());
+        let host = test_host();
+        let types = builtin_registry();
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+
+        let merged_url = "https://github.com/acme/web-app/pull/10";
+        let open_url = "https://github.com/acme/web-app/pull/11";
+        let fresh_url = "https://github.com/acme/web-app/pull/12";
+        forge.pr(merged_url, PrState::Merged);
+        forge.pr(open_url, PrState::Open);
+        forge.pr(fresh_url, PrState::Merged);
+
+        let (id_merged, id_open, id_fresh) = store::write(&store, |tx| {
+            let sid = tx.insert_session(Harness::Codex, "s1", StartSource::Startup, closed_at)?;
+            let mut insert_pr = |url: &str, ts: &str, prior: Status, bypass: bool| {
+                let id = tx.insert_object(&NewObject {
+                    type_key: "pr".to_owned(),
+                    subtype: None,
+                    locator_key: format!("pr:{url}"),
+                    locator_json: json!({ "url": url }).to_string(),
+                    status: Status::Cleaned,
+                    needs_validation: false,
+                    status_reason: "auto-closed by hook (X202)".to_owned(),
+                    now: ts.to_owned(),
+                })?;
+                tx.insert_registration(id, Some(sid), Source::Hook, "hook:codex:gh-pr-create", ts)?;
+                tx.set_close_metadata(
+                    id,
+                    &CloseMetadata {
+                        verified: Some(CloseVerification::Unverified),
+                        rule: Some("X202".to_owned()),
+                        prior_status: Some(prior),
+                        bypass,
+                    },
+                )?;
+                Ok::<_, BrotError>(id)
+            };
+            let a = insert_pr(merged_url, closed_at, Status::Active, false)?;
+            let b = insert_pr(open_url, closed_at, Status::Keep, true)?;
+            let c = insert_pr(fresh_url, too_fresh, Status::Active, false)?;
+            Ok((a, b, c))
+        })
+        .unwrap();
+
+        let cfg = ReconcileConfig::default();
+
+        // Background Pass 1 checks merged + open, defers too_fresh (<1m settle delay).
+        let rep = svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: false,
+                    network_override: None,
+                    verify_only: true,
+                    open_only: false,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: true,
+                    config: &cfg,
+                    forge: &forge,
+                    git_run: None,
+                    locks: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(rep.verify_checked, 2);
+        assert_eq!(rep.verified_closes.len(), 1);
+        assert_eq!(rep.verified_closes[0].id, id_merged);
+        assert_eq!(rep.reopened_closes.len(), 1);
+        assert_eq!(rep.reopened_closes[0].id, id_open);
+        assert_eq!(rep.reopened_closes[0].restored_status, Status::Keep);
+        assert_eq!(rep.unverified_closes_remaining, 1);
+
+        // Verify persisted DB state: `id_merged` is verified forever, `id_open` is restored to `Keep`.
+        store::read(&store, |r| {
+            let m = r.object(id_merged)?.unwrap();
+            assert_eq!(m.status, Status::Cleaned);
+            assert_eq!(m.close.verified, Some(CloseVerification::Verified));
+
+            let o = r.object(id_open)?.unwrap();
+            assert_eq!(o.status, Status::Keep);
+            assert!(o.close.is_empty());
+            let actions = r.actions(Some(id_open))?;
+            assert!(actions.iter().any(|a| a.action == Action::ReconcileReopen));
+
+            let f = r.object(id_fresh)?.unwrap();
+            assert_eq!(f.close.verified, Some(CloseVerification::Unverified));
+            Ok(())
+        })
+        .unwrap();
+
+        // Second background run never re-checks `id_merged`!
+        let rep2 = svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: false,
+                    network_override: None,
+                    verify_only: true,
+                    open_only: false,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: true,
+                    config: &cfg,
+                    forge: &forge,
+                    git_run: None,
+                    locks: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(rep2.verify_checked, 0);
+        assert_eq!(rep2.network_checks_used, 0);
+    }
+
+    #[test]
+    fn pass2_and_pass3_reconcile_vanished_items_respect_cap_and_report_per_type_slas() {
+        let store = InMemoryStore::new();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let forge = FakeForge::new();
+        let git_run = FakeGitRun::new();
+
+        let now_str = "2026-12-19T12:00:00Z";
+        let old_ts = "2026-11-20T12:00:00Z"; // 29d old (past 14d global & 7d PR SLA)
+        let mid_ts = "2026-12-10T12:00:00Z"; // 9d old (past 7d PR SLA, within 14d global)
+        let clock = FixedClock::new(now_str.parse().unwrap());
+        let host = test_host();
+        let types = builtin_registry();
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+
+        let alive_file = PathBuf::from("/Users/dev/outside/alive.txt");
+        let gone_file = PathBuf::from("/Users/dev/outside/vanished.txt");
+        let open_pr = "https://github.com/acme/web-app/pull/55";
+        let merged_pr = "https://github.com/acme/web-app/pull/56";
+        fs.file(&alive_file);
+        forge.pr(open_pr, PrState::Open);
+        forge.pr(merged_pr, PrState::Merged);
+
+        // Configure remote-branch probe returning absent.
+        git_run.on(
+            &["remote"],
+            GitOutput {
+                end: GitEnd::Exit(0),
+                stdout: b"https://github.com/acme/web-app.git\n".to_vec(),
+                stderr: Vec::new(),
+            },
+        );
+        git_run.on(
+            &["ls-remote"],
+            GitOutput {
+                end: GitEnd::Exit(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            },
+        );
+
+        let (id_alive, id_gone, id_open_pr, id_merged_pr, id_remote_br) = store::write(&store, |tx| {
+            let a = tx.insert_object(&NewObject {
+                type_key: "file".to_owned(),
+                subtype: None,
+                locator_key: format!("file:{}", alive_file.display()),
+                locator_json: json!({ "path": alive_file.display().to_string() }).to_string(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "registered".to_owned(),
+                now: old_ts.to_owned(),
+            })?;
+            let g = tx.insert_object(&NewObject {
+                type_key: "file".to_owned(),
+                subtype: None,
+                locator_key: format!("file:{}", gone_file.display()),
+                locator_json: json!({ "path": gone_file.display().to_string() }).to_string(),
+                status: Status::Blocked,
+                needs_validation: false,
+                status_reason: "blocked".to_owned(),
+                now: old_ts.to_owned(),
+            })?;
+            tx.insert_blocker(
+                g,
+                &NewBlocker {
+                    kind: BlockerKind::Agent,
+                    condition: None,
+                    reference: None,
+                    text: Some("hold".to_owned()),
+                },
+                None,
+                old_ts,
+            )?;
+            let p1 = tx.insert_object(&NewObject {
+                type_key: "pr".to_owned(),
+                subtype: None,
+                locator_key: format!("pr:{open_pr}"),
+                locator_json: json!({ "url": open_pr }).to_string(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "registered".to_owned(),
+                now: mid_ts.to_owned(),
+            })?;
+            let p2 = tx.insert_object(&NewObject {
+                type_key: "pr".to_owned(),
+                subtype: None,
+                locator_key: format!("pr:{merged_pr}"),
+                locator_json: json!({ "url": merged_pr }).to_string(),
+                status: Status::Keep,
+                needs_validation: false,
+                status_reason: "keep".to_owned(),
+                now: mid_ts.to_owned(),
+            })?;
+            let rb = tx.insert_object(&NewObject {
+                type_key: "branch".to_owned(),
+                subtype: None,
+                locator_key: "branch:/repo/.git#refs/heads/feat/old@origin=https://github.com/acme/web-app.git".to_owned(),
+                locator_json: json!({
+                    "repo": "/repo/.git",
+                    "ref": "refs/heads/feat/old",
+                    "remote": "origin",
+                    "url": "https://github.com/acme/web-app.git"
+                })
+                .to_string(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "registered".to_owned(),
+                now: old_ts.to_owned(),
+            })?;
+            Ok((a, g, p1, p2, rb))
+        })
+        .unwrap();
+
+        let mut cfg = ReconcileConfig::default();
+        cfg.sla_by_type.insert(
+            "pr".to_owned(),
+            crate::config::SlaDuration::parse("7d").unwrap(),
+        );
+
+        // Dry-run previews everything without mutating SQLite.
+        let dry = svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: true,
+                    network_override: Some(true),
+                    verify_only: false,
+                    open_only: false,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: false,
+                    config: &cfg,
+                    forge: &forge,
+                    git_run: Some(&git_run),
+                    locks: None,
+                },
+            )
+            .unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.reconciled_open.len(), 3);
+        assert_eq!(dry.open_confirmed_alive, 2);
+        assert_eq!(dry.past_sla, 2); // alive_file (29d > 14d) + open_pr (9d > 7d)!
+        store::read(&store, |r| {
+            assert_eq!(r.object(id_gone)?.unwrap().status, Status::Blocked);
+            assert_eq!(r.object(id_merged_pr)?.unwrap().status, Status::Keep);
+            assert!(r.meta_get(META_LAST_LOCAL_AT)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+
+        // Real run commits reconciliation, bypass flags, and meta throttle stamps.
+        let real = svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: false,
+                    network_override: Some(true),
+                    verify_only: false,
+                    open_only: false,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: false,
+                    config: &cfg,
+                    forge: &forge,
+                    git_run: Some(&git_run),
+                    locks: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(real.reconciled_open.len(), 3);
+        assert_eq!(real.past_sla, 2);
+        assert_eq!(real.bypasses_total, 2); // gone blocked file + merged keep PR
+
+        store::read(&store, |r| {
+            let alive = r.object(id_alive)?.unwrap();
+            assert_eq!(alive.status, Status::Active);
+            assert!(
+                alive.status_checked_at.starts_with("2026-12-19T12:00:00."),
+                "{}",
+                alive.status_checked_at
+            );
+            let g = r.object(id_gone)?.unwrap();
+            assert_eq!(g.status, Status::Gone);
+            assert!(g.close.bypass);
+            assert_eq!(g.close.prior_status, Some(Status::Blocked));
+            let m = r.object(id_merged_pr)?.unwrap();
+            assert_eq!(m.status, Status::Cleaned);
+            assert!(m.close.bypass);
+            assert_eq!(m.close.prior_status, Some(Status::Keep));
+            assert_eq!(r.object(id_remote_br)?.unwrap().status, Status::Gone);
+            assert_eq!(r.object(id_open_pr)?.unwrap().status, Status::Active);
+            assert!(
+                r.meta_get(META_LAST_LOCAL_AT)?
+                    .is_some_and(|s| s.starts_with("2026-12-19T12:00:00."))
+            );
+            assert!(
+                r.meta_get(META_LAST_NETWORK_AT)?
+                    .is_some_and(|s| s.starts_with("2026-12-19T12:00:00."))
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        // Fast summary now reports `local_due = false` and `network_due = false` right after run!
+        let sum = svc.reconcile_summary(&cfg).unwrap();
+        assert!(!sum.local_due);
+        assert!(!sum.network_due);
+        assert_eq!(sum.past_sla, 2);
+        assert_eq!(sum.bypasses, 2);
+
+        // `evaluate_auto_reconcile` honors `Background`, `Notify`, `Off`, and `quiet`/`stderr_tty`.
+        let mut full_cfg = crate::config::Config {
+            reconcile: cfg.clone(),
+            ..crate::config::Config::default()
+        };
+        full_cfg.reconcile.mode = crate::config::ReconcileMode::Notify;
+        let opts = AutoReconcileEvalOptions {
+            allow_background: true,
+            allow_notify: true,
+            quiet: false,
+            stderr_tty: true,
+        };
+        match evaluate_auto_reconcile(&store, &clock, &full_cfg, opts) {
+            AutoReconcileAction::Notify(line) => {
+                assert!(line.contains("2 open objects past SLA"), "{line}");
+            }
+            other => panic!("expected Notify, got {other:?}"),
+        }
+        assert_eq!(
+            evaluate_auto_reconcile(
+                &store,
+                &clock,
+                &full_cfg,
+                AutoReconcileEvalOptions {
+                    quiet: true,
+                    ..opts
+                }
+            ),
+            AutoReconcileAction::None
+        );
+        full_cfg.reconcile.mode = crate::config::ReconcileMode::Off;
+        assert_eq!(
+            evaluate_auto_reconcile(&store, &clock, &full_cfg, opts),
+            AutoReconcileAction::None
+        );
+    }
+
+    #[test]
+    fn max_network_checks_caps_probes_without_stamping_network_throttle() {
+        let store = InMemoryStore::new();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let forge = FakeForge::new();
+        let now_str = "2026-12-19T12:00:00Z";
+        let old_ts = "2026-11-01T12:00:00Z";
+        let clock = FixedClock::new(now_str.parse().unwrap());
+        let host = test_host();
+        let types = builtin_registry();
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+
+        for n in 1..=3 {
+            let url = format!("https://github.com/acme/web-app/pull/{n}");
+            forge.pr(&url, PrState::Merged);
+            store::write(&store, |tx| {
+                tx.insert_object(&NewObject {
+                    type_key: "pr".to_owned(),
+                    subtype: None,
+                    locator_key: format!("pr:{url}"),
+                    locator_json: json!({ "url": url }).to_string(),
+                    status: Status::Active,
+                    needs_validation: false,
+                    status_reason: "registered".to_owned(),
+                    now: old_ts.to_owned(),
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        let cfg = ReconcileConfig {
+            max_network_checks: 2,
+            ..ReconcileConfig::default()
+        };
+        let rep = svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: false,
+                    network_override: Some(true),
+                    verify_only: false,
+                    open_only: false,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: false,
+                    config: &cfg,
+                    forge: &forge,
+                    git_run: None,
+                    locks: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(rep.network_checks_used, 2);
+        assert!(rep.network_cap_reached);
+        assert_eq!(rep.reconciled_open.len(), 2);
+        assert_eq!(rep.open_skipped, 1);
+        store::read(&store, |r| {
+            assert!(
+                r.meta_get(META_LAST_NETWORK_AT)?.is_none(),
+                "capped run must not stamp network throttle so remaining items get checked later"
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn false_close_reopen_restores_needs_validation_and_blocked_reason_and_ignores_notes_for_window()
+     {
+        let store = InMemoryStore::new();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let forge = FakeForge::new();
+        let now_str = "2026-12-19T12:00:00Z";
+        let clock = FixedClock::new(now_str.parse().unwrap());
+        let host = test_host();
+        let types = builtin_registry();
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+
+        let url_reopen = "https://github.com/acme/web-app/pull/201";
+        let url_expired_with_note = "https://github.com/acme/web-app/pull/202";
+        forge.pr(url_reopen, PrState::Open);
+        forge.pr(url_expired_with_note, PrState::Open);
+
+        let (id_reopen, id_note) = store::write(&store, |tx| {
+            let sid = tx.insert_session(
+                Harness::ClaudeCode,
+                "s-val",
+                StartSource::Startup,
+                "2026-12-19T10:00:00Z",
+            )?;
+            // 1. Hook-registered PR (`needs_validation = true`) with open blocker, auto-closed `X202`.
+            let id1 = tx.insert_object(&NewObject {
+                type_key: "pr".to_owned(),
+                subtype: None,
+                locator_key: format!("pr:{url_reopen}"),
+                locator_json: json!({ "url": url_reopen }).to_string(),
+                status: Status::Blocked,
+                needs_validation: true,
+                status_reason: "1 open blocker".to_owned(),
+                now: "2026-12-19T10:00:00Z".to_owned(),
+            })?;
+            tx.insert_registration(
+                id1,
+                Some(sid),
+                Source::Hook,
+                "hook:gh-pr",
+                "2026-12-19T10:00:00Z",
+            )?;
+            tx.insert_blocker(
+                id1,
+                &NewBlocker {
+                    kind: BlockerKind::Agent,
+                    condition: None,
+                    reference: None,
+                    text: Some("wait for QA".to_owned()),
+                },
+                Some(sid),
+                "2026-12-19T10:00:00Z",
+            )?;
+            tx.set_status(
+                id1,
+                &StatusUpdate {
+                    status: Status::Cleaned,
+                    reason: "auto-closed by hook (X202)".to_owned(),
+                    needs_validation: false,
+                    checked_at: "2026-12-19T11:30:00Z".to_owned(),
+                    now: "2026-12-19T11:30:00Z".to_owned(),
+                },
+            )?;
+            tx.set_close_metadata(
+                id1,
+                &CloseMetadata {
+                    verified: Some(CloseVerification::Unverified),
+                    rule: Some("X202".to_owned()),
+                    prior_status: Some(Status::Blocked),
+                    bypass: true,
+                },
+            )?;
+            svc.log(
+                tx,
+                super::super::Actor {
+                    session: Some((sid, Harness::ClaudeCode)),
+                    source: Source::Hook,
+                },
+                Action::CleanHook,
+                Some(id1),
+                &json!({ "rule_code": "X202", "prior_needs_validation": true }),
+                "2026-12-19T11:30:00Z",
+            )?;
+
+            // 2. Old unverified close (48h ago, outside 24h window) whose `updated_at` was
+            //    bumped recently by a note: must NOT become due again in background mode.
+            let id2 = tx.insert_object(&NewObject {
+                type_key: "pr".to_owned(),
+                subtype: None,
+                locator_key: format!("pr:{url_expired_with_note}"),
+                locator_json: json!({ "url": url_expired_with_note }).to_string(),
+                status: Status::Cleaned,
+                needs_validation: false,
+                status_reason: "auto-closed by hook (X201)".to_owned(),
+                now: "2026-12-17T10:00:00Z".to_owned(),
+            })?;
+            tx.set_close_metadata(
+                id2,
+                &CloseMetadata {
+                    verified: Some(CloseVerification::Unverified),
+                    rule: Some("X201".to_owned()),
+                    prior_status: Some(Status::Active),
+                    bypass: false,
+                },
+            )?;
+            svc.log(
+                tx,
+                super::super::Actor {
+                    session: Some((sid, Harness::ClaudeCode)),
+                    source: Source::Hook,
+                },
+                Action::CleanHook,
+                Some(id2),
+                &json!({ "rule_code": "X201", "prior_needs_validation": false }),
+                "2026-12-17T10:00:00Z",
+            )?;
+            // Simulate a recent note bumping `updated_at` to 5 minutes ago.
+            tx.set_status(
+                id2,
+                &StatusUpdate {
+                    status: Status::Cleaned,
+                    reason: "auto-closed by hook (X201)".to_owned(),
+                    needs_validation: false,
+                    checked_at: "2026-12-17T10:00:00Z".to_owned(),
+                    now: "2026-12-19T11:55:00Z".to_owned(),
+                },
+            )?;
+            Ok((id1, id2))
+        })
+        .unwrap();
+
+        let cfg = ReconcileConfig::default();
+        let sum = svc.reconcile_summary(&cfg).unwrap();
+        assert_eq!(sum.unverified_closes, 2);
+        assert_eq!(
+            sum.due_unverified_closes, 1,
+            "note bump must not re-open expired verify-window"
+        );
+
+        let rep = svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: false,
+                    network_override: Some(true),
+                    verify_only: true,
+                    open_only: false,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: true,
+                    config: &cfg,
+                    forge: &forge,
+                    git_run: None,
+                    locks: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(rep.reopened_closes.len(), 1);
+        assert_eq!(rep.reopened_closes[0].id, id_reopen);
+
+        store::read(&store, |r| {
+            let o1 = r.object(id_reopen)?.unwrap();
+            assert_eq!(o1.status, Status::Blocked);
+            assert!(
+                o1.needs_validation,
+                "false-close reopen must restore mandatory needs_validation"
+            );
+            assert_eq!(
+                o1.status_reason, "1 open blocker",
+                "blocked status reason must follow derive_status"
+            );
+            let o2 = r.object(id_note)?.unwrap();
+            assert_eq!(o2.status, Status::Cleaned);
+            assert_eq!(o2.close.verified, Some(CloseVerification::Unverified));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn local_branch_with_at_sign_and_unreachable_pr_backoff_prevent_misclassification_and_starvation()
+     {
+        let store = InMemoryStore::new();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let forge = FakeForge::new();
+        let now_str = "2026-12-19T12:00:00Z";
+        let old_ts = "2026-11-01T12:00:00Z";
+        let clock = FixedClock::new(now_str.parse().unwrap());
+        let host = test_host();
+        let types = builtin_registry();
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+
+        // 1. Local branch whose name contains `@` must NOT be classified as a remote branch.
+        let local_at_id = store::write(&store, |tx| {
+            tx.insert_object(&NewObject {
+                type_key: "branch".to_owned(),
+                subtype: None,
+                locator_key: "branch:/Users/dev/repo#refs/heads/feature@v2".to_owned(),
+                locator_json: json!({
+                    "repo": "/Users/dev/repo",
+                    "ref": "refs/heads/feature@v2"
+                })
+                .to_string(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "registered".to_owned(),
+                now: old_ts.to_owned(),
+            })
+        })
+        .unwrap();
+        store::read(&store, |r| {
+            let row = r.object(local_at_id)?.unwrap();
+            assert!(!is_remote_branch_row(&row));
+            assert!(!object_needs_network(&row));
+            Ok(())
+        })
+        .unwrap();
+
+        // 2. Lowest-ID PR is unreachable (`Err`); second PR is merged. With `max_network_checks = 1`,
+        //    run 1 backs off PR 1 and suppresses background re-spawn for PR 1; run 2 rotates to PR 2!
+        let url_bad = "https://github.com/acme/web-app/pull/301";
+        let url_ok = "https://github.com/acme/web-app/pull/302";
+        // `FakeForge` returns Err for unknown PRs (`url_bad` not registered); register `url_ok` as Merged.
+        forge.pr(url_ok, PrState::Merged);
+        let (bad_id, ok_id) = store::write(&store, |tx| {
+            let id1 = tx.insert_object(&NewObject {
+                type_key: "pr".to_owned(),
+                subtype: None,
+                locator_key: format!("pr:{url_bad}"),
+                locator_json: json!({ "url": url_bad }).to_string(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "registered".to_owned(),
+                now: old_ts.to_owned(),
+            })?;
+            let id2 = tx.insert_object(&NewObject {
+                type_key: "pr".to_owned(),
+                subtype: None,
+                locator_key: format!("pr:{url_ok}"),
+                locator_json: json!({ "url": url_ok }).to_string(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "registered".to_owned(),
+                now: old_ts.to_owned(),
+            })?;
+            Ok((id1, id2))
+        })
+        .unwrap();
+
+        let cfg = ReconcileConfig {
+            max_network_checks: 1,
+            ..ReconcileConfig::default()
+        };
+        let r1 = svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: false,
+                    network_override: Some(true),
+                    verify_only: false,
+                    open_only: true,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: false,
+                    config: &cfg,
+                    forge: &forge,
+                    git_run: None,
+                    locks: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(r1.network_checks_used, 1);
+        assert!(r1.network_cap_reached);
+        assert!(r1.reconciled_open.is_empty());
+
+        // Run 2 rotates past backed-off `bad_id` and reconciles `ok_id`!
+        let r2 = svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: false,
+                    network_override: Some(true),
+                    verify_only: false,
+                    open_only: true,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: false,
+                    config: &cfg,
+                    forge: &forge,
+                    git_run: None,
+                    locks: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(r2.reconciled_open.len(), 1);
+        assert_eq!(r2.reconciled_open[0].id, ok_id);
+        // Now only `bad_id` remains open and it is in backoff, so `network_due` is false (no spawn storm).
+        let sum = svc.reconcile_summary(&cfg).unwrap();
+        assert!(
+            !sum.network_due,
+            "backed-off PR must not trigger spawn loop"
+        );
+        let _ = bad_id;
+    }
+
+    #[test]
+    fn cas_guards_skip_stale_pass1_and_pass2_observations_after_concurrent_mutations() {
+        struct RacingForge<'a> {
+            store: &'a InMemoryStore,
+            fs: &'a FakeFs,
+            file_id: ObjectId,
+            pr_id: ObjectId,
+            file_path: PathBuf,
+            fired: std::sync::atomic::AtomicBool,
+        }
+        impl ForgePort for RacingForge<'_> {
+            fn pr_state(&self, _url: &str) -> std::io::Result<PrState> {
+                if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    // Simulate concurrent recreation + re-registration of `file_id`,
+                    // AND a newer re-close of `pr_id` while the forge query is in flight!
+                    self.fs.file(&self.file_path);
+                    store::write(self.store, |tx| {
+                        tx.set_status(
+                            self.file_id,
+                            &StatusUpdate {
+                                status: Status::Active,
+                                reason: "re-registered".to_owned(),
+                                needs_validation: false,
+                                checked_at: "2026-12-19T12:00:05Z".to_owned(),
+                                now: "2026-12-19T12:00:05Z".to_owned(),
+                            },
+                        )?;
+                        tx.set_status(
+                            self.pr_id,
+                            &StatusUpdate {
+                                status: Status::Cleaned,
+                                reason: "auto-closed by hook (X202) second close".to_owned(),
+                                needs_validation: false,
+                                checked_at: "2026-12-19T12:00:05Z".to_owned(),
+                                now: "2026-12-19T12:00:05Z".to_owned(),
+                            },
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                // Return Open for the first (now-stale) PR probe!
+                Ok(PrState::Open)
+            }
+        }
+
+        let store = InMemoryStore::new();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let locks = crate::fakes::FakeLocks::new();
+        let now_str = "2026-12-19T12:00:00Z";
+        let old_ts = "2026-11-01T12:00:00Z";
+        let clock = FixedClock::new(now_str.parse().unwrap());
+        let host = test_host();
+        let types = builtin_registry();
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+
+        let file_path = PathBuf::from("/Users/dev/outside/raced.txt");
+        let pr_url = "https://github.com/acme/web-app/pull/401";
+        let (file_id, pr_id) = store::write(&store, |tx| {
+            // File starts absent on disk, will be recreated & re-registered mid-reconcile.
+            let fid = tx.insert_object(&NewObject {
+                type_key: "file".to_owned(),
+                subtype: None,
+                locator_key: format!("file:{}", file_path.display()),
+                locator_json: json!({ "path": file_path.display().to_string() }).to_string(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "registered".to_owned(),
+                now: old_ts.to_owned(),
+            })?;
+            // PR starts as unverified close #1; concurrent write supersedes it mid-probe.
+            let pid = tx.insert_object(&NewObject {
+                type_key: "pr".to_owned(),
+                subtype: None,
+                locator_key: format!("pr:{pr_url}"),
+                locator_json: json!({ "url": pr_url }).to_string(),
+                status: Status::Cleaned,
+                needs_validation: false,
+                status_reason: "auto-closed by hook (X202)".to_owned(),
+                now: "2026-12-19T11:30:00Z".to_owned(),
+            })?;
+            tx.set_close_metadata(
+                pid,
+                &CloseMetadata {
+                    verified: Some(CloseVerification::Unverified),
+                    rule: Some("X202".to_owned()),
+                    prior_status: Some(Status::Active),
+                    bypass: false,
+                },
+            )?;
+            Ok((fid, pid))
+        })
+        .unwrap();
+
+        let forge = RacingForge {
+            store: &store,
+            fs: &fs,
+            file_id,
+            pr_id,
+            file_path,
+            fired: std::sync::atomic::AtomicBool::new(false),
+        };
+        let cfg = ReconcileConfig::default();
+        let rep = svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: false,
+                    network_override: Some(true),
+                    verify_only: false,
+                    open_only: false,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: false,
+                    config: &cfg,
+                    forge: &forge,
+                    git_run: None,
+                    locks: Some(&locks),
+                },
+            )
+            .unwrap();
+        assert!(
+            rep.reopened_closes.is_empty(),
+            "stale Pass 1 probe must NOT reopen superseded close"
+        );
+        assert!(
+            rep.reconciled_open.is_empty(),
+            "stale Pass 2 local probe must NOT mark re-registered/recreated file gone"
+        );
+        store::read(&store, |r| {
+            assert_eq!(r.object(file_id)?.unwrap().status, Status::Active);
+            assert_eq!(r.object(pr_id)?.unwrap().status, Status::Cleaned);
+            Ok(())
+        })
+        .unwrap();
+    }
+}

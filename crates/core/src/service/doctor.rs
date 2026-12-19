@@ -164,6 +164,8 @@ pub struct DoctorRequest<'a> {
     pub clean: Option<&'a crate::ports::CleanPorts<'a>>,
     /// `--assume-lost <id> --reason <text>` (design §8.3).
     pub assume_lost: Option<(ObjectId, &'a str)>,
+    /// Effective `[reconcile]` configuration for SLA & reconcile summary reporting.
+    pub reconcile: Option<&'a crate::config::ReconcileConfig>,
 }
 
 /// Whether blockers were re-evaluated.
@@ -363,6 +365,9 @@ pub struct DoctorReport {
     /// Attribution per harness (FR-HOOK-5a); absent when not checked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attribution: Option<AttributionSection>,
+    /// Machine-wide reconcile & SLA summary (read-only, zero I/O); absent when not checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconcile: Option<super::reconcile::ReconcileSummary>,
     /// Corrections recommended (or written, with `--fix`): objects plus
     /// sessions whose liveness changes.
     pub changes: usize,
@@ -395,6 +400,7 @@ impl DoctorReport {
             legacy_blockers: Vec::new(),
             hooks: None,
             attribution: None,
+            reconcile: None,
             changes: 0,
         }
     }
@@ -771,8 +777,14 @@ impl Services<'_> {
             None
         };
         let configs = super::doctor_hooks::gather(req.harness_config);
-        let (hooks, attribution) = store::read(self.store, |r| {
-            super::doctor_hooks::sections(r, &configs, self.clock.now(), req.scoped)
+        let default_reconcile = crate::config::ReconcileConfig::default();
+        let reconcile_cfg = req.reconcile.unwrap_or(&default_reconcile);
+        let (hooks, attribution, reconcile) = store::read(self.store, |r| {
+            let checked_at = self.clock.now();
+            let (hooks, attribution) =
+                super::doctor_hooks::sections(r, &configs, checked_at, req.scoped)?;
+            let reconcile = super::reconcile::summary_in_tx(r, reconcile_cfg, checked_at)?;
+            Ok((hooks, attribution, reconcile))
         })?;
         let session_changes = liveness
             .sessions
@@ -799,6 +811,7 @@ impl Services<'_> {
             legacy_blockers: legacy,
             hooks: Some(hooks),
             attribution: Some(attribution),
+            reconcile: Some(reconcile),
             changes,
         };
         let detail = |report: &DoctorReport| {
@@ -893,6 +906,12 @@ impl Services<'_> {
                 }
             }
         }
+        // Recompute the machine-wide reconcile summary AFTER all `--fix` writes
+        // (including deferred locked `gone` fixes) so counts reflect post-fix state.
+        let post_at = self.clock.now();
+        report.reconcile = Some(store::read(self.store, |r| {
+            super::reconcile::summary_in_tx(r, reconcile_cfg, post_at)
+        })?);
         Ok(report)
     }
 
@@ -1475,6 +1494,7 @@ mod tests {
                 scoped: false,
                 clean: None,
                 assume_lost: None,
+                reconcile: None,
             }
         }
 
@@ -2349,6 +2369,7 @@ mod fix_tests {
                         scoped: false,
                         clean: None,
                         assume_lost: None,
+                        reconcile: None,
                     },
                 )
                 .unwrap()
@@ -2506,6 +2527,7 @@ mod fix_tests {
                     scoped: false,
                     clean: None,
                     assume_lost: None,
+                    reconcile: None,
                 },
             )
             .unwrap();

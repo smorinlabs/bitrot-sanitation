@@ -18,6 +18,7 @@ pub mod locks;
 pub mod logging;
 pub mod mounts;
 pub mod paths;
+pub mod reconcile;
 pub mod refresh;
 pub mod sqlite;
 pub mod trash;

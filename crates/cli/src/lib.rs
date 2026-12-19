@@ -11,6 +11,7 @@ mod config;
 mod db;
 mod doctor;
 mod quarantine;
+mod reconcile;
 pub mod render;
 mod rule;
 
@@ -43,6 +44,7 @@ pub const CAPABILITIES: &[&str] = &[
     "rule-registry",
     "custom-rules",
     "auto-close-capture",
+    "reconcile",
 ];
 
 /// Build facts compiled into the binary by the facade's `build.rs`.
@@ -155,6 +157,10 @@ pub type ConfigLoader =
 /// given the explicit `--config` / `BROT_CONFIG` path if any.
 pub type AutoPurgeSpawner = dyn Fn(Option<&std::path::Path>);
 
+/// Opportunistically spawns the detached background reconcile child,
+/// given the explicit `--config` / `BROT_CONFIG` path if any.
+pub type AutoReconcileSpawner = dyn Fn(Option<&std::path::Path>);
+
 /// What the report-only `doctor` open finds (design §4). That open never
 /// creates, converts, or migrates the database.
 pub enum UnmigratedStore {
@@ -212,6 +218,10 @@ pub struct Runtime<'a> {
     /// given the explicit `--config`/`BROT_CONFIG` path if any.
     /// `None` disables background auto-purge evaluation.
     pub spawn_auto_purge: Option<&'a AutoPurgeSpawner>,
+    /// Opportunistically spawns the detached background reconcile child,
+    /// given the explicit `--config`/`BROT_CONFIG` path if any.
+    /// `None` disables background reconcile evaluation.
+    pub spawn_auto_reconcile: Option<&'a AutoReconcileSpawner>,
     /// Loads the effective configuration (design §13) from the
     /// `--config` / `BROT_CONFIG` file, if given, and the working directory.
     pub load_config: &'a ConfigLoader,
@@ -502,6 +512,19 @@ where
                     stderr_tty: rt.env.stderr_tty,
                 },
             );
+            maybe_auto_reconcile(
+                store.as_ref(),
+                rt,
+                &config,
+                explicit,
+                bitrot_sanitation_core::service::AutoReconcileEvalOptions {
+                    // Never spawn an async reconcile writer behind `doctor`.
+                    allow_background: false,
+                    allow_notify: true,
+                    quiet: g.quiet,
+                    stderr_tty: rt.env.stderr_tty,
+                },
+            );
         }
         return Ok(());
     }
@@ -512,6 +535,12 @@ where
     );
     if let (true, Some(e)) = (needs_clean, rt.clean_error) {
         return Err(fail(e.clone()));
+    }
+    if let Command::Reconcile(a) = &command {
+        // Parse flags and open read-only for `--dry-run` before touching storage
+        // so `--dry-run` never creates or migrates the database.
+        let rendered = reconcile::run(a, rt, &caller, &config).map_err(fail)?;
+        return finish(&rendered, format, out);
     }
     if let Command::Object(commands::ObjectCmd::Clean(a)) = &command {
         // Before the store opens: `--dry-run` may not create or migrate
@@ -531,10 +560,23 @@ where
                     stderr_tty: rt.env.stderr_tty,
                 },
             );
+            maybe_auto_reconcile(
+                store.as_ref(),
+                rt,
+                &config,
+                explicit,
+                bitrot_sanitation_core::service::AutoReconcileEvalOptions {
+                    allow_background: true,
+                    allow_notify: true,
+                    quiet: g.quiet,
+                    stderr_tty: rt.env.stderr_tty,
+                },
+            );
         }
         return Ok(());
     }
     let (allow_background, allow_notify) = auto_purge_eligibility(&command);
+    let (reconcile_background, reconcile_notify) = auto_reconcile_eligibility(&command);
     let store = (rt.open_store)().map_err(fail)?;
     let svc = Services {
         store: store.as_ref(),
@@ -617,6 +659,18 @@ where
             stderr_tty: rt.env.stderr_tty,
         },
     );
+    maybe_auto_reconcile(
+        store.as_ref(),
+        rt,
+        &config,
+        explicit,
+        bitrot_sanitation_core::service::AutoReconcileEvalOptions {
+            allow_background: reconcile_background,
+            allow_notify: reconcile_notify,
+            quiet: g.quiet,
+            stderr_tty: rt.env.stderr_tty,
+        },
+    );
     Ok(())
 }
 
@@ -625,6 +679,7 @@ where
 fn auto_purge_eligibility(command: &Command) -> (bool, bool) {
     match command {
         Command::Quarantine(commands::QuarantineCmd::Purge { .. })
+        | Command::Reconcile(_)
         | Command::Config(_)
         | Command::Rule(_)
         | Command::Hook(_)
@@ -633,6 +688,48 @@ fn auto_purge_eligibility(command: &Command) -> (bool, bool) {
         Command::Quarantine(commands::QuarantineCmd::List) => (false, true),
         Command::Db(commands::DbCmd::Prune { dry_run: true, .. }) => (false, true),
         _ => (true, true),
+    }
+}
+
+/// Which commands may trigger opportunistic background reconcile and/or
+/// `notify` stderr notices after succeeding.
+fn auto_reconcile_eligibility(command: &Command) -> (bool, bool) {
+    match command {
+        Command::Reconcile(_)
+        | Command::Quarantine(commands::QuarantineCmd::Purge { .. })
+        | Command::Config(_)
+        | Command::Rule(_)
+        | Command::Hook(_)
+        | Command::Db(commands::DbCmd::Export { .. } | commands::DbCmd::Import { .. })
+        | Command::Object(commands::ObjectCmd::Restore { .. }) => (false, false),
+        Command::Quarantine(commands::QuarantineCmd::List) => (false, true),
+        Command::Db(commands::DbCmd::Prune { dry_run: true, .. }) => (false, true),
+        _ => (true, true),
+    }
+}
+
+fn maybe_auto_reconcile(
+    store: &dyn Store,
+    rt: &Runtime<'_>,
+    config: &Config,
+    explicit: Option<&std::path::Path>,
+    mut opts: bitrot_sanitation_core::service::AutoReconcileEvalOptions,
+) {
+    use bitrot_sanitation_core::service::{AutoReconcileAction, evaluate_auto_reconcile};
+    opts.allow_background = opts.allow_background && rt.spawn_auto_reconcile.is_some();
+    opts.allow_notify = opts.allow_notify && rt.notice.is_some();
+    match evaluate_auto_reconcile(store, rt.clock, config, opts) {
+        AutoReconcileAction::None => {}
+        AutoReconcileAction::SpawnBackground => {
+            if let Some(spawn) = rt.spawn_auto_reconcile {
+                spawn(explicit);
+            }
+        }
+        AutoReconcileAction::Notify(line) => {
+            if let Some(notice) = rt.notice {
+                notice(&line);
+            }
+        }
     }
 }
 
@@ -999,7 +1096,7 @@ mod tests {
         let (_, json) = run_str(&["brot", "--version", "-o", "json"]);
         assert_eq!(
             json,
-            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":10,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\",\"rule-registry\",\"custom-rules\",\"auto-close-capture\"]}\n"
+            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":10,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\",\"rule-registry\",\"custom-rules\",\"auto-close-capture\",\"reconcile\"]}\n"
         );
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         insta::assert_json_snapshot!("version_json", value);

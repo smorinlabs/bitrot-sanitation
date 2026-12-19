@@ -199,6 +199,13 @@ expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\", \"json\"]))"
         "type": "file"
       }
     ],
+    "reconcile": {
+      "bypasses": 0,
+      "due_unverified_closes": 0,
+      "open_objects": 3,
+      "past_sla": 0,
+      "unverified_closes": 0
+    },
     "sessions": [
       {
         "computed": "active",

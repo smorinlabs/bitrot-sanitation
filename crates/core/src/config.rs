@@ -979,6 +979,190 @@ impl CloseConfig {
     }
 }
 
+/// `reconcile.mode` modes (opportunistic background reconcile vs stderr notice vs off).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReconcileMode {
+    /// Opportunistically spawn a detached background reconcile after eligible CLI commands.
+    #[default]
+    Background,
+    /// Print one concise notice line to `stderr` when unverified closes or past-SLA items need attention.
+    Notify,
+    /// Never auto-reconcile or emit notices; only explicit `brot reconcile` acts.
+    Off,
+}
+
+impl ReconcileMode {
+    /// Parse a `reconcile.mode` spelling.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "background" => Some(Self::Background),
+            "notify" => Some(Self::Notify),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    /// Canonical kebab-case spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Notify => "notify",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl std::str::FromStr for ReconcileMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+            .ok_or_else(|| format!("'{s}' is not a reconcile mode (background, notify, off)"))
+    }
+}
+
+impl std::fmt::Display for ReconcileMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// An open-item SLA threshold (`reconcile.sla` or `[reconcile.sla-by-type]`):
+/// either a positive duration (`14d`, `72h`) or disabled (`"0"` / `"off"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlaDuration {
+    /// As written (for example `14d`, `7d`, `0`, or `off`).
+    pub text: String,
+    /// Positive duration threshold, or `None` when disabled.
+    pub duration: Option<jiff::SignedDuration>,
+}
+
+impl SlaDuration {
+    /// Parse an SLA threshold (`14d`, `48h`, `0`, or `off`).
+    ///
+    /// # Errors
+    /// Returns an explanation on invalid or negative inputs.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        if text.eq_ignore_ascii_case("off") || text == "0" {
+            return Ok(Self {
+                text: text.to_owned(),
+                duration: None,
+            });
+        }
+        let d = DurationValue::parse(text)?;
+        Ok(Self {
+            text: text.to_owned(),
+            duration: (!d.duration.is_zero()).then_some(d.duration),
+        })
+    }
+
+    fn default_of(text: &str) -> Self {
+        Self::parse(text).unwrap_or(Self {
+            text: text.to_owned(),
+            duration: None,
+        })
+    }
+
+    /// Whether `candidate` is strictly tighter than or equal to `baseline`
+    /// (`Some(shorter) <= Some(longer)`, and `Some(_)` is tighter than `None`).
+    #[must_use]
+    pub fn is_tighter_or_equal(&self, baseline: &Self) -> bool {
+        match (self.duration, baseline.duration) {
+            (Some(c), Some(b)) => c <= b,
+            (Some(_), None) | (None, None) => true,
+            (None, Some(_)) => false,
+        }
+    }
+}
+
+/// Valid type keys accepted under `[reconcile.sla-by-type]`.
+pub const SLA_TYPE_KEYS: &[&str] = &[
+    "file",
+    "directory",
+    "worktree",
+    "branch",
+    "remote-branch",
+    "pr",
+    "cloud",
+    "custom",
+];
+
+/// `[reconcile]` (one-shot unverified-close verification, stale-open reconciliation,
+/// detached background runner, and configurable open-item SLAs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileConfig {
+    /// Background runner mode (`background` | `notify` | `off`; default `background`).
+    pub mode: ReconcileMode,
+    /// Whether `notify` mode emits its single `stderr` line when stderr is not a TTY.
+    pub notify_when_non_tty: bool,
+    /// Minimum cadence between background local open-item scans (`6h`).
+    pub local_interval: DurationValue,
+    /// Whether automatic/default reconcile may perform network checks (`gh`/remote git; default `true`, user/system-only).
+    pub network: bool,
+    /// Minimum cadence between background network open-item scans (`24h`).
+    pub network_interval: DurationValue,
+    /// Brief settle delay before verifying an `unverified` hook close (`1m`).
+    pub verify_after: DurationValue,
+    /// How long an `unverified` hook close stays eligible for automatic one-shot verification (`24h`).
+    pub verify_window: DurationValue,
+    /// Maximum network calls (`gh`/remote git) per reconcile run (`50`, valid `1..=500`).
+    pub max_network_checks: u32,
+    /// Global open-item SLA threshold (`14d`; `"0"` or `"off"` disables SLA alerts).
+    pub sla: SlaDuration,
+    /// Per-type SLA overrides (`[reconcile.sla-by-type]`).
+    pub sla_by_type: BTreeMap<String, SlaDuration>,
+}
+
+impl Default for ReconcileConfig {
+    fn default() -> Self {
+        Self {
+            mode: ReconcileMode::Background,
+            notify_when_non_tty: false,
+            local_interval: DurationValue::default_of("6h"),
+            network: true,
+            network_interval: DurationValue::default_of("24h"),
+            verify_after: DurationValue::default_of("1m"),
+            verify_window: DurationValue::default_of("24h"),
+            max_network_checks: 50,
+            sla: SlaDuration::default_of("14d"),
+            sla_by_type: BTreeMap::new(),
+        }
+    }
+}
+
+impl ReconcileConfig {
+    /// Effective SLA for an object type (distinguishing remote branches from local branches).
+    /// Returns `None` when the effective SLA is disabled (`"0"` / `"off"`).
+    #[must_use]
+    pub fn effective_sla(&self, type_key: &str, is_remote_branch: bool) -> Option<&SlaDuration> {
+        let key = if type_key == "branch" && is_remote_branch {
+            "remote-branch"
+        } else {
+            type_key
+        };
+        let entry = self.effective_sla_raw_for_key(key);
+        entry.duration.is_some().then_some(entry)
+    }
+
+    /// Raw effective SLA (including disabled `"off"` / `"0"`) for a config
+    /// `[reconcile.sla-by-type]` key, using `remote-branch -> branch -> sla`
+    /// fallback consistently with [`Self::effective_sla`].
+    #[must_use]
+    pub fn effective_sla_raw_for_key(&self, key: &str) -> &SlaDuration {
+        if key == "remote-branch" {
+            self.sla_by_type
+                .get("remote-branch")
+                .or_else(|| self.sla_by_type.get("branch"))
+                .unwrap_or(&self.sla)
+        } else {
+            self.sla_by_type.get(key).unwrap_or(&self.sla)
+        }
+    }
+}
+
 /// `[liveness]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LivenessConfig {
@@ -997,6 +1181,8 @@ pub struct Config {
     pub guard: GuardConfig,
     /// `[close]`.
     pub close: CloseConfig,
+    /// `[reconcile]`.
+    pub reconcile: ReconcileConfig,
     /// `[delete]`.
     pub delete: DeleteConfig,
     /// `[deny]`.
@@ -1056,6 +1242,7 @@ impl Default for Config {
             },
             guard: GuardConfig::default(),
             close: CloseConfig::default(),
+            reconcile: ReconcileConfig::default(),
             delete: DeleteConfig {
                 mode: DeleteMode::Quarantine,
                 quarantine_retention: DurationValue::default_of("14d"),
@@ -1122,6 +1309,15 @@ pub fn resolve(layers: &[LayerTable]) -> Result<Config, BrotError> {
     let mut config = Config::default();
     for l in ordered {
         apply_layer(&mut config, l)?;
+    }
+    if config.reconcile.verify_after.duration > config.reconcile.verify_window.duration {
+        return Err(BrotError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "reconcile.verify-after ({}) must not exceed reconcile.verify-window ({})",
+                config.reconcile.verify_after.text, config.reconcile.verify_window.text
+            ),
+        ));
     }
     Ok(config)
 }
@@ -1260,6 +1456,7 @@ fn apply_layer(config: &mut Config, l: &LayerTable) -> Result<(), BrotError> {
             "evaluate" => apply_evaluate(config, &cx, table)?,
             "guard" => apply_guard(config, &cx, table)?,
             "close" => apply_close(config, &cx, table)?,
+            "reconcile" => apply_reconcile(config, &cx, table)?,
             "delete" => apply_delete(config, &cx, table)?,
             "deny" => apply_deny(config, &cx, table)?,
             "recognize" => apply_recognize(config, &cx, table)?,
@@ -1644,6 +1841,154 @@ fn apply_recognize(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), B
                     }
                     let canonical_full = format!("{key}.{}", spec.config_key);
                     set_origin(config, cx, &canonical_full);
+                }
+                continue;
+            }
+            _ => return Err(cx.invalid(&key, "unknown key")),
+        }
+        set_origin(config, cx, &key);
+    }
+    Ok(())
+}
+
+fn apply_reconcile(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotError> {
+    // Snapshot effective system/user settings before mutating in the project layer
+    // so all project SLA keys validate against the immutable baseline (e.g., setting
+    // both `sla = "2d"` and `sla-by-type.pr = "7d"` against user `14d` is valid, while
+    // `sla-by-type.remote-branch = "7d"` against user `branch = "1d"` is refused).
+    let baseline_reconcile = config.reconcile.clone();
+    if let Some(v) = t.get("sla") {
+        let key = "reconcile.sla";
+        let raw = cx.string(key, v)?;
+        let parsed = SlaDuration::parse(raw).map_err(|why| cx.invalid(key, why))?;
+        if cx.layer == Layer::Project && !parsed.is_tighter_or_equal(&baseline_reconcile.sla) {
+            return Err(BrotError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "{key} in {}: project config may not loosen reconcile.sla from '{}' to '{}'",
+                    cx.origin, baseline_reconcile.sla.text, parsed.text
+                ),
+            )
+            .with_hint(
+                "choose a shorter SLA in the project config, or set it in the user config",
+            ));
+        }
+        config.reconcile.sla = parsed;
+        set_origin(config, cx, key);
+    }
+    for (k, v) in t {
+        if k == "sla" {
+            continue;
+        }
+        let key = format!("reconcile.{k}");
+        match k.as_str() {
+            "mode" => {
+                cx.not_in_project(
+                    &key,
+                    "a cloned repository may not alter background reconcile",
+                )?;
+                let raw = cx.string(&key, v)?;
+                let mode = ReconcileMode::parse(raw).ok_or_else(|| {
+                    cx.invalid(
+                        &key,
+                        format!("'{raw}' is not a reconcile mode (background, notify, off)"),
+                    )
+                })?;
+                config.reconcile.mode = mode;
+            }
+            "notify-when-non-tty" => {
+                cx.not_in_project(&key, "a cloned repository may not alter reconcile notices")?;
+                config.reconcile.notify_when_non_tty = cx.boolean(&key, v)?;
+            }
+            "local-interval" => {
+                cx.not_in_project(&key, "a cloned repository may not alter reconcile cadence")?;
+                let d = cx.duration(&key, v)?;
+                if d.duration.is_zero() {
+                    return Err(cx.invalid(&key, "must be a positive duration (for example 6h)"));
+                }
+                config.reconcile.local_interval = d;
+            }
+            "network" => {
+                cx.not_in_project(
+                    &key,
+                    "a cloned repository may not toggle reconcile network checks",
+                )?;
+                config.reconcile.network = cx.boolean(&key, v)?;
+            }
+            "network-interval" => {
+                cx.not_in_project(&key, "a cloned repository may not alter reconcile cadence")?;
+                let d = cx.duration(&key, v)?;
+                if d.duration.is_zero() {
+                    return Err(cx.invalid(&key, "must be a positive duration (for example 24h)"));
+                }
+                config.reconcile.network_interval = d;
+            }
+            "verify-after" => {
+                cx.not_in_project(
+                    &key,
+                    "a cloned repository may not alter close verification timing",
+                )?;
+                config.reconcile.verify_after = cx.duration(&key, v)?;
+            }
+            "verify-window" => {
+                cx.not_in_project(
+                    &key,
+                    "a cloned repository may not alter close verification timing",
+                )?;
+                let d = cx.duration(&key, v)?;
+                if d.duration.is_zero() {
+                    return Err(cx.invalid(&key, "must be a positive duration (for example 24h)"));
+                }
+                config.reconcile.verify_window = d;
+            }
+            "max-network-checks" => {
+                cx.not_in_project(
+                    &key,
+                    "a cloned repository may not alter reconcile network limits",
+                )?;
+                let n = v
+                    .as_u64()
+                    .ok_or_else(|| cx.invalid(&key, "expected a positive integer (1..=500)"))?;
+                if !(1..=500).contains(&n) {
+                    return Err(cx.invalid(&key, "must be between 1 and 500"));
+                }
+                config.reconcile.max_network_checks = u32::try_from(n).unwrap_or(50);
+            }
+            "sla-by-type" => {
+                let table = cx.table(&key, v)?;
+                for (type_key, tv) in table {
+                    let tkey = format!("{key}.{type_key}");
+                    if !SLA_TYPE_KEYS.contains(&type_key.as_str()) {
+                        return Err(cx.invalid(
+                            &tkey,
+                            format!(
+                                "unknown object type '{type_key}' (expected one of: {})",
+                                SLA_TYPE_KEYS.join(", ")
+                            ),
+                        ));
+                    }
+                    let raw = cx.string(&tkey, tv)?;
+                    let parsed = SlaDuration::parse(raw).map_err(|why| cx.invalid(&tkey, why))?;
+                    if cx.layer == Layer::Project {
+                        let baseline = baseline_reconcile.effective_sla_raw_for_key(type_key);
+                        if !parsed.is_tighter_or_equal(baseline) {
+                            return Err(BrotError::new(
+                                ErrorCode::ConfigInvalid,
+                                format!(
+                                    "{tkey} in {}: project config may not loosen SLA from '{}' to '{}'",
+                                    cx.origin, baseline.text, parsed.text
+                                ),
+                            )
+                            .with_hint(
+                                "choose a shorter SLA in the project config, or set it in the user config",
+                            ));
+                        }
+                    }
+                    config
+                        .reconcile
+                        .sla_by_type
+                        .insert(type_key.clone(), parsed);
+                    set_origin(config, cx, &tkey);
                 }
                 continue;
             }
@@ -4162,6 +4507,154 @@ mod tests {
         assert_eq!(
             precedence.guard.effective_custom_rule("UG101"),
             GuardRuleAction::Warn
+        );
+    }
+
+    #[test]
+    fn reconcile_config_defaults_layers_sla_tightening_and_project_refusals() {
+        // 1. Defaults match locked-in plan (`network = true`, `mode = background`, `sla = 14d`).
+        let def = resolve(&[]).unwrap();
+        assert_eq!(def.reconcile.mode, ReconcileMode::Background);
+        assert!(!def.reconcile.notify_when_non_tty);
+        assert_eq!(def.reconcile.local_interval.text, "6h");
+        assert!(def.reconcile.network);
+        assert_eq!(def.reconcile.network_interval.text, "24h");
+        assert_eq!(def.reconcile.verify_after.text, "1m");
+        assert_eq!(def.reconcile.verify_window.text, "24h");
+        assert_eq!(def.reconcile.max_network_checks, 50);
+        assert_eq!(def.reconcile.sla.text, "14d");
+        assert_eq!(
+            def.reconcile
+                .effective_sla("pr", false)
+                .map(|s| s.text.as_str()),
+            Some("14d")
+        );
+
+        // 2. User overrides + per-type SLAs + project tightening shorter only.
+        let layered = resolve(&[
+            user(json!({
+                "reconcile": {
+                    "mode": "notify",
+                    "notify-when-non-tty": true,
+                    "local-interval": "2h",
+                    "network": false,
+                    "network-interval": "12h",
+                    "verify-after": "30s",
+                    "verify-window": "6h",
+                    "max-network-checks": 25,
+                    "sla": "14d",
+                    "sla-by-type": {
+                        "pr": "7d",
+                        "remote-branch": "10d",
+                        "cloud": "off"
+                    }
+                }
+            })),
+            project(json!({
+                "reconcile": {
+                    "sla": "10d",
+                    "sla-by-type": {
+                        "pr": "3d",
+                        "worktree": "5d",
+                        "cloud": "30d"
+                    }
+                }
+            })),
+        ])
+        .unwrap();
+        assert_eq!(layered.reconcile.mode, ReconcileMode::Notify);
+        assert!(layered.reconcile.notify_when_non_tty);
+        assert!(!layered.reconcile.network);
+        assert_eq!(layered.reconcile.max_network_checks, 25);
+        assert_eq!(layered.reconcile.sla.text, "10d");
+        assert_eq!(
+            layered
+                .reconcile
+                .effective_sla("pr", false)
+                .map(|s| s.text.as_str()),
+            Some("3d")
+        );
+        assert_eq!(
+            layered
+                .reconcile
+                .effective_sla("worktree", false)
+                .map(|s| s.text.as_str()),
+            Some("5d")
+        );
+        assert_eq!(
+            layered
+                .reconcile
+                .effective_sla("branch", true)
+                .map(|s| s.text.as_str()),
+            Some("10d")
+        );
+        assert_eq!(
+            layered
+                .reconcile
+                .effective_sla("cloud", false)
+                .map(|s| s.text.as_str()),
+            Some("30d")
+        );
+
+        // 3. Project loosening SLA or disabling SLA is refused (`BROT203`).
+        for looser in [
+            json!({ "reconcile": { "sla": "30d" } }),
+            json!({ "reconcile": { "sla": "off" } }),
+            json!({ "reconcile": { "sla": "0" } }),
+            json!({ "reconcile": { "sla-by-type": { "pr": "20d" } } }),
+            json!({ "reconcile": { "sla-by-type": { "pr": "off" } } }),
+        ] {
+            let err = resolve(&[project(looser)]).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ConfigInvalid);
+        }
+
+        // 4. All runner/network/interval knobs are strictly user/system-only (`BROT203`).
+        for forbidden in [
+            json!({ "reconcile": { "mode": "off" } }),
+            json!({ "reconcile": { "notify-when-non-tty": true } }),
+            json!({ "reconcile": { "local-interval": "1h" } }),
+            json!({ "reconcile": { "network": false } }),
+            json!({ "reconcile": { "network-interval": "1h" } }),
+            json!({ "reconcile": { "verify-after": "10s" } }),
+            json!({ "reconcile": { "verify-window": "1h" } }),
+            json!({ "reconcile": { "max-network-checks": 10 } }),
+        ] {
+            let err = resolve(&[project(forbidden)]).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ConfigInvalid);
+        }
+
+        // 5. Invalid ranges & verify-after > verify-window rejected.
+        invalid(&[user(json!({ "reconcile": { "max-network-checks": 0 } }))]);
+        invalid(&[user(json!({ "reconcile": { "max-network-checks": 501 } }))]);
+        invalid(&[user(json!({ "reconcile": { "local-interval": "0s" } }))]);
+        invalid(&[user(json!({
+            "reconcile": { "verify-after": "2h", "verify-window": "1h" }
+        }))]);
+        invalid(&[user(json!({
+            "reconcile": { "sla-by-type": { "bogus": "7d" } }
+        }))]);
+
+        // 6. Project `remote-branch` cannot loosen user `branch` SLA fallback (`BROT203`).
+        let err = resolve(&[
+            user(json!({ "reconcile": { "sla-by-type": { "branch": "1d" } } })),
+            project(json!({ "reconcile": { "sla-by-type": { "remote-branch": "7d" } } })),
+        ])
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ConfigInvalid);
+
+        // 7. Project may tighten both global `sla = "2d"` and `pr = "7d"` against user `14d`.
+        let both_tighter = resolve(&[
+            user(json!({ "reconcile": { "sla": "14d" } })),
+            project(json!({ "reconcile": { "sla": "2d", "sla-by-type": { "pr": "7d" } } })),
+        ])
+        .unwrap();
+        assert_eq!(both_tighter.reconcile.sla.text, "2d");
+        assert_eq!(
+            both_tighter
+                .reconcile
+                .effective_sla("pr", false)
+                .map(|s| s.text.as_str()),
+            Some("7d")
         );
     }
 }

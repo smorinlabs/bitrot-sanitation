@@ -147,6 +147,42 @@ expression: value
       "recognize.parse.static-var-assign": {
         "layer": "default",
         "path": null
+      },
+      "reconcile.local-interval": {
+        "layer": "default",
+        "path": null
+      },
+      "reconcile.max-network-checks": {
+        "layer": "default",
+        "path": null
+      },
+      "reconcile.mode": {
+        "layer": "default",
+        "path": null
+      },
+      "reconcile.network": {
+        "layer": "default",
+        "path": null
+      },
+      "reconcile.network-interval": {
+        "layer": "default",
+        "path": null
+      },
+      "reconcile.notify-when-non-tty": {
+        "layer": "default",
+        "path": null
+      },
+      "reconcile.sla": {
+        "layer": "default",
+        "path": null
+      },
+      "reconcile.verify-after": {
+        "layer": "default",
+        "path": null
+      },
+      "reconcile.verify-window": {
+        "layer": "default",
+        "path": null
       }
     },
     "recognize": {
@@ -163,6 +199,18 @@ expression: value
         "static_var_assign": true
       },
       "rules": {}
+    },
+    "reconcile": {
+      "local_interval": "6h",
+      "max_network_checks": 50,
+      "mode": "background",
+      "network": true,
+      "network_interval": "24h",
+      "notify_when_non_tty": false,
+      "sla": "14d",
+      "sla_by_type": {},
+      "verify_after": "1m",
+      "verify_window": "24h"
     }
   }
 }

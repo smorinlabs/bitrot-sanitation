@@ -625,6 +625,7 @@ fn doctor_request<'a>(
         scoped: false,
         clean: None,
         assume_lost: None,
+        reconcile: None,
     }
 }
 
